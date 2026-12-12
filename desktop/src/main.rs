@@ -1,4 +1,9 @@
 //! CMspark Native. The authenticated host and the standalone notebook never share storage.
+#![cfg_attr(
+    all(windows, not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
+
 pub mod bridge;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub mod browser;
@@ -208,6 +213,7 @@ impl Workspace {
         });
         let title = cx.new(|cx| InputState::new(w, cx).placeholder("对话标题"));
         let base = cx.new(|cx| InputState::new(w, cx).default_value(endpoint.clone()));
+        let connection_state = connection::State::new(base.read(cx).value());
         let key = cx.new(|cx| {
             InputState::new(w, cx)
                 .masked(true)
@@ -246,20 +252,11 @@ impl Workspace {
             }),
             cx.subscribe_in(&key, w, |s, _, e, _, cx| {
                 if matches!(e, InputEvent::Change) {
-                    s.invalidate_approval();
-                    cx.notify()
+                    s.key_changed(cx);
                 }
             }),
-            cx.subscribe_in(&base, w, |s, _, e, w, cx| {
-                if matches!(e, InputEvent::Change) {
-                    s.invalidate_approval();
-                    s.key.update(cx, |k, cx| k.set_value("", w, cx));
-                    s.model.update(cx, |m, cx| m.set_value("", w, cx));
-                    s.models.clear();
-                    s.connection.clear();
-                    cx.notify();
-                }
-            }),
+            cx.observe_in(&key, w, |s, _, _, cx| s.check_key_change(cx)),
+            cx.observe_in(&base, w, |s, _, w, cx| s.address_changed(w, cx)),
             cx.subscribe_in(&title, w, |s, _, e, _, cx| {
                 if matches!(e, InputEvent::PressEnter { .. }) {
                     s.rename(cx)
@@ -370,7 +367,7 @@ impl Workspace {
             cache: CacheStats::default(),
             secret: Default::default(),
             models: vec![],
-            connection_state: connection::State::default(),
+            connection_state,
             updates: Default::default(),
             connection: String::new(),
             input,
@@ -717,6 +714,10 @@ impl Workspace {
         cx.notify()
     }
     fn submit(&mut self, retry: bool, w: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        if self.studio.quitting {
+            return;
+        }
         #[cfg(all(target_os = "macos", feature = "native-runtime"))]
         if self.studio.migration.busy() {
             self.notice = "导入完成后可继续对话".into();

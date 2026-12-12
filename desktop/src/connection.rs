@@ -4,53 +4,137 @@ use super::*;
 use inference::{Endpoint, Provider};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[derive(Default)]
 pub struct State {
     pub provider: Provider,
     pub request: Option<Arc<AtomicBool>>,
+    address: String,
     approval: Option<(Provider, String, Zeroizing<String>)>,
+    local: Option<Endpoint>,
     pub remote: Option<Endpoint>,
 }
 
-impl Drop for State {
-    fn drop(&mut self) {
+impl State {
+    pub fn new(address: SharedString) -> Self {
+        Self {
+            local: Endpoint::local(&address, "").ok(),
+            address: address.trim().to_owned(),
+            provider: Provider::Local,
+            request: None,
+            approval: None,
+            remote: None,
+        }
+    }
+    fn cancel_list(&mut self) {
         if let Some(request) = self.request.take() {
             request.store(true, Ordering::Release)
+        }
+    }
+    fn revoke_active(&mut self) {
+        if let Some(local) = self.local.take() {
+            local.revoke();
         }
         if let Some(remote) = self.remote.take() {
             remote.revoke();
         }
     }
+    pub(super) fn revoke(&mut self) {
+        self.cancel_list();
+        self.approval = None;
+        self.revoke_active();
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.revoke();
+    }
 }
 
 impl Workspace {
-    pub fn invalidate_approval(&mut self) {
-        let state = &mut self.connection_state;
-        if let Some(request) = state.request.take() {
-            request.store(true, Ordering::Release)
+    fn stop_model_requests(&mut self, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        self.studio.runtime.stop_model_jobs();
+        if self.local.as_ref().is_some_and(Store::busy) {
+            self.stop(cx);
         }
-        state.approval = None;
-        if let Some(remote) = state.remote.take() {
-            remote.revoke();
-            self.chosen.clear();
-            self.endpoint = DEFAULT_BASE.into();
-            self.secret = Default::default();
-            self.cache = CacheStats::default();
-        }
+        self.cache = CacheStats::default();
+    }
+    fn invalidate_approval(&mut self, cx: &mut Context<Self>) {
+        self.connection_state.revoke();
+        self.stop_model_requests(cx);
+        self.chosen.clear();
+        self.endpoint = DEFAULT_BASE.into();
+        self.secret = Default::default();
         self.models.clear();
         self.connection.clear();
+    }
+    fn reset_address(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_approval(cx);
+        self.connection_state.address = self.base.read(cx).value().trim().to_owned();
+        // set_value also clears the input undo stack. Undo must never restore
+        // a credential for the previous destination.
+        self.key.update(cx, |v, cx| v.set_value("", w, cx));
+        self.model.update(cx, |v, cx| v.set_value("", w, cx));
+        cx.notify();
+    }
+    pub fn address_changed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.connection_state.address != self.base.read(cx).value().trim() {
+            self.reset_address(w, cx);
+        }
+    }
+    pub fn key_changed(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_approval(cx);
+        cx.notify();
+    }
+    pub fn check_key_change(&mut self, cx: &mut Context<Self>) {
+        let changed = if let Some((_, _, key)) = &self.connection_state.approval {
+            key.as_str() != self.key.read(cx).value().as_ref()
+        } else {
+            !self.chosen.is_empty() && self.secret.as_str() != self.key.read(cx).value().as_ref()
+        };
+        if changed {
+            self.key_changed(cx);
+        }
+    }
+    // InputState::set_value bypasses InputEvent::Change. Also guard actions
+    // executed in the same UI transaction, before GPUI delivers observers.
+    fn check_destination(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let input = self.base.read(cx).value();
+        let address = input.trim();
+        if input.as_ref() != address {
+            self.base
+                .update(cx, |v, cx| v.set_value(address.to_owned(), w, cx));
+        }
+        let state = &self.connection_state;
+        let changed = state.address != address
+            || state
+                .approval
+                .as_ref()
+                .is_some_and(|(provider, base, _)| *provider != state.provider || base != address);
+        if changed {
+            let credentials = state.approval.is_some()
+                || state.remote.is_some()
+                || !self.secret.is_empty()
+                || !self.key.read(cx).value().is_empty();
+            if credentials {
+                self.reset_address(w, cx);
+                self.connection = "服务地址已变更，请重新填写此服务的密钥。".into();
+                return false;
+            }
+            self.invalidate_approval(cx);
+            self.connection_state.address = address.to_owned();
+        }
+        self.check_key_change(cx);
+        true
     }
     pub fn select_provider(&mut self, provider: Provider, w: &mut Window, cx: &mut Context<Self>) {
         if self.connection_state.provider == provider {
             return;
         }
-        self.invalidate_approval();
         self.connection_state.provider = provider;
-        self.key.update(cx, |v, cx| v.set_value("", w, cx));
         self.base
             .update(cx, |v, cx| v.set_value(provider.default_base(), w, cx));
-        self.model.update(cx, |v, cx| v.set_value("", w, cx));
-        cx.notify()
+        self.reset_address(w, cx);
     }
     pub fn approved(&self, cx: &App) -> bool {
         self.connection_state
@@ -58,13 +142,17 @@ impl Workspace {
             .as_ref()
             .is_some_and(|(p, b, k)| {
                 *p == self.connection_state.provider
-                    && b == self.base.read(cx).value().as_ref()
+                    && b == self.base.read(cx).value().trim()
                     && k.as_str() == self.key.read(cx).value().as_ref()
             })
     }
-    pub fn toggle_approval(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_approval(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.check_destination(w, cx) {
+            return;
+        }
         if self.approved(cx) {
-            self.invalidate_approval();
+            self.invalidate_approval(cx);
+            self.key.update(cx, |v, cx| v.set_value("", w, cx));
             self.connection = "已撤销授权并停止该连接的请求。已发送的内容无法收回。".into();
         } else {
             let provider = self.connection_state.provider;
@@ -82,12 +170,31 @@ impl Workspace {
     }
     pub fn active_endpoint(&self) -> Result<Endpoint> {
         if let Some(remote) = &self.connection_state.remote {
-            if self.endpoint != remote.base() {
+            if self.endpoint != remote.base()
+                || !self
+                    .connection_state
+                    .approval
+                    .as_ref()
+                    .is_some_and(|(provider, base, _)| {
+                        *provider == remote.provider()
+                            && *provider == self.connection_state.provider
+                            && base == remote.base()
+                    })
+            {
                 return Err("模型地址已变更，请重新确认".into());
             }
             return Ok(remote.clone());
         }
-        Endpoint::local(&self.endpoint, &self.secret)
+        if let Some(local) = &self.connection_state.local
+            && self.endpoint == local.base()
+            && self.connection_state.provider == Provider::Local
+        {
+            return Ok(local.clone());
+        }
+        if self.chosen.is_empty() && self.secret.is_empty() {
+            return Endpoint::local(DEFAULT_BASE, "");
+        }
+        Err("模型地址已变更，请重新确认".into())
     }
     pub fn destination(&self) -> String {
         if let Some(remote) = &self.connection_state.remote {
@@ -118,7 +225,7 @@ impl Workspace {
         if !approved
             || selected != active
             || self.chosen.is_empty()
-            || self.endpoint != self.base.read(cx).value().as_ref()
+            || self.endpoint != self.base.read(cx).value().trim()
             || self.chosen != self.model.read(cx).value().trim()
         {
             return "启用此连接后开始单独统计。".into();
@@ -132,15 +239,14 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if !self.check_destination(w, cx) {
+            return;
+        }
         let Some(db) = &self.local else { return };
         let provider = self.connection_state.provider;
         let local = provider == Provider::Local;
         let key = Zeroizing::new(self.key.read(cx).value().to_string());
-        let base = self.base.read(cx).value().trim().to_string();
-        if self.base.read(cx).value().as_ref() != base {
-            self.base
-                .update(cx, |v, cx| v.set_value(base.clone(), w, cx))
-        }
+        let base = self.base.read(cx).value().to_string();
         let connection = if local {
             Endpoint::local(&base, &key)
         } else if self.approved(cx) {
@@ -173,15 +279,15 @@ impl Workspace {
                     .active_endpoint()
                     .is_ok_and(|current| current.same_connection(&endpoint));
             if !unchanged {
-                self.cache = CacheStats::default();
-                if let Some(old) = self.connection_state.remote.take() {
-                    old.revoke()
+                self.connection_state.revoke_active();
+                self.stop_model_requests(cx);
+                if local {
+                    self.connection_state.local = Some(endpoint);
+                } else {
+                    self.connection_state.remote = Some(endpoint);
                 }
-                self.connection_state.remote = (!local).then_some(endpoint);
             }
-            if let Some(request) = self.connection_state.request.take() {
-                request.store(true, Ordering::Release)
-            }
+            self.connection_state.cancel_list();
             self.chosen = name;
             self.endpoint = base;
             self.secret = if local { key } else { Default::default() };

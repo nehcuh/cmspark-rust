@@ -111,6 +111,8 @@ pub struct Running {
     pub kind: Kind,
     pub ready: Option<Instant>,
     stop: Arc<AtomicBool>,
+    uses_model: bool,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Running {
@@ -155,6 +157,7 @@ pub enum Output {
 #[derive(Default)]
 pub struct Runtime {
     runs: Vec<Running>,
+    retiring: Arc<AtomicBool>,
     browser: Option<Box<Browser>>,
     pub snapshot: Option<Snapshot>,
     pub advice: Option<Proposal>,
@@ -177,11 +180,22 @@ impl Runtime {
     pub fn connected(&self) -> bool {
         self.browser.is_some()
     }
+    /// Last resort if we cannot journal or spawn a Close job on exit.
+    pub fn release_browser(&mut self) {
+        self.snapshot = None;
+        self.advice = None;
+        self.browser = None;
+    }
     pub fn recording(&self) -> Option<&Running> {
         self.runs.iter().find(|j| j.recording())
     }
     pub fn stop(&self, id: u64) {
         if let Some(run) = self.runs.iter().find(|r| matches_revision(r.id, id)) {
+            run.stop.store(true, Ordering::Release)
+        }
+    }
+    pub fn stop_model_jobs(&self) {
+        for run in self.runs.iter().filter(|r| r.uses_model) {
             run.stop.store(true, Ordering::Release)
         }
     }
@@ -197,6 +211,13 @@ impl Runtime {
         request: Request,
     ) -> Result<()> {
         let (kind, parent, ext) = request.spec()?;
+        let uses_model = matches!(
+            &request,
+            Request::Plan(_, Some(_))
+                | Request::Draft(..)
+                | Request::Minutes(..)
+                | Request::Suggest(..)
+        );
         if self.busy(kind.service()) {
             return Err("请等待正在执行的任务结束".into());
         }
@@ -265,10 +286,13 @@ impl Runtime {
         } else {
             self.advice = None;
             self.web_status.clear();
-            if kind != Kind::Suggest {
-                self.snapshot = None
+            if kind == Kind::Suggest {
+                // The model needs only a frozen page. Keep live Chrome owned here.
+                None
+            } else {
+                self.snapshot = None;
+                self.browser.take()
             }
-            self.browser.take()
         };
         let page = if kind == Kind::Suggest {
             self.snapshot.clone()
@@ -278,9 +302,24 @@ impl Runtime {
         let stop = Arc::new(AtomicBool::new(false));
         let signal = stop.clone();
         let tx = tx.clone();
+        let retiring = self.retiring.clone();
         let spawn = std::thread::Builder::new()
             .name(format!("native-{id}"))
             .spawn(move || {
+                // A dropped or saturated GPUI channel must not keep workers alive.
+                let publish = |mut update: Event| -> Result<()> {
+                    while !retiring.load(Ordering::Acquire) {
+                        match tx.try_send(update) {
+                            Ok(()) => return Ok(()),
+                            Err(async_channel::TrySendError::Closed(_)) => break,
+                            Err(async_channel::TrySendError::Full(evt)) => {
+                                update = evt;
+                                std::thread::sleep(std::time::Duration::from_millis(8));
+                            }
+                        }
+                    }
+                    Err("工作区已关闭".into())
+                };
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Output> {
                         if signal.load(Ordering::Acquire) {
@@ -307,7 +346,7 @@ impl Runtime {
                                     }
                                     let text = model.draft(&goal, &step, signal.clone())?;
                                     let (ack, wait) = std::sync::mpsc::channel();
-                                    tx.send_blocking(Event::Work(Box::new(Update::Step {
+                                    publish(Event::Work(Box::new(Update::Step {
                                         run: id,
                                         plan,
                                         revision,
@@ -317,8 +356,26 @@ impl Runtime {
                                     })))
                                     .map_err(|_| "工作区已关闭")?;
                                     // Start the next chargeable call only after durable storage.
-                                    wait.recv_timeout(std::time::Duration::from_secs(10))
-                                        .map_err(|_| "草稿保存回执超时，请核对。")??;
+                                    let began = Instant::now();
+                                    loop {
+                                        if signal.load(Ordering::Acquire) {
+                                            return Err("已停止".into());
+                                        }
+                                        match wait
+                                            .recv_timeout(std::time::Duration::from_millis(40))
+                                        {
+                                            Ok(r) => {
+                                                r?;
+                                                break;
+                                            }
+                                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                                                if began.elapsed().as_secs() < 10 =>
+                                            {
+                                                continue;
+                                            }
+                                            _ => return Err("草稿保存回执中断，请核对。".into()),
+                                        }
+                                    }
                                 }
                                 Ok(Output::Drafted)
                             }
@@ -356,8 +413,7 @@ impl Runtime {
                                 let destination =
                                     job.path(directory.as_deref().ok_or("未找到会议目录")?)?;
                                 save(task, source, &destination, signal.clone(), || {
-                                    let _ =
-                                        tx.send_blocking(Event::Work(Box::new(Update::Ready(id))));
+                                    let _ = publish(Event::Work(Box::new(Update::Ready(id))));
                                 })?;
                                 Ok(Output::Stored)
                             }
@@ -368,18 +424,24 @@ impl Runtime {
                 {
                     drop(browser.take());
                 }
-                let _ = tx.send_blocking(Event::Work(Box::new(Update::Finished {
+                let _ = publish(Event::Work(Box::new(Update::Finished {
                     id,
                     browser,
                     result,
                 })));
             });
-        if spawn.is_err() {
+        let Ok(worker) = spawn else {
             let detail = "无法启动本机工作线程";
+            if matches!(kind.service(), Service::Web) && kind != Kind::Suggest {
+                self.release_browser();
+                self.web_status = "临时浏览器已关闭，请重新打开".into();
+            }
             db.finish_job(id, "error", detail)?;
             return Err(detail.into());
-        }
+        };
         self.runs.push(Running {
+            uses_model,
+            worker: Some(worker),
             id,
             kind,
             ready: None,
@@ -436,7 +498,15 @@ impl Runtime {
         else {
             return Ok(None);
         };
-        let run = self.runs.swap_remove(i);
+        let mut run = self.runs.swap_remove(i);
+        // Finished is the worker's final send. It never waits for GPUI after it.
+        if let Some(worker) = run.worker.take() {
+            let _ = worker.join();
+        }
+        if run.kind == Kind::Suggest && self.browser.as_mut().is_some_and(|b| !b.is_alive()) {
+            self.browser = None;
+            self.snapshot = None;
+        }
         let media = run.kind.meeting();
         let cancelled = run.stopping();
         let (state, detail) = match &result {
@@ -456,17 +526,31 @@ impl Runtime {
             Ok(Output::Plan(_)) => ("done", "计划已保存，请逐项复核"),
             _ if cancelled && run.kind == Kind::Folder => ("stopped", "已取消读取工作目录"),
             Ok(Output::Files(_)) => ("done", "本次目录快照仅保存在内存中"),
-            _ if cancelled && !media => ("stopped", "已停止。网页操作可能已生效，请核对。"),
-            Ok(Output::Page(_) | Output::Advice(_)) if session.is_none() => {
-                ("error", "临时浏览器已退出，请重新打开")
+            _ if cancelled && run.kind == Kind::Suggest => {
+                ("stopped", "已停止页面分析，未执行网页操作")
             }
+            _ if cancelled && !media => ("stopped", "已停止。网页操作可能已生效，请核对。"),
+            Ok(Output::Advice(_)) if !self.connected() => ("error", "临时浏览器已退出，请重新打开"),
+            Ok(Output::Page(_)) if session.is_none() => ("error", "临时浏览器已退出，请重新打开"),
             Ok(Output::Advice(_)) => ("done", "建议已生成，未执行操作"),
             Ok(Output::Page(_)) => ("done", "网页已更新，请核对页面结果"),
             Ok(Output::Closed) => ("done", "临时浏览器已关闭"),
-            Err(e) if cancelled && (!run.recording() || run.ready.is_none()) => {
-                ("stopped", e.as_str())
+            Err(_) if cancelled && (!run.recording() || run.ready.is_none()) => {
+                ("stopped", "已停止会议处理")
             }
-            Err(e) => ("error", e.as_str()),
+            // Never copy worker errors (potentially derived from private data)
+            // into the persisted job journal. Keep diagnostics in this session.
+            Err(_) => (
+                "error",
+                match run.kind {
+                    Kind::Transcribe => "Whisper 本机转写失败",
+                    Kind::Minutes => "整理纪要失败",
+                    Kind::Folder => "读取目录失败",
+                    Kind::Plan | Kind::Draft => "文字任务失败",
+                    _ if media => "会议处理失败，请核对文件",
+                    _ => "网页操作失败，请核对页面结果",
+                },
+            ),
         };
         if state == "done"
             && let Ok(Output::Plan(plan)) = &result
@@ -478,29 +562,30 @@ impl Runtime {
         } else if !db.finish_job(id, state, detail)? {
             return Err("任务记录已变化，请核对文件".into());
         }
+        let status = match &result {
+            Err(e) if state == "error" => e.as_str(),
+            _ => detail,
+        }
+        .to_owned();
         if run.kind.service() == Service::Tools {
-            self.tool_status = detail.to_owned();
-            if !cancelled {
-                match result {
-                    Ok(Output::Text(text)) => self.tool_output = Some(text),
-                    Err(e) => self.tool_status = e,
-                    _ => {}
-                }
+            self.tool_status = status;
+            if !cancelled && let Ok(Output::Text(text)) = result {
+                self.tool_output = Some(text);
             }
         } else if run.kind.service() == Service::Goals {
-            self.plan_status = detail.to_owned()
+            self.plan_status = status
         } else if run.kind == Kind::Folder {
-            self.file_status = detail.to_owned();
+            self.file_status = status;
             if state == "done"
                 && let Ok(Output::Files(lib)) = result
             {
                 self.library = Some(lib)
             }
         } else if media {
-            self.media_status = detail.to_owned()
+            self.media_status = status
         } else {
-            self.web_status = detail.to_owned();
-            if !cancelled {
+            self.web_status = status;
+            if !cancelled && run.kind != Kind::Suggest {
                 self.browser = session
             }
             if !self.connected() {
@@ -520,7 +605,26 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        self.stop_all()
+        self.retiring.store(true, Ordering::Release);
+        self.stop_all();
+        // Normal close drains all events. Bound the exceptional shutdown path
+        // (e.g. host termination during a system picker) across all workers.
+        let began = Instant::now();
+        while began.elapsed().as_secs() < 3
+            && self
+                .runs
+                .iter()
+                .any(|r| r.worker.as_ref().is_some_and(|h| !h.is_finished()))
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for run in &mut self.runs {
+            if let Some(worker) = run.worker.take()
+                && worker.is_finished()
+            {
+                let _ = worker.join();
+            }
+        }
     }
 }
 

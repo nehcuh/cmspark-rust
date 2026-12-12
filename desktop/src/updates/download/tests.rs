@@ -281,7 +281,7 @@ fn cancellation_mark_failure_and_racing_creation_do_not_publish_or_clobber() {
     let link = dir.path().join("link.zip");
     symlink(&path, &link).unwrap();
     assert_eq!(new_path(&link).unwrap_err(), TARGET);
-    for action in ["cancel", "cancel_mark", "error", "race"] {
+    for action in ["cancel", "cancel_mark", "error", "changed", "race"] {
         let (target, worker) = server("github.com", package.path(), ok(&data));
         let job = Job::default();
         let result = package.save_checked(
@@ -304,6 +304,14 @@ fn cancellation_mark_failure_and_racing_creation_do_not_publish_or_clobber() {
                         assert!(!stage.exists());
                     }
                     "error" => return Err(STORAGE.into()),
+                    // Same inode, same length. The final digest must describe the file
+                    // that will be published, including changes while tagging it.
+                    "changed" => fs::OpenOptions::new()
+                        .write(true)
+                        .open(stage)
+                        .unwrap()
+                        .write_all(b"!")
+                        .unwrap(),
                     "race" => fs::write(&path, b"keep me").unwrap(),
                     _ => panic!(),
                 }
@@ -314,6 +322,7 @@ fn cancellation_mark_failure_and_racing_creation_do_not_publish_or_clobber() {
         assert!(job.stage.lock().unwrap().is_none());
         let expected = match action {
             "error" => STORAGE,
+            "changed" => VERIFY,
             "race" => TARGET,
             _ => CANCELLED,
         };
@@ -353,10 +362,8 @@ fn quitting_while_waiting_for_headers_unlinks_the_staging_path_and_closes_tls() 
         }
     });
     let job = Arc::new(Job::default());
-    let state = State {
-        active: Some(job.clone()),
-        message: String::new(),
-    };
+    let mut state = crate::updates::State::default();
+    state.download.active = Some(job.clone());
     let client = std::thread::spawn(move || {
         let mut target = TlsTarget::new("github.com".into(), 443);
         target.fixture = Some(peer);
@@ -371,7 +378,7 @@ fn quitting_while_waiting_for_headers_unlinks_the_staging_path_and_closes_tls() 
     });
     rx.recv_timeout(Duration::from_secs(3)).unwrap();
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-    drop(state);
+    state.cancel();
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     assert_eq!(client.join().unwrap().unwrap_err(), CANCELLED);
     server.join().unwrap();

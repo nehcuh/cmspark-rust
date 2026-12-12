@@ -30,7 +30,7 @@ pub struct Studio {
     pub file_limit: usize,
     pub searching: Option<Task<()>>,
     pub limit: usize,
-    quitting: bool,
+    pub(crate) quitting: bool,
     pub menu: Option<menu::Menu>,
     mini: Option<AnyWindowHandle>,
     opening_mini: bool,
@@ -128,7 +128,7 @@ impl Studio {
 impl Workspace {
     pub fn menu_command(&mut self, command: menu::Command, w: &mut Window, cx: &mut Context<Self>) {
         use menu::Command;
-        if self.local.is_none() || self.studio.quitting {
+        if self.local.is_none() || (self.studio.quitting && !matches!(command, Command::Quit)) {
             return;
         }
         let page = match command {
@@ -149,6 +149,7 @@ impl Workspace {
                         let _ = this.update_in(cx, |s, w, cx| {
                             s.studio.opening_mini = false;
                             match result {
+                                Ok(h) if s.studio.quitting => mini::close(h, cx),
                                 Ok(h) => {
                                     s.studio.mini = Some(h);
                                     if let Some(menu) = &s.studio.menu {
@@ -193,7 +194,18 @@ impl Workspace {
         w.activate_window();
         self.page(page, w, cx)
     }
-    fn try_close(&mut self, cx: &mut Context<Self>) -> bool {
+    fn release_on_exit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.studio.runtime.connected() && !self.studio.runtime.busy(Service::Web) {
+            self.run_task(Request::Close, cx);
+            // The journal may be unwritable or spawning a worker may fail.
+            if !self.studio.runtime.busy(Service::Web) {
+                self.studio.runtime.release_browser();
+            }
+        }
+        self.studio.runtime.running().is_empty()
+    }
+
+    pub(crate) fn try_close(&mut self, cx: &mut Context<Self>) -> bool {
         if self.local.is_none() {
             return true;
         }
@@ -209,21 +221,36 @@ impl Workspace {
             cx.notify();
             return false;
         }
+        if self.review_unsaved(cx) {
+            self.page = Page::Meetings;
+            self.notice = "会议复核稿尚未保存，请先保存或明确放弃修改。".into();
+            cx.notify();
+            return false;
+        }
         if !self.studio.quitting {
-            if let Err(e) = self.stash(cx) {
+            if let Err(e) = self
+                .stash(cx)
+                .and_then(|_| self.local.as_mut().unwrap().stop())
+            {
                 self.notice = e;
                 cx.notify();
                 return false;
             }
             self.studio.quitting = true;
+            self.connection_state.revoke();
+            self.updates.cancel();
+            self.save = None;
+            if let Some(h) = self.studio.mini.take() {
+                mini::close(h, cx);
+            }
             self.studio.cancel_approvals();
             self.tabs.clear();
             self.studio.runtime.stop_all();
-            if self.studio.runtime.connected() {
-                self.run_task(Request::Close, cx)
-            }
         }
-        if self.studio.runtime.running().is_empty() {
+        if self.release_on_exit(cx) {
+            // Allow red close. main.rs registers on_window_closed for this
+            // window ID even when the Mini or a menu remains. Quit commands
+            // instead invoke cx.quit() directly after receiving true.
             return true;
         }
         self.notice = "正在结束任务并保存文件，完成后自动退出…".into();
@@ -345,7 +372,7 @@ impl Workspace {
             self.refresh_drafts()
         }
         self.reload_jobs(cx);
-        if self.studio.quitting && self.studio.runtime.running().is_empty() {
+        if self.studio.quitting && self.release_on_exit(cx) {
             cx.quit()
         }
     }

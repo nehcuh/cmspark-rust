@@ -257,6 +257,10 @@ impl State {
     }
 
     pub fn cancel(&mut self) {
+        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        if let Some(job) = &self.download.active {
+            job.cancel();
+        }
         if let Some(flag) = self.pending.take() {
             flag.store(true, Ordering::Release);
             self.error = Some(CANCELLED.into());

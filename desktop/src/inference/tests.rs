@@ -207,6 +207,9 @@ fn incomplete_failed_or_empty_stream_is_never_success() {
         "event: error\ndata: private-text\n\n",
         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
         "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0}]}}]}\n\ndata: [DONE]\n\n",
+        "data: {\"choices\":[{\"delta\":{\"function_call\":{\"name\":\"task\"}},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"refusal\":\"ignored\"},\"finish_reason\":\"stop\"}]}\n\n",
     ] {
         let (output, result) = chat(format!("{HEADERS}{DELTA}{tail}"));
         assert_eq!(output, ["你好"]);

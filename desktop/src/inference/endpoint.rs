@@ -134,7 +134,7 @@ impl Remote {
             Provider::Anthropic => {
                 if let Some(base) = prefix.strip_suffix("/messages") {
                     prefix = base.to_owned();
-                } else if !prefix.ends_with("/v1") {
+                } else if !prefix.to_ascii_lowercase().ends_with("/v1") {
                     prefix.push_str("/v1");
                 }
             }
@@ -220,6 +220,14 @@ impl Endpoint {
     }
     pub fn base(&self) -> &str {
         &self.base
+    }
+
+    pub(super) fn google_usage(&self) -> bool {
+        self.provider == Provider::Gemini
+            && matches!(&self.route, Route::Remote(r)
+            if r.authority.strip_suffix(":443").unwrap_or(&r.authority)
+                .eq_ignore_ascii_case("generativelanguage.googleapis.com")
+            && matches!(r.prefix.as_str(), "/v1" | "/v1beta"))
     }
 
     fn build_request(&self, post: Option<(&str, Vec<u8>)>) -> Result<Request<Full<Bytes>>, String> {

@@ -203,7 +203,7 @@ impl Package {
         })?;
         job.check()?;
         file.sync_all().map_err(|_| STORAGE)?;
-        verify_file(&mut file, self, job)?;
+        archive::verify_layout(&mut file, self.size).map_err(|_| VERIFY)?;
         job.check()?;
         same_file(&file, &staging, self.size)?;
         // Record the stable public source. Never persist a signed CDN query.
@@ -214,6 +214,9 @@ impl Package {
         );
         job.check()?;
         marked?;
+        // Inspect the actual file after the OS has processed it. Matching
+        // length and inode alone would not detect a same-size edit.
+        verify_file(&mut file, self, job)?;
         same_file(&file, &staging, self.size)?;
         let stage = job
             .stage
@@ -262,6 +265,7 @@ impl Package {
             return Err(VERIFY.into());
         }
         let mut body = Limited::new(reply.into_body(), self.size as usize);
+        let mut hash = Context::new(&SHA256);
         let mut received = 0u64;
         let mut percent = 0;
         while let Some(frame) = timeout(Duration::from_secs(30), body.frame())
@@ -273,6 +277,7 @@ impl Package {
                 continue;
             };
             file.write_all(&data).map_err(|_| STORAGE)?;
+            hash.update(&data);
             received += data.len() as u64;
             let now = received * 100 / self.size;
             if now != percent {
@@ -280,7 +285,7 @@ impl Package {
                 percent = now;
             }
         }
-        if received != self.size {
+        if received != self.size || self.sha256 != hex::encode(hash.finish().as_ref()) {
             return Err(VERIFY.into());
         }
         Ok(())
@@ -383,7 +388,7 @@ fn verify_file(file: &mut File, package: &Package, job: &Job) -> Result<(), Stri
     {
         return Err(VERIFY.into());
     }
-    archive::verify_layout(file, package.size).map_err(|_| VERIFY.into())
+    Ok(())
 }
 
 fn quarantine(file: &File, path: &Path, source: &str) -> Result<(), String> {

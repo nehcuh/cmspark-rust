@@ -1,4 +1,4 @@
-//! The standalone database never contains Companion material or provider keys.
+//! The standalone database only imports reviewed archives. Provider credentials stay in memory.
 use chrono::Local;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -72,6 +72,30 @@ fn changed_thread(result: rusqlite::Result<usize>) -> Result<()> {
     }
 }
 
+#[cfg(unix)]
+fn protect_storage(file: &File, directory: bool) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    // Only the dedicated app directory and its own regular, single-link files
+    // can be tightened. Never chmod a symlink target or another user's files.
+    if meta.uid() != unsafe { libc::geteuid() }
+        || (directory && !meta.is_dir())
+        || (!directory && (!meta.is_file() || meta.nlink() != 1))
+        || meta.mode() & 0o022 != 0
+    {
+        return Err("本机数据目录或文件的所有者、权限或链接不安全，请检查后重试。".into());
+    }
+    if meta.mode() & 0o077 != 0 {
+        file.set_permissions(fs::Permissions::from_mode(if directory {
+            0o700
+        } else {
+            0o600
+        }))
+        .map_err(|_| "无法将本机数据设为仅自己可读写".to_owned())?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         #[cfg(unix)]
@@ -85,6 +109,15 @@ impl Store {
         if path.is_symlink() {
             return Err("本地数据目录不能是符号链接".into());
         }
+        #[cfg(unix)]
+        {
+            let handle = File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(path)
+                .map_err(|e| e.to_string())?;
+            protect_storage(&handle, true)?;
+        }
         // Resolve system directory aliases (e.g. /var on macOS) before applying
         // SQLite's NOFOLLOW check. Never resolve either file through a link.
         let path = path.canonicalize().map_err(|e| e.to_string())?;
@@ -96,10 +129,18 @@ impl Store {
         let mut options = File::options();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let lock = options.open(lock_path).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        protect_storage(&lock, false)?;
         lock.try_lock()
             .map_err(|_| "已有原生窗口正在使用这个数据目录".to_string())?;
+        // Create with 0600 before SQLite opens the file. A previous installation
+        // may have used SQLite's 0644 default under a private parent directory.
+        #[cfg(unix)]
+        protect_storage(&options.open(&db_path).map_err(|e| e.to_string())?, false)?;
         let db = Connection::open_with_flags(
             db_path,
             OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -463,7 +504,11 @@ impl Store {
         else {
             return Ok(false);
         };
-        let state = result.err().unwrap_or_default();
+        let state = match result {
+            Ok(()) => String::new(),
+            Err(e) if e.trim().is_empty() || e.trim() == "live" => "生成失败".to_owned(),
+            Err(e) => e,
+        };
         let changed = self
             .db
             .execute(
@@ -540,6 +585,42 @@ mod tests {
                 & 0o077,
             0
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_store_is_private_and_never_tightens_a_hardlink_target() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("native");
+        let db = root.join("conversations.sqlite3");
+        drop(Store::open(&root).unwrap());
+        for (path, mode) in [(&root, 0o755), (&db, 0o644)] {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        drop(Store::open(&root).unwrap());
+        for path in [&root, &db, &root.join("native.lock")] {
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
+        }
+        let other = tmp.path().join("other");
+        fs::hard_link(&db, &other).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Store::open(&root).is_err());
+        assert_eq!(
+            fs::metadata(&other).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
+    #[test]
+    fn malformed_failure_is_never_success_or_a_live_reply() {
+        for error in ["", "  ", "live", " live "] {
+            let mut s = Store::memory();
+            let ticket = s.begin("问题", false).unwrap().ticket;
+            s.finish(ticket, Err(error.into())).unwrap();
+            assert_eq!(s.lines.last().unwrap().state, "生成失败");
+            assert!(s.begin("问题", true).is_ok());
+        }
     }
 
     #[test]

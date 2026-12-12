@@ -29,7 +29,7 @@ webpki-roots = "1"
 tempfile = { version = "3", optional = true }
 raw-window-handle = { version = "0.6.2", optional = true }
 objc2 = { version = "0.6.5", optional = true }
-objc2-app-kit = { optional = true, version = "0.3.2", default-features = false, features = ["std", "NSRunningApplication", "NSWorkspace", "libc", "block2", "NSAccessibilityProtocols", "NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSWindow", "NSPanel", "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "objc2-core-foundation"] }
+objc2-app-kit = { optional = true, version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSRunningApplication", "NSWorkspace", "libc", "block2", "NSAccessibilityProtocols", "NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSWindow", "NSPanel", "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "objc2-core-foundation"] }
 objc2-foundation = { optional = true, version = "0.3.2", features = ["NSBundle", "NSDate", "NSArray", "NSError", "NSProcessInfo", "NSURL", "NSString"] }
 block2 = { version = "0.6.2", optional = true }
 objc2-core-services = { version = "0.3.2", optional = true, default-features = false, features = ["std", "LaunchServices", "LSQuarantine"] }

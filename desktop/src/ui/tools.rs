@@ -14,9 +14,9 @@ pub struct Tools {
     mode: Mode,
     program: Option<PathBuf>,
     directory: Option<PathBuf>,
-    arguments: Entity<InputState>,
-    target: Entity<InputState>,
-    content: Entity<InputState>,
+    arguments: Entity<TextareaState>,
+    target: Entity<TextareaState>,
+    content: Entity<TextareaState>,
     pub pending: Option<Prepared>,
 }
 impl Tools {
@@ -27,13 +27,20 @@ impl Tools {
             program: None,
             directory: None,
             pending: None,
-            arguments: cx
-                .new(|cx| InputState::new(w, cx).placeholder(r#"启动参数数组，如 ["--version"]"#)),
+            arguments: cx.new(|cx| {
+                TextareaState::new(w, cx)
+                    .auto_grow(1, 4)
+                    .placeholder(r#"启动参数数组，如 ["--version"]"#)
+            }),
             target: cx.new(|cx| {
-                InputState::new(w, cx).placeholder("工具名、资源 URI、提示词名或智能体任务")
+                TextareaState::new(w, cx)
+                    .auto_grow(1, 4)
+                    .placeholder("工具名、资源 URI、提示词名或智能体任务")
             }),
             content: cx.new(|cx| {
-                InputState::new(w, cx).placeholder(r#"JSON 参数，如 {"query":"发布记录"}"#)
+                TextareaState::new(w, cx)
+                    .auto_grow(1, 4)
+                    .placeholder(r#"JSON 参数，如 {"query":"发布记录"}"#)
             }),
         }
     }
@@ -177,12 +184,12 @@ impl Workspace {
             )
             .child(choice(false, "选择程序", &t.program))
             .child(choice(true, "选择目录", &t.directory))
-            .child(Input::new(&t.arguments))
+            .child(Textarea::new(&t.arguments))
             .when(!matches!(t.mode, Mode::List | Mode::Terminal), |v| {
-                v.child(Input::new(&t.target))
+                v.child(Textarea::new(&t.target))
             })
             .when(matches!(t.mode, Mode::Call | Mode::Prompt), |v| {
-                v.child(Input::new(&t.content))
+                v.child(Textarea::new(&t.content))
             })
             .child(muted(
                 match t.mode {

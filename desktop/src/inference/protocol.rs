@@ -145,14 +145,18 @@ impl CacheRead {
         )
     }
 
-    fn gemini(usage: &Value) -> Option<Self> {
+    fn gemini(usage: &Value, google_usage: bool) -> Option<Self> {
         if usage["magpie_cache_unknown"] == true {
             return None;
         }
-        Self::checked(
-            usage["promptTokenCount"].as_u64()?,
-            usage["cachedContentTokenCount"].as_u64()?,
-        )
+        // Google's GenerateContentResponse.UsageMetadata declares a plain
+        // proto3 int32. ProtoJSON may omit its zero value. Compatible gateways
+        // sometimes omit all cache accounting, so keep those counts unknown.
+        let cached = match &usage["cachedContentTokenCount"] {
+            Value::Null if google_usage => 0,
+            value => value.as_u64()?,
+        };
+        Self::checked(usage["promptTokenCount"].as_u64()?, cached)
     }
 
     // Anthropic reports uncached, newly written and previously read tokens
@@ -164,6 +168,7 @@ impl CacheRead {
         let cached = usage["cache_read_input_tokens"].as_u64()?;
         let writes = usage
             .get("cache_creation_input_tokens")
+            .filter(|value| !value.is_null())
             .map_or(Some(0), Value::as_u64)?;
         let input = usage["input_tokens"]
             .as_u64()?
@@ -365,8 +370,9 @@ impl Answer {
         if !v["promptFeedback"]["blockReason"].is_null() {
             return Err(BLOCKED.into());
         }
-        if !v["usageMetadata"].is_null() {
-            self.cache = CacheRead::gemini(&v["usageMetadata"]);
+        let usage = &v["usageMetadata"];
+        if usage.get("promptTokenCount").is_some() || usage["magpie_cache_unknown"] == true {
+            self.cache = CacheRead::gemini(usage, self.google_usage);
         }
         let Some(candidate) = v["candidates"].as_array().and_then(|items| items.first()) else {
             return if v["usageMetadata"].is_null() {
@@ -378,21 +384,38 @@ impl Answer {
         if !candidate["index"].is_null() && candidate["index"] != 0 {
             return Err(BAD_RESPONSE.into());
         }
-        let stop = match candidate["finishReason"].as_str() {
-            None | Some("FINISH_REASON_UNSPECIFIED") => false,
-            Some("STOP") => true,
-            Some("MAX_TOKENS") => return Err(LIMITED.into()),
+        let finish = candidate["finishReason"].as_str();
+        match finish {
+            None | Some("FINISH_REASON_UNSPECIFIED" | "STOP" | "MAX_TOKENS") => {}
             _ => return Err(BLOCKED.into()),
-        };
+        }
         if let Some(parts) = candidate["content"]["parts"].as_array() {
             for part in parts {
-                if part["thought"] == true {
+                // Signatures can arrive on their own, including after STOP.
+                // Do not mistake a tool or other non-text result for metadata.
+                let fields = part.as_object().ok_or(BAD_RESPONSE)?;
+                if fields
+                    .keys()
+                    .any(|field| !matches!(field.as_str(), "text" | "thought" | "thoughtSignature"))
+                    || fields.get("thought").is_some_and(|v| !v.is_boolean())
+                    || fields
+                        .get("thoughtSignature")
+                        .is_some_and(|v| !v.is_string())
+                {
+                    return Err(BAD_RESPONSE.into());
+                }
+                if part["thought"] == true
+                    || (!fields.contains_key("text") && part["thoughtSignature"].is_string())
+                {
                     continue;
                 }
                 self.text(part["text"].as_str().ok_or(BAD_RESPONSE)?, emit)?;
             }
         }
-        self.stopped |= stop;
+        if finish == Some("MAX_TOKENS") {
+            return Err(LIMITED.into());
+        }
+        self.stopped |= finish == Some("STOP");
         Ok(())
     }
 }
@@ -403,5 +426,68 @@ fn claude_stop(reason: &Value) -> Result<(), String> {
         Some("max_tokens" | "model_context_window_exceeded") => Err(LIMITED.into()),
         Some("refusal") => Err(BLOCKED.into()),
         _ => Err(PARTIAL.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn implicit_cache_misses_only_apply_to_native_google_proto_usage() {
+        for (base, direct) in [
+            ("https://generativelanguage.googleapis.com/v1beta", true),
+            ("https://generativelanguage.googleapis.com:443/v1", true),
+            (
+                "https://generativelanguage.googleapis.com.test/v1beta",
+                false,
+            ),
+            ("https://generativelanguage.googleapis.com/proxy", false),
+            ("https://generativelanguage.googleapis.com:8443/v1", false),
+            ("https://provider.test/v1", false),
+        ] {
+            let endpoint = Endpoint::confirm_remote(Provider::Gemini, base, "synthetic").unwrap();
+            assert_eq!(endpoint.google_usage(), direct);
+            for usage in [
+                json!({"promptTokenCount":100}),
+                json!({"promptTokenCount":100,"cachedContentTokenCount":null}),
+            ] {
+                assert_eq!(
+                    CacheRead::gemini(&usage, direct),
+                    direct.then_some(CacheRead {
+                        input: 100,
+                        cached: 0
+                    })
+                );
+            }
+            for invalid in [
+                json!({"promptTokenCount":10,"cachedContentTokenCount":12}),
+                json!({"promptTokenCount":10,"cachedContentTokenCount":"unknown"}),
+                json!({"promptTokenCount":10,"magpie_cache_unknown":true}),
+                json!({"cachedContentTokenCount":5}),
+            ] {
+                assert_eq!(CacheRead::gemini(&invalid, direct), None);
+            }
+        }
+    }
+
+    #[test]
+    fn anthropic_null_cache_writes_are_not_missing_cache_reads() {
+        let usage = json!({"input_tokens":30,"cache_read_input_tokens":70,"cache_creation_input_tokens":null});
+        assert_eq!(
+            CacheRead::anthropic(&usage),
+            Some(CacheRead {
+                input: 100,
+                cached: 70
+            })
+        );
+        for invalid in [
+            json!({"input_tokens":30,"cache_read_input_tokens":null}),
+            json!({"input_tokens":30,"cache_read_input_tokens":10,"cache_creation_input_tokens":-1}),
+            json!({"input_tokens":30,"cache_read_input_tokens":0,"magpie_cache_unknown":true}),
+            json!({"input_tokens":30,"cache_creation_input_tokens":20}),
+        ] {
+            assert_eq!(CacheRead::anthropic(&invalid), None);
+        }
     }
 }

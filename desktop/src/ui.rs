@@ -1425,6 +1425,16 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
+        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        if self.studio.quitting {
+            return v_flex()
+                .size_full()
+                .bg(t.background)
+                .text_color(t.foreground)
+                .items_center()
+                .justify_center()
+                .child("正在结束任务并保存文件，完成后自动退出…");
+        }
         if self.disconnected {
             return v_flex()
                 .size_full()
@@ -1607,6 +1617,6 @@ impl Workspace {
           .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{}   {}",self.connection_state.provider.label(),self.base.read(cx).value())))
           .child(muted("此服务将收到 API 密钥。发送对话会附带历史上下文。生成纪要、分析页面或拆解目标会提交所选内容。请核对域名和信息范围。",cx))
           .child(h_flex().child(Button::new("authorize-model").small().label(if approved{"撤销授权并停止请求"}else{"确认本次运行可连接此地址"})
-            .on_click(cx.listener(|s,_,_,cx|s.toggle_approval(cx)))))
+            .on_click(cx.listener(|s,_,w,cx|s.toggle_approval(w,cx)))))
     }
 }

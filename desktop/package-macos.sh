@@ -51,8 +51,8 @@ EOF
 plutil -lint "$app/Contents/Info.plist" rust/desktop/macos.entitlements
 lipo "$app/Contents/MacOS/CMsparkNative" -verify_arch "$arch"
 libraries="$(otool -L "$app/Contents/MacOS/CMsparkNative")"
-if grep -Eq '/lib(whisper|ggml)[^/]*\.dylib' <<< "$libraries"; then
-  echo "Unexpected dynamic whisper.cpp or ggml dependency" >&2
+if ! awk 'NR > 1 { n++; if ($1 !~ /^\/(System\/Library|usr\/lib)\// || $1 ~ /\/\.\.\//) { print "Unexpected library: " $1; bad=1 } } END { exit (bad || !n) }' <<< "$libraries" >&2; then
+  echo "The standalone binary must link only macOS system libraries" >&2
   exit 1
 fi
 codesign --force --sign - --options runtime --entitlements rust/desktop/macos.entitlements "$app"

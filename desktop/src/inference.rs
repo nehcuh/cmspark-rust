@@ -202,6 +202,7 @@ impl Endpoint {
             let mut events = Events::default();
             let mut answer = Answer {
                 provider: self.provider(),
+                google_usage: self.google_usage(),
                 ..Answer::default()
             };
             // Native provider frames can contain several text parts. A stop from
@@ -254,6 +255,7 @@ impl Endpoint {
 #[derive(Default)]
 struct Answer {
     provider: Provider,
+    google_usage: bool,
     claude: protocol::Claude,
     bytes: usize,
     stopped: bool,
@@ -295,10 +297,17 @@ impl Answer {
         if delta.is_none() && choice["finish_reason"].is_null() {
             return Err(BAD_RESPONSE.into());
         }
-        if let Some(v) = delta
-            && !(v.is_object() && (v["content"].is_string() || v["content"].is_null()))
-        {
-            return Err(BAD_RESPONSE.into());
+        if let Some(v) = delta {
+            // Text-only callers cannot complete a pending tool call. Some
+            // gateways emit [DONE] even when they omit finish_reason.
+            if !(v.is_object() && (v["content"].is_string() || v["content"].is_null()))
+                || (!v["tool_calls"].is_null()
+                    && !v["tool_calls"].as_array().is_some_and(Vec::is_empty))
+                || !v["function_call"].is_null()
+                || (!v["refusal"].is_null() && v["refusal"] != "")
+            {
+                return Err(BAD_RESPONSE.into());
+            }
         }
         if let Some(text) = delta
             .and_then(|v| v["content"].as_str())

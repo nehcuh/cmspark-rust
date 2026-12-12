@@ -48,7 +48,7 @@ fn working_directory_and_argument_boundaries_are_preserved() {
 #[test]
 fn changed_paths_expiry_and_hidden_argv_require_new_review() {
     let dir = directory();
-    for args in ["{}", "[1]", r#"["hidden\u200B"]"#, r#"["start\nend"]"#] {
+    for args in ["{}", "[1]", r#"["hidden\u200B"]"#, r#"["start\u001bend"]"#] {
         assert!(prepare("/bin/pwd", dir.path(), args).is_err())
     }
     assert!(prepare("/bin/pwd", Path::new("/"), "").is_err());
@@ -180,4 +180,114 @@ fn approval_requires_a_fresh_distinct_click_for_this_ticket() {
     assert!(!p.can_confirm(uuid::Uuid::new_v4(), 1));
     p.created -= Duration::from_secs(90);
     assert!(!p.can_confirm(p.ticket, 1))
+}
+
+#[test]
+fn normal_terminal_exit_cleans_same_group_even_if_grandchild_keeps_stdout() {
+    let dir = directory();
+    let script = fixture(dir.path(), "sleep 15 &\necho $!\nexit 0");
+    let begin = Instant::now();
+    let output = prepare(script.to_str().unwrap(), dir.path(), "")
+        .unwrap()
+        .execute(&AtomicBool::new(false))
+        .unwrap();
+    let pid = output.trim().parse::<i32>().unwrap();
+    assert!(pid > 1);
+    loop {
+        // SAFETY: probe only the fixture's child with signal zero.
+        if unsafe { libc::kill(pid, 0) } < 0 {
+            break;
+        }
+        assert!(
+            begin.elapsed() < Duration::from_secs(2),
+            "grandchild left behind"
+        );
+        thread::sleep(Duration::from_millis(10))
+    }
+    assert!(begin.elapsed() < Duration::from_secs(2));
+}
+#[test]
+fn server_observes_eof_before_exit_and_scratch_is_ephemeral() {
+    let dir = directory();
+    let exe = fixture(
+        dir.path(),
+        r#"
+test -n "$TMPDIR" && test "$HOME" = "$TMPDIR"
+echo "$TMPDIR" > scratch
+read -r line
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}'
+read -r line
+read -r line
+echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}'
+if read -r line; then exit 2; fi
+sleep 0.03
+echo closed > closed"#,
+    );
+    let req = Prepared::inspect(Mode::List, &exe, dir.path(), "", "", "").unwrap();
+    req.execute(&AtomicBool::new(false)).unwrap();
+    assert!(dir.path().join("closed").is_file());
+    let tmp = fs::read_to_string(dir.path().join("scratch")).unwrap();
+    assert!(tmp.contains("cmspark-tool-") && !Path::new(tmp.trim()).exists());
+}
+
+#[test]
+fn multiline_json_and_agent_text_remain_data_in_the_preview() {
+    let dir = directory();
+    let exe = Path::new("/bin/pwd");
+    let p = Prepared::inspect(
+        Mode::Call,
+        exe,
+        dir.path(),
+        "[\n\t\"a\\nb\"\n]",
+        "name",
+        "{\r\n\"query\": \"first\\nsecond\"\r\n}",
+    )
+    .unwrap();
+    assert!(
+        p.preview.contains(r#"["a\nb"]"#) && p.preview.contains(r#"{"query":"first\nsecond"}"#)
+    );
+    let a = Prepared::inspect(Mode::Agent, exe, dir.path(), "", "hi\n\tthere", "").unwrap();
+    assert!(a.preview.contains(r#""hi\n\tthere""#));
+    assert!(Prepared::inspect(Mode::Read, exe, dir.path(), "", "hi\nthere", "").is_err());
+    assert!(Prepared::inspect(Mode::Agent, exe, dir.path(), "", "hi\u{001b}x", "").is_err())
+}
+#[test]
+fn program_alias_preserves_argv_zero_but_must_match_the_target() {
+    use std::os::unix::fs::symlink;
+    let dir = directory();
+    let path = dir.path().join("approved-alias");
+    symlink("/bin/sh", &path).unwrap();
+    let inspect = || {
+        prepare(
+            path.to_str().unwrap(),
+            dir.path(),
+            r#"["-c","printf %s \"$0\""]"#,
+        )
+        .unwrap()
+    };
+    let cmd = inspect();
+    assert!(cmd.preview.contains("approved-alias"));
+    assert_eq!(
+        cmd.execute(&AtomicBool::new(false)).unwrap(),
+        path.to_str().unwrap()
+    );
+    let old = inspect();
+    fs::remove_file(&path).unwrap();
+    symlink("/bin/pwd", &path).unwrap();
+    assert_eq!(old.execute(&AtomicBool::new(false)).unwrap_err(), CHANGED)
+}
+
+#[test]
+fn verbose_errors_are_drained_and_only_a_classified_hint_is_visible() {
+    let dir = directory();
+    let exe = fixture(
+        dir.path(),
+        "echo 'ModuleNotFoundError: private-prompt' >&2\nhead -c 262144 /dev/zero >&2\nexit 1",
+    );
+    let err = prepare(exe.to_str().unwrap(), dir.path(), "")
+        .unwrap()
+        .execute(&AtomicBool::new(false))
+        .unwrap_err();
+    assert!(err.contains("虚拟环境"), "{err}");
+    assert!(!err.contains("private"));
 }

@@ -653,3 +653,265 @@ fn completion_requires_proof_and_explicit_final_click(cx: &mut TestAppContext) {
     })
     .unwrap()
 }
+
+#[gpui_kit::test]
+fn revoked_session_clears_secrets_and_cancels_foreground_and_pending_list(cx: &mut TestAppContext) {
+    use crate::inference::{CANCELLED, Provider};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let (win, app) = fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.page(Page::Settings, w, cx);
+            s.select_provider(Provider::Gemini, w, cx);
+            s.base.update(cx, |b, cx| {
+                b.set_value(format!("  {}  ", Provider::Gemini.default_base()), w, cx)
+            });
+            s.key
+                .update(cx, |v, cx| v.set_value("synthetic-key", w, cx));
+            s.model.update(cx, |v, cx| v.set_value("demo", w, cx));
+        });
+        w.render_frame(cx);
+        w.click("authorize-model", cx);
+        assert!(app.read(cx).approved(cx));
+        w.click("save", cx);
+        let old = app.read(cx).active_endpoint().unwrap();
+        assert_eq!(old.base(), Provider::Gemini.default_base());
+        assert_eq!(app.read(cx).chosen, "demo");
+        let list = Arc::new(AtomicBool::new(false));
+        let run = app.update(cx, |s, cx| {
+            s.page(Page::Settings, w, cx);
+            s.connection_state.request = Some(list.clone());
+            s.local.as_mut().unwrap().begin("synthetic", false).unwrap()
+        });
+        w.render_frame(cx);
+        w.click("authorize-model", cx);
+        assert!(list.load(Ordering::Acquire));
+        assert!(run.cancel.load(Ordering::Acquire));
+        app.update(cx, |s, cx| {
+            s.receive(
+                super::Event::Models(list, Ok(vec!["stale".to_owned()])),
+                w,
+                cx,
+            );
+            s.receive(super::Event::Done(run.ticket, Ok(None)), w, cx);
+        });
+        let s = app.read(cx);
+        assert!(!s.busy() && !s.approved(cx));
+        assert!(s.models.is_empty() && s.chosen.is_empty());
+        assert!(s.key.read(cx).value().is_empty() && s.secret.is_empty());
+        assert_eq!(
+            old.stream_measured("", vec![], Default::default(), false, |_| panic!())
+                .unwrap_err(),
+            CANCELLED
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn address_edit_cannot_reauthorize_a_previous_key_even_in_one_ui_transaction(
+    cx: &mut TestAppContext,
+) {
+    use crate::inference::{CANCELLED, Provider};
+    let (win, app) = fixture(cx, false);
+    for same_tick in [false, true] {
+        let old = cx
+            .update_window(win, |_, w, cx| {
+                let old = app.update(cx, |s, cx| {
+                    s.page(Page::Settings, w, cx);
+                    s.select_provider(Provider::OpenAi, w, cx);
+                    s.key
+                        .update(cx, |v, cx| v.set_value("synthetic-old-key", w, cx));
+                    s.model.update(cx, |v, cx| v.set_value("demo", w, cx));
+                    s.toggle_approval(w, cx);
+                    s.settings(true, w, cx);
+                    s.page(Page::Settings, w, cx);
+                    let old = s.active_endpoint().unwrap();
+                    assert_eq!(old.provider(), Provider::OpenAi);
+                    s.base.update(cx, |b, cx| {
+                        if same_tick {
+                            b.set_value("https://second.test/v1", w, cx);
+                        } else {
+                            b.focus(w, cx);
+                            b.select_all(w, cx);
+                        }
+                    });
+                    if same_tick {
+                        s.toggle_approval(w, cx);
+                        assert!(s.key.read(cx).value().is_empty());
+                        assert!(!s.approved(cx));
+                    }
+                    old
+                });
+                w.render_frame(cx);
+                if !same_tick {
+                    w.input("https://first.test/v1", cx);
+                    w.render_frame(cx);
+                }
+                old
+            })
+            .unwrap();
+        cx.update_window(win, |_, _, cx| {
+            let s = app.read(cx);
+            assert!(!s.approved(cx));
+            assert!(s.key.read(cx).value().is_empty());
+            assert!(s.chosen.is_empty() && s.connection_state.remote.is_none());
+            assert_eq!(
+                old.stream_measured("", vec![], Default::default(), false, |_| panic!())
+                    .unwrap_err(),
+                CANCELLED
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn local_worker_clones_are_revoked_on_key_or_provider_change(cx: &mut TestAppContext) {
+    use crate::inference::{CANCELLED, Provider};
+    let (win, app) = fixture(cx, false);
+    for change_provider in [false, true] {
+        let old = cx
+            .update_window(win, |_, w, cx| {
+                app.update(cx, |s, cx| {
+                    s.page(Page::Settings, w, cx);
+                    s.key.update(cx, |v, cx| v.set_value("local-only", w, cx));
+                    s.model.update(cx, |v, cx| v.set_value("demo", w, cx));
+                    s.settings(true, w, cx);
+                    assert!(!s.secret.is_empty());
+                    let old = s.active_endpoint().unwrap();
+                    s.page(Page::Settings, w, cx);
+                    if change_provider {
+                        s.select_provider(Provider::Responses, w, cx);
+                    } else {
+                        s.key.update(cx, |v, cx| v.set_value("replacement", w, cx));
+                    }
+                    old
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(win, |_, _, cx| {
+            let s = app.read(cx);
+            assert!(s.secret.is_empty() && s.chosen.is_empty());
+            assert_eq!(s.key.read(cx).value().is_empty(), change_provider);
+            assert_eq!(
+                old.stream_measured("", vec![], Default::default(), false, |_| panic!())
+                    .unwrap_err(),
+                CANCELLED
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[gpui_kit::test]
+fn changing_provider_discards_a_queued_model_plan_but_keeps_manual_work(cx: &mut TestAppContext) {
+    use crate::inference::Provider;
+    use crate::runtime::Request;
+    use std::io::Write;
+    let (base, server) = crate::inference::tests::serve(|stream, _, _| {
+        let content = serde_json::json!({"steps":["合成步骤"]}).to_string();
+        let response =
+            serde_json::json!({"choices":[{"message":{"content":content},"finish_reason":"stop"}]});
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{response}",
+            response.to_string().len()
+        )
+        .unwrap();
+    });
+    let (win, app) = fixture(cx, false);
+    let (tx, rx) = async_channel::unbounded();
+    for use_model in [true, false] {
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                let model = if use_model {
+                    s.base.update(cx, |b, cx| b.set_value(base.clone(), w, cx));
+                    s.model.update(cx, |m, cx| m.set_value("local", w, cx));
+                    s.settings(true, w, cx);
+                    Some(s.configured_model(w, cx).unwrap())
+                } else {
+                    None
+                };
+                s.studio
+                    .runtime
+                    .submit(
+                        s.local.as_ref().unwrap(),
+                        &tx,
+                        Request::Plan("合成工作".into(), model),
+                    )
+                    .unwrap();
+            })
+        })
+        .unwrap();
+        let event = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            });
+        let super::Event::Work(event) = event else {
+            panic!()
+        };
+        assert!(matches!(
+            &*event,
+            crate::runtime::Update::Finished { result: Ok(_), .. }
+        ));
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.select_provider(
+                    if use_model {
+                        Provider::Responses
+                    } else {
+                        Provider::Local
+                    },
+                    w,
+                    cx,
+                );
+                let db = s.local.as_ref().unwrap();
+                assert_eq!(s.studio.runtime.running()[0].stopping(), use_model);
+                let job = s.studio.runtime.apply(db, *event).unwrap().unwrap();
+                assert_eq!(job.state, if use_model { "stopped" } else { "done" });
+                assert_eq!(db.plan(None).unwrap().is_none(), use_model);
+            })
+        })
+        .unwrap();
+    }
+    server.join().unwrap();
+}
+
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[gpui_kit::test]
+fn close_commits_partial_reply_and_rejects_late_events(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    let (win, app) = fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            let db = s.local.as_mut().unwrap();
+            let run = db.begin("会话", false).unwrap();
+            assert!(db.delta(run.ticket, "部分回答"));
+            s.set_input("保留草稿".to_owned(), w, cx);
+            assert!(s.try_close(cx));
+            assert!(run.cancel.load(Ordering::Acquire));
+            assert!(s.studio.quitting && !s.busy());
+            s.receive(super::Event::Chunk(run.ticket, "迟到".into()), w, cx);
+            s.receive(super::Event::Done(run.ticket, Ok(None)), w, cx);
+            let db = s.local.as_ref().unwrap();
+            assert_eq!(db.lines.last().unwrap().body, "部分回答");
+            assert_eq!(db.lines.last().unwrap().state, "已停止生成");
+            assert_eq!(db.draft().unwrap(), "保留草稿");
+            s.menu_command(crate::menu::Command::Quit, w, cx);
+            assert!(s.try_close(cx));
+        })
+    })
+    .unwrap();
+}

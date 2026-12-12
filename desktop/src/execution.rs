@@ -15,7 +15,7 @@ use std::{
         process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::{Child, ChildStdout, Command, Stdio},
+    process::{Child, ChildStderr, ChildStdout, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -80,11 +80,14 @@ fn identity(p: &Path, directory: bool) -> Result<Identity> {
     })
 }
 fn unsafe_text(s: &str) -> bool {
-    s.chars().any(|ch|ch.is_control()||matches!(ch,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{feff}'))
+    s.chars().any(char::is_control) || unsafe_body(s)
+}
+fn unsafe_body(s: &str) -> bool {
+    s.chars().any(|ch|(ch.is_control()&&!matches!(ch,'\r'|'\n'|'\t'))||matches!(ch,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{feff}'))
 }
 
 fn unsafe_json(value: &Value) -> bool {
-    let forbidden = |s: &str| unsafe_text(s) || policy::sensitive(&s.to_lowercase());
+    let forbidden = |s: &str| unsafe_body(s) || policy::sensitive(&s.to_lowercase());
     match value {
         Value::String(s) => forbidden(s),
         Value::Array(a) => a.iter().any(unsafe_json),
@@ -99,6 +102,7 @@ pub struct Prepared {
     pub preview: String,
     root: PathBuf,
     exe: PathBuf,
+    selected: PathBuf,
     args: Vec<String>,
     op: Option<Operation>,
     before: (Identity, Identity),
@@ -113,22 +117,35 @@ impl Prepared {
         target: &str,
         data: &str,
     ) -> Result<Self> {
+        if !exe.is_absolute() {
+            return Err("请选择程序的完整路径".into());
+        }
+        let selected = exe.to_path_buf();
+        let supplied = exe.to_str().ok_or("路径需要使用 UTF-8")?;
         let exe = exe.canonicalize().map_err(|_| "未找到所选程序")?;
         let root = root.canonicalize().map_err(|_| "未找到工作目录")?;
         let before = (identity(&exe, false)?, identity(&root, true)?);
         let (Some(program), Some(cwd)) = (exe.to_str(), root.to_str()) else {
             return Err("路径需要使用 UTF-8".into());
         };
-        if [program, cwd, args, target, data]
+        if [program, supplied, cwd]
             .iter()
             .any(|s| s.len() > 8192 || unsafe_text(s))
+            || [args, target, data]
+                .iter()
+                .any(|s| s.len() > 8192 || unsafe_body(s))
+            || (mode != Mode::Agent && unsafe_text(target))
         {
             return Err("输入过长或包含不可见控制字符。".into());
         }
         let args: Vec<String> =
             serde_json::from_str(if args.trim().is_empty() { "[]" } else { args })
                 .map_err(|_| "参数应为 JSON 字符串数组")?;
-        if args.len() > 64 || args.iter().any(|a| unsafe_text(a)) {
+        if args.len() > 64
+            || args
+                .iter()
+                .any(|a| unsafe_body(a) || policy::sensitive(&a.to_lowercase()))
+        {
             return Err("请限制为 64 个以内的普通参数。".into());
         }
         let arguments = || -> Result<Value> {
@@ -171,12 +188,15 @@ impl Prepared {
             serde_json::to_string(&args).map_err(|_| "无效参数")?
         );
         if !matches!(mode, Mode::Terminal | Mode::List) {
-            preview.push_str(&format!("\n目标  {target}"))
+            preview.push_str(&format!("\n目标  {}", Value::String(target.to_owned())))
         }
         if let Some(Operation::McpCall { arguments, .. } | Operation::McpPrompt { arguments, .. }) =
             &op
         {
             preview.push_str(&format!("\n内容  {arguments}"))
+        }
+        if supplied != program {
+            preview.push_str(&format!("\n调用路径  {supplied}"))
         }
         if preview.len() > 8192 || policy::sensitive(&preview.to_lowercase()) {
             return Err("请移除可能的密钥或过长的内容。".into());
@@ -185,6 +205,7 @@ impl Prepared {
             ticket: uuid::Uuid::new_v4(),
             mode,
             exe,
+            selected,
             root,
             args,
             op,
@@ -217,10 +238,25 @@ impl Prepared {
         {
             return Err(CHANGED.into());
         }
+        // Isolate program caches and temporary files without disclosing the
+        // user's real home directory, credentials, or environment.
+        let scratch = tempfile::Builder::new()
+            .prefix("cmspark-tool-")
+            .tempdir()
+            .map_err(|_| "无法创建临时工作目录。")?;
+        if self.selected.canonicalize().as_ref().ok() != Some(&self.exe) {
+            return Err(CHANGED.into());
+        }
+        // Keep the reviewed binary as exec target, but preserve argv[0] for
+        // virtual environments and multi-call executables.
         let mut cmd = Command::new(&self.exe);
+        cmd.arg0(&self.selected);
+        cmd.env_clear().env("TMPDIR", scratch.path());
+        if self.op.is_some() {
+            cmd.env("HOME", scratch.path());
+        }
         cmd.args(&self.args)
             .process_group(0)
-            .env_clear()
             .env(
                 "PATH",
                 "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",
@@ -233,7 +269,7 @@ impl Prepared {
                 Stdio::null()
             })
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         // SAFETY: the directory descriptor is owned until exec. fchdir is
         // async-signal-safe and binds the child to the reviewed directory.
         unsafe {
@@ -248,11 +284,14 @@ impl Prepared {
             return Err("已取消或本次确认已过期。".into());
         }
         let mut process = Session::launch(cmd, stop)?;
-        let text = if let Some(op) = self.op {
-            protocol::run(op, &mut process)?
+        let outcome = if let Some(op) = self.op {
+            let result = protocol::run(op, &mut process);
+            process.finish_protocol();
+            result
         } else {
-            process.terminal()?
+            process.terminal()
         };
+        let text = outcome.map_err(|error| process.diagnose(error))?;
         if text.len() > LIMIT {
             return Err("输出超过 1 MiB".into());
         }
@@ -263,6 +302,8 @@ impl Prepared {
 struct Session<'a> {
     child: Child,
     stdout: ChildStdout,
+    stderr: ChildStderr,
+    diagnostic: zeroize::Zeroizing<Vec<u8>>,
     buffer: Vec<u8>,
     total: usize,
     until: Instant,
@@ -291,7 +332,10 @@ impl<'a> Session<'a> {
             .spawn()
             .map_err(|_| "进程启动失败，请核对系统授权与程序路径。")?;
         let stdout = child.stdout.take().expect("piped stdout");
+        let stderr = child.stderr.take().expect("piped stderr");
         let s = Self {
+            stderr,
+            diagnostic: Default::default(),
             child,
             stdout,
             buffer: vec![],
@@ -301,10 +345,50 @@ impl<'a> Session<'a> {
             reaped: false,
         };
         nonblocking(&s.stdout)?;
+        nonblocking(&s.stderr)?;
         if let Some(tx) = &s.child.stdin {
             nonblocking(tx)?
         }
         Ok(s)
+    }
+    // Never publish raw stderr, which may contain prompts or credentials.
+    // Drain concurrently with stdout even when the service fills the pipe.
+    fn drain_stderr(&mut self) {
+        let mut chunk = [0; 8192];
+        for _ in 0..8 {
+            match self.stderr.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let remaining = 4096usize.saturating_sub(self.diagnostic.len());
+                    self.diagnostic
+                        .extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+            }
+        }
+    }
+    fn diagnose(&mut self, error: String) -> String {
+        self.drain_stderr();
+        let Ok(diagnostic) = std::str::from_utf8(&self.diagnostic) else {
+            return error;
+        };
+        let note = if diagnostic.contains("ModuleNotFoundError")
+            || diagnostic.contains("Cannot find module")
+        {
+            "请检查程序的虚拟环境与模块依赖。"
+        } else if diagnostic.contains("No such file") || diagnostic.contains("command not found") {
+            "请检查文件路径与运行环境。"
+        } else if diagnostic.contains("Permission denied")
+            || diagnostic.contains("Operation not permitted")
+        {
+            "请检查所选程序与文件的访问权限。"
+        } else if diagnostic.contains("unrecognized argument")
+            || diagnostic.contains("unknown option")
+        {
+            "程序不接受当前启动参数。"
+        } else {
+            return error;
+        };
+        format!("{error} {note}")
     }
     fn check(&self) -> Result<()> {
         if self.stop.load(Ordering::Acquire) {
@@ -315,10 +399,80 @@ impl<'a> Session<'a> {
             Ok(())
         }
     }
+    // Observe an exited child without releasing its PID. All process-group
+    // signals must precede wait(), even when the leader already exited.
+    fn exited(&self) -> Result<bool> {
+        // SAFETY: waitid writes a siginfo_t for our unreaped child only.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let pid = self.child.id();
+            if libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            ) == 0
+            {
+                Ok(info.si_pid() == pid as libc::pid_t)
+            } else if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                Ok(false)
+            } else {
+                Err("无法核对程序的退出状态".into())
+            }
+        }
+    }
+    fn signal_group(&self, signal: libc::c_int) {
+        let id = self.child.id() as libc::pid_t;
+        if id > 1 && !self.reaped {
+            // SAFETY: this process group was created for the unreaped leader.
+            unsafe {
+                libc::kill(-id, signal);
+            }
+        }
+    }
+    fn reap(&mut self) -> Result<std::process::ExitStatus> {
+        self.signal_group(libc::SIGKILL);
+        let _ = self.child.kill();
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().map_err(|_| BROKEN)? {
+                self.reaped = true;
+                return Ok(status);
+            }
+            if start.elapsed() >= Duration::from_secs(1) {
+                // Never block UI shutdown on an uninterruptible kernel wait.
+                // Still reap our own child if the kernel releases it later.
+                let pid = self.child.id() as libc::pid_t;
+                self.reaped = true;
+                let _ = thread::Builder::new()
+                    .name("program-reaper".into())
+                    .spawn(move || {
+                        // SAFETY: ownership of this unreaped child is transferred once.
+                        while unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } < 0
+                            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                        {
+                        }
+                    });
+                return Err("程序退出等待超时，请核对相关进程。".into());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn finish_protocol(&mut self) {
+        drop(self.child.stdin.take());
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(350) && self.check().is_ok() {
+            if !matches!(self.exited(), Ok(false)) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
     fn read(&mut self) -> Result<bool> {
         let mut chunk = [0u8; 16384];
         loop {
             self.check()?;
+            self.drain_stderr();
             match self.stdout.read(&mut chunk) {
                 Ok(0) => return Ok(false),
                 Ok(n) => {
@@ -330,6 +484,23 @@ impl<'a> Session<'a> {
                     return Ok(true);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    // A background grandchild may still hold stdout after the
+                    // reviewed parent exits. Never wait on it for three minutes.
+                    if self.exited()? {
+                        // Drain the race between EAGAIN and waitid before EOF.
+                        match self.stdout.read(&mut chunk) {
+                            Ok(n) if n > 0 => {
+                                self.total += n;
+                                if self.total > LIMIT {
+                                    return Err("输出超过 1 MiB".into());
+                                }
+                                self.buffer.extend_from_slice(&chunk[..n]);
+                                return Ok(true);
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            _ => return Ok(false),
+                        }
+                    }
                     thread::sleep(Duration::from_millis(10))
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -341,8 +512,9 @@ impl<'a> Session<'a> {
         while self.read()? {}
         loop {
             self.check()?;
-            if let Some(status) = self.child.try_wait().map_err(|_| BROKEN)? {
-                self.reaped = true;
+            self.drain_stderr();
+            if self.exited()? {
+                let status = self.reap()?;
                 if !status.success() {
                     return Err(format!("程序未成功退出（{status}），请核对结果。"));
                 }
@@ -369,6 +541,7 @@ impl Transport for Session<'_> {
         let mut remaining = &bytes[..];
         while !remaining.is_empty() {
             self.check()?;
+            self.drain_stderr();
             match self.child.stdin.as_mut().ok_or(BROKEN)?.write(remaining) {
                 Ok(0) => return Err(BROKEN.into()),
                 Ok(n) => remaining = &remaining[n..],
@@ -402,16 +575,17 @@ impl Transport for Session<'_> {
 impl Drop for Session<'_> {
     fn drop(&mut self) {
         if !self.reaped {
-            let id = self.child.id() as libc::pid_t;
-            if id > 1 {
-                // SAFETY: this child leads its own process group. It has not
-                // been reaped, so its id cannot yet have been recycled.
-                unsafe {
-                    libc::kill(-id, libc::SIGKILL);
+            drop(self.child.stdin.take());
+            if matches!(self.exited(), Ok(false)) {
+                self.signal_group(libc::SIGTERM);
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_millis(100)
+                    && matches!(self.exited(), Ok(false))
+                {
+                    thread::sleep(Duration::from_millis(5));
                 }
             }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            let _ = self.reap();
         }
     }
 }

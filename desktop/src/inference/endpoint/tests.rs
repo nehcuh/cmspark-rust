@@ -154,6 +154,11 @@ fn versions_prefixes_and_model_ids_cannot_override_recipient_or_query() {
             "/anthropic/v1/messages",
         ),
         (
+            Provider::Anthropic,
+            "https://provider.test/proxy/V1/",
+            "/proxy/V1/messages",
+        ),
+        (
             Provider::OpenAi,
             "https://api.deepseek.com/v1/",
             "/v1/chat/completions",
@@ -269,6 +274,7 @@ fn tls_streams_read_only_visible_deltas_and_normalize_cache_denominators() {
             vec![
                 json!({"candidates":[{"content":{"parts":[{"text":"hidden","thought":true},{"text":"你好"}]}}]}),
                 json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":70}}),
+                json!({"candidates":[{"content":{"parts":[{"thoughtSignature":"private"}]}}],"usageMetadata":{"candidatesTokenCount":1}}),
             ],
         ),
     ] {
@@ -456,6 +462,20 @@ fn incomplete_native_streams_do_not_promote_partial_text() {
             Provider::Gemini,
             "POST /v1beta/models/demo-4:streamGenerateContent?alt=sse",
             vec![json!({"candidates":[{"content":{"parts":[{"text":"partial"}]}}]})],
+        ),
+        (
+            Provider::Gemini,
+            "POST /v1beta/models/demo-4:streamGenerateContent?alt=sse",
+            vec![
+                json!({"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"thoughtSignature":"private"},{"text":"partial"}]}}]}),
+            ],
+        ),
+        (
+            Provider::Gemini,
+            "POST /v1beta/models/demo-4:streamGenerateContent?alt=sse",
+            vec![
+                json!({"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"partial"},{"thoughtSignature":"private","functionCall":{"name":"unsupported"}}]}}]}),
+            ],
         ),
         (
             Provider::Gemini,

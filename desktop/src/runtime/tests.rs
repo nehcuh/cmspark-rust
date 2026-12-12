@@ -316,6 +316,20 @@ fn web_advice_does_not_click_or_persist_page_content() {
         );
         assert!(!f.runtime.snapshot.as_ref().unwrap().text.contains("收到"));
     }
+    let (endpoint, server) = serve(move |stream, _, _| {
+        let result = json!({"answer":"完成","click":null});
+        let delta = json!({"choices":[{"delta":{"content":result.to_string()}}]});
+        write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {delta}\n\ndata: [DONE]\n\n").unwrap();
+    });
+    f.start(Request::Suggest("只读分析".into(), model(endpoint)));
+    assert!(f.runtime.connected());
+    let reply = f.receive();
+    f.runtime.stop_model_jobs();
+    let job = f.runtime.apply(&f.db, reply).unwrap().unwrap();
+    server.join().unwrap();
+    assert_eq!(job.state, "stopped");
+    assert!(job.detail.contains("未执行网页操作"));
+    assert!(f.runtime.connected() && f.runtime.snapshot.is_some() && f.runtime.advice.is_none());
     // A proposal cannot mutate the page. A new explicit request is required.
     f.start(Request::Operate(Action::Click(button)));
     assert!(f.finish().saved());
@@ -365,6 +379,8 @@ fn independent_services_do_not_steal_each_others_cancel_or_completion() {
     f.runtime.runs.push(Running {
         id: browse,
         kind: Kind::Read,
+        uses_model: false,
+        worker: None,
         ready: None,
         stop: Arc::new(AtomicBool::new(false)),
     });
@@ -499,4 +515,61 @@ fn cancelled_draft_cannot_write_a_late_result_or_start_the_next_call() {
     assert_eq!(f.finish().state, "stopped");
     server.join().unwrap();
     assert!(f.db.plan(Some(id)).unwrap().unwrap().drafts.is_empty());
+}
+
+#[test]
+fn dropping_workspace_joins_worker_even_if_final_channel_is_full() {
+    let (tx, rx) = async_channel::bounded(1);
+    tx.send_blocking(Event::Disconnected).unwrap();
+    let mut rt = Runtime::default();
+    let db = Store::memory();
+    rt.submit(&db, &tx, Request::Plan("一项任务".into(), None))
+        .unwrap();
+    let stop = rt.running()[0].stop.clone();
+    rt.stop_model_jobs();
+    assert!(!stop.load(Ordering::Acquire));
+    drop(rt);
+    assert_eq!(Arc::strong_count(&stop), 1);
+    assert!(matches!(rx.try_recv(), Ok(Event::Disconnected)));
+}
+
+#[test]
+fn worker_diagnostics_are_not_journaled() {
+    let mut f = Fixture::new();
+    for kind in [
+        Kind::Open,
+        Kind::Folder,
+        Kind::Plan,
+        Kind::Microphone,
+        Kind::Terminal,
+    ] {
+        let ext = if kind == Kind::Microphone { "wav" } else { "" };
+        let id = f.db.start_job(kind, None, ext).unwrap().id;
+        f.runtime.runs.push(Running {
+            id,
+            kind,
+            ready: None,
+            uses_model: false,
+            stop: Default::default(),
+            worker: None,
+        });
+        let sensitive = "private-file?query=secret";
+        let finished = Update::Finished {
+            id,
+            browser: None,
+            result: Err(sensitive.into()),
+        };
+        f.runtime.apply(&f.db, finished).unwrap();
+        let job = f.db.job(id).unwrap();
+        assert_eq!(job.state, "error");
+        assert!(!job.detail.contains(sensitive));
+        let shown = match kind.service() {
+            Service::Goals => &f.runtime.plan_status,
+            Service::Files => &f.runtime.file_status,
+            Service::Meeting => &f.runtime.media_status,
+            Service::Web => &f.runtime.web_status,
+            Service::Tools => &f.runtime.tool_status,
+        };
+        assert_eq!(shown, sensitive);
+    }
 }
