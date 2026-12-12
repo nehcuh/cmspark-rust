@@ -1,14 +1,29 @@
 # CMspark Native
 
-GitHub: [#1094](https://github.com/nehcuh/cmspark/issues/1094) · [迁移计划](../../docs/superpowers/plans/2026-12-12-rust-native.md)
+GitHub: [#1094](https://github.com/nehcuh/cmspark/issues/1094) · [迁移计划](../../docs/superpowers/plans/2026-12-12-rust-native.md) · [#1095 独立运行时与验收边界](../../docs/superpowers/plans/2026-12-12-rust-runtime.md)
 
 同一份 Rust / GPUI Kit 应用提供两种启动方式。以下交付在 Apple Silicon 本机测试。未签发 Developer ID 或做公证，适合本机试装。
 
 | 怎么用 | 功能 | 数据归属 |
 | --- | --- | --- |
-| 双击 CMspark Native.app | 本机模型、流式问答、停止和失败重试、标题与内容搜索、改名、置顶、归档恢复、确认删除、复制、常用指令、明暗主题 | SQLite 位于 `~/Library/Application Support/CMspark Native/conversations.sqlite3`，仅独立版使用。会话、草稿和设置为本地明文，API 密钥只在进程内输入和使用 |
+| 双击 CMspark Native.app | 会议录制与转写、临时 Chrome、后台任务、目录检索、菜单栏、Mini、本机模型、流式问答、停止和失败重试、标题与内容搜索、改名、置顶、归档恢复、确认删除、复制、常用指令、明暗主题 | SQLite 位于 `~/Library/Application Support/CMspark Native/conversations.sqlite3`，仅独立版使用。会话、草稿和设置为本地明文，API 密钥只在进程内输入和使用 |
 | Rust 集成包中点击「原生工作台」 | 宽窗查看真实历史，发送、取消、搜索标题、改名和归档。可查看知识和技能正文、MCP 服务、浏览器状态、已授权工作区目录及可读文件 | 通过现有桌面启动器与 Companion 认证。已有模型和数据仍由 Companion 管理。该窗口草稿仅在内存中，正式退出前请保留需要的文字 |
 | 同一集成包的「快速对话」、Mini 小猫聊天和已启用的快捷键 | 打开同一个原生客户端的紧凑视图，左上角展开历史 | 复用同一个桌面连接，原有快速对话指定会话、会议、截图和扩展功能仍走各自入口 |
+
+## 独立版怎么用
+
+打开 **CMspark Native.app** 就是独立版。打包使用 `standalone`，即使给它传 `--companion` 也不会接入旧服务。可同时保留原应用。请通过带签名和权限说明的 .app 录音，裸 Cargo 进程仅适合开发调试。首次采集时按系统提示授权。
+
+| 入口 | 操作 | 数据与边界 |
+| --- | --- | --- |
+| 会议记录 | 仅麦克风保存 16 kHz 单声道 WAV。macOS 15 起可通过系统选择器选择屏幕或窗口并录制系统声音，可加麦克风，保存 MP4。也可以导入 WAV、M4A 或 MP4。录制前征得参会者同意 | 只保存到本机数据目录下的 `Meetings/`。导入复制原件，最大 32 GiB。录制、转写均有 3 小时上限。录制过程中可从顶部或菜单栏停止。达到上限或失败后请在访达中检查残留文件，无法保证中断的 MP4 可播放 |
+| 本机转写 | 按原版清单查找 `~/.cmspark-agent/models/whisper/` 下的 GGML 模型，也可以选择文件。支持 small、medium 和 large-v3-turbo，按大小和 SHA-256 验证。勾选自动转写后，本次运行内新录制或导入的文件会在保存后转写 | 模型和媒体在本机读取，不随包附送权重。静态链接 whisper.cpp 与 ggml，使用 Metal。按媒体时间写带时间区间的 TXT。自动转写不会调用对话模型，退出时不启动下一步 |
+| 生成纪要 | 对已保存的转写点「生成纪要」，将文本分段发送给设置里的本机接口。程序逐条核对原句与行号，引用对应时间，写入 Markdown 草稿 | 不匹配的引用会使本次生成失败。引用核对不能保证结论属实。需复核模型整理的内容。网关可能向外转发，发送前请检查会议保密要求 |
+| 浏览器 | 需本机 `/Applications/Google Chrome.app`。输入明确的 HTTP(S) 网址，读取页面、后退、点选控件、填写普通文本。控件只在读取后 30 秒内有效，页面变更后重新读取。可选择分析页面，建议由用户点选执行 | 同一个 Rust 可执行文件启动监护进程，持有独立 Chrome 和临时目录。使用私有管道与固定的隔离 DOM 函数，不连接已有标签、登录态或扩展。网页点击可能产生真实结果。只有点「分析页面」会将问题、标题、正文和可点击控件名称发给模型。网页正文可能含隐私 |
+| 工作资源 | 通过系统选择器选目录，按文件名或正文搜索 Markdown 和 TXT。最多 8 层、4096 个目录项、500 份文档、每份 512 KiB、累计 8 MiB | 只读内存快照。跳过链接、隐藏条目及识别到的敏感内容。规则不能发现所有机密。关闭目录会释放快照。明确加入对话的部分仍随草稿或历史保留，需再次点发送 |
+| 后台任务与菜单栏 | 查看记录、停止任务或隐藏到菜单栏。菜单可回到主窗或切换 Mini 小猫。点击小猫打开对话，拖动可移位，右键关闭小猫 | 任务在应用内运行。点「隐藏到菜单栏」可继续运行。关主窗口或正常退出会请求停止并等待收尾。异常退出后记录标为中断，不重放浏览器动作。浏览器回执只确认返回结果，网站业务是否成功仍需核对。任务日志不保存网页、表单值、目录内容或模型密钥 |
+
+仍由原集成版提供的能力包括已登录 Chrome 侧栏、已有账号和会话、全套供应商配置、技能及 MCP/ACP、终端或桌面操作审批、多人任务编排、完整会议档案及说话人分离、自动更新和非 macOS 原生宿主。独立版没有在后台调用旧服务来提供这些能力。不同安装包的入口与数据目录请分开验收。
 
 ## 输入缓存与完成提示
 
@@ -22,20 +37,19 @@ GitHub: [#1094](https://github.com/nehcuh/cmspark/issues/1094) · [迁移计划]
 2. 如果服务要求认证，输入 API 密钥。点「获取模型」，选择可用的对话模型，或手动填写服务支持的名称。点「保存并返回对话」。退出后需重新输入密钥。不会自动读取其他应用的凭证。
 3. Enter 发送，Shift + Enter 换行。⌘N 新对话，⌘K 搜索，⌘B 切换侧栏，⌘, 打开设置。指令只插入草稿。对话右上角可复制全文、改名和归档。
 
-独立版同时只运行一条生成任务。最多发送最近 32 轮完整成功记录，连同本次输入最多约 192 KiB 文本，单条用户输入最多 128 KiB。切换会话保留正在运行的任务。回复完成或主动停止时落盘，异常断电后标记中断，未落盘的片段可能丢失。不会在启动后自动重发。模型返回的链接不执行，外部图片不下载。本机 HTTP 服务本身如何处理数据取决于所选服务。
+独立版同时只运行一条对话生成任务。会议、浏览器和目录读取各有一个独立执行位置。最多发送最近 32 轮完整成功记录，连同本次输入最多约 192 KiB 文本，单条用户输入最多 128 KiB。切换会话保留正在运行的任务。回复完成或主动停止时落盘，异常断电后标记中断，未落盘的片段可能丢失。不会在启动后自动重发。模型返回的链接不执行，外部图片不下载。本机 HTTP 服务本身如何处理数据取决于所选服务。
 
 ## 构建与回退
 
-进入仓库根目录，使用仓库固定的 Node、已安装的 Companion 和扩展依赖、Xcode 工具、Rust 与 Cargo。安装 [GPUI Kit 所需平台工具](https://gpui-kit.com/docs/installation/)。锁文件固定 GPUI Kit 0.13.0。
+进入仓库根目录，使用仓库固定的 Node、已安装的 Companion 和扩展依赖、Xcode 工具、Rust 与 Cargo。安装 [GPUI Kit 所需平台工具](https://gpui-kit.com/docs/installation/)。锁文件固定 GPUI Kit 0.13.0。独立运行时还需要 CMake 3.25–3.x 和 libclang。打包脚本可用 uv 补齐 CMake，构建工具不会进入应用。
 
 ```sh
 nvm use
 node scripts/version-lockstep.mjs --check
-cargo run --locked --manifest-path rust/desktop/Cargo.toml
-bash rust/desktop/package-macos.sh
+bash rust/desktop/package-macos.sh --dmg
 ```
 
-脚本在 `dist-package/Native-*` 生成独立 .app 和 ZIP。使用独立 Bundle ID，退出后删除这个应用即可回退。删除应用不会删除上述 SQLite 数据。
+脚本在 `dist-package/Native-*` 生成独立 .app 和 ZIP，带 `--dmg` 同时生成拖放安装镜像。对本次输出的 ZIP 执行 `bash rust/desktop/tests/standalone-macos.sh <ZIP路径>` 可验证签名、依赖、空工作区和重启恢复。使用独立 Bundle ID，退出后删除这个应用即可回退。删除应用不会删除上述 SQLite 数据。
 
 集成版在仓库根目录执行以下命令，沿用项目版本与发布守卫。构建普通包时取消 `CMSPARK_RUST_DESKTOP` 并从第一步重新构建。不要在已签名的包内替换单个文件。两个变体输出路径相同，本地试装前先保留原包。回退时退出集成版，换回原包，不删除配置和会话。
 
@@ -55,10 +69,16 @@ nvm use
 node scripts/version-lockstep.mjs --check
 bash rust/verification/check.sh --check-receipts
 cd rust/desktop
+# 如果开发机未安装可用的 CMake
+export PATH="$(uv run --no-project --with 'cmake>=3.25,<4' python -c 'import cmake;print(cmake.CMAKE_BIN_DIR)'):$PATH"
 cargo fmt --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets
-cargo build --release --locked
+cargo test --locked --bin cmspark-native browser::tests::chrome_pipe -- --ignored --test-threads=1
+cargo test --locked --bin cmspark-native runtime::tests::web_advice -- --ignored
+# 为合成语音指定 CMSPARK_SYNTHETIC_WAV 和 CMSPARK_TEST_WHISPER_GGML 环境变量后运行
+cargo test --locked --bin cmspark-native runtime::tests::synthetic_speech -- --ignored
+cargo build --release --locked --no-default-features
 node tests/host-smoke.mjs --dialog
 node tests/host-smoke.mjs
 # 已在 companion/dist 生成并签名桌面宿主后执行
@@ -67,9 +87,14 @@ cargo run --locked --features snapshot -- --empty
 cargo run --locked --features snapshot -- --chat --dark
 cargo run --locked --features snapshot -- --narrow --chat
 cargo run --locked --features snapshot -- --settings
+cargo run --locked --features snapshot -- --meeting
+cargo run --locked --features snapshot -- --browser --dark --narrow
+cargo run --locked --features snapshot -- --jobs
+cargo run --locked --features snapshot -- --files
+cargo run --locked --features snapshot -- --mini
 cargo run --locked --example scroll
 ```
 
 - 普通测试覆盖 GPUI 真实控件、回环 HTTP 模型夹具、SQLite、认证和协议状态。GPUI 测试调度器限定唤醒线程，回环测试由测试线程转发网络事件。手动启用的 `--dialog` 补跑默认忽略的桌面对话用例，测试真实 TS 服务端和合成运行事件。另两种 smoke 启动真实 release 进程，需图形登录会话。
 - `snapshot` 只读内存夹具，导出实际渲染画面到 `target/native*.png`。不要分发开启此特性的二进制。旧的万行离线样机仅保留为 [scroll 压力夹具](examples/scroll.rs)，组件测试覆盖滚动跟随、复制、停止与窄窗。
-- 本地状态机接收片段与结束事件时复用 [matches_revision](../lease/src/revision.rs)。[Anneal 回执](../verification/README.md)只证明被选函数的等值比较和终止。调用位置、会话归属、状态机、图形和最终二进制仍靠实际测试与审查。
+- 本地状态机核对聊天回执、后台任务就绪、停止及完成编号时复用 [matches_revision](../lease/src/revision.rs)。[Anneal 回执](../verification/README.md)只证明被选函数的等值比较和终止。调用位置、会话归属、状态机、图形和最终二进制仍靠实际测试与审查。
