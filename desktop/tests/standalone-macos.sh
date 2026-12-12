@@ -1,0 +1,53 @@
+#!/bin/bash
+# Verify the actual bundle, not a cargo build directory. No browser, capture or model calls.
+set -euo pipefail
+[[ "$(uname -s)" == Darwin && $# == 1 && -f "$1" ]] || { echo "Usage: bash tests/standalone-macos.sh <zip>" >&2; exit 2; }
+sandbox="$(mktemp -d /private/tmp/cmspark-acceptance.XXXXXXXX)"
+owned=""
+cleanup() {
+  if [[ -n "$owned" ]]; then
+    kill -TERM "$owned" 2>/dev/null || true
+    wait "$owned" 2>/dev/null || true
+  fi
+  case "$sandbox" in /private/tmp/cmspark-acceptance.????????) rm -rf -- "$sandbox";; esac
+}
+trap cleanup EXIT
+ditto -x -k "$1" "$sandbox"
+app="$sandbox/CMspark Native.app"
+binary="$app/Contents/MacOS/CMsparkNative"
+codesign --verify --strict --deep "$app"
+[[ -x "$binary" && -s "$app/Contents/Resources/whisper-licenses.txt" ]]
+for key in NSMicrophoneUsageDescription NSAudioCaptureUsageDescription NSScreenCaptureUsageDescription; do
+  plutil -extract "$key" raw -expect string "$app/Contents/Info.plist" >/dev/null
+done
+# A system dylib (including a framework written in Swift) is not a bundled helper.
+[[ "$(find "$app" -type f -perm +111 | wc -l | tr -d ' ')" == 1 ]]
+[[ -z "$(find "$app" \( -iname '*.dylib' -o -iname '*.node' -o -iname '*.js' -o -name node_modules -o -iname '*.bin' \) -print)" ]]
+otool -L "$binary" | awk 'NR>1 && $1 !~ /^\/(usr\/lib|System\/Library)\// { print "Unexpected library", $1; bad=1 } END { exit bad }'
+if grep -aEq '工作台设计评审|离线模拟回复|把评审记录整理成行动清单' "$binary"; then echo "Fixture in build" >&2; exit 1; fi
+db="$sandbox/Library/Application Support/CMspark Native/conversations.sqlite3"
+run_workspace() {
+  # Even the old arguments cannot select the linked host in this package.
+  env HOME="$sandbox" PATH=/usr/bin:/bin "$binary" --companion "$1" >"$sandbox/app.log" 2>&1 &
+  owned=$!
+  local i
+  for ((i=0;i<100;i++)); do
+    kill -0 "$owned"
+    if [[ -s "$db" ]] && [[ "$(sqlite3 -readonly "$db" "SELECT count(*) FROM native_jobs WHERE state='running'" 2>/dev/null || true)" == 0 ]]; then break; fi
+    sleep 0.05
+  done
+  sleep 0.6
+  kill -0 "$owned"
+  if pgrep -P "$owned"; then echo "Unexpected child process" >&2; exit 1; fi
+  [[ "$(sqlite3 -readonly "$db" 'PRAGMA integrity_check')" == ok ]]
+  [[ "$(sqlite3 -readonly "$db" 'SELECT count(*) FROM threads')" == 0 ]]
+  kill -TERM "$owned"
+  wait "$owned" 2>/dev/null || true
+  owned=""
+}
+run_workspace --meeting
+[[ "$(sqlite3 "$db" 'SELECT count(*) FROM native_jobs')" == 0 ]]
+sqlite3 "$db" "INSERT INTO native_jobs (kind,started,state,file) VALUES ('Click',0,'running','')"
+run_workspace --jobs
+[[ "$(sqlite3 "$db" "SELECT kind||'/'||state FROM native_jobs")" == "Click/interrupted" ]]
+echo "PASS  signed standalone bundle, system libraries, isolated startup, interruption without replay"
