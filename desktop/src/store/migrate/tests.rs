@@ -643,14 +643,24 @@ fn archive_webm(payload: &[u8], valid: bool) {
         let name = if partial { "partial.webm" } else { "webm" };
         fs::remove_file(&wav).unwrap();
         fs::write(wav.with_extension(name), payload).unwrap();
+        // The archive reader accepts UUID v4 + exact legacy suffix only.
+        // Neither a bare name nor an unknown case may enter the job table,
+        // even if the bytes happen to be a fully playable Chrome recording.
+        for alias in [
+            "partial.webm",
+            "5ba65d37-91f5-4366-9d95-621cf4042cfa.PARTIAL.WEBM",
+        ] {
+            fs::write(wav.with_file_name(alias), payload).unwrap();
+        }
         let plan = f.plan().unwrap();
         f.confirm(plan, false).unwrap();
-        let job =
-            f.db.jobs(true, 5)
+        let mut media =
+            f.db.jobs(true, 10)
                 .unwrap()
                 .into_iter()
-                .find(|j| j.kind.media())
-                .unwrap();
+                .filter(|j| j.kind.media());
+        let job = media.next().unwrap();
+        assert!(media.next().is_none());
         assert_eq!(job.archive_only(), partial || !valid);
         assert_eq!(
             fs::read(job.existing(&f.db.meeting_dir().unwrap()).unwrap()).unwrap(),
