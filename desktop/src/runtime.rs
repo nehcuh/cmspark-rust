@@ -3,17 +3,23 @@
 use crate::store::revision::matches_revision;
 use crate::{
     Event, Result, Store,
+    planner::Plan,
+    store::jobs::{Job, Kind, Service},
+};
+#[cfg(target_os = "macos")]
+use crate::{
     browser::{Action, Browser, Snapshot},
     library::Library,
     meeting::{self, Source},
-    planner::Plan,
-    store::jobs::{Job, Kind, Service},
     transcription,
 };
+#[cfg(target_os = "macos")]
 use std::{
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
+};
+use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -21,26 +27,40 @@ use std::{
     time::Instant,
 };
 mod model;
-pub use model::{Model, Proposal};
+pub use model::Model;
+#[cfg(target_os = "macos")]
+pub use model::Proposal;
 
 pub enum Request {
+    #[cfg(target_os = "macos")]
     Execute(Box<crate::execution::Prepared>),
     Plan(String, Option<Model>),
     Draft(u64, u64, Model),
+    #[cfg(target_os = "macos")]
     Folder(PathBuf),
+    #[cfg(target_os = "macos")]
     LegacyFolder(PathBuf),
+    #[cfg(target_os = "macos")]
     Record(Source),
+    #[cfg(target_os = "macos")]
     Import(PathBuf),
+    #[cfg(target_os = "macos")]
     Transcribe(u64, PathBuf),
+    #[cfg(target_os = "macos")]
     Minutes(u64, Model),
+    #[cfg(target_os = "macos")]
     Open(String),
+    #[cfg(target_os = "macos")]
     Operate(Action),
+    #[cfg(target_os = "macos")]
     Suggest(String, Model),
+    #[cfg(target_os = "macos")]
     Close,
 }
 impl Request {
     fn spec(&self) -> Result<(Kind, Option<u64>, &str)> {
         Ok(match self {
+            #[cfg(target_os = "macos")]
             Self::Execute(invocation) => {
                 use crate::execution::Mode;
                 (
@@ -60,7 +80,9 @@ impl Request {
                 }
                 (Kind::Plan, None, "")
             }
+            #[cfg(target_os = "macos")]
             Self::LegacyFolder(_) | Self::Folder(_) => (Kind::Folder, None, ""),
+            #[cfg(target_os = "macos")]
             Self::Record(s) => (
                 match s {
                     Source::Microphone => Kind::Microphone,
@@ -70,6 +92,7 @@ impl Request {
                 None,
                 s.extension(),
             ),
+            #[cfg(target_os = "macos")]
             Self::Import(path) => (
                 Kind::Import,
                 None,
@@ -86,9 +109,13 @@ impl Request {
                     _ => return Err("请选择 WAV、M4A 或 MP4 文件".into()),
                 },
             ),
+            #[cfg(target_os = "macos")]
             Self::Transcribe(id, _) => (Kind::Transcribe, Some(*id), "txt"),
+            #[cfg(target_os = "macos")]
             Self::Minutes(id, _) => (Kind::Minutes, Some(*id), "md"),
+            #[cfg(target_os = "macos")]
             Self::Open(_) => (Kind::Open, None, ""),
+            #[cfg(target_os = "macos")]
             Self::Operate(a) => (
                 match a {
                     Action::Navigate(_) => Kind::Navigate,
@@ -100,7 +127,9 @@ impl Request {
                 None,
                 "",
             ),
+            #[cfg(target_os = "macos")]
             Self::Suggest(_, _) => (Kind::Suggest, None, ""),
+            #[cfg(target_os = "macos")]
             Self::Close => (Kind::Close, None, ""),
         })
     }
@@ -136,21 +165,29 @@ pub enum Update {
         text: String,
         ack: std::sync::mpsc::Sender<Result<()>>,
     },
+    #[cfg(target_os = "macos")]
     Ready(u64),
     Finished {
         id: u64,
+        #[cfg(target_os = "macos")]
         browser: Option<Box<Browser>>,
         result: Result<Output>,
     },
 }
 pub enum Output {
     Drafted,
+    #[cfg(target_os = "macos")]
     Text(String),
     Plan(Plan),
+    #[cfg(target_os = "macos")]
     Files(Arc<Library>),
+    #[cfg(target_os = "macos")]
     Stored,
+    #[cfg(target_os = "macos")]
     Page(Snapshot),
+    #[cfg(target_os = "macos")]
     Advice(Proposal),
+    #[cfg(target_os = "macos")]
     Closed,
 }
 
@@ -158,15 +195,23 @@ pub enum Output {
 pub struct Runtime {
     runs: Vec<Running>,
     retiring: Arc<AtomicBool>,
+    #[cfg(target_os = "macos")]
     browser: Option<Box<Browser>>,
+    #[cfg(target_os = "macos")]
     pub snapshot: Option<Snapshot>,
+    #[cfg(target_os = "macos")]
     pub advice: Option<Proposal>,
+    #[cfg(target_os = "macos")]
     pub web_status: String,
     pub media_status: String,
+    #[cfg(target_os = "macos")]
     pub library: Option<Arc<Library>>,
+    #[cfg(target_os = "macos")]
     pub file_status: String,
     pub plan_status: String,
+    #[cfg(target_os = "macos")]
     pub tool_status: String,
+    #[cfg(target_os = "macos")]
     pub tool_output: Option<String>,
 }
 
@@ -177,15 +222,18 @@ impl Runtime {
     pub fn busy(&self, service: Service) -> bool {
         self.runs.iter().any(|j| j.kind.service() == service)
     }
+    #[cfg(target_os = "macos")]
     pub fn connected(&self) -> bool {
         self.browser.is_some()
     }
     /// Last resort if we cannot journal or spawn a Close job on exit.
+    #[cfg(target_os = "macos")]
     pub fn release_browser(&mut self) {
         self.snapshot = None;
         self.advice = None;
         self.browser = None;
     }
+    #[cfg(target_os = "macos")]
     pub fn recording(&self) -> Option<&Running> {
         self.runs.iter().find(|j| j.recording())
     }
@@ -211,30 +259,34 @@ impl Runtime {
         request: Request,
     ) -> Result<()> {
         let (kind, parent, ext) = request.spec()?;
-        let uses_model = matches!(
-            &request,
-            Request::Plan(_, Some(_))
-                | Request::Draft(..)
-                | Request::Minutes(..)
-                | Request::Suggest(..)
-        );
+        let uses_model = match &request {
+            Request::Plan(_, model) => model.is_some(),
+            Request::Draft(..) => true,
+            #[cfg(target_os = "macos")]
+            Request::Minutes(..) | Request::Suggest(..) => true,
+            #[cfg(target_os = "macos")]
+            _ => false,
+        };
         if self.busy(kind.service()) {
             return Err("请等待正在执行的任务结束".into());
         }
-        if matches!(request, Request::Open(_)) && self.connected() {
-            return Err("请先关闭已有的浏览器".into());
-        }
-        if matches!(
-            request,
-            Request::Operate(_) | Request::Close | Request::Suggest(..)
-        ) && !self.connected()
+        #[cfg(target_os = "macos")]
         {
-            return Err("请先打开浏览器".into());
-        }
-        if let Request::Suggest(goal, _) = &request
-            && (goal.trim().is_empty() || goal.len() > 8192 || self.snapshot.is_none())
-        {
-            return Err("请先读取网页并填写任务目标（不超过 8 KB）".into());
+            if matches!(request, Request::Open(_)) && self.connected() {
+                return Err("请先关闭已有的浏览器".into());
+            }
+            if matches!(
+                request,
+                Request::Operate(_) | Request::Close | Request::Suggest(..)
+            ) && !self.connected()
+            {
+                return Err("请先打开浏览器".into());
+            }
+            if let Request::Suggest(goal, _) = &request
+                && (goal.trim().is_empty() || goal.len() > 8192 || self.snapshot.is_none())
+            {
+                return Err("请先读取网页并填写任务目标（不超过 8 KB）".into());
+            }
         }
         let batch = if let Request::Draft(id, rev, _) = &request {
             let saved = db
@@ -257,47 +309,58 @@ impl Runtime {
         } else {
             None
         };
-        let directory = if kind.meeting() {
-            Some(db.meeting_dir()?)
-        } else {
-            None
-        };
-        let source = if let (Some(id), Some(dir)) = (parent, &directory) {
-            Some(db.job(id)?.existing(dir)?)
-        } else {
-            None
+        if kind.service() == Service::Goals {
+            self.plan_status.clear();
+        }
+        #[cfg(target_os = "macos")]
+        let (directory, source) = {
+            let directory = if kind.meeting() {
+                Some(db.meeting_dir()?)
+            } else {
+                None
+            };
+            let source = if let (Some(id), Some(dir)) = (parent, &directory) {
+                Some(db.job(id)?.existing(dir)?)
+            } else {
+                None
+            };
+            (directory, source)
         };
         let job = db.start_job(kind, parent, ext)?;
         let id = job.id;
-        let mut browser = if kind.service() == Service::Tools {
-            self.tool_output = None;
-            self.tool_status.clear();
-            None
-        } else if kind.service() == Service::Goals {
-            self.plan_status.clear();
-            None
-        } else if kind == Kind::Folder {
-            self.file_status.clear();
-            self.library = None;
-            None
-        } else if kind.meeting() {
-            self.media_status.clear();
-            None
-        } else {
-            self.advice = None;
-            self.web_status.clear();
-            if kind == Kind::Suggest {
-                // The model needs only a frozen page. Keep live Chrome owned here.
+        #[cfg(target_os = "macos")]
+        let (mut browser, page) = {
+            let browser = if kind.service() == Service::Tools {
+                self.tool_output = None;
+                self.tool_status.clear();
+                None
+            } else if kind.service() == Service::Goals {
+                None
+            } else if kind == Kind::Folder {
+                self.file_status.clear();
+                self.library = None;
+                None
+            } else if kind.meeting() {
+                self.media_status.clear();
                 None
             } else {
-                self.snapshot = None;
-                self.browser.take()
-            }
-        };
-        let page = if kind == Kind::Suggest {
-            self.snapshot.clone()
-        } else {
-            None
+                self.advice = None;
+                self.web_status.clear();
+                if kind == Kind::Suggest {
+                    // The model needs only a frozen page. Keep live Chrome owned here.
+                    None
+                } else {
+                    self.snapshot = None;
+                    self.browser.take()
+                }
+            };
+            let page = if kind == Kind::Suggest {
+                self.snapshot.clone()
+            } else {
+                None
+            };
+
+            (browser, page)
         };
         let stop = Arc::new(AtomicBool::new(false));
         let signal = stop.clone();
@@ -326,15 +389,19 @@ impl Runtime {
                             return Err("启动前已取消".into());
                         }
                         match request {
+                            #[cfg(target_os = "macos")]
                             Request::Open(url) => {
                                 let (session, snapshot) = Browser::open(url.trim(), &signal)?;
                                 browser = Some(Box::new(session));
+                                #[cfg(target_os = "macos")]
                                 Ok(Output::Page(snapshot))
                             }
+                            #[cfg(target_os = "macos")]
                             Request::Operate(action) => {
                                 let session = browser.as_mut().ok_or("请重新打开浏览器")?;
                                 session.execute(action, &signal).map(Output::Page)
                             }
+                            #[cfg(target_os = "macos")]
                             Request::Execute(invocation) => {
                                 invocation.execute(&signal).map(Output::Text)
                             }
@@ -395,43 +462,53 @@ impl Runtime {
                                 };
                                 Ok(Output::Plan(plan))
                             }
+                            #[cfg(target_os = "macos")]
                             Request::LegacyFolder(path) => Library::open_legacy(&path, &signal)
                                 .map(|lib| Output::Files(Arc::new(lib))),
+                            #[cfg(target_os = "macos")]
                             Request::Folder(path) => Library::open(&path, &signal)
                                 .map(|lib| Output::Files(Arc::new(lib))),
+                            #[cfg(target_os = "macos")]
                             Request::Close => {
                                 drop(browser.take());
+                                #[cfg(target_os = "macos")]
                                 Ok(Output::Closed)
                             }
+                            #[cfg(target_os = "macos")]
                             Request::Suggest(goal, model) => {
                                 let page = page.as_ref().ok_or("页面已失效")?;
                                 model
                                     .suggest(&goal, page, signal.clone())
                                     .map(Output::Advice)
                             }
+                            #[cfg(target_os = "macos")]
                             task => {
                                 let destination =
                                     job.path(directory.as_deref().ok_or("未找到会议目录")?)?;
                                 save(task, source, &destination, signal.clone(), || {
                                     let _ = publish(Event::Work(Box::new(Update::Ready(id))));
                                 })?;
+                                #[cfg(target_os = "macos")]
                                 Ok(Output::Stored)
                             }
                         }
                     }))
                     .unwrap_or_else(|_| Err("本机任务异常中断，请核对结果".into()));
+                #[cfg(target_os = "macos")]
                 if signal.load(Ordering::Acquire) || browser.as_mut().is_some_and(|b| !b.is_alive())
                 {
                     drop(browser.take());
                 }
                 let _ = publish(Event::Work(Box::new(Update::Finished {
                     id,
+                    #[cfg(target_os = "macos")]
                     browser,
                     result,
                 })));
             });
         let Ok(worker) = spawn else {
             let detail = "无法启动本机工作线程";
+            #[cfg(target_os = "macos")]
             if matches!(kind.service(), Service::Web) && kind != Kind::Suggest {
                 self.release_browser();
                 self.web_status = "临时浏览器已关闭，请重新打开".into();
@@ -451,7 +528,9 @@ impl Runtime {
     }
 
     pub fn apply(&mut self, db: &Store, update: Update) -> Result<Option<Job>> {
-        let (id, session, result) = match update {
+        #[cfg(target_os = "macos")]
+        let session;
+        let (id, result) = match update {
             Update::Step {
                 run,
                 plan,
@@ -475,6 +554,7 @@ impl Runtime {
                 let _ = ack.send(result);
                 return Ok(None);
             }
+            #[cfg(target_os = "macos")]
             Update::Ready(id) => {
                 if let Some(r) = self
                     .runs
@@ -487,9 +567,16 @@ impl Runtime {
             }
             Update::Finished {
                 id,
+                #[cfg(target_os = "macos")]
                 browser,
                 result,
-            } => (id, browser, result),
+            } => {
+                #[cfg(target_os = "macos")]
+                {
+                    session = browser;
+                }
+                (id, result)
+            }
         };
         let Some(i) = self
             .runs
@@ -503,6 +590,7 @@ impl Runtime {
         if let Some(worker) = run.worker.take() {
             let _ = worker.join();
         }
+        #[cfg(target_os = "macos")]
         if run.kind == Kind::Suggest && self.browser.as_mut().is_some_and(|b| !b.is_alive()) {
             self.browser = None;
             self.snapshot = None;
@@ -516,7 +604,9 @@ impl Runtime {
             Err(_) if run.kind.service() == Service::Tools => {
                 ("error", "程序运行失败，请核对实际结果")
             }
+            #[cfg(target_os = "macos")]
             Ok(Output::Text(_)) => ("done", "程序已返回，请核对实际结果"),
+            #[cfg(target_os = "macos")]
             Ok(Output::Stored) => ("done", "文件已保存"),
             _ if cancelled && run.kind == Kind::Draft => {
                 ("stopped", "已停止，已保存的草稿可继续核对")
@@ -525,16 +615,23 @@ impl Runtime {
             _ if cancelled && run.kind == Kind::Plan => ("stopped", "已停止生成计划"),
             Ok(Output::Plan(_)) => ("done", "计划已保存，请逐项复核"),
             _ if cancelled && run.kind == Kind::Folder => ("stopped", "已取消读取工作目录"),
+            #[cfg(target_os = "macos")]
             Ok(Output::Files(_)) => ("done", "本次目录快照仅保存在内存中"),
             _ if cancelled && run.kind == Kind::Suggest => {
                 ("stopped", "已停止页面分析，未执行网页操作")
             }
             _ if cancelled && !media => ("stopped", "已停止。网页操作可能已生效，请核对。"),
+            #[cfg(target_os = "macos")]
             Ok(Output::Advice(_)) if !self.connected() => ("error", "临时浏览器已退出，请重新打开"),
+            #[cfg(target_os = "macos")]
             Ok(Output::Page(_)) if session.is_none() => ("error", "临时浏览器已退出，请重新打开"),
+            #[cfg(target_os = "macos")]
             Ok(Output::Advice(_)) => ("done", "建议已生成，未执行操作"),
+            #[cfg(target_os = "macos")]
             Ok(Output::Page(_)) => ("done", "网页已更新，请核对页面结果"),
+            #[cfg(target_os = "macos")]
             Ok(Output::Closed) => ("done", "临时浏览器已关闭"),
+            #[cfg(target_os = "macos")]
             Err(_) if cancelled && (!run.recording() || run.ready.is_none()) => {
                 ("stopped", "已停止会议处理")
             }
@@ -567,35 +664,40 @@ impl Runtime {
             _ => detail,
         }
         .to_owned();
-        if run.kind.service() == Service::Tools {
-            self.tool_status = status;
-            if !cancelled && let Ok(Output::Text(text)) = result {
-                self.tool_output = Some(text);
-            }
-        } else if run.kind.service() == Service::Goals {
-            self.plan_status = status
-        } else if run.kind == Kind::Folder {
-            self.file_status = status;
-            if state == "done"
-                && let Ok(Output::Files(lib)) = result
-            {
-                self.library = Some(lib)
-            }
-        } else if media {
-            self.media_status = status
+        if run.kind.service() == Service::Goals {
+            self.plan_status = status;
         } else {
-            self.web_status = status;
-            if !cancelled && run.kind != Kind::Suggest {
-                self.browser = session
-            }
-            if !self.connected() {
-                self.snapshot = None
-            }
-            if state == "done" {
-                match result {
-                    Ok(Output::Advice(advice)) => self.advice = Some(advice),
-                    Ok(Output::Page(page)) => self.snapshot = Some(page),
-                    _ => {}
+            #[cfg(target_os = "macos")]
+            {
+                if run.kind.service() == Service::Tools {
+                    self.tool_status = status;
+                    if !cancelled && let Ok(Output::Text(text)) = result {
+                        self.tool_output = Some(text);
+                    }
+                } else if run.kind == Kind::Folder {
+                    self.file_status = status;
+                    if state == "done"
+                        && let Ok(Output::Files(lib)) = result
+                    {
+                        self.library = Some(lib)
+                    }
+                } else if media {
+                    self.media_status = status
+                } else {
+                    self.web_status = status;
+                    if !cancelled && run.kind != Kind::Suggest {
+                        self.browser = session
+                    }
+                    if !self.connected() {
+                        self.snapshot = None
+                    }
+                    if state == "done" {
+                        match result {
+                            Ok(Output::Advice(advice)) => self.advice = Some(advice),
+                            Ok(Output::Page(page)) => self.snapshot = Some(page),
+                            _ => {}
+                        }
+                    }
                 }
             }
         }
@@ -628,6 +730,7 @@ impl Drop for Runtime {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn save(
     task: Request,
     source: Option<PathBuf>,
@@ -666,6 +769,7 @@ fn save(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn publish(
     out: &Path,
     stop: &AtomicBool,
@@ -683,6 +787,7 @@ fn publish(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn write_text(out: &Path, text: &str, stop: &AtomicBool) -> Result<()> {
     if text.trim().is_empty() {
         return Err("没有可保存的内容".into());
@@ -693,6 +798,7 @@ fn write_text(out: &Path, text: &str, stop: &AtomicBool) -> Result<()> {
     })
 }
 
+#[cfg(target_os = "macos")]
 fn read_private(path: &Path) -> Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     let f = File::options()
@@ -706,6 +812,7 @@ fn read_private(path: &Path) -> Result<File> {
     Ok(f)
 }
 
+#[cfg(target_os = "macos")]
 fn copy_media(path: &Path, out: &mut File, stop: &AtomicBool) -> Result<()> {
     use std::io::Seek;
     let mut file = read_private(path)?;

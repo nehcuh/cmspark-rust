@@ -1,21 +1,25 @@
 use super::*;
 use crate::inference::tests::serve;
 use serde_json::{Value, json};
+#[cfg(target_os = "macos")]
 use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
     sync::mpsc,
     time::Duration,
 };
+#[cfg(not(target_os = "macos"))]
+use std::{io::Write, time::Duration};
 use tempfile::TempDir;
 
+#[cfg(target_os = "macos")]
 const TRANSCRIPT: &str =
     "[00:00:00.000–00:00:01.200] 周一检查\n[00:00:01.200–00:00:02.300] 周五交付\n";
 
 struct Fixture {
     runtime: Runtime,
     db: Store,
-    root: TempDir,
+    _root: TempDir,
     tx: async_channel::Sender<Event>,
     rx: async_channel::Receiver<Event>,
 }
@@ -28,7 +32,7 @@ impl Fixture {
         Self {
             runtime: Runtime::default(),
             db,
-            root,
+            _root: root,
             tx,
             rx,
         }
@@ -70,14 +74,17 @@ impl Fixture {
         assert_eq!(self.db.job(job.id).unwrap().state, job.state);
         job
     }
+}
 
+#[cfg(target_os = "macos")]
+impl Fixture {
     fn path(&self, job: &Job) -> PathBuf {
         job.path(&self.db.meeting_dir().unwrap()).unwrap()
     }
 
     fn wav(&self) -> PathBuf {
         // One second of generated 16 kHz mono PCM, no microphone access.
-        let path = self.root.path().join("input.WAV");
+        let path = self._root.path().join("input.WAV");
         let mut bytes = b"RIFF\x24\x7d\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\0\x7d\0\0".to_vec();
         for frame in 0..16000 {
             let amplitude: i16 = if frame % 80 < 40 { 4096 } else { -4096 };
@@ -141,10 +148,11 @@ fn model(endpoint: String) -> Model {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn import_is_exclusive_and_late_stop_or_old_events_cannot_lose_a_saved_file() {
     let mut f = Fixture::new();
-    assert!(Store::open(f.root.path()).is_err());
+    assert!(Store::open(f._root.path()).is_err());
     let input = f.wav();
     let id = f.start(Request::Import(input.clone()));
     assert!(
@@ -161,7 +169,7 @@ fn import_is_exclusive_and_late_stop_or_old_events_cannot_lose_a_saved_file() {
     assert_ne!(input, path);
     assert_eq!(fs::read(&path).unwrap(), fs::read(input).unwrap());
     assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
-    let missing = f.root.path().join("nonexistent.bin");
+    let missing = f._root.path().join("nonexistent.bin");
     let next = f.start(Request::Transcribe(id, missing));
     f.runtime.stop(id);
     for update in [
@@ -184,6 +192,7 @@ fn import_is_exclusive_and_late_stop_or_old_events_cannot_lose_a_saved_file() {
     assert!(path.is_file() && f.db.job(id).unwrap().saved());
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn invalid_imports_never_publish_a_copy_or_leave_a_temporary_file() {
     let mut f = Fixture::new();
@@ -214,6 +223,7 @@ fn invalid_imports_never_publish_a_copy_or_leave_a_temporary_file() {
     assert!(input.is_file());
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn minutes_publish_only_when_the_selected_row_supports_the_quote() {
     let mut f = Fixture::new();
@@ -229,6 +239,7 @@ fn minutes_publish_only_when_the_selected_row_supports_the_quote() {
     assert_eq!(fs::read_to_string(f.path(&transcript)).unwrap(), TRANSCRIPT);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn cancelling_a_waiting_minutes_worker_disconnects_without_partial_output() {
     let mut f = Fixture::new();
@@ -250,6 +261,7 @@ fn cancelling_a_waiting_minutes_worker_disconnects_without_partial_output() {
     assert_eq!(fs::read_to_string(f.path(&transcript)).unwrap(), TRANSCRIPT);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "Requires an explicit synthetic speech WAV and a catalogued local GGML weight"]
 fn synthetic_speech_import_to_whisper_and_cited_minutes() {
@@ -281,6 +293,7 @@ fn synthetic_speech_import_to_whisper_and_cited_minutes() {
     assert!(content.contains(stamp) && content.contains(&quote));
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "real private Chrome with a synthetic local site and model"]
 fn web_advice_does_not_click_or_persist_page_content() {
@@ -347,6 +360,7 @@ fn web_advice_does_not_click_or_persist_page_content() {
                 && !j.detail.contains("SUPPRESSED"))
     );
 }
+#[cfg(target_os = "macos")]
 #[test]
 fn selected_folder_is_memory_only_and_never_takes_browser_ownership() {
     let mut f = Fixture::new();
@@ -371,6 +385,7 @@ fn selected_folder_is_memory_only_and_never_takes_browser_ownership() {
     assert!(f.db.jobs(true, 20).unwrap().is_empty());
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn independent_services_do_not_steal_each_others_cancel_or_completion() {
     let mut f = Fixture::new();
@@ -425,6 +440,7 @@ fn plans_require_separate_verification_and_late_cancel_wins() {
     assert_eq!(job.state, "stopped");
     assert!(f.db.plan(Some(late)).unwrap().is_none());
 }
+#[cfg(target_os = "macos")]
 #[test]
 fn command_journal_keeps_neither_input_nor_output() {
     use crate::execution::{Mode, Prepared};
@@ -533,6 +549,7 @@ fn dropping_workspace_joins_worker_even_if_final_channel_is_full() {
     assert!(matches!(rx.try_recv(), Ok(Event::Disconnected)));
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn worker_diagnostics_are_not_journaled() {
     let mut f = Fixture::new();

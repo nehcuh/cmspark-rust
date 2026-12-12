@@ -1,23 +1,21 @@
 //! GPUI bindings for the local workspace. All blocking calls run in Runtime.
 use super::*;
+#[cfg(target_os = "macos")]
+use crate::{browser::Action, meeting::Source, store::jobs::Service};
 use crate::{
-    browser::Action,
-    meeting::Source,
     runtime::{Model, Request, Runtime, Update},
-    store::jobs::{Job, Service},
+    store::jobs::Job,
 };
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
 const COUNT: usize = 20;
-pub struct Studio {
-    pub plans: crate::ui::goals::Goals,
+#[cfg(target_os = "macos")]
+pub struct MacWorkspace {
     pub desktop: crate::desktop::State,
     pub tools: crate::ui::tools::Tools,
     pub review: Option<crate::ui::speakers::Review>,
     pub migration: crate::ui::migrate::Migration,
-    pub runtime: Runtime,
-    pub meetings: Vec<Job>,
-    pub history: Vec<Job>,
     pub source: Source,
     pub address: Entity<InputState>,
     pub value: Entity<InputState>,
@@ -29,18 +27,28 @@ pub struct Studio {
     pub preview: Option<usize>,
     pub file_limit: usize,
     pub searching: Option<Task<()>>,
-    pub limit: usize,
-    pub(crate) quitting: bool,
     pub menu: Option<menu::Menu>,
     mini: Option<AnyWindowHandle>,
     opening_mini: bool,
     pub auto_transcribe: bool,
 }
 
+pub struct Studio {
+    pub plans: crate::ui::goals::Goals,
+    pub runtime: Runtime,
+    pub meetings: Vec<Job>,
+    pub history: Vec<Job>,
+    pub limit: usize,
+    pub(crate) quitting: bool,
+    #[cfg(target_os = "macos")]
+    pub mac: MacWorkspace,
+}
+
 impl Studio {
+    #[cfg(target_os = "macos")]
     pub(crate) fn cancel_approvals(&mut self) {
-        self.tools.pending = None;
-        self.desktop.clear();
+        self.mac.tools.pending = None;
+        self.mac.desktop.clear();
     }
     pub fn new(
         db: Option<&Store>,
@@ -49,20 +57,26 @@ impl Studio {
         cx: &mut Context<Workspace>,
         subs: &mut Vec<Subscription>,
     ) -> Self {
-        let query = cx.new(|cx| InputState::new(w, cx).placeholder("搜索文件名和正文"));
-        subs.push(cx.subscribe_in(&query, w, |s, _, e, _, cx| {
-            if matches!(e, InputEvent::Change) {
-                s.search_files(cx)
-            }
-        }));
-        let address = cx.new(|cx| InputState::new(w, cx).placeholder("https://example.com"));
-        let goal = cx.new(|cx| InputState::new(w, cx).placeholder("想从这个页面了解什么？"));
-        let value = cx.new(|cx| InputState::new(w, cx).placeholder("仅填写普通文本"));
-        subs.push(cx.subscribe_in(&address, w, |s, _, e, _, cx| {
-            if matches!(e, InputEvent::PressEnter { .. }) && s.page == Page::Web {
-                s.navigate(cx)
-            }
-        }));
+        #[cfg(not(target_os = "macos"))]
+        let _ = tx;
+        #[cfg(target_os = "macos")]
+        let (query, address, value, goal) = {
+            let query = cx.new(|cx| InputState::new(w, cx).placeholder("搜索文件名和正文"));
+            subs.push(cx.subscribe_in(&query, w, |s, _, e, _, cx| {
+                if matches!(e, InputEvent::Change) {
+                    s.search_files(cx)
+                }
+            }));
+            let address = cx.new(|cx| InputState::new(w, cx).placeholder("https://example.com"));
+            let goal = cx.new(|cx| InputState::new(w, cx).placeholder("想从这个页面了解什么？"));
+            let value = cx.new(|cx| InputState::new(w, cx).placeholder("仅填写普通文本"));
+            subs.push(cx.subscribe_in(&address, w, |s, _, e, _, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) && s.page == Page::Web {
+                    s.navigate(cx)
+                }
+            }));
+            (query, address, value, goal)
+        };
         let weak = cx.weak_entity();
         w.on_window_should_close(cx, move |_, cx| {
             weak.update(cx, |s, cx| s.try_close(cx)).unwrap_or(true)
@@ -74,42 +88,48 @@ impl Studio {
             }
         });
         subs.push(cx.on_app_quit(|s, _| {
-            s.studio.cancel_approvals();
-            s.studio.migration.cancel();
-            s.cancel_review();
+            #[cfg(target_os = "macos")]
+            {
+                s.studio.cancel_approvals();
+                s.studio.mac.migration.cancel();
+                s.cancel_review();
+            }
             s.studio.runtime.stop_all();
             std::future::ready(())
         }));
         let mut state = Self {
-            desktop: Default::default(),
-            tools: crate::ui::tools::Tools::new(w, cx),
-            review: None,
-            migration: Default::default(),
             plans: crate::ui::goals::Goals::new(db, w, cx),
             runtime: Runtime::default(),
-            query,
-            results: vec![],
-            preview: None,
-            file_limit: COUNT,
-            searching: None,
             meetings: vec![],
             history: vec![],
-            source: Source::Microphone,
-            address,
-            value,
-            goal,
-            field: None,
             limit: COUNT,
-            model: if db.is_some() && !cfg!(any(test, feature = "snapshot")) {
-                transcription::default_model()
-            } else {
-                None
-            },
             quitting: false,
-            mini: None,
-            opening_mini: false,
-            auto_transcribe: false,
-            menu: db.and_then(|_| menu::Menu::new(tx.clone())),
+            #[cfg(target_os = "macos")]
+            mac: MacWorkspace {
+                desktop: Default::default(),
+                tools: crate::ui::tools::Tools::new(w, cx),
+                review: None,
+                migration: Default::default(),
+                query,
+                results: vec![],
+                preview: None,
+                file_limit: COUNT,
+                searching: None,
+                source: Source::Microphone,
+                address,
+                value,
+                goal,
+                field: None,
+                model: if db.is_some() && !cfg!(any(test, feature = "snapshot")) {
+                    transcription::default_model()
+                } else {
+                    None
+                },
+                mini: None,
+                opening_mini: false,
+                auto_transcribe: false,
+                menu: db.and_then(|_| menu::Menu::new(tx.clone())),
+            },
         };
         if let Some(db) = db
             && let Err(e) = state.refresh(db)
@@ -126,6 +146,7 @@ impl Studio {
 }
 
 impl Workspace {
+    #[cfg(target_os = "macos")]
     pub fn menu_command(&mut self, command: menu::Command, w: &mut Window, cx: &mut Context<Self>) {
         use menu::Command;
         if self.local.is_none() || (self.studio.quitting && !matches!(command, Command::Quit)) {
@@ -133,26 +154,27 @@ impl Workspace {
         }
         let page = match command {
             Command::ToggleMini => {
-                if self.studio.opening_mini {
+                if self.studio.mac.opening_mini {
                     return;
                 }
-                if let Some(h) = self.studio.mini.take() {
+                #[cfg(target_os = "macos")]
+                if let Some(h) = self.studio.mac.mini.take() {
                     mini::close(h, cx);
-                    if let Some(menu) = &self.studio.menu {
+                    if let Some(menu) = &self.studio.mac.menu {
                         menu.update_mini(false)
                     }
                 } else {
-                    self.studio.opening_mini = true;
+                    self.studio.mac.opening_mini = true;
                     let opened = mini::open(self.cat.clone(), self.tx.clone(), cx);
                     cx.spawn_in(w, async move |this, cx| {
                         let result = opened.await;
                         let _ = this.update_in(cx, |s, w, cx| {
-                            s.studio.opening_mini = false;
+                            s.studio.mac.opening_mini = false;
                             match result {
                                 Ok(h) if s.studio.quitting => mini::close(h, cx),
                                 Ok(h) => {
-                                    s.studio.mini = Some(h);
-                                    if let Some(menu) = &s.studio.menu {
+                                    s.studio.mac.mini = Some(h);
+                                    if let Some(menu) = &s.studio.mac.menu {
                                         menu.update_mini(true)
                                     }
                                 }
@@ -195,6 +217,9 @@ impl Workspace {
         self.page(page, w, cx)
     }
     fn release_on_exit(&mut self, cx: &mut Context<Self>) -> bool {
+        #[cfg(not(target_os = "macos"))]
+        let _ = cx;
+        #[cfg(target_os = "macos")]
         if self.studio.runtime.connected() && !self.studio.runtime.busy(Service::Web) {
             self.run_task(Request::Close, cx);
             // The journal may be unwritable or spawning a worker may fail.
@@ -209,18 +234,21 @@ impl Workspace {
         if self.local.is_none() {
             return true;
         }
+        #[cfg(target_os = "macos")]
         if self.review_busy() {
             self.cancel_review();
             self.notice = "正在取消会议校阅，请稍候再退出。".into();
             cx.notify();
             return false;
         }
-        if self.studio.migration.busy() {
-            self.studio.migration.cancel();
+        #[cfg(target_os = "macos")]
+        if self.studio.mac.migration.busy() {
+            self.studio.mac.migration.cancel();
             self.notice = "正在取消导入并回滚，请稍候再退出。".into();
             cx.notify();
             return false;
         }
+        #[cfg(target_os = "macos")]
         if self.review_unsaved(cx) {
             self.page = Page::Meetings;
             self.notice = "会议复核稿尚未保存，请先保存或明确放弃修改。".into();
@@ -240,9 +268,11 @@ impl Workspace {
             self.connection_state.revoke();
             self.updates.cancel();
             self.save = None;
-            if let Some(h) = self.studio.mini.take() {
+            #[cfg(target_os = "macos")]
+            if let Some(h) = self.studio.mac.mini.take() {
                 mini::close(h, cx);
             }
+            #[cfg(target_os = "macos")]
             self.studio.cancel_approvals();
             self.tabs.clear();
             self.studio.runtime.stop_all();
@@ -262,8 +292,9 @@ impl Workspace {
         self.studio.limit += COUNT;
         self.reload_jobs(cx)
     }
+    #[cfg(target_os = "macos")]
     pub fn update_menu(&self) {
-        if let Some(menu) = &self.studio.menu {
+        if let Some(menu) = &self.studio.mac.menu {
             let rt = &self.studio.runtime;
             menu.update(
                 rt.recording().is_some_and(|r| r.ready.is_some()),
@@ -272,6 +303,7 @@ impl Workspace {
         }
     }
     pub(crate) fn reload_jobs(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
         self.update_menu();
         if let Some(db) = &self.local
             && let Err(e) = self.studio.refresh(db)
@@ -282,23 +314,32 @@ impl Workspace {
     }
     pub fn run_task(&mut self, req: Request, cx: &mut Context<Self>) {
         let Some(db) = &self.local else { return };
+        #[cfg(target_os = "macos")]
         if self.review_busy() {
             self.notice = "正在校阅会议，请稍候。".into();
             cx.notify();
             return;
         }
-        if self.studio.migration.busy() {
+        #[cfg(target_os = "macos")]
+        if self.studio.mac.migration.busy() {
             self.notice = "稍后再启动任务，正在导入旧数据。".into();
             cx.notify();
             return;
         }
-        if self.studio.quitting && !matches!(req, Request::Close) {
+        if self.studio.quitting {
+            #[cfg(target_os = "macos")]
+            if !matches!(req, Request::Close) {
+                return;
+            }
+            #[cfg(not(target_os = "macos"))]
             return;
         }
+        #[cfg(target_os = "macos")]
         let recording = matches!(req, Request::Record(_));
         self.notice.clear();
         match self.studio.runtime.submit(db, &self.tx, req) {
             Err(e) => self.notice = e,
+            #[cfg(target_os = "macos")]
             Ok(()) if recording => {
                 let id = self.studio.runtime.recording().map(|r| r.id);
                 cx.spawn(async move |this, cx| {
@@ -330,13 +371,14 @@ impl Workspace {
         let draft = matches!(&update, Update::Step { .. });
         match self.studio.runtime.apply(db, update) {
             Err(e) => self.notice = e,
+            #[cfg(target_os = "macos")]
             Ok(Some(job))
                 if job.kind.media()
                     && job.saved()
-                    && self.studio.auto_transcribe
+                    && self.studio.mac.auto_transcribe
                     && !self.studio.quitting =>
             {
-                if let Some(model) = self.studio.model.clone() {
+                if let Some(model) = self.studio.mac.model.clone() {
                     self.run_task(Request::Transcribe(job.id, model), cx)
                 }
             }
@@ -347,23 +389,36 @@ impl Workspace {
                     .goal
                     .update(cx, |v, cx| v.set_value("", w, cx));
             }
+            #[cfg(target_os = "macos")]
             Ok(Some(job)) if job.kind.service() == Service::Files => {
-                self.studio.query.update(cx, |v, cx| v.set_value("", w, cx));
+                self.studio
+                    .mac
+                    .query
+                    .update(cx, |v, cx| v.set_value("", w, cx));
                 self.search_files(cx)
             }
+            #[cfg(target_os = "macos")]
             Ok(Some(job)) if job.kind.service() == Service::Web => {
-                self.studio.field = None;
-                self.studio.value.update(cx, |v, cx| v.set_value("", w, cx));
+                self.studio.mac.field = None;
+                self.studio
+                    .mac
+                    .value
+                    .update(cx, |v, cx| v.set_value("", w, cx));
                 let rt = &self.studio.runtime;
                 if let Some(page) = &rt.snapshot {
                     self.studio
+                        .mac
                         .address
                         .update(cx, |v, cx| v.set_value(page.url.clone(), w, cx));
                 } else if !rt.connected() {
                     self.studio
+                        .mac
                         .address
                         .update(cx, |v, cx| v.set_value("", w, cx));
-                    self.studio.goal.update(cx, |v, cx| v.set_value("", w, cx));
+                    self.studio
+                        .mac
+                        .goal
+                        .update(cx, |v, cx| v.set_value("", w, cx));
                 }
             }
             _ => {}
@@ -377,11 +432,12 @@ impl Workspace {
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub fn navigate(&mut self, cx: &mut Context<Self>) {
         if self.studio.runtime.busy(Service::Web) {
             return;
         }
-        let url = self.studio.address.read(cx).value().trim().to_owned();
+        let url = self.studio.mac.address.read(cx).value().trim().to_owned();
         self.run_task(
             if self.studio.runtime.connected() {
                 Request::Operate(Action::Navigate(url))
@@ -392,6 +448,7 @@ impl Workspace {
         )
     }
 
+    #[cfg(target_os = "macos")]
     pub fn pick_file(&mut self, model: bool, cx: &mut Context<Self>) {
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -413,7 +470,7 @@ impl Workspace {
                     Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
                         let file = paths.remove(0);
                         if model {
-                            s.studio.model = Some(file);
+                            s.studio.mac.model = Some(file);
                             s.studio.runtime.media_status.clear()
                         } else {
                             s.run_task(Request::Import(file), cx)
@@ -428,6 +485,7 @@ impl Workspace {
         .detach()
     }
 
+    #[cfg(target_os = "macos")]
     pub fn inspect_file(&mut self, id: u64, show: bool, cx: &mut Context<Self>) {
         let Some(db) = &self.local else { return };
         match db.job(id).and_then(|job| {
@@ -463,19 +521,21 @@ impl Workspace {
             }
         }
     }
+    #[cfg(target_os = "macos")]
     pub fn ask_model(&mut self, transcript: Option<u64>, w: &mut Window, cx: &mut Context<Self>) {
         let Some(model) = self.configured_model(w, cx) else {
             return;
         };
         let task = match transcript {
             Some(id) => Request::Minutes(id, model),
-            None => Request::Suggest(self.studio.goal.read(cx).value().to_string(), model),
+            None => Request::Suggest(self.studio.mac.goal.read(cx).value().to_string(), model),
         };
         self.run_task(task, cx)
     }
 }
 
 impl Workspace {
+    #[cfg(target_os = "macos")]
     pub fn pick_folder(&mut self, legacy: bool, cx: &mut Context<Self>) {
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -496,12 +556,12 @@ impl Workspace {
                 Ok(Ok(Some(mut paths)))
                     if paths.len() == 1
                         && s.page == Page::Resources
-                        && !s.studio.tools.show
+                        && !s.studio.mac.tools.show
                         && !s.studio.runtime.busy(Service::Files) =>
                 {
-                    s.studio.searching = None;
-                    s.studio.preview = None;
-                    s.studio.results.clear();
+                    s.studio.mac.searching = None;
+                    s.studio.mac.preview = None;
+                    s.studio.mac.results.clear();
                     let path = paths.remove(0);
                     s.run_task(
                         if legacy {
@@ -522,29 +582,34 @@ impl Workspace {
         .detach()
     }
 
+    #[cfg(target_os = "macos")]
     pub fn release_folder(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.studio.searching = None;
+        self.studio.mac.searching = None;
         self.studio.runtime.library = None;
         self.studio.runtime.file_status.clear();
-        self.studio.results.clear();
-        self.studio.preview = None;
-        self.studio.query.update(cx, |v, cx| v.set_value("", w, cx));
+        self.studio.mac.results.clear();
+        self.studio.mac.preview = None;
+        self.studio
+            .mac
+            .query
+            .update(cx, |v, cx| v.set_value("", w, cx));
         cx.notify()
     }
 
+    #[cfg(target_os = "macos")]
     fn search_files(&mut self, cx: &mut Context<Self>) {
-        self.studio.searching = None;
-        self.studio.preview = None;
-        self.studio.file_limit = COUNT;
-        self.studio.results.clear();
+        self.studio.mac.searching = None;
+        self.studio.mac.preview = None;
+        self.studio.mac.file_limit = COUNT;
+        self.studio.mac.results.clear();
         let Some(lib) = self.studio.runtime.library.clone() else {
             return;
         };
-        let q = self.studio.query.read(cx).value().trim().to_string();
+        let q = self.studio.mac.query.read(cx).value().trim().to_string();
         if q.is_empty() {
-            self.studio.results = (0..lib.len()).collect();
+            self.studio.mac.results = (0..lib.len()).collect();
         } else {
-            self.studio.searching = Some(cx.spawn(async move |this, cx| {
+            self.studio.mac.searching = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(180))
                     .await;
@@ -560,8 +625,8 @@ impl Workspace {
                         .as_ref()
                         .is_some_and(|active| Arc::ptr_eq(active, &lib))
                     {
-                        s.studio.results = found;
-                        s.studio.searching = None;
+                        s.studio.mac.results = found;
+                        s.studio.mac.searching = None;
                         cx.notify()
                     }
                 });
@@ -570,6 +635,7 @@ impl Workspace {
         cx.notify()
     }
 
+    #[cfg(target_os = "macos")]
     pub fn append_reference(
         &mut self,
         title: &str,

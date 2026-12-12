@@ -1,27 +1,23 @@
 use super::*;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod desktop;
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 pub(crate) mod goals;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub(crate) mod migrate;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub(crate) mod speakers;
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 mod studio;
 #[cfg(feature = "native-runtime")]
 mod tabs;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub(crate) mod tools;
 mod updates;
-#[cfg(not(all(target_os = "macos", feature = "native-runtime")))]
+#[cfg(not(feature = "native-runtime"))]
 impl Workspace {
     fn studio_view(&self, _: bool, cx: &Context<Self>) -> Div {
         let area = v_flex().w_full().p_5();
-        #[cfg(feature = "native-runtime")]
-        if self.page == Page::Web && self.local.is_some() {
-            return area.child(self.tabs_card(cx));
-        }
         area.child(muted("此构建未启用该功能。", cx))
     }
     fn recording_indicator(&self, _: &Context<Self>) -> Div {
@@ -421,9 +417,12 @@ impl Workspace {
             )
             .when(
                 self.local.is_some() && cfg!(all(target_os = "macos", feature = "native-runtime")),
+                |v| v.child(self.side_action("meetings", "mic", "会议记录", Page::Meetings, cx)),
+            )
+            .when(
+                self.local.is_some() && cfg!(feature = "native-runtime"),
                 |v| {
-                    v.child(self.side_action("meetings", "mic", "会议记录", Page::Meetings, cx))
-                        .child(self.side_action("web", "globe", "浏览器", Page::Web, cx))
+                    v.child(self.side_action("web", "globe", "浏览器", Page::Web, cx))
                         .child(self.side_action(
                             "tasks",
                             "list-checks",
@@ -432,11 +431,6 @@ impl Workspace {
                             cx,
                         ))
                 },
-            )
-            .when(
-                self.local.is_some()
-                    && cfg!(all(not(target_os = "macos"), feature = "native-runtime")),
-                |v| v.child(self.side_action("web", "globe", "浏览器", Page::Web, cx)),
             )
             .child(self.side_action("prompts", "panels-top-left", "常用指令", Page::Library, cx))
             .when(
@@ -1425,7 +1419,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
-        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        #[cfg(feature = "native-runtime")]
         if self.studio.quitting {
             return v_flex()
                 .size_full()

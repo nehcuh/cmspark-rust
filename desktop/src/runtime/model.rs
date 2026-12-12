@@ -1,11 +1,13 @@
 //! Reuse the standalone transport. Advice is data, never an executable command.
-use crate::{Result, browser::Snapshot, inference};
+#[cfg(target_os = "macos")]
+use crate::browser::Snapshot;
+use crate::{Result, inference};
+#[cfg(target_os = "macos")]
 use serde::Deserialize;
 use serde_json::json;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::AtomicBool};
 
 pub struct Model {
     pub endpoint: inference::Endpoint,
@@ -14,6 +16,7 @@ pub struct Model {
     pub usage: bool,
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Proposal {
@@ -21,6 +24,7 @@ pub struct Proposal {
     pub click: Option<u64>,
 }
 
+#[cfg(target_os = "macos")]
 fn json_body(text: &str) -> &str {
     let s = text.trim();
     if let Some(code) = s.strip_prefix("```json").or_else(|| s.strip_prefix("```"))
@@ -65,6 +69,7 @@ impl Model {
         let output = self.complete(crate::planner::SYSTEM, json!({"goal":goal}), stop)?;
         crate::planner::Plan::new(goal, &output)
     }
+    #[cfg(target_os = "macos")]
     pub fn suggest(&self, goal: &str, page: &Snapshot, stop: Arc<AtomicBool>) -> Result<Proposal> {
         let choices = page
             .elements
@@ -88,6 +93,7 @@ impl Model {
         Ok(parsed)
     }
 
+    #[cfg(target_os = "macos")]
     pub fn minutes(&self, text: &str, stop: Arc<AtomicBool>) -> Result<String> {
         let sections = sections(text)?;
         let mut out = String::from(
@@ -118,6 +124,7 @@ impl Model {
 }
 
 // Preserve whole timestamps at chunk boundaries. No partial-success fallback.
+#[cfg(target_os = "macos")]
 fn sections(text: &str) -> Result<Vec<Vec<&str>>> {
     const LIMIT: usize = 24 * 1024;
     let mut out = Vec::new();
@@ -143,10 +150,12 @@ fn sections(text: &str) -> Result<Vec<Vec<&str>>> {
     Ok(out)
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Deserialize)]
 struct Notes {
     items: Vec<Item>,
 }
+#[cfg(target_os = "macos")]
 #[derive(Deserialize)]
 struct Item {
     point: String,
@@ -154,6 +163,7 @@ struct Item {
     quote: String,
 }
 
+#[cfg(target_os = "macos")]
 fn verified_notes(result: &str, rows: &[&str]) -> Result<String> {
     let invalid = "纪要中有无法对应原文的引用，请检查转写后重试";
     let notes: Notes = serde_json::from_str(json_body(result))
@@ -197,7 +207,7 @@ fn verified_notes(result: &str, rows: &[&str]) -> Result<String> {
     Ok(body)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     #[test]

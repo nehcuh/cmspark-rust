@@ -355,8 +355,8 @@ fn preview_and_approval_have_separate_hit_areas(cx: &mut gpui_kit::TestAppContex
         cx.update_window(handle.into(), |_, w, cx| {
             app.update(cx, |s, cx| {
                 s.page(Page::Resources, w, cx);
-                s.studio.tools.show = true;
-                s.studio.desktop.select(Target::Calculator);
+                s.studio.mac.tools.show = true;
+                s.studio.mac.desktop.select(Target::Calculator);
                 cx.notify()
             });
             w.render_frame(cx);
@@ -366,8 +366,8 @@ fn preview_and_approval_have_separate_hit_areas(cx: &mut gpui_kit::TestAppContex
                 .map(|(i, _)| w.find(("desktop-intent", i)).bounds().right())
                 .collect::<Vec<_>>();
             let stage = |s: &mut Workspace| {
-                s.studio.desktop.select(Target::Calculator);
-                s.studio.desktop.pending = Some(Ticket {
+                s.studio.mac.desktop.select(Target::Calculator);
+                s.studio.mac.desktop.pending = Some(Ticket {
                     id: Uuid::new_v4(),
                     app: Target::Calculator,
                     before: None,
@@ -390,20 +390,20 @@ fn preview_and_approval_have_separate_hit_areas(cx: &mut gpui_kit::TestAppContex
             // The only entry to tool execution already clears any desktop
             // review, including on failed program preparation.
             w.click("prepare-process", cx);
-            assert!(app.read(cx).studio.desktop.review().is_none());
+            assert!(app.read(cx).studio.mac.desktop.review().is_none());
             app.update(cx, |s, _| stage(s));
             w.render_frame(cx);
             w.click(("resource-section", 0usize), cx);
-            assert!(app.read(cx).studio.desktop.review().is_none());
+            assert!(app.read(cx).studio.mac.desktop.review().is_none());
             w.render_frame(cx);
             w.click(("resource-section", 1usize), cx);
-            assert!(app.read(cx).studio.tools.show);
-            assert!(app.read(cx).studio.desktop.review().is_none());
+            assert!(app.read(cx).studio.mac.tools.show);
+            assert!(app.read(cx).studio.mac.desktop.review().is_none());
             app.update(cx, |s, cx| {
                 stage(s);
                 s.page(Page::Chat, w, cx)
             });
-            assert!(app.read(cx).studio.desktop.review().is_none());
+            assert!(app.read(cx).studio.mac.desktop.review().is_none());
         })
         .unwrap();
     }

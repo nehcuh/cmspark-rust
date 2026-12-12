@@ -22,14 +22,14 @@ pub mod meeting;
 mod menu;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod mini;
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 mod planner;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod protocol;
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 mod runtime;
 mod store;
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 mod studio;
 #[cfg(feature = "native-runtime")]
 mod tabs;
@@ -80,7 +80,7 @@ enum Panel {
     Delete,
 }
 enum Event {
-    #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+    #[cfg(feature = "native-runtime")]
     Work(Box<runtime::Update>),
     #[cfg(all(target_os = "macos", feature = "native-runtime"))]
     Menu(menu::Command),
@@ -137,7 +137,7 @@ impl CacheStats {
 struct Workspace {
     #[cfg(feature = "native-runtime")]
     tabs: tabs::State,
-    #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+    #[cfg(feature = "native-runtime")]
     studio: studio::Studio,
     local: Option<Store>,
     client: companion::Companion,
@@ -322,14 +322,14 @@ impl Workspace {
             Err(e) => e.to_owned(),
             _ => err,
         };
-        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        #[cfg(feature = "native-runtime")]
         let studio = studio::Studio::new(local.as_ref(), &tx, w, cx, &mut subs);
         let standalone = local.is_some() && cfg!(feature = "native-runtime");
         let independent = standalone && cfg!(target_os = "macos");
         let mut app = Self {
             #[cfg(feature = "native-runtime")]
             tabs: Default::default(),
-            #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+            #[cfg(feature = "native-runtime")]
             studio,
             local,
             socket,
@@ -343,7 +343,7 @@ impl Workspace {
                 Page::Web
             } else if independent && (flag("--files") || flag("--tools")) {
                 Page::Resources
-            } else if independent && flag("--jobs") {
+            } else if standalone && flag("--jobs") {
                 Page::Tasks
             } else if flag("--settings") {
                 Page::Settings
@@ -384,7 +384,7 @@ impl Workspace {
         };
         #[cfg(all(target_os = "macos", feature = "native-runtime"))]
         if independent && flag("--tools") {
-            app.studio.tools.show = true
+            app.studio.mac.tools.show = true
         }
         app.load_draft(w, cx);
         app.sync_list(true, cx);
@@ -511,7 +511,7 @@ impl Workspace {
     }
     fn receive(&mut self, e: Event, w: &mut Window, cx: &mut Context<Self>) {
         match e {
-            #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+            #[cfg(feature = "native-runtime")]
             Event::Work(e) => self.work_event(*e, w, cx),
             #[cfg(all(target_os = "macos", feature = "native-runtime"))]
             Event::Menu(command) => self.menu_command(command, w, cx),
@@ -714,12 +714,12 @@ impl Workspace {
         cx.notify()
     }
     fn submit(&mut self, retry: bool, w: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        #[cfg(feature = "native-runtime")]
         if self.studio.quitting {
             return;
         }
         #[cfg(all(target_os = "macos", feature = "native-runtime"))]
-        if self.studio.migration.busy() {
+        if self.studio.mac.migration.busy() {
             self.notice = "导入完成后可继续对话".into();
             cx.notify();
             return;
@@ -806,6 +806,7 @@ impl Workspace {
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
         if let Some(db) = &mut self.local {
+            self.cache.ticket = None;
             if let Err(e) = db.stop() {
                 self.notice = e
             }
@@ -953,7 +954,7 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             component::set_locale("zh-CN");
-            #[cfg(not(all(target_os = "macos", feature = "native-runtime")))]
+            #[cfg(not(feature = "native-runtime"))]
             cx.on_action(|_: &Quit, cx| cx.quit());
             #[cfg(not(target_os = "macos"))]
             cx.bind_keys([

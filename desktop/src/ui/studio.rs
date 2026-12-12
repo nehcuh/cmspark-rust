@@ -1,10 +1,7 @@
 use super::*;
-use crate::{
-    browser::Action,
-    meeting::Source,
-    runtime::Request,
-    store::jobs::{Job, Kind, Service},
-};
+use crate::store::jobs::{Job, Kind, Service};
+#[cfg(target_os = "macos")]
+use crate::{browser::Action, meeting::Source, runtime::Request};
 
 pub(super) fn box_view(cx: &App) -> Div {
     v_flex()
@@ -38,6 +35,11 @@ pub(super) fn heading(
 }
 
 impl Workspace {
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn recording_indicator(&self, _: &Context<Self>) -> Div {
+        div()
+    }
+    #[cfg(target_os = "macos")]
     pub(super) fn recording_indicator(&self, cx: &Context<Self>) -> Div {
         let Some(r) = self.studio.runtime.recording() else {
             return div();
@@ -77,26 +79,31 @@ impl Workspace {
             .gap_4()
             .text_size(px(14.));
         match self.page {
+            #[cfg(target_os = "macos")]
             Page::Meetings => area
                 .child(self.capture_card(narrow, cx))
-                .when(self.studio.review.is_some(), |v| {
+                .when(self.studio.mac.review.is_some(), |v| {
                     v.child(self.speaker_review(cx))
                 })
                 .child(self.job_list(true, narrow, cx)),
+            #[cfg(not(target_os = "macos"))]
+            Page::Web => area.child(self.tabs_card(cx)),
+            #[cfg(target_os = "macos")]
             Page::Web => area
                 .child(self.tabs_card(cx))
                 .child(self.web_card(cx))
                 .when(self.studio.runtime.snapshot.is_some(), |v| {
                     v.child(self.page_card(cx))
                 }),
+            #[cfg(target_os = "macos")]
             Page::Resources => area.child(self.tool_switch(cx)).when_else(
-                self.studio.tools.show,
+                self.studio.mac.tools.show,
                 |v| v.child(self.tools_view(cx)).child(self.desktop_card(cx)),
                 |v| v.child(self.files_view(cx)),
             ),
             Page::Tasks => {
                 let n = self.studio.runtime.running().len() + usize::from(self.busy());
-                area.child(heading(
+                let area = area.child(heading(
                     "activity",
                     0x198679,
                     if n == 0 {
@@ -106,8 +113,9 @@ impl Workspace {
                     },
                     "切换页面不会打断任务。退出时结束任务，重开后保留记录。",
                     cx,
-                ))
-                .when(self.studio.menu.is_some(), |v| {
+                ));
+                #[cfg(target_os = "macos")]
+                let area = area.when(self.studio.mac.menu.is_some(), |v| {
                     v.child(
                         h_flex()
                             .gap_3()
@@ -119,8 +127,8 @@ impl Workspace {
                             )
                             .child(muted("任务继续执行，可在菜单栏返回或停止录制。", cx).flex_1()),
                     )
-                })
-                .when(self.busy(), |v| {
+                });
+                area.when(self.busy(), |v| {
                     v.child(
                         h_flex()
                             .gap_2()
@@ -140,11 +148,12 @@ impl Workspace {
             _ => area,
         }
     }
+    #[cfg(target_os = "macos")]
     fn capture_card(&self, narrow: bool, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let rt = &self.studio.runtime;
         let busy = rt.busy(Service::Meeting);
-        let source = self.studio.source;
+        let source = self.studio.mac.source;
         let choices = [
             (Source::Microphone, "mic", "录音"),
             (Source::Screen, "monitor", "录屏"),
@@ -152,6 +161,7 @@ impl Workspace {
         ];
         let model = self
             .studio
+            .mac
             .model
             .as_ref()
             .and_then(|p| p.file_name())
@@ -193,7 +203,7 @@ impl Workspace {
                                     .when(!busy, |d| {
                                         d.hover(|d| d.bg(t.background)).on_click(cx.listener(
                                             move |s, _, _, cx| {
-                                                s.studio.source = mode;
+                                                s.studio.mac.source = mode;
                                                 cx.notify()
                                             },
                                         ))
@@ -256,7 +266,7 @@ impl Workspace {
                             .on_click(cx.listener(|s, _, _, cx| s.pick_file(true, cx))),
                     ),
             )
-            .when(self.studio.model.is_some(), |v| {
+            .when(self.studio.mac.model.is_some(), |v| {
                 v.child(
                     h_flex()
                         .gap_2()
@@ -264,7 +274,7 @@ impl Workspace {
                             Button::new("auto-transcribe")
                                 .small()
                                 .ghost()
-                                .icon(icon(if self.studio.auto_transcribe {
+                                .icon(icon(if self.studio.mac.auto_transcribe {
                                     "square-check"
                                 } else {
                                     "square"
@@ -272,7 +282,7 @@ impl Workspace {
                                 .label("录制或导入后自动转写")
                                 .disabled(busy)
                                 .on_click(cx.listener(|s, _, _, cx| {
-                                    s.studio.auto_transcribe = !s.studio.auto_transcribe;
+                                    s.studio.mac.auto_transcribe = !s.studio.mac.auto_transcribe;
                                     cx.notify()
                                 })),
                         )
@@ -362,7 +372,7 @@ impl Workspace {
                             if meetings {
                                 "录制或导入后，在这里转写并整理纪要。"
                             } else {
-                                "会议、浏览器与工作目录的执行记录会显示在这里。"
+                                "这里会显示任务进度和执行结果。"
                             },
                             cx,
                         )),
@@ -383,6 +393,7 @@ impl Workspace {
         let key = id as usize;
         let media = job.kind.meeting();
         let t = cx.theme();
+        #[cfg(target_os = "macos")]
         let busy = self.studio.runtime.busy(job.kind.service());
         let related = job
             .parent
@@ -424,6 +435,11 @@ impl Workspace {
                         .on_click(cx.listener(move |s, _, w, cx| s.open_plan(id, w, cx))),
                 )
             })
+            .when(job.active() && !meetings, |d| {
+                d.child(self.progress(job.kind.service(), cx))
+            });
+        #[cfg(target_os = "macos")]
+        let buttons = buttons
             .when(meetings && job.saved() && !job.archive_only(), |d| {
                 d.child(
                     Button::new(("review", key))
@@ -431,9 +447,6 @@ impl Workspace {
                         .label("校阅")
                         .on_click(cx.listener(move |s, _, w, cx| s.open_review(id, w, cx))),
                 )
-            })
-            .when(job.active() && !meetings, |d| {
-                d.child(self.progress(job.kind.service(), cx))
             })
             .when(
                 media
@@ -472,7 +485,7 @@ impl Workspace {
                             .label("本机转写")
                             .disabled(busy)
                             .on_click(cx.listener(move |s, _, _, cx| {
-                                if let Some(model) = s.studio.model.clone() {
+                                if let Some(model) = s.studio.mac.model.clone() {
                                     s.run_task(Request::Transcribe(id, model), cx)
                                 } else {
                                     s.pick_file(true, cx)
@@ -527,6 +540,7 @@ impl Workspace {
                 },
             )
     }
+    #[cfg(target_os = "macos")]
     fn web_card(&self, cx: &Context<Self>) -> Div {
         let rt = &self.studio.runtime;
         let busy = rt.busy(Service::Web);
@@ -551,7 +565,7 @@ impl Workspace {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.studio.address).disabled(busy)),
+                            .child(Input::new(&self.studio.mac.address).disabled(busy)),
                     )
                     .child(
                         Button::new("visit")
@@ -630,6 +644,7 @@ impl Workspace {
                 )
             })
     }
+    #[cfg(target_os = "macos")]
     fn page_card(&self, cx: &Context<Self>) -> Div {
         let rt = &self.studio.runtime;
         let Some(page) = &rt.snapshot else {
@@ -675,7 +690,7 @@ impl Workspace {
                                 div()
                                     .min_w_0()
                                     .flex_1()
-                                    .child(Input::new(&self.studio.goal).disabled(busy)),
+                                    .child(Input::new(&self.studio.mac.goal).disabled(busy)),
                             )
                             .child(
                                 Button::new("advise")
@@ -701,7 +716,7 @@ impl Workspace {
                 let id = el.id;
                 let key = id as usize;
                 let edit = el.editable;
-                let selected = self.studio.field == Some(id);
+                let selected = self.studio.mac.field == Some(id);
                 v_flex()
                     .gap_2()
                     .py_2()
@@ -719,8 +734,8 @@ impl Workspace {
                                     .disabled(busy)
                                     .on_click(cx.listener(move |s, _, w, cx| {
                                         if edit {
-                                            s.studio.field = Some(id);
-                                            s.studio.value.update(cx, |v, cx| {
+                                            s.studio.mac.field = Some(id);
+                                            s.studio.mac.value.update(cx, |v, cx| {
                                                 v.set_value("", w, cx);
                                                 v.focus(w, cx)
                                             });
@@ -739,15 +754,17 @@ impl Workspace {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .child(Input::new(&self.studio.value).disabled(busy)),
+                                        .child(Input::new(&self.studio.mac.value).disabled(busy)),
                                 )
                                 .child(
                                     Button::new(("fill", key))
                                         .label("填写")
                                         .disabled(busy)
                                         .on_click(cx.listener(move |s, _, w, cx| {
-                                            let text = s.studio.value.read(cx).value().to_string();
+                                            let text =
+                                                s.studio.mac.value.read(cx).value().to_string();
                                             s.studio
+                                                .mac
                                                 .value
                                                 .update(cx, |v, cx| v.set_value("", w, cx));
                                             s.run_task(Request::Operate(Action::Fill(id, text)), cx)
@@ -760,6 +777,7 @@ impl Workspace {
 }
 
 impl Workspace {
+    #[cfg(target_os = "macos")]
     fn files_view(&self, cx: &Context<Self>) -> Div {
         use crate::library::Library;
 
@@ -838,11 +856,14 @@ impl Workspace {
                     cx,
                 ))
             });
-        if let Some(index) = st.preview.filter(|idx| *idx < lib.len()) {
+        if let Some(index) = st.mac.preview.filter(|idx| *idx < lib.len()) {
             let shown = Arc::downgrade(lib);
             let body = lib.text(index);
             let title = lib.title(index).to_owned();
-            let part = body.chars().take(st.file_limit * 500).collect::<String>();
+            let part = body
+                .chars()
+                .take(st.mac.file_limit * 500)
+                .collect::<String>();
             let partial = part.len() < body.len();
             return area
                 .child(
@@ -851,8 +872,8 @@ impl Workspace {
                         .child(
                             tool("close-file", "arrow-left", "返回列表").on_click(cx.listener(
                                 |s, _, _, cx| {
-                                    s.studio.preview = None;
-                                    s.studio.file_limit = 20;
+                                    s.studio.mac.preview = None;
+                                    s.studio.mac.file_limit = 20;
                                     cx.notify()
                                 },
                             )),
@@ -865,8 +886,8 @@ impl Workspace {
                                 .disabled(body.len() > 128 * 1024)
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     if s.page == Page::Resources
-                                        && !s.studio.tools.show
-                                        && s.studio.preview == Some(index)
+                                        && !s.studio.mac.tools.show
+                                        && s.studio.mac.preview == Some(index)
                                         && let Some(lib) = Library::resolve(
                                             s.studio.runtime.library.as_ref(),
                                             &shown,
@@ -905,7 +926,7 @@ impl Workspace {
                 .when(partial, |v| {
                     v.child(Button::new("read-more").ghost().label("继续阅读").on_click(
                         cx.listener(|s, _, _, cx| {
-                            s.studio.file_limit += 20;
+                            s.studio.mac.file_limit += 20;
                             cx.notify()
                         }),
                     ))
@@ -914,9 +935,9 @@ impl Workspace {
         if lib.legacy() {
             area = area.child(self.resource_filters(lib, cx));
         }
-        area.child(Input::new(&st.query).cleanable(true))
-            .when(st.searching.is_some(), |v| v.child(muted("正在查找…", cx)))
-            .when(st.searching.is_none() && st.results.is_empty(), |v| {
+        area.child(Input::new(&st.mac.query).cleanable(true))
+            .when(st.mac.searching.is_some(), |v| v.child(muted("正在查找…", cx)))
+            .when(st.mac.searching.is_none() && st.mac.results.is_empty(), |v| {
                 v.child(muted(
                     if lib.legacy() && lib.is_empty() {
                         "未找到可读取的旧版资源。请选择原始数据目录，或其中的 knowledge、skills、builtin-skills。"
@@ -928,7 +949,7 @@ impl Workspace {
                     cx,
                 ))
             })
-            .children(st.results.iter().copied().take(st.file_limit).map(|index| {
+            .children(st.mac.results.iter().copied().take(st.mac.file_limit).map(|index| {
                 let shown = Arc::downgrade(lib);
                 let (glyph, color) = match lib.category(index) {
                     "知识" => ("file-text", 0x198679),
@@ -958,33 +979,34 @@ impl Workspace {
                     )
                     .child(icon("chevron-right"))
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        if !s.studio.results.contains(&index)
+                        if !s.studio.mac.results.contains(&index)
                             || Library::resolve(s.studio.runtime.library.as_ref(), &shown, index).is_none()
                         {
                             return;
                         }
-                        s.studio.preview = Some(index);
-                        s.studio.file_limit = 20;
+                        s.studio.mac.preview = Some(index);
+                        s.studio.mac.file_limit = 20;
                         cx.notify()
                     }))
             }))
-            .when(st.results.len() > st.file_limit, |v| {
+            .when(st.mac.results.len() > st.mac.file_limit, |v| {
                 v.child(
                     Button::new("more-files")
                         .ghost()
                         .label("显示更多")
                         .on_click(cx.listener(|s, _, _, cx| {
-                            s.studio.file_limit += 20;
+                            s.studio.mac.file_limit += 20;
                             cx.notify()
                         })),
                 )
             })
     }
 
+    #[cfg(target_os = "macos")]
     fn resource_filters(&self, lib: &Arc<crate::library::Library>, cx: &Context<Self>) -> Div {
         use crate::library::Library;
 
-        let query = self.studio.query.read(cx).value();
+        let query = self.studio.mac.query.read(cx).value();
         let (current, _) = Library::filter(&query);
         let filters =
             ["", "知识", "技能", "提示词"]
@@ -1005,7 +1027,7 @@ impl Workspace {
                             {
                                 return;
                             }
-                            s.studio.query.update(cx, |input, cx| {
+                            s.studio.mac.query.update(cx, |input, cx| {
                                 let value = input.value();
                                 let (_, terms) = Library::filter(&value);
                                 let next = if category.is_empty() {
@@ -1023,7 +1045,7 @@ impl Workspace {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod resource_tests {
     use crate::Page;
     use gpui_kit::{AppContext, TestAppContext};
@@ -1057,7 +1079,7 @@ mod resource_tests {
             w.click("resources", cx);
             assert!(w.find("legacy-folder").visible());
             app.update(cx, |s, cx| {
-                s.studio.results = lib.search("");
+                s.studio.mac.results = lib.search("");
                 s.studio.runtime.library = Some(lib);
                 s.set_input("已有草稿".into(), w, cx)
             });
@@ -1070,7 +1092,7 @@ mod resource_tests {
         cx.run_until_parked();
         cx.update_window(win, |_, w, cx| {
             w.render_frame(cx);
-            assert_eq!(app.read(cx).studio.results, [index]);
+            assert_eq!(app.read(cx).studio.mac.results, [index]);
             w.click(("local-file", index), cx);
             assert_eq!(app.read(cx).input.read(cx).value().as_ref(), "已有草稿");
             w.click("insert-file", cx);
@@ -1081,8 +1103,8 @@ mod resource_tests {
             w.click("resources", cx);
             w.click("release", cx);
             assert!(shown.upgrade().is_none());
-            assert!(app.read(cx).studio.results.is_empty());
-            assert!(app.read(cx).studio.query.read(cx).value().is_empty());
+            assert!(app.read(cx).studio.mac.results.is_empty());
+            assert!(app.read(cx).studio.mac.query.read(cx).value().is_empty());
             assert_eq!(app.read(cx).input.read(cx).value(), text);
         })
         .unwrap();

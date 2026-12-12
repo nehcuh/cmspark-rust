@@ -10,11 +10,11 @@ use std::sync::{
 };
 type Result<T> = std::result::Result<T, String>;
 
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 pub mod jobs;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub mod migrate;
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 pub mod plans;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub mod speakers;
@@ -176,9 +176,9 @@ impl Store {
           COMMIT;",
         )
         .map_err(db_error)?;
-        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        #[cfg(feature = "native-runtime")]
         jobs::recover(&db)?;
-        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        #[cfg(feature = "native-runtime")]
         plans::init(&db)?;
         Ok(Self {
             db,

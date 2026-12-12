@@ -2,6 +2,7 @@
 //! replayed. In particular a missing browser acknowledgement cannot imply failure.
 use super::{Connection, Result, Store, db_error, params};
 use chrono::{DateTime, Local};
+#[cfg(target_os = "macos")]
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -156,6 +157,7 @@ impl Job {
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub fn path(&self, directory: &Path) -> Result<PathBuf> {
         let (id, ext) = self.file.rsplit_once('.').ok_or("找不到会议文件")?;
         if !self.kind.meeting()
@@ -170,6 +172,7 @@ impl Job {
         }
         Ok(path)
     }
+    #[cfg(target_os = "macos")]
     pub fn existing(&self, directory: &Path) -> Result<PathBuf> {
         let path = self.path(directory)?;
         if !path.is_file() {
@@ -206,12 +209,14 @@ fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         parent: row.get(2)?,
         date,
         state: row.get(4)?,
+
         file: row.get(5)?,
         detail: row.get(6)?,
     })
 }
 
 impl Store {
+    #[cfg(target_os = "macos")]
     pub fn meeting_dir(&self) -> Result<PathBuf> {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let root = self
@@ -307,7 +312,7 @@ impl Store {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

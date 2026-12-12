@@ -52,7 +52,7 @@ impl Drop for State {
 
 impl Workspace {
     fn stop_model_requests(&mut self, cx: &mut Context<Self>) {
-        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        #[cfg(feature = "native-runtime")]
         self.studio.runtime.stop_model_jobs();
         if self.local.as_ref().is_some_and(Store::busy) {
             self.stop(cx);
@@ -234,7 +234,7 @@ impl Workspace {
     }
     pub fn settings(&mut self, save: bool, w: &mut Window, cx: &mut Context<Self>) {
         #[cfg(all(target_os = "macos", feature = "native-runtime"))]
-        if self.studio.migration.busy() {
+        if self.studio.mac.migration.busy() {
             self.notice = "导入完成后再修改模型连接".into();
             cx.notify();
             return;

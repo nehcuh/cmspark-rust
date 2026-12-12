@@ -11,8 +11,8 @@ impl Workspace {
         self.local.is_some()
             && self.page == Page::Resources
             && !self.disconnected
-            && self.studio.tools.show
-            && self.studio.tools.pending.is_none()
+            && self.studio.mac.tools.show
+            && self.studio.mac.tools.pending.is_none()
             && !self.studio.runtime.busy(Service::Tools)
     }
 
@@ -20,12 +20,12 @@ impl Workspace {
         if !self.desktop_available() {
             return;
         }
-        if let Some(id) = self.studio.desktop.prepare(app, intent) {
+        if let Some(id) = self.studio.mac.desktop.prepare(app, intent) {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(REVIEW_DELAY).await;
                 if !this
                     .update(cx, |s, cx| {
-                        if s.studio.desktop.review().is_some_and(|r| r.0 == id) {
+                        if s.studio.mac.desktop.review().is_some_and(|r| r.0 == id) {
                             cx.notify();
                             true
                         } else {
@@ -38,7 +38,7 @@ impl Workspace {
                 }
                 cx.background_executor().timer(TTL - REVIEW_DELAY).await;
                 let _ = this.update(cx, |s, cx| {
-                    s.studio.desktop.cancel(id, true);
+                    s.studio.mac.desktop.cancel(id, true);
                     cx.notify()
                 });
             })
@@ -49,8 +49,8 @@ impl Workspace {
 
     fn approve_desktop(&mut self, id: Uuid, cx: &mut Context<Self>) {
         if !self.desktop_available() {
-            self.studio.desktop.cancel(id, false);
-        } else if self.studio.desktop.confirm(id) {
+            self.studio.mac.desktop.cancel(id, false);
+        } else if self.studio.mac.desktop.confirm(id) {
             // NSRunningApplication properties refresh on subsequent AppKit
             // turns. Observe only; a delayed response can never retry a command.
             cx.spawn(async move |this, cx| {
@@ -60,7 +60,7 @@ impl Workspace {
                         .await;
                     let pending = this
                         .update(cx, |s, cx| {
-                            if s.studio.desktop.verify(id) {
+                            if s.studio.mac.desktop.verify(id) {
                                 return true;
                             }
                             cx.notify();
@@ -78,7 +78,7 @@ impl Workspace {
     }
 
     pub(super) fn desktop_card(&self, cx: &Context<Self>) -> Div {
-        let state = &self.studio.desktop;
+        let state = &self.studio.mac.desktop;
         let mut card = box_view(cx).child(heading(
             "app-window",
             0x5261bf,
@@ -111,7 +111,7 @@ impl Workspace {
                             Button::new("cancel-desktop")
                                 .label("取消")
                                 .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.studio.desktop.cancel(id, false);
+                                    s.studio.mac.desktop.cancel(id, false);
                                     cx.notify()
                                 })),
                         )
@@ -137,7 +137,7 @@ impl Workspace {
                     .when_else(state.target == Some(app), |b| b.primary(), |b| b.ghost())
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if s.desktop_available() {
-                            s.studio.desktop.select(app);
+                            s.studio.mac.desktop.select(app);
                             cx.notify()
                         }
                     }))

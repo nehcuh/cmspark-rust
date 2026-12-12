@@ -67,7 +67,7 @@ impl Workspace {
             && !self.busy()
             && self.connection_state.request.is_none()
             && self.studio.runtime.running().is_empty()
-            && !self.studio.migration.busy()
+            && !self.studio.mac.migration.busy()
     }
 
     fn model_slot_empty(&self, cx: &App) -> bool {
@@ -99,7 +99,7 @@ impl Workspace {
                 }
                 Ok(Ok(_)) => {}
                 _ => {
-                    s.studio.migration.status = "无法打开目录选择器".into();
+                    s.studio.mac.migration.status = "无法打开目录选择器".into();
                     cx.notify();
                 }
             });
@@ -109,7 +109,7 @@ impl Workspace {
 
     fn start_migration(&mut self, action: Action, cx: &mut Context<Self>) {
         if !self.migration_idle() {
-            self.studio.migration.status = "请先等待对话和任务完成，再重新预检。".into();
+            self.studio.mac.migration.status = "请先等待对话和任务完成，再重新预检。".into();
             cx.notify();
             return;
         }
@@ -121,13 +121,13 @@ impl Workspace {
         let target = match db.migration_target(media) {
             Ok(target) => target,
             Err(e) => {
-                self.studio.migration.status = e;
+                self.studio.mac.migration.status = e;
                 cx.notify();
                 return;
             }
         };
         let stop = Arc::new(AtomicBool::new(false));
-        let m = &mut self.studio.migration;
+        let m = &mut self.studio.mac.migration;
         m.active = Some(stop.clone());
         m.status = if copying {
             "正在复核并导入本机副本…"
@@ -150,7 +150,7 @@ impl Workspace {
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
-                let m = &mut s.studio.migration;
+                let m = &mut s.studio.mac.migration;
                 if !m
                     .active
                     .as_ref()
@@ -189,7 +189,7 @@ impl Workspace {
     }
 
     pub(super) fn migration_view(&self, cx: &Context<Self>) -> Div {
-        let m = &self.studio.migration;
+        let m = &self.studio.mac.migration;
         let idle = self.migration_idle();
         let mut area=v_flex().gap_3().p_4().rounded(px(12.)).border_1().border_color(cx.theme().border)
             .child(h_flex().gap_3().child(badge("folder-open",0x6559ce,cx))
@@ -210,7 +210,7 @@ impl Workspace {
                     })
                     .disabled(stopping)
                     .on_click(cx.listener(|s, _, _, cx| {
-                        s.studio.migration.cancel();
+                        s.studio.mac.migration.cancel();
                         cx.notify();
                     })),
             );
@@ -251,7 +251,8 @@ impl Workspace {
                             "同时导入本机模型设置"
                         })
                         .on_click(cx.listener(|s, _, _, cx| {
-                            s.studio.migration.include_model = !s.studio.migration.include_model;
+                            s.studio.mac.migration.include_model =
+                                !s.studio.mac.migration.include_model;
                             cx.notify();
                         })),
                 );
@@ -271,7 +272,7 @@ impl Workspace {
                         .ghost()
                         .label("取消预检")
                         .on_click(cx.listener(|s, _, _, cx| {
-                            s.studio.migration.preview = None;
+                            s.studio.mac.migration.preview = None;
                             cx.notify();
                         })),
                 )
@@ -285,8 +286,8 @@ impl Workspace {
                                 return;
                             }
                             let include =
-                                s.studio.migration.include_model && s.model_slot_empty(cx);
-                            if let Some(plan) = s.studio.migration.preview.take() {
+                                s.studio.mac.migration.include_model && s.model_slot_empty(cx);
+                            if let Some(plan) = s.studio.mac.migration.preview.take() {
                                 s.start_migration(Action::Confirm(Box::new(plan), include), cx);
                             }
                         })),

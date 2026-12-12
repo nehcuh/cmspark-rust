@@ -37,7 +37,7 @@ GitHub: [#1094](https://github.com/nehcuh/cmspark/issues/1094) · [迁移计划]
 | 浏览器 → 连接已登录的 Chrome 标签页 | 在现有 CMspark 侧栏「连接独立版」复制扩展 ID，回到原生窗口粘贴，按侧栏提示输入一次性配对码。确认当前页面后才传递本页摘要。沿用现有扩展目录更新后重新加载 | 默认只读。显式允许询问链接时，只能提议已共享的同站链接，仍要在侧栏逐次确认。切页或刷新后旧请求失效。没有该扩展时仍可用独立临时 Chrome |
 | 后台任务 → 目标清单 | 每行手写一步，或让模型拆解为至多 12 步。可以选择连续起草剩余文字步骤，每步一次请求，发送目标与该步骤。提交草稿成功后才开始下一步 | 可停止，重新打开后可继续未起草的步骤。每步由用户记录核对依据，最后显式确认完成。重新核对会撤销完成状态。不能凭模型自述判断外部任务已完成 |
 | 工作资源 → 程序与工具 | 选择可信可执行文件及工作目录。启动参数是 JSON 字符串数组。查看准确的启动内容后批准一次，90 秒失效。最长等待 3 分钟，标准输出上限 1 MiB，仅保留在内存中 | 子进程以当前用户权限运行，可以访问网络和目录外文件。停止会终止当前进程组，无法撤销已完成的外部操作。请勿输入凭据。加入草稿或复制后会额外留存 |
-| MCP 与 ACP | 每次新建 stdio 会话。MCP 支持列目录、指定工具调用、读取文本资源和提示词。只接受支持的参数结构。ACP 发起单次文字任务 | 不授予反向终端、文件或权限请求。工具程序本身须可信。未接入 HTTP MCP、持久化服务管理、自动执行工具或多智能体共享会话 |
+| MCP 与 ACP | 每次新建 stdio 会话。MCP 支持列目录、指定工具调用、读取文本资源和提示词。只接受支持的参数结构。ACP 发起单次文字任务 | 不授予反向终端、文件或权限请求。工具程序本身须可信。MCP 与 ACP 使用临时 HOME 和临时目录，子进程不会继承终端的密钥或服务登录环境。需要用户配置的服务可能无法启动。未接入 HTTP MCP、持久化服务管理、自动执行工具或多智能体共享会话 |
 | 系统应用 | 用户明确选择访达、预览、文本编辑或计算器，核对目标和动作后批准一次 | 仅支持无参数启动、激活和窗口显隐等固定动作。超时、进程替换或前台变化需重新核对 |
 | 设置 → 检查更新 | 手动检查 GitHub 正式版本。macOS 只允许保存匹配本机架构、更新版本且带 SHA-256 的独立 ZIP | 复核远端元数据并校验文件，禁止覆盖、自动解压和执行。未发布对应资产时只显示版本信息 |
 
@@ -59,7 +59,7 @@ GitHub: [#1094](https://github.com/nehcuh/cmspark/issues/1094) · [迁移计划]
 
 ## 其他平台
 
-Linux 与 Windows 的独立窗口包含对话、历史、模型连接、手动版本查询和 Chrome 单页授权。Linux 的数据目录为 `$XDG_DATA_HOME/cmspark-native` 或 `~/.local/share/cmspark-native`，Windows 优先使用 `%LOCALAPPDATA%\CMspark Native`。快捷键使用 Ctrl。会议采集和校阅、旧档导入、工作目录、工具、任务面板、独立临时浏览器、菜单栏和 Mini 的宿主接线目前限 macOS。
+Linux 与 Windows 的独立窗口包含对话、历史、模型连接、手动版本查询和 Chrome 单页授权。「后台任务」与 macOS 共用同一份 Rust 调度器和本地任务库，支持手写或模型拆解、逐步起草、停止、重开后继续和最终核对。Linux 的数据目录为 `$XDG_DATA_HOME/cmspark-native` 或 `~/.local/share/cmspark-native`，Windows 优先使用 `%LOCALAPPDATA%\CMspark Native`。快捷键使用 Ctrl。会议采集和校阅、旧档导入、工作目录、工具、独立临时浏览器、菜单栏和 Mini 的宿主接线目前限 macOS。
 
 执行版本检查后用 `cargo build --locked --release --features standalone --manifest-path rust/desktop/Cargo.toml`。将环境变量 `CMSPARK_NATIVE_VERSION` 设置为 `companion/package.json` 的版本。Windows 正式构建需要 Windows SDK 的 fxc.exe，调试交叉编译产生的空着色器不能用于界面验收。平台检查见 [Rust desktop platform checks](../../.github/workflows/rust-desktop.yml)。
 

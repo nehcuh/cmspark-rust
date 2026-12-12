@@ -73,7 +73,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let selected = pick.await;
             let _ = this.update(cx, |s, cx| {
-                let tools = &mut s.studio.tools;
+                let tools = &mut s.studio.mac.tools;
                 if s.page != Page::Resources || !tools.show || tools.pending.is_some() {
                     return;
                 }
@@ -103,13 +103,13 @@ impl Workspace {
                         .label(label)
                         .small()
                         .when_else(
-                            show == self.studio.tools.show,
+                            show == self.studio.mac.tools.show,
                             |b| b.primary(),
                             |b| b.ghost(),
                         )
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.studio.cancel_approvals();
-                            s.studio.tools.show = show;
+                            s.studio.mac.tools.show = show;
                             s.notice.clear();
                             cx.notify()
                         }))
@@ -118,7 +118,7 @@ impl Workspace {
     }
     pub(super) fn tools_view(&self, cx: &Context<Self>) -> Div {
         let rt = &self.studio.runtime;
-        let t = &self.studio.tools;
+        let t = &self.studio.mac.tools;
         let mut panel = box_view(cx).child(heading(
             "terminal",
             0x247b72,
@@ -135,9 +135,9 @@ impl Workspace {
                 .child(div().id("command-preview").max_h(px(176.)).overflow_y_scroll().bg(cx.theme().muted).p_3().rounded(px(9.)).child(p.preview.clone()))
                 .child(muted("程序拥有当前账户的权限，可访问网络和目录外的文件。请确认程序来源和参数可信。工作目录只指定起始位置。批准在 90 秒内有效。",cx))
                 .child(h_flex().gap_2().justify_between().w_full()
-                   .child(Button::new("deny-process").label("取消").on_click(cx.listener(|s,_,_,cx|{s.studio.tools.pending=None;cx.notify()})))
+                   .child(Button::new("deny-process").label("取消").on_click(cx.listener(|s,_,_,cx|{s.studio.mac.tools.pending=None;cx.notify()})))
                    .child(Button::new("confirm-process").primary().label("仅批准本次").disabled(!p.can_confirm(ticket,1)).on_click(cx.listener(move |s,e:&ClickEvent,w,cx|{
-                       if s.page==Page::Resources&&s.studio.tools.show&&w.is_window_active()&&let Some(p)=s.studio.tools.pending.take_if(|p|p.can_confirm(ticket,e.click_count())){s.run_task(Request::Execute(Box::new(p)),cx)}
+                       if s.page==Page::Resources&&s.studio.mac.tools.show&&w.is_window_active()&&let Some(p)=s.studio.mac.tools.pending.take_if(|p|p.can_confirm(ticket,e.click_count())){s.run_task(Request::Execute(Box::new(p)),cx)}
                    }))));
         }
         let choice = |folder: bool, caption: &'static str, path: &Option<PathBuf>| {
@@ -172,7 +172,7 @@ impl Workspace {
                             .label(mode.label())
                             .when_else(t.mode == mode, |b| b.primary(), |b| b.ghost())
                             .on_click(cx.listener(move |s, _, w, cx| {
-                                let tools = &mut s.studio.tools;
+                                let tools = &mut s.studio.mac.tools;
                                 if tools.mode != mode {
                                     tools.mode = mode;
                                     tools.target.update(cx, |v, cx| v.set_value("", w, cx));
@@ -206,11 +206,11 @@ impl Workspace {
                         .primary()
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.notice.clear();
-                            s.studio.desktop.clear();
-                            match s.studio.tools.prepare(cx) {
+                            s.studio.mac.desktop.clear();
+                            match s.studio.mac.tools.prepare(cx) {
                                 Ok(p) => {
                                     let ticket = p.ticket;
-                                    s.studio.tools.pending = Some(p);
+                                    s.studio.mac.tools.pending = Some(p);
                                     cx.spawn(async move |this, cx| {
                                         cx.background_executor()
                                             .timer(Duration::from_millis(560))
@@ -219,6 +219,7 @@ impl Workspace {
                                             .update(cx, |s, cx| {
                                                 let current = s
                                                     .studio
+                                                    .mac
                                                     .tools
                                                     .pending
                                                     .as_ref()
@@ -237,6 +238,7 @@ impl Workspace {
                                             .await;
                                         let _ = this.update(cx, |s, cx| {
                                             if s.studio
+                                                .mac
                                                 .tools
                                                 .pending
                                                 .take_if(|p| p.ticket == ticket)

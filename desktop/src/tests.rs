@@ -314,7 +314,7 @@ fn local_services_are_explicit_and_navigation_preserves_drafts(cx: &mut TestAppC
             .enumerate()
         {
             w.click(("capture-mode", i), cx);
-            assert_eq!(app.read(cx).studio.source, source);
+            assert_eq!(app.read(cx).studio.mac.source, source);
         }
         w.click("web", cx);
         assert!(app.read(cx).page == Page::Web);
@@ -380,7 +380,10 @@ fn folder_reader_search_draft_and_release(cx: &mut TestAppContext) {
         assert!(w.find("folder").visible());
         app.update(cx, |s, cx| {
             s.studio.runtime.library = Some(Arc::new(lib));
-            s.studio.query.update(cx, |input, cx| input.focus(w, cx));
+            s.studio
+                .mac
+                .query
+                .update(cx, |input, cx| input.focus(w, cx));
             s.set_input("已有草稿".into(), w, cx)
         });
         w.render_frame(cx);
@@ -392,7 +395,7 @@ fn folder_reader_search_draft_and_release(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(win, |_, w, cx| {
         w.render_frame(cx);
-        assert_eq!(app.read(cx).studio.results, [1]);
+        assert_eq!(app.read(cx).studio.mac.results, [1]);
         w.click(("local-file", 1usize), cx);
         w.click("insert-file", cx);
         let draft = app.read(cx).input.read(cx).value();
@@ -405,7 +408,7 @@ fn folder_reader_search_draft_and_release(cx: &mut TestAppContext) {
         w.click("resources", cx);
         w.click("release", cx);
         assert!(app.read(cx).studio.runtime.library.is_none());
-        assert!(app.read(cx).studio.results.is_empty());
+        assert!(app.read(cx).studio.mac.results.is_empty());
     })
     .unwrap();
 }
@@ -578,7 +581,7 @@ fn command_approval_never_overlaps_preview_and_clears_on_navigation(cx: &mut Tes
             for n in [1, 6144] {
                 app.update(cx, |s, cx| {
                     s.page(Page::Resources, w, cx);
-                    s.studio.tools.show = true;
+                    s.studio.mac.tools.show = true;
                     cx.notify()
                 });
                 w.render_frame(cx);
@@ -593,7 +596,7 @@ fn command_approval_never_overlaps_preview_and_clears_on_navigation(cx: &mut Tes
                 )
                 .unwrap();
                 app.update(cx, |s, cx| {
-                    s.studio.tools.pending = Some(preview);
+                    s.studio.mac.tools.pending = Some(preview);
                     cx.notify()
                 });
                 w.render_frame(cx);
@@ -606,13 +609,13 @@ fn command_approval_never_overlaps_preview_and_clears_on_navigation(cx: &mut Tes
                 assert!(bounds.top() < px(700.), "{bounds:?}");
                 assert!(approve.disabled().unwrap());
                 app.update(cx, |s, cx| s.page(Page::Web, w, cx));
-                assert!(app.read(cx).studio.tools.pending.is_none());
+                assert!(app.read(cx).studio.mac.tools.pending.is_none());
             }
         })
         .unwrap();
     }
 }
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 #[gpui_kit::test]
 fn completion_requires_proof_and_explicit_final_click(cx: &mut TestAppContext) {
     use crate::{planner::Plan, store::jobs::Kind};
@@ -808,7 +811,7 @@ fn local_worker_clones_are_revoked_on_key_or_provider_change(cx: &mut TestAppCon
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 #[gpui_kit::test]
 fn changing_provider_discards_a_queued_model_plan_but_keeps_manual_work(cx: &mut TestAppContext) {
     use crate::inference::Provider;
@@ -889,7 +892,7 @@ fn changing_provider_discards_a_queued_model_plan_but_keeps_manual_work(cx: &mut
     server.join().unwrap();
 }
 
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 #[gpui_kit::test]
 fn close_commits_partial_reply_and_rejects_late_events(cx: &mut TestAppContext) {
     use std::sync::atomic::Ordering;
@@ -909,6 +912,7 @@ fn close_commits_partial_reply_and_rejects_late_events(cx: &mut TestAppContext) 
             assert_eq!(db.lines.last().unwrap().body, "部分回答");
             assert_eq!(db.lines.last().unwrap().state, "已停止生成");
             assert_eq!(db.draft().unwrap(), "保留草稿");
+            #[cfg(target_os = "macos")]
             s.menu_command(crate::menu::Command::Quit, w, cx);
             assert!(s.try_close(cx));
         })

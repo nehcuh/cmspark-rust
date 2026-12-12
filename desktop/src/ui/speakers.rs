@@ -107,6 +107,7 @@ fn perform(db: Archive, work: Work, stop: &AtomicBool) -> Result<Done> {
 impl Workspace {
     pub(crate) fn review_unsaved(&self, cx: &App) -> bool {
         self.studio
+            .mac
             .review
             .as_ref()
             .is_some_and(|r| r.changed || r.pending(cx))
@@ -114,12 +115,19 @@ impl Workspace {
 
     pub(crate) fn review_busy(&self) -> bool {
         self.studio
+            .mac
             .review
             .as_ref()
             .is_some_and(|r| r.active.is_some())
     }
     pub(crate) fn cancel_review(&self) {
-        if let Some(stop) = self.studio.review.as_ref().and_then(|r| r.active.as_ref()) {
+        if let Some(stop) = self
+            .studio
+            .mac
+            .review
+            .as_ref()
+            .and_then(|r| r.active.as_ref())
+        {
             stop.store(true, Ordering::Release);
         }
     }
@@ -133,7 +141,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        self.studio.review = Some(Review::new(w, cx));
+        self.studio.mac.review = Some(Review::new(w, cx));
         self.review_task(Work::Load(id), w, cx);
     }
 
@@ -141,10 +149,10 @@ impl Workspace {
         if self.review_busy() {
             return;
         }
-        let busy = self.studio.migration.busy()
+        let busy = self.studio.mac.migration.busy()
             || self.busy()
             || self.studio.runtime.busy(Service::Meeting);
-        let Some(r) = self.studio.review.as_mut() else {
+        let Some(r) = self.studio.mac.review.as_mut() else {
             return;
         };
         if busy || r.pending(cx) {
@@ -191,7 +199,7 @@ impl Workspace {
                 })
                 .await;
             let _ = this.update_in(cx, |s, w, cx| {
-                let Some(r) = s.studio.review.as_mut() else {
+                let Some(r) = s.studio.mac.review.as_mut() else {
                     return;
                 };
                 if !r
@@ -234,7 +242,7 @@ impl Workspace {
         if self.review_busy() {
             return;
         }
-        let Some(r) = self.studio.review.as_mut() else {
+        let Some(r) = self.studio.mac.review.as_mut() else {
             return;
         };
         let Some(doc) = r.doc.as_mut() else { return };
@@ -254,7 +262,7 @@ impl Workspace {
     }
 
     fn move_review(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(r) = self.studio.review.as_mut() else {
+        let Some(r) = self.studio.mac.review.as_mut() else {
             return;
         };
         if r.active.is_some() || !r.doc.as_ref().is_some_and(|d| index < d.rows.len()) {
@@ -270,7 +278,7 @@ impl Workspace {
     }
 
     fn export_review(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(r) = self.studio.review.as_mut() else {
+        let Some(r) = self.studio.mac.review.as_mut() else {
             return;
         };
         if r.pending(cx) {
@@ -294,7 +302,7 @@ impl Workspace {
         cx.spawn_in(w, async move |this, cx| {
             let result = path.await;
             let _ = this.update_in(cx, |s, w, cx| {
-                let Some(r) = &mut s.studio.review else {
+                let Some(r) = &mut s.studio.mac.review else {
                     return;
                 };
                 if !r
@@ -318,7 +326,7 @@ impl Workspace {
     }
 
     pub(super) fn speaker_review(&self, cx: &Context<Self>) -> Div {
-        let Some(r) = self.studio.review.as_ref() else {
+        let Some(r) = self.studio.mac.review.as_ref() else {
             return div();
         };
         let mut area = box_view(cx).child(
@@ -357,7 +365,7 @@ impl Workspace {
                                     "关闭"
                                 })
                                 .on_click(cx.listener(|s, _, _, cx| {
-                                    if let Some(r) = &mut s.studio.review
+                                    if let Some(r) = &mut s.studio.mac.review
                                         && !r.confirming_close
                                         && (r.changed || r.pending(cx))
                                     {
@@ -365,7 +373,7 @@ impl Workspace {
                                         r.status =
                                             "尚有未保存的校阅内容，再次确认将丢弃修改。".into();
                                     } else {
-                                        s.studio.review = None;
+                                        s.studio.mac.review = None;
                                     }
                                     cx.notify();
                                 })),
@@ -498,13 +506,13 @@ impl Workspace {
                 area=area.child(h_flex().flex_wrap().gap_2()
                     .child(muted("预计人数",cx))
                     .child(Button::new("review-less").small().ghost().label("−").disabled(groups<=2)
-                       .on_click(cx.listener(|s,_,_,cx|{if let Some(r)=&mut s.studio.review{r.groups=(r.groups-1).max(2);cx.notify()}})))
+                       .on_click(cx.listener(|s,_,_,cx|{if let Some(r)=&mut s.studio.mac.review{r.groups=(r.groups-1).max(2);cx.notify()}})))
                     .child(groups.to_string())
                     .child(Button::new("review-more").small().ghost().label("+").disabled(groups>=6)
-                       .on_click(cx.listener(|s,_,_,cx|{if let Some(r)=&mut s.studio.review{r.groups=(r.groups+1).min(6);cx.notify()}})))
+                       .on_click(cx.listener(|s,_,_,cx|{if let Some(r)=&mut s.studio.mac.review{r.groups=(r.groups+1).min(6);cx.notify()}})))
                     .child(Button::new("review-group").small().label("按音色分组 · 实验")
                         .on_click(cx.listener(|s,_,w,cx|{
-                            if let Some(r)=&s.studio.review && let Some(doc)=r.doc.clone(){
+                            if let Some(r)=&s.studio.mac.review && let Some(doc)=r.doc.clone(){
                                 s.review_task(Work::Group(doc,r.groups),w,cx)
                             }
                         }))))
@@ -533,7 +541,7 @@ impl Workspace {
                             .disabled(!r.changed)
                             .on_click(cx.listener(|s, _, w, cx| {
                                 if let Some(doc) =
-                                    s.studio.review.as_ref().and_then(|r| r.doc.clone())
+                                    s.studio.mac.review.as_ref().and_then(|r| r.doc.clone())
                                 {
                                     s.review_task(Work::Save(doc), w, cx);
                                 }
@@ -583,9 +591,10 @@ mod tests {
                 let mut r = Review::new(w, cx);
                 r.doc = Some(Arc::new(doc));
                 r.show(0, w, cx);
-                s.studio.review = Some(r);
+                s.studio.mac.review = Some(r);
                 assert!(!s.review_unsaved(cx));
                 s.studio
+                    .mac
                     .review
                     .as_ref()
                     .unwrap()
@@ -596,12 +605,12 @@ mod tests {
             w.render_frame(cx);
             w.click("review-close", cx);
             app.update(cx, |s, cx| {
-                assert!(s.studio.review.as_ref().unwrap().confirming_close);
+                assert!(s.studio.mac.review.as_ref().unwrap().confirming_close);
                 assert!(s.review_unsaved(cx));
                 s.open_review(job.id + 1, w, cx);
                 assert!(s.review_unsaved(cx));
                 s.review_edit(false, w, cx);
-                assert!(!s.studio.review.as_ref().unwrap().pending(cx));
+                assert!(!s.studio.mac.review.as_ref().unwrap().pending(cx));
                 assert!(s.review_unsaved(cx));
             });
             w.render_frame(cx);
