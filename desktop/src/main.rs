@@ -324,6 +324,11 @@ impl Workspace {
         };
         #[cfg(feature = "native-runtime")]
         let studio = studio::Studio::new(local.as_ref(), &tx, w, cx, &mut subs);
+        #[cfg(feature = "native-runtime")]
+        let notice = match &studio.startup_error {
+            Some(error) if notice.is_empty() => error.clone(),
+            _ => notice,
+        };
         let standalone = local.is_some() && cfg!(feature = "native-runtime");
         let independent = standalone && cfg!(target_os = "macos");
         let mut app = Self {
@@ -661,6 +666,8 @@ impl Workspace {
         {
             self.studio.cancel_approvals();
         }
+        #[cfg(feature = "native-runtime")]
+        self.studio.plans.cancel_deletion();
         self.page = Page::Chat;
         self.drawer = false;
         self.load_draft(w, cx);
@@ -693,10 +700,16 @@ impl Workspace {
         if self.disconnected || self.local.is_none() && !self.linked() {
             return;
         }
+        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        if self.page != p {
+            self.studio.cancel_approvals();
+        }
         if self.page == Page::Resources {
             self.client.close_reader();
-            #[cfg(all(target_os = "macos", feature = "native-runtime"))]
-            self.studio.cancel_approvals();
+        }
+        #[cfg(feature = "native-runtime")]
+        if self.page != p {
+            self.studio.plans.cancel_deletion();
         }
         self.page = p;
         self.panel = Panel::None;

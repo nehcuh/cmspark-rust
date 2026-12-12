@@ -919,3 +919,114 @@ fn close_commits_partial_reply_and_rejects_late_events(cx: &mut TestAppContext) 
     })
     .unwrap();
 }
+
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[gpui_kit::test]
+fn minutes_prompt_binds_destination_and_requires_separate_approval(cx: &mut TestAppContext) {
+    use crate::store::jobs::Kind;
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Store::open(tmp.path()).unwrap();
+    let audio = db.start_job(Kind::Import, None, "wav").unwrap();
+    db.finish_job(audio.id, "done", "").unwrap();
+    let transcript = db
+        .start_job(Kind::Transcribe, Some(audio.id), "txt")
+        .unwrap();
+    let file = transcript.path(&db.meeting_dir().unwrap()).unwrap();
+    fs::write(&file, "[00:00:00.000–00:00:01.000] 合成测试内容").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    db.finish_job(transcript.id, "done", "").unwrap();
+    let (win, app) = fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.local = Some(db);
+            s.chosen = "demo".to_owned();
+            s.page(Page::Meetings, w, cx);
+            s.ask_model(Some(transcript.id), w, cx);
+            s.ask_model(Some(transcript.id), w, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let shown = cx.pending_prompt().unwrap();
+    assert!(shown.1.contains("127.0.0.1") && shown.1.contains("demo") && shown.1.contains("1 段"));
+    assert!(!shown.1.contains("合成测试内容"));
+    cx.simulate_prompt_answer("取消");
+    cx.run_until_parked();
+    assert!(!cx.has_pending_prompt());
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            assert!(s.notice.contains("没有发送"));
+            s.ask_model(Some(transcript.id), w, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(win, |_, _, cx| {
+        app.update(cx, |s, _| s.chosen = "changed".into())
+    })
+    .unwrap();
+    cx.simulate_prompt_answer("仅本次发送");
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.read(cx);
+        assert!(s.notice.contains("变化"));
+        assert!(s.studio.runtime.running().is_empty());
+        assert_eq!(s.local.as_ref().unwrap().jobs(true, 10).unwrap().len(), 2);
+    });
+}
+
+#[cfg(feature = "native-runtime")]
+#[gpui_kit::test]
+fn delete_plan_requires_a_fresh_choice_on_the_same_plan(cx: &mut TestAppContext) {
+    use crate::{planner::Plan, store::jobs::Kind};
+    let (win, app) = fixture(cx, false);
+    let ids = cx
+        .update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.page(Page::Tasks, w, cx);
+                let db = s.local.as_ref().unwrap();
+                let ids = ["甲", "乙"].map(|goal| {
+                    let id = db.start_job(Kind::Plan, None, "").unwrap().id;
+                    db.publish_plan(id, &Plan::new(goal, r#"{"steps":["核对"]}"#).unwrap())
+                        .unwrap();
+                    id
+                });
+                s.open_plan(ids[0], w, cx);
+                ids
+            })
+        })
+        .unwrap();
+    for choice in ["确认删除", "保留", "确认删除"] {
+        cx.update_window(win, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("erase-plan", cx);
+            if app.read(cx).studio.plans.active.as_ref().unwrap().id == ids[0] {
+                app.update(cx, |s, cx| s.open_plan(ids[1], w, cx));
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer(choice);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let db = app.read(cx).local.as_ref().unwrap();
+            assert!(db.plan(Some(ids[0])).unwrap().is_some());
+            if choice == "保留" {
+                assert!(db.plan(Some(ids[1])).unwrap().is_some());
+            }
+        });
+    }
+    cx.update(|cx| {
+        assert!(
+            app.read(cx)
+                .local
+                .as_ref()
+                .unwrap()
+                .plan(Some(ids[1]))
+                .unwrap()
+                .is_none()
+        )
+    });
+}

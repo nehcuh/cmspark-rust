@@ -122,6 +122,7 @@ struct Asset {
     kind: &'static str,
     label: String,
     ext: String,
+    archive_only: bool,
     link_previous: bool,
     labels: Option<ReviewLabels>,
     stage: stage::Staged,
@@ -152,6 +153,7 @@ impl Prepared {
             assets.push(Asset {
                 kind: "Import",
                 label: format!("{label} {}", index + 1),
+                archive_only: recording.partial,
                 ext: recording.ext,
                 link_previous: false,
                 labels: None,
@@ -163,6 +165,7 @@ impl Prepared {
             assets.push(Asset {
                 kind: "Transcribe",
                 label: "旧版转写".into(),
+                archive_only: false,
                 ext: "txt".into(),
                 // No single recording can claim a whole multi-file transcript.
                 link_previous: count == 1,
@@ -179,6 +182,7 @@ impl Prepared {
             assets.push(Asset {
                 kind: "Minutes",
                 label: label.into(),
+                archive_only: false,
                 ext: "md".into(),
                 link_previous: has_transcript,
                 labels: None,
@@ -210,9 +214,16 @@ impl Prepared {
             let detail = format!("{} · {}", self.title, asset.label);
             let parent = if asset.link_previous { previous } else { None };
             tx.execute(
-                "INSERT INTO native_jobs(kind,parent,started,state,file,detail)
-                 VALUES (?,?,?,'done',?,?)",
-                params![asset.kind, parent, self.started, name, detail],
+                "INSERT INTO native_jobs(kind,parent,started,state,file,detail,archive_only)
+                 VALUES (?,?,?,'done',?,?,?)",
+                params![
+                    asset.kind,
+                    parent,
+                    self.started,
+                    name,
+                    detail,
+                    asset.archive_only
+                ],
             )
             .map_err(|_| WRITE)?;
             let id = tx.last_insert_rowid();

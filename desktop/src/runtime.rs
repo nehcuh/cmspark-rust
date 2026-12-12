@@ -31,6 +31,37 @@ pub use model::Model;
 #[cfg(target_os = "macos")]
 pub use model::Proposal;
 
+/// A private, immutable copy of exactly the transcript reviewed for release.
+/// A changed file or a new approval session must never substitute its content.
+#[cfg(target_os = "macos")]
+pub struct MinutesSource {
+    text: zeroize::Zeroizing<String>,
+    pub count: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl MinutesSource {
+    pub fn read(path: &Path) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let file = read_private(path)?;
+        let info = file.metadata().map_err(|_| "无法读取转写属性")?;
+        if info.nlink() != 1 || info.uid() != unsafe { libc::geteuid() } || info.mode() & 0o077 != 0
+        {
+            return Err("转写文件权限异常，请先检查。".into());
+        }
+        const LIMIT: u64 = 2 * 1024 * 1024;
+        let mut text = zeroize::Zeroizing::new(String::new());
+        file.take(LIMIT + 1)
+            .read_to_string(&mut text)
+            .map_err(|_| "无法读取转写内容")?;
+        if text.len() as u64 > LIMIT || text.len() as u64 != info.len() {
+            return Err("转写文本已变化或超出 2 MiB".into());
+        }
+        let count = model::sections(&text)?.len();
+        Ok(Self { text, count })
+    }
+}
+
 pub enum Request {
     #[cfg(target_os = "macos")]
     Execute(Box<crate::execution::Prepared>),
@@ -47,7 +78,7 @@ pub enum Request {
     #[cfg(target_os = "macos")]
     Transcribe(u64, PathBuf),
     #[cfg(target_os = "macos")]
-    Minutes(u64, Model),
+    Minutes(u64, Model, MinutesSource),
     #[cfg(target_os = "macos")]
     Open(String),
     #[cfg(target_os = "macos")]
@@ -106,13 +137,25 @@ impl Request {
                     "wav" => "wav",
                     "m4a" => "m4a",
                     "mp4" => "mp4",
-                    _ => return Err("请选择 WAV、M4A 或 MP4 文件".into()),
+                    "webm"
+                        if path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .is_none_or(|name| {
+                                let name = name.to_ascii_lowercase();
+                                name == "partial.webm" || name.ends_with(".partial.webm")
+                            }) =>
+                    {
+                        return Err("未完整录制的 WebM 仅可从旧版归档，不可自动转写。".into());
+                    }
+                    "webm" => "webm",
+                    _ => return Err("请选择 WAV、M4A、MP4 或 WebM 文件".into()),
                 },
             ),
             #[cfg(target_os = "macos")]
             Self::Transcribe(id, _) => (Kind::Transcribe, Some(*id), "txt"),
             #[cfg(target_os = "macos")]
-            Self::Minutes(id, _) => (Kind::Minutes, Some(*id), "md"),
+            Self::Minutes(id, ..) => (Kind::Minutes, Some(*id), "md"),
             #[cfg(target_os = "macos")]
             Self::Open(_) => (Kind::Open, None, ""),
             #[cfg(target_os = "macos")]
@@ -203,6 +246,7 @@ pub struct Runtime {
     pub advice: Option<Proposal>,
     #[cfg(target_os = "macos")]
     pub web_status: String,
+    #[cfg(target_os = "macos")]
     pub media_status: String,
     #[cfg(target_os = "macos")]
     pub library: Option<Arc<Library>>,
@@ -632,6 +676,10 @@ impl Runtime {
             #[cfg(target_os = "macos")]
             Ok(Output::Closed) => ("done", "临时浏览器已关闭"),
             #[cfg(target_os = "macos")]
+            Err(_) if cancelled && run.kind == Kind::Minutes => {
+                ("stopped", "纪要已停止，发送过的转写无法撤回。")
+            }
+            #[cfg(target_os = "macos")]
             Err(_) if cancelled && (!run.recording() || run.ready.is_none()) => {
                 ("stopped", "已停止会议处理")
             }
@@ -741,21 +789,34 @@ fn save(
     let source = || source.as_deref().ok_or("未找到原始文件".to_owned());
     match task {
         Request::Record(s) => meeting::record(s, out, stop, ready)?,
-        Request::Import(input) => publish(out, &stop, |file| copy_media(&input, file, &stop))?,
+        Request::Import(input) => crate::store::migrate::publish_private(
+            out,
+            &stop,
+            |file| copy_media(&input, file, &stop),
+            |staged| {
+                if staged.extension().is_some_and(|ext| ext == "webm") {
+                    return transcription::validate_webm(staged, &stop);
+                }
+                let mut samples = 0usize;
+                transcription::decode(staged, &stop, |_, pcm| {
+                    samples += pcm.len();
+                    Ok(())
+                })?;
+                if samples == 0 {
+                    return Err("无法读取录音音轨。".into());
+                }
+                Ok(())
+            },
+        )?,
         Request::Transcribe(_, model) => {
             let text = transcription::transcribe(source()?, &model, stop.clone())?;
             write_text(out, &text, &stop)?;
         }
-        Request::Minutes(_, model) => {
-            let file = read_private(source()?)?;
-            let mut text = String::new();
-            file.take(2 * 1024 * 1024 + 1)
-                .read_to_string(&mut text)
-                .map_err(|_| "无法读取转写内容")?;
-            if text.len() > 2 * 1024 * 1024 {
-                return Err("转写文本超出可处理范围".into());
+        Request::Minutes(_, model, approved) => {
+            if MinutesSource::read(source()?)?.text != approved.text {
+                return Err("转写内容已变化，请重新核对。".into());
             }
-            let summary = model.minutes(&text, stop.clone())?;
+            let summary = model.minutes(&approved.text, stop.clone())?;
             write_text(out, &summary, &stop)?;
         }
         _ => return Err("无效的会议任务".into()),
@@ -770,32 +831,19 @@ fn save(
 }
 
 #[cfg(target_os = "macos")]
-fn publish(
-    out: &Path,
-    stop: &AtomicBool,
-    write: impl FnOnce(&mut File) -> Result<()>,
-) -> Result<()> {
-    let mut tmp = tempfile::NamedTempFile::new_in(out.parent().ok_or("路径无效")?)
-        .map_err(|_| "无法创建临时文件")?;
-    write(tmp.as_file_mut())?;
-    tmp.as_file().sync_all().map_err(|_| "文件同步失败")?;
-    if stop.load(Ordering::Acquire) {
-        return Err("已取消".into());
-    }
-    tmp.persist_noclobber(out)
-        .map_err(|_| "未能保存文件，请检查本机可用空间")?;
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
 fn write_text(out: &Path, text: &str, stop: &AtomicBool) -> Result<()> {
     if text.trim().is_empty() {
         return Err("没有可保存的内容".into());
     }
-    publish(out, stop, |f| {
-        f.write_all(text.as_bytes())
-            .map_err(|_| "保存文本失败".into())
-    })
+    crate::store::migrate::publish_private(
+        out,
+        stop,
+        |f| {
+            f.write_all(text.as_bytes())
+                .map_err(|_| "保存文本失败".into())
+        },
+        |_| Ok(()),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -828,6 +876,11 @@ fn copy_media(path: &Path, out: &mut File, stop: &AtomicBool) -> Result<()> {
         .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
     if !(if wav {
         &header[..4] == b"RIFF" && &header[8..] == b"WAVE"
+    } else if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("webm"))
+    {
+        header[..4] == [0x1a, 0x45, 0xdf, 0xa3]
     } else {
         &header[4..8] == b"ftyp"
     }) {

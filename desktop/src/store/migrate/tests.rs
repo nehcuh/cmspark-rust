@@ -621,3 +621,32 @@ fn ordinary_model_limits_and_bearer_explanations_survive_the_migration_filter() 
     let notes = jobs[0].existing(&f.db.meeting_dir().unwrap()).unwrap();
     assert_eq!(fs::read_to_string(notes).unwrap(), "Bearer 鉴权方式说明");
 }
+
+#[test]
+fn partial_webm_stays_in_archive_and_cannot_start_a_transcription() {
+    for partial in [false, true] {
+        let f = Fixture::new();
+        let wav = f.source.join(MEETING).join(RECORDING);
+        let name = if partial { "partial.webm" } else { "webm" };
+        let mut payload = [0u8; 128];
+        payload[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+        fs::remove_file(&wav).unwrap();
+        fs::write(wav.with_extension(name), payload).unwrap();
+        let plan = f.plan().unwrap();
+        f.confirm(plan, false).unwrap();
+        let job =
+            f.db.jobs(true, 5)
+                .unwrap()
+                .into_iter()
+                .find(|j| j.kind.media())
+                .unwrap();
+        assert_eq!(job.archive_only(), partial);
+        assert_eq!(
+            fs::read(job.existing(&f.db.meeting_dir().unwrap()).unwrap()).unwrap(),
+            payload
+        );
+        let child =
+            f.db.start_job(crate::store::jobs::Kind::Transcribe, Some(job.id), "txt");
+        assert_eq!(child.is_err(), partial);
+    }
+}

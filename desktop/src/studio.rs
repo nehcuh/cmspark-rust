@@ -31,6 +31,7 @@ pub struct MacWorkspace {
     mini: Option<AnyWindowHandle>,
     opening_mini: bool,
     pub auto_transcribe: bool,
+    minutes_review: Option<uuid::Uuid>,
 }
 
 pub struct Studio {
@@ -40,6 +41,8 @@ pub struct Studio {
     pub history: Vec<Job>,
     pub limit: usize,
     pub(crate) quitting: bool,
+    pub(crate) exit_delayed: bool,
+    pub(crate) startup_error: Option<String>,
     #[cfg(target_os = "macos")]
     pub mac: MacWorkspace,
 }
@@ -47,6 +50,7 @@ pub struct Studio {
 impl Studio {
     #[cfg(target_os = "macos")]
     pub(crate) fn cancel_approvals(&mut self) {
+        self.mac.minutes_review = None;
         self.mac.tools.pending = None;
         self.mac.desktop.clear();
     }
@@ -104,6 +108,8 @@ impl Studio {
             history: vec![],
             limit: COUNT,
             quitting: false,
+            exit_delayed: false,
+            startup_error: None,
             #[cfg(target_os = "macos")]
             mac: MacWorkspace {
                 desktop: Default::default(),
@@ -128,13 +134,14 @@ impl Studio {
                 mini: None,
                 opening_mini: false,
                 auto_transcribe: false,
+                minutes_review: None,
                 menu: db.and_then(|_| menu::Menu::new(tx.clone())),
             },
         };
         if let Some(db) = db
             && let Err(e) = state.refresh(db)
         {
-            state.runtime.media_status = e
+            state.startup_error = Some(e)
         }
         state
     }
@@ -265,6 +272,19 @@ impl Workspace {
                 return false;
             }
             self.studio.quitting = true;
+            self.studio.plans.cancel_deletion();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(30))
+                    .await;
+                let _ = this.update(cx, |s, cx| {
+                    if s.studio.quitting && !s.studio.runtime.running().is_empty() {
+                        s.studio.exit_delayed = true;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
             self.connection_state.revoke();
             self.updates.cancel();
             self.save = None;
@@ -314,6 +334,7 @@ impl Workspace {
     }
     pub fn run_task(&mut self, req: Request, cx: &mut Context<Self>) {
         let Some(db) = &self.local else { return };
+        self.studio.plans.cancel_deletion();
         #[cfg(target_os = "macos")]
         if self.review_busy() {
             self.notice = "正在校阅会议，请稍候。".into();
@@ -526,11 +547,112 @@ impl Workspace {
         let Some(model) = self.configured_model(w, cx) else {
             return;
         };
-        let task = match transcript {
-            Some(id) => Request::Minutes(id, model),
-            None => Request::Suggest(self.studio.mac.goal.read(cx).value().to_string(), model),
+        let Some(id) = transcript else {
+            self.run_task(
+                Request::Suggest(self.studio.mac.goal.read(cx).value().to_string(), model),
+                cx,
+            );
+            return;
         };
-        self.run_task(task, cx)
+        if self.page != Page::Meetings
+            || self.studio.mac.minutes_review.is_some()
+            || self.studio.runtime.busy(Service::Meeting)
+            || self.studio.quitting
+        {
+            return;
+        }
+        let Some(db) = &self.local else { return };
+        let path = db.job(id).and_then(|job| {
+            if !job.saved() || job.kind != crate::store::jobs::Kind::Transcribe {
+                return Err("请先选择已保存的转写。".into());
+            }
+            job.existing(&db.meeting_dir()?)
+        });
+        let path = match path {
+            Ok(p) => p,
+            Err(e) => {
+                self.notice = e;
+                cx.notify();
+                return;
+            }
+        };
+        let ticket = uuid::Uuid::new_v4();
+        self.studio.mac.minutes_review = Some(ticket);
+        cx.spawn_in(w, async move |this, cx| {
+            let read = cx
+                .background_executor()
+                .spawn(async move { crate::runtime::MinutesSource::read(&path) })
+                .await;
+            let prompt = this
+                .update_in(cx, |s, w, cx| {
+                    if s.studio.mac.minutes_review != Some(ticket) {
+                        return None;
+                    }
+                    let source = match read {
+                        Ok(data) => data,
+                        Err(e) => {
+                            s.studio.mac.minutes_review = None;
+                            s.notice = e;
+                            cx.notify();
+                            return None;
+                        }
+                    };
+                    let detail = format!(
+                        concat!(
+                            "转写 #{} 将分 {} 段发送，包含署名和原文。\n",
+                            "模型  {}\n地址  {}\n",
+                            "仅发送文字。网关可能转发，取消或生成失败也无法撤回已发送的内容。"
+                        ),
+                        id,
+                        source.count,
+                        model.name,
+                        model.endpoint.base()
+                    );
+                    let answer = w.prompt(
+                        PromptLevel::Warning,
+                        "将这份会议转写交给模型生成纪要？",
+                        Some(&detail),
+                        &[
+                            PromptButton::cancel("取消"),
+                            PromptButton::new("仅本次发送"),
+                        ],
+                        cx,
+                    );
+                    Some((source, answer))
+                })
+                .ok()
+                .flatten();
+            let Some((source, answer)) = prompt else {
+                return;
+            };
+            let when = std::time::Instant::now();
+            let confirmed = answer.await == Ok(1);
+            let _ = this.update(cx, |s, cx| {
+                if s.studio.mac.minutes_review != Some(ticket) {
+                    return;
+                }
+                s.studio.mac.minutes_review = None;
+                if !confirmed {
+                    s.notice = "已取消，没有发送转写。".into();
+                    cx.notify();
+                    return;
+                }
+                if s.page != Page::Meetings
+                    || s.studio.quitting
+                    || when.elapsed() >= Duration::from_secs(90)
+                    || model.name != s.chosen
+                    || !s
+                        .active_endpoint()
+                        .is_ok_and(|ep| model.endpoint.same_connection(&ep))
+                {
+                    s.notice = "确认已过期或模型发生变化，请重新核对。".into();
+                    cx.notify();
+                    return;
+                }
+                s.run_task(Request::Minutes(id, model, source), cx);
+            });
+        })
+        .detach();
     }
 }
 

@@ -35,7 +35,7 @@ block2 = { version = "0.6.2", optional = true }
 objc2-core-services = { version = "0.3.2", optional = true, default-features = false, features = ["std", "LaunchServices", "LSQuarantine"] }
 objc2-screen-capture-kit = { optional = true, version = "0.3.2", default-features = false, features = ["std", "SCContentSharingPicker", "SCRecordingOutput", "SCShareableContent", "SCStream", "block2", "objc2-core-foundation", "objc2-core-media", "objc2-core-graphics"] }
 objc2-av-foundation = { optional = true, version = "0.3.2", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2", "AVAsset", "AVAssetTrack", "AVAssetReader", "AVAssetReaderOutput", "AVAudioSettings", "objc2-core-media"] }
-objc2-audio-toolbox = { optional = true, version = "0.3.2", default-features = false, features = ["std", "AudioQueue", "objc2-core-audio-types", "objc2-core-foundation", "block2", "dispatch2"] }
+objc2-audio-toolbox = { optional = true, version = "0.3.2", default-features = false, features = ["std", "AudioQueue", "AudioConverter", "objc2-core-audio-types", "objc2-core-foundation", "block2", "dispatch2"] }
 objc2-core-audio-types = { version = "0.3.2", optional = true }
 objc2-avf-audio = { optional = true, version = "0.3.2", default-features = false, features = ["std", "AVAudioSettings"] }
 objc2-core-media = { optional = true, version = "0.3.2", default-features = false, features = ["std", "CMTime", "CMBlockBuffer", "CMSampleBuffer"] }

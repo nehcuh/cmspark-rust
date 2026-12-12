@@ -80,7 +80,9 @@ pub(in crate::store) struct Staged {
 
 impl Output {
     pub(in crate::store) fn open(db: &Store) -> Result<Arc<Self>> {
-        let path = db.meeting_dir()?;
+        Self::private(db.meeting_dir()?)
+    }
+    fn private(path: PathBuf) -> Result<Arc<Self>> {
         let dir = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY)
@@ -126,7 +128,8 @@ impl Output {
         let current = self.path.symlink_metadata().map_err(|_| CHANGED)?;
         let opened = self.dir.metadata().map_err(|_| CHANGED)?;
         if !current.is_dir()
-            || (self.private && current.mode() & 0o077 != 0)
+            || (self.private
+                && (current.mode() & 0o077 != 0 || current.uid() != unsafe { libc::geteuid() }))
             || opened.dev() != current.dev()
             || opened.ino() != current.ino()
             || self.path.canonicalize().map_err(|_| CHANGED)? != self.path
@@ -141,9 +144,18 @@ impl Output {
         stop: &AtomicBool,
         write: impl FnOnce(&mut File) -> Result<()>,
     ) -> Result<Staged> {
+        self.stage_with_suffix(stop, "", write)
+    }
+
+    fn stage_with_suffix(
+        self: &Arc<Self>,
+        stop: &AtomicBool,
+        suffix: &str,
+        write: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<Staged> {
         check(stop)?;
         self.check()?;
-        let name = CString::new(format!(".{}.part", Uuid::new_v4())).map_err(|_| WRITE)?;
+        let name = CString::new(format!(".{}.part{suffix}", Uuid::new_v4())).map_err(|_| WRITE)?;
         let flags =
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW;
         // SAFETY: path is one fresh local UUID component. O_EXCL forbids
@@ -236,4 +248,36 @@ impl Drop for Staged {
             }
         }
     }
+}
+
+// Reuse the same descriptor-relative, exclusive writer for the runtime's
+// import, transcript and notes. Validate the staged file, never the mutable
+// picker source. Some native readers require the actual extension.
+pub(crate) fn publish_private(
+    out: &Path,
+    stop: &AtomicBool,
+    write: impl FnOnce(&mut File) -> Result<()>,
+    validate: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let parent = out.parent().ok_or(WRITE)?;
+    let name = out.file_name().and_then(|n| n.to_str()).ok_or(WRITE)?;
+    let (id, ext) = name.split_once('.').ok_or(WRITE)?;
+    if !matches!(ext, "wav" | "webm" | "m4a" | "mp4" | "txt" | "md")
+        || !Uuid::parse_str(id).is_ok_and(|v| v.to_string() == id)
+    {
+        return Err(WRITE.into());
+    }
+    let dir = Output::private(parent.to_path_buf())?;
+    let mut item = dir.stage_with_suffix(stop, &format!(".{ext}"), write)?;
+    dir.check()?;
+    item.verify()?;
+    validate(&parent.join(item.name.to_str().map_err(|_| WRITE)?))?;
+    dir.check()?;
+    check(stop)?;
+    item.publish(name)?;
+    dir.dir.sync_all().map_err(|_| WRITE)?;
+    dir.check()?;
+    item.verify()?;
+    item.finish();
+    Ok(())
 }

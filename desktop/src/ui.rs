@@ -1427,7 +1427,32 @@ impl Render for Workspace {
                 .text_color(t.foreground)
                 .items_center()
                 .justify_center()
-                .child("正在结束任务并保存文件，完成后自动退出…");
+                .p_5()
+                .gap_3()
+                .child("正在结束任务并保存文件，完成后自动退出…")
+                .when(self.studio.exit_delayed, |v| {
+                    let warning = "任务超过 30 秒仍未结束。建议继续等待，强制退出可能丢失未写完的录音或草稿。";
+                    let quit = Button::new("quit-stalled").ghost().label("仍要退出…")
+                        .on_click(cx.listener(|_, _, w, cx| {
+                            let answer = w.prompt(
+                                PromptLevel::Warning,
+                                "确定停止等待并退出？",
+                                Some("未保存的内容可能丢失。已经执行的外部操作不会撤销。"),
+                                &[PromptButton::cancel("继续等待"), PromptButton::new("退出")],
+                                cx,
+                            );
+                            cx.spawn(async move |this, cx| {
+                                if answer.await == Ok(1) {
+                                    let _ = this.update(cx, |s, cx| {
+                                        if s.studio.quitting && s.studio.exit_delayed {
+                                            cx.quit();
+                                        }
+                                    });
+                                }
+                            }).detach();
+                        }));
+                    v.child(muted(warning, cx)).child(quit)
+                });
         }
         if self.disconnected {
             return v_flex()

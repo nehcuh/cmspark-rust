@@ -11,10 +11,13 @@ pub struct Goals {
     evidence: Entity<InputState>,
     pub(crate) active: Option<Saved>,
     editing: Option<usize>,
-    deleting: bool,
+    deletion: Option<uuid::Uuid>,
     error: String,
 }
 impl Goals {
+    pub(crate) fn cancel_deletion(&mut self) {
+        self.deletion = None;
+    }
     pub fn new(db: Option<&Store>, w: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let (active, error) = match db.map(|db| db.plan(None)).transpose() {
             Ok(saved) => (saved.flatten(), String::new()),
@@ -24,7 +27,7 @@ impl Goals {
             active,
             error,
             editing: None,
-            deleting: false,
+            deletion: None,
             goal: cx.new(|cx| {
                 TextareaState::new(w, cx)
                     .auto_grow(2, 5)
@@ -38,7 +41,7 @@ impl Workspace {
     pub fn open_plan(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) {
         let Some(db) = &self.local else { return };
         let plans = &mut self.studio.plans;
-        plans.deleting = false;
+        plans.deletion = None;
         plans.editing = None;
         plans.evidence.update(cx, |v, cx| v.set_value("", w, cx));
         match db.plan(Some(id)) {
@@ -82,26 +85,57 @@ impl Workspace {
         self.reload_jobs(cx)
     }
     fn erase_plan(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(db) = &self.local else { return };
         let plans = &mut self.studio.plans;
-        if !plans.deleting {
-            plans.deleting = true;
-            cx.notify();
+        let Some(saved) = &plans.active else { return };
+        if plans.deletion.is_some() || self.studio.runtime.busy(Service::Goals) {
             return;
         }
-        if let Some(saved) = &plans.active {
-            match db.delete_plan(saved.id, saved.revision) {
-                Ok(()) => {
-                    plans.active = None;
-                    plans.editing = None;
-                    plans.deleting = false;
-                    plans.error.clear();
-                    plans.evidence.update(cx, |v, cx| v.set_value("", w, cx))
+        let (id, revision) = (saved.id, saved.revision);
+        let ticket = uuid::Uuid::new_v4();
+        plans.deletion = Some(ticket);
+        let when = std::time::Instant::now();
+        let answer = w.prompt(
+            PromptLevel::Warning,
+            &format!("删除任务清单 #{id}？"),
+            Some("将同时删除这份清单的草稿和核对记录。此操作无法撤销。"),
+            &[PromptButton::cancel("保留"), PromptButton::new("确认删除")],
+            cx,
+        );
+        cx.spawn_in(w, async move |this, cx| {
+            let approved = answer.await == Ok(1);
+            let _ = this.update_in(cx, |s, w, cx| {
+                let plans = &mut s.studio.plans;
+                if plans.deletion != Some(ticket) {
+                    return;
                 }
-                Err(e) => plans.error = e,
-            }
-        }
-        self.reload_jobs(cx)
+                plans.deletion = None;
+                if !approved
+                    || when.elapsed() >= Duration::from_secs(90)
+                    || s.page != Page::Tasks
+                    || s.studio.quitting
+                    || s.studio.runtime.busy(Service::Goals)
+                    || !plans
+                        .active
+                        .as_ref()
+                        .is_some_and(|p| (p.id, p.revision) == (id, revision))
+                {
+                    cx.notify();
+                    return;
+                }
+                let Some(db) = &s.local else { return };
+                match db.delete_plan(id, revision) {
+                    Ok(()) => {
+                        plans.active = None;
+                        plans.editing = None;
+                        plans.error.clear();
+                        plans.evidence.update(cx, |v, cx| v.set_value("", w, cx))
+                    }
+                    Err(e) => plans.error = e,
+                }
+                s.reload_jobs(cx)
+            });
+        })
+        .detach();
     }
 
     pub(super) fn plans_view(&self, cx: &Context<Self>) -> Div {
@@ -206,9 +240,7 @@ impl Workspace {
                 .child(Button::new("finish-plan").small().primary().disabled(running||finished||count!=steps.len())
                     .label(if finished{"已确认完成"}else{"确认全部完成"})
                     .on_click(cx.listener(|s,_,w,cx|s.revise_plan(Plan::finish,w,cx))))
-                .when(g.deleting,|r|r.child(Button::new("keep-plan").ghost().small().label("保留")
-                    .on_click(cx.listener(|s,_,_,cx|{s.studio.plans.deleting=false;cx.notify()}))))
-                .child(Button::new("erase-plan").disabled(running).ghost().small().label(if g.deleting{"确认删除清单与记录"}else{"删除清单"})
+                .child(Button::new("erase-plan").disabled(running||g.deletion.is_some()).ghost().small().label("删除清单")
                     .on_click(cx.listener(|s,_,w,cx|s.erase_plan(w,cx)))));
         }
         view

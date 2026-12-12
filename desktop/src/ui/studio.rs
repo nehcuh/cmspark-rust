@@ -241,12 +241,12 @@ impl Workspace {
                             .ghost()
                             .icon(icon("folder-open"))
                             .label("导入文件")
-                            .tooltip("WAV、MP4 或 M4A")
+                            .tooltip("WAV、MP4、M4A 或 WebM（Opus 音轨）")
                             .disabled(busy)
                             .on_click(cx.listener(|s, _, _, cx| s.pick_file(false, cx))),
                     )
                     .when(!narrow && !busy, |d| {
-                        d.child(muted("WAV  /  MP4  /  M4A", cx))
+                        d.child(muted("WAV / MP4 / M4A / WebM", cx))
                     }),
             )
             .child(
@@ -474,7 +474,7 @@ impl Workspace {
                 )
             })
             .when(meetings && job.saved() && job.archive_only(), |d| {
-                d.child(muted("WebM 仅归档", cx))
+                d.child(muted("未完整或来源不明的 WebM 仅归档", cx))
             })
             .when(
                 meetings && job.saved() && job.kind.media() && !job.archive_only(),

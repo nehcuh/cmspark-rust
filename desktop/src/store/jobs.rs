@@ -133,12 +133,14 @@ pub struct Job {
     pub state: String,
     pub detail: String,
     pub date: String,
+    #[cfg(target_os = "macos")]
     file: String,
+    archive_only: bool,
 }
 
 impl Job {
     pub fn archive_only(&self) -> bool {
-        self.kind == Kind::Import && self.file.ends_with(".webm")
+        self.archive_only
     }
     pub fn saved(&self) -> bool {
         self.state == "done"
@@ -183,16 +185,40 @@ impl Job {
 }
 
 pub(super) fn recover(db: &Connection) -> Result<()> {
-    db.execute_batch("
-      BEGIN IMMEDIATE;
+    let tx = db.unchecked_transaction().map_err(db_error)?;
+    tx.execute_batch("
       CREATE TABLE IF NOT EXISTS native_jobs (
         id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, parent INTEGER REFERENCES native_jobs(id),
-        started INTEGER NOT NULL, state TEXT NOT NULL, file TEXT NOT NULL, detail TEXT NOT NULL DEFAULT ''
+        started INTEGER NOT NULL, state TEXT NOT NULL, file TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+        archive_only INTEGER NOT NULL DEFAULT 0 CHECK(archive_only IN (0,1))
       );
       CREATE INDEX IF NOT EXISTS native_jobs_parent ON native_jobs(parent,id);
       UPDATE native_jobs SET state='interrupted', detail='运行意外中断，请先核对结果。' WHERE state='running';
-      COMMIT;
-    ").map_err(db_error)
+    ").map_err(db_error)?;
+    // Older importers minted plain .webm names for both complete recordings
+    // and interrupted .partial.webm captures. Only the known completion suffix
+    // is unambiguous. Never infer completion from the user-supplied title.
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('native_jobs') WHERE name='archive_only')",
+        [], |r| r.get::<_,bool>(0)
+    ).map_err(db_error)? {
+        tx.execute_batch("
+            ALTER TABLE native_jobs ADD COLUMN archive_only INTEGER NOT NULL DEFAULT 0 CHECK(archive_only IN (0,1));
+            UPDATE native_jobs SET archive_only=1 WHERE kind='Import' AND file LIKE '%.webm';
+        ").map_err(db_error)?;
+        let mut q = tx.prepare("SELECT id,detail FROM native_jobs WHERE archive_only=1 AND state='done'").map_err(db_error)?;
+        let completed = q.query_map([], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?))).map_err(db_error)?
+            .filter_map(|row| match row {
+                Ok((id,detail)) if detail.rsplit_once(" · 旧版录制 ").is_some_and(|(_,n)|
+                        n.parse::<u32>().is_ok_and(|index| index > 0 && index.to_string() == n)) => Some(Ok(id)),
+                Ok(_) => None,
+                Err(e) => Some(Err(e)),
+            }).collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)?;
+        for id in completed {
+            tx.execute("UPDATE native_jobs SET archive_only=0 WHERE id=?",[id]).map_err(db_error)?;
+        }
+    }
+    tx.commit().map_err(db_error)
 }
 
 fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
@@ -209,9 +235,10 @@ fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         parent: row.get(2)?,
         date,
         state: row.get(4)?,
-
+        #[cfg(target_os = "macos")]
         file: row.get(5)?,
         detail: row.get(6)?,
+        archive_only: row.get(7)?,
     })
 }
 
@@ -231,8 +258,12 @@ impl Store {
                 .create(&dir)
                 .map_err(|_| "无法创建会议目录")?;
         }
+        use std::os::unix::fs::MetadataExt;
         if dir.is_symlink()
             || !dir.is_dir()
+            || !dir
+                .metadata()
+                .is_ok_and(|m| m.uid() == unsafe { libc::geteuid() })
             || dir
                 .metadata()
                 .map_err(|_| "无法打开会议目录")?
@@ -248,7 +279,7 @@ impl Store {
     pub fn job(&self, id: u64) -> Result<Job> {
         self.db
             .query_row(
-                "SELECT id,kind,parent,started,state,file,detail FROM native_jobs WHERE id=?",
+                "SELECT id,kind,parent,started,state,file,detail,archive_only FROM native_jobs WHERE id=?",
                 [id],
                 decode,
             )
@@ -258,7 +289,7 @@ impl Store {
         let mut stmt = self
             .db
             .prepare(
-                "SELECT id,kind,parent,started,state,file,detail FROM native_jobs
+                "SELECT id,kind,parent,started,state,file,detail,archive_only FROM native_jobs
             WHERE (?1=0 OR file<>'') ORDER BY (state='running') DESC,id DESC LIMIT ?2",
             )
             .map_err(db_error)?;
@@ -291,7 +322,7 @@ impl Store {
         self.db
             .query_row(
                 "INSERT INTO native_jobs(kind,parent,started,state,file) VALUES(?,?,?,'running',?)
-            RETURNING id,kind,parent,started,state,file,detail",
+            RETURNING id,kind,parent,started,state,file,detail,archive_only",
                 params![format!("{kind:?}"), parent, Local::now().timestamp(), file],
                 decode,
             )
@@ -358,5 +389,36 @@ mod tests {
         assert!(job.path(&dir).is_err());
         job.file = "../private.m4a".into();
         assert!(job.path(&dir).is_err());
+    }
+}
+
+#[test]
+fn webm_upgrade_never_trusts_a_title_or_reclassifies_unknown_provenance() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE native_jobs (
+        id INTEGER PRIMARY KEY, kind TEXT NOT NULL, parent INTEGER,
+        started INTEGER NOT NULL, state TEXT NOT NULL, file TEXT NOT NULL, detail TEXT NOT NULL
+    );",
+    )
+    .unwrap();
+    let cases = [
+        ("正常标题 · 旧版录制 1", "webm", false),
+        ("标题 · 旧版录制 7 · 旧版未完整录制 1", "webm", true),
+        ("没有来源", "webm", true),
+        ("旧录音", "wav", false),
+    ];
+    for (title, ext, _) in cases {
+        db.execute(
+            "INSERT INTO native_jobs(kind,started,state,file,detail) VALUES('Import',1,'done',?,?)",
+            params![format!("{}.{}", Uuid::new_v4(), ext), title],
+        )
+        .unwrap();
+    }
+    recover(&db).unwrap();
+    recover(&db).unwrap();
+    for (i, (_, _, expected)) in cases.into_iter().enumerate() {
+        let job=db.query_row("SELECT id,kind,parent,started,state,file,detail,archive_only FROM native_jobs WHERE id=?", [i+1],decode).unwrap();
+        assert_eq!(job.archive_only(), expected);
     }
 }

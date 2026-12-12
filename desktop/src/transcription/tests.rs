@@ -18,6 +18,35 @@ fn labels_are_absolute_bounded_and_cannot_inject_lines() {
 }
 
 #[test]
+fn zero_length_words_only_join_an_adjacent_real_interval() {
+    let merge = |pieces: &[(i64, i64, &str)]| {
+        let mut text = String::new();
+        push_segments(&mut text, RATE, RATE, pieces.iter().copied().map(Ok))?;
+        Ok::<_, String>(text)
+    };
+    assert_eq!(
+        merge(&[
+            (0, 0, "开场"),
+            (0, 32, "内容"),
+            (32, 32, "结尾"),
+            (32, 100, "下段")
+        ])
+        .unwrap(),
+        "[00:00:01.000–00:00:01.320] 开场 内容 结尾\n[00:00:01.320–00:00:02.000] 下段\n"
+    );
+    for bad in [
+        [(0, 0, "孤立"), (10, 15, "有效")],
+        [(0, 10, "有效"), (11, 11, "孤立")],
+        [(0, 10, "有效"), (10, 9, "逆序")],
+        [(0, 0, "无"), (0, 0, "时间")],
+        [(-1, 0, "越界"), (0, 5, "有效")],
+    ] {
+        assert_eq!(merge(&bad).unwrap_err(), BAD_TIME);
+    }
+    assert!(push_segment(&mut String::new(), 0, 4, 0, 5, "too short").is_err());
+}
+
+#[test]
 fn long_windows_prefer_a_pause_without_losing_or_repeating_samples() {
     let mut windows = Windows::default();
     let mut input = vec![0.03f32; WINDOW + 33];
@@ -86,12 +115,26 @@ fn only_authenticated_model_bytes_reach_the_decoder() {
     };
     assert_eq!(verify(3).unwrap(), b"abc");
     assert!(verify(4).is_err());
+    fs::write(&path, b"abcd").unwrap();
+    assert!(verify(3).is_err());
     fs::write(&path, b"abd").unwrap();
     assert!(verify(3).is_err());
     assert!(find_model(dir.path()).is_none());
     assert!(load_model(&path, &stop).is_err());
     stop.store(true, Ordering::Release);
     assert_eq!(verify(3).unwrap_err(), STOPPED);
+}
+
+#[test]
+fn model_filename_and_size_must_identify_the_same_pinned_digest() {
+    let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    let small = &manifest["models"]["small"]["files"][0];
+    let size = small["size"].as_u64().unwrap();
+    let path = Path::new("ggml-small.bin");
+    assert_eq!(model_hash(&manifest, path, size), small["sha256"].as_str());
+    assert!(model_hash(&manifest, path, size + 1).is_none());
+    assert!(model_hash(&manifest, Path::new("ggml-medium.bin"), size).is_none());
+    assert!(model_hash(&manifest, Path::new("renamed.bin"), size).is_none());
 }
 
 fn synthetic_wav(path: &Path) {

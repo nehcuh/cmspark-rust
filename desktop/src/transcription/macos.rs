@@ -22,7 +22,11 @@ use ring::digest::{Context, SHA256};
 use serde_json::Value;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperState};
 
+#[path = "webm/mod.rs"]
+mod webm;
+
 const MANIFEST: &str = include_str!("../../../../companion/assets/whisper-models.manifest.json");
+const MODEL_IDS: [&str; 3] = ["medium", "small", "large-v3-turbo"];
 const RATE: usize = 16_000;
 const WINDOW: usize = RATE * 120;
 // Keep the existing meeting hard limit (meeting-caps.ts). Never silently truncate.
@@ -31,18 +35,19 @@ const TOO_LONG: &str = "会议录音超过 3 小时，请分段转写";
 const BAD_AUDIO: &str = "无法完整读取录音，请确认文件有可播放的音轨";
 const BAD_MODEL: &str = "请使用已安装的 Whisper small、medium 或 large-v3-turbo 原版 GGML 模型";
 const STOPPED: &str = "已取消转写";
+const BAD_TIME: &str = "无法校准本机转写时间，请检查原始音频";
+const TEXT_LIMIT: usize = 2 * 1024 * 1024;
+const LONG_TEXT: &str = "转写正文超过 2 MiB，请分段转写";
 type Result<T> = std::result::Result<T, String>;
 
 pub(super) fn find_model(root: &Path) -> Option<PathBuf> {
     let catalog: Value = serde_json::from_str(MANIFEST).ok()?;
-    ["medium", "small", "large-v3-turbo"]
-        .into_iter()
-        .find_map(|id| {
-            let weight = &catalog["models"][id]["files"][0];
-            let path = root.join(id).join(weight["name"].as_str()?);
-            let meta = path.symlink_metadata().ok()?;
-            (meta.is_file() && meta.len() == weight["size"].as_u64()?).then_some(path)
-        })
+    MODEL_IDS.into_iter().find_map(|id| {
+        let weight = &catalog["models"][id]["files"][0];
+        let path = root.join(id).join(weight["name"].as_str()?);
+        let meta = path.symlink_metadata().ok()?;
+        (meta.is_file() && meta.len() == weight["size"].as_u64()?).then_some(path)
+    })
 }
 
 fn check(stop: &AtomicBool) -> Result<()> {
@@ -68,10 +73,21 @@ fn verified_bytes(mut file: File, size: usize, hash: &str, stop: &AtomicBool) ->
         digest.update(&data[from..]);
     }
     check(stop)?;
-    if hex::encode(digest.finish()) != hash {
+    if file.metadata().map_err(|_| BAD_MODEL)?.len() != size as u64
+        || hex::encode(digest.finish()) != hash
+    {
         return Err("Whisper 模型校验失败，请检查权重文件是否完整".into());
     }
     Ok(data)
+}
+
+fn model_hash<'a>(manifest: &'a Value, path: &Path, size: u64) -> Option<&'a str> {
+    let name = path.file_name()?.to_str()?;
+    MODEL_IDS
+        .into_iter()
+        .map(|id| &manifest["models"][id]["files"][0])
+        .find(|f| f["name"].as_str() == Some(name) && f["size"].as_u64() == Some(size))
+        .and_then(|f| f["sha256"].as_str())
 }
 
 fn load_model(path: &Path, stop: &AtomicBool) -> Result<WhisperState> {
@@ -81,7 +97,7 @@ fn load_model(path: &Path, stop: &AtomicBool) -> Result<WhisperState> {
     }
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
         .open(path)
         .map_err(|_| BAD_MODEL)?;
     let meta = file.metadata().map_err(|_| BAD_MODEL)?;
@@ -89,14 +105,7 @@ fn load_model(path: &Path, stop: &AtomicBool) -> Result<WhisperState> {
         return Err(BAD_MODEL.into());
     }
     let manifest: Value = serde_json::from_str(MANIFEST).map_err(|_| BAD_MODEL)?;
-    let hash = manifest["models"]
-        .as_object()
-        .ok_or(BAD_MODEL)?
-        .values()
-        .map(|m| &m["files"][0])
-        .find(|f| f["size"].as_u64() == Some(meta.len()))
-        .and_then(|f| f["sha256"].as_str())
-        .ok_or(BAD_MODEL)?;
+    let hash = model_hash(&manifest, path, meta.len()).ok_or(BAD_MODEL)?;
     let verified = verified_bytes(file, meta.len() as usize, hash, stop)?;
     whisper_rs::install_logging_hooks();
     let model = WhisperContext::new_from_buffer_with_params(&verified, Default::default())
@@ -136,18 +145,61 @@ fn push_segment(
     if text.is_empty() || start >= frames {
         return Ok(());
     }
-    if end <= start {
-        return Err("无法校准本机转写时间，请检查原始音频".into());
+    let start_label = timestamp(base + start);
+    let end_label = timestamp(base + end);
+    if end <= start || start_label == end_label {
+        return Err(BAD_TIME.into());
     }
-    let line = format!(
-        "[{}–{}] {text}\n",
-        timestamp(base + start),
-        timestamp(base + end)
-    );
-    if transcript.len() + line.len() > 2 * 1024 * 1024 {
-        return Err("转写正文超过 2 MiB，请分段转写".into());
+    let line = format!("[{start_label}–{end_label}] {text}\n");
+    if transcript.len() + line.len() > TEXT_LIMIT {
+        return Err(LONG_TEXT.into());
     }
     transcript.push_str(&line);
+    Ok(())
+}
+
+// whisper.cpp can emit a trailing text fragment at exactly the preceding
+// segment's end, or a leading fragment at the next segment's start. Retain
+// those words under that same real interval. Never fabricate a timestamp,
+// bridge a gap, or attach a zero-length fragment across two decode windows.
+fn push_segments<'a>(
+    transcript: &mut String,
+    base: usize,
+    frames: usize,
+    segments: impl IntoIterator<Item = Result<(i64, i64, &'a str)>>,
+) -> Result<()> {
+    let mut pending: Option<(i64, i64, String)> = None;
+    for piece in segments {
+        let (start, end, words) = piece?;
+        let words = words.trim();
+        if words.is_empty() {
+            continue;
+        }
+        if start < 0 || end < start {
+            return Err(BAD_TIME.into());
+        }
+        if words.len() > TEXT_LIMIT {
+            return Err(LONG_TEXT.into());
+        }
+        if let Some((from, to, text)) = pending.as_mut()
+            && *to == start
+            && (*from == *to || start == end)
+        {
+            if text.len() + 1 + words.len() > TEXT_LIMIT {
+                return Err(LONG_TEXT.into());
+            }
+            text.push(' ');
+            text.push_str(words);
+            *to = end;
+            continue;
+        }
+        if let Some((from, to, text)) = pending.replace((start, end, words.into())) {
+            push_segment(transcript, base, frames, from, to, &text)?;
+        }
+    }
+    if let Some((from, to, text)) = pending {
+        push_segment(transcript, base, frames, from, to, &text)?;
+    }
     Ok(())
 }
 
@@ -196,17 +248,18 @@ fn recognize(
     let status = state.full(opts, input);
     check(stop)?;
     status.map_err(|_| "本机转写失败，原始录音仍已保留")?;
-    for segment in state.as_iter() {
-        push_segment(
-            transcript,
-            start,
-            samples.len(),
-            segment.start_timestamp(),
-            segment.end_timestamp(),
-            segment.to_str().map_err(|_| "转写文字编码异常")?,
-        )?;
-    }
-    Ok(())
+    push_segments(
+        transcript,
+        start,
+        samples.len(),
+        state.as_iter().map(|segment| {
+            Ok((
+                segment.start_timestamp(),
+                segment.end_timestamp(),
+                segment.to_str().map_err(|_| "转写文字编码异常")?,
+            ))
+        }),
+    )
 }
 
 // Limit model input to about two minutes and favor the quietest 50 ms in
@@ -297,6 +350,9 @@ pub(crate) fn decode(
         .and_then(|x| x.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    if ext == "webm" {
+        return webm::decode(media, stop, emit);
+    }
     if !matches!(ext.as_str(), "wav" | "mp4" | "m4a") {
         return Err(BAD_AUDIO.into());
     }

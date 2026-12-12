@@ -16,6 +16,21 @@ use tempfile::TempDir;
 const TRANSCRIPT: &str =
     "[00:00:00.000–00:00:01.200] 周一检查\n[00:00:01.200–00:00:02.300] 周五交付\n";
 
+#[cfg(target_os = "macos")]
+#[test]
+fn reject_unfinished_webm_before_import_renames_the_file() {
+    use std::os::unix::ffi::OsStrExt;
+    for name in ["partial.webm", "meeting.PARTIAL.WEBM", "PARTIAL.WebM"] {
+        assert!(Request::Import(name.into()).spec().is_err());
+    }
+    let unreadable = std::ffi::OsStr::from_bytes(b"\xff.partial.webm");
+    assert!(Request::Import(unreadable.into()).spec().is_err());
+    assert_eq!(
+        Request::Import("complete.webm".into()).spec().unwrap().2,
+        "webm"
+    );
+}
+
 struct Fixture {
     runtime: Runtime,
     db: Store,
@@ -129,7 +144,8 @@ impl Fixture {
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {delta}\n\ndata: [DONE]\n\n").unwrap();
             sent.send(()).unwrap();
         });
-        self.start(Request::Minutes(parent, model(endpoint)));
+        let reviewed = MinutesSource::read(&self.path(&self.db.job(parent).unwrap())).unwrap();
+        self.start(Request::Minutes(parent, model(endpoint), reviewed));
         let item = self.finish();
         assert_eq!(item.parent, Some(parent));
         received
@@ -250,7 +266,8 @@ fn cancelling_a_waiting_minutes_worker_disconnects_without_partial_output() {
         // No response. The client must stop without waiting for server EOF.
         assert_eq!(socket.read(&mut [0u8]).unwrap(), 0);
     });
-    let id = f.start(Request::Minutes(transcript.id, model(endpoint)));
+    let approved = MinutesSource::read(&f.path(&transcript)).unwrap();
+    let id = f.start(Request::Minutes(transcript.id, model(endpoint), approved));
     ready.recv_timeout(Duration::from_secs(3)).unwrap();
     f.runtime.stop(id);
     assert!(f.runtime.running()[0].stopping());
@@ -265,16 +282,27 @@ fn cancelling_a_waiting_minutes_worker_disconnects_without_partial_output() {
 #[test]
 #[ignore = "Requires an explicit synthetic speech WAV and a catalogued local GGML weight"]
 fn synthetic_speech_import_to_whisper_and_cited_minutes() {
+    speech_pipeline("CMSPARK_SYNTHETIC_WAV", "wav");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "Requires a synthetic WebM+Opus fixture and catalogued local GGML weight"]
+fn synthetic_webm_import_to_whisper_and_cited_minutes() {
+    speech_pipeline("CMSPARK_SYNTHETIC_WEBM", "webm");
+}
+
+#[cfg(target_os = "macos")]
+fn speech_pipeline(key: &str, ext: &str) {
     let mut f = Fixture::new();
-    let speech =
-        PathBuf::from(std::env::var_os("CMSPARK_SYNTHETIC_WAV").expect("synthetic .wav fixture"));
+    let speech = PathBuf::from(std::env::var_os(key).expect("synthetic speech fixture"));
     let model =
         PathBuf::from(std::env::var_os("CMSPARK_TEST_WHISPER_GGML").expect("catalogued weight"));
     assert!(
         speech.is_absolute()
             && speech
                 .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
     );
     f.start(Request::Import(speech));
     let media = f.finish();
@@ -589,4 +617,55 @@ fn worker_diagnostics_are_not_journaled() {
         };
         assert_eq!(shown, sensitive);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn changed_transcript_never_starts_the_model_request() {
+    let mut f = Fixture::new();
+    let transcript = f.transcript();
+    let file = f.path(&transcript);
+    let approved = MinutesSource::read(&file).unwrap();
+    fs::write(&file, TRANSCRIPT.replace("检查", "核对")).unwrap();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let base = format!("http://{}/v1", server.local_addr().unwrap());
+    f.start(Request::Minutes(transcript.id, model(base), approved));
+    assert_eq!(f.finish().state, "error");
+    assert!(f.runtime.media_status.contains("已变化"));
+    assert_eq!(
+        server.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn private_publication_rejects_an_open_directory_or_parent_replacement() {
+    use crate::store::migrate::publish_private;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap().join("Meetings");
+    let stale = tmp.path().join("stale");
+    fs::create_dir(&dir).unwrap();
+    let out = dir.join(format!("{}.txt", uuid::Uuid::new_v4()));
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let stop = AtomicBool::new(false);
+    assert!(write_text(&out, "原文", &stop).is_err());
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let result = publish_private(
+        &out,
+        &stop,
+        |f| {
+            f.write_all(b"text").unwrap();
+            Ok(())
+        },
+        |_| {
+            fs::rename(&dir, &stale).unwrap();
+            fs::create_dir(&dir).unwrap();
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&stale).unwrap().count(), 0);
 }

@@ -5,6 +5,7 @@ use crate::library::directory::Root;
 use ring::digest::{Context, SHA256, digest};
 use serde::Serialize;
 use stage::Output;
+pub(crate) use stage::publish_private;
 use std::{
     collections::HashMap,
     fs::{self, File},
