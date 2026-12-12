@@ -21,6 +21,7 @@ pub use worker::run_worker_if_requested;
 const CLOSED: &str = "临时浏览器已关闭，请重新打开。";
 const INVALID: &str = "请填写完整的 HTTP 或 HTTPS 网页地址，不能包含账号或密码。";
 const OTHER_ORIGIN: &str = "已跳转到其他网站，暂不读取。请核对并手动打开目标网址。";
+const HIDDEN: &str = "临时 Chrome 页面不可见，请恢复该窗口并重新读取。";
 const STALE: &str = "页面内容或选项已变化，请重新读取后再操作。";
 const TIMEOUT: &str = "浏览器响应超时，请核对操作结果。";
 const CANCELLED: &str = "已停止浏览器任务。";
@@ -83,6 +84,8 @@ impl<'a> Deadline<'a> {
 
 struct Selection {
     object: String,
+    frame: String,
+    loader: String,
     expires: Instant,
     // IDs and their capabilities never come from the page.
     elements: Vec<Element>,
@@ -197,6 +200,7 @@ impl Browser {
     pub fn execute(&mut self, action: Action, cancel: &AtomicBool) -> Result<Snapshot, String> {
         let d = Deadline::new(cancel);
         let selection = self.selection.take();
+        self.pipe.navigation = pipe::Navigation::default();
         d.check()?;
         match action {
             Action::Navigate(raw) => self.navigate(address(&raw)?, &d),
@@ -216,9 +220,13 @@ impl Browser {
                     return Err(OTHER_ORIGIN.into());
                 }
                 let id = entry["id"].as_i64().ok_or(STALE)?;
+                let tree = self.call("Page.getFrameTree", json!({}), &d)?;
+                self.pipe
+                    .navigation
+                    .watch(field(&tree["frameTree"]["frame"], "id")?);
                 self.call("Page.navigateToHistoryEntry", json!({"entryId":id}), &d)?;
                 self.scope = scope;
-                self.after_action(&d)
+                self.after_action(Some(id), &d)
             }
             Action::Click(id) => self.act(selection, id, None, &d),
             Action::Fill(id, value) => self.act(selection, id, Some(value), &d),
@@ -237,11 +245,25 @@ impl Browser {
         self.snapshot(result["loaderId"].as_str(), d)
     }
 
-    fn after_action(&mut self, d: &Deadline<'_>) -> Result<Snapshot, String> {
-        // Let the main frame commit a synchronous navigation if one started.
-        // Delayed page work is never a reason to retry an action.
-        for _ in 0..25 {
-            d.pause()?
+    fn after_action(&mut self, history: Option<i64>, d: &Deadline<'_>) -> Result<Snapshot, String> {
+        // A plain DOM edit need not navigate at all. Give its immediate page
+        // handlers a short observation window. Once Chrome reports a scheduled
+        // or in-flight navigation, snapshot waits for the actual loader.
+        let settle = Instant::now() + Duration::from_millis(125);
+        if let Some(id) = history {
+            loop {
+                let nav = self.call("Page.getNavigationHistory", json!({}), d)?;
+                let index = nav["currentIndex"].as_u64().ok_or(STALE)? as usize;
+                if nav["entries"][index]["id"] == id {
+                    break;
+                }
+                d.pause()?;
+            }
+        } else {
+            while !self.pipe.navigation.changed() && Instant::now() < settle {
+                d.pause()?;
+                self.call("Page.getFrameTree", json!({}), d)?;
+            }
         }
         self.snapshot(None, d)
             .map_err(|e| format!("操作已发出，请核对结果。{e}"))
@@ -268,6 +290,16 @@ impl Browser {
         {
             return Err("填写内容过长或含有非法字符。".into());
         }
+        self.pipe.navigation.watch(&selection.frame);
+        let tree = self.call("Page.getFrameTree", json!({}), d)?;
+        let current = &tree["frameTree"]["frame"];
+        if self.pipe.navigation.changed()
+            || current["id"] != selection.frame
+            || current["loaderId"] != selection.loader
+            || Instant::now() >= selection.expires
+        {
+            return Err(STALE.into());
+        }
         let result = self
             .invoke(
                 &selection.object,
@@ -275,10 +307,13 @@ impl Browser {
                 d,
             )
             .map_err(|_| "操作未确认，请核对网页后再试。")?;
+        if result == "hidden" {
+            return Err(HIDDEN.into());
+        }
         if result != true {
             return Err(STALE.into());
         }
-        self.after_action(d)
+        self.after_action(None, d)
     }
 
     fn invoke(
@@ -299,14 +334,11 @@ impl Browser {
 
     fn snapshot(&mut self, loader: Option<&str>, d: &Deadline<'_>) -> Result<Snapshot, String> {
         loop {
-            self.call(
-                "Runtime.releaseObjectGroup",
-                json!({"objectGroup":self.world}),
-                d,
-            )?;
             let tree = self.call("Page.getFrameTree", json!({}), d)?;
             let frame = &tree["frameTree"]["frame"];
-            if loader.is_some_and(|id| frame["loaderId"] != id) {
+            if loader.is_some_and(|id| frame["loaderId"] != id)
+                || self.pipe.navigation.waiting(frame)
+            {
                 d.pause()?;
                 continue;
             }
@@ -316,6 +348,11 @@ impl Browser {
             {
                 return Err(OTHER_ORIGIN.into());
             }
+            self.call(
+                "Runtime.releaseObjectGroup",
+                json!({"objectGroup":self.world}),
+                d,
+            )?;
             let world = self.call(
                 "Page.createIsolatedWorld",
                 json!({
@@ -332,12 +369,22 @@ impl Browser {
                 }),
                 d,
             )?;
+            if reply["result"]["value"] == "hidden" {
+                return Err(HIDDEN.into());
+            }
             if reply["result"]["value"] == "loading" {
                 d.pause()?;
                 continue;
             }
             let object = field(&reply["result"], "objectId")?;
             let data = self.invoke(object, json!([]), d)?;
+            if data == "hidden" {
+                return Err(HIDDEN.into());
+            }
+            if self.pipe.navigation.waiting(frame) {
+                d.pause()?;
+                continue;
+            }
             if data["url"] != display_address(&url) {
                 return Err(STALE.into());
             }
@@ -345,6 +392,8 @@ impl Browser {
             d.check()?;
             self.selection = Some(Selection {
                 object: object.into(),
+                frame: field(frame, "id")?.to_owned(),
+                loader: field(frame, "loaderId")?.to_owned(),
                 expires: Instant::now() + TTL,
                 elements: page.elements.clone(),
             });

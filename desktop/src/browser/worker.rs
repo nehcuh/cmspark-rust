@@ -130,6 +130,9 @@ fn run() -> io::Result<()> {
             "--disable-component-update",
             "--disable-extensions",
             "--disable-sync",
+            // Keep the disposable profile away from the user's Chrome Safe
+            // Storage key. This must apply to visible windows as well.
+            "--use-mock-keychain",
             "--disable-notifications",
             "--no-startup-window",
         ])
@@ -142,7 +145,6 @@ fn run() -> io::Result<()> {
     #[cfg(test)]
     command.args([
         "--headless=new",
-        "--use-mock-keychain",
         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
     ]);
     connect(&mut command, input, output);

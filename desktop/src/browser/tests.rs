@@ -92,6 +92,7 @@ impl Drop for Site {
 }
 
 fn serve(mut stream: TcpStream, stop: &AtomicBool) {
+    stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
@@ -101,12 +102,56 @@ fn serve(mut stream: TcpStream, stop: &AtomicBool) {
     };
     let request = String::from_utf8_lossy(&input[..n]);
     let path = request.split_whitespace().nth(1).unwrap_or("/");
+    let dynamic;
     let body = match path {
+        "/crowded" | "/duplicate-tail" => {
+            let mut html = String::from(
+                "<title>列表</title><style>button{width:46px;height:20px;padding:0}</style>",
+            );
+            for index in 0..72 {
+                let label = if path == "/duplicate-tail" && index == 70 {
+                    0
+                } else {
+                    index
+                };
+                html.push_str(&format!(r#"<button aria-label="项目{label}" onclick="document.title='选中{index}'">{index}</button>"#));
+            }
+            html.push_str(&"<span></span>".repeat(5100));
+            dynamic = html;
+            &dynamic
+        }
+        "/too-many" => {
+            dynamic = format!(
+                "<button>首项</button>{}",
+                "<button hidden></button>".repeat(5000)
+            );
+            &dynamic
+        }
+        "/hash" => {
+            r#"<title>同页</title>
+            <a href='#fragment'>锚点</a>
+            <script>onhashchange=()=>document.title=location.hash?'已到达':'同页'</script>"#
+        }
+        "/pending" => {
+            r#"<title>初始</title>
+            <button onclick="setTimeout(()=>location.assign('/slow'),90)">打开慢页</button>
+            <button onclick="location.assign('/slow')">立即跳转</button>
+            <button onclick="document.head.appendChild(Object.assign(document.createElement('meta'),{httpEquiv:'refresh',content:'1;url=/slow'}))">计划跳转</button>"#
+        }
+        "/slow" => {
+            thread::sleep(Duration::from_millis(900));
+            "<title>已跳转</title><p>新页面</p>"
+        }
         "/next" => {
             // Deliberately slower than one UI refresh. Reading the old page
             // before navigation commits would incorrectly report success.
             thread::sleep(Duration::from_millis(425));
             "<title>终点</title><p>Reached the next page</p>"
+        }
+        path if path.starts_with("/redirector/") => {
+            let port = path["/redirector/".len()..].parse::<u16>().unwrap();
+            dynamic = format!("<title>中转</title><a href='/redirect/{port}'>中转</a>");
+            &dynamic
         }
         path if path.starts_with("/redirect/") => {
             let port = path["/redirect/".len()..].parse::<u16>().unwrap();
@@ -144,6 +189,7 @@ fn serve(mut stream: TcpStream, stop: &AtomicBool) {
             <div contenteditable>PRIVATE_EDITOR</div>
             <button hidden>不应可见</button>
             <button disabled>不可用</button>
+            <div style="position:relative;display:inline-block"><button>被遮挡</button><span style="position:absolute;inset:0"></span></div>
             <button>重名</button><button>重名</button>
             <a href="file:///tmp/test">本地文件</a>
             <a href="https://other.invalid">跨域</a>
@@ -197,6 +243,13 @@ fn chrome_pipe_loopback() {
         ["填写说明", "确认", "下一页", "其他文字"]
     );
     let stale = find(&page, "确认");
+    browser.selection.as_mut().unwrap().loader = "old-loader".into();
+    assert_eq!(
+        browser.execute(Action::Click(stale), &cancel).unwrap_err(),
+        STALE
+    );
+    let page = browser.execute(Action::Read, &cancel).unwrap();
+    assert!(!page.text.contains("收到"));
     let field_id = find(&page, "填写说明");
     assert_eq!(
         browser
@@ -268,6 +321,19 @@ fn chrome_pipe_loopback() {
     );
     let other = Site::start();
     let port = address(&other.base).unwrap().port().unwrap();
+    let intermediate = browser
+        .execute(
+            Action::Navigate(format!("{}/redirector/{port}", site.base)),
+            &cancel,
+        )
+        .unwrap();
+    let redirected = browser.execute(Action::Click(find(&intermediate, "中转")), &cancel);
+    assert!(redirected.unwrap_err().contains(OTHER_ORIGIN));
+    assert!(browser.selection.is_none());
+    assert_eq!(
+        browser.execute(Action::Read, &cancel).unwrap_err(),
+        OTHER_ORIGIN
+    );
     let redirect = format!("{}/redirect/{port}", site.base);
     assert_eq!(
         browser
@@ -288,6 +354,106 @@ fn chrome_pipe_loopback() {
     drop(browser);
     assert_clean(pid, &profile);
     eprintln!("normal drop {:?}", start.elapsed());
+}
+
+#[test]
+#[ignore = "requires Google Chrome on macOS, only uses isolated synthetic loopback pages"]
+fn chrome_pipe_control_limit_and_tail_ambiguity() {
+    let site = Site::start();
+    let cancel = AtomicBool::new(false);
+    let (mut browser, page) = Browser::open(&format!("{}/crowded", site.base), &cancel).unwrap();
+    assert!(page.truncated);
+    assert_eq!(page.elements.len(), 64);
+    assert!(!page.elements.iter().any(|e| e.label == "项目64"));
+    let page = browser
+        .execute(Action::Click(find(&page, "项目63")), &cancel)
+        .unwrap();
+    assert_eq!(page.title, "选中63");
+    let page = browser
+        .execute(
+            Action::Navigate(format!("{}/duplicate-tail", site.base)),
+            &cancel,
+        )
+        .unwrap();
+    assert!(page.truncated);
+    assert!(!page.elements.iter().any(|e| e.label == "项目0"));
+    let page = browser
+        .execute(Action::Click(find(&page, "项目5")), &cancel)
+        .unwrap();
+    assert_eq!(page.title, "选中5");
+    let incomplete = browser
+        .execute(Action::Navigate(format!("{}/too-many", site.base)), &cancel)
+        .unwrap();
+    assert!(incomplete.truncated && incomplete.elements.is_empty());
+}
+
+#[test]
+#[ignore = "requires Google Chrome on macOS, only uses isolated synthetic loopback pages"]
+fn chrome_pipe_same_document_navigation_and_back() {
+    let site = Site::start();
+    let cancel = AtomicBool::new(false);
+    let (mut browser, page) = Browser::open(&format!("{}/hash", site.base), &cancel).unwrap();
+    let next = browser
+        .execute(Action::Click(find(&page, "锚点")), &cancel)
+        .unwrap();
+    assert_eq!(next.title, "已到达");
+    let back = browser.execute(Action::Back, &cancel).unwrap();
+    assert_eq!(back.title, page.title);
+}
+
+#[test]
+#[ignore = "requires Google Chrome on macOS, only uses isolated synthetic loopback pages"]
+fn chrome_pipe_slow_commit_never_exposes_the_old_selection() {
+    let site = Site::start();
+    let cancel = AtomicBool::new(false);
+    let (mut browser, page) = Browser::open(&format!("{}/pending", site.base), &cancel).unwrap();
+    for label in ["打开慢页", "立即跳转", "计划跳转"] {
+        let start = Instant::now();
+        let current = browser.execute(Action::Read, &cancel).unwrap();
+        let next = browser
+            .execute(Action::Click(find(&current, label)), &cancel)
+            .unwrap();
+        eprintln!("slow page {:?}", start.elapsed());
+        assert_eq!(next.title, "已跳转");
+        assert!(next.elements.is_empty());
+        // A short meta refresh replaces the previous history entry.
+        if label != "计划跳转" {
+            let back = browser.execute(Action::Back, &cancel).unwrap();
+            assert_eq!(back.title, page.title);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Google Chrome on macOS, only uses isolated synthetic loopback pages"]
+fn chrome_pipe_minimized_window_refuses_reads_and_actions() {
+    let site = Site::start();
+    let cancel = AtomicBool::new(false);
+    let (mut browser, page) = Browser::open(&site.base, &cancel).unwrap();
+    let d = Deadline::new(&cancel);
+    let win = browser
+        .call("Browser.getWindowForTarget", json!({}), &d)
+        .unwrap();
+    let resize = |browser: &mut Browser, state: &str| {
+        browser
+            .pipe
+            .request(
+                None,
+                "Browser.setWindowBounds",
+                json!({"windowId":win["windowId"],"bounds":{"windowState":state}}),
+                &d,
+            )
+            .unwrap();
+        thread::sleep(Duration::from_millis(100));
+    };
+    resize(&mut browser, "minimized");
+    let click = browser.execute(Action::Click(find(&page, "确认")), &cancel);
+    let read = browser.execute(Action::Read, &cancel);
+    resize(&mut browser, "normal");
+    let visible = browser.execute(Action::Read, &cancel).unwrap();
+    assert!(!visible.text.contains("收到"));
+    assert!(click.unwrap_err().contains("可见"));
+    assert!(read.unwrap_err().contains("可见"));
 }
 
 #[test]

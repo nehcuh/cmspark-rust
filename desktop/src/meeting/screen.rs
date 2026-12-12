@@ -1,6 +1,6 @@
 //! ScreenCaptureKit owns source selection, encoding and audio/video synchronization.
 //! Only the user's explicit selection can become a stream. Never enumerate displays.
-use super::{CANCELLED, LIMIT, MAX_CAPTURE, POLL, SAVE_ERROR, STARTUP};
+use super::{CANCELLED, POLL, SAVE_ERROR, STARTUP};
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::{
@@ -19,8 +19,8 @@ use objc2_screen_capture_kit::{
     SCStreamConfiguration, SCStreamDelegate,
 };
 use std::{
-    fs::{OpenOptions, Permissions},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    fs::OpenOptions,
+    os::unix::fs::OpenOptionsExt,
     path::Path,
     sync::{
         Arc,
@@ -46,6 +46,7 @@ enum Event {
     FileStarted,
     StreamStopped,
     FileFinished,
+    FileFailed,
     Failed(&'static str),
 }
 
@@ -100,7 +101,7 @@ define_class!(
 
         #[unsafe(method(recordingOutput:didFailWithError:))]
         fn failed(&self, _: &SCRecordingOutput, _: &NSError) {
-            self.emit(Event::Failed(SAVE_ERROR));
+            self.emit(Event::FileFailed);
         }
     }
 );
@@ -176,7 +177,7 @@ fn dimensions(width: f64, height: f64, density: f64) -> Result<(usize, usize), S
 struct Recording {
     stream: Retained<SCStream>,
     _output: Retained<SCRecordingOutput>,
-    stop_requested: bool,
+    stop_confirmed: bool,
 }
 
 impl Recording {
@@ -237,13 +238,12 @@ impl Recording {
             Ok(Self {
                 stream,
                 _output: output,
-                stop_requested: false,
+                stop_confirmed: false,
             })
         }
     }
 
-    fn stop(&mut self, tx: Sender<Event>) {
-        self.stop_requested = true;
+    fn stop(&self, tx: Sender<Event>) {
         let completion = RcBlock::new(move |error: *mut NSError| {
             let _ = tx.send(if error.is_null() {
                 Event::StreamStopped
@@ -261,7 +261,9 @@ impl Recording {
 
 impl Drop for Recording {
     fn drop(&mut self) {
-        if !self.stop_requested {
+        // Stop can race a late start on cancellation. If no successful stop
+        // callback arrived, make one last stop request before releasing SCK.
+        if !self.stop_confirmed {
             unsafe { self.stream.stopCaptureWithCompletionHandler(None) }
         }
     }
@@ -291,25 +293,90 @@ fn selection(rx: &Receiver<Event>, stop: &AtomicBool) -> Result<Selection, Strin
     Err("选择窗口或屏幕超时，请重新开始。".into())
 }
 
-// Stream and output receipts are independent and can arrive in either order.
-// A file closing before the user requested stop is an interruption.
-fn wait_receipts(rx: &Receiver<Event>, starting: bool, timeout: Duration) -> Result<(), String> {
-    let time = Instant::now();
-    let (mut stream, mut file) = (false, false);
-    while time.elapsed() < timeout {
-        match (starting, receive(rx)?) {
-            (true, Some(Event::StreamStarted)) | (false, Some(Event::StreamStopped)) => {
-                stream = true
+// The stream and file delegates finish independently. Keep receipts received
+// before stopCapture, including a spontaneous file close, and continue waiting
+// for the other receipt even after a failed stop callback.
+#[derive(Default)]
+struct Receipts {
+    stream_started: bool,
+    file_started: bool,
+    stream_closed: bool,
+    stop_confirmed: bool,
+    file_closed: bool,
+    failure: Option<&'static str>,
+}
+
+impl Receipts {
+    fn accept(&mut self, event: Event, closing: bool) {
+        match event {
+            Event::StreamStarted if !self.stream_started => self.stream_started = true,
+            Event::FileStarted if !self.file_started => self.file_started = true,
+            Event::StreamStopped => {
+                self.stream_closed = true;
+                self.stop_confirmed = true;
             }
-            (true, Some(Event::FileStarted)) | (false, Some(Event::FileFinished)) => file = true,
-            (_, Some(_)) => return Err(INTERRUPTED.into()),
-            (_, None) => continue,
+            Event::FileFinished => self.file_closed = true,
+            Event::FileFailed => {
+                self.file_closed = true;
+                self.failure.get_or_insert(SAVE_ERROR);
+            }
+            Event::Failed(error) => {
+                self.stream_closed = true;
+                self.failure.get_or_insert(error);
+            }
+            _ => {
+                self.failure.get_or_insert(INTERRUPTED);
+            }
         }
-        if stream && file {
-            return Ok(());
+        if !closing && (self.stream_closed || self.file_closed) {
+            self.failure.get_or_insert(INTERRUPTED);
         }
     }
-    Err(if starting { START_ERROR } else { SAVE_ERROR }.into())
+
+    fn poll(&mut self, rx: &Receiver<Event>, closing: bool) -> Result<(), String> {
+        match rx.recv_timeout(POLL) {
+            Ok(event) => self.accept(event, closing),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err(INTERRUPTED.into()),
+        }
+        Ok(())
+    }
+
+    fn start(
+        &mut self,
+        rx: &Receiver<Event>,
+        stop: &AtomicBool,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let clock = Instant::now();
+        while !self.stream_started || !self.file_started {
+            if stop.load(Ordering::Acquire) {
+                return Err(CANCELLED.into());
+            }
+            if clock.elapsed() >= timeout {
+                return Err(START_ERROR.into());
+            }
+            self.poll(rx, false)?;
+            if let Some(error) = self.failure {
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, rx: &Receiver<Event>, timeout: Duration) -> Result<(), String> {
+        let clock = Instant::now();
+        while !self.stream_closed || !self.file_closed {
+            if clock.elapsed() >= timeout {
+                return Err(SAVE_ERROR.into());
+            }
+            self.poll(rx, true)?;
+        }
+        match self.failure {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
+        }
+    }
 }
 
 // Track metadata alone is insufficient, e.g. when finalization was interrupted.
@@ -348,16 +415,14 @@ fn has_sample(track: &AVAssetTrack) -> bool {
 fn verify(path: &Path) -> Result<(), String> {
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|_| SAVE_ERROR)?;
+    super::seal(&file, path)?;
     let meta = file.metadata().map_err(|_| SAVE_ERROR)?;
     if !meta.is_file() || meta.len() == 0 {
         return Err(VIDEO_ERROR.into());
     }
-    file.set_permissions(Permissions::from_mode(0o600))
-        .map_err(|_| SAVE_ERROR)?;
-    file.sync_all().map_err(|_| SAVE_ERROR)?;
     // SAFETY: URL is a local finalized recording. The array is only read
     // inside AVFoundation's callback; no object is borrowed across queues.
     let asset = super::local_asset(path).ok_or(VIDEO_ERROR)?;
@@ -383,6 +448,23 @@ fn verify(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn finalize(
+    path: &Path,
+    result: Result<(), String>,
+    closed: Result<(), String>,
+) -> Result<(), String> {
+    let outcome = result.and(closed);
+    if matches!(path.symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
+        return outcome.and(Err(SAVE_ERROR.into()));
+    }
+    // Never bypass permission repair, fsync or media probing on interruption.
+    match (outcome, verify(path)) {
+        (Err(reason), Ok(())) => Err(super::partial(&reason)),
+        (Err(reason), Err(error)) if reason != error => Err(format!("{reason}{error}")),
+        (_, check) => check,
+    }
+}
+
 pub(super) fn capture(
     path: &Path,
     mic: bool,
@@ -390,44 +472,141 @@ pub(super) fn capture(
     ready: impl FnOnce(),
 ) -> Result<(), String> {
     let url = NSURL::from_file_path(path).ok_or(SAVE_ERROR)?;
-    let (tx, rx) = mpsc::channel();
-    let observer = Observer::new(tx.clone());
-    let _picker = Picker::present(observer.clone());
-    let selected = selection(&rx, stop)?;
+    // Picker cancellation/update callbacks must not leak into the recorder.
+    // Drop the registration as soon as we own the retained content filter.
+    let selected = {
+        let (tx, rx) = mpsc::channel();
+        let _picker = Picker::present(Observer::new(tx));
+        selection(&rx, stop)?
+    };
     if stop.load(Ordering::Acquire) {
         return Err(CANCELLED.into());
     }
     // The target may have changed while the picker was visible.
     super::validate_target(super::Source::Screen, path)?;
+    let (tx, rx) = mpsc::channel();
+    let observer = Observer::new(tx.clone());
     let mut recording = Recording::start(selected, mic, &url, &observer)?;
+    let mut receipts = Receipts::default();
     let result = (|| {
-        wait_receipts(&rx, true, STARTUP)?;
+        receipts.start(&rx, stop, STARTUP)?;
         if stop.load(Ordering::Acquire) {
             return Err(CANCELLED.to_owned());
         }
         ready();
         let time = Instant::now();
-        while !stop.load(Ordering::Acquire) {
-            if time.elapsed() >= MAX_CAPTURE {
-                return Err(LIMIT.to_owned());
+        loop {
+            if super::user_stop(time.elapsed(), stop)? {
+                return Ok(());
             }
-            if receive(&rx)?.is_some() {
-                return Err(INTERRUPTED.to_owned());
+            receipts.poll(&rx, false)?;
+            if let Some(reason) = receipts.failure {
+                return Err(reason.into());
             }
         }
-        Ok(())
     })();
     recording.stop(tx);
-    let closed = wait_receipts(&rx, false, FINISH_TIMEOUT);
-    result?;
-    closed?;
-    verify(path)
+    let closed = receipts.finish(&rx, FINISH_TIMEOUT);
+    recording.stop_confirmed = receipts.stop_confirmed;
+    drop(recording);
+    finalize(path, result, closed)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::LIMIT;
     use super::*;
     use std::fs;
+
+    #[test]
+    fn early_terminal_receipts_are_not_lost_or_mistaken_for_success() {
+        use Event::*;
+        for (early, late) in [
+            (FileFinished, StreamStopped),
+            (Failed(INTERRUPTED), FileFinished),
+            (FileFailed, StreamStopped),
+        ] {
+            let mut state = Receipts::default();
+            state.accept(early, false);
+            let (tx, rx) = mpsc::channel();
+            tx.send(late).unwrap();
+            assert!(state.finish(&rx, Duration::from_secs(1)).is_err());
+            assert!(state.file_closed && state.stream_closed);
+            assert!(rx.try_recv().is_err());
+        }
+        let (tx, rx) = mpsc::channel();
+        tx.send(Failed(INTERRUPTED)).unwrap();
+        tx.send(FileFinished).unwrap();
+        let mut state = Receipts::default();
+        assert!(state.finish(&rx, Duration::from_secs(1)).is_err());
+        assert!(state.file_closed && !state.stop_confirmed);
+        assert_eq!(
+            Receipts::default()
+                .start(&rx, &AtomicBool::new(true), STARTUP)
+                .unwrap_err(),
+            CANCELLED
+        );
+    }
+
+    #[test]
+    fn early_errors_also_secure_files_but_cannot_claim_unreadable_media_is_playable() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.mp4");
+        fs::write(&path, b"incomplete").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let err = finalize(&path, Err(LIMIT.into()), Err(INTERRUPTED.into())).unwrap_err();
+        assert!(err.contains(LIMIT) && err.contains(VIDEO_ERROR));
+        assert!(!err.contains("已保留"));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let unrelated = dir.path().join("different");
+        fs::write(&unrelated, b"do not touch").unwrap();
+        fs::set_permissions(&unrelated, fs::Permissions::from_mode(0o644)).unwrap();
+        let linked = dir.path().join("alias.mp4");
+        symlink(&unrelated, &linked).unwrap();
+        assert!(verify(&linked).is_err());
+        let other = dir.path().join("hard.mp4");
+        fs::hard_link(&unrelated, &other).unwrap();
+        assert!(verify(&other).is_err());
+        assert_eq!(
+            fs::metadata(&unrelated).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
+    #[test]
+    #[ignore = "Set CMSPARK_SYNTHETIC_MP4 to a generated video with two synthetic audio tracks"]
+    fn avfoundation_can_reopen_synthetic_recordings_after_limits_and_interruption() {
+        use std::os::unix::fs::PermissionsExt;
+        let source = std::env::var_os("CMSPARK_SYNTHETIC_MP4").unwrap();
+        let bytes = fs::read(source).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("playable.mp4");
+        for (result, closed, cause) in [
+            (Ok(()), Ok(()), None),
+            (Err(LIMIT.into()), Ok(()), Some(LIMIT)),
+            (Err(INTERRUPTED.into()), Ok(()), Some(INTERRUPTED)),
+            (Ok(()), Err(SAVE_ERROR.into()), Some(SAVE_ERROR)),
+        ] {
+            fs::write(&path, &bytes).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            let result = finalize(&path, result, closed);
+            if let Some(reason) = cause {
+                assert_eq!(result.unwrap_err(), super::super::partial(reason));
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            verify(&path).unwrap();
+        }
+    }
 
     #[test]
     fn retina_and_portrait_stay_even_and_within_encoding_limits() {
@@ -450,7 +629,12 @@ mod tests {
             observer.emit(event);
         }
         drop(observer);
-        wait_receipts(&rx, starting, Duration::from_secs(1))
+        let mut receipts = Receipts::default();
+        if starting {
+            receipts.start(&rx, &AtomicBool::new(false), Duration::from_secs(1))
+        } else {
+            receipts.finish(&rx, Duration::from_secs(1))
+        }
     }
 
     #[test]

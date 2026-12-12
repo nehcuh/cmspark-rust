@@ -10,7 +10,7 @@ function(scope) {
   const allowed = () => self === top && document === doc && location.href === url &&
     location.origin === scope && !parsed.username && !parsed.password && !doc.hidden &&
     ["text/html", "application/xhtml+xml"].includes(doc.contentType);
-  if (!allowed()) return false;
+  if (!allowed()) return doc.hidden ? "hidden" : false;
   if (doc.readyState === "loading" || !doc.body) return "loading";
 
   const attr = (e,k) => Element.prototype.getAttribute.call(e,k) || "";
@@ -76,18 +76,21 @@ function(scope) {
   };
   const gather = () => {
     const raw = [], counts = new Map();
-    const walk = doc.createTreeWalker(doc.body, NodeFilter.SHOW_ELEMENT);
-    let visits = 0, overflow = false;
-    for (let e = walk.nextNode(); e; e = walk.nextNode()) {
-      if (++visits > 5000) { overflow = true; break }
+    // Decorative nodes should not exhaust the control budget. Never offer
+    // a label if the scan cannot establish uniqueness across all candidates.
+    const controls = doc.body.querySelectorAll("button,a[href],input,textarea");
+    if (controls.length > 5000) return {rows:[], overflow:true, total:null};
+    let total = 0;
+    for (const e of controls) {
       const item = describe(e);
       if (!item) continue;
-      if (raw.length === 64) { overflow = true; break }
-      raw.push(item);
-      counts.set(item.label,(counts.get(item.label)||0)+1);
+      total++;
+      if (raw.length < 64) raw.push(item);
+      // A duplicate beyond the display cap invalidates the earlier row too.
+      if (total <= 64 || counts.has(item.label))
+        counts.set(item.label,(counts.get(item.label)||0)+1);
     }
-    const rows = overflow ? [] : raw.filter(r=>counts.get(r.label)===1);
-    return {rows,overflow};
+    return {rows:raw.filter(r=>counts.get(r.label)===1),overflow:total>64,total};
   };
   const first = gather();
   const read = () => {
@@ -106,12 +109,12 @@ function(scope) {
       elements:first.rows.map(({label,editable})=>({label,editable}))};
   };
   return function(index,value) {
-    if (!allowed()) return false;
+    if (!allowed()) return doc.hidden ? "hidden" : false;
     if (arguments.length === 0) return read();
     const expected = first.rows[index];
     if (!expected || expected.editable !== (typeof value === "string")) return false;
     const current = gather();
-    if (current.overflow || current.rows.length !== first.rows.length ||
+    if (current.total === null || current.total !== first.total || current.rows.length !== first.rows.length ||
         current.rows.some((r,i)=>r.node !== first.rows[i].node || r.signature !== first.rows[i].signature)) return false;
     const e = expected.node;
     if (!expected.editable) {

@@ -10,12 +10,104 @@ const INVALID: &str = "浏览器返回了无法识别的消息，请重新打开
 const MAX_REPLY: usize = 2 * 1024 * 1024;
 const MAX_COMMAND: usize = 128 * 1024;
 
+// Follow the main frame only while observing the result of a user action.
+// A history restore can stop loading *before* its frame commit arrives.
+#[derive(Default)]
+pub(super) struct Navigation {
+    frame: String,
+    scheduled: bool,
+    started: bool,
+    committed: Option<String>,
+    within_document: bool,
+}
+
+impl Navigation {
+    pub(super) fn watch(&mut self, frame: &str) {
+        *self = Self {
+            frame: frame.into(),
+            ..Self::default()
+        };
+    }
+
+    fn observe(&mut self, event: &Value) {
+        if self.frame.is_empty() {
+            return;
+        }
+        let params = &event["params"];
+        let method = event["method"].as_str();
+        if method == Some("Page.frameNavigated") && params["frame"]["id"] == self.frame {
+            self.committed = params["frame"]["loaderId"].as_str().map(str::to_owned);
+            self.started = self.committed.is_none();
+            self.scheduled = false;
+        } else if params["frameId"] == self.frame {
+            match method {
+                Some("Page.frameScheduledNavigation") => self.scheduled = true,
+                Some("Page.frameClearedScheduledNavigation") => self.scheduled = false,
+                Some("Page.frameStartedNavigating" | "Page.frameStartedLoading") => {
+                    self.started = true
+                }
+                Some("Page.navigatedWithinDocument") => {
+                    self.scheduled = false;
+                    self.started = false;
+                    self.within_document = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn changed(&self) -> bool {
+        self.started || self.scheduled || self.within_document || self.committed.is_some()
+    }
+
+    pub(super) fn waiting(&self, frame: &Value) -> bool {
+        self.started
+            || self.scheduled
+            || self
+                .committed
+                .as_ref()
+                .is_some_and(|id| frame["id"] != self.frame || frame["loaderId"] != *id)
+    }
+}
+
+#[test]
+fn navigation_waits_for_the_main_frame_commit_and_its_loader() {
+    let mut nav = Navigation::default();
+    nav.watch("top");
+    let event = |method: &str| json!({"method":method, "params":{"frameId":"top"}});
+    let old = json!({"id":"top","loaderId":"old"});
+    let new = json!({"id":"top","loaderId":"new"});
+    nav.observe(&json!({"method":"Page.frameScheduledNavigation","params":{"frameId":"child"}}));
+    assert!(!nav.changed());
+    nav.observe(&event("Page.frameScheduledNavigation"));
+    assert!(nav.waiting(&old));
+    nav.observe(&event("Page.frameClearedScheduledNavigation"));
+    assert!(!nav.changed());
+    nav.observe(&event("Page.frameStartedLoading"));
+    nav.observe(&event("Page.frameStoppedLoading"));
+    nav.observe(
+        &json!({"method":"Page.frameNavigated","params":{"frame":{"id":"child","loaderId":"new"}}}),
+    );
+    assert!(nav.waiting(&old));
+    nav.observe(&json!({"method":"Page.frameNavigated","params":{"frame":new}}));
+    assert!(nav.waiting(&old));
+    assert!(!nav.waiting(&new));
+
+    nav.watch("top");
+    assert!(!nav.changed());
+    nav.observe(&event("Page.frameStartedNavigating"));
+    nav.observe(&event("Page.navigatedWithinDocument"));
+    assert!(nav.changed());
+    assert!(!nav.waiting(&old));
+}
+
 pub(super) struct Pipe {
     // Declared first so its Drop waits for Chrome before the sockets vanish.
     guard: Guard,
     send: UnixStream,
     receive: UnixStream,
     pending: Vec<u8>,
+    pub(super) navigation: Navigation,
     id: u64,
     closed: bool,
     between_frames: bool,
@@ -40,6 +132,7 @@ impl Pipe {
             send,
             receive,
             pending: Vec::new(),
+            navigation: Navigation::default(),
             id: 0,
             closed: false,
             between_frames: true,
@@ -118,6 +211,9 @@ impl Pipe {
                         return Err(INVALID.into());
                     }
                     return Ok(frame);
+                }
+                if frame["sessionId"].as_str() == session {
+                    self.navigation.observe(&frame);
                 }
                 match frame["method"].as_str() {
                     Some(

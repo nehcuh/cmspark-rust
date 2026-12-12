@@ -43,13 +43,57 @@ const STARTUP: Duration = Duration::from_secs(30);
 #[cfg(target_os = "macos")]
 const MAX_CAPTURE: Duration = Duration::from_secs(10800);
 #[cfg(target_os = "macos")]
-const LIMIT: &str = "已达 3 小时录制上限，请核对已保存的部分。";
+const LIMIT: &str = "已达 3 小时录制上限。";
 #[cfg(target_os = "macos")]
 const CANCELLED: &str = "已取消录制。";
 #[cfg(target_os = "macos")]
 const POLL: Duration = Duration::from_millis(40);
 #[cfg(target_os = "macos")]
 const SAVE_ERROR: &str = "录制文件写入失败，请检查磁盘空间和目录权限。";
+
+// A user stop racing the hard deadline must not reclassify a partial file
+// as a complete recording.
+#[cfg(target_os = "macos")]
+fn user_stop(elapsed: Duration, stop: &AtomicBool) -> Result<bool, String> {
+    if elapsed >= MAX_CAPTURE {
+        return Err(LIMIT.into());
+    }
+    Ok(stop.load(Ordering::Acquire))
+}
+
+/// Seal usable prefixes on the same terms as full recordings. Never chmod
+/// a path that has been replaced, or a hard link to another file.
+#[cfg(target_os = "macos")]
+fn seal(file: &std::fs::File, path: &Path) -> Result<(), String> {
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    };
+    let meta = file.metadata().map_err(|_| SAVE_ERROR)?;
+    let entry = path.symlink_metadata().map_err(|_| SAVE_ERROR)?;
+    if !entry.is_file()
+        || entry.nlink() != 1
+        || meta.dev() != entry.dev()
+        || meta.ino() != entry.ino()
+        || meta.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(SAVE_ERROR.into());
+    }
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|_| SAVE_ERROR)?;
+    file.sync_all().map_err(|_| SAVE_ERROR)?;
+    fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(path.parent().ok_or(SAVE_ERROR)?)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| SAVE_ERROR.into())
+}
+
+#[cfg(target_os = "macos")]
+fn partial(reason: &str) -> String {
+    format!("{reason}部分录制已保留，请在访达中核对。")
+}
 
 /// Recordings and imported media must not resolve external file or network references.
 #[cfg(target_os = "macos")]
@@ -162,6 +206,18 @@ pub fn record(_: Source, _: &Path, _: Arc<AtomicBool>, _: impl FnOnce()) -> Resu
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn hard_stop_is_never_a_normal_finish_even_if_the_user_stops_at_the_deadline() {
+        let stop = AtomicBool::new(false);
+        let limit = Duration::from_secs(3 * 60 * 60);
+        assert!(!user_stop(limit - POLL, &stop).unwrap());
+        assert_eq!(user_stop(limit, &stop).unwrap_err(), LIMIT);
+        stop.store(true, Ordering::Release);
+        assert!(user_stop(limit - POLL, &stop).unwrap());
+        assert_eq!(user_stop(limit, &stop).unwrap_err(), LIMIT);
+        assert_eq!(user_stop(limit + POLL, &stop).unwrap_err(), LIMIT);
+    }
 
     #[test]
     fn only_new_files_directly_under_a_private_directory_are_allowed() {

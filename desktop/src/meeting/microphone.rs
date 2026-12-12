@@ -14,9 +14,9 @@ use objc2_core_audio_types::{
 };
 use objc2_foundation::{NSBundle, ns_string};
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{self, Write},
-    os::unix::fs::{FileExt, OpenOptionsExt},
+    os::unix::fs::FileExt,
     path::Path,
     ptr::{NonNull, null, null_mut},
     sync::{
@@ -87,18 +87,20 @@ struct Wav {
 }
 
 impl Wav {
-    fn create(path: &Path) -> io::Result<Self> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
+    fn prepare(path: &Path) -> io::Result<(Self, tempfile::TempPath)> {
+        let (mut file, temp) = tempfile::Builder::new()
+            .prefix(".capture-")
+            .tempfile_in(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?
+            .into_parts();
         file.write_all(&header(0))?;
-        Ok(Self {
-            file,
-            bytes: 0,
-            checkpoint: 0,
-        })
+        Ok((
+            Self {
+                file,
+                bytes: 0,
+                checkpoint: 0,
+            },
+            temp,
+        ))
     }
 
     fn push(&mut self, data: &[u8]) -> Result<(), String> {
@@ -125,9 +127,14 @@ impl Wav {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<(), String> {
+    fn finish(mut self, path: &Path) -> Result<(), String> {
+        // A failed write_all may have written part of a sample. Retain only
+        // complete frames already accounted for by the WAV header.
+        self.file
+            .set_len(44 + u64::from(self.bytes))
+            .map_err(|_| SAVE_ERROR)?;
         self.commit()?;
-        self.file.sync_all().map_err(|_| SAVE_ERROR)?;
+        super::seal(&self.file, path)?;
         if self.bytes == 0 {
             return Err(INPUT_ERROR.into());
         }
@@ -287,20 +294,35 @@ struct Writer {
 }
 
 impl Writer {
-    fn append(&mut self, path: &Path, chunk: Chunk) -> Result<(), String> {
+    fn append(&mut self, path: &Path, chunk: Chunk, stop: &AtomicBool) -> Result<(), String> {
         if let Some(start) = chunk.sample_time
             && (!start.is_finite() || self.next_sample.is_some_and(|t| (start - t).abs() > 0.5))
         {
             return Err(GAP.into());
         }
         self.next_sample = chunk.sample_time.map(|s| s + (chunk.len / 2) as f64);
-        if self.wav.is_none() {
-            self.wav = Some(Wav::create(path).map_err(|_| SAVE_ERROR)?);
+        let data = chunk.data.get(..chunk.len).ok_or(GAP)?;
+        if let Some(wav) = self.wav.as_mut() {
+            return wav.push(data);
         }
-        self.wav
-            .as_mut()
-            .ok_or(SAVE_ERROR)?
-            .push(&chunk.data[..chunk.len])
+        // A stop may have arrived during recv_timeout. Publish only a
+        // checkpointed first block and leave no header-only file on failure.
+        let (mut wav, temp) = Wav::prepare(path).map_err(|_| SAVE_ERROR)?;
+        wav.push(data)?;
+        if stop.load(Ordering::Acquire) {
+            return Err(CANCELLED.into());
+        }
+        temp.persist_noclobber(path).map_err(|_| SAVE_ERROR)?;
+        self.wav = Some(wav);
+        Ok(())
+    }
+
+    fn finish(self, path: &Path, result: Result<(), String>) -> Result<(), String> {
+        let Some(wav) = self.wav else {
+            return result.and(Err(CANCELLED.into()));
+        };
+        wav.finish(path)?;
+        result.map_err(|err| super::partial(&err))
     }
 }
 
@@ -318,12 +340,12 @@ pub(super) fn capture(path: &Path, stop: &AtomicBool, ready: impl FnOnce()) -> R
     let mut writer = Writer::default();
     let mut ready = Some(ready);
     let result = (|| {
-        while !stop.load(Ordering::Acquire) {
+        loop {
             if input.failed.load(Ordering::Acquire) {
                 return Err(GAP.to_owned());
             }
-            if started.elapsed() >= MAX_CAPTURE {
-                return Err(LIMIT.into());
+            if super::user_stop(started.elapsed(), stop)? {
+                return Ok(());
             }
             let idle = if ready.is_some() {
                 STARTUP
@@ -335,7 +357,7 @@ pub(super) fn capture(path: &Path, stop: &AtomicBool, ready: impl FnOnce()) -> R
             }
             match input.rx.recv_timeout(POLL) {
                 Ok(chunk) => {
-                    writer.append(path, chunk)?;
+                    writer.append(path, chunk, stop)?;
                     last = Instant::now();
                     if let Some(callback) = ready.take() {
                         callback();
@@ -345,27 +367,17 @@ pub(super) fn capture(path: &Path, stop: &AtomicBool, ready: impl FnOnce()) -> R
                 Err(RecvTimeoutError::Disconnected) => return Err(INPUT_ERROR.into()),
             }
         }
-        Ok(())
     })();
     let closed = input.close();
     let flushed = if result.is_ok() && ready.is_none() {
         input
             .rx
             .try_iter()
-            .try_for_each(|chunk| writer.append(path, chunk))
+            .try_for_each(|chunk| writer.append(path, chunk, stop))
     } else {
         Ok(())
     };
-    if let Some(file) = writer.wav {
-        file.finish()?;
-    }
-    result?;
-    closed?;
-    flushed?;
-    if ready.is_some() {
-        return Err(CANCELLED.into());
-    }
-    Ok(())
+    writer.finish(path, result.and(closed).and(flushed))
 }
 
 #[cfg(test)]
@@ -386,18 +398,79 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_during_the_first_buffer_and_invalid_input_leave_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("cancelled.wav");
+        let mut writer = Writer::default();
+        assert_eq!(
+            writer
+                .append(&target, chunk(0.), &AtomicBool::new(true))
+                .unwrap_err(),
+            CANCELLED
+        );
+        assert!(writer.wav.is_none());
+        for len in [0, 1, BLOCK_BYTES + 1] {
+            let mut invalid = chunk(0.);
+            invalid.len = len;
+            assert!(
+                Writer::default()
+                    .append(&target, invalid, &AtomicBool::new(false))
+                    .is_err()
+            );
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn stopped_audio_keeps_a_playable_prefix_without_claiming_success() {
+        for cause in [LIMIT, GAP] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("partial.wav");
+            let mut writer = Writer::default();
+            for sample in [0., 640.] {
+                writer
+                    .append(&target, chunk(sample), &AtomicBool::new(false))
+                    .unwrap();
+            }
+            // Simulate an interrupted third block before its accounting step.
+            writer
+                .wav
+                .as_mut()
+                .unwrap()
+                .file
+                .write_all(&[0xff])
+                .unwrap();
+            let outcome = writer.finish(&target, Err(cause.into()));
+            assert_eq!(outcome.unwrap_err(), super::super::partial(cause));
+            let bytes = fs::read(&target).unwrap();
+            assert_eq!(&bytes[..44], &header(2 * BLOCK_BYTES as u32));
+            assert_eq!(&bytes[44..], &chunk(0.).data.repeat(2));
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
     fn mono_pcm_is_checkpointed_before_stop_and_finalized_without_truncating_samples() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("demo.wav");
         let mut writer = Writer::default();
         for n in 0..27 {
-            writer.append(&path, chunk(n as f64 * 640.)).unwrap();
+            writer
+                .append(&path, chunk(n as f64 * 640.), &AtomicBool::new(false))
+                .unwrap();
         }
         let prefix = fs::read(&path).unwrap();
         let size = |bytes: &[u8]| u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
         assert_eq!(size(&prefix), 26 * BLOCK_BYTES);
-        assert!(Wav::create(&path).is_err());
-        writer.wav.unwrap().finish().unwrap();
+        assert!(
+            Writer::default()
+                .append(&path, chunk(0.), &AtomicBool::new(false))
+                .is_err()
+        );
+        writer.finish(&path, Ok(())).unwrap();
         let wav = fs::read(&path).unwrap();
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(
@@ -423,9 +496,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gap.wav");
         let mut writer = Writer::default();
-        writer.append(&path, chunk(0.)).unwrap();
+        writer
+            .append(&path, chunk(0.), &AtomicBool::new(false))
+            .unwrap();
         for stamp in [641., 638., f64::NAN] {
-            assert_eq!(writer.append(&path, chunk(stamp)).unwrap_err(), GAP);
+            assert_eq!(
+                writer
+                    .append(&path, chunk(stamp), &AtomicBool::new(false))
+                    .unwrap_err(),
+                GAP
+            );
         }
         drop(writer); // Simulate losing the normal finish path.
         let bytes = fs::read(&path).unwrap();
@@ -436,11 +516,11 @@ mod tests {
     #[test]
     fn empty_partial_or_overlong_pcm_cannot_be_success() {
         let dir = tempfile::tempdir().unwrap();
-        let mut wav = Wav::create(&dir.path().join("empty.wav")).unwrap();
+        let (mut wav, temp) = Wav::prepare(&dir.path().join("empty.wav")).unwrap();
         assert_eq!(wav.push(&[]).unwrap_err(), GAP);
         assert_eq!(wav.push(&[0]).unwrap_err(), GAP);
-        assert_eq!(wav.finish().unwrap_err(), INPUT_ERROR);
-        let mut wav = Wav::create(&dir.path().join("limit.wav")).unwrap();
+        assert_eq!(wav.finish(&temp).unwrap_err(), INPUT_ERROR);
+        let (mut wav, _temp) = Wav::prepare(&dir.path().join("limit.wav")).unwrap();
         wav.bytes = MAX_BYTES;
         assert_eq!(wav.push(&[0, 0]).unwrap_err(), LIMIT);
     }
