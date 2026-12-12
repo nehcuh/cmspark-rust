@@ -325,3 +325,296 @@ fn transcript_only_sessions_need_no_placeholder_media_and_keep_archived_threads(
     assert_eq!(jobs[1].parent, None);
     assert_eq!(jobs[0].parent, Some(jobs[1].id));
 }
+
+#[test]
+fn worker_timeout_and_canonical_overlap_are_checked_before_creating_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let parent = base.join("real");
+    fs::create_dir(&parent).unwrap();
+    let alias = base.join("alias");
+    symlink(&parent, &alias).unwrap();
+    let db = Store::open(&alias.join("native")).unwrap();
+    let native = parent.join("native");
+    assert_eq!(
+        Path::new(db.db.path().unwrap()).parent(),
+        Some(native.as_path())
+    );
+    let timeout = |db: &Connection| {
+        db.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u32>(0))
+            .unwrap()
+    };
+    assert_eq!(timeout(&db.db), 5000);
+    let nested = native.join("backup");
+    fs::create_dir_all(nested.join("threads")).unwrap();
+    let stop = AtomicBool::new(false);
+    for path in [&parent, &native, &nested] {
+        let target = db.migration_target(true).unwrap();
+        assert_eq!(timeout(&target.worker.db), 5000);
+        let error = target.preview(path.clone(), &stop).err().unwrap();
+        assert!(error.contains("分开"));
+    }
+    assert!(!native.join("Meetings").exists());
+}
+
+#[test]
+fn confirmation_cannot_be_redirected_or_reopen_a_replaced_database() {
+    let f = Fixture::new();
+    let plan = f.plan().unwrap();
+    let other_root = f._temp.path().join("other");
+    let other = Store::open(&other_root).unwrap();
+    let target = other.migration_target(true).unwrap();
+    assert_eq!(
+        target.import(plan, true, &f.stop).err().as_deref(),
+        Some(CHANGED)
+    );
+    assert!(!other_root.join("Meetings").exists());
+    assert!(other.list("", false).unwrap().is_empty());
+    let path = Path::new(f.db.db.path().unwrap());
+    let old = path.with_extension("old");
+    fs::rename(path, &old).unwrap();
+    fs::copy(&old, path).unwrap();
+    assert!(f.db.migration_target(true).is_err());
+    fs::remove_file(path).unwrap();
+    fs::rename(&old, path).unwrap();
+    let lock = path.with_file_name("native.lock");
+    fs::rename(&lock, lock.with_extension("moved")).unwrap();
+    fs::write(&lock, []).unwrap();
+    assert!(f.db.migration_target(true).is_err());
+    assert!(!path.with_file_name("Meetings").exists());
+}
+
+fn await_files(path: &Path, partial: bool, count: usize) {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    loop {
+        let n = fs::read_dir(path)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part") == partial)
+            .count();
+        if n == count {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "expected {count} partial={partial} files, got {n}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn competing_writer_can_release_after_every_file_has_been_staged() {
+    use std::time::Duration;
+    let f = Fixture::new();
+    let plan = f.plan().unwrap();
+    let target = f.db.migration_target(true).unwrap();
+    let dir = f.db.meeting_dir().unwrap();
+    let stop = &f.stop;
+    f.db.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || target.import(plan, true, stop));
+        // Seeing all three while the other writer owns the lock proves that
+        // recording, transcript and minutes are staged outside BEGIN IMMEDIATE.
+        await_files(&dir, true, 3);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!worker.is_finished());
+        f.db.db.execute_batch("ROLLBACK").unwrap();
+        let result = worker.join().unwrap().unwrap();
+        assert_eq!((result.meetings, result.recordings), (1, 1));
+    });
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+    assert_eq!(f.db.jobs(true, 10).unwrap().len(), 3);
+    assert_eq!(f.db.list("", false).unwrap().len(), 1);
+}
+
+#[test]
+fn cancellation_during_begin_or_commit_releases_staged_and_published_files() {
+    use std::{sync::mpsc, time::Duration};
+    for before_begin in [true, false] {
+        let f = Fixture::new();
+        let plan = f.plan().unwrap();
+        let target = f.db.migration_target(true).unwrap();
+        let dir = f.db.meeting_dir().unwrap();
+        let lock = if before_begin {
+            "BEGIN IMMEDIATE"
+        } else {
+            "BEGIN; SELECT * FROM threads"
+        };
+        f.db.db.execute_batch(lock).unwrap();
+        let stop = &f.stop;
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || tx.send(target.import(plan, true, stop).err()).unwrap());
+            // A reader allows the exclusive renames but prevents the SQLite
+            // COMMIT. A competing writer prevents even BEGIN IMMEDIATE.
+            await_files(&dir, before_begin, 3);
+            std::thread::sleep(Duration::from_millis(80));
+            stop.store(true, Ordering::Release);
+            let done = rx.recv_timeout(Duration::from_secs(2));
+            f.db.db.execute_batch("ROLLBACK").unwrap();
+            assert_eq!(done.unwrap().as_deref(), Some(CANCEL));
+        });
+        f.empty();
+    }
+}
+
+#[test]
+fn many_recordings_close_their_handles_and_do_not_claim_the_whole_transcript() {
+    let f = Fixture::new();
+    let original = f.source.join(MEETING).join(RECORDING);
+    for _ in 0..265 {
+        let file = original.with_file_name(format!("{}.wav", uuid::Uuid::new_v4()));
+        fs::copy(&original, file).unwrap();
+    }
+    let plan = f.plan().unwrap();
+    assert_eq!(plan.counts.recordings, 266);
+    f.confirm(plan, false).unwrap();
+    let jobs = f.db.jobs(true, 5).unwrap();
+    assert_eq!(jobs[1].kind, Kind::Transcribe);
+    assert_eq!(jobs[1].parent, None);
+    assert_eq!(jobs[0].parent, Some(jobs[1].id));
+    assert_eq!(
+        fs::read_dir(f.db.meeting_dir().unwrap()).unwrap().count(),
+        268
+    );
+}
+
+#[test]
+fn collisions_and_replaced_staging_names_never_remove_someone_elses_file() {
+    let f = Fixture::new();
+    let output = Output::open(&f.db).unwrap();
+    let dir = f.db.meeting_dir().unwrap();
+    let existing = dir.join("prior.txt");
+    fs::write(&existing, "prior").unwrap();
+    let mut first = output.text("pending", &f.stop).unwrap();
+    assert!(first.publish("prior.txt").is_err());
+    drop(first);
+    assert_eq!(fs::read_to_string(existing).unwrap(), "prior");
+    let mut second = output.text("pending", &f.stop).unwrap();
+    let file = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .find(|e| e.path().extension().is_some_and(|ext| ext == "part"))
+        .unwrap()
+        .path();
+    fs::rename(&file, dir.join("old")).unwrap();
+    fs::write(&file, "other").unwrap();
+    assert!(second.publish("new.txt").is_err());
+    drop(second);
+    assert_eq!(fs::read_to_string(file).unwrap(), "other");
+    assert!(!dir.join("new.txt").exists());
+    let mut third = output.text("pending", &f.stop).unwrap();
+    third.publish("accepted.txt").unwrap();
+    let moved = dir.with_file_name("moved");
+    fs::rename(&dir, &moved).unwrap();
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("accepted.txt"), "replacement").unwrap();
+    assert!(output.check().is_err());
+    drop(third);
+    assert!(!moved.join("accepted.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dir.join("accepted.txt")).unwrap(),
+        "replacement"
+    );
+}
+
+#[test]
+fn commit_retry_revalidates_publication_instead_of_adopting_a_replacement() {
+    let f = Fixture::new();
+    let target = f.db.migration_target(true).unwrap();
+    let plan = f.plan().unwrap();
+    let stop = &f.stop;
+    let dir = f.db.meeting_dir().unwrap();
+    f.db.db
+        .execute_batch("BEGIN; SELECT * FROM threads")
+        .unwrap();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || target.import(plan, true, stop));
+        await_files(&dir, false, 3);
+        let notes = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "md"))
+            .unwrap();
+        let moved = f._temp.path().join("saved.md");
+        fs::rename(&notes, &moved).unwrap();
+        fs::write(&notes, "unrelated file").unwrap();
+        // Keep the reader lock until the retry observes the changed inode.
+        assert_eq!(worker.join().unwrap().err().as_deref(), Some(CHANGED));
+        f.db.db.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "unrelated file");
+        fs::remove_file(notes).unwrap();
+    });
+    f.empty();
+}
+
+#[test]
+fn cancelling_a_blocked_read_restores_the_default_worker_timeout() {
+    use std::{sync::mpsc, time::Duration};
+    let f = Fixture::new();
+    let target = f.db.migration_target(false).unwrap();
+    let stop = &f.stop;
+    let (tx, rx) = mpsc::channel();
+    f.db.db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            let db = &target.worker.db;
+            let mut first = true;
+            let result = save::read(db, stop, || {
+                if first {
+                    tx.send(()).unwrap();
+                    first = false;
+                }
+                save::known(db)
+            });
+            assert_eq!(result.err().as_deref(), Some(CANCEL));
+            db.pragma_query_value(None, "busy_timeout", |row| row.get::<_, u32>(0))
+                .unwrap()
+        });
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        stop.store(true, Ordering::Release);
+        assert_eq!(worker.join().unwrap(), 5000);
+    });
+    f.db.db.execute_batch("ROLLBACK").unwrap();
+    f.empty();
+}
+
+#[test]
+fn audit_finder_metadata_alone_does_not_invalidate_a_meetings_only_backup() {
+    let f = Fixture::new();
+    let threads = f.source.join("threads");
+    fs::remove_file(threads.join("index.json")).unwrap();
+    fs::remove_file(threads.join("fixture_thread.json")).unwrap();
+    fs::write(threads.join(".DS_Store"), [0, 0xff]).unwrap();
+    let plan = f.plan().unwrap();
+    assert_eq!((plan.counts.threads, plan.counts.meetings), (0, 1));
+    f.confirm(plan, false).unwrap();
+    assert_eq!(f.db.jobs(true, 10).unwrap().len(), 3);
+    fs::write(threads.join("unindexed.json"), "{}").unwrap();
+    assert!(f.plan().is_err());
+}
+
+#[test]
+fn ordinary_model_limits_and_bearer_explanations_survive_the_migration_filter() {
+    let mut f = Fixture::new();
+    write(
+        f.source.join("threads/fixture_thread.json"),
+        messages("max_token: 4096"),
+    );
+    write(
+        f.source.join(MEETING).join("minutes.json"),
+        json!({"raw_md":"Bearer 鉴权方式说明"}),
+    );
+    let plan = f.plan().unwrap();
+    assert_eq!(plan.counts.masked, 1);
+    f.confirm(plan, false).unwrap();
+    f.db.select(f.db.list("", false).unwrap()[0].id).unwrap();
+    assert_eq!(f.db.lines[0].body, "max_token: 4096");
+    assert!(f.db.lines[2].body.contains("已隐藏"));
+    let jobs = f.db.jobs(true, 3).unwrap();
+    let notes = jobs[0].existing(&f.db.meeting_dir().unwrap()).unwrap();
+    assert_eq!(fs::read_to_string(notes).unwrap(), "Bearer 鉴权方式说明");
+}

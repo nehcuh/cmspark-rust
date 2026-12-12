@@ -105,6 +105,13 @@ fn perform(db: Archive, work: Work, stop: &AtomicBool) -> Result<Done> {
 }
 
 impl Workspace {
+    pub(crate) fn review_unsaved(&self, cx: &App) -> bool {
+        self.studio
+            .review
+            .as_ref()
+            .is_some_and(|r| r.changed || r.pending(cx))
+    }
+
     pub(crate) fn review_busy(&self) -> bool {
         self.studio
             .review
@@ -121,12 +128,7 @@ impl Workspace {
         if self.review_busy() {
             return;
         }
-        if self
-            .studio
-            .review
-            .as_ref()
-            .is_some_and(|r| r.changed || r.pending(cx))
-        {
+        if self.review_unsaved(cx) {
             self.notice = "请先保存当前复核稿，或关闭后放弃修改。".into();
             cx.notify();
             return;
@@ -539,5 +541,75 @@ impl Workspace {
                     )
                 }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Review;
+    use crate::{Page, Store, store::jobs::Kind, tests::fixture};
+    use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
+    use std::{
+        fs,
+        sync::{Arc, atomic::AtomicBool},
+    };
+
+    #[gpui_kit::test]
+    fn pending_and_confirmed_review_edits_block_replacement_even_while_closing(
+        cx: &mut TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let db = Store::open(temp.path()).unwrap();
+        let media = db.start_job(Kind::Import, None, "wav").unwrap();
+        db.finish_job(media.id, "done", "已保存").unwrap();
+        let job = db
+            .start_job(Kind::Transcribe, Some(media.id), "txt")
+            .unwrap();
+        fs::write(
+            job.path(&db.meeting_dir().unwrap()).unwrap(),
+            "[00:00:00.000–00:00:01.000] 原始段落\n",
+        )
+        .unwrap();
+        db.finish_job(job.id, "done", "已保存").unwrap();
+        let doc = db
+            .archive_handle()
+            .unwrap()
+            .load(job.id, &AtomicBool::new(false))
+            .unwrap();
+        let (win, app) = fixture(cx, false);
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.page(Page::Meetings, w, cx);
+                let mut r = Review::new(w, cx);
+                r.doc = Some(Arc::new(doc));
+                r.show(0, w, cx);
+                s.studio.review = Some(r);
+                assert!(!s.review_unsaved(cx));
+                s.studio
+                    .review
+                    .as_ref()
+                    .unwrap()
+                    .text
+                    .update(cx, |v, cx| v.set_value("校订后的内容", w, cx));
+                assert!(s.review_unsaved(cx));
+            });
+            w.render_frame(cx);
+            w.click("review-close", cx);
+            app.update(cx, |s, cx| {
+                assert!(s.studio.review.as_ref().unwrap().confirming_close);
+                assert!(s.review_unsaved(cx));
+                s.open_review(job.id + 1, w, cx);
+                assert!(s.review_unsaved(cx));
+                s.review_edit(false, w, cx);
+                assert!(!s.studio.review.as_ref().unwrap().pending(cx));
+                assert!(s.review_unsaved(cx));
+            });
+            w.render_frame(cx);
+            w.click("review-close", cx);
+            assert!(app.read(cx).review_unsaved(cx));
+            w.click("review-close", cx);
+            assert!(!app.read(cx).review_unsaved(cx));
+        })
+        .unwrap();
     }
 }

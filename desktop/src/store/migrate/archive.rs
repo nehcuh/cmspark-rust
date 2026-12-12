@@ -178,7 +178,9 @@ fn turns(messages: Messages, thread: &str, counts: &mut Counts) -> Result<(Vec<T
 }
 
 pub(super) fn dialogs(scan: &mut Scan<'_>, dir: &Folder<'_>) -> Result<()> {
-    if !dir.has("index.json") && dir.names().next().is_none() {
+    // Finder can leave this metadata file in an otherwise empty backup.
+    // Do not follow/open it. An unindexed chat still fails closed.
+    if !dir.has("index.json") && dir.names().all(|name| name == ".DS_Store") {
         return Ok(());
     }
     let index: Index = scan.json(dir, "index.json")?;

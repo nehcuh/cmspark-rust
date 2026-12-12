@@ -81,6 +81,21 @@ fn stamp(file: &File, name: Option<&CStr>) -> io::Result<Stamp> {
     })
 }
 
+// A .app TLD in knowledge/sites is ambiguous on macOS. Do not traverse
+// the directory if a bundle marker (including a link) exists or if its
+// absence cannot be established using the original directory descriptor.
+pub(super) fn excludes_bundle(file: &File) -> bool {
+    [
+        c"Contents",
+        c"Info.plist",
+        c"_CodeSignature",
+        c"MacOS",
+        c"PkgInfo",
+    ]
+    .iter()
+    .all(|name| stamp(file, Some(name)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+}
+
 fn local(file: &File) -> bool {
     let mut info = MaybeUninit::uninit();
     // SAFETY: only examine the statfs buffer after success.

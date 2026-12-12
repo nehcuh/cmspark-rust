@@ -185,3 +185,158 @@ fn replacing_a_version_invalidates_labels_and_linked_files_are_rejected() {
     fs::hard_link(f.path(&f.transcript), &path).unwrap();
     assert!(f.worker.load(reviewed, &f.stop).is_err());
 }
+
+#[test]
+fn source_changed_while_waiting_for_a_write_lock_never_gets_a_new_review() {
+    use std::time::{Duration, Instant};
+    let f = Fixture::new();
+    let dir = f.db.meeting_dir().unwrap();
+    let path = f.transcript.existing(&dir).unwrap();
+    let doc = f.worker.load(f.transcript.id, &f.stop).unwrap();
+    let stop = &f.stop;
+    let archive = f.worker;
+    f.db.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || archive.save(&doc, stop));
+        let start = Instant::now();
+        while !fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|ext| ext == "part"))
+        {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::write(&path, "changed by a different operation").unwrap();
+        f.db.db.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(worker.join().unwrap().err().as_deref(), Some(CHANGED));
+    });
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "changed by a different operation"
+    );
+    assert_eq!(f.db.jobs(true, 10).unwrap().len(), 3);
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 3);
+}
+
+#[test]
+fn media_substituted_after_open_cannot_be_exported_or_used_for_speaker_grouping() {
+    let f = Fixture::new();
+    let mut transcript = f.open();
+    let recording = f.worker.load(f.media.id, &f.stop).unwrap();
+    let original = f.path(&f.media);
+    fs::rename(&original, original.with_extension("old")).unwrap();
+    fs::write(&original, waveform(&[125., 285., 125., 285.])).unwrap();
+    let out = f.temp.path().join("export.wav");
+    assert_eq!(
+        f.worker.export(&recording, &out, &f.stop).err().as_deref(),
+        Some(CHANGED)
+    );
+    assert!(!out.exists());
+    assert_eq!(
+        f.worker.group(&mut transcript, 2, &f.stop).err().as_deref(),
+        Some(CHANGED)
+    );
+    assert!(transcript.rows.iter().all(|row| row.speaker.is_empty()));
+}
+
+#[test]
+fn export_refuses_a_redirected_ancestor_and_never_creates_a_file_there() {
+    let f = Fixture::new();
+    let doc = f.open();
+    let base = f.temp.path().canonicalize().unwrap();
+    let target = base.join("unselected");
+    fs::create_dir_all(target.join("sub")).unwrap();
+    symlink(&target, base.join("alias")).unwrap();
+    let out = base.join("alias/sub/copy.txt");
+    assert!(f.worker.export(&doc, &out, &f.stop).is_err());
+    assert!(fs::read_dir(target.join("sub")).unwrap().next().is_none());
+}
+
+#[test]
+fn audit_deleting_only_the_source_preserves_the_review_and_clears_its_link() {
+    let f = Fixture::new();
+    let doc = f.open();
+    let reviewed = f.worker.save(&doc, &f.stop).unwrap();
+    // Simulate database maintenance. No public command removes recordings.
+    f.db.db
+        .execute("DELETE FROM native_jobs WHERE id=?", [f.notes.id])
+        .unwrap();
+    f.db.db
+        .execute("DELETE FROM native_jobs WHERE id=?", [f.transcript.id])
+        .unwrap();
+    let reloaded = f.worker.load(reviewed, &f.stop).unwrap();
+    assert_eq!(reloaded.previous, None);
+    assert_eq!(reloaded.rows.len(), 4);
+}
+
+#[test]
+fn earlier_review_schema_preserves_existing_edits_during_foreign_key_upgrade() {
+    let f = Fixture::new();
+    let doc = f.open();
+    let previous =
+        f.db.start_job(Kind::Transcribe, Some(f.media.id), "txt")
+            .unwrap();
+    fs::write(
+        previous.path(&f.db.meeting_dir().unwrap()).unwrap(),
+        &f.original,
+    )
+    .unwrap();
+    f.db.finish_job(previous.id, "done", "旧版复核稿").unwrap();
+    f.db.db
+        .execute_batch(
+            "CREATE TABLE speaker_reviews(
+        job INTEGER PRIMARY KEY REFERENCES native_jobs(id) ON DELETE CASCADE,
+        previous INTEGER REFERENCES native_jobs(id), digest TEXT NOT NULL, labels TEXT NOT NULL);",
+        )
+        .unwrap();
+    let labels =
+        serde_json::to_string(&[("", true), ("", false), ("", false), ("", false)]).unwrap();
+    f.db.db
+        .execute(
+            "INSERT INTO speaker_reviews(job,previous,digest,labels) VALUES (?,?,?,?)",
+            params![previous.id, f.transcript.id, signature(&f.original), labels],
+        )
+        .unwrap();
+    f.worker.save(&doc, &f.stop).unwrap();
+    let old = f.worker.load(previous.id, &f.stop).unwrap();
+    assert_eq!(old.previous, Some(f.transcript.id));
+    assert!(old.rows[0].verified);
+    f.db.db
+        .execute("DELETE FROM native_jobs WHERE id=?", [f.notes.id])
+        .unwrap();
+    f.db.db
+        .execute("DELETE FROM native_jobs WHERE id=?", [f.transcript.id])
+        .unwrap();
+    let updated = f.worker.load(previous.id, &f.stop).unwrap();
+    assert_eq!(updated.previous, None);
+    assert!(updated.rows[0].verified);
+}
+
+#[test]
+#[ignore = "CMSPARK_SYNTHETIC_48K_AAC is a four-second synthetic AAC at 48 kHz, alternating 145/265 Hz every second"]
+fn resampled_aac_reaches_the_acoustic_analyzer_in_contiguous_windows() {
+    let path = PathBuf::from(std::env::var_os("CMSPARK_SYNTHETIC_48K_AAC").unwrap());
+    let f = Fixture::new();
+    let doc = f.open();
+    let mut windows = vec![];
+    crate::transcription::decode(&path, &f.stop, |at, pcm| {
+        windows.push((at, pcm.len()));
+        Ok(())
+    })
+    .unwrap();
+    eprintln!("Decoded intervals in 16 kHz samples: {windows:?}");
+    assert_eq!(windows.len(), 1);
+    assert!(windows[0].1 >= 63_900);
+    let labels = acoustic::suggest(&path, &doc.rows, 2, &f.stop).unwrap();
+    assert_eq!(labels, [Some(1), Some(2), Some(1), Some(2)]);
+}
+
+#[test]
+fn real_truncation_is_not_treated_as_submillisecond_decoder_rounding() {
+    let f = Fixture::new();
+    let mut doc = f.open();
+    doc.rows[3].stamp = "[00:00:03.000–00:00:04.001]".into();
+    assert!(f.worker.group(&mut doc, 2, &f.stop).is_err());
+    assert!(doc.rows.iter().all(|row| row.speaker.is_empty()));
+}

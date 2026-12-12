@@ -426,3 +426,92 @@ fn revocation_and_reselection_reject_delayed_preview_and_draft_clicks() {
     drop(prior);
     assert!(shown.upgrade().is_none());
 }
+
+#[test]
+fn package_defaults_to_skill_and_ordinary_horizontal_rules_are_not_metadata() {
+    let (_temp, base) = fixture();
+    let root = base.join(".cmspark-agent");
+    resource(
+        &root,
+        "skills/review/SKILL.md",
+        "---\nname: review\ndescription: proofread\n---\n校阅正文",
+    );
+    resource(
+        &root,
+        "knowledge/global/short.md",
+        "---\n会议要点\n---\n时间表",
+    );
+    resource(&root, "knowledge/global/open.md", "---\n# 简介\n普通正文");
+    let lib = legacy(&root);
+    assert_eq!(lib.len(), 3);
+    assert_eq!(lib.search("#技能 proofread").len(), 1);
+    assert!(lib.search("#提示词").is_empty());
+    assert_eq!(
+        lib.text(lib.search("会议要点")[0]),
+        "---\n会议要点\n---\n时间表"
+    );
+    assert!(lib.text(lib.search("普通正文")[0]).starts_with("---"));
+}
+
+#[test]
+fn audit_app_domain_only_under_sites_and_never_inside_a_macos_bundle() {
+    let (_temp, root) = fixture();
+    resource(
+        &root,
+        "knowledge/sites/linear.app/issue.md",
+        "public release",
+    );
+    resource(
+        &root,
+        "knowledge/sites/portal.example.app/guides/reference.md",
+        "public help",
+    );
+    for file in [
+        "knowledge/global/linear.app/issue.md",
+        "knowledge/sites/deeper/linear.app/issue.md",
+        "knowledge/sites/secret.app/data.md",
+        "knowledge/sites/not a domain.app/info.md",
+        "knowledge/sites/tool.app/Contents/Resources/help.md",
+        "knowledge/sites/tool.app/root.md",
+        "knowledge/sites/program.app/Info.plist",
+        "knowledge/sites/program.app/help.md",
+        "skills/linear.app/SKILL.md",
+    ] {
+        resource(&root, file, "excluded");
+    }
+    let lib = legacy(&root);
+    assert_eq!(lib.search("public").len(), 2);
+    assert!(lib.search("excluded").is_empty());
+    assert!(open(&root).search("public").is_empty());
+}
+
+#[test]
+fn audit_model_limits_and_bearer_descriptions_do_not_mask_real_credentials() {
+    let (_temp, root) = fixture();
+    let descriptions = [
+        "max_token: 4096",
+        r#"{"max_token": 2048}"#,
+        "Bearer 认证方式的说明",
+        "认证方式为 Bearer ",
+    ];
+    for (i, text) in descriptions.iter().enumerate() {
+        resource(&root, &format!("knowledge/global/normal{i}.md"), text);
+    }
+    let dangerous = [
+        "token: 4096",
+        "access_token: 4096",
+        "user_max_token: 4096",
+        "max_token: 12abc",
+        "Bearer sample",
+        r#"Bearer "sample""#,
+        "authorization: Bearer 非公开",
+        "Bearer   \nexample",
+    ];
+    for (i, text) in dangerous.iter().enumerate() {
+        resource(&root, &format!("knowledge/global/private{i}.md"), text);
+    }
+    let lib = legacy(&root);
+    assert_eq!(lib.search("normal").len(), descriptions.len());
+    assert!(lib.search("private").is_empty());
+    assert!(lib.limited());
+}

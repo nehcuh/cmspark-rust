@@ -14,7 +14,6 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
-use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 mod acoustic;
@@ -59,6 +58,8 @@ pub struct Document {
     pub previous: Option<u64>,
     pub extension: String,
     hash: String,
+    version: Version,
+    audio_version: Option<Version>,
 }
 
 impl Document {
@@ -132,26 +133,61 @@ fn exists(db: &Connection, name: &str) -> Result<bool> {
     .map_err(|_| MISSING.into())
 }
 
-pub(super) fn remember(
-    db: &Connection,
-    job: i64,
-    previous: Option<u64>,
-    text: &str,
-    labels: &[(String, bool)],
-) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS speaker_reviews(
+pub(super) struct ReviewLabels {
+    digest: String,
+    data: String,
+}
+
+impl ReviewLabels {
+    pub(super) fn new(text: &str, labels: &[(String, bool)]) -> Result<Self> {
+        Ok(Self {
+            digest: signature(text),
+            data: serde_json::to_string(labels).map_err(|_| INVALID)?,
+        })
+    }
+    pub(super) fn prepare(db: &rusqlite::Transaction<'_>) -> Result<()> {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS speaker_reviews(
         job INTEGER PRIMARY KEY REFERENCES native_jobs(id) ON DELETE CASCADE,
-        previous INTEGER REFERENCES native_jobs(id), digest TEXT NOT NULL, labels TEXT NOT NULL);",
-    )
-    .map_err(|_| WRITE)?;
-    let data = serde_json::to_string(labels).map_err(|_| INVALID)?;
-    db.execute(
-        "INSERT INTO speaker_reviews(job,previous,digest,labels) VALUES (?,?,?,?)",
-        params![job, previous, signature(text), data],
-    )
-    .map_err(|_| WRITE)?;
-    Ok(())
+        previous INTEGER REFERENCES native_jobs(id) ON DELETE SET NULL,
+        digest TEXT NOT NULL, labels TEXT NOT NULL);",
+        )
+        .map_err(|_| WRITE)?;
+        // Upgrade the initial standalone schema in the same transaction as
+        // the new revision. Keep the old references and all user edits intact.
+        let action: String = db
+            .query_row(
+                "SELECT on_delete FROM pragma_foreign_key_list('speaker_reviews')
+             WHERE \"from\"='previous' AND \"table\"='native_jobs' AND \"to\"='id'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|_| WRITE)?;
+        match action.as_str() {
+            "SET NULL" => Ok(()),
+            "NO ACTION" => db.execute_batch(
+                "ALTER TABLE speaker_reviews RENAME COLUMN previous TO old_previous;
+                 ALTER TABLE speaker_reviews ADD COLUMN previous INTEGER REFERENCES native_jobs(id) ON DELETE SET NULL;
+                 UPDATE speaker_reviews SET previous=old_previous;
+                 ALTER TABLE speaker_reviews DROP COLUMN old_previous;"
+            ).map_err(|_| WRITE.into()),
+            _ => Err(WRITE.into()),
+        }
+    }
+
+    pub(super) fn save(
+        &self,
+        db: &rusqlite::Transaction<'_>,
+        job: i64,
+        previous: Option<u64>,
+    ) -> Result<()> {
+        db.execute(
+            "INSERT INTO speaker_reviews(job,previous,digest,labels) VALUES (?,?,?,?)",
+            params![job, previous, self.digest, self.data],
+        )
+        .map_err(|_| WRITE)?;
+        Ok(())
+    }
 }
 
 fn parse_rows(text: &str, labels: &[(String, bool)]) -> Result<Vec<Row>> {
@@ -189,12 +225,35 @@ fn parse_rows(text: &str, labels: &[(String, bool)]) -> Result<Vec<Row>> {
     Ok(result)
 }
 
+// Keep a small revision token in the UI, never an open media handle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Version {
+    device: u64,
+    inode: u64,
+    changed: (i64, i64),
+    length: u64,
+}
+
+impl Version {
+    fn read(m: &fs::Metadata) -> Result<Self> {
+        if !m.is_file() || m.nlink() != 1 || m.len() == 0 {
+            return Err(MISSING.into());
+        }
+        Ok(Self {
+            device: m.dev(),
+            inode: m.ino(),
+            changed: (m.ctime(), m.ctime_nsec()),
+            length: m.len(),
+        })
+    }
+}
+
 // Verify both names and open handles, and reject a replaced file after reading.
 // Large media is streamed or decoded only on an explicit action.
 struct Source {
     path: PathBuf,
     file: File,
-    before: fs::Metadata,
+    before: Version,
 }
 
 impl Source {
@@ -205,28 +264,17 @@ impl Source {
         let path = job.existing(&db.meeting_dir()?)?;
         let file = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW_ANY)
             .open(&path)
             .map_err(|_| MISSING)?;
-        let before = file.metadata().map_err(|_| MISSING)?;
-        if !before.is_file() || before.nlink() != 1 || before.len() == 0 {
-            return Err(MISSING.into());
-        }
+        let before = Version::read(&file.metadata().map_err(|_| MISSING)?)?;
         let source = Self { path, file, before };
         source.check()?;
         Ok(source)
     }
 
     fn check(&self) -> Result<()> {
-        let same = |m: &fs::Metadata| {
-            m.ino() == self.before.ino()
-                && m.dev() == self.before.dev()
-                && m.ctime() == self.before.ctime()
-                && m.ctime_nsec() == self.before.ctime_nsec()
-                && m.len() == self.before.len()
-                && m.nlink() == 1
-                && m.is_file()
-        };
+        let same = |m: &fs::Metadata| Version::read(m).is_ok_and(|v| v == self.before);
         if self.file.metadata().is_ok_and(|m| same(&m))
             && self.path.symlink_metadata().is_ok_and(|m| same(&m))
             && self.path.parent().is_some_and(|p| !p.is_symlink())
@@ -238,10 +286,10 @@ impl Source {
     }
 
     fn read_text(&mut self) -> Result<String> {
-        if self.before.len() > MAX_TEXT as u64 {
+        if self.before.length > MAX_TEXT as u64 {
             return Err(INVALID.into());
         }
-        let mut bytes = vec![0; self.before.len() as usize];
+        let mut bytes = vec![0; self.before.length as usize];
         self.file.read_exact(&mut bytes).map_err(|_| CHANGED)?;
         self.check()?;
         if bytes.contains(&0) {
@@ -306,6 +354,8 @@ impl Archive {
             previous: None,
             extension,
             hash: String::new(),
+            version: source.before,
+            audio_version: None,
         };
         if !doc.job.kind.media() {
             let text = source.read_text()?;
@@ -337,29 +387,40 @@ impl Archive {
                     labels = serde_json::from_str(&data).map_err(|_| INVALID)?;
                 }
                 doc.rows = parse_rows(&text, &labels)?;
-                doc.audio = doc.job.parent.filter(|id| {
-                    doc.related
-                        .iter()
-                        .any(|j| j.id == *id && j.kind.media() && j.saved() && !j.archive_only())
-                });
+                // A missing recording must not prevent manual review. Limit
+                // this lookup to the direct parent, even in a large archive.
+                if let Some(id) = doc.job.parent
+                    && let Ok(job) = self.0.job(id)
+                    && job.kind.media()
+                    && job.saved()
+                    && !job.archive_only()
+                    && let Ok(path) = job.existing(&self.0.meeting_dir()?)
+                    && let Ok(meta) = path.symlink_metadata()
+                    && let Ok(version) = Version::read(&meta)
+                {
+                    doc.audio = Some(id);
+                    doc.audio_version = Some(version);
+                }
             } else {
                 doc.notes = text;
             }
         }
+        source.check()?;
         check(stop)?;
         Ok(doc)
     }
 
-    fn check_revision(&self, doc: &Document) -> Result<()> {
+    fn check_revision(&self, doc: &Document) -> Result<Source> {
         let job = self.0.job(doc.job.id)?;
         let mut source = Source::open(&self.0, &job)?;
         if job.kind != doc.job.kind
             || job.parent != doc.job.parent
-            || signature(&source.read_text()?) != doc.hash
+            || source.before != doc.version
+            || (!job.kind.media() && signature(&source.read_text()?) != doc.hash)
         {
             return Err(CHANGED.into());
         }
-        Ok(())
+        Ok(source)
     }
 
     pub fn group(&self, doc: &mut Document, k: usize, stop: &AtomicBool) -> Result<usize> {
@@ -368,6 +429,9 @@ impl Archive {
         let audio = doc.audio.ok_or("此转写没有唯一可读取的原始录音")?;
         let job = self.0.job(audio)?;
         let source = Source::open(&self.0, &job)?;
+        if doc.audio_version != Some(source.before) {
+            return Err(CHANGED.into());
+        }
         let suggestions = acoustic::suggest(&source.path, &doc.rows, k, stop)?;
         source.check()?;
         self.check_revision(doc)?;
@@ -393,45 +457,56 @@ impl Archive {
         if doc.job.kind != Kind::Transcribe {
             return Err(INVALID.into());
         }
-        self.check_revision(doc)?;
+        let source = self.check_revision(doc)?;
         let text = doc.render()?;
         let labels = doc
             .rows
             .iter()
             .map(|r| (r.speaker.clone(), r.verified))
             .collect::<Vec<_>>();
-        let dir = self.0.meeting_dir()?;
+        let output = super::migrate::stage::Output::open(&self.0)?;
         let name = format!("{}.txt", Uuid::new_v4());
-        let mut tmp = NamedTempFile::new_in(&dir).map_err(|_| WRITE)?;
-        tmp.write_all(text.as_bytes()).map_err(|_| WRITE)?;
-        tmp.as_file().sync_all().map_err(|_| WRITE)?;
-        let tx = self.0.db.unchecked_transaction().map_err(|_| WRITE)?;
+        let mut staged = output.text(&text, stop)?;
+        let labels = ReviewLabels::new(&text, &labels)?;
         let detail = format!(
             "复核稿 · 源转写 #{} · 已核对 {}/{} 段",
             doc.job.id,
             doc.rows.iter().filter(|r| r.verified).count(),
             doc.rows.len()
         );
-        tx.execute(
-            "INSERT INTO native_jobs(kind,parent,started,state,file,detail)
+        let (id, mut staged) = super::migrate::save::transaction(
+            &self.0.db,
+            stop,
+            STOPPED,
+            WRITE,
+            |tx| {
+                output.check()?;
+                source.check()?;
+                tx.execute(
+                    "INSERT INTO native_jobs(kind,parent,started,state,file,detail)
             VALUES ('Transcribe',?,?,'done',?,?)",
-            params![
-                doc.job.parent,
-                chrono::Local::now().timestamp(),
-                name,
-                detail
-            ],
-        )
-        .map_err(|_| WRITE)?;
-        let id = tx.last_insert_rowid();
-        remember(&tx, id, Some(doc.job.id), &text, &labels)?;
-        check(stop)?;
-        let output = dir.join(name);
-        let mut published = super::migrate::save::Published::default();
-        published.place(tmp, output)?;
-        check(stop)?;
-        tx.commit().map_err(|_| WRITE)?;
-        published.finish();
+                    params![
+                        doc.job.parent,
+                        chrono::Local::now().timestamp(),
+                        name,
+                        detail
+                    ],
+                )
+                .map_err(|_| WRITE)?;
+                let id = tx.last_insert_rowid();
+                ReviewLabels::prepare(tx)?;
+                labels.save(tx, id, Some(doc.job.id))?;
+                check(stop)?;
+                staged.publish(&name)?;
+                Ok((id, staged))
+            },
+            |(_, staged)| {
+                output.check()?;
+                source.check()?;
+                staged.verify()
+            },
+        )?;
+        staged.finish();
         Ok(id as u64)
     }
 
@@ -445,34 +520,37 @@ impl Archive {
         {
             return Err("请另选未使用的文件名，并保留原扩展名".into());
         }
-        let parent = path.parent().ok_or(WRITE)?;
-        if parent.is_symlink() {
-            return Err(WRITE.into());
-        }
-        let mut temp = NamedTempFile::new_in(parent).map_err(|_| WRITE)?;
-        if doc.job.kind.media() {
-            let mut source = Source::open(&self.0, &doc.job)?;
-            let mut left = source.before.len();
-            let mut block = vec![0; 256 * 1024];
-            while left > 0 {
-                check(stop)?;
-                let n = left.min(block.len() as u64) as usize;
-                source
-                    .file
-                    .read_exact(&mut block[..n])
-                    .map_err(|_| CHANGED)?;
-                temp.write_all(&block[..n]).map_err(|_| WRITE)?;
-                left -= n as u64;
+        let name = path.file_name().and_then(|s| s.to_str()).ok_or(WRITE)?;
+        let output = super::migrate::stage::Output::for_export(path.parent().ok_or(WRITE)?)?;
+        let mut source = self.check_revision(doc)?;
+        let mut staged = output.stage(stop, |temp| {
+            if doc.job.kind.media() {
+                let mut left = source.before.length;
+                let mut block = vec![0; 256 * 1024];
+                while left > 0 {
+                    check(stop)?;
+                    let n = left.min(block.len() as u64) as usize;
+                    source
+                        .file
+                        .read_exact(&mut block[..n])
+                        .map_err(|_| CHANGED)?;
+                    temp.write_all(&block[..n]).map_err(|_| WRITE)?;
+                    left -= n as u64;
+                }
+            } else {
+                temp.write_all(doc.render()?.as_bytes())
+                    .map_err(|_| WRITE)?;
             }
-            source.check()?;
-        } else {
-            self.check_revision(doc)?;
-            temp.write_all(doc.render()?.as_bytes())
-                .map_err(|_| WRITE)?;
-        }
-        temp.as_file().sync_all().map_err(|_| WRITE)?;
+            Ok(())
+        })?;
+        source.check()?;
+        output.check()?;
         check(stop)?;
-        temp.persist_noclobber(path).map_err(|_| WRITE)?;
+        staged.publish(name)?;
+        output.check()?;
+        staged.verify()?;
+        check(stop)?;
+        staged.finish();
         Ok(())
     }
 }

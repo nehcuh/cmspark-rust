@@ -4,6 +4,7 @@ use super::{Connection, OpenFlags, Result, Store, params};
 use crate::library::directory::Root;
 use ring::digest::{Context, SHA256, digest};
 use serde::Serialize;
+use stage::Output;
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -11,11 +12,11 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
-use tempfile::NamedTempFile;
 
 mod archive;
 pub(super) mod save;
 mod source;
+pub(super) mod stage;
 #[cfg(test)]
 mod tests;
 
@@ -62,6 +63,7 @@ pub struct Preview {
     path: PathBuf,
     root: Root,
     seal: String,
+    destination: Box<Destination>,
 }
 
 #[derive(Serialize)]
@@ -100,7 +102,7 @@ struct Recording {
     partial: bool,
     // Staged only on the confirmation pass. No file path enters the journal.
     #[serde(skip)]
-    staged: Option<NamedTempFile>,
+    staged: Option<stage::Staged>,
 }
 
 struct Item<T> {
@@ -117,108 +119,195 @@ struct Batch {
     seal: String,
 }
 
+type Identity = (u64, u64);
+fn identity(metadata: &fs::Metadata) -> Identity {
+    (metadata.dev(), metadata.ino())
+}
+
+#[derive(PartialEq, Eq)]
+struct Destination {
+    path: PathBuf,
+    directory: Identity,
+    database: Identity,
+    lock: Identity,
+}
+
+impl Destination {
+    fn current(store: &Store) -> Result<Self> {
+        use rusqlite::ffi;
+        let database = Path::new(store.db.path().ok_or(WRITE)?);
+        let path = database
+            .parent()
+            .ok_or(WRITE)?
+            .canonicalize()
+            .map_err(|_| WRITE)?;
+        let directory = path.symlink_metadata().map_err(|_| WRITE)?;
+        let file = database.symlink_metadata().map_err(|_| WRITE)?;
+        let lock = path
+            .join("native.lock")
+            .symlink_metadata()
+            .map_err(|_| WRITE)?;
+        let opened = store
+            ._lock
+            .as_ref()
+            .ok_or(WRITE)?
+            .metadata()
+            .map_err(|_| WRITE)?;
+        if !directory.is_dir()
+            || !file.is_file()
+            || !lock.is_file()
+            || file.nlink() != 1
+            || lock.nlink() != 1
+            || database.parent() != Some(&path)
+            || identity(&lock) != identity(&opened)
+        {
+            return Err(CHANGED.into());
+        }
+        let mut moved: libc::c_int = 0;
+        // SAFETY: our live bundled SQLite connection is borrowed exclusively
+        // by this thread. Its Unix VFS writes a single int for HAS_MOVED.
+        let rc = unsafe {
+            ffi::sqlite3_file_control(
+                store.db.handle(),
+                c"main".as_ptr(),
+                ffi::SQLITE_FCNTL_HAS_MOVED,
+                (&mut moved as *mut libc::c_int).cast(),
+            )
+        };
+        if rc != ffi::SQLITE_OK || moved != 0 {
+            return Err(CHANGED.into());
+        }
+        Ok(Self {
+            path,
+            directory: identity(&directory),
+            database: identity(&file),
+            lock: identity(&lock),
+        })
+    }
+
+    fn separate(&self, path: &Path, root: &Root) -> Result<()> {
+        let selected = path.canonicalize().map_err(|_| INVALID)?;
+        let source = identity(&root.directory.metadata().map_err(|_| INVALID)?);
+        let contains = |path: &Path, id: Identity| -> Result<bool> {
+            for ancestor in path.ancestors() {
+                if identity(&ancestor.symlink_metadata().map_err(|_| INVALID)?) == id {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        // File IDs catch case/normalization aliases on macOS volumes.
+        if selected.starts_with(&self.path)
+            || self.path.starts_with(&selected)
+            || contains(&selected, self.directory)?
+            || contains(&self.path, source)?
+        {
+            return Err("请选择与本机数据目录分开的旧版目录".into());
+        }
+        Ok(())
+    }
+}
+
 pub struct Target {
-    // Preserve the workspace's single-process lock across the background job.
-    _lock: File,
-    db: Connection,
-    output: Option<PathBuf>,
+    // Retain a copy of the exclusive process lock throughout the worker.
+    worker: Store,
+    destination: Destination,
+    media: bool,
 }
 
 impl Store {
-    // Reuse the exact database and lock checks for independent archive work.
     // Avoid Store::init here: opening a worker must never run crash recovery.
     pub(super) fn meeting_worker(&self) -> Result<Store> {
-        let target = self.migration_target(false)?;
-        Ok(Store {
-            db: target.db,
-            _lock: Some(target._lock),
-            seq: 0,
-            run: None,
-            selected: 0,
-            lines: Vec::new(),
-        })
+        Ok(self.migration_target(false)?.worker)
     }
 
     pub fn migration_target(&self, media: bool) -> Result<Target> {
         if self.busy() {
             return Err("请先等待当前对话完成".into());
         }
+        let destination = Destination::current(self)?;
         let lock = self
             ._lock
             .as_ref()
             .ok_or(WRITE)?
             .try_clone()
             .map_err(|_| WRITE)?;
-        let path = Path::new(self.db.path().ok_or(WRITE)?);
-        let id = || {
-            let meta = path.symlink_metadata().map_err(|_| WRITE)?;
-            if !meta.is_file() || meta.nlink() != 1 {
-                return Err(WRITE);
-            }
-            Ok((meta.dev(), meta.ino()))
-        };
-        let before = id()?;
         let db = Connection::open_with_flags(
-            path,
+            self.db.path().ok_or(WRITE)?,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(|_| WRITE)?;
-        if before != id()? {
+        let worker = Store {
+            db,
+            _lock: Some(lock),
+            seq: 0,
+            run: None,
+            selected: 0,
+            lines: Vec::new(),
+        };
+        if Destination::current(&worker)? != destination {
             return Err(CHANGED.into());
         }
-        db.execute_batch(
-            "PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF;",
-        )
-        .map_err(|_| WRITE)?;
-        let output = if media {
-            Some(self.meeting_dir()?)
-        } else {
-            None
-        };
+        worker
+            .db
+            .execute_batch(
+                "PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF;",
+            )
+            .map_err(|_| WRITE)?;
         Ok(Target {
-            _lock: lock,
-            db,
-            output,
+            worker,
+            destination,
+            media,
         })
     }
 }
 
 impl Target {
+    fn verify(&self, path: &Path, root: &Root) -> Result<()> {
+        if !root.unchanged(path) || self.destination != Destination::current(&self.worker)? {
+            return Err(CHANGED.into());
+        }
+        self.destination.separate(path, root)
+    }
+
     pub fn preview(self, path: PathBuf, stop: &AtomicBool) -> Result<Preview> {
         check(stop)?;
         let root = Root::open(&path).map_err(|_| INVALID)?;
-        let destination = Path::new(self.db.path().ok_or(WRITE)?)
-            .parent()
-            .ok_or(WRITE)?;
-        let selected = path.canonicalize().map_err(|_| INVALID)?;
-        if selected.starts_with(destination) || destination.starts_with(&selected) {
-            return Err("请选择与本机数据目录分开的旧版目录".into());
-        }
-        let batch = source::load(&root, &self, stop)?;
-        if !root.unchanged(&path) {
-            return Err(CHANGED.into());
-        }
+        self.verify(&path, &root)?;
+        let batch = source::load(&root, &self.worker.db, None, stop)?;
+        self.verify(&path, &root)?;
         Ok(Preview {
             counts: batch.counts,
             path,
             root,
             seal: batch.seal,
+            destination: Box::new(self.destination),
         })
     }
 
-    pub fn import(mut self, plan: Preview, model: bool, stop: &AtomicBool) -> Result<Counts> {
+    pub fn import(self, plan: Preview, model: bool, stop: &AtomicBool) -> Result<Counts> {
         check(stop)?;
-        if !plan.root.unchanged(&plan.path) {
+        if self.destination != *plan.destination {
             return Err(CHANGED.into());
         }
+        self.verify(&plan.path, &plan.root)?;
+        // Do not create a media directory before verifying both roots.
+        let output = if self.media && plan.counts.meetings > 0 {
+            Some(Output::open(&self.worker)?)
+        } else {
+            None
+        };
         let root = Root::open(&plan.path).map_err(|_| CHANGED)?;
-        let mut batch = source::load(&root, &self, stop)?;
+        self.verify(&plan.path, &plan.root)?;
+        let mut batch = source::load(&root, &self.worker.db, output.as_ref(), stop)?;
         if !root.unchanged(&plan.path) || plan.seal != batch.seal || plan.counts != batch.counts {
             return Err(CHANGED.into());
         }
         if !model {
             batch.counts.connection = None;
         }
-        save::commit(&mut self, batch, stop)
+        save::commit(&self.worker.db, batch, output.as_ref(), stop, || {
+            self.verify(&plan.path, &plan.root)
+        })
     }
 }

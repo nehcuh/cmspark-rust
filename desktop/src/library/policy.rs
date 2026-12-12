@@ -130,19 +130,64 @@ pub(super) fn visible(name: &str) -> bool {
         && !sensitive(&name)
 }
 
+// Only the direct child of the legacy sites bucket can be a .app domain.
+// All ordinary protected/hidden name checks still apply to its host labels.
+pub(super) fn app_domain(name: &str) -> bool {
+    let Some(host) = name.strip_suffix(".app") else {
+        return false;
+    };
+    name.len() <= 253
+        && visible(host)
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 pub(super) fn document(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, ext)| {
         matches!(ext.to_ascii_lowercase().as_str(), "txt" | "md" | "markdown")
     })
 }
 
+// A numeric model limit is not a credential assignment. Do not extend
+// the exception to prefixed keys, access_token, bare token or opaque values.
+fn numeric_limit(prefix: &str, rest: &str) -> bool {
+    let Some(before) = prefix.strip_suffix("max_") else {
+        return false;
+    };
+    if before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-')) {
+        return false;
+    }
+    let value = rest[1..].trim_start();
+    let n = value.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=9).contains(&n) {
+        return false;
+    }
+    let suffix = value[n..].trim_start_matches([' ', '\t']);
+    suffix.is_empty() || suffix.starts_with([',', '}', ']', '\r', '\n'])
+}
+
 // The caller already holds a lowercase search copy. Compare literal markers
 // without executing regular expressions from user input.
 pub(crate) fn sensitive(text: &str) -> bool {
     if text.contains("-----begin ") && text.contains("private key-----")
-        || text
-            .match_indices("bearer")
-            .any(|(i, _)| text[i + 6..].starts_with(char::is_whitespace))
+        || text.match_indices("bearer").any(|(i, _)| {
+            let tail = &text[i + 6..];
+            tail.starts_with(char::is_whitespace)
+                && tail
+                    .trim_start()
+                    .trim_start_matches(['"', '\'', '\x60'])
+                    .starts_with(|ch: char| {
+                        ch.is_ascii_alphanumeric()
+                            || matches!(ch, '-' | '_' | '.' | '~' | '+' | '/')
+                    })
+        })
     {
         return true;
     }
@@ -171,6 +216,7 @@ pub(crate) fn sensitive(text: &str) -> bool {
     }
     for field in [
         "api_key",
+        "authorization",
         "api-key",
         "apikey",
         "password",
@@ -187,7 +233,11 @@ pub(crate) fn sensitive(text: &str) -> bool {
             let rest = text[i + field.len()..]
                 .trim_start_matches(['"', '\''])
                 .trim_start();
-            rest.starts_with(['=', ':', '：']) && rest.chars().skip(1).any(|c| !c.is_whitespace())
+            rest.starts_with(['=', ':', '：'])
+                && !(field == "token"
+                    && rest.starts_with(['=', ':'])
+                    && numeric_limit(&text[..i], rest))
+                && rest.chars().skip(1).any(|c| !c.is_whitespace())
         }) {
             return true;
         }

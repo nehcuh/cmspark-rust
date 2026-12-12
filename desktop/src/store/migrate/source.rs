@@ -7,6 +7,7 @@ use serde::de::DeserializeOwned;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
+    sync::Arc,
 };
 use zeroize::Zeroizing;
 
@@ -50,7 +51,7 @@ pub(super) struct Scan<'a> {
     pub batch: Batch,
     pub stop: &'a AtomicBool,
     known: HashMap<String, String>,
-    output: Option<&'a Path>,
+    output: Option<&'a Arc<Output>>,
     remaining: usize,
     json: usize,
     media: u64,
@@ -164,19 +165,19 @@ impl Scan<'_> {
             if let Some(output) = self.output
                 && !self.known.contains_key(key)
             {
-                let mut tmp = NamedTempFile::new_in(output).map_err(|_| WRITE)?;
-                tmp.write_all(&head).map_err(|_| WRITE)?;
-                let mut remaining = size - head.len();
-                let mut block = vec![0u8; 256 * 1024];
-                while remaining > 0 {
-                    check(self.stop)?;
-                    let n = remaining.min(block.len());
-                    file.read_exact(&mut block[..n]).map_err(|_| CHANGED)?;
-                    tmp.write_all(&block[..n]).map_err(|_| WRITE)?;
-                    remaining -= n;
-                }
-                tmp.as_file().sync_all().map_err(|_| WRITE)?;
-                staged = Some(tmp);
+                staged = Some(output.stage(self.stop, |tmp| {
+                    tmp.write_all(&head).map_err(|_| WRITE)?;
+                    let mut remaining = size - head.len();
+                    let mut block = vec![0u8; 256 * 1024];
+                    while remaining > 0 {
+                        check(self.stop)?;
+                        let n = remaining.min(block.len());
+                        file.read_exact(&mut block[..n]).map_err(|_| CHANGED)?;
+                        tmp.write_all(&block[..n]).map_err(|_| WRITE)?;
+                        remaining -= n;
+                    }
+                    Ok(())
+                })?);
             }
             let meta = file.metadata().map_err(|_| CHANGED)?;
             Ok(Recording {
@@ -191,13 +192,18 @@ impl Scan<'_> {
     }
 }
 
-pub(super) fn load(root: &Root, target: &Target, stop: &AtomicBool) -> Result<Batch> {
-    let known = save::known(&target.db)?;
+pub(super) fn load(
+    root: &Root,
+    db: &Connection,
+    output: Option<&Arc<Output>>,
+    stop: &AtomicBool,
+) -> Result<Batch> {
+    let known = save::read(db, stop, || save::known(db))?;
     let mut scan = Scan {
         batch: Batch::default(),
         stop,
         known,
-        output: target.output.as_deref(),
+        output,
         remaining: 30_000,
         json: 0,
         media: 0,
@@ -215,7 +221,7 @@ pub(super) fn load(root: &Root, target: &Target, stop: &AtomicBool) -> Result<Ba
     if meetings {
         scan.sub(&files, "meetings", archive::meetings)?;
     }
-    if files.has("config.json") && save::can_import_connection(&target.db)? {
+    if files.has("config.json") && save::read(db, stop, || save::can_import_connection(db))? {
         scan.batch.counts.connection = archive::connection(&mut scan, &files)?;
     }
     check(stop)?;

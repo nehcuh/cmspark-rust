@@ -231,8 +231,10 @@ pub(super) fn suggest(
     }
     let mut features: Vec<_> = spans.iter().map(|_| Features::default()).collect();
     let mut first = 0;
+    let mut decoded_end = 0;
     crate::transcription::decode(path, stop, |at, pcm| {
         let end = at + pcm.len();
+        decoded_end = end;
         for (index, &(_, a, b)) in spans.iter().enumerate().skip(first) {
             check(stop)?;
             if a >= end {
@@ -250,6 +252,14 @@ pub(super) fn suggest(
     let mut indices = Vec::new();
     let mut vectors = Vec::new();
     for ((i, a, b), feature) in spans.into_iter().zip(features) {
+        // Timestamps are in milliseconds. A 48 kHz AAC ending at exactly
+        // 4.000 s can decode to 63,994 samples at 16 kHz. Clip only a
+        // sub-millisecond overhang at EOF. Never fill gaps or infer samples.
+        let b = if b > decoded_end && b - decoded_end < RATE / 1000 {
+            decoded_end
+        } else {
+            b
+        };
         if let Some(vector) = feature.finish(b - a) {
             indices.push(i);
             vectors.push(vector);

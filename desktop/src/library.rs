@@ -202,7 +202,8 @@ impl Scan<'_> {
             if !scope.accepts(name) {
                 continue;
             }
-            if !policy::visible(name) {
+            let app_domain = scope == Scope::Sites && policy::app_domain(name);
+            if !app_domain && !policy::visible(name) {
                 self.library.limited = true;
                 continue;
             }
@@ -220,6 +221,10 @@ impl Scan<'_> {
                     self.library.limited = true;
                     continue;
                 };
+                if app_domain && !directory::excludes_bundle(&directory) {
+                    self.library.limited = true;
+                    continue;
+                }
                 self.visit(&directory, &format!("{title}/"), depth + 1, next)?;
                 if !child.unchanged(dir, &directory) {
                     return Err(CHANGED.into());

@@ -7,6 +7,7 @@ pub(super) enum Scope {
     Workspace,
     Profile,
     Knowledge,
+    Sites,
     Bucket(u8),
     Skills,
     Package,
@@ -35,7 +36,9 @@ impl Scope {
         match self {
             Self::Workspace => Some(self),
             Self::Profile if self.accepts(name) => Some(Self::selected(name)),
-            Self::Knowledge if self.accepts(name) => Some(Self::Bucket(0)),
+            Self::Knowledge if name == "sites" => Some(Self::Sites),
+            Self::Knowledge if name == "global" => Some(Self::Bucket(0)),
+            Self::Sites => Some(Self::Bucket(1)),
             Self::Bucket(depth) if depth < 6 => Some(Self::Bucket(depth + 1)),
             Self::Skills => Some(Self::Package),
             _ => None,
@@ -45,7 +48,7 @@ impl Scope {
     pub fn document(self, name: &str) -> bool {
         match self {
             Self::Workspace => policy::document(name),
-            Self::Bucket(_) => {
+            Self::Sites | Self::Bucket(_) => {
                 name != "_folder.md" && (name.ends_with(".md") || name.ends_with(".markdown"))
             }
             Self::Skills => name.ends_with(".md"),
@@ -84,13 +87,33 @@ fn split(text: &str) -> Option<(&str, &str)> {
         return None;
     }
     let mut offset = 0;
+    let mut fields = 0;
     for row in tail.split_inclusive('\n') {
         if row.trim_end() == "---" {
-            return Some((&tail[..offset], &tail[offset + row.len()..]));
+            return if fields > 0 {
+                Some((&tail[..offset], &tail[offset + row.len()..]))
+            } else {
+                Some(("", text))
+            };
+        }
+        if !row.trim().is_empty() && !row.starts_with('#') && !row.starts_with(char::is_whitespace)
+        {
+            let key = row.split_once(':').map(|(key, _)| key);
+            if !key.is_some_and(|key| {
+                !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            }) {
+                // Horizontal rules in ordinary Markdown are content. Ambiguous
+                // malformed metadata remains hidden once a field has begun.
+                return (fields == 0).then_some(("", text));
+            }
+            fields += 1;
         }
         offset += row.len();
     }
-    None
+    (fields == 0).then_some(("", text))
 }
 
 pub(super) fn project(scope: Scope, path: String, text: &str) -> Option<Document> {
@@ -126,9 +149,11 @@ pub(super) fn project(scope: Scope, path: String, text: &str) -> Option<Document
     let title = title.or(name).or_else(|| fallback?.to_str())?.to_owned();
     let category = match (scope, kind) {
         (_, Some("knowledge_folder")) => return None,
-        (Scope::Bucket(_), _)
+        (Scope::Sites | Scope::Bucket(_), _)
         | (Scope::Skills | Scope::Package, Some("site_knowledge" | "domain_knowledge")) => "知识",
-        (Scope::Skills | Scope::Package, Some("prompt_template") | None) => "提示词",
+        (Scope::Skills | Scope::Package, Some("prompt_template")) | (Scope::Skills, None) => {
+            "提示词"
+        }
         (Scope::Skills | Scope::Package, _) => "技能",
         _ => return None,
     };
