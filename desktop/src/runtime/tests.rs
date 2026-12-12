@@ -66,7 +66,7 @@ impl Fixture {
     fn finish(&mut self) -> Job {
         let update = self.receive();
         let job = self.runtime.apply(&self.db, update).unwrap().unwrap();
-        assert!(!self.runtime.busy(true));
+        assert!(!self.runtime.busy(Service::Meeting));
         assert_eq!(self.db.job(job.id).unwrap().state, job.state);
         job
     }
@@ -280,4 +280,80 @@ fn synthetic_speech_import_to_whisper_and_cited_minutes() {
     assert!(notes.saved(), "{}", notes.detail);
     let content = fs::read_to_string(f.path(&notes)).unwrap();
     assert!(content.contains(stamp) && content.contains(&quote));
+}
+
+#[test]
+#[ignore = "real private Chrome with a synthetic local site and model"]
+fn web_advice_does_not_click_or_persist_page_content() {
+    let mut f = Fixture::new();
+    let site = crate::browser::tests::Site::start();
+    f.start(Request::Open(format!("{}/?private=SUPPRESSED", site.base)));
+    let opened = f.finish();
+    assert!(opened.saved(), "{}", opened.detail);
+    let page = f.runtime.snapshot.as_ref().unwrap();
+    let button = page.elements.iter().find(|e| e.label == "确认").unwrap().id;
+    let edit = page.elements.iter().find(|e| e.editable).unwrap().id;
+    for (id, ok) in [(edit, false), (u64::MAX, false), (button, true)] {
+        let (endpoint, server) = serve(move |stream, _, body| {
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            let page = request["messages"][1]["content"].as_str().unwrap();
+            assert!(
+                !page.contains("SUPPRESSED")
+                    && !page.contains("INPUT_MUST_BE_PRIVATE")
+                    && !page.contains("PRIVATE_")
+            );
+            assert!(page.contains("合成网页") && !page.contains("填写说明"));
+            let suggestion = json!({"answer":"可选择确认","click":id});
+            let delta = json!({"choices":[{"delta":{"content":suggestion.to_string()}}]});
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {delta}\n\ndata: [DONE]\n\n").unwrap();
+        });
+        f.start(Request::Suggest("EXAMPLE_GOAL".into(), model(endpoint)));
+        let response = f.finish();
+        server.join().unwrap();
+        assert_eq!(response.saved(), ok);
+        assert_eq!(
+            f.runtime.advice.as_ref().and_then(|p| p.click),
+            ok.then_some(button)
+        );
+        assert!(!f.runtime.snapshot.as_ref().unwrap().text.contains("收到"));
+    }
+    // A proposal cannot mutate the page. A new explicit request is required.
+    f.start(Request::Operate(Action::Click(button)));
+    assert!(f.finish().saved());
+    assert!(f.runtime.snapshot.as_ref().unwrap().text.contains("收到"));
+    assert!(f.runtime.advice.is_none());
+    f.start(Request::Close);
+    assert!(f.finish().saved());
+    assert!(!f.runtime.connected() && f.runtime.snapshot.is_none());
+    assert!(
+        f.db.jobs(false, 20)
+            .unwrap()
+            .iter()
+            .all(|j| !j.detail.contains("合成网页")
+                && !j.detail.contains("EXAMPLE_GOAL")
+                && !j.detail.contains("SUPPRESSED"))
+    );
+}
+#[test]
+fn selected_folder_is_memory_only_and_never_takes_browser_ownership() {
+    let mut f = Fixture::new();
+    let sample = tempfile::Builder::new()
+        .prefix("library-fixture-")
+        .tempdir()
+        .unwrap();
+    let dir = sample.path().canonicalize().unwrap().join("public");
+    fs::create_dir(&dir).unwrap();
+    let note = dir.join("notes.md");
+    fs::write(&note, "讨论标题 唯一字样").unwrap();
+    f.runtime.web_status = "网页保持原样".into();
+    f.start(Request::Folder(dir));
+    let job = f.finish();
+    assert!(job.saved(), "{}", job.detail);
+    assert_eq!(f.runtime.web_status, "网页保持原样");
+    fs::write(note, "changed").unwrap();
+    let lib = f.runtime.library.as_ref().unwrap();
+    assert_eq!(lib.search("唯一字样"), [0]);
+    assert_eq!(lib.text(0), "讨论标题 唯一字样");
+    assert!(!job.detail.contains("notes") && !job.detail.contains("唯一字样"));
+    assert!(f.db.jobs(true, 20).unwrap().is_empty());
 }

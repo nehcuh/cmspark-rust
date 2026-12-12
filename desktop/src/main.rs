@@ -5,6 +5,8 @@ pub mod browser;
 pub mod companion;
 pub mod inference;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+mod library;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub mod meeting;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod menu;
@@ -308,6 +310,8 @@ impl Workspace {
                 Page::Meetings
             } else if independent && flag("--browser") {
                 Page::Web
+            } else if independent && flag("--files") {
+                Page::Resources
             } else if independent && flag("--jobs") {
                 Page::Tasks
             } else if flag("--settings") {
@@ -493,6 +497,8 @@ impl Workspace {
                         Err(e) => self.notice = e,
                     }
                 }
+                #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+                self.update_menu();
             }
             Event::Models(base, key, result) => {
                 self.checking = false;
@@ -780,6 +786,8 @@ impl Workspace {
             self.search.update(cx, |s, cx| s.set_value("", w, cx));
             self.refresh(cx);
         }
+        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        self.update_menu();
         cx.notify();
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -791,6 +799,8 @@ impl Workspace {
             let out = self.client.stop();
             self.dispatch(out);
         }
+        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        self.update_menu();
         self.sync_list(false, cx);
         cx.notify();
     }

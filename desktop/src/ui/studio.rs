@@ -3,7 +3,7 @@ use crate::{
     browser::Action,
     meeting::Source,
     runtime::Request,
-    store::jobs::{Job, Kind},
+    store::jobs::{Job, Kind, Service},
 };
 
 fn box_view(cx: &App) -> Div {
@@ -85,8 +85,9 @@ impl Workspace {
                 .when(self.studio.runtime.snapshot.is_some(), |v| {
                     v.child(self.page_card(cx))
                 }),
+            Page::Resources => area.child(self.files_view(cx)),
             Page::Tasks => {
-                let n = self.studio.runtime.running().len();
+                let n = self.studio.runtime.running().len() + usize::from(self.busy());
                 area.child(heading(
                     "activity",
                     0x198679,
@@ -98,6 +99,33 @@ impl Workspace {
                     "切换页面不会打断任务。退出时结束任务，重开后保留记录。",
                     cx,
                 ))
+                .when(self.studio.menu.is_some(), |v| {
+                    v.child(
+                        h_flex()
+                            .gap_3()
+                            .child(
+                                Button::new("hide-workspace")
+                                    .small()
+                                    .label("隐藏到菜单栏")
+                                    .on_click(cx.listener(|_, _, _, cx| cx.hide())),
+                            )
+                            .child(muted("任务继续执行，可在菜单栏返回或停止录制。", cx).flex_1()),
+                    )
+                })
+                .when(self.busy(), |v| {
+                    v.child(
+                        h_flex()
+                            .gap_2()
+                            .child(icon("message-square"))
+                            .child(div().flex_1().child("正在生成对话回复"))
+                            .child(
+                                Button::new("cancel-generation")
+                                    .small()
+                                    .label("停止生成")
+                                    .on_click(cx.listener(|s, _, _, cx| s.stop(cx))),
+                            ),
+                    )
+                })
                 .child(self.job_list(false, narrow, cx))
             }
             _ => area,
@@ -106,7 +134,7 @@ impl Workspace {
     fn capture_card(&self, narrow: bool, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let rt = &self.studio.runtime;
-        let busy = rt.busy(true);
+        let busy = rt.busy(Service::Meeting);
         let source = self.studio.source;
         let choices = [
             (Source::Microphone, "mic", "录音"),
@@ -172,7 +200,7 @@ impl Workspace {
                     .flex_wrap()
                     .when_else(
                         busy,
-                        |d| d.child(self.progress(true, cx)),
+                        |d| d.child(self.progress(Service::Meeting, cx)),
                         |d| {
                             d.child(
                                 Button::new("record")
@@ -219,17 +247,40 @@ impl Workspace {
                             .on_click(cx.listener(|s, _, _, cx| s.pick_file(true, cx))),
                     ),
             )
+            .when(self.studio.model.is_some(), |v| {
+                v.child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("auto-transcribe")
+                                .small()
+                                .ghost()
+                                .icon(icon(if self.studio.auto_transcribe {
+                                    "square-check"
+                                } else {
+                                    "square"
+                                }))
+                                .label("录制或导入后自动转写")
+                                .disabled(busy)
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.studio.auto_transcribe = !s.studio.auto_transcribe;
+                                    cx.notify()
+                                })),
+                        )
+                        .child(muted("仅本次运行", cx)),
+                )
+            })
             .when(!rt.media_status.is_empty(), |v| {
                 v.child(muted(rt.media_status.clone(), cx).text_color(t.secondary_foreground))
             })
     }
-    fn progress(&self, media: bool, cx: &Context<Self>) -> Div {
+    fn progress(&self, service: Service, cx: &Context<Self>) -> Div {
         let Some(j) = self
             .studio
             .runtime
             .running()
             .iter()
-            .find(|j| j.kind.meeting() == media)
+            .find(|j| j.kind.service() == service)
         else {
             return div();
         };
@@ -245,18 +296,14 @@ impl Workspace {
             .gap_2()
             .child(muted(format!("{}…", j.kind.label()), cx))
             .child(
-                Button::new(if media {
-                    "cancel-media"
-                } else {
-                    "cancel-browser"
-                })
-                .small()
-                .label(stop)
-                .disabled(j.stopping())
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    s.studio.runtime.stop(id);
-                    cx.notify()
-                })),
+                Button::new(("cancel-job", id as usize))
+                    .small()
+                    .label(stop)
+                    .disabled(j.stopping())
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.studio.runtime.stop(id);
+                        cx.notify()
+                    })),
             )
     }
     fn job_list(&self, meetings: bool, narrow: bool, cx: &Context<Self>) -> Div {
@@ -306,7 +353,7 @@ impl Workspace {
                             if meetings {
                                 "录制或导入后，在这里转写并整理纪要。"
                             } else {
-                                "会议与浏览器的执行记录会显示在这里。"
+                                "会议、浏览器与工作目录的执行记录会显示在这里。"
                             },
                             cx,
                         )),
@@ -327,7 +374,7 @@ impl Workspace {
         let key = id as usize;
         let media = job.kind.meeting();
         let t = cx.theme();
-        let busy = self.studio.runtime.busy(media);
+        let busy = self.studio.runtime.busy(job.kind.service());
         let related = job
             .parent
             .map(|p| format!("  ·  来自 #{p}"))
@@ -335,7 +382,9 @@ impl Workspace {
         let summary = h_flex()
             .flex_1()
             .gap_3()
-            .child(if !media {
+            .child(if job.kind == Kind::Folder {
+                badge("folder", 0x635ad0, cx)
+            } else if !media {
                 badge("globe", 0x17837c, cx)
             } else if job.kind.media() {
                 badge("audio-lines", 0x6058cc, cx)
@@ -354,17 +403,25 @@ impl Workspace {
         let buttons = h_flex()
             .gap_1()
             .flex_wrap()
-            .when(job.active(), |d| d.child(self.progress(media, cx)))
-            .when(media && (job.saved() || job.state == "interrupted"), |d| {
-                d.child(
-                    Button::new(("reveal", key))
-                        .ghost()
-                        .small()
-                        .icon(icon("folder-open"))
-                        .tooltip("在访达中显示")
-                        .on_click(cx.listener(move |s, _, _, cx| s.inspect_file(id, true, cx))),
-                )
+            .when(job.active() && !meetings, |d| {
+                d.child(self.progress(job.kind.service(), cx))
             })
+            .when(
+                media
+                    && (job.saved()
+                        || job.state == "interrupted"
+                        || (job.state == "error" && job.kind.media() && job.kind != Kind::Import)),
+                |d| {
+                    d.child(
+                        Button::new(("reveal", key))
+                            .ghost()
+                            .small()
+                            .icon(icon("folder-open"))
+                            .tooltip("在访达中显示")
+                            .on_click(cx.listener(move |s, _, _, cx| s.inspect_file(id, true, cx))),
+                    )
+                },
+            )
             .when(media && job.saved(), |d| {
                 d.child(
                     Button::new(("play", key))
@@ -437,7 +494,7 @@ impl Workspace {
     }
     fn web_card(&self, cx: &Context<Self>) -> Div {
         let rt = &self.studio.runtime;
-        let busy = rt.busy(false);
+        let busy = rt.busy(Service::Web);
         let live = rt.connected();
         box_view(cx)
             .gap_4()
@@ -505,7 +562,7 @@ impl Workspace {
                         ),
                 )
             })
-            .when(busy, |v| v.child(self.progress(false, cx)))
+            .when(busy, |v| v.child(self.progress(Service::Web, cx)))
             .when(!busy && !rt.web_status.is_empty(), |v| {
                 v.child(muted(rt.web_status.clone(), cx))
             })
@@ -543,7 +600,7 @@ impl Workspace {
         let Some(page) = &rt.snapshot else {
             return div();
         };
-        let busy = rt.busy(false);
+        let busy = rt.busy(Service::Web);
         let tip = if self.chosen.is_empty() {
             "设置模型后可按需发送当前页面。".into()
         } else {
@@ -664,5 +721,150 @@ impl Workspace {
                         )
                     })
             }))
+    }
+}
+
+impl Workspace {
+    fn files_view(&self, cx: &Context<Self>) -> Div {
+        let st = &self.studio;
+        let rt = &st.runtime;
+        let busy = rt.busy(Service::Files);
+        let mut area=v_flex().gap_4().child(
+            box_view(cx)
+              .child(heading("folder-open",0x755ac8,"查找本机资料",
+                "读取所选目录及子目录里的 Markdown 和 TXT。只在内存中检索，关闭目录或退出时释放。",cx))
+              .child(h_flex().gap_2().flex_wrap().when_else(busy,
+                |d|d.child(self.progress(Service::Files,cx)),
+                |d|d.child(Button::new("folder").primary().label(if rt.library.is_some(){"重新选择目录"}else{"选择工作目录"})
+                        .on_click(cx.listener(|s,_,_,cx|s.pick_folder(cx)))))
+                .when(rt.library.is_some(),|d|d.child(Button::new("release").ghost().label("关闭目录")
+                      .on_click(cx.listener(|s,_,w,cx|s.release_folder(w,cx))))))
+              .when(!rt.file_status.is_empty() && rt.library.is_none(),|v|v.child(muted(rt.file_status.clone(),cx))));
+        let Some(lib) = rt.library.as_ref() else {
+            return area;
+        };
+        area = area
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(icon("folder"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(lib.name().to_string()),
+                    )
+                    .child(muted(format!("{} 个文件", lib.len()), cx)),
+            )
+            .when(lib.limited(), |v| {
+                v.child(muted(
+                    "已跳过部分文件，可能含敏感内容、不可读或超过上限。",
+                    cx,
+                ))
+            });
+        if let Some(index) = st.preview {
+            let body = lib.text(index);
+            let title = lib.title(index).to_owned();
+            let part = body.chars().take(st.file_limit * 500).collect::<String>();
+            let partial = part.len() < body.len();
+            return area
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            tool("close-file", "arrow-left", "返回列表").on_click(cx.listener(
+                                |s, _, _, cx| {
+                                    s.studio.preview = None;
+                                    s.studio.file_limit = 20;
+                                    cx.notify()
+                                },
+                            )),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(title))
+                        .child(
+                            Button::new("insert-file")
+                                .small()
+                                .label("加入草稿")
+                                .disabled(body.len() > 128 * 1024)
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    if let Some(lib) = s.studio.runtime.library.clone()
+                                        && s.studio.preview == Some(index)
+                                    {
+                                        s.append_reference(lib.title(index), lib.text(index), w, cx)
+                                    }
+                                })),
+                        ),
+                )
+                .child(muted(
+                    if body.len() > 128 * 1024 {
+                        "本文件超过对话输入上限，仅供阅读。"
+                    } else {
+                        "加入草稿会在本机保存全文，发送前请检查敏感内容。"
+                    },
+                    cx,
+                ))
+                .child(
+                    div()
+                        .p_4()
+                        .rounded(px(12.))
+                        .bg(cx.theme().muted)
+                        .child(part),
+                )
+                .when(partial, |v| {
+                    v.child(Button::new("read-more").ghost().label("继续阅读").on_click(
+                        cx.listener(|s, _, _, cx| {
+                            s.studio.file_limit += 20;
+                            cx.notify()
+                        }),
+                    ))
+                });
+        }
+        area.child(Input::new(&st.query).cleanable(true))
+            .when(st.searching.is_some(), |v| v.child(muted("正在查找…", cx)))
+            .when(st.searching.is_none() && st.results.is_empty(), |v| {
+                v.child(muted(
+                    if lib.is_empty() {
+                        "此目录中没有可读取的文件。"
+                    } else {
+                        "没有匹配的文件。"
+                    },
+                    cx,
+                ))
+            })
+            .children(st.results.iter().copied().take(st.file_limit).map(|index| {
+                h_flex()
+                    .id(("local-file", index))
+                    .test_support()
+                    .gap_3()
+                    .cursor_pointer()
+                    .p_2()
+                    .rounded(px(10.))
+                    .hover(|h| h.bg(cx.theme().muted))
+                    .child(badge("file-text", 0x6859c9, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .child(lib.title(index).to_string()),
+                    )
+                    .child(icon("chevron-right"))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.studio.preview = Some(index);
+                        s.studio.file_limit = 20;
+                        cx.notify()
+                    }))
+            }))
+            .when(st.results.len() > st.file_limit, |v| {
+                v.child(
+                    Button::new("more-files")
+                        .ghost()
+                        .label("显示更多")
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.studio.file_limit += 20;
+                            cx.notify()
+                        })),
+                )
+            })
     }
 }

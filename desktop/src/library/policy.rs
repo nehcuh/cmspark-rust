@@ -1,0 +1,170 @@
+//! Mirror the protected path classes in security/protected-paths.ts and the
+//! credential indicators in threads/distill.ts. Skip a whole match, including
+//! its title, so search cannot disclose the location of a rejected secret.
+use std::path::Path;
+
+pub(super) fn root(path: &Path) -> Option<&str> {
+    let raw = path.to_str()?.trim_end_matches('/');
+    if !raw.starts_with('/') || !raw[1..].split('/').all(visible) {
+        return None;
+    }
+    let lower = raw.to_lowercase();
+    let root = Path::new(&lower);
+    if [
+        "/users",
+        "/export/home",
+        "/home",
+        "/private",
+        "/private/var",
+        "/volumes",
+        "/library",
+        "/applications",
+        "/opt",
+        "/private/tmp",
+    ]
+    .contains(&lower.as_str())
+        || [
+            "/etc",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/boot",
+            "/proc",
+            "/sys",
+            "/dev",
+            "/root",
+            "/system",
+            "/library/keychains",
+            "/library/mail",
+            "/private/etc",
+            "/private/var/db",
+            "/private/var/root",
+            "/private/var/run",
+            "/var/root",
+            "/var/run",
+            "/cores",
+        ]
+        .iter()
+        .any(|p| root.starts_with(p))
+        || std::env::home_dir()
+            .is_some_and(|p| p.to_str().is_some_and(|s| s.to_lowercase() == lower))
+    {
+        return None;
+    }
+    path.file_name()?.to_str()
+}
+
+pub(super) fn visible(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('.') || name.trim() != name
+        || name.contains(['/', '\\', ':'])
+        || name.chars().any(|ch| ch.is_control() || matches!(ch, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')) {
+        return false;
+    }
+    let name = name.to_lowercase();
+    let folded = name.replace(['-', '_', ' ', '.'], "");
+    !matches!(
+        name.as_str(),
+        "mail"
+            | "keychains"
+            | "application support"
+            | "containers"
+            | "group containers"
+            | "node_modules"
+            | "appdata"
+            | "gnupg"
+            | "openssh"
+            | "cookies"
+    ) && !name.ends_with(".app")
+        && !name.split(['.', '-', '_', ' ']).any(|s| {
+            matches!(
+                s,
+                "env" | "pem" | "p12" | "pfx" | "key" | "netrc" | "npmrc" | "auth" | "ssh"
+            )
+        })
+        && ![
+            "password",
+            "credential",
+            "secret",
+            "token",
+            "keychain",
+            "idrsa",
+            "iddsa",
+            "ided25519",
+            "idecdsa",
+            "privatekey",
+            "apikey",
+            "密码",
+            "密钥",
+            "口令",
+            "凭证",
+            "令牌",
+        ]
+        .iter()
+        .any(|s| folded.contains(s))
+        && !sensitive(&name)
+}
+
+pub(super) fn document(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        matches!(ext.to_ascii_lowercase().as_str(), "txt" | "md" | "markdown")
+    })
+}
+
+// The caller already holds a lowercase search copy. Compare literal markers
+// without executing regular expressions from user input.
+pub(super) fn sensitive(text: &str) -> bool {
+    if text.contains("-----begin ") && text.contains("private key-----")
+        || text
+            .match_indices("bearer")
+            .any(|(i, _)| text[i + 6..].starts_with(char::is_whitespace))
+    {
+        return true;
+    }
+    for (prefix, width) in [
+        ("sk-", 8),
+        ("ghp_", 20),
+        ("github_pat_", 20),
+        ("akia", 16),
+        ("xoxb-", 8),
+        ("xoxa-", 8),
+        ("xoxp-", 8),
+        ("xoxr-", 8),
+        ("xoxs-", 8),
+    ] {
+        if text.match_indices(prefix).any(|(i, _)| {
+            text.as_bytes()[i + prefix.len()..]
+                .get(..width)
+                .is_some_and(|bytes| {
+                    bytes
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                })
+        }) {
+            return true;
+        }
+    }
+    for field in [
+        "api_key",
+        "api-key",
+        "apikey",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "secret_key",
+        "cookie",
+        "密码",
+        "密钥",
+        "口令",
+    ] {
+        if text.match_indices(field).any(|(i, _)| {
+            let rest = text[i + field.len()..]
+                .trim_start_matches(['"', '\''])
+                .trim_start();
+            rest.starts_with(['=', ':', '：']) && rest.chars().skip(1).any(|c| !c.is_whitespace())
+        }) {
+            return true;
+        }
+    }
+    false
+}

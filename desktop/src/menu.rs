@@ -20,17 +20,19 @@ pub enum Command {
     Meetings,
     Web,
     Tasks,
+    Files,
     Settings,
     StopRecording,
     Quit,
 }
 
-const COMMANDS: [Command; 7] = [
+const COMMANDS: [Command; 8] = [
     Command::Chat,
     Command::Meetings,
     Command::StopRecording,
     Command::Web,
     Command::Tasks,
+    Command::Files,
     Command::Settings,
     Command::Quit,
 ];
@@ -42,6 +44,7 @@ impl Command {
             Self::Meetings => ("会议记录", "waveform"),
             Self::StopRecording => ("停止录制", "stop.circle"),
             Self::Web => ("浏览器", "globe"),
+            Self::Files => ("工作资源", "folder"),
             Self::Tasks => ("后台任务", "checklist"),
             Self::Settings => ("设置…", "gearshape"),
             Self::Quit => ("退出 CMspark", "power"),

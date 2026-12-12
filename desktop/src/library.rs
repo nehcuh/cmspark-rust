@@ -1,0 +1,204 @@
+//! One local directory selection, consumed on a worker. Like desktop/workspace-files.ts,
+//! constrain reads by identity and size. No path, open file or permission is retained
+//! by the result. Searches and document selection can only see the in-memory snapshot.
+use std::{
+    fmt,
+    fs::File,
+    io::Read,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use zeroize::Zeroizing;
+
+mod directory;
+mod policy;
+#[cfg(test)]
+mod tests;
+
+const MAX_FILE: usize = 512 * 1024;
+const MAX_DOCUMENTS: usize = 500;
+const MAX_ENTRIES: usize = 4096;
+const MAX_DEPTH: usize = 8;
+const MAX_BYTES: usize = 8 * 1024 * 1024;
+const UNAVAILABLE: &str = "请选择可读取的本机资料目录，不能选择系统目录、隐藏目录或链接";
+const CHANGED: &str = "目录已发生变化，请重新选择";
+const STOPPED: &str = "已取消读取目录";
+
+struct Document {
+    title: String,
+    body: Zeroizing<String>,
+    search: Zeroizing<String>,
+}
+
+pub struct Library {
+    name: String,
+    documents: Vec<Document>,
+    limited: bool,
+}
+
+impl fmt::Debug for Library {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Library")
+            .field("count", &self.len())
+            .field("limited", &self.limited)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Library {
+    pub fn open(path: &Path, stop: &AtomicBool) -> Result<Self, String> {
+        check(stop)?;
+        let name = policy::root(path).ok_or(UNAVAILABLE)?;
+        let root = directory::Root::open(path).map_err(|_| UNAVAILABLE)?;
+        let mut library = Self {
+            name: name.to_owned(),
+            documents: Vec::new(),
+            limited: false,
+        };
+        let mut scan = Scan {
+            library: &mut library,
+            stop,
+            entries: 0,
+            bytes: 0,
+        };
+        scan.visit(&root.directory, "", 0)?;
+        if !root.unchanged(path) {
+            return Err(CHANGED.into());
+        }
+        library
+            .documents
+            .sort_unstable_by(|a, b| a.title.cmp(&b.title));
+        check(stop)?;
+        Ok(library)
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn limited(&self) -> bool {
+        self.limited
+    }
+    pub fn len(&self) -> usize {
+        self.documents.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.documents.is_empty()
+    }
+
+    pub fn title(&self, index: usize) -> &str {
+        self.documents.get(index).map_or("", |doc| &doc.title)
+    }
+
+    pub fn text(&self, index: usize) -> &str {
+        self.documents.get(index).map_or("", |doc| &doc.body)
+    }
+
+    pub fn search(&self, query: &str) -> Vec<usize> {
+        let needle = Zeroizing::new(query.trim().to_lowercase());
+        self.documents
+            .iter()
+            .enumerate()
+            .filter(|(_, doc)| doc.search.contains(needle.as_str()))
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+fn check(stop: &AtomicBool) -> Result<(), String> {
+    if stop.load(Ordering::Acquire) {
+        Err(STOPPED.into())
+    } else {
+        Ok(())
+    }
+}
+
+struct Scan<'a> {
+    library: &'a mut Library,
+    stop: &'a AtomicBool,
+    entries: usize,
+    bytes: usize,
+}
+
+impl Scan<'_> {
+    fn visit(&mut self, dir: &File, prefix: &str, depth: usize) -> Result<(), String> {
+        let mut listing = directory::Listing::new(dir).map_err(|_| UNAVAILABLE)?;
+        while let Some(entry) = listing.next().map_err(|_| UNAVAILABLE)? {
+            check(self.stop)?;
+            if self.entries == MAX_ENTRIES || self.library.len() == MAX_DOCUMENTS {
+                self.library.limited = true;
+                break;
+            }
+            self.entries += 1;
+            let Ok(name) = entry.name.to_str() else {
+                self.library.limited = true;
+                continue;
+            };
+            if !policy::visible(name) {
+                self.library.limited = true;
+                continue;
+            }
+            let Some(child) = entry.inspect(dir) else {
+                self.library.limited = true;
+                continue;
+            };
+            let title = format!("{prefix}{name}");
+            if child.is_directory() {
+                if depth == MAX_DEPTH {
+                    self.library.limited = true;
+                    continue;
+                }
+                let Some(directory) = child.open(dir) else {
+                    self.library.limited = true;
+                    continue;
+                };
+                self.visit(&directory, &format!("{title}/"), depth + 1)?;
+                if !child.unchanged(dir, &directory) {
+                    return Err(CHANGED.into());
+                }
+            } else if policy::document(name) {
+                let size = child.size();
+                if size > MAX_FILE || size > MAX_BYTES - self.bytes {
+                    self.library.limited = true;
+                    continue;
+                }
+                // Invalid UTF-8, binary and rejected data count against the same I/O budget.
+                self.bytes += size;
+                if let Some(document) = read_document(dir, &child, title) {
+                    self.library.documents.push(document);
+                } else {
+                    self.library.limited = true;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_document(dir: &File, child: &directory::Child<'_>, title: String) -> Option<Document> {
+    let mut file = child.open(dir)?;
+    let size = child.size();
+    let mut bytes = Zeroizing::new(vec![0; size]);
+    file.read_exact(&mut bytes).ok()?;
+    if !child.unchanged(dir, &file) {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return None;
+    }
+    let mut search = Zeroizing::new(text.to_lowercase());
+    if policy::sensitive(&search) {
+        return None;
+    }
+    search.push('\0');
+    search.push_str(&title.to_lowercase());
+    Some(Document {
+        title,
+        body: Zeroizing::new(text.to_owned()),
+        search,
+    })
+}

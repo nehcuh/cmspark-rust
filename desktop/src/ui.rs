@@ -416,9 +416,20 @@ impl Workspace {
                 },
             )
             .child(self.side_action("prompts", "panels-top-left", "常用指令", Page::Library, cx))
-            .when(self.linked(), |v| {
-                v.child(self.side_action("resources", "layers", "工作资源", Page::Resources, cx))
-            })
+            .when(
+                self.linked()
+                    || self.local.is_some()
+                        && cfg!(all(target_os = "macos", feature = "native-runtime")),
+                |v| {
+                    v.child(self.side_action(
+                        "resources",
+                        "layers",
+                        "工作资源",
+                        Page::Resources,
+                        cx,
+                    ))
+                },
+            )
             .child(div().mx_2().mt_3().h_px().bg(t.border))
             .child(entries)
             .child(div().mx_2().my_2().h_px().bg(t.border))
@@ -1456,10 +1467,11 @@ impl Render for Workspace {
                                 )
                             })
                             .when(
-                                matches!(self.page, Page::Meetings | Page::Web | Page::Tasks),
+                                matches!(self.page, Page::Meetings | Page::Web | Page::Tasks)
+                                    || (self.page == Page::Resources && self.local.is_some()),
                                 |d| d.child(self.studio_view(narrow, cx)),
                             )
-                            .when(self.page == Page::Resources, |d| {
+                            .when(self.page == Page::Resources && self.linked(), |d| {
                                 d.child(self.resource_view(cx))
                             }),
                     )

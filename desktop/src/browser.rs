@@ -4,7 +4,7 @@
 mod dom;
 mod pipe;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod worker;
 
 use pipe::Pipe;

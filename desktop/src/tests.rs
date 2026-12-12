@@ -352,3 +352,57 @@ fn narrow_drawer_keeps_new_tools_in_reach(cx: &mut TestAppContext) {
     })
     .unwrap()
 }
+
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[gpui_kit::test]
+fn folder_reader_search_draft_and_release(cx: &mut TestAppContext) {
+    use std::{
+        sync::{Arc, atomic::AtomicBool},
+        time::Duration,
+    };
+    let root = tempfile::Builder::new()
+        .prefix("library-fixture-")
+        .tempdir()
+        .unwrap();
+    let path = root.path().canonicalize().unwrap().join("notes");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("a.md"), "不相关").unwrap();
+    std::fs::write(path.join("b.txt"), "交付安排").unwrap();
+    let lib = crate::library::Library::open(&path, &AtomicBool::new(false)).unwrap();
+    let (win, app) = fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("resources", cx);
+        assert!(app.read(cx).page == Page::Resources);
+        assert!(w.find("folder").visible());
+        app.update(cx, |s, cx| {
+            s.studio.runtime.library = Some(Arc::new(lib));
+            s.studio.query.update(cx, |input, cx| input.focus(w, cx));
+            s.set_input("已有草稿".into(), w, cx)
+        });
+        w.render_frame(cx);
+        w.input("交付", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        assert_eq!(app.read(cx).studio.results, [1]);
+        w.click(("local-file", 1usize), cx);
+        w.click("insert-file", cx);
+        let draft = app.read(cx).input.read(cx).value();
+        assert!(
+            draft.starts_with("已有草稿")
+                && draft.contains("交付安排")
+                && !draft.contains("不相关")
+        );
+        assert!(!app.read(cx).busy() && app.read(cx).page == Page::Chat);
+        w.click("resources", cx);
+        w.click("release", cx);
+        assert!(app.read(cx).studio.runtime.library.is_none());
+        assert!(app.read(cx).studio.results.is_empty());
+    })
+    .unwrap();
+}

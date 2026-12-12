@@ -3,8 +3,9 @@
 use crate::{
     Event, Result, Store,
     browser::{Action, Browser, Snapshot},
+    library::Library,
     meeting::{self, Source},
-    store::jobs::{Job, Kind},
+    store::jobs::{Job, Kind, Service},
     transcription,
 };
 use std::{
@@ -21,6 +22,7 @@ mod model;
 pub use model::{Model, Proposal};
 
 pub enum Request {
+    Folder(PathBuf),
     Record(Source),
     Import(PathBuf),
     Transcribe(u64, PathBuf),
@@ -33,6 +35,7 @@ pub enum Request {
 impl Request {
     fn spec(&self) -> Result<(Kind, Option<u64>, &str)> {
         Ok(match self {
+            Self::Folder(_) => (Kind::Folder, None, ""),
             Self::Record(s) => (
                 match s {
                     Source::Microphone => Kind::Microphone,
@@ -106,6 +109,7 @@ pub enum Update {
     },
 }
 pub enum Output {
+    Files(Arc<Library>),
     Stored,
     Page(Snapshot),
     Advice(Proposal),
@@ -120,14 +124,16 @@ pub struct Runtime {
     pub advice: Option<Proposal>,
     pub web_status: String,
     pub media_status: String,
+    pub library: Option<Arc<Library>>,
+    pub file_status: String,
 }
 
 impl Runtime {
     pub fn running(&self) -> &[Running] {
         &self.runs
     }
-    pub fn busy(&self, media: bool) -> bool {
-        self.runs.iter().any(|j| j.kind.meeting() == media)
+    pub fn busy(&self, service: Service) -> bool {
+        self.runs.iter().any(|j| j.kind.service() == service)
     }
     pub fn connected(&self) -> bool {
         self.browser.is_some()
@@ -152,7 +158,7 @@ impl Runtime {
         request: Request,
     ) -> Result<()> {
         let (kind, parent, ext) = request.spec()?;
-        if self.busy(kind.meeting()) {
+        if self.busy(kind.service()) {
             return Err("请等待正在执行的任务结束".into());
         }
         if matches!(request, Request::Open(_)) && self.connected() {
@@ -182,7 +188,11 @@ impl Runtime {
         };
         let job = db.start_job(kind, parent, ext)?;
         let id = job.id;
-        let mut browser = if kind.meeting() {
+        let mut browser = if kind == Kind::Folder {
+            self.file_status.clear();
+            self.library = None;
+            None
+        } else if kind.meeting() {
             self.media_status.clear();
             None
         } else {
@@ -219,6 +229,8 @@ impl Runtime {
                                 let session = browser.as_mut().ok_or("请重新打开浏览器")?;
                                 session.execute(action, &signal).map(Output::Page)
                             }
+                            Request::Folder(path) => Library::open(&path, &signal)
+                                .map(|lib| Output::Files(Arc::new(lib))),
                             Request::Close => {
                                 drop(browser.take());
                                 Ok(Output::Closed)
@@ -291,6 +303,8 @@ impl Runtime {
         let cancelled = run.stopping();
         let (state, detail) = match &result {
             Ok(Output::Stored) => ("done", "文件已保存"),
+            _ if cancelled && run.kind == Kind::Folder => ("stopped", "已取消读取工作目录"),
+            Ok(Output::Files(_)) => ("done", "本次目录快照仅保存在内存中"),
             _ if cancelled && !media => ("stopped", "已停止。网页操作可能已生效，请核对。"),
             Ok(Output::Page(_) | Output::Advice(_)) if session.is_none() => {
                 ("error", "临时浏览器已退出，请重新打开")
@@ -306,7 +320,14 @@ impl Runtime {
         if !db.finish_job(id, state, detail)? {
             return Err("任务记录已变化，请核对文件".into());
         }
-        if media {
+        if run.kind == Kind::Folder {
+            self.file_status = detail.to_owned();
+            if state == "done"
+                && let Ok(Output::Files(lib)) = result
+            {
+                self.library = Some(lib)
+            }
+        } else if media {
             self.media_status = detail.to_owned()
         } else {
             self.web_status = detail.to_owned();

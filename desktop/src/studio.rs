@@ -4,7 +4,7 @@ use crate::{
     browser::Action,
     meeting::Source,
     runtime::{Model, Request, Runtime, Update},
-    store::jobs::Job,
+    store::jobs::{Job, Service},
 };
 use std::path::PathBuf;
 
@@ -19,9 +19,15 @@ pub struct Studio {
     pub goal: Entity<InputState>,
     pub field: Option<u64>,
     pub model: Option<PathBuf>,
+    pub query: Entity<InputState>,
+    pub results: Vec<usize>,
+    pub preview: Option<usize>,
+    pub file_limit: usize,
+    pub searching: Option<Task<()>>,
     pub limit: usize,
     quitting: bool,
-    menu: Option<menu::Menu>,
+    pub menu: Option<menu::Menu>,
+    pub auto_transcribe: bool,
 }
 
 impl Studio {
@@ -32,6 +38,12 @@ impl Studio {
         cx: &mut Context<Workspace>,
         subs: &mut Vec<Subscription>,
     ) -> Self {
+        let query = cx.new(|cx| InputState::new(w, cx).placeholder("搜索文件名和正文"));
+        subs.push(cx.subscribe_in(&query, w, |s, _, e, _, cx| {
+            if matches!(e, InputEvent::Change) {
+                s.search_files(cx)
+            }
+        }));
         let address = cx.new(|cx| InputState::new(w, cx).placeholder("https://example.com"));
         let goal = cx.new(|cx| InputState::new(w, cx).placeholder("想从这个页面了解什么？"));
         let value = cx.new(|cx| InputState::new(w, cx).placeholder("仅填写普通文本"));
@@ -56,6 +68,11 @@ impl Studio {
         }));
         let mut state = Self {
             runtime: Runtime::default(),
+            query,
+            results: vec![],
+            preview: None,
+            file_limit: COUNT,
+            searching: None,
             meetings: vec![],
             history: vec![],
             source: Source::Microphone,
@@ -70,6 +87,7 @@ impl Studio {
                 None
             },
             quitting: false,
+            auto_transcribe: false,
             menu: db.and_then(|_| menu::Menu::new(tx.clone())),
         };
         if let Some(db) = db
@@ -109,6 +127,7 @@ impl Workspace {
             Command::Chat => Page::Chat,
             Command::Meetings => Page::Meetings,
             Command::Web => Page::Web,
+            Command::Files => Page::Resources,
             Command::Tasks => Page::Tasks,
             Command::Settings => Page::Settings,
         };
@@ -144,11 +163,17 @@ impl Workspace {
         self.studio.limit += COUNT;
         self.reload_jobs(cx)
     }
-    fn reload_jobs(&mut self, cx: &mut Context<Self>) {
+    pub fn update_menu(&self) {
         if let Some(menu) = &self.studio.menu {
             let rt = &self.studio.runtime;
-            menu.update(rt.recording().is_some(), rt.running().len())
+            menu.update(
+                rt.recording().is_some_and(|r| r.ready.is_some()),
+                rt.running().len() + usize::from(self.busy()),
+            )
         }
+    }
+    fn reload_jobs(&mut self, cx: &mut Context<Self>) {
+        self.update_menu();
         if let Some(db) = &self.local
             && let Err(e) = self.studio.refresh(db)
         {
@@ -195,7 +220,21 @@ impl Workspace {
         let Some(db) = &self.local else { return };
         match self.studio.runtime.apply(db, update) {
             Err(e) => self.notice = e,
-            Ok(Some(job)) if !job.kind.meeting() => {
+            Ok(Some(job))
+                if job.kind.media()
+                    && job.saved()
+                    && self.studio.auto_transcribe
+                    && !self.studio.quitting =>
+            {
+                if let Some(model) = self.studio.model.clone() {
+                    self.run_task(Request::Transcribe(job.id, model), cx)
+                }
+            }
+            Ok(Some(job)) if job.kind.service() == Service::Files => {
+                self.studio.query.update(cx, |v, cx| v.set_value("", w, cx));
+                self.search_files(cx)
+            }
+            Ok(Some(job)) if job.kind.service() == Service::Web => {
                 self.studio.field = None;
                 self.studio.value.update(cx, |v, cx| v.set_value("", w, cx));
                 let rt = &self.studio.runtime;
@@ -219,7 +258,7 @@ impl Workspace {
     }
 
     pub fn navigate(&mut self, cx: &mut Context<Self>) {
-        if self.studio.runtime.busy(false) {
+        if self.studio.runtime.busy(Service::Web) {
             return;
         }
         let url = self.studio.address.read(cx).value().trim().to_owned();
@@ -302,5 +341,106 @@ impl Workspace {
             None => Request::Suggest(self.studio.goal.read(cx).value().to_string(), model),
         };
         self.run_task(task, cx)
+    }
+}
+
+impl Workspace {
+    pub fn pick_folder(&mut self, cx: &mut Context<Self>) {
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("读取此目录中的文本".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = selection.await;
+            let _ = this.update(cx, |s, cx| match result {
+                Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                    s.studio.searching = None;
+                    s.studio.preview = None;
+                    s.studio.results.clear();
+                    s.run_task(Request::Folder(paths.remove(0)), cx)
+                }
+                Ok(Ok(_)) => {}
+                _ => {
+                    s.notice = "无法打开目录选择器".into();
+                    cx.notify()
+                }
+            });
+        })
+        .detach()
+    }
+
+    pub fn release_folder(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.studio.searching = None;
+        self.studio.runtime.library = None;
+        self.studio.runtime.file_status.clear();
+        self.studio.results.clear();
+        self.studio.preview = None;
+        self.studio.query.update(cx, |v, cx| v.set_value("", w, cx));
+        cx.notify()
+    }
+
+    fn search_files(&mut self, cx: &mut Context<Self>) {
+        self.studio.searching = None;
+        self.studio.preview = None;
+        self.studio.file_limit = COUNT;
+        self.studio.results.clear();
+        let Some(lib) = self.studio.runtime.library.clone() else {
+            return;
+        };
+        let q = self.studio.query.read(cx).value().trim().to_string();
+        if q.is_empty() {
+            self.studio.results = (0..lib.len()).collect();
+        } else {
+            self.studio.searching = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+                let src = lib.clone();
+                let found = cx
+                    .background_executor()
+                    .spawn(async move { src.search(&q) })
+                    .await;
+                let _ = this.update(cx, |s, cx| {
+                    if s.studio
+                        .runtime
+                        .library
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &lib))
+                    {
+                        s.studio.results = found;
+                        s.studio.searching = None;
+                        cx.notify()
+                    }
+                });
+            }))
+        }
+        cx.notify()
+    }
+
+    pub fn append_reference(
+        &mut self,
+        title: &str,
+        text: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.input.read(cx).value();
+        let label = title
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect::<String>();
+        let separator = if current.is_empty() { "" } else { "\n\n" };
+        let next = format!("{current}{separator}参考材料《{label}》\n{text}\n");
+        if self.unread_draft || next.len() > 128 * 1024 {
+            self.notice = "请检查现有草稿，合并后最多允许 128 KiB。".into();
+        } else {
+            self.page(Page::Chat, w, cx);
+            self.set_input(next, w, cx);
+            self.notice = "已加入本机草稿。请检查内容后再发送。".into()
+        }
+        cx.notify()
     }
 }

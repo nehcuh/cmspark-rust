@@ -6,7 +6,15 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Service {
+    Meeting,
+    Web,
+    Files,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    Folder,
     Microphone,
     Screen,
     ScreenAndMic,
@@ -24,8 +32,18 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub fn service(self) -> Service {
+        if self.meeting() {
+            Service::Meeting
+        } else if self == Self::Folder {
+            Service::Files
+        } else {
+            Service::Web
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
+            Self::Folder => "读取工作目录",
             Self::Microphone => "麦克风录音",
             Self::Screen => "屏幕与系统声音",
             Self::ScreenAndMic => "屏幕、系统声音与麦克风",
@@ -45,6 +63,7 @@ impl Kind {
     fn parse(name: &str) -> Option<Self> {
         use Kind::*;
         [
+            Folder,
             Microphone,
             Screen,
             ScreenAndMic,
@@ -211,7 +230,7 @@ impl Store {
             .db
             .prepare(
                 "SELECT id,kind,parent,started,state,file,detail FROM native_jobs
-            WHERE (?1=0 OR file<>'') ORDER BY id DESC LIMIT ?2",
+            WHERE (?1=0 OR file<>'') ORDER BY (state='running') DESC,id DESC LIMIT ?2",
             )
             .map_err(db_error)?;
         stmt.query_map(params![meetings, limit], decode)

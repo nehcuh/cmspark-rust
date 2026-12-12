@@ -54,13 +54,13 @@ fn reject_malformed_snapshots_and_reused_ids() {
     }
 }
 
-struct Site {
-    base: String,
+pub(crate) struct Site {
+    pub(crate) base: String,
     stop: Arc<AtomicBool>,
     server: Option<thread::JoinHandle<()>>,
 }
 impl Site {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let listen = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listen.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));
