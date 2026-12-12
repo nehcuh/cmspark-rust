@@ -80,6 +80,68 @@ impl TlsTarget {
     }
 }
 
+// A single parser for user-approved HTTPS destinations. Callers can decide
+// whether a trailing slash denotes a prefix or an exact resource.
+pub(crate) fn https_destination(base: &str) -> Option<(TlsTarget, &str, &str)> {
+    if base.len() > 2048 {
+        return None;
+    }
+    let rest = base.strip_prefix("https://")?;
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let (hostname, port) = match authority.split_once(':') {
+        None => (authority, 443),
+        Some((name, digits)) if digits.bytes().all(|b| b.is_ascii_digit()) => {
+            (name, digits.parse::<u16>().ok()?)
+        }
+        _ => return None,
+    };
+    let host = hostname.to_ascii_lowercase();
+    if port == 0
+        || host.len() > 253
+        || !host.contains('.')
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || !host
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_alphabetic()))
+        || host.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return None;
+    }
+    // Give Host, DNS and TLS the same name. Never accept encoded separators,
+    // userinfo, dot segments, query keys, fragments or a second authority.
+
+    if rest.contains("//") {
+        return None;
+    }
+    Some((TlsTarget::new(host, port), authority, clean_path(path)?))
+}
+pub(crate) fn clean_path(raw: &str) -> Option<&str> {
+    let path = raw.strip_suffix('/').unwrap_or(raw);
+    if raw.contains("//")
+        || (!path.is_empty()
+            && path.split('/').any(|part| {
+                matches!(part, "" | "." | "..")
+                    || !part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
+            }))
+    {
+        return None;
+    }
+
+    Some(path)
+}
+
 fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {

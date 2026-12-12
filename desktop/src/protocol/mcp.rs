@@ -141,6 +141,8 @@ impl<T: Transport> Client<'_, T> {
             return Err("MCP 版本或功能协商失败".into());
         }
         self.link
+            .negotiated(info["protocolVersion"].as_str().ok_or(BAD)?)?;
+        self.link
             .send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
         let available = |cap: &str| info["capabilities"][cap].is_object();
         let cap = match op {

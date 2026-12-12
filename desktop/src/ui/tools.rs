@@ -12,6 +12,8 @@ use std::path::PathBuf;
 pub struct Tools {
     pub show: bool,
     mode: Mode,
+    http: bool,
+    endpoint: Entity<TextareaState>,
     program: Option<PathBuf>,
     directory: Option<PathBuf>,
     arguments: Entity<TextareaState>,
@@ -24,6 +26,12 @@ impl Tools {
         Self {
             show: false,
             mode: Mode::Terminal,
+            http: false,
+            endpoint: cx.new(|cx| {
+                TextareaState::new(w, cx)
+                    .auto_grow(1, 3)
+                    .placeholder("MCP 地址，如 https://example.org/mcp")
+            }),
             program: None,
             directory: None,
             pending: None,
@@ -45,6 +53,14 @@ impl Tools {
         }
     }
     fn prepare(&self, cx: &App) -> Result<Prepared> {
+        if self.mode.mcp() && self.http {
+            return Prepared::http(
+                self.mode,
+                &self.endpoint.read(cx).value(),
+                &self.target.read(cx).value(),
+                &self.content.read(cx).value(),
+            );
+        }
         Prepared::inspect(
             self.mode,
             self.program.as_deref().ok_or("请选择可信的可执行文件")?,
@@ -122,8 +138,8 @@ impl Workspace {
         let mut panel = box_view(cx).child(heading(
             "terminal",
             0x247b72,
-            "本机程序与工具",
-            "每次运行一个程序。MCP 和 ACP 通过标准输入输出连接。不会自动执行模型提出的命令。",
+            "程序与工具",
+            "选择本机程序或 MCP 服务。运行前逐次核对，模型无法自行执行。",
             cx,
         ));
         if rt.busy(Service::Tools) {
@@ -133,7 +149,7 @@ impl Workspace {
             let ticket = p.ticket;
             return panel.child(div().font_weight(FontWeight::SEMIBOLD).child("确认运行范围"))
                 .child(div().id("command-preview").max_h(px(176.)).overflow_y_scroll().bg(cx.theme().muted).p_3().rounded(px(9.)).child(p.preview.clone()))
-                .child(muted("程序拥有当前账户的权限，可访问网络和目录外的文件。请确认程序来源和参数可信。工作目录只指定起始位置。批准在 90 秒内有效。",cx))
+                .child(muted(if p.via_http() {"向所列服务发送初始化、目录查询和本次操作。服务可能产生外部更改。结束时尝试关闭本次会话。批准在 90 秒内有效。"} else {"程序拥有当前账户的权限，可访问网络和目录外的文件。请确认程序来源和参数可信。工作目录只指定起始位置。批准在 90 秒内有效。"},cx))
                 .child(h_flex().gap_2().justify_between().w_full()
                    .child(Button::new("deny-process").label("取消").on_click(cx.listener(|s,_,_,cx|{s.studio.mac.tools.pending=None;cx.notify()})))
                    .child(Button::new("confirm-process").primary().label("仅批准本次").disabled(!p.can_confirm(ticket,1)).on_click(cx.listener(move |s,e:&ClickEvent,w,cx|{
@@ -182,9 +198,23 @@ impl Workspace {
                             }))
                     })),
             )
-            .child(choice(false, "选择程序", &t.program))
-            .child(choice(true, "选择目录", &t.directory))
-            .child(Textarea::new(&t.arguments))
+            .when(t.mode.mcp(),|v|v.child(h_flex().gap_2().children([(false,"本机程序"),(true,"HTTP 服务")].into_iter().enumerate().map(|(i,(remote,label))|{
+                Button::new(("mcp-transport",i)).small().label(label)
+                .when_else(remote==t.http,|b|b.primary(),|b|b.ghost())
+                .on_click(cx.listener(move|s,_,w,cx|{
+                    let t=&mut s.studio.mac.tools;
+                    if t.http!=remote{
+                       t.http=remote;
+                       for f in [&t.target,&t.content]{f.update(cx,|v,cx|v.set_value("",w,cx));}
+                       s.notice.clear();
+                       cx.notify()
+                    }
+                }))
+            }))))
+            .when_else(t.mode.mcp() && t.http, |v|v.child(Textarea::new(&t.endpoint)), |v|v
+                .child(choice(false, "选择程序", &t.program))
+                .child(choice(true, "选择目录", &t.directory))
+                .child(Textarea::new(&t.arguments)))
             .when(!matches!(t.mode, Mode::List | Mode::Terminal), |v| {
                 v.child(Textarea::new(&t.target))
             })
@@ -195,6 +225,7 @@ impl Workspace {
                 match t.mode {
                     Mode::Agent => "仅接收文本答复。智能体的权限申请、文件和终端反向请求会被拒绝。",
                     Mode::Terminal => "逐个传递参数。仅显示标准输出，超时 3 分钟。请勿填写凭据。",
+                    _ if t.http => "支持公网 HTTPS 和本机回环 HTTP。仅匿名访问，不带登录信息，不跟随跳转。请勿在地址或参数中填写凭据。",
                     _ => "每次新建 MCP 会话。运行目录查询也会启动所选服务，请勿填写凭据。",
                 },
                 cx,

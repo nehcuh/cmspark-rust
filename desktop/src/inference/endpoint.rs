@@ -1,7 +1,7 @@
 //! A credential and its approved destination form one immutable in-memory value.
 //! Stored strings can construct only a loopback connection through the legacy API.
 use super::{Cancellation, address};
-use crate::transport::{TlsTarget, exchange};
+use crate::transport::{TlsTarget, exchange, https_destination};
 use http_body_util::Full;
 use hyper::{
     Request, Response, StatusCode,
@@ -80,51 +80,7 @@ impl Remote {
         if provider == Provider::Local || base.len() > 2048 {
             return Err(BAD_ENDPOINT.into());
         }
-        let rest = base.strip_prefix("https://").ok_or(BAD_ENDPOINT)?;
-        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-        let (hostname, port) = match authority.split_once(':') {
-            None => (authority, 443),
-            Some((name, digits)) if digits.bytes().all(|b| b.is_ascii_digit()) => {
-                (name, digits.parse::<u16>().map_err(|_| BAD_ENDPOINT)?)
-            }
-            _ => return Err(BAD_ENDPOINT.into()),
-        };
-        let host = hostname.to_ascii_lowercase();
-        if port == 0
-            || host.len() > 253
-            || !host.contains('.')
-            || host.ends_with(".localhost")
-            || host.ends_with(".local")
-            || !host
-                .rsplit('.')
-                .next()
-                .is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_alphabetic()))
-            || host.split('.').any(|label| {
-                label.is_empty()
-                    || label.len() > 63
-                    || label.starts_with('-')
-                    || label.ends_with('-')
-                    || !label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-        {
-            return Err(BAD_ENDPOINT.into());
-        }
-        // Give Host, DNS and TLS the same name. Never accept encoded separators,
-        // userinfo, dot segments, query keys, fragments or a second authority.
-        let path = path.strip_suffix('/').unwrap_or(path);
-        if rest.contains("//")
-            || (!path.is_empty()
-                && path.split('/').any(|part| {
-                    matches!(part, "" | "." | "..")
-                        || !part
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"-_.~".contains(&b))
-                }))
-        {
-            return Err(BAD_ENDPOINT.into());
-        }
+        let (target, authority, path) = https_destination(base).ok_or(BAD_ENDPOINT)?;
         let mut prefix = if path.is_empty() {
             String::new()
         } else {
@@ -143,7 +99,7 @@ impl Remote {
             _ => {}
         }
         Ok(Self {
-            target: TlsTarget::new(host, port),
+            target,
             authority: authority.to_owned(),
             prefix,
         })

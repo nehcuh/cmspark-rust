@@ -2,11 +2,15 @@
 //! A server cannot turn its response into permission to start another action.
 use crate::Result;
 use serde_json::{Value, json};
+pub mod http;
 mod mcp;
 #[cfg(test)]
 mod tests;
 
 pub trait Transport {
+    fn negotiated(&mut self, _version: &str) -> Result<()> {
+        Ok(())
+    }
     fn send(&mut self, frame: &Value) -> Result<()>;
     fn receive(&mut self) -> Result<Value>;
 }
@@ -24,6 +28,22 @@ struct Client<'a, T> {
     serial: u64,
     remaining: usize,
     text: String,
+}
+fn control_reply(op: &str, token: &Value) -> Result<Value> {
+    if !token.is_string() && !token.is_number() {
+        return Err(BAD.into());
+    }
+    let deny = match op {
+        "session/request_permission" | "request_permission" => {
+            json!({"result":{"outcome":{"outcome":"cancelled"}}})
+        }
+        "ping" => json!({"result":{}}),
+        _ => json!({"error":{"code":-32601,"message":"Unsupported request"}}),
+    };
+    let mut response = deny;
+    response["id"] = token.clone();
+    response["jsonrpc"] = json!("2.0");
+    Ok(response)
 }
 impl<T: Transport> Client<'_, T> {
     fn request(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
@@ -43,19 +63,7 @@ impl<T: Transport> Client<'_, T> {
                     return Err(BAD.into());
                 }
                 if let Some(token) = frame.get("id") {
-                    if !token.is_string() && !token.is_number() {
-                        return Err(BAD.into());
-                    }
-                    let deny = match op {
-                        "session/request_permission" | "request_permission" => {
-                            json!({"result":{"outcome":{"outcome":"cancelled"}}})
-                        }
-                        "ping" => json!({"result":{}}),
-                        _ => json!({"error":{"code":-32601,"message":"Unsupported request"}}),
-                    };
-                    let mut response = deny;
-                    response["id"] = token.clone();
-                    response["jsonrpc"] = json!("2.0");
+                    let response = control_reply(op, token)?;
                     self.link.send(&response)?;
                 } else if matches!(op, "session/update" | "session/update_session") {
                     let packet = &frame["params"];

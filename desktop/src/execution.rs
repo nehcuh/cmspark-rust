@@ -36,6 +36,9 @@ pub enum Mode {
 }
 
 impl Mode {
+    pub fn mcp(self) -> bool {
+        !matches!(self, Self::Terminal | Self::Agent)
+    }
     pub const ALL: [Self; 6] = [
         Self::Terminal,
         Self::List,
@@ -100,13 +103,20 @@ pub struct Prepared {
     pub ticket: uuid::Uuid,
     pub mode: Mode,
     pub preview: String,
+    route: Route,
+    created: Instant,
+}
+enum Route {
+    Local(Program),
+    Http(protocol::http::Destination, Operation),
+}
+struct Program {
     root: PathBuf,
     exe: PathBuf,
     selected: PathBuf,
     args: Vec<String>,
     op: Option<Operation>,
     before: (Identity, Identity),
-    created: Instant,
 }
 impl Prepared {
     pub fn inspect(
@@ -131,10 +141,8 @@ impl Prepared {
         if [program, supplied, cwd]
             .iter()
             .any(|s| s.len() > 8192 || unsafe_text(s))
-            || [args, target, data]
-                .iter()
-                .any(|s| s.len() > 8192 || unsafe_body(s))
-            || (mode != Mode::Agent && unsafe_text(target))
+            || args.len() > 8192
+            || unsafe_body(args)
         {
             return Err("输入过长或包含不可见控制字符。".into());
         }
@@ -147,6 +155,65 @@ impl Prepared {
                 .any(|a| unsafe_body(a) || policy::sensitive(&a.to_lowercase()))
         {
             return Err("请限制为 64 个以内的普通参数。".into());
+        }
+        let mut preview = format!(
+            "{}\n程序  {}\n工作目录  {}\n启动参数  {}",
+            mode.label(),
+            program,
+            cwd,
+            serde_json::to_string(&args).map_err(|_| "无效参数")?
+        );
+        if supplied != program {
+            preview.push_str(&format!("\n调用路径  {supplied}"))
+        }
+        let op = Self::operation(mode, cwd, target, data, &mut preview)?;
+        Ok(Self::new(
+            mode,
+            preview,
+            Route::Local(Program {
+                exe,
+                selected,
+                root,
+                args,
+                op,
+                before,
+            }),
+        ))
+    }
+    pub fn http(mode: Mode, url: &str, target: &str, data: &str) -> Result<Self> {
+        if !mode.mcp() {
+            return Err("仅 MCP 支持网络连接".into());
+        }
+        let dest = protocol::http::Destination::parse(url)?;
+        let mut preview = format!("{} · Streamable HTTP\n服务地址  {}", mode.label(), url);
+        let op = Self::operation(mode, "", target, data, &mut preview)?.ok_or("缺少 MCP 操作")?;
+        Ok(Self::new(mode, preview, Route::Http(dest, op)))
+    }
+    pub fn via_http(&self) -> bool {
+        matches!(self.route, Route::Http(..))
+    }
+    fn new(mode: Mode, preview: String, route: Route) -> Self {
+        Self {
+            ticket: uuid::Uuid::new_v4(),
+            mode,
+            preview,
+            route,
+            created: Instant::now(),
+        }
+    }
+    fn operation(
+        mode: Mode,
+        cwd: &str,
+        target: &str,
+        data: &str,
+        preview: &mut String,
+    ) -> Result<Option<Operation>> {
+        if [target, data]
+            .iter()
+            .any(|s| s.len() > 8192 || unsafe_body(s))
+            || (mode != Mode::Agent && unsafe_text(target))
+        {
+            return Err("输入过长或包含不可见控制字符。".into());
         }
         let arguments = || -> Result<Value> {
             let v: Value = serde_json::from_str(if data.trim().is_empty() { "{}" } else { data })
@@ -180,13 +247,6 @@ impl Prepared {
                 prompt: name()?,
             }),
         };
-        let mut preview = format!(
-            "{}\n程序  {}\n工作目录  {}\n启动参数  {}",
-            mode.label(),
-            program,
-            cwd,
-            serde_json::to_string(&args).map_err(|_| "无效参数")?
-        );
         if !matches!(mode, Mode::Terminal | Mode::List) {
             preview.push_str(&format!("\n目标  {}", Value::String(target.to_owned())))
         }
@@ -195,24 +255,10 @@ impl Prepared {
         {
             preview.push_str(&format!("\n内容  {arguments}"))
         }
-        if supplied != program {
-            preview.push_str(&format!("\n调用路径  {supplied}"))
-        }
         if preview.len() > 8192 || policy::sensitive(&preview.to_lowercase()) {
             return Err("请移除可能的密钥或过长的内容。".into());
         }
-        Ok(Self {
-            ticket: uuid::Uuid::new_v4(),
-            mode,
-            exe,
-            selected,
-            root,
-            args,
-            op,
-            before,
-            preview,
-            created: Instant::now(),
-        })
+        Ok(op)
     }
     pub fn can_confirm(&self, ticket: uuid::Uuid, clicks: usize) -> bool {
         self.ticket == ticket
@@ -227,6 +273,14 @@ impl Prepared {
         if self.created.elapsed() > Duration::from_secs(90) {
             return Err("确认已超时，请再次核对。".into());
         }
+        match self.route {
+            Route::Http(destination, op) => destination.execute(op, stop),
+            Route::Local(program) => program.execute(self.created, stop),
+        }
+    }
+}
+impl Program {
+    fn execute(self, created: Instant, stop: &AtomicBool) -> Result<String> {
         let root = File::options()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -280,7 +334,7 @@ impl Prepared {
                 Ok(())
             });
         }
-        if stop.load(Ordering::Acquire) || self.created.elapsed() > Duration::from_secs(90) {
+        if stop.load(Ordering::Acquire) || created.elapsed() > Duration::from_secs(90) {
             return Err("已取消或本次确认已过期。".into());
         }
         let mut process = Session::launch(cmd, stop)?;
