@@ -5,7 +5,8 @@ use super::*;
 use block2::RcBlock;
 use objc2::{MainThreadMarker, rc::Retained};
 use objc2_app_kit::{
-    NSApplicationActivationOptions, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration,
+    NSApplication, NSApplicationActivationOptions, NSRunningApplication, NSWorkspace,
+    NSWorkspaceOpenConfiguration,
 };
 use objc2_foundation::{NSBundle, NSError, NSString, NSURL};
 use std::{fs, os::unix::fs::MetadataExt, path::Path, sync::mpsc};
@@ -82,6 +83,27 @@ fn instance(handle: Handle) -> Option<Process<Handle>> {
     })
 }
 
+fn activate(app: &Handle, options: NSApplicationActivationOptions) -> bool {
+    if !objc2::available!(macos = 14.0) {
+        return app.activateWithOptions(options);
+    }
+    let Some(main) = MainThreadMarker::new() else {
+        return false;
+    };
+    let owner = NSApplication::sharedApplication(main);
+    if !owner.isActive() || app.isTerminated() {
+        return false;
+    }
+    let from = NSRunningApplication::currentApplication();
+    owner.yieldActivationToApplication(app);
+    let accepted = app.activateFromApplication_options(&from, options);
+    if !accepted && owner.isActive() {
+        // Activating an already active app cancels its pending yield.
+        owner.activate();
+    }
+    accepted
+}
+
 impl Platform for AppKit {
     type Handle = Handle;
     fn foreground(&self) -> bool {
@@ -144,7 +166,8 @@ impl Platform for AppKit {
             } else {
                 None
             };
-            let _ = tx.send(observed.and_then(instance));
+            // Defer all process metadata reads to the main run loop.
+            let _ = tx.send(observed);
         });
         NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(
             &url,
@@ -154,6 +177,16 @@ impl Platform for AppKit {
         Ok(rx)
     }
 
+    fn resolve(&self, receipt: &Handle) -> Result<Option<Process<Handle>>> {
+        if !allowed() || receipt.isTerminated() {
+            return Err(STALE);
+        }
+        if !receipt.isFinishedLaunching() {
+            return Ok(None);
+        }
+        Ok(instance(receipt.clone()))
+    }
+
     fn perform(&self, app: &Handle, action: Action) -> bool {
         if !allowed() || app.isTerminated() {
             return false;
@@ -161,10 +194,8 @@ impl Platform for AppKit {
         match action {
             Action::Hide => app.hide(),
             Action::Show => app.unhide(),
-            Action::Switch => app.activateWithOptions(NSApplicationActivationOptions::empty()),
-            Action::AllWindows => {
-                app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows)
-            }
+            Action::Switch => activate(app, NSApplicationActivationOptions::empty()),
+            Action::AllWindows => activate(app, NSApplicationActivationOptions::ActivateAllWindows),
             Action::Launch => false,
         }
     }

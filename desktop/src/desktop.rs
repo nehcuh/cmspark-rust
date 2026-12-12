@@ -20,6 +20,7 @@ const STALE: &str = "应用状态已变化，请重新选择并核对。";
 const EXPIRED: &str = "本次确认已过期，请重新核对。";
 const UNKNOWN: &str = "请求已发出，未能核实结果。请在桌面查看。";
 const DENIED: &str = "系统未接受请求，请检查应用状态。";
+const PARTIAL: &str = "已请求显示隐藏窗口，未能确认切换到前台。请在桌面查看。";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -96,10 +97,13 @@ enum Action {
     AllWindows,
 }
 impl Action {
+    fn activates(self) -> bool {
+        matches!(self, Self::Switch | Self::AllWindows)
+    }
     fn describe(self) -> &'static str {
         match self {
             Self::Launch => "打开应用。系统可能恢复上次的窗口。",
-            Self::Switch => "切换到此应用，显示主窗口。",
+            Self::Switch => "切换到此应用。已关闭或最小化的窗口可能仍不可见。",
             Self::Hide => "隐藏此应用的窗口，应用保持运行。",
             Self::Show => "重新显示此前隐藏的窗口。",
             Self::AllWindows => "切换到此应用，将全部窗口移到前面。",
@@ -121,13 +125,14 @@ impl<H: PartialEq> Process<H> {
     }
 }
 
-type Launch<H> = Receiver<Option<Process<H>>>;
+type Launch<H> = Receiver<Option<H>>;
 
 trait Platform {
     type Handle: PartialEq;
     fn foreground(&self) -> bool;
     fn probe(&self, target: Target) -> Result<Option<Process<Self::Handle>>>;
     fn launch(&self, target: Target) -> Result<Launch<Self::Handle>>;
+    fn resolve(&self, receipt: &Self::Handle) -> Result<Option<Process<Self::Handle>>>;
     fn perform(&self, app: &Self::Handle, action: Action) -> bool;
 }
 
@@ -149,8 +154,13 @@ impl<H> Ticket<H> {
             .as_ref()
             .map(|v| format!("进程 {}", v.pid))
             .unwrap_or_else(|| "尚未运行".into());
+        let reveal = if self.action.activates() && self.before.as_ref().is_some_and(|p| p.hidden) {
+            "此应用已隐藏，将先显示窗口。"
+        } else {
+            ""
+        };
         format!(
-            "{}  ·  {status}\n{}\n{}",
+            "{}  ·  {status}\n{}\n{reveal}{}",
             self.app.label(),
             self.app.bundle(),
             self.action.describe()
@@ -185,7 +195,8 @@ fn inspect<P: Platform>(host: &P, app: Target, intent: Intent) -> Result<Ticket<
 }
 
 enum Expected<H> {
-    Launched(Launch<H>),
+    Launching(Launch<H>),
+    Receipt(H),
     Running(Process<H>),
 }
 struct Check<H> {
@@ -218,17 +229,33 @@ fn dispatch<P: Platform>(
     if !ticket.valid() {
         return Err(EXPIRED);
     }
-    let expected = match (ticket.before, live) {
+    let expected = match (ticket.before.as_ref(), live) {
         (None, None) if ticket.action == Action::Launch => {
-            Expected::Launched(host.launch(ticket.app)?)
+            Expected::Launching(host.launch(ticket.app)?)
         }
         (Some(before), Some(now))
             if ticket.action != Action::Launch
                 && before.same(&now)
                 && before.hidden == now.hidden =>
         {
+            let reveal = ticket.action.activates() && now.hidden;
+            if reveal {
+                if !host.perform(&now.handle, Action::Show) {
+                    return Err(DENIED);
+                }
+                // The receipt for unhide is asynchronous. Never switch to an
+                // instance that appeared after the confirmed request.
+                let same = host
+                    .probe(ticket.app)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| now.same(&p));
+                if !same || !host.foreground() || !ticket.valid() {
+                    return Err(PARTIAL);
+                }
+            }
             if !host.perform(&now.handle, ticket.action) {
-                return Err(DENIED);
+                return Err(if reveal { PARTIAL } else { DENIED });
             }
             Expected::Running(now)
         }
@@ -244,27 +271,33 @@ fn dispatch<P: Platform>(
 }
 
 impl<H: PartialEq> Check<H> {
-    fn verify<P: Platform<Handle = H>>(&self, host: &P) -> Result<Option<String>> {
+    fn verify<P: Platform<Handle = H>>(&mut self, host: &P) -> Result<Option<String>> {
         if self.issued.elapsed() >= VERIFY {
             return Err(UNKNOWN);
         }
-        let launched = if let Expected::Launched(rx) = &self.expected {
-            match rx.try_recv() {
-                Ok(Some(app)) => Some(app),
+        // The launch callback fires once. AppKit can publish its date,
+        // finished-launching state and workspace listing on separate turns.
+        if let Expected::Launching(rx) = &self.expected {
+            self.expected = match rx.try_recv() {
+                Ok(Some(handle)) => Expected::Receipt(handle),
                 Err(TryRecvError::Empty) => return Ok(None),
                 _ => return Err(UNKNOWN),
-            }
-        } else {
-            None
-        };
-        let current = host.probe(self.app).ok().flatten().ok_or(UNKNOWN)?;
-        match &self.expected {
-            Expected::Running(p) if !current.same(p) => return Err(UNKNOWN),
-            Expected::Launched(_) if !launched.as_ref().is_some_and(|p| current.same(p)) => {
-                return Err(UNKNOWN);
-            }
-            _ => {}
+            };
         }
+        if let Expected::Receipt(handle) = &self.expected {
+            let Some(process) = host.resolve(handle).map_err(|_| UNKNOWN)? else {
+                return Ok(None);
+            };
+            self.expected = Expected::Running(process);
+        }
+        let Expected::Running(expected) = &self.expected else {
+            return Err(UNKNOWN);
+        };
+        let current = match host.probe(self.app) {
+            Ok(Some(p)) if expected.same(&p) && self.issued.elapsed() < VERIFY => p,
+            Ok(None) if self.action == Action::Launch => return Ok(None),
+            _ => return Err(UNKNOWN),
+        };
         let status = match self.action {
             Action::Launch => "应用已打开",
             Action::Hide if current.hidden => "窗口已隐藏",
@@ -356,7 +389,7 @@ impl State {
         self.checking.is_some()
     }
     pub fn verify(&mut self, id: Uuid) -> bool {
-        let Some(check) = self.checking.as_ref().filter(|p| p.id == id) else {
+        let Some(check) = self.checking.as_mut().filter(|p| p.id == id) else {
             return false;
         };
         self.notice = match check.verify(&AppKit) {

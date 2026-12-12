@@ -191,6 +191,35 @@ fn read_only_and_control_injection_fail_closed() {
 }
 
 #[test]
+fn exact_wire_limit_includes_json_escaping() {
+    let (mut s, owner, updates, mut ws) = authenticated();
+    let mut payload = share();
+    payload["page"]["text"] = json!("");
+    let remaining = 32 * 1024 - payload.to_string().len();
+    let text = "\"".repeat(remaining / 2) + &"a".repeat(remaining % 2);
+    payload["page"]["text"] = json!(text);
+    assert_eq!(payload.to_string().len(), 32 * 1024);
+    send(&mut ws, payload);
+    s.apply(owner, next(&updates));
+    assert_eq!(s.page.unwrap().text, text);
+}
+
+#[test]
+fn oversize_report_and_overlong_wire_message_cannot_publish_content() {
+    let mut large = share();
+    large["page"]["text"] = json!("中".repeat(11_000));
+    assert!(large.to_string().len() > 32 * 1024);
+    for message in [json!({"op":"too_large"}), large] {
+        let (mut s, owner, updates, mut ws) = authenticated();
+        send(&mut ws, message);
+        s.apply(owner, next(&updates));
+        assert!(s.owner().is_none() && s.page.is_none() && !s.requested);
+        assert!(s.notice.contains("32 KiB"));
+        assert!(!s.notice.contains("中中"));
+    }
+}
+
+#[test]
 fn reject_invalid_origin_or_private_extra_fields() {
     let mut s = State::default();
     for bad in [

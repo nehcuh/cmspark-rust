@@ -29,14 +29,29 @@ const EXPIRED: &str = "本次授权已过期，页面内容已清除。";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Page {
-    pub origin: String,
-    pub title: String,
-    pub text: String,
-    pub truncated: bool,
-    pub links: Vec<String>,
+    origin: String,
+    title: String,
+    text: String,
+    truncated: bool,
+    links: Vec<String>,
 }
 
 impl Page {
+    pub(crate) fn origin(&self) -> &str {
+        &self.origin
+    }
+    pub(crate) fn title(&self) -> &str {
+        &self.title
+    }
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+    pub(crate) fn truncated(&self) -> bool {
+        self.truncated
+    }
+    pub(crate) fn links(&self) -> &[String] {
+        &self.links
+    }
     fn valid(&self) -> bool {
         let Ok(url) = url::Url::parse(&self.origin) else {
             return false;
@@ -81,12 +96,15 @@ impl Drop for Session {
 #[derive(Default)]
 pub struct State {
     session: Option<Session>,
-    pub page: Option<Page>,
+    page: Option<Page>,
     pub requested: bool,
     pub notice: &'static str,
 }
 
 impl State {
+    pub(crate) fn page(&self) -> Option<&Page> {
+        self.page.as_ref()
+    }
     pub fn clear(&mut self) {
         *self = Self::default()
     }

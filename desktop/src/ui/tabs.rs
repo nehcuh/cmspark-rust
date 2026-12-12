@@ -78,13 +78,13 @@ impl Workspace {
                     .on_click(cx.listener(move|s,_,_,cx|{
                         if s.tabs.owner()==Some(owner){s.tabs.clear();cx.notify()}
                     }))));
-            if let Some(page) = tabs.page.as_ref() {
+            if let Some(page) = tabs.page() {
                 card = card
-                    .child(muted(page.origin.clone(), cx))
+                    .child(muted(page.origin().to_owned(), cx))
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(page.title.clone()),
+                            .child(page.title().to_owned()),
                     )
                     .child(
                         div()
@@ -94,12 +94,12 @@ impl Workspace {
                             .p_3()
                             .rounded(px(10.))
                             .bg(cx.theme().muted)
-                            .child(page.text.clone()),
+                            .child(page.text().to_owned()),
                     )
-                    .when(page.truncated, |v| {
+                    .when(page.truncated(), |v| {
                         v.child(muted("正文较长，仅显示已分享的部分。", cx))
                     });
-                for (index, label) in page.links.iter().enumerate() {
+                for (index, label) in page.links().iter().enumerate() {
                     card = card.child(
                         h_flex()
                             .gap_2()

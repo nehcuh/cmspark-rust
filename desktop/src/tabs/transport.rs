@@ -16,6 +16,8 @@ use tungstenite::{
 
 type Result<T> = std::result::Result<T, &'static str>;
 const PATH: &str = "/cmspark/tab/v1";
+const FRAME_LIMIT: usize = 32 * 1024;
+const TOO_LARGE: &str = "分享数据超过 32 KiB，已清除。请重新连接后仅分享正文，或选择较短的页面。";
 
 struct Stream<'a> {
     raw: TcpStream,
@@ -57,6 +59,8 @@ enum Frame {
     Auth { nonce: String, proof: String },
     #[serde(rename = "share")]
     Share { page: Page },
+    #[serde(rename = "too_large")]
+    TooLarge {},
     #[serde(rename = "accept")]
     Accept { index: usize },
     #[serde(rename = "issued")]
@@ -74,6 +78,7 @@ fn poll(socket: &mut WebSocket<Stream<'_>>) -> Result<Option<Frame>> {
     socket.get_ref().check()?;
     match socket.read() {
         Ok(Message::Text(data)) => serde_json::from_str(&data).map(Some).map_err(|_| CLOSED),
+        Err(tungstenite::Error::Capacity(_)) => Err(TOO_LARGE),
         Err(tungstenite::Error::Io(e))
             if matches!(
                 e.kind(),
@@ -155,8 +160,8 @@ fn connect<'a>(
         },
         Some(
             WebSocketConfig::default()
-                .max_frame_size(Some(32768))
-                .max_message_size(Some(32768)),
+                .max_frame_size(Some(FRAME_LIMIT))
+                .max_message_size(Some(FRAME_LIMIT)),
         ),
     )
     .map_err(|_| FAILED)?;
@@ -203,8 +208,10 @@ pub(super) fn serve(
     let mut socket = connect(listener, extension, key, deadline, stop)?;
     updates.try_send(Update::Bound).map_err(|_| CLOSED)?;
     socket.get_mut().deadline = Instant::now() + READ_TIME;
-    let Frame::Share { page } = next(&mut socket)? else {
-        return Err(CLOSED);
+    let page = match next(&mut socket)? {
+        Frame::Share { page } => page,
+        Frame::TooLarge {} => return Err(TOO_LARGE),
+        _ => return Err(CLOSED),
     };
     if !page.valid() {
         return Err(CLOSED);

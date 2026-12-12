@@ -5,6 +5,7 @@ use std::{
     sync::mpsc,
 };
 
+type FakeHandle = (u8, i32, u64);
 struct Fake {
     pid: Cell<i32>,
     started: Cell<u64>,
@@ -13,8 +14,11 @@ struct Fake {
     front: Cell<bool>,
     owner: Cell<bool>,
     deny: Cell<bool>,
+    replace_on_show: Cell<bool>,
+    waiting_for_metadata: Cell<bool>,
+    listed: Cell<bool>,
     calls: RefCell<Vec<Action>>,
-    completion: RefCell<Option<mpsc::Sender<Option<Process<u8>>>>>,
+    completion: RefCell<Option<mpsc::Sender<Option<FakeHandle>>>>,
 }
 impl Fake {
     fn new(pid: i32) -> Self {
@@ -26,21 +30,24 @@ impl Fake {
             front: Cell::new(false),
             owner: Cell::new(true),
             deny: Cell::new(false),
+            replace_on_show: Cell::new(false),
+            waiting_for_metadata: Cell::new(false),
+            listed: Cell::new(true),
             calls: RefCell::new(Vec::new()),
             completion: RefCell::new(None),
         }
     }
-    fn plan(&self, intent: Intent) -> Ticket<u8> {
+    fn plan(&self, intent: Intent) -> Ticket<FakeHandle> {
         let mut ticket = inspect(self, Target::Calculator, intent).unwrap();
         ticket.created -= REVIEW_DELAY;
         ticket
     }
-    fn confirm(&self, ticket: Ticket<u8>) -> Result<Check<u8>> {
+    fn confirm(&self, ticket: Ticket<FakeHandle>) -> Result<Check<FakeHandle>> {
         let id = ticket.id;
         dispatch(self, &mut Some(ticket), id)
     }
     fn receipt(&self) {
-        let app = self.probe(Target::Calculator).unwrap();
+        let app = Some((self.handle.get(), self.pid.get(), self.started.get()));
         self.completion
             .borrow_mut()
             .take()
@@ -51,30 +58,51 @@ impl Fake {
 }
 
 impl Platform for Fake {
-    type Handle = u8;
+    type Handle = FakeHandle;
     fn foreground(&self) -> bool {
         self.owner.get()
     }
-    fn probe(&self, target: Target) -> Result<Option<Process<u8>>> {
+    fn probe(&self, target: Target) -> Result<Option<Process<FakeHandle>>> {
         assert_eq!(target, Target::Calculator);
+        if !self.listed.get() {
+            return Ok(None);
+        }
         Ok((self.pid.get() != 0).then(|| Process {
             pid: self.pid.get(),
             started: self.started.get(),
-            handle: self.handle.get(),
+            handle: (self.handle.get(), self.pid.get(), self.started.get()),
             hidden: self.hidden.get(),
             front: self.front.get(),
         }))
     }
-    fn launch(&self, target: Target) -> Result<Launch<u8>> {
+    fn launch(&self, target: Target) -> Result<Launch<FakeHandle>> {
         assert_eq!(target, Target::Calculator);
         let (tx, rx) = mpsc::channel();
         self.calls.borrow_mut().push(Action::Launch);
         *self.completion.borrow_mut() = Some(tx);
         Ok(rx)
     }
-    fn perform(&self, app: &u8, action: Action) -> bool {
-        assert_eq!(*app, self.handle.get());
+    fn resolve(&self, app: &FakeHandle) -> Result<Option<Process<FakeHandle>>> {
+        if self.pid.get() == 0 {
+            return Err(STALE);
+        }
+        if self.waiting_for_metadata.get() {
+            return Ok(None);
+        }
+        Ok(Some(Process {
+            handle: *app,
+            pid: app.1,
+            started: app.2,
+            hidden: false,
+            front: false,
+        }))
+    }
+    fn perform(&self, app: &FakeHandle, action: Action) -> bool {
+        assert_eq!(app.0, self.handle.get());
         self.calls.borrow_mut().push(action);
+        if action == Action::Show && self.replace_on_show.get() {
+            self.started.set(6);
+        }
         !self.deny.get()
     }
 }
@@ -84,11 +112,12 @@ fn preview_needs_the_exact_single_use_confirmation() {
     let host = Fake::new(811);
     let ticket = host.plan(Intent::Open);
     assert!(ticket.details().contains("811") && ticket.details().contains("com.apple.calculator"));
+    assert!(ticket.details().contains("最小化") && !ticket.details().contains("显示主窗口"));
     let id = ticket.id;
     let mut pending = Some(ticket);
     assert!(dispatch(&host, &mut pending, Uuid::new_v4()).is_err());
     assert!(host.calls.borrow().is_empty());
-    let check = dispatch(&host, &mut pending, id).unwrap();
+    let mut check = dispatch(&host, &mut pending, id).unwrap();
     assert!(dispatch(&host, &mut pending, id).is_err());
     assert_eq!(check.verify(&host), Ok(None));
     host.front.set(true);
@@ -145,10 +174,56 @@ fn open_never_falls_back_to_a_different_instance() {
 }
 
 #[test]
+fn cold_launch_retains_its_receipt_while_process_metadata_is_pending() {
+    let host = Fake::new(0);
+    let mut check = host.confirm(host.plan(Intent::Open)).unwrap();
+    host.pid.set(811);
+    host.receipt();
+    host.waiting_for_metadata.set(true);
+    for _ in 0..3 {
+        assert_eq!(check.verify(&host), Ok(None));
+    }
+    host.waiting_for_metadata.set(false);
+    host.listed.set(false);
+    assert_eq!(check.verify(&host), Ok(None));
+    host.listed.set(true);
+    assert!(check.verify(&host).unwrap().unwrap().contains("811"));
+    assert_eq!(*host.calls.borrow(), [Action::Launch]);
+}
+
+#[test]
+fn cold_launch_timeout_and_callback_failure_do_not_retry() {
+    for scenario in 0..3 {
+        let host = Fake::new(0);
+        let mut check = host.confirm(host.plan(Intent::Open)).unwrap();
+        match scenario {
+            0 => {
+                host.pid.set(811);
+                host.receipt();
+                host.waiting_for_metadata.set(true);
+                assert_eq!(check.verify(&host), Ok(None));
+                check.issued -= VERIFY;
+                host.waiting_for_metadata.set(false);
+            }
+            1 => host
+                .completion
+                .borrow_mut()
+                .take()
+                .unwrap()
+                .send(None)
+                .unwrap(),
+            _ => drop(host.completion.borrow_mut().take()),
+        }
+        assert_eq!(check.verify(&host), Err(UNKNOWN));
+        assert_eq!(*host.calls.borrow(), [Action::Launch]);
+    }
+}
+
+#[test]
 fn launch_receipt_must_match_the_live_process() {
     for mutation in 0..5 {
         let host = Fake::new(0);
-        let check = host.confirm(host.plan(Intent::Open)).unwrap();
+        let mut check = host.confirm(host.plan(Intent::Open)).unwrap();
         assert_eq!(check.verify(&host), Ok(None));
         host.pid.set(811);
         host.receipt();
@@ -171,15 +246,15 @@ fn launch_receipt_must_match_the_live_process() {
 #[test]
 fn menu_commands_are_fixed_and_require_observed_state() {
     let host = Fake::new(811);
-    let hide = host.confirm(host.plan(Intent::Visibility)).unwrap();
+    let mut hide = host.confirm(host.plan(Intent::Visibility)).unwrap();
     assert_eq!(hide.verify(&host), Ok(None));
     host.hidden.set(true);
     assert!(hide.verify(&host).unwrap().unwrap().contains("已隐藏"));
-    let show = host.confirm(host.plan(Intent::Visibility)).unwrap();
+    let mut show = host.confirm(host.plan(Intent::Visibility)).unwrap();
     assert_eq!(show.verify(&host), Ok(None));
     host.hidden.set(false);
     assert!(show.verify(&host).unwrap().unwrap().contains("已显示"));
-    let front = host.confirm(host.plan(Intent::AllWindows)).unwrap();
+    let mut front = host.confirm(host.plan(Intent::AllWindows)).unwrap();
     assert_eq!(front.verify(&host), Ok(None));
     host.front.set(true);
     assert!(front.verify(&host).unwrap().unwrap().contains("核对"));
@@ -187,6 +262,36 @@ fn menu_commands_are_fixed_and_require_observed_state() {
         *host.calls.borrow(),
         [Action::Hide, Action::Show, Action::AllWindows]
     );
+}
+
+#[test]
+fn hidden_targets_disclose_unhide_then_require_the_same_live_process_for_activation() {
+    for (intent, action) in [
+        (Intent::Open, Action::Switch),
+        (Intent::AllWindows, Action::AllWindows),
+    ] {
+        let host = Fake::new(811);
+        host.hidden.set(true);
+        let ticket = host.plan(intent);
+        assert!(ticket.details().contains("先显示窗口"));
+        let mut check = host.confirm(ticket).unwrap();
+        assert_eq!(*host.calls.borrow(), [Action::Show, action]);
+        host.front.set(true);
+        assert_eq!(check.verify(&host), Ok(None));
+        host.hidden.set(false);
+        assert!(check.verify(&host).unwrap().is_some());
+    }
+    let host = Fake::new(811);
+    host.hidden.set(true);
+    host.replace_on_show.set(true);
+    assert_eq!(host.confirm(host.plan(Intent::Open)).err(), Some(PARTIAL));
+    assert_eq!(*host.calls.borrow(), [Action::Show]);
+    host.deny.set(true);
+    assert_eq!(
+        host.confirm(host.plan(Intent::AllWindows)).err(),
+        Some(DENIED)
+    );
+    assert_eq!(*host.calls.borrow(), [Action::Show, Action::Show]);
 }
 
 #[test]
@@ -260,16 +365,19 @@ fn preview_and_approval_have_separate_hit_areas(cx: &mut gpui_kit::TestAppContex
                 .enumerate()
                 .map(|(i, _)| w.find(("desktop-intent", i)).bounds().right())
                 .collect::<Vec<_>>();
-            let id = Uuid::new_v4();
-            app.update(cx, |s, cx| {
+            let stage = |s: &mut Workspace| {
+                s.studio.desktop.select(Target::Calculator);
                 s.studio.desktop.pending = Some(Ticket {
-                    id,
+                    id: Uuid::new_v4(),
                     app: Target::Calculator,
                     before: None,
                     action: Action::Launch,
                     created: Instant::now() - REVIEW_DELAY,
                     wall: SystemTime::now(),
                 });
+            };
+            app.update(cx, |s, cx| {
+                stage(s);
                 cx.notify()
             });
             w.render_frame(cx);
@@ -279,7 +387,22 @@ fn preview_and_approval_have_separate_hit_areas(cx: &mut gpui_kit::TestAppContex
                     && previous.iter().all(|right| *right < approve.left()),
                 "{width}: {previous:?}, {approve:?}"
             );
-            app.update(cx, |s, cx| s.page(Page::Chat, w, cx));
+            // The only entry to tool execution already clears any desktop
+            // review, including on failed program preparation.
+            w.click("prepare-process", cx);
+            assert!(app.read(cx).studio.desktop.review().is_none());
+            app.update(cx, |s, _| stage(s));
+            w.render_frame(cx);
+            w.click(("resource-section", 0usize), cx);
+            assert!(app.read(cx).studio.desktop.review().is_none());
+            w.render_frame(cx);
+            w.click(("resource-section", 1usize), cx);
+            assert!(app.read(cx).studio.tools.show);
+            assert!(app.read(cx).studio.desktop.review().is_none());
+            app.update(cx, |s, cx| {
+                stage(s);
+                s.page(Page::Chat, w, cx)
+            });
             assert!(app.read(cx).studio.desktop.review().is_none());
         })
         .unwrap();
