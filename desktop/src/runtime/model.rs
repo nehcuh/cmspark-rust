@@ -6,12 +6,11 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use zeroize::Zeroizing;
 
 pub struct Model {
-    pub endpoint: String,
+    pub endpoint: inference::Endpoint,
     pub name: String,
-    pub key: Zeroizing<String>,
+
     pub usage: bool,
 }
 
@@ -40,9 +39,7 @@ impl Model {
         stop: Arc<AtomicBool>,
     ) -> Result<String> {
         let mut text = String::new();
-        inference::stream_measured(
-            &self.endpoint,
-            &self.key,
+        self.endpoint.stream_measured(
             &self.name,
             vec![
                 json!({"role":"system","content":system}),
@@ -55,6 +52,19 @@ impl Model {
         Ok(text)
     }
 
+    pub fn draft(&self, goal: &str, step: &str, stop: Arc<AtomicBool>) -> Result<String> {
+        let result=self.complete("协助完成用户的文字任务。只处理 step 指定的那一步，结合 goal 撰写可直接核对的文字草稿。你无法执行外部动作，不能声称发送、下单、修改文件、浏览网页或已完成核验。缺乏材料时明确写出待补材料，不编造事实。只输出正文。",
+            json!({"goal":goal,"step":step}),stop)?;
+        if result.trim().is_empty() || result.len() > 32 * 1024 {
+            return Err("单步草稿为空或超出 32 KiB，已停止。".into());
+        }
+        Ok(result)
+    }
+
+    pub fn plan(&self, goal: &str, stop: Arc<AtomicBool>) -> Result<crate::planner::Plan> {
+        let output = self.complete(crate::planner::SYSTEM, json!({"goal":goal}), stop)?;
+        crate::planner::Plan::new(goal, &output)
+    }
     pub fn suggest(&self, goal: &str, page: &Snapshot, stop: Arc<AtomicBool>) -> Result<Proposal> {
         let choices = page
             .elements

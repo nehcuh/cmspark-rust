@@ -1,0 +1,413 @@
+//! Projections mirror ThreadManager.readDesktopDialog and loadMeeting.
+//! Only named fields deserialize. Tool payloads, API keys, references,
+//! attachment metadata, prompts and workspace authority are never copied.
+use super::{
+    source::{Folder, Scan},
+    *,
+};
+use crate::library::policy::sensitive;
+use serde::Deserialize;
+use std::collections::HashSet;
+
+fn date(iso: &str) -> Result<i64> {
+    let parsed = chrono::DateTime::parse_from_rfc3339(iso).map_err(|_| INVALID)?;
+    Ok(parsed.timestamp_millis())
+}
+
+fn valid_id(id: &str, max: usize) -> bool {
+    !id.is_empty()
+        && id.len() <= max
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn clean(text: String, counts: &mut Counts) -> String {
+    if text.contains('\0') || sensitive(&text.to_lowercase()) {
+        counts.masked += 1;
+        "〔原文含敏感信息，已隐藏〕".into()
+    } else {
+        text
+    }
+}
+
+fn title(raw: String, counts: &mut Counts) -> String {
+    let text = clean(raw, counts);
+    let title: String = text
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+    if title.is_empty() {
+        "旧版记录".into()
+    } else {
+        title
+    }
+}
+
+#[derive(Deserialize)]
+struct Config {
+    llm: Option<Local>,
+}
+#[derive(Deserialize)]
+struct Local {
+    base_url: Option<String>,
+    model_name: Option<String>,
+    protocol: Option<String>,
+}
+
+pub(super) fn connection(
+    scan: &mut Scan<'_>,
+    dir: &Folder<'_>,
+) -> Result<Option<(String, String)>> {
+    let cfg: Config = scan.json(dir, "config.json")?;
+    let Some(Local {
+        base_url: Some(base),
+        model_name: Some(model),
+        protocol,
+    }) = cfg.llm
+    else {
+        return Ok(None);
+    };
+    if protocol.as_deref().is_some_and(|p| p != "openai")
+        || !(base.starts_with("http://127.0.0.1:") || base.starts_with("http://[::1]:"))
+        || crate::inference::validate_base(&base).is_err()
+        || model.trim().is_empty()
+        || model.len() > 512
+        || model.chars().any(char::is_control)
+        || sensitive(&model.to_lowercase())
+    {
+        return Ok(None);
+    }
+    Ok(Some((base, model)))
+}
+
+#[derive(Deserialize)]
+struct Index {
+    threads: Vec<Header>,
+}
+#[derive(Deserialize)]
+struct Header {
+    id: String,
+    alias: String,
+    created_at: String,
+    updated_at: String,
+    last_message_at: Option<String>,
+    archived_at: Option<String>,
+    trashed_at: Option<String>,
+    agent_role: Option<String>,
+}
+#[derive(Deserialize)]
+struct Messages {
+    messages: Vec<Message>,
+}
+#[derive(Deserialize)]
+struct Message {
+    id: String,
+    thread_id: String,
+    role: String,
+    content: String,
+    created_at: String,
+    truncated: Option<bool>,
+    incomplete_tools: Option<bool>,
+}
+
+fn turns(messages: Messages, thread: &str, counts: &mut Counts) -> Result<(Vec<Turn>, usize)> {
+    if messages.messages.len() > 1000 {
+        return Err(LIMIT.into());
+    }
+    let mut ids = HashSet::new();
+    let mut turns: Vec<Turn> = vec![];
+    let mut visible = 0;
+    for message in messages.messages {
+        if !valid_id(&message.id, 128) || !ids.insert(message.id) || message.thread_id != thread {
+            return Err(INVALID.into());
+        }
+        date(&message.created_at)?;
+        if matches!(message.role.as_str(), "tool" | "system") {
+            counts.skipped += 1;
+            continue;
+        }
+        if !matches!(message.role.as_str(), "user" | "assistant") {
+            return Err(INVALID.into());
+        }
+        if message.content.trim().is_empty() {
+            counts.skipped += 1;
+            continue;
+        }
+        let masked = counts.masked;
+        let text = clean(message.content, counts);
+        visible += 1;
+        if message.role == "user" {
+            turns.push(Turn {
+                user: text,
+                answer: String::new(),
+                state: if counts.masked > masked {
+                    "旧版内容已隐藏"
+                } else {
+                    "旧版未保存回复"
+                },
+            });
+        } else {
+            // Store::begin requires complete pairs. Consecutive assistant rows
+            // around tool calls stay in their original order in one answer.
+            if turns.is_empty() {
+                turns.push(Turn {
+                    user: "〔原版缺少对应提问〕".into(),
+                    answer: String::new(),
+                    state: "旧版记录不完整",
+                });
+            }
+            let turn = turns.last_mut().ok_or(INVALID)?;
+            if !turn.answer.is_empty() {
+                turn.answer.push_str("\n\n");
+            }
+            turn.answer.push_str(&text);
+            if message.truncated == Some(true)
+                || message.incomplete_tools == Some(true)
+                || counts.masked > masked
+            {
+                turn.state = "旧版记录不完整";
+            } else if turn.state == "旧版未保存回复" {
+                turn.state = "";
+            }
+        }
+    }
+    Ok((turns, visible))
+}
+
+pub(super) fn dialogs(scan: &mut Scan<'_>, dir: &Folder<'_>) -> Result<()> {
+    if !dir.has("index.json") && dir.names().next().is_none() {
+        return Ok(());
+    }
+    let index: Index = scan.json(dir, "index.json")?;
+    let mut seen = HashSet::new();
+    for thread in index.threads {
+        check(scan.stop)?;
+        if thread.trashed_at.is_some() || thread.agent_role.as_deref() == Some("worker") {
+            scan.batch.counts.skipped += 1;
+            continue;
+        }
+        if !valid_id(&thread.id, 64) || !seen.insert(thread.id.clone()) {
+            return Err(INVALID.into());
+        }
+        date(&thread.created_at)?;
+        let updated = date(
+            thread
+                .last_message_at
+                .as_deref()
+                .unwrap_or(&thread.updated_at),
+        )?;
+        let archived = thread
+            .archived_at
+            .as_deref()
+            .map(date)
+            .transpose()?
+            .is_some();
+        let messages = scan.json(dir, &format!("{}.json", thread.id))?;
+        let (turns, visible) = turns(messages, &thread.id, &mut scan.batch.counts)?;
+        if turns.is_empty() {
+            scan.batch.counts.skipped += 1;
+            continue;
+        }
+        let data = Dialog {
+            title: title(thread.alias, &mut scan.batch.counts),
+            updated,
+            archived,
+            turns,
+        };
+        if let Some(item) = scan.item(key("thread", &thread.id), data)? {
+            scan.batch.counts.threads += 1;
+            scan.batch.counts.messages += visible;
+            scan.batch.dialogs.push(item);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Meta {
+    id: String,
+    title: String,
+    started_at: String,
+    status: String,
+    thread_id: Option<String>,
+}
+#[derive(Deserialize)]
+struct Segment {
+    t0: Option<f64>,
+    t1: Option<f64>,
+    speaker: Option<String>,
+    text: String,
+}
+#[derive(Deserialize)]
+struct Notes {
+    raw_md: String,
+    stale: Option<bool>,
+}
+
+fn time(seconds: f64) -> Result<String> {
+    if !seconds.is_finite() || !(0.0..=359_999.999).contains(&seconds) {
+        return Err(INVALID.into());
+    }
+    let ms = (seconds * 1000.0).round() as u64;
+    Ok(format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        ms / 3600000,
+        ms / 60000 % 60,
+        ms / 1000 % 60,
+        ms % 1000
+    ))
+}
+
+fn transcript(
+    scan: &mut Scan<'_>,
+    dir: &Folder<'_>,
+    labels: &mut Vec<(String, bool)>,
+) -> Result<Option<String>> {
+    let Some(name) = ["transcript.json", "transcript.jsonl"]
+        .into_iter()
+        .find(|f| dir.has(f))
+    else {
+        return Ok(None);
+    };
+    // Even the legacy .jsonl suffix is read by loadMeeting as a JSON array.
+    let lines: Vec<Segment> = scan.json(dir, name)?;
+    let mut text = String::new();
+    for (n, row) in lines.into_iter().enumerate() {
+        if row.text.trim().is_empty() {
+            continue;
+        }
+        let label = match (row.t0, row.t1) {
+            (Some(a), Some(b)) if b >= a => format!("{}–{}", time(a)?, time(b)?),
+            (Some(a), None) => time(a)?,
+            (None, None) => format!("原文第 {} 行", n + 1),
+            _ => return Err(INVALID.into()),
+        };
+        let mut speaker = row
+            .speaker
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let body = if speaker.is_empty() {
+            row.text
+        } else {
+            format!("{speaker}：{}", row.text)
+        };
+        let masked = scan.batch.counts.masked;
+        let body = clean(body, &mut scan.batch.counts);
+        if masked != scan.batch.counts.masked {
+            speaker.clear();
+        }
+        labels.push((speaker, false));
+        text.push_str(&format!(
+            "[{label}] {}\n",
+            body.split_whitespace().collect::<Vec<_>>().join(" ")
+        ));
+        if text.len() > 2 * 1024 * 1024 {
+            return Err(LIMIT.into());
+        }
+    }
+    Ok((!text.is_empty()).then_some(text))
+}
+
+fn recording_extension(name: &str) -> Option<&str> {
+    let (id, ext) = name.split_once('.')?;
+    let uuid = uuid::Uuid::parse_str(id).ok()?;
+    if uuid.get_version_num() != 4
+        || uuid.get_variant() != uuid::Variant::RFC4122
+        || !id.eq_ignore_ascii_case(&uuid.to_string())
+    {
+        return None;
+    }
+    match ext {
+        "wav" | "mp4" | "webm" => Some(ext),
+        "partial.webm" => Some("webm"),
+        _ => None,
+    }
+}
+
+fn meeting(scan: &mut Scan<'_>, dir: &Folder<'_>, id: &str) -> Result<()> {
+    let meta: Meta = scan.json(dir, "meta.json")?;
+    if meta.id != id {
+        return Err(INVALID.into());
+    }
+    if dir.has("minutes-edit.pending.json")
+        || matches!(meta.status.as_str(), "recording" | "generating")
+    {
+        return Err("旧版会议仍在处理，请先在原版确认保存并退出后重试".into());
+    }
+    let thread = meta
+        .thread_id
+        .filter(|id| valid_id(id, 64))
+        .map(|id| key("thread", &id));
+    let started = date(&meta.started_at)? / 1000;
+    let origin = key("meeting", id);
+    let mut labels = vec![];
+    let transcript = transcript(scan, dir, &mut labels)?;
+    let mut stale = false;
+    let mut minutes = None;
+    if dir.has("minutes.json") {
+        let notes: Notes = scan.json(dir, "minutes.json")?;
+        if !notes.raw_md.trim().is_empty() {
+            if notes.raw_md.len() > 2 * 1024 * 1024 {
+                return Err(LIMIT.into());
+            }
+            stale = notes.stale == Some(true);
+            minutes = Some(clean(notes.raw_md, &mut scan.batch.counts));
+        }
+    }
+    let mut recordings = vec![];
+    if dir.has("recordings") {
+        scan.sub(dir, "recordings", |scan, files| {
+            for name in files.names() {
+                if let Some(ext) = recording_extension(name) {
+                    recordings.push(scan.recording(files, name, ext, &origin)?);
+                } else {
+                    scan.batch.counts.skipped += 1;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    if recordings.is_empty() && transcript.is_none() && minutes.is_none() {
+        scan.batch.counts.skipped += 1;
+        return Ok(());
+    }
+    let data = Meeting {
+        title: title(meta.title, &mut scan.batch.counts),
+        started,
+        thread,
+        recordings,
+        transcript,
+        labels,
+        minutes,
+        stale,
+    };
+    if let Some(item) = scan.item(origin, data)? {
+        let counts = &mut scan.batch.counts;
+        counts.meetings += 1;
+        counts.transcripts += usize::from(item.data.transcript.is_some());
+        counts.minutes += usize::from(item.data.minutes.is_some());
+        counts.recordings += item.data.recordings.len();
+        counts.media_bytes += item
+            .data
+            .recordings
+            .iter()
+            .map(|r| r.size as u64)
+            .sum::<u64>();
+        scan.batch.meetings.push(item);
+    }
+    Ok(())
+}
+
+pub(super) fn meetings(scan: &mut Scan<'_>, dir: &Folder<'_>) -> Result<()> {
+    for id in dir.names() {
+        if id.len() >= 8 && valid_id(id, 64) && id.as_bytes()[0].is_ascii_alphanumeric() {
+            scan.sub(dir, id, |scan, dir| meeting(scan, dir, id))?;
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,163 @@
+use super::*;
+use std::collections::VecDeque;
+#[derive(Default)]
+struct Mock {
+    sent: Vec<Value>,
+    incoming: VecDeque<Value>,
+}
+impl Transport for Mock {
+    fn send(&mut self, frame: &Value) -> Result<()> {
+        self.sent.push(frame.clone());
+        Ok(())
+    }
+    fn receive(&mut self) -> Result<Value> {
+        self.incoming.pop_front().ok_or("unexpected read".into())
+    }
+}
+impl Mock {
+    fn add(&mut self, id: u64, result: Value) {
+        self.incoming
+            .push_back(json!({"id":id,"jsonrpc":"2.0","result":result}))
+    }
+    fn server(capability: &str) -> Self {
+        let mut m = Self::default();
+        m.add(
+            1,
+            json!({"capabilities":{(capability):{}},"protocolVersion":"2025-11-25"}),
+        );
+        m
+    }
+}
+fn call() -> Operation {
+    Operation::McpCall {
+        name: "review".into(),
+        arguments: json!({"number":4}),
+    }
+}
+fn tool() -> Value {
+    json!({"name":"review","inputSchema":{"type":"object","required":["number"],"properties":{"number":{"type":"integer"}},"additionalProperties":false}})
+}
+#[test]
+fn list_paginates_and_only_sends_one_approved_call() {
+    let mut m = Mock::server("tools");
+    m.add(2, json!({"tools":[],"nextCursor":"next"}));
+    m.add(3, json!({"tools":[tool()]}));
+    m.add(4, json!({"content":[{"type":"text","text":"ok"}]}));
+    assert!(run(call(), &mut m).unwrap().contains("ok"));
+    assert_eq!(m.sent.len(), 5);
+    assert_eq!(m.sent[1]["method"], "notifications/initialized");
+    assert_eq!(m.sent[3]["params"]["cursor"], "next");
+    assert_eq!(m.sent[4]["method"], "tools/call");
+    assert_eq!(m.sent[4]["params"]["arguments"], json!({"number":4}));
+}
+#[test]
+fn no_call_on_wrong_target_type_missing_capability_or_ambiguous_catalog() {
+    for list in [
+        json!([]),
+        json!([tool(), tool()]),
+        json!([{"name":"other","inputSchema":{"type":"object"}}]),
+        json!([{"name":"review","inputSchema":{"type":"object","properties":{"number":{"type":"string"}}}}]),
+    ] {
+        let mut m = Mock::server("tools");
+        m.add(2, json!({"tools":list}));
+        assert!(run(call(), &mut m).is_err());
+        assert!(m.sent.iter().all(|msg| msg["method"] != "tools/call"));
+    }
+    let mut m = Mock::server("prompts");
+    assert!(run(call(), &mut m).is_err());
+    assert_eq!(m.sent.len(), 2);
+}
+#[test]
+fn failed_tool_and_mismatched_id_never_report_success() {
+    for (id, result) in [
+        (4, json!({"content":[]})),
+        (3, json!({"content":[],"isError":true})),
+        (3, json!({})),
+    ] {
+        let mut m = Mock::server("tools");
+        m.add(2, json!({"tools":[tool()]}));
+        m.add(id, result);
+        assert!(run(call(), &mut m).is_err());
+        assert_eq!(m.sent.len(), 4);
+    }
+}
+#[test]
+fn resource_uri_and_prompt_arguments_are_scoped() {
+    for path in ["memory://match", "memory://wrong"] {
+        let mut m = Mock::server("resources");
+        m.add(2, json!({"resources":[{"uri":"memory://match"}]}));
+        m.add(3, json!({"contents":[{"uri":path,"text":"sample"}]}));
+        assert_eq!(
+            run(
+                Operation::McpRead {
+                    uri: "memory://match".into()
+                },
+                &mut m
+            )
+            .is_ok(),
+            path == "memory://match"
+        )
+    }
+    for args in [json!({}), json!({"name":"hello"}), json!({"name":true})] {
+        let mut m = Mock::server("prompts");
+        m.add(
+            2,
+            json!({"prompts":[{"name":"format","arguments":[{"name":"name","required":true}]}]}),
+        );
+        m.add(
+            3,
+            json!({"messages":[{"role":"user","content":{"type":"text","text":"hi"}}]}),
+        );
+        let valid = args["name"].is_string();
+        assert_eq!(
+            run(
+                Operation::McpPrompt {
+                    name: "format".into(),
+                    arguments: args
+                },
+                &mut m
+            )
+            .is_ok(),
+            valid
+        );
+        assert_eq!(m.sent.len(), if valid { 4 } else { 3 });
+    }
+}
+#[test]
+fn acp_declines_write_and_access_ignores_thoughts_and_binds_updates() {
+    for (id, reason) in [
+        ("correct", "end_turn"),
+        ("other", "end_turn"),
+        ("correct", "cancelled"),
+    ] {
+        let mut m = Mock::default();
+        m.add(1, json!({"protocolVersion":1}));
+        m.add(2, json!({"sessionId":"correct"}));
+        for method in ["fs/write_text_file", "session/request_permission"] {
+            m.incoming
+                .push_back(json!({"jsonrpc":"2.0","id":method,"method":method,"params":{}}))
+        }
+        for (kind, text) in [
+            ("agent_thought_chunk", "hidden"),
+            ("agent_message_chunk", "first"),
+            ("agent_message_chunk", " last"),
+        ] {
+            m.incoming.push_back(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":id,"update":{"sessionUpdate":kind,"content":{"type":"text","text":text}}}}));
+        }
+        m.add(3, json!({"stopReason":reason}));
+        let result = run(
+            Operation::AcpPrompt {
+                cwd: "/project".into(),
+                prompt: "review".into(),
+            },
+            &mut m,
+        );
+        if id == "correct" && reason == "end_turn" {
+            assert_eq!(result.unwrap(), "first last")
+        } else {
+            assert!(result.is_err())
+        }
+        assert_eq!(m.sent[3]["error"]["code"], -32601);
+        assert_eq!(m.sent[4]["result"]["outcome"]["outcome"], "cancelled")
+    }
+}

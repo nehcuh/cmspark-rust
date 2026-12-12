@@ -3,6 +3,11 @@ pub mod bridge;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub mod browser;
 pub mod companion;
+mod connection;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+mod desktop;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+mod execution;
 pub mod inference;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod library;
@@ -13,15 +18,23 @@ mod menu;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod mini;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+mod planner;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+mod protocol;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod runtime;
 mod store;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod studio;
+#[cfg(feature = "native-runtime")]
+mod tabs;
 #[cfg(test)]
 mod tests;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub mod transcription;
+mod transport;
 mod ui;
+mod updates;
 
 use gpui_kit::{
     component::{
@@ -66,7 +79,7 @@ enum Event {
     Work(Box<runtime::Update>),
     #[cfg(all(target_os = "macos", feature = "native-runtime"))]
     Menu(menu::Command),
-    Models(String, Zeroizing<String>, Result<Vec<String>>),
+    Models(Arc<std::sync::atomic::AtomicBool>, Result<Vec<String>>),
     Chunk(u64, String),
     Done(u64, Result<Option<inference::CacheRead>>),
     Frame(Value),
@@ -117,6 +130,8 @@ impl CacheStats {
 }
 
 struct Workspace {
+    #[cfg(feature = "native-runtime")]
+    tabs: tabs::State,
     #[cfg(all(target_os = "macos", feature = "native-runtime"))]
     studio: studio::Studio,
     local: Option<Store>,
@@ -141,7 +156,8 @@ struct Workspace {
     request_usage: bool,
     cache: CacheStats,
     models: Vec<String>,
-    checking: bool,
+    connection_state: connection::State,
+    updates: updates::State,
     connection: String,
     input: Entity<TextareaState>,
     list: Entity<MessageScrollerState>,
@@ -169,8 +185,13 @@ impl Workspace {
             Mode::Error(err) => (None, None, err),
         };
         let pref = |k| local.as_ref().and_then(|s| s.get(k).ok().flatten());
-        let endpoint = pref("base").unwrap_or_else(|| DEFAULT_BASE.into());
-        let chosen = pref("model").unwrap_or_default();
+        let saved = pref("base").filter(|b| inference::validate_base(b).is_ok());
+        let chosen = if saved.is_some() || cfg!(feature = "snapshot") {
+            pref("model").unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let endpoint = saved.unwrap_or_else(|| DEFAULT_BASE.into());
         let request_usage = pref("request_usage").as_deref() == Some("on");
         let input = cx.new(|cx| {
             TextareaState::new(w, cx)
@@ -223,8 +244,15 @@ impl Workspace {
                     }));
                 }
             }),
+            cx.subscribe_in(&key, w, |s, _, e, _, cx| {
+                if matches!(e, InputEvent::Change) {
+                    s.invalidate_approval();
+                    cx.notify()
+                }
+            }),
             cx.subscribe_in(&base, w, |s, _, e, w, cx| {
                 if matches!(e, InputEvent::Change) {
+                    s.invalidate_approval();
                     s.key.update(cx, |k, cx| k.set_value("", w, cx));
                     s.model.update(cx, |m, cx| m.set_value("", w, cx));
                     s.models.clear();
@@ -241,6 +269,8 @@ impl Workspace {
                 let _ = s.stash(cx);
             }),
             cx.on_app_quit(|s, cx| {
+                #[cfg(feature = "native-runtime")]
+                s.tabs.clear();
                 let _ = s.stash(cx);
                 if let Some(db) = &mut s.local {
                     let _ = db.stop();
@@ -297,9 +327,11 @@ impl Workspace {
         };
         #[cfg(all(target_os = "macos", feature = "native-runtime"))]
         let studio = studio::Studio::new(local.as_ref(), &tx, w, cx, &mut subs);
-        let independent =
-            local.is_some() && cfg!(all(target_os = "macos", feature = "native-runtime"));
+        let standalone = local.is_some() && cfg!(feature = "native-runtime");
+        let independent = standalone && cfg!(target_os = "macos");
         let mut app = Self {
+            #[cfg(feature = "native-runtime")]
+            tabs: Default::default(),
             #[cfg(all(target_os = "macos", feature = "native-runtime"))]
             studio,
             local,
@@ -310,9 +342,9 @@ impl Workspace {
             rows: rows.unwrap_or_default().unwrap_or_default(),
             page: if independent && flag("--meeting") {
                 Page::Meetings
-            } else if independent && flag("--browser") {
+            } else if standalone && flag("--browser") {
                 Page::Web
-            } else if independent && flag("--files") {
+            } else if independent && (flag("--files") || flag("--tools")) {
                 Page::Resources
             } else if independent && flag("--jobs") {
                 Page::Tasks
@@ -338,7 +370,8 @@ impl Workspace {
             cache: CacheStats::default(),
             secret: Default::default(),
             models: vec![],
-            checking: false,
+            connection_state: connection::State::default(),
+            updates: Default::default(),
             connection: String::new(),
             input,
             list: cx.new(|cx| MessageScrollerState::new(0, cx).with_uniform_item_height(px(116.))),
@@ -352,6 +385,10 @@ impl Workspace {
             debounce: None,
             save: None,
         };
+        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        if independent && flag("--tools") {
+            app.studio.tools.show = true
+        }
         app.load_draft(w, cx);
         app.sync_list(true, cx);
         app
@@ -502,14 +539,16 @@ impl Workspace {
                 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
                 self.update_menu();
             }
-            Event::Models(base, key, result) => {
-                self.checking = false;
-                if base != self.base.read(cx).value().as_ref()
-                    || key.as_str() != self.key.read(cx).value().as_ref()
+            Event::Models(request, result) => {
+                if !self
+                    .connection_state
+                    .request
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &request))
                 {
-                    self.connection = "连接信息已更改，请重新获取".into();
                     return;
                 }
+                self.connection_state.request = None;
                 match result {
                     Ok(models) => {
                         self.connection = format!("已连接，找到 {} 个模型", models.len());
@@ -621,6 +660,10 @@ impl Workspace {
             self.dispatch(out);
         }
         self.panel = Panel::None;
+        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        {
+            self.studio.cancel_approvals();
+        }
         self.page = Page::Chat;
         self.drawer = false;
         self.load_draft(w, cx);
@@ -655,6 +698,8 @@ impl Workspace {
         }
         if self.page == Page::Resources {
             self.client.close_reader();
+            #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+            self.studio.cancel_approvals();
         }
         self.page = p;
         self.panel = Panel::None;
@@ -671,50 +716,13 @@ impl Workspace {
         }
         cx.notify()
     }
-    fn settings(&mut self, save: bool, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(db) = &self.local else { return };
-        let base = self.base.read(cx).value().trim().to_string();
-        if self.base.read(cx).value().as_ref() != base {
-            self.base
-                .update(cx, |s, cx| s.set_value(base.clone(), w, cx));
-        }
-        if let Err(e) = inference::validate_base(&base) {
-            self.connection = e;
+    fn submit(&mut self, retry: bool, w: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        if self.studio.migration.busy() {
+            self.notice = "导入完成后可继续对话".into();
             cx.notify();
             return;
         }
-        let key = Zeroizing::new(self.key.read(cx).value().to_string());
-        if save {
-            let name = self.model.read(cx).value().trim().to_string();
-            if name.is_empty() {
-                self.connection = "请先选择模型或填写模型名称".into();
-                cx.notify();
-                return;
-            }
-            if let Err(e) = db.set_connection(&base, &name) {
-                self.notice = e;
-                return;
-            }
-            if self.chosen != name || self.endpoint != base || self.secret.as_str() != key.as_str()
-            {
-                self.cache = CacheStats::default();
-            }
-            self.chosen = name;
-            self.endpoint = base;
-            self.secret = key;
-            self.page(Page::Chat, w, cx);
-        } else if !self.checking {
-            self.checking = true;
-            self.connection = "正在读取模型列表…".into();
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                let result = inference::models_with_key(&base, &key);
-                let _ = tx.send_blocking(Event::Models(base, key, result));
-            });
-            cx.notify();
-        }
-    }
-    fn submit(&mut self, retry: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.unread_draft
             || self.disconnected
             || self.busy()
@@ -737,8 +745,17 @@ impl Workspace {
             self.dispatch(frames);
         } else if self.chosen.is_empty() {
             self.page(Page::Settings, w, cx);
-            self.connection = "先选一个本机模型，你的草稿已保留".into();
-        } else if let Some(db) = &mut self.local {
+            self.connection = "先选择模型，你的草稿已保留".into();
+        } else {
+            let destination = match self.active_endpoint() {
+                Ok(dest) => dest,
+                Err(e) => {
+                    self.notice = e;
+                    cx.notify();
+                    return;
+                }
+            };
+            let Some(db) = &mut self.local else { return };
             let body = if retry {
                 db.lines
                     .iter()
@@ -761,15 +778,9 @@ impl Workspace {
             self.cache.ticket = Some(ticket);
             let request_usage = self.request_usage;
             let tx = self.tx.clone();
-            let (base, key, model) = (
-                self.endpoint.clone(),
-                self.secret.clone(),
-                self.chosen.clone(),
-            );
+            let model = self.chosen.clone();
             std::thread::spawn(move || {
-                let result = inference::stream_measured(
-                    &base,
-                    &key,
+                let result = destination.stream_measured(
                     &model,
                     req.messages,
                     req.cancel,
@@ -856,6 +867,21 @@ fn flag(name: &str) -> bool {
     cfg!(feature = "snapshot") && std::env::args().any(|arg| arg == name)
 }
 
+fn data_path(get: impl Fn(&str) -> Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    let dir = |key| get(key).filter(|p| p.is_absolute());
+    #[cfg(target_os = "macos")]
+    let path = dir("HOME")?.join("Library/Application Support/CMspark Native");
+    #[cfg(target_os = "windows")]
+    let path = dir("LOCALAPPDATA")
+        .or_else(|| dir("APPDATA"))?
+        .join("CMspark Native");
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let path = dir("XDG_DATA_HOME")
+        .or_else(|| dir("HOME").map(|p| p.join(".local/share")))?
+        .join("cmspark-native");
+    Some(path)
+}
+
 fn setup() -> Mode {
     #[cfg(feature = "snapshot")]
     if cfg!(feature = "snapshot") {
@@ -903,11 +929,10 @@ fn setup() -> Mode {
                 std::process::exit(1)
             }));
         }
-        let Some(home) = std::env::var_os("HOME") else {
-            return Mode::Error("未找到本机用户目录".into());
+        let Some(path) = data_path(|name| std::env::var_os(name).map(std::path::PathBuf::from))
+        else {
+            return Mode::Error("未找到可用的本机用户数据目录".into());
         };
-        let path =
-            std::path::PathBuf::from(home).join("Library/Application Support/CMspark Native");
         Store::open(&path)
             .map(Mode::Local)
             .unwrap_or_else(Mode::Error)
@@ -929,6 +954,15 @@ fn main() {
             component::set_locale("zh-CN");
             #[cfg(not(all(target_os = "macos", feature = "native-runtime")))]
             cx.on_action(|_: &Quit, cx| cx.quit());
+            #[cfg(not(target_os = "macos"))]
+            cx.bind_keys([
+                KeyBinding::new("ctrl-q", Quit, None),
+                KeyBinding::new("ctrl-n", NewChat, None),
+                KeyBinding::new("ctrl-k", FindChat, None),
+                KeyBinding::new("ctrl-,", Preferences, None),
+                KeyBinding::new("ctrl-b", ToggleSidebar, None),
+            ]);
+            #[cfg(target_os = "macos")]
             cx.bind_keys([
                 KeyBinding::new("cmd-q", Quit, None),
                 KeyBinding::new("cmd-n", NewChat, None),

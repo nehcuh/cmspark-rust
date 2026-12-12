@@ -200,14 +200,14 @@ fn exhausted_budgets_stop_enumeration_and_count_invalid_data_too() {
         entries: 0,
         bytes: MAX_BYTES - 4,
     };
-    scan.visit(&directory, "", 0).unwrap();
+    scan.visit(&directory, "", 0, Scope::Workspace).unwrap();
     assert_eq!(scan.bytes, MAX_BYTES - 1);
     assert_eq!(scan.entries, 3);
     assert!(scan.library.limited() && scan.library.is_empty());
     scan.entries = MAX_ENTRIES - 1;
     scan.bytes = 0;
     let directory = directory::Root::open(&root).unwrap().directory;
-    scan.visit(&directory, "", 0).unwrap();
+    scan.visit(&directory, "", 0, Scope::Workspace).unwrap();
     assert_eq!(scan.entries, MAX_ENTRIES);
     assert_eq!(scan.bytes, 3);
 }
@@ -239,4 +239,190 @@ fn finder_hidden_ancestors_cannot_be_bypassed_by_selecting_a_descendant() {
     );
     assert!(open(&root).is_empty());
     assert!(Library::open(&notes, &AtomicBool::new(false)).is_err());
+}
+
+fn resource(root: &Path, name: &str, raw: &str) {
+    let path = root.join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, raw).unwrap();
+}
+
+fn legacy(root: &Path) -> Library {
+    Library::open_legacy(root, &AtomicBool::new(false)).unwrap()
+}
+
+#[test]
+fn legacy_skill_engine_layout_projects_passive_content_and_named_categories() {
+    let (_temp, base) = fixture();
+    let root = base.join(".cmspark-agent");
+    for (path, text) in [
+        (
+            "skills/flat.md",
+            "\u{feff}---\r\nname: weekly\r\ntitle: \"每周复盘\"\r\ndescription: Review tasks\r\ntype: prompt_template\r\n---\r\n整理本周成果。\r\n",
+        ),
+        (
+            "skills/compare/SKILL.md",
+            "---\ntype: tool_chain\nentries:\n  - tool: internal_command\n---\n比较两份记录。",
+        ),
+        (
+            "skills/memo.md",
+            "---\nname: memo\ntype: domain_knowledge\n---\n项目术语",
+        ),
+        (
+            "builtin-skills/coach.md",
+            "---\nname: 'interview'\n---\n每次只问一个问题。",
+        ),
+        (
+            "knowledge/global/notes/SKILL.md",
+            "---\ntitle: 每周复盘\ntype: tool_chain\nfolder: private_metadata\n---\n周报归档",
+        ),
+        (
+            "knowledge/sites/reports/client.markdown",
+            "---\ntype: site_knowledge\n---\n成果登记",
+        ),
+    ] {
+        resource(&root, path, text);
+    }
+    assert!(Library::open(&root, &AtomicBool::new(false)).is_err());
+    let lib = legacy(&root);
+    assert!(lib.legacy() && !lib.limited());
+    assert_eq!(lib.len(), 6);
+    assert_eq!(lib.search("#知识").len(), 3);
+    assert_eq!(lib.search("#提示词").len(), 2);
+    assert_eq!(lib.search("每周复盘").len(), 2);
+    assert_eq!(lib.search("#知识 成果"), lib.search("client.markdown"));
+    let week = lib.search("#提示词  REVIEW tasks")[0];
+    assert_eq!(lib.search("weekly"), [week]);
+    assert_eq!(lib.title(week), "每周复盘");
+    assert_eq!(lib.text(week), "整理本周成果。\r\n");
+    assert_eq!(lib.source(week), "skills/flat.md");
+    let only_skill = lib.search("#技能");
+    assert_eq!(only_skill.len(), 1);
+    let tool = only_skill[0];
+    assert_eq!(lib.category(tool), "技能");
+    assert_eq!(lib.title(tool), "compare");
+    assert_eq!(lib.text(tool), "比较两份记录。");
+    assert_eq!(lib.search("SKILL.md").len(), 2);
+    assert!(lib.search("private_metadata").is_empty());
+    assert!(lib.search("internal_command").is_empty());
+    assert_eq!(legacy(&root.join("knowledge")).len(), 2);
+    assert_eq!(legacy(&root.join("skills")).len(), 3);
+    assert_eq!(legacy(&root.join("builtin-skills")).title(0), "interview");
+    assert!(!format!("{lib:?}").contains("复盘"));
+    for child in ["knowledge", "skills", "builtin-skills"] {
+        assert!(Library::open(&root.join(child), &AtomicBool::new(false)).is_err());
+    }
+}
+
+#[test]
+fn legacy_profile_cannot_read_other_data_or_activate_resource_instructions() {
+    let (_temp, base) = fixture();
+    let root = base.join(".cmspark-agent");
+    for path in [
+        "unrelated.md",
+        "threads/message.md",
+        "meetings/notes.md",
+        "models/other.md",
+        "knowledge/cache/graph.md",
+        "knowledge/global/notes/_folder.md",
+        "knowledge/global/notes/.private.md",
+        "knowledge/sites/invoice.txt",
+        "skills/flat.markdown",
+        "skills/pkg/instructions.md",
+        "skills/pkg/docs/SKILL.md",
+        "skills/pkg/start.sh",
+        "skills/credentials.md",
+        "skills/keys/.env",
+        "builtin-skills/noexec.js",
+        "builtin-skills/security/policy.md",
+    ] {
+        resource(&root, path, "private");
+    }
+    for (i, raw) in [
+        "---js\nmodule.exports = {}\n---\nprivate",
+        "---yaml\nname: ignored\n---\nprivate",
+        "---\nname: private",
+        "---\ntype: knowledge_folder\n---\nprivate",
+        "---\npassword: private\n---\nbody",
+        "---\ntitle: Private key\n---\nAPI_KEY=private",
+        "---\nname: ignored\n---\n\0private",
+        "---\ntitle: private\n---\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        resource(&root, &format!("skills/f{i}.md"), raw);
+    }
+    let marker = base.join("marker");
+    resource(
+        &root,
+        "skills/pkg/SKILL.md",
+        &format!("---\ncommand: touch {}\n---\n说明", marker.display()),
+    );
+    let outside = base.join("outside.md");
+    fs::write(&outside, "private").unwrap();
+    symlink(&outside, root.join("skills/alias.md")).unwrap();
+    symlink(&base, root.join("knowledge/global/alias")).unwrap();
+    fs::hard_link(&outside, root.join("skills/linked.md")).unwrap();
+    let lib = legacy(&root);
+    assert!(lib.limited());
+    assert_eq!(lib.len(), 1);
+    assert_eq!(lib.text(0), "说明");
+    assert!(lib.search("private").is_empty());
+    assert!(lib.search("touch").is_empty());
+    assert!(!marker.exists());
+    for path in [
+        root.join("threads"),
+        root.join("knowledge/global"),
+        root.join("skills/pkg"),
+        root.join("skills/.."),
+        base.join(".other/skills"),
+    ] {
+        assert!(policy::legacy_root(&path).is_none());
+    }
+    assert_eq!(
+        Library::open_legacy(&root, &AtomicBool::new(true)).unwrap_err(),
+        STOPPED
+    );
+}
+
+#[test]
+fn legacy_knowledge_depth_is_relative_to_the_bucket_and_workspace_reads_stay_literal() {
+    let (_temp, root) = fixture();
+    let leaf = root.join("knowledge/global/a/b/c/d/e/f");
+    resource(&leaf, "article.md", "---\ntitle: draft\n---\n#技能");
+    resource(&leaf, "g/deep.md", "excluded");
+    for path in [&root, &root.join("knowledge")] {
+        let lib = legacy(path);
+        assert!(lib.limited());
+        assert_eq!(lib.len(), 1);
+        assert_eq!(lib.text(0), "#技能");
+        assert!(lib.search("#技能").is_empty());
+        assert_eq!(lib.search("#知识 #技能"), [0]);
+    }
+    let ordinary = open(&leaf);
+    assert!(!ordinary.legacy());
+    assert_eq!(ordinary.search("#技能"), [0]);
+    assert!(ordinary.text(0).contains("title: draft"));
+}
+
+#[test]
+fn revocation_and_reselection_reject_delayed_preview_and_draft_clicks() {
+    let (_temp, root) = fixture();
+    resource(&root, "skills/note.md", "first");
+    let prior = Arc::new(legacy(&root));
+    let shown = Arc::downgrade(&prior);
+    assert_eq!(
+        Library::resolve(Some(&prior), &shown, 0).unwrap().text(0),
+        "first"
+    );
+    assert!(Library::resolve(Some(&prior), &shown, 1).is_none());
+    // A search worker might still own the previous selection after revocation.
+    assert!(Library::resolve(None, &shown, 0).is_none());
+    resource(&root, "skills/note.md", "second");
+    let replacement = Arc::new(legacy(&root));
+    assert_eq!(replacement.text(0), "second");
+    assert!(Library::resolve(Some(&replacement), &shown, 0).is_none());
+    drop(prior);
+    assert!(shown.upgrade().is_none());
 }

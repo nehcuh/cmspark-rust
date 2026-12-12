@@ -12,6 +12,12 @@ type Result<T> = std::result::Result<T, String>;
 
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub mod jobs;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+pub mod migrate;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+pub mod plans;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+pub mod speakers;
 // Same predicate and source bytes as the selected Anneal unit in rust/verification.
 #[path = "../../lease/src/revision.rs"]
 pub(crate) mod revision;
@@ -131,6 +137,8 @@ impl Store {
         .map_err(db_error)?;
         #[cfg(all(target_os = "macos", feature = "native-runtime"))]
         jobs::recover(&db)?;
+        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        plans::init(&db)?;
         Ok(Self {
             db,
             _lock: lock,
@@ -156,6 +164,8 @@ impl Store {
     }
 
     pub fn set_connection(&self, base: &str, model: &str) -> Result<()> {
+        // A remote authorization must never become a startup preference.
+        crate::inference::validate_base(base)?;
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
         let written = tx
             .execute(
@@ -580,29 +590,36 @@ mod tests {
     fn connection_settings_rollback_together_on_partial_write() {
         let s = Store::memory();
         s.set("theme", "dark").unwrap();
-        s.set_connection("http://localhost:1234", "local-a")
+        s.set_connection("http://127.0.0.1:1234", "local-a")
             .unwrap();
+        for forbidden in [
+            "https://provider.test/v1",
+            "http://localhost:1234",
+            "http://127.0.0.1:8000/v1?token=x",
+        ] {
+            assert!(s.set_connection(forbidden, "unapproved").is_err());
+        }
         s.db.execute_batch(
             "CREATE TEMP TRIGGER skip_model BEFORE UPDATE ON preferences
          WHEN NEW.k='model' BEGIN SELECT RAISE(IGNORE); END;",
         )
         .unwrap();
         assert!(
-            s.set_connection("http://localhost:5678", "local-b")
+            s.set_connection("http://127.0.0.1:5678", "local-b")
                 .is_err()
         );
         assert_eq!(
             s.get("base").unwrap().as_deref(),
-            Some("http://localhost:1234")
+            Some("http://127.0.0.1:1234")
         );
         assert_eq!(s.get("model").unwrap().as_deref(), Some("local-a"));
         assert_eq!(s.get("theme").unwrap().as_deref(), Some("dark"));
         s.db.execute_batch("DROP TRIGGER skip_model").unwrap();
-        s.set_connection("http://localhost:5678", "local-b")
+        s.set_connection("http://127.0.0.1:5678", "local-b")
             .unwrap();
         assert_eq!(
             s.get("base").unwrap().as_deref(),
-            Some("http://localhost:5678")
+            Some("http://127.0.0.1:5678")
         );
         assert_eq!(s.get("model").unwrap().as_deref(), Some("local-b"));
     }

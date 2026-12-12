@@ -6,7 +6,7 @@ use crate::{
     store::jobs::{Job, Kind, Service},
 };
 
-fn box_view(cx: &App) -> Div {
+pub(super) fn box_view(cx: &App) -> Div {
     v_flex()
         .w_full()
         .gap_3()
@@ -15,7 +15,7 @@ fn box_view(cx: &App) -> Div {
         .border_1()
         .border_color(cx.theme().border)
 }
-fn heading(
+pub(super) fn heading(
     name: &'static str,
     color: u32,
     title: &'static str,
@@ -79,13 +79,21 @@ impl Workspace {
         match self.page {
             Page::Meetings => area
                 .child(self.capture_card(narrow, cx))
+                .when(self.studio.review.is_some(), |v| {
+                    v.child(self.speaker_review(cx))
+                })
                 .child(self.job_list(true, narrow, cx)),
             Page::Web => area
+                .child(self.tabs_card(cx))
                 .child(self.web_card(cx))
                 .when(self.studio.runtime.snapshot.is_some(), |v| {
                     v.child(self.page_card(cx))
                 }),
-            Page::Resources => area.child(self.files_view(cx)),
+            Page::Resources => area.child(self.tool_switch(cx)).when_else(
+                self.studio.tools.show,
+                |v| v.child(self.tools_view(cx)).child(self.desktop_card(cx)),
+                |v| v.child(self.files_view(cx)),
+            ),
             Page::Tasks => {
                 let n = self.studio.runtime.running().len() + usize::from(self.busy());
                 area.child(heading(
@@ -126,6 +134,7 @@ impl Workspace {
                             ),
                     )
                 })
+                .child(self.plans_view(cx))
                 .child(self.job_list(false, narrow, cx))
             }
             _ => area,
@@ -274,7 +283,7 @@ impl Workspace {
                 v.child(muted(rt.media_status.clone(), cx).text_color(t.secondary_foreground))
             })
     }
-    fn progress(&self, service: Service, cx: &Context<Self>) -> Div {
+    pub(super) fn progress(&self, service: Service, cx: &Context<Self>) -> Div {
         let Some(j) = self
             .studio
             .runtime
@@ -382,7 +391,11 @@ impl Workspace {
         let summary = h_flex()
             .flex_1()
             .gap_3()
-            .child(if job.kind == Kind::Folder {
+            .child(if job.kind == Kind::Plan {
+                badge("list-checks", 0x7361c5, cx)
+            } else if job.kind.service() == Service::Tools {
+                badge("terminal", 0x29806a, cx)
+            } else if job.kind == Kind::Folder {
                 badge("folder", 0x635ad0, cx)
             } else if !media {
                 badge("globe", 0x17837c, cx)
@@ -403,6 +416,22 @@ impl Workspace {
         let buttons = h_flex()
             .gap_1()
             .flex_wrap()
+            .when(job.saved() && job.kind == Kind::Plan, |d| {
+                d.child(
+                    Button::new(("open-plan", key))
+                        .small()
+                        .label("查看清单")
+                        .on_click(cx.listener(move |s, _, w, cx| s.open_plan(id, w, cx))),
+                )
+            })
+            .when(meetings && job.saved() && !job.archive_only(), |d| {
+                d.child(
+                    Button::new(("review", key))
+                        .small()
+                        .label("校阅")
+                        .on_click(cx.listener(move |s, _, w, cx| s.open_review(id, w, cx))),
+                )
+            })
             .when(job.active() && !meetings, |d| {
                 d.child(self.progress(job.kind.service(), cx))
             })
@@ -431,21 +460,27 @@ impl Workspace {
                         .on_click(cx.listener(move |s, _, _, cx| s.inspect_file(id, false, cx))),
                 )
             })
-            .when(meetings && job.saved() && job.kind.media(), |d| {
-                d.child(
-                    Button::new(("transcribe", key))
-                        .small()
-                        .label("本机转写")
-                        .disabled(busy)
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            if let Some(model) = s.studio.model.clone() {
-                                s.run_task(Request::Transcribe(id, model), cx)
-                            } else {
-                                s.pick_file(true, cx)
-                            }
-                        })),
-                )
+            .when(meetings && job.saved() && job.archive_only(), |d| {
+                d.child(muted("WebM 仅归档", cx))
             })
+            .when(
+                meetings && job.saved() && job.kind.media() && !job.archive_only(),
+                |d| {
+                    d.child(
+                        Button::new(("transcribe", key))
+                            .small()
+                            .label("本机转写")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if let Some(model) = s.studio.model.clone() {
+                                    s.run_task(Request::Transcribe(id, model), cx)
+                                } else {
+                                    s.pick_file(true, cx)
+                                }
+                            })),
+                    )
+                },
+            )
             .when(
                 meetings && job.saved() && job.kind == Kind::Transcribe,
                 |d| {
@@ -484,8 +519,8 @@ impl Workspace {
                 |d| {
                     d.child(muted(
                         format!(
-                            "生成纪要会把这份转写发送给 {}。本机网关可能转发内容。",
-                            self.chosen
+                            "生成纪要会把这份转写发送给 {}。网关可能转发内容。",
+                            self.destination()
                         ),
                         cx,
                     ))
@@ -605,8 +640,8 @@ impl Workspace {
             "设置模型后可按需发送当前页面。".into()
         } else {
             format!(
-                "分析时把问题、标题、正文和控件名称发给 {}。本机网关可能转发内容。",
-                self.chosen
+                "分析时把问题、标题、正文和控件名称发给 {}。网关可能转发内容。",
+                self.destination()
             )
         };
         let suggested = rt.advice.as_ref().and_then(|a| a.click);
@@ -726,20 +761,60 @@ impl Workspace {
 
 impl Workspace {
     fn files_view(&self, cx: &Context<Self>) -> Div {
+        use crate::library::Library;
+
         let st = &self.studio;
         let rt = &st.runtime;
         let busy = rt.busy(Service::Files);
-        let mut area=v_flex().gap_4().child(
-            box_view(cx)
-              .child(heading("folder-open",0x755ac8,"查找本机资料",
-                "读取所选目录及子目录里的 Markdown 和 TXT。只在内存中检索，关闭目录或退出时释放。",cx))
-              .child(h_flex().gap_2().flex_wrap().when_else(busy,
-                |d|d.child(self.progress(Service::Files,cx)),
-                |d|d.child(Button::new("folder").primary().label(if rt.library.is_some(){"重新选择目录"}else{"选择工作目录"})
-                        .on_click(cx.listener(|s,_,_,cx|s.pick_folder(cx)))))
-                .when(rt.library.is_some(),|d|d.child(Button::new("release").ghost().label("关闭目录")
-                      .on_click(cx.listener(|s,_,w,cx|s.release_folder(w,cx))))))
-              .when(!rt.file_status.is_empty() && rt.library.is_none(),|v|v.child(muted(rt.file_status.clone(),cx))));
+        let help = if rt.library.as_ref().is_some_and(|lib| lib.legacy()) {
+            "只读查看知识、技能和提示词。技能按纯文本展示，不会执行或发送。关闭目录会释放检索内容。"
+        } else {
+            "选择工作目录查找 Markdown 和 TXT，或读取旧版知识、技能与提示词。仅在内存中检索，关闭目录即释放。"
+        };
+        let options = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .when_else(
+                busy,
+                |d| d.child(self.progress(Service::Files, cx)),
+                |d| {
+                    d.child(
+                        Button::new("folder")
+                            .primary()
+                            .label("选择工作目录")
+                            .on_click(cx.listener(|s, _, _, cx| s.pick_folder(false, cx))),
+                    )
+                    .child(
+                        Button::new("legacy-folder")
+                            .label("读取旧版资源")
+                            .tooltip(
+                                "选择 .cmspark-agent、knowledge、skills 或 builtin-skills 目录",
+                            )
+                            .on_click(cx.listener(|s, _, _, cx| s.pick_folder(true, cx))),
+                    )
+                },
+            )
+            .when(rt.library.is_some(), |d| {
+                d.child(
+                    Button::new("release")
+                        .ghost()
+                        .label("关闭目录")
+                        .on_click(cx.listener(|s, _, w, cx| s.release_folder(w, cx))),
+                )
+            });
+        let controls = box_view(cx)
+            .child(heading("folder-open", 0x755ac8, "查找本机资料", help, cx))
+            .child(options)
+            .when(!busy && rt.library.is_none(), |v| {
+                v.child(muted(
+                    "旧版资源可选择 .cmspark-agent 目录，按 ⌘ ⇧ . 可显示隐藏目录。",
+                    cx,
+                ))
+            })
+            .when(!rt.file_status.is_empty() && rt.library.is_none(), |v| {
+                v.child(muted(rt.file_status.clone(), cx))
+            });
+        let mut area = v_flex().gap_4().child(controls);
         let Some(lib) = rt.library.as_ref() else {
             return area;
         };
@@ -763,7 +838,8 @@ impl Workspace {
                     cx,
                 ))
             });
-        if let Some(index) = st.preview {
+        if let Some(index) = st.preview.filter(|idx| *idx < lib.len()) {
+            let shown = Arc::downgrade(lib);
             let body = lib.text(index);
             let title = lib.title(index).to_owned();
             let part = body.chars().take(st.file_limit * 500).collect::<String>();
@@ -788,19 +864,34 @@ impl Workspace {
                                 .label("加入草稿")
                                 .disabled(body.len() > 128 * 1024)
                                 .on_click(cx.listener(move |s, _, w, cx| {
-                                    if let Some(lib) = s.studio.runtime.library.clone()
+                                    if s.page == Page::Resources
+                                        && !s.studio.tools.show
                                         && s.studio.preview == Some(index)
+                                        && let Some(lib) = Library::resolve(
+                                            s.studio.runtime.library.as_ref(),
+                                            &shown,
+                                            index,
+                                        )
                                     {
                                         s.append_reference(lib.title(index), lib.text(index), w, cx)
                                     }
                                 })),
                         ),
                 )
+                .when(lib.legacy(), |v| {
+                    v.child(
+                        muted(
+                            format!("{}  ·  {}", lib.category(index), lib.source(index)),
+                            cx,
+                        )
+                        .truncate(),
+                    )
+                })
                 .child(muted(
                     if body.len() > 128 * 1024 {
                         "本文件超过对话输入上限，仅供阅读。"
                     } else {
-                        "加入草稿会在本机保存全文，发送前请检查敏感内容。"
+                        "加入草稿会在本机保存完整正文，关闭目录后仍会保留。请在发送前检查内容。"
                     },
                     cx,
                 ))
@@ -820,11 +911,16 @@ impl Workspace {
                     ))
                 });
         }
+        if lib.legacy() {
+            area = area.child(self.resource_filters(lib, cx));
+        }
         area.child(Input::new(&st.query).cleanable(true))
             .when(st.searching.is_some(), |v| v.child(muted("正在查找…", cx)))
             .when(st.searching.is_none() && st.results.is_empty(), |v| {
                 v.child(muted(
-                    if lib.is_empty() {
+                    if lib.legacy() && lib.is_empty() {
+                        "未找到可读取的旧版资源。请选择原始数据目录，或其中的 knowledge、skills、builtin-skills。"
+                    } else if lib.is_empty() {
                         "此目录中没有可读取的文件。"
                     } else {
                         "没有匹配的文件。"
@@ -833,6 +929,13 @@ impl Workspace {
                 ))
             })
             .children(st.results.iter().copied().take(st.file_limit).map(|index| {
+                let shown = Arc::downgrade(lib);
+                let (glyph, color) = match lib.category(index) {
+                    "知识" => ("file-text", 0x198679),
+                    "技能" => ("box", 0x467bad),
+                    "提示词" => ("message-square", 0x755ac8),
+                    _ => ("file-text", 0x6859c9),
+                };
                 h_flex()
                     .id(("local-file", index))
                     .test_support()
@@ -841,15 +944,25 @@ impl Workspace {
                     .p_2()
                     .rounded(px(10.))
                     .hover(|h| h.bg(cx.theme().muted))
-                    .child(badge("file-text", 0x6859c9, cx))
+                    .child(badge(glyph, color, cx))
                     .child(
-                        div()
+                        v_flex()
                             .flex_1()
-                            .truncate()
-                            .child(lib.title(index).to_string()),
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().truncate().child(lib.title(index).to_string()))
+                            .when(lib.legacy(), |v| {
+                                let origin = format!("{}  ·  {}", lib.category(index), lib.source(index));
+                                v.child(muted(origin, cx).truncate())
+                            }),
                     )
                     .child(icon("chevron-right"))
                     .on_click(cx.listener(move |s, _, _, cx| {
+                        if !s.studio.results.contains(&index)
+                            || Library::resolve(s.studio.runtime.library.as_ref(), &shown, index).is_none()
+                        {
+                            return;
+                        }
                         s.studio.preview = Some(index);
                         s.studio.file_limit = 20;
                         cx.notify()
@@ -866,5 +979,112 @@ impl Workspace {
                         })),
                 )
             })
+    }
+
+    fn resource_filters(&self, lib: &Arc<crate::library::Library>, cx: &Context<Self>) -> Div {
+        use crate::library::Library;
+
+        let query = self.studio.query.read(cx).value();
+        let (current, _) = Library::filter(&query);
+        let filters =
+            ["", "知识", "技能", "提示词"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, category)| {
+                    let shown = Arc::downgrade(lib);
+                    Button::new(("library-category", i))
+                        .small()
+                        .label(if category.is_empty() {
+                            "全部"
+                        } else {
+                            category
+                        })
+                        .when_else(current == category, |b| b.primary(), |b| b.ghost())
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if Library::active(s.studio.runtime.library.as_ref(), &shown).is_none()
+                            {
+                                return;
+                            }
+                            s.studio.query.update(cx, |input, cx| {
+                                let value = input.value();
+                                let (_, terms) = Library::filter(&value);
+                                let next = if category.is_empty() {
+                                    terms.to_owned()
+                                } else {
+                                    format!("#{category} {terms}")
+                                };
+                                // Unlike set_value, replace_all emits the same Change event as typing.
+                                input.replace_all(next, w, cx);
+                                input.focus(w, cx)
+                            })
+                        }))
+                });
+        h_flex().gap_1().flex_wrap().children(filters)
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use crate::Page;
+    use gpui_kit::{AppContext, TestAppContext};
+    use std::{sync::Arc, time::Duration};
+
+    #[gpui_kit::test]
+    fn legacy_resources_preview_only_then_add_body_and_release(cx: &mut TestAppContext) {
+        use crate::{library::Library, tests::fixture};
+        use gpui_kit::test::TestWindowExt;
+        use std::{fs, sync::atomic::AtomicBool};
+
+        let temp = tempfile::Builder::new()
+            .prefix("resource-fixture-")
+            .tempdir()
+            .unwrap();
+        let root = temp.path().canonicalize().unwrap().join(".cmspark-agent");
+        fs::create_dir_all(root.join("knowledge/global")).unwrap();
+        fs::create_dir_all(root.join("skills")).unwrap();
+        fs::write(root.join("knowledge/global/plan.md"), "项目方案").unwrap();
+        fs::write(
+        root.join("skills/coach.md"),
+        "---\ntype: prompt_template\ntitle: 访谈\ndescription: 模板元数据\n---\n列出三个访谈问题。",
+    )
+    .unwrap();
+        let lib = Arc::new(Library::open_legacy(&root, &AtomicBool::new(false)).unwrap());
+        let index = lib.search("访谈")[0];
+        let shown = Arc::downgrade(&lib);
+        let (win, app) = fixture(cx, false);
+        cx.update_window(win, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("resources", cx);
+            assert!(w.find("legacy-folder").visible());
+            app.update(cx, |s, cx| {
+                s.studio.results = lib.search("");
+                s.studio.runtime.library = Some(lib);
+                s.set_input("已有草稿".into(), w, cx)
+            });
+            w.render_frame(cx);
+            w.click(("library-category", 3usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        cx.update_window(win, |_, w, cx| {
+            w.render_frame(cx);
+            assert_eq!(app.read(cx).studio.results, [index]);
+            w.click(("local-file", index), cx);
+            assert_eq!(app.read(cx).input.read(cx).value().as_ref(), "已有草稿");
+            w.click("insert-file", cx);
+            let text = app.read(cx).input.read(cx).value();
+            assert!(text.contains("已有草稿") && text.contains("列出三个访谈问题。"));
+            assert!(!text.contains("项目方案") && !text.contains("元数据"));
+            assert!(!app.read(cx).busy() && app.read(cx).page == Page::Chat);
+            w.click("resources", cx);
+            w.click("release", cx);
+            assert!(shown.upgrade().is_none());
+            assert!(app.read(cx).studio.results.is_empty());
+            assert!(app.read(cx).studio.query.read(cx).value().is_empty());
+            assert_eq!(app.read(cx).input.read(cx).value(), text);
+        })
+        .unwrap();
     }
 }

@@ -135,9 +135,8 @@ impl Fixture {
 
 fn model(endpoint: String) -> Model {
     Model {
-        endpoint,
+        endpoint: crate::inference::Endpoint::local(&endpoint, "").unwrap(),
         name: "loopback-fixture".into(),
-        key: Default::default(),
         usage: false,
     }
 }
@@ -392,4 +391,112 @@ fn independent_services_do_not_steal_each_others_cancel_or_completion() {
     assert_eq!(stopped.state, "stopped");
     assert!(f.runtime.running().is_empty());
     assert!(f.db.job(media).unwrap().saved())
+}
+
+#[test]
+fn plans_require_separate_verification_and_late_cancel_wins() {
+    let mut f = Fixture::new();
+    let id = f.start(Request::Plan("整理任务\n核对原文".into(), None));
+    assert!(f.finish().saved());
+    let mut saved = f.db.plan(Some(id)).unwrap().unwrap();
+    assert_eq!(saved.plan.steps().len(), 2);
+    assert!(!saved.plan.finished());
+    assert!(saved.plan.finish().is_err());
+    let late = f.start(Request::Plan("第二项".into(), None));
+    let event = f.receive();
+    f.runtime.stop(late);
+    let job = f.runtime.apply(&f.db, event).unwrap().unwrap();
+    assert_eq!(job.state, "stopped");
+    assert!(f.db.plan(Some(late)).unwrap().is_none());
+}
+#[test]
+fn command_journal_keeps_neither_input_nor_output() {
+    use crate::execution::{Mode, Prepared};
+    let mut f = Fixture::new();
+    let wd = tempfile::Builder::new()
+        .prefix("job-")
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let prepare = || {
+        Request::Execute(Box::new(
+            Prepared::inspect(
+                Mode::Terminal,
+                Path::new("/usr/bin/printf"),
+                wd.path(),
+                r#"["%s","private-stdout"]"#,
+                "",
+                "",
+            )
+            .unwrap(),
+        ))
+    };
+    f.start(prepare());
+    assert!(f.runtime.submit(&f.db, &f.tx, prepare()).is_err());
+    let job = f.finish();
+    assert_eq!(job.state, "done");
+    assert_eq!(f.runtime.tool_output.as_deref(), Some("private-stdout"));
+    assert!(!job.detail.contains("private-stdout"));
+    let id = f.start(prepare());
+    f.runtime.stop(id);
+    assert_eq!(f.finish().state, "stopped");
+    assert!(f.runtime.tool_output.is_none());
+}
+
+#[test]
+fn step_drafting_ignores_private_evidence_and_needs_separate_signoff() {
+    let mut f = Fixture::new();
+    let id = f.start(Request::Plan("撰写开头\n撰写结尾".into(), None));
+    f.finish();
+    let mut saved = f.db.plan(Some(id)).unwrap().unwrap();
+    saved.plan.record(0, "private evidence").unwrap();
+    f.db.update_plan(id, 0, &saved.plan).unwrap();
+    let (endpoint, server) = serve(move |stream, _, body| {
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let payload: Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["step"], "撰写结尾");
+        assert!(!request.to_string().contains("private evidence"));
+        let delta = json!({"choices":[{"delta":{"content":"结尾草稿"}}]});
+        write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {delta}\n\ndata: [DONE]\n\n").unwrap();
+    });
+    assert!(
+        f.runtime
+            .submit(&f.db, &f.tx, Request::Draft(id, 0, model(endpoint.clone())))
+            .is_err()
+    );
+    f.start(Request::Draft(id, 1, model(endpoint.clone())));
+    assert!(f.db.delete_plan(id, 1).is_err());
+    let event = f.receive();
+    assert!(matches!(event, Update::Step { index: 1, .. }));
+    assert!(f.runtime.apply(&f.db, event).unwrap().is_none());
+    assert_eq!(f.finish().state, "done");
+    server.join().unwrap();
+    let result = f.db.plan(Some(id)).unwrap().unwrap();
+    assert_eq!(result.drafts[&1], "结尾草稿");
+    assert!(!result.plan.finished());
+    assert_eq!(result.plan.steps()[1].1, None);
+    assert!(
+        f.runtime
+            .submit(&f.db, &f.tx, Request::Draft(id, 1, model(endpoint)))
+            .is_err()
+    );
+    f.db.delete_plan(id, 1).unwrap();
+    assert!(f.db.plan(Some(id)).unwrap().is_none());
+}
+#[test]
+fn cancelled_draft_cannot_write_a_late_result_or_start_the_next_call() {
+    let mut f = Fixture::new();
+    let id = f.start(Request::Plan("撰写开头\n撰写结尾".into(), None));
+    f.finish();
+    let (endpoint, server) = serve(move |stream, _, _| {
+        let delta = json!({"choices":[{"delta":{"content":"late"}}]});
+        write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {delta}\n\ndata: [DONE]\n\n").unwrap();
+    });
+    let run = f.start(Request::Draft(id, 0, model(endpoint)));
+    let event = f.receive();
+    f.runtime.stop(run);
+    f.runtime.apply(&f.db, event).unwrap();
+    assert_eq!(f.finish().state, "stopped");
+    server.join().unwrap();
+    assert!(f.db.plan(Some(id)).unwrap().unwrap().drafts.is_empty());
 }

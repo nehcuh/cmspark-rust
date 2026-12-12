@@ -1,10 +1,28 @@
 use super::*;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+mod desktop;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+pub(crate) mod goals;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+pub(crate) mod migrate;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+pub(crate) mod speakers;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod studio;
+#[cfg(feature = "native-runtime")]
+mod tabs;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+pub(crate) mod tools;
+mod updates;
 #[cfg(not(all(target_os = "macos", feature = "native-runtime")))]
 impl Workspace {
-    fn studio_view(&self, _: bool, _: &Context<Self>) -> Div {
-        div()
+    fn studio_view(&self, _: bool, cx: &Context<Self>) -> Div {
+        let area = v_flex().w_full().p_5();
+        #[cfg(feature = "native-runtime")]
+        if self.page == Page::Web && self.local.is_some() {
+            return area.child(self.tabs_card(cx));
+        }
+        area.child(muted("此构建未启用该功能。", cx))
     }
     fn recording_indicator(&self, _: &Context<Self>) -> Div {
         div()
@@ -415,6 +433,11 @@ impl Workspace {
                         ))
                 },
             )
+            .when(
+                self.local.is_some()
+                    && cfg!(all(not(target_os = "macos"), feature = "native-runtime")),
+                |v| v.child(self.side_action("web", "globe", "浏览器", Page::Web, cx)),
+            )
             .child(self.side_action("prompts", "panels-top-left", "常用指令", Page::Library, cx))
             .when(
                 self.linked()
@@ -741,7 +764,7 @@ impl Workspace {
                     } else if self.linked() {
                         "问一个问题，或者从一份工作材料开始。"
                     } else if self.chosen.is_empty() {
-                        "先选择本机模型，写好的草稿会为你保留。"
+                        "先选择模型，写好的草稿会为你保留。"
                     } else {
                         "写下问题，或选一个常用任务开始。"
                     },
@@ -758,7 +781,7 @@ impl Workspace {
                             .primary()
                             .rounded(px(12.))
                             .mt_4()
-                            .label("连接本机模型")
+                            .label("连接模型")
                             .icon(icon("plug"))
                             .on_click(cx.listener(|s, _, w, cx| s.page(Page::Settings, w, cx))),
                     )
@@ -885,15 +908,28 @@ impl Workspace {
         let name = if self.linked() {
             "Companion".to_owned()
         } else if self.chosen.is_empty() {
-            "选择本机模型".into()
+            "选择模型".into()
         } else {
-            self.chosen.clone()
+            if self.connection_state.remote.is_some() {
+                format!("远程 · {}", self.chosen)
+            } else {
+                self.destination()
+            }
         };
         v_flex()
             .flex_none()
             .w_full()
             .gap_2()
             .pb(if narrow { px(13.) } else { px(22.) })
+            .when(self.connection_state.remote.is_some(), |v| {
+                v.child(
+                    muted(
+                        format!("将发送本次输入及对话上下文至 {}", self.endpoint),
+                        cx,
+                    )
+                    .truncate(),
+                )
+            })
             .when(retry, |v| {
                 v.child(
                     h_flex().justify_center().gap_2().child(
@@ -1084,7 +1120,7 @@ impl Workspace {
                             .child(if self.linked() {
                                 "Companion 连接"
                             } else {
-                                "本机模型"
+                                "模型连接"
                             }),
                     ),
             );
@@ -1104,14 +1140,25 @@ impl Workspace {
                         .on_click(cx.listener(|s, _, w, cx| s.page(Page::Resources, w, cx))),
                 );
         } else {
+            let provider = self.connection_state.provider;
+            let remote = provider != inference::Provider::Local;
+            let usage_option = matches!(
+                provider,
+                inference::Provider::Local | inference::Provider::OpenAi
+            );
             form = form
-                .child(muted(
-                    "支持 oMLX、Ollama 等兼容 OpenAI 接口的本机服务。仅允许回环地址。",
-                    cx,
-                ))
+                .child(self.provider_selector(cx))
                 .child(field("服务地址", &self.base))
-                .child(field("API 密钥 · 可选", &self.key))
+                .child(field(
+                    if remote {
+                        "API 密钥 · 必填"
+                    } else {
+                        "API 密钥 · 可选"
+                    },
+                    &self.key,
+                ))
                 .child(muted("密钥只在本次运行中使用，退出后需要重新填写。", cx))
+                .when(remote, |v| v.child(self.remote_confirmation(cx)))
                 .child(
                     h_flex()
                         .gap_3()
@@ -1119,7 +1166,12 @@ impl Workspace {
                             Button::new("models")
                                 .label("获取模型")
                                 .icon(icon("refresh-cw"))
-                                .disabled(self.checking)
+                                .disabled(
+                                    self.connection_state.request.is_some()
+                                        || (self.connection_state.provider
+                                            != inference::Provider::Local
+                                            && !self.approved(cx)),
+                                )
                                 .on_click(cx.listener(|s, _, w, cx| s.settings(false, w, cx))),
                         )
                         .child(muted(self.connection.clone(), cx).flex_1()),
@@ -1160,7 +1212,18 @@ impl Workspace {
                         .child(
                             Button::new("save")
                                 .primary()
-                                .label("保存并返回对话")
+                                .label(
+                                    if self.connection_state.provider == inference::Provider::Local
+                                    {
+                                        "保存并返回对话"
+                                    } else {
+                                        "本次使用此服务"
+                                    },
+                                )
+                                .disabled(
+                                    self.connection_state.provider != inference::Provider::Local
+                                        && !self.approved(cx),
+                                )
                                 .on_click(cx.listener(|s, _, w, cx| s.settings(true, w, cx))),
                         ),
                 )
@@ -1168,35 +1231,47 @@ impl Workspace {
                 .child(
                     v_flex()
                         .gap_2()
-                        .child(
-                            h_flex().justify_between().child("输入缓存").child(
-                                Button::new("request-usage")
-                                    .ghost()
-                                    .label(if self.request_usage {
-                                        "关闭用量请求"
-                                    } else {
-                                        "开启用量请求"
-                                    })
-                                    .on_click(cx.listener(|s, _, _, cx| {
-                                        if let Some(db) = &s.local {
-                                            match db.set(
-                                                "request_usage",
-                                                if s.request_usage { "off" } else { "on" },
-                                            ) {
-                                                Ok(()) => s.request_usage = !s.request_usage,
-                                                Err(e) => s.notice = e,
+                        .child(h_flex().justify_between().child("输入缓存").when(
+                            usage_option,
+                            |row| {
+                                row.child(
+                                    Button::new("request-usage")
+                                        .ghost()
+                                        .label(if self.request_usage {
+                                            "关闭用量请求"
+                                        } else {
+                                            "开启用量请求"
+                                        })
+                                        .on_click(cx.listener(|s, _, _, cx| {
+                                            if let Some(db) = &s.local {
+                                                match db.set(
+                                                    "request_usage",
+                                                    if s.request_usage { "off" } else { "on" },
+                                                ) {
+                                                    Ok(()) => s.request_usage = !s.request_usage,
+                                                    Err(e) => s.notice = e,
+                                                }
                                             }
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                        )
-                        .child(muted(self.cache.description(), cx))
+                                            cx.notify();
+                                        })),
+                                )
+                            },
+                        ))
+                        .child(muted(self.cache_summary(cx), cx))
                         .child(muted(
-                            "仅统计已保存的回复。开关立即生效。若服务不支持流式用量，请关闭。",
+                            if usage_option {
+                                "仅统计本次连接已保存的回复。若服务不支持流式用量，请关闭用量请求。"
+                            } else {
+                                "此协议自动读取服务返回的缓存用量。仅统计本次连接已保存的回复。"
+                            },
                             cx,
                         )),
                 );
+            #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+            {
+                form = form.child(self.migration_view(cx));
+            }
+            form = form.child(self.updates_view(cx));
         }
         form.child(div().bg(t.border).h_px().my_2())
             .child(
@@ -1511,5 +1586,27 @@ impl Render for Workspace {
                         .child(self.sidebar(true, cx)),
                 )
             })
+    }
+}
+
+impl Workspace {
+    fn provider_selector(&self, cx: &Context<Self>) -> Div {
+        let current = self.connection_state.provider;
+        v_flex().gap_2().child(h_flex().gap_1().flex_wrap().children(inference::Provider::ALL.into_iter().enumerate().map(|(i,provider)|{
+            Button::new(("provider",i)).small().label(provider.label()).when_else(current==provider,|b|b.primary(),|b|b.ghost())
+                .on_click(cx.listener(move|s,_,w,cx|s.select_provider(provider,w,cx)))
+        }))).child(muted(match current {
+            inference::Provider::Local=>"oMLX、Ollama 等本机服务。仅允许回环地址。",
+            inference::Provider::OpenAi=>"适用于 OpenAI Chat Completions、DeepSeek 等兼容接口。请使用 HTTPS 公网域名。",
+            _=>"使用服务的原生协议。请使用 HTTPS 公网域名，地址和密钥仅本次运行有效。"
+        },cx))
+    }
+    fn remote_confirmation(&self, cx: &Context<Self>) -> Div {
+        let approved = self.approved(cx);
+        v_flex().bg(cx.theme().muted).p_3().gap_2().rounded(px(10.))
+          .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{}   {}",self.connection_state.provider.label(),self.base.read(cx).value())))
+          .child(muted("此服务将收到 API 密钥。发送对话会附带历史上下文。生成纪要、分析页面或拆解目标会提交所选内容。请核对域名和信息范围。",cx))
+          .child(h_flex().child(Button::new("authorize-model").small().label(if approved{"撤销授权并停止请求"}else{"确认本次运行可连接此地址"})
+            .on_click(cx.listener(|s,_,_,cx|s.toggle_approval(cx)))))
     }
 }

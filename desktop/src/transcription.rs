@@ -7,6 +7,8 @@ use std::{
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::decode;
 
 /// Discover only the local model files described by the existing catalog.
 /// Startup never scans recordings, reads model contents or starts a download.

@@ -90,7 +90,7 @@ fn local(file: &File) -> bool {
     }
 }
 
-pub(super) struct Root {
+pub(crate) struct Root {
     pub directory: File,
     chain: Vec<Identity>,
     selected: Stamp,
@@ -147,7 +147,7 @@ impl Root {
     }
 }
 
-pub(super) struct Listing {
+pub(crate) struct Listing {
     stream: NonNull<libc::DIR>,
     device: libc::dev_t,
 }
@@ -206,7 +206,7 @@ impl Drop for Listing {
     }
 }
 
-pub(super) struct Entry {
+pub(crate) struct Entry {
     pub name: CString,
     ino: libc::ino_t,
     device: libc::dev_t,
@@ -234,7 +234,7 @@ impl Entry {
     }
 }
 
-pub(super) struct Child<'a> {
+pub(crate) struct Child<'a> {
     name: &'a CStr,
     before: Stamp,
 }

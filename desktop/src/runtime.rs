@@ -6,6 +6,7 @@ use crate::{
     browser::{Action, Browser, Snapshot},
     library::Library,
     meeting::{self, Source},
+    planner::Plan,
     store::jobs::{Job, Kind, Service},
     transcription,
 };
@@ -23,7 +24,11 @@ mod model;
 pub use model::{Model, Proposal};
 
 pub enum Request {
+    Execute(Box<crate::execution::Prepared>),
+    Plan(String, Option<Model>),
+    Draft(u64, u64, Model),
     Folder(PathBuf),
+    LegacyFolder(PathBuf),
     Record(Source),
     Import(PathBuf),
     Transcribe(u64, PathBuf),
@@ -36,7 +41,26 @@ pub enum Request {
 impl Request {
     fn spec(&self) -> Result<(Kind, Option<u64>, &str)> {
         Ok(match self {
-            Self::Folder(_) => (Kind::Folder, None, ""),
+            Self::Execute(invocation) => {
+                use crate::execution::Mode;
+                (
+                    match invocation.mode {
+                        Mode::Terminal => Kind::Terminal,
+                        Mode::Agent => Kind::Agent,
+                        _ => Kind::Mcp,
+                    },
+                    None,
+                    "",
+                )
+            }
+            Self::Draft(id, _, _) => (Kind::Draft, Some(*id), ""),
+            Self::Plan(goal, _) => {
+                if goal.trim().is_empty() || goal.chars().count() > 4096 {
+                    return Err("请写下任务目标，最多 4096 字".into());
+                }
+                (Kind::Plan, None, "")
+            }
+            Self::LegacyFolder(_) | Self::Folder(_) => (Kind::Folder, None, ""),
             Self::Record(s) => (
                 match s {
                     Source::Microphone => Kind::Microphone,
@@ -102,6 +126,14 @@ impl Running {
 }
 
 pub enum Update {
+    Step {
+        run: u64,
+        plan: u64,
+        revision: u64,
+        index: usize,
+        text: String,
+        ack: std::sync::mpsc::Sender<Result<()>>,
+    },
     Ready(u64),
     Finished {
         id: u64,
@@ -110,6 +142,9 @@ pub enum Update {
     },
 }
 pub enum Output {
+    Drafted,
+    Text(String),
+    Plan(Plan),
     Files(Arc<Library>),
     Stored,
     Page(Snapshot),
@@ -127,6 +162,9 @@ pub struct Runtime {
     pub media_status: String,
     pub library: Option<Arc<Library>>,
     pub file_status: String,
+    pub plan_status: String,
+    pub tool_status: String,
+    pub tool_output: Option<String>,
 }
 
 impl Runtime {
@@ -177,6 +215,27 @@ impl Runtime {
         {
             return Err("请先读取网页并填写任务目标（不超过 8 KB）".into());
         }
+        let batch = if let Request::Draft(id, rev, _) = &request {
+            let saved = db
+                .plan(Some(*id))?
+                .filter(|p| p.revision == *rev)
+                .ok_or("任务清单已变化，请重新核对。")?;
+            let steps: Vec<_> = saved
+                .plan
+                .steps()
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, (step, proof))| {
+                    (proof.is_none() && !saved.drafts.contains_key(&i)).then_some((i, step))
+                })
+                .collect();
+            if steps.is_empty() {
+                return Err("没有待起草的步骤。".into());
+            }
+            Some((saved.plan.goal().to_owned(), steps))
+        } else {
+            None
+        };
         let directory = if kind.meeting() {
             Some(db.meeting_dir()?)
         } else {
@@ -189,7 +248,14 @@ impl Runtime {
         };
         let job = db.start_job(kind, parent, ext)?;
         let id = job.id;
-        let mut browser = if kind == Kind::Folder {
+        let mut browser = if kind.service() == Service::Tools {
+            self.tool_output = None;
+            self.tool_status.clear();
+            None
+        } else if kind.service() == Service::Goals {
+            self.plan_status.clear();
+            None
+        } else if kind == Kind::Folder {
             self.file_status.clear();
             self.library = None;
             None
@@ -230,6 +296,50 @@ impl Runtime {
                                 let session = browser.as_mut().ok_or("请重新打开浏览器")?;
                                 session.execute(action, &signal).map(Output::Page)
                             }
+                            Request::Execute(invocation) => {
+                                invocation.execute(&signal).map(Output::Text)
+                            }
+                            Request::Draft(plan, revision, model) => {
+                                let (goal, steps) = batch.ok_or("未找到任务清单")?;
+                                for (index, step) in steps {
+                                    if signal.load(Ordering::Acquire) {
+                                        return Err("已停止".into());
+                                    }
+                                    let text = model.draft(&goal, &step, signal.clone())?;
+                                    let (ack, wait) = std::sync::mpsc::channel();
+                                    tx.send_blocking(Event::Work(Box::new(Update::Step {
+                                        run: id,
+                                        plan,
+                                        revision,
+                                        index,
+                                        text,
+                                        ack,
+                                    })))
+                                    .map_err(|_| "工作区已关闭")?;
+                                    // Start the next chargeable call only after durable storage.
+                                    wait.recv_timeout(std::time::Duration::from_secs(10))
+                                        .map_err(|_| "草稿保存回执超时，请核对。")??;
+                                }
+                                Ok(Output::Drafted)
+                            }
+                            Request::Plan(goal, model) => {
+                                let plan = if let Some(model) = model {
+                                    model.plan(&goal, signal.clone())?
+                                } else {
+                                    let items = goal
+                                        .lines()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .collect::<Vec<_>>();
+                                    Plan::new(
+                                        &goal,
+                                        &serde_json::json!({"steps":items}).to_string(),
+                                    )?
+                                };
+                                Ok(Output::Plan(plan))
+                            }
+                            Request::LegacyFolder(path) => Library::open_legacy(&path, &signal)
+                                .map(|lib| Output::Files(Arc::new(lib))),
                             Request::Folder(path) => Library::open(&path, &signal)
                                 .map(|lib| Output::Files(Arc::new(lib))),
                             Request::Close => {
@@ -280,6 +390,29 @@ impl Runtime {
 
     pub fn apply(&mut self, db: &Store, update: Update) -> Result<Option<Job>> {
         let (id, session, result) = match update {
+            Update::Step {
+                run,
+                plan,
+                revision,
+                index,
+                text,
+                ack,
+            } => {
+                let active = self
+                    .runs
+                    .iter()
+                    .any(|r| matches_revision(r.id, run) && r.kind == Kind::Draft && !r.stopping());
+                let result = if active {
+                    db.save_step(run, plan, revision, index, &text)
+                } else {
+                    Err("已停止".into())
+                };
+                if result.is_ok() {
+                    self.plan_status = format!("第 {} 步草稿已保存", index + 1)
+                }
+                let _ = ack.send(result);
+                return Ok(None);
+            }
             Update::Ready(id) => {
                 if let Some(r) = self
                     .runs
@@ -307,7 +440,20 @@ impl Runtime {
         let media = run.kind.meeting();
         let cancelled = run.stopping();
         let (state, detail) = match &result {
+            _ if cancelled && run.kind.service() == Service::Tools => {
+                ("stopped", "已停止。程序可能已产生外部更改，请核对。")
+            }
+            Err(_) if run.kind.service() == Service::Tools => {
+                ("error", "程序运行失败，请核对实际结果")
+            }
+            Ok(Output::Text(_)) => ("done", "程序已返回，请核对实际结果"),
             Ok(Output::Stored) => ("done", "文件已保存"),
+            _ if cancelled && run.kind == Kind::Draft => {
+                ("stopped", "已停止，已保存的草稿可继续核对")
+            }
+            Ok(Output::Drafted) => ("done", "已保存文字草稿，请逐项核对"),
+            _ if cancelled && run.kind == Kind::Plan => ("stopped", "已停止生成计划"),
+            Ok(Output::Plan(_)) => ("done", "计划已保存，请逐项复核"),
             _ if cancelled && run.kind == Kind::Folder => ("stopped", "已取消读取工作目录"),
             Ok(Output::Files(_)) => ("done", "本次目录快照仅保存在内存中"),
             _ if cancelled && !media => ("stopped", "已停止。网页操作可能已生效，请核对。"),
@@ -322,10 +468,28 @@ impl Runtime {
             }
             Err(e) => ("error", e.as_str()),
         };
-        if !db.finish_job(id, state, detail)? {
+        if state == "done"
+            && let Ok(Output::Plan(plan)) = &result
+        {
+            if let Err(e) = db.publish_plan(id, plan) {
+                db.finish_job(id, "error", "计划未保存")?;
+                return Err(e);
+            }
+        } else if !db.finish_job(id, state, detail)? {
             return Err("任务记录已变化，请核对文件".into());
         }
-        if run.kind == Kind::Folder {
+        if run.kind.service() == Service::Tools {
+            self.tool_status = detail.to_owned();
+            if !cancelled {
+                match result {
+                    Ok(Output::Text(text)) => self.tool_output = Some(text),
+                    Err(e) => self.tool_status = e,
+                    _ => {}
+                }
+            }
+        } else if run.kind.service() == Service::Goals {
+            self.plan_status = detail.to_owned()
+        } else if run.kind == Kind::Folder {
             self.file_status = detail.to_owned();
             if state == "done"
                 && let Ok(Output::Files(lib)) = result

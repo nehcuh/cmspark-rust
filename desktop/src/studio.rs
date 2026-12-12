@@ -10,6 +10,11 @@ use std::path::PathBuf;
 
 const COUNT: usize = 20;
 pub struct Studio {
+    pub plans: crate::ui::goals::Goals,
+    pub desktop: crate::desktop::State,
+    pub tools: crate::ui::tools::Tools,
+    pub review: Option<crate::ui::speakers::Review>,
+    pub migration: crate::ui::migrate::Migration,
     pub runtime: Runtime,
     pub meetings: Vec<Job>,
     pub history: Vec<Job>,
@@ -33,6 +38,10 @@ pub struct Studio {
 }
 
 impl Studio {
+    pub(crate) fn cancel_approvals(&mut self) {
+        self.tools.pending = None;
+        self.desktop.clear();
+    }
     pub fn new(
         db: Option<&Store>,
         tx: &async_channel::Sender<Event>,
@@ -65,10 +74,18 @@ impl Studio {
             }
         });
         subs.push(cx.on_app_quit(|s, _| {
+            s.studio.cancel_approvals();
+            s.studio.migration.cancel();
+            s.cancel_review();
             s.studio.runtime.stop_all();
             std::future::ready(())
         }));
         let mut state = Self {
+            desktop: Default::default(),
+            tools: crate::ui::tools::Tools::new(w, cx),
+            review: None,
+            migration: Default::default(),
+            plans: crate::ui::goals::Goals::new(db, w, cx),
             runtime: Runtime::default(),
             query,
             results: vec![],
@@ -101,7 +118,7 @@ impl Studio {
         }
         state
     }
-    fn refresh(&mut self, db: &Store) -> Result<()> {
+    pub(crate) fn refresh(&mut self, db: &Store) -> Result<()> {
         self.history = db.jobs(false, self.limit)?;
         self.meetings = db.jobs(true, self.limit)?;
         Ok(())
@@ -180,6 +197,18 @@ impl Workspace {
         if self.local.is_none() {
             return true;
         }
+        if self.review_busy() {
+            self.cancel_review();
+            self.notice = "正在取消会议校阅，请稍候再退出。".into();
+            cx.notify();
+            return false;
+        }
+        if self.studio.migration.busy() {
+            self.studio.migration.cancel();
+            self.notice = "正在取消导入并回滚，请稍候再退出。".into();
+            cx.notify();
+            return false;
+        }
         if !self.studio.quitting {
             if let Err(e) = self.stash(cx) {
                 self.notice = e;
@@ -187,6 +216,8 @@ impl Workspace {
                 return false;
             }
             self.studio.quitting = true;
+            self.studio.cancel_approvals();
+            self.tabs.clear();
             self.studio.runtime.stop_all();
             if self.studio.runtime.connected() {
                 self.run_task(Request::Close, cx)
@@ -213,7 +244,7 @@ impl Workspace {
             )
         }
     }
-    fn reload_jobs(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn reload_jobs(&mut self, cx: &mut Context<Self>) {
         self.update_menu();
         if let Some(db) = &self.local
             && let Err(e) = self.studio.refresh(db)
@@ -224,6 +255,16 @@ impl Workspace {
     }
     pub fn run_task(&mut self, req: Request, cx: &mut Context<Self>) {
         let Some(db) = &self.local else { return };
+        if self.review_busy() {
+            self.notice = "正在校阅会议，请稍候。".into();
+            cx.notify();
+            return;
+        }
+        if self.studio.migration.busy() {
+            self.notice = "稍后再启动任务，正在导入旧数据。".into();
+            cx.notify();
+            return;
+        }
         if self.studio.quitting && !matches!(req, Request::Close) {
             return;
         }
@@ -259,6 +300,7 @@ impl Workspace {
 
     pub fn work_event(&mut self, update: Update, w: &mut Window, cx: &mut Context<Self>) {
         let Some(db) = &self.local else { return };
+        let draft = matches!(&update, Update::Step { .. });
         match self.studio.runtime.apply(db, update) {
             Err(e) => self.notice = e,
             Ok(Some(job))
@@ -270,6 +312,13 @@ impl Workspace {
                 if let Some(model) = self.studio.model.clone() {
                     self.run_task(Request::Transcribe(job.id, model), cx)
                 }
+            }
+            Ok(Some(job)) if job.kind == crate::store::jobs::Kind::Plan && job.saved() => {
+                self.open_plan(job.id, w, cx);
+                self.studio
+                    .plans
+                    .goal
+                    .update(cx, |v, cx| v.set_value("", w, cx));
             }
             Ok(Some(job)) if job.kind.service() == Service::Files => {
                 self.studio.query.update(cx, |v, cx| v.set_value("", w, cx));
@@ -291,6 +340,9 @@ impl Workspace {
                 }
             }
             _ => {}
+        }
+        if draft {
+            self.refresh_drafts()
         }
         self.reload_jobs(cx);
         if self.studio.quitting && self.studio.runtime.running().is_empty() {
@@ -365,17 +417,28 @@ impl Workspace {
             }
         }
     }
-    pub fn ask_model(&mut self, transcript: Option<u64>, w: &mut Window, cx: &mut Context<Self>) {
+    pub fn configured_model(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Option<Model> {
         if self.chosen.trim().is_empty() {
             self.page(Page::Settings, w, cx);
-            self.notice = "请先保存本机模型设置，再返回发起任务".into();
-            return;
+            self.notice = "请先选择并保存模型，再返回发起任务".into();
+            return None;
         }
-        let model = Model {
-            endpoint: self.endpoint.clone(),
-            name: self.chosen.clone(),
-            key: self.secret.clone(),
-            usage: self.request_usage,
+        match self.active_endpoint() {
+            Ok(endpoint) => Some(Model {
+                endpoint,
+                name: self.chosen.clone(),
+                usage: self.request_usage,
+            }),
+            Err(e) => {
+                self.notice = e;
+                cx.notify();
+                None
+            }
+        }
+    }
+    pub fn ask_model(&mut self, transcript: Option<u64>, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(model) = self.configured_model(w, cx) else {
+            return;
         };
         let task = match transcript {
             Some(id) => Request::Minutes(id, model),
@@ -386,21 +449,41 @@ impl Workspace {
 }
 
 impl Workspace {
-    pub fn pick_folder(&mut self, cx: &mut Context<Self>) {
+    pub fn pick_folder(&mut self, legacy: bool, cx: &mut Context<Self>) {
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("读取此目录中的文本".into()),
+            prompt: Some(
+                if legacy {
+                    "读取旧版知识与技能"
+                } else {
+                    "读取此目录中的文本"
+                }
+                .into(),
+            ),
         });
         cx.spawn(async move |this, cx| {
             let result = selection.await;
             let _ = this.update(cx, |s, cx| match result {
-                Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                Ok(Ok(Some(mut paths)))
+                    if paths.len() == 1
+                        && s.page == Page::Resources
+                        && !s.studio.tools.show
+                        && !s.studio.runtime.busy(Service::Files) =>
+                {
                     s.studio.searching = None;
                     s.studio.preview = None;
                     s.studio.results.clear();
-                    s.run_task(Request::Folder(paths.remove(0)), cx)
+                    let path = paths.remove(0);
+                    s.run_task(
+                        if legacy {
+                            Request::LegacyFolder(path)
+                        } else {
+                            Request::Folder(path)
+                        },
+                        cx,
+                    )
                 }
                 Ok(Ok(_)) => {}
                 _ => {

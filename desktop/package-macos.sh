@@ -21,7 +21,7 @@ if ! "${CMAKE:-cmake}" --version 2>/dev/null | awk '
   export PATH="$cmake_bin:$PATH"
   export CMAKE="$cmake_bin/cmake"
 fi
-cargo build --locked --release --features standalone --manifest-path rust/desktop/Cargo.toml --bin cmspark-native --target-dir rust/desktop/target
+CMSPARK_NATIVE_VERSION="$version" cargo build --locked --release --features standalone --manifest-path rust/desktop/Cargo.toml --bin cmspark-native --target-dir rust/desktop/target
 mkdir -p dist-package
 out="$(mktemp -d "$PWD/dist-package/Native-$version-$arch.XXXXXX")"
 app="$out/CMspark Native.app"

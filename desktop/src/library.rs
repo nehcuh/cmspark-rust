@@ -1,17 +1,22 @@
 //! One local directory selection, consumed on a worker. Like desktop/workspace-files.ts,
 //! constrain reads by identity and size. No path, open file or permission is retained
 //! by the result. Searches and document selection can only see the in-memory snapshot.
+use legacy::Scope;
 use std::{
     fmt,
     fs::File,
     io::Read,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use zeroize::Zeroizing;
 
-mod directory;
-mod policy;
+pub(crate) mod directory;
+mod legacy;
+pub(crate) mod policy;
 #[cfg(test)]
 mod tests;
 
@@ -26,12 +31,15 @@ const STOPPED: &str = "已取消读取目录";
 
 struct Document {
     title: String,
+    path: String,
+    category: &'static str,
     body: Zeroizing<String>,
     search: Zeroizing<String>,
 }
 
 pub struct Library {
     name: String,
+    legacy: bool,
     documents: Vec<Document>,
     limited: bool,
 }
@@ -46,12 +54,23 @@ impl fmt::Debug for Library {
 }
 
 impl Library {
+    pub fn open_legacy(path: &Path, stop: &AtomicBool) -> Result<Self, String> {
+        check(stop)?;
+        let name = policy::legacy_root(path).ok_or(UNAVAILABLE)?;
+        Self::snapshot(path, name, Scope::selected(name), stop)
+    }
+
     pub fn open(path: &Path, stop: &AtomicBool) -> Result<Self, String> {
         check(stop)?;
         let name = policy::root(path).ok_or(UNAVAILABLE)?;
+        Self::snapshot(path, name, Scope::Workspace, stop)
+    }
+
+    fn snapshot(path: &Path, name: &str, scope: Scope, stop: &AtomicBool) -> Result<Self, String> {
         let root = directory::Root::open(path).map_err(|_| UNAVAILABLE)?;
         let mut library = Self {
             name: name.to_owned(),
+            legacy: scope != Scope::Workspace,
             documents: Vec::new(),
             limited: false,
         };
@@ -61,19 +80,28 @@ impl Library {
             entries: 0,
             bytes: 0,
         };
-        scan.visit(&root.directory, "", 0)?;
+        scan.visit(&root.directory, "", 0, scope)?;
         if !root.unchanged(path) {
             return Err(CHANGED.into());
         }
         library
             .documents
-            .sort_unstable_by(|a, b| a.title.cmp(&b.title));
+            .sort_unstable_by(|a, b| a.title.cmp(&b.title).then_with(|| a.path.cmp(&b.path)));
         check(stop)?;
         Ok(library)
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+    pub fn legacy(&self) -> bool {
+        self.legacy
+    }
+    pub fn category(&self, index: usize) -> &'static str {
+        self.documents.get(index).map_or("", |doc| doc.category)
+    }
+    pub fn source(&self, index: usize) -> &str {
+        self.documents.get(index).map_or("", |doc| &doc.path)
     }
     pub fn limited(&self) -> bool {
         self.limited
@@ -93,12 +121,44 @@ impl Library {
         self.documents.get(index).map_or("", |doc| &doc.body)
     }
 
+    // Rendered rows must not retain a revoked snapshot, or reuse an index
+    // against a different selection when a delayed click arrives.
+    pub fn active(current: Option<&Arc<Self>>, shown: &Weak<Self>) -> Option<Arc<Self>> {
+        let expected = shown.upgrade()?;
+        Arc::ptr_eq(current?, &expected).then_some(expected)
+    }
+
+    pub fn resolve(
+        active: Option<&Arc<Self>>,
+        shown: &Weak<Self>,
+        index: usize,
+    ) -> Option<Arc<Self>> {
+        Self::active(active, shown).filter(|lib| index < lib.len())
+    }
+
+    pub fn filter(query: &str) -> (&str, &str) {
+        let query = query.trim();
+        let (prefix, terms) = query.split_once(char::is_whitespace).unwrap_or((query, ""));
+        match prefix.strip_prefix('#') {
+            Some(category @ ("知识" | "技能" | "提示词")) => (category, terms.trim_start()),
+            _ => ("", query),
+        }
+    }
+
     pub fn search(&self, query: &str) -> Vec<usize> {
-        let needle = Zeroizing::new(query.trim().to_lowercase());
+        let (category, terms) = if self.legacy {
+            Self::filter(query)
+        } else {
+            ("", query.trim())
+        };
+        let needle = Zeroizing::new(terms.to_lowercase());
         self.documents
             .iter()
             .enumerate()
-            .filter(|(_, doc)| doc.search.contains(needle.as_str()))
+            .filter(|(_, doc)| {
+                (category.is_empty() || category == doc.category)
+                    && doc.search.contains(needle.as_str())
+            })
             .map(|(i, _)| i)
             .collect()
     }
@@ -120,7 +180,13 @@ struct Scan<'a> {
 }
 
 impl Scan<'_> {
-    fn visit(&mut self, dir: &File, prefix: &str, depth: usize) -> Result<(), String> {
+    fn visit(
+        &mut self,
+        dir: &File,
+        prefix: &str,
+        depth: usize,
+        scope: Scope,
+    ) -> Result<(), String> {
         let mut listing = directory::Listing::new(dir).map_err(|_| UNAVAILABLE)?;
         while let Some(entry) = listing.next().map_err(|_| UNAVAILABLE)? {
             check(self.stop)?;
@@ -133,6 +199,9 @@ impl Scan<'_> {
                 self.library.limited = true;
                 continue;
             };
+            if !scope.accepts(name) {
+                continue;
+            }
             if !policy::visible(name) {
                 self.library.limited = true;
                 continue;
@@ -143,19 +212,19 @@ impl Scan<'_> {
             };
             let title = format!("{prefix}{name}");
             if child.is_directory() {
-                if depth == MAX_DEPTH {
+                let Some(next) = scope.folder(name).filter(|_| depth < MAX_DEPTH) else {
                     self.library.limited = true;
                     continue;
-                }
+                };
                 let Some(directory) = child.open(dir) else {
                     self.library.limited = true;
                     continue;
                 };
-                self.visit(&directory, &format!("{title}/"), depth + 1)?;
+                self.visit(&directory, &format!("{title}/"), depth + 1, next)?;
                 if !child.unchanged(dir, &directory) {
                     return Err(CHANGED.into());
                 }
-            } else if policy::document(name) {
+            } else if scope.document(name) {
                 let size = child.size();
                 if size > MAX_FILE || size > MAX_BYTES - self.bytes {
                     self.library.limited = true;
@@ -163,7 +232,7 @@ impl Scan<'_> {
                 }
                 // Invalid UTF-8, binary and rejected data count against the same I/O budget.
                 self.bytes += size;
-                if let Some(document) = read_document(dir, &child, title) {
+                if let Some(document) = read_document(dir, &child, title, scope) {
                     self.library.documents.push(document);
                 } else {
                     self.library.limited = true;
@@ -174,7 +243,12 @@ impl Scan<'_> {
     }
 }
 
-fn read_document(dir: &File, child: &directory::Child<'_>, title: String) -> Option<Document> {
+fn read_document(
+    dir: &File,
+    child: &directory::Child<'_>,
+    title: String,
+    scope: Scope,
+) -> Option<Document> {
     let mut file = child.open(dir)?;
     let size = child.size();
     let mut bytes = Zeroizing::new(vec![0; size]);
@@ -194,9 +268,14 @@ fn read_document(dir: &File, child: &directory::Child<'_>, title: String) -> Opt
     if policy::sensitive(&search) {
         return None;
     }
+    if scope != Scope::Workspace {
+        return legacy::project(scope, title, text);
+    }
     search.push('\0');
     search.push_str(&title.to_lowercase());
     Some(Document {
+        path: String::new(),
+        category: "文件",
         title,
         body: Zeroizing::new(text.to_owned()),
         search,

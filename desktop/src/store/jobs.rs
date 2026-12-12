@@ -10,10 +10,17 @@ pub enum Service {
     Meeting,
     Web,
     Files,
+    Goals,
+    Tools,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    Plan,
+    Draft,
+    Terminal,
+    Mcp,
+    Agent,
     Folder,
     Microphone,
     Screen,
@@ -37,12 +44,21 @@ impl Kind {
             Service::Meeting
         } else if self == Self::Folder {
             Service::Files
+        } else if matches!(self, Self::Plan | Self::Draft) {
+            Service::Goals
+        } else if matches!(self, Self::Terminal | Self::Mcp | Self::Agent) {
+            Service::Tools
         } else {
             Service::Web
         }
     }
     pub fn label(self) -> &'static str {
         match self {
+            Self::Plan => "生成任务清单",
+            Self::Draft => "分步处理文字任务",
+            Self::Terminal => "运行本机命令",
+            Self::Mcp => "调用 MCP 服务",
+            Self::Agent => "委派 ACP 智能体",
             Self::Folder => "读取工作目录",
             Self::Microphone => "麦克风录音",
             Self::Screen => "屏幕与系统声音",
@@ -63,6 +79,11 @@ impl Kind {
     fn parse(name: &str) -> Option<Self> {
         use Kind::*;
         [
+            Plan,
+            Draft,
+            Terminal,
+            Mcp,
+            Agent,
             Folder,
             Microphone,
             Screen,
@@ -95,7 +116,7 @@ impl Kind {
         match self {
             Self::Microphone => ext == "wav",
             Self::Screen | Self::ScreenAndMic => ext == "mp4",
-            Self::Import => matches!(ext, "mp4" | "wav" | "m4a"),
+            Self::Import => matches!(ext, "mp4" | "wav" | "m4a" | "webm"),
             Self::Transcribe => ext == "txt",
             Self::Minutes => ext == "md",
             _ => ext.is_empty(),
@@ -115,6 +136,9 @@ pub struct Job {
 }
 
 impl Job {
+    pub fn archive_only(&self) -> bool {
+        self.kind == Kind::Import && self.file.ends_with(".webm")
+    }
     pub fn saved(&self) -> bool {
         self.state == "done"
     }
@@ -244,7 +268,10 @@ impl Store {
         }
         let source = parent.map(|id| self.job(id)).transpose()?;
         let valid = match kind {
-            Kind::Transcribe => source.is_some_and(|s| s.kind.media() && s.saved()),
+            Kind::Draft => source.is_some_and(|s| s.kind == Kind::Plan && s.saved()),
+            Kind::Transcribe => {
+                source.is_some_and(|s| s.kind.media() && s.saved() && !s.archive_only())
+            }
             Kind::Minutes => source.is_some_and(|s| s.kind == Kind::Transcribe && s.saved()),
             _ => source.is_none(),
         };

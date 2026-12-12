@@ -286,7 +286,7 @@ pub(super) fn transcribe(media: &Path, model: &Path, stop: &AtomicBool) -> Resul
     }
 }
 
-fn decode(
+pub(crate) fn decode(
     media: &Path,
     stop: &AtomicBool,
     mut emit: impl FnMut(usize, &[f32]) -> Result<()>,

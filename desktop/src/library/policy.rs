@@ -3,9 +3,35 @@
 //! its title, so search cannot disclose the location of a rejected secret.
 use std::path::Path;
 
-pub(super) fn root(path: &Path) -> Option<&str> {
+pub(crate) fn root(path: &Path) -> Option<&str> {
+    selected(path, false)
+}
+
+pub(super) fn legacy_root(path: &Path) -> Option<&str> {
+    selected(path, true)
+}
+
+fn selected(path: &Path, legacy: bool) -> Option<&str> {
     let raw = path.to_str()?.trim_end_matches('/');
-    if !raw.starts_with('/') || !raw[1..].split('/').all(visible) {
+    if !raw.starts_with('/') {
+        return None;
+    }
+    let mut parts = raw[1..].split('/').rev();
+    let leaf = parts.next()?;
+    // The only dot-directory exception is the explicitly selected Companion
+    // root itself, or its direct parent when picking one of its resource roots.
+    if !visible(leaf) && !(legacy && leaf == ".cmspark-agent") {
+        return None;
+    }
+    if let Some(parent) = parts.next()
+        && !visible(parent)
+        && !(legacy
+            && parent == ".cmspark-agent"
+            && matches!(leaf, "knowledge" | "skills" | "builtin-skills"))
+    {
+        return None;
+    }
+    if !parts.all(visible) {
         return None;
     }
     let lower = raw.to_lowercase();
@@ -112,7 +138,7 @@ pub(super) fn document(name: &str) -> bool {
 
 // The caller already holds a lowercase search copy. Compare literal markers
 // without executing regular expressions from user input.
-pub(super) fn sensitive(text: &str) -> bool {
+pub(crate) fn sensitive(text: &str) -> bool {
     if text.contains("-----begin ") && text.contains("private key-----")
         || text
             .match_indices("bearer")

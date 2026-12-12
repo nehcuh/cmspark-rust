@@ -1,0 +1,296 @@
+use super::*;
+use crate::store::migrate::{Counts, Preview, Target};
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Default)]
+pub(crate) struct Migration {
+    active: Option<Arc<AtomicBool>>,
+    preview: Option<Preview>,
+    include_model: bool,
+    status: String,
+}
+
+impl Migration {
+    pub fn busy(&self) -> bool {
+        self.active.is_some()
+    }
+    pub fn cancel(&self) {
+        if let Some(stop) = &self.active {
+            stop.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for Migration {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+enum Action {
+    Preview(PathBuf),
+    Confirm(Box<Preview>, bool),
+}
+enum Outcome {
+    Reviewed(Preview),
+    Imported(Counts),
+}
+
+fn work(target: Target, action: Action, stop: &AtomicBool) -> Result<Outcome> {
+    match action {
+        Action::Preview(path) => target.preview(path, stop).map(Outcome::Reviewed),
+        Action::Confirm(plan, model) => target.import(*plan, model, stop).map(Outcome::Imported),
+    }
+}
+
+fn summary(counts: &Counts) -> String {
+    format!(
+        "{} 个对话 · {} 条消息 · {} 场会议\n{} 份转写 · {} 份纪要 · {} 个录制文件（{:.1} MiB）",
+        counts.threads,
+        counts.messages,
+        counts.meetings,
+        counts.transcripts,
+        counts.minutes,
+        counts.recordings,
+        counts.media_bytes as f64 / 1_048_576.
+    )
+}
+
+impl Workspace {
+    fn migration_idle(&self) -> bool {
+        !self.review_busy()
+            && self.local.is_some()
+            && !self.linked()
+            && !self.busy()
+            && self.connection_state.request.is_none()
+            && self.studio.runtime.running().is_empty()
+            && !self.studio.migration.busy()
+    }
+
+    fn model_slot_empty(&self, cx: &App) -> bool {
+        self.connection_state.provider == inference::Provider::Local
+            && self.connection_state.remote.is_none()
+            && self.secret.is_empty()
+            && self.chosen.is_empty()
+            && self.key.read(cx).value().is_empty()
+            && self.model.read(cx).value().is_empty()
+            && self.endpoint == DEFAULT_BASE
+            && self.base.read(cx).value().as_ref() == DEFAULT_BASE
+    }
+
+    fn pick_archive(&mut self, cx: &mut Context<Self>) {
+        if !self.migration_idle() {
+            return;
+        }
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("预检旧版数据目录".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = selection.await;
+            let _ = this.update(cx, |s, cx| match result {
+                Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                    s.start_migration(Action::Preview(paths.remove(0)), cx)
+                }
+                Ok(Ok(_)) => {}
+                _ => {
+                    s.studio.migration.status = "无法打开目录选择器".into();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_migration(&mut self, action: Action, cx: &mut Context<Self>) {
+        if !self.migration_idle() {
+            self.studio.migration.status = "请先等待对话和任务完成，再重新预检。".into();
+            cx.notify();
+            return;
+        }
+        let Some(db) = self.local.as_ref() else {
+            return;
+        };
+        let copying = matches!(action, Action::Confirm(..));
+        let media = matches!(&action,Action::Confirm(plan,_) if plan.counts.meetings>0);
+        let target = match db.migration_target(media) {
+            Ok(target) => target,
+            Err(e) => {
+                self.studio.migration.status = e;
+                cx.notify();
+                return;
+            }
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let m = &mut self.studio.migration;
+        m.active = Some(stop.clone());
+        m.status = if copying {
+            "正在复核并导入本机副本…"
+        } else {
+            "正在只读预检，尚未导入…"
+        }
+        .into();
+        m.preview = None;
+        m.include_model = false;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let signal = stop.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        work(target, action, &signal)
+                    }))
+                    .unwrap_or_else(|_| Err("导入中断，请重新预检。".into()))
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                let m = &mut s.studio.migration;
+                if !m
+                    .active
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &stop))
+                {
+                    return;
+                }
+                m.active = None;
+                match result {
+                    Ok(Outcome::Reviewed(plan)) if !stop.load(Ordering::Acquire) => {
+                        m.status.clear();
+                        m.preview = Some(plan);
+                    }
+                    Ok(Outcome::Reviewed(_)) => m.status = "已取消预检。".into(),
+                    Ok(Outcome::Imported(counts)) => {
+                        let restart = if counts.connection.is_some() {
+                            " 重启后使用导入的本机模型。"
+                        } else {
+                            ""
+                        };
+                        m.status =
+                            format!("导入完成。原文件未修改。{restart}\n{}", summary(&counts));
+                        s.refresh(cx);
+                        if let Some(db) = &s.local
+                            && let Err(e) = s.studio.refresh(db)
+                        {
+                            s.notice = e
+                        }
+                    }
+                    Err(e) => m.status = e,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn migration_view(&self, cx: &Context<Self>) -> Div {
+        let m = &self.studio.migration;
+        let idle = self.migration_idle();
+        let mut area=v_flex().gap_3().p_4().rounded(px(12.)).border_1().border_color(cx.theme().border)
+            .child(h_flex().gap_3().child(badge("folder-open",0x6559ce,cx))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("从旧版导入")))
+            .child(muted("先退出旧版，选择 .cmspark-agent 或它的完整备份。可按 ⌘⇧. 显示隐藏目录。预检只读取对话、会议档案和本机模型配置，不连接旧服务。",cx));
+        if !m.status.is_empty() {
+            area = area.child(muted(m.status.clone(), cx));
+        }
+        if let Some(stop) = &m.active {
+            let stopping = stop.load(Ordering::Acquire);
+            return area.child(
+                Button::new("migration-stop")
+                    .ghost()
+                    .label(if stopping {
+                        "正在停止…"
+                    } else {
+                        "取消"
+                    })
+                    .disabled(stopping)
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.studio.migration.cancel();
+                        cx.notify();
+                    })),
+            );
+        }
+        let Some(plan) = &m.preview else {
+            return area
+                .child(
+                    Button::new("migration-pick")
+                        .label("选择目录并预检")
+                        .disabled(!idle)
+                        .on_click(cx.listener(|s, _, _, cx| s.pick_archive(cx))),
+                )
+                .when(!idle, |d| {
+                    d.child(muted("等待当前对话和任务结束后再预检。", cx))
+                });
+        };
+        let c = &plan.counts;
+        let can_model = c.connection.is_some() && self.model_slot_empty(cx);
+        let model = can_model && m.include_model;
+        let empty = c.threads == 0 && c.meetings == 0 && !model;
+        area=area.child(div().font_weight(FontWeight::MEDIUM).child(summary(c)))
+            .child(muted(format!("已存在 {} 项，同标识冲突 {} 项，均不覆盖。跳过 {} 项，隐藏 {} 处疑似敏感原文。",c.duplicates,c.conflicts,c.skipped,c.masked),cx))
+            .child(muted("只复制用户与助手正文、转写、纪要和正式录制文件。排除回收站、工具记录、附件、临时音频及密钥配置。文本和媒体可能含私人信息，将以明文保存在本机。继续对话时历史内容可能发送给你选择的模型。",cx));
+        if let Some((base, name)) = &c.connection
+            && can_model
+        {
+            area = area
+                .child(muted(
+                    format!("可选本机模型 · {name} · {base}。重启后生效，不导入密钥。"),
+                    cx,
+                ))
+                .child(
+                    Button::new("migration-model")
+                        .ghost()
+                        .label(if model {
+                            "已选本机模型 · 点击取消"
+                        } else {
+                            "同时导入本机模型设置"
+                        })
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.studio.migration.include_model = !s.studio.migration.include_model;
+                            cx.notify();
+                        })),
+                );
+        } else {
+            area = area.child(muted(
+                "保留当前连接。仅空白配置可导入旧版兼容的本机模型。",
+                cx,
+            ));
+        }
+        area.child(
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .justify_end()
+                .child(
+                    Button::new("migration-cancel")
+                        .ghost()
+                        .label("取消预检")
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.studio.migration.preview = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("migration-confirm")
+                        .primary()
+                        .label("确认导入")
+                        .disabled(!idle || empty)
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if !s.migration_idle() {
+                                return;
+                            }
+                            let include =
+                                s.studio.migration.include_model && s.model_slot_empty(cx);
+                            if let Some(plan) = s.studio.migration.preview.take() {
+                                s.start_migration(Action::Confirm(Box::new(plan), include), cx);
+                            }
+                        })),
+                ),
+        )
+    }
+}

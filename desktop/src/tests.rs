@@ -4,7 +4,10 @@ use gpui_kit::{
 };
 use gpui_kit::{base::Root, test::TestWindowExt};
 
-fn fixture(cx: &mut TestAppContext, small: bool) -> (AnyWindowHandle, Entity<Workspace>) {
+pub(crate) fn fixture(
+    cx: &mut TestAppContext,
+    small: bool,
+) -> (AnyWindowHandle, Entity<Workspace>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         ui::theme(small, cx);
@@ -405,4 +408,248 @@ fn folder_reader_search_draft_and_release(cx: &mut TestAppContext) {
         assert!(app.read(cx).studio.results.is_empty());
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn remote_approval_is_session_scoped_and_revoked_on_change(cx: &mut TestAppContext) {
+    use crate::inference::Provider;
+    let (win, app) = fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| s.page(Page::Settings, w, cx));
+        w.render_frame(cx);
+        w.click(("provider", 1usize), cx);
+        assert_eq!(app.read(cx).connection_state.provider, Provider::OpenAi);
+        assert!(w.find("models").disabled().unwrap());
+        assert!(w.find("save").disabled().unwrap());
+        w.click("authorize-model", cx);
+        assert!(!app.read(cx).approved(cx));
+        assert!(app.read(cx).connection.contains("API Key"));
+        app.update(cx, |s, cx| {
+            s.key
+                .update(cx, |v, cx| v.set_value("synthetic-key", w, cx));
+            s.model.update(cx, |v, cx| v.set_value("test-model", w, cx));
+        });
+        w.render_frame(cx);
+        w.click("authorize-model", cx);
+        w.click("save", cx);
+        let state = app.read(cx);
+        assert!(state.page == Page::Chat);
+        assert!(state.secret.is_empty());
+        assert_eq!(
+            state.active_endpoint().unwrap().provider(),
+            Provider::OpenAi
+        );
+        assert_eq!(state.local.as_ref().unwrap().get("base").unwrap(), None);
+        assert_eq!(state.local.as_ref().unwrap().get("model").unwrap(), None);
+        let worker = state.active_endpoint().unwrap();
+        app.update(cx, |s, _| {
+            s.cache.ticket = Some(77);
+            s.cache.record(
+                77,
+                Some(super::inference::CacheRead {
+                    input: 100,
+                    cached: 90,
+                }),
+            );
+            s.cache.ticket = Some(78);
+        });
+        w.click("preferences", cx);
+        assert!(app.read(cx).cache_summary(cx).contains("90.0%"));
+        w.click("save", cx);
+        assert_eq!(app.read(cx).cache.known, 1);
+        w.click("preferences", cx);
+        w.click(("provider", 3usize), cx);
+        w.render_frame(cx);
+        assert!(w.try_find("request-usage").is_none());
+        app.update(cx, |s, _| {
+            s.cache.record(
+                78,
+                Some(super::inference::CacheRead {
+                    input: 200,
+                    cached: 100,
+                }),
+            )
+        });
+        let state = app.read(cx);
+        assert!(state.key.read(cx).value().is_empty());
+        assert!(!state.approved(cx));
+        assert!(state.chosen.is_empty());
+        assert!(state.connection_state.remote.is_none());
+        assert_eq!(state.active_endpoint().unwrap().provider(), Provider::Local);
+        assert_eq!(
+            state.base.read(cx).value().as_ref(),
+            Provider::Anthropic.default_base()
+        );
+        assert_eq!(state.cache.known, 0);
+        assert!(!state.cache_summary(cx).contains("90.0%"));
+        // Empty input also blocks network if a future regression skips revocation.
+        let error = worker
+            .stream_measured("", vec![], Default::default(), false, |_| panic!())
+            .unwrap_err();
+        assert_eq!(error, super::inference::CANCELLED);
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn persisted_remote_strings_never_authorize_network_access(cx: &mut TestAppContext) {
+    let db = Store::memory();
+    db.set("base", "https://provider.test/v1").unwrap();
+    db.set("model", "forged").unwrap();
+    cx.update(gpui_kit::init);
+    let mut view = None;
+    let win = cx.open_window(size(px(690.), px(740.)), |w, cx| {
+        let app = cx.new(|cx| Workspace::new(Mode::Local(db), w, cx));
+        view = Some(app.clone());
+        Root::new(app, w, cx)
+    });
+    let app = view.unwrap();
+    cx.run_until_parked();
+    cx.update_window(win.into(), |_, w, cx| {
+        let state = app.read(cx);
+        assert_eq!(
+            state.connection_state.provider,
+            super::inference::Provider::Local
+        );
+        assert!(state.connection_state.remote.is_none());
+        assert_eq!(state.active_endpoint().unwrap().base(), super::DEFAULT_BASE);
+        if !cfg!(feature = "snapshot") {
+            assert!(state.chosen.is_empty());
+        }
+        app.update(cx, |s, cx| s.page(Page::Settings, w, cx));
+        w.render_frame(cx);
+        assert!(w.try_find("check-native-release").is_some());
+        assert!(!app.read(cx).updates.busy());
+        assert!(app.read(cx).updates.last.is_none());
+    })
+    .unwrap();
+}
+
+#[test]
+fn standalone_data_never_resolves_against_the_working_directory() {
+    use std::path::PathBuf;
+    assert!(super::data_path(|_| None).is_none());
+    assert!(super::data_path(|_| Some(PathBuf::from("relative"))).is_none());
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        super::data_path(|_| Some("/Users/sample".into())).unwrap(),
+        PathBuf::from("/Users/sample/Library/Application Support/CMspark Native")
+    );
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            super::data_path(|k| (k == "HOME").then(|| "/home/sample".into())).unwrap(),
+            PathBuf::from("/home/sample/.local/share/cmspark-native")
+        );
+        assert_eq!(
+            super::data_path(|k| (k == "XDG_DATA_HOME").then(|| "/tmp/data".into())).unwrap(),
+            PathBuf::from("/tmp/data/cmspark-native")
+        );
+    }
+    #[cfg(target_os = "windows")]
+    assert_eq!(super::data_path(|k|(k=="LOCALAPPDATA").then(||r"C:\Users\sample\AppData\Local".into())).unwrap(),PathBuf::from(r"C:\Users\sample\AppData\Local\CMspark Native"));
+}
+
+#[cfg(feature = "native-runtime")]
+#[gpui_kit::test]
+fn single_document_pairing_is_visible_but_off_by_default(cx: &mut TestAppContext) {
+    let (win, app) = fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("web", cx);
+        w.render_frame(cx);
+        assert!(w.find("tab-pair").visible());
+        assert!(app.read(cx).tabs.owner().is_none());
+    })
+    .unwrap()
+}
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[gpui_kit::test]
+fn command_approval_never_overlaps_preview_and_clears_on_navigation(cx: &mut TestAppContext) {
+    use crate::execution::{Mode, Prepared};
+    for small in [true, false] {
+        let (win, app) = fixture(cx, small);
+        cx.update_window(win, |_, w, cx| {
+            let width = if small { 440. } else { 1110. };
+            let dir = tempfile::Builder::new()
+                .prefix("ui-")
+                .tempdir_in("/private/tmp")
+                .unwrap();
+            for n in [1, 6144] {
+                app.update(cx, |s, cx| {
+                    s.page(Page::Resources, w, cx);
+                    s.studio.tools.show = true;
+                    cx.notify()
+                });
+                w.render_frame(cx);
+                let before = w.find("prepare-process").bounds();
+                let preview = Prepared::inspect(
+                    Mode::Terminal,
+                    std::path::Path::new("/bin/pwd"),
+                    dir.path(),
+                    &format!(r#"["{}"]"#, "a".repeat(n)),
+                    "",
+                    "",
+                )
+                .unwrap();
+                app.update(cx, |s, cx| {
+                    s.studio.tools.pending = Some(preview);
+                    cx.notify()
+                });
+                w.render_frame(cx);
+                let approve = w.find("confirm-process");
+                let bounds = approve.bounds();
+                assert!(
+                    bounds.left() > before.right() && bounds.right() <= px(width),
+                    "{before:?} {bounds:?}"
+                );
+                assert!(bounds.top() < px(700.), "{bounds:?}");
+                assert!(approve.disabled().unwrap());
+                app.update(cx, |s, cx| s.page(Page::Web, w, cx));
+                assert!(app.read(cx).studio.tools.pending.is_none());
+            }
+        })
+        .unwrap();
+    }
+}
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[gpui_kit::test]
+fn completion_requires_proof_and_explicit_final_click(cx: &mut TestAppContext) {
+    use crate::{planner::Plan, store::jobs::Kind};
+    let (win, app) = fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        let id = app.update(cx, |s, cx| {
+            s.page(Page::Tasks, w, cx);
+            let db = s.local.as_ref().unwrap();
+            let id = db.start_job(Kind::Plan, None, "").unwrap().id;
+            db.publish_plan(id, &Plan::new("整理", r#"{"steps":["复核"]}"#).unwrap())
+                .unwrap();
+            s.open_plan(id, w, cx);
+            id
+        });
+        w.render_frame(cx);
+        assert!(w.find("finish-plan").disabled().unwrap());
+        w.click(("edit-proof", 0usize), cx);
+        w.render_frame(cx);
+        w.input("已逐条对照原文", cx);
+        w.click(("save-proof", 0usize), cx);
+        w.render_frame(cx);
+        assert_ne!(w.find("finish-plan").disabled(), Some(true));
+        let read = |cx: &gpui_kit::App| {
+            app.read(cx)
+                .local
+                .as_ref()
+                .unwrap()
+                .plan(Some(id))
+                .unwrap()
+                .unwrap()
+                .plan
+        };
+        assert!(!read(cx).finished());
+        w.click("finish-plan", cx);
+        assert!(read(cx).finished());
+        w.click(("edit-proof", 0usize), cx);
+        assert!(!read(cx).finished());
+    })
+    .unwrap()
 }
