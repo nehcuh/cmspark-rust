@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../lease/src",
+    "crate_root": "revision.rs",
+    "crate_name": "cmspark_revision",
+    "source_files": ["revision.rs"]
+  },
+  "scope": { "kind": "selected_unit", "roots": ["matches_revision"] },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}

@@ -1,6 +1,6 @@
 //! Test-only adapter. Accepts trusted differential fixtures, never WebSocket input.
 use cmspark_lease::{Change, Error, Holder, Registry, State};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::io;
 
 fn state(s: State) -> Value {
