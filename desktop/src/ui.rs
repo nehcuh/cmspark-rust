@@ -4,6 +4,8 @@ mod desktop;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod goals;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+mod login;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub(crate) mod migrate;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub(crate) mod speakers;
@@ -1263,7 +1265,7 @@ impl Workspace {
                 );
             #[cfg(all(target_os = "macos", feature = "native-runtime"))]
             {
-                form = form.child(self.migration_view(cx));
+                form = form.child(self.migration_view(cx)).child(login::Login);
             }
             form = form.child(self.updates_view(cx));
         }
