@@ -1,0 +1,657 @@
+//! The standalone database never contains Companion material or provider keys.
+use chrono::Local;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::fs::{self, File};
+use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+type Result<T> = std::result::Result<T, String>;
+
+// Same predicate and source bytes as the selected Anneal unit in rust/verification.
+#[path = "../../lease/src/revision.rs"]
+mod revision;
+
+#[derive(Debug)]
+pub struct Thread {
+    pub id: i64,
+    pub title: String,
+    pub date: String,
+    pub pinned: bool,
+}
+
+#[derive(Debug)]
+pub struct Line {
+    pub user: bool,
+    pub body: String,
+    pub state: String,
+}
+
+pub struct Request {
+    pub ticket: u64,
+    pub cancel: Arc<AtomicBool>,
+    pub messages: Vec<Value>,
+}
+
+struct Run {
+    ticket: u64,
+    cancel: Arc<AtomicBool>,
+    row: i64,
+    thread: i64,
+    body: String,
+}
+
+pub struct Store {
+    db: Connection,
+    _lock: Option<File>,
+    seq: u64,
+    run: Option<Run>,
+    pub selected: i64,
+    pub lines: Vec<Line>,
+}
+
+fn db_error(e: rusqlite::Error) -> String {
+    format!("无法读写本地会话 ({e})")
+}
+
+fn changed_thread(result: rusqlite::Result<usize>) -> Result<()> {
+    if result.map_err(db_error)? == 1 {
+        Ok(())
+    } else {
+        Err("未找到所选对话，请刷新后重试".into())
+    }
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let mut dir = fs::DirBuilder::new();
+        #[cfg(unix)]
+        dir.mode(0o700);
+        dir.recursive(true)
+            .create(path)
+            .map_err(|e| e.to_string())?;
+        if path.is_symlink() {
+            return Err("本地数据目录不能是符号链接".into());
+        }
+        // Resolve system directory aliases (e.g. /var on macOS) before applying
+        // SQLite's NOFOLLOW check. Never resolve either file through a link.
+        let path = path.canonicalize().map_err(|e| e.to_string())?;
+        let lock_path = path.join("native.lock");
+        let db_path = path.join("conversations.sqlite3");
+        if lock_path.is_symlink() || db_path.is_symlink() {
+            return Err("本地数据文件不能是符号链接".into());
+        }
+        let mut options = File::options();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let lock = options.open(lock_path).map_err(|e| e.to_string())?;
+        lock.try_lock()
+            .map_err(|_| "已有原生窗口正在使用这个数据目录".to_string())?;
+        let db = Connection::open_with_flags(
+            db_path,
+            OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(db_error)?;
+        Self::init(db, Some(lock))
+    }
+
+    #[cfg(any(test, feature = "snapshot"))]
+    pub fn memory() -> Self {
+        Self::init(Connection::open_in_memory().unwrap(), None).unwrap()
+    }
+
+    fn init(db: Connection, lock: Option<File>) -> Result<Self> {
+        db.execute_batch(
+            "
+          PRAGMA foreign_keys=ON;
+          PRAGMA secure_delete=ON;
+          BEGIN IMMEDIATE;
+          CREATE TABLE IF NOT EXISTS threads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+            updated INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0,
+            archived INTEGER NOT NULL DEFAULT 0
+          );
+          CREATE TABLE IF NOT EXISTS lines (
+            id INTEGER PRIMARY KEY, thread INTEGER REFERENCES threads ON DELETE CASCADE,
+            user INTEGER NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS transcript ON lines(thread,id);
+          CREATE TABLE IF NOT EXISTS drafts (thread INTEGER PRIMARY KEY, body TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS preferences (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+          UPDATE lines SET state='上次生成意外中断' WHERE state='live';
+          COMMIT;",
+        )
+        .map_err(db_error)?;
+        Ok(Self {
+            db,
+            _lock: lock,
+            seq: 0,
+            run: None,
+            selected: 0,
+            lines: Vec::new(),
+        })
+    }
+
+    pub fn get(&self, k: &str) -> Result<Option<String>> {
+        self.db
+            .query_row("SELECT v FROM preferences WHERE k=?", [k], |r| r.get(0))
+            .optional()
+            .map_err(db_error)
+    }
+
+    pub fn set(&self, k: &str, v: &str) -> Result<()> {
+        self.db
+            .execute("INSERT OR REPLACE INTO preferences VALUES (?,?)", [k, v])
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    pub fn set_connection(&self, base: &str, model: &str) -> Result<()> {
+        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let written = tx
+            .execute(
+                "INSERT INTO preferences(k, v) VALUES ('base', ?1), ('model', ?2)
+             ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                params![base, model],
+            )
+            .map_err(db_error)?;
+        if written != 2 {
+            return Err("未能完整保存模型连接".into());
+        }
+        tx.commit().map_err(db_error)
+    }
+
+    pub fn list(&self, query: &str, archived: bool) -> Result<Vec<Thread>> {
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT id,title,updated,pinned FROM threads t WHERE archived=?1 AND
+          (?2='' OR instr(lower(title),lower(?2))>0 OR EXISTS
+            (SELECT 1 FROM lines WHERE thread=t.id AND instr(lower(body),lower(?2))>0))
+          ORDER BY pinned DESC, updated DESC, id DESC",
+            )
+            .map_err(db_error)?;
+        stmt.query_map(params![archived, query.trim()], |r| {
+            let stamp: i64 = r.get(2)?;
+            let date = chrono::DateTime::from_timestamp_millis(stamp)
+                .map(|d| d.with_timezone(&Local).format("%Y-%m-%d").to_string())
+                .unwrap_or_default();
+            Ok(Thread {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                date,
+                pinned: r.get(3)?,
+            })
+        })
+        .map_err(db_error)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(db_error)
+    }
+
+    pub fn select(&mut self, id: i64) -> Result<()> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT user,body,state FROM lines WHERE thread=? ORDER BY id")
+            .map_err(db_error)?;
+        let mut lines: Vec<Line> = stmt
+            .query_map([id], |r| {
+                Ok(Line {
+                    user: r.get(0)?,
+                    body: r.get(1)?,
+                    state: r.get(2)?,
+                })
+            })
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(db_error)?;
+        if id != 0 && lines.is_empty() {
+            return Err("找不到这段对话".into());
+        }
+        if let Some(run) = &self.run
+            && run.thread == id
+            && let Some(last) = lines.last_mut()
+        {
+            last.body.clone_from(&run.body);
+        }
+        self.lines = lines;
+        self.selected = id;
+        Ok(())
+    }
+
+    pub fn draft(&self) -> Result<String> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT body FROM drafts WHERE thread=?",
+                [self.selected],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?
+            .unwrap_or_default())
+    }
+
+    pub fn save_draft(&self, body: &str) -> Result<()> {
+        if body.is_empty() {
+            self.db
+                .execute("DELETE FROM drafts WHERE thread=?", [self.selected])
+                .map_err(db_error)?;
+        } else {
+            self.db
+                .execute(
+                    "INSERT OR REPLACE INTO drafts VALUES (?,?)",
+                    params![self.selected, body],
+                )
+                .map_err(db_error)?;
+        }
+        Ok(())
+    }
+
+    pub fn rename(&self, title: &str) -> Result<()> {
+        if title.trim().is_empty() || title.chars().count() > 120 {
+            return Err("请输入 1 到 120 个字的标题".into());
+        }
+        changed_thread(self.db.execute(
+            "UPDATE threads SET title=? WHERE id=?",
+            params![title.trim(), self.selected],
+        ))
+    }
+    pub fn pin(&self) -> Result<()> {
+        changed_thread(self.db.execute(
+            "UPDATE threads SET pinned=1-pinned WHERE id=?",
+            [self.selected],
+        ))
+    }
+    pub fn archive(&mut self, archived: bool) -> Result<()> {
+        if self.sending() {
+            return Err("请先停止当前回复".into());
+        }
+        changed_thread(self.db.execute(
+            "UPDATE threads SET archived=? WHERE id=?",
+            params![archived, self.selected],
+        ))?;
+        self.select(0)
+    }
+    pub fn delete(&mut self) -> Result<()> {
+        if self.sending() || self.selected == 0 {
+            return Err("当前对话不能删除".into());
+        }
+        let tx = self.db.transaction().map_err(db_error)?;
+        tx.execute("DELETE FROM drafts WHERE thread=?", [self.selected])
+            .map_err(db_error)?;
+        changed_thread(tx.execute("DELETE FROM threads WHERE id=?", [self.selected]))?;
+        tx.commit().map_err(db_error)?;
+        self.select(0)
+    }
+
+    pub fn busy(&self) -> bool {
+        self.run.is_some()
+    }
+    pub fn sending(&self) -> bool {
+        self.run.as_ref().is_some_and(|r| r.thread == self.selected)
+    }
+    pub fn begin(&mut self, body: &str, retry: bool) -> Result<Request> {
+        if self.busy() {
+            return Err("另一个回复正在生成".into());
+        }
+        if body.trim().is_empty() || body.len() > 128 * 1024 {
+            return Err("单条消息须在 128 KB 以内且不能为空".into());
+        }
+        let ticket = self.seq.checked_add(1).ok_or("请重启后继续")?;
+        let title: String = body
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(30)
+            .collect();
+        let now = Local::now().timestamp_millis();
+        let mut id = self.selected;
+        let tx = self.db.transaction().map_err(db_error)?;
+        if id == 0 {
+            tx.execute(
+                "INSERT INTO threads(title,updated) VALUES (?,?)",
+                params![title, now],
+            )
+            .map_err(db_error)?;
+            id = tx.last_insert_rowid();
+        } else if tx
+            .execute(
+                "UPDATE threads SET updated=? WHERE id=? AND archived=0",
+                params![now, id],
+            )
+            .map_err(db_error)?
+            != 1
+        {
+            return Err("请先恢复已归档的对话".into());
+        }
+        // Keep completed turns intact and avoid sending failed or unfinished answers.
+        let mut pairs = Vec::new();
+        let mut total = body.len();
+        let (turns, remainder) = self.lines.as_chunks::<2>();
+        if !remainder.is_empty() {
+            return Err("对话记录不完整，请重新核对历史".into());
+        }
+        for pair in turns.iter().rev() {
+            if !pair[0].user || pair[1].user {
+                return Err("对话角色异常，请重新核对历史".into());
+            }
+            if !pair[1].state.is_empty() {
+                continue;
+            }
+            total += pair[0].body.len() + pair[1].body.len();
+            if total > 192 * 1024 || pairs.len() == 32 {
+                break;
+            }
+            pairs.push(pair);
+        }
+        let mut messages = Vec::new();
+        for pair in pairs.into_iter().rev() {
+            messages.push(json!({"role":"user","content":pair[0].body}));
+            messages.push(json!({"role":"assistant","content":pair[1].body}));
+        }
+        messages.push(json!({"role":"user","content":body}));
+        if retry {
+            if !self.lines.last().is_some_and(|l| !l.state.is_empty())
+                || self
+                    .lines
+                    .iter()
+                    .rev()
+                    .nth(1)
+                    .is_none_or(|l| !l.user || l.body != body)
+            {
+                return Err("只能重试刚才失败或中断的消息".into());
+            }
+            let changed = tx
+                .execute(
+                    "DELETE FROM lines WHERE id=(SELECT max(id) FROM lines WHERE thread=?)
+                 AND user=0 AND state NOT IN ('','live')",
+                    [id],
+                )
+                .map_err(db_error)?;
+            if changed != 1 {
+                return Err("对话记录已变化，无法重试".into());
+            }
+        } else {
+            tx.execute("DELETE FROM drafts WHERE thread=?", [self.selected])
+                .map_err(db_error)?;
+            tx.execute(
+                "INSERT INTO lines(thread,user,body,state) VALUES (?,1,?,'')",
+                params![id, body],
+            )
+            .map_err(db_error)?;
+        }
+        tx.execute(
+            "INSERT INTO lines(thread,user,body,state) VALUES (?,0,'','live')",
+            [id],
+        )
+        .map_err(db_error)?;
+        let row = tx.last_insert_rowid();
+        tx.commit().map_err(db_error)?;
+        self.selected = id;
+        self.seq = ticket;
+        if retry {
+            self.lines.pop();
+        } else {
+            self.lines.push(Line {
+                user: true,
+                body: body.into(),
+                state: String::new(),
+            });
+        }
+        self.lines.push(Line {
+            user: false,
+            body: String::new(),
+            state: "live".into(),
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.run = Some(Run {
+            ticket,
+            cancel: cancel.clone(),
+            row,
+            thread: id,
+            body: String::new(),
+        });
+        Ok(Request {
+            ticket,
+            cancel,
+            messages,
+        })
+    }
+    pub fn delta(&mut self, ticket: u64, chunk: &str) -> bool {
+        let Some(run) = self
+            .run
+            .as_mut()
+            .filter(|r| revision::matches_revision(r.ticket, ticket))
+        else {
+            return false;
+        };
+        run.body.push_str(chunk);
+        if run.thread == self.selected
+            && let Some(last) = self.lines.last_mut()
+        {
+            last.body.push_str(chunk);
+            return true;
+        }
+        false
+    }
+    pub fn finish(&mut self, ticket: u64, result: Result<()>) -> Result<()> {
+        let Some(run) = self
+            .run
+            .as_ref()
+            .filter(|r| revision::matches_revision(r.ticket, ticket))
+        else {
+            return Ok(());
+        };
+        let state = result.err().unwrap_or_default();
+        let changed = self
+            .db
+            .execute(
+                "UPDATE lines SET body=?,state=? WHERE id=? AND thread=? AND state='live'",
+                params![run.body, state, run.row, run.thread],
+            )
+            .map_err(db_error)?;
+        if changed != 1 {
+            // A conflicting writer retired this row. Keep the current editor's
+            // draft attached to its thread while reloading the durable result.
+            let thread = run.thread;
+            run.cancel.store(true, Ordering::Release);
+            self.run = None;
+            if self.selected == thread {
+                self.lines.clear();
+                self.select(thread)?;
+            }
+            return Err("对话内容已变化，回复未保存，请重新打开对话".into());
+        }
+        if run.thread == self.selected
+            && let Some(last) = self.lines.last_mut()
+        {
+            last.state = state;
+        }
+        self.run = None;
+        Ok(())
+    }
+    pub fn stop(&mut self) -> Result<()> {
+        if let Some(run) = &self.run {
+            run.cancel.store(true, Ordering::Release);
+            self.finish(run.ticket, Err("已停止生成".into()))?;
+        }
+        Ok(())
+    }
+}
+impl Drop for Store {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_directory_lock_or_database_never_writes_through() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let path = tmp.path().join("data");
+        fs::create_dir(&target).unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(Store::open(&path).is_err());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        for name in ["native.lock", "conversations.sqlite3"] {
+            let other = target.join(name);
+            symlink(&other, path.join(name)).unwrap();
+            assert!(Store::open(&path).is_err());
+            assert!(!other.exists());
+            File::create(&other).unwrap();
+            assert!(Store::open(&path).is_err());
+            assert_eq!(fs::metadata(&other).unwrap().len(), 0);
+            fs::remove_file(path.join(name)).unwrap();
+        }
+        drop(Store::open(&path).unwrap());
+        assert_eq!(
+            fs::metadata(path.join("native.lock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
+    }
+
+    #[test]
+    fn stale_mutations_cannot_report_success_or_overwrite_a_closed_reply() {
+        let mut s = Store::memory();
+        assert!(s.rename("不存在").is_err());
+        assert!(s.pin().is_err());
+        assert!(s.archive(true).is_err());
+        let req = s.begin("开场", false).unwrap();
+        let id = s.selected;
+        s.save_draft("草稿").unwrap();
+        s.delta(req.ticket, "迟到消息");
+        s.db.execute(
+            "UPDATE lines SET body='先前保存的回答',state='' WHERE state='live'",
+            [],
+        )
+        .unwrap();
+        assert!(s.finish(req.ticket, Ok(())).is_err());
+        assert!(!s.busy());
+        assert!(!s.delta(req.ticket, "迟到消息"));
+        assert!(req.cancel.load(Ordering::Acquire));
+        assert_eq!(s.selected, id);
+        assert_eq!(s.draft().unwrap(), "草稿");
+        assert_eq!(s.lines[1].body, "先前保存的回答");
+        s.db.execute("DELETE FROM threads WHERE id=?", [id])
+            .unwrap();
+        assert!(s.delete().is_err());
+        assert_eq!(s.draft().unwrap(), "草稿");
+    }
+
+    #[test]
+    fn retry_cannot_remove_an_answer_that_has_finished_since_selection() {
+        let mut s = Store::memory();
+        let req = s.begin("开场", false).unwrap();
+        s.finish(req.ticket, Err("网络中断".into())).unwrap();
+        s.db.execute("UPDATE lines SET body='已完成',state='' WHERE user=0", [])
+            .unwrap();
+        assert!(s.begin("开场", true).is_err());
+        s.select(s.selected).unwrap();
+        assert_eq!(s.lines[1].body, "已完成");
+        s.db.execute("DELETE FROM lines WHERE user=0", []).unwrap();
+        s.select(s.selected).unwrap();
+        assert!(s.begin("不应附加到不完整的历史", false).is_err());
+        assert!(!s.busy());
+    }
+
+    #[test]
+    fn connection_settings_rollback_together_on_partial_write() {
+        let s = Store::memory();
+        s.set("theme", "dark").unwrap();
+        s.set_connection("http://localhost:1234", "local-a")
+            .unwrap();
+        s.db.execute_batch(
+            "CREATE TEMP TRIGGER skip_model BEFORE UPDATE ON preferences
+         WHEN NEW.k='model' BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+        assert!(
+            s.set_connection("http://localhost:5678", "local-b")
+                .is_err()
+        );
+        assert_eq!(
+            s.get("base").unwrap().as_deref(),
+            Some("http://localhost:1234")
+        );
+        assert_eq!(s.get("model").unwrap().as_deref(), Some("local-a"));
+        assert_eq!(s.get("theme").unwrap().as_deref(), Some("dark"));
+        s.db.execute_batch("DROP TRIGGER skip_model").unwrap();
+        s.set_connection("http://localhost:5678", "local-b")
+            .unwrap();
+        assert_eq!(
+            s.get("base").unwrap().as_deref(),
+            Some("http://localhost:5678")
+        );
+        assert_eq!(s.get("model").unwrap().as_deref(), Some("local-b"));
+    }
+
+    #[test]
+    fn stop_then_retry_rejects_late_events() {
+        let mut s = Store::memory();
+        let a = s.begin("你好", false).unwrap();
+        assert!(s.begin("busy", false).is_err());
+        assert!(s.delta(a.ticket, "old"));
+        s.save_draft("next").unwrap();
+        s.stop().unwrap();
+        assert!(a.cancel.load(Ordering::Acquire));
+        let b = s.begin("你好", true).unwrap();
+        assert!(!s.delta(a.ticket, "污染"));
+        s.finish(a.ticket, Ok(())).unwrap();
+        assert!(s.sending());
+        assert!(s.delta(b.ticket, "新的"));
+        s.finish(b.ticket, Ok(())).unwrap();
+        assert_eq!(s.lines[1].body, "新的");
+        assert_eq!(s.draft().unwrap(), "next");
+        assert_eq!(s.begin("下一条", false).unwrap().messages.len(), 3);
+    }
+    #[test]
+    fn persistence_search_archive_and_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        assert!(Store::open(dir.path()).is_err());
+        let a = s.begin("标题", false).unwrap();
+        let id = s.selected;
+        s.select(0).unwrap();
+        assert!(!s.delta(a.ticket, "关键字"));
+        s.finish(a.ticket, Ok(())).unwrap();
+        assert!(s.lines.is_empty());
+        s.select(id).unwrap();
+        s.pin().unwrap();
+        s.rename("重命名").unwrap();
+        s.save_draft("new").unwrap();
+        drop(s);
+        let mut s = Store::open(dir.path()).unwrap();
+        let rows = s.list("关键字", false).unwrap();
+        assert!(rows[0].pinned);
+        assert_eq!(rows[0].title, "重命名");
+        s.select(id).unwrap();
+        assert_eq!(s.draft().unwrap(), "new");
+        s.archive(true).unwrap();
+        assert!(s.list("", false).unwrap().is_empty());
+        assert_eq!(s.list("", true).unwrap().len(), 1);
+        s.select(id).unwrap();
+        assert!(s.begin("test", false).is_err());
+        s.archive(false).unwrap();
+        s.select(id).unwrap();
+        s.delete().unwrap();
+        assert!(s.select(id).is_err());
+        assert!(s.list("", false).unwrap().is_empty());
+    }
+}

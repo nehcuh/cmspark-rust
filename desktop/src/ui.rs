@@ -1,0 +1,1439 @@
+use super::*;
+use component::{
+    Disableable, Icon, Sizable,
+    button::{Button, ButtonVariants},
+    clipboard::Clipboard,
+    h_flex,
+    input::{Input, Textarea},
+    message_scroller::MessageScroller,
+    text::TextView,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+
+pub(super) fn theme(dark: bool, cx: &mut App) {
+    Theme::change(
+        if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        },
+        None,
+        cx,
+    );
+    Theme::update(cx, |t| {
+        let tone = |day, night| Hsla::from(rgb(if dark { night } else { day }));
+        t.background = tone(0xffffff, 0x191a21);
+        t.foreground = tone(0x222337, 0xeeeef5);
+        t.muted = tone(0xf6f6fa, 0x20212b);
+        t.muted_foreground = tone(0x717489, 0xa4a6bc);
+        t.secondary_foreground = tone(0x4c5069, 0xc7c8db);
+        t.border = tone(0xe6e6ef, 0x323440);
+        t.accent = tone(0xeeeefe, 0x343359);
+        t.primary = tone(0x594cce, 0xb4aaff);
+        t.ring = tone(0xb8b1ee, 0x7369af);
+        t.button_primary = tone(0x6051d6, 0x9588fc);
+        t.button_primary_foreground = tone(0xffffff, 0x1d1749);
+        t.button_primary_hover = tone(0x5242c8, 0xb0a7ff);
+        t.button_primary_active = tone(0x4638b2, 0x8878fd);
+    })
+}
+
+// Mini is the visual source of truth. Render at Retina resolution and keep SVG out of chat content.
+pub(super) fn mascot(cx: &App) -> Arc<RenderImage> {
+    let src = include_str!("../../../companion/src/tray/MiniActionFan.swift");
+    let (_, svg) = src.split_once("<svg ").expect("Mini SVG");
+    let (_, eyes) = src.split_once("? ##\"").expect("Mini smile");
+    let eyes = eyes.split_once("\"##").unwrap().0;
+    let svg = format!("<svg {}</svg>", svg.split_once("</svg>").unwrap().0)
+        .replace(r#"\##(eyes)"#, eyes)
+        .replace(r#"\##(opacity)"#, "1")
+        .replace("=\"46\"", "=\"256\"");
+    Image::from_bytes(ImageFormat::Svg, svg.into_bytes())
+        .to_image_data(cx.svg_renderer())
+        .expect("Mini")
+}
+fn icon(name: &'static str) -> Icon {
+    Icon::default()
+        .path(format!("icons/{name}.svg"))
+        .size(px(17.))
+}
+fn tool(id: &'static str, name: &'static str, hint: &'static str) -> Button {
+    Button::new(id)
+        .ghost()
+        .icon(icon(name))
+        .rounded(px(9.))
+        .tooltip(hint)
+        .accessibility_label(hint)
+}
+fn muted(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_color(cx.theme().muted_foreground)
+        .text_size(px(13.))
+        .child(text.into())
+}
+fn badge(name: &'static str, color: u32, cx: &App) -> Div {
+    let tint = Hsla::from(rgb(color));
+    let dark = cx.theme().is_dark();
+    h_flex()
+        .flex_none()
+        .size(px(34.))
+        .rounded(px(10.))
+        .justify_center()
+        .text_color(if dark {
+            tint.blend(white().opacity(0.38))
+        } else {
+            tint
+        })
+        .bg(tint.opacity(if dark { 0.18 } else { 0.09 }))
+        .child(icon(name).size(px(18.)))
+}
+const STARTERS: [(&str, &str, &str, u32); 6] = [
+    (
+        "clipboard-list",
+        "整理会议",
+        "请把以下会议记录整理成结论、待办、负责人和截止日期。没有明确的信息请标为待确认。\n\n",
+        0x6554d7,
+    ),
+    (
+        "pen-line",
+        "润色文案",
+        "请将下面的文字改得简洁、自然，保留原意和事实。先给出改写稿，再列出关键改动。\n\n",
+        0x168577,
+    ),
+    (
+        "layers",
+        "对比方案",
+        "请用表格对比以下方案的成本、收益和风险，列出需要补充的证据，并给出有条件的建议。\n\n",
+        0xc17432,
+    ),
+    (
+        "languages",
+        "翻译内容",
+        "请在中文和英文之间翻译以下内容，保留术语、人名和原文格式。\n\n",
+        0x2975b8,
+    ),
+    (
+        "list-checks",
+        "拆解任务",
+        "请把以下目标拆成一周可以完成的行动清单，注明每步的依赖、交付物和验收条件。\n\n",
+        0xbb5277,
+    ),
+    (
+        "lightbulb",
+        "提炼观点",
+        "从下面的材料中提炼三个关键观点。分别列出支持证据、假设和需要澄清的地方。\n\n",
+        0x6e59c2,
+    ),
+];
+
+impl Workspace {
+    fn heading(&self) -> String {
+        match self.page {
+            Page::Settings => return "设置".into(),
+            Page::Resources => return "工作资源".into(),
+            Page::Library => return "常用指令".into(),
+            _ => {}
+        }
+        if !self.active() {
+            return if self.archived { "归档对话" } else { HOME }.into();
+        }
+        let title = if let Some(db) = &self.local {
+            self.rows
+                .iter()
+                .find(|r| r.id == db.selected)
+                .map(|r| &r.title)
+        } else {
+            self.client
+                .threads
+                .iter()
+                .find(|r| Some(&r.id) == self.client.selected.as_ref())
+                .map(|r| &r.title)
+        };
+        title.cloned().unwrap_or_else(|| "当前对话".into())
+    }
+    fn swap_theme(&mut self, cx: &mut Context<Self>) {
+        let dark = !cx.theme().is_dark();
+        theme(dark, cx);
+        if let Some(db) = &self.local
+            && let Err(e) = db.set("theme", if dark { "night" } else { "day" })
+        {
+            self.notice = e;
+        }
+        cx.notify();
+    }
+    fn toggle(&mut self, w: &Window, cx: &mut Context<Self>) {
+        if w.viewport_size().width < px(820.) || self.collapsed && self.drawer {
+            self.drawer = !self.drawer;
+        } else {
+            self.collapsed = !self.collapsed;
+            self.drawer = false;
+        }
+        cx.notify()
+    }
+    fn find(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.collapsed = false;
+        self.drawer = w.viewport_size().width < px(820.);
+        self.search.update(cx, |i, cx| i.focus(w, cx));
+        cx.notify()
+    }
+    fn side_action(
+        &self,
+        id: &'static str,
+        name: &'static str,
+        label: &'static str,
+        p: Page,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let t = cx.theme();
+        let selected = self.page == p;
+        h_flex()
+            .id(id)
+            .test_support()
+            .cursor_pointer()
+            .h(px(38.))
+            .px_3()
+            .gap_3()
+            .rounded(px(10.))
+            .text_color(if selected {
+                t.primary
+            } else {
+                t.secondary_foreground
+            })
+            .when(selected, |d| d.bg(t.accent))
+            .hover(|d| d.bg(t.accent))
+            .child(icon(name))
+            .child(label)
+            .on_click(cx.listener(move |s, _, w, cx| s.page(p, w, cx)))
+    }
+    fn sidebar(&self, narrow: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let t = cx.theme();
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let yesterday = (chrono::Local::now().date_naive() - chrono::Days::new(1)).to_string();
+        let mut entries = v_flex()
+            .id("history")
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h_0()
+            .gap_0p5();
+        let mut section = "";
+        let rows: Vec<_> = if self.linked() {
+            self.client
+                .threads
+                .iter()
+                .map(|r| {
+                    (
+                        r.id.clone(),
+                        r.title.clone(),
+                        r.updated_at.get(..10).unwrap_or_default(),
+                        false,
+                    )
+                })
+                .collect()
+        } else {
+            self.rows
+                .iter()
+                .map(|r| (r.id.to_string(), r.title.clone(), r.date.as_str(), r.pinned))
+                .collect()
+        };
+        if rows.is_empty() {
+            entries = entries.child(
+                v_flex()
+                    .px_3()
+                    .pt_5()
+                    .gap_2()
+                    .child(muted(
+                        if self.archived {
+                            "暂无归档"
+                        } else if !self.search.read(cx).value().is_empty() {
+                            "没有匹配的对话"
+                        } else {
+                            "最近对话"
+                        },
+                        cx,
+                    ))
+                    .when(
+                        !self.archived && self.search.read(cx).value().is_empty(),
+                        |v| v.child(muted("发送第一条消息后在这里查看", cx).text_size(px(12.))),
+                    ),
+            );
+        }
+        let selection = self.id();
+        for (id, title, date, pinned) in rows {
+            let category = if self.archived {
+                "已归档"
+            } else if pinned {
+                "置顶"
+            } else if date == today {
+                "今天"
+            } else if date == yesterday {
+                "昨天"
+            } else if date.is_empty() {
+                "最近"
+            } else {
+                "更早"
+            };
+            if section != category {
+                section = category;
+                entries = entries.child(
+                    muted(category, cx)
+                        .px_3()
+                        .pt_4()
+                        .pb_1p5()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM),
+                );
+            }
+            let selected = self.page == Page::Chat && id == selection;
+            entries = entries.child(
+                h_flex()
+                    .id(SharedString::from(format!("thread-{id}")))
+                    .test_support()
+                    .h(px(38.))
+                    .flex_none()
+                    .px_3()
+                    .gap_2p5()
+                    .rounded(px(9.))
+                    .cursor_pointer()
+                    .text_color(if selected {
+                        t.primary
+                    } else {
+                        t.secondary_foreground
+                    })
+                    .hover(|d| d.bg(t.border.opacity(0.62)))
+                    .when(selected, |d| d.bg(t.accent).font_weight(FontWeight::MEDIUM))
+                    .child(
+                        icon(if pinned { "pin" } else { "message-square" })
+                            .size(px(15.))
+                            .text_color(if selected {
+                                t.primary
+                            } else {
+                                t.muted_foreground
+                            }),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .on_click(cx.listener(move |s, _, w, cx| s.choose(&id, w, cx))),
+            );
+        }
+        if self.linked() && self.client.truncated {
+            entries = entries.child(muted("更多结果请用搜索查找", cx).p_3());
+        }
+        v_flex()
+            .flex_none()
+            .h_full()
+            .w(if narrow { px(284.) } else { px(248.) })
+            .bg(t.muted)
+            .border_r_1()
+            .border_color(t.border)
+            .px_3()
+            .pb_3()
+            .text_size(px(14.))
+            .child(
+                h_flex()
+                    .h(px(55.))
+                    .flex_none()
+                    .justify_end()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        tool("collapse", "panel-left", "收起侧栏  ⌘B")
+                            .on_click(cx.listener(|s, _, w, cx| s.toggle(w, cx))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .h(px(48.))
+                    .pl_2p5()
+                    .gap_2p5()
+                    .mb_3()
+                    .child(img(self.brand.clone()).size(px(31.)))
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("CMspark"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("new")
+                    .test_support()
+                    .cursor_pointer()
+                    .mx_1()
+                    .h(px(41.))
+                    .px_3()
+                    .gap_2p5()
+                    .rounded(px(11.))
+                    .bg(t.button_primary)
+                    .text_color(t.button_primary_foreground)
+                    .hover(|d| d.bg(t.button_primary_hover))
+                    .child(icon("square-pen"))
+                    .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(HOME))
+                    .child(div().text_size(px(12.)).child("⌘ N"))
+                    .on_click(cx.listener(|s, _, w, cx| s.fresh(w, cx))),
+            )
+            .child(
+                h_flex()
+                    .mx_1()
+                    .my_2p5()
+                    .px_2()
+                    .gap_1()
+                    .bg(t.background)
+                    .border_1()
+                    .border_color(t.border)
+                    .h(px(36.))
+                    .rounded(px(10.))
+                    .child(icon("search").size(px(15.)).text_color(t.muted_foreground))
+                    .child(
+                        div().min_w_0().flex_1().child(
+                            Input::new(&self.search)
+                                .appearance(false)
+                                .cleanable(true)
+                                .small(),
+                        ),
+                    ),
+            )
+            .child(self.side_action("prompts", "panels-top-left", "常用指令", Page::Library, cx))
+            .when(self.linked(), |v| {
+                v.child(self.side_action("resources", "layers", "工作资源", Page::Resources, cx))
+            })
+            .child(div().mx_2().mt_3().h_px().bg(t.border))
+            .child(entries)
+            .child(div().mx_2().my_2().h_px().bg(t.border))
+            .child(
+                h_flex()
+                    .id("archives")
+                    .test_support()
+                    .h(px(38.))
+                    .gap_3()
+                    .px_3()
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(t.accent))
+                    .text_color(if self.archived {
+                        t.primary
+                    } else {
+                        t.secondary_foreground
+                    })
+                    .child(icon(if self.archived { "inbox" } else { "archive" }))
+                    .child(if self.archived {
+                        "返回最近对话"
+                    } else {
+                        "归档对话"
+                    })
+                    .on_click(cx.listener(|s, _, w, cx| s.archive_list(w, cx))),
+            )
+            .child(self.side_action("preferences", "settings", "设置", Page::Settings, cx))
+    }
+    fn header(&self, side: bool, narrow: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let t = cx.theme();
+        let current = self.active() && self.page == Page::Chat;
+        let dark = t.is_dark();
+        h_flex()
+            .h(px(56.))
+            .px_5()
+            .flex_none()
+            .gap_2()
+            .window_control_area(WindowControlArea::Drag)
+            .when(!side, |r| {
+                r.pl(px(86.))
+                    .child(
+                        tool("expand", "panel-left", "展开侧栏  ⌘B")
+                            .on_click(cx.listener(|s, _, w, cx| s.toggle(w, cx))),
+                    )
+                    .child(
+                        tool("plus", "square-pen", "新对话  ⌘N")
+                            .on_click(cx.listener(|s, _, w, cx| s.fresh(w, cx))),
+                    )
+            })
+            .when(self.page != Page::Chat, |r| {
+                r.child(
+                    tool("back", "arrow-left", "返回对话")
+                        .on_click(cx.listener(|s, _, w, cx| s.page(Page::Chat, w, cx))),
+                )
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(15.))
+                    .child(self.heading()),
+            )
+            .when(!narrow && !current, |r| {
+                r.child(
+                    h_flex()
+                        .gap_2()
+                        .mr_2()
+                        .child(
+                            icon(if self.linked() { "link" } else { "hard-drive" })
+                                .size(px(15.))
+                                .text_color(t.muted_foreground),
+                        )
+                        .child(muted(
+                            if self.linked() {
+                                "Companion"
+                            } else {
+                                "本机工作区"
+                            },
+                            cx,
+                        )),
+                )
+            })
+            .when(current, |r| {
+                r.child(
+                    tool("more", "ellipsis", "管理这段对话").on_click(cx.listener(
+                        |s, _, _, cx| {
+                            s.panel = if s.panel == Panel::None {
+                                Panel::More
+                            } else {
+                                Panel::None
+                            };
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
+            .child(
+                tool("theme", if dark { "sun" } else { "moon" }, "切换外观")
+                    .on_click(cx.listener(|s, _, _, cx| s.swap_theme(cx))),
+            )
+    }
+    fn manage(&self, w: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let t = cx.theme();
+        let mut bar = h_flex()
+            .mx_4()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .bg(t.muted)
+            .rounded(px(12.))
+            .justify_end()
+            .flex_none()
+            .text_size(px(14.));
+        match self.panel {
+            Panel::More => {
+                bar = bar.child(
+                    Button::new("rename")
+                        .ghost()
+                        .label("改名")
+                        .on_click(cx.listener(|s, _, w, cx| {
+                            s.panel = Panel::Rename;
+                            let text = s.heading();
+                            s.title.update(cx, |i, cx| {
+                                i.set_value(text, w, cx);
+                                i.focus(w, cx)
+                            });
+                            cx.notify()
+                        })),
+                );
+                if let Some(db) = &self.local {
+                    let pinned = self.rows.iter().any(|r| r.id == db.selected && r.pinned);
+                    bar = bar.child(
+                        Button::new("pin")
+                            .ghost()
+                            .label(if pinned { "取消置顶" } else { "置顶" })
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                if let Some(db) = &s.local
+                                    && let Err(e) = db.pin()
+                                {
+                                    s.notice = e
+                                }
+                                s.refresh(cx);
+                                s.panel = Panel::None;
+                                cx.notify()
+                            })),
+                    );
+                }
+                bar = bar
+                    .child(
+                        Button::new("archive")
+                            .ghost()
+                            .disabled(self.busy())
+                            .label(if self.archived { "恢复" } else { "归档" })
+                            .on_click(cx.listener(|s, _, w, cx| s.remove(false, w, cx))),
+                    )
+                    .when(self.local.is_some(), |b| {
+                        b.child(
+                            Button::new("delete")
+                                .ghost()
+                                .label("删除")
+                                .disabled(self.busy())
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.panel = Panel::Delete;
+                                    cx.notify()
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("copy-all")
+                            .ghost()
+                            .label(if w.viewport_size().width < px(640.) {
+                                "复制"
+                            } else {
+                                "复制全文"
+                            })
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                let text = (0..s.count())
+                                    .map(|i| {
+                                        let (user, body, _) = s.line(i);
+                                        format!(
+                                            "## {}\n\n{body}",
+                                            if user { "我" } else { "CMspark" }
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n\n");
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                s.panel = Panel::None;
+                                cx.notify()
+                            })),
+                    );
+            }
+            Panel::Rename => {
+                bar = bar
+                    .child(div().flex_1().child(Input::new(&self.title)))
+                    .child(
+                        Button::new("apply-name")
+                            .primary()
+                            .label("保存")
+                            .on_click(cx.listener(|s, _, _, cx| s.rename(cx))),
+                    );
+            }
+            Panel::Delete => {
+                bar = bar.child("永久删除这段对话？").child(
+                    Button::new("confirm")
+                        .danger()
+                        .label("删除")
+                        .on_click(cx.listener(|s, _, w, cx| s.remove(true, w, cx))),
+                );
+            }
+            _ => {}
+        }
+        bar.child(
+            tool("dismiss", "x", "关闭").on_click(cx.listener(|s, _, _, cx| {
+                s.panel = Panel::None;
+                cx.notify()
+            })),
+        )
+    }
+
+    fn starter(&self, i: usize, detail: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let t = cx.theme();
+        let (name, title, prompt, color) = STARTERS[i];
+        h_flex()
+            .id(("prompt", i))
+            .test_support()
+            .flex_1()
+            .min_w_0()
+            .gap_2p5()
+            .p_3()
+            .rounded(px(14.))
+            .cursor_pointer()
+            .border_1()
+            .border_color(t.border)
+            .bg(t.background)
+            .hover(|d| d.bg(t.muted).border_color(t.ring))
+            .child(badge(name, color, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(title),
+                    )
+                    .when(detail, |d| {
+                        d.child(muted(prompt.trim(), cx).line_height(px(21.)))
+                    }),
+            )
+            .child(
+                icon("arrow-up-right")
+                    .size(px(15.))
+                    .text_color(t.muted_foreground),
+            )
+            .on_click(cx.listener(move |s, _, w, cx| {
+                if s.archived {
+                    s.fresh(w, cx);
+                }
+                if s.archived || s.unread_draft {
+                    return;
+                }
+                s.page(Page::Chat, w, cx);
+                s.input.update(cx, |i, cx| {
+                    i.set_cursor_position(component::input::Position::default(), w, cx);
+                    i.insert(prompt, w, cx)
+                });
+                s.draft_later(cx);
+                cx.notify();
+            }))
+    }
+    fn home(&self, narrow: bool, short: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let t = cx.theme();
+        v_flex()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .pb(if short { px(0.) } else { px(26.) })
+            .child(
+                h_flex()
+                    .gap_1()
+                    .mb_2()
+                    .justify_center()
+                    .child(icon("sparkle").size(px(14.)).text_color(t.ring).mb_6())
+                    .child(img(self.cat.clone()).size(if short { px(54.) } else { px(81.) }))
+                    .child(icon("sparkles").size(px(20.)).text_color(t.primary).mt_4()),
+            )
+            .child(
+                div()
+                    .text_size(px(if narrow { 23. } else { 30. }))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(if self.archived {
+                        "查看归档对话"
+                    } else {
+                        "今天，想先做点什么？"
+                    }),
+            )
+            .child(
+                muted(
+                    if self.archived {
+                        "从侧栏选择一段对话，恢复后可以继续聊"
+                    } else if self.linked() {
+                        "问一个问题，或者从一份工作材料开始。"
+                    } else if self.chosen.is_empty() {
+                        "先选择本机模型，写好的草稿会为你保留。"
+                    } else {
+                        "写下问题，或选一个常用任务开始。"
+                    },
+                    cx,
+                )
+                .mt_2()
+                .text_size(px(15.)),
+            )
+            .when(
+                self.chosen.is_empty() && self.local.is_some() && !self.archived && !short,
+                |v| {
+                    v.child(
+                        Button::new("connect")
+                            .primary()
+                            .rounded(px(12.))
+                            .mt_4()
+                            .label("连接本机模型")
+                            .icon(icon("plug"))
+                            .on_click(cx.listener(|s, _, w, cx| s.page(Page::Settings, w, cx))),
+                    )
+                },
+            )
+            .when(!short && !self.archived, |v| {
+                v.child(
+                    h_flex().w_full().gap_3().mt(px(38.)).children(
+                        (0..if narrow { 2 } else { 3 }).map(|i| self.starter(i, false, cx)),
+                    ),
+                )
+            })
+    }
+    fn line(&self, index: usize) -> (bool, &str, &str) {
+        if let Some(db) = &self.local {
+            if let Some(l) = db.lines.get(index) {
+                return (l.user, &l.body, &l.state);
+            }
+        } else if let Some(l) = self.client.messages.get(index) {
+            return (
+                l.role == "user",
+                &l.content,
+                if l.live { "live" } else { "" },
+            );
+        }
+        (false, "", "")
+    }
+    fn row(&self, index: usize, cx: &App) -> impl IntoElement + use<> {
+        let t = cx.theme();
+        let (user, body, state) = self.line(index);
+        let size = match self.client.conversation_font_size.as_str() {
+            "small" => 14.,
+            "large" => 18.,
+            _ => 16.,
+        };
+        let copy = Clipboard::new(("copy", index))
+            .with_size(component::Size::Small)
+            .value(body.to_owned())
+            .tooltip("复制原文")
+            .accessibility_label("复制原文");
+        let line = h_flex()
+            .id(("line", index))
+            .test_support()
+            .w_full()
+            .px_2()
+            .pt_3()
+            .gap_2()
+            .text_size(px(size))
+            .line_height(px(size * 1.72));
+        if user {
+            line.justify_end().child(copy).child(
+                div()
+                    .max_w(relative(0.84))
+                    .bg(t.accent)
+                    .rounded(px(18.))
+                    .rounded_br(px(6.))
+                    .px_4()
+                    .py_3()
+                    .child(body.to_owned()),
+            )
+        } else {
+            let fallback = self.brand.clone();
+            line.items_start()
+                .gap_3()
+                .child(img(self.cat.clone()).size(px(37.)).flex_none())
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1p5()
+                        .child(
+                            h_flex()
+                                .h(px(32.))
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(15.))
+                                        .child("CMspark"),
+                                )
+                                .when(!body.is_empty(), |r| r.child(copy)),
+                        )
+                        .when(!body.is_empty(), |v| {
+                            v.child(
+                                TextView::markdown(("answer", index), body.to_owned())
+                                    .image_source(move |_| fallback.clone().into())
+                                    .link(|_, _| None)
+                                    .selectable(true)
+                                    .scrollable(false),
+                            )
+                        })
+                        .when(!state.is_empty(), |v| {
+                            v.child(muted(
+                                if state == "live" {
+                                    "正在生成…".to_string()
+                                } else {
+                                    state.to_string()
+                                },
+                                cx,
+                            ))
+                        }),
+                )
+        }
+    }
+    fn composer(&self, narrow: bool, w: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let t = cx.theme();
+        let running = self.sending();
+        let owner = self.id();
+        let focused = self.input.focus_handle(cx).is_focused(w);
+        let text = self.input.read(cx).value();
+        let retry = self.local.as_ref().is_some_and(|db| {
+            db.lines
+                .last()
+                .is_some_and(|l| !l.state.is_empty() && l.state != "live")
+        });
+        let unavailable = self.local.is_none() && !self.linked();
+        let disabled = unavailable
+            || self.unread_draft
+            || (!running
+                && (self.busy()
+                    || text.trim().is_empty()
+                    || self.linked()
+                        && (!self.client.online || self.active() && !self.client.can_send())));
+        let name = if self.linked() {
+            "Companion".to_owned()
+        } else if self.chosen.is_empty() {
+            "选择本机模型".into()
+        } else {
+            self.chosen.clone()
+        };
+        v_flex()
+            .flex_none()
+            .w_full()
+            .gap_2()
+            .pb(if narrow { px(13.) } else { px(22.) })
+            .when(retry, |v| {
+                v.child(
+                    h_flex().justify_center().gap_2().child(
+                        Button::new("retry")
+                            .ghost()
+                            .small()
+                            .label("重试上一条")
+                            .icon(icon("rotate-cw"))
+                            .on_click(cx.listener(|s, _, w, cx| s.submit(true, w, cx))),
+                    ),
+                )
+            })
+            .child(
+                v_flex()
+                    .border_1()
+                    .border_color(if focused { t.ring } else { t.border })
+                    .rounded(px(21.))
+                    .bg(t.background)
+                    .shadow_sm()
+                    .p(px(14.))
+                    .gap_2()
+                    .child(
+                        div().id("composer").test_support().px_1().min_w_0().child(
+                            Textarea::new(&self.input)
+                                .disabled(self.unread_draft || unavailable)
+                                .appearance(false)
+                                .aria_label("消息"),
+                        ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .id("choose")
+                                    .test_support()
+                                    .cursor_pointer()
+                                    .min_w_0()
+                                    .max_w(relative(if narrow { 0.64 } else { 0.56 }))
+                                    .h(px(33.))
+                                    .px_2p5()
+                                    .gap_2()
+                                    .rounded(px(10.))
+                                    .bg(t.muted)
+                                    .hover(|d| d.bg(t.accent))
+                                    .text_color(t.secondary_foreground)
+                                    .child(
+                                        icon(if self.linked() { "link" } else { "cpu" })
+                                            .size(px(16.)),
+                                    )
+                                    .child(
+                                        div().min_w_0().truncate().text_size(px(13.)).child(name),
+                                    )
+                                    .child(icon("chevron-down").size(px(14.)))
+                                    .on_click(
+                                        cx.listener(|s, _, w, cx| s.page(Page::Settings, w, cx)),
+                                    ),
+                            )
+                            .child(
+                                tool("use-prompt", "wand-sparkles", "插入常用指令").on_click(
+                                    cx.listener(|s, _, w, cx| s.page(Page::Library, w, cx)),
+                                ),
+                            )
+                            .child(div().flex_1())
+                            .when(!narrow, |r| {
+                                r.child(
+                                    muted(
+                                        if running {
+                                            "正在生成"
+                                        } else {
+                                            "Enter 发送"
+                                        },
+                                        cx,
+                                    )
+                                    .text_size(px(12.)),
+                                )
+                            })
+                            .child(
+                                Button::new(if running { "stop" } else { "submit" })
+                                    .primary()
+                                    .rounded(px(19.))
+                                    .size(px(38.))
+                                    .icon(
+                                        icon(if running { "square" } else { "arrow-up" })
+                                            .size(px(20.)),
+                                    )
+                                    .accessibility_label(if running { "停止" } else { "发送" })
+                                    .tooltip(if running { "停止" } else { "发送" })
+                                    .disabled(disabled)
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        if s.id() != owner || running != s.sending() {
+                                            return;
+                                        }
+                                        if running {
+                                            s.stop(cx)
+                                        } else {
+                                            s.submit(false, w, cx)
+                                        }
+                                    })),
+                            ),
+                    ),
+            )
+            .when(!narrow, |v| {
+                v.child(
+                    muted(
+                        if self.linked() {
+                            "由 Companion 处理对话，Shift + Enter 换行"
+                        } else {
+                            "对话保存在这台 Mac 上，Shift + Enter 换行"
+                        },
+                        cx,
+                    )
+                    .text_size(px(12.))
+                    .text_center()
+                    .pt_1(),
+                )
+            })
+    }
+    fn chat(&self, narrow: bool, w: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.entity();
+        let short = w.viewport_size().height < px(640.);
+        v_flex()
+            .w_full()
+            .max_w(px(778.))
+            .mx_auto()
+            .px(if narrow { px(15.) } else { px(32.) })
+            .flex_1()
+            .min_h_0()
+            .when_else(
+                self.count() == 0,
+                |v| v.child(self.home(narrow, short, cx)),
+                |v| {
+                    v.child(
+                        MessageScroller::new("transcript", self.list.clone(), move |i, _, cx| {
+                            this.read(cx).row(i, cx)
+                        })
+                        .with_row_style(StyleRefinement::default().pb_4())
+                        .with_jump_button_label("回到最新")
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .mb_3(),
+                    )
+                },
+            )
+            .when_else(
+                !self.archived,
+                |v| v.child(self.composer(narrow, w, cx)),
+                |v| {
+                    v.child(
+                        h_flex().justify_center().p_5().child(
+                            Button::new("show-active")
+                                .label("返回最近对话")
+                                .on_click(cx.listener(|s, _, w, cx| s.archive_list(w, cx))),
+                        ),
+                    )
+                },
+            )
+    }
+    fn settings_view(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let t = cx.theme();
+        let field = |caption: &'static str, input: &Entity<InputState>| {
+            v_flex()
+                .gap_2()
+                .child(div().font_weight(FontWeight::MEDIUM).child(caption))
+                .child(Input::new(input).large())
+        };
+        let mut form = v_flex()
+            .gap_4()
+            .w_full()
+            .max_w(px(638.))
+            .mx_auto()
+            .px_6()
+            .py_7()
+            .text_size(px(14.))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(badge(
+                        if self.linked() { "link" } else { "cpu" },
+                        0x6756df,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(21.))
+                            .child(if self.linked() {
+                                "Companion 连接"
+                            } else {
+                                "本机模型"
+                            }),
+                    ),
+            );
+        if self.linked() {
+            form = form
+                .child(muted(
+                    if self.client.online {
+                        "已认证。模型与执行权限由 CMspark 管理。"
+                    } else {
+                        "正在验证桌面连接…"
+                    },
+                    cx,
+                ))
+                .child(
+                    Button::new("go-resources")
+                        .label("查看工作资源")
+                        .on_click(cx.listener(|s, _, w, cx| s.page(Page::Resources, w, cx))),
+                );
+        } else {
+            form = form
+                .child(muted(
+                    "支持 oMLX、Ollama 等兼容 OpenAI 接口的本机服务。仅允许回环地址。",
+                    cx,
+                ))
+                .child(field("服务地址", &self.base))
+                .child(field("API 密钥 · 可选", &self.key))
+                .child(muted("密钥只在本次运行中使用，退出后需要重新填写。", cx))
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .child(
+                            Button::new("models")
+                                .label("获取模型")
+                                .icon(icon("refresh-cw"))
+                                .disabled(self.checking)
+                                .on_click(cx.listener(|s, _, w, cx| s.settings(false, w, cx))),
+                        )
+                        .child(muted(self.connection.clone(), cx).flex_1()),
+                )
+                .child(field("模型名称", &self.model))
+                .children(self.models.iter().map(|name| {
+                    let value = name.clone();
+                    h_flex()
+                        .id(SharedString::from(format!("model-{name}")))
+                        .test_support()
+                        .gap_3()
+                        .p_3()
+                        .rounded(px(10.))
+                        .bg(t.muted)
+                        .hover(|d| d.bg(t.accent))
+                        .cursor_pointer()
+                        .child(icon("box"))
+                        .child(div().flex_1().min_w_0().child(name.clone()))
+                        .when(self.model.read(cx).value().as_ref() == name, |r| {
+                            r.child(icon("check").text_color(t.primary))
+                        })
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.model
+                                .update(cx, |m, cx| m.set_value(value.clone(), w, cx));
+                            cx.notify()
+                        }))
+                }))
+                .child(
+                    h_flex()
+                        .justify_end()
+                        .gap_3()
+                        .child(
+                            Button::new("cancel")
+                                .ghost()
+                                .label("返回")
+                                .on_click(cx.listener(|s, _, w, cx| s.page(Page::Chat, w, cx))),
+                        )
+                        .child(
+                            Button::new("save")
+                                .primary()
+                                .label("保存并返回对话")
+                                .on_click(cx.listener(|s, _, w, cx| s.settings(true, w, cx))),
+                        ),
+                );
+        }
+        form.child(div().bg(t.border).h_px().my_2())
+            .child(
+                h_flex().justify_between().child("外观").child(
+                    Button::new("switch-theme")
+                        .ghost()
+                        .label(if t.is_dark() {
+                            "切换到浅色"
+                        } else {
+                            "切换到深色"
+                        })
+                        .on_click(cx.listener(|s, _, _, cx| s.swap_theme(cx))),
+                ),
+            )
+            .child(muted(
+                "⌘ N 新对话　　 ⌘ K 搜索　　 ⌘ B 侧栏　　 ⌘ , 设置",
+                cx,
+            ))
+    }
+    fn resource_view(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let c = &self.client;
+        let t = cx.theme();
+        let mut page = v_flex()
+            .max_w(px(696.))
+            .mx_auto()
+            .w_full()
+            .p_5()
+            .gap_3()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(muted("查看当前桌面连接可用的资源", cx))
+                    .child(
+                        Button::new("reload")
+                            .label("刷新")
+                            .icon(icon("refresh-cw"))
+                            .on_click(cx.listener(|s, _, w, cx| s.page(Page::Resources, w, cx))),
+                    ),
+            );
+        if let Some(reader) = &c.reader {
+            return page
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(tool("close-reader", "arrow-left", "返回资源").on_click(
+                            cx.listener(|s, _, _, cx| {
+                                s.client.close_reader();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(reader.title.clone()),
+                        )
+                        .when(!reader.text.is_empty(), |r| {
+                            r.child(
+                                Clipboard::new("copy-doc")
+                                    .value(reader.text.clone())
+                                    .accessibility_label("复制正文"),
+                            )
+                        }),
+                )
+                .child(muted(reader.status.clone(), cx))
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .line_height(px(26.))
+                        .child(reader.text.clone()),
+                );
+        }
+        for (kind, title, icon_name, rows, status) in [
+            ("knowledge", "知识库", "book-open", &c.knowledge, ""),
+            ("skill", "技能", "wand", &c.skills, ""),
+            ("mcp", "MCP 服务", "blocks", &c.mcp, ""),
+            (
+                "browser",
+                "浏览器",
+                "globe",
+                &c.tabs,
+                c.browser_status.as_str(),
+            ),
+            (
+                "file",
+                "工作区",
+                "folder",
+                &c.files,
+                c.workspace_status.as_str(),
+            ),
+        ] {
+            page = page.child(
+                h_flex()
+                    .mt_3()
+                    .gap_3()
+                    .child(icon(icon_name).text_color(t.primary))
+                    .child(title)
+                    .child(muted(format!("{} 项", rows.len()), cx))
+                    .when(kind == "file" && c.can_go_up(), |r| {
+                        r.child(Button::new("parent").small().label("上级目录").on_click(
+                            cx.listener(|s, _, _, cx| {
+                                let out = s.client.workspace_up();
+                                s.dispatch(out);
+                                cx.notify();
+                            }),
+                        ))
+                    }),
+            );
+            if !status.is_empty() {
+                page = page.child(muted(status.to_string(), cx))
+            }
+            for row in rows {
+                let entry = v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().text_size(px(14.)).child(row.title.clone()))
+                    .when(!row.detail.is_empty(), |v| {
+                        v.child(muted(row.detail.clone(), cx))
+                    });
+                let item = h_flex()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(10.))
+                    .bg(t.muted)
+                    .when(row.directory, |r| r.child(icon("folder")))
+                    .child(entry);
+                if row.readable {
+                    let id = row.id.clone();
+                    page = page.child(
+                        item.id(SharedString::from(format!("{kind}-{id}")))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(t.accent))
+                            .child(icon("chevron-right").text_color(t.muted_foreground))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                let out = s.client.read(kind, &id);
+                                s.dispatch(out);
+                                cx.notify();
+                            })),
+                    );
+                } else {
+                    page = page.child(item);
+                }
+            }
+        }
+        page
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        if self.disconnected {
+            return v_flex()
+                .size_full()
+                .bg(t.background)
+                .text_color(t.foreground)
+                .p_8()
+                .pt_12()
+                .gap_4()
+                .child("连接已中断，请复制未发送的草稿后重新打开工作台。")
+                .child(
+                    v_flex()
+                        .id("recovery")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .gap_3()
+                        .children(self.drafts.values().enumerate().map(|(i, d)| {
+                            h_flex()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().child(d.clone()))
+                                .child(
+                                    Clipboard::new(("recover", i))
+                                        .value(d.clone())
+                                        .accessibility_label("复制草稿"),
+                                )
+                        })),
+                )
+                .child(
+                    Button::new("retire")
+                        .label("关闭")
+                        .on_click(|_, _, cx| cx.quit()),
+                );
+        }
+        let narrow = w.viewport_size().width < px(820.);
+        let side = !narrow && !self.collapsed;
+        let status = if self.notice.is_empty() {
+            self.client.status.clone()
+        } else {
+            self.notice.clone()
+        };
+        let main = v_flex()
+            .h_full()
+            .min_w_0()
+            .flex_1()
+            .child(self.header(side, narrow, cx))
+            .when(self.panel != Panel::None, |v| v.child(self.manage(w, cx)))
+            .when(self.busy() && !self.sending(), |v| {
+                v.child(
+                    h_flex()
+                        .px_5()
+                        .gap_2()
+                        .child(muted(
+                            if self.linked() {
+                                "正在处理请求"
+                            } else {
+                                "其他对话正在生成"
+                            },
+                            cx,
+                        ))
+                        .when(self.local.is_some(), |r| {
+                            r.child(
+                                Button::new("stop-other")
+                                    .small()
+                                    .label("停止生成")
+                                    .on_click(cx.listener(|s, _, _, cx| s.stop(cx))),
+                            )
+                        }),
+                )
+            })
+            .when(!status.is_empty(), |v| {
+                v.child(
+                    muted(status, cx)
+                        .mx_5()
+                        .py_2()
+                        .px_3()
+                        .bg(t.accent)
+                        .rounded(px(9.)),
+                )
+            })
+            .when_else(
+                self.page == Page::Chat,
+                |v| v.child(self.chat(narrow, w, cx)),
+                |v| {
+                    v.child(
+                        div()
+                            .id(if self.client.reader.is_some() {
+                                "reader"
+                            } else {
+                                match self.page {
+                                    Page::Resources => "resources-scroll",
+                                    Page::Library => "library-scroll",
+                                    _ => "settings-scroll",
+                                }
+                            })
+                            .overflow_y_scroll()
+                            .flex_1()
+                            .min_h_0()
+                            .when(self.page == Page::Settings, |d| {
+                                d.child(self.settings_view(cx))
+                            })
+                            .when(self.page == Page::Library, |d| {
+                                d.child(
+                                    v_flex()
+                                        .max_w(px(640.))
+                                        .mx_auto()
+                                        .p_5()
+                                        .gap_3()
+                                        .child(muted("选择一条指令，插入到草稿开头。", cx))
+                                        .children(
+                                            (0..STARTERS.len()).map(|i| self.starter(i, true, cx)),
+                                        ),
+                                )
+                            })
+                            .when(self.page == Page::Resources, |d| {
+                                d.child(self.resource_view(cx))
+                            }),
+                    )
+                },
+            );
+        h_flex()
+            .relative()
+            .size_full()
+            .bg(t.background)
+            .text_color(t.foreground)
+            .on_action(cx.listener(|s, _: &NewChat, w, cx| s.fresh(w, cx)))
+            .on_action(cx.listener(|s, _: &FindChat, w, cx| s.find(w, cx)))
+            .on_action(cx.listener(|s, _: &Preferences, w, cx| s.page(Page::Settings, w, cx)))
+            .on_action(cx.listener(|s, _: &ToggleSidebar, w, cx| s.toggle(w, cx)))
+            .when(side, |r| r.child(self.sidebar(false, cx)))
+            .child(main)
+            .when(self.drawer && !side, |r| {
+                r.child(
+                    div()
+                        .id("shade")
+                        .absolute()
+                        .inset_0()
+                        .bg(black().opacity(0.25))
+                        .occlude()
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.drawer = false;
+                            cx.notify()
+                        })),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .h_full()
+                        .occlude()
+                        .child(self.sidebar(true, cx)),
+                )
+            })
+    }
+}

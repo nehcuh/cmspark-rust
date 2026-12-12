@@ -1,649 +1,885 @@
-//! Offline GPUI Kit acceptance fixture for #1086 and #1087. No Companion or network client.
+//! CMspark Native. The authenticated host and the standalone notebook never share storage.
+pub mod bridge;
+pub mod companion;
+pub mod inference;
+mod store;
+#[cfg(test)]
+mod tests;
+mod ui;
+
 use gpui_kit::{
     component::{
-        self, ActiveTheme, Disableable, Icon, IconName, Sizable, Theme, ThemeMode,
-        button::{Button, ButtonVariants},
-        clipboard::Clipboard,
-        h_flex,
-        input::{InputEvent, Textarea, TextareaState},
-        message_scroller::{MessageScroller, MessageScrollerState},
-        text::TextView,
-        v_flex,
+        self, ActiveTheme, Theme, ThemeMode,
+        input::{InputEvent, InputState, TextareaState},
+        message_scroller::MessageScrollerState,
     },
     *,
 };
-use std::{sync::Arc, time::Duration};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    sync::{Arc, mpsc},
+    time::Duration,
+};
+use store::Store;
+use zeroize::Zeroizing;
 
-const HISTORY: usize = 10_000;
-const TICK: Duration = Duration::from_millis(85);
-const REPLY: &[&str] = &[
-    "收到。",
-    "这是",
-    "一段",
-    "**离线",
-    "模拟回复**，",
-    "没有",
-    "调用模型。",
-    "\n\n",
-    "你可以",
-    "滚动",
-    "查看",
-    "历史消息，",
-    "或者",
-    "按下",
-    " `停止` ",
-    "中断",
-    "输出。",
-    "回到",
-    "列表底部",
-    "后，",
-    "新内容",
-    "会继续",
-    "跟随显示。",
-];
+type Result<T> = std::result::Result<T, String>;
+const DEFAULT_BASE: &str = "http://127.0.0.1:8000/v1";
+const HOME: &str = "新对话";
 
-enum Message {
-    User(SharedString),
-    Assistant(SharedString),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Chat,
+    Library,
+    Settings,
+    Resources,
 }
-
-struct Preview {
-    brand: Arc<RenderImage>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    None,
+    More,
+    Rename,
+    Delete,
+}
+enum Event {
+    Models(String, Zeroizing<String>, Result<Vec<String>>),
+    Chunk(u64, String),
+    Done(u64, Result<()>),
+    Frame(Value),
+    Disconnected,
+}
+type Transport = (mpsc::Sender<Value>, mpsc::Receiver<Value>);
+struct Workspace {
+    local: Option<Store>,
+    client: companion::Companion,
+    socket: Option<mpsc::Sender<Value>>,
+    tx: async_channel::Sender<Event>,
+    drafts: HashMap<String, String>,
+    rows: Vec<store::Thread>,
+    archived: bool,
+    page: Page,
+    panel: Panel,
+    collapsed: bool,
+    drawer: bool,
+    search: Entity<InputState>,
+    title: Entity<InputState>,
+    base: Entity<InputState>,
+    key: Entity<InputState>,
+    model: Entity<InputState>,
+    endpoint: String,
+    secret: Zeroizing<String>,
+    chosen: String,
+    models: Vec<String>,
+    checking: bool,
+    connection: String,
     input: Entity<TextareaState>,
-    scroller: Entity<MessageScrollerState>,
-    messages: Vec<Message>,
-    stream: Option<Task<()>>,
-    _subscription: Subscription,
+    list: Entity<MessageScrollerState>,
+    brand: Arc<RenderImage>,
+    cat: Arc<RenderImage>,
+    notice: String,
+    _subs: Vec<Subscription>,
+    _pump: Task<()>,
+    unread_draft: bool,
+    disconnected: bool,
+    debounce: Option<Task<()>>,
+    save: Option<Task<()>>,
+}
+enum Mode {
+    Local(Store),
+    Linked(Transport),
+    Error(String),
 }
 
-impl Preview {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+impl Workspace {
+    fn new(mode: Mode, w: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (local, socket, err) = match mode {
+            Mode::Local(s) => (Some(s), None, String::new()),
+            Mode::Linked(t) => (None, Some(t), String::new()),
+            Mode::Error(err) => (None, None, err),
+        };
+        let pref = |k| local.as_ref().and_then(|s| s.get(k).ok().flatten());
+        let endpoint = pref("base").unwrap_or_else(|| DEFAULT_BASE.into());
+        let chosen = pref("model").unwrap_or_default();
         let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(2, 5)
+            TextareaState::new(w, cx)
+                .auto_grow(2, 7)
                 .submit_on_enter(true)
-                .placeholder("继续讨论这场评审…")
+                .placeholder("输入问题，或粘贴一段材料…")
         });
-        let subscription =
-            cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
-                InputEvent::PressEnter {
-                    shift: false,
-                    secondary: false,
-                } => this.send(window, cx),
-                InputEvent::Change | InputEvent::Focus | InputEvent::Blur => cx.notify(),
-                _ => {}
+        let search = cx.new(|cx| {
+            InputState::new(w, cx).placeholder(if local.is_some() {
+                "搜索标题或内容"
+            } else {
+                "搜索对话标题"
+            })
+        });
+        let title = cx.new(|cx| InputState::new(w, cx).placeholder("对话标题"));
+        let base = cx.new(|cx| InputState::new(w, cx).default_value(endpoint.clone()));
+        let key = cx.new(|cx| {
+            InputState::new(w, cx)
+                .masked(true)
+                .placeholder("服务需要认证时填写")
+        });
+        let model = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder("输入模型名称，或从下方选择")
+                .default_value(chosen.clone())
+        });
+        let subs = vec![
+            cx.subscribe_in(&input, w, |s, _, e, w, cx| {
+                match e {
+                    InputEvent::PressEnter {
+                        shift: false,
+                        secondary: false,
+                    } if s.page == Page::Chat && s.panel == Panel::None => s.submit(false, w, cx),
+                    InputEvent::Change => s.draft_later(cx),
+                    _ => {}
+                }
+                cx.notify()
+            }),
+            cx.subscribe_in(&search, w, |s, _, e, _, cx| {
+                if matches!(e, InputEvent::Change) {
+                    s.debounce = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(160))
+                            .await;
+                        let _ = this.update(cx, |s, cx| {
+                            s.refresh(cx);
+                            cx.notify()
+                        });
+                    }));
+                }
+            }),
+            cx.subscribe_in(&base, w, |s, _, e, w, cx| {
+                if matches!(e, InputEvent::Change) {
+                    s.key.update(cx, |k, cx| k.set_value("", w, cx));
+                    s.model.update(cx, |m, cx| m.set_value("", w, cx));
+                    s.models.clear();
+                    s.connection.clear();
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&title, w, |s, _, e, _, cx| {
+                if matches!(e, InputEvent::PressEnter { .. }) {
+                    s.rename(cx)
+                }
+            }),
+            cx.on_release(|s, cx| {
+                let _ = s.stash(cx);
+            }),
+            cx.on_app_quit(|s, cx| {
+                let _ = s.stash(cx);
+                if let Some(db) = &mut s.local {
+                    let _ = db.stop();
+                }
+                async {}
+            }),
+        ];
+        let (tx, rx) = async_channel::bounded(256);
+        let socket = socket.map(|(send, recv)| {
+            let output = tx.clone();
+            std::thread::spawn(move || {
+                while let Ok(frame) = recv.recv() {
+                    if output.send_blocking(Event::Frame(frame)).is_err() {
+                        return;
+                    }
+                }
+                let _ = output.send_blocking(Event::Disconnected);
             });
-        input.update(cx, |input, cx| input.focus(window, cx));
-        let messages = (0..HISTORY).map(|index| match index % 6 {
-            0 => Message::User("这次评审对工作台配色有什么结论？".into()),
-            1 => Message::Assistant("保留白色阅读面，**靛蓝**只强调主要操作。深色模式下，正文和辅助文字都要看得清。".into()),
-            2 => Message::User("把今天的讨论整理成行动清单，按团队分一下。".into()),
-            3 => Message::Assistant("周三复盘前，各组需完成以下工作。\n\n- **设计组**　标注宽窄两版输入区的差异。\n- **开发组**　记录长对话滚动时的帧间隔。".into()),
-            4 => Message::User("用户往上翻的时候，新回复会把页面拉回底部吗？".into()),
-            _ => Message::Assistant("不会。向上滚动后，阅读位置会保持不变。点击 **最新**，就能继续跟随回复。".into()),
-        }).collect();
-        Self {
-            input,
-            brand: Image::from_bytes(
-                ImageFormat::Png,
-                include_bytes!("../../../companion/assets/cmspark.png").to_vec(),
-            )
-            .to_image_data(cx.svg_renderer())
-            .expect("无法解码 CMspark 品牌图标"),
-            scroller: cx
-                .new(|cx| MessageScrollerState::new(HISTORY, cx).with_uniform_item_height(px(96.))),
-            messages,
-            stream: None,
-            _subscription: subscription,
-        }
-    }
-
-    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let value = self.input.read(cx).value();
-        if self.stream.is_some() || value.trim().is_empty() {
-            return;
-        }
-        self.input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-            input.focus(window, cx);
+            send
         });
-        self.messages.push(Message::User(value));
-        self.messages.push(Message::Assistant(REPLY[0].into()));
-        self.scroller.update(cx, |list, cx| {
-            list.append(2, cx);
-            list.scroll_to_end(cx);
-        });
-        // Owning the task here cancels the timer on Stop or window close.
-        self.stream = Some(cx.spawn(async move |this, cx| {
-            let mut reply = String::from(REPLY[0]);
-            for chunk in &REPLY[1..] {
-                cx.background_executor().timer(TICK).await;
-                reply.push_str(chunk);
+        let pump = cx.spawn_in(w, async move |this, cx| {
+            while let Ok(event) = rx.recv().await {
+                let mut batch = vec![event];
+                while batch.len() < 128
+                    && let Ok(next) = rx.try_recv()
+                {
+                    batch.push(next);
+                }
                 if this
-                    .update(cx, |this, cx| this.replace_tail(&reply, cx))
+                    .update_in(cx, |s, w, cx| {
+                        for e in batch {
+                            s.receive(e, w, cx);
+                        }
+                        s.sync_list(false, cx);
+                        cx.notify();
+                    })
                     .is_err()
                 {
-                    return;
+                    break;
                 }
             }
-            _ = this.update(cx, |this, cx| {
-                this.stream = None;
-                cx.notify();
-            });
-        }));
-        cx.notify();
-    }
-
-    fn replace_tail(&mut self, text: &str, cx: &mut Context<Self>) {
-        let end = self.messages.len();
-        self.messages[end - 1] = Message::Assistant(text.to_owned().into());
-        self.scroller.update(cx, |list, cx| {
-            list.remeasure_items(end - 1..end, cx);
         });
+        let brand = Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../../companion/assets/cmspark.png").to_vec(),
+        )
+        .to_image_data(cx.svg_renderer())
+        .expect("品牌图标");
+        let cat = ui::mascot(cx);
+        let rows = local.as_ref().map(|s| s.list("", false)).transpose();
+        let notice = match &rows {
+            Err(e) => e.to_owned(),
+            _ => err,
+        };
+        let mut app = Self {
+            local,
+            socket,
+            tx,
+            client: Default::default(),
+            drafts: HashMap::new(),
+            rows: rows.unwrap_or_default().unwrap_or_default(),
+            page: if flag("--settings") {
+                Page::Settings
+            } else if flag("--library") {
+                Page::Library
+            } else {
+                Page::Chat
+            },
+            panel: Panel::None,
+            archived: false,
+            collapsed: false,
+            drawer: false,
+            search,
+            title,
+            base,
+            key,
+            model,
+            endpoint,
+            chosen,
+            secret: Default::default(),
+            models: vec![],
+            checking: false,
+            connection: String::new(),
+            input,
+            list: cx.new(|cx| MessageScrollerState::new(0, cx).with_uniform_item_height(px(116.))),
+            brand,
+            cat,
+            notice,
+            _subs: subs,
+            _pump: pump,
+            unread_draft: false,
+            disconnected: false,
+            debounce: None,
+            save: None,
+        };
+        app.load_draft(w, cx);
+        app.sync_list(true, cx);
+        app
+    }
+    fn linked(&self) -> bool {
+        self.socket.is_some()
+    }
+    fn id(&self) -> String {
+        if let Some(db) = &self.local {
+            return db.selected.to_string();
+        }
+        self.client.selected.clone().unwrap_or_default()
+    }
+    fn active(&self) -> bool {
+        self.local
+            .as_ref()
+            .map_or_else(|| self.client.selected.is_some(), |db| db.selected != 0)
+    }
+    fn sending(&self) -> bool {
+        self.local
+            .as_ref()
+            .map_or_else(|| self.client.is_sending(), Store::sending)
+    }
+    fn busy(&self) -> bool {
+        self.local
+            .as_ref()
+            .map_or_else(|| self.client.is_busy(), Store::busy)
+    }
+    fn count(&self) -> usize {
+        self.local
+            .as_ref()
+            .map_or_else(|| self.client.messages.len(), |s| s.lines.len())
+    }
+    fn sync_list(&self, reset: bool, cx: &mut Context<Self>) {
+        let count = self.count();
+        self.list.update(cx, |l, cx| {
+            let old = l.item_count();
+            if reset || old > count {
+                l.reset(count, cx);
+                l.scroll_to_end(cx);
+            } else if count > old {
+                l.append(count - old, cx);
+            } else if count > 0 {
+                l.remeasure_items(count - 1..count, cx);
+            }
+        });
+    }
+    fn draft_later(&mut self, cx: &mut Context<Self>) {
+        if self.local.is_some() {
+            self.save = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(320))
+                    .await;
+                let _ = this.update(cx, |s, cx| {
+                    if let Err(e) = s.stash(cx) {
+                        s.notice = e;
+                        cx.notify()
+                    }
+                });
+            }));
+        }
+    }
+    fn stash(&mut self, cx: &App) -> Result<()> {
+        let text = self.input.read(cx).value();
+        if let Some(db) = &self.local {
+            if !self.unread_draft {
+                db.save_draft(&text)?;
+            }
+        } else if self.linked() {
+            self.drafts.insert(self.id(), text.to_string());
+        }
+        Ok(())
+    }
+    fn set_input(&mut self, text: String, w: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |i, cx| {
+            i.set_value(text, w, cx);
+            if self.page == Page::Chat {
+                i.focus(w, cx);
+            }
+        });
+    }
+    fn load_draft(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.save = None;
+        self.unread_draft = false;
+        let value = if let Some(db) = &self.local {
+            db.draft().unwrap_or_else(|e| {
+                self.unread_draft = true;
+                self.notice = e;
+                String::new()
+            })
+        } else {
+            self.drafts.get(&self.id()).cloned().unwrap_or_default()
+        };
+        self.set_input(value, w, cx);
+    }
+    fn dispatch(&mut self, frames: Vec<Value>) {
+        if let Some(socket) = &self.socket {
+            for f in frames {
+                if socket.send(f).is_err() {
+                    self.notice = "连接已关闭，请从菜单栏重新打开".into();
+                    break;
+                }
+            }
+        }
+    }
+    fn offline(&mut self, cx: &mut Context<Self>) {
+        if self.disconnected {
+            return;
+        }
+        if !self.client.online {
+            cx.quit();
+            return;
+        }
+        let _ = self.stash(cx);
+        self.drafts.retain(|_, d| !d.trim().is_empty());
+        self.client.disconnected();
+        if self.drafts.is_empty() {
+            cx.quit();
+            return;
+        }
+        self.disconnected = true;
         cx.notify();
     }
-
-    fn stop(&mut self, cx: &mut Context<Self>) {
-        if self.stream.take().is_some()
-            && let Some(Message::Assistant(text)) = self.messages.last()
-        {
-            self.replace_tail(&format!("{text}\n\n*已停止生成*"), cx);
-        }
-    }
-
-    fn row(&self, index: usize, cx: &App) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let row = h_flex()
-            .id(("message", index))
-            .test_support()
-            .w_full()
-            .px_3()
-            .py_1()
-            .text_size(px(16.))
-            .line_height(px(27.));
-        match &self.messages[index] {
-            // Only the fixed offline replies are trusted Markdown.
-            Message::User(text) => row.justify_end().child(
-                div()
-                    .max_w(relative(0.87))
-                    .rounded(px(18.))
-                    .rounded_br_md()
-                    .bg(theme.accent)
-                    .px_4()
-                    .py_2p5()
-                    .child(text.clone()),
-            ),
-            Message::Assistant(text) => row
-                .items_start()
-                .gap_3()
-                .child(
-                    div()
-                        .size_8()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(theme.muted)
-                        .text_color(theme.primary)
-                        .rounded_full()
-                        .child(Icon::new(IconName::Bot).size_5()),
-                )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_sm()
-                                        .child("CMspark"),
-                                )
-                                .child(
-                                    Clipboard::new(("copy", index))
-                                        .with_size(component::Size::Medium)
-                                        .value(text.clone())
-                                        .tooltip("复制回复")
-                                        .accessibility_label("复制回复"),
-                                ),
-                        )
-                        .child(
-                            TextView::markdown(("reply", index), text.clone())
-                                .scrollable(false)
-                                .selectable(true),
-                        ),
-                ),
-        }
-    }
-
-    fn header(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let dark = theme.is_dark();
-        h_flex()
-            .flex_none()
-            .px_5()
-            .py_3()
-            .gap_3()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(img(self.brand.clone()).size_10().flex_none())
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_size(px(18.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("工作台设计评审"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("离线预览  ·  {} 条消息", self.messages.len())),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .p_0p5()
-                    .rounded_full()
-                    .bg(theme.muted)
-                    .child(
-                        Button::new("first")
-                            .ghost()
-                            .rounded(px(18.))
-                            .icon(IconName::ArrowUp)
-                            .label("最早")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.scroller
-                                    .update(cx, |list, cx| list.scroll_to_item(0, cx));
-                            })),
-                    )
-                    .child(div().w_px().h_4().bg(theme.border))
-                    .child(
-                        Button::new("last")
-                            .ghost()
-                            .rounded(px(18.))
-                            .icon(IconName::ArrowDown)
-                            .label("最新")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.scroller.update(cx, |list, cx| list.scroll_to_end(cx));
-                            })),
-                    ),
-            )
-            .child(
-                Button::new("theme")
-                    .ghost()
-                    .rounded(px(16.))
-                    .icon(if dark { IconName::Sun } else { IconName::Moon })
-                    .accessibility_label("切换外观")
-                    .tooltip(if dark { "切换浅色" } else { "切换深色" })
-                    .on_click(move |_, _, cx| apply_theme(!dark, cx)),
-            )
-    }
-
-    fn composer(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let streaming = self.stream.is_some();
-        let focused = self.input.focus_handle(cx).is_focused(window);
-        let button = Button::new("submit")
-            .primary()
-            .rounded(px(18.))
-            .h_9()
-            .px_4()
-            .label(if streaming { "停止" } else { "发送" })
-            .icon(if streaming {
-                IconName::Square
-            } else {
-                IconName::ArrowUp
-            })
-            .disabled(!streaming && self.input.read(cx).value().trim().is_empty())
-            .on_click(cx.listener(|this, _, window, cx| {
-                if this.stream.is_some() {
-                    this.stop(cx);
-                } else {
-                    this.send(window, cx);
+    fn receive(&mut self, e: Event, w: &mut Window, cx: &mut Context<Self>) {
+        match e {
+            Event::Chunk(ticket, data) => {
+                if let Some(db) = &mut self.local {
+                    db.delta(ticket, &data);
                 }
-            }));
-        v_flex()
-            .flex_none()
-            .px_5()
-            .py_3()
-            .gap_2()
-            .child(
-                v_flex()
-                    .border_1()
-                    .border_color(if focused { theme.ring } else { theme.border })
-                    .rounded(px(20.))
-                    .bg(theme.muted)
-                    .p_3()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("composer")
-                            .test_support()
-                            .w_full()
-                            .min_w_0()
-                            .child(
-                                Textarea::new(&self.input)
-                                    .appearance(false)
-                                    .aria_label("离线消息"),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .pl_2()
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                if streaming {
-                                    "正在生成，可继续起草"
-                                } else {
-                                    "Enter 发送　Shift + Enter 换行"
-                                },
-                            ))
-                            .child(button),
-                    ),
-            )
-            .child(
-                div()
-                    .text_center()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("本地模拟回复，关闭窗口后清空本轮消息"),
-            )
+            }
+            Event::Done(ticket, result) => {
+                if let Some(db) = &mut self.local
+                    && let Err(e) = db.finish(ticket, result)
+                {
+                    self.notice = e;
+                }
+            }
+            Event::Models(base, key, result) => {
+                self.checking = false;
+                if base != self.base.read(cx).value().as_ref()
+                    || key.as_str() != self.key.read(cx).value().as_ref()
+                {
+                    self.connection = "连接信息已更改，请重新获取".into();
+                    return;
+                }
+                match result {
+                    Ok(models) => {
+                        self.connection = format!("已连接，找到 {} 个模型", models.len());
+                        if !models.is_empty() && self.model.read(cx).value().trim().is_empty() {
+                            self.model
+                                .update(cx, |i, cx| i.set_value(models[0].clone(), w, cx));
+                        }
+                        self.models = models;
+                    }
+                    Err(e) => {
+                        self.models.clear();
+                        self.connection = e;
+                    }
+                }
+            }
+            Event::Frame(f) => {
+                if f["type"] == "desktop.window" {
+                    let compact = f["view"] == "compact";
+                    self.collapsed = compact;
+                    self.drawer = false;
+                    self.page(Page::Chat, w, cx);
+                    let screen = w
+                        .display(cx)
+                        .map(|d| d.bounds().size)
+                        .unwrap_or_else(|| size(px(1110.), px(760.)));
+                    w.resize(if compact {
+                        size(px(520.), px(620.))
+                    } else {
+                        size(
+                            px(1110.).min(screen.width * 0.95),
+                            px(760.).min(screen.height * 0.88),
+                        )
+                    });
+                    w.activate_window();
+                    cx.activate(true);
+                    return;
+                }
+                if f["type"] == "desktop.offline" {
+                    self.offline(cx);
+                    return;
+                }
+                let closed = f["type"] == "desktop.close";
+                let previous = self.id();
+                let out = self.client.receive(f);
+                self.dispatch(out);
+                if closed {
+                    cx.quit();
+                    return;
+                }
+                let next = self.id();
+                if next != previous {
+                    // The first draft follows the newly allocated server id until its persisted event.
+                    if previous.is_empty() && !next.is_empty() {
+                        self.drafts.remove("");
+                    } else {
+                        self.drafts
+                            .insert(previous, self.input.read(cx).value().to_string());
+                        self.load_draft(w, cx);
+                    }
+                    self.sync_list(true, cx);
+                }
+                if let Some((id, body)) = self.client.take_persisted() {
+                    if id == next && self.input.read(cx).value().as_ref() == body {
+                        self.set_input(String::new(), w, cx);
+                    }
+                    if self.drafts.get(&id) == Some(&body) {
+                        self.drafts.remove(&id);
+                    }
+                }
+                self.archived = self.client.showing_archive;
+            }
+            Event::Disconnected => self.offline(cx),
+        }
     }
-}
-
-impl Render for Preview {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let this = cx.entity();
-        let transcript =
-            MessageScroller::new("transcript", self.scroller.clone(), move |index, _, cx| {
-                this.read(cx).row(index, cx)
-            })
-            .with_row_style(StyleRefinement::default().pb_4())
-            .with_jump_button_label("回到最新")
-            .flex_1()
-            .min_h_0()
-            .w_full();
-        v_flex()
-            .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(self.header(cx))
-            .child(
-                v_flex()
-                    .mx_auto()
-                    .w_full()
-                    .max_w(px(780.))
-                    .flex_1()
-                    .min_h_0()
-                    .child(transcript)
-                    .child(self.composer(window, cx)),
-            )
-    }
-}
-
-fn apply_theme(dark: bool, cx: &mut App) {
-    Theme::change(
-        if dark {
-            ThemeMode::Dark
+    fn refresh(&mut self, cx: &App) {
+        let q = self.search.read(cx).value();
+        if let Some(db) = &self.local {
+            match db.list(&q, self.archived) {
+                Ok(rows) => self.rows = rows,
+                Err(e) => self.notice = e,
+            }
         } else {
-            ThemeMode::Light
-        },
-        None,
-        cx,
-    );
-    Theme::update(cx, |theme| {
-        let tone = |light, night| Hsla::from(rgb(if dark { night } else { light }));
-        theme.background = tone(0xffffff, 0x131622);
-        theme.foreground = tone(0x202238, 0xf2f3fc);
-        theme.muted = tone(0xf7f7fd, 0x1c2030);
-        theme.muted_foreground = tone(0x60647d, 0xb6bdd7);
-        theme.secondary_foreground = tone(0x4b506d, 0xc9ceea);
-        theme.border = tone(0xe0e2ee, 0x39405b);
-        theme.accent = tone(0xeeedff, 0x303358);
-        theme.primary = tone(0x5146d6, 0xbcb6ff);
-        theme.ring = theme.primary;
-        theme.button_primary = theme.primary;
-        theme.button_primary_foreground = tone(0xffffff, 0x201862);
-        theme.button_primary_hover = tone(0x453abe, 0xd1cdff);
-        theme.button_primary_active = tone(0x362d9d, 0xaaa2ff);
-    });
+            let out = if self.archived {
+                self.client.archived(&q)
+            } else {
+                self.client.search(&q)
+            };
+            self.dispatch(out);
+        }
+    }
+    fn choose(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
+        if self.disconnected || self.local.is_none() && !self.linked() {
+            return;
+        }
+        self.notice.clear();
+        if let Err(e) = self.stash(cx) {
+            self.notice = e;
+            return;
+        }
+        if let Some(db) = &mut self.local {
+            if let Err(e) = db.select(id.parse().unwrap_or_default()) {
+                self.notice = e;
+                return;
+            }
+        } else if id.is_empty() {
+            self.client.deselect();
+        } else {
+            let out = self.client.open(id);
+            self.dispatch(out);
+        }
+        self.panel = Panel::None;
+        self.page = Page::Chat;
+        self.drawer = false;
+        self.load_draft(w, cx);
+        self.sync_list(true, cx);
+        cx.notify();
+    }
+    fn fresh(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.choose("", w, cx);
+        if self.active() || !self.notice.is_empty() {
+            return;
+        }
+        if self.archived || !self.search.read(cx).value().is_empty() {
+            self.archived = false;
+            self.search.update(cx, |s, cx| s.set_value("", w, cx));
+            self.refresh(cx);
+        }
+    }
+    fn archive_list(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.choose("", w, cx);
+        if self.active() || !self.notice.is_empty() {
+            return;
+        }
+        self.archived = !self.archived;
+        self.search.update(cx, |s, cx| s.set_value("", w, cx));
+        self.refresh(cx);
+        self.drawer = self.collapsed || w.viewport_size().width < px(820.);
+        cx.notify()
+    }
+    fn page(&mut self, p: Page, w: &mut Window, cx: &mut Context<Self>) {
+        if self.disconnected || self.local.is_none() && !self.linked() {
+            return;
+        }
+        if self.page == Page::Resources {
+            self.client.close_reader();
+        }
+        self.page = p;
+        self.panel = Panel::None;
+        self.drawer = false;
+        self.notice.clear();
+        if p == Page::Chat {
+            self.input.update(cx, |i, cx| i.focus(w, cx));
+        }
+        if p == Page::Resources {
+            let mut out = self.client.refresh();
+            out.extend(self.client.browser());
+            out.extend(self.client.workspace());
+            self.dispatch(out);
+        }
+        cx.notify()
+    }
+    fn settings(&mut self, save: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(db) = &self.local else { return };
+        let base = self.base.read(cx).value().trim().to_string();
+        if self.base.read(cx).value().as_ref() != base {
+            self.base
+                .update(cx, |s, cx| s.set_value(base.clone(), w, cx));
+        }
+        if let Err(e) = inference::validate_base(&base) {
+            self.connection = e;
+            cx.notify();
+            return;
+        }
+        let key = Zeroizing::new(self.key.read(cx).value().to_string());
+        if save {
+            let name = self.model.read(cx).value().trim().to_string();
+            if name.is_empty() {
+                self.connection = "请先选择模型或填写模型名称".into();
+                cx.notify();
+                return;
+            }
+            if let Err(e) = db.set_connection(&base, &name) {
+                self.notice = e;
+                return;
+            }
+            self.chosen = name;
+            self.endpoint = base;
+            self.secret = key;
+            self.page(Page::Chat, w, cx);
+        } else if !self.checking {
+            self.checking = true;
+            self.connection = "正在读取模型列表…".into();
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let result = inference::models_with_key(&base, &key);
+                let _ = tx.send_blocking(Event::Models(base, key, result));
+            });
+            cx.notify();
+        }
+    }
+    fn submit(&mut self, retry: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.unread_draft
+            || self.disconnected
+            || self.busy()
+            || self.archived
+            || self.local.is_none() && !self.linked()
+        {
+            return;
+        }
+        self.notice.clear();
+        let value = self.input.read(cx).value();
+        if value.trim().is_empty() && !retry {
+            return;
+        }
+        if self.linked() {
+            let frames = if !self.active() {
+                self.client.create_and_send(&value)
+            } else {
+                self.client.send(&value)
+            };
+            self.dispatch(frames);
+        } else if self.chosen.is_empty() {
+            self.page(Page::Settings, w, cx);
+            self.connection = "先选一个本机模型，你的草稿已保留".into();
+        } else if let Some(db) = &mut self.local {
+            let body = if retry {
+                db.lines
+                    .iter()
+                    .rev()
+                    .nth(1)
+                    .map(|l| l.body.clone())
+                    .unwrap_or_default()
+            } else {
+                value.to_string()
+            };
+            let req = match db.begin(&body, retry) {
+                Ok(req) => req,
+                Err(e) => {
+                    self.notice = e;
+                    cx.notify();
+                    return;
+                }
+            };
+            let ticket = req.ticket;
+            let tx = self.tx.clone();
+            let (base, key, model) = (
+                self.endpoint.clone(),
+                self.secret.clone(),
+                self.chosen.clone(),
+            );
+            std::thread::spawn(move || {
+                let result = inference::stream_with_key(
+                    &base,
+                    &key,
+                    &model,
+                    req.messages,
+                    req.cancel,
+                    |chunk| {
+                        let _ = tx.send_blocking(Event::Chunk(ticket, chunk));
+                    },
+                );
+                let _ = tx.send_blocking(Event::Done(ticket, result));
+            });
+            if !retry {
+                self.set_input(String::new(), w, cx);
+            }
+            self.sync_list(false, cx);
+            self.list.update(cx, |l, cx| l.scroll_to_end(cx));
+            self.search.update(cx, |s, cx| s.set_value("", w, cx));
+            self.refresh(cx);
+        }
+        cx.notify();
+    }
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        if let Some(db) = &mut self.local {
+            if let Err(e) = db.stop() {
+                self.notice = e
+            }
+        } else {
+            let out = self.client.stop();
+            self.dispatch(out);
+        }
+        self.sync_list(false, cx);
+        cx.notify();
+    }
+    fn rename(&mut self, cx: &mut Context<Self>) {
+        let title = self.title.read(cx).value();
+        if let Some(db) = &self.local {
+            if let Err(e) = db.rename(&title) {
+                self.notice = e;
+                cx.notify();
+                return;
+            }
+            self.refresh(cx);
+        } else {
+            let out = self.client.rename(&title);
+            self.dispatch(out);
+        }
+        self.panel = Panel::None;
+        cx.notify();
+    }
+    fn remove(&mut self, delete: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if let Err(e) = self.stash(cx) {
+            self.notice = e;
+            return;
+        }
+        self.panel = Panel::None;
+        if let Some(db) = &mut self.local {
+            if let Err(e) = if delete {
+                db.delete()
+            } else {
+                db.archive(!self.archived)
+            } {
+                self.notice = e;
+                cx.notify();
+                return;
+            }
+            self.load_draft(w, cx);
+            self.refresh(cx);
+            self.sync_list(true, cx);
+        } else if !delete {
+            let out = if self.archived {
+                self.client.restore()
+            } else {
+                self.client.archive()
+            };
+            self.dispatch(out);
+        }
+        cx.notify()
+    }
+}
+fn flag(name: &str) -> bool {
+    cfg!(feature = "snapshot") && std::env::args().any(|arg| arg == name)
 }
 
+fn setup() -> Mode {
+    #[cfg(feature = "snapshot")]
+    if cfg!(feature = "snapshot") {
+        let mut db = Store::memory();
+        if !flag("--empty") {
+            db.set("model", "Qwen · 本机").unwrap();
+            for (q, a) in [
+                (
+                    "把评审记录整理成行动清单",
+                    "**周五前要完成的三件事**\n\n- 设计组补齐窄屏稿，周三评审。\n- 开发组验证登录后的首屏加载时间。\n- 产品组整理反馈，周五一起复盘。",
+                ),
+                ("整理产品发布会的开场白", "开场白"),
+                ("提取访谈里的用户痛点", "用户反馈"),
+                ("对比两份供应商报价", "报价对比"),
+                ("十二月的工作安排", "计划"),
+            ] {
+                let req = db.begin(q, false).unwrap();
+                db.delta(req.ticket, a);
+                db.finish(req.ticket, Ok(())).unwrap();
+                if db.selected == 5 {
+                    db.pin().unwrap();
+                }
+                db.select(0).unwrap();
+            }
+        }
+        if flag("--chat") {
+            db.select(1).unwrap();
+            let r = db.begin("哪些事项还需要确认？", false).unwrap();
+            db.delta(
+                r.ticket,
+                "还有两点需要确认。首屏加载时间的**验收标准**是多少？周五复盘由谁召集？",
+            );
+            db.finish(r.ticket, Ok(())).unwrap();
+        }
+        return Mode::Local(db);
+    }
+    {
+        let host = std::env::current_exe()
+            .ok()
+            .is_some_and(|p| p.file_name().is_some_and(|s| s == "cmspark-desktop"))
+            || std::env::args_os().any(|s| s == "--companion");
+        if host {
+            return Mode::Linked(bridge::start().unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }));
+        }
+        let Some(home) = std::env::var_os("HOME") else {
+            return Mode::Error("未找到本机用户目录".into());
+        };
+        let path =
+            std::path::PathBuf::from(home).join("Library/Application Support/CMspark Native");
+        Store::open(&path)
+            .map(Mode::Local)
+            .unwrap_or_else(Mode::Error)
+    }
+}
+
+actions!(
+    native,
+    [Quit, NewChat, FindChat, Preferences, ToggleSidebar]
+);
 fn main() {
+    let mode = setup();
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(|cx| {
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
             gpui_kit::init(cx);
             component::set_locale("zh-CN");
             cx.on_window_closed(|cx, _| cx.quit()).detach();
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.bind_keys([
+                KeyBinding::new("cmd-q", Quit, None),
+                KeyBinding::new("cmd-n", NewChat, None),
+                KeyBinding::new("cmd-k", FindChat, None),
+                KeyBinding::new("cmd-,", Preferences, None),
+                KeyBinding::new("cmd-b", ToggleSidebar, None),
+            ]);
             let snapshot = cfg!(feature = "snapshot");
-            let narrow = snapshot && std::env::args_os().any(|arg| arg == "--narrow-dark");
+            let narrow = flag("--narrow");
             let bounds = if narrow {
-                size(px(460.), px(420.))
+                size(px(460.), px(500.))
             } else {
-                size(px(800.), px(740.))
+                size(px(1110.), px(760.))
             };
-            apply_theme(
-                if snapshot {
-                    narrow
-                } else {
-                    cx.theme().is_dark()
-                },
-                cx,
-            );
+            let dark = match &mode {
+                Mode::Local(s) => s
+                    .get("theme")
+                    .ok()
+                    .flatten()
+                    .map(|s| s == "night")
+                    .unwrap_or(cx.theme().is_dark()),
+                _ => cx.theme().is_dark(),
+            };
+            ui::theme(if snapshot { flag("--dark") } else { dark }, cx);
             let options = WindowOptions {
                 focus: !snapshot,
                 show: !snapshot,
                 titlebar: Some(TitlebarOptions {
-                    title: Some("CMspark · 离线工作台".into()),
-                    ..Default::default()
+                    title: Some("CMspark".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(19.), px(21.))),
                 }),
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, bounds, cx))),
-                window_min_size: Some(size(px(460.), px(420.))),
+                window_min_size: Some(size(px(440.), px(460.))),
                 ..Default::default()
             };
-            let opened = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| Preview::new(window, cx))
+            let opened = gpui_kit::open_window(options, cx, move |w, cx| {
+                cx.new(|cx| Workspace::new(mode, w, cx))
             });
             cx.spawn(async move |cx| {
-                let (_window, _view) = opened.await.expect("无法打开离线工作台");
+                let (_window, _view) = opened.await.expect("无法打开 CMspark");
                 #[cfg(not(feature = "snapshot"))]
                 cx.update(|cx| cx.activate(true));
                 #[cfg(feature = "snapshot")]
                 {
                     use gpui_kit::test::TestWindowExt;
                     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
-                    std::fs::create_dir_all(&path).expect("无法创建图像目录");
-                    let path = path.join(if narrow { "dark.png" } else { "visual.png" });
-                    cx.update_window(_window, |_, window, cx| {
-                        window.render_frame(cx);
-                        window
-                            .render_to_image()
-                            .expect("无法读取本窗口画面")
-                            .save(&path)
-                            .expect("无法保存窗口画面");
-                        println!("{}", path.display());
-                        cx.quit();
+                    std::fs::create_dir_all(&path).unwrap();
+                    let file = path.join(format!(
+                        "native{}.png",
+                        std::env::args()
+                            .skip(1)
+                            .filter(|s| s.starts_with("--")
+                                && s.chars().all(|c| c.is_ascii_alphabetic() || c == '-'))
+                            .collect::<String>()
+                    ));
+                    cx.update_window(_window, |_, w, cx| {
+                        w.render_frame(cx);
+                        w.render_to_image().unwrap().save(&file).unwrap();
+                        println!("{}", file.display());
+                        cx.quit()
                     })
-                    .expect("导出时窗口已关闭");
+                    .unwrap();
                 }
             })
-            .detach();
+            .detach()
         });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{ActiveTheme, Duration, HISTORY, Message, Preview, REPLY};
-    use gpui_kit::{AppContext, ScrollDelta, TestAppContext, point, px, size};
-    use gpui_kit::{
-        base::Root,
-        test::{TestAppContextExt, TestWindowExt},
-    };
-
-    #[gpui_kit::test]
-    fn narrow_dark_layout(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            super::apply_theme(true, cx);
-        });
-        let viewport = size(px(460.), px(420.));
-        let window = cx.open_window(viewport, |window, cx| {
-            let view = cx.new(|cx| Preview::new(window, cx));
-            Root::new(view, window, cx)
-        });
-        cx.run_until_parked();
-        cx.update_window(window.into(), |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.find("submit").disabled().unwrap());
-            window.click("composer", cx);
-            window.input("窄窗口草稿", cx);
-        })
-        .unwrap();
-        cx.update_window(window.into(), |_, window, cx| {
-            window.render_frame(cx);
-            for id in ["first", "last", "theme", "composer", "submit"] {
-                let target = window.find(id);
-                let bounds = target.bounds();
-                assert!(target.visible(), "{id}");
-                assert!(
-                    bounds.top() >= px(0.) && bounds.bottom() <= viewport.height,
-                    "{id} {bounds:?}"
-                );
-                assert!(
-                    bounds.left() >= px(0.) && bounds.right() <= viewport.width,
-                    "{id} {bounds:?}"
-                );
-                let min = if id == "submit" { px(36.) } else { px(32.) };
-                assert!(
-                    bounds.size.width >= min && bounds.size.height >= min,
-                    "{id} {bounds:?}"
-                );
-            }
-            window.click("submit", cx);
-            assert!(window.find(("message", HISTORY + 1)).visible());
-            assert!(
-                window.find("submit").bounds().top() >= window.find("composer").bounds().bottom()
-            );
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    async fn conversation(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            super::apply_theme(false, cx);
-        });
-        let mut view = None;
-        let window = cx.open_window(size(px(800.), px(740.)), |window, cx| {
-            let preview = cx.new(|cx| Preview::new(window, cx));
-            view = Some(preview.clone());
-            Root::new(preview, window, cx)
-        });
-        let preview = view.unwrap();
-        cx.run_until_parked();
-        cx.update_window(window.into(), |_, window, cx| {
-            window.render_frame(cx);
-            window.click(("copy", HISTORY - 1), cx);
-            assert!(
-                cx.read_from_clipboard()
-                    .unwrap()
-                    .text()
-                    .unwrap()
-                    .contains("设计组")
-            );
-            window.click("theme", cx);
-            assert!(cx.theme().is_dark());
-            window.click("theme", cx);
-            assert!(!cx.theme().is_dark());
-            window.click("first", cx);
-            let list = preview.read(cx).scroller.read(cx);
-            assert_eq!(list.item_count(), HISTORY);
-            assert!(!list.is_following_tail());
-            assert_eq!(list.logical_scroll_top().item_ix, 0);
-            window.click("last", cx);
-            assert!(preview.read(cx).scroller.read(cx).is_following_tail());
-            window.click("composer", cx);
-            window.input("  ", cx);
-            window.press("enter", cx);
-        })
-        .unwrap();
-        cx.update_window(window.into(), |_, window, cx| {
-            assert_eq!(preview.read(cx).messages.len(), HISTORY);
-            window.input("中文输入", cx);
-            window.press("shift-enter", cx);
-            window.press(
-                if cfg!(target_os = "macos") {
-                    "cmd-enter"
-                } else {
-                    "ctrl-enter"
-                },
-                cx,
-            );
-        })
-        .unwrap();
-        cx.update_window(window.into(), |_, window, cx| {
-            assert_eq!(preview.read(cx).messages.len(), HISTORY);
-            assert_eq!(
-                preview.read(cx).input.read(cx).value().as_ref(),
-                "  中文输入\n"
-            );
-            window.press("enter", cx);
-        })
-        .unwrap();
-        cx.update_window(window.into(), |_, window, cx| {
-            assert_eq!(preview.read(cx).messages.len(), HISTORY + 2);
-            window.input("下一条", cx);
-            window.press("enter", cx);
-        })
-        .unwrap();
-        cx.update_window(window.into(), |_, window, cx| {
-            assert_eq!(preview.read(cx).messages.len(), HISTORY + 2);
-            window.click("submit", cx);
-            let preview = preview.read(cx);
-            assert!(preview.stream.is_none());
-            assert_eq!(preview.input.read(cx).value().as_ref(), "下一条");
-        })
-        .unwrap();
-        cx.update_window(window.into(), |_, window, cx| window.click("submit", cx))
-            .unwrap();
-        cx.wait_for(window.into(), Duration::from_secs(1), |_, cx| {
-            matches!(preview.read(cx).messages.last(),Some(Message::Assistant(text)) if text.len() > REPLY[0].len())
-        }).await;
-        let before = cx
-            .update_window(window.into(), |_, window, cx| {
-                window.scroll(
-                    ("message", HISTORY + 3),
-                    ScrollDelta::Pixels(point(px(0.), px(700.))),
-                    cx,
-                );
-                let list = preview.read(cx).scroller.read(cx);
-                assert!(list.is_scrolled_up());
-                list.logical_scroll_top()
-            })
-            .unwrap();
-        cx.wait_for(window.into(), Duration::from_secs(4), |_, cx| {
-            preview.read(cx).stream.is_none()
-        })
-        .await;
-        cx.read(|cx| {
-            let view = preview.read(cx);
-            let list = view.scroller.read(cx);
-            assert!(list.is_scrolled_up());
-            assert_eq!(list.logical_scroll_top(), before);
-            assert_eq!(view.messages.len(), HISTORY + 4);
-            assert_eq!(view.scroller.read(cx).item_count(), view.messages.len());
-            assert!(matches!(&view.messages[HISTORY + 1], Message::Assistant(text) if text.ends_with("*已停止生成*")));
-            assert!(matches!(&view.messages[HISTORY + 3], Message::Assistant(text) if text.as_ref() == REPLY.concat()));
-        });
-    }
 }
