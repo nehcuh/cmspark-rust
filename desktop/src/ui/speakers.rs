@@ -601,6 +601,9 @@ mod tests {
                     .text
                     .update(cx, |v, cx| v.set_value("校订后的内容", w, cx));
                 assert!(s.review_unsaved(cx));
+                s.menu_command(crate::menu::Command::Quit, w, cx);
+                assert!(!s.studio.quitting && s.review_unsaved(cx));
+                assert!(s.notice.contains("尚未保存"));
             });
             w.render_frame(cx);
             w.click("review-close", cx);

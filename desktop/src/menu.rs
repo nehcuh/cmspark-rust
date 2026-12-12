@@ -1,5 +1,6 @@
 //! Main-thread AppKit status menu for the standalone workspace.
 //! AppKit sends actions only. Navigation, recording and shutdown stay in GPUI.
+pub(crate) mod termination;
 use crate::Event;
 use async_channel::Sender;
 use dispatch2::{DispatchQueue, DispatchRetained};

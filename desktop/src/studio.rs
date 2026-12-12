@@ -28,6 +28,7 @@ pub struct MacWorkspace {
     pub file_limit: usize,
     pub searching: Option<Task<()>>,
     pub menu: Option<menu::Menu>,
+    termination: Option<menu::termination::Gate>,
     mini: Option<AnyWindowHandle>,
     opening_mini: bool,
     pub auto_transcribe: bool,
@@ -136,8 +137,16 @@ impl Studio {
                 auto_transcribe: false,
                 model_review: None,
                 menu: db.and_then(|_| menu::Menu::new(tx.clone())),
+                termination: None,
             },
         };
+        #[cfg(target_os = "macos")]
+        if db.is_some() {
+            match menu::termination::Gate::bind(tx.clone()) {
+                Ok(gate) => state.mac.termination = gate,
+                Err(e) => state.startup_error = Some(e),
+            }
+        }
         if let Some(db) = db
             && let Err(e) = state.refresh(db)
         {
@@ -209,6 +218,10 @@ impl Workspace {
             Command::Quit => {
                 if self.try_close(cx) {
                     cx.quit()
+                } else if !self.studio.quitting {
+                    // A Dock/menu quit can be requested with the main window hidden.
+                    cx.activate(true);
+                    w.activate_window();
                 }
                 return;
             }
@@ -234,7 +247,12 @@ impl Workspace {
                 self.studio.runtime.release_browser();
             }
         }
-        self.studio.runtime.running().is_empty()
+        let ready = self.studio.runtime.running().is_empty();
+        #[cfg(target_os = "macos")]
+        if ready {
+            self.studio.mac.termination = None;
+        }
+        ready
     }
 
     pub(crate) fn try_close(&mut self, cx: &mut Context<Self>) -> bool {

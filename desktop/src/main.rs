@@ -972,6 +972,10 @@ fn main() {
     #[cfg(all(target_os = "macos", feature = "native-runtime"))]
     browser::run_worker_if_requested();
     let mode = setup();
+    #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+    if matches!(&mode, Mode::Local(_)) {
+        menu::termination::install();
+    }
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
