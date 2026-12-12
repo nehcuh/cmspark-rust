@@ -1445,6 +1445,8 @@ impl Render for Workspace {
                                 if answer.await == Ok(1) {
                                     let _ = this.update(cx, |s, cx| {
                                         if s.studio.quitting && s.studio.exit_delayed {
+                                            #[cfg(target_os = "macos")]
+                                            s.studio.allow_termination();
                                             cx.quit();
                                         }
                                     });

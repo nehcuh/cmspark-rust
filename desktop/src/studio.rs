@@ -50,6 +50,11 @@ pub struct Studio {
 
 impl Studio {
     #[cfg(target_os = "macos")]
+    pub(crate) fn allow_termination(&mut self) {
+        self.mac.termination = None;
+    }
+
+    #[cfg(target_os = "macos")]
     pub(crate) fn cancel_approvals(&mut self) {
         self.mac.model_review = None;
         self.mac.tools.pending = None;
@@ -218,8 +223,8 @@ impl Workspace {
             Command::Quit => {
                 if self.try_close(cx) {
                     cx.quit()
-                } else if !self.studio.quitting {
-                    // A Dock/menu quit can be requested with the main window hidden.
+                } else {
+                    // Show both a veto and the stalled shutdown prompt if hidden.
                     cx.activate(true);
                     w.activate_window();
                 }
@@ -250,7 +255,7 @@ impl Workspace {
         let ready = self.studio.runtime.running().is_empty();
         #[cfg(target_os = "macos")]
         if ready {
-            self.studio.mac.termination = None;
+            self.studio.allow_termination();
         }
         ready
     }
@@ -844,5 +849,50 @@ impl Workspace {
             self.notice = "已加入本机草稿。请检查内容后再发送。".into()
         }
         cx.notify()
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use crate::{menu, tests::fixture};
+    use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn stalled_exit_requires_a_live_confirmation_before_releasing_appkit(cx: &mut TestAppContext) {
+        let (window, app) = fixture(cx, false);
+        cx.update_window(window, |_, w, cx| {
+            app.update(cx, |s, _| {
+                s.studio.mac.termination = Some(menu::termination::Gate::for_test(s.tx.clone()));
+                s.studio.quitting = true;
+                s.studio.exit_delayed = true;
+            });
+            w.render_frame(cx);
+            w.click("quit-stalled", cx);
+        })
+        .unwrap();
+        for (answer, stale) in [("继续等待", false), ("退出", true), ("退出", false)] {
+            cx.run_until_parked();
+            assert!(cx.has_pending_prompt());
+            if stale {
+                // Simulate a stale prompt after the stalled state has cleared.
+                cx.update_window(window, |_, _, cx| {
+                    app.update(cx, |s, _| s.studio.exit_delayed = false)
+                })
+                .unwrap();
+            }
+            cx.simulate_prompt_answer(answer);
+            cx.run_until_parked();
+            if answer == "退出" && !stale {
+                assert!(cx.update(|cx| app.read(cx).studio.mac.termination.is_none()));
+                break;
+            }
+            assert!(cx.update(|cx| app.read(cx).studio.mac.termination.is_some()));
+            cx.update_window(window, |_, w, cx| {
+                app.update(cx, |s, _| s.studio.exit_delayed = true);
+                w.render_frame(cx);
+                w.click("quit-stalled", cx);
+            })
+            .unwrap();
+        }
     }
 }

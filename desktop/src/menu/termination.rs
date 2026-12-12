@@ -73,7 +73,7 @@ pub(crate) fn install() {
 }
 
 // Owned only by the single independent workspace. Dropping this token after
-// try_close has drained all workers lets GPUI's own terminate: pass through.
+// draining workers or confirming a stalled exit allows GPUI to terminate.
 pub(crate) struct Gate {
     _actions: Rc<Actions>,
 }
@@ -87,6 +87,11 @@ impl Gate {
             return Err("系统退出保护不可用。请先保存校阅，再使用窗口关闭按钮。".into());
         }
         Ok(Some(Self::new(tx)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(tx: Sender<Event>) -> Self {
+        Self::new(tx)
     }
 
     fn new(tx: Sender<Event>) -> Self {
