@@ -2,6 +2,7 @@
 //! declared extent. Only an open Cluster may terminate on a sibling header.
 use super::{
     BAD, CLUSTER, MAX_FRAMES, MAX_MS, Result, TOO_LONG,
+    clock::Clock,
     header::{self, Header},
     input::{Element, Input},
     packet,
@@ -12,9 +13,10 @@ pub(super) struct Stream<'a> {
     input: Input<'a>,
     cluster: Option<Cluster>,
     video_end_ms: Option<usize>,
+    video_start_ms: Option<usize>,
     pub header: Header,
     pub packet: Vec<u8>,
-    pub first_ms: Option<usize>,
+    pub clock: Clock,
     pub frames: usize, // 48 kHz
     pub discard: usize,
     done: bool,
@@ -42,8 +44,9 @@ impl<'a> Stream<'a> {
             header,
             cluster: None,
             video_end_ms: None,
+            video_start_ms: None,
             packet: Vec::new(),
-            first_ms: None,
+            clock: Clock::default(),
             frames: 0,
             discard: 0,
             done: false,
@@ -117,7 +120,15 @@ impl<'a> Stream<'a> {
                     if b.audio {
                         return Ok(Some((pts, b)));
                     }
-                    self.video_end_ms = Some(self.video_end_ms.unwrap_or_default().max(pts));
+                    let duration = b
+                        .duration_ms
+                        .unwrap_or(self.header.video_default_ms.unwrap_or(0) as u64);
+                    if duration > (MAX_MS - pts) as u64 {
+                        return Err(TOO_LONG.into());
+                    }
+                    self.video_start_ms = Some(self.video_start_ms.unwrap_or(pts).min(pts));
+                    self.video_end_ms =
+                        Some(self.video_end_ms.unwrap_or(0).max(pts + duration as usize));
                 }
                 0xa7 | 0xab => self.input.skip(e.end)?,
                 _ => return Err(BAD.into()),
@@ -180,7 +191,7 @@ impl<'a> Stream<'a> {
                 0x75a2 if padding.is_none() => {
                     let width = (f.end - self.input.pos) * 8;
                     let ns = self.input.uint(f.end)?;
-                    if ns >= (1_u64 << (width - 1)) || ns > 120_000_000 {
+                    if (width != 0 && ns >= (1_u64 << (width - 1))) || ns > 120_000_000 {
                         return Err(BAD.into());
                     }
                     padding = Some(ns);
@@ -203,53 +214,49 @@ impl<'a> Stream<'a> {
             return Ok(None);
         }
         let Some((pts, b)) = self.next_block()? else {
-            let start = self.first_ms.ok_or(BAD)?;
+            let start = self.clock.first_ms.ok_or(BAD)?;
             let length = self
                 .frames
                 .checked_sub(self.discard + self.header.preskip)
                 .filter(|n| *n > 0)
                 .ok_or(BAD)?;
-            let end = start * 48 + length;
-            if end > MAX_FRAMES * 3 {
+            let end = self.clock.end(length)?;
+            if end > MAX_FRAMES * 3 || start * 48 + length > MAX_FRAMES * 3 {
                 return Err(TOO_LONG.into());
             }
-            // WebM duration may include encoder pre-roll and two rounded
-            // millisecond boundaries. A screen track can end between audio
-            // packets. Allow at most one Opus packet of extra video, never
-            // silently accept a short audio prefix of a longer recording.
-            let tolerance = if self.header.video.is_some() {
-                if self.video_end_ms.ok_or(BAD)? * 48 > end + 5760 {
+            // A video's declared block duration counts as part of its tail.
+            // Never let the presence of an unrelated video frame excuse a
+            // declared recording duration longer than the verified audio.
+            let mut extent = end;
+            if self.header.video.is_some() {
+                let video_end = self.video_end_ms.ok_or(BAD)? * 48;
+                if video_end > end + self.clock.last_count
+                    || start > self.video_start_ms.ok_or(BAD)? + 120
+                {
                     return Err(BAD.into());
                 }
-                5760
-            } else {
-                self.header.preskip + 96
-            };
-            if self
-                .header
-                .duration_ms
-                .is_some_and(|ms| (ms * 48. - end as f64).abs() > tolerance as f64)
-            {
-                return Err(BAD.into());
+                extent = extent.max(video_end);
+            }
+            // Account for Opus pre-roll and two rounded ms boundaries.
+            if let Some(ms) = self.header.duration_ms {
+                let declared = ms * 48.;
+                let rounding = (self.header.preskip + 96) as f64;
+                if (declared - extent as f64).abs() > rounding
+                    || (self.header.video.is_some() && (declared - end as f64).abs() > 5760.)
+                {
+                    return Err(BAD.into());
+                }
             }
             self.input.finish()?;
             self.done = true;
             return Ok(None);
         };
         let count = packet::frames(&self.packet)?;
-        let start = *self.first_ms.get_or_insert(pts);
-        // Compare to the absolute sample clock, not the preceding packet.
-        // ffmpeg rounds the first post-delay timestamp by one millisecond.
-        // Chrome batches its 60 ms Opus at Web Audio render-quantum boundaries
-        // (128 samples, plus one millisecond of container rounding).
-        let jitter = if self.header.preskip == 0 && count == 2880 {
-            128 + 48
-        } else {
-            48
-        };
-        if (start * 48 + self.frames).abs_diff(pts * 48) > jitter || self.discard != 0 {
+        if self.discard != 0 {
             return Err(BAD.into());
         }
+        self.clock
+            .observe(pts, self.frames, count, self.header.preskip == 0)?;
         self.discard = ((b.padding_ns * 48_000 + 500_000_000) / 1_000_000_000) as usize;
         if self.discard >= count
             || b.duration_ms
@@ -260,7 +267,10 @@ impl<'a> Stream<'a> {
         self.frames += count;
         // A final packet may extend beyond the audible end by the pre-skip
         // and at most one packet of DiscardPadding.
-        if start * 48 + self.frames > MAX_FRAMES * 3 + self.header.preskip + 5760 {
+        if self.clock.first_ms.ok_or(BAD)? * 48 + self.frames
+            > MAX_FRAMES * 3 + self.header.preskip + 5760
+            || pts * 48 + count > MAX_FRAMES * 3 + self.header.preskip + self.discard
+        {
             return Err(TOO_LONG.into());
         }
         Ok(Some(count as u32))

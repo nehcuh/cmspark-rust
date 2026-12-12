@@ -8,6 +8,7 @@ pub(super) struct Header {
     pub channels: u32,
     pub preskip: usize, // Opus always counts samples at 48 kHz.
     pub video: Option<u8>,
+    pub video_default_ms: Option<usize>,
     pub duration_ms: Option<f64>,
 }
 
@@ -53,7 +54,7 @@ fn parse_info(input: &mut Input<'_>, end: u64) -> Result<Option<f64>> {
     while input.pos < end {
         let f = input.element(end)?;
         match f.id {
-            0x2ad7b1 if !scale && input.uint(f.end)? == 1_000_000 => scale = true,
+            0x2ad7b1 if !scale && input.uint_or(f.end, 1_000_000)? == 1_000_000 => scale = true,
             0x4489 if duration.is_none() => {
                 let ms = input.float(f.end)?;
                 if !ms.is_finite() || ms <= 0. {
@@ -79,12 +80,14 @@ struct Track {
     head: Option<[u8; 19]>,
     channels: Option<u32>,
     delay_ns: Option<u64>,
+    default_ns: Option<u64>,
     video: bool,
 }
 
 fn parse_tracks(input: &mut Input<'_>, end: u64, duration_ms: Option<f64>) -> Result<Header> {
     let mut audio = None;
     let mut video = None;
+    let mut video_default_ms = None;
     while input.pos < end {
         let entry = input.element(end)?;
         if entry.id == 0xec {
@@ -107,6 +110,7 @@ fn parse_tracks(input: &mut Input<'_>, end: u64, duration_ms: Option<f64>) -> Re
                     && t.delay_ns.is_none() =>
             {
                 video = Some(number);
+                video_default_ms = t.default_ns.map(|ns| ns.div_ceil(1_000_000) as usize);
             }
             Some(2) if audio.is_none() && codec == *b"A_OPUS" && !t.video => {
                 let h = t.head.ok_or(BAD)?;
@@ -135,6 +139,7 @@ fn parse_tracks(input: &mut Input<'_>, end: u64, duration_ms: Option<f64>) -> Re
         channels,
         preskip,
         video,
+        video_default_ms,
         duration_ms,
     })
 }
@@ -156,13 +161,21 @@ fn parse_track(input: &mut Input<'_>, end: u64) -> Result<Track> {
             }
             0x63a2 if t.head.is_none() => t.head = Some(input.exact(f.end)?),
             0x56aa if t.delay_ns.is_none() => t.delay_ns = Some(input.uint(f.end)?),
+            0x23e383 if t.default_ns.is_none() => {
+                let ns = input.uint(f.end)?;
+                if !(1..=MAX_MS as u64 * 1_000_000).contains(&ns) {
+                    return Err(BAD.into());
+                }
+                t.default_ns = Some(ns);
+            }
             0xe1 if t.channels.is_none() => t.channels = Some(parse_audio(input, f.end)?),
             0xe0 if !t.video && input.pos < f.end => {
                 t.video = true;
                 input.skip(f.end)?;
             }
-            0x73c5 | 0x9c | 0x22b59c | 0x22b59d | 0x88 | 0x56bb | 0x23e383 | 0x55ee | 0x536e
-            | 0xec => input.skip(f.end)?,
+            0x73c5 | 0x9c | 0x22b59c | 0x22b59d | 0x88 | 0x56bb | 0x55ee | 0x536e | 0xec => {
+                input.skip(f.end)?
+            }
             _ => return Err(BAD.into()),
         }
     }
@@ -176,7 +189,7 @@ fn parse_audio(input: &mut Input<'_>, end: u64) -> Result<u32> {
         let f = input.element(end)?;
         match f.id {
             0xb5 if !rate && input.float(f.end)? == 48_000. => rate = true,
-            0x9f if channels.is_none() => channels = Some(input.uint(f.end)?),
+            0x9f if channels.is_none() => channels = Some(input.uint_or(f.end, 1)?),
             0x6264 | 0xec => input.skip(f.end)?,
             _ => return Err(BAD.into()),
         }

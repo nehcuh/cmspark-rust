@@ -4,6 +4,20 @@ use gpui_kit::{
 };
 use gpui_kit::{base::Root, test::TestWindowExt};
 
+#[test]
+fn packaged_navigation_excludes_snapshot_controls_and_linked_mode() {
+    for flag in ["--meeting", "--jobs"] {
+        assert!(super::accepts_flag(flag, false, true));
+        assert!(!super::accepts_flag(flag, false, false));
+    }
+    for flag in [
+        "--mini", "--empty", "--chat", "--dark", "--tools", "--narrow",
+    ] {
+        assert!(!super::accepts_flag(flag, false, true));
+        assert!(super::accepts_flag(flag, true, false));
+    }
+}
+
 pub(crate) fn fixture(
     cx: &mut TestAppContext,
     small: bool,
@@ -918,6 +932,150 @@ fn close_commits_partial_reply_and_rejects_late_events(cx: &mut TestAppContext) 
         })
     })
     .unwrap();
+}
+
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[gpui_kit::test]
+#[ignore = "Real isolated Chrome, synthetic loopback page and GPUI"]
+fn browser_reviewed_address_is_not_overwritten_by_redacted_snapshots(cx: &mut TestAppContext) {
+    use crate::{browser::tests::Site, runtime::Request};
+    use std::time::{Duration, Instant};
+    let site = Site::start();
+    let (win, app) = fixture(cx, false);
+    let raw = format!("{}/?q=QUERY_ONLY#section", site.base);
+    let (tx, rx) = async_channel::unbounded();
+    for step in ["reject", "open", "read", "close"] {
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                if step == "reject" {
+                    s.page(Page::Web, w, cx);
+                    s.tx = tx.clone();
+                    s.studio
+                        .mac
+                        .address
+                        .update(cx, |v, cx| v.set_value("bad-url", w, cx));
+                    s.navigate(cx);
+                } else if step == "open" {
+                    s.studio
+                        .mac
+                        .address
+                        .update(cx, |v, cx| v.set_value(raw.clone(), w, cx));
+                    s.navigate(cx);
+                } else if step == "read" {
+                    s.run_task(Request::Operate(crate::browser::Action::Read), cx);
+                } else {
+                    s.run_task(Request::Close, cx);
+                }
+            })
+        })
+        .unwrap();
+        let start = Instant::now();
+        let event = loop {
+            if let Ok(e) = rx.try_recv() {
+                break e;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "{step}");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.receive(event, w, cx);
+                let address = s.studio.mac.address.read(cx).value();
+                match step {
+                    "reject" => assert_eq!(address.as_ref(), "bad-url"),
+                    "close" => assert!(address.is_empty()),
+                    _ => {
+                        assert_eq!(address.as_ref(), raw.as_str());
+                        let snapshot = s.studio.runtime.snapshot.as_ref().unwrap();
+                        assert_eq!(snapshot.url, format!("{}/", site.base));
+                    }
+                }
+                assert!(
+                    !s.local
+                        .as_ref()
+                        .unwrap()
+                        .jobs(false, 8)
+                        .unwrap()
+                        .iter()
+                        .any(|job| job.detail.contains("QUERY_ONLY"))
+                );
+            })
+        })
+        .unwrap();
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[gpui_kit::test]
+fn web_prompt_rechecks_question_and_snapshot_and_never_sends_on_cancel(cx: &mut TestAppContext) {
+    let (win, app) = fixture(cx, false);
+    for change in ["cancel", "question", "page"] {
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.page(Page::Web, w, cx);
+                s.chosen = "page-model".into();
+                s.studio
+                    .mac
+                    .goal
+                    .update(cx, |v, cx| v.set_value("问题", w, cx));
+                s.studio.runtime.snapshot = Some(crate::browser::Snapshot {
+                    text: "合成页面".into(),
+                    ..Default::default()
+                });
+                s.ask_model(None, w, cx);
+                s.ask_model(None, w, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let shown = cx.pending_prompt().unwrap();
+        assert!(
+            shown.1.contains("page-model")
+                && shown.1.contains("127.0.0.1")
+                && shown.1.contains("4 字正文")
+        );
+        assert!(!shown.1.contains("合成页面"));
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| match change {
+                "question" => s
+                    .studio
+                    .mac
+                    .goal
+                    .update(cx, |v, cx| v.set_value("已改", w, cx)),
+                "page" => s.studio.runtime.snapshot.as_mut().unwrap().title = "已改".into(),
+                _ => {}
+            })
+        })
+        .unwrap();
+        cx.simulate_prompt_answer(if change == "cancel" {
+            "取消"
+        } else {
+            "仅本次发送"
+        });
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        cx.update(|cx| {
+            let s = app.read(cx);
+            assert!(
+                s.notice.contains(if change == "cancel" {
+                    "没有发送"
+                } else {
+                    "页面或问题发生变化"
+                }),
+                "{}",
+                s.notice
+            );
+            assert!(s.studio.runtime.running().is_empty());
+            assert!(
+                s.local
+                    .as_ref()
+                    .unwrap()
+                    .jobs(false, 10)
+                    .unwrap()
+                    .is_empty()
+            );
+        });
+    }
 }
 
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]

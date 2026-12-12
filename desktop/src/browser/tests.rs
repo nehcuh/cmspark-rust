@@ -104,6 +104,32 @@ fn serve(mut stream: TcpStream, stop: &AtomicBool) {
     let path = request.split_whitespace().nth(1).unwrap_or("/");
     let dynamic;
     let body = match path {
+        "/load-redirect" => {
+            "<title>中间页</title><script>location.replace('/next')</script><button>旧按钮</button>"
+        }
+        path if path.starts_with("/load-cross/") => {
+            let port = path["/load-cross/".len()..].parse::<u16>().unwrap();
+            dynamic = format!(
+                "<title>中间页</title><script>location.replace('http://127.0.0.1:{port}/next')</script>"
+            );
+            &dynamic
+        }
+        "/outcomes" => {
+            r#"<title>初始页面</title>
+            <a href="/no-content">空响应</a>
+            <a href="/attachment">附件</a>
+            <a href="/unavailable">连接中断</a>
+            <a href="/next">继续</a>"#
+        }
+        "/no-content" => {
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        "/attachment" => {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Disposition: attachment; filename=fixture.txt\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest");
+            return;
+        }
+        "/unavailable" => return,
         "/crowded" | "/duplicate-tail" => {
             let mut html = String::from(
                 "<title>列表</title><style>button{width:46px;height:20px;padding:0}</style>",
@@ -399,6 +425,103 @@ fn chrome_pipe_same_document_navigation_and_back() {
     assert_eq!(next.title, "已到达");
     let back = browser.execute(Action::Back, &cancel).unwrap();
     assert_eq!(back.title, page.title);
+}
+
+#[test]
+#[ignore = "requires Google Chrome on macOS, only uses isolated synthetic loopback pages"]
+fn chrome_pipe_commit_loading_redirect_and_cross_origin() {
+    let site = Site::start();
+    let other = Site::start();
+    let stop = AtomicBool::new(false);
+    let redirect = format!("{}/load-redirect", site.base);
+    let (mut browser, first) = Browser::open(&redirect, &stop).unwrap();
+    assert_eq!(first.title, "终点");
+    assert!(first.elements.is_empty());
+    let again = browser.execute(Action::Navigate(redirect), &stop).unwrap();
+    assert_eq!(again.title, "终点");
+    assert_eq!(
+        browser.execute(Action::Read, &stop).unwrap().url,
+        format!("{}/next", site.base)
+    );
+    let port = address(&other.base).unwrap().port().unwrap();
+    let cross = format!("{}/load-cross/{port}", site.base);
+    assert_eq!(
+        browser.execute(Action::Navigate(cross), &stop).unwrap_err(),
+        OTHER_ORIGIN
+    );
+    assert!(browser.selection.is_none());
+    assert_eq!(
+        browser.execute(Action::Read, &stop).unwrap_err(),
+        OTHER_ORIGIN
+    );
+}
+
+#[test]
+#[ignore = "requires Google Chrome on macOS, only uses isolated synthetic loopback pages"]
+fn chrome_pipe_commit_direct_rejection_retains_current_scope() {
+    let site = Site::start();
+    let other = Site::start();
+    let stop = AtomicBool::new(false);
+    let (mut browser, first) = Browser::open(&format!("{}/outcomes", site.base), &stop).unwrap();
+    for path in ["attachment", "no-content"] {
+        let target = format!("{}/{path}", other.base);
+        let err = browser
+            .execute(Action::Navigate(target), &stop)
+            .unwrap_err();
+        assert!(err.contains("网页未成功打开"), "{err}");
+        assert!(!browser.approved.contains(&other.base));
+        assert!(browser.selection.is_none());
+        let page = browser.execute(Action::Read, &stop).unwrap();
+        assert_eq!(page.title, first.title);
+        assert_ne!(find(&first, "继续"), find(&page, "继续"));
+    }
+}
+
+#[test]
+#[ignore = "requires Google Chrome on macOS, only uses isolated synthetic loopback pages"]
+fn chrome_pipe_commit_click_204_or_attachment_is_not_a_success() {
+    let site = Site::start();
+    let stop = AtomicBool::new(false);
+    let (mut browser, first) = Browser::open(&format!("{}/outcomes", site.base), &stop).unwrap();
+    for label in ["空响应", "附件"] {
+        let page = browser.execute(Action::Read, &stop).unwrap();
+        let err = browser
+            .execute(Action::Click(find(&page, label)), &stop)
+            .unwrap_err();
+        assert!(err.contains("网页未成功打开"), "{err}");
+        assert!(browser.selection.is_none());
+        let read = browser.execute(Action::Read, &stop).unwrap();
+        assert_eq!(read.title, first.title);
+        assert_ne!(find(&read, label), find(&page, label));
+    }
+    let read = browser.execute(Action::Read, &stop).unwrap();
+    assert_eq!(
+        browser
+            .execute(Action::Click(find(&read, "继续")), &stop)
+            .unwrap()
+            .title,
+        "终点"
+    );
+}
+
+#[test]
+#[ignore = "requires Google Chrome on macOS, only uses isolated synthetic loopback pages"]
+fn chrome_pipe_commit_error_page_is_never_read() {
+    let site = Site::start();
+    let stop = AtomicBool::new(false);
+    let raw = format!("{}/outcomes", site.base);
+    let (mut browser, first) = Browser::open(&raw, &stop).unwrap();
+    let err = browser
+        .execute(Action::Click(find(&first, "连接中断")), &stop)
+        .unwrap_err();
+    assert!(err.contains("网页未成功打开"), "{err}");
+    assert!(browser.selection.is_none());
+    let e = browser.execute(Action::Read, &stop).unwrap_err();
+    assert!(e.contains("网页未成功打开"), "{e}");
+    assert_eq!(
+        browser.execute(Action::Navigate(raw), &stop).unwrap().title,
+        first.title
+    );
 }
 
 #[test]

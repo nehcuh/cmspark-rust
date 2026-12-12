@@ -21,6 +21,7 @@ pub use worker::run_worker_if_requested;
 const CLOSED: &str = "临时浏览器已关闭，请重新打开。";
 const INVALID: &str = "请填写完整的 HTTP 或 HTTPS 网页地址，不能包含账号或密码。";
 const OTHER_ORIGIN: &str = "已跳转到其他网站，暂不读取。请核对并手动打开目标网址。";
+const OPEN_FAILED: &str = "网页未成功打开，请检查地址或网络。";
 const HIDDEN: &str = "临时 Chrome 页面不可见，请恢复该窗口并重新读取。";
 const STALE: &str = "页面内容或选项已变化，请重新读取后再操作。";
 const TIMEOUT: &str = "浏览器响应超时，请核对操作结果。";
@@ -36,7 +37,7 @@ pub enum Action {
     Fill(u64, String),
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub url: String,
     pub title: String,
@@ -45,7 +46,7 @@ pub struct Snapshot {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Element {
     pub id: u64,
     pub label: String,
@@ -89,6 +90,11 @@ struct Selection {
     expires: Instant,
     // IDs and their capabilities never come from the page.
     elements: Vec<Element>,
+}
+
+struct Destination<'a> {
+    scope: String,
+    loader: Option<&'a str>,
 }
 
 pub struct Browser {
@@ -185,7 +191,13 @@ impl Browser {
             json!({"enabled":true, "cancel":true}),
             &d,
         )?;
-        let page = browser.navigate(url, &d)?;
+        let page = browser.navigate(url, &d).map_err(|e| {
+            if e == HIDDEN {
+                "启动时临时页面不可见，已关闭该窗口，请重新打开。".to_owned()
+            } else {
+                e
+            }
+        })?;
         Ok((browser, page))
     }
 
@@ -234,15 +246,21 @@ impl Browser {
     }
 
     fn navigate(&mut self, url: Url, d: &Deadline<'_>) -> Result<Snapshot, String> {
-        let scope = url.origin().ascii_serialization();
-        self.scope.clear();
+        let tree = self.call("Page.getFrameTree", json!({}), d)?;
+        let main = field(&tree["frameTree"]["frame"], "id")?;
+        self.pipe.navigation.watch(main);
         let result = self.call("Page.navigate", json!({"url":url.as_str()}), d)?;
         if result["isDownload"] == true || result["errorText"].is_string() {
-            return Err("网页未成功打开，请检查地址或网络。".into());
+            return Err(OPEN_FAILED.into());
         }
-        self.scope.clone_from(&scope);
-        self.approved.insert(scope);
-        self.snapshot(result["loaderId"].as_str(), d)
+        if field(&result, "frameId")? != main {
+            return Err(STALE.into());
+        }
+        let target = Destination {
+            scope: url.origin().ascii_serialization(),
+            loader: result["loaderId"].as_str(),
+        };
+        self.snapshot(Some(target), d)
     }
 
     fn after_action(&mut self, history: Option<i64>, d: &Deadline<'_>) -> Result<Snapshot, String> {
@@ -332,20 +350,30 @@ impl Browser {
         Ok(response["result"]["value"].clone())
     }
 
-    fn snapshot(&mut self, loader: Option<&str>, d: &Deadline<'_>) -> Result<Snapshot, String> {
+    fn snapshot(
+        &mut self,
+        mut target: Option<Destination<'_>>,
+        d: &Deadline<'_>,
+    ) -> Result<Snapshot, String> {
         loop {
             let tree = self.call("Page.getFrameTree", json!({}), d)?;
             let frame = &tree["frameTree"]["frame"];
-            if loader.is_some_and(|id| frame["loaderId"] != id)
-                || self.pipe.navigation.waiting(frame)
-            {
+            let expected = target.as_ref().and_then(|t| t.loader);
+            if !self.pipe.navigation.ready(frame, expected)? {
                 d.pause()?;
                 continue;
             }
+            if frame["unreachableUrl"].is_string() {
+                return Err(OPEN_FAILED.into());
+            }
+            // A failed download leaves the previous scope intact. Once a
+            // document commits, bind to the user's requested origin, never
+            // the URL of an automatic redirect.
+            if let Some(target) = target.take() {
+                self.scope = target.scope;
+            }
             let url = address(field(frame, "url")?)?;
-            if self.scope != url.origin().ascii_serialization()
-                || frame["unreachableUrl"].is_string()
-            {
+            if self.scope != url.origin().ascii_serialization() {
                 return Err(OTHER_ORIGIN.into());
             }
             self.call(
@@ -381,7 +409,7 @@ impl Browser {
             if data == "hidden" {
                 return Err(HIDDEN.into());
             }
-            if self.pipe.navigation.waiting(frame) {
+            if !self.pipe.navigation.ready(frame, None)? {
                 d.pause()?;
                 continue;
             }
@@ -390,6 +418,7 @@ impl Browser {
             }
             let page = parse_snapshot(data)?;
             d.check()?;
+            self.approved.insert(self.scope.clone());
             self.selection = Some(Selection {
                 object: object.into(),
                 frame: field(frame, "id")?.to_owned(),

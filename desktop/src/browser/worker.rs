@@ -127,6 +127,10 @@ fn run() -> io::Result<()> {
             "--no-default-browser-check",
             "--disable-default-apps",
             "--disable-background-networking",
+            // Returning to the workbench can cover the entire Chrome window.
+            // Keep occlusion from suspending it, but retain document.hidden
+            // checks for minimized windows and inactive tabs.
+            "--disable-backgrounding-occluded-windows",
             "--disable-component-update",
             "--disable-extensions",
             "--disable-sync",

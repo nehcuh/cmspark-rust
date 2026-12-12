@@ -878,8 +878,18 @@ impl Workspace {
         cx.notify()
     }
 }
+// Only two inert navigation targets are public in packaged builds. Neither
+// starts a recording or a job. Keep fixture flags out of the real workspace.
+fn accepts_flag(name: &str, snapshot: bool, standalone: bool) -> bool {
+    snapshot || (standalone && matches!(name, "--meeting" | "--jobs"))
+}
+
 fn flag(name: &str) -> bool {
-    cfg!(feature = "snapshot") && std::env::args().any(|arg| arg == name)
+    accepts_flag(
+        name,
+        cfg!(feature = "snapshot"),
+        cfg!(feature = "standalone"),
+    ) && std::env::args_os().any(|arg| arg == name)
 }
 
 fn data_path(get: impl Fn(&str) -> Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {

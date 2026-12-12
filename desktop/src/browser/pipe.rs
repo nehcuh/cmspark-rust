@@ -17,6 +17,9 @@ pub(super) struct Navigation {
     frame: String,
     scheduled: bool,
     started: bool,
+    document_request: bool,
+    rejected: bool,
+    first_commit: Option<String>,
     committed: Option<String>,
     within_document: bool,
 }
@@ -37,18 +40,38 @@ impl Navigation {
         let method = event["method"].as_str();
         if method == Some("Page.frameNavigated") && params["frame"]["id"] == self.frame {
             self.committed = params["frame"]["loaderId"].as_str().map(str::to_owned);
+            if self.first_commit.is_none() {
+                self.first_commit.clone_from(&self.committed);
+            }
             self.started = self.committed.is_none();
+            self.document_request = false;
+            self.rejected = false;
             self.scheduled = false;
         } else if params["frameId"] == self.frame {
             match method {
                 Some("Page.frameScheduledNavigation") => self.scheduled = true,
                 Some("Page.frameClearedScheduledNavigation") => self.scheduled = false,
-                Some("Page.frameStartedNavigating" | "Page.frameStartedLoading") => {
-                    self.started = true
+                Some("Page.frameStartedNavigating") => {
+                    self.started = true;
+                    self.rejected = false;
+                    self.document_request = params["navigationType"] == "differentDocument"
+                        && params["loaderId"].is_string();
+                }
+                Some("Page.frameStartedLoading") => self.started = true,
+                // 204 responses and denied attachments stop the provisional
+                // navigation without committing a document. Never treat that
+                // stop as a successful snapshot of the previous page. History
+                // restores can stop before their commit and must still wait.
+                Some("Page.frameStoppedLoading" | "Page.downloadWillBegin")
+                    if self.started && self.document_request =>
+                {
+                    self.rejected = true
                 }
                 Some("Page.navigatedWithinDocument") => {
                     self.scheduled = false;
                     self.started = false;
+                    self.document_request = false;
+                    self.rejected = false;
                     self.within_document = true;
                 }
                 _ => {}
@@ -60,7 +83,20 @@ impl Navigation {
         self.started || self.scheduled || self.within_document || self.committed.is_some()
     }
 
-    pub(super) fn waiting(&self, frame: &Value) -> bool {
+    // Only a witnessed commit of the requested loader can be superseded by
+    // location.replace. waiting() still requires the latest top-level loader.
+    pub(super) fn ready(&self, frame: &Value, expected: Option<&str>) -> Result<bool, String> {
+        if self.rejected {
+            return Err(super::OPEN_FAILED.into());
+        }
+        Ok(!self.waiting(frame)
+            && expected.is_none_or(|loader| {
+                frame["id"] == self.frame
+                    && (frame["loaderId"] == loader || self.first_commit.as_deref() == Some(loader))
+            }))
+    }
+
+    fn waiting(&self, frame: &Value) -> bool {
         self.started
             || self.scheduled
             || self
@@ -68,6 +104,48 @@ impl Navigation {
                 .as_ref()
                 .is_some_and(|id| frame["id"] != self.frame || frame["loaderId"] != *id)
     }
+}
+
+#[test]
+fn only_a_confirmed_main_frame_commit_can_supersede_the_requested_loader() {
+    let mut nav = Navigation::default();
+    nav.watch("top");
+    let frame = |id: &str, loader: &str| json!({"id":id,"loaderId":loader});
+    let commit = |id: &str, loader: &str| json!({"method":"Page.frameNavigated","params":{"frame":frame(id,loader)}});
+    let expected = Some("requested");
+    let next = frame("top", "next");
+    assert!(!nav.ready(&next, expected).unwrap());
+    nav.observe(&commit("child", "requested"));
+    nav.observe(&commit("top", "next"));
+    assert!(!nav.ready(&next, expected).unwrap());
+    nav.watch("top");
+    nav.observe(&commit("top", "requested"));
+    nav.observe(&commit("top", "next"));
+    assert!(!nav.ready(&frame("top", "requested"), expected).unwrap());
+    assert!(!nav.ready(&frame("child", "next"), expected).unwrap());
+    assert!(nav.ready(&next, expected).unwrap());
+}
+
+#[test]
+fn a_stopped_provisional_document_never_authorizes_a_read_of_the_previous_page() {
+    let mut nav = Navigation::default();
+    let old = json!({"id":"top","loaderId":"previous"});
+    let start = |kind: &str| {
+        json!({"method":"Page.frameStartedNavigating","params":{
+            "frameId":"top","loaderId":"pending","navigationType":kind
+        }})
+    };
+    let stop = |id: &str| json!({"method":"Page.frameStoppedLoading","params":{"frameId":id}});
+    nav.watch("top");
+    nav.observe(&start("differentDocument"));
+    nav.observe(&stop("child"));
+    assert!(!nav.ready(&old, None).unwrap());
+    nav.observe(&stop("top"));
+    assert_eq!(nav.ready(&old, None).unwrap_err(), super::OPEN_FAILED);
+    nav.watch("top");
+    nav.observe(&start("historyDifferentDocument"));
+    nav.observe(&stop("top"));
+    assert!(!nav.ready(&old, None).unwrap());
 }
 
 #[test]

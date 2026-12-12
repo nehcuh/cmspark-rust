@@ -210,6 +210,43 @@ fn import_is_exclusive_and_late_stop_or_old_events_cannot_lose_a_saved_file() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn early_stop_does_not_hide_a_recording_that_needs_review() {
+    for (message, expected) in [
+        (crate::meeting::CANCELLED, "stopped"),
+        ("可能有录制残片", "error"),
+    ] {
+        let mut f = Fixture::new();
+        let id = f.db.start_job(Kind::Screen, None, "mp4").unwrap().id;
+        f.runtime.runs.push(Running {
+            id,
+            kind: Kind::Screen,
+            ready: None,
+            stop: Arc::new(AtomicBool::new(true)),
+            uses_model: false,
+            worker: None,
+        });
+        let job = f
+            .runtime
+            .apply(
+                &f.db,
+                Update::Finished {
+                    id,
+                    browser: None,
+                    result: Err(message.into()),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.state, expected);
+        if expected == "error" {
+            assert_eq!(f.runtime.media_status, message);
+            assert!(!job.detail.contains(message));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn invalid_imports_never_publish_a_copy_or_leave_a_temporary_file() {
     let mut f = Fixture::new();
     let input = f.wav();

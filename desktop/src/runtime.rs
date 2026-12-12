@@ -680,7 +680,11 @@ impl Runtime {
                 ("stopped", "纪要已停止，发送过的转写无法撤回。")
             }
             #[cfg(target_os = "macos")]
-            Err(_) if cancelled && (!run.recording() || run.ready.is_none()) => {
+            Err(e)
+                if cancelled
+                    && (!run.recording()
+                        || (run.ready.is_none() && e == crate::meeting::CANCELLED)) =>
+            {
                 ("stopped", "已停止会议处理")
             }
             // Never copy worker errors (potentially derived from private data)

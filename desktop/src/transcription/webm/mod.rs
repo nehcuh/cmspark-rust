@@ -18,6 +18,7 @@ use objc2_core_audio_types::{
 };
 use stream::Stream;
 
+mod clock;
 mod header;
 mod input;
 mod packet;
@@ -161,6 +162,7 @@ pub(super) fn decode(
     let mut tail = Vec::with_capacity(TAIL + CHUNK);
     let mut received = 0;
     let mut written = 0;
+    let mut adjusted = Vec::new();
     let mut pcm = [0f32; CHUNK];
     let input = std::ptr::from_mut(&mut feed).cast();
     loop {
@@ -209,11 +211,14 @@ pub(super) fn decode(
         tail.extend_from_slice(&pcm[drop_front..n]);
         if tail.len() > TAIL {
             let take = tail.len() - TAIL;
-            let at = feed.stream.first_ms.ok_or(BAD)? * RATE / 1000
-                + TRIM.saturating_sub(preskip)
-                + written;
-            windows.append(at, &tail[..take], &mut emit)?;
             written += take;
+            let (start, samples) = feed.stream.clock.present(
+                TRIM.max(preskip) + written,
+                preskip,
+                &tail[..take],
+                &mut adjusted,
+            )?;
+            windows.append(start, samples, &mut emit)?;
             tail.drain(..take);
         }
     }
@@ -226,9 +231,13 @@ pub(super) fn decode(
     if skip != 0 || keep + written == 0 || received + TRIM != feed.stream.frames / 3 {
         return Err(BAD.into());
     }
-    let at =
-        feed.stream.first_ms.ok_or(BAD)? * RATE / 1000 + TRIM.saturating_sub(preskip) + written;
-    windows.append(at, &tail[..keep], &mut emit)?;
+    let (start, samples) = feed.stream.clock.present(
+        TRIM.max(preskip) + written + keep,
+        preskip,
+        &tail[..keep],
+        &mut adjusted,
+    )?;
+    windows.append(start, samples, &mut emit)?;
     if !windows.pcm.is_empty() {
         check(stop)?;
         emit(windows.start, &windows.pcm)?;

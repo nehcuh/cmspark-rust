@@ -182,6 +182,21 @@ impl Endpoint {
         messages: Vec<Value>,
         cancel: Arc<AtomicBool>,
         request_usage: bool,
+        on_delta: impl FnMut(String),
+    ) -> Result<Option<CacheRead>, String> {
+        self.stream_with_text_limit(model, messages, cancel, request_usage, None, on_delta)
+    }
+
+    /// An optional tighter limit applies to decoded UTF-8 across all provider
+    /// parts. Failing inside the decoder drops the response and the connection
+    /// task via run(), without setting the caller's cancellation flag.
+    pub(crate) fn stream_with_text_limit(
+        &self,
+        model: &str,
+        messages: Vec<Value>,
+        cancel: Arc<AtomicBool>,
+        request_usage: bool,
+        text_limit: Option<(usize, &'static str)>,
         mut on_delta: impl FnMut(String),
     ) -> Result<Option<CacheRead>, String> {
         let cancel = self.cancellation(&cancel);
@@ -203,6 +218,7 @@ impl Endpoint {
             let mut answer = Answer {
                 provider: self.provider(),
                 google_usage: self.google_usage(),
+                text_limit,
                 ..Answer::default()
             };
             // Native provider frames can contain several text parts. A stop from
@@ -258,6 +274,7 @@ struct Answer {
     google_usage: bool,
     claude: protocol::Claude,
     bytes: usize,
+    text_limit: Option<(usize, &'static str)>,
     stopped: bool,
     cache: Option<CacheRead>,
 }

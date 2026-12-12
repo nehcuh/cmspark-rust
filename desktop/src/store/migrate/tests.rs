@@ -623,13 +623,24 @@ fn ordinary_model_limits_and_bearer_explanations_survive_the_migration_filter() 
 }
 
 #[test]
-fn partial_webm_stays_in_archive_and_cannot_start_a_transcription() {
+fn header_only_webm_stays_in_archive_even_if_named_complete() {
+    let mut payload = [0u8; 128];
+    payload[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+    archive_webm(&payload, false);
+}
+
+#[test]
+#[ignore = "Requires a synthetic WebM+Opus fixture"]
+fn synthetic_webm_archive_checks_audio_and_preserves_partial_provenance() {
+    let payload = fs::read(std::env::var_os("CMSPARK_SYNTHETIC_WEBM").unwrap()).unwrap();
+    archive_webm(&payload, true);
+}
+
+fn archive_webm(payload: &[u8], valid: bool) {
     for partial in [false, true] {
         let f = Fixture::new();
         let wav = f.source.join(MEETING).join(RECORDING);
         let name = if partial { "partial.webm" } else { "webm" };
-        let mut payload = [0u8; 128];
-        payload[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
         fs::remove_file(&wav).unwrap();
         fs::write(wav.with_extension(name), payload).unwrap();
         let plan = f.plan().unwrap();
@@ -640,13 +651,13 @@ fn partial_webm_stays_in_archive_and_cannot_start_a_transcription() {
                 .into_iter()
                 .find(|j| j.kind.media())
                 .unwrap();
-        assert_eq!(job.archive_only(), partial);
+        assert_eq!(job.archive_only(), partial || !valid);
         assert_eq!(
             fs::read(job.existing(&f.db.meeting_dir().unwrap()).unwrap()).unwrap(),
             payload
         );
         let child =
             f.db.start_job(crate::store::jobs::Kind::Transcribe, Some(job.id), "txt");
-        assert_eq!(child.is_err(), partial);
+        assert_eq!(child.is_err(), partial || !valid);
     }
 }

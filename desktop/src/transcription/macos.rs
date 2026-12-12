@@ -46,7 +46,12 @@ pub(super) fn find_model(root: &Path) -> Option<PathBuf> {
         let weight = &catalog["models"][id]["files"][0];
         let path = root.join(id).join(weight["name"].as_str()?);
         let meta = path.symlink_metadata().ok()?;
-        (meta.is_file() && meta.len() == weight["size"].as_u64()?).then_some(path)
+        // Match the loader's O_NOFOLLOW_ANY without opening or fetching a
+        // possible cloud-backed model on startup.
+        (meta.is_file()
+            && meta.len() == weight["size"].as_u64()?
+            && path.canonicalize().ok()? == path)
+            .then_some(path)
     })
 }
 
@@ -117,8 +122,7 @@ fn load_model(path: &Path, stop: &AtomicBool) -> Result<WhisperState> {
         .map_err(|_| "无法启动本机 Whisper 转写".into())
 }
 
-fn timestamp(frame: usize) -> String {
-    let ms = frame * 1_000 / RATE;
+fn timestamp(ms: usize) -> String {
     format!(
         "{:02}:{:02}:{:02}.{:03}",
         ms / 3_600_000,
@@ -145,11 +149,15 @@ fn push_segment(
     if text.is_empty() || start >= frames {
         return Ok(());
     }
-    let start_label = timestamp(base + start);
-    let end_label = timestamp(base + end);
-    if end <= start || start_label == end_label {
+    if from_cs < 0 || to_cs < from_cs {
         return Err(BAD_TIME.into());
     }
+    // TXT ranges have millisecond precision. An isolated point estimate or
+    // a sub-ms tail occupies its containing tick, never a guessed speech span.
+    let start_ms = (base + start) / (RATE / 1_000);
+    let end_ms = (base + end) / (RATE / 1_000);
+    let start_label = timestamp(start_ms);
+    let end_label = timestamp(end_ms.max(start_ms + 1));
     let line = format!("[{start_label}–{end_label}] {text}\n");
     if transcript.len() + line.len() > TEXT_LIMIT {
         return Err(LONG_TEXT.into());
@@ -160,8 +168,8 @@ fn push_segment(
 
 // whisper.cpp can emit a trailing text fragment at exactly the preceding
 // segment's end, or a leading fragment at the next segment's start. Retain
-// those words under that same real interval. Never fabricate a timestamp,
-// bridge a gap, or attach a zero-length fragment across two decode windows.
+// those words under that same real interval. Never move a word across silence,
+// or attach a zero-length fragment across two decode windows.
 fn push_segments<'a>(
     transcript: &mut String,
     base: usize,

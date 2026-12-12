@@ -34,16 +34,25 @@ fn zero_length_words_only_join_an_adjacent_real_interval() {
         .unwrap(),
         "[00:00:01.000–00:00:01.320] 开场 内容 结尾\n[00:00:01.320–00:00:02.000] 下段\n"
     );
+    assert_eq!(
+        merge(&[(0, 0, "孤立"), (10, 15, "有效"), (20, 20, "孤立")]).unwrap(),
+        "[00:00:01.000–00:00:01.001] 孤立\n[00:00:01.100–00:00:01.150] 有效\n[00:00:01.200–00:00:01.201] 孤立\n"
+    );
+    assert_eq!(
+        merge(&[(0, 0, "同"), (0, 0, "时间")]).unwrap(),
+        "[00:00:01.000–00:00:01.001] 同 时间\n"
+    );
     for bad in [
-        [(0, 0, "孤立"), (10, 15, "有效")],
-        [(0, 10, "有效"), (11, 11, "孤立")],
         [(0, 10, "有效"), (10, 9, "逆序")],
-        [(0, 0, "无"), (0, 0, "时间")],
         [(-1, 0, "越界"), (0, 5, "有效")],
     ] {
         assert_eq!(merge(&bad).unwrap_err(), BAD_TIME);
     }
-    assert!(push_segment(&mut String::new(), 0, 4, 0, 5, "too short").is_err());
+    for extra in 1..16 {
+        let mut out = String::new();
+        push_segment(&mut out, 0, RATE * 10 + extra, 1000, 1001, "尾音").unwrap();
+        assert_eq!(out, "[00:00:10.000–00:00:10.001] 尾音\n");
+    }
 }
 
 #[test]
@@ -123,6 +132,31 @@ fn only_authenticated_model_bytes_reach_the_decoder() {
     assert!(load_model(&path, &stop).is_err());
     stop.store(true, Ordering::Release);
     assert_eq!(verify(3).unwrap_err(), STOPPED);
+}
+
+#[test]
+fn discovery_and_load_both_reject_symlinked_parent_directories() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let dir = root.join("small");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("ggml-small.bin");
+    let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    let size = manifest["models"]["small"]["files"][0]["size"]
+        .as_u64()
+        .unwrap();
+    File::create(&file).unwrap().set_len(size).unwrap();
+    assert_eq!(find_model(&root).as_ref(), Some(&file));
+    let linked = root.join("alias");
+    symlink(&root, &linked).unwrap();
+    assert!(find_model(&linked).is_none());
+    assert!(
+        load_model(
+            &linked.join("small/ggml-small.bin"),
+            &AtomicBool::new(false)
+        )
+        .is_err()
+    );
 }
 
 #[test]

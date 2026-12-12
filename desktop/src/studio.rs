@@ -31,7 +31,7 @@ pub struct MacWorkspace {
     mini: Option<AnyWindowHandle>,
     opening_mini: bool,
     pub auto_transcribe: bool,
-    minutes_review: Option<uuid::Uuid>,
+    model_review: Option<uuid::Uuid>,
 }
 
 pub struct Studio {
@@ -50,7 +50,7 @@ pub struct Studio {
 impl Studio {
     #[cfg(target_os = "macos")]
     pub(crate) fn cancel_approvals(&mut self) {
-        self.mac.minutes_review = None;
+        self.mac.model_review = None;
         self.mac.tools.pending = None;
         self.mac.desktop.clear();
     }
@@ -134,7 +134,7 @@ impl Studio {
                 mini: None,
                 opening_mini: false,
                 auto_transcribe: false,
-                minutes_review: None,
+                model_review: None,
                 menu: db.and_then(|_| menu::Menu::new(tx.clone())),
             },
         };
@@ -425,13 +425,9 @@ impl Workspace {
                     .mac
                     .value
                     .update(cx, |v, cx| v.set_value("", w, cx));
-                let rt = &self.studio.runtime;
-                if let Some(page) = &rt.snapshot {
-                    self.studio
-                        .mac
-                        .address
-                        .update(cx, |v, cx| v.set_value(page.url.clone(), w, cx));
-                } else if !rt.connected() {
+                // A snapshot omits query strings and fragments intentionally.
+                // Keep user input separate and clear it only on explicit close.
+                if job.kind == crate::store::jobs::Kind::Close && job.saved() {
                     self.studio
                         .mac
                         .address
@@ -544,112 +540,161 @@ impl Workspace {
     }
     #[cfg(target_os = "macos")]
     pub fn ask_model(&mut self, transcript: Option<u64>, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(model) = self.configured_model(w, cx) else {
-            return;
+        use crate::runtime::MinutesSource;
+        enum Material<T> {
+            Transcript(u64, T),
+            Web(String, crate::browser::Snapshot),
+        }
+        let target = if transcript.is_some() {
+            Page::Meetings
+        } else {
+            Page::Web
         };
-        let Some(id) = transcript else {
-            self.run_task(
-                Request::Suggest(self.studio.mac.goal.read(cx).value().to_string(), model),
-                cx,
-            );
-            return;
+        let service = if transcript.is_some() {
+            Service::Meeting
+        } else {
+            Service::Web
         };
-        if self.page != Page::Meetings
-            || self.studio.mac.minutes_review.is_some()
-            || self.studio.runtime.busy(Service::Meeting)
+        if self.page != target
+            || self.studio.mac.model_review.is_some()
+            || self.studio.runtime.busy(service)
             || self.studio.quitting
         {
             return;
         }
-        let Some(db) = &self.local else { return };
-        let path = db.job(id).and_then(|job| {
-            if !job.saved() || job.kind != crate::store::jobs::Kind::Transcribe {
-                return Err("请先选择已保存的转写。".into());
+        let Some(model) = self.configured_model(w, cx) else {
+            return;
+        };
+        let input = if let Some(id) = transcript {
+            let Some(db) = &self.local else { return };
+            let path = db.job(id).and_then(|job| {
+                if !job.saved() || job.kind != crate::store::jobs::Kind::Transcribe {
+                    return Err("请先选择已保存的转写。".into());
+                }
+                job.existing(&db.meeting_dir()?)
+            });
+            match path {
+                Ok(p) => Material::Transcript(id, p),
+                Err(e) => {
+                    self.notice = e;
+                    cx.notify();
+                    return;
+                }
             }
-            job.existing(&db.meeting_dir()?)
-        });
-        let path = match path {
-            Ok(p) => p,
-            Err(e) => {
-                self.notice = e;
+        } else {
+            let goal = self.studio.mac.goal.read(cx).value().to_string();
+            let Some(snapshot) = self
+                .studio
+                .runtime
+                .snapshot
+                .clone()
+                .filter(|_| !goal.trim().is_empty() && goal.len() <= 8192)
+            else {
+                self.notice = "请先读取网页并填写任务目标（不超过 8 KB）".into();
                 cx.notify();
                 return;
-            }
+            };
+            Material::Web(goal, snapshot)
         };
         let ticket = uuid::Uuid::new_v4();
-        self.studio.mac.minutes_review = Some(ticket);
+        self.studio.mac.model_review = Some(ticket);
         cx.spawn_in(w, async move |this, cx| {
-            let read = cx
-                .background_executor()
-                .spawn(async move { crate::runtime::MinutesSource::read(&path) })
-                .await;
+            let read = match input {
+                Material::Transcript(id, path) => cx
+                    .background_executor()
+                    .spawn(async move {
+                        MinutesSource::read(&path).map(|source| Material::Transcript(id, source))
+                    })
+                    .await,
+                Material::Web(goal, page) => Ok(Material::Web(goal, page)),
+            };
             let prompt = this
                 .update_in(cx, |s, w, cx| {
-                    if s.studio.mac.minutes_review != Some(ticket) {
+                    if s.studio.mac.model_review != Some(ticket) {
                         return None;
                     }
-                    let source = match read {
+                    let material = match read {
                         Ok(data) => data,
                         Err(e) => {
-                            s.studio.mac.minutes_review = None;
+                            s.studio.mac.model_review = None;
                             s.notice = e;
                             cx.notify();
                             return None;
                         }
                     };
+                    let (title, description) = match &material {
+                        Material::Transcript(id, source) => (
+                            "将这份会议转写交给模型生成纪要？",
+                            format!("转写 #{id} 将分 {} 段发送，包含署名和原文。", source.count),
+                        ),
+                        Material::Web(_, page) => (
+                            "将当前网页快照交给模型分析？",
+                            format!(
+                                "将发送问题、页面标题、{} 字正文及可点选的控件名称。模型只提供建议。",
+                                page.text.chars().count()
+                            ),
+                        ),
+                    };
                     let detail = format!(
                         concat!(
-                            "转写 #{} 将分 {} 段发送，包含署名和原文。\n",
-                            "模型  {}\n地址  {}\n",
+                            "{}\n模型  {}\n地址  {}\n",
                             "仅发送文字。网关可能转发，取消或生成失败也无法撤回已发送的内容。"
                         ),
-                        id,
-                        source.count,
-                        model.name,
-                        model.endpoint.base()
+                        description, model.name, model.endpoint.base()
                     );
                     let answer = w.prompt(
-                        PromptLevel::Warning,
-                        "将这份会议转写交给模型生成纪要？",
-                        Some(&detail),
-                        &[
-                            PromptButton::cancel("取消"),
-                            PromptButton::new("仅本次发送"),
-                        ],
-                        cx,
+                        PromptLevel::Warning, title, Some(&detail),
+                        &[PromptButton::cancel("取消"), PromptButton::new("仅本次发送")], cx,
                     );
-                    Some((source, answer))
+                    Some((material, answer))
                 })
                 .ok()
                 .flatten();
-            let Some((source, answer)) = prompt else {
-                return;
+            let decision = if let Some((material, answer)) = prompt {
+                let when = std::time::Instant::now();
+                Some((material, answer.await == Ok(1), when))
+            } else {
+                None
             };
-            let when = std::time::Instant::now();
-            let confirmed = answer.await == Ok(1);
+            // Always retire this ticket, even if its window went away while
+            // reading. A later prompt must never be cancelled by an old one.
             let _ = this.update(cx, |s, cx| {
-                if s.studio.mac.minutes_review != Some(ticket) {
+                if s.studio.mac.model_review != Some(ticket) {
                     return;
                 }
-                s.studio.mac.minutes_review = None;
+                s.studio.mac.model_review = None;
+                let Some((material, confirmed, when)) = decision else {
+                    return;
+                };
                 if !confirmed {
-                    s.notice = "已取消，没有发送转写。".into();
+                    s.notice = "已取消，没有发送内容。".into();
                     cx.notify();
                     return;
                 }
-                if s.page != Page::Meetings
+                if s.page != target
                     || s.studio.quitting
                     || when.elapsed() >= Duration::from_secs(90)
                     || model.name != s.chosen
-                    || !s
-                        .active_endpoint()
-                        .is_ok_and(|ep| model.endpoint.same_connection(&ep))
+                    || !s.active_endpoint().is_ok_and(|ep| model.endpoint.same_connection(&ep))
                 {
                     s.notice = "确认已过期或模型发生变化，请重新核对。".into();
                     cx.notify();
                     return;
                 }
-                s.run_task(Request::Minutes(id, model, source), cx);
+                let req = match material {
+                    Material::Transcript(id, source) => Request::Minutes(id, model, source),
+                    Material::Web(goal, page) => {
+                        if s.studio.runtime.snapshot.as_ref() != Some(&page)
+                            || s.studio.mac.goal.read(cx).value().as_ref() != goal.as_str()
+                        {
+                            s.notice = "页面或问题发生变化，请重新核对。".into();
+                            cx.notify();
+                            return;
+                        }
+                        Request::Suggest(goal, model)
+                    }
+                };
+                s.run_task(req, cx);
             });
         })
         .detach();

@@ -147,7 +147,7 @@ impl Output {
         self.stage_with_suffix(stop, "", write)
     }
 
-    fn stage_with_suffix(
+    pub(super) fn stage_with_suffix(
         self: &Arc<Self>,
         stop: &AtomicBool,
         suffix: &str,
@@ -198,6 +198,22 @@ impl Output {
 }
 
 impl Staged {
+    // Run on the private staged copy before BEGIN IMMEDIATE. The original
+    // archive may change or disappear before confirmation.
+    pub(super) fn playable_webm(&self, stop: &AtomicBool) -> Result<bool> {
+        self.output.check()?;
+        self.verify()?;
+        let path = self
+            .output
+            .path
+            .join(self.name.to_str().map_err(|_| WRITE)?);
+        let playable = crate::transcription::validate_webm(&path, stop).is_ok();
+        check(stop)?;
+        self.output.check()?;
+        self.verify()?;
+        Ok(playable)
+    }
+
     pub(in crate::store) fn verify(&self) -> Result<()> {
         if Stamp::read(&self.output.dir, Some(&self.name))? != self.stamp {
             return Err(CHANGED.into());

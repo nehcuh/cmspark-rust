@@ -198,6 +198,11 @@ impl Answer {
             return Err(BAD_RESPONSE.into());
         }
         self.bytes += value.len();
+        if let Some((limit, message)) = self.text_limit
+            && self.bytes > limit
+        {
+            return Err(message.into());
+        }
         if self.bytes > MAX_REPLY {
             return Err(TOO_LARGE.into());
         }

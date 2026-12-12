@@ -45,7 +45,7 @@ const MAX_CAPTURE: Duration = Duration::from_secs(10800);
 #[cfg(target_os = "macos")]
 const LIMIT: &str = "已达 3 小时录制上限。";
 #[cfg(target_os = "macos")]
-const CANCELLED: &str = "已取消录制。";
+pub(crate) const CANCELLED: &str = "已取消录制。";
 #[cfg(target_os = "macos")]
 const POLL: Duration = Duration::from_millis(40);
 #[cfg(target_os = "macos")]
@@ -64,10 +64,10 @@ fn user_stop(elapsed: Duration, stop: &AtomicBool) -> Result<bool, String> {
 /// Seal usable prefixes on the same terms as full recordings. Never chmod
 /// a path that has been replaced, or a hard link to another file.
 #[cfg(target_os = "macos")]
-fn seal(file: &std::fs::File, path: &Path) -> Result<(), String> {
+fn protect(file: &std::fs::File, path: &Path) -> Result<(), String> {
     use std::{
         fs,
-        os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        os::unix::fs::{MetadataExt, PermissionsExt},
     };
     let meta = file.metadata().map_err(|_| SAVE_ERROR)?;
     let entry = path.symlink_metadata().map_err(|_| SAVE_ERROR)?;
@@ -80,7 +80,13 @@ fn seal(file: &std::fs::File, path: &Path) -> Result<(), String> {
         return Err(SAVE_ERROR.into());
     }
     file.set_permissions(fs::Permissions::from_mode(0o600))
-        .map_err(|_| SAVE_ERROR)?;
+        .map_err(|_| SAVE_ERROR.into())
+}
+
+#[cfg(target_os = "macos")]
+fn seal(file: &std::fs::File, path: &Path) -> Result<(), String> {
+    use std::{fs, os::unix::fs::OpenOptionsExt};
+    protect(file, path)?;
     file.sync_all().map_err(|_| SAVE_ERROR)?;
     fs::File::options()
         .read(true)

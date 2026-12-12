@@ -42,10 +42,8 @@ impl Model {
         data: serde_json::Value,
         stop: Arc<AtomicBool>,
     ) -> Result<String> {
-        const RESULT_LIMIT: usize = 128 * 1024;
         let mut text = String::new();
-        let mut exceeded = false;
-        let result = self.endpoint.stream_measured(
+        self.endpoint.stream_with_text_limit(
             &self.name,
             vec![
                 json!({"role":"system","content":system}),
@@ -53,20 +51,9 @@ impl Model {
             ],
             stop,
             self.usage,
-            |chunk| {
-                if exceeded || text.len().saturating_add(chunk.len()) > RESULT_LIMIT {
-                    exceeded = true;
-                    // Transport also enforces its own byte and idle limits.
-                } else {
-                    text.push_str(&chunk);
-                }
-            },
-        );
-        if exceeded {
-            // This is a response limit, not a successful partial response.
-            return Err("模型单次输出超过 128 KiB，未保存结果。".into());
-        }
-        result?;
+            Some((128 * 1024, "模型单次输出超过 128 KiB，未保存结果。")),
+            |chunk| text.push_str(&chunk),
+        )?;
         Ok(text)
     }
 
@@ -270,6 +257,130 @@ fn verified_notes(result: &str, rows: &[&str]) -> Result<String> {
         ))
     }
     Ok(body)
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+        sync::atomic::Ordering,
+    };
+
+    fn model(
+        handler: impl FnOnce(&mut TcpStream) + Send + 'static,
+    ) -> (Model, std::thread::JoinHandle<()>) {
+        let (base, server) = inference::tests::serve(move |socket, _, _| {
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                .unwrap();
+            handler(socket);
+        });
+        (
+            Model {
+                endpoint: inference::Endpoint::local(&base, "").unwrap(),
+                name: "loopback".into(),
+                usage: false,
+            },
+            server,
+        )
+    }
+
+    fn delta(socket: &mut TcpStream, text: &str) {
+        let data = json!({"choices":[{"delta":{"content":text}}]});
+        write!(socket, "data: {data}\n\n").unwrap();
+    }
+
+    #[test]
+    fn over_budget_disconnects_without_done_or_a_user_stop() {
+        use crate::{
+            Event, Store,
+            runtime::{Request, Runtime},
+        };
+
+        let (model, server) = model(|socket| {
+            // Even a complete, valid plan in the first event cannot be saved
+            // if a subsequent event exceeds the cumulative text budget.
+            let plan = r#"{"steps":["check"]}"#;
+            let spaces = " ".repeat(128 * 1024 - 2 - plan.len());
+            delta(socket, &format!("{plan}{spaces}"));
+            delta(socket, "界"); // Three UTF-8 bytes. The final byte exceeds the limit.
+            // Keep the stream open without EOF or [DONE]. The client must
+            // disconnect before the loopback fixture's read timeout.
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let db = Store::open(dir.path()).unwrap();
+        let mut runtime = Runtime::default();
+        let (tx, rx) = async_channel::unbounded();
+        runtime
+            .submit(&db, &tx, Request::Plan("test".into(), Some(model)))
+            .unwrap();
+        drop(tx);
+        server.join().unwrap();
+        let Event::Work(update) = rx.recv_blocking().unwrap() else {
+            panic!("expected terminal event");
+        };
+        assert!(!runtime.running()[0].stopping());
+        let job = runtime.apply(&db, *update).unwrap().unwrap();
+        assert_eq!(db.job(job.id).unwrap().state, "error");
+        assert!(db.plan(Some(job.id)).unwrap().is_none());
+        assert_eq!(
+            runtime.plan_status,
+            "模型单次输出超过 128 KiB，未保存结果。"
+        );
+    }
+
+    #[test]
+    fn manual_stop_still_disconnects_with_cancelled_status() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = stop.clone();
+        let (model, server) = model(move |socket| {
+            delta(socket, "已输出的片段");
+            signal.store(true, Ordering::Release);
+            // Closing with unread bytes can reset TCP instead of sending FIN.
+            match socket.read(&mut [0]) {
+                Ok(0) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => (),
+                result => panic!("expected peer disconnect, got {result:?}"),
+            }
+        });
+        let result = model.complete("system", json!("input"), stop);
+        server.join().unwrap();
+        assert_eq!(result.unwrap_err(), inference::CANCELLED);
+    }
+
+    #[test]
+    fn exact_limit_is_allowed_and_normal_chat_keeps_its_larger_budget() {
+        for ordinary_chat in [false, true] {
+            let size = 128 * 1024 + usize::from(ordinary_chat);
+            let (model, server) = model(move |socket| {
+                delta(socket, &"a".repeat(size));
+                socket.write_all(b"data: [DONE]\n\n").unwrap();
+            });
+            let output = if ordinary_chat {
+                let mut text = String::new();
+                model
+                    .endpoint
+                    .stream_measured(
+                        &model.name,
+                        vec![json!({"role":"user","content":"input"})],
+                        Arc::default(),
+                        false,
+                        |s| text.push_str(&s),
+                    )
+                    .unwrap();
+                text
+            } else {
+                model
+                    .complete("system", json!("input"), Arc::default())
+                    .unwrap()
+            };
+            server.join().unwrap();
+            assert_eq!(output.len(), size);
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

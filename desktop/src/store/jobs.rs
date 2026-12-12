@@ -196,8 +196,8 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
       UPDATE native_jobs SET state='interrupted', detail='运行意外中断，请先核对结果。' WHERE state='running';
     ").map_err(db_error)?;
     // Older importers minted plain .webm names for both complete recordings
-    // and interrupted .partial.webm captures. Only the known completion suffix
-    // is unambiguous. Never infer completion from the user-supplied title.
+    // and interrupted .partial.webm captures. No audio was verified. Do not
+    // infer decodability from labels or decode hours of media on startup.
     if !tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('native_jobs') WHERE name='archive_only')",
         [], |r| r.get::<_,bool>(0)
@@ -206,17 +206,6 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
             ALTER TABLE native_jobs ADD COLUMN archive_only INTEGER NOT NULL DEFAULT 0 CHECK(archive_only IN (0,1));
             UPDATE native_jobs SET archive_only=1 WHERE kind='Import' AND file LIKE '%.webm';
         ").map_err(db_error)?;
-        let mut q = tx.prepare("SELECT id,detail FROM native_jobs WHERE archive_only=1 AND state='done'").map_err(db_error)?;
-        let completed = q.query_map([], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?))).map_err(db_error)?
-            .filter_map(|row| match row {
-                Ok((id,detail)) if detail.rsplit_once(" · 旧版录制 ").is_some_and(|(_,n)|
-                        n.parse::<u32>().is_ok_and(|index| index > 0 && index.to_string() == n)) => Some(Ok(id)),
-                Ok(_) => None,
-                Err(e) => Some(Err(e)),
-            }).collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)?;
-        for id in completed {
-            tx.execute("UPDATE native_jobs SET archive_only=0 WHERE id=?",[id]).map_err(db_error)?;
-        }
     }
     tx.commit().map_err(db_error)
 }
@@ -403,7 +392,7 @@ fn webm_upgrade_never_trusts_a_title_or_reclassifies_unknown_provenance() {
     )
     .unwrap();
     let cases = [
-        ("正常标题 · 旧版录制 1", "webm", false),
+        ("正常标题 · 旧版录制 1", "webm", true),
         ("标题 · 旧版录制 7 · 旧版未完整录制 1", "webm", true),
         ("没有来源", "webm", true),
         ("旧录音", "wav", false),

@@ -52,9 +52,18 @@ fn cluster(ms: u32, n: i16) -> Vec<u8> {
 }
 
 fn movie(tracks: Vec<u8>, media: Vec<u8>, live: bool) -> Vec<u8> {
+    with_info(
+        tracks,
+        media,
+        live,
+        element(0x2ad7b1, 1_000_000u32.to_be_bytes()),
+    )
+}
+
+fn with_info(tracks: Vec<u8>, media: Vec<u8>, live: bool, info: Vec<u8>) -> Vec<u8> {
     let head = element(EBML, element(0x4282, b"webm"));
     let body = [
-        element(0x1549_a966, element(0x2ad7b1, 1_000_000u32.to_be_bytes())),
+        element(0x1549_a966, info),
         element(0x1654_ae6b, tracks),
         media,
     ]
@@ -111,22 +120,7 @@ fn chrome_zero_preskip_render_quanta_and_video_tail_are_checked() {
     let dir = tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("legacy.webm");
     let stop = AtomicBool::new(false);
-    let mut a = audio();
-    let head = a.windows(8).position(|s| s == b"OpusHead").unwrap();
-    a[head + 10..head + 12].fill(0);
-    let delay = a.windows(2).position(|s| s == [0x56, 0xaa]).unwrap();
-    a[delay + 6..delay + 10].fill(0);
-    let v = element(
-        0xae,
-        [
-            element(0xd7, [2]),
-            element(0x83, [1]),
-            element(0x86, b"V_VP8"),
-            element(0xe0, element(0xb0, [96])),
-        ]
-        .concat(),
-    );
-    let tracks = [a, v].concat();
+    let tracks = [chrome_audio(), video(b"V_VP8", None)].concat();
     let data = |third, video_hi| {
         let mut body = element(0xe7, [0]);
         for ms in [58, 118, third, 235, 298] {
@@ -156,6 +150,31 @@ fn chrome_zero_preskip_render_quanta_and_video_tail_are_checked() {
         fs::write(&path, bad).unwrap();
         assert!(validate_webm(&path, &stop).is_err());
     }
+}
+
+fn chrome_audio() -> Vec<u8> {
+    let mut a = audio();
+    let head = a.windows(8).position(|s| s == b"OpusHead").unwrap();
+    a[head + 10..head + 12].fill(0);
+    let delay = a.windows(2).position(|s| s == [0x56, 0xaa]).unwrap();
+    a[delay + 6..delay + 10].fill(0);
+    a
+}
+
+fn video(codec: &[u8], default_ns: Option<u64>) -> Vec<u8> {
+    element(
+        0xae,
+        [
+            element(0xd7, [2]),
+            element(0x83, [1]),
+            element(0x86, codec),
+            element(0xe0, element(0xb0, [96])),
+            default_ns
+                .map(|ns| element(0x23e383, ns.to_be_bytes()))
+                .unwrap_or_default(),
+        ]
+        .concat(),
+    )
 }
 
 #[test]
@@ -305,6 +324,8 @@ fn synthetic_webm_opus_mono_stereo_with_and_without_video() {
         ("speech", 0, 124_664),
         ("chrome-audio", 40, 115_200),
         ("chrome-screen", 40, 115_200),
+        ("chrome-legacy", 58 * 16 + 40, 12_238 * 16),
+        ("chrome-vp9", 58 * 16 + 40, 12_238 * 16),
     ] {
         let path = root.join(format!("{name}.webm"));
         let mut total = 0;
@@ -317,4 +338,164 @@ fn synthetic_webm_opus_mono_stereo_with_and_without_video() {
         .unwrap();
         assert_eq!(total + start, end, "{name}");
     }
+}
+
+#[test]
+fn zero_length_numeric_elements_respect_defaults_and_signed_bounds() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("empty.webm");
+    let stop = AtomicBool::new(false);
+    let check = |track: &[u8], scale: &[u8], channels: &[u8], padding: &[u8]| {
+        let audio = element(
+            0xae,
+            [
+                element(0xd7, track),
+                element(0x83, [2]),
+                element(0x86, b"A_OPUS"),
+                element(0x63a2, b"OpusHead\x01\x01\0\0\x80\xbb\0\0\0\0\0"),
+                element(0x56aa, []),
+                element(
+                    0xe1,
+                    [
+                        element(0x9f, channels),
+                        element(0xb5, 48_000f32.to_be_bytes()),
+                    ]
+                    .concat(),
+                ),
+            ]
+            .concat(),
+        );
+        let group = element(
+            0xa0,
+            [
+                element(0xa1, [0x81, 0, 0, 0, 0xf8, 0xff, 0xfe]),
+                element(0x75a2, padding),
+            ]
+            .concat(),
+        );
+        let media = unknown(CLUSTER, [element(0xe7, []), group].concat());
+        fs::write(
+            &path,
+            with_info(audio, media, true, element(0x2ad7b1, scale)),
+        )
+        .unwrap();
+        validate_webm(&path, &stop)
+    };
+    check(&[1], &[], &[], &[]).unwrap();
+    assert!(check(&[], &[], &[], &[]).is_err());
+    assert!(check(&[1], &[0], &[], &[]).is_err());
+    assert!(check(&[1], &[], &[0], &[]).is_err());
+    assert!(check(&[1], &[], &[], &[0xff]).is_err());
+    assert!(check(&[1], &[], &[], &[0; 9]).is_err());
+}
+
+#[test]
+fn video_extent_and_declared_duration_cannot_hide_truncated_audio() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("video.webm");
+    let stop = AtomicBool::new(false);
+    let check =
+        |codec: &[u8], default_ns: Option<u64>, block_ms: Option<u64>, duration: Option<f64>| {
+            let tracks = [audio(), video(codec, default_ns)].concat();
+            let mut body = element(0xe7, []);
+            for i in 0..5 {
+                body.extend(block(i * 20, SILENCE));
+            }
+            body.extend(element(0xa3, [0x82, 0, 0, 0, 1]));
+            if let Some(ms) = block_ms {
+                body.extend(element(
+                    0xa0,
+                    [
+                        element(0xa1, [0x82, 0, 90, 0, 1]),
+                        element(0x9b, ms.to_be_bytes()),
+                    ]
+                    .concat(),
+                ));
+            } else {
+                body.extend(element(0xa3, [0x82, 0, 90, 0, 1]));
+            }
+            let info = duration
+                .map(|ms| element(0x4489, ms.to_be_bytes()))
+                .unwrap_or_default();
+            fs::write(&path, with_info(tracks, unknown(CLUSTER, body), true, info)).unwrap();
+            validate_webm(&path, &stop)
+        };
+    check(b"V_VP9", None, Some(15), Some(105.)).unwrap();
+    assert!(check(b"V_VP9", None, Some(15), Some(94.)).is_err());
+    check(b"V_VP8", Some(15_000_000), None, Some(105.)).unwrap();
+    for ms in [45., 140., 500.] {
+        assert!(check(b"V_VP8", None, None, Some(ms)).is_err());
+    }
+    for ms in [40, u64::MAX] {
+        assert!(check(b"V_VP8", None, Some(ms), None).is_err());
+    }
+    assert!(check(b"V_VP8", Some(50_000_000), None, None).is_err());
+    assert!(check(b"V_AV1", None, None, None).is_err());
+}
+
+fn decode_drift(packets: i32, sign: i32) -> usize {
+    let dir = tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("drift.webm");
+    let stop = AtomicBool::new(false);
+    // +/- 500 ppm plus render-quantum jitter. Each 20 s cluster continues
+    // on the same clock, including through model window cuts.
+    let mut media = Vec::new();
+    for base in (0..packets).step_by(1000) {
+        let mut body = element(0xe7, (base * 20).to_be_bytes());
+        for i in base..(base + 1000).min(packets) {
+            let jitter = [0, -3, -3, 0][(i % 4) as usize];
+            let relative = (i - base) * 20 + sign * (i / 100) + jitter;
+            body.extend(block(i16::try_from(relative).unwrap(), SILENCE));
+        }
+        media.extend(unknown(CLUSTER, body));
+    }
+    fs::write(&path, movie(chrome_audio(), media, true)).unwrap();
+    let mut end = 40;
+    let mut windows = 0;
+    decode(&path, &stop, |at, samples| {
+        assert_eq!(at, end);
+        assert!(samples.iter().all(|x| x.abs() < 1e-5));
+        end += samples.len();
+        windows += 1;
+        Ok(())
+    })
+    .unwrap();
+    let expected = ((packets * 20 + sign * ((packets - 1) / 100)) * 16) as usize;
+    assert!(end.abs_diff(expected) <= 5 * 16, "{end} != {expected}");
+    eprintln!("{packets} packets, {windows} windows, {end} frames, expected {expected}");
+    windows
+}
+
+#[test]
+#[ignore = "Decodes a full three-hour synthetic recording through AudioToolbox"]
+fn three_hour_opus_clock_is_bounded_by_real_pts() {
+    assert!(decode_drift(540_000, -1) >= 90);
+}
+
+#[test]
+fn sustained_drift_and_twenty_ms_jitter_retime_contiguous_windows() {
+    assert_eq!(decode_drift(6500, -1), 2);
+    assert_eq!(decode_drift(6500, 1), 2);
+    let dir = tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("bad-clock.webm");
+    let stop = AtomicBool::new(false);
+    for pattern in [
+        vec![0, 20, 60],
+        vec![0, 20, 30],
+        vec![0, 20, 20],
+        (0..50).map(|i| i * 21).collect(),
+    ] {
+        let mut body = element(0xe7, [0]);
+        for ms in pattern {
+            body.extend(block(ms, SILENCE));
+        }
+        fs::write(&path, movie(chrome_audio(), unknown(CLUSTER, body), true)).unwrap();
+        assert!(validate_webm(&path, &stop).is_err());
+    }
+    fs::write(
+        &path,
+        movie(chrome_audio(), cluster(MAX_MS as u32 - 10, 1), true),
+    )
+    .unwrap();
+    assert_eq!(validate_webm(&path, &stop).unwrap_err(), TOO_LONG);
 }

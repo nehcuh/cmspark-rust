@@ -169,8 +169,15 @@ impl<'a> Input<'a> {
     }
 
     pub fn uint(&mut self, end: u64) -> Result<u64> {
-        let n = end - self.pos;
-        if !(1..=8).contains(&n) {
+        self.uint_or(end, 0)
+    }
+
+    pub fn uint_or(&mut self, end: u64, default: u64) -> Result<u64> {
+        let n = end.checked_sub(self.pos).ok_or(BAD)?;
+        if n == 0 {
+            return Ok(default);
+        }
+        if n > 8 {
             return Err(BAD.into());
         }
         let mut b = [0; 8];

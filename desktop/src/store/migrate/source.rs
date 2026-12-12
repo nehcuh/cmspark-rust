@@ -165,7 +165,8 @@ impl Scan<'_> {
             if let Some(output) = self.output
                 && !self.known.contains_key(key)
             {
-                staged = Some(output.stage(self.stop, |tmp| {
+                let suffix = if ext == "webm" { ".webm" } else { "" };
+                staged = Some(output.stage_with_suffix(self.stop, suffix, |tmp| {
                     tmp.write_all(&head).map_err(|_| WRITE)?;
                     let mut remaining = size - head.len();
                     let mut block = vec![0u8; 256 * 1024];

@@ -145,19 +145,24 @@ impl Prepared {
         let count = data.recordings.len();
         for (index, recording) in data.recordings.into_iter().enumerate() {
             check(stop)?;
+            let stage = recording.staged.ok_or(WRITE)?;
+            let archive_only =
+                recording.partial || (recording.ext == "webm" && !stage.playable_webm(stop)?);
             let label = if recording.partial {
                 "旧版未完整录制"
+            } else if archive_only {
+                "旧版音轨未通过校验，仅归档"
             } else {
                 "旧版录制"
             };
             assets.push(Asset {
                 kind: "Import",
                 label: format!("{label} {}", index + 1),
-                archive_only: recording.partial,
+                archive_only,
                 ext: recording.ext,
                 link_previous: false,
                 labels: None,
-                stage: recording.staged.ok_or(WRITE)?,
+                stage,
             });
         }
         let has_transcript = data.transcript.is_some();
