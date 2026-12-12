@@ -45,11 +45,54 @@ enum Panel {
 enum Event {
     Models(String, Zeroizing<String>, Result<Vec<String>>),
     Chunk(u64, String),
-    Done(u64, Result<()>),
+    Done(u64, Result<Option<inference::CacheRead>>),
     Frame(Value),
     Disconnected,
 }
 type Transport = (mpsc::Sender<Value>, mpsc::Receiver<Value>);
+// Session-only counts for successful, saved local replies on the current connection.
+// Discard a pending ticket on a connection change, even if the server replies later.
+#[derive(Default)]
+struct CacheStats {
+    ticket: Option<u64>,
+    known: u64,
+    unknown: u64,
+    input: u128,
+    cached: u128,
+}
+
+impl CacheStats {
+    fn record(&mut self, ticket: u64, read: Option<inference::CacheRead>) {
+        if self.ticket != Some(ticket) {
+            return;
+        }
+        self.ticket = None;
+        if let Some(read) = read {
+            self.known += 1;
+            self.input += u128::from(read.input);
+            self.cached += u128::from(read.cached);
+        } else {
+            self.unknown += 1;
+        }
+    }
+
+    fn description(&self) -> String {
+        let total = self.known + self.unknown;
+        if total == 0 {
+            return "本次连接还没有已保存的回复。".into();
+        }
+        let coverage = format!("本次连接共 {total} 次回复，{} 次有缓存数据", self.known);
+        if self.input == 0 {
+            return format!("{coverage}，暂无可计算的输入量。");
+        }
+        let rate = self.cached as f64 * 100.0 / self.input as f64;
+        format!(
+            "{coverage}。已复用 {} / {} 输入 token（{rate:.1}%）。",
+            self.cached, self.input
+        )
+    }
+}
+
 struct Workspace {
     local: Option<Store>,
     client: companion::Companion,
@@ -70,6 +113,8 @@ struct Workspace {
     endpoint: String,
     secret: Zeroizing<String>,
     chosen: String,
+    request_usage: bool,
+    cache: CacheStats,
     models: Vec<String>,
     checking: bool,
     connection: String,
@@ -101,6 +146,7 @@ impl Workspace {
         let pref = |k| local.as_ref().and_then(|s| s.get(k).ok().flatten());
         let endpoint = pref("base").unwrap_or_else(|| DEFAULT_BASE.into());
         let chosen = pref("model").unwrap_or_default();
+        let request_usage = pref("request_usage").as_deref() == Some("on");
         let input = cx.new(|cx| {
             TextareaState::new(w, cx)
                 .auto_grow(2, 7)
@@ -248,6 +294,8 @@ impl Workspace {
             model,
             endpoint,
             chosen,
+            request_usage,
+            cache: CacheStats::default(),
             secret: Default::default(),
             models: vec![],
             checking: false,
@@ -395,10 +443,17 @@ impl Workspace {
                 }
             }
             Event::Done(ticket, result) => {
-                if let Some(db) = &mut self.local
-                    && let Err(e) = db.finish(ticket, result)
-                {
-                    self.notice = e;
+                if let Some(db) = &mut self.local {
+                    let usage = result.as_ref().ok().copied();
+                    match db.finish(ticket, result.map(|_| ())) {
+                        Ok(true) => {
+                            if let Some(read) = usage {
+                                self.cache.record(ticket, read);
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(e) => self.notice = e,
+                    }
                 }
             }
             Event::Models(base, key, result) => {
@@ -594,6 +649,10 @@ impl Workspace {
                 self.notice = e;
                 return;
             }
+            if self.chosen != name || self.endpoint != base || self.secret.as_str() != key.as_str()
+            {
+                self.cache = CacheStats::default();
+            }
             self.chosen = name;
             self.endpoint = base;
             self.secret = key;
@@ -653,6 +712,8 @@ impl Workspace {
                 }
             };
             let ticket = req.ticket;
+            self.cache.ticket = Some(ticket);
+            let request_usage = self.request_usage;
             let tx = self.tx.clone();
             let (base, key, model) = (
                 self.endpoint.clone(),
@@ -660,12 +721,13 @@ impl Workspace {
                 self.chosen.clone(),
             );
             std::thread::spawn(move || {
-                let result = inference::stream_with_key(
+                let result = inference::stream_measured(
                     &base,
                     &key,
                     &model,
                     req.messages,
                     req.cancel,
+                    request_usage,
                     |chunk| {
                         let _ = tx.send_blocking(Event::Chunk(ticket, chunk));
                     },

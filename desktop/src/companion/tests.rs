@@ -36,8 +36,23 @@ fn start(c: &mut Companion) -> Value {
 }
 
 fn event(send: &Value, kind: &str, content: &str) -> Value {
-    json!({"type":"desktop.chat.event","kind":kind,"id":send["id"],"run_id":send["id"],
-        "thread_id":send["thread_id"],"persisted":true,"message_id":kind,"content":content})
+    // Match desktop/dialog.ts. A done frame reports persistence without content.
+    let mut frame = match kind {
+        "user" | "assistant" => json!({"persisted":true,"message_id":kind,"content":content}),
+        "snapshot" => json!({"content":content}),
+        "done" => {
+            json!({"persisted":true,"message_id":"reply","truncated":false,"round_limit":false})
+        }
+        "terminal" => json!({"state":content,"user_persisted":true}),
+        "confirmation_unavailable" => json!({"error_code":"DESKTOP_CONFIRMATION_UNAVAILABLE"}),
+        _ => json!({}),
+    };
+    frame["type"] = json!("desktop.chat.event");
+    frame["kind"] = json!(kind);
+    frame["id"] = send["id"].clone();
+    frame["run_id"] = send["id"].clone();
+    frame["thread_id"] = send["thread_id"].clone();
+    frame
 }
 
 #[test]
@@ -100,8 +115,7 @@ fn snapshots_replace_and_only_persisted_events_clear_drafts() {
     assert!(!c.messages[1].live);
     c.receive(event(&send, "done", ""));
     assert!(c.is_busy());
-    let mut terminal = event(&send, "terminal", "");
-    terminal["state"] = json!("done");
+    let terminal = event(&send, "terminal", "done");
     let after = c.receive(terminal.clone());
     assert_eq!(after.len(), 2);
     assert_eq!(after[0]["type"], OPEN);
@@ -113,8 +127,146 @@ fn snapshots_replace_and_only_persisted_events_clear_drafts() {
         json!([{"id":"real","role":"assistant","content":"持久历史"}]),
     ));
     assert!(c.can_send());
+    assert!(c.status.is_empty());
     assert_eq!(c.messages.len(), 1);
     assert_eq!(c.messages[0].content, "持久历史");
+}
+
+#[test]
+fn done_preserves_incomplete_work_through_terminal_and_history_refresh() {
+    for (reason, notice) in [
+        ("round_limit", "任务未完成"),
+        ("truncated", "截断"),
+        ("confirmation_unavailable", "未执行"),
+    ] {
+        let mut c = ready();
+        load(&mut c, "a");
+        let run = start(&mut c);
+        let mut done = event(&run, "done", "");
+        match reason {
+            "confirmation_unavailable" => {
+                c.receive(event(&run, reason, ""));
+                assert!(c.status.contains("未执行"));
+            }
+            "round_limit" => {
+                done["round_limit"] = json!(true);
+                done["persisted"] = json!(false);
+                done.as_object_mut().unwrap().remove("message_id");
+            }
+            _ => done["truncated"] = json!(true),
+        }
+        c.receive(done.clone());
+        assert!(c.is_sending() && c.take_persisted().is_none());
+        let after = c.receive(event(&run, "terminal", "done"));
+        assert!(c.status.contains(notice), "{reason}: {}", c.status);
+        assert!(!c.can_send());
+        c.receive(history(&after[0], json!([])));
+        c.receive(json!({"type":LIST,"id":after[1]["id"],"threads":[],"truncated":false}));
+        assert!(c.status.contains(notice) && c.can_send());
+        assert!(c.messages.is_empty() && c.take_persisted().is_none());
+
+        let next = start(&mut c);
+        c.receive(done);
+        c.receive(event(&run, "confirmation_unavailable", ""));
+        c.receive(event(&run, "terminal", "unknown"));
+        assert!(c.is_sending() && !c.status.contains(notice));
+        c.receive(event(&next, "done", ""));
+        c.receive(event(&next, "terminal", "done"));
+        assert!(c.status.is_empty());
+    }
+}
+
+#[test]
+fn evidence_only_applies_to_the_accepted_run_and_its_thread() {
+    let mut c = ready();
+    load(&mut c, "a");
+    let run = start(&mut c);
+    load(&mut c, "b");
+    let other_status = c.status.clone();
+    c.receive(event(&run, "confirmation_unavailable", ""));
+    let mut partial = event(&run, "done", "");
+    partial["truncated"] = json!(true);
+    c.receive(partial);
+    assert_eq!(c.status, other_status);
+    let reopen = one(c.open("a"));
+    let mut owned = history(&reopen, json!([]));
+    owned["owned_run_id"] = run["id"].clone();
+    c.receive(owned);
+    c.receive(event(&run, "error", ""));
+    c.receive(event(&run, "terminal", "stopped_or_failed"));
+    for notice in ["中止", "截断", "未执行"] {
+        assert!(c.status.contains(notice), "{}", c.status);
+    }
+    load(&mut c, "b");
+    assert!(c.status.is_empty());
+    let next = start(&mut c);
+    for key in ["thread_id", "id", "run_id"] {
+        let mut foreign = event(&next, "confirmation_unavailable", "");
+        foreign[key] = json!("another");
+        c.receive(foreign);
+    }
+    c.receive(event(&next, "done", ""));
+    c.receive(event(&next, "terminal", "done"));
+    assert!(c.status.is_empty());
+
+    load(&mut c, "a");
+    let last = start(&mut c);
+    load(&mut c, "b");
+    c.receive(event(&last, "confirmation_unavailable", ""));
+    assert_eq!(
+        one(c.receive(event(&last, "terminal", "done")))["type"],
+        LIST
+    );
+    assert!(c.status.is_empty() && c.can_send());
+}
+
+#[test]
+fn unknown_or_interrupted_terminal_cannot_be_overridden_by_a_saved_reply() {
+    for state in ["unknown", "done"] {
+        let mut c = ready();
+        load(&mut c, "a");
+        let run = start(&mut c);
+        if state == "done" {
+            c.receive(event(&run, "error", ""));
+        }
+        c.receive(event(&run, "done", ""));
+        let requests = c.receive(event(&run, "terminal", state));
+        assert!(c.status.contains("核对历史"));
+        c.receive(event(&run, "terminal", "done"));
+        c.receive(history(&requests[0], json!([])));
+        assert!(c.status.contains("核对历史") && c.can_send());
+    }
+}
+
+#[test]
+fn terminal_without_persistence_evidence_never_implies_a_saved_reply() {
+    for missing in [
+        "done",
+        "message_id",
+        "persisted",
+        "user_persisted",
+        "truncated",
+        "round_limit",
+    ] {
+        let mut c = ready();
+        load(&mut c, "a");
+        let run = start(&mut c);
+        let mut done = event(&run, "done", "");
+        let mut terminal = event(&run, "terminal", "done");
+        match missing {
+            "user_persisted" => terminal[missing] = json!(false),
+            "persisted" => done[missing] = json!(false),
+            _ => {
+                done.as_object_mut().unwrap().remove(missing);
+            }
+        }
+        if missing != "done" {
+            c.receive(done);
+        }
+        c.receive(terminal);
+        assert!(c.status.contains("核对历史"), "{missing}: {}", c.status);
+        assert!(c.take_persisted().is_none());
+    }
 }
 
 #[test]
@@ -175,7 +327,8 @@ fn stop_is_bound_to_owned_run_and_waits_for_terminal() {
     assert!(c.is_busy() && c.stop().is_empty());
     c.receive(event(&run, "snapshot", "迟到"));
     assert_eq!(c.messages[0].content, "已重新订阅");
-    let frames = c.receive(event(&run, "terminal", ""));
+    let frames = c.receive(event(&run, "terminal", "stopped_or_failed"));
+    assert_eq!(c.status, "已停止。");
     c.receive(history(&frames[0], json!([])));
     let _next = start(&mut c);
     c.receive(event(&run, "snapshot", "不应出现"));

@@ -322,7 +322,7 @@ fn event_and_output_limits_are_independent() {
     assert_eq!(events.push(b"x", &mut never).unwrap_err(), TOO_LARGE);
     let mut answer = Answer {
         bytes: MAX_REPLY - 1,
-        stopped: false,
+        ..Answer::default()
     };
     let bytes = DELTA.strip_prefix("data: ").unwrap().as_bytes();
     assert_eq!(
@@ -330,5 +330,66 @@ fn event_and_output_limits_are_independent() {
             .consume(bytes, &mut |_| panic!("too much text"))
             .unwrap_err(),
         TOO_LARGE
+    );
+}
+
+#[test]
+fn cache_reads_distinguish_zero_missing_and_gateway_unknown() {
+    let parse_usage = |usage: Value| CacheRead::parse(&usage);
+    let zero = json!({"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":0}});
+    assert_eq!(
+        parse_usage(zero.clone()),
+        Some(CacheRead {
+            input: 10,
+            cached: 0
+        })
+    );
+    for usage in [
+        json!({"prompt_tokens":10}),
+        json!({"prompt_tokens":10,"prompt_cache_hit_tokens":11}),
+        json!({"prompt_tokens":10,"prompt_cache_hit_tokens":-1}),
+        json!({"prompt_tokens":10,"prompt_cache_hit_tokens":1.5}),
+        json!({"prompt_tokens":-5,"prompt_cache_hit_tokens":0}),
+        json!({"prompt_tokens":10,"magpie_cache_unknown":true,"prompt_cache_hit_tokens":0}),
+        json!({"prompt_tokens":9007199254740992u64,"prompt_cache_hit_tokens":5}),
+    ] {
+        assert_eq!(parse_usage(usage), None);
+    }
+    // A final missing cache count must not silently convert a partial snapshot into a hit.
+    let mut answer = Answer::default();
+    answer
+        .append(&json!({"choices":[],"usage":zero}), &mut |_| {})
+        .unwrap();
+    answer
+        .append(
+            &json!({"choices":[],"usage":{"prompt_tokens":100}}),
+            &mut |_| {},
+        )
+        .unwrap();
+    assert_eq!(answer.cache, None);
+}
+
+#[test]
+fn passive_json_usage_is_read_without_enabling_stream_options() {
+    let (base, handle) = serve(|socket, _, body| {
+        let request = serde_json::from_slice::<Value>(&body).unwrap();
+        assert!(request.get("stream_options").is_none());
+        let result = json!({"choices":[{"message":{"content":"好"}}],
+            "usage":{"prompt_tokens":100,"prompt_cache_hit_tokens":70}});
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{result}"
+        )
+        .unwrap();
+    });
+    let read =
+        stream_measured(&base, "", MODEL, messages(), Arc::default(), false, |_| {}).unwrap();
+    handle.join().unwrap();
+    assert_eq!(
+        read,
+        Some(CacheRead {
+            input: 100,
+            cached: 70
+        })
     );
 }

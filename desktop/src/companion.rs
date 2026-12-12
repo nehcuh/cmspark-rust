@@ -67,6 +67,44 @@ struct Run {
     subscribed: bool,
     accepted: bool,
     stopping: bool,
+    outcome: RunOutcome,
+}
+
+// desktop/dialog.ts reports a reply in "done" and releases the run in
+// "terminal". Neither proves the requested task or all its tools succeeded.
+#[derive(Default)]
+struct RunOutcome {
+    saved_reply: bool,
+    round_limit: bool,
+    truncated: bool,
+    confirmation_unavailable: bool,
+    interrupted: bool,
+}
+
+impl RunOutcome {
+    fn status(&self, terminal: &Value, stopping: bool) -> String {
+        // The round cap intentionally has no final assistant message ID.
+        let accounted_for = !self.interrupted
+            && terminal["user_persisted"] == true
+            && (self.saved_reply || self.round_limit);
+        let mut text = match terminal["state"].as_str() {
+            Some("stopped_or_failed") if stopping => "已停止。",
+            Some("stopped_or_failed") => "生成已中止，请核对历史。",
+            Some("done") if accounted_for => "",
+            _ => "生成结果未确认，请核对历史。",
+        }
+        .to_owned();
+        if self.round_limit {
+            text.push_str("已达到本轮执行上限，任务未完成。");
+        }
+        if self.truncated {
+            text.push_str("回复已被截断。");
+        }
+        if self.confirmation_unavailable {
+            text.push_str("有操作因无法确认而未执行。");
+        }
+        text
+    }
 }
 
 #[derive(Default)]
@@ -360,6 +398,7 @@ impl Companion {
             subscribed: true,
             accepted: false,
             stopping: false,
+            outcome: RunOutcome::default(),
         });
         self.status = "正在发送…".into();
         vec![request]
@@ -684,13 +723,7 @@ impl Companion {
             if current {
                 self.verified = false;
                 self.messages.retain(|m| !m.live);
-                self.status = match frame["state"].as_str() {
-                    Some("done") => "",
-                    Some("stopped_or_failed") if run.stopping => "已停止。",
-                    Some("stopped_or_failed") => "生成已中止，请核对历史。",
-                    _ => "生成结果未确认，请核对历史。",
-                }
-                .into();
+                self.status = run.outcome.status(frame, run.stopping);
                 requests.push(self.issue(OPEN, Some(&run.thread)));
             } else if self.status == "另一条对话仍在生成中。" {
                 self.status.clear();
@@ -698,11 +731,25 @@ impl Companion {
             requests.push(self.list());
             return requests;
         }
-        let persisted = frame["persisted"] == true
+        let persisted_id = frame["persisted"] == true
             && frame["message_id"]
                 .as_str()
-                .is_some_and(|id| valid_id(id, 128))
-            && frame["content"].is_string();
+                .is_some_and(|id| valid_id(id, 128));
+        // Evidence belongs to the accepted run even while viewing another
+        // thread. Only the selected, subscribed thread can render live events.
+        match kind {
+            "done" => {
+                run.outcome.saved_reply = persisted_id
+                    && frame["truncated"].is_boolean()
+                    && frame["round_limit"].is_boolean();
+                run.outcome.round_limit |= frame["round_limit"] == true;
+                run.outcome.truncated |= frame["truncated"] == true;
+            }
+            "confirmation_unavailable" => run.outcome.confirmation_unavailable = true,
+            "aborted" | "error" => run.outcome.interrupted = true,
+            _ => {}
+        }
+        let persisted = persisted_id && frame["content"].is_string();
         if kind == "user"
             && persisted
             && let Some(draft) = run.draft.take()

@@ -440,13 +440,14 @@ impl Store {
         }
         false
     }
-    pub fn finish(&mut self, ticket: u64, result: Result<()>) -> Result<()> {
+    /// True only for the ticket that actually committed a response.
+    pub fn finish(&mut self, ticket: u64, result: Result<()>) -> Result<bool> {
         let Some(run) = self
             .run
             .as_ref()
             .filter(|r| revision::matches_revision(r.ticket, ticket))
         else {
-            return Ok(());
+            return Ok(false);
         };
         let state = result.err().unwrap_or_default();
         let changed = self
@@ -474,7 +475,7 @@ impl Store {
             last.state = state;
         }
         self.run = None;
-        Ok(())
+        Ok(true)
     }
     pub fn stop(&mut self) -> Result<()> {
         if let Some(run) = &self.run {

@@ -211,8 +211,41 @@ pub fn stream_with_key(
     model: &str,
     messages: Vec<Value>,
     cancel: Arc<AtomicBool>,
-    mut on_delta: impl FnMut(String),
+    on_delta: impl FnMut(String),
 ) -> Result<(), String> {
+    stream_measured(base, key, model, messages, cancel, false, on_delta).map(|_| ())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheRead {
+    pub input: u64,
+    pub cached: u64,
+}
+
+impl CacheRead {
+    fn parse(usage: &Value) -> Option<Self> {
+        if usage["magpie_cache_unknown"] == true {
+            return None;
+        }
+        let input = usage["prompt_tokens"].as_u64()?;
+        let cached = usage["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .or_else(|| usage["prompt_cache_hit_tokens"].as_u64())?;
+        (cached <= input && input < (1 << 53)).then_some(Self { input, cached })
+    }
+}
+
+// Request extra stream fields only when the user has opted in. Always accept
+// passive usage from servers that report it. A rejected request is never replayed.
+pub fn stream_measured(
+    base: &str,
+    key: &str,
+    model: &str,
+    messages: Vec<Value>,
+    cancel: Arc<AtomicBool>,
+    request_usage: bool,
+    mut on_delta: impl FnMut(String),
+) -> Result<Option<CacheRead>, String> {
     run(&cancel, async {
         if !valid_model(model) {
             return Err("请先选择本机模型".into());
@@ -221,6 +254,9 @@ pub fn stream_with_key(
             return Err("请先输入消息".into());
         }
         let mut payload = json!({"model":model, "stream":true});
+        if request_usage {
+            payload["stream_options"] = json!({"include_usage":true});
+        }
         payload["messages"] = Value::Array(messages);
         let bytes = serde_json::to_vec(&payload).map_err(|_| "无法编码对话")?;
         drop(payload);
@@ -282,6 +318,7 @@ pub fn stream_with_key(
 struct Answer {
     bytes: usize,
     stopped: bool,
+    cache: Option<CacheRead>,
 }
 
 impl Answer {
@@ -294,6 +331,10 @@ impl Answer {
     }
 
     fn append(&mut self, value: &Value, on_delta: &mut impl FnMut(String)) -> Result<(), String> {
+        // Cumulative snapshots describe one request, including a final choices: [].
+        if !value["usage"].is_null() {
+            self.cache = CacheRead::parse(&value["usage"]);
+        }
         let choices = value["choices"].as_array().ok_or(BAD_RESPONSE)?;
         let Some(choice) = choices.first() else {
             return Ok(()); // usage-only chunk
@@ -334,11 +375,11 @@ impl Answer {
         Ok(())
     }
 
-    fn finish(self) -> Result<(), String> {
+    fn finish(self) -> Result<Option<CacheRead>, String> {
         if self.bytes == 0 {
             Err("模型没有返回文本，请检查所选模型".into())
         } else {
-            Ok(())
+            Ok(self.cache)
         }
     }
 }

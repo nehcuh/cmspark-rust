@@ -1128,6 +1128,39 @@ impl Workspace {
                                 .label("保存并返回对话")
                                 .on_click(cx.listener(|s, _, w, cx| s.settings(true, w, cx))),
                         ),
+                )
+                .child(div().bg(t.border).h_px().my_1())
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex().justify_between().child("输入缓存").child(
+                                Button::new("request-usage")
+                                    .ghost()
+                                    .label(if self.request_usage {
+                                        "关闭用量请求"
+                                    } else {
+                                        "开启用量请求"
+                                    })
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        if let Some(db) = &s.local {
+                                            match db.set(
+                                                "request_usage",
+                                                if s.request_usage { "off" } else { "on" },
+                                            ) {
+                                                Ok(()) => s.request_usage = !s.request_usage,
+                                                Err(e) => s.notice = e,
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                        .child(muted(self.cache.description(), cx))
+                        .child(muted(
+                            "仅统计已保存的回复。开关立即生效。若服务不支持流式用量，请关闭。",
+                            cx,
+                        )),
                 );
         }
         form.child(div().bg(t.border).h_px().my_2())

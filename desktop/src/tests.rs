@@ -192,7 +192,8 @@ fn keyboard_to_loopback_stream_and_saved_history(cx: &mut TestAppContext) {
         let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(request["messages"][0]["content"], "测试输入");
         assert_eq!(request["model"], "local-test");
-        socket.write_all("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"测试\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"完成\"}}]}\n\ndata: [DONE]\n\n".as_bytes()).unwrap();
+        assert_eq!(request["stream_options"]["include_usage"], true);
+        socket.write_all("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"测试\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"完成\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":64,\"prompt_cache_hit_tokens\":12}}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"prompt_tokens_details\":{\"cached_tokens\":85}}}\n\ndata: [DONE]\n\n".as_bytes()).unwrap();
     });
     // GPUI's deterministic test scheduler requires wake-ups on its owning thread.
     // Forward the real HTTP worker's events from the test thread into the unchanged UI pump.
@@ -204,6 +205,21 @@ fn keyboard_to_loopback_stream_and_saved_history(cx: &mut TestAppContext) {
         .unwrap();
     cx.update_window(win, |_, w, cx| {
         app.update(cx, |s, cx| {
+            s.page(Page::Settings, w, cx);
+        });
+        w.render_frame(cx);
+        w.click("request-usage", cx);
+        app.update(cx, |s, cx| {
+            assert!(s.request_usage);
+            assert_eq!(
+                s.local
+                    .as_ref()
+                    .unwrap()
+                    .get("request_usage")
+                    .unwrap()
+                    .as_deref(),
+                Some("on")
+            );
             s.base.update(cx, |b, cx| b.set_value(base, w, cx));
             s.model.update(cx, |m, cx| m.set_value("local-test", w, cx));
             s.settings(true, w, cx);
@@ -233,6 +249,13 @@ fn keyboard_to_loopback_stream_and_saved_history(cx: &mut TestAppContext) {
     cx.update_window(win, |_, w, cx| {
         w.render_frame(cx);
         assert!(w.find(("line", 1usize)).visible());
+        assert_eq!(app.read(cx).cache.known, 1);
+        assert!(
+            app.read(cx)
+                .cache
+                .description()
+                .contains("85 / 100 输入 token（85.0%）")
+        );
         w.click("new", cx);
         assert!(app.read(cx).input.read(cx).value().is_empty());
         w.click("thread-1", cx);
@@ -240,4 +263,33 @@ fn keyboard_to_loopback_stream_and_saved_history(cx: &mut TestAppContext) {
         assert_eq!(s.local.as_ref().unwrap().lines[1].body, "测试完成");
     })
     .unwrap();
+}
+
+#[test]
+fn cache_counts_weight_by_input_and_ignore_stale_or_duplicate_tickets() {
+    let mut stats = super::CacheStats::default();
+    for (ticket, read) in [
+        (
+            1,
+            Some(super::inference::CacheRead {
+                input: 100,
+                cached: 60,
+            }),
+        ),
+        (2, None),
+        (
+            3,
+            Some(super::inference::CacheRead {
+                input: 20,
+                cached: 0,
+            }),
+        ),
+    ] {
+        stats.ticket = Some(ticket);
+        stats.record(ticket - 1, None);
+        stats.record(ticket, read);
+        stats.record(ticket, read);
+    }
+    assert_eq!((stats.known, stats.unknown), (2, 1));
+    assert!(stats.description().contains("60 / 120 输入 token（50.0%）"));
 }
