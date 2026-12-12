@@ -237,8 +237,7 @@ impl Browser {
                     .navigation
                     .watch(field(&tree["frameTree"]["frame"], "id")?);
                 self.call("Page.navigateToHistoryEntry", json!({"entryId":id}), &d)?;
-                self.scope = scope;
-                self.after_action(Some(id), &d)
+                self.after_action(Some((id, scope)), &d)
             }
             Action::Click(id) => self.act(selection, id, None, &d),
             Action::Fill(id, value) => self.act(selection, id, Some(value), &d),
@@ -263,17 +262,26 @@ impl Browser {
         self.snapshot(Some(target), d)
     }
 
-    fn after_action(&mut self, history: Option<i64>, d: &Deadline<'_>) -> Result<Snapshot, String> {
+    fn after_action(
+        &mut self,
+        history: Option<(i64, String)>,
+        d: &Deadline<'_>,
+    ) -> Result<Snapshot, String> {
         // A plain DOM edit need not navigate at all. Give its immediate page
         // handlers a short observation window. Once Chrome reports a scheduled
         // or in-flight navigation, snapshot waits for the actual loader.
         let settle = Instant::now() + Duration::from_millis(125);
-        if let Some(id) = history {
+        let target = if let Some((id, scope)) = history {
             loop {
                 let nav = self.call("Page.getNavigationHistory", json!({}), d)?;
                 let index = nav["currentIndex"].as_u64().ok_or(STALE)? as usize;
                 if nav["entries"][index]["id"] == id {
-                    break;
+                    // A cancelled history request can leave the old page open.
+                    // Bind its destination only once the snapshot sees a commit.
+                    break Some(Destination {
+                        scope,
+                        loader: None,
+                    });
                 }
                 d.pause()?;
             }
@@ -282,8 +290,9 @@ impl Browser {
                 d.pause()?;
                 self.call("Page.getFrameTree", json!({}), d)?;
             }
-        }
-        self.snapshot(None, d)
+            None
+        };
+        self.snapshot(target, d)
             .map_err(|e| format!("操作已发出，请核对结果。{e}"))
     }
 

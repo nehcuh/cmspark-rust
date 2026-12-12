@@ -425,6 +425,30 @@ fn chrome_pipe_same_document_navigation_and_back() {
     assert_eq!(next.title, "已到达");
     let back = browser.execute(Action::Back, &cancel).unwrap();
     assert_eq!(back.title, page.title);
+    let other = Site::start();
+    browser
+        .execute(Action::Navigate(format!("{}/", other.base)), &cancel)
+        .unwrap();
+    assert_eq!(browser.scope, other.base);
+    let deadline = Deadline {
+        cancel: &cancel,
+        until: Instant::now() + Duration::from_millis(90),
+    };
+    // No history entry can commit this synthetic id. A failed return must
+    // not revoke the current origin or grant authority over the previous one.
+    assert!(
+        browser
+            .after_action(Some((-1, site.base.clone())), &deadline)
+            .is_err()
+    );
+    assert_eq!(browser.scope, other.base);
+    assert_eq!(
+        browser.execute(Action::Read, &cancel).unwrap().url,
+        format!("{}/", other.base)
+    );
+    let returned = browser.execute(Action::Back, &cancel).unwrap();
+    assert_eq!(returned.title, page.title);
+    assert_eq!(browser.scope, site.base);
 }
 
 #[test]
