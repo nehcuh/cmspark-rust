@@ -562,3 +562,43 @@ fn complete_json_fallback_obeys_protocol_status_and_unknown_cache_counts() {
         assert_eq!(result.unwrap(), None);
     }
 }
+
+#[test]
+fn remote_done_marker_alone_cannot_commit_a_truncated_reply() {
+    for finish in [None, Some(1), Some(0)] {
+        let (endpoint, worker) = serve(
+            Provider::OpenAi,
+            "POST /v1/chat/completions",
+            move |socket, _| {
+                let text = json!({"choices":[{"index":0,"delta":{"content":"部分"}}]});
+                let mut body = format!("data: {text}\n\n");
+                if let Some(index) = finish {
+                    let stop =
+                        json!({"choices":[{"index":index,"delta":{},"finish_reason":"stop"}]});
+                    body.push_str(&format!("data: {stop}\n\n"));
+                }
+                let usage =
+                    json!({"choices":[],"usage":{"prompt_tokens":20,"prompt_cache_hit_tokens":10}});
+                body.push_str(&format!("data: {usage}\n\ndata: [DONE]\n\n"));
+                send(socket, &body);
+            },
+        );
+        let mut output = String::new();
+        let result = endpoint.stream_measured(MODEL, turns(), Arc::default(), true, |piece| {
+            output.push_str(&piece)
+        });
+        worker.join().unwrap();
+        assert_eq!(output, "部分");
+        if finish == Some(0) {
+            assert_eq!(
+                result.unwrap(),
+                Some(CacheRead {
+                    input: 20,
+                    cached: 10
+                })
+            );
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}

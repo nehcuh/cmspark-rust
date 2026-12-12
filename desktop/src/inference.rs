@@ -266,8 +266,11 @@ impl Answer {
     fn consume(&mut self, data: &[u8], on_delta: &mut impl FnMut(String)) -> Result<bool, String> {
         if data.trim_ascii() == b"[DONE]" {
             return match self.provider {
-                Provider::Local | Provider::OpenAi => Ok(true),
-                Provider::Gemini if self.stopped => Ok(true),
+                // Legacy loopback adapters may use only [DONE]. A remote
+                // gateway can send that marker even after its upstream failed.
+                Provider::Local => Ok(true),
+                Provider::OpenAi | Provider::Gemini if self.stopped => Ok(true),
+                Provider::OpenAi => Err("连接提前结束，回复可能不完整".into()),
                 _ => Err(BAD_RESPONSE.into()),
             };
         }
@@ -290,6 +293,11 @@ impl Answer {
         let Some(choice) = choices.first() else {
             return Ok(()); // usage-only chunk
         };
+        if self.provider == Provider::OpenAi
+            && (choices.len() != 1 || choice.get("index").is_some_and(|index| index != 0))
+        {
+            return Err(BAD_RESPONSE.into());
+        }
         let delta = choice
             .get("delta")
             .or_else(|| choice.get("message"))

@@ -383,3 +383,100 @@ fn quitting_while_waiting_for_headers_unlinks_the_staging_path_and_closes_tls() 
     assert_eq!(client.join().unwrap().unwrap_err(), CANCELLED);
     server.join().unwrap();
 }
+
+// Launch Services can keep a record of quarantine events. Only run this
+// acceptance test explicitly, using a synthetic origin and a disposable archive.
+#[test]
+#[ignore = "macOS Launch Services acceptance test, no network or executable content"]
+fn macos_quarantine_web_download_survives_publish() {
+    use objc2::rc::autoreleasepool;
+    use objc2_core_services::{
+        kLSQuarantineDataURLKey, kLSQuarantineTypeKey, kLSQuarantineTypeWebDownload,
+    };
+    use objc2_foundation::{NSDictionary, NSString, NSURL, NSURLQuarantinePropertiesKey};
+    use std::os::fd::AsRawFd;
+    const SOURCE: &str = "https://downloads.example.invalid/synthetic-cmspark.zip";
+    let directory = tempfile::tempdir().unwrap();
+    let destination = directory.path().join("合成验收.zip");
+    let bytes = zip(&[APP, PLIST]);
+    let (_, package) = offer(&bytes);
+    let mut pending = tempfile::Builder::new()
+        .prefix(".cmspark-")
+        .suffix(".part")
+        .tempfile_in(directory.path())
+        .unwrap();
+    pending.write_all(&bytes).unwrap();
+    pending.as_file().sync_all().unwrap();
+    archive::verify_layout(pending.as_file_mut(), package.size).unwrap();
+    // SAFETY: the live descriptor and null/zero buffer request only the
+    // attribute size. Check that we are not relying on a pre-existing marker.
+    let initial = unsafe {
+        libc::fgetxattr(
+            pending.as_file().as_raw_fd(),
+            c"com.apple.quarantine".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+        )
+    };
+    assert_eq!(initial, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ENOATTR)
+    );
+    quarantine(pending.as_file(), pending.path(), SOURCE).unwrap();
+    verify_file(pending.as_file_mut(), &package, &Job::default()).unwrap();
+    drop(pending.persist_noclobber(&destination).unwrap());
+
+    // Reopen by the final path. Do not use NSURL's cached values or rely on
+    // the pre-rename descriptor check in quarantine().
+    let file = File::open(&destination).unwrap();
+    let mut marker = [0u8; 4096];
+    // SAFETY: the descriptor is borrowed from the live File and marker is the
+    // writable buffer with exactly the length passed to fgetxattr.
+    let count = unsafe {
+        libc::fgetxattr(
+            file.as_raw_fd(),
+            c"com.apple.quarantine".as_ptr(),
+            marker.as_mut_ptr().cast(),
+            marker.len(),
+            0,
+            0,
+        )
+    };
+    assert!(count > 0, "missing com.apple.quarantine after publish");
+    let data = std::str::from_utf8(&marker[..count as usize]).unwrap();
+    assert!(
+        data.split(';')
+            .next()
+            .is_some_and(|s| u32::from_str_radix(s, 16).is_ok_and(|flags| flags != 0))
+    );
+    assert_eq!(fs::read(&destination).unwrap(), bytes);
+    assert_eq!(file.metadata().unwrap().mode() & 0o111, 0);
+    autoreleasepool(|_| {
+        let url = NSURL::from_file_path(&destination).unwrap();
+        let mut value = None;
+        // SAFETY: the out parameter is an Objective-C object pointer. Check
+        // dictionary and property object types before using those values.
+        unsafe {
+            url.getResourceValue_forKey_error(&mut value, NSURLQuarantinePropertiesKey)
+                .unwrap();
+            let value = value.unwrap();
+            let fields = value.downcast_ref::<NSDictionary>().unwrap();
+            let kind_key: &NSString = kLSQuarantineTypeKey.as_ref();
+            let data_key: &NSString = kLSQuarantineDataURLKey.as_ref();
+            let kind: &NSString = kLSQuarantineTypeWebDownload.as_ref();
+            let class = fields
+                .objectForKey(kind_key)
+                .expect("missing download type");
+            assert_eq!(class.downcast_ref::<NSString>(), Some(kind));
+            // LSQuarantine.h documents the data URL as optional. Some macOS
+            // releases report the web download type without disclosing the URL.
+            if let Some(origin) = fields.objectForKey(data_key) {
+                let origin = origin.downcast_ref::<NSURL>().unwrap();
+                assert_eq!(origin.absoluteString().unwrap().to_string(), SOURCE);
+            }
+        }
+    });
+}
