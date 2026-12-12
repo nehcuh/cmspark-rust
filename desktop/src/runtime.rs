@@ -1,5 +1,6 @@
 //! Native background work is owned by the independent workspace. No localhost
 //! RPC endpoint, inherited Companion session, shell, or implicit retries.
+use crate::store::revision::matches_revision;
 use crate::{
     Event, Result, Store,
     browser::{Action, Browser, Snapshot},
@@ -142,7 +143,7 @@ impl Runtime {
         self.runs.iter().find(|j| j.recording())
     }
     pub fn stop(&self, id: u64) {
-        if let Some(run) = self.runs.iter().find(|r| r.id == id) {
+        if let Some(run) = self.runs.iter().find(|r| matches_revision(r.id, id)) {
             run.stop.store(true, Ordering::Release)
         }
     }
@@ -283,7 +284,7 @@ impl Runtime {
                 if let Some(r) = self
                     .runs
                     .iter_mut()
-                    .find(|r| r.id == id && r.recording() && r.ready.is_none())
+                    .find(|r| matches_revision(r.id, id) && r.recording() && r.ready.is_none())
                 {
                     r.ready = Some(Instant::now());
                 }
@@ -295,7 +296,11 @@ impl Runtime {
                 result,
             } => (id, browser, result),
         };
-        let Some(i) = self.runs.iter().position(|run| run.id == id) else {
+        let Some(i) = self
+            .runs
+            .iter()
+            .position(|run| matches_revision(run.id, id))
+        else {
             return Ok(None);
         };
         let run = self.runs.swap_remove(i);

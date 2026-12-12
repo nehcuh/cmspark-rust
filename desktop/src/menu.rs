@@ -21,18 +21,20 @@ pub enum Command {
     Web,
     Tasks,
     Files,
+    ToggleMini,
     Settings,
     StopRecording,
     Quit,
 }
 
-const COMMANDS: [Command; 8] = [
+const COMMANDS: [Command; 9] = [
     Command::Chat,
     Command::Meetings,
     Command::StopRecording,
     Command::Web,
     Command::Tasks,
     Command::Files,
+    Command::ToggleMini,
     Command::Settings,
     Command::Quit,
 ];
@@ -44,6 +46,7 @@ impl Command {
             Self::Meetings => ("会议记录", "waveform"),
             Self::StopRecording => ("停止录制", "stop.circle"),
             Self::Web => ("浏览器", "globe"),
+            Self::ToggleMini => ("显示 Mini 小猫", "pawprint"),
             Self::Files => ("工作资源", "folder"),
             Self::Tasks => ("后台任务", "checklist"),
             Self::Settings => ("设置…", "gearshape"),
@@ -155,6 +158,7 @@ pub struct Menu {
     button: Retained<NSStatusBarButton>,
     _target: Retained<Target>,
     stop: Retained<NSMenuItem>,
+    mini: Retained<NSMenuItem>,
     tasks: Retained<NSMenuItem>,
     state: Cell<Option<(bool, usize)>>,
 }
@@ -174,6 +178,7 @@ impl Menu {
             }
             target.add(&menu, command);
         }
+        let mini = menu.itemWithTag(Command::ToggleMini as isize)?;
         let stop = menu.itemWithTag(Command::StopRecording as isize)?;
         let tasks = menu.itemWithTag(Command::Tasks as isize)?;
         let bar = NSStatusBar::systemStatusBar();
@@ -187,6 +192,7 @@ impl Menu {
             button,
             _target: target,
             stop,
+            mini,
             tasks,
             state: Cell::new(None),
         };
@@ -195,6 +201,13 @@ impl Menu {
         Some(tray)
     }
 
+    pub fn update_mini(&self, visible: bool) {
+        self.mini.setTitle(if visible {
+            ns_string!("隐藏 Mini 小猫")
+        } else {
+            ns_string!("显示 Mini 小猫")
+        })
+    }
     pub fn update(&self, recording: bool, jobs: usize) {
         if self.state.replace(Some((recording, jobs))) == Some((recording, jobs)) {
             return;

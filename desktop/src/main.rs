@@ -11,6 +11,8 @@ pub mod meeting;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod menu;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+mod mini;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod runtime;
 mod store;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
@@ -925,7 +927,6 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             component::set_locale("zh-CN");
-            cx.on_window_closed(|cx, _| cx.quit()).detach();
             #[cfg(not(all(target_os = "macos", feature = "native-runtime")))]
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.bind_keys([
@@ -965,6 +966,13 @@ fn main() {
                 ..Default::default()
             };
             let opened = gpui_kit::open_window(options, cx, move |w, cx| {
+                let main = w.window_handle().window_id();
+                cx.on_window_closed(move |cx, closed| {
+                    if closed == main {
+                        cx.quit()
+                    }
+                })
+                .detach();
                 cx.new(|cx| Workspace::new(mode, w, cx))
             });
             cx.spawn(async move |cx| {
@@ -984,6 +992,27 @@ fn main() {
                                 && s.chars().all(|c| c.is_ascii_alphabetic() || c == '-'))
                             .collect::<String>()
                     ));
+                    #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+                    if flag("--mini") {
+                        let (tx, _rx) = async_channel::bounded(2);
+                        let mini = cx
+                            .update(|cx| mini::open(ui::mascot(cx), tx, cx))
+                            .await
+                            .expect("Mini panel");
+                        cx.update_window(mini, |_, w, cx| {
+                            w.render_frame(cx);
+                            w.render_to_image().unwrap().save(&file).unwrap();
+                        })
+                        .unwrap();
+                        cx.update(|cx| mini::close(mini, cx));
+                        cx.update_window(_window, |_, w, cx| {
+                            w.render_frame(cx);
+                            cx.quit()
+                        })
+                        .unwrap();
+                        println!("{}", file.display());
+                        return;
+                    }
                     cx.update_window(_window, |_, w, cx| {
                         w.render_frame(cx);
                         w.render_to_image().unwrap().save(&file).unwrap();

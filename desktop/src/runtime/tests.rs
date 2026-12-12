@@ -357,3 +357,39 @@ fn selected_folder_is_memory_only_and_never_takes_browser_ownership() {
     assert!(!job.detail.contains("notes") && !job.detail.contains("唯一字样"));
     assert!(f.db.jobs(true, 20).unwrap().is_empty());
 }
+
+#[test]
+fn independent_services_do_not_steal_each_others_cancel_or_completion() {
+    let mut f = Fixture::new();
+    let media = f.start(Request::Import(f.wav()));
+    let browse = f.db.start_job(Kind::Read, None, "").unwrap().id;
+    f.runtime.runs.push(Running {
+        id: browse,
+        kind: Kind::Read,
+        ready: None,
+        stop: Arc::new(AtomicBool::new(false)),
+    });
+    assert!(f.runtime.busy(Service::Web) && f.runtime.busy(Service::Meeting));
+    f.runtime.stop(browse);
+    assert!(!f.runtime.running()[0].stopping());
+    assert!(f.runtime.running()[1].stopping());
+    let item = f.finish();
+    assert!(item.saved() && item.id == media && f.runtime.busy(Service::Web));
+    let late = Update::Finished {
+        id: media,
+        browser: None,
+        result: Ok(Output::Closed),
+    };
+    assert!(f.runtime.apply(&f.db, late).unwrap().is_none());
+    assert_eq!(f.runtime.running()[0].id, browse);
+    let end = Update::Finished {
+        id: browse,
+        browser: None,
+        result: Err("已停止".into()),
+    };
+    let stopped = f.runtime.apply(&f.db, end).unwrap().unwrap();
+    assert_eq!(stopped.id, browse);
+    assert_eq!(stopped.state, "stopped");
+    assert!(f.runtime.running().is_empty());
+    assert!(f.db.job(media).unwrap().saved())
+}

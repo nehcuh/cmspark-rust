@@ -27,6 +27,8 @@ pub struct Studio {
     pub limit: usize,
     quitting: bool,
     pub menu: Option<menu::Menu>,
+    mini: Option<AnyWindowHandle>,
+    opening_mini: bool,
     pub auto_transcribe: bool,
 }
 
@@ -87,6 +89,8 @@ impl Studio {
                 None
             },
             quitting: false,
+            mini: None,
+            opening_mini: false,
             auto_transcribe: false,
             menu: db.and_then(|_| menu::Menu::new(tx.clone())),
         };
@@ -111,6 +115,43 @@ impl Workspace {
             return;
         }
         let page = match command {
+            Command::ToggleMini => {
+                if self.studio.opening_mini {
+                    return;
+                }
+                if let Some(h) = self.studio.mini.take() {
+                    mini::close(h, cx);
+                    if let Some(menu) = &self.studio.menu {
+                        menu.update_mini(false)
+                    }
+                } else {
+                    self.studio.opening_mini = true;
+                    let opened = mini::open(self.cat.clone(), self.tx.clone(), cx);
+                    cx.spawn_in(w, async move |this, cx| {
+                        let result = opened.await;
+                        let _ = this.update_in(cx, |s, w, cx| {
+                            s.studio.opening_mini = false;
+                            match result {
+                                Ok(h) => {
+                                    s.studio.mini = Some(h);
+                                    if let Some(menu) = &s.studio.menu {
+                                        menu.update_mini(true)
+                                    }
+                                }
+                                Err(e) => {
+                                    s.notice = e;
+                                    cx.activate(true);
+                                    w.activate_window()
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+                cx.notify();
+                return;
+            }
             Command::StopRecording => {
                 if let Some(r) = self.studio.runtime.recording() {
                     self.studio.runtime.stop(r.id)

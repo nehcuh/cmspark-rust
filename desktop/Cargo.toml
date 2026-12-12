@@ -25,8 +25,9 @@ tokio = { version = "1", features = ["rt", "net", "time"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 tempfile = { version = "3", optional = true }
 url = { version = "2", optional = true }
+raw-window-handle = { version = "0.6.2", optional = true }
 objc2 = { version = "0.6.5", optional = true }
-objc2-app-kit = { optional = true, version = "0.3.2", default-features = false, features = ["std", "NSAccessibilityProtocols", "NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "objc2-core-foundation"] }
+objc2-app-kit = { optional = true, version = "0.3.2", default-features = false, features = ["std", "NSAccessibilityProtocols", "NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSWindow", "NSPanel", "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "objc2-core-foundation"] }
 objc2-foundation = { optional = true, version = "0.3.2", features = ["NSArray", "NSError", "NSProcessInfo", "NSURL", "NSString"] }
 block2 = { version = "0.6.2", optional = true }
 objc2-screen-capture-kit = { optional = true, version = "0.3.2", default-features = false, features = ["std", "SCContentSharingPicker", "SCRecordingOutput", "SCShareableContent", "SCStream", "block2", "objc2-core-foundation", "objc2-core-media", "objc2-core-graphics"] }
@@ -54,6 +55,7 @@ default = ["native-runtime"]
 native-runtime = [
     "dep:tempfile",
     "dep:url",
+    "dep:raw-window-handle",
     "dep:objc2",
     "dep:objc2-app-kit",
     "dep:objc2-foundation",

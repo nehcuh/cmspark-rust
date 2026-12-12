@@ -10,11 +10,11 @@ use std::sync::{
 };
 type Result<T> = std::result::Result<T, String>;
 
-// Same predicate and source bytes as the selected Anneal unit in rust/verification.
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub mod jobs;
+// Same predicate and source bytes as the selected Anneal unit in rust/verification.
 #[path = "../../lease/src/revision.rs"]
-mod revision;
+pub(crate) mod revision;
 
 #[derive(Debug)]
 pub struct Thread {
