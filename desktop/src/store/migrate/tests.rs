@@ -602,7 +602,7 @@ fn ordinary_model_limits_and_bearer_explanations_survive_the_migration_filter() 
     let mut f = Fixture::new();
     write(
         f.source.join("threads/fixture_thread.json"),
-        messages("max_token: 4096"),
+        messages("max_token: 4096\neos_token: 2\nBearer token authentication"),
     );
     write(
         f.source.join(MEETING).join("minutes.json"),
@@ -612,7 +612,10 @@ fn ordinary_model_limits_and_bearer_explanations_survive_the_migration_filter() 
     assert_eq!(plan.counts.masked, 1);
     f.confirm(plan, false).unwrap();
     f.db.select(f.db.list("", false).unwrap()[0].id).unwrap();
-    assert_eq!(f.db.lines[0].body, "max_token: 4096");
+    assert_eq!(
+        f.db.lines[0].body,
+        "max_token: 4096\neos_token: 2\nBearer token authentication"
+    );
     assert!(f.db.lines[2].body.contains("已隐藏"));
     let jobs = f.db.jobs(true, 3).unwrap();
     let notes = jobs[0].existing(&f.db.meeting_dir().unwrap()).unwrap();

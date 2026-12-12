@@ -493,6 +493,13 @@ fn audit_model_limits_and_bearer_descriptions_do_not_mask_real_credentials() {
         r#"{"max_token": 2048}"#,
         "Bearer 认证方式的说明",
         "认证方式为 Bearer ",
+        "The bearer of the letter",
+        "Our flagbearer carries it",
+        "Use Bearer token authentication",
+        "Bearer auth is enabled",
+        "Bearer token",
+        "eos_token: 2",
+        r#"{"bos_token": 1, "pad_token": 0}"#,
     ];
     for (i, text) in descriptions.iter().enumerate() {
         resource(&root, &format!("knowledge/global/normal{i}.md"), text);
@@ -503,6 +510,14 @@ fn audit_model_limits_and_bearer_descriptions_do_not_mask_real_credentials() {
         "user_max_token: 4096",
         "max_token: 12abc",
         "Bearer sample",
+        "Bearer abc123",
+        "Bearer token_issued_123",
+        "Bearer token=secret",
+        "Authorization: Bearer token",
+        "使用Bearer abc",
+        "auth_token: 1234",
+        "user_eos_token: 1234",
+        "eos_token: 123-xyz",
         r#"Bearer "sample""#,
         "authorization: Bearer 非公开",
         "Bearer   \nexample",
