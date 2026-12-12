@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Run inside a dedicated Xvfb display. No clicks, model calls or device access.
+set -euo pipefail
+[[ $(uname -s) == Linux && $# == 1 && -x "$1" && -n ${DISPLAY:-} ]] || {
+  echo "Usage: xvfb-run -a bash tests/standalone-linux.sh <release-binary>" >&2; exit 2
+}
+for tool in setsid xdotool sqlite3 pgrep; do command -v "$tool" >/dev/null; done
+binary=$(realpath "$1")
+sandbox=$(mktemp -d /tmp/cmspark-native.XXXXXXXX)
+owned=""
+cleanup() {
+  if [[ -n "$owned" ]]; then
+    # setsid gives this launch its own group, including any unexpected helpers.
+    kill -KILL -- "-$owned" 2>/dev/null || true
+    wait "$owned" 2>/dev/null || true
+  fi
+  case "$sandbox" in /tmp/cmspark-native.????????) rm -rf -- "$sandbox";; esac
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+export HOME="$sandbox/home" XDG_DATA_HOME="$sandbox/data" XDG_RUNTIME_DIR="$sandbox/runtime"
+export XDG_CONFIG_HOME="$sandbox/config" XDG_CACHE_HOME="$sandbox/cache"
+mkdir -m 700 "$HOME" "$XDG_RUNTIME_DIR"
+unset WAYLAND_DISPLAY WAYLAND_SOCKET
+db="$XDG_DATA_HOME/cmspark-native/conversations.sqlite3"
+setsid "$binary" --companion &
+owned=$!
+
+window() { xdotool search --onlyvisible --all --pid "$owned" --name '^CMspark$'; }
+for ((i=0; i<150; i++)); do
+  kill -0 "$owned"
+  if [[ -s "$db" ]] && id=$(window) && [[ $id =~ ^[0-9]+$ ]]; then break; fi
+  sleep 0.1
+done
+[[ $i -lt 150 ]] || { echo "Missing visible CMspark window or isolated database" >&2; exit 1; }
+sleep 1
+[[ "$binary" -ef "/proc/$owned/exe" && $(window) == "$id" ]]
+if pgrep -P "$owned"; then echo "Unexpected child process" >&2; exit 1; else [[ $? == 1 ]]; fi
+[[ $(sqlite3 -readonly "$db" 'PRAGMA integrity_check; SELECT count(*) FROM threads; SELECT count(*) FROM native_jobs;') == $'ok\n0\n0' ]]
+kill -0 "$owned"
+echo "PASS  standalone release, visible X11 window, empty isolated SQLite database"

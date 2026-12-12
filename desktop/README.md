@@ -75,7 +75,7 @@ node scripts/version-lockstep.mjs --check
 bash rust/desktop/package-macos.sh --dmg
 ```
 
-脚本在 `dist-package/Native-*` 生成独立 .app 和 ZIP，带 `--dmg` 同时生成拖放安装镜像。对本次输出的 ZIP 执行 `bash rust/desktop/tests/standalone-macos.sh <ZIP路径>` 可验证签名、依赖、空工作区和重启恢复。使用独立 Bundle ID，退出后删除这个应用即可回退。删除应用不会删除上述 SQLite 数据。
+脚本在 `dist-package/Native-*` 生成独立 .app 和 ZIP，带 `--dmg` 同时生成拖放安装镜像。对本次输出的 ZIP 执行 `bash rust/desktop/tests/standalone-macos.sh <ZIP路径>` 可验证签名、依赖、空工作区和重启恢复。使用独立 Bundle ID，退出后删除这个应用即可回退。删除应用不会删除上述 SQLite 数据。独立版可用 `--jobs` 打开后台任务，macOS 另可用 `--meeting` 进入会议页。进入页面不会启动任务或录制。
 
 集成版在仓库根目录执行以下命令，沿用项目版本与发布守卫。构建普通包时取消 `CMSPARK_RUST_DESKTOP` 并从第一步重新构建。不要在已签名的包内替换单个文件。两个变体输出路径相同，本地试装前先保留原包。回退时退出集成版，换回原包，不删除配置和会话。
 
@@ -102,6 +102,10 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets
 cargo test --locked --bin cmspark-native browser::tests::chrome_pipe -- --ignored --test-threads=1
 cargo test --locked --bin cmspark-native runtime::tests::web_advice -- --ignored
+cargo test --locked --bin cmspark-native browser_reviewed_address -- --ignored
+# 启动可见的隔离 Chrome，仅访问本机生成的页面
+cargo run --locked --release --features standalone --example headed-chrome
+cargo test --locked --bin cmspark-native three_hour_opus_clock -- --ignored
 # 为合成语音指定 CMSPARK_SYNTHETIC_WAV 和 CMSPARK_TEST_WHISPER_GGML 环境变量后运行
 cargo test --locked --bin cmspark-native runtime::tests::synthetic_speech -- --ignored
 cargo build --release --locked --no-default-features
@@ -124,3 +128,15 @@ cargo run --locked --example scroll
 - 普通测试覆盖 GPUI 真实控件、回环 HTTP 模型夹具、SQLite、认证和协议状态。GPUI 测试调度器限定唤醒线程，回环测试由测试线程转发网络事件。手动启用的 `--dialog` 补跑默认忽略的桌面对话用例，测试真实 TS 服务端和合成运行事件。另两种 smoke 启动真实 release 进程，需图形登录会话。
 - `snapshot` 只读内存夹具，导出实际渲染画面到 `target/native*.png`。不要分发开启此特性的二进制。旧的万行离线样机仅保留为 [scroll 压力夹具](examples/scroll.rs)，组件测试覆盖滚动跟随、复制、停止与窄窗。
 - 本地状态机核对聊天回执、后台任务就绪、停止及完成编号时复用 [matches_revision](../lease/src/revision.rs)。[Anneal 回执](../verification/README.md)只证明被选函数的等值比较和终止。调用位置、会话归属、状态机、图形和最终二进制仍靠实际测试与审查。
+
+### 录制的真机验收
+
+在非生产工作区使用签名应用和测试内容，不操作个人浏览器资料。每次记录 OS 版本、应用摘要、操作、可见结果和媒体轨道，避免收集录制正文或任何凭证。合成测试不替代以下项目。
+
+| 条件 | 操作与预期 |
+| --- | --- |
+| 首次权限 | 系统请求由操作者亲自决定。麦克风拒绝或系统选择器取消后不显示成功，开始前停止不留下可转写文件 |
+| 麦克风 | 在许可环境中读测试句，观察开始后停止、回放、时长及 WAV 格式。拔出测试设备后核对错误与保留片段 |
+| macOS 15 以上录屏 | 只选测试窗口，先播放合成声音，再测静音、加入麦克风和中途关闭源窗口。检查实际画面、声音、终止状态和文件权限。系统可能混合成单音轨，须回放确认两种来源 |
+| 转写和纪要 | 复核 TXT 时间与原音频。取消纪要时无外发，单次批准后复核来源、纪要引用与停止状态 |
+| 重开 | 强退后只可看到中断记录。不能自动重新录制、发送内容或执行外部动作 |
