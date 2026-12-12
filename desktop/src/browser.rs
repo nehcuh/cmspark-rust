@@ -1,17 +1,11 @@
 //! Standalone, user-operated browser. It never joins the extension channel,
 //! discovers existing tabs, or accepts a program name, selector or script.
 //! Keep this object on one worker thread and drop it on cancellation/exit.
-#[path = "browser/dom.rs"]
 mod dom;
-#[path = "browser/pipe.rs"]
 mod pipe;
-
-#[path = "browser/worker.rs"]
-mod worker;
-pub use worker::run_worker_if_requested;
 #[cfg(test)]
-#[path = "browser/tests.rs"]
 mod tests;
+mod worker;
 
 use pipe::Pipe;
 use serde_json::{Value, json};
@@ -22,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use url::Url;
+pub use worker::run_worker_if_requested;
 
 const CLOSED: &str = "临时浏览器已关闭，请重新打开。";
 const INVALID: &str = "请填写完整的 HTTP 或 HTTPS 网页地址，不能包含账号或密码。";

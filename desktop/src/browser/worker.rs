@@ -1,5 +1,5 @@
 //! Chrome survives an ungraceful disconnect on macOS. A second copy of this
-//! signed executable owns Chrome and its temporary directory. Its only control
+//! executable owns Chrome and its temporary directory. Its only control
 //! channel is an anonymous socket, whose EOF also covers a killed UI process.
 //! Chrome DevTools messages travel directly between the UI and Chrome.
 use std::{

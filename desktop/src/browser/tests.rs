@@ -136,6 +136,10 @@ fn serve(mut stream: TcpStream, stop: &AtomicBool) {
             <input type="text" autocomplete="one-time-code" placeholder="登录验证码">
             <input type="text" id="apiKey" placeholder="其他字段">
             <input type="file" aria-label="上传">
+            <input type="text" placeholder="PIN">
+            <input type="password" form="credentials" value="PRIVATE_PASSWORD">
+            <form id="credentials"><button>不要提交</button></form>
+            <span style="-webkit-text-security:disc">PRIVATE_MASKED</span>
             <textarea placeholder="其他文字">PRIVATE_TEXTAREA</textarea>
             <div contenteditable>PRIVATE_EDITOR</div>
             <button hidden>不应可见</button>
@@ -193,6 +197,24 @@ fn chrome_pipe_loopback() {
         ["填写说明", "确认", "下一页", "其他文字"]
     );
     let stale = find(&page, "确认");
+    let field_id = find(&page, "填写说明");
+    assert_eq!(
+        browser
+            .execute(Action::Click(field_id), &cancel)
+            .unwrap_err(),
+        STALE
+    );
+    let page = browser.execute(Action::Read, &cancel).unwrap();
+    assert!(
+        browser
+            .execute(
+                Action::Fill(find(&page, "填写说明"), "x".repeat(16385)),
+                &cancel
+            )
+            .is_err()
+    );
+    let page = browser.execute(Action::Read, &cancel).unwrap();
+    assert!(!page.text.contains("xxxx"));
     let data = r#"中文 \'; alert(1); "#;
     let filled = browser
         .execute(Action::Fill(find(&page, "填写说明"), data.into()), &cancel)

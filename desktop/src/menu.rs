@@ -40,7 +40,7 @@ impl Command {
         match self {
             Self::Chat => ("快速对话", "bubble.left.and.bubble.right"),
             Self::Meetings => ("会议记录", "waveform"),
-            Self::StopRecording => ("停止并保存录制", "stop.circle"),
+            Self::StopRecording => ("停止录制", "stop.circle"),
             Self::Web => ("浏览器", "globe"),
             Self::Tasks => ("后台任务", "checklist"),
             Self::Settings => ("设置…", "gearshape"),
@@ -274,6 +274,9 @@ mod tests {
 
     #[test]
     fn headless_tests_do_not_install_a_system_item() {
+        // Register and check the Objective-C action without creating any UI.
+        use objc2::ClassType;
+        assert!(Target::class().instance_method(sel!(choose:)).is_some());
         let (tx, rx) = async_channel::bounded(1);
         assert!(Menu::new(tx).is_none());
         assert!(rx.is_empty());

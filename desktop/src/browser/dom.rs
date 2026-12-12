@@ -16,10 +16,10 @@ function(scope) {
   const attr = (e,k) => Element.prototype.getAttribute.call(e,k) || "";
   const clean = (s,n) => Array.from(s.slice(0,n*2).replace(/[\ud800-\udfff]/gu,"\uFFFD").replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g," ")
     .replace(/\s+/g," ").trim()).slice(0,n).join("");
-  const ignored = "script,style,noscript,template,iframe,object,embed,input,textarea,select,option,[contenteditable],[role=textbox],[aria-hidden=true],[hidden],[inert]";
+  const ignored = "script,style,noscript,template,iframe,object,embed,input,textarea,select,option,[contenteditable],[role=textbox],[role=combobox],[role=searchbox],[aria-hidden=true],[hidden],[inert]";
   const shown = e => {
     if (!e || !e.isConnected || e.ownerDocument !== doc || e.closest("[hidden],[inert],[aria-hidden=true]")) return false;
-    return e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
+    return e.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) && getComputedStyle(e).webkitTextSecurity === "none";
   };
   const textOf = e => {
     if (!shown(e)) return "";
@@ -32,8 +32,11 @@ function(scope) {
     }
     return text.trim();
   };
-  const sensitive = /pass(word|code)?|one[-_ ]?time|otp|token|secret|credential|login|user.?name|card.?number|cc-|cvv|cvc|pin.?code|security.?code|private.?key|api.?key|密码|口令|登录|验证码|密钥|银行卡|信用卡|身份证/i;
+  const sensitive = /pass(word|code)?|one[-_ ]?time|otp|token|secret|credential|login|user.?name|card.?number|cc-|cvv|cvc|(?:^|[^a-z])pin(?:$|[^a-z])|pin.?code|security.?code|private.?key|api.?key|密码|口令|登录|验证码|安全码|通行码|密钥|银行卡|信用卡|身份证/i;
+  const metadata = e => ["id","name","type","role","autocomplete","placeholder","aria-label","title","data-action"].map(k=>attr(e,k));
+  const restricted = attrs => attrs.some(v => v.length > 256 || sensitive.test(v));
   const safeURL = raw => {
+    if (typeof raw !== "string") return false;
     try {
       const u = new URL(raw, doc.baseURI);
       return ["http:","https:"].includes(u.protocol) && u.origin === scope && !u.username && !u.password;
@@ -48,9 +51,13 @@ function(scope) {
     if ((!editable && !link && !button) || !shown(e) || e.isContentEditable || e.matches(":disabled,[readonly],[aria-readonly=true]") ||
         e.closest("[aria-disabled=true]")) return;
     if (button && e.form && e.type === "submit") {
-      if (!safeURL(e.hasAttribute("formaction") ? e.formAction : e.form.action) ||
+      // Linked controls may live outside the form. Reject named properties
+      // that shadow form members and forms containing credential/file fields.
+      const fields = e.form.elements;
+      if (!(fields instanceof HTMLFormControlsCollection) || fields.length > 256 ||
+          !safeURL(e.hasAttribute("formaction") ? e.formAction : e.form.action) ||
           !["", "_self"].includes(e.formTarget || e.form.target) || doc.querySelector("base[target]") ||
-          e.form.querySelector("input[type=password],input[type=file]")) return;
+          Array.from(fields).some(f => f.matches("input[type=password],input[type=file]") || restricted(metadata(f)))) return;
     }
     const r = e.getBoundingClientRect(), left = Math.max(0,r.left), top = Math.max(0,r.top);
     const right = Math.min(innerWidth,r.right), bottom = Math.min(innerHeight,r.bottom);
@@ -61,9 +68,8 @@ function(scope) {
     const caption = editable ? named : textOf(e);
     const label = clean(attr(e,"aria-label") || attr(e,"placeholder") || caption || attr(e,"title") || "",64);
     if (!label || e.parentElement?.closest("button,a[href]")) return;
-    const attrs = ["id","name","type","role","autocomplete","placeholder","aria-label","title","data-action"].map(k=>attr(e,k));
-    if (attrs.some(v => v.length > 256 || sensitive.test(v)) || sensitive.test(label) ||
-        sensitive.test(caption) || (editable && getComputedStyle(e).webkitTextSecurity !== "none")) return;
+    const attrs = metadata(e);
+    if (restricted(attrs) || sensitive.test(label) || sensitive.test(caption)) return;
     return {node:e, label, editable, signature:JSON.stringify([label,attrs,e.localName,link ? e.href : "",
       button && e.form ? [e.form.action,e.form.method,e.form.target,e.formAction,e.formTarget] : null,
       editable ? e.value.length === 0 : null, r.x,r.y,r.width,r.height])};
