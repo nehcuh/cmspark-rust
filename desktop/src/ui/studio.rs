@@ -80,12 +80,14 @@ impl Workspace {
             .text_size(px(14.));
         match self.page {
             #[cfg(target_os = "macos")]
-            Page::Meetings => area
-                .child(self.capture_card(narrow, cx))
-                .when(self.studio.mac.review.is_some(), |v| {
-                    v.child(self.speaker_review(cx))
-                })
-                .child(self.job_list(true, narrow, cx)),
+            Page::Meetings => {
+                let reviewing = self.studio.mac.review.is_some();
+                let first = reviewing && self.studio.runtime.recording().is_none();
+                area.when(first, |v| v.child(self.speaker_review(cx)))
+                    .child(self.capture_card(narrow, cx))
+                    .when(reviewing && !first, |v| v.child(self.speaker_review(cx)))
+                    .child(self.job_list(true, narrow, cx))
+            }
             #[cfg(not(target_os = "macos"))]
             Page::Web => area.child(self.tabs_card(cx)),
             #[cfg(target_os = "macos")]
@@ -444,7 +446,11 @@ impl Workspace {
                 d.child(
                     Button::new(("review", key))
                         .small()
-                        .label("校阅")
+                        .label(if job.kind == Kind::Transcribe {
+                            "校阅与问答"
+                        } else {
+                            "查看档案"
+                        })
                         .on_click(cx.listener(move |s, _, w, cx| s.open_review(id, w, cx))),
                 )
             })

@@ -1,5 +1,6 @@
 use super::studio::{box_view, heading};
 use super::*;
+use crate::runtime::{LANGUAGES, ReviewAction, ReviewTask};
 use crate::store::{
     jobs::{Kind, Service},
     speakers::{Archive, Document},
@@ -13,6 +14,8 @@ pub(crate) struct Review {
     doc: Option<Arc<Document>>,
     speaker: Entity<InputState>,
     text: Entity<TextareaState>,
+    question: Entity<InputState>,
+    languages: bool,
     index: usize,
     groups: usize,
     changed: bool,
@@ -39,6 +42,10 @@ impl Review {
                     .auto_grow(2, 6)
                     .placeholder("复核这一段的文字")
             }),
+            question: cx.new(|cx| {
+                InputState::new(w, cx).placeholder("就这版转写提问，例如交付时间定在哪一天？")
+            }),
+            languages: false,
             index: 0,
             groups: 2,
             changed: false,
@@ -60,6 +67,7 @@ impl Review {
 
     fn show(&mut self, index: usize, w: &mut Window, cx: &mut Context<Workspace>) {
         self.index = index;
+        self.languages = false;
         self.confirming_close = false;
         let row = self.doc.as_ref().and_then(|d| d.rows.get(index));
         self.speaker.update(cx, |v, cx| {
@@ -133,7 +141,9 @@ impl Workspace {
     }
 
     pub(super) fn open_review(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) {
-        if self.review_busy() {
+        if self.review_busy() || self.studio.runtime.busy(Service::Meeting) {
+            self.notice = "正在处理会议，请稍候再打开档案。".into();
+            cx.notify();
             return;
         }
         if self.review_unsaved(cx) {
@@ -325,6 +335,150 @@ impl Workspace {
         .detach();
     }
 
+    pub(crate) fn matches_review(&self, task: &ReviewTask, cx: &App) -> bool {
+        self.studio.mac.review.as_ref().is_some_and(|r| {
+            !r.changed
+                && !r.pending(cx)
+                && r.active.is_none()
+                && r.doc
+                    .as_ref()
+                    .is_some_and(|doc| Arc::ptr_eq(doc, &task.doc))
+                && match &task.action {
+                    ReviewAction::Translate { line, .. } => r.languages && r.index == *line,
+                    ReviewAction::Ask(q) => r.question.read(cx).value().as_ref() == q,
+                }
+        })
+    }
+
+    pub(crate) fn attach_review_result(&mut self, job: crate::store::jobs::Job) {
+        if let Some(r) = &mut self.studio.mac.review
+            && let Some(doc) = r.doc.as_mut()
+            && Some(doc.job.id) == job.parent
+        {
+            r.status = format!(
+                "{} #{} 已保存，在关联档案中查看。",
+                job.kind.label(),
+                job.id
+            );
+            Arc::make_mut(doc).related.insert(0, job);
+        }
+    }
+
+    fn review_request(&mut self, language: Option<usize>, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = self.studio.mac.review.as_ref() else {
+            return;
+        };
+        let Some(doc) = r.doc.clone() else { return };
+        let action = match language {
+            Some(language) => ReviewAction::Translate {
+                line: r.index,
+                language,
+            },
+            None => ReviewAction::Ask(r.question.read(cx).value().to_string()),
+        };
+        self.request_model(None, Some(ReviewTask { doc, action }), w, cx);
+    }
+
+    fn review_tools(&self, r: &Review, cx: &Context<Self>) -> Div {
+        if let Some(run) = self
+            .studio
+            .runtime
+            .running()
+            .iter()
+            .find(|r| r.kind.review_result())
+        {
+            let id = run.id;
+            return h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(muted(format!("正在处理{}…", run.kind.label()), cx))
+                .child(
+                    Button::new("review-stop-model")
+                        .small()
+                        .label(if run.stopping() {
+                            "停止中"
+                        } else {
+                            "停止"
+                        })
+                        .disabled(run.stopping())
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.studio.runtime.stop(id);
+                            cx.notify()
+                        })),
+                );
+        }
+        let busy = self.studio.runtime.busy(Service::Meeting);
+        let locked = busy || r.changed || r.pending(cx);
+        v_flex()
+            .gap_2()
+            .p_3()
+            .rounded(px(12.))
+            .bg(cx.theme().muted)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(div().font_weight(FontWeight::MEDIUM).child("转写助手"))
+                    .child(
+                        Button::new("review-languages")
+                            .small()
+                            .label(if r.languages {
+                                "收起语言"
+                            } else {
+                                "翻译此段"
+                            })
+                            .disabled(locked)
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                if let Some(r) = &mut s.studio.mac.review {
+                                    r.languages = !r.languages;
+                                    cx.notify()
+                                }
+                            })),
+                    ),
+            )
+            .when(r.languages, |d| {
+                d.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(LANGUAGES.iter().enumerate().map(|(index, target)| {
+                            Button::new(("review-translate", index))
+                                .small()
+                                .label(*target)
+                                .disabled(locked)
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.review_request(Some(index), w, cx)
+                                }))
+                        })),
+                )
+            })
+            .child(Input::new(&r.question))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("review-ask")
+                            .small()
+                            .label("依据全文回答")
+                            .disabled(locked)
+                            .on_click(cx.listener(|s, _, w, cx| s.review_request(None, w, cx))),
+                    )
+                    .child(
+                        muted(
+                            if r.changed || r.pending(cx) {
+                                "先确认修改并另存复核稿。"
+                            } else {
+                                "每次发送前由你确认。结果单独保存，答复附原文出处。"
+                            },
+                            cx,
+                        )
+                        .flex_1()
+                        .min_w(px(125.)),
+                    ),
+            )
+    }
+
     pub(super) fn speaker_review(&self, cx: &Context<Self>) -> Div {
         let Some(r) = self.studio.mac.review.as_ref() else {
             return div();
@@ -421,7 +575,7 @@ impl Workspace {
                 area = area.child(muted("仅列出最近 20 项，可从会议记录打开其余档案。", cx));
             }
         }
-        if job.kind == Kind::Minutes {
+        if job.kind.notes() {
             let part = doc.notes.chars().take(3000).collect::<String>();
             if part.len() < doc.notes.len() {
                 area = area.child(muted("这里预览前 3000 字，导出可查看全文。", cx));
@@ -521,6 +675,9 @@ impl Workspace {
                 area = area.child(muted("没有唯一匹配且可解码的录音，可手动署名。", cx));
             }
         }
+        if job.kind == Kind::Transcribe {
+            area = area.child(self.review_tools(r, cx));
+        }
         area.child(
             h_flex()
                 .flex_wrap()
@@ -561,6 +718,119 @@ mod tests {
         fs,
         sync::{Arc, atomic::AtomicBool},
     };
+
+    #[gpui_kit::test]
+    fn review_prompt_requires_the_same_saved_version_row_question_and_model(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let db = Store::open(temp.path()).unwrap();
+        let media = db.start_job(Kind::Import, None, "wav").unwrap();
+        db.finish_job(media.id, "done", "已保存").unwrap();
+        let job = db
+            .start_job(Kind::Transcribe, Some(media.id), "txt")
+            .unwrap();
+        let path = job.path(&db.meeting_dir().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "[00:00:00.000–00:00:01.000] 样例原声\n[00:00:01.000–00:00:02.000] 下一个片段\n",
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        db.finish_job(job.id, "done", "已保存").unwrap();
+        let doc = Arc::new(
+            db.archive_handle()
+                .unwrap()
+                .load(job.id, &AtomicBool::new(false))
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let (win, app) = fixture(cx, false);
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.local = Some(db);
+                s.page(Page::Meetings, w, cx);
+                s.endpoint = base.clone();
+                s.connection_state = crate::connection::State::new(base.clone().into());
+            });
+        })
+        .unwrap();
+        for change in [
+            "cancel", "row", "question", "model", "page", "document", "dirty",
+        ] {
+            let translation = matches!(change, "cancel" | "row");
+            cx.update_window(win, |_, w, cx| {
+                app.update(cx, |s, cx| {
+                    s.page(Page::Meetings, w, cx);
+                    s.chosen = "fixture-model".into();
+                    let mut r = Review::new(w, cx);
+                    r.doc = Some(doc.clone());
+                    r.show(0, w, cx);
+                    r.question
+                        .update(cx, |v, cx| v.set_value("样例问题", w, cx));
+                    s.studio.mac.review = Some(r);
+                });
+                w.render_frame(cx);
+                assert!(w.find("review-languages").visible());
+                assert!(w.find("review-ask").visible());
+                if translation {
+                    w.click("review-languages", cx);
+                    w.click(("review-translate", 2usize), cx);
+                } else {
+                    w.click("review-ask", cx);
+                }
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let details = cx.pending_prompt().unwrap().1;
+            assert!(details.contains("fixture-model") && details.contains(&base));
+            assert!(
+                details.contains(if translation {
+                    "English"
+                } else {
+                    "全部 2 段正文"
+                }),
+                "{details}"
+            );
+            assert!(!details.contains("样例原声") && !details.contains("样例问题"));
+            cx.update_window(win, |_, w, cx| {
+                app.update(cx, |s, cx| {
+                    let review = s.studio.mac.review.as_mut().unwrap();
+                    match change {
+                        "row" => review.show(1, w, cx),
+                        "question" => review
+                            .question
+                            .update(cx, |v, cx| v.set_value("已改", w, cx)),
+                        "model" => s.chosen = "changed".into(),
+                        "page" => s.page(Page::Chat, w, cx),
+                        "document" => review.doc = Some(Arc::new((*doc).clone())),
+                        "dirty" => review.text.update(cx, |v, cx| v.set_value("草稿", w, cx)),
+                        _ => {}
+                    }
+                });
+            })
+            .unwrap();
+            cx.simulate_prompt_answer(if change == "cancel" {
+                "取消"
+            } else {
+                "仅本次发送"
+            });
+            cx.run_until_parked();
+            assert!(!cx.has_pending_prompt());
+            cx.update(|cx| {
+                let s = app.read(cx);
+                assert!(s.studio.runtime.running().is_empty());
+                assert_eq!(s.local.as_ref().unwrap().jobs(false, 20).unwrap().len(), 2);
+            });
+        }
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     #[gpui_kit::test]
     fn pending_and_confirmed_review_edits_block_replacement_even_while_closing(

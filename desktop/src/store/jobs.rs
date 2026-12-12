@@ -29,6 +29,8 @@ pub enum Kind {
     Import,
     Transcribe,
     Minutes,
+    Translation,
+    MeetingAnswer,
     Open,
     Read,
     Navigate,
@@ -67,6 +69,8 @@ impl Kind {
             Self::Import => "导入会议",
             Self::Transcribe => "本机转写",
             Self::Minutes => "整理纪要",
+            Self::Translation => "段落翻译",
+            Self::MeetingAnswer => "会议问答",
             Self::Open => "打开浏览器",
             Self::Close => "关闭浏览器",
             Self::Read => "读取网页",
@@ -92,6 +96,8 @@ impl Kind {
             Import,
             Transcribe,
             Minutes,
+            Translation,
+            MeetingAnswer,
             Open,
             Read,
             Navigate,
@@ -111,7 +117,13 @@ impl Kind {
         )
     }
     pub fn meeting(self) -> bool {
-        self.media() || matches!(self, Self::Transcribe | Self::Minutes)
+        self.media() || self == Self::Transcribe || self.notes()
+    }
+    pub fn notes(self) -> bool {
+        self == Self::Minutes || self.review_result()
+    }
+    pub fn review_result(self) -> bool {
+        matches!(self, Self::Translation | Self::MeetingAnswer)
     }
     fn extension_allowed(self, ext: &str) -> bool {
         match self {
@@ -119,7 +131,7 @@ impl Kind {
             Self::Screen | Self::ScreenAndMic => ext == "mp4",
             Self::Import => matches!(ext, "mp4" | "wav" | "m4a" | "webm"),
             Self::Transcribe => ext == "txt",
-            Self::Minutes => ext == "md",
+            k if k.notes() => ext == "md",
             _ => ext.is_empty(),
         }
     }
@@ -297,7 +309,9 @@ impl Store {
             Kind::Transcribe => {
                 source.is_some_and(|s| s.kind.media() && s.saved() && !s.archive_only())
             }
-            Kind::Minutes => source.is_some_and(|s| s.kind == Kind::Transcribe && s.saved()),
+            k if k.notes() => {
+                source.is_some_and(|s| s.kind == Kind::Transcribe && s.saved() && !s.archive_only())
+            }
             _ => source.is_none(),
         };
         if !valid {

@@ -9,6 +9,11 @@ use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, atomic::AtomicBool};
 
+#[cfg(target_os = "macos")]
+mod review;
+#[cfg(target_os = "macos")]
+pub use review::{LANGUAGES, ReviewAction, ReviewTask};
+
 pub struct Model {
     pub endpoint: inference::Endpoint,
     pub name: String,
@@ -242,13 +247,6 @@ fn verified_notes(result: &str, rows: &[&str]) -> Result<String> {
         {
             return Err(invalid.into());
         }
-        // Escape markup from both sources in exported Markdown.
-        let safe = |s: &str| {
-            s.replace('\\', "\\\\")
-                .replace('<', "&lt;")
-                .replace('[', "\\[")
-                .replace(']', "\\]")
-        };
         body.push_str(&format!(
             "\n- {}\n  {}]　「{}」\n",
             safe(point),
@@ -257,6 +255,15 @@ fn verified_notes(result: &str, rows: &[&str]) -> Result<String> {
         ))
     }
     Ok(body)
+}
+
+// Keep both source excerpts and model text inert in exported Markdown.
+#[cfg(target_os = "macos")]
+fn safe(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('<', "&lt;")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
 }
 
 #[cfg(test)]

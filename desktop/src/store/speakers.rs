@@ -17,6 +17,8 @@ use std::{
 use uuid::Uuid;
 
 mod acoustic;
+mod response;
+pub use response::PendingResponse;
 #[cfg(test)]
 mod tests;
 
@@ -40,7 +42,7 @@ fn signature(text: &str) -> String {
     hex::encode(digest(&SHA256, text.as_bytes()))
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Row {
     pub stamp: String,
     pub speaker: String,
@@ -100,7 +102,7 @@ impl Document {
     }
 
     fn render(&self) -> Result<String> {
-        if self.job.kind == Kind::Minutes {
+        if self.job.kind.notes() {
             return Ok(self.notes.clone());
         }
         if self.rows.is_empty() {

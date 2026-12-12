@@ -434,6 +434,10 @@ impl Workspace {
                     .update(cx, |v, cx| v.set_value("", w, cx));
             }
             #[cfg(target_os = "macos")]
+            Ok(Some(job)) if job.kind.review_result() && job.saved() => {
+                self.attach_review_result(job)
+            }
+            #[cfg(target_os = "macos")]
             Ok(Some(job)) if job.kind.service() == Service::Files => {
                 self.studio
                     .mac
@@ -563,17 +567,26 @@ impl Workspace {
     }
     #[cfg(target_os = "macos")]
     pub fn ask_model(&mut self, transcript: Option<u64>, w: &mut Window, cx: &mut Context<Self>) {
-        use crate::runtime::MinutesSource;
+        self.request_model(transcript, None, w, cx)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn request_model(
+        &mut self,
+        transcript: Option<u64>,
+        review: Option<crate::runtime::ReviewTask>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::runtime::{MinutesSource, ReviewTask};
         enum Material<T> {
             Transcript(u64, T),
+            Review(ReviewTask),
             Web(String, crate::browser::Snapshot),
         }
-        let target = if transcript.is_some() {
-            Page::Meetings
-        } else {
-            Page::Web
-        };
-        let service = if transcript.is_some() {
+        let meeting = transcript.is_some() || review.is_some();
+        let target = if meeting { Page::Meetings } else { Page::Web };
+        let service = if meeting {
             Service::Meeting
         } else {
             Service::Web
@@ -588,7 +601,14 @@ impl Workspace {
         let Some(model) = self.configured_model(w, cx) else {
             return;
         };
-        let input = if let Some(id) = transcript {
+        let input = if let Some(task) = review {
+            if !self.matches_review(&task, cx) || transcript.is_some() {
+                self.notice = "请先保存复核稿，再选择要翻译或提问的转写。".into();
+                cx.notify();
+                return;
+            }
+            Material::Review(task)
+        } else if let Some(id) = transcript {
             let Some(db) = &self.local else { return };
             let path = db.job(id).and_then(|job| {
                 if !job.saved() || job.kind != crate::store::jobs::Kind::Transcribe {
@@ -629,6 +649,7 @@ impl Workspace {
                         MinutesSource::read(&path).map(|source| Material::Transcript(id, source))
                     })
                     .await,
+                Material::Review(task) => Ok(Material::Review(task)),
                 Material::Web(goal, page) => Ok(Material::Web(goal, page)),
             };
             let prompt = this
@@ -650,6 +671,15 @@ impl Workspace {
                             "将这份会议转写交给模型生成纪要？",
                             format!("转写 #{id} 将分 {} 段发送，包含署名和原文。", source.count),
                         ),
+                        Material::Review(task) => match task.description() {
+                            Ok(details) if s.matches_review(task,cx) => details,
+                            other => {
+                                s.studio.mac.model_review=None;
+                                s.notice=other.err().unwrap_or_else(||"校阅内容已变化，请重新核对。".into());
+                                cx.notify();
+                                return None;
+                            }
+                        },
                         Material::Web(_, page) => (
                             "将当前网页快照交给模型分析？",
                             format!(
@@ -698,6 +728,7 @@ impl Workspace {
                     || s.studio.quitting
                     || when.elapsed() >= Duration::from_secs(90)
                     || model.name != s.chosen
+                    || model.usage != s.request_usage
                     || !s.active_endpoint().is_ok_and(|ep| model.endpoint.same_connection(&ep))
                 {
                     s.notice = "确认已过期或模型发生变化，请重新核对。".into();
@@ -706,6 +737,14 @@ impl Workspace {
                 }
                 let req = match material {
                     Material::Transcript(id, source) => Request::Minutes(id, model, source),
+                    Material::Review(task) => {
+                        if !s.matches_review(&task,cx) {
+                            s.notice="转写版本、段落或问题已变化，未发送。".into();
+                            cx.notify();
+                            return;
+                        }
+                        Request::Review(model,task)
+                    }
                     Material::Web(goal, page) => {
                         if s.studio.runtime.snapshot.as_ref() != Some(&page)
                             || s.studio.mac.goal.read(cx).value().as_ref() != goal.as_str()

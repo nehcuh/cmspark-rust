@@ -706,3 +706,6 @@ fn private_publication_rejects_an_open_directory_or_parent_replacement() {
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     assert_eq!(fs::read_dir(&stale).unwrap().count(), 0);
 }
+
+#[cfg(target_os = "macos")]
+mod review;

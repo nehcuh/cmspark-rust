@@ -29,7 +29,7 @@ use std::{
 mod model;
 pub use model::Model;
 #[cfg(target_os = "macos")]
-pub use model::Proposal;
+pub use model::{LANGUAGES, Proposal, ReviewAction, ReviewTask};
 
 /// A private, immutable copy of exactly the transcript reviewed for release.
 /// A changed file or a new approval session must never substitute its content.
@@ -79,6 +79,8 @@ pub enum Request {
     Transcribe(u64, PathBuf),
     #[cfg(target_os = "macos")]
     Minutes(u64, Model, MinutesSource),
+    #[cfg(target_os = "macos")]
+    Review(Model, ReviewTask),
     #[cfg(target_os = "macos")]
     Open(String),
     #[cfg(target_os = "macos")]
@@ -157,6 +159,11 @@ impl Request {
             #[cfg(target_os = "macos")]
             Self::Minutes(id, ..) => (Kind::Minutes, Some(*id), "md"),
             #[cfg(target_os = "macos")]
+            Self::Review(_, task) => {
+                task.description()?;
+                (task.kind(), Some(task.doc.job.id), "md")
+            }
+            #[cfg(target_os = "macos")]
             Self::Open(_) => (Kind::Open, None, ""),
             #[cfg(target_os = "macos")]
             Self::Operate(a) => (
@@ -226,6 +233,8 @@ pub enum Output {
     Files(Arc<Library>),
     #[cfg(target_os = "macos")]
     Stored,
+    #[cfg(target_os = "macos")]
+    Review(Box<crate::store::speakers::PendingResponse>),
     #[cfg(target_os = "macos")]
     Page(Snapshot),
     #[cfg(target_os = "macos")]
@@ -307,7 +316,7 @@ impl Runtime {
             Request::Plan(_, model) => model.is_some(),
             Request::Draft(..) => true,
             #[cfg(target_os = "macos")]
-            Request::Minutes(..) | Request::Suggest(..) => true,
+            Request::Minutes(..) | Request::Suggest(..) | Request::Review(..) => true,
             #[cfg(target_os = "macos")]
             _ => false,
         };
@@ -370,6 +379,11 @@ impl Runtime {
             };
             (directory, source)
         };
+        #[cfg(target_os = "macos")]
+        let review_archive = kind
+            .review_result()
+            .then(|| db.archive_handle())
+            .transpose()?;
         let job = db.start_job(kind, parent, ext)?;
         let id = job.id;
         #[cfg(target_os = "macos")]
@@ -519,6 +533,14 @@ impl Runtime {
                                 Ok(Output::Closed)
                             }
                             #[cfg(target_os = "macos")]
+                            Request::Review(model, task) => {
+                                let archive = review_archive.ok_or("未找到会议档案")?;
+                                let result = archive.respond(&task.doc, job, &signal, || {
+                                    task.generate(&model, signal.clone())
+                                })?;
+                                Ok(Output::Review(Box::new(result)))
+                            }
+                            #[cfg(target_os = "macos")]
                             Request::Suggest(goal, model) => {
                                 let page = page.as_ref().ok_or("页面已失效")?;
                                 model
@@ -641,17 +663,35 @@ impl Runtime {
         }
         let media = run.kind.meeting();
         let cancelled = run.stopping();
+        #[cfg(target_os = "macos")]
+        let result = match result {
+            Ok(Output::Review(staged)) if !cancelled => {
+                match staged.publish(db, id, run.kind, &run.stop) {
+                    Ok(job) => {
+                        self.media_status =
+                            format!("{} #{} 已保存，可在会议档案中核对。", job.kind.label(), id);
+                        return Ok(Some(job));
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Ok(_) if run.kind.review_result() => Err("本次答复未保存。".to_owned()),
+            Ok(Output::Review(_)) => Err("会议任务不匹配。".to_owned()),
+            other => other,
+        };
         let (state, detail) = match &result {
             _ if cancelled && run.kind.service() == Service::Tools => {
-                ("stopped", "已停止。程序可能已产生外部更改，请核对。")
+                ("stopped", "已停止。程序或服务可能已产生外部更改，请核对。")
             }
             Err(_) if run.kind.service() == Service::Tools => {
-                ("error", "程序运行失败，请核对实际结果")
+                ("error", "程序或服务运行失败，请核对实际结果")
             }
             #[cfg(target_os = "macos")]
-            Ok(Output::Text(_)) => ("done", "程序已返回，请核对实际结果"),
+            Ok(Output::Text(_)) => ("done", "程序或服务已返回，请核对实际结果"),
             #[cfg(target_os = "macos")]
             Ok(Output::Stored) => ("done", "文件已保存"),
+            #[cfg(target_os = "macos")]
+            Ok(Output::Review(_)) => ("error", "未经核对的答复未保存。"),
             _ if cancelled && run.kind == Kind::Draft => {
                 ("stopped", "已停止，已保存的草稿可继续核对")
             }
@@ -676,6 +716,10 @@ impl Runtime {
             #[cfg(target_os = "macos")]
             Ok(Output::Closed) => ("done", "临时浏览器已关闭"),
             #[cfg(target_os = "macos")]
+            Err(_) if cancelled && run.kind.review_result() => {
+                ("stopped", "已停止，未保存结果。已发送的文字无法撤回。")
+            }
+            #[cfg(target_os = "macos")]
             Err(_) if cancelled && run.kind == Kind::Minutes => {
                 ("stopped", "纪要已停止，发送过的转写无法撤回。")
             }
@@ -694,6 +738,8 @@ impl Runtime {
                 match run.kind {
                     Kind::Transcribe => "Whisper 本机转写失败",
                     Kind::Minutes => "整理纪要失败",
+                    Kind::Translation => "段落翻译失败",
+                    Kind::MeetingAnswer => "会议问答失败",
                     Kind::Folder => "读取目录失败",
                     Kind::Plan | Kind::Draft => "文字任务失败",
                     _ if media => "会议处理失败，请核对文件",
