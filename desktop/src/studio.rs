@@ -1,0 +1,306 @@
+//! GPUI bindings for the local workspace. All blocking calls run in Runtime.
+use super::*;
+use crate::{
+    browser::Action,
+    meeting::Source,
+    runtime::{Model, Request, Runtime, Update},
+    store::jobs::Job,
+};
+use std::path::PathBuf;
+
+const COUNT: usize = 20;
+pub struct Studio {
+    pub runtime: Runtime,
+    pub meetings: Vec<Job>,
+    pub history: Vec<Job>,
+    pub source: Source,
+    pub address: Entity<InputState>,
+    pub value: Entity<InputState>,
+    pub goal: Entity<InputState>,
+    pub field: Option<u64>,
+    pub model: Option<PathBuf>,
+    pub limit: usize,
+    quitting: bool,
+    menu: Option<menu::Menu>,
+}
+
+impl Studio {
+    pub fn new(
+        db: Option<&Store>,
+        tx: &async_channel::Sender<Event>,
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+        subs: &mut Vec<Subscription>,
+    ) -> Self {
+        let address = cx.new(|cx| InputState::new(w, cx).placeholder("https://example.com"));
+        let goal = cx.new(|cx| InputState::new(w, cx).placeholder("想从这个页面了解什么？"));
+        let value = cx.new(|cx| InputState::new(w, cx).placeholder("仅填写普通文本"));
+        subs.push(cx.subscribe_in(&address, w, |s, _, e, _, cx| {
+            if matches!(e, InputEvent::PressEnter { .. }) && s.page == Page::Web {
+                s.navigate(cx)
+            }
+        }));
+        let weak = cx.weak_entity();
+        w.on_window_should_close(cx, move |_, cx| {
+            weak.update(cx, |s, cx| s.try_close(cx)).unwrap_or(true)
+        });
+        let weak = cx.weak_entity();
+        App::on_action(cx, move |_: &Quit, cx| {
+            if weak.update(cx, |s, cx| s.try_close(cx)).unwrap_or(true) {
+                cx.quit()
+            }
+        });
+        subs.push(cx.on_app_quit(|s, _| {
+            s.studio.runtime.stop_all();
+            std::future::ready(())
+        }));
+        let mut state = Self {
+            runtime: Runtime::default(),
+            meetings: vec![],
+            history: vec![],
+            source: Source::Microphone,
+            address,
+            value,
+            goal,
+            field: None,
+            limit: COUNT,
+            model: if db.is_some() && !cfg!(any(test, feature = "snapshot")) {
+                transcription::default_model()
+            } else {
+                None
+            },
+            quitting: false,
+            menu: db.and_then(|_| menu::Menu::new(tx.clone())),
+        };
+        if let Some(db) = db
+            && let Err(e) = state.refresh(db)
+        {
+            state.runtime.media_status = e
+        }
+        state
+    }
+    fn refresh(&mut self, db: &Store) -> Result<()> {
+        self.history = db.jobs(false, self.limit)?;
+        self.meetings = db.jobs(true, self.limit)?;
+        Ok(())
+    }
+}
+
+impl Workspace {
+    pub fn menu_command(&mut self, command: menu::Command, w: &mut Window, cx: &mut Context<Self>) {
+        use menu::Command;
+        if self.local.is_none() || self.studio.quitting {
+            return;
+        }
+        let page = match command {
+            Command::StopRecording => {
+                if let Some(r) = self.studio.runtime.recording() {
+                    self.studio.runtime.stop(r.id)
+                }
+                cx.notify();
+                return;
+            }
+            Command::Quit => {
+                if self.try_close(cx) {
+                    cx.quit()
+                }
+                return;
+            }
+            Command::Chat => Page::Chat,
+            Command::Meetings => Page::Meetings,
+            Command::Web => Page::Web,
+            Command::Tasks => Page::Tasks,
+            Command::Settings => Page::Settings,
+        };
+        cx.activate(true);
+        w.activate_window();
+        self.page(page, w, cx)
+    }
+    fn try_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.local.is_none() {
+            return true;
+        }
+        if !self.studio.quitting {
+            if let Err(e) = self.stash(cx) {
+                self.notice = e;
+                cx.notify();
+                return false;
+            }
+            self.studio.quitting = true;
+            self.studio.runtime.stop_all();
+            if self.studio.runtime.connected() {
+                self.run_task(Request::Close, cx)
+            }
+        }
+        if self.studio.runtime.running().is_empty() {
+            return true;
+        }
+        self.notice = "正在结束任务并保存文件，完成后自动退出…".into();
+        cx.notify();
+        false
+    }
+
+    pub fn more_jobs(&mut self, cx: &mut Context<Self>) {
+        self.studio.limit += COUNT;
+        self.reload_jobs(cx)
+    }
+    fn reload_jobs(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = &self.studio.menu {
+            let rt = &self.studio.runtime;
+            menu.update(rt.recording().is_some(), rt.running().len())
+        }
+        if let Some(db) = &self.local
+            && let Err(e) = self.studio.refresh(db)
+        {
+            self.notice = e
+        }
+        cx.notify()
+    }
+    pub fn run_task(&mut self, req: Request, cx: &mut Context<Self>) {
+        let Some(db) = &self.local else { return };
+        if self.studio.quitting && !matches!(req, Request::Close) {
+            return;
+        }
+        let recording = matches!(req, Request::Record(_));
+        self.notice.clear();
+        match self.studio.runtime.submit(db, &self.tx, req) {
+            Err(e) => self.notice = e,
+            Ok(()) if recording => {
+                let id = self.studio.runtime.recording().map(|r| r.id);
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        if !this
+                            .update(cx, |s, cx| {
+                                if s.studio.runtime.recording().map(|r| r.id) != id {
+                                    return false;
+                                }
+                                cx.notify();
+                                true
+                            })
+                            .unwrap_or(false)
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            _ => {}
+        }
+        self.reload_jobs(cx)
+    }
+
+    pub fn work_event(&mut self, update: Update, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(db) = &self.local else { return };
+        match self.studio.runtime.apply(db, update) {
+            Err(e) => self.notice = e,
+            Ok(Some(job)) if !job.kind.meeting() => {
+                self.studio.field = None;
+                self.studio.value.update(cx, |v, cx| v.set_value("", w, cx));
+                let rt = &self.studio.runtime;
+                if let Some(page) = &rt.snapshot {
+                    self.studio
+                        .address
+                        .update(cx, |v, cx| v.set_value(page.url.clone(), w, cx));
+                } else if !rt.connected() {
+                    self.studio
+                        .address
+                        .update(cx, |v, cx| v.set_value("", w, cx));
+                    self.studio.goal.update(cx, |v, cx| v.set_value("", w, cx));
+                }
+            }
+            _ => {}
+        }
+        self.reload_jobs(cx);
+        if self.studio.quitting && self.studio.runtime.running().is_empty() {
+            cx.quit()
+        }
+    }
+
+    pub fn navigate(&mut self, cx: &mut Context<Self>) {
+        if self.studio.runtime.busy(false) {
+            return;
+        }
+        let url = self.studio.address.read(cx).value().trim().to_owned();
+        self.run_task(
+            if self.studio.runtime.connected() {
+                Request::Operate(Action::Navigate(url))
+            } else {
+                Request::Open(url)
+            },
+            cx,
+        )
+    }
+
+    pub fn pick_file(&mut self, model: bool, cx: &mut Context<Self>) {
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                if model {
+                    "选择 Whisper 权重"
+                } else {
+                    "导入会议"
+                }
+                .into(),
+            ),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = selection.await;
+            let _ = this.update(cx, |s, cx| {
+                match result {
+                    Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                        let file = paths.remove(0);
+                        if model {
+                            s.studio.model = Some(file);
+                            s.studio.runtime.media_status.clear()
+                        } else {
+                            s.run_task(Request::Import(file), cx)
+                        }
+                    }
+                    Ok(Ok(_)) => {}
+                    _ => s.notice = "无法打开文件选择器".into(),
+                }
+                cx.notify();
+            });
+        })
+        .detach()
+    }
+
+    pub fn inspect_file(&mut self, id: u64, show: bool, cx: &mut Context<Self>) {
+        let Some(db) = &self.local else { return };
+        match db.job(id).and_then(|job| {
+            if !show && !job.saved() {
+                return Err("文件尚未确认保存".into());
+            }
+            job.existing(&db.meeting_dir()?)
+        }) {
+            Ok(file) if show => cx.reveal_path(&file),
+            Ok(file) => cx.open_with_system(&file),
+            Err(e) => {
+                self.notice = e;
+                cx.notify()
+            }
+        }
+    }
+    pub fn ask_model(&mut self, transcript: Option<u64>, w: &mut Window, cx: &mut Context<Self>) {
+        if self.chosen.trim().is_empty() {
+            self.page(Page::Settings, w, cx);
+            self.notice = "请先保存本机模型设置，再返回发起任务".into();
+            return;
+        }
+        let model = Model {
+            endpoint: self.endpoint.clone(),
+            name: self.chosen.clone(),
+            key: self.secret.clone(),
+            usage: self.request_usage,
+        };
+        let task = match transcript {
+            Some(id) => Request::Minutes(id, model),
+            None => Request::Suggest(self.studio.goal.read(cx).value().to_string(), model),
+        };
+        self.run_task(task, cx)
+    }
+}

@@ -22,6 +22,23 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 tokio = { version = "1", features = ["rt", "net", "time"] }
 
+tempfile = "3"
+url = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAccessibilityProtocols", "NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSError", "NSProcessInfo", "NSURL", "NSString"] }
+block2 = "0.6.2"
+objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = ["std", "SCContentSharingPicker", "SCRecordingOutput", "SCShareableContent", "SCStream", "block2", "objc2-core-foundation", "objc2-core-media", "objc2-core-graphics"] }
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2", "AVAsset", "AVAssetTrack", "AVAssetReader", "AVAssetReaderOutput", "AVAudioSettings", "objc2-core-media"] }
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AudioQueue", "objc2-core-audio-types", "objc2-core-foundation", "block2", "dispatch2"] }
+objc2-core-audio-types = "0.3.2"
+objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["std", "AVAudioSettings"] }
+objc2-core-media = { version = "0.3.2", default-features = false, features=["std", "CMTime", "CMBlockBuffer", "CMSampleBuffer"] }
+dispatch2 = "0.3.1"
+whisper-rs = { optional=true, version = "=0.16.0", features = ["metal"] }
+
 [profile.dev]
 debug = 0
 
@@ -31,7 +48,9 @@ opt-level = "s"
 
 [dev-dependencies]
 gpui-kit = { version = "=0.13.0", features = ["test-support"] }
-tempfile = "3"
 
 [features]
+default = ["native-runtime"]
+native-runtime = ["dep:whisper-rs"]
+standalone = ["native-runtime"]
 snapshot = ["gpui-kit/test-support"]

@@ -1,0 +1,167 @@
+//! Private, sequential Chrome DevTools Protocol transport. No debugger socket,
+//! URL discovery, profile reuse, or client-supplied program/flags.
+use super::{CLOSED, Deadline, worker::Guard};
+use serde_json::{Value, json};
+use std::{
+    io::{self, Read, Write},
+    os::unix::net::UnixStream,
+};
+const INVALID: &str = "浏览器返回了无法识别的消息，请重新打开。";
+const MAX_REPLY: usize = 2 * 1024 * 1024;
+const MAX_COMMAND: usize = 128 * 1024;
+
+pub(super) struct Pipe {
+    // Declared first so its Drop waits for Chrome before the sockets vanish.
+    guard: Guard,
+    send: UnixStream,
+    receive: UnixStream,
+    pending: Vec<u8>,
+    id: u64,
+    closed: bool,
+    between_frames: bool,
+}
+
+impl Pipe {
+    pub(super) fn launch() -> Result<Self, String> {
+        Self::spawn().map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => "请先在「应用程序」目录安装 Google Chrome。".into(),
+            _ => "无法启动临时 Chrome 窗口，请检查本机环境。".into(),
+        })
+    }
+
+    fn spawn() -> io::Result<Self> {
+        let (send, input) = UnixStream::pair()?;
+        let (receive, output) = UnixStream::pair()?;
+        send.set_nonblocking(true)?;
+        receive.set_nonblocking(true)?;
+        let guard = Guard::launch(input, output)?;
+        Ok(Self {
+            guard,
+            send,
+            receive,
+            pending: Vec::new(),
+            id: 0,
+            closed: false,
+            between_frames: true,
+        })
+    }
+
+    pub(super) fn alive(&mut self) -> bool {
+        !self.closed && self.guard.alive()
+    }
+
+    pub(super) fn request(
+        &mut self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        deadline: &Deadline<'_>,
+    ) -> Result<Value, String> {
+        deadline.check()?;
+        if self.closed {
+            return Err(CLOSED.into());
+        }
+        self.id += 1;
+        let mut value = json!({"id":self.id,"method":method,"params":params});
+        if let Some(s) = session {
+            value["sessionId"] = s.into();
+        }
+        let mut payload = serde_json::to_vec(&value).map_err(|_| INVALID)?;
+        if payload.len() > MAX_COMMAND {
+            return Err("输入内容过长，请精简。".into());
+        }
+        payload.push(0);
+        // After an incomplete write or lost response the state is unknown.
+        // Retire the connection, never replay a click or fill.
+        self.closed = true;
+        self.between_frames = false;
+        let mut bytes = payload.as_slice();
+        while !bytes.is_empty() {
+            deadline.check()?;
+            match self.send.write(bytes) {
+                Ok(0) => return Err(CLOSED.into()),
+                Ok(n) => bytes = &bytes[n..],
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => deadline.pause()?,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(CLOSED.into()),
+            }
+        }
+        self.between_frames = true;
+        let response = self.reply(session, deadline)?;
+        self.closed = false;
+        if response.get("error").is_some() {
+            return Err("浏览器未能完成该操作，请核对窗口并重新读取。".into());
+        }
+        response
+            .get("result")
+            .filter(|r| r.is_object())
+            .cloned()
+            .ok_or(INVALID.into())
+    }
+
+    fn reply(&mut self, session: Option<&str>, deadline: &Deadline<'_>) -> Result<Value, String> {
+        let mut buf = [0u8; 16384];
+        let mut scanned = 0;
+        loop {
+            deadline.check()?;
+            if let Some(size) = self.pending[scanned..].iter().position(|c| *c == 0) {
+                let end = scanned + size;
+                if end > MAX_REPLY {
+                    return Err(INVALID.into());
+                }
+                let frame: Value =
+                    serde_json::from_slice(&self.pending[..end]).map_err(|_| INVALID)?;
+                self.pending.drain(..=end);
+                scanned = 0;
+                if let Some(id) = frame.get("id") {
+                    if id.as_u64() != Some(self.id) || frame["sessionId"].as_str() != session {
+                        return Err(INVALID.into());
+                    }
+                    return Ok(frame);
+                }
+                match frame["method"].as_str() {
+                    Some(
+                        "Target.detachedFromTarget"
+                        | "Inspector.detached"
+                        | "Inspector.targetCrashed",
+                    ) => return Err(CLOSED.into()),
+                    Some(_) => continue,
+                    None => return Err(INVALID.into()),
+                }
+            }
+            scanned = self.pending.len();
+            if scanned > MAX_REPLY {
+                return Err(INVALID.into());
+            }
+            match self.receive.read(&mut buf) {
+                Ok(0) => return Err(CLOSED.into()),
+                Ok(n) => self.pending.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => deadline.pause()?,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(CLOSED.into()),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn profile(&self) -> &std::path::Path {
+        &self.guard.profile
+    }
+
+    #[cfg(test)]
+    pub(super) fn pid(&self) -> u32 {
+        self.guard.pid
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        // An interrupted read is still safe to close, but never append a
+        // command to a partially written frame.
+        if self.between_frames {
+            let _ = self
+                .send
+                .write_all(b"{\"id\":0,\"method\":\"Browser.close\"}\0");
+        }
+    }
+}

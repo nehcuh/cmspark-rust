@@ -1,4 +1,15 @@
 use super::*;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+mod studio;
+#[cfg(not(all(target_os = "macos", feature = "native-runtime")))]
+impl Workspace {
+    fn studio_view(&self, _: bool, _: &Context<Self>) -> Div {
+        div()
+    }
+    fn recording_indicator(&self, _: &Context<Self>) -> Div {
+        div()
+    }
+}
 use component::{
     Disableable, Icon, Sizable,
     button::{Button, ButtonVariants},
@@ -41,17 +52,12 @@ pub(super) fn theme(dark: bool, cx: &mut App) {
 
 // Mini is the visual source of truth. Render at Retina resolution and keep SVG out of chat content.
 pub(super) fn mascot(cx: &App) -> Arc<RenderImage> {
-    let src = include_str!("../../../companion/src/tray/MiniActionFan.swift");
-    let (_, svg) = src.split_once("<svg ").expect("Mini SVG");
-    let (_, eyes) = src.split_once("? ##\"").expect("Mini smile");
-    let eyes = eyes.split_once("\"##").unwrap().0;
-    let svg = format!("<svg {}</svg>", svg.split_once("</svg>").unwrap().0)
-        .replace(r#"\##(eyes)"#, eyes)
-        .replace(r#"\##(opacity)"#, "1")
-        .replace("=\"46\"", "=\"256\"");
-    Image::from_bytes(ImageFormat::Svg, svg.into_bytes())
-        .to_image_data(cx.svg_renderer())
-        .expect("Mini")
+    Image::from_bytes(
+        ImageFormat::Svg,
+        include_bytes!("../assets/mini.svg").to_vec(),
+    )
+    .to_image_data(cx.svg_renderer())
+    .expect("Mini")
 }
 fn icon(name: &'static str) -> Icon {
     Icon::default()
@@ -130,6 +136,9 @@ const STARTERS: [(&str, &str, &str, u32); 6] = [
 impl Workspace {
     fn heading(&self) -> String {
         match self.page {
+            Page::Meetings => return "会议记录".into(),
+            Page::Web => return "浏览器".into(),
+            Page::Tasks => return "后台任务".into(),
             Page::Settings => return "设置".into(),
             Page::Resources => return "工作资源".into(),
             Page::Library => return "常用指令".into(),
@@ -392,6 +401,20 @@ impl Workspace {
                         ),
                     ),
             )
+            .when(
+                self.local.is_some() && cfg!(all(target_os = "macos", feature = "native-runtime")),
+                |v| {
+                    v.child(self.side_action("meetings", "mic", "会议记录", Page::Meetings, cx))
+                        .child(self.side_action("web", "globe", "浏览器", Page::Web, cx))
+                        .child(self.side_action(
+                            "tasks",
+                            "list-checks",
+                            "后台任务",
+                            Page::Tasks,
+                            cx,
+                        ))
+                },
+            )
             .child(self.side_action("prompts", "panels-top-left", "常用指令", Page::Library, cx))
             .when(self.linked(), |v| {
                 v.child(self.side_action("resources", "layers", "工作资源", Page::Resources, cx))
@@ -460,6 +483,7 @@ impl Workspace {
                     .text_size(px(15.))
                     .child(self.heading()),
             )
+            .child(self.recording_indicator(cx))
             .when(!narrow && !current, |r| {
                 r.child(
                     h_flex()
@@ -1404,6 +1428,9 @@ impl Render for Workspace {
                                 "reader"
                             } else {
                                 match self.page {
+                                    Page::Meetings => "meeting-scroll",
+                                    Page::Web => "web-scroll",
+                                    Page::Tasks => "tasks-scroll",
                                     Page::Resources => "resources-scroll",
                                     Page::Library => "library-scroll",
                                     _ => "settings-scroll",
@@ -1428,6 +1455,10 @@ impl Render for Workspace {
                                         ),
                                 )
                             })
+                            .when(
+                                matches!(self.page, Page::Meetings | Page::Web | Page::Tasks),
+                                |d| d.child(self.studio_view(narrow, cx)),
+                            )
                             .when(self.page == Page::Resources, |d| {
                                 d.child(self.resource_view(cx))
                             }),

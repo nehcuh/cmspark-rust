@@ -1,0 +1,283 @@
+use super::*;
+use crate::inference::tests::serve;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    sync::mpsc,
+    time::Duration,
+};
+use tempfile::TempDir;
+
+const TRANSCRIPT: &str =
+    "[00:00:00.000–00:00:01.200] 周一检查\n[00:00:01.200–00:00:02.300] 周五交付\n";
+
+struct Fixture {
+    runtime: Runtime,
+    db: Store,
+    root: TempDir,
+    tx: async_channel::Sender<Event>,
+    rx: async_channel::Receiver<Event>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let db = Store::open(root.path()).unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        Self {
+            runtime: Runtime::default(),
+            db,
+            root,
+            tx,
+            rx,
+        }
+    }
+
+    fn start(&mut self, request: Request) -> u64 {
+        self.runtime.submit(&self.db, &self.tx, request).unwrap();
+        let run = &self.runtime.running()[0];
+        assert!(self.db.job(run.id).unwrap().active());
+        run.id
+    }
+
+    fn receive(&self) -> Update {
+        let deadline = if self.runtime.running()[0].kind == Kind::Transcribe {
+            120
+        } else {
+            5
+        };
+        let event = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(deadline), self.rx.recv())
+                    .await
+                    .expect("worker did not send a terminal event")
+                    .unwrap()
+            });
+        let Event::Work(update) = event else {
+            panic!("unexpected unrelated event")
+        };
+        *update
+    }
+
+    fn finish(&mut self) -> Job {
+        let update = self.receive();
+        let job = self.runtime.apply(&self.db, update).unwrap().unwrap();
+        assert!(!self.runtime.busy(true));
+        assert_eq!(self.db.job(job.id).unwrap().state, job.state);
+        job
+    }
+
+    fn path(&self, job: &Job) -> PathBuf {
+        job.path(&self.db.meeting_dir().unwrap()).unwrap()
+    }
+
+    fn wav(&self) -> PathBuf {
+        // One second of generated 16 kHz mono PCM, no microphone access.
+        let path = self.root.path().join("input.WAV");
+        let mut bytes = b"RIFF\x24\x7d\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\0\x7d\0\0".to_vec();
+        for frame in 0..16000 {
+            let amplitude: i16 = if frame % 80 < 40 { 4096 } else { -4096 };
+            bytes.extend(amplitude.to_le_bytes());
+        }
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn transcript(&mut self) -> Job {
+        self.start(Request::Import(self.wav()));
+        let media = self.finish();
+        assert!(media.saved());
+        // CI never discovers or loads model weights. Feed a known transcript
+        // at the journal boundary and exercise the real minutes worker.
+        let job = self
+            .db
+            .start_job(Kind::Transcribe, Some(media.id), "txt")
+            .unwrap();
+        write_text(&self.path(&job), TRANSCRIPT, &AtomicBool::new(false)).unwrap();
+        assert!(self.db.finish_job(job.id, "done", "").unwrap());
+        self.db.job(job.id).unwrap()
+    }
+
+    fn minutes(&mut self, parent: u64, line: usize, quote: &str) -> Job {
+        let quote = quote.to_owned();
+        let text = fs::read_to_string(self.path(&self.db.job(parent).unwrap())).unwrap();
+        let (sent, received) = mpsc::channel();
+        let (endpoint, server) = serve(move |stream, headers, body| {
+            assert!(headers.starts_with("POST /v1/chat/completions HTTP/1.1"));
+            assert!(!headers.to_ascii_lowercase().contains("authorization:"));
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            let rows: Value =
+                serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(rows["transcript"][line - 1]["line"], line);
+            assert_eq!(
+                rows["transcript"][line - 1]["text"],
+                text.lines().nth(line - 1).unwrap()
+            );
+            let notes = json!({"items":[{"point":"会议要点","line":line,"quote":quote}]});
+            let delta = json!({"choices":[{"delta":{"content":notes.to_string()}}]});
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {delta}\n\ndata: [DONE]\n\n").unwrap();
+            sent.send(()).unwrap();
+        });
+        self.start(Request::Minutes(parent, model(endpoint)));
+        let item = self.finish();
+        assert_eq!(item.parent, Some(parent));
+        received
+            .recv_timeout(Duration::from_secs(3))
+            .expect("model response was never sent");
+        server.join().unwrap();
+        item
+    }
+}
+
+fn model(endpoint: String) -> Model {
+    Model {
+        endpoint,
+        name: "loopback-fixture".into(),
+        key: Default::default(),
+        usage: false,
+    }
+}
+
+#[test]
+fn import_is_exclusive_and_late_stop_or_old_events_cannot_lose_a_saved_file() {
+    let mut f = Fixture::new();
+    assert!(Store::open(f.root.path()).is_err());
+    let input = f.wav();
+    let id = f.start(Request::Import(input.clone()));
+    assert!(
+        f.runtime
+            .submit(&f.db, &f.tx, Request::Import(input.clone()))
+            .is_err()
+    );
+    assert_eq!(f.db.jobs(true, 5).unwrap().len(), 1);
+    let terminal = f.receive();
+    f.runtime.stop(id);
+    let media = f.runtime.apply(&f.db, terminal).unwrap().unwrap();
+    assert!(media.saved());
+    let path = f.path(&media);
+    assert_ne!(input, path);
+    assert_eq!(fs::read(&path).unwrap(), fs::read(input).unwrap());
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+    let missing = f.root.path().join("nonexistent.bin");
+    let next = f.start(Request::Transcribe(id, missing));
+    f.runtime.stop(id);
+    for update in [
+        Update::Ready(id),
+        Update::Finished {
+            id,
+            browser: None,
+            result: Err("stale".into()),
+        },
+    ] {
+        assert!(f.runtime.apply(&f.db, update).unwrap().is_none());
+    }
+    let run = &f.runtime.running()[0];
+    assert_eq!(run.id, next);
+    assert!(!run.stopping() && run.ready.is_none());
+    let failed = f.finish();
+    assert_eq!(failed.state, "error");
+    assert!(failed.detail.contains("Whisper"), "{}", failed.detail);
+    assert!(!f.path(&failed).exists());
+    assert!(path.is_file() && f.db.job(id).unwrap().saved());
+}
+
+#[test]
+fn invalid_imports_never_publish_a_copy_or_leave_a_temporary_file() {
+    let mut f = Fixture::new();
+    let input = f.wav();
+    let wrong = input.with_extension("exe");
+    assert!(
+        f.runtime
+            .submit(&f.db, &f.tx, Request::Import(wrong))
+            .is_err()
+    );
+    assert!(f.db.jobs(true, 5).unwrap().is_empty());
+    let link = input.with_file_name("link.wav");
+    symlink(&input, &link).unwrap();
+    let bad = input.with_extension("mp4");
+    fs::copy(&input, &bad).unwrap();
+    let truncated = input.with_file_name("broken.wav");
+    fs::write(&truncated, b"RIFF").unwrap();
+    for invalid in [link, bad, truncated] {
+        f.start(Request::Import(invalid));
+        let job = f.finish();
+        assert_eq!(job.state, "error");
+        assert!(!f.path(&job).exists());
+    }
+    assert_eq!(
+        fs::read_dir(f.db.meeting_dir().unwrap()).unwrap().count(),
+        0
+    );
+    assert!(input.is_file());
+}
+
+#[test]
+fn minutes_publish_only_when_the_selected_row_supports_the_quote() {
+    let mut f = Fixture::new();
+    let transcript = f.transcript();
+    let bad = f.minutes(transcript.id, 1, "周五交付");
+    assert_eq!(bad.state, "error");
+    assert!(!f.path(&bad).exists());
+    let good = f.minutes(transcript.id, 2, "周五交付");
+    assert!(good.saved(), "{}", good.detail);
+    let notes = fs::read_to_string(f.path(&good)).unwrap();
+    assert!(notes.contains("[00:00:01.200–00:00:02.300]") && notes.contains("周五交付"));
+    assert!(!notes.contains("周一检查"));
+    assert_eq!(fs::read_to_string(f.path(&transcript)).unwrap(), TRANSCRIPT);
+}
+
+#[test]
+fn cancelling_a_waiting_minutes_worker_disconnects_without_partial_output() {
+    let mut f = Fixture::new();
+    let transcript = f.transcript();
+    let (sent, ready) = mpsc::channel();
+    let (endpoint, server) = serve(move |socket, _, _| {
+        sent.send(()).unwrap();
+        // No response. The client must stop without waiting for server EOF.
+        assert_eq!(socket.read(&mut [0u8]).unwrap(), 0);
+    });
+    let id = f.start(Request::Minutes(transcript.id, model(endpoint)));
+    ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    f.runtime.stop(id);
+    assert!(f.runtime.running()[0].stopping());
+    let stopped = f.finish();
+    server.join().unwrap();
+    assert_eq!(stopped.state, "stopped");
+    assert!(!f.path(&stopped).exists());
+    assert_eq!(fs::read_to_string(f.path(&transcript)).unwrap(), TRANSCRIPT);
+}
+
+#[test]
+#[ignore = "Requires an explicit synthetic speech WAV and a catalogued local GGML weight"]
+fn synthetic_speech_import_to_whisper_and_cited_minutes() {
+    let mut f = Fixture::new();
+    let speech =
+        PathBuf::from(std::env::var_os("CMSPARK_SYNTHETIC_WAV").expect("synthetic .wav fixture"));
+    let model =
+        PathBuf::from(std::env::var_os("CMSPARK_TEST_WHISPER_GGML").expect("catalogued weight"));
+    assert!(
+        speech.is_absolute()
+            && speech
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+    );
+    f.start(Request::Import(speech));
+    let media = f.finish();
+    assert!(media.saved(), "{}", media.detail);
+    f.start(Request::Transcribe(media.id, model));
+    let transcript = f.finish();
+    assert!(transcript.saved(), "{}", transcript.detail);
+    assert_eq!(transcript.parent, Some(media.id));
+    let text = fs::read_to_string(f.path(&transcript)).unwrap();
+    let (stamp, first) = text.lines().next().unwrap().split_once("] ").unwrap();
+    assert!(stamp.starts_with("[00:") && stamp.contains('–'));
+    let quote: String = first.chars().take(25).collect();
+    let notes = f.minutes(transcript.id, 1, &quote);
+    assert!(notes.saved(), "{}", notes.detail);
+    let content = fs::read_to_string(f.path(&notes)).unwrap();
+    assert!(content.contains(stamp) && content.contains(&quote));
+}

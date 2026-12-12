@@ -1,0 +1,206 @@
+//! The standalone recorder owns one explicitly requested local capture at a time.
+//! No device access during app startup. No HTTP, shell or shared Companion state.
+use std::{
+    path::Path,
+    sync::{Arc, atomic::AtomicBool},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Microphone,
+    Screen,
+    ScreenAndMic,
+}
+
+impl Source {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Microphone => "wav",
+            Self::Screen | Self::ScreenAndMic => "mp4",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Microphone => "仅麦克风",
+            Self::Screen => "屏幕或窗口 + 系统声音",
+            Self::ScreenAndMic => "屏幕或窗口 + 系统声音 + 麦克风",
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod microphone;
+#[cfg(target_os = "macos")]
+mod screen;
+
+#[cfg(target_os = "macos")]
+use std::{sync::atomic::Ordering, time::Duration};
+
+// Correspond to meeting-pcm-contract.ts: 30s startup, 3h hard stop.
+// A limit, a lost source and a user stop must not be conflated.
+#[cfg(target_os = "macos")]
+const STARTUP: Duration = Duration::from_secs(30);
+#[cfg(target_os = "macos")]
+const MAX_CAPTURE: Duration = Duration::from_secs(10800);
+#[cfg(target_os = "macos")]
+const LIMIT: &str = "已达 3 小时录制上限，请核对已保存的部分。";
+#[cfg(target_os = "macos")]
+const CANCELLED: &str = "已取消录制。";
+#[cfg(target_os = "macos")]
+const POLL: Duration = Duration::from_millis(40);
+#[cfg(target_os = "macos")]
+const SAVE_ERROR: &str = "录制文件写入失败，请检查磁盘空间和目录权限。";
+
+/// Recordings and imported media must not resolve external file or network references.
+#[cfg(target_os = "macos")]
+pub(crate) fn local_asset(
+    path: &Path,
+) -> Option<objc2::rc::Retained<objc2_av_foundation::AVURLAsset>> {
+    use objc2::{rc::Retained, runtime::AnyObject};
+    use objc2_av_foundation::{
+        AVAssetReferenceRestrictions, AVURLAsset, AVURLAssetReferenceRestrictionsKey,
+    };
+    use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
+    if !path.is_absolute()
+        || !path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+    {
+        return None;
+    }
+    let url = NSURL::from_file_path(path)?;
+    // SAFETY: the immutable AVFoundation option key expects an NSNumber. The
+    // URL is constructed solely from an absolute file path, never a URL string.
+    unsafe {
+        let options: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::from_slices(
+            &[AVURLAssetReferenceRestrictionsKey],
+            &[&NSNumber::new_u64(
+                AVAssetReferenceRestrictions::ForbidAll.bits() as u64,
+            )],
+        );
+        Some(AVURLAsset::URLAssetWithURL_options(&url, Some(&options)))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn validate_target(source: Source, path: &Path) -> Result<(), String> {
+    use std::{fs, os::unix::fs::MetadataExt};
+    let parent = path
+        .parent()
+        .and_then(|p| p.symlink_metadata().ok())
+        .ok_or(SAVE_ERROR)?;
+    if !path.is_absolute()
+        || path.extension().and_then(|s| s.to_str()) != Some(source.extension())
+        || !parent.is_dir()
+        || parent.mode() & 0o077 != 0
+        || parent.uid() != unsafe { libc::geteuid() }
+        || !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err("录制需要专用私有目录和新的文件名。".into());
+    }
+    Ok(())
+}
+
+/// Call on a worker; the main queue must remain available while starting and stopping.
+/// A returned error may have an incomplete file. Only the caller may publish success.
+#[cfg(target_os = "macos")]
+pub fn record(
+    source: Source,
+    path: &Path,
+    stop: Arc<AtomicBool>,
+    ready: impl FnOnce(),
+) -> Result<(), String> {
+    use objc2::{MainThreadMarker, rc::autoreleasepool};
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    struct Permit;
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::Release);
+        }
+    }
+
+    if stop.load(Ordering::Acquire) {
+        return Err(CANCELLED.into());
+    }
+    if MainThreadMarker::new().is_some() {
+        return Err("请在后台线程启动录制。".into());
+    }
+    if BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("另一场会议正在录制或保存。".into());
+    }
+    let _permit = Permit;
+    validate_target(source, path)?;
+
+    autoreleasepool(|_| {
+        if source != Source::Microphone && !objc2::available!(macos = 15.0) {
+            return Err("屏幕录制需要 macOS 15 或更高版本。".into());
+        }
+        if source != Source::Screen {
+            microphone::request_access(&stop)?;
+        }
+        if stop.load(Ordering::Acquire) {
+            return Err(CANCELLED.into());
+        }
+        match source {
+            Source::Microphone => microphone::capture(path, &stop, ready),
+            Source::Screen | Source::ScreenAndMic => {
+                screen::capture(path, source == Source::ScreenAndMic, &stop, ready)
+            }
+        }
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn record(_: Source, _: &Path, _: Arc<AtomicBool>, _: impl FnOnce()) -> Result<(), String> {
+    Err("当前平台尚未接入原生录制。".into())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn only_new_files_directly_under_a_private_directory_are_allowed() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("private");
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = real.join("new.mp4");
+        assert!(validate_target(Source::ScreenAndMic, &target).is_ok());
+        assert!(validate_target(Source::Microphone, &target).is_err());
+        let alias = dir.path().join("linked");
+        symlink(&real, &alias).unwrap();
+        assert!(validate_target(Source::Screen, &alias.join("new.mp4")).is_err());
+        symlink(real.join("absent"), &target).unwrap();
+        assert!(validate_target(Source::Screen, &target).is_err());
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(validate_target(Source::Screen, &real.join("next.mp4")).is_err());
+    }
+
+    #[test]
+    fn refusal_happens_before_any_device_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.wav");
+        fs::write(&path, b"prior").unwrap();
+        assert!(record(Source::Microphone, &path, Arc::default(), || panic!()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"prior");
+        let fresh = dir.path().join("fresh.wav");
+        assert_eq!(
+            record(
+                Source::Microphone,
+                &fresh,
+                Arc::new(AtomicBool::new(true)),
+                || panic!()
+            )
+            .unwrap_err(),
+            CANCELLED
+        );
+        assert!(record(Source::Screen, &fresh, Arc::default(), || panic!()).is_err());
+        assert!(!fresh.exists());
+    }
+}

@@ -11,6 +11,8 @@ use std::sync::{
 type Result<T> = std::result::Result<T, String>;
 
 // Same predicate and source bytes as the selected Anneal unit in rust/verification.
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+pub mod jobs;
 #[path = "../../lease/src/revision.rs"]
 mod revision;
 
@@ -127,6 +129,8 @@ impl Store {
           COMMIT;",
         )
         .map_err(db_error)?;
+        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        jobs::recover(&db)?;
         Ok(Self {
             db,
             _lock: lock,

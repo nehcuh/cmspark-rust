@@ -1,0 +1,155 @@
+use super::*;
+use std::{fs, os::unix::fs::symlink};
+use tempfile::tempdir;
+
+#[test]
+fn labels_are_absolute_bounded_and_cannot_inject_lines() {
+    let mut text = String::new();
+    let offset = RATE * 3723;
+    push_segment(&mut text, offset, RATE + RATE / 4, 7, 180, " 今天\n  开会 ").unwrap();
+    assert_eq!(text, "[01:02:03.070–01:02:04.250] 今天 开会\n");
+    let expected = text.clone();
+    push_segment(&mut text, offset, RATE, 100, 180, "padding").unwrap();
+    push_segment(&mut text, offset, RATE, 0, 100, " \n").unwrap();
+    assert!(push_segment(&mut text, offset, RATE, 22, 1, "backward").is_err());
+    assert_eq!(text, expected);
+    let mut full = "x".repeat(2 * 1024 * 1024);
+    assert!(push_segment(&mut full, 0, RATE, 0, 99, "more").is_err());
+}
+
+#[test]
+fn long_windows_prefer_a_pause_without_losing_or_repeating_samples() {
+    let mut windows = Windows::default();
+    let mut input = vec![0.03f32; WINDOW + 33];
+    let quiet = WINDOW - RATE;
+    input[quiet..quiet + RATE / 20].fill(0.);
+    let mut consumed = 0;
+    for (n, block) in input.chunks(1024).enumerate() {
+        windows
+            .append(n * 1024, block, |start, pcm| {
+                assert_eq!(start, consumed);
+                assert_eq!(pcm, &input[start..start + pcm.len()]);
+                consumed += pcm.len();
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(consumed, quiet + RATE / 40);
+    assert_eq!(windows.start, consumed);
+    assert_eq!(windows.pcm.as_slice(), &input[consumed..]);
+}
+
+#[test]
+fn timeline_gaps_do_not_shift_speech_and_invalid_samples_fail_closed() {
+    let mut windows = Windows::default();
+    windows
+        .append(RATE, &[0.01; 64], |_, _| unreachable!())
+        .unwrap();
+    windows
+        .append(RATE * 2, &[0.02; 64], |at, block| {
+            assert_eq!(at, RATE);
+            assert_eq!(block, &[0.01; 64]);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(windows.start, RATE * 2);
+    assert_eq!(windows.pcm.as_slice(), &[0.02; 64]);
+    for (pos, value, err) in [
+        (RATE * 2, 0., BAD_AUDIO),
+        (RATE * 2 + 64, f32::NAN, BAD_AUDIO),
+        (MAX_FRAMES, 0., TOO_LONG),
+        (usize::MAX, 0., TOO_LONG),
+    ] {
+        assert_eq!(
+            windows
+                .append(pos, &[value], |_, _| unreachable!())
+                .unwrap_err(),
+            err
+        );
+    }
+}
+
+#[test]
+fn only_authenticated_model_bytes_reach_the_decoder() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("small/ggml-small.bin");
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"abc").unwrap();
+    let stop = AtomicBool::new(false);
+    let verify = |size| {
+        verified_bytes(
+            File::open(&path).unwrap(),
+            size,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            &stop,
+        )
+    };
+    assert_eq!(verify(3).unwrap(), b"abc");
+    assert!(verify(4).is_err());
+    fs::write(&path, b"abd").unwrap();
+    assert!(verify(3).is_err());
+    assert!(find_model(dir.path()).is_none());
+    assert!(load_model(&path, &stop).is_err());
+    stop.store(true, Ordering::Release);
+    assert_eq!(verify(3).unwrap_err(), STOPPED);
+}
+
+fn synthetic_wav(path: &Path) {
+    let mut head =
+        *b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\0\0\0\0\0\0\0\0\x02\0\x10\0data\0\0\0\0";
+    let size = (RATE * 2) as u32;
+    head[4..8].copy_from_slice(&(size + 36).to_le_bytes());
+    head[24..28].copy_from_slice(&(RATE as u32).to_le_bytes());
+    head[28..32].copy_from_slice(&size.to_le_bytes());
+    head[40..44].copy_from_slice(&size.to_le_bytes());
+    let mut data = head.to_vec();
+    for n in 0..RATE {
+        let sample: i16 = if n % 100 < 50 { 8192 } else { -8192 };
+        data.extend(sample.to_le_bytes());
+    }
+    fs::write(path, data).unwrap();
+}
+
+#[test]
+fn avfoundation_reads_mono_pcm_and_propagates_consumer_failure_or_stop() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("sample.wav");
+    synthetic_wav(&path);
+    let stop = AtomicBool::new(false);
+    decode(&path, &stop, |at, pcm| {
+        assert_eq!(at, 0);
+        assert_eq!(pcm.len(), RATE);
+        assert!(pcm.iter().any(|s| s.abs() > 0.2));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        transcribe(&path, &dir.path().join("missing.bin"), &stop).unwrap_err(),
+        BAD_MODEL
+    );
+    let result = decode(&path, &stop, |_, _| {
+        stop.store(true, Ordering::Release);
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err(), STOPPED);
+    assert_eq!(transcribe(&path, &path, &stop).unwrap_err(), STOPPED);
+}
+
+#[test]
+fn unreadable_media_and_symlinks_never_reach_inference() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("sample.wav");
+    let link = dir.path().join("link.wav");
+    let stop = AtomicBool::new(false);
+    synthetic_wav(&path);
+    symlink(&path, &link).unwrap();
+    assert_eq!(
+        decode(&link, &stop, |_, _| unreachable!()).unwrap_err(),
+        BAD_AUDIO
+    );
+    fs::write(&path, b"not a valid WAV").unwrap();
+    assert_eq!(
+        decode(&path, &stop, |_, _| unreachable!()).unwrap_err(),
+        BAD_AUDIO
+    );
+}

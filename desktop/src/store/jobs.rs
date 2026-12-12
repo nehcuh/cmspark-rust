@@ -1,0 +1,311 @@
+//! Journal only state and locally minted file names. A crashed job is never
+//! replayed. In particular a missing browser acknowledgement cannot imply failure.
+use super::{Connection, Result, Store, db_error, params};
+use chrono::{DateTime, Local};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Microphone,
+    Screen,
+    ScreenAndMic,
+    Import,
+    Transcribe,
+    Minutes,
+    Open,
+    Read,
+    Navigate,
+    Back,
+    Click,
+    Fill,
+    Suggest,
+    Close,
+}
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Microphone => "麦克风录音",
+            Self::Screen => "屏幕与系统声音",
+            Self::ScreenAndMic => "屏幕、系统声音与麦克风",
+            Self::Import => "导入会议",
+            Self::Transcribe => "本机转写",
+            Self::Minutes => "整理纪要",
+            Self::Open => "打开浏览器",
+            Self::Close => "关闭浏览器",
+            Self::Read => "读取网页",
+            Self::Navigate => "打开网页",
+            Self::Back => "返回上一页",
+            Self::Click => "点击网页控件",
+            Self::Fill => "填写网页字段",
+            Self::Suggest => "分析网页",
+        }
+    }
+    fn parse(name: &str) -> Option<Self> {
+        use Kind::*;
+        [
+            Microphone,
+            Screen,
+            ScreenAndMic,
+            Import,
+            Transcribe,
+            Minutes,
+            Open,
+            Read,
+            Navigate,
+            Back,
+            Click,
+            Fill,
+            Suggest,
+            Close,
+        ]
+        .into_iter()
+        .find(|k| format!("{k:?}") == name)
+    }
+    pub fn media(self) -> bool {
+        matches!(
+            self,
+            Self::Microphone | Self::Screen | Self::ScreenAndMic | Self::Import
+        )
+    }
+    pub fn meeting(self) -> bool {
+        self.media() || matches!(self, Self::Transcribe | Self::Minutes)
+    }
+    fn extension_allowed(self, ext: &str) -> bool {
+        match self {
+            Self::Microphone => ext == "wav",
+            Self::Screen | Self::ScreenAndMic => ext == "mp4",
+            Self::Import => matches!(ext, "mp4" | "wav" | "m4a"),
+            Self::Transcribe => ext == "txt",
+            Self::Minutes => ext == "md",
+            _ => ext.is_empty(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub id: u64,
+    pub kind: Kind,
+    pub parent: Option<u64>,
+    pub state: String,
+    pub detail: String,
+    pub date: String,
+    file: String,
+}
+
+impl Job {
+    pub fn saved(&self) -> bool {
+        self.state == "done"
+    }
+    pub fn active(&self) -> bool {
+        self.state == "running"
+    }
+    pub fn status(&self) -> &'static str {
+        match self.state.as_str() {
+            "running" => "进行中",
+            "done" if self.kind.meeting() => "已保存",
+            "done" => "已返回",
+            "stopped" => "已停止",
+            "error" => "未完成",
+            _ => "已中断",
+        }
+    }
+
+    pub fn path(&self, directory: &Path) -> Result<PathBuf> {
+        let (id, ext) = self.file.rsplit_once('.').ok_or("找不到会议文件")?;
+        if !self.kind.meeting()
+            || !self.kind.extension_allowed(ext)
+            || !Uuid::parse_str(id).is_ok_and(|uid| uid.to_string() == id)
+        {
+            return Err("会议文件名无效".into());
+        }
+        let path = directory.join(&self.file);
+        if directory.is_symlink() || path.is_symlink() || !directory.is_dir() {
+            return Err("会议文件路径已更改".into());
+        }
+        Ok(path)
+    }
+    pub fn existing(&self, directory: &Path) -> Result<PathBuf> {
+        let path = self.path(directory)?;
+        if !path.is_file() {
+            return Err("会议文件已被移动或删除".into());
+        }
+        Ok(path)
+    }
+}
+
+pub(super) fn recover(db: &Connection) -> Result<()> {
+    db.execute_batch("
+      BEGIN IMMEDIATE;
+      CREATE TABLE IF NOT EXISTS native_jobs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, parent INTEGER REFERENCES native_jobs(id),
+        started INTEGER NOT NULL, state TEXT NOT NULL, file TEXT NOT NULL, detail TEXT NOT NULL DEFAULT ''
+      );
+      CREATE INDEX IF NOT EXISTS native_jobs_parent ON native_jobs(parent,id);
+      UPDATE native_jobs SET state='interrupted', detail='运行意外中断，请先核对结果。' WHERE state='running';
+      COMMIT;
+    ").map_err(db_error)
+}
+
+fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
+    let name: String = row.get(1)?;
+    let kind = Kind::parse(&name).ok_or(rusqlite::Error::InvalidQuery)?;
+    let date = DateTime::from_timestamp(row.get(3)?, 0)
+        .ok_or(rusqlite::Error::InvalidQuery)?
+        .with_timezone(&Local)
+        .format("%m/%d  %H:%M")
+        .to_string();
+    Ok(Job {
+        id: row.get(0)?,
+        kind,
+        parent: row.get(2)?,
+        date,
+        state: row.get(4)?,
+        file: row.get(5)?,
+        detail: row.get(6)?,
+    })
+}
+
+impl Store {
+    pub fn meeting_dir(&self) -> Result<PathBuf> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let root = self
+            .db
+            .path()
+            .and_then(|p| Path::new(p).parent())
+            .ok_or("未打开本机数据目录")?;
+        let dir = root.join("Meetings");
+        if !dir.exists() {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .map_err(|_| "无法创建会议目录")?;
+        }
+        if dir.is_symlink()
+            || !dir.is_dir()
+            || dir
+                .metadata()
+                .map_err(|_| "无法打开会议目录")?
+                .permissions()
+                .mode()
+                & 0o077
+                != 0
+        {
+            return Err("请检查本机会议目录的路径和访问权限".into());
+        }
+        Ok(dir)
+    }
+    pub fn job(&self, id: u64) -> Result<Job> {
+        self.db
+            .query_row(
+                "SELECT id,kind,parent,started,state,file,detail FROM native_jobs WHERE id=?",
+                [id],
+                decode,
+            )
+            .map_err(db_error)
+    }
+    pub fn jobs(&self, meetings: bool, limit: usize) -> Result<Vec<Job>> {
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT id,kind,parent,started,state,file,detail FROM native_jobs
+            WHERE (?1=0 OR file<>'') ORDER BY id DESC LIMIT ?2",
+            )
+            .map_err(db_error)?;
+        stmt.query_map(params![meetings, limit], decode)
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db_error)
+    }
+    pub fn start_job(&self, kind: Kind, parent: Option<u64>, ext: &str) -> Result<Job> {
+        if !kind.extension_allowed(ext) {
+            return Err("无法识别的任务文件格式".into());
+        }
+        let source = parent.map(|id| self.job(id)).transpose()?;
+        let valid = match kind {
+            Kind::Transcribe => source.is_some_and(|s| s.kind.media() && s.saved()),
+            Kind::Minutes => source.is_some_and(|s| s.kind == Kind::Transcribe && s.saved()),
+            _ => source.is_none(),
+        };
+        if !valid {
+            return Err("请先确认上一项任务已保存".into());
+        }
+        let file = if kind.meeting() {
+            format!("{}.{ext}", Uuid::new_v4())
+        } else {
+            String::new()
+        };
+        self.db
+            .query_row(
+                "INSERT INTO native_jobs(kind,parent,started,state,file) VALUES(?,?,?,'running',?)
+            RETURNING id,kind,parent,started,state,file,detail",
+                params![format!("{kind:?}"), parent, Local::now().timestamp(), file],
+                decode,
+            )
+            .map_err(db_error)
+    }
+    pub fn finish_job(&self, id: u64, state: &str, detail: &str) -> Result<bool> {
+        if !matches!(state, "done" | "error" | "stopped") {
+            return Err("无效的任务状态".into());
+        }
+        let changed = self
+            .db
+            .execute(
+                "UPDATE native_jobs SET state=?, detail=? WHERE id=? AND state='running'",
+                params![state, detail.chars().take(240).collect::<String>(), id],
+            )
+            .map_err(db_error)?;
+        Ok(changed == 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crash_retains_media_but_never_replays_an_action_or_claims_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Store::open(tmp.path()).unwrap();
+        let rec = db.start_job(Kind::Microphone, None, "wav").unwrap();
+        let path = rec.path(&db.meeting_dir().unwrap()).unwrap();
+        std::fs::write(&path, b"interrupted").unwrap();
+        let other = db.start_job(Kind::Click, None, "").unwrap();
+        assert!(db.start_job(Kind::Transcribe, Some(rec.id), "txt").is_err());
+        drop(db);
+        let db = Store::open(tmp.path()).unwrap();
+        for job in db.jobs(false, 10).unwrap() {
+            assert_eq!(job.state, "interrupted")
+        }
+        assert!(!db.finish_job(other.id, "done", "").unwrap());
+        assert_eq!(db.jobs(true, 10).unwrap().len(), 1);
+        assert_eq!(
+            db.job(rec.id)
+                .unwrap()
+                .existing(&db.meeting_dir().unwrap())
+                .unwrap(),
+            path
+        );
+    }
+
+    #[test]
+    fn task_chain_and_minted_file_names_are_enforced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Store::open(tmp.path()).unwrap();
+        let dir = db.meeting_dir().unwrap();
+        assert!(db.start_job(Kind::Import, None, "../escape").is_err());
+        let mut job = db.start_job(Kind::Import, None, "m4a").unwrap();
+        assert!(db.finish_job(job.id, "done", "").unwrap());
+        assert!(!db.finish_job(job.id, "error", "").unwrap());
+        assert!(db.start_job(Kind::Minutes, Some(job.id), "md").is_err());
+        let trans = db.start_job(Kind::Transcribe, Some(job.id), "txt").unwrap();
+        assert!(!trans.saved());
+        let target = job.path(&dir).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), target).unwrap();
+        assert!(job.path(&dir).is_err());
+        job.file = "../private.m4a".into();
+        assert!(job.path(&dir).is_err());
+    }
+}

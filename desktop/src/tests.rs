@@ -293,3 +293,62 @@ fn cache_counts_weight_by_input_and_ignore_stale_or_duplicate_tickets() {
     assert_eq!((stats.known, stats.unknown), (2, 1));
     assert!(stats.description().contains("60 / 120 输入 token（50.0%）"));
 }
+
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[gpui_kit::test]
+fn local_services_are_explicit_and_navigation_preserves_drafts(cx: &mut TestAppContext) {
+    use crate::meeting::Source;
+    let (win, app) = fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("composer", cx);
+        w.input("保留草稿", cx);
+        w.click("meetings", cx);
+        assert!(app.read(cx).page == Page::Meetings);
+        assert!(w.find("record").visible() && w.find("import").visible());
+        for (i, source) in [Source::Microphone, Source::Screen, Source::ScreenAndMic]
+            .into_iter()
+            .enumerate()
+        {
+            w.click(("capture-mode", i), cx);
+            assert_eq!(app.read(cx).studio.source, source);
+        }
+        w.click("web", cx);
+        assert!(app.read(cx).page == Page::Web);
+        assert!(w.find("visit").visible());
+        w.click("tasks", cx);
+        assert!(app.read(cx).page == Page::Tasks);
+        let studio = &app.read(cx).studio;
+        assert!(
+            studio.runtime.running().is_empty()
+                && !studio.runtime.connected()
+                && studio.history.is_empty()
+        );
+        w.click("back", cx);
+        assert_eq!(app.read(cx).input.read(cx).value().as_ref(), "保留草稿");
+    })
+    .unwrap();
+}
+
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[gpui_kit::test]
+fn narrow_drawer_keeps_new_tools_in_reach(cx: &mut TestAppContext) {
+    let (win, app) = fixture(cx, true);
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("expand", cx);
+        for id in ["meetings", "web", "tasks", "preferences"] {
+            let el = w.find(id);
+            let b = el.bounds();
+            assert!(
+                el.visible() && b.top() >= px(0.) && b.bottom() <= px(460.),
+                "{id} {b:?}"
+            );
+        }
+        w.click("meetings", cx);
+        assert!(app.read(cx).page == Page::Meetings && !app.read(cx).drawer);
+        let b = w.find("record").bounds();
+        assert!(b.bottom() <= px(460.) && b.right() <= px(440.));
+    })
+    .unwrap()
+}

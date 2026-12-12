@@ -1,10 +1,22 @@
 //! CMspark Native. The authenticated host and the standalone notebook never share storage.
 pub mod bridge;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+pub mod browser;
 pub mod companion;
 pub mod inference;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+pub mod meeting;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+mod menu;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+mod runtime;
 mod store;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+mod studio;
 #[cfg(test)]
 mod tests;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+pub mod transcription;
 mod ui;
 
 use gpui_kit::{
@@ -34,6 +46,9 @@ enum Page {
     Library,
     Settings,
     Resources,
+    Meetings,
+    Web,
+    Tasks,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
@@ -43,6 +58,10 @@ enum Panel {
     Delete,
 }
 enum Event {
+    #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+    Work(Box<runtime::Update>),
+    #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+    Menu(menu::Command),
     Models(String, Zeroizing<String>, Result<Vec<String>>),
     Chunk(u64, String),
     Done(u64, Result<Option<inference::CacheRead>>),
@@ -94,6 +113,8 @@ impl CacheStats {
 }
 
 struct Workspace {
+    #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+    studio: studio::Studio,
     local: Option<Store>,
     client: companion::Companion,
     socket: Option<mpsc::Sender<Value>>,
@@ -172,7 +193,8 @@ impl Workspace {
                 .placeholder("输入模型名称，或从下方选择")
                 .default_value(chosen.clone())
         });
-        let subs = vec![
+        #[allow(unused_mut)]
+        let mut subs = vec![
             cx.subscribe_in(&input, w, |s, _, e, w, cx| {
                 match e {
                     InputEvent::PressEnter {
@@ -269,14 +291,26 @@ impl Workspace {
             Err(e) => e.to_owned(),
             _ => err,
         };
+        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        let studio = studio::Studio::new(local.as_ref(), &tx, w, cx, &mut subs);
+        let independent =
+            local.is_some() && cfg!(all(target_os = "macos", feature = "native-runtime"));
         let mut app = Self {
+            #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+            studio,
             local,
             socket,
             tx,
             client: Default::default(),
             drafts: HashMap::new(),
             rows: rows.unwrap_or_default().unwrap_or_default(),
-            page: if flag("--settings") {
+            page: if independent && flag("--meeting") {
+                Page::Meetings
+            } else if independent && flag("--browser") {
+                Page::Web
+            } else if independent && flag("--jobs") {
+                Page::Tasks
+            } else if flag("--settings") {
                 Page::Settings
             } else if flag("--library") {
                 Page::Library
@@ -437,6 +471,10 @@ impl Workspace {
     }
     fn receive(&mut self, e: Event, w: &mut Window, cx: &mut Context<Self>) {
         match e {
+            #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+            Event::Work(e) => self.work_event(*e, w, cx),
+            #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+            Event::Menu(command) => self.menu_command(command, w, cx),
             Event::Chunk(ticket, data) => {
                 if let Some(db) = &mut self.local {
                     db.delta(ticket, &data);
@@ -617,7 +655,7 @@ impl Workspace {
         if p == Page::Chat {
             self.input.update(cx, |i, cx| i.focus(w, cx));
         }
-        if p == Page::Resources {
+        if p == Page::Resources && self.linked() {
             let mut out = self.client.refresh();
             out.extend(self.client.browser());
             out.extend(self.client.workspace());
@@ -847,7 +885,7 @@ fn setup() -> Mode {
             .ok()
             .is_some_and(|p| p.file_name().is_some_and(|s| s == "cmspark-desktop"))
             || std::env::args_os().any(|s| s == "--companion");
-        if host {
+        if host && !cfg!(feature = "standalone") {
             return Mode::Linked(bridge::start().unwrap_or_else(|e| {
                 eprintln!("{e}");
                 std::process::exit(1)
@@ -869,6 +907,8 @@ actions!(
     [Quit, NewChat, FindChat, Preferences, ToggleSidebar]
 );
 fn main() {
+    #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+    browser::run_worker_if_requested();
     let mode = setup();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -876,6 +916,7 @@ fn main() {
             gpui_kit::init(cx);
             component::set_locale("zh-CN");
             cx.on_window_closed(|cx, _| cx.quit()).detach();
+            #[cfg(not(all(target_os = "macos", feature = "native-runtime")))]
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.bind_keys([
                 KeyBinding::new("cmd-q", Quit, None),
