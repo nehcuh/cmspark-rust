@@ -430,16 +430,14 @@ fn chrome_pipe_same_document_navigation_and_back() {
         .execute(Action::Navigate(format!("{}/", other.base)), &cancel)
         .unwrap();
     assert_eq!(browser.scope, other.base);
-    let deadline = Deadline {
-        cancel: &cancel,
-        until: Instant::now() + Duration::from_millis(90),
-    };
-    // No history entry can commit this synthetic id. A failed return must
-    // not revoke the current origin or grant authority over the previous one.
-    assert!(
+    // Cancellation before a pipe write does not retire the session. A
+    // rejected history target must not change the approved origin.
+    let cancelled = AtomicBool::new(true);
+    assert_eq!(
         browser
-            .after_action(Some((-1, site.base.clone())), &deadline)
-            .is_err()
+            .after_action(Some((-1, site.base.clone())), &Deadline::new(&cancelled))
+            .unwrap_err(),
+        CANCELLED
     );
     assert_eq!(browser.scope, other.base);
     assert_eq!(
@@ -448,6 +446,19 @@ fn chrome_pipe_same_document_navigation_and_back() {
     );
     let returned = browser.execute(Action::Back, &cancel).unwrap();
     assert_eq!(returned.title, page.title);
+    assert_eq!(browser.scope, site.base);
+    // A synthetic id can never commit. A timeout *during* a CDP request
+    // retires the pipe, so don't depend on another command being safe.
+    let deadline = Deadline {
+        cancel: &cancel,
+        until: Instant::now() + Duration::from_millis(90),
+    };
+    assert_eq!(
+        browser
+            .after_action(Some((-1, other.base.clone())), &deadline)
+            .unwrap_err(),
+        TIMEOUT
+    );
     assert_eq!(browser.scope, site.base);
 }
 
