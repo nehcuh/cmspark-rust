@@ -14,10 +14,14 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(unix)]
+pub(crate) mod directory;
+#[cfg(windows)]
+#[path = "library/directory_windows.rs"]
 pub(crate) mod directory;
 mod legacy;
 pub(crate) mod policy;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 const MAX_FILE: usize = 512 * 1024;
@@ -57,17 +61,42 @@ impl Library {
     pub fn open_legacy(path: &Path, stop: &AtomicBool) -> Result<Self, String> {
         check(stop)?;
         let name = policy::legacy_root(path).ok_or(UNAVAILABLE)?;
-        Self::snapshot(path, name, Scope::selected(name), stop)
+        Self::snapshot(path, name, Scope::selected(name), None, stop)
     }
 
     pub fn open(path: &Path, stop: &AtomicBool) -> Result<Self, String> {
         check(stop)?;
         let name = policy::root(path).ok_or(UNAVAILABLE)?;
-        Self::snapshot(path, name, Scope::Workspace, stop)
+        Self::snapshot(path, name, Scope::Workspace, None, stop)
     }
 
-    fn snapshot(path: &Path, name: &str, scope: Scope, stop: &AtomicBool) -> Result<Self, String> {
+    pub fn open_pinned(path: &Path, id: (u64, u64), stop: &AtomicBool) -> Result<Self, String> {
+        check(stop)?;
+        let name = policy::root(path).ok_or(UNAVAILABLE)?;
+        Self::snapshot(path, name, Scope::Workspace, Some(id), stop)
+    }
+
+    fn snapshot(
+        path: &Path,
+        name: &str,
+        scope: Scope,
+        expected: Option<(u64, u64)>,
+        stop: &AtomicBool,
+    ) -> Result<Self, String> {
         let root = directory::Root::open(path).map_err(|_| UNAVAILABLE)?;
+        if let Some(id) = expected {
+            #[cfg(unix)]
+            let actual = {
+                use std::os::unix::fs::MetadataExt;
+                let info = root.directory.metadata().map_err(|_| CHANGED)?;
+                (info.dev(), info.ino())
+            };
+            #[cfg(windows)]
+            let actual = root.id();
+            if actual != id {
+                return Err(CHANGED.into());
+            }
+        }
         let mut library = Self {
             name: name.to_owned(),
             legacy: scope != Scope::Workspace,
@@ -250,7 +279,8 @@ impl Scan<'_> {
 
 fn read_document(
     dir: &File,
-    child: &directory::Child<'_>,
+    #[cfg(unix)] child: &directory::Child<'_>,
+    #[cfg(windows)] child: &directory::Child,
     title: String,
     scope: Scope,
 ) -> Option<Document> {

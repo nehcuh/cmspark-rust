@@ -13,6 +13,37 @@ mod tools;
 use cmspark_lease::{Error, Holder, Registry, State};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+const RECONNECT_TTL: Duration = Duration::from_secs(60);
+
+struct WorkerControl {
+    peer: u64,
+    parent: String,
+    revision: u64,
+}
+
+pub(super) struct Reconnect {
+    pub peer: u64,
+    pub nonce: uuid::Uuid,
+    pub parent: String,
+    pub since: Instant,
+    pub request: Value,
+    pub _window: gpui_kit::Subscription,
+    pub _visibility: gpui_kit::Subscription,
+    pub _answer: gpui_kit::Task<()>,
+}
+
+impl Reconnect {
+    fn denied(self) -> (u64, Value) {
+        let mut response = error("WORKER_NOT_OWNED");
+        response["request_type"] = self.request["type"].clone();
+        if let Some(id) = self.request.get("id") {
+            response["id"] = id.clone();
+        }
+        (self.peer, response)
+    }
+}
 
 type Events = Vec<(u64, Value)>;
 
@@ -47,10 +78,10 @@ pub(super) struct Browser {
     registry: Registry,
     overlay_owner: Option<String>,
     calls: calls::Calls,
-    // Unlike the composer lease (a surface), pause/resume authority belongs
-    // to one authenticated socket and outlives a worker's last token.
-    workers: BTreeMap<String, u64>,
-    reconnect: Option<(u64, uuid::Uuid)>,
+    // A grant outlives the last token, but never the issuing socket or the
+    // parent lease. Looking up the child alone must not bypass that lease.
+    workers: BTreeMap<String, WorkerControl>,
+    pub(super) reconnect: Option<Reconnect>,
 }
 
 fn name(holder: Holder) -> &'static str {
@@ -118,8 +149,8 @@ impl Browser {
         let Some(client) = self.peers.remove(&peer) else {
             return vec![];
         };
-        self.reconnect.take_if(|(p, _)| *p == peer);
-        self.workers.retain(|_, p| *p != peer);
+        self.reconnect.take_if(|r| r.peer == peer);
+        self.workers.retain(|_, grant| grant.peer != peer);
         self.calls.disconnect(peer);
         if !self.owns_overlay(&client) || self.peers.values().any(|p| self.owns_overlay(p)) {
             return vec![];
@@ -145,31 +176,64 @@ impl Browser {
             .is_some_and(|client| matches!(client.surface, Surface::Panel | Surface::Summoner))
     }
 
+    pub(super) fn unique_panel(&self, peer: u64) -> bool {
+        self.panel_surface(peer)
+            && self
+                .peers
+                .iter()
+                .all(|(&other, c)| other == peer || c.surface != Surface::Panel)
+    }
+
+    pub(super) fn cancel_reconnect(&mut self) -> Events {
+        self.reconnect
+            .take()
+            .map(Reconnect::denied)
+            .into_iter()
+            .collect()
+    }
+
+    pub(super) fn expire_reconnect(&mut self) -> Events {
+        if self
+            .reconnect
+            .as_ref()
+            .is_some_and(|r| r.since.elapsed() >= RECONNECT_TTL || !self.unique_panel(r.peer))
+        {
+            return self.cancel_reconnect();
+        }
+        vec![]
+    }
+
     pub(super) fn orphaned(&self, worker: &str) -> bool {
         !self.workers.contains_key(worker)
     }
 
-    pub(super) fn begin_reconnect(&mut self, peer: u64) -> Option<uuid::Uuid> {
-        if self.reconnect.is_some() || !self.peers.contains_key(&peer) {
-            return None;
+    pub(super) fn track_worker(&mut self, worker: &str, parent: &str, peer: u64) {
+        if let Some(revision) = self.revision(parent)
+            && self.project_surface(peer)
+            && self.gate(peer, parent).is_ok()
+        {
+            self.workers.insert(
+                worker.to_owned(),
+                WorkerControl {
+                    peer,
+                    parent: parent.to_owned(),
+                    revision,
+                },
+            );
         }
-        let id = uuid::Uuid::new_v4();
-        self.reconnect = Some((peer, id));
-        Some(id)
-    }
-
-    pub(super) fn consume_reconnect(&mut self, peer: u64, id: uuid::Uuid) -> bool {
-        self.reconnect.take_if(|r| *r == (peer, id)).is_some()
-    }
-
-    pub(super) fn track_worker(&mut self, worker: &str, peer: u64) {
-        self.workers.insert(worker.to_owned(), peer);
     }
 
     pub(super) fn controls_worker(&self, worker: &str, peer: u64) -> bool {
-        self.workers.get(worker) == Some(&peer)
+        self.workers.get(worker).is_some_and(|grant| {
+            grant.peer == peer
+                && self.revision(&grant.parent) == Some(grant.revision)
+                && self.gate(peer, &grant.parent).is_ok()
+        })
     }
 
+    pub(super) fn forget_parent_grants(&mut self, parent: &str) {
+        self.workers.retain(|_, grant| grant.parent != parent);
+    }
     pub(super) fn forget_worker(&mut self, worker: &str) {
         self.workers.remove(worker);
     }
@@ -200,6 +264,15 @@ impl Browser {
     }
 
     fn changed(&mut self, state: &State, except: Option<u64>, events: &mut Events) {
+        self.workers
+            .retain(|_, grant| grant.parent != state.thread_id);
+        if self
+            .reconnect
+            .as_ref()
+            .is_some_and(|r| r.parent == state.thread_id)
+        {
+            events.extend(self.cancel_reconnect());
+        }
         events.extend(self.stop(&state.thread_id));
         let msg = notification(state);
         events.extend(
@@ -364,7 +437,9 @@ impl Browser {
         self.calls.busy()
     }
     pub(super) fn tick(&mut self) -> Events {
-        self.calls.tick()
+        let mut events = self.calls.tick();
+        events.extend(self.expire_reconnect());
+        events
     }
 
     pub(super) fn dispatch(

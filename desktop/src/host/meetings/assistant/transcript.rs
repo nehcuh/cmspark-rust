@@ -314,6 +314,7 @@ pub(super) struct Edit {
     original: Option<Value>,
     kind: String,
     revision: Revision,
+    groups: Option<usize>,
 }
 fn receipt(s: &Meeting, kind: &str) -> Value {
     let mut reply = s.updated();
@@ -328,6 +329,16 @@ fn receipt(s: &Meeting, kind: &str) -> Value {
 }
 
 impl Edit {
+    pub(super) fn grouped(dir: &Path, lines: Vec<Value>, k: usize) -> Api<Outcome> {
+        let revision = Revision::stage(dir, &lines).map_err(|_| SAVE)?;
+        Ok(Outcome::Transcript(Edit {
+            lines,
+            original: None,
+            kind: grouping::ACTION.into(),
+            revision,
+            groups: Some(k),
+        }))
+    }
     pub(super) fn save(self, s: &mut Meeting, db: &Store) -> Api<Value> {
         if s.recording() {
             return Err(BUSY);
@@ -340,7 +351,14 @@ impl Edit {
         s.notes.edited = Some(self.lines);
         s.notes.changed();
         s.notes.translated.clear();
-        Ok(receipt(s, &self.kind))
+        let mut reply = receipt(s, &self.kind);
+        if let Some(k) = self.groups {
+            reply["type"] = json!("meeting.diarized");
+            reply["diarize"] = json!({"method":"audio_cluster","k":k,"experimental":true,"at":chrono::Utc::now().to_rfc3339()});
+            reply["meeting"]["diarize"] = reply["diarize"].clone();
+            reply["cut"] = json!(true);
+        }
+        Ok(reply)
     }
 }
 
@@ -387,6 +405,7 @@ impl Assistant {
                 original,
                 kind,
                 revision,
+                groups: None,
             }))
         })
     }

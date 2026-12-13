@@ -393,7 +393,7 @@ fn valid_shortcut(value: &str) -> bool {
     matches!(value, "Enter" | "Cmd+Enter" | "Ctrl+Enter")
 }
 
-fn valid_model(value: &str) -> bool {
+pub(crate) fn valid_model(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 512
         && value.trim() == value

@@ -183,6 +183,7 @@ fn no_browser_authority_from_raw_frames_unverified_surfaces_or_unlisted_tabs() {
             "get_element_info",
             "get_interactive_snapshot",
             "get_page_text",
+            "get_visible_page_structure",
             "hover",
             "list_tabs",
             "navigate",
@@ -930,6 +931,143 @@ fn structure_probe_uses_the_fixed_tag_and_only_reports_presence() {
 }
 
 #[test]
+fn loading_and_absence_have_unambiguous_parameters_and_receipts() {
+    let mut b = fixture();
+    list(&mut b, "a");
+    for invalid in [
+        json!({"tabId":4,"network_idle":false}),
+        json!({"tabId":4,"state":"hidden"}),
+        json!({"tabId":4,"selector":"main","state":null}),
+        json!({"tabId":4,"selector":"main","state":"custom"}),
+        json!({"tabId":4,"selector":"main","network_idle":true}),
+        json!({"tabId":4,"selector":"main","settle_ms":0}),
+        json!({"tabId":4,"timeout":0}),
+        json!({"tabId":4,"settle_ms":1001}),
+        json!({"tabId":4,"selector":"h1","timeout":5001}),
+        json!({"tabId":4,"selector":"h1","timeout":1.5}),
+        json!({"tabId":4,"interval":0}),
+    ] {
+        assert!(b.dispatch(1, "a", "wait_for", invalid).is_err());
+    }
+    for state in ["hidden", "visible"] {
+        let (prompt, rx) = prepare(
+            &mut b,
+            "a",
+            "wait_for",
+            json!({"tabId":4,"selector":"article","state":state,"timeout":200}),
+        );
+        assert!(
+            prompt["full_preview"]
+                .as_str()
+                .unwrap()
+                .contains(if state == "hidden" {
+                    "消失"
+                } else {
+                    "出现"
+                })
+        );
+        let call = execute(&mut b, &prompt);
+        assert_eq!(
+            call["params"],
+            json!({"tabId":4,"selector":"article","state":state,"timeout":200,"interval":200})
+        );
+        b.handle(
+            1,
+            &receipt(&call, json!({"elapsed_ms":1,"probe_channel":"cdp"})),
+        );
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap()["data"],
+            json!({"tag":"article","present":state=="visible","visibility_verified":false})
+        );
+    }
+    for settle in [0, 400] {
+        let (prompt, rx) = prepare(
+            &mut b,
+            "a",
+            "wait_for",
+            json!({"tabId":4,"network_idle":true,"timeout":300,"settle_ms":0}),
+        );
+        let call = execute(&mut b, &prompt);
+        assert_eq!(
+            call["params"],
+            json!({"tabId":4,"network_idle":true,"timeout":300,"settle_ms":0})
+        );
+        b.handle(
+            1,
+            &receipt(&call, json!({"mode":"network_idle","settle_ms":settle})),
+        );
+        assert_eq!(rx.try_recv().unwrap().is_ok(), settle == 0);
+    }
+    for tool in ["scroll", "scroll_to"] {
+        for invalid in [
+            json!({"tabId":4,"amount":100,"deltaY":100}),
+            json!({"tabId":4,"amount":0}),
+            json!({"tabId":4,"amount":1201}),
+        ] {
+            assert!(b.dispatch(1, "a", tool, invalid).is_err());
+        }
+        let (prompt, rx) = prepare(&mut b, "a", tool, json!({"tabId":4,"amount":-350}));
+        let call = execute(&mut b, &prompt);
+        assert_eq!(call["params"], json!({"tabId":4,"deltaY":-350}));
+        b.handle(
+            1,
+            &receipt(&call, json!({"deltaRequested":-350,"moved":true})),
+        );
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap()["data"]["deltaRequested"],
+            -350
+        );
+    }
+}
+
+#[test]
+fn visible_structure_only_admits_a_scoped_isolated_projection() {
+    let mut b = fixture();
+    list(&mut b, "a");
+    let name = "get_visible_page_structure";
+    for invalid in [
+        json!({"tabId":4,"origin":"https://other.test"}),
+        json!({"tabId":4,"selector":"input"}),
+        json!({"tabId":0}),
+    ] {
+        assert!(b.dispatch(1, "a", name, invalid).is_err());
+    }
+    for (field, value) in [
+        ("origin", json!("https://other.test")),
+        ("tab_id", json!(2)),
+        ("path", json!("/elsewhere")),
+        ("channel", json!("main")),
+        ("frame", json!("child")),
+        ("tags", json!(["input"])),
+        ("tags", json!(["<h1>"])),
+        ("tags", json!(["h2", "secret"])),
+        ("tags", json!(vec!["p"; 65])),
+        ("truncated", json!(null)),
+        ("html", json!("<input value=secret>")),
+    ] {
+        let (prompt, rx) = prepare(&mut b, "a", name, json!({"tabId":4}));
+        let call = execute(&mut b, &prompt);
+        assert_eq!(
+            call["params"],
+            json!({"tabId":4,"origin":"https://ex.test"})
+        );
+        assert_eq!(call["locator_scope"]["thread_id"], "a");
+        let mut data = json!({"tab_id":4,"origin":"https://ex.test","path":"/p","channel":"isolated","frame":"top","tags":["main","h1"],"truncated":false});
+        data[field] = value;
+        b.handle(1, &receipt(&call, data));
+        let result = rx.try_recv().unwrap();
+        if field == "html" {
+            assert_eq!(
+                result.unwrap()["data"],
+                json!({"tags":["main","h1"],"scope":"viewport","truncated":false,"complete_for_page":false})
+            );
+        } else {
+            assert!(!result.unwrap_err().contains("secret"));
+        }
+    }
+}
+
+#[test]
 fn sizing_a_unique_control_cannot_read_form_or_changed_page_text() {
     let mut b = fixture();
     list(&mut b, "a");
@@ -940,7 +1078,9 @@ fn sizing_a_unique_control_cannot_read_form_or_changed_page_text() {
     field["element_id"] = json!(2);
     assert!(b.dispatch(1, "a", info, field).is_err());
     for (key, value) in [
-        ("text", json!("private")),
+        ("snapshot_id", json!("private")),
+        ("element_id", json!(2)),
+        ("locator_kind", json!("selector")),
         ("tag", json!("input")),
         ("visible", json!(false)),
         ("width", json!(0)),
@@ -953,9 +1093,10 @@ fn sizing_a_unique_control_cannot_read_form_or_changed_page_text() {
         assert!(b.dispatch(1, "a", info, forged).is_err());
         let (prompt, rx) = prepare(&mut b, "a", info, args.clone());
         let call = execute(&mut b, &prompt);
-        assert_eq!(call["params"], json!({"tabId":4,"selector":"button"}));
-        assert!(call.get("locator_scope").is_none());
-        let mut data = json!({"tag":"button","text":"确定","visible":true,"width":50.4,"height":20.9,"other":"private"});
+        assert_eq!(call["params"], args);
+        assert_eq!(call["locator_scope"]["thread_id"], "a");
+        let mut data = json!({"tag":"button","text":"private","visible":true,"width":50.4,"height":20.9,
+        "locator_kind":"snapshot","snapshot_id":args["snapshot_id"],"element_id":1});
         data[key] = value;
         b.handle(1, &receipt(&call, data));
         let result = rx.try_recv().unwrap();
@@ -986,14 +1127,28 @@ fn sizing_a_unique_control_cannot_read_form_or_changed_page_text() {
         ),
     );
     assert!(rx.try_recv().unwrap().is_ok());
-    assert!(
-        b.dispatch(
-            1,
-            "a",
-            info,
-            json!({"tabId":4,"element_id":1,"snapshot_id":id})
-        )
-        .is_err()
+    let (prompt, rx) = prepare(
+        &mut b,
+        "a",
+        info,
+        json!({"tabId":4,"element_id":2,"snapshot_id":id}),
+    );
+    let call = execute(&mut b, &prompt);
+    assert_eq!(
+        call["params"],
+        json!({"tabId":4,"element_id":2,"snapshot_id":id})
+    );
+    b.handle(
+        1,
+        &receipt(
+            &call,
+            json!({"tag":"button","visible":true,"width":81,"height":24,
+        "locator_kind":"snapshot","snapshot_id":id,"element_id":2}),
+        ),
+    );
+    assert_eq!(
+        rx.try_recv().unwrap().unwrap()["data"],
+        json!({"tag":"button","width":81,"height":24})
     );
 }
 
@@ -1145,4 +1300,222 @@ fn same_site_navigation_consumes_the_grant_in_both_browser_event_orders() {
                 .is_err()
         );
     }
+}
+
+#[test]
+fn worker_grants_expire_on_the_exact_parent_lease_even_without_disconnect() {
+    let mut b = fixture();
+    assert!(!b.unique_panel(1));
+    b.disconnect(2);
+    assert!(b.unique_panel(1));
+    assert!(!b.unique_panel(3) && !b.unique_panel(4));
+    b.track_worker("w", "a", 1);
+    b.track_worker("sibling", "b", 1);
+    let claim = |id, rev| {
+        json!({
+            "type":"composer.lease.claim", "holder":"overlay", "thread_id":id, "rev":rev
+        })
+    };
+    assert_eq!(
+        reply(&mut b, 3, claim("a", 99))["error_code"],
+        "LEASE_REV_MISMATCH"
+    );
+    assert!(b.controls_worker("w", 1));
+    assert_eq!(reply(&mut b, 3, claim("a", 0))["holder"], "overlay");
+    assert!(b.orphaned("w") && b.controls_worker("sibling", 1));
+    b.track_worker("w", "a", 1);
+    assert!(b.orphaned("w"));
+    b.track_worker("w", "a", 3);
+    assert!(b.controls_worker("w", 3));
+    assert_eq!(
+        reply(&mut b, 3, claim("b", 0))["released_siblings"][0]["thread_id"],
+        "a"
+    );
+    assert!(b.orphaned("w") && b.orphaned("sibling"));
+    b.track_worker("w", "a", 1);
+    reply(
+        &mut b,
+        1,
+        json!({"type":"composer.lease.claim","holder":"panel","thread_id":"a","rev":2}),
+    );
+    assert!(b.orphaned("w"));
+}
+
+use gpui_kit::{AppContext, TestAppContext};
+
+fn idle_worker(db: &mut crate::Store) -> String {
+    db.host_create(&json!({"id":"parent"})).unwrap();
+    let parent = db.host_id("parent", false).unwrap();
+    db.host_begin(parent, "校验", None, None).unwrap();
+    let worker = db
+        .dispatch_worker(parent, "a", "b", "c", "d", None)
+        .unwrap()
+        .id;
+    db.stop_thread(db.host_id(&worker, false).unwrap()).unwrap();
+    db.stop_thread(parent).unwrap();
+    worker
+}
+
+#[gpui_kit::test]
+fn revoked_overlay_cannot_use_a_worker_id_as_a_board_read_capability(cx: &mut TestAppContext) {
+    let (_window, app) = crate::tests::fixture(cx, false);
+    cx.update(|cx| app.update(cx, |s,cx|{
+        s.host.browser = fixture();
+        let worker = idle_worker(s.local.as_mut().unwrap());
+        let child = json!({"type":"board.get","thread_id":worker});
+        let parent = json!({"type":"board.get","thread_id":"parent"});
+        reply(&mut s.host.browser,3,json!({"type":"composer.lease.claim","holder":"overlay","thread_id":"parent","rev":0}));
+        s.host.browser.track_worker(&worker,"parent",3);
+        assert_eq!(s.fleet_request(3,&child,cx).unwrap()["host_thread_id"], "parent");
+        reply(&mut s.host.browser,1,json!({"type":"composer.lease.claim","holder":"panel","thread_id":"parent","rev":1}));
+        for peer in [1,2] {
+            let view=s.fleet_request(peer,&child,cx).unwrap();
+            assert_eq!(view["host_thread_id"],"parent");
+            assert_eq!(view["writable"],false);
+            assert!(view["stop_revision"].is_null() && view["release_key"].is_null());
+            assert_eq!(s.fleet_request(peer,&parent,cx).unwrap()["type"], "board.get");
+        }
+        for peer in [3,4] {
+            for frame in [&child,&parent]{
+                assert_eq!(s.fleet_request(peer,frame,cx).unwrap()["error"], "BOARD_NOT_OWNED");
+            }
+            assert_eq!(s.fleet_request(peer,&json!({"type":"board.add_hint","thread_id":"parent","text":"拒绝"}),cx).unwrap()["error"],"BOARD_NOT_OWNED");
+        }
+        for peer in [1,2,3] {
+            assert_eq!(s.fleet_request(peer,&json!({"type":"worker.pause","worker_id":worker}),cx).unwrap_err(), "WORKER_NOT_OWNED");
+        }
+        assert!(s.host.browser.orphaned(&worker));
+    }));
+}
+
+#[gpui_kit::test]
+fn only_current_reconnect_can_settle_even_if_a_window_was_closed(cx: &mut TestAppContext) {
+    use crate::host::wire::fixture::{paired, read};
+    let dir = crate::store::private_test_dir();
+    let (server, mut socket, peer, _rx) = paired(dir.path(), false);
+    let (main, app) = crate::tests::fixture(cx, false);
+    let (aux, _other) = crate::tests::fixture(cx, true);
+    let worker = cx.update(|cx| {
+        app.update(cx, |s, _| {
+            s.host.server = Some(server);
+            for (id, surface) in [(peer, "panel"), (peer + 1, "tray"), (peer + 2, "summoner")] {
+                s.host.peers.insert(id);
+                s.host.browser.connect(id, surface, surface);
+            }
+            idle_worker(s.local.as_mut().unwrap())
+        })
+    });
+    let request = |id: &str| json!({"type":"worker.pause","id":id,"worker_id":worker});
+    cx.update_window(aux, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.host.browser.connect(peer + 3, "panel", "other");
+            assert!(
+                !s.try_reconnect_worker(peer, &request("dupe"), w, cx)
+                    .unwrap()
+            );
+            s.host.browser.disconnect(peer + 3);
+            s.host.claim_board("parent", peer + 2);
+            assert!(
+                !s.try_reconnect_worker(peer, &request("writer"), w, cx)
+                    .unwrap()
+            );
+            s.host.board_editors.remove("parent");
+            assert!(
+                s.try_reconnect_worker(peer, &request("closed"), w, cx)
+                    .unwrap()
+            );
+            assert_eq!(
+                s.try_reconnect_worker(peer, &request("too-early"), w, cx)
+                    .unwrap_err(),
+                "APPROVAL_PENDING"
+            );
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    cx.update_window(aux, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+    for (failed, retry) in [
+        ("closed", "expired"),
+        ("expired", "competing"),
+        ("competing", "background"),
+        ("background", "hidden"),
+        ("hidden", "approved"),
+    ] {
+        let frame = read(&mut socket);
+        assert_eq!(frame["id"], failed);
+        if failed == "hidden" {
+            cx.update_window(main, |_, w, cx| {
+                assert!(!w.is_visible());
+                app.update(cx, |s, cx| {
+                    assert!(s.host.browser.reconnect.is_none());
+                    assert!(
+                        s.try_reconnect_worker(peer, &request("while-hidden"), w, cx)
+                            .is_err()
+                    );
+                });
+            })
+            .unwrap();
+            cx.simulate_window_visibility_change(main, gpui_kit::WindowVisibility::Visible);
+            cx.run_until_parked();
+        }
+        assert_eq!(frame["error"], "WORKER_NOT_OWNED");
+        cx.update_window(main, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                assert!(s.host.browser.reconnect.is_none());
+                assert!(
+                    s.try_reconnect_worker(peer, &request(retry), w, cx)
+                        .unwrap()
+                );
+            })
+        })
+        .unwrap();
+        // A platform may still deliver a delayed answer for the previous
+        // sheet. It cannot clear or approve the new request.
+        cx.simulate_prompt_answer("确认接管");
+        cx.run_until_parked();
+        cx.update(|cx| {
+            app.update(cx, |s, _| {
+                assert!(s.host.browser.orphaned(&worker));
+                let pending = s.host.browser.reconnect.as_mut().unwrap();
+                assert_eq!(pending.request["id"], retry);
+                if retry == "expired" {
+                    pending.since -= RECONNECT_TTL;
+                    let frames = s.host.browser.tick();
+                    s.host.send_all(frames);
+                } else if retry == "competing" {
+                    s.host.browser.connect(peer + 3, "panel", "other");
+                    s.host.expire_reconnect();
+                    s.host.browser.disconnect(peer + 3);
+                } else if retry == "background" {
+                    s.host.cancel_reconnect();
+                }
+            })
+        });
+        if retry == "hidden" {
+            cx.simulate_window_visibility_change(main, gpui_kit::WindowVisibility::Hidden);
+            cx.run_until_parked();
+            cx.update(|cx| assert!(app.read(cx).host.browser.reconnect.is_none()));
+        }
+    }
+    cx.simulate_prompt_answer("确认接管");
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let s = app.read(cx);
+        assert!(s.host.browser.reconnect.is_none());
+        assert!(s.host.browser.controls_worker(&worker, peer));
+        assert!(!s.host.board_editor("parent", peer + 2));
+        let db = s.local.as_ref().unwrap();
+        assert_eq!(
+            db.host_row(db.host_id(&worker, false).unwrap()).unwrap()["paused"],
+            true
+        );
+    });
+    let mut frame = read(&mut socket);
+    if frame["type"] == "thread.updated" {
+        frame = read(&mut socket);
+    }
+    assert_eq!(frame["id"], "approved");
+    assert_eq!(frame["type"], "worker.updated");
 }

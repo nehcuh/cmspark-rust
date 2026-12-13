@@ -256,12 +256,10 @@ struct Notes {
 fn transcript(
     scan: &mut Scan<'_>,
     dir: &Folder<'_>,
+    names: &[&str],
     labels: &mut Vec<(String, bool)>,
 ) -> Result<Option<String>> {
-    let Some(name) = ["transcript.json", "transcript.jsonl"]
-        .into_iter()
-        .find(|f| dir.has(f))
-    else {
+    let Some(name) = names.iter().copied().find(|f| dir.has(f)) else {
         return Ok(None);
     };
     // Even the legacy .jsonl suffix is read by loadMeeting as a JSON array.
@@ -334,7 +332,30 @@ fn meeting(scan: &mut Scan<'_>, dir: &Folder<'_>, id: &str) -> Result<()> {
     let started = date(&meta.started_at)? / 1000;
     let origin = key("meeting", id);
     let mut labels = vec![];
-    let transcript = transcript(scan, dir, &mut labels)?;
+    let latest = transcript(
+        scan,
+        dir,
+        &["transcript.json", "transcript.jsonl"],
+        &mut labels,
+    )?;
+    let mut original_labels = vec![];
+    // loadMeeting falls back to STT turns still present in the editable
+    // copy if the sidecar is absent. Never invent a missing earlier draft.
+    let before = scan.batch.counts.masked;
+    let original = transcript(
+        scan,
+        dir,
+        &["original-transcript.json"],
+        &mut original_labels,
+    )?
+    .filter(|raw| latest.as_ref() != Some(raw) || original_labels != labels)
+    .map(|text| Original {
+        text,
+        labels: original_labels,
+    });
+    if original.is_none() {
+        scan.batch.counts.masked = before;
+    }
     let mut stale = false;
     let mut minutes = None;
     if dir.has("minutes.json") {
@@ -360,24 +381,46 @@ fn meeting(scan: &mut Scan<'_>, dir: &Folder<'_>, id: &str) -> Result<()> {
             Ok(())
         })?;
     }
-    if recordings.is_empty() && transcript.is_none() && minutes.is_none() {
+    if recordings.is_empty() && latest.is_none() && original.is_none() && minutes.is_none() {
         scan.batch.counts.skipped += 1;
         return Ok(());
     }
-    let data = Meeting {
+    let mut data = Meeting {
         title: title(meta.title, &mut scan.batch.counts),
         started,
         thread,
         recordings,
-        transcript,
+        transcript: latest,
         labels,
         minutes,
         stale,
+        original: None,
+        supplement: None,
     };
+    // Match the exact old projection before allowing a supplemental
+    // import. A changed audio list, edited draft, title or minutes remains
+    // a conflict. The original is its own immutable receipt on this path.
+    let mut origin = origin;
+    if original.is_some()
+        && let Some(previous) = scan.known.get(&origin)
+        && hash(&serde_json::to_vec(&data).map_err(|_| INVALID)?) == *previous
+    {
+        data.supplement = Some((origin, previous.clone(), data.recordings.len() == 1));
+        origin = key("meeting-original", id);
+        data.thread = None;
+        data.recordings.clear();
+        data.transcript = None;
+        data.labels.clear();
+        data.minutes = None;
+        data.stale = false;
+    }
+    data.original = original;
     if let Some(item) = scan.item(origin, data)? {
         let counts = &mut scan.batch.counts;
         counts.meetings += 1;
-        counts.transcripts += usize::from(item.data.transcript.is_some());
+        let originals = usize::from(item.data.original.is_some());
+        counts.originals += originals;
+        counts.transcripts += usize::from(item.data.transcript.is_some()) + originals;
         counts.minutes += usize::from(item.data.minutes.is_some());
         counts.recordings += item.data.recordings.len();
         counts.media_bytes += item

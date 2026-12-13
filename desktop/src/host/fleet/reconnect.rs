@@ -2,7 +2,7 @@
 //! foreground workspace can reassign pause/resume for one idle worker.
 use super::*;
 use gpui_kit::{PromptButton, PromptLevel};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(PartialEq)]
 struct Target {
@@ -13,14 +13,25 @@ struct Target {
     run: String,
 }
 
+impl Host {
+    pub(crate) fn cancel_reconnect(&mut self) {
+        let frames = self.browser.cancel_reconnect();
+        self.send_all(frames);
+    }
+    pub(in crate::host) fn expire_reconnect(&mut self) {
+        let frames = self.browser.expire_reconnect();
+        self.send_all(frames);
+    }
+}
+
 impl Workspace {
     fn reconnect_target(&self, peer: u64, public: &str) -> Option<Target> {
         let browser = &self.host.browser;
         if self.studio.quitting
             || self.studio.migration.busy()
             || !self.host.active(peer)
-            || self.host.peers.len() != 1
-            || !browser.project_surface(peer)
+            || !self.host.peers.contains(&peer)
+            || !browser.unique_panel(peer)
             || !browser.orphaned(public)
         {
             return None;
@@ -29,6 +40,9 @@ impl Workspace {
         let id = db.host_id(public, false).ok()?;
         let parent = db.public_id(db.worker_parent(id).ok()??).ok()?;
         browser.gate(peer, &parent).ok()?;
+        if !self.host.board_editor(&parent, peer) {
+            return None;
+        }
         let row = db.host_row(id).ok()?;
         if !row["worker_released_at"].is_null() || db.ticket_for(id).is_some() {
             return None;
@@ -49,6 +63,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<bool> {
+        self.host.expire_reconnect();
         let worker = label(m, "worker_id", 64)?;
         let Some(target) = self.reconnect_target(peer, worker) else {
             return Ok(false);
@@ -60,17 +75,19 @@ impl Workspace {
         {
             return Err("WORKER_NOT_OWNED".into());
         }
-        let nonce = self
-            .host
-            .browser
-            .begin_reconnect(peer)
-            .ok_or("APPROVAL_PENDING")?;
+        if !w.is_visible() {
+            return Err("请先显示桌面主窗口，再重新申请接管。".into());
+        }
+        if self.host.browser.reconnect.is_some() {
+            return Err("APPROVAL_PENDING".into());
+        }
+        let nonce = uuid::Uuid::new_v4();
         let paused = m["type"] == "worker.pause";
         let action = if paused { "暂停" } else { "解除暂停" };
         let asked = Instant::now();
         let details = format!(
-            "原连接已断开。允许当前唯一配对的侧栏{action}子任务，并在本次连接中控制它的暂停状态？\n\n所属对话 {}\n子任务 {worker}\n不会重跑任务，也不会增加工具权限。",
-            target.parent
+            "原接管权限已失效。允许当前唯一在线的配对侧栏{action}子任务，并在本次连接与对话授权有效期间控制它的暂停状态？\n\n所属对话 {}\n子任务 {worker}\n不会重跑任务，也不会增加工具权限。",
+            target.parent.escape_debug()
         );
         let answer = w.prompt(
             PromptLevel::Warning,
@@ -84,21 +101,89 @@ impl Workspace {
         if let Some(id) = m["id"].as_str().filter(|id| id.len() <= 256) {
             request["id"] = json!(id);
         }
-        cx.spawn_in(w,async move|this,cx|{
-            let yes=answer.await==Ok(1);
-            let _=this.update_in(cx,|s,_,cx|{
-                if !s.host.browser.consume_reconnect(peer,nonce){return;}
-                let result=if yes && asked.elapsed()<Duration::from_secs(60) &&
-                    s.reconnect_target(peer,&worker).as_ref()==Some(&target){
-                    s.host.browser.track_worker(&worker,peer);
-                    let result=s.fleet_request(peer,&request,cx);
-                    if result.is_err(){s.host.browser.forget_worker(&worker);}
-                    result
-                }else{Err("WORKER_NOT_OWNED".into())};
-                let frame=result.unwrap_or_else(|_|json!({"type":"error","request_type":request["type"],"error":"WORKER_NOT_OWNED"}));
-                s.host.response(peer,&request,frame);
+        // The workspace can outlive the prompt's window. Always settle the
+        // RPC from the app context. Closing the window, losing the lease or
+        // expiring the prompt drops the listener and the waiting task.
+        let window = w.window_handle();
+        let weak = cx.weak_entity();
+        let closed = cx.on_window_closed(move |cx, id| {
+            if id == window.window_id() {
+                let weak = weak.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |s, _| {
+                        if s.host
+                            .browser
+                            .reconnect
+                            .as_ref()
+                            .is_some_and(|r| r.nonce == nonce)
+                        {
+                            s.host.cancel_reconnect();
+                        }
+                    });
+                });
+            }
+        });
+        // A native sheet can take focus away from its owner. Only loss of
+        // visibility revokes the request, not a focus event by itself.
+        let visibility = cx.observe_window_visibility(w, move |s, state, _, _| {
+            if !state.is_visible()
+                && s.host
+                    .browser
+                    .reconnect
+                    .as_ref()
+                    .is_some_and(|r| r.nonce == nonce)
+            {
+                s.host.cancel_reconnect();
+            }
+        });
+        let parent = target.parent.clone();
+        let waiter = cx.spawn(async move |this, cx| {
+            let approved = answer.await == Ok(1)
+                && cx
+                    .update_window(window, |_, w, _| w.is_visible())
+                    .unwrap_or(false);
+            let _ = this.update(cx, |s, cx| {
+                s.host.expire_reconnect();
+                let Some(pending) = s
+                    .host
+                    .browser
+                    .reconnect
+                    .take_if(|r| r.peer == peer && r.nonce == nonce)
+                else {
+                    return;
+                };
+                let request = pending.request;
+                let result =
+                    if approved && s.reconnect_target(peer, &worker).as_ref() == Some(&target) {
+                        s.host.browser.track_worker(&worker, &target.parent, peer);
+                        let result = s.fleet_request(peer, &request, cx);
+                        if result.is_err() {
+                            s.host.browser.forget_worker(&worker);
+                        } else {
+                            s.host.claim_board(&target.parent, peer);
+                        }
+                        result
+                    } else {
+                        Err("WORKER_NOT_OWNED".into())
+                    };
+                let frame = result.unwrap_or_else(|_| {
+                    json!({
+                        "type":"error","request_type":request["type"],"error":"WORKER_NOT_OWNED"
+                    })
+                });
+                s.host.response(peer, &request, frame);
             });
-        }).detach();
+        });
+        self.host.browser.reconnect = Some(browser::Reconnect {
+            peer,
+            nonce,
+            parent,
+            since: asked,
+            request,
+            _window: closed,
+            _visibility: visibility,
+            _answer: waiter,
+        });
         Ok(true)
     }
 }

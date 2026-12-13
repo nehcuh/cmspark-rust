@@ -223,6 +223,7 @@ fn document_limit_is_reported_and_entries_are_not_partially_imported() {
     assert!(library.limited());
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn finder_hidden_ancestors_cannot_be_bypassed_by_selecting_a_descendant() {
     use std::os::fd::AsRawFd;

@@ -282,31 +282,7 @@ impl Store {
 
 impl Archive {
     fn related(&self, id: u64) -> Result<Vec<Job>> {
-        let db = &self.0.db;
-        let mut edges = String::from(
-            "SELECT id AS a,parent AS b FROM native_jobs WHERE parent IS NOT NULL AND state='done'",
-        );
-        if exists(db, "speaker_reviews")? {
-            edges.push_str(
-                " UNION ALL SELECT job,previous FROM speaker_reviews WHERE previous IS NOT NULL",
-            );
-        }
-        if exists(db, "archive_assets")? {
-            edges.push_str(" UNION ALL SELECT a.job,b.first FROM archive_assets a
-                JOIN (SELECT origin,min(job) AS first FROM archive_assets GROUP BY origin) b ON a.origin=b.origin");
-        }
-        let query = format!(
-            "WITH RECURSIVE edges AS ({edges}), family(id) AS (
-            SELECT ?1 UNION SELECT b FROM edges JOIN family ON family.id=a
-            UNION SELECT a FROM edges JOIN family ON family.id=b)
-            SELECT j.id FROM family f JOIN native_jobs j ON j.id=f.id
-            WHERE j.id<>?1 AND j.state='done' AND j.archive_only=0 ORDER BY j.id DESC LIMIT 201"
-        );
-        let mut stmt = db.prepare(&query).map_err(|_| MISSING)?;
-        let ids = stmt
-            .query_map([id], |r| r.get::<_, u64>(0))
-            .map_err(|_| MISSING)?;
-        ids.map(|id| self.0.job(id.map_err(|_| MISSING)?)).collect()
+        self.0.meeting_family(id, true)
     }
 
     pub fn load(&self, id: u64, stop: &AtomicBool) -> Result<Document> {

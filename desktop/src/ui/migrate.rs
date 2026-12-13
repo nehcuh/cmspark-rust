@@ -1,4 +1,5 @@
 use super::*;
+mod archive;
 use crate::store::migrate::{Counts, Preview, Target};
 use std::{
     path::PathBuf,
@@ -48,13 +49,14 @@ fn work(target: Target, action: Action, stop: &AtomicBool) -> Result<Outcome> {
 
 fn summary(counts: &Counts) -> String {
     format!(
-        "{} 个项目 · {} 条分组关系\n{} 个对话 · {} 条消息 · {} 场会议\n{} 份转写 · {} 份纪要 · {} 个录制文件（{:.1} MiB）",
+        "{} 个项目 · {} 条分组关系\n{} 个对话 · {} 条消息 · {} 场会议\n{} 份转写（含 {} 份独立原稿）· {} 份纪要 · {} 个录制文件（{:.1} MiB）",
         counts.projects,
         counts.memberships,
         counts.threads,
         counts.messages,
         counts.meetings,
         counts.transcripts,
+        counts.originals,
         counts.minutes,
         counts.recordings,
         counts.media_bytes as f64 / 1_048_576.
@@ -179,6 +181,9 @@ impl Workspace {
                         };
                         m.status =
                             format!("导入完成。原文件未修改。{restart}\n{}", summary(&counts));
+                        if counts.meetings > 0 {
+                            s.studio.archived_meetings = false;
+                        }
                         s.refresh(cx);
                         if let Some(db) = &s.local
                             && let Err(e) = s.studio.refresh(db)
@@ -247,7 +252,7 @@ impl Workspace {
             c.projects == 0 && c.memberships == 0 && c.threads == 0 && c.meetings == 0 && !model;
         area=area.child(div().font_weight(FontWeight::MEDIUM).child(summary(c)))
             .child(muted(format!("已存在 {} 项，同标识冲突 {} 项，均不覆盖。跳过 {} 项，隐藏 {} 处疑似敏感原文。",c.duplicates,c.conflicts,c.skipped,c.masked),cx))
-            .child(muted("只复制用户与助手正文、转写、纪要和正式录制文件。排除回收站、工具记录、附件、临时音频及密钥配置。文本和媒体可能含私人信息，将以明文保存在本机。继续对话时历史内容可能发送给你选择的模型。",cx));
+            .child(muted("只复制用户与助手正文、转写原稿与校订稿、纪要和正式录制文件。排除回收站、工具记录、附件、临时音频、参考笔记及密钥配置。文本和媒体可能含私人信息，将以明文保存在本机。继续对话时历史内容可能发送给你选择的模型。",cx));
         if let Some((base, name)) = &c.connection
             && can_model
         {

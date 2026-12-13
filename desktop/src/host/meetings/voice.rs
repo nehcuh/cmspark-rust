@@ -1,0 +1,166 @@
+//! Desktop speech capabilities are scoped to the current authenticated
+//! connection. File paths, disk layout and microphone identities stay local.
+use super::*;
+mod dictation;
+use crate::transcription::catalog;
+pub(super) use dictation::{Dictation, Sample};
+
+fn issue(message: &str) -> Value {
+    json!({"type":"voice.model.error","v":1,"code":"desktop_model_required","message":message})
+}
+impl Workspace {
+    pub(crate) fn refresh_voice_state(&self) {
+        for &peer in &self.host.peers {
+            if self.host.active(peer) {
+                self.host.send(peer, self.voice_state(peer));
+            }
+        }
+    }
+    pub(super) fn voice_state(&self, peer: u64) -> Value {
+        let permit = self
+            .host
+            .meetings
+            .grant
+            .as_ref()
+            .filter(|p| p.peer == peer && !p.expired());
+        let model = permit.and_then(Permit::model_id);
+        let mut result = model_state(model);
+        let active = self.studio.speech_model().and_then(|p| catalog::id(p));
+        if model.is_none()
+            && let Some(id) = active
+        {
+            result["localModelId"] = json!(id);
+            result["models"][id] = json!({"status":"absent"});
+        }
+        result["autoFallbackToBrowser"] = json!(false);
+        result["desktopVoice"] = json!({"active":active,
+            "registered":self.studio.voice.entries().collect::<Vec<_>>(),
+            "dictation":false,"refine":false});
+        if let Some(v) = permit
+            .filter(|p| p.ready)
+            .and_then(|p| p.dictation.as_ref())
+        {
+            result["desktopVoice"]["session"] = json!(v.session);
+            result["desktopVoice"]["dictation"] = json!(!v.done());
+            result["desktopVoice"]["refine"] = json!(self.host.meetings.assistant_enabled());
+            result["desktop_voice_nonce"] = json!(v.nonce.to_string());
+        }
+        result
+    }
+    pub(super) fn voice_settings(&mut self, peer: u64, m: &Value, cx: &mut Context<Self>) -> Value {
+        if !self.host.active(peer) || m.get("v").is_some_and(|v| v != 1) {
+            return issue("请先重新连接当前桌面版。");
+        }
+        match m["type"].as_str() {
+            Some("voice.model.get_state") => self.voice_state(peer),
+            Some("voice.model.set_active")
+                if self.meeting_peer() == Some(peer)
+                    && m["source"] == "settings"
+                    && m["user_gesture"] == true
+                    && m.get("expected_active").is_some()
+                    && m["expected_active"]
+                        == json!(self.studio.speech_model().and_then(|p| catalog::id(p))) =>
+            {
+                let Some(id) = m["modelId"].as_str() else {
+                    return issue("请选择已登记模型。");
+                };
+                match self.select_voice(id, false, cx) {
+                    Ok(()) => self.voice_state(peer),
+                    Err(e) => issue(&e),
+                }
+            }
+            Some("voice.model.set_engine")
+                if m["engine"] == "local" && m["privacy_ack_v2"] == true =>
+            {
+                self.voice_state(peer)
+            }
+            Some("voice.binary.download" | "voice.binary.cancel") => {
+                issue("Rust 版已内置 Whisper 引擎，无需另外下载安装。")
+            }
+            _ => issue("请在桌面会议页校验、登记或移除本机权重。此版本不从扩展下载或删除文件。"),
+        }
+    }
+}
+
+impl Meetings {
+    pub(crate) fn dictating(&self) -> bool {
+        self.grant.as_ref().is_some_and(|p| p.dictation.is_some())
+    }
+}
+impl Workspace {
+    pub(crate) fn approve_dictation(&mut self, cx: &mut Context<Self>) {
+        if self.can_share_meeting() && self.can_switch_voice() {
+            self.arm_meeting(false, cx);
+            if let Some(p) = self.host.meetings.grant.as_mut() {
+                p.dictation = Some(Dictation::new());
+            }
+        } else {
+            self.notice = "请先结束其他语音授权并连接唯一 Chrome 侧栏。".into();
+        }
+        cx.notify();
+    }
+    pub(super) fn dictation_frame(
+        &mut self,
+        peer: u64,
+        m: &Value,
+        cx: &mut Context<Self>,
+    ) -> Option<Value> {
+        let id = m["sessionId"]
+            .as_str()
+            .filter(|s| s.len() <= 128 && !s.contains(char::is_control))
+            .unwrap_or("");
+        let hold = m["type"] == "voice.dictation.hold_state";
+        let failed = |code: &str| {
+            if hold {
+                json!({"type":"voice.dictation.error","v":1,"code":code})
+            } else {
+                dictation::error_for(id, code)
+            }
+        };
+        let p = self
+            .host
+            .meetings
+            .grant
+            .as_mut()
+            .filter(|p| p.peer == peer && p.ready && !p.expired());
+        let Some(p) = p else {
+            return Some(failed(DENIED));
+        };
+        let Some(voice) = p
+            .dictation
+            .as_mut()
+            .filter(|v| m["v"] == 1 && m["desktop_voice_nonce"] == v.nonce.to_string())
+        else {
+            return Some(failed(DENIED));
+        };
+        if hold {
+            let result = voice.hold(m);
+            if result.is_ok() && voice.done() {
+                self.host.meetings.retire();
+                self.refresh_voice_state();
+            }
+            cx.notify();
+            return Some(result.unwrap_or_else(failed));
+        }
+        let Some(worker) = &p.worker else {
+            return Some(failed(STALE));
+        };
+        let model = p.model.as_deref().unwrap_or("");
+        match voice.receive(m, model, id, &worker.tx) {
+            Ok(time) => {
+                p.deadline = Instant::now() + time;
+                if m["type"] != "voice.stt.chunk" {
+                    cx.notify();
+                }
+                None
+            }
+            Err(code) => {
+                if code != STALE && voice.owns(id) {
+                    voice.cancel(code);
+                    self.revoke_meeting(cx);
+                }
+                Some(failed(code))
+            }
+        }
+    }
+}

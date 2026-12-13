@@ -13,6 +13,28 @@ const RATE: usize = 16_000;
 pub(crate) const LIMIT: usize = RATE * 10_800;
 const INVALID_AUDIO: &str = "没有可回听的完整音轨或对应时间段";
 
+fn frame(stamp: &str) -> Option<usize> {
+    let (clock, millis) = stamp.split_once('.')?;
+    let mut parts = clock.split(':');
+    let h = parts.next()?.parse::<usize>().ok()?;
+    let m = parts.next()?.parse::<usize>().ok()?;
+    let s = parts.next()?.parse::<usize>().ok()?;
+    let ms = millis.parse::<usize>().ok()?;
+    if h > 99 || m >= 60 || s >= 60 || ms >= 1000 || millis.len() != 3 || parts.next().is_some() {
+        return None;
+    }
+    Some((h * 3600 + m * 60 + s) * RATE + ms * 16)
+}
+
+pub(crate) fn interval(stamp: &str) -> Option<(usize, usize)> {
+    let (from, to) = stamp
+        .strip_prefix('[')?
+        .strip_suffix(']')?
+        .split_once('–')?;
+    let (from, to) = (frame(from)?, frame(to)?);
+    (to > from).then_some((from, to))
+}
+
 pub(crate) struct Track {
     file: File,
     pub(crate) frames: usize,

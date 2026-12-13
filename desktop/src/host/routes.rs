@@ -75,7 +75,8 @@ impl Workspace {
             return;
         }
         match self.host_route(peer, &m, w, cx) {
-            Ok(Some(reply)) => {
+            Ok(Some(mut reply)) => {
+                self.project_document_paths(peer, &mut reply);
                 #[cfg(target_os = "macos")]
                 match m["type"].as_str() {
                     Some("thread.select") => self.terminal_thread_changed(
@@ -139,6 +140,50 @@ impl Workspace {
         if self.studio.migration.busy() {
             return Err("migration_busy".into());
         }
+        if !self.host.browser.project_surface(peer)
+            && matches!(
+                kind,
+                "thread.delete"
+                    | "thread.restore"
+                    | "thread.batch_delete"
+                    | "thread.create"
+                    | "thread.update"
+                    | "chat.abort"
+                    | "chat.create"
+                    | "chat.steer"
+                    | "chat.regenerate"
+                    | "task_loop.arm"
+                    | "task_loop.stop"
+                    | "mcp.set_selection"
+                    | "overlay.shell.open"
+                    | "thread.execution_policy.set"
+                    | "skill.activate"
+                    | "skill.deactivate"
+            )
+        {
+            return Err("SURFACE_READ_ONLY".into());
+        }
+        if !public.is_empty()
+            && !self.host.board_editor(public, peer)
+            && matches!(
+                kind,
+                "mcp.set_selection"
+                    | "thread.update"
+                    | "thread.delete"
+                    | "skill.activate"
+                    | "skill.deactivate"
+                    | "thread.execution_policy.set"
+                    | "chat.abort"
+                    | "chat.create"
+                    | "chat.steer"
+                    | "chat.regenerate"
+                    | "task_loop.arm"
+                    | "task_loop.stop"
+                    | "overlay.shell.open"
+            )
+        {
+            return Err("BOARD_NOT_OWNED".into());
+        }
         if matches!(
             kind,
             "mcp.set_selection" | "thread.update" | "overlay.shell.open" | "thread.delete"
@@ -152,6 +197,23 @@ impl Workspace {
         ) && let Err(denied) = self.host.browser.gate(peer, public)
         {
             return Ok(Some(denied));
+        }
+        if !public.is_empty()
+            && matches!(
+                kind,
+                "mcp.set_selection"
+                    | "thread.update"
+                    | "thread.delete"
+                    | "thread.execution_policy.set"
+                    | "skill.activate"
+                    | "skill.deactivate"
+                    | "task_loop.arm"
+                    | "task_loop.stop"
+                    | "overlay.shell.open"
+            )
+            && !self.host.turn_writer(public, peer)
+        {
+            return Err("TURN_NOT_OWNED".into());
         }
         if matches!(
             kind,
@@ -193,10 +255,7 @@ impl Workspace {
             | "task_loop.arm"
             | "task_loop.stop"
             | "thread.run_progress.toggle" => return self.loop_request(peer, m, cx),
-            kind if kind.starts_with("meeting.")
-                || kind.starts_with("voice.stt.")
-                || matches!(kind, "voice.model.get_state" | "voice.system.state") =>
-            {
+            kind if kind.starts_with("meeting.") || kind.starts_with("voice.") => {
                 return Ok(self.meeting_request(peer, m, cx));
             }
             kind if kind.starts_with("activity.") || kind.starts_with("todo.") => {
@@ -214,6 +273,10 @@ impl Workspace {
                     return Err("invalid_idle_request".into());
                 }
                 json!({"type":"cockpit.idle.result","state":if db.busy()||self.host.env.busy()||self.host.book.busy||self.host.uploads.has_stage()||!self.host.parsing.is_empty()||self.host.browser.busy(){"BUSY"}else{"IDLE"}})
+            }
+            #[cfg(windows)]
+            kind if kind.starts_with("apps.") => {
+                return Ok(self.identity_request(peer, m, w, cx));
             }
             #[cfg(target_os = "macos")]
             kind if kind.starts_with("apps.")
@@ -245,6 +308,10 @@ impl Workspace {
             "security.unattended.status" => {
                 json!({"type":"security.unattended.status","armed":false,"armedAt":null,"expiresAt":null,"remainingMs":0})
             }
+            "config.test" | "settings.test" | "config.testVision" | "llm.oneshot" => {
+                self.model_request(peer, m, cx);
+                return Ok(None);
+            }
             "config.get" | "config.set" | "settings.get" | "settings.set" | "model.center.get"
             | "model.center.save" => {
                 let reply = db.host_config(m);
@@ -274,11 +341,35 @@ impl Workspace {
             "modules.list" => {
                 json!({"type":"modules.list","modules":{},"shell_provision":"unavailable"})
             }
+            kind if kind == "skill.craft" || kind.starts_with("pack.distill_") => {
+                self.handle_draft(peer, m, cx);
+                return Ok(None);
+            }
             kind if kind.starts_with("pack.") => {
                 self.handle_pack(peer, m)?;
                 return Ok(None);
             }
+            "knowledge.preview"
+            | "knowledge.preview_cancel"
+            | "knowledge.suggest"
+            | "knowledge.folder_suggest" => {
+                self.suggest_catalog(peer, m, cx)?;
+                return Ok(None);
+            }
+            "knowledge.graph" => {
+                self.graph_request(peer, m, cx)?;
+                return Ok(None);
+            }
+            "skill.import-folder"
+            | "skill.import-path"
+            | "knowledge.import_local_file"
+            | "knowledge.import_directory" => {
+                return self.import_documents(peer, m, w, cx);
+            }
             kind if kind.starts_with("skill.") || kind.starts_with("knowledge.") => {
+                if kind == "knowledge.preview_cancel" {
+                    self.host.cancel_import(peer, Some(&m["id"]));
+                }
                 if !public.is_empty()
                     && let Err(denied) = self.host.browser.gate(peer, public)
                 {
@@ -294,7 +385,16 @@ impl Workspace {
                         frame["thread"] = db.host_row(db.host_id(id, false)?)?;
                     }
                 }
-                self.host.send(peer, result.response);
+                if kind == "skill.import"
+                    && m["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("skill-save:"))
+                {
+                    self.host
+                        .response(peer, m, json!({"type":"skill.imported"}));
+                } else {
+                    self.host.send(peer, result.response);
+                }
                 for frame in result.broadcast {
                     self.host.broadcast(frame);
                 }
@@ -319,7 +419,8 @@ impl Workspace {
                 self.host.updated(self.local.as_ref().ok_or("offline")?, id);
                 json!({"type":"mcp.selection_updated","thread_id":public})
             }
-            kind if kind.starts_with("terminal.")
+            kind if kind.starts_with("project_directory.")
+                || kind.starts_with("terminal.")
                 || matches!(
                     kind,
                     "workspace.pick" | "workspace.set" | "workspace.clear" | "coding.git_status"
@@ -329,8 +430,8 @@ impl Workspace {
             {
                 return self.handle_plugin(peer, m, w, cx);
             }
-            "board.get" | "board.add_hint" | "fleet.stop_all" | "worker.pause"
-            | "worker.resume" => {
+            "board.get" | "board.add_hint" | "board.release" | "board.stop" | "fleet.stop_all"
+            | "worker.pause" | "worker.resume" => {
                 if matches!(kind, "worker.pause" | "worker.resume")
                     && self.try_reconnect_worker(peer, m, w, cx)?
                 {
@@ -442,7 +543,7 @@ impl Workspace {
                     if pending.contains(key) || cascaded.iter().any(|(_, child)| child == key) {
                         continue;
                     }
-                    let owner = db.batch_owner(key)?;
+                    let owner = db.removal_owner(key, mode == "hard")?;
                     if let Some(owner) = owner.filter(|id| ids.contains(id)) {
                         cascaded.push((owner, key.clone()));
                     } else {
@@ -456,7 +557,9 @@ impl Workspace {
                     // Don't discard a draft that has not yet reached SQLite.
                     let selected =
                         mode != "restore" && db.host_id(&id, true).ok() == Some(db.selected);
-                    if self.host.ensure_removable(&id).is_err()
+                    if !self.host.board_editor(&id, peer)
+                        || !self.host.turn_writer(&id, peer)
+                        || self.host.ensure_removable(&id).is_err()
                         || self.host.browser.gate(peer, &id).is_err()
                         || selected
                             && (self.unread_draft
@@ -472,7 +575,7 @@ impl Workspace {
                     let children = db
                         .host_id(&id, true)
                         .ok()
-                        .map(|row| db.child_ids(row))
+                        .map(|row| db.removal_children(row, mode == "hard"))
                         .transpose()?
                         .unwrap_or_default();
                     match db.host_remove(&id,mode,m["only_empty"]==true){
@@ -519,6 +622,16 @@ impl Workspace {
                 }
                 self.host.digests.stop_thread(public);
                 if let Some(ticket) = db.ticket_for(id) {
+                    if db.worker_parent(id)?.is_none()
+                        && self
+                            .host
+                            .live
+                            .get(&ticket)
+                            .and_then(|r| r.peer)
+                            .is_some_and(|p| p != peer && self.host.active(p))
+                    {
+                        return Err("TURN_NOT_OWNED".into());
+                    }
                     if db.worker_parent(id)?.is_some()
                         && self.host.live.get(&ticket).is_none_or(|run| {
                             run.peer != Some(peer)
@@ -736,6 +849,12 @@ impl Workspace {
         files: Option<uploads::Parsed>,
     ) -> Result<Option<Value>> {
         let public = required(m, "thread_id")?;
+        if !self.host.browser.project_surface(peer) {
+            return Err("SURFACE_READ_ONLY".into());
+        }
+        if !self.host.board_editor(&public, peer) {
+            return Err("BOARD_NOT_OWNED".into());
+        }
         let db = self.local.as_ref().ok_or("offline")?;
         let id = db.host_id(&public, false)?;
         if db.worker_parent(id)?.is_some() {
@@ -747,6 +866,9 @@ impl Workspace {
 
         if self.host.parsing_for(&public) {
             return Err("thread_busy".into());
+        }
+        if !self.host.turn_writer(&public, peer) {
+            return Err("TURN_NOT_OWNED".into());
         }
         let digest = files.as_ref().map(|f| f.digest.as_str());
         let steer = m["type"] == "chat.steer";
@@ -891,6 +1013,7 @@ impl Workspace {
             None
         };
         let fleet_revision = if !tools.is_empty()
+            && self.host.browser.panel_surface(peer)
             && local
             && model == self.chosen
             && endpoint.base() == self.endpoint

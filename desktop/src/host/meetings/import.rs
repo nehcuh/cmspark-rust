@@ -67,6 +67,9 @@ impl Upload {
             part: None,
         }
     }
+    pub(super) fn unstarted(&self) -> bool {
+        self.total == 0
+    }
     pub(super) fn done(&self) -> bool {
         self.total > 0 && self.cursor == self.total
     }
@@ -197,6 +200,7 @@ impl Upload {
                     .map(|frame| f32::from(i16::from_le_bytes(*frame)) / 32768.)
                     .collect();
                 tx.try_send(Segment {
+                    voice: None,
                     start: self.cursor,
                     record: false,
                     samples,

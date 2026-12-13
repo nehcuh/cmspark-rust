@@ -5,6 +5,7 @@ use chrono::{DateTime, Local};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+pub(crate) mod archive;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod extension;
 
@@ -139,7 +140,7 @@ impl Kind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Job {
     pub id: u64,
     pub kind: Kind,
@@ -152,6 +153,9 @@ pub struct Job {
 }
 
 impl Job {
+    pub(crate) fn archived(&self) -> bool {
+        self.state == "archived"
+    }
     pub fn archive_only(&self) -> bool {
         self.archive_only
     }
@@ -172,6 +176,7 @@ impl Job {
     pub fn status(&self) -> &'static str {
         match self.state.as_str() {
             "running" => "进行中",
+            "archived" => "已归档",
             "done" if self.kind.meeting() => "已保存",
             "done" => "已返回",
             "stopped" => "已停止",
@@ -195,6 +200,9 @@ impl Job {
         Ok(path)
     }
     pub fn existing(&self, directory: &Path) -> Result<PathBuf> {
+        if self.archived() {
+            return Err("请先恢复已归档的会议".into());
+        }
         let path = self.path(directory)?;
         #[cfg(not(target_os = "macos"))]
         {
@@ -303,14 +311,22 @@ impl Store {
             .map_err(db_error)
     }
     pub fn jobs(&self, meetings: bool, limit: usize) -> Result<Vec<Job>> {
+        self.jobs_view(meetings, limit, false)
+    }
+    pub(crate) fn jobs_view(
+        &self,
+        meetings: bool,
+        limit: usize,
+        archived: bool,
+    ) -> Result<Vec<Job>> {
         let mut stmt = self
             .db
             .prepare(
                 "SELECT id,kind,parent,started,state,file,detail,archive_only FROM native_jobs
-            WHERE (?1=0 OR file<>'') ORDER BY (state='running') DESC,id DESC LIMIT ?2",
+            WHERE (?1=0 OR file<>'') AND (state='archived')=?3 ORDER BY (state='running') DESC,id DESC LIMIT ?2",
             )
             .map_err(db_error)?;
-        stmt.query_map(params![meetings, limit], decode)
+        stmt.query_map(params![meetings, limit, archived], decode)
             .map_err(db_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(db_error)

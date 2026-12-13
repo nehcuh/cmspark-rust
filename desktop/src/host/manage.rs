@@ -1,6 +1,7 @@
 //! Only the optional local digest call leaves the authenticated event loop.
 //! Recheck the session, model and source before persisting its output.
 use super::*;
+mod drafts;
 use crate::store::host_threads::manage::DigestSource;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -156,6 +157,7 @@ pub(crate) struct Digests {
     permit: Option<(inference::Endpoint, String)>,
     peers: HashSet<u64>,
     running: Option<Batch>,
+    draft_counts: HashMap<u64, String>,
 }
 impl Digests {
     fn busy_for(&self, id: &str) -> bool {
@@ -168,11 +170,13 @@ impl Digests {
     }
     pub(crate) fn revoke(&mut self) {
         self.permit = None;
+        self.draft_counts.clear();
         self.peers.clear();
         self.stop(None);
     }
     pub(super) fn stop(&mut self, peer: Option<u64>) {
         if let Some(p) = peer {
+            self.draft_counts.remove(&p);
             self.peers.remove(&p);
             if self.peers.is_empty() {
                 self.permit = None;
@@ -195,7 +199,7 @@ impl Workspace {
     pub(crate) fn enable_local_digests(&mut self) {
         if self.host.digests.enabled() {
             self.host.digests.revoke();
-            self.host.status = "已撤销本机摘要授权，正在生成的摘要已停止。".into();
+            self.host.status = "已撤销本机摘要、技能和专家归纳授权，正在生成的任务已停止。".into();
             return;
         }
         let peers = self
@@ -217,7 +221,7 @@ impl Workspace {
             self.host.digests.permit = Some((endpoint, self.chosen.clone()));
             self.host.digests.peers = peers;
             self.host.status =
-                "仅本次连接可用当前本机模型生成摘要。仅提供脱敏后的末尾 8 条摘录。".into();
+                "本次连接可用本机模型生成摘要、专家与技能草稿。技能使用手动选择范围的脱敏摘录，每条最多 400 字符，共不超过 80 条。".into();
         } else {
             self.host.status = "请先启用并保存本机模型，再连接 Chrome 侧栏。".into();
         }
@@ -323,7 +327,9 @@ impl Approval {
         if !self.valid(s, job) || db.digest_source(&job.source.public)? != job.source {
             return Err("digest_expired".into());
         }
-        let messages = job.source.prompt();
+        self.generate(job.source.prompt())
+    }
+    fn generate(&self, messages: Vec<Value>) -> Result<async_channel::Receiver<Result<String>>> {
         let stop = self.stop.clone();
         let endpoint = self.endpoint.clone();
         let model = self.model.clone();

@@ -15,12 +15,17 @@ pub(crate) mod control;
 pub(crate) mod env;
 mod fleet;
 mod history;
+#[cfg(windows)]
+#[path = "host/apps/windows/mod.rs"]
+mod identities;
+mod import;
 #[cfg(target_os = "macos")]
 pub(crate) mod listener;
 mod manage;
 mod meetings;
 mod overlay;
 mod plugins;
+mod probe;
 mod progress;
 mod resume;
 mod routes;
@@ -63,9 +68,11 @@ pub struct Host {
     pub status: String,
     pub tools: bool,
     pub(crate) digests: manage::Digests,
+    probes: HashMap<u64, probe::Running>,
     remote: Option<(inference::Endpoint, String)>,
     remote_epoch: u64,
     pub peers: HashSet<u64>,
+    board_editors: HashMap<String, (u64, u64, uuid::Uuid)>,
     live: HashMap<u64, Live>,
     loops: HashMap<String, progress::Permit>,
     queued: HashMap<String, VecDeque<(u64, Value)>>,
@@ -76,8 +83,11 @@ pub struct Host {
     pub(crate) book: book::Book,
     #[cfg(target_os = "macos")]
     pub(crate) apps: apps::Apps,
+    #[cfg(windows)]
+    identity: Option<identities::Pending>,
     pub(crate) meetings: meetings::Meetings,
     plugins: plugins::State,
+    import: Option<import::Pending>,
     pub resume: bool,
     pub(crate) keep_running: bool,
     pub(crate) controller: Option<control::Server>,
@@ -102,9 +112,11 @@ impl Host {
             status: String::new(),
             tools: false,
             digests: Default::default(),
+            probes: Default::default(),
             remote: None,
             remote_epoch: 0,
             peers: HashSet::new(),
+            board_editors: Default::default(),
             live: HashMap::new(),
             loops: HashMap::new(),
             queued: HashMap::new(),
@@ -115,11 +127,14 @@ impl Host {
             book: Default::default(),
             #[cfg(target_os = "macos")]
             apps: Default::default(),
+            #[cfg(windows)]
+            identity: None,
             meetings: Default::default(),
             resume: false,
             keep_running: false,
             controller: None,
             plugins: Default::default(),
+            import: None,
             uploads: Default::default(),
             parsing: HashMap::new(),
             overlay: None,
@@ -180,7 +195,43 @@ impl Host {
         }
         Ok(())
     }
+    // Authenticated panels share the user's workspace. Only the writer
+    // holding this board's current composer lease may change or destroy it.
+    pub(super) fn board_editor(&self, public: &str, peer: u64) -> bool {
+        self.board_editors
+            .get(public)
+            .is_none_or(|(owner, rev, _)| {
+                *owner == peer
+                    || !self.peers.contains(owner)
+                    || self
+                        .browser
+                        .revision(public)
+                        .is_some_and(|current| current != *rev)
+            })
+    }
+    // Hold the writer while the first turn is in flight, before a board
+    // exists. Native overlay turns have their own composer lease.
+    fn turn_writer(&self, public: &str, peer: u64) -> bool {
+        self.live.values().all(|run| {
+            run.turn.thread != public
+                || run.worker.is_some()
+                || run.overlay
+                || run.peer.is_none_or(|p| p == peer || !self.active(p))
+        }) && self
+            .queued
+            .get(public)
+            .is_none_or(|q| q.iter().all(|(p, _)| *p == peer))
+            && self.parsing.get(public).is_none_or(|p| p.peer == peer)
+            && self.uploads.stage_owner(public).is_none_or(|p| p == peer)
+    }
+    fn claim_board(&mut self, public: &str, peer: u64) {
+        if let Some(rev) = self.browser.revision(public) {
+            self.board_editors
+                .insert(public.to_owned(), (peer, rev, uuid::Uuid::new_v4()));
+        }
+    }
     pub(crate) fn forget_thread(&mut self, id: &str) {
+        self.board_editors.remove(id);
         self.cancel_upload_for(id);
         self.digests.stop_thread(id);
         self.loops.remove(id);
@@ -361,6 +412,7 @@ impl Host {
         }
     }
     pub fn retire_all(&mut self) {
+        self.probes.clear();
         self.digests.stop(None);
         self.cancel_upload();
         self.queued.clear();
@@ -369,6 +421,7 @@ impl Host {
         }
     }
     pub fn close(&mut self) {
+        self.probes.clear();
         self.env.revoke(None);
         self.digests.revoke();
         self.remote = None;
@@ -379,11 +432,14 @@ impl Host {
         {
             self.apps = Default::default();
         }
+        #[cfg(windows)]
+        self.cancel_identity();
         self.meetings.reset();
         self.plugins = Default::default();
         if let Some(mut server) = self.server.take() {
             server.stop();
         }
+        self.board_editors.clear();
         self.peers.clear();
         self.overlay = None;
         self.browser = browser::Browser::new();
@@ -492,6 +548,8 @@ impl Workspace {
                         s.poll_meetings(cx);
                         #[cfg(target_os = "macos")]
                         s.app_tick(cx);
+                        #[cfg(windows)]
+                        s.host.expire_identity();
                         s.plugin_tick(cx);
                         s.host.expire_upload();
                         s.host.expire_history();
@@ -524,11 +582,18 @@ impl Workspace {
         if !self.host.peers.remove(&peer) {
             return;
         }
+        self.host
+            .board_editors
+            .retain(|_, (owner, _, _)| *owner != peer);
+        self.host.probes.remove(&peer);
         self.host.history.disconnect(peer);
         self.host.meetings.disconnect(peer);
         #[cfg(target_os = "macos")]
         self.host.apps.disconnect(peer);
+        #[cfg(windows)]
+        self.host.disconnect_identity(peer);
         self.host.plugins.disconnect(peer);
+        self.host.cancel_import(peer, None);
         self.host.env.revoke(Some(peer));
         self.host.uploads.disconnect(peer);
         self.host.digests.stop(Some(peer));
@@ -615,6 +680,7 @@ impl Workspace {
                 self.host
                     .browser
                     .connect(peer, surface, &client_instance_id);
+                self.host.expire_reconnect();
                 self.host.send(peer, json!({"type":"connected"}));
                 self.host.send(
                     peer,
@@ -673,6 +739,7 @@ impl Workspace {
     fn stop_extension_turns(&mut self) {
         #[cfg(target_os = "macos")]
         self.revoke_launch_grant();
+        self.host.probes.values().for_each(|p| p.cancel());
         self.host.digests.stop(None);
         self.host.cancel_upload();
         if let Some(db) = self.local.as_ref() {

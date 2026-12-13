@@ -197,6 +197,7 @@ impl Workspace {
             }
         };
         let ticket = (peer, Uuid::new_v4());
+        let view = self.studio.meeting_context;
         self.host.meetings.sharing.pending = Some(ticket);
         self.notice.clear();
         cx.notify();
@@ -211,7 +212,11 @@ impl Workspace {
                         return None;
                     }
                     let snapshot = match snapshot {
-                        Ok(data) if s.meeting_peer() == Some(peer) && s.page == Page::Meetings => {
+                        Ok(data)
+                            if s.meeting_peer() == Some(peer)
+                                && s.page == Page::Meetings
+                                && s.studio.meeting_context == view =>
+                        {
                             data
                         }
                         other => {
@@ -246,6 +251,7 @@ impl Workspace {
                 }
                 s.host.meetings.sharing.pending = None;
                 if ok
+                    && s.studio.meeting_context == view
                     && asked.elapsed() < Duration::from_secs(90)
                     && s.can_share_meeting()
                     && s.meeting_peer() == Some(peer)

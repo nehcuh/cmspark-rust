@@ -168,7 +168,11 @@ pub(super) fn binding(
     use ring::digest::{Context, SHA256};
     if !matches!(
         name,
-        "models-key-v1" | "models-v1" | "environment-key-v1" | "environment-v1"
+        "models-key-v1"
+            | "models-v1"
+            | "environment-key-v1"
+            | "environment-v1"
+            | "application-pins-v1"
     ) {
         return Ok(None);
     }

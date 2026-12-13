@@ -24,14 +24,61 @@ impl Store {
         Ok(())
     }
 
+    // A personal board may start with just a hint. Its server-assigned
+    // hint UUID binds confirmations without creating a synthetic worker.
+    fn board_run(&self, owner: i64, board: &Value) -> Result<Value> {
+        let row = self.host_row(owner)?;
+        if row["agent_role"] == "orchestrator" && row["orchestrator_run_id"].is_string() {
+            return Ok(row["orchestrator_run_id"].clone());
+        }
+        let hint = &board["hints"][0];
+        if row["agent_role"].is_null()
+            && self.worker_parent(owner)?.is_none()
+            && hint["provenance"]["actor_type"] == "user"
+            && hint["provenance"]["thread_id"] == row["id"]
+            && hint["id"]
+                .as_str()
+                .is_some_and(|id| Uuid::parse_str(id).is_ok())
+        {
+            return Ok(hint["id"].clone());
+        }
+        Err("BOARD_NOT_OWNED".into())
+    }
+
+    pub(crate) fn board_revision(&self, owner: i64, board: &Value) -> String {
+        hex::encode(digest(&SHA256, json!([owner, board]).to_string().as_bytes()).as_ref())
+    }
+
+    pub(crate) fn abandon_board(&self, owner: i64, expected: &str) -> Result<Value> {
+        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        self.ensure_parent_removable(owner)?;
+        if self.ticket_for(owner).is_some() {
+            return Err("BOARD_PENDING".into());
+        }
+        let mut board = self.board(owner)?;
+        if board["status"] != "open" {
+            return Err("BOARD_NOT_OPEN".into());
+        }
+        if self.board_revision(owner, &board) != expected {
+            return Err("BOARD_CHANGED".into());
+        }
+        let now = Utc::now().to_rfc3339();
+        board["status"] = json!("abandoned");
+        board["abandoned_by"] = self.provenance(owner, "board.stop", &now)?;
+        board["abandoned_at"] = json!(now);
+        board["updated_at"] = json!(now);
+        self.store_board(owner, &board)?;
+        let after = self.board(owner)?;
+        tx.commit().map_err(db_error)?;
+        Ok(after)
+    }
+
     fn provenance(&self, owner: i64, tool: &str, at: &str) -> Result<Value> {
         let row = self.host_row(owner)?;
-        if row["agent_role"] != "orchestrator" || row["orchestrator_run_id"].as_str().is_none() {
-            return Err("BOARD_NOT_OWNED".into());
-        }
+        let run = self.board_run(owner, &self.board(owner)?)?;
         Ok(
             json!({"actor_type":"user","thread_id":row["id"],"worker_id":null,
-            "orchestrator_run_id":row["orchestrator_run_id"],"message_id":null,"tool_name":tool,"at":at}),
+            "orchestrator_run_id":run,"message_id":null,"tool_name":tool,"at":at}),
         )
     }
 
@@ -42,13 +89,8 @@ impl Store {
         if board["status"] != "open" || self.worker_parent(owner)?.is_some() {
             return Err("BOARD_NOT_OPEN".into());
         }
-        // A hint alone is not an active orchestration run. Never present
-        // a write confirmation that cannot have valid provenance.
-        let row = self.host_row(owner)?;
-        if row["agent_role"] != "orchestrator" || row["orchestrator_run_id"].as_str().is_none() {
-            return Err("BOARD_NOT_OWNED".into());
-        }
-        let version = hex::encode(digest(&SHA256, board.to_string().as_bytes()).as_ref());
+        self.board_run(owner, &board)?;
+        let version = self.board_revision(owner, &board);
         let mut review = json!({"goal":board["goal"],"version":version});
         if close {
             review["delegated_goals"] = board["delegated_goals"].clone();

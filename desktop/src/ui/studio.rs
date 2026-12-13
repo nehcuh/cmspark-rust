@@ -9,6 +9,7 @@ use crate::store::jobs::{Job, Kind, Service};
 mod captions;
 #[cfg(not(target_os = "macos"))]
 mod microphone;
+mod voice;
 
 pub(super) fn box_view(cx: &App) -> Div {
     v_flex()
@@ -100,6 +101,7 @@ impl Workspace {
                 let first = reviewing && self.studio.runtime.recording().is_none();
                 area.when(first, |v| v.child(self.speaker_review(cx)))
                     .child(self.capture_card(narrow, cx))
+                    .child(self.voice_catalog(cx))
                     .when(self.host.server.is_some(), |v| {
                         v.child(self.extension_meeting(cx))
                     })
@@ -109,6 +111,7 @@ impl Workspace {
             #[cfg(not(target_os = "macos"))]
             Page::Meetings => area
                 .child(self.offline_meeting_card(cx))
+                .child(self.voice_catalog(cx))
                 .when(self.host.server.is_some(), |v| {
                     v.child(self.extension_meeting(cx))
                 })
@@ -119,12 +122,14 @@ impl Workspace {
                 .when(self.studio.runtime.snapshot.is_some(), |v| {
                     v.child(self.page_card(cx))
                 }),
-            #[cfg(not(target_os = "macos"))]
-            Page::Resources => area.child(self.tools_view(cx)),
-            #[cfg(target_os = "macos")]
             Page::Resources => area.child(self.tool_switch(cx)).when_else(
                 self.studio.tools.show,
-                |v| v.child(self.tools_view(cx)).child(self.desktop_card(cx)),
+                |v| {
+                    let tools = v.child(self.tools_view(cx));
+                    #[cfg(target_os = "macos")]
+                    let tools = tools.child(self.desktop_card(cx));
+                    tools
+                },
                 |v| v.child(self.files_view(cx)),
             ),
             Page::Tasks => {
@@ -254,6 +259,10 @@ impl Workspace {
                 .child(h_flex().child(Button::new("approve-panel-file").small().label("允许转写一份音频文件")
                     .disabled(!self.can_share_meeting())
                     .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_file(cx)))))
+                .child(muted("聊天听写在 Chrome 开始。按住快捷键或点话筒后，松开或停止会将文字填回侧栏。桌面不保存听写音频或文字。",cx))
+                .child(h_flex().child(Button::new("approve-panel-dictation").small().label("允许一次聊天听写")
+                    .disabled(!self.can_share_meeting() || !self.can_switch_voice())
+                    .on_click(cx.listener(|s,_,_,cx|s.approve_dictation(cx)))))
                 .child(muted("也可以仅导入和整理一份会议文字，5 分钟内本机保留各版。不启用录音、录屏或模型。",cx))
                 .child(h_flex().child(Button::new("approve-panel-text").small().label("仅允许本次文字编辑")
                     .disabled(!self.can_share_meeting())
@@ -264,7 +273,12 @@ impl Workspace {
                 .child(h_flex().child(Button::new("approve-panel-speech").small().label("允许一次 macOS 系统转写")
                     .disabled(self.host.peers.len()!=1 || self.studio.runtime.busy(Service::Meeting)||state.busy())
                     .on_click(cx.listener(|s,_,_,cx|s.approve_system_speech(cx))))));
-        card.when(self.can_approve_meeting_edits(),|card|card
+        card.when(state.can_approve_grouping(),|card|card
+                .child(muted("可选实验功能。仅在本次转写时临时计算每段音高和频谱，分组由你另行触发。特征不会写入文件。",cx))
+                .child(h_flex().child(Button::new("approve-panel-grouping").small().label("允许本次声学分组")
+                    .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_grouping(cx))))))
+            .when(state.grouping_enabled(),|card|card.child(muted("已允许临时声学分析。转写结束后 5 分钟内可在侧栏按声音分组一次，结束授权后清除特征。",cx)))
+            .when(self.can_approve_meeting_edits(),|card|card
                 .child(muted("允许侧栏为刚结束的转写另存校订稿。原稿保留，不会发送给模型。",cx))
                 .child(h_flex().child(Button::new("approve-panel-edits").small().label("允许校订本次转写")
                     .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_edits(cx))))))
@@ -277,7 +291,17 @@ impl Workspace {
             .when(state.wave_allowed(),|card|card.child(muted("已允许保留本次麦克风录音，含中断片段。此连接结束或转写完成 5 分钟后，录音仅可在本机访问。",cx)))
             .when(state.video_allowed(),|card|card.child(muted("已允许保留本次录屏和声音，含中断片段。此连接结束或转写完成 5 分钟后，录屏仅可在本机访问。",cx)))
             .when(state.verifying_recording(),|card|card.child(muted("录屏已收齐，正在校验完整音轨。中断后可在下方档案中重新校验。",cx)))
-            .when(state.granted() && !state.sharing() && !state.importing_file(), |card| {
+            .when(state.dictating(),|card|{
+                let detail=model.as_ref().map(|m|format!("{} · {}。授权后，开启纠错的侧栏可将本次原文交给该地址。网关仍可能转发。",self.chosen,m.base()))
+                    .unwrap_or_else(||"选择本机对话模型后可单独授权纠错。".into());
+                card.child(muted(detail,cx)).child(h_flex().child(if state.assistant_enabled(){
+                    Button::new("revoke-dictation-refine").small().label("停止纠错").on_click(cx.listener(|s,_,_,cx|s.revoke_meeting_assistant(cx)))
+                }else{
+                    Button::new("approve-dictation-refine").small().label("允许一次听写纠错").disabled(model.is_none())
+                        .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_assistant(cx)))
+                }))
+            })
+            .when(state.granted() && !state.sharing() && !state.importing_file() && !state.dictating(), |card| {
                 let enabled = state.assistant_enabled();
                 let detail = model.as_ref().map(|m|format!(
                     "{} · {}\n允许本次扩展会议使用转写、笔记、选定的技能和知识、输入的文字生成译文、纪要与答复。仅发送给此地址，本机网关仍可能转发。结果保存在本机，不会自动加入知识库。",
@@ -611,18 +635,33 @@ impl Workspace {
                 h_flex()
                     .justify_between()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(if meetings {
-                        "最近的会议文件"
+                        if self.studio.archived_meetings {
+                            "已归档的会议文件"
+                        } else {
+                            "最近的会议文件"
+                        }
                     } else {
                         "任务记录"
                     }))
-                    .child(muted(
-                        if meetings {
-                            "仅保存在本机"
-                        } else {
-                            "最新在前"
-                        },
-                        cx,
-                    )),
+                    .when(!meetings, |v| v.child(muted("最新在前", cx)))
+                    .when(meetings, |v| {
+                        v.child(
+                            h_flex().gap_2().child(muted("仅保存在本机", cx)).child(
+                                Button::new("meeting-archive-list")
+                                    .small()
+                                    .ghost()
+                                    .label(if self.studio.archived_meetings {
+                                        "返回最近会议"
+                                    } else {
+                                        "已归档"
+                                    })
+                                    .disabled(self.studio.migration.busy())
+                                    .on_click(
+                                        cx.listener(|s, _, _, cx| s.show_meeting_archive(cx)),
+                                    ),
+                            ),
+                        )
+                    }),
             )
             .when(rows.is_empty(), |v| {
                 v.child(
@@ -643,7 +682,9 @@ impl Workspace {
                             cx,
                         ))
                         .child(muted(
-                            if meetings && !cfg!(target_os = "macos") {
+                            if meetings && self.studio.archived_meetings {
+                                "暂无已归档会议。归档不会删除本机文件。"
+                            } else if meetings && !cfg!(target_os = "macos") {
                                 "支持单声道或双声道 WAV 及 WebM（Opus），最长 3 小时。"
                             } else if meetings {
                                 "录制或导入后，在这里转写并整理纪要。"
@@ -700,32 +741,47 @@ impl Workspace {
                         cx,
                     )),
             );
-        let buttons = h_flex()
-            .gap_1()
-            .flex_wrap()
-            .when(job.saved() && job.kind == Kind::Plan, |d| {
-                d.child(
-                    Button::new(("open-plan", key))
-                        .small()
-                        .label("查看清单")
-                        .on_click(cx.listener(move |s, _, w, cx| s.open_plan(id, w, cx))),
-                )
-            })
-            .when(job.active() && !meetings, |d| {
-                d.child(self.progress(job.kind.service(), cx))
-            });
+        let buttons =
+            h_flex()
+                .gap_1()
+                .flex_wrap()
+                .when(job.saved() && job.kind == Kind::Plan, |d| {
+                    d.child(
+                        Button::new(("open-plan", key))
+                            .small()
+                            .label("查看清单")
+                            .on_click(cx.listener(move |s, _, w, cx| s.open_plan(id, w, cx))),
+                    )
+                })
+                .when(job.active() && !meetings, |d| {
+                    d.child(self.progress(job.kind.service(), cx))
+                })
+                .when(meetings && media && (job.saved() || job.archived()), |d| {
+                    d.child(Button::new(("meeting-archive",key)).small().ghost()
+                    .label(if job.archived(){"恢复会议"}else{"归档"})
+                    .tooltip("一并处理本场关联档案，文件仍保留在本机。请先结束扩展授权并关闭校阅。")
+                    .disabled(!self.archive_available())
+                    .on_click(cx.listener(move|s,_,w,cx|s.move_meeting(id,w,cx))))
+                });
         #[cfg(not(target_os = "macos"))]
-        let buttons = buttons.when(meetings && job.can_transcribe(), |d| {
-            d.child(
-                Button::new(("listen", key))
-                    .small()
-                    .ghost()
-                    .icon(icon("volume-2").size(px(14.)))
-                    .label("回听")
-                    .disabled(!self.can_use_local_audio())
-                    .on_click(cx.listener(move |s, _, _, cx| s.play_job(id, cx))),
-            )
-        });
+        let buttons = buttons.when_some(
+            meetings.then(|| self.playable_recording(job)).flatten(),
+            |d, audio| {
+                d.child(
+                    Button::new(("listen", key))
+                        .small()
+                        .ghost()
+                        .icon(icon("volume-2").size(px(14.)))
+                        .label(if audio == id {
+                            "回听"
+                        } else {
+                            "回听关联录制"
+                        })
+                        .disabled(!self.can_use_local_audio())
+                        .on_click(cx.listener(move |s, _, _, cx| s.play_job(id, audio, cx))),
+                )
+            },
+        );
         let buttons = buttons.when(
             meetings && job.shareable_text() && self.host.server.is_some(),
             |d| {
@@ -1119,7 +1175,6 @@ impl Workspace {
 }
 
 impl Workspace {
-    #[cfg(target_os = "macos")]
     fn files_view(&self, cx: &Context<Self>) -> Div {
         use crate::library::Library;
 
@@ -1145,6 +1200,12 @@ impl Workspace {
                             .on_click(cx.listener(|s, _, _, cx| s.pick_folder(false, cx))),
                     )
                     .child(
+                        Button::new("project-folder")
+                            .label("读取已绑定目录")
+                            .tooltip("使用当前对话的资料目录或扩展设置中的默认目录")
+                            .on_click(cx.listener(|s, _, w, cx| s.open_project_folder(w, cx))),
+                    )
+                    .child(
                         Button::new("legacy-folder")
                             .label("读取旧版资源")
                             .tooltip(
@@ -1167,7 +1228,11 @@ impl Workspace {
             .child(options)
             .when(!busy && rt.library.is_none(), |v| {
                 v.child(muted(
-                    "旧版资源可选择 .cmspark-agent 目录，按 ⌘ ⇧ . 可显示隐藏目录。",
+                    if cfg!(target_os = "macos") {
+                        "旧版资源可选择 .cmspark-agent 目录，按 ⌘ ⇧ . 可显示隐藏目录。"
+                    } else {
+                        "旧版资源可选择 .cmspark-agent、knowledge、skills 或 builtin-skills 目录。"
+                    },
                     cx,
                 ))
             })
@@ -1198,13 +1263,13 @@ impl Workspace {
                     cx,
                 ))
             });
-        if let Some(index) = st.mac.preview.filter(|idx| *idx < lib.len()) {
+        if let Some(index) = st.files.preview.filter(|idx| *idx < lib.len()) {
             let shown = Arc::downgrade(lib);
             let body = lib.text(index);
             let title = lib.title(index).to_owned();
             let part = body
                 .chars()
-                .take(st.mac.file_limit * 500)
+                .take(st.files.file_limit * 500)
                 .collect::<String>();
             let partial = part.len() < body.len();
             return area
@@ -1214,8 +1279,8 @@ impl Workspace {
                         .child(
                             tool("close-file", "arrow-left", "返回列表").on_click(cx.listener(
                                 |s, _, _, cx| {
-                                    s.studio.mac.preview = None;
-                                    s.studio.mac.file_limit = 20;
+                                    s.studio.files.preview = None;
+                                    s.studio.files.file_limit = 20;
                                     cx.notify()
                                 },
                             )),
@@ -1229,7 +1294,7 @@ impl Workspace {
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     if s.page == Page::Resources
                                         && !s.studio.tools.show
-                                        && s.studio.mac.preview == Some(index)
+                                        && s.studio.files.preview == Some(index)
                                         && let Some(lib) = Library::resolve(
                                             s.studio.runtime.library.as_ref(),
                                             &shown,
@@ -1268,7 +1333,7 @@ impl Workspace {
                 .when(partial, |v| {
                     v.child(Button::new("read-more").ghost().label("继续阅读").on_click(
                         cx.listener(|s, _, _, cx| {
-                            s.studio.mac.file_limit += 20;
+                            s.studio.files.file_limit += 20;
                             cx.notify()
                         }),
                     ))
@@ -1277,9 +1342,9 @@ impl Workspace {
         if lib.legacy() {
             area = area.child(self.resource_filters(lib, cx));
         }
-        area.child(Input::new(&st.mac.query).cleanable(true))
-            .when(st.mac.searching.is_some(), |v| v.child(muted("正在查找…", cx)))
-            .when(st.mac.searching.is_none() && st.mac.results.is_empty(), |v| {
+        area.child(Input::new(&st.files.query).cleanable(true))
+            .when(st.files.searching.is_some(), |v| v.child(muted("正在查找…", cx)))
+            .when(st.files.searching.is_none() && st.files.results.is_empty(), |v| {
                 v.child(muted(
                     if lib.legacy() && lib.is_empty() {
                         "未找到可读取的旧版资源。请选择原始数据目录，或其中的 knowledge、skills、builtin-skills。"
@@ -1291,7 +1356,7 @@ impl Workspace {
                     cx,
                 ))
             })
-            .children(st.mac.results.iter().copied().take(st.mac.file_limit).map(|index| {
+            .children(st.files.results.iter().copied().take(st.files.file_limit).map(|index| {
                 let shown = Arc::downgrade(lib);
                 let (glyph, color) = match lib.category(index) {
                     "知识" => ("file-text", 0x198679),
@@ -1321,34 +1386,33 @@ impl Workspace {
                     )
                     .child(icon("chevron-right"))
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        if !s.studio.mac.results.contains(&index)
+                        if !s.studio.files.results.contains(&index)
                             || Library::resolve(s.studio.runtime.library.as_ref(), &shown, index).is_none()
                         {
                             return;
                         }
-                        s.studio.mac.preview = Some(index);
-                        s.studio.mac.file_limit = 20;
+                        s.studio.files.preview = Some(index);
+                        s.studio.files.file_limit = 20;
                         cx.notify()
                     }))
             }))
-            .when(st.mac.results.len() > st.mac.file_limit, |v| {
+            .when(st.files.results.len() > st.files.file_limit, |v| {
                 v.child(
                     Button::new("more-files")
                         .ghost()
                         .label("显示更多")
                         .on_click(cx.listener(|s, _, _, cx| {
-                            s.studio.mac.file_limit += 20;
+                            s.studio.files.file_limit += 20;
                             cx.notify()
                         })),
                 )
             })
     }
 
-    #[cfg(target_os = "macos")]
     fn resource_filters(&self, lib: &Arc<crate::library::Library>, cx: &Context<Self>) -> Div {
         use crate::library::Library;
 
-        let query = self.studio.mac.query.read(cx).value();
+        let query = self.studio.files.query.read(cx).value();
         let (current, _) = Library::filter(&query);
         let filters =
             ["", "知识", "技能", "提示词"]
@@ -1369,7 +1433,7 @@ impl Workspace {
                             {
                                 return;
                             }
-                            s.studio.mac.query.update(cx, |input, cx| {
+                            s.studio.files.query.update(cx, |input, cx| {
                                 let value = input.value();
                                 let (_, terms) = Library::filter(&value);
                                 let next = if category.is_empty() {
@@ -1387,7 +1451,7 @@ impl Workspace {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod resource_tests {
     use crate::Page;
     use gpui_kit::{AppContext, TestAppContext};
@@ -1399,10 +1463,7 @@ mod resource_tests {
         use gpui_kit::test::TestWindowExt;
         use std::{fs, sync::atomic::AtomicBool};
 
-        let temp = tempfile::Builder::new()
-            .prefix("resource-fixture-")
-            .tempdir()
-            .unwrap();
+        let temp = crate::execution::fixture_project();
         let root = temp.path().canonicalize().unwrap().join(".cmspark-agent");
         fs::create_dir_all(root.join("knowledge/global")).unwrap();
         fs::create_dir_all(root.join("skills")).unwrap();
@@ -1419,9 +1480,11 @@ mod resource_tests {
         cx.update_window(win, |_, w, cx| {
             w.render_frame(cx);
             w.click("resources", cx);
+            #[cfg(not(target_os = "macos"))]
+            w.click(("resource-section", 0usize), cx);
             assert!(w.find("legacy-folder").visible());
             app.update(cx, |s, cx| {
-                s.studio.mac.results = lib.search("");
+                s.studio.files.results = lib.search("");
                 s.studio.runtime.library = Some(lib);
                 s.set_input("已有草稿".into(), w, cx)
             });
@@ -1434,7 +1497,7 @@ mod resource_tests {
         cx.run_until_parked();
         cx.update_window(win, |_, w, cx| {
             w.render_frame(cx);
-            assert_eq!(app.read(cx).studio.mac.results, [index]);
+            assert_eq!(app.read(cx).studio.files.results, [index]);
             w.click(("local-file", index), cx);
             assert_eq!(app.read(cx).input.read(cx).value().as_ref(), "已有草稿");
             w.click("insert-file", cx);
@@ -1445,8 +1508,8 @@ mod resource_tests {
             w.click("resources", cx);
             w.click("release", cx);
             assert!(shown.upgrade().is_none());
-            assert!(app.read(cx).studio.mac.results.is_empty());
-            assert!(app.read(cx).studio.mac.query.read(cx).value().is_empty());
+            assert!(app.read(cx).studio.files.results.is_empty());
+            assert!(app.read(cx).studio.files.query.read(cx).value().is_empty());
             assert_eq!(app.read(cx).input.read(cx).value(), text);
         })
         .unwrap();

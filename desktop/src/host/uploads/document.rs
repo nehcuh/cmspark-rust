@@ -256,3 +256,49 @@ fn parse_xml(
     }
     Ok(())
 }
+
+/// A skill archive supplies a single passive text document. Ignore all
+/// auxiliary assets, never unpack files and reject ambiguous package roots.
+pub(super) fn skill_manifest(data: &[u8]) -> Result<String> {
+    let mut zip = ZipArchive::new(Cursor::new(data)).map_err(|_| INVALID)?;
+    if zip.len() > 2048 {
+        return Err(INVALID.into());
+    }
+    let mut candidate = None;
+    for index in 0..zip.len() {
+        let file = zip.by_index_raw(index).map_err(|_| INVALID)?;
+        let name = file.name();
+        if file.encrypted()
+            || file.is_symlink()
+            || file.enclosed_name().is_none()
+            || name.contains(['\\', ':', '\0'])
+            || name.split('/').any(|s| matches!(s, "." | ".."))
+        {
+            return Err(INVALID.into());
+        }
+        if name.rsplit('/').next() != Some("SKILL.md") {
+            continue;
+        }
+        if candidate.is_some()
+            || !file.is_file()
+            || name.split('/').count() > 2
+            || !name.split('/').all(crate::library::policy::visible)
+            || file.size() == 0
+            || file.size() > MAX_TEXT as u64
+            || file.size() > file.compressed_size().saturating_mul(100)
+        {
+            return Err(INVALID.into());
+        }
+        candidate = Some((index, file.size()));
+    }
+    let (index, len) = candidate.ok_or(INVALID)?;
+    let file = zip.by_index(index).map_err(|_| INVALID)?;
+    let mut text = String::new();
+    file.take(len + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| INVALID)?;
+    if text.len() as u64 != len {
+        return Err(INVALID.into());
+    }
+    Ok(text)
+}

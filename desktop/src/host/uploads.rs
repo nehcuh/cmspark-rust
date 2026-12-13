@@ -428,6 +428,21 @@ impl<'de> Deserialize<'de> for Files {
     }
 }
 
+pub(super) fn selected_text(ext: &str, bytes: &[u8], stop: &AtomicBool) -> Result<String> {
+    check(stop)?;
+    if bytes.len() > MAX_DOC {
+        return Err(INVALID.into());
+    }
+    document::extract(ext, "application/octet-stream", bytes, stop)
+}
+
+pub(super) fn selected_manifest(bytes: &[u8], stop: &AtomicBool) -> Result<String> {
+    if bytes.len() > MAX_DOC || !bytes.starts_with(b"PK\x03\x04") {
+        return Err("请选择包含单个 SKILL.md 的 ZIP。".into());
+    }
+    worker::extract(b'k', bytes, stop)
+}
+
 fn check(stop: &AtomicBool) -> Result<()> {
     if stop.load(Ordering::Acquire) {
         Err(CANCELLED.into())

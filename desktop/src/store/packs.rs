@@ -2,6 +2,7 @@
 //! the base thread settings. The selected version is a per-thread snapshot.
 use super::{Connection, OptionalExtension, Result, Store, Value, db_error, json, params};
 use std::sync::OnceLock;
+pub(crate) mod distill;
 mod editor;
 mod experts;
 #[cfg(test)]
@@ -21,6 +22,9 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         thread INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
         pack TEXT NOT NULL, snapshot TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS pack_holders ON active_packs(pack);
+        CREATE TABLE IF NOT EXISTS draft_queue(
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,thread INTEGER NOT NULL UNIQUE REFERENCES threads(id) ON DELETE CASCADE,
+          created TEXT NOT NULL,seal TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS expert_use(
         child INTEGER PRIMARY KEY REFERENCES native_workers(child) ON DELETE CASCADE,
         pack TEXT NOT NULL, at TEXT NOT NULL);",
@@ -248,10 +252,7 @@ impl Store {
         let key = || m["pack_id"].as_str().ok_or(BAD);
         let mut changed = vec![];
         let mut refresh = false;
-        let read = matches!(
-            kind,
-            "pack.list" | "pack.get" | "pack.distill_status" | "pack.expert_panel"
-        );
+        let read = matches!(kind, "pack.list" | "pack.get" | "pack.expert_panel");
         if !read && m["user_gesture"] != true {
             return Err("请在侧栏确认此操作。".into());
         }
@@ -289,10 +290,7 @@ impl Store {
                 }
                 json!({"type":"pack.expert_panel","experts":experts})
             }
-            "pack.distill_status" => {
-                json!({"type":"pack.distill_status","armed":false,"queue":[],"pending":[],
-                "restart_note":"后台提炼未开启。可先在侧栏编辑并保存专家。"})
-            }
+            "pack.suggest_config" => self.suggest_pack(m)?,
             "pack.apply" | "pack.unapply" => {
                 let pack = if kind == "pack.apply" {
                     Some(self.pack(key()?)?)

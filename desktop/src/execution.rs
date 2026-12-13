@@ -32,8 +32,10 @@ const LIMIT: usize = 1024 * 1024;
 
 // A working directory must pass the production path policy. Windows TEMP
 // usually lives under AppData, which deliberately isn't an eligible project.
+#[cfg(all(test, unix))]
+pub(crate) use crate::store::private_test_dir as fixture_project;
 #[cfg(all(test, windows))]
-fn fixture_project() -> tempfile::TempDir {
+pub(crate) fn fixture_project() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("cmspark-tools-")
         .tempdir_in(env!("CARGO_MANIFEST_DIR"))

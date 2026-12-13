@@ -43,7 +43,7 @@ pub(crate) fn decode(
 }
 
 const MANIFEST: &str = include_str!("../../../../companion/assets/whisper-models.manifest.json");
-const MODEL_IDS: [&str; 3] = ["medium", "small", "large-v3-turbo"];
+pub(super) const MODEL_IDS: [&str; 3] = ["medium", "small", "large-v3-turbo"];
 const RATE: usize = 16_000;
 const WINDOW: usize = RATE * 120;
 // Keep the existing meeting hard limit (meeting-caps.ts). Never silently truncate.
@@ -113,7 +113,7 @@ fn model_hash<'a>(manifest: &'a Value, path: &Path, size: u64) -> Option<&'a str
         .and_then(|f| f["sha256"].as_str())
 }
 
-fn load_model(path: &Path, stop: &AtomicBool) -> Result<WhisperState> {
+pub(super) fn checked_model(path: &Path, stop: &AtomicBool) -> Result<(File, usize, String)> {
     check(stop)?;
     if !path.is_absolute() {
         return Err(BAD_MODEL.into());
@@ -132,9 +132,27 @@ fn load_model(path: &Path, stop: &AtomicBool) -> Result<WhisperState> {
     if !meta.is_file() {
         return Err(BAD_MODEL.into());
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            return Err(BAD_MODEL.into());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt;
+        if meta.st_flags() & 0x4000_0000 != 0 {
+            return Err(BAD_MODEL.into());
+        }
+    }
     let manifest: Value = serde_json::from_str(MANIFEST).map_err(|_| BAD_MODEL)?;
     let hash = model_hash(&manifest, path, meta.len()).ok_or(BAD_MODEL)?;
-    let verified = verified_bytes(file, meta.len() as usize, hash, stop)?;
+    Ok((file, meta.len() as usize, hash.to_owned()))
+}
+fn load_model(path: &Path, stop: &AtomicBool) -> Result<WhisperState> {
+    let (file, size, hash) = checked_model(path, stop)?;
+    let verified = verified_bytes(file, size, &hash, stop)?;
     whisper_rs::install_logging_hooks();
     let model = WhisperContext::new_from_buffer_with_params(&verified, Default::default())
         .map_err(|_| "无法加载本机 Whisper 模型，请检查可用内存")?;
@@ -244,6 +262,7 @@ fn recognize(
     stop: &AtomicBool,
     start: usize,
     samples: &[f32],
+    dictation_language: Option<&'static str>,
     transcript: &mut String,
 ) -> Result<()> {
     check(stop)?;
@@ -257,7 +276,19 @@ fn recognize(
     opts.set_print_progress(false);
     opts.set_print_realtime(false);
     opts.set_print_timestamps(false);
-    opts.set_language(None);
+    opts.set_language(dictation_language);
+    // The panel supplies a known language for chat. Avoid a second encoder
+    // pass for language detection, and for short utterances encode only the
+    // actual audio plus at least one second of padding. Whisper consumes
+    // 50 context positions per second and normally uses a 30 s context.
+    // Use its normal context for longer audio and every meeting workflow.
+    if dictation_language.is_some() {
+        let positions = samples.len().max(RATE).div_ceil(RATE / 50);
+        let padded = (positions + 50).next_multiple_of(64);
+        if padded < 1500 {
+            opts.set_audio_ctx(padded as i32);
+        }
+    }
     opts.set_translate(false);
     opts.set_suppress_blank(true);
     opts.set_suppress_nst(true);
@@ -362,6 +393,25 @@ impl Captioner {
         pcm: &[f32],
         stop: &AtomicBool,
     ) -> Result<String> {
+        self.recognize_window(start, pcm, stop, None)
+    }
+
+    pub(crate) fn dictate(
+        &mut self,
+        pcm: &[f32],
+        stop: &AtomicBool,
+        language: &'static str,
+    ) -> Result<String> {
+        self.recognize_window(0, pcm, stop, Some(language))
+    }
+
+    fn recognize_window(
+        &mut self,
+        start: usize,
+        pcm: &[f32],
+        stop: &AtomicBool,
+        language: Option<&'static str>,
+    ) -> Result<String> {
         if pcm.is_empty()
             || pcm.len() > WINDOW
             || start.saturating_add(pcm.len()) > MAX_FRAMES
@@ -370,7 +420,7 @@ impl Captioner {
             return Err(BAD_AUDIO.into());
         }
         let mut text = String::new();
-        recognize(&mut self.0, stop, start, pcm, &mut text)?;
+        recognize(&mut self.0, stop, start, pcm, language, &mut text)?;
         Ok(text)
     }
 }
@@ -388,6 +438,7 @@ pub(super) fn transcribe(media: &Path, model: &Path, stop: &AtomicBool) -> Resul
             stop,
             start,
             samples,
+            None,
             &mut transcript,
         )
     })?;

@@ -2,7 +2,7 @@ use super::*;
 use crate::execution::profile;
 use uuid::Uuid;
 
-fn text(value: &Value, max: usize, required: bool) -> Result<&str> {
+pub(super) fn text(value: &Value, max: usize, required: bool) -> Result<&str> {
     let raw = match value.as_str() {
         Some(s) => s,
         None if value.is_null() && !required => "",

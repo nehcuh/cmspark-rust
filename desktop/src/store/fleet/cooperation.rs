@@ -9,7 +9,7 @@ impl Store {
         let mut total = 0usize;
         let mut query=self.db.prepare("SELECT json_extract(h.metadata,'$.orchestrator_run_id'),json_extract(c.data,'$.open_count')
             FROM native_board b JOIN threads t ON b.owner=t.id JOIN host_threads h ON h.thread=b.owner
-            LEFT JOIN native_cooperation c ON c.owner=b.owner WHERE t.archived=0 AND h.trashed IS NULL
+            LEFT JOIN native_cooperation c ON c.owner=b.owner WHERE t.archived=0 AND h.trashed IS NULL AND json_extract(b.board,'$.status')='open'
             AND json_type(h.metadata,'$.orchestrator_run_id')='text' ORDER BY b.owner DESC").map_err(db_error)?;
         for record in query
             .query_map([], |r| {
@@ -103,6 +103,16 @@ impl Store {
             return Ok(Value::Null);
         };
         let mut status = plan.status();
+        if self.db.query_row("SELECT EXISTS(SELECT 1 FROM native_board WHERE owner=? AND json_extract(board,'$.status')='abandoned')",
+            [owner],|r|r.get::<_,bool>(0)).map_err(db_error)?{
+            status["abandoned"]=json!(true);
+            for task in status["tasks"].as_array_mut().ok_or("PLAN_UNAVAILABLE")?.iter_mut().filter(|t|t["accepted"]!=true){
+                task["ready"]=json!(false);
+                task["runtime_status"]=json!("abandoned");
+                task["next_action"]=json!("none");
+            }
+            return Ok(status);
+        }
         if let Some(tasks) = status["tasks"].as_array_mut() {
             for t in tasks
                 .iter_mut()
@@ -125,6 +135,7 @@ impl Store {
     }
 
     pub(crate) fn plan_brief(&self, owner: i64, args: &Value) -> Result<String> {
+        self.check_board_open(owner)?;
         let mut plan = self.current_plan(owner)?;
         let preview = plan.preview(args)?;
         plan.start(args, "validation-only")?;
@@ -182,7 +193,7 @@ impl Store {
             JOIN lines l ON l.thread=w.child AND l.id=w.collected JOIN host_messages m ON m.line=l.id
             WHERE w.parent=? AND h.public_id=? AND m.public_id=? AND l.user=0 AND l.state=''",
             params![owner,key,message],|r|r.get(0)).optional().map_err(db_error)?.ok_or("NO_COLLECTED_REPORT")?;
-        *report = Some(host_search::redact(&body).0);
+        *report = Some(visible_report(&body));
         let result = plan.review(args)?;
         self.save_cooperation(owner, &plan)?;
         tx.commit().map_err(db_error)?;
@@ -198,7 +209,7 @@ impl Store {
         let provenance = json!({"actor_type":"orchestrator","thread_id":row["id"],"worker_id":null,
             "orchestrator_run_id":row["orchestrator_run_id"],"message_id":null,"tool_name":"cooperation_plan","at":at});
         let intents=tasks.iter().map(|task|{
-            let status=if task["accepted"]==true {"done"} else if task["runtime_status"]=="running" {"claimed"} else {"open"};
+            let status=if task["accepted"]==true {"done"} else if board["status"]=="abandoned" {"abandoned"} else if task["runtime_status"]=="running" {"claimed"} else {"open"};
             let worker=task["attempts"].as_array().and_then(|a|a.last()).filter(|_|status=="claimed").map(|a|&a["worker_id"]);
             json!({"id":task["id"],"description":task["goal"],"status":status,"priority":"normal",
                 "claimed_by_worker_id":worker,"runtime_status":task["runtime_status"],"next_action":task["next_action"],

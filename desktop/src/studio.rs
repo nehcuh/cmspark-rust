@@ -16,17 +16,20 @@ pub struct MacWorkspace {
     pub review: Option<crate::ui::speakers::Review>,
     pub source: Source,
     pub model: Option<PathBuf>,
-    pub query: Entity<InputState>,
-    pub results: Vec<usize>,
-    pub preview: Option<usize>,
-    pub file_limit: usize,
-    pub searching: Option<Task<()>>,
     termination: Option<menu::termination::Gate>,
     pub auto_transcribe: bool,
     pub live_captions: bool,
     pub captions: Option<crate::meeting::Preview>,
     pub caption_prompt: Option<uuid::Uuid>,
     pub caption_languages: bool,
+}
+
+pub struct FileWorkspace {
+    pub query: Entity<InputState>,
+    pub results: Vec<usize>,
+    pub preview: Option<usize>,
+    pub file_limit: usize,
+    pub searching: Option<Task<()>>,
 }
 
 pub struct WebWorkspace {
@@ -44,6 +47,7 @@ pub struct Studio {
     #[cfg(target_os = "linux")]
     tray_prompt: bool,
     pub web: WebWorkspace,
+    pub files: FileWorkspace,
     #[cfg(not(target_os = "macos"))]
     speech_model: Option<PathBuf>,
     #[cfg(not(target_os = "macos"))]
@@ -56,6 +60,9 @@ pub struct Studio {
     pub schedules: crate::ui::schedules::Schedules,
     pub runtime: Runtime,
     pub meetings: Vec<Job>,
+    pub(crate) voice: crate::transcription::catalog::Catalog,
+    pub archived_meetings: bool,
+    pub meeting_context: uuid::Uuid,
     pub history: Vec<Job>,
     pub limit: usize,
     pub(crate) quitting: bool,
@@ -67,13 +74,16 @@ pub struct Studio {
 
 impl Studio {
     pub(crate) fn choose_speech_model(&mut self, file: PathBuf) {
+        self.replace_speech_model(Some(file));
+    }
+    pub(crate) fn replace_speech_model(&mut self, file: Option<PathBuf>) {
         #[cfg(target_os = "macos")]
         {
-            self.mac.model = Some(file);
+            self.mac.model = file;
         }
         #[cfg(not(target_os = "macos"))]
         {
-            self.speech_model = Some(file);
+            self.speech_model = file;
         }
     }
 
@@ -91,6 +101,8 @@ impl Studio {
 
     pub(crate) fn cancel_approvals(&mut self) {
         self.tools.cancel();
+        self.voice.cancel();
+        self.meeting_context = uuid::Uuid::new_v4();
         {
             self.web.model_review = None;
         }
@@ -122,7 +134,6 @@ impl Studio {
         cx: &mut Context<Workspace>,
         subs: &mut Vec<Subscription>,
     ) -> Self {
-        #[cfg(target_os = "macos")]
         let query = {
             let query = cx.new(|cx| InputState::new(w, cx).placeholder("搜索文件名和正文"));
             subs.push(cx.subscribe_in(&query, w, |s, _, e, _, cx| {
@@ -201,6 +212,13 @@ impl Studio {
             tools: crate::ui::tools::Tools::new(w, cx),
             plans: crate::ui::goals::Goals::new(db, w, cx),
             schedules: crate::ui::schedules::Schedules::new(w, cx),
+            files: FileWorkspace {
+                query,
+                results: vec![],
+                preview: None,
+                file_limit: COUNT,
+                searching: None,
+            },
             runtime: Runtime::default(),
             migration: Default::default(),
             #[cfg(not(target_os = "macos"))]
@@ -210,6 +228,9 @@ impl Studio {
             #[cfg(not(target_os = "macos"))]
             playback: None,
             meetings: vec![],
+            voice: Default::default(),
+            archived_meetings: false,
+            meeting_context: uuid::Uuid::new_v4(),
             history: vec![],
             limit: COUNT,
             quitting: false,
@@ -219,11 +240,6 @@ impl Studio {
             mac: MacWorkspace {
                 desktop: Default::default(),
                 review: None,
-                query,
-                results: vec![],
-                preview: None,
-                file_limit: COUNT,
-                searching: None,
                 source: Source::Microphone,
                 model: if db.is_some() && !cfg!(any(test, feature = "snapshot")) {
                     transcription::default_model()
@@ -245,17 +261,25 @@ impl Studio {
                 Err(e) => state.startup_error = Some(e),
             }
         }
-        if let Some(db) = db
-            && let Err(e) = state.refresh(db)
-        {
-            state.startup_error = Some(e)
+        if let Some(db) = db {
+            match state.voice.restore(db) {
+                Ok(true) => state.replace_speech_model(state.voice.selected()),
+                Ok(false) => {}
+                Err(e) => {
+                    state.replace_speech_model(None);
+                    state.startup_error = Some(e);
+                }
+            }
+            if let Err(e) = state.refresh(db) {
+                state.startup_error = Some(e);
+            }
         }
         state
     }
     pub(crate) fn refresh(&mut self, db: &Store) -> Result<()> {
         self.schedules.refresh(db)?;
         self.history = db.jobs(false, self.limit)?;
-        self.meetings = db.jobs(true, self.limit)?;
+        self.meetings = db.jobs_view(true, self.limit, self.archived_meetings)?;
         Ok(())
     }
 }
@@ -272,6 +296,9 @@ impl Workspace {
             return;
         }
         self.studio.cancel_approvals();
+        self.host.cancel_reconnect();
+        #[cfg(windows)]
+        self.host.cancel_identity();
         menu::hide(w, cx);
         cx.notify();
     }
@@ -509,6 +536,12 @@ impl Workspace {
     }
     pub fn run_task(&mut self, req: Request, cx: &mut Context<Self>) {
         let Some(db) = &self.local else { return };
+        if req
+            .spec()
+            .is_ok_and(|(kind, _, _)| kind.service() == crate::store::jobs::Service::Meeting)
+        {
+            self.studio.archived_meetings = false;
+        }
         self.studio.plans.cancel_deletion();
         if self.host.meetings.busy()
             && req
@@ -598,10 +631,9 @@ impl Workspace {
             Ok(Some(job)) if job.kind.review_result() && job.saved() => {
                 self.attach_review_result(job)
             }
-            #[cfg(target_os = "macos")]
             Ok(Some(job)) if job.kind.service() == Service::Files => {
                 self.studio
-                    .mac
+                    .files
                     .query
                     .update(cx, |v, cx| v.set_value("", w, cx));
                 self.search_files(cx)
@@ -684,6 +716,7 @@ impl Workspace {
                             s.notice = "会议操作已变化，请在结束后重新选择文件。".into();
                         } else if model {
                             s.studio.choose_speech_model(file);
+                            s.refresh_voice_state();
                             s.studio.runtime.media_status.clear()
                         } else {
                             s.run_task(Request::Import(file), cx)
@@ -963,7 +996,43 @@ impl Workspace {
 }
 
 impl Workspace {
-    #[cfg(target_os = "macos")]
+    pub fn open_project_folder(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let selected = match self.project_folder() {
+            Ok(path) => path,
+            Err(e) => {
+                self.notice = e;
+                cx.notify();
+                return;
+            }
+        };
+        let answer=w.prompt(
+            PromptLevel::Warning,
+            "只在本机读取此对话的资料目录？",
+            Some(&format!("{}\n优先使用对话单独绑定的目录，其次使用扩展设置中的默认目录。仅在内存中检索文本，不发送给模型或扩展。",selected.0.display())),
+            &[PromptButton::cancel("取消"),PromptButton::new("读取文本")],cx
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(1) {
+                return;
+            }
+            let _ = this.update(cx, |s, cx| {
+                if s.page != Page::Resources
+                    || s.studio.tools.show
+                    || s.studio.runtime.busy(Service::Files)
+                    || s.project_folder().ok().as_ref() != Some(&selected)
+                {
+                    s.notice = "目录或页面已变化，请重新选择。".into();
+                    cx.notify();
+                    return;
+                }
+                s.studio.files.searching = None;
+                s.studio.files.preview = None;
+                s.studio.files.results.clear();
+                s.run_task(Request::Folder(selected.0, Some(selected.1)), cx);
+            });
+        })
+        .detach();
+    }
     pub fn pick_folder(&mut self, legacy: bool, cx: &mut Context<Self>) {
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -987,15 +1056,15 @@ impl Workspace {
                         && !s.studio.tools.show
                         && !s.studio.runtime.busy(Service::Files) =>
                 {
-                    s.studio.mac.searching = None;
-                    s.studio.mac.preview = None;
-                    s.studio.mac.results.clear();
+                    s.studio.files.searching = None;
+                    s.studio.files.preview = None;
+                    s.studio.files.results.clear();
                     let path = paths.remove(0);
                     s.run_task(
                         if legacy {
                             Request::LegacyFolder(path)
                         } else {
-                            Request::Folder(path)
+                            Request::Folder(path, None)
                         },
                         cx,
                     )
@@ -1010,34 +1079,32 @@ impl Workspace {
         .detach()
     }
 
-    #[cfg(target_os = "macos")]
     pub fn release_folder(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.studio.mac.searching = None;
+        self.studio.files.searching = None;
         self.studio.runtime.library = None;
         self.studio.runtime.file_status.clear();
-        self.studio.mac.results.clear();
-        self.studio.mac.preview = None;
+        self.studio.files.results.clear();
+        self.studio.files.preview = None;
         self.studio
-            .mac
+            .files
             .query
             .update(cx, |v, cx| v.set_value("", w, cx));
         cx.notify()
     }
 
-    #[cfg(target_os = "macos")]
     fn search_files(&mut self, cx: &mut Context<Self>) {
-        self.studio.mac.searching = None;
-        self.studio.mac.preview = None;
-        self.studio.mac.file_limit = COUNT;
-        self.studio.mac.results.clear();
+        self.studio.files.searching = None;
+        self.studio.files.preview = None;
+        self.studio.files.file_limit = COUNT;
+        self.studio.files.results.clear();
         let Some(lib) = self.studio.runtime.library.clone() else {
             return;
         };
-        let q = self.studio.mac.query.read(cx).value().trim().to_string();
+        let q = self.studio.files.query.read(cx).value().trim().to_string();
         if q.is_empty() {
-            self.studio.mac.results = (0..lib.len()).collect();
+            self.studio.files.results = (0..lib.len()).collect();
         } else {
-            self.studio.mac.searching = Some(cx.spawn(async move |this, cx| {
+            self.studio.files.searching = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(180))
                     .await;
@@ -1053,8 +1120,8 @@ impl Workspace {
                         .as_ref()
                         .is_some_and(|active| Arc::ptr_eq(active, &lib))
                     {
-                        s.studio.mac.results = found;
-                        s.studio.mac.searching = None;
+                        s.studio.files.results = found;
+                        s.studio.files.searching = None;
                         cx.notify()
                     }
                 });

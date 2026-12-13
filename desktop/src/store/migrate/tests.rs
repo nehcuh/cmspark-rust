@@ -815,3 +815,127 @@ fn groups_keep_incarnations_and_local_edits_and_share_the_chat_transaction() {
     f.confirm(repeated, false).unwrap();
     assert!(f.db.host_list(&json!({})).unwrap()["threads"][0]["project_id"].is_null());
 }
+
+#[test]
+fn original_speech_and_corrections_keep_their_labels_media_and_minutes_separate() {
+    let f = Fixture::new();
+    let path = f.source.join(MEETING).join("original-transcript.json");
+    write(
+        &path,
+        json!([{"text":"周四发布","source":"stt","speaker":"甲","t0":0.125,"t1":0.5},
+        {"text":"password=private raw fixture","speaker":"sensitive"}]),
+    );
+    let before = fs::read(&path).unwrap();
+    let preview = f.plan().unwrap();
+    assert_eq!(
+        (
+            preview.counts.transcripts,
+            preview.counts.originals,
+            preview.counts.masked
+        ),
+        (2, 1, 2)
+    );
+    f.confirm(preview, false).unwrap();
+    let jobs = f.db.jobs(true, 10).unwrap();
+    assert_eq!(jobs.len(), 4);
+    let (notes, edit, raw, recording) = (&jobs[0], &jobs[1], &jobs[2], &jobs[3]);
+    assert_eq!(notes.parent, Some(edit.id));
+    assert_eq!(raw.parent, Some(recording.id));
+    assert_eq!(edit.parent, Some(recording.id));
+    assert!(raw.detail.contains("识别原稿"));
+    let previous: u64 =
+        f.db.db
+            .query_row(
+                "SELECT previous FROM speaker_reviews WHERE job=?",
+                [edit.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert_eq!(previous, raw.id);
+    let dir = f.db.meeting_dir().unwrap();
+    let body = fs::read_to_string(raw.existing(&dir).unwrap()).unwrap();
+    assert!(body.contains("[00:00:00.125–00:00:00.500] 甲：周四发布"));
+    assert!(!body.contains("private raw fixture"));
+    assert!(
+        fs::read_to_string(edit.existing(&dir).unwrap())
+            .unwrap()
+            .contains("本周五发布")
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(f.plan().unwrap().counts.meetings, 0);
+    #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+    {
+        let worker = f.db.archive_handle().unwrap();
+        let restored = worker.load(raw.id, &f.stop).unwrap();
+        assert_eq!(restored.related.len(), 3);
+        assert_eq!(restored.rows[0].speaker, "甲");
+        assert_eq!(restored.audio, Some(recording.id));
+        let track = worker.replay(&restored, 0, &f.stop).unwrap();
+        assert_eq!(track.frames, 6000);
+    }
+}
+
+#[test]
+fn older_import_can_add_only_the_missing_original_and_never_overwrite_a_local_copy() {
+    let f = Fixture::new();
+    f.confirm(f.plan().unwrap(), false).unwrap();
+    let previous = f.db.jobs(true, 10).unwrap();
+    let dir = f.db.meeting_dir().unwrap();
+    let current = previous[1].existing(&dir).unwrap();
+    let untouched = fs::read(&current).unwrap();
+    let path = f.source.join(MEETING).join("original-transcript.json");
+    write(&path, json!([{"text":"旧原稿","source":"stt"}]));
+    let preview = f.plan().unwrap();
+    assert_eq!(
+        (
+            preview.counts.meetings,
+            preview.counts.transcripts,
+            preview.counts.originals,
+            preview.counts.recordings,
+            preview.counts.minutes
+        ),
+        (1, 1, 1, 0, 0)
+    );
+    f.confirm(preview, false).unwrap();
+    let jobs = f.db.jobs(true, 10).unwrap();
+    assert_eq!(jobs.len(), 4);
+    assert_eq!(jobs[0].parent, Some(previous[2].id));
+    let family:i64=f.db.db.query_row("SELECT count(*) FROM archive_assets WHERE origin=(SELECT origin FROM archive_assets WHERE job=?)",[jobs[0].id],|r|r.get(0)).unwrap();
+    assert_eq!(family, 4);
+    assert_eq!(fs::read(current).unwrap(), untouched);
+    assert_eq!(f.plan().unwrap().counts.meetings, 0);
+    write(&path, json!([{"text":"试图覆盖已导入原稿","source":"stt"}]));
+    let conflict = f.plan().unwrap();
+    assert_eq!(
+        (conflict.counts.conflicts, conflict.counts.meetings),
+        (1, 0)
+    );
+    assert!(
+        fs::read_to_string(jobs[0].existing(&dir).unwrap())
+            .unwrap()
+            .contains("旧原稿")
+    );
+}
+
+#[test]
+fn identical_raw_copy_is_not_duplicated_and_newly_changed_or_malformed_raw_text_is_rejected() {
+    let f = Fixture::new();
+    let dir = f.source.join(MEETING);
+    let raw = dir.join("original-transcript.json");
+    fs::copy(dir.join("transcript.json"), &raw).unwrap();
+    let preview = f.plan().unwrap();
+    assert_eq!(
+        (preview.counts.transcripts, preview.counts.originals),
+        (1, 0)
+    );
+    write(&raw, json!([{"text":"changed"}]));
+    assert!(f.confirm(preview, false).is_err());
+    f.empty();
+    write(&raw, json!([{"text":"invalid","t0":1,"t1":0}]));
+    assert!(f.plan().is_err());
+    f.empty();
+    fs::remove_file(&raw).unwrap();
+    fs::hard_link(dir.join("transcript.json"), raw).unwrap();
+    assert!(f.plan().is_err());
+    f.empty();
+}

@@ -50,7 +50,7 @@ const base = "chrome-extension://" + extensionId + "/"
 const pageEvents = []
 const phrase = "测试🌱"
 const fixture = '<!doctype html><meta charset=utf-8><title>Isolated fixture</title>' +
-  '<main><h1>Local fixture</h1><input aria-label="Search"><button draggable=true>Apply</button>' +
+  '<main><h1>Local fixture</h1><section hidden>HIDDEN_SECTION</section><aside style="opacity:0">suppressed</aside><input aria-label="Search"><button>Another</button><button draggable=true>Apply</button>' +
   '<input aria-label="Author"><input aria-label="City"><details><summary>Bucket</summary></details><a href="/next">More</a>' +
   '<select aria-label="View"><option>Basic</option><option value="HIDDEN_OPTION">Details</option></select>' +
   '<input type=password value=HIDDEN_SECRET><p hidden>HIDDEN_TEXT</p>' +
@@ -60,9 +60,9 @@ const fixture = '<!doctype html><meta charset=utf-8><title>Isolated fixture</tit
   'city.oninput=()=>fetch(author.value==="名字甲"&&city.value==="城市乙"?"/filled":"/unexpected");' +
   'const bucket=document.querySelector("summary");bucket.ondragover=e=>e.preventDefault();bucket.ondrop=e=>{e.preventDefault();fetch("/dropped")};' +
   'field.oninput=()=>fetch(field.value==="测试🌱"?"/typed":"/unexpected");' +
-  'document.querySelector("button").onclick=()=>fetch(field.value==="测试🌱"?"/clicked":"/unexpected");' +
-  'document.querySelector("button").onmouseover=e=>{if(!e.isTrusted)fetch("/over")};' +
-  'document.querySelector("button").ondblclick=()=>fetch("/double");' +
+  'document.querySelector("button[draggable]").onclick=()=>fetch(field.value==="测试🌱"?"/clicked":"/unexpected");' +
+  'document.querySelector("button[draggable]").onmouseover=e=>{if(!e.isTrusted)fetch("/over")};' +
+  'document.querySelector("button[draggable]").ondblclick=()=>fetch("/double");' +
   'document.querySelector("select").onchange=e=>fetch(e.target.value==="HIDDEN_OPTION"?"/choice":"/unexpected");' +
   'addEventListener("keydown", e=>{if(e.key==="PageDown")fetch("/paged")});' +
   'addEventListener("scroll",()=>{if(scrollY>0)fetch("/scrolled")},{once:true})</script>'
@@ -72,7 +72,7 @@ let flow = "deny"
 const issued = []
 // Keep an explicit decision for every legacy BrowserBridge operation. Newly
 // added names must be reviewed before the integration fixture accepts them.
-const allowed = ["list_tabs","create_tab","close_tab","get_page_text","get_interactive_snapshot",
+const allowed = ["list_tabs","create_tab","close_tab","get_page_text","get_visible_page_structure","get_interactive_snapshot",
   "get_element_info","click","type","scroll","scroll_to","press_key","wait_for","hover","dblclick","select_option","navigate","fill_form","drag_and_drop"]
 const desktopReads = ["search_threads","thread_recall","use_skill","search_knowledge","browser_sources",
   "spawn_worker","propose_expert_team","spawn_expert_team","list_workers","wait_workers","get_worker_status","worker_cancel","worker_release","collect_handback","board_read","cooperation_plan","cooperation_review","cooperation_status","ask_user","list_tab_locks","board_complete"]
@@ -110,10 +110,24 @@ function decide(request) {
   }
   const locate = label => {
     assert.equal(data.complete, true)
-    assert.equal(data.rows.length, 7)
+    assert.equal(data.rows.length, 8)
     const row = data.rows.find(r => r.label === label)
     assert(row && !row.ambiguous)
     return { snapshot_id: data.snapshot_id, element_id: row.id }
+  }
+  if (flow === "structure") {
+    switch (round++) {
+      case 0: return [tool("list_tabs")]
+      case 1: tabId = data[0].id; return [tool("get_visible_page_structure"),
+        tool("wait_for", { selector:"article", state:"hidden", timeout:900 }),
+        tool("wait_for", { network_idle:true, timeout:500, settle_ms:0 })]
+      case 2:
+        assert.deepEqual(results[1].data, { tags:["main","h1","p"], scope:"viewport", truncated:false, complete_for_page:false })
+        assert.deepEqual(results[2].data, { present:false, tag:"article", visibility_verified:false })
+        assert.deepEqual(results[3].data, { waited:true, load_verified:false })
+        return []
+      default: throw Error("Unexpected model call")
+    }
   }
   if(flow==="form") {
     switch(round++) {
@@ -167,7 +181,7 @@ function decide(request) {
       assert(data.width > 0 && data.height > 0)
       assert(!("text" in data))
       return [tool("get_interactive_snapshot")]
-    case 6: return [tool("click", locate("Apply")), tool("scroll_to", { deltaY: 420 }), tool("press_key", { key: "PageDown" })]
+    case 6: return [tool("click", locate("Apply")), tool("scroll_to", { amount: 420 }), tool("press_key", { key: "PageDown" })]
     case 7:
       assert.equal(results.at(-3).data.clicked, true)
       assert.equal(results.at(-2).data.deltaRequested, 420)
@@ -339,6 +353,14 @@ try {
   assert.equal(round, 1)
   assert.deepEqual(pageEvents, [])
   console.log("PASS stop cancels the entire task without another model request")
+  await sleep(850)
+  flow = "structure"
+  await start()
+  for (const name of ["list_tabs","get_visible_page_structure","wait_for","wait_for"]) await confirm(name)
+  await received("chat.done")
+  assert.equal(round,3)
+  assert.deepEqual(pageEvents, [])
+  console.log("PASS isolated visible structure only, absent tag and zero settle loading probe")
   await sleep(850)
   flow = "options"
   await start()

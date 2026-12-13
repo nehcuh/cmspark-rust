@@ -454,20 +454,25 @@ fn web_advice_does_not_click_or_persist_page_content() {
                 && !j.detail.contains("SUPPRESSED"))
     );
 }
-#[cfg(target_os = "macos")]
 #[test]
 fn selected_folder_is_memory_only_and_never_takes_browser_ownership() {
     let mut f = Fixture::new();
-    let sample = tempfile::Builder::new()
-        .prefix("library-fixture-")
-        .tempdir()
-        .unwrap();
+    let sample = crate::execution::fixture_project();
     let dir = sample.path().canonicalize().unwrap().join("public");
     fs::create_dir(&dir).unwrap();
     let note = dir.join("notes.md");
     fs::write(&note, "讨论标题 唯一字样").unwrap();
     f.runtime.web_status = "网页保持原样".into();
-    f.start(Request::Folder(dir));
+    let id = crate::execution::patch::workspace_id(&dir).unwrap();
+    fs::rename(&dir, sample.path().join("prior")).unwrap();
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("other.md"), "unapproved").unwrap();
+    f.start(Request::Folder(dir.clone(), Some(id)));
+    assert!(!f.finish().saved());
+    assert!(f.runtime.library.is_none());
+    fs::remove_dir_all(&dir).unwrap();
+    fs::rename(sample.path().join("prior"), &dir).unwrap();
+    f.start(Request::Folder(dir, Some(id)));
     let job = f.finish();
     assert!(job.saved(), "{}", job.detail);
     assert_eq!(f.runtime.web_status, "网页保持原样");

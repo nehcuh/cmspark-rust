@@ -96,7 +96,6 @@ fn stamp(file: &File, name: Option<&CStr>) -> io::Result<Stamp> {
 // A .app TLD in knowledge/sites is ambiguous on macOS. Do not traverse
 // the directory if a bundle marker (including a link) exists or if its
 // absence cannot be established using the original directory descriptor.
-#[cfg(target_os = "macos")]
 pub(super) fn excludes_bundle(file: &File) -> bool {
     [
         c"Contents",

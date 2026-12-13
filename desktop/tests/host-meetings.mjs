@@ -34,6 +34,8 @@ const req = createRequire(new URL("../../../companion/package.json", import.meta
 const { WebSocket } = req("ws")
 const load = file => req("tsx/cjs/api").require(fileURLToPath(new URL("../../../" + file, import.meta.url)), fileURLToPath(import.meta.url))
 const { WSClient } = load("chrome-extension/src/background/ws-client.ts")
+const { createLocalSttAdapter } = load("chrome-extension/src/sidepanel/voice/local-stt-adapter.ts")
+const { encodeMonoFloatToWav16k } = load("chrome-extension/src/sidepanel/voice/pcm-encode.ts")
 const { readDesktopMeeting } = load("chrome-extension/src/sidepanel/voice/desktop-meeting-share.ts")
 const { createPanelMeetingCapture } = load("chrome-extension/src/sidepanel/voice/meeting-panel-continuous.ts")
 const { fileToWavSegments,transcribeWavViaStt } = load("chrome-extension/src/sidepanel/voice/meeting-audio-import.ts")
@@ -106,6 +108,10 @@ const server = createServer(async (req,res) => {
     }
     const data = JSON.parse(content)
     calls.push(data)
+    if (typeof data.dictation === "string") {
+      assert.deepEqual(Object.keys(data),["dictation"])
+      return send({text:data.dictation+"。"})
+    }
     if (data.target) {
       assert.deepEqual(Object.keys(data).sort(), ["target","text"])
       if (data.text === "cancel this") {
@@ -217,10 +223,10 @@ try {
   }
   assert.equal((await rpc("meeting.create")).code, "need_privacy_ack")
   assert.equal(client.send({ type: "meeting.start", queue_contract: 1, id: "spoof" }), false)
-  async function capture(meetingId, modelId = "medium", saveRecording = false) {
+  async function capture(meetingId, modelId = "medium", saveRecording = false, speaker = "Fixture") {
     let state = {}
     const actor = createPanelMeetingCapture({
-      meetingId, modelId, env, saveRecording, speaker: "Fixture",
+      meetingId, modelId, env, saveRecording, speaker: speaker||undefined,
       onStarted() {}, onStart() { state.started = true }, onStopped() {},
       onStatus(status) { state.status = status }, onEnd(status) { state.end = status }, onError(code) { state.error = code },
     })
@@ -243,6 +249,166 @@ try {
     assert.equal(created.type, "meeting.created")
     return { meeting: created.meeting.id, model: ready.localModelId }
   }
+  const files = () => readdirSync(dir, { recursive: true }).filter(name => name.includes("Meetings"+sep) && !name.endsWith(".webm"))
+  const persist=createMeetingPersistence({
+    send(m,done){done({ok:client.send(m)})},
+    subscribe(f){listeners.add(f);return ()=>listeners.delete(f)},
+  })
+  async function testFileImport() {
+    const prevCalls=calls.length,before=opened
+    await wait("new desktop file approval",async ()=>(await command("meeting-status")).available)
+    assert.equal((await rpc("meeting.asr.get")).state.desktop_file_nonce,null)
+    assert.equal((await command("approve-meeting-file")).granted,true)
+    const fileReady=await take(queue,"file model",m=>m.type==="voice.model.state" && m.models[m.localModelId].status==="ready")
+    const target=(await rpc("meeting.asr.get")).state
+    const fileOwner=(await persist.create({title:"Synthetic voice import"})).id
+    const fileRead=()=>persist.request(fileOwner,"meeting.get","meeting.get_result")
+    assert(target.desktop_file && target.ready && target.model===fileReady.localModelId)
+    assert.equal((await fileRead()).desktop_file_nonce,target.desktop_file_nonce)
+    assert.equal((await command("approve-meeting-grouping")).allowed,true)
+    const combined=new Float32Array(45*16000+samples.length)
+    combined.set(samples,45*16000)
+    const fileData=await fileToWavSegments(new Blob([combined]),{
+      encodeOnDemand:true,
+      audioContextFactory:()=>({
+        decodeAudioData:async()=>({sampleRate:16000,numberOfChannels:1,length:combined.length,duration:combined.length/16000,getChannelData:()=>combined}),
+        async close(){},
+      }),
+    })
+    assert(fileData.ok && fileData.segments.length===2)
+    const fileSid=i=>"mtg-imp-native-"+fileOwner+"-"+i+"-"+target.desktop_file_nonce
+    assert.equal(client.send({type:"voice.stt.start",v:1,sessionId:fileSid(0)+"x"}),false)
+    const fileCount=files().length
+    let sendCount=0
+    for (const segment of fileData.segments) {
+      const result=await transcribeWavViaStt({
+        wav:segment.wav,sessionId:fileSid(segment.index),modelId:target.model,lang:"system",
+        desktop:{totalFrames:combined.length,endFrame:Math.round(segment.t1Sec*16000)},
+        send(m){assert(client.send(m));if(m.type==="voice.stt.chunk")sendCount++},
+        onMessage(f){listeners.add(f);return ()=>listeners.delete(f)},
+      })
+      assert.equal(result.ok,true,result.code)
+      if(segment.index===0){
+        assert.equal(result.text,"")
+        assert.equal(files().length,fileCount)
+        assert.equal(sendCount,6)
+        assert.equal(client.send({type:"voice.stt.end",v:1,sessionId:fileSid(0),totalSeq:6}),true)
+        assert.equal((await take(queue,"old file block",m=>m.type==="voice.stt.error"&&m.sessionId===fileSid(0))).code,"stale_capture")
+      }else assert(result.text.length>0)
+    }
+    const imported=await fileRead()
+    assert(imported.ended_at && !imported.privacy.audio_retained)
+    assert.deepEqual(imported.transcript,imported.original_transcript)
+    assert.equal(imported.transcript.length,1)
+    assert.equal(imported.transcript[0].t0,45)
+    assert.equal(imported.transcript[0].t1,combined.length/16000)
+    assert.equal(imported.desktop_acoustic.usable,1)
+    assert.equal((await rpc("meeting.auto_diarize",{meeting_id:fileOwner,mode:"audio_cluster",privacy_ack_v1:true,preserve_manual:true,k:2,
+      desktop_acoustic_token:imported.desktop_acoustic.token})).code,"acoustic_insufficient")
+    assert.equal(files().length,fileCount+1)
+    assert(!files().some(n=>n.endsWith(".wav")))
+    assert.equal(calls.length,prevCalls)
+    assert.equal(opened,before)
+    await command("revoke-meeting")
+    await wait("revoke native preview",()=>queue.some(m=>m.type==="voice.model.state"&&m.models[m.localModelId].status==="absent"))
+    assert.equal((await rpc("meeting.asr.get")).state.desktop_file_nonce,null)
+    assert.equal(client.send({type:"voice.stt.start",v:1,sessionId:fileSid(0)}),false)
+    console.log("PASS explicit file-only grant, real TS WAV splitting and Whisper, stale sequence rejection, no saved audio")
+  }
+  async function testVoiceInput() {
+    const send = data => assert(client.send({v:1,...data}),data.type)
+    const state = test => take(queue,"voice state",m=>m.type==="voice.model.state" && test(m.desktopVoice))
+    const noAuth = {type:"voice.dictation.hold_state",v:1,sessionId:"v-unapproved-voice",active:true}
+    assert.equal(client.send(noAuth),false)
+    send({type:"voice.model.get_state"})
+    const initial = await state(d=>!d.dictation)
+    assert.deepEqual(initial.desktopVoice.registered,[])
+    await command("register-weight")
+    const enrolled = await state(d=>d.registered.includes("medium"))
+    assert.equal(enrolled.desktopVoice.active,"medium")
+    assert(!JSON.stringify(enrolled).includes("ggml-medium"))
+    const change = {type:"voice.model.set_active",modelId:"medium",source:"settings",user_gesture:true}
+    send({...change,expected_active:"small"})
+    await take(queue,"stale switch refused",m=>m.type==="voice.model.error")
+    send({...change,expected_active:"medium"})
+    await state(d=>d.active==="medium")
+    assert.equal(client.send(noAuth),false)
+    assert.equal((await command("approve-dictation")).granted,true)
+    const granted=await state(d=>d.dictation)
+    assert(!("desktop_voice_nonce" in granted))
+    assert.equal(granted.models.medium.status,"ready")
+    assert.equal(granted.desktopVoice.refine,false)
+    const sessionId=granted.desktopVoice.session
+    assert.equal(client.send(noAuth),false)
+    assert.notEqual((await rpc("meeting.create")).type,"meeting.created")
+    await command("approve-assistant")
+    await state(d=>d.refine && d.session===sessionId)
+    console.log("PASS real verified enrollment, stale selection rejected, single-purpose consent, no path or token in panel")
+    const press=async active=>{
+      send({type:"voice.dictation.hold_state",active,chord:"Alt+Space",sessionId})
+      await take(queue,"press acknowledgement",m=>m.type==="voice.dictation.hold_state_ack" && m.active===active)
+    }
+    const classic=process.env.CMSPARK_TEST_DICTATION==="classic"
+    if(!classic)await press(true)
+    const transcript=[]
+    let ready=false, ended=false, pushed
+    const adapter=createLocalSttAdapter({
+      onStart(){ready=true},onEnd(){ended=true},onError(code){failure=Error("dictation "+code)},
+      onResult(result){if(result.finalChunk)transcript.push(result.finalChunk)},
+    },{
+      modelId:"medium",send,onMessage(fn){listeners.add(fn);return ()=>listeners.delete(fn)},
+      startCapture:async()=>({
+        abort(){}, async stop(){return encodeMonoFloatToWav16k(samples,16000)}
+      }),
+      startPcmStreamCapture:async opts=>{
+        pushed=opts.onPcmChunk
+        return {backend:"audioworklet",abort(){},async stop(){}}
+      },
+    })
+    try{
+      adapter.start({sessionId,modelId:"medium",mode:classic?"classic":"continuous",streamPartial:!classic,segmentMs:30000,hardCapMs:45000})
+      await wait("capture opened",()=>ready)
+      if(!classic){
+        const pcm=encodeMonoFloatToWav16k(samples,16000).slice(44)
+        for(let i=0;i<pcm.length;i+=4096) pushed(pcm.subarray(i,i+4096))
+        await press(false)
+      }
+      adapter.stop()
+      await wait("dictated result",()=>ended)
+    }finally{adapter.destroy()}
+    if(failure) throw failure
+    const text=transcript.join("").trim()
+    assert(text.length>0)
+    await state(d=>d.session===sessionId && !d.dictation)
+    const refine={type:"voice.refine.request",sessionId,refineGen:1,text}
+    send({...refine,text:"substituted text"})
+    await take(queue,"refuse unrelated text",m=>m.type==="voice.refine.error")
+    assert.equal(calls.length,0)
+    send(refine)
+    const corrected=await take(queue,"verified refine",m=>m.type==="voice.refine.result")
+    assert.equal(corrected.sessionId,sessionId)
+    assert.equal(corrected.text,text+"。")
+    send(refine)
+    await take(queue,"refuse replay",m=>m.type==="voice.refine.error")
+    assert.deepEqual(calls,[{dictation:text}])
+    // Discard old selection snapshots. Only the post-revocation state can
+    // attest that the SW has already removed its socket-bound nonce.
+    while(queue.some(m=>m.type==="voice.model.state")) queue.splice(queue.findIndex(m=>m.type==="voice.model.state"),1)
+    await command("revoke-meeting")
+    await state(d=>!d.session && !d.dictation)
+    assert.equal(client.send(refine),false)
+    assert.equal(files().length,0)
+    assert.equal(opened,0)
+    console.log("PASS "+(classic?"classic WAV":"press/release PCM")+", TS adapter to real Whisper, single bound local refinement, revoke, no archive")
+  }
+  if(["1","classic"].includes(process.env.CMSPARK_TEST_DICTATION)){
+    await testVoiceInput()
+  }else if(process.env.CMSPARK_TEST_FILES==="only"){
+    assert.equal(files().length,0)
+    await testFileImport()
+    assert.equal(files().length,1)
+    assert.equal(opened,0)
+  }else{
   const { meeting, model } = await approve()
   const inMeeting=(type,fields={})=>rpc("meeting."+type,{meeting_id:meeting,...fields})
   const initialMeeting = (await inMeeting("get")).meeting
@@ -337,7 +503,6 @@ try {
     console.log("PASS continuous microphone input during decoding,", received, "samples")
   }
   await wait("durable segment", () => state.status.saved_text_segments >= 1)
-  const files = () => readdirSync(dir, { recursive: true }).filter(name => name.includes("Meetings"+sep) && !name.endsWith(".webm"))
   assert.equal(files().length, 1)
   assert(files()[0].endsWith(".txt"))
   const original = join(dir,files()[0])
@@ -362,10 +527,6 @@ try {
   assert.equal((await rpc("meeting.end", { meeting_id: meeting })).type, "meeting.ended")
   assert.equal(closed, 1)
   console.log("PASS real TS credit flow, committed Whisper text and final partial block")
-  const persist=createMeetingPersistence({
-    send(m,done){done({ok:client.send(m)})},
-    subscribe(f){listeners.add(f);return ()=>listeners.delete(f)},
-  })
   const row=(await inMeeting("translation.list")).segments[0]
   const lang={language:"English"}
   const {token}=await inMeeting("translation.prepare",lang)
@@ -551,60 +712,7 @@ try {
   assert.equal((await editText("bulk_speaker",{speaker:"late"})).type,"meeting.error")
   assert.equal(files().length,completed+5)
   console.log("PASS text-only desktop grant, real TS import, idempotent segment, labels and cut, no model or audio")
-  await wait("new desktop file approval",async ()=>(await command("meeting-status")).available)
-  assert.equal((await rpc("meeting.asr.get")).state.desktop_file_nonce,null)
-  assert.equal((await command("approve-meeting-file")).granted,true)
-  const fileReady=await take(queue,"file model",m=>m.type==="voice.model.state" && m.models[m.localModelId].status==="ready")
-  const target=(await rpc("meeting.asr.get")).state
-  const fileOwner=(await persist.create({title:"Synthetic voice import"})).id
-  const fileRead=()=>persist.request(fileOwner,"meeting.get","meeting.get_result")
-  assert(target.desktop_file && target.ready && target.model===fileReady.localModelId)
-  assert.equal((await fileRead()).desktop_file_nonce,target.desktop_file_nonce)
-  const combined=new Float32Array(45*16000+samples.length)
-  combined.set(samples,45*16000)
-  const fileData=await fileToWavSegments(new Blob([combined]),{
-    encodeOnDemand:true,
-    audioContextFactory:()=>({
-      decodeAudioData:async()=>({sampleRate:16000,numberOfChannels:1,length:combined.length,duration:combined.length/16000,getChannelData:()=>combined}),
-      async close(){},
-    }),
-  })
-  assert(fileData.ok && fileData.segments.length===2)
-  const fileSid=i=>"mtg-imp-native-"+fileOwner+"-"+i+"-"+target.desktop_file_nonce
-  assert.equal(client.send({type:"voice.stt.start",v:1,sessionId:fileSid(0)+"x"}),false)
-  const fileCount=files().length
-  let sendCount=0
-  for (const segment of fileData.segments) {
-    const result=await transcribeWavViaStt({
-      wav:segment.wav,sessionId:fileSid(segment.index),modelId:target.model,lang:"system",
-      desktop:{totalFrames:combined.length,endFrame:Math.round(segment.t1Sec*16000)},
-      send(m){assert(client.send(m));if(m.type==="voice.stt.chunk")sendCount++},
-      onMessage(f){listeners.add(f);return ()=>listeners.delete(f)},
-    })
-    assert.equal(result.ok,true,result.code)
-    if(segment.index===0){
-      assert.equal(result.text,"")
-      assert.equal(files().length,fileCount)
-      assert.equal(sendCount,6)
-      assert.equal(client.send({type:"voice.stt.end",v:1,sessionId:fileSid(0),totalSeq:6}),true)
-      assert.equal((await take(queue,"old file block",m=>m.type==="voice.stt.error"&&m.sessionId===fileSid(0))).code,"stale_capture")
-    }else assert(result.text.length>0)
-  }
-  const imported=await fileRead()
-  assert(imported.ended_at && !imported.privacy.audio_retained)
-  assert.deepEqual(imported.transcript,imported.original_transcript)
-  assert.equal(imported.transcript.length,1)
-  assert.equal(imported.transcript[0].t0,45)
-  assert.equal(imported.transcript[0].t1,combined.length/16000)
-  assert.equal(files().length,fileCount+1)
-  assert(!files().some(n=>n.endsWith(".wav")))
-  assert.equal(calls.length,prevCalls)
-  assert.equal(opened,1)
-  await command("revoke-meeting")
-  await wait("revoke native preview",()=>queue.some(m=>m.type==="voice.model.state"&&m.models[m.localModelId].status==="absent"))
-  assert.equal((await rpc("meeting.asr.get")).state.desktop_file_nonce,null)
-  assert.equal(client.send({type:"voice.stt.start",v:1,sessionId:fileSid(0)}),false)
-  console.log("PASS explicit file-only grant, real TS WAV splitting and Whisper, stale sequence rejection, no saved audio")
+  if(process.env.CMSPARK_TEST_FILES!=="separate") await testFileImport()
   const voice=await approve()
   const denied=await capture(voice.meeting,voice.model,true)
   assert.equal(denied.state.error,"recording_not_approved")
@@ -638,12 +746,47 @@ try {
   assert.equal((await playback()).status,404)
   completed=files().length
   console.log("PASS microphone recording requires independent approval and returns exact retained PCM through the TS recording reader")
+  const analyze=process.env.CMSPARK_GROUP_SMOKE==="1"
+  if(analyze){
+    // Non-alternating groups from the synthetic spoken fixture only.
+    const task=await approve()
+    const groupFields={mode:"audio_cluster",preserve_manual:true,privacy_ack_v1:true,k:2}
+    const group=(fields={})=>rpc("meeting.auto_diarize",{meeting_id:task.meeting,...groupFields,...fields})
+    assert.equal((await group()).code,"acoustic_not_approved")
+    assert.equal((await command("approve-meeting-grouping")).allowed,true)
+    const session=await capture(task.meeting,task.model,false,null)
+    assert(session.state.started)
+    const source=new Float32Array(128000*4)
+    for(let i=0;i<4;i++)for(let f=0;f<128000;f++)source[i*128000+f]=samples[Math.floor(f*(i<2?1:1.35))]||0
+    for(let at=0;at<source.length;at+=640) {
+      processor.onaudioprocess({currentFrame:at,inputBuffer:{getChannelData:()=>source.subarray(at,at+640)}})
+      await wait("speech window credit",()=>session.state.status.server_received_end>=at+640)
+    }
+    await session.actor.stop()
+    assert.equal((await wait("grouping stopped",()=>session.state.end)).completion.outcome,"complete")
+    const read=()=>persist.request(task.meeting,"meeting.get","meeting.get_result")
+    const prior=await read()
+    assert.equal(prior.desktop_acoustic.usable,4)
+    assert.equal((await group({desktop_acoustic_token:"wrong"})).type,"meeting.error")
+    const args={...groupFields,desktop_acoustic_token:prior.desktop_acoustic.token}
+    const grouped=await persist.request(task.meeting,"meeting.auto_diarize","meeting.diarized",args)
+    assert(grouped.diarize.experimental && grouped.diarize.k===2)
+    const values=grouped.transcript.map(row=>row.speaker)
+    assert.deepEqual(values,["发言人1","发言人1","发言人2","发言人2"])
+    assert.deepEqual(grouped.original_transcript,prior.original_transcript)
+    assert(!(await read()).desktop_acoustic)
+    assert.equal((await group(args)).type,"meeting.error")
+    assert.equal(calls.length,prevCalls)
+    await command("revoke-meeting")
+    completed=files().length
+    console.log("PASS scoped per-turn acoustic features, real synthetic speech grouping and replay rejection")
+  }
   const other = await approve()
   const active = await capture(other.meeting, other.model)
   assert(active.state.started)
   await command("revoke-meeting")
   assert.equal((await wait("revoked", () => active.state.end)).completion.outcome, "cancelled")
-  assert.equal(closed, 3)
+  assert.equal(closed, analyze?4:3)
   assert.equal((await rpc("meeting.list")).meetings.length, 0)
   assert.equal(readFileSync(original, "utf8"), first)
   console.log("PASS desktop revocation stopped tracks, hid previous sessions and preserved the committed local transcript")
@@ -658,9 +801,10 @@ try {
   const end = await wait("quit drain", () => exit.state.end)
   assert.equal(end.completion.outcome, "complete")
   assert.equal(end.committed_end, 737)
-  assert.equal(closed, 4)
+  assert.equal(closed, analyze?5:4)
   assert.equal(files().length,completed)
   console.log("PASS desktop close requested a normal seal and drained the final 97 silent frames")
+  }
 } finally {
   server.closeAllConnections()
   server.close()

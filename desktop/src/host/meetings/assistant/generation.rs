@@ -2,7 +2,12 @@
 use super::*;
 use crate::runtime::{json_body, verified_notes};
 
-fn generate(model: &Model, system: &str, request: Value, stop: Arc<AtomicBool>) -> Api<Value> {
+pub(super) fn generate(
+    model: &Model,
+    system: &str,
+    request: Value,
+    stop: Arc<AtomicBool>,
+) -> Api<Value> {
     clean(&request.to_string(), 240_000)?;
     let raw = model.complete(system, request, stop).map_err(|_| FAILED)?;
     clean(&raw, 128_000)?;

@@ -36,11 +36,20 @@ impl Store {
 }
 
 pub(crate) fn private_directory(dir: &Path) -> Result<()> {
+    make_private_directory(dir, true)
+}
+
+pub(crate) fn create_private_directory(dir: &Path) -> Result<()> {
+    make_private_directory(dir, false)
+}
+
+fn make_private_directory(dir: &Path, reuse: bool) -> Result<()> {
     let name = directory::wide(dir).map_err(|_| WRITE)?;
     // SAFETY: path and protected security attributes are borrowed only
     // during this call. An existing directory must pass the same ACL check.
     if !permissions::create(true, |security| unsafe {
-        CreateDirectoryW(name.as_ptr(), security) != 0 || GetLastError() == ERROR_ALREADY_EXISTS
+        CreateDirectoryW(name.as_ptr(), security) != 0
+            || (reuse && GetLastError() == ERROR_ALREADY_EXISTS)
     })? {
         return Err(WRITE.into());
     }

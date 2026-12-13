@@ -61,6 +61,15 @@ pub(crate) struct Dispatch {
     pub request: Request,
 }
 
+fn visible_report(body: &str) -> String {
+    let sanitized = host_search::redact(body).0;
+    if sanitized.trim().is_empty() {
+        "[REDACTED]".to_owned()
+    } else {
+        sanitized
+    }
+}
+
 fn new_board() -> Value {
     json!({"schema_version":1,"origin":null,"goal":null,"status":"open","facts":[],"intents":[],"hints":[],
       "updated_at":Utc::now().to_rfc3339(),"completed_at":null,"completed_by":null,"empty_goal_ok":false})
@@ -88,19 +97,28 @@ impl Store {
     // Unlike a normal lookup, a batch restore must resolve a child held
     // behind a trashed parent. This method never grants access to its body.
     pub(crate) fn batch_owner(&self, child: &str) -> Result<Option<String>> {
+        self.removal_owner(child, false)
+    }
+    // The hard-delete trigger removes every child. Only unreleased children
+    // are visible or follow their parent into and out of the trash.
+    pub(crate) fn removal_owner(&self, child: &str, hard: bool) -> Result<Option<String>> {
         self.db
             .query_row(
                 "SELECT p.public_id FROM native_workers w JOIN host_threads c ON c.thread=w.child
-            JOIN host_threads p ON p.thread=w.parent WHERE c.public_id=?",
-                [child],
+            JOIN host_threads p ON p.thread=w.parent WHERE c.public_id=? AND (? OR w.released IS NULL)",
+                params![child,hard],
                 |r| r.get(0),
             )
             .optional()
             .map_err(db_error)
     }
+    #[cfg(test)]
     pub(crate) fn child_ids(&self, parent: i64) -> Result<Vec<String>> {
-        let mut q=self.db.prepare("SELECT h.public_id FROM native_workers w JOIN host_threads h ON w.child=h.thread WHERE w.parent=? AND w.released IS NULL").map_err(db_error)?;
-        q.query_map([parent], |r| r.get(0))
+        self.removal_children(parent, false)
+    }
+    pub(crate) fn removal_children(&self, parent: i64, hard: bool) -> Result<Vec<String>> {
+        let mut q=self.db.prepare("SELECT h.public_id FROM native_workers w JOIN host_threads h ON w.child=h.thread WHERE w.parent=? AND (? OR w.released IS NULL)").map_err(db_error)?;
+        q.query_map(params![parent, hard], |r| r.get(0))
             .map_err(db_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(db_error)
@@ -332,7 +350,7 @@ impl Store {
     pub(crate) fn workers(&self, parent: Option<i64>) -> Result<Vec<Value>> {
         let mut q=self.db.prepare("SELECT w.child,c.public_id,p.public_id,t.title,w.label,w.run,w.paused,w.released,
             (SELECT CASE WHEN state='' AND blank THEN 'empty' ELSE state END FROM native_reports WHERE thread=w.child ORDER BY id DESC LIMIT 1) AS terminal,
-            (SELECT substr(body,1,160) FROM lines WHERE thread=w.child AND user=1 ORDER BY id LIMIT 1),
+            (SELECT body FROM lines WHERE thread=w.child AND user=1 ORDER BY id LIMIT 1),
             (SELECT pack FROM expert_use WHERE child=w.child)
             FROM native_workers w JOIN host_threads c ON c.thread=w.child JOIN host_threads p ON p.thread=w.parent
             JOIN threads t ON t.id=w.child JOIN threads owner ON owner.id=w.parent
@@ -341,13 +359,15 @@ impl Store {
         q.query_map([parent], |r|{
             let paused:bool=r.get(6)?;
             let terminal:Option<String>=r.get(8)?;
+            // Mask before clipping. A credential may straddle the preview boundary.
+            let brief = r.get::<_,Option<String>>(9)?.map(|body|visible_report(&body).chars().take(160).collect::<String>());
             let running=self.ticket_for(r.get(0)?).is_some();
             let state=if running{"running"}else if terminal.as_deref()==Some(""){"completed"}else{"interrupted"};
             Ok(json!({"id":r.get::<_,String>(1)?,"parent_thread_id":r.get::<_,String>(2)?,
                 "alias":r.get::<_,String>(3)?,"worker_role_label":r.get::<_,String>(4)?,
                 "orchestrator_run_id":r.get::<_,String>(5)?,"agent_role":"worker","paused":paused,
                 "status":if paused{"paused"}else{"idle"},"task_status":state,
-                "mission_pack_id":r.get::<_,Option<String>>(10)?,"single_shot":true,"llm_active":running,"occupied":running,"brief":r.get::<_,Option<String>>(9)?,
+                "mission_pack_id":r.get::<_,Option<String>>(10)?,"single_shot":true,"llm_active":running,"occupied":running,"brief":brief,
                 "tab_locks":[],"last_run_terminal":if running{Value::Null}else{json!(state)}}))
         }).map_err(db_error)?.collect::<rusqlite::Result<Vec<Value>>>().map_err(db_error)
     }
@@ -388,12 +408,7 @@ impl Store {
             .optional()
             .map_err(db_error)?
             .ok_or("NO_COMPLETED_REPORT")?;
-        let sanitized = host_search::redact(&body).0;
-        let redacted = if sanitized.trim().is_empty() {
-            "[REDACTED]".to_owned()
-        } else {
-            sanitized
-        };
+        let redacted = visible_report(&body);
         let begin = host_search::utf16_prefix(&redacted, offset);
         if begin.encode_utf16().count() != offset
             || begin.len() >= redacted.len()
@@ -448,6 +463,28 @@ mod tests {
         db.host_begin(row, "核对当前文稿", None, None).unwrap();
         row
     }
+    #[test]
+    fn worker_brief_redacts_before_clipping_at_the_preview_boundary() {
+        let mut db = Store::memory();
+        let owner = parent(&mut db, "owner");
+        let prefix = "测".repeat(151);
+        let secret = format!("sk-{}", "Q".repeat(32));
+        db.dispatch_worker(
+            owner,
+            "审阅",
+            "核对",
+            &format!("{prefix}{secret}"),
+            "核对",
+            None,
+        )
+        .unwrap();
+        let workers = db.workers(Some(owner)).unwrap();
+        let brief = workers[0]["brief"].as_str().unwrap();
+        assert!(brief.starts_with(&prefix));
+        assert!(!brief.contains("sk-") && !brief.contains('Q'));
+        assert!(brief.chars().count() <= 160);
+    }
+
     #[test]
     fn changed_expert_or_late_member_failure_rolls_back_all_goals_statistics_and_tickets() {
         let mut db = Store::memory();
@@ -546,7 +583,16 @@ mod tests {
         db.release_worker(a, &spawn.id).unwrap();
         assert!(db.workers(None).unwrap().is_empty());
         assert!(db.worker_report(a, &spawn.id, 0, 10).is_err());
-        assert_eq!(db.batch_owner(&spawn.id).unwrap().as_deref(), Some("owner"));
+        assert_eq!(db.batch_owner(&spawn.id).unwrap().as_deref(), None);
+        assert_eq!(
+            db.removal_owner(&spawn.id, true).unwrap().as_deref(),
+            Some("owner")
+        );
+        assert_eq!(
+            db.removal_children(a, true).unwrap(),
+            vec![spawn.id.clone()]
+        );
+        assert!(db.removal_children(a, false).unwrap().is_empty());
         db.host_remove("owner", "hard", false).unwrap();
         assert!(db.host_id(&spawn.id, true).is_err());
         assert!(db.host_row(child).is_err());
@@ -697,11 +743,10 @@ mod tests {
         let mut db = Store::memory();
         let a = parent(&mut db, "owner");
         db.add_hint(a, "先阅读原稿").unwrap();
-        assert_eq!(
-            db.board_proposal(a, &json!({"record_fact":true}), false)
-                .unwrap_err(),
-            "BOARD_NOT_OWNED"
-        );
+        let mut fact = json!({"record_fact":true,"question":"已对照原稿"});
+        fact["reviewed_board"] = db.board_proposal(a, &fact, false).unwrap();
+        db.confirm_fact(a, &fact).unwrap();
+        assert_eq!(db.board(a).unwrap()["facts"][0]["trust"], "user_confirmed");
         let p = db.start_worker(a, "甲", "核查", "检查引用").unwrap();
         let q = db.start_worker(a, "乙", "核查", "检查日期").unwrap();
         let mut args = json!({"empty_complete":true,"empty_complete_reason":"用户核验过"});
@@ -715,6 +760,62 @@ mod tests {
         assert_eq!(review["delegated_goals"], json!(["检查引用", "检查日期"]));
         args["reviewed_board"] = review;
         assert_eq!(db.complete_board(a, &args).unwrap()["status"], "completed");
+    }
+
+    #[test]
+    fn exhausted_attempts_can_only_be_stopped_explicitly_and_never_count_as_completed() {
+        let mut db = Store::memory();
+        let owner = parent(&mut db, "owner");
+        let plan=db.create_cooperation(owner,&json!({"tasks":[
+            {"id":"check","goal":"核对依据","criteria":[{"id":"cite","description":"确认引文"}]},
+            {"id":"next","goal":"整理结论","depends_on":["check"],"criteria":[{"id":"final","description":"结论"}]}]})).unwrap();
+        let base = json!({"plan_id":plan["plan_id"],"plan_task_id":"check"});
+        for attempt in 1..=3 {
+            let mut request = base.clone();
+            request["plan_task_attempt"] = json!(attempt);
+            let brief = db.plan_brief(owner, &request).unwrap();
+            request["approved_brief"] = json!(brief);
+            let worker = db
+                .dispatch_worker(owner, "核对", "质检", &brief, &brief, Some(&request))
+                .unwrap();
+            db.finish(worker.request.ticket, Ok(())).unwrap();
+        }
+        let early = db.board_revision(owner, &db.board(owner).unwrap());
+        assert!(db.abandon_board(owner, &early).is_err());
+        db.stop_thread(owner).unwrap();
+        db.add_hint(owner, "不再重试").unwrap();
+        assert!(db.abandon_board(owner, &early).is_err());
+        let current = db.board_revision(owner, &db.board(owner).unwrap());
+        assert!(
+            db.board_proposal(
+                owner,
+                &json!({"empty_complete":true,"empty_complete_reason":"用完次数"}),
+                true
+            )
+            .is_err()
+        );
+        let after = db.abandon_board(owner, &current).unwrap();
+        assert_eq!(after["status"], "abandoned");
+        assert!(after["completed_by"].is_null());
+        assert!(
+            after["intents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|v| v["status"] == "abandoned")
+        );
+        let mut status = json!({});
+        db.fleet_summary(&mut status).unwrap();
+        assert_eq!(status["open_intent_count"], 0);
+        assert_eq!(
+            db.cooperation_status(owner).unwrap()["tasks"][0]["attempts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(db.abandon_board(owner, &current).is_err());
+        assert!(db.add_hint(owner, "不能再用").is_err());
     }
 
     #[test]

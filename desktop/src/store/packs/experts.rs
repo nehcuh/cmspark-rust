@@ -65,7 +65,7 @@ impl Store {
             let mut seen = HashSet::new();
             for raw in requested {
                 let id = raw.as_str().ok_or(BAD)?.trim();
-                if !seen.insert(id) {
+                if id.is_empty() || !seen.insert(id) {
                     continue;
                 }
                 if let Some(p) = pool.iter().find(|p| p["id"] == id) {
@@ -80,5 +80,79 @@ impl Store {
             }
         }
         Ok(json!({"experts":experts,"eligible_count":count,"filtered_invented":invented}))
+    }
+}
+
+impl Store {
+    // Only match names explicitly available to the panel. The resulting
+    // selection stays in the editor until the user saves or applies it.
+    pub(super) fn suggest_pack(&self, m: &Value) -> Result<Value> {
+        let mode = m["mode"].as_str().unwrap_or("recommend");
+        let name = editor::text(&m["name"], 100, false)?;
+        let brief = editor::text(&m["brief"], 1000, false)?;
+        let prompt = editor::text(&m["system_prompt_append"], 16000, mode == "optimize")?;
+        if !matches!(mode, "recommend" | "optimize" | "generate")
+            || (name.is_empty() && brief.is_empty() && prompt.is_empty())
+        {
+            return Err(BAD.into());
+        }
+        let task = if !brief.is_empty() {
+            brief
+        } else if !name.is_empty() {
+            name
+        } else {
+            prompt
+        };
+        let generated = match mode {
+            "generate" => format!(
+                "任务目标\n{task}\n\n先确认已提供的资料和交付要求。缺失的事实请向用户核对。\n给出结论、依据和可执行的下一步，列明尚未核实的内容。"
+            ),
+            "optimize" => format!(
+                "工作要求\n{prompt}\n\n验收时请逐条核对要求，引用已有资料。无法验证的部分单独说明，不推测操作结果。"
+            ),
+            _ => String::new(),
+        };
+        if generated.encode_utf16().count() > 16000 {
+            return Err(BAD.into());
+        }
+        let tokens = words(&format!("{name} {brief} {prompt}"));
+        let mut skills = vec![];
+        let mut profiles = vec![];
+        if mode != "optimize" {
+            if let Some(items) = self.panel_list(true)?["skills"].as_array() {
+                for item in items {
+                    let Some(id) = item["name"].as_str() else {
+                        continue;
+                    };
+                    let label = format!(
+                        "{} {}",
+                        id,
+                        item["description"].as_str().unwrap_or_default()
+                    );
+                    if skills.len() < 6
+                        && !tokens.is_disjoint(&words(&label))
+                        && self.check_pack_document(true, id).is_ok()
+                    {
+                        skills.push(id.to_owned());
+                    }
+                }
+            }
+            for p in crate::execution::profile::list(self)? {
+                if p.shared
+                    && p.mode().mcp()
+                    && !p.http()
+                    && !p.disabled
+                    && !tokens.is_disjoint(&words(&p.name))
+                    && profiles.len() < 4
+                {
+                    profiles.push(p.name);
+                }
+            }
+        }
+        Ok(
+            json!({"type":"pack.suggest_config","suggestion":{"mode":mode,"source":"heuristic",
+            "rationale_zh":"按已填写的任务和本机可选资源整理，请核对后保存。","skill_ids":skills,
+            "mcp_server_ids":profiles,"system_prompt_append":generated}}),
+        )
     }
 }

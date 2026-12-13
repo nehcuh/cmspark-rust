@@ -1,7 +1,6 @@
 //! Native background work is owned by the independent workspace. No localhost
 //! RPC endpoint, inherited Companion session, shell, or implicit retries.
 use crate::browser::{Action, Browser, Snapshot};
-#[cfg(target_os = "macos")]
 use crate::library::Library;
 use crate::meeting::{self, Source};
 use crate::store::revision::matches_revision;
@@ -67,9 +66,7 @@ pub enum Request {
     Draft(u64, u64, Model),
     /// Same worker as Draft. Check the exact payload approved before the delay.
     ScheduledDraft(u64, u64, Model, crate::store::schedules::Batch),
-    #[cfg(target_os = "macos")]
-    Folder(PathBuf),
-    #[cfg(target_os = "macos")]
+    Folder(PathBuf, Option<(u64, u64)>),
     LegacyFolder(PathBuf),
     Record(Source, #[cfg(target_os = "macos")] Option<meeting::Live>),
     Import(PathBuf),
@@ -105,8 +102,7 @@ impl Request {
                 }
                 (Kind::Plan, None, "")
             }
-            #[cfg(target_os = "macos")]
-            Self::LegacyFolder(_) | Self::Folder(_) => (Kind::Folder, None, ""),
+            Self::LegacyFolder(_) | Self::Folder(_, _) => (Kind::Folder, None, ""),
             Self::Record(s, ..) => (
                 match s {
                     Source::Microphone => Kind::Microphone,
@@ -221,7 +217,6 @@ pub enum Output {
     Drafted,
     Text(String),
     Plan(Plan),
-    #[cfg(target_os = "macos")]
     Files(Arc<Library>),
     Stored,
     #[cfg(target_os = "macos")]
@@ -240,9 +235,7 @@ pub struct Runtime {
     pub advice: Option<Proposal>,
     pub web_status: String,
     pub media_status: String,
-    #[cfg(target_os = "macos")]
     pub library: Option<Arc<Library>>,
-    #[cfg(target_os = "macos")]
     pub file_status: String,
     pub plan_status: String,
     pub tool_status: String,
@@ -370,7 +363,6 @@ impl Runtime {
             self.tool_output_job = None;
             self.tool_status.clear();
         }
-        #[cfg(target_os = "macos")]
         if kind == Kind::Folder {
             self.file_status.clear();
             self.library = None;
@@ -494,12 +486,13 @@ impl Runtime {
                                 };
                                 Ok(Output::Plan(plan))
                             }
-                            #[cfg(target_os = "macos")]
                             Request::LegacyFolder(path) => Library::open_legacy(&path, &signal)
                                 .map(|lib| Output::Files(Arc::new(lib))),
-                            #[cfg(target_os = "macos")]
-                            Request::Folder(path) => Library::open(&path, &signal)
-                                .map(|lib| Output::Files(Arc::new(lib))),
+                            Request::Folder(path, id) => match id {
+                                Some(expected) => Library::open_pinned(&path, expected, &signal),
+                                None => Library::open(&path, &signal),
+                            }
+                            .map(|lib| Output::Files(Arc::new(lib))),
                             Request::Close => {
                                 drop(browser.take());
                                 Ok(Output::Closed)
@@ -658,7 +651,6 @@ impl Runtime {
             _ if cancelled && run.kind == Kind::Plan => ("stopped", "已停止生成计划"),
             Ok(Output::Plan(_)) => ("done", "计划已保存，请逐项复核"),
             _ if cancelled && run.kind == Kind::Folder => ("stopped", "已取消读取工作目录"),
-            #[cfg(target_os = "macos")]
             Ok(Output::Files(_)) => ("done", "本次目录快照仅保存在内存中"),
             _ if cancelled && run.kind == Kind::Suggest => {
                 ("stopped", "已停止页面分析，未执行网页操作")
@@ -726,14 +718,11 @@ impl Runtime {
                 self.tool_output_job = Some(run.id);
             }
         } else if run.kind == Kind::Folder {
-            #[cfg(target_os = "macos")]
+            self.file_status = status;
+            if state == "done"
+                && let Ok(Output::Files(lib)) = result
             {
-                self.file_status = status;
-                if state == "done"
-                    && let Ok(Output::Files(lib)) = result
-                {
-                    self.library = Some(lib)
-                }
+                self.library = Some(lib)
             }
         } else {
             self.web_status = status;

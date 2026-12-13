@@ -10,6 +10,7 @@ mod share;
 mod speech;
 #[cfg(test)]
 mod tests;
+mod voice;
 mod worker;
 use super::{Context, Store, Value, Workspace, json};
 use crate::store::jobs::Service;
@@ -157,6 +158,8 @@ struct Permit {
     model: Option<String>,
     local_edits: bool,
     upload: Option<import::Upload>,
+    grouping: Option<assistant::Grouping>,
+    dictation: Option<voice::Dictation>,
     ready: bool,
     deadline: Instant,
     worker: Option<Worker>,
@@ -167,7 +170,8 @@ impl Permit {
         self.meeting.as_ref()?.capture.as_ref()
     }
     fn done(&self) -> bool {
-        self.model.is_none()
+        self.dictation.as_ref().is_some_and(voice::Dictation::done)
+            || self.model.is_none()
             || self.upload.as_ref().is_some_and(import::Upload::done)
             || self.active().is_some_and(Capture::done)
     }
@@ -189,7 +193,14 @@ impl Permit {
     }
     fn request(&mut self, m: &Value, kind: &str, db: &Store) -> Api<Value> {
         if kind == "meeting.list" {
-            let meetings: Vec<_> = self.meeting.iter().map(Meeting::snapshot).collect();
+            let meetings: Vec<_> = self
+                .meeting
+                .iter()
+                .map(|s| {
+                    json!({"id":s.id,"title":s.title,
+                "started_at":s.started,"desktop_managed":true})
+                })
+                .collect();
             return Ok(json!({"type":"meeting.list_result","v":1,"meetings":meetings}));
         }
         if kind == "meeting.create" {
@@ -331,6 +342,9 @@ impl Meetings {
             return "正在核对所选文字和配对连接…".into();
         }
         if let Some(p) = &self.grant {
+            if let Some(v) = &p.dictation {
+                return v.label(p.ready);
+            }
             if let Some(f) = &p.upload {
                 return f.label(p.ready);
             }
@@ -392,6 +406,8 @@ impl Meetings {
             model: Some(name.into()),
             local_edits: false,
             upload: None,
+            grouping: None,
+            dictation: None,
             ready: false,
             deadline: Instant::now() + Duration::from_secs(60),
             worker: Some(worker),
@@ -407,7 +423,8 @@ impl Meetings {
             if let Some(c) = p.active() {
                 self.media.seal_wave(c);
             }
-            p.deadline = Instant::now() + Duration::from_secs(300);
+            p.deadline =
+                Instant::now() + Duration::from_secs(if p.dictation.is_some() { 60 } else { 300 });
         }
     }
     pub(super) fn disconnect(&mut self, peer: u64) {
@@ -429,7 +446,10 @@ impl Meetings {
             .grant
             .as_mut()
             .filter(|p| p.peer == peer && !p.expired());
-        let model = permit.as_ref().and_then(|p| p.model_id());
+        let model = permit
+            .as_ref()
+            .filter(|p| p.dictation.is_none())
+            .and_then(|p| p.model_id());
         if kind == "voice.system.state" {
             return Ok(speech::status(model == Some(speech::ID)));
         }
@@ -472,7 +492,12 @@ impl Meetings {
         let mut result = p.request(m, kind, db);
         if let Ok(reply) = &mut result {
             if kind == "meeting.get" {
+                if let Some(group) = p.grouping_offer() {
+                    reply["meeting"]["desktop_acoustic"] = group;
+                }
                 reply["meeting"]["desktop_video_supported"] = json!(true);
+                reply["meeting"]["desktop_capture_allowed"] =
+                    json!(p.model.is_some() && p.upload.is_none() && p.active().is_none());
                 if let Some(upload) = &p.upload
                     && !upload.done()
                 {
@@ -542,12 +567,17 @@ impl Workspace {
                 model: None,
                 local_edits: true,
                 upload: None,
+                grouping: None,
+                dictation: None,
                 ready: true,
                 deadline: Instant::now() + Duration::from_secs(300),
                 worker: None,
                 meeting: None,
             });
             self.notice.clear();
+            if self.studio.archived_meetings {
+                self.show_meeting_archive(cx);
+            }
         } else {
             self.notice = "需唯一已配对连接，并先结束其他会议操作。".into();
         }
@@ -596,6 +626,8 @@ impl Workspace {
         })();
         if let Err(e) = result {
             self.notice = e;
+        } else if self.studio.archived_meetings {
+            self.show_meeting_archive(cx);
         }
         cx.notify();
     }
@@ -603,7 +635,9 @@ impl Workspace {
         self.end_share();
         if let Some(p) = self.host.meetings.grant.as_mut() {
             let peer = p.peer;
-            let stop = if let Some(u) = p.upload.as_mut() {
+            let stop = if let Some(v) = p.dictation.as_mut() {
+                v.cancel("aborted")
+            } else if let Some(u) = p.upload.as_mut() {
                 u.cancel("aborted")
             } else if !p.done() {
                 p.status(Some("aborted"))
@@ -613,9 +647,9 @@ impl Workspace {
             if let Some(status) = stop {
                 self.host.send(peer, status);
             }
-            self.host.send(peer, model_state(None));
         }
         self.host.meetings.reset();
+        self.refresh_voice_state();
         cx.notify();
     }
 
@@ -728,6 +762,7 @@ impl Workspace {
             Event::Error(v) => Some(*v),
             _ => None,
         };
+        let mut observed = None;
         let reply = match event {
             Event::Ready => {
                 p.ready = true;
@@ -735,7 +770,25 @@ impl Workspace {
                     Instant::now() + Duration::from_secs(if p.upload.is_some() { 300 } else { 60 });
                 Some(model_state(p.model.as_deref()))
             }
+            Event::Dictated(token, text) => {
+                let Some(v) = p.dictation.as_mut() else {
+                    self.revoke_meeting(cx);
+                    return;
+                };
+                let Some(reply) = v.accept(token, text, p.model.as_deref().unwrap_or("")) else {
+                    return;
+                };
+                if !token.partial {
+                    p.deadline = Instant::now() + Duration::from_secs(30);
+                }
+                Some(reply)
+            }
             Event::Error(code) => {
+                if let Some(error) = p.dictation.as_mut().and_then(|v| v.cancel(code)) {
+                    self.host.send(peer, error);
+                    self.revoke_meeting(cx);
+                    return;
+                }
                 if let Some(error) = p.upload.as_mut().and_then(|u| u.cancel(code)) {
                     self.host.send(peer, error);
                     self.notice = "音频文件识别中断，仅保留已确认的文字。".into();
@@ -744,7 +797,8 @@ impl Workspace {
                 }
                 p.status(Some(code))
             }
-            Event::Saved(commit, gate) if p.upload.is_some() => {
+            Event::Saved(commit, gate, feature) if p.upload.is_some() => {
+                let has_text = !commit.text.is_empty();
                 let upload = p.upload.as_mut().unwrap();
                 let result = p
                     .meeting
@@ -753,6 +807,9 @@ impl Workspace {
                     .and_then(|meeting| upload.accept(db, meeting, commit));
                 match result {
                     Ok(ack) => {
+                        if has_text {
+                            observed = Some(feature);
+                        }
                         let _ = gate.send(());
                         p.deadline = Instant::now()
                             + Duration::from_secs(if upload.done() { 300 } else { 60 });
@@ -769,7 +826,8 @@ impl Workspace {
                     }
                 }
             }
-            Event::Saved(commit, gate) => {
+            Event::Saved(commit, gate, feature) => {
+                let has_text = !commit.text.is_empty();
                 let Some(c) = p.meeting.as_mut().and_then(|m| m.capture.as_mut()) else {
                     self.revoke_meeting(cx);
                     return;
@@ -777,12 +835,18 @@ impl Workspace {
                 if let Err(e) = c.accept(db, commit) {
                     c.fail(e);
                 } else {
+                    if has_text {
+                        observed = Some(feature);
+                    }
                     let _ = gate.send(());
                 }
                 let _ = self.studio.refresh(db);
                 p.status(None)
             }
         };
+        if let Some(feature) = observed {
+            p.observe_turn(feature);
+        }
         let Some(reply) = reply else {
             self.notice = match startup_error {
                 Some(speech::DENIED) => {
@@ -797,10 +861,18 @@ impl Workspace {
             self.revoke_meeting(cx);
             return;
         };
+        let dictation_done = p.dictation.is_some() && p.done();
         if p.done() {
             self.host.meetings.retire();
         }
-        self.host.send(peer, reply);
+        if reply["type"] == "voice.model.state" {
+            self.refresh_voice_state();
+        } else {
+            self.host.send(peer, reply);
+            if dictation_done {
+                self.refresh_voice_state();
+            }
+        }
         cx.notify();
     }
 
@@ -827,8 +899,29 @@ impl Workspace {
         {
             self.revoke_meeting(cx);
         }
+        let kind = m["type"].as_str().unwrap_or("");
+        if kind.starts_with("voice.model.")
+            || kind.starts_with("voice.binary.")
+            || kind == "voice.external.set"
+        {
+            return Some(self.voice_settings(peer, m, cx));
+        }
         if import::handles(m) {
             return self.upload_frame(peer, m, cx);
+        }
+        if matches!(kind, "voice.refine.request" | "voice.refine.abort") {
+            return self.voice_refine(peer, m, cx);
+        }
+        if (kind.starts_with("voice.stt.") && m.get("queue_contract").is_none())
+            || kind == "voice.dictation.hold_state"
+        {
+            return self.dictation_frame(peer, m, cx);
+        }
+        if self.host.meetings.dictating()
+            && kind.starts_with("meeting.")
+            && !matches!(kind, "meeting.asr.get" | "meeting.list")
+        {
+            return Some(error(DENIED, false));
         }
         if assistant::handles(m) {
             if self.host.meetings.exiting {

@@ -132,7 +132,6 @@ impl Workspace {
         })
         .detach()
     }
-    #[cfg(target_os = "macos")]
     pub(super) fn tool_switch(&self, cx: &Context<Self>) -> Div {
         h_flex().gap_1().flex_wrap().children(
             [(false, "本机资料"), (true, "程序与工具")]

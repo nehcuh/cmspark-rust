@@ -129,6 +129,17 @@ fn paired_workspace(cx: &mut TestAppContext) {
             })
         })
         .unwrap();
+    let documents = crate::execution::fixture_project();
+    let fixture = documents.path().canonicalize().unwrap();
+    for name in ["source", "target", "thread"] {
+        std::fs::create_dir(fixture.join(name)).unwrap();
+    }
+    std::fs::write(fixture.join("source/note.md"), "fixture-doc\n").unwrap();
+    std::fs::write(
+        fixture.join("thread/SKILL.md"),
+        "---\nname: fixture-doc-skill\ntitle: 资料演示\n---\nfixture-passive-skill",
+    )
+    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(110);
     loop {
         while !ui.is_full()
@@ -140,6 +151,46 @@ fn paired_workspace(cx: &mut TestAppContext) {
         cx.executor().advance_clock(Duration::from_millis(10));
         match input.try_recv() {
             Ok(line) if line == "quit" => break,
+            Ok(line) if line.starts_with("docs-pick-") => {
+                let name = &line["docs-pick-".len()..];
+                assert!(matches!(
+                    name,
+                    "source" | "target" | "thread" | "source/note.md"
+                ));
+                let path = fixture.join(name);
+                let pending = cx.did_prompt_for_paths();
+                if pending {
+                    cx.simulate_path_prompt_response(|o| {
+                        let single = name.ends_with(".md");
+                        assert!(o.directories != single && o.files == single && !o.multiple);
+                        Some(vec![path.clone()])
+                    });
+                }
+                publish(json!({"action":line,"pending":pending,"path":path}));
+            }
+            Ok(line) if line.starts_with("docs-answer-") => {
+                let answer = &line["docs-answer-".len()..];
+                let pending = cx
+                    .pending_prompt()
+                    .is_some_and(|(_, detail)| detail.contains(fixture.to_str().unwrap()));
+                if pending {
+                    assert!(matches!(
+                        answer,
+                        "取消"
+                            | "只切换目录"
+                            | "预检文本资料"
+                            | "复制资料"
+                            | "核验并切换"
+                            | "完成并保留原件"
+                            | "绑定资料目录"
+                            | "发送预览"
+                            | "导入资料"
+                            | "保存文本技能"
+                    ));
+                    cx.simulate_prompt_answer(answer);
+                }
+                publish(json!({"action":line,"pending":pending}));
+            }
             Ok(line) if matches!(line.as_str(), "worker-check" | "worker-yes" | "worker-no") => {
                 let pending = cx.pending_prompt().is_some_and(|(_, detail)| {
                     detail.contains("所属对话 fleet") && detail.contains("不会重跑任务")
@@ -277,19 +328,31 @@ fn paired_workspace(cx: &mut TestAppContext) {
                                 status["allowed"] = json!(s.can_approve_meeting_edits());
                                 s.approve_meeting_edits(cx);
                             }
+                            "approve-meeting-grouping" => {
+                                s.page(Page::Meetings, w, cx);
+                                s.approve_meeting_grouping(cx);
+                                status["allowed"] = json!(s.host.meetings.grouping_enabled());
+                            }
                             "approve-meeting-text" => {
                                 s.page(Page::Meetings, w, cx);
                                 s.approve_meeting_text(cx);
                                 status["granted"] = json!(s.host.meetings.granted());
                             }
-                            "approve-meeting" | "approve-meeting-file" => {
+                            "approve-meeting"
+                            | "approve-meeting-file"
+                            | "approve-dictation"
+                            | "register-weight" => {
                                 s.page(Page::Meetings, w, cx);
                                 s.studio.choose_speech_model(
                                     std::env::var_os("CMSPARK_TEST_WHISPER_GGML")
                                         .unwrap()
                                         .into(),
                                 );
-                                if line == "approve-meeting-file" {
+                                if line == "register-weight" {
+                                    s.register_voice(cx)
+                                } else if line == "approve-dictation" {
+                                    s.approve_dictation(cx)
+                                } else if line == "approve-meeting-file" {
                                     s.approve_meeting_file(cx)
                                 } else {
                                     s.approve_meeting(cx)

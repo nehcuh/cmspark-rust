@@ -130,6 +130,9 @@ impl Workspace {
         if db.worker_parent(id)?.is_some() {
             return Err("WORKER_READ_ONLY".into());
         }
+        if !self.host.browser.project_surface(peer) || !self.host.board_editor(&thread, peer) {
+            return Err("BOARD_NOT_OWNED".into());
+        }
         if self.host.parsing.contains_key(&thread)
             || (m["type"] == "file.upload.part" && db.ticket_for(id).is_some())
         {

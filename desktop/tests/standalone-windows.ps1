@@ -9,6 +9,18 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class StandaloneSmoke {
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string className, string title);
+    [DllImport("user32.dll")]
+    static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    public static bool HasTrayPump(uint owner) {
+        IntPtr window = IntPtr.Zero;
+        while ((window = FindWindowExW(IntPtr.Zero, window, "CMspark.Native.Tray", null)) != IntPtr.Zero) {
+            uint pid;
+            if (GetWindowThreadProcessId(window, out pid) != 0 && pid == owner) return true;
+        }
+        return false;
+    }
     [DllImport("winsqlite3.dll")] static extern int sqlite3_open_v2([MarshalAs(UnmanagedType.LPUTF8Str)] string path, out IntPtr db, int flags, IntPtr vfs);
     [DllImport("winsqlite3.dll")] static extern int sqlite3_prepare_v2(IntPtr db, string sql, int n, out IntPtr stmt, IntPtr tail);
     [DllImport("winsqlite3.dll")] static extern int sqlite3_step(IntPtr stmt);
@@ -63,6 +75,34 @@ try {
     if ($app.HasExited -or $app.MainWindowHandle -ne $hwnd -or $app.MainWindowTitle -cne 'CMspark' -or -not $app.Responding) {
         throw 'Release window disappeared or stopped responding'
     }
+    if (-not [StandaloneSmoke]::HasTrayPump($app.Id)) {
+        throw 'No notification-area message pump for the standalone owner'
+    }
+    # None of these invocations should create another window or touch the
+    # actual user profile. The control receipt must belong to this process.
+    foreach ($arg in '--status', '', '--show') {
+        $start.Arguments = $arg
+        $start.RedirectStandardOutput = $true
+        $client = [Diagnostics.Process]::Start($start)
+        try {
+            if (-not $client.WaitForExit(8000) -or $client.ExitCode -ne 0) {
+                throw "Second launch failed to reach the running workspace ($arg)"
+            }
+            $result = $client.StandardOutput.ReadToEnd()
+            if ($arg) {
+                $reply = $result | ConvertFrom-Json
+                if (-not $reply.accepted -or $reply.pid -ne $app.Id -or $reply.method -ne $arg.Substring(2)) {
+                    throw 'Control receipt has the wrong action or owner'
+                }
+            }
+        } finally {
+            if (-not $client.HasExited) { $client.Kill($true) }
+            $client.Dispose()
+        }
+        $app.Refresh()
+        if ($app.HasExited -or $app.MainWindowHandle -ne $hwnd) { throw 'Original window was replaced' }
+    }
+    $start.RedirectStandardOutput = $false
     $start.Arguments = '--install-user'
     $install = [Diagnostics.Process]::Start($start)
     try {
@@ -75,6 +115,10 @@ try {
     }
     if (-not $app.CloseMainWindow() -or -not $app.WaitForExit(5000) -or $app.ExitCode -ne 0) {
         throw 'Closing the release window did not exit cleanly'
+    }
+    if ([StandaloneSmoke]::HasTrayPump($app.Id)) { throw 'Notification-area pump was not released' }
+    if ([IO.File]::Exists((Join-Path ([IO.Path]::GetDirectoryName($db)) 'native-control-v1'))) {
+        throw 'Stale control receipt after shutdown'
     }
     if (-not [StandaloneSmoke]::Check($db)) { throw 'Expected a healthy, empty standalone database' }
     if ([IO.File]::Exists((Join-Path ([IO.Path]::GetDirectoryName($db)) 'extension-pairing-v1'))) {
@@ -91,4 +135,4 @@ try {
         Remove-Item -LiteralPath $sandbox -Recurse -Force
     }
 }
-Write-Output 'PASS  standalone release, visible Windows window, clean exit and isolated SQLite database'
+Write-Output 'PASS  standalone release, visible Windows window, tray pump, authenticated second launch, clean exit and isolated SQLite database'

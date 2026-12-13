@@ -62,6 +62,7 @@ async function probe(bin) {
   const { require: tsx } = req("tsx/cjs/api")
   const { issueChallenge, verifyProof } = tsx(resolve(chromeRoot, "../companion/src/ws-auth.ts"), here)
   const { WSClient } = tsx(join(chromeRoot, "src/background/ws-client.ts"), here)
+  const { workspaceSenderAllowed } = tsx(join(chromeRoot, "src/background/workspace-sender.ts"), here)
   const { shouldRefuseWsFrame } = tsx(join(chromeRoot, "src/background/ws-frame-budget.ts"), here)
   const { sendComposerUpload } = tsx(join(chromeRoot, "src/sidepanel/utils/upload-send.ts"), here)
   const ts = createRequire(join(chromeRoot, "package.json"))("typescript")
@@ -97,9 +98,9 @@ async function probe(bin) {
     const inbox = []
     const c = new WSClient({ url: base, onStateChange() {}, onMessage: m => inbox.push(m) })
     const dispatch = runInNewContext(js + "\nhandleRuntimeMessage", {
-      chrome, wsClient: c, logToCompanion() {}, shouldRefuseWsFrame, TextEncoder,
+      chrome, wsClient: c, logToCompanion() {}, shouldRefuseWsFrame, workspaceSenderAllowed, TextEncoder,
     })
-    for(const type of ["chat.send","thread.update","config.set","meeting.start","file.upload","task_loop.arm","mcp.add","composer.lease.get","voice.stt.start","workspace.pick"]){
+    for(const type of ["chat.send","thread.update","config.set","meeting.start","file.upload","task_loop.arm","mcp.add","composer.lease.get","voice.stt.start","workspace.pick","skill.craft","knowledge_graph.refresh","knowledge.suggest","knowledge.folder_suggest"]){
       for(const sender of [{id:ID,url:"https://example.test/"},{id:ID,url:chrome.runtime.getURL("sidepanel.html"),frameId:1}]){
         let rejected=false
         dispatch({type},r=>{rejected=r.ok===false},sender)

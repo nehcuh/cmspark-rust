@@ -123,7 +123,7 @@ struct Asset {
     label: String,
     ext: String,
     archive_only: bool,
-    link_previous: bool,
+    link_parent: bool,
     labels: Option<ReviewLabels>,
     stage: stage::Staged,
 }
@@ -135,6 +135,7 @@ struct Prepared {
     started: i64,
     title: String,
     assets: Vec<Asset>,
+    supplement: Option<(String, String, bool)>,
 }
 
 impl Prepared {
@@ -160,9 +161,20 @@ impl Prepared {
                 label: format!("{label} {}", index + 1),
                 archive_only,
                 ext: recording.ext,
-                link_previous: false,
+                link_parent: false,
                 labels: None,
                 stage,
+            });
+        }
+        if let Some(raw) = data.original {
+            assets.push(Asset {
+                kind: "Transcribe",
+                label: "旧版识别原稿".into(),
+                archive_only: false,
+                ext: "txt".into(),
+                link_parent: count == 1 || data.supplement.as_ref().is_some_and(|s| s.2),
+                labels: Some(ReviewLabels::new(&raw.text, &raw.labels)?),
+                stage: output.text(&raw.text, stop)?,
             });
         }
         let has_transcript = data.transcript.is_some();
@@ -173,7 +185,7 @@ impl Prepared {
                 archive_only: false,
                 ext: "txt".into(),
                 // No single recording can claim a whole multi-file transcript.
-                link_previous: count == 1,
+                link_parent: count == 1,
                 labels: Some(ReviewLabels::new(&text, &data.labels)?),
                 stage: output.text(&text, stop)?,
             });
@@ -189,7 +201,7 @@ impl Prepared {
                 label: label.into(),
                 archive_only: false,
                 ext: "md".into(),
-                link_previous: has_transcript,
+                link_parent: has_transcript,
                 labels: None,
                 stage: output.text(&notes, stop)?,
             });
@@ -201,6 +213,7 @@ impl Prepared {
             started: data.started,
             title: data.title,
             assets,
+            supplement: data.supplement,
         })
     }
 
@@ -211,13 +224,45 @@ impl Prepared {
             params![self.key, self.revision, self.thread],
         )
         .map_err(|_| WRITE)?;
-        let mut previous = None;
+        let (family, mut recording) = if let Some((origin, revision, _)) = &self.supplement {
+            // Recheck the prior receipt under the write transaction. Do
+            // not overwrite a previous job, its labels, or its parent.
+            let valid:bool=tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM archive_imports i JOIN archive_assets a ON a.origin=i.origin
+                    WHERE i.origin=? AND i.revision=?)",params![origin,revision],|r|r.get(0)).map_err(|_|WRITE)?;
+            if !valid {
+                return Err(CHANGED.into());
+            }
+            let hidden: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM archive_assets a
+                JOIN native_jobs j ON j.id=a.job WHERE a.origin=? AND j.state='archived')",
+                    [origin],
+                    |r| r.get(0),
+                )
+                .map_err(|_| WRITE)?;
+            if hidden {
+                return Err("请先恢复已归档的旧会议，再补入识别原稿。".into());
+            }
+            let single:Option<i64>=tx.query_row(
+                "SELECT CASE WHEN count(*)=1 THEN min(j.id) END FROM archive_assets a
+                    JOIN native_jobs j ON j.id=a.job WHERE a.origin=? AND j.kind='Import' AND j.state='done'",
+                [origin],|r|r.get(0)).map_err(|_|WRITE)?;
+            (origin, single)
+        } else {
+            (&self.key, None)
+        };
+        let mut transcript = None;
         for asset in &mut self.assets {
             check(stop)?;
             let name = format!("{}.{}", Uuid::new_v4(), asset.ext);
             asset.stage.publish(&name)?;
             let detail = format!("{} · {}", self.title, asset.label);
-            let parent = if asset.link_previous { previous } else { None };
+            let parent = match (asset.link_parent, asset.kind) {
+                (true, "Transcribe") => recording,
+                (true, "Minutes") => transcript,
+                _ => None,
+            };
             tx.execute(
                 "INSERT INTO native_jobs(kind,parent,started,state,file,detail,archive_only)
                  VALUES (?,?,?,'done',?,?,?)",
@@ -234,13 +279,17 @@ impl Prepared {
             let id = tx.last_insert_rowid();
             tx.execute(
                 "INSERT INTO archive_assets(origin,job) VALUES (?,?)",
-                params![self.key, id],
+                params![family, id],
             )
             .map_err(|_| WRITE)?;
             if let Some(labels) = &asset.labels {
-                labels.save(tx, id, None)?;
+                labels.save(tx, id, transcript.map(|id| id as u64))?;
             }
-            previous = Some(id);
+            match asset.kind {
+                "Transcribe" => transcript = Some(id),
+                "Import" => recording = Some(id),
+                _ => {}
+            }
         }
         Ok(())
     }

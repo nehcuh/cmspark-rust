@@ -4,27 +4,8 @@
 use super::*;
 use crate::transcription::acoustic::{Features, RATE, cluster};
 
-fn frame(stamp: &str) -> Option<usize> {
-    let (clock, millis) = stamp.split_once('.')?;
-    let mut parts = clock.split(':');
-    let h = parts.next()?.parse::<usize>().ok()?;
-    let m = parts.next()?.parse::<usize>().ok()?;
-    let s = parts.next()?.parse::<usize>().ok()?;
-    let ms = millis.parse::<usize>().ok()?;
-    if h > 99 || m >= 60 || s >= 60 || ms >= 1000 || millis.len() != 3 || parts.next().is_some() {
-        return None;
-    }
-    Some((h * 3600 + m * 60 + s) * RATE + ms * 16)
-}
-
 pub(super) fn interval(row: &Row) -> Option<(usize, usize)> {
-    let (from, to) = row
-        .stamp
-        .strip_prefix('[')?
-        .strip_suffix(']')?
-        .split_once('–')?;
-    let (from, to) = (frame(from)?, frame(to)?);
-    (to > from).then_some((from, to))
+    crate::transcription::track::interval(&row.stamp)
 }
 
 fn range(row: &Row) -> Option<(usize, usize)> {

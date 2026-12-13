@@ -1,16 +1,46 @@
 import assert from "node:assert/strict"
 export async function exerciseFleet({a,b,calls,pending,delegation}){
+  const personal={thread_id:"personal-board"}
+  await a.rpc("thread.create",{id:personal.thread_id},"thread.created")
+  await a.rpc("board.add_hint",{...personal,text:"私有任务提示"},"board.add_hint_result")
+  const firstReview=await a.rpc("board.get",personal,"board.get")
+  const stop={...personal,expected_revision:firstReview.stop_revision,user_gesture:true}
+  assert.equal((await b.rpc("board.get",personal,"board.get")).stop_revision,null)
+  await b.rpc("board.stop",stop,"error")
+  await a.rpc("board.stop",{...stop,user_gesture:false},"error")
+  await a.rpc("board.add_hint",{...personal,text:"再核对一次"},"board.add_hint_result")
+  assert.equal((await a.rpc("board.stop",stop,"error")).error,"BOARD_CHANGED")
+  stop.expected_revision=(await a.rpc("board.get",personal,"board.get")).stop_revision
+  assert.equal((await a.rpc("board.stop",stop,"board.stopped")).raw_board.status,"abandoned")
+  await a.rpc("board.stop",stop,"error")
+  assert.equal((await b.rpc("board.get",personal,"board.get")).writable,true)
+  const handoff={thread_id:"board-handoff"}
+  await a.rpc("thread.create",{id:handoff.thread_id},"thread.created")
+  await a.rpc("board.add_hint",{...handoff,text:"准备移交"},"board.add_hint_result")
+  const release={...handoff,user_gesture:true,release_key:(await a.rpc("board.get",handoff,"board.get")).release_key}
+  assert(release.release_key)
+  assert.equal((await b.rpc("board.get",handoff,"board.get")).release_key,null)
+  await b.rpc("board.release",release,"error")
+  await a.rpc("board.release",{...release,user_gesture:false},"error")
+  await a.rpc("board.add_hint",{...handoff,text:"补充"},"board.add_hint_result")
+  assert.equal((await a.rpc("board.release",release,"error")).error,"BOARD_CHANGED")
+  release.release_key=(await a.rpc("board.get",handoff,"board.get")).release_key
+  await a.rpc("board.release",release,"board.released")
+  await b.rpc("board.add_hint",{...handoff,text:"我接手"},"board.add_hint_result")
+  await a.rpc("board.release",release,"error")
+  assert.equal((await a.rpc("board.get",handoff,"board.get")).writable,false)
+  console.log("PASS active turn writer protection, explicit idle handoff and stale owner replay")
   const parent={thread_id:"fleet"}
   await a.rpc("thread.create",{id:parent.thread_id,alias:"not-for-children"},"thread.created")
   const hint=await a.rpc("board.add_hint",{...parent,text:"先检查原文",actor_type:"worker"},"board.add_hint_result")
   assert.equal(hint.raw_board.hints[0].provenance.actor_type,"user")
   assert.equal((await b.rpc("board.get",parent,"board.get")).raw_board.hints.length,1)
-  async function run(tool,args,allow=true,preview){
+  async function run(tool,args,allow=true,preview,thread_id=parent.thread_id){
 
     const message="delegate-"+delegation.size
     delegation.set(message,[tool,args])
-    a.send({type:"chat.create",...parent,message})
-    const prompt=await a.next("security.confirmation.request","fleet")
+    a.send({type:"chat.create",thread_id,message})
+    const prompt=await a.next("security.confirmation.request",thread_id)
     assert.equal(prompt.tool_name,tool)
     assert.equal(prompt.worker_role_label,"并行任务")
     if(preview)assert(prompt.full_preview.includes(preview))
@@ -20,7 +50,7 @@ export async function exerciseFleet({a,b,calls,pending,delegation}){
     b.send(accept)
     await b.rpc("thread.list",{},"thread.list")
     a.send(accept)
-    await a.next("chat.done","fleet")
+    await a.next("chat.done",thread_id)
     const input=calls.find(v=>v.messages.at(-1).role==="tool" && v.messages.some(m=>m.content===message))
     assert(input)
     const reply=JSON.parse(input.messages.at(-1).content)
@@ -33,7 +63,8 @@ export async function exerciseFleet({a,b,calls,pending,delegation}){
     a.send({type:"chat.create",...parent,message})
     const prompt=await a.next("security.confirmation.request","fleet")
     assert.equal(prompt.tool_name,tool)
-    await b.rpc("board.add_hint",{...parent,text:"审批期间收到新的信息"},"board.add_hint_result")
+    await b.rpc("board.add_hint",{...parent,text:"其他面板不应覆盖"},"error")
+    await a.rpc("board.add_hint",{...parent,text:"审批期间收到新的信息"},"board.add_hint_result")
     a.send({type:"security.confirmation.response",confirmation_id:prompt.confirmation_id,
       nonce_response:prompt.nonce_challenge,approved:true})
     await a.next("chat.error","fleet")
@@ -47,6 +78,10 @@ export async function exerciseFleet({a,b,calls,pending,delegation}){
   assert(first)
   await a.next("chat.token",first,()=>pending.has("parallel-hold"))
   assert.equal((await status()).workers.find(w=>w.id===first).llm_active,true)
+  const childView=await b.rpc("board.get",{thread_id:first},"board.get")
+  assert.equal(childView.writable,false)
+  assert.equal(childView.host_thread_id,"fleet")
+  assert.equal((await a.rpc("board.get",parent,"board.get")).release_key,null)
   await b.rpc("worker.pause",{worker_id:first},"error")
   await b.rpc("chat.abort",{thread_id:first},"chat.error")
   await b.rpc("thread.update",{thread_id:first,updates:{tool_whitelist:null}},"error")
@@ -58,9 +93,9 @@ export async function exerciseFleet({a,b,calls,pending,delegation}){
   }
   assert.equal((await b.rpc("file.upload.part",{thread_id:first,index:0},"file.upload_error")).error,"WORKER_READ_ONLY")
   assert.equal((await a.rpc("thread.delete",parent,"error")).error,"WORKERS_ACTIVE")
-  const chosen=await run("propose_expert_team",{task:"架构权衡",pack_ids:["expert-architect","expert-architect","missing","meeting-minutes"]})
+  const chosen=await run("propose_expert_team",{task:"架构权衡",pack_ids:[" expert-architect ","expert-architect","missing","meeting-minutes","设计.顾问"]})
   assert.deepEqual(chosen.experts.map(x=>x.pack_id),["expert-architect"])
-  assert.deepEqual(chosen.filtered_invented,["missing","meeting-minutes"])
+  assert.deepEqual(chosen.filtered_invented,["missing","meeting-minutes","设计.顾问"])
   const two=await run("spawn_worker",{goal:"independent-check",pack_id:"expert-architect"},true,"architect-deliverable.md")
   assert.equal(two.mission_pack_id,"expert-architect")
   assert.equal(one.orchestrator_run_id,two.orchestrator_run_id)
@@ -179,16 +214,21 @@ export async function exerciseFleet({a,b,calls,pending,delegation}){
   pending.get("parallel-hold")()
   assert.equal((await a.rpc("thread.select",{thread_id:waiting.worker_id},"thread.messages")).messages.at(-1).interrupted,true)
   await a.rpc("config.set",{config_revision:revised.config_revision,config:{model_name:cfg.config.llm.model_name}},"config.updated")
+  await b.rpc("thread.delete",parent,"error")
+  const deniedBatch=await b.rpc("thread.batch_delete",{thread_ids:["fleet",waiting.worker_id],mode:"trash"},"thread.batch_deleted")
+  assert.equal(deniedBatch.ok.length,0)
   for(const children of [[waiting.worker_id,first,"fleet"],["fleet",worker_id,waiting.worker_id]]){
     const trashed=await a.rpc("thread.batch_delete",{thread_ids:children,mode:"trash"},"thread.batch_deleted")
-    assert.deepEqual(trashed.failed,[])
-    assert.deepEqual([...trashed.ok].sort(),[...children].sort())
+    const released=children.find(c=>[first,worker_id].includes(c))
+    const active=children.filter(c=>c!==released).sort()
+    assert.deepEqual(trashed.failed.map(r=>r.id),[released])
+    assert.deepEqual([...trashed.ok].sort(),active)
     const listing=await a.rpc("thread.list",{only_trashed:true},"thread.list")
     assert.equal(listing.trash_count,listing.threads.length)
     assert(!listing.threads.some(t=>t.id===waiting.worker_id))
     const restored=await a.rpc("thread.restore",{thread_ids:children},"thread.restored")
-    assert.deepEqual(restored.failed,[])
-    assert.deepEqual([...restored.restored].sort(),[...children].sort())
+    assert.deepEqual(restored.failed.map(r=>r.id),[released])
+    assert.deepEqual([...restored.restored].sort(),active)
   }
   assert.deepEqual((await run("list_tab_locks",{})).locks,[])
   const follow=await run("spawn_worker",{plan_id,plan_task_id:"digest",plan_task_attempt:1},true,"综合可靠结论")
@@ -209,6 +249,11 @@ export async function exerciseFleet({a,b,calls,pending,delegation}){
   assert.equal(facts.length,1)
   assert.equal(facts[0].id,answer.fact_id)
   assert.equal(facts[0].trust,"user_confirmed")
+  const idle=await a.rpc("board.get",parent,"board.get")
+  assert(idle.release_key)
+  await a.rpc("board.release",{...parent,release_key:idle.release_key,user_gesture:true},"board.released")
+  assert.equal((await b.rpc("board.get",parent,"board.get")).writable,true)
+  await a.rpc("board.add_hint",{...parent,text:"完成前的最终复核"},"board.add_hint_result")
   const close={supporting_fact_ids:[answer.fact_id],residual_risks:["未核查第三份资料"]}
   await expiredApproval("board_complete",close)
   await run("board_complete",close,false,check.question)
@@ -217,7 +262,23 @@ export async function exerciseFleet({a,b,calls,pending,delegation}){
   assert.equal(complete.status,"completed")
   const sealed=(await a.rpc("board.get",parent,"board.get")).raw_board
   assert.equal(sealed.completed_by.actor_type,"user")
+  assert.equal((await b.rpc("board.get",parent,"board.get")).writable,true)
   assert.equal((await a.rpc("board.add_hint",{...parent,text:"late"},"error")).error,"BOARD_CLOSED")
+  for(const parentFirst of [true,false]){
+    const owner="hard-removal-"+String(parentFirst)
+    await a.rpc("thread.create",{id:owner},"thread.created")
+    const {worker_id:child}=await run("spawn_worker",{goal:"remove after archive"},true,null,owner)
+    await a.next("chat.done",child)
+    await run("collect_handback",{worker_id:child},true,null,owner)
+    assert((await run("worker_release",{worker_id:child},true,null,owner)).released)
+    const ids=parentFirst?[owner,child]:[child,owner]
+    const result=await a.rpc("thread.batch_delete",{thread_ids:ids,mode:"hard"},"thread.batch_deleted")
+    assert.deepEqual(result.failed,[])
+    assert.deepEqual([...result.ok].sort(),ids.sort())
+    await b.next("thread.deleted",child,m=>m.mode==="hard")
+    await b.rpc("thread.select",{thread_id:child},"error")
+  }
+  console.log("PASS both hard removal orders include released workers in broadcasts and receipts")
   console.log("PASS evidence-backed user decision, denied fact and closure, separate final board approval")
   console.log("PASS model replacement cancels live worker and both batch orders follow the parent")
   console.log("PASS immutable task plan, full brief in confirmation, partial receipt, journal-bound review and dependent board")

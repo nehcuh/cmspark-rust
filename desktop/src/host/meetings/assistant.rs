@@ -3,6 +3,9 @@
 //! Preview tokens and model replies cannot cross that boundary.
 mod content;
 mod generation;
+mod grouping;
+pub(super) use grouping::Grouping;
+mod refine;
 mod resources;
 mod service;
 #[cfg(test)]
@@ -52,7 +55,9 @@ pub(super) fn handles(m: &Value) -> bool {
         || matches!(
             m["type"].as_str(),
             Some(
-                LIVE | EDIT
+                grouping::ACTION
+                    | LIVE
+                    | EDIT
                     | MINUTES
                     | MATERIAL
                     | EXPORT
@@ -77,6 +82,8 @@ pub(super) fn handles(m: &Value) -> bool {
 
 fn fault(kind: &str, code: &str) -> Value {
     let message = match code {
+        grouping::MISSING => "可区分的有声片段不足，请减少分组数量或手动标记。",
+        grouping::UNAVAILABLE => "请先在桌面授权分组，再开始转写。仅支持未修改的完整原稿。",
         DENY if transcript::handles(kind) => {
             "请在桌面会议页允许本次文字编辑，或为当前转写单独允许会议助手。"
         }
@@ -156,6 +163,7 @@ struct Token {
 }
 
 struct Pending {
+    generation: Option<u64>,
     lane: &'static str,
     owner: String,
     request: String,
@@ -274,6 +282,7 @@ impl Assistant {
         let stop = cancel.clone();
         let request = text(&m["id"], 200)?.to_owned();
         let seconds = match lane {
+            refine::LANE => 20,
             TRANSLATE => 60,
             LIVE => 120,
             MATERIAL => 12,
@@ -291,6 +300,11 @@ impl Assistant {
             })
             .map_err(|_| BUSY)?;
         self.pending.push(Pending {
+            generation: if lane == refine::LANE {
+                m["refineGen"].as_u64()
+            } else {
+                None
+            },
             lane,
             owner: owner.into(),
             request,
@@ -320,6 +334,12 @@ impl Assistant {
             self.review.clear_plan();
         }
         let result = p.task.join().unwrap_or(Err(FAILED));
+        if let Some(generation) = p.generation {
+            return Some((
+                p.request,
+                refine::response(self.model.is_some(), &p.owner, generation, &p.stop, result),
+            ));
+        }
         let db = db?;
         let meeting = meeting.filter(|s| s.id == p.owner || p.owner.is_empty())?;
         let result = if (self.model.is_none() && p.lane != transcript::LANE)
@@ -366,6 +386,9 @@ impl Workspace {
             && !self.host.meetings.assistant_enabled()
         {
             self.host.meetings.assistant.model = Some(Arc::new(model));
+            if self.host.meetings.dictating() {
+                self.refresh_voice_state();
+            }
             self.notice.clear();
         } else {
             self.notice = "请确认已为当前 Chrome 连接授权本次转写，并在设置中选择本机模型。".into();
@@ -374,6 +397,9 @@ impl Workspace {
     }
     pub(crate) fn revoke_meeting_assistant(&mut self, cx: &mut Context<Self>) {
         self.host.meetings.assistant.revoke();
+        if self.host.meetings.dictating() {
+            self.refresh_voice_state();
+        }
         self.notice = "已停止扩展助手。已交给模型的文字和画面无法撤回，转写仍可独立使用。".into();
         cx.notify();
     }
@@ -424,8 +450,11 @@ impl Workspace {
                 .as_mut()
                 .filter(|p| p.peer == peer && p.ready && !p.expired())
                 .ok_or(DENY)?;
-            let meeting = p.meeting.as_mut().ok_or(DENY)?;
             let db = self.local.as_ref().ok_or(DENY)?;
+            if kind == grouping::ACTION {
+                return s.assistant.auto_group(p, m, db);
+            }
+            let meeting = p.meeting.as_mut().ok_or(DENY)?;
             s.assistant.route(meeting, peer, m, kind, db, p.local_edits)
         })();
         action.unwrap_or_else(|e| Some(fault(kind, e)))

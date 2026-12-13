@@ -124,6 +124,24 @@ fn open(path: &Path) -> io::Result<(File, Stamp)> {
     Ok((file, s))
 }
 
+// A sites/<domain>.app entry is a knowledge domain only when no bundle
+// marker (including a reparse point) can be observed below the pinned root.
+pub(super) fn excludes_bundle(file: &File) -> bool {
+    let Ok(dir) = path(file) else { return false };
+    [
+        "Contents",
+        "Info.plist",
+        "_CodeSignature",
+        "MacOS",
+        "PkgInfo",
+    ]
+    .iter()
+    .all(|name| {
+        std::fs::symlink_metadata(dir.join(name))
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    })
+}
+
 pub(crate) fn database(path: &Path) -> io::Result<Id> {
     let file = File::options()
         .access_mode(FILE_READ_ATTRIBUTES)

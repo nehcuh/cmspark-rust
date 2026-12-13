@@ -15,6 +15,7 @@ use std::{
     time::Instant,
 };
 use uuid::Uuid;
+mod directories;
 mod handoff;
 mod mcp;
 #[cfg(test)]
@@ -34,6 +35,7 @@ pub(super) struct State {
     running: Option<Running>,
     previous: Option<turns::Previous>,
     workspaces: workspace::Selections,
+    documents: directories::State,
 }
 struct Pending {
     ticket: Uuid,
@@ -76,7 +78,8 @@ impl Drop for Cancel {
 }
 impl State {
     pub(super) fn busy_for(&self, thread: &str) -> bool {
-        self.workspaces.selecting(thread)
+        self.documents.selecting(thread)
+            || self.workspaces.selecting(thread)
             || self.retained().is_some_and(|s| s.thread == thread)
             || self.pending.as_ref().is_some_and(|p| {
                 matches!(&p.action,Action::Agent(session,_) if session.thread==thread)
@@ -89,12 +92,14 @@ impl State {
                 .is_some_and(|r| r.session.thread == thread)
     }
     pub(super) fn disconnect(&mut self, peer: u64) {
+        self.documents.disconnect(peer);
         self.workspaces.disconnect(peer);
         self.pending.take_if(|p| p.peer == peer);
         self.running.take_if(|p| p.session.peer == peer);
         self.previous.take_if(|p| p.session.peer == peer);
     }
     pub(super) fn stop_thread(&mut self, thread: &str) {
+        self.documents.revoke(thread);
         self.workspaces.revoke(thread);
         self.revoke_previous(None, thread);
         if let Some(p) = self.pending.as_mut()
@@ -226,6 +231,11 @@ impl Workspace {
         let action = match kind {
             "acp.workspace_status" | "coding.git_status" => {
                 return self.panel_git_status(peer, m).map(Some);
+            }
+            k if k.starts_with("project_directory.")
+                || k == "workspace.pick" && m.get("purpose").is_some() =>
+            {
+                return self.handle_directories(peer, m, _w, cx);
             }
             "workspace.pick" => return self.pick_plugin_workspace(peer, m, cx),
             "workspace.set" | "workspace.clear" => {

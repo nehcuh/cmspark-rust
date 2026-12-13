@@ -3,7 +3,11 @@
 use super::{CAPACITY, SEGMENT};
 use crate::{
     store::jobs::extension::{Archive, Writer, media::Recording},
-    transcription::{Captioner, audible},
+    transcription::{
+        Captioner,
+        acoustic::{Features, Vector},
+        audible,
+    },
 };
 use std::{
     path::PathBuf,
@@ -16,6 +20,7 @@ use std::{
 };
 
 pub(super) struct Segment {
+    pub voice: Option<super::voice::Sample>,
     pub record: bool,
     pub start: usize,
     pub samples: Vec<f32>,
@@ -28,14 +33,16 @@ pub(super) struct Commit {
     pub archive: Option<Arc<Archive>>,
 }
 pub(super) enum Event {
+    Dictated(super::voice::Sample, String),
     Ready,
-    Saved(Commit, mpsc::Sender<()>),
+    Saved(Commit, mpsc::Sender<()>, Option<Vector>),
     Error(&'static str),
 }
 pub(super) struct Worker {
     pub tx: SyncSender<Segment>,
     pub rx: Receiver<Event>,
     stop: Arc<AtomicBool>,
+    pub(super) analyze: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 impl Worker {
@@ -44,10 +51,12 @@ impl Worker {
         let (out, rx) = mpsc::sync_channel(CAPACITY.div_ceil(SEGMENT) + 2);
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
+        let analyze = Arc::new(AtomicBool::new(false));
+        let allowed = analyze.clone();
         let handle = std::thread::Builder::new()
             .name("panel-meeting".into())
             .spawn(move || {
-                if let Err(e) = run(path, dir, input, &out, &cancel) {
+                if let Err(e) = run(path, dir, input, &out, &cancel, &allowed) {
                     let _ = out.try_send(Event::Error(e));
                 }
             })
@@ -56,6 +65,7 @@ impl Worker {
             tx,
             rx,
             stop,
+            analyze,
             handle: Some(handle),
         })
     }
@@ -102,6 +112,7 @@ fn run(
     input: Receiver<Segment>,
     out: &SyncSender<Event>,
     stop: &AtomicBool,
+    allowed: &AtomicBool,
 ) -> Result<(), &'static str> {
     let mut whisper = path
         .as_deref()
@@ -123,11 +134,15 @@ fn run(
     while let Ok(Segment {
         start,
         samples,
+        voice,
         record,
     }) = input.recv()
     {
         if stop.load(Ordering::Acquire) {
             break;
+        }
+        if voice.is_some() && record {
+            return Err("invalid_audio");
         }
         let end = start + samples.len();
         if record {
@@ -138,9 +153,11 @@ fn run(
         }
         let stamped = if has_signal(&samples) {
             if let Some(engine) = &mut whisper {
-                engine
-                    .window(start, &samples, stop)
-                    .map_err(|_| "infer_failed")?
+                match voice {
+                    Some(v) => engine.dictate(&samples, stop, v.language),
+                    None => engine.window(start, &samples, stop),
+                }
+                .map_err(|_| "infer_failed")?
             } else {
                 #[cfg(target_os = "macos")]
                 {
@@ -164,6 +181,18 @@ fn run(
         if !stamped.is_empty() && text.trim().is_empty() {
             return Err("infer_failed");
         }
+        if let Some(token) = voice {
+            out.try_send(Event::Dictated(token, text))
+                .map_err(|_| "aborted")?;
+            continue;
+        }
+        let feature = if !text.is_empty() && allowed.load(Ordering::Acquire) {
+            let mut f = Features::default();
+            f.observe(&samples);
+            f.finish(samples.len())
+        } else {
+            None
+        };
         let archive = if !text.is_empty() {
             if writer.is_none() {
                 writer = Some(Writer::new(&dir).map_err(|_| "save_failed")?);
@@ -190,6 +219,7 @@ fn run(
                 archive,
             },
             gate,
+            feature,
         ))
         .map_err(|_| "aborted")?;
         if wait.recv().is_err() {

@@ -132,11 +132,10 @@ pub(super) fn proposed(args: &Value) -> Result<&[Value]> {
         .ok_or(INVALID)?;
     if ids.iter().any(|id| {
         id.as_str().is_none_or(|s| {
-            s.is_empty()
-                || s.len() > 128
-                || !s
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            s.len() > 128
+                || s.chars().any(|c| {
+                    c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+                })
         })
     }) {
         return Err(INVALID.into());

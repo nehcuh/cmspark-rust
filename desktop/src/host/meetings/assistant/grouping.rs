@@ -1,0 +1,253 @@
+//! One optional, explicit desktop approval before the first sample.
+//! The speech worker computes acoustic features for accepted turns only.
+//! The panel receives neither audio nor features. Assignment is a separate
+//! panel action on a completed, matching version; no model is involved.
+use super::super::Permit;
+use super::*;
+use crate::transcription::acoustic::{self, Vector};
+use zeroize::Zeroize;
+
+pub(in crate::host::meetings) const ACTION: &str = "meeting.auto_diarize";
+pub(super) const MISSING: &str = "acoustic_insufficient";
+pub(super) const UNAVAILABLE: &str = "acoustic_not_approved";
+
+struct Point {
+    digest: String,
+    vector: Option<Vector>,
+}
+impl Drop for Point {
+    fn drop(&mut self) {
+        if let Some(v) = &mut self.vector {
+            v.zeroize();
+        }
+    }
+}
+pub(in crate::host::meetings) struct Grouping {
+    token: String,
+    points: Vec<Point>,
+}
+impl Grouping {
+    fn new() -> Self {
+        Self {
+            token: uid(),
+            points: Vec::new(),
+        }
+    }
+    fn observe(&mut self, row: &Value, vector: Option<Vector>) {
+        self.points.push(Point {
+            digest: hash(&row.to_string()),
+            vector,
+        });
+    }
+    fn valid(&self, s: &Meeting) -> bool {
+        !s.recording()
+            && !self.points.is_empty()
+            && s.source().is_some()
+            && self.points.len() == s.lines().len()
+            && self
+                .points
+                .iter()
+                .zip(s.lines())
+                .all(|(p, row)| p.digest == hash(&row.to_string()))
+    }
+    fn usable(&self, s: &Meeting) -> usize {
+        self.points
+            .iter()
+            .zip(s.lines())
+            .filter(|(p, row)| p.vector.is_some() && row["speaker"].is_null())
+            .count()
+    }
+    fn group(&self, lines: &mut [Value], k: usize, stop: &AtomicBool) -> Api<()> {
+        let mut indices = Vec::new();
+        let mut vectors = zeroize::Zeroizing::new(Vec::new());
+        for (i, (point, line)) in self.points.iter().zip(lines.iter()).enumerate() {
+            if line["speaker"].is_null()
+                && let Some(v) = point.vector
+            {
+                indices.push(i);
+                vectors.push(v);
+            }
+        }
+        let labels = acoustic::cluster(&mut vectors, k, stop).map_err(|_| MISSING)?;
+        for (index, label) in indices.into_iter().zip(labels) {
+            lines[index]["speaker"] = json!(format!("发言人{label}"));
+        }
+        Ok(())
+    }
+}
+
+impl Permit {
+    pub(in crate::host::meetings) fn observe_turn(&mut self, vector: Option<Vector>) {
+        if let Some(g) = &mut self.grouping
+            && let Some(row) = self.meeting.as_ref().and_then(|m| m.lines().last())
+        {
+            g.observe(row, vector);
+        }
+    }
+    fn offered(&self) -> Option<(&Grouping, &Meeting)> {
+        let g = self.grouping.as_ref()?;
+        let s = self.meeting.as_ref()?;
+        (self.done() && !self.expired() && self.active().is_none_or(|c| c.complete()) && g.valid(s))
+            .then_some((g, s))
+    }
+    pub(in crate::host::meetings) fn grouping_offer(&self) -> Option<Value> {
+        let (g, s) = self.offered()?;
+        Some(json!({"token":g.token,"usable":g.usable(s)}))
+    }
+}
+
+impl Meetings {
+    pub(crate) fn grouping_enabled(&self) -> bool {
+        self.grant.as_ref().is_some_and(|p| p.grouping.is_some())
+    }
+    pub(crate) fn can_approve_grouping(&self) -> bool {
+        !self.exiting
+            && self.grant.as_ref().is_some_and(|p| {
+                p.dictation.is_none()
+                    && p.grouping.is_none()
+                    && p.ready
+                    && p.worker.is_some()
+                    && !p.expired()
+                    && !p.done()
+                    && p.active().is_none()
+                    && p.upload.as_ref().is_none_or(|f| f.unstarted())
+            })
+    }
+}
+impl Workspace {
+    pub(crate) fn approve_meeting_grouping(&mut self, cx: &mut Context<Self>) {
+        let peer = self.meeting_peer();
+        if self.page == crate::Page::Meetings
+            && self.host.meetings.can_approve_grouping()
+            && let Some(p) = self
+                .host
+                .meetings
+                .grant
+                .as_mut()
+                .filter(|p| peer == Some(p.peer))
+            && let Some(w) = &p.worker
+        {
+            w.analyze.store(true, Ordering::Release);
+            p.grouping = Some(Grouping::new());
+            self.notice.clear();
+        } else {
+            self.notice = "请在当前转写开始前允许临时声学分组。".into();
+        }
+        cx.notify();
+    }
+}
+
+impl Assistant {
+    pub(super) fn auto_group(
+        &mut self,
+        p: &mut Permit,
+        m: &Value,
+        db: &Store,
+    ) -> Api<Option<Value>> {
+        only(
+            m,
+            &[
+                "mode",
+                "desktop_acoustic_token",
+                "k",
+                "preserve_manual",
+                "privacy_ack_v1",
+            ],
+        )?;
+        if self.busy() {
+            return Err(BUSY);
+        }
+        if m["v"] != 1
+            || m["mode"] != "audio_cluster"
+            || m["privacy_ack_v1"] != true
+            || m["preserve_manual"] != true
+        {
+            return Err(BAD);
+        }
+        let k = m["k"].as_u64().filter(|k| (2..=6).contains(k)).ok_or(BAD)? as usize;
+        let (g, s) = p.offered().ok_or(UNAVAILABLE)?;
+        if m["desktop_acoustic_token"] != g.token || m["meeting_id"] != s.id {
+            return Err(STALE);
+        }
+        let id = text(&m["id"], 200)?;
+        if id == s.id || s.notes.edits.contains(id) || id.contains(char::is_control) {
+            return Err(STALE);
+        }
+        if g.usable(s) < k * 2 {
+            return Err(MISSING);
+        }
+        let owner = s.id.clone();
+        let mut lines = s.lines().to_owned();
+        let grouping = p.grouping.take().ok_or(UNAVAILABLE)?;
+        self.launch_local(transcript::LANE, &owner, m, db, move |dir, stop| {
+            grouping.group(&mut lines, k, &stop)?;
+            if stop.load(Ordering::Acquire) {
+                return Err("aborted");
+            }
+            transcript::Edit::grouped(dir, lines, k)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::private_test_dir;
+
+    #[test]
+    fn permission_is_bound_to_real_turns_and_an_edit_or_cancel_invalidates_the_suggestions() {
+        let root = private_test_dir();
+        let db = Store::open(root.path()).unwrap();
+        let file =
+            Writer::stage(&db.meeting_dir().unwrap(), Kind::Transcribe, "[1] example").unwrap();
+        file.commit(&db, false).unwrap();
+        file.commit(&db, true).unwrap();
+        let mut meeting = Meeting {
+            id: uid(),
+            title: "fixture".into(),
+            started: String::new(),
+            ended: Some("now".into()),
+            retained: false,
+            notes: Notes::default(),
+            capture: None,
+        };
+        let mut grouping = Grouping::new();
+        for (i, hz) in [145., 145., 260., 260., 145.].into_iter().enumerate() {
+            let samples: Vec<_> = (0..16000)
+                .map(|n| (std::f32::consts::TAU * hz * n as f32 / 16000.).sin() * 0.25)
+                .collect();
+            let mut features = acoustic::Features::default();
+            features.observe(&samples);
+            let vector = features.finish(samples.len());
+            assert!(vector.is_some());
+            let mut row = json!({"text":"synthetic","source":"stt","segment_id":i.to_string()});
+            if i == 4 {
+                row["speaker"] = json!("人工署名");
+            }
+            grouping.observe(&row, vector);
+            meeting.notes.imported(file.clone(), row);
+        }
+        assert!(grouping.valid(&meeting));
+        assert_eq!(grouping.usable(&meeting), 4);
+        let mut copy = meeting.lines().to_owned();
+        assert!(
+            grouping
+                .group(&mut copy, 2, &AtomicBool::new(true))
+                .is_err()
+        );
+        assert_eq!(copy, meeting.lines());
+        grouping
+            .group(&mut copy, 2, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(copy[0]["speaker"], copy[1]["speaker"]);
+        assert_ne!(copy[1]["speaker"], copy[2]["speaker"]);
+        assert_eq!(copy[2]["speaker"], copy[3]["speaker"]);
+        assert_eq!(copy[4]["speaker"], "人工署名");
+        let current = meeting.lines().to_vec();
+        assert!(current[0]["speaker"].is_null());
+        let mut changed = current;
+        changed[0]["text"] = json!("newer revision");
+        meeting.notes.edited = Some(changed);
+        assert!(!grouping.valid(&meeting));
+    }
+}

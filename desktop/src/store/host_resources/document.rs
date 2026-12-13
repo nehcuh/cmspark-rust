@@ -8,7 +8,7 @@ const MAX: usize = 512 * 1024;
 const SIZE: &str = "单份文档请使用不超过 512 KiB 的 UTF-8 纯文本。";
 const PRIVATE: &str = "资料中可能包含凭证，请先移除敏感信息。";
 
-pub(super) struct Document {
+pub(crate) struct Document {
     pub meta: Value,
     pub body: String,
     pub front: String,
@@ -106,7 +106,7 @@ fn scalar(raw: &str) -> Result<String> {
     Ok(s.into())
 }
 
-fn front_fields(front: &str) -> Result<Value> {
+pub(super) fn front_fields(front: &str) -> Result<Value> {
     let mut out = json!({});
     let mut tags = false;
     for line in front.lines() {

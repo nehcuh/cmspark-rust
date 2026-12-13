@@ -411,7 +411,8 @@ impl Meetings {
             && !self.media.wave_allowed
             && !self.exiting
             && self.grant.as_ref().is_some_and(|p| {
-                p.upload.is_none()
+                p.dictation.is_none()
+                    && p.upload.is_none()
                     && p.model.is_some()
                     && p.ready
                     && !p.expired()

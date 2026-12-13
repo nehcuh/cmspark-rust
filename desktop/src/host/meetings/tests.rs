@@ -10,6 +10,8 @@ fn armed() -> Meetings {
             model: Some("medium".into()),
             local_edits: false,
             upload: None,
+            grouping: None,
+            dictation: None,
             ready: true,
             deadline: Instant::now() + Duration::from_secs(60),
             worker: None,

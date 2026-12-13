@@ -10,6 +10,11 @@ pub(crate) fn root(path: &Path) -> Option<&str> {
 
 #[cfg(windows)]
 pub(crate) fn root(path: &Path) -> Option<&str> {
+    selected(path, false)
+}
+
+#[cfg(windows)]
+fn selected(path: &Path, legacy: bool) -> Option<&str> {
     use std::path::{Component, Prefix};
     let mut parts = path.components();
     let Some(Component::Prefix(prefix)) = parts.next() else {
@@ -26,10 +31,21 @@ pub(crate) fn root(path: &Path) -> Option<&str> {
             return None;
         };
         let name = name.to_str()?;
-        if !visible(name) || !super::directory::component(name) {
+        if !super::directory::component(name) {
             return None;
         }
         names.push(name);
+    }
+    for (i, name) in names.iter().enumerate() {
+        let explicit_legacy = legacy
+            && *name == ".cmspark-agent"
+            && matches!(
+                &names[i + 1..],
+                [] | ["knowledge" | "skills" | "builtin-skills"]
+            );
+        if !explicit_legacy && !visible(name) {
+            return None;
+        }
     }
     let base = names.first()?.to_lowercase();
     if matches!(
@@ -51,7 +67,6 @@ pub(crate) fn root(path: &Path) -> Option<&str> {
     names.last().copied()
 }
 
-#[cfg(target_os = "macos")]
 pub(super) fn legacy_root(path: &Path) -> Option<&str> {
     selected(path, true)
 }
@@ -178,7 +193,6 @@ pub(crate) fn visible(name: &str) -> bool {
 
 // Only the direct child of the legacy sites bucket can be a .app domain.
 // All ordinary protected/hidden name checks still apply to its host labels.
-#[cfg(target_os = "macos")]
 pub(super) fn app_domain(name: &str) -> bool {
     let Some(host) = name.strip_suffix(".app") else {
         return false;
@@ -196,7 +210,6 @@ pub(super) fn app_domain(name: &str) -> bool {
         })
 }
 
-#[cfg(target_os = "macos")]
 pub(super) fn document(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, ext)| {
         matches!(ext.to_ascii_lowercase().as_str(), "txt" | "md" | "markdown")

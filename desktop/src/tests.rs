@@ -376,17 +376,14 @@ fn narrow_drawer_keeps_new_tools_in_reach(cx: &mut TestAppContext) {
     .unwrap()
 }
 
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 #[gpui_kit::test]
 fn folder_reader_search_draft_and_release(cx: &mut TestAppContext) {
     use std::{
         sync::{Arc, atomic::AtomicBool},
         time::Duration,
     };
-    let root = tempfile::Builder::new()
-        .prefix("library-fixture-")
-        .tempdir()
-        .unwrap();
+    let root = crate::execution::fixture_project();
     let path = root.path().canonicalize().unwrap().join("notes");
     std::fs::create_dir(&path).unwrap();
     std::fs::write(path.join("a.md"), "不相关").unwrap();
@@ -397,11 +394,13 @@ fn folder_reader_search_draft_and_release(cx: &mut TestAppContext) {
         w.render_frame(cx);
         w.click("resources", cx);
         assert!(app.read(cx).page == Page::Resources);
+        #[cfg(not(target_os = "macos"))]
+        w.click(("resource-section", 0usize), cx);
         assert!(w.find("folder").visible());
         app.update(cx, |s, cx| {
             s.studio.runtime.library = Some(Arc::new(lib));
             s.studio
-                .mac
+                .files
                 .query
                 .update(cx, |input, cx| input.focus(w, cx));
             s.set_input("已有草稿".into(), w, cx)
@@ -415,7 +414,7 @@ fn folder_reader_search_draft_and_release(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(win, |_, w, cx| {
         w.render_frame(cx);
-        assert_eq!(app.read(cx).studio.mac.results, [1]);
+        assert_eq!(app.read(cx).studio.files.results, [1]);
         w.click(("local-file", 1usize), cx);
         w.click("insert-file", cx);
         let draft = app.read(cx).input.read(cx).value();
@@ -428,7 +427,7 @@ fn folder_reader_search_draft_and_release(cx: &mut TestAppContext) {
         w.click("resources", cx);
         w.click("release", cx);
         assert!(app.read(cx).studio.runtime.library.is_none());
-        assert!(app.read(cx).studio.mac.results.is_empty());
+        assert!(app.read(cx).studio.files.results.is_empty());
     })
     .unwrap();
 }

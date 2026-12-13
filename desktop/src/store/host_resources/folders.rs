@@ -4,7 +4,7 @@ use super::{
 };
 use std::collections::{HashMap, HashSet};
 
-fn path(value: &str) -> Result<()> {
+pub(super) fn path(value: &str) -> Result<()> {
     label(value, 240)?;
     if value.split('/').count() > 3
         || value.split('/').any(|part| {
@@ -21,7 +21,7 @@ fn path(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn bucket(meta: &Value) -> &'static str {
+pub(super) fn bucket(meta: &Value) -> &'static str {
     if meta["type"] == "site_knowledge" {
         "sites"
     } else {
@@ -106,7 +106,7 @@ impl Store {
 
     // Validate the resulting catalog inside the same transaction. A failed
     // move, a non-empty deletion or a too-deep rename rolls back the whole tree.
-    fn check_tree(&self) -> Result<()> {
+    pub(super) fn check_tree(&self) -> Result<()> {
         let list = self.panel_list(false)?;
         let folders = list["folders"].as_array().ok_or(INVALID)?;
         if folders.len() > LIMIT {

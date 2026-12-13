@@ -4,6 +4,28 @@ import assert from "node:assert/strict"
 import { setTimeout as delay } from "node:timers/promises"
 
 export function digestFixture(request, send, res, pending) {
+  if(request.messages[0]?.content?.startsWith?.("提取可复用的技能。")){
+    assert.equal(request.tools,undefined)
+    const input=request.messages.at(-1).content
+    assert.doesNotMatch(input,/synthetic-private|untrusted-title|manage-a/)
+    assert.match(input,/REDACTED/)
+    send(JSON.stringify({name:"备份检查",description:"核对归档",body:"核实范围与备份结果。",quote:"请备份"}),"stop")
+    res.end("data: [DONE]\n\n")
+    return true
+  }
+  if(request.messages[0]?.content?.startsWith?.("从用户选择的脱敏对话归纳")){
+    assert.equal(request.model,"fixture")
+    assert.equal(request.tools,undefined)
+    const input=request.messages.at(-1).content
+    assert.doesNotMatch(input,/synthetic-private|newer-secret|untrusted-title|older-document|manage-a|manage-b/)
+    const rows=JSON.parse(input)
+    const evidence=rows.flatMap(row=>row.evidence ?? (row.text.includes("归档复核")?[{index:row.index,quote:"归档复核"}]:[]))
+    const drafts=evidence.length?[{name:"归档助手",description:"归档核对",system_prompt_append:"先核对依据，再给出结果。",
+      tools:{mode:"allowlist",allow:["click"]},thread_ids:["invented"],evidence:[...evidence,{index:99,quote:"不存在的证据"}]}]:[]
+    send(JSON.stringify({drafts}),"stop")
+    res.end("data: [DONE]\n\n")
+    return true
+  }
   if (!request.messages[0]?.content?.startsWith?.("为对话建立检索索引")) return false
   assert.equal(request.model, "fixture")
   assert.equal(request.tools, undefined)
@@ -65,6 +87,9 @@ export async function exerciseManagement({ client, command, calls, pending, conn
   assert.equal((await digest(a)).failed[0].id, a.thread_id)
   assert.equal(calls.length, before)
 
+  const pick={...a,user_gesture:true}
+  await rpc("pack.distill_expert",pick,"error")
+  assert.equal(calls.length,before)
   assert.equal((await command("toggle-digests")).digests, true)
   const later = await connect()
   assert.equal((await later.rpc("thread.extract_digest", a, "thread.extract_digest.completed")).extracted_count, 0)
@@ -84,11 +109,63 @@ export async function exerciseManagement({ client, command, calls, pending, conn
   assert(hits.threads.some(t=>t.id===a.thread_id))
   assert.equal((await digest(a)).extracted_count,1)
   assert.equal(calls.length,before+2)
-
+  const original=(await rpc("pack.list",{},"pack.list")).packs
+  await later.rpc("pack.distill_expert",pick,"error")
+  await rpc("pack.distill_expert",{...a,user_gesture:false},"error")
+  await rpc("pack.distill_arm",{...pick,model:"private"},"error")
+  const queued=await rpc("pack.distill_arm",pick,"pack.distill_armed")
+  assert.equal(queued.queue.length,1)
+  assert(!JSON.stringify(queued).includes("归档复核"))
+  assert.equal(calls.length,before+2)
+  const one=await rpc("pack.distill_drain",{user_gesture:true},"pack.distill_preview")
+  assert(one.drained && one.used_digest)
+  assert.equal(one.remaining,0)
+  assert.deepEqual(one.draft.tools.allow,[])
+  assert.deepEqual(one.draft.thread_ids,[a.thread_id])
+  assert.deepEqual(one.draft.evidence,[{quote:"归档复核",thread_ids:[a.thread_id]}])
+  await rpc("pack.distill_drain",{user_gesture:true},"error")
+  const fromThread=await rpc("pack.distill_expert",pick,"pack.distill_preview")
+  assert.deepEqual(fromThread.draft,one.draft)
+  const craft={...a,user_gesture:true,message_count:5}
+  const untouched=calls.length
+  assert((await later.rpc("skill.craft",craft,"skill.crafted")).error)
+  assert((await rpc("skill.craft",{...craft,message_count:1},"skill.crafted")).error)
+  assert((await rpc("skill.craft",{...craft,user_gesture:false},"skill.crafted")).error)
+  assert.equal(calls.length,untouched)
+  const crafted=await rpc("skill.craft",craft,"skill.crafted")
+  assert.equal(crafted.skill.name,"备份检查")
+  assert.equal(crafted.auto_saved,false)
+  assert.equal(crafted.evidence,"请备份")
+  assert.equal(crafted.auto_activated,false)
+  console.log("PASS skill extraction with original excerpts, explicit click and desktop consent, denied later peer, preview only")
+  const total=calls.length
+  const all={type:"pack.distill_all_scan",user_gesture:true}
+  await rpc(all.type,all,"error")
+  const count=await rpc(all.type,{...all,count_only:true},"pack.distill_all_count")
+  assert(count.eligible>=2 && count.with_digest>=2)
+  assert.equal(calls.length,total)
+  send({...all,id:"all-live"})
+  const progress=await next("pack.distill_all_progress",undefined,m=>m.id==="all-live")
+  const combined=await next("pack.distill_all_result",undefined,m=>m.id==="all-live")
+  assert.equal(combined.llm_calls,progress.total_batches)
+  assert.equal(combined.scanned,count.eligible)
+  assert.deepEqual([...combined.drafts[0].thread_ids].sort(),["manage-a","manage-b"])
+  assert.deepEqual((await rpc("pack.list",{},"pack.list")).packs,original)
+  await rpc("pack.distill_arm",pick,"pack.distill_armed")
+  await rpc(all.type,{...all,count_only:true},"pack.distill_all_count")
+  const recommend=await rpc("pack.suggest_config",{user_gesture:true,mode:"generate",brief:"整理记录"},"pack.suggest_config")
+  assert.match(recommend.suggestion.system_prompt_append,/整理记录/)
+  assert.equal(recommend.suggestion.source,"heuristic")
+  console.log("PASS reviewed local expert extraction, queue, provenance, batched merge and no automatic save")
   send({type:"chat.create",...a,message:"pause-digest password=newer-secret"})
   await next("chat.done",a.thread_id)
   const invalidation = await next("thread.updated", undefined, m => m.thread?.id === a.thread_id && m.thread?.digest === null && m.thread?.message_count === 4)
   assert.equal((await row(a.thread_id)).digest, null)
+  const beforeChanged=calls.length
+  await rpc("pack.distill_drain",{user_gesture:true},"error")
+  await rpc(all.type,all,"error")
+  assert.equal(calls.length,beforeChanged)
+  assert.equal((await rpc("pack.distill_disarm",{user_gesture:true},"pack.distill_armed")).armed,false)
   const waiting = digest({...a,force:true})
   for(let i=0;i<200 && !pending.has("digest");i++) await delay(10)
   assert(pending.has("digest"))

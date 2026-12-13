@@ -88,6 +88,7 @@ fn child() -> Result<()> {
         b'p' if bytes.starts_with(b"%PDF-") => {
             pdf_extract::extract_text_from_mem(&bytes).map_err(|_| FAILED)?
         }
+        b'k' if bytes.starts_with(b"PK\x03\x04") => super::document::skill_manifest(&bytes)?,
         kind @ (b'w' | b'x' | b's' | b'o') if bytes.starts_with(b"PK\x03\x04") => {
             super::document::office(kind, &bytes)?
         }

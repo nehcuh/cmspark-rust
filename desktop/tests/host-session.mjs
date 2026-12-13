@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url"
 import { createInterface } from "node:readline"
 import { setTimeout as delay } from "node:timers/promises"
 import { exerciseManagement, digestFixture } from "./host-manage.mjs"
+import { exerciseDirectories } from "./host-directories.mjs"
 
 const here = fileURLToPath(import.meta.url), desktop = resolve(here, "../..")
 const repo = resolve(desktop, "../..")
@@ -37,6 +38,23 @@ const model = createServer(async(req,res)=>{
   if(r.stream){
     res.writeHead(200,{"Content-Type":"text/event-stream"})
     const send = (content,finish_reason=null) => res.write("data: "+JSON.stringify({choices:[{delta:{content},finish_reason}]})+"\n\n")
+    if(r.messages[0].content?.startsWith?.("建议知识文档说明。")){
+      assert.equal(r.tools,undefined)
+      const done=()=>{
+        send(JSON.stringify({description:"仅给出建议",tags:["草稿"]}),"stop")
+        res.end("data: [DONE]\n\n")
+      }
+      if(input.content.includes("pause-extract"))pending.set("pause-extract",done);else done()
+      return
+    }
+    if(r.messages[0].content?.startsWith?.("知识图谱整理。")){
+      const docs=JSON.parse(input.content)
+      assert.equal(docs.length,2)
+      assert(!input.content.includes("body-stays-private"))
+      const [a,b]=docs.map(d=>d.id)
+      send(JSON.stringify({groups:[{name:"资料复核",ids:[a,b]}],relations:[{a,b,reason:"共同检索",confidence:0.9}]}),"stop")
+      return res.end("data: [DONE]\n\n")
+    }
     if (digestFixture(r, send, res, pending)) return
     send("来自")
     function done(){
@@ -167,6 +185,7 @@ try{
   assert(cfg.config_revision)
   for(const id of ["first","second"])await a.rpc("thread.create",{id,alias:id},"thread.created")
   assert.equal((await b.rpc("thread.list",{},"thread.list")).threads.length,2)
+  await exerciseDirectories(a, b, command)
   const {matchingProjectReply}=req("tsx/cjs/api").require(join(repo,"chrome-extension/src/sidepanel/utils/project-request.ts"),here)
   async function projects(peer,type,data) {
     const reply=await peer.rpc(type,data)
@@ -190,6 +209,16 @@ try{
   a.send(first)
   const receipt=await b.next("chat.user","first")
   assert.equal(receipt.client_message_id,"one")
+  assert.equal((await b.rpc("board.get",{thread_id:"first"},"board.get")).writable,false)
+  assert.equal((await b.rpc("board.add_hint",{thread_id:"first",text:"不可抢先占有"},"error")).error,"BOARD_NOT_OWNED")
+  assert.equal((await b.rpc("chat.abort",{thread_id:"first"},"chat.error")).error,"TURN_NOT_OWNED")
+  for(const type of ["chat.create","chat.steer"]){
+    assert.equal((await b.rpc(type,{thread_id:"first",enqueue:true,message:"intrusion"},"chat.error")).error,"TURN_NOT_OWNED")
+  }
+  assert.equal((await b.rpc("thread.update",{thread_id:"first",updates:{tool_whitelist:[]}},"error")).error,"TURN_NOT_OWNED")
+  const current=await a.rpc("board.get",{thread_id:"first"},"board.get")
+  assert.equal(current.raw_board,null)
+  assert.equal(current.writable,true)
   const toArchive=op(assigned.revision,{project_id})
   assert.equal((await b.rpc("project.archive",toArchive,"project.error")).error_code,"PROJECT_THREAD_BUSY")
   await a.next("chat.token","first")
@@ -231,6 +260,36 @@ try{
   assert.equal((await b.rpc("thread.list",{only_trashed:true},"thread.list")).trash_count,1)
   await a.rpc("thread.restore",{thread_id:fork.thread.id},"thread.restored")
   console.log("PASS concurrent turns, journal, duplicate ACK, abort, queue, desktop, fork, trash and restore")
+  {
+    const before=calls.length
+    const draft={base_url:cfg.config.llm.base_url,model_name:"probe-local",native_vision:"auto",protocol:"openai",client_header_profile:"none"}
+    for(const bad of [{api_key:"do-not-use"},{base_url:"http://127.0.0.1:23401/v1"},{protocol:"anthropic"},{extra_headers:{}}]){
+      const err=await a.rpc("config.test",{llm_override:{...draft,...bad}},"config.testResult")
+      assert.equal(err.ok,false)
+      assert(!JSON.stringify(err).includes("do-not-use"))
+    }
+    assert.equal(calls.length,before)
+    const verified=await a.rpc("config.test",{llm_override:draft},"config.testResult")
+    assert(verified.ok && verified.native_vision)
+    assert.equal(verified.model_name,draft.model_name)
+    assert.equal(calls.length,before+2)
+    const probes=calls.slice(before)
+    assert(probes.every(c=>!c.tools && c.messages.length===1 && c.model==="probe-local"))
+    assert(probes[1].messages[0].content.some(p=>p.type==="image_url"))
+    assert.equal((await b.rpc("config.testVision",{},"config.testVisionResult")).ok,true)
+    assert.equal((await a.rpc("config.get",{},"config.updated")).config_revision,cfg.config_revision)
+    const once=await a.rpc("llm.oneshot",{system_prompt:"请为笔记本命名",user_content:"春季培训"},"llm.oneshot_result")
+    assert.equal(once.text,"来自春季培训")
+    assert(!calls.at(-1).tools && calls.at(-1).messages.length===2)
+    const hold=a.rpc("llm.oneshot",{system_prompt:"请为笔记本命名",user_content:"hold-notebook"},"llm.oneshot_result")
+    for(let i=0;i<200 && !pending.has("hold-notebook");i++)await new Promise(r=>setTimeout(r,10))
+    assert(pending.has("hold-notebook"))
+    assert.equal((await a.rpc("config.test",{},"config.testResult")).ok,false)
+    assert.equal((await b.rpc("settings.test",{},"config.testResult")).ok,true)
+    pending.get("hold-notebook")()
+    assert.equal((await hold).ok,true)
+    console.log("PASS connection/vision probe, no credential remapping, private notebook title and parallel peer isolation")
+  }
   assert.equal((await b.c.requestCockpitIdle()).state,"IDLE")
   await a.rpc("overlay.shell.open",{thread_id:"first"},"overlay.shell.accepted")
   await b.next("composer.lease","first",m=>m.holder==="overlay")
@@ -305,6 +364,8 @@ try{
   await a.rpc("thread.create",{id:"limit"},"thread.created")
   const staged={thread_id:"limit",upload_id:"72159086-7095-47f4-8baf-3180d6e1311f"}
   a.send({...staged,type:"file.upload.part",data:"[",index:0})
+  await a.rpc("thread.list",{},"thread.list")
+  assert.equal((await b.rpc("board.add_hint",{thread_id:staged.thread_id,text:"staged"},"error")).error,"BOARD_NOT_OWNED")
   assert.equal((await a.rpc("chat.create",{thread_id:"limit",message:"must-wait"},"chat.error")).error,"thread_busy")
   await b.rpc("thread.create",{id:"parallel-file"},"thread.created")
   b.send({...upload,thread_id:"parallel-file",clientMessageId:"parallel-inline"})
@@ -495,6 +556,48 @@ try{
     assert(!b.queue.some(v=>v.type==="tool.execute"))
   }
   console.log("PASS approved local reads use the host database, exclude note bodies and never run in Chrome")
+  {
+    const {buildKnowledgeGraphRequest,parseKnowledgeGraphPayload}=req("tsx/cjs/api").require(join(repo,"chrome-extension/src/knowledge-graph/wire.ts"),here)
+    a.send({type:"knowledge.import",content:"other-private-body",title:"补充",tags:["检索"],user_gesture:true})
+    await a.next("knowledge.list",null,m=>m.imported?.title==="补充")
+    const before=calls.length
+    const blocked=await a.rpc("knowledge.graph",{organize:true},"knowledge.graph")
+    assert(blocked.organize_error)
+    assert.equal(calls.length,before)
+    const request=buildKnowledgeGraphRequest({llmLabels:false,id:"kg.test",organize:true})
+    const ack=await a.rpc(request.type,request,request.type)
+    assert.equal(ack.organizing,true)
+    const graph=parseKnowledgeGraphPayload(await a.next("knowledge.graph",null,r=>r.id===request.id&&!r.organizing))
+    assert.equal(graph.nodes.length,2)
+    assert.equal(graph.edges.length,1)
+    assert.equal(graph.relations[0].reason,"共同检索")
+    assert.equal(graph.organized,true)
+    assert(!JSON.stringify(graph).includes("other-private-body"))
+    assert.equal(calls.length,before+1)
+    const group=graph.nodes[0].group_key
+    const lock=buildKnowledgeGraphRequest({llmLabels:false,id:"kg.lock",lockGroup:group})
+    const locked=parseKnowledgeGraphPayload(await a.rpc(lock.type,lock,lock.type))
+    assert.equal(locked.labels[group].locked,true)
+    assert.equal((await b.rpc("knowledge.graph",{},"knowledge.graph")).labels[group].locked,true)
+    assert.equal(calls.length,before+1)
+    const snapshot=graph.nodes[0].id
+    const suggest={id:snapshot,user_gesture:true}
+    assert((await a.rpc("knowledge.suggest",{id:snapshot},"knowledge.suggest")).extract_error)
+    assert.equal((await a.rpc("knowledge.suggest",suggest,"knowledge.suggest")).suggested.description,"仅给出建议")
+    a.send({type:"knowledge.get",id:snapshot})
+    assert.equal((await a.next("knowledge.doc",null,m=>m.doc.id===snapshot)).doc.description,"")
+    const preview={id:"kp-"+crypto.randomUUID(),user_gesture:true,content:"pause-extract"}
+    assert.equal((await a.rpc("knowledge.preview",preview,"knowledge.preview")).extract_pending,true)
+    for(let i=0;i<150&&!pending.has("pause-extract");i++)await new Promise(r=>setTimeout(r,10))
+    assert(pending.has("pause-extract"))
+    await b.rpc("knowledge.preview_cancel",{id:preview.id},"knowledge.preview_cancel")
+    await a.rpc("knowledge.preview_cancel",{id:preview.id},"knowledge.preview_cancel")
+    const cancelled=await a.next("knowledge.preview_suggested",null,m=>m.id===preview.id)
+    assert(cancelled.extract_error&&!cancelled.suggested)
+    pending.get("pause-extract")()
+    console.log("PASS reader suggestions stay drafts, canceled preview cannot land on another request")
+    console.log("PASS real graph wire, manual local catalog organization, metadata-only projection, locked group snapshot and no implicit model call")
+  }
   const {exerciseFleet}=await import("./host-fleet.mjs")
   await exerciseFleet({a,b,calls,pending,delegation})
   const {exercisePacks}=await import("./host-packs.mjs")

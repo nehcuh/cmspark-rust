@@ -6,6 +6,9 @@ use ring::digest::{SHA256, digest};
 mod context;
 mod document;
 mod folders;
+pub(crate) mod graph;
+pub(crate) mod import;
+pub(crate) mod suggestions;
 use document::Document;
 #[cfg(test)]
 mod tests;
@@ -24,6 +27,9 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             PRIMARY KEY(skill,id)
          );
          CREATE INDEX IF NOT EXISTS panel_duplicate ON panel_documents(skill,fingerprint);
+         CREATE TABLE IF NOT EXISTS panel_graph(
+           singleton INTEGER PRIMARY KEY CHECK(singleton=1), data TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS panel_folders(
             bucket TEXT NOT NULL, path TEXT NOT NULL, description TEXT NOT NULL,
             PRIMARY KEY(bucket,path)
@@ -128,20 +134,7 @@ impl Store {
                 let id = required(m, "id")?;
                 let mut doc = self.document(false, id)?;
                 let list = self.panel_list(false)?;
-                let tags = doc.meta["tags"].as_array().ok_or(INVALID)?;
-                let related = list["docs"]
-                    .as_array()
-                    .ok_or(INVALID)?
-                    .iter()
-                    .filter(|d| {
-                        d["id"] != id
-                            && d["tags"]
-                                .as_array()
-                                .is_some_and(|t| t.iter().any(|tag| tags.contains(tag)))
-                    })
-                    .take(3)
-                    .map(|d| json!({"id":d["id"],"title":d["title"]}))
-                    .collect::<Vec<_>>();
+                let related = graph::related(&doc.meta, list["docs"].as_array().ok_or(INVALID)?);
                 if kind == "knowledge.related" {
                     json!({"type":kind,"id":id,"related":related})
                 } else {
@@ -257,6 +250,19 @@ impl Store {
         })
     }
 
+    pub(crate) fn check_skill_draft(skill: &Value) -> Result<()> {
+        let content = format!(
+            "---\nname: {}\ndescription: {}\ntype: prompt_template\n---\n{}",
+            skill["name"],
+            skill["description"],
+            skill["body"].as_str().ok_or(INVALID)?
+        );
+        let doc = Document::parse(&json!({"content":content}), true)?;
+        if doc.meta["name"] != skill["name"] || doc.meta["description"] != skill["description"] {
+            return Err(INVALID.into());
+        }
+        Ok(())
+    }
     pub(crate) fn approved_skill(&self, name: &str) -> Result<Value> {
         let doc = self.document(true, name)?;
         if doc.id() != name {
@@ -280,7 +286,7 @@ impl Store {
             })
             .collect::<Result<Vec<_>>>()?;
         if skill {
-            Ok(json!({"type":"skill.list","skills":docs}))
+            Ok(json!({"type":"skill.list","skills":docs,"native_documents":true}))
         } else {
             Ok(json!({"type":"knowledge.list","docs":docs,"folders":self.panel_folders()?}))
         }

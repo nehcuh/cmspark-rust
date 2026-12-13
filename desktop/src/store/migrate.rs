@@ -13,7 +13,7 @@ pub(super) use stage::discard_private;
 pub(crate) use stage::private_directory;
 pub(crate) use stage::publish_private;
 #[cfg(windows)]
-pub(crate) use stage::{create_private, playback_cache};
+pub(crate) use stage::{create_private, create_private_directory, playback_cache};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
@@ -69,6 +69,7 @@ pub struct Counts {
     pub messages: usize,
     pub meetings: usize,
     pub transcripts: usize,
+    pub originals: usize,
     pub minutes: usize,
     pub recordings: usize,
     pub media_bytes: u64,
@@ -112,6 +113,18 @@ struct Meeting {
     labels: Vec<(String, bool)>,
     minutes: Option<String>,
     stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original: Option<Original>,
+    // Nonempty only when adding a missing original to an unchanged,
+    // previously imported meeting. No stored job is replaced.
+    #[serde(skip)]
+    supplement: Option<(String, String, bool)>,
+}
+
+#[derive(Serialize)]
+struct Original {
+    text: String,
+    labels: Vec<(String, bool)>,
 }
 
 #[derive(Serialize)]

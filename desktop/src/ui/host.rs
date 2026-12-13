@@ -36,7 +36,7 @@ impl Workspace {
                     .justify_between()
                     .child(muted(
                         format!(
-                            "仅本次连接 · {} · {} · 最后 8 条脱敏摘录",
+                            "仅本次连接 · {} · {} · 使用脱敏摘要或最后 8 条摘录",
                             self.endpoint, self.chosen
                         ),
                         cx,
@@ -44,9 +44,9 @@ impl Workspace {
                     .child(
                         Button::new("host-digest")
                             .label(if host.digests.enabled() {
-                                "停用本机摘要"
+                                "停止摘要、技能和专家归纳"
                             } else {
-                                "允许本次生成摘要"
+                                "允许本机摘要、技能和专家归纳"
                             })
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.enable_local_digests();

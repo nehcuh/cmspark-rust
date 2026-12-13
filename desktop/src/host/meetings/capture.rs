@@ -273,6 +273,7 @@ impl Capture {
         if !self.partial.is_empty() {
             let samples = std::mem::take(&mut self.partial);
             tx.try_send(Segment {
+                voice: None,
                 record: self.record,
                 start: self.received - samples.len(),
                 samples,

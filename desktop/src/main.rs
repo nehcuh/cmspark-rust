@@ -20,17 +20,8 @@ mod host;
 pub mod inference;
 #[cfg(all(feature = "standalone", any(target_os = "linux", windows)))]
 mod installer;
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 mod library;
-#[cfg(all(not(target_os = "macos"), feature = "native-runtime"))]
-mod library {
-    #[cfg(target_os = "linux")]
-    pub(crate) mod directory;
-    #[cfg(windows)]
-    #[path = "directory_windows.rs"]
-    pub(crate) mod directory;
-    pub(crate) mod policy;
-}
 #[cfg(feature = "native-runtime")]
 mod markdown;
 #[cfg(feature = "native-runtime")]
@@ -1047,7 +1038,7 @@ impl Workspace {
                 self.host.ensure_removable(&id)?;
                 db.ensure_parent_removable(db.selected)
                     .map_err(|_| "请先在父对话中停止子任务。".to_owned())?;
-                Ok((id, db.child_ids(db.selected)?))
+                Ok((id, db.removal_children(db.selected, delete)?))
             }) {
                 Ok(id) => id,
                 Err(e) => {

@@ -355,9 +355,18 @@ impl Workspace {
         if command.reply.is_closed() {
             return;
         }
-        let result = self
-            .perform_fleet(&command)
-            .map(|data| json!({"success":true,"data":data}));
+        let result = self.perform_fleet(&command).map(|data| {
+            if command.tool == "board_complete" {
+                self.host.board_editors.remove(&command.thread);
+            } else if matches!(
+                command.tool,
+                "spawn_worker" | "spawn_expert_team" | "cooperation_plan" | "cooperation_review"
+            ) || (command.tool == "ask_user" && command.args["record_fact"] == true)
+            {
+                self.host.claim_board(&command.thread, command.peer);
+            }
+            json!({"success":true,"data":data})
+        });
         let _ = command.reply.try_send(result);
         self.refresh(cx);
         cx.notify();
@@ -372,6 +381,10 @@ impl Workspace {
         let run = self.host.live.get(&ticket).ok_or("stale_ticket")?;
         if !self.host.active(peer)
             || !self.host.tools
+            || !self.host.browser.panel_surface(peer)
+            || !self.host.board_editor(public, peer)
+            || self.chosen.is_empty()
+            || self.active_endpoint()?.provider() != inference::Provider::Local
             || run.peer != Some(peer)
             || run.fleet_revision.is_none()
             || run.fleet_revision != self.host.browser.revision(public)
@@ -445,7 +458,7 @@ impl Workspace {
                     return Err("WORKER_START_FAILED".into());
                 }
                 for launch in &launches {
-                    self.host.browser.track_worker(&launch.id, peer);
+                    self.host.browser.track_worker(&launch.id, public, peer);
                     let live = self
                         .host
                         .live
@@ -537,32 +550,118 @@ impl Workspace {
         }
     }
 
+    // A board can be empty while the first model turn is already streaming.
+    // Never let a second panel create an editor lease behind that writer.
+    fn board_writable(&self, parent: i64, public: &str, peer: u64) -> bool {
+        let Some(db) = self.local.as_ref() else {
+            return false;
+        };
+        self.host.browser.panel_surface(peer)
+            && self.host.browser.gate(peer, public).is_ok()
+            && self.host.board_editor(public, peer)
+            && db.ticket_for(parent).is_none_or(|ticket| {
+                self.host
+                    .live
+                    .get(&ticket)
+                    .is_some_and(|run| run.peer == Some(peer))
+            })
+            && self.host.turn_writer(public, peer)
+    }
+    fn board_release_key(&self, parent: i64, public: &str, peer: u64) -> Option<String> {
+        let db = self.local.as_ref()?;
+        let (owner, rev, key) = self.host.board_editors.get(public)?;
+        if *owner != peer
+            || Some(*rev) != self.host.browser.revision(public)
+            || !self.board_writable(parent, public, peer)
+            || db.ticket_for(parent).is_some()
+            || !self.host.template_idle(public)
+            || db.ensure_parent_removable(parent).is_err()
+        {
+            return None;
+        }
+        Some(key.to_string())
+    }
+
     pub(super) fn fleet_request(
         &mut self,
         peer: u64,
         m: &Value,
         cx: &mut Context<Self>,
     ) -> Result<Value> {
-        let db = self.local.as_ref().ok_or("offline")?;
         let kind = m["type"].as_str().ok_or(INVALID)?;
-        if matches!(kind, "board.get" | "board.add_hint") {
+        if matches!(
+            kind,
+            "board.get" | "board.add_hint" | "board.stop" | "board.release"
+        ) {
             let public = label(m, "thread_id", 64)?;
             let result = (|| -> Result<Value> {
+                let db = self.local.as_ref().ok_or("offline")?;
                 let (parent, host) = db.board_owner(public)?;
-                if host != public && !self.host.browser.controls_worker(public, peer) {
-                    return Err("WORKER_NOT_OWNED".into());
+                if !self.host.browser.panel_surface(peer)
+                    && (kind != "board.get"
+                        || !self.host.browser.project_surface(peer)
+                        || self.host.browser.gate(peer, &host).is_err()
+                        || host != public && !self.host.browser.controls_worker(public, peer))
+                {
+                    return Err("BOARD_NOT_OWNED".into());
                 }
                 if kind == "board.get" {
                     let raw = db.board(parent)?;
+                    let writable = host == public && self.board_writable(parent, &host, peer);
+                    let can_stop =
+                        writable && raw["status"] == "open" && db.ticket_for(parent).is_none();
+                    let release = if writable {
+                        self.board_release_key(parent, &host, peer)
+                    } else {
+                        None
+                    };
                     return Ok(
-                        json!({"type":"board.get","thread_id":public,"host_thread_id":host,
+                        json!({"type":"board.get","thread_id":public,"writable":writable,"release_key":release,"stop_revision":can_stop.then(||db.board_revision(parent,&raw)),"host_thread_id":host,
                         "raw_board":raw,"board":board_view(&raw),"open_intent_count":raw["intents"].as_array().map_or(0,|a|a.iter().filter(|i|i["status"]=="open"||i["status"]=="claimed").count())}),
                     );
                 }
                 if self.host.browser.gate(peer, &host).is_err() {
                     return Err("OVERLAY_STANDBY".into());
                 }
+                if host != public || !self.board_writable(parent, &host, peer) {
+                    return Err("BOARD_NOT_OWNED".into());
+                }
+                if kind == "board.release" {
+                    if m["user_gesture"] != true
+                        || m["release_key"].as_str().is_none_or(|key| {
+                            self.board_release_key(parent, &host, peer).as_deref() != Some(key)
+                        })
+                    {
+                        return Err("BOARD_CHANGED".into());
+                    }
+                    self.host.board_editors.remove(&host);
+                    self.host.browser.forget_parent_grants(&host);
+                    if self
+                        .host
+                        .browser
+                        .reconnect
+                        .as_ref()
+                        .is_some_and(|r| r.parent == host)
+                    {
+                        self.host.cancel_reconnect();
+                    }
+                    return Ok(json!({"type":"board.released","thread_id":public}));
+                }
+                if kind == "board.stop" {
+                    if host != public
+                        || m["user_gesture"] != true
+                        || !self.host.browser.panel_surface(peer)
+                        || !self.host.template_idle(&host)
+                    {
+                        return Err("BOARD_PENDING".into());
+                    }
+                    let raw = db.abandon_board(parent, label(m, "expected_revision", 64)?)?;
+                    self.host.board_editors.remove(&host);
+                    self.host.updated(db, parent);
+                    return Ok(json!({"type":"board.stopped","thread_id":public,"raw_board":raw}));
+                }
                 let raw = db.add_hint(parent, label(m, "text", 2000)?)?;
+                self.host.claim_board(&host, peer);
                 Ok(
                     json!({"type":"board.add_hint_result","family":"board","request_type":kind,
                     "host_thread_id":host,"thread_id":public,"raw_board":raw}),
@@ -570,6 +669,7 @@ impl Workspace {
             })();
             return Ok(result.unwrap_or_else(|e|json!({"type":"error","family":"board","request_type":kind,"thread_id":public,"error":e})));
         }
+        let db = self.local.as_ref().ok_or("offline")?;
         if !matches!(kind, "worker.pause" | "worker.resume" | "fleet.stop_all") {
             return Err(INVALID.into());
         }

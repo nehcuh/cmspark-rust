@@ -139,6 +139,7 @@ impl Workspace {
                     json!({"type":"error","error":"请手动确认解除绑定。","code":"user_gesture_required"}),
                 ));
             }
+            state.documents.revoke(thread);
             let selections = &mut state.workspaces;
             selections
                 .prompt
@@ -172,7 +173,10 @@ impl Workspace {
             }
             state.revoke_previous(Some(peer), thread);
             cx.notify();
+            // Revoke even if a damaged preference blocks the persistent edit.
+            directories::clear(db, thread)?;
             receipt["workspace_root"] = Value::Null;
+            receipt["workspace_scope"] = Value::Null;
             return Ok(Some(
                 json!({"type":"workspace.clear_result","thread":receipt}),
             ));
@@ -229,7 +233,8 @@ impl Workspace {
             reply["error"] = json!("请在桌面分享 ACP 连接，并确认此对话允许运行。");
             return Ok(Some(reply));
         }
-        if state.workspaces.prompt.is_some()
+        if state.documents.selecting(&thread)
+            || state.workspaces.prompt.is_some()
             || state.retained().is_some()
             || state.pending.is_some()
             || state.running.is_some()
