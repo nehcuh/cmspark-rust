@@ -7,6 +7,7 @@ mod resources;
 mod service;
 #[cfg(test)]
 mod tests;
+mod transcript;
 mod vision;
 
 use super::{Api, Context, Meeting, Meetings, Service, Store, Uuid, Value, Workspace, json};
@@ -47,35 +48,38 @@ const EXPORT: &str = "meeting.export_knowledge";
 const MATERIAL: &str = "meeting.material";
 
 pub(super) fn handles(m: &Value) -> bool {
-    matches!(
-        m["type"].as_str(),
-        Some(
-            LIVE | EDIT
-                | MINUTES
-                | MATERIAL
-                | EXPORT
-                | "meeting.prepare_knowledge_export"
-                | "meeting.prepare_assist"
-                | "meeting.prepare_minutes"
-                | "meeting.save_minutes"
-                | "meeting.set_transcript"
-                | "meeting.set_reference"
-                | "meeting.import_reference"
-                | "meeting.translation.list"
-                | "meeting.translation.prepare"
-                | "meeting.translation.run"
-                | "meeting.translation.cancel"
-                | "meeting.visual.list"
-                | "meeting.visual.prepare"
-                | vision::LANE
-                | "meeting.visual.cancel"
-                | "meeting.visual.remove"
+    m["type"].as_str().is_some_and(transcript::handles)
+        || matches!(
+            m["type"].as_str(),
+            Some(
+                LIVE | EDIT
+                    | MINUTES
+                    | MATERIAL
+                    | EXPORT
+                    | "meeting.prepare_knowledge_export"
+                    | "meeting.prepare_assist"
+                    | "meeting.prepare_minutes"
+                    | "meeting.save_minutes"
+                    | "meeting.set_reference"
+                    | "meeting.import_reference"
+                    | "meeting.translation.list"
+                    | "meeting.translation.prepare"
+                    | "meeting.translation.run"
+                    | "meeting.translation.cancel"
+                    | "meeting.visual.list"
+                    | "meeting.visual.prepare"
+                    | vision::LANE
+                    | "meeting.visual.cancel"
+                    | "meeting.visual.remove"
+            )
         )
-    )
 }
 
 fn fault(kind: &str, code: &str) -> Value {
     let message = match code {
+        DENY if transcript::handles(kind) => {
+            "请在桌面会议页允许本次文字编辑，或为当前转写单独允许会议助手。"
+        }
         DENY => "请先在桌面会议页为当前配对连接单独允许本机翻译与会议助手。",
         "vision_not_approved" => "请先在桌面会议页为本次已完成的录屏允许本机画面复核。",
         STALE | "minutes_consent_changed" | "assist_context_expired" => {
@@ -114,7 +118,7 @@ fn uid() -> String {
 fn len(s: &str) -> usize {
     s.encode_utf16().count()
 }
-fn clean(s: &str, max: usize) -> Api<&str> {
+pub(super) fn clean(s: &str, max: usize) -> Api<&str> {
     if s.len() > max.saturating_mul(4) || len(s) > max {
         return Err("too_long");
     }
@@ -253,6 +257,18 @@ impl Assistant {
         run: impl FnOnce(&Model, &Path, Arc<AtomicBool>) -> Api<Outcome> + Send + 'static,
     ) -> Api<Option<Value>> {
         let model = self.model.clone().ok_or(DENY)?;
+        self.launch_local(lane, owner, m, db, move |dir, cancel| {
+            run(&model, dir, cancel)
+        })
+    }
+    fn launch_local(
+        &mut self,
+        lane: &'static str,
+        owner: &str,
+        m: &Value,
+        db: &Store,
+        run: impl FnOnce(&Path, Arc<AtomicBool>) -> Api<Outcome> + Send + 'static,
+    ) -> Api<Option<Value>> {
         let dir = db.meeting_dir().map_err(|_| SAVE)?;
         let cancel: Arc<AtomicBool> = Arc::default();
         let stop = cancel.clone();
@@ -271,7 +287,7 @@ impl Assistant {
                 if cancel.load(Ordering::Acquire) {
                     return Err("aborted");
                 }
-                run(&model, &dir, cancel)
+                run(&dir, cancel)
             })
             .map_err(|_| BUSY)?;
         self.pending.push(Pending {
@@ -306,7 +322,9 @@ impl Assistant {
         let result = p.task.join().unwrap_or(Err(FAILED));
         let db = db?;
         let meeting = meeting.filter(|s| s.id == p.owner || p.owner.is_empty())?;
-        let result = if self.model.is_none() || p.stop.load(Ordering::Acquire) {
+        let result = if (self.model.is_none() && p.lane != transcript::LANE)
+            || p.stop.load(Ordering::Acquire)
+        {
             Err("aborted")
         } else {
             result.and_then(|result| self.accept(meeting, db, result))
@@ -321,6 +339,9 @@ impl Meetings {
 }
 impl Workspace {
     fn assistant_target(&self) -> Option<Model> {
+        if self.host.meetings.importing_file() {
+            return None;
+        }
         let p = self.host.meetings.grant.as_ref()?;
         if self.host.peers.len() != 1
             || !self.host.active(p.peer)
@@ -395,6 +416,9 @@ impl Workspace {
         let kind = m["type"].as_str().unwrap_or_default();
         let s = &mut self.host.meetings;
         let action = (|| {
+            if s.importing_file() {
+                return Err(BUSY);
+            }
             let p = s
                 .grant
                 .as_mut()
@@ -402,7 +426,7 @@ impl Workspace {
                 .ok_or(DENY)?;
             let meeting = p.meeting.as_mut().ok_or(DENY)?;
             let db = self.local.as_ref().ok_or(DENY)?;
-            s.assistant.route(meeting, peer, m, kind, db)
+            s.assistant.route(meeting, peer, m, kind, db, p.local_edits)
         })();
         action.unwrap_or_else(|e| Some(fault(kind, e)))
     }

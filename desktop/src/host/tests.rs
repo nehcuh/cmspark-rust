@@ -140,11 +140,71 @@ fn paired_workspace(cx: &mut TestAppContext) {
         cx.executor().advance_clock(Duration::from_millis(10));
         match input.try_recv() {
             Ok(line) if line == "quit" => break,
+            Ok(line) if matches!(line.as_str(), "worker-check" | "worker-yes" | "worker-no") => {
+                let pending = cx.pending_prompt().is_some_and(|(_, detail)| {
+                    detail.contains("所属对话 fleet") && detail.contains("不会重跑任务")
+                });
+                if line != "worker-check" {
+                    assert!(pending);
+                    cx.simulate_prompt_answer(if line == "worker-yes" {
+                        "确认接管"
+                    } else {
+                        "取消"
+                    });
+                }
+                publish(json!({"action":line,"pending":pending}));
+            }
+            Ok(line)
+                if matches!(
+                    line.as_str(),
+                    "share-question" | "share-confirm" | "share-reject"
+                ) =>
+            {
+                let pending = cx.pending_prompt().is_some_and(|(_, detail)| {
+                    detail.contains("转写 #")
+                        && detail.contains("5 分钟")
+                        && detail.contains("纪要 #")
+                });
+                if line != "share-question" {
+                    assert!(pending);
+                    cx.simulate_prompt_answer(if line == "share-confirm" {
+                        "仅分享 5 分钟"
+                    } else {
+                        "取消"
+                    });
+                }
+                publish(json!({"action":line,"pending":pending}));
+            }
             Ok(line) => cx
                 .update_window(win, |_, w, cx| {
                     app.update(cx, |s, cx| {
                         let mut status = json!({"action":line});
                         match line.as_str() {
+                            "expire-history" => {
+                                s.host.history.age();
+                                s.host.expire_history();
+                            }
+                            "cancel-parse" => {
+                                // Enter and cancel in one update before any worker can publish.
+                                let (peer, upload) = s.host.uploads.owner_for_test("limit");
+                                s.handle_host(
+                                    peer,
+                                    json!({"type":"file.upload","id":"cancel-upload",
+                                    "thread_id":"limit","upload_id":upload,"part_count":1,
+                                    "message":"cancel","clientMessageId":"cancel-before-publish"}),
+                                    w,
+                                    cx,
+                                );
+                                assert!(s.host.parsing.contains_key("limit"));
+                                s.handle_host(
+                                    peer,
+                                    json!({"type":"chat.abort","id":"cancel-parse",
+                                    "thread_id":"limit"}),
+                                    w,
+                                    cx,
+                                );
+                                assert!(!s.host.parsing_for("limit"));
+                            }
                             "age-upload" | "age-upload-on-finish" => {
                                 let (peer, upload) = s.host.uploads.age_for_test("limit");
                                 assert!(!s.host.parsing_for("limit"));
@@ -212,18 +272,49 @@ fn paired_workspace(cx: &mut TestAppContext) {
                                 s.set_input("desktop".into(), w, cx);
                                 s.submit(false, w, cx);
                             }
-                            "approve-meeting" => {
+                            "approve-meeting-edits" => {
+                                s.page(Page::Meetings, w, cx);
+                                status["allowed"] = json!(s.can_approve_meeting_edits());
+                                s.approve_meeting_edits(cx);
+                            }
+                            "approve-meeting-text" => {
+                                s.page(Page::Meetings, w, cx);
+                                s.approve_meeting_text(cx);
+                                status["granted"] = json!(s.host.meetings.granted());
+                            }
+                            "approve-meeting" | "approve-meeting-file" => {
+                                s.page(Page::Meetings, w, cx);
                                 s.studio.choose_speech_model(
                                     std::env::var_os("CMSPARK_TEST_WHISPER_GGML")
                                         .unwrap()
                                         .into(),
                                 );
-                                s.approve_meeting(cx);
+                                if line == "approve-meeting-file" {
+                                    s.approve_meeting_file(cx)
+                                } else {
+                                    s.approve_meeting(cx)
+                                }
                                 status["granted"] = json!(s.host.meetings.granted());
                             }
                             "meeting-status" => {
+                                status["sharing"] = json!(s.host.meetings.sharing());
                                 status["available"] =
                                     json!(!s.host.meetings.granted() && !s.host.meetings.busy());
+                            }
+                            "share-last-minutes" => {
+                                s.page(Page::Meetings, w, cx);
+                                s.reload_jobs(cx);
+                                let job = s
+                                    .studio
+                                    .meetings
+                                    .iter()
+                                    .find(|j| {
+                                        j.kind == crate::store::jobs::Kind::Minutes
+                                            && j.shareable_text()
+                                    })
+                                    .unwrap()
+                                    .id;
+                                s.share_meeting(job, w, cx);
                             }
                             "revoke-meeting" => s.revoke_meeting(cx),
                             "quit-meeting" => {

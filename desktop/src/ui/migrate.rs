@@ -48,7 +48,9 @@ fn work(target: Target, action: Action, stop: &AtomicBool) -> Result<Outcome> {
 
 fn summary(counts: &Counts) -> String {
     format!(
-        "{} 个对话 · {} 条消息 · {} 场会议\n{} 份转写 · {} 份纪要 · {} 个录制文件（{:.1} MiB）",
+        "{} 个项目 · {} 条分组关系\n{} 个对话 · {} 条消息 · {} 场会议\n{} 份转写 · {} 份纪要 · {} 个录制文件（{:.1} MiB）",
+        counts.projects,
+        counts.memberships,
         counts.threads,
         counts.messages,
         counts.meetings,
@@ -241,7 +243,8 @@ impl Workspace {
         let c = &plan.counts;
         let can_model = c.connection.is_some() && self.model_slot_empty(cx);
         let model = can_model && m.include_model;
-        let empty = c.threads == 0 && c.meetings == 0 && !model;
+        let empty =
+            c.projects == 0 && c.memberships == 0 && c.threads == 0 && c.meetings == 0 && !model;
         area=area.child(div().font_weight(FontWeight::MEDIUM).child(summary(c)))
             .child(muted(format!("已存在 {} 项，同标识冲突 {} 项，均不覆盖。跳过 {} 项，隐藏 {} 处疑似敏感原文。",c.duplicates,c.conflicts,c.skipped,c.masked),cx))
             .child(muted("只复制用户与助手正文、转写、纪要和正式录制文件。排除回收站、工具记录、附件、临时音频及密钥配置。文本和媒体可能含私人信息，将以明文保存在本机。继续对话时历史内容可能发送给你选择的模型。",cx));

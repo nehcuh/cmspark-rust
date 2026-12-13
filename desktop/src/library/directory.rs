@@ -351,9 +351,8 @@ impl Child<'_> {
     }
 }
 
-/// Open a single picked file or an app-private meeting file, keeping the
+/// Open a single authorized file or an app-private meeting file, keeping the
 /// parent's no-link and local-mount checks during the final lookup.
-#[cfg(target_os = "linux")]
 pub(crate) fn selected(path: &Path, private: bool) -> io::Result<File> {
     use std::os::unix::fs::MetadataExt;
     let invalid = io::ErrorKind::InvalidInput;
@@ -365,7 +364,11 @@ pub(crate) fn selected(path: &Path, private: bool) -> io::Result<File> {
     }
     let file = open_at(&root.directory, &name, false)?;
     let metadata = file.metadata()?;
-    if mount(&file)? != mount(&root.directory)?
+    #[cfg(target_os = "linux")]
+    let same_mount = mount(&file)? == mount(&root.directory)?;
+    #[cfg(target_os = "macos")]
+    let same_mount = local(&file) && metadata.dev() == root.directory.metadata()?.dev();
+    if !same_mount
         || stamp(&file, None)? != before
         || stamp(&root.directory, Some(&name))? != before
         || (private

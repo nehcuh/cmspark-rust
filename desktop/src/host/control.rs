@@ -422,6 +422,20 @@ fn stop_and_wait(dir: &Path, limit: Duration) -> Result<Value> {
     }
 }
 
+/// A second ordinary launch should present the authenticated owner, never
+/// create a second editor. The launching process does not retry an action.
+#[cfg(feature = "standalone")]
+pub(crate) fn raise_existing(dir: &Path) -> bool {
+    if std::env::args_os().len() != 1 || cold(dir) {
+        return false;
+    }
+    let start = std::time::Instant::now();
+    while !dir.join(FILE).exists() && start.elapsed() < TIMEOUT {
+        thread::sleep(Duration::from_millis(25));
+    }
+    send(dir, Action::Show).is_ok()
+}
+
 pub(crate) fn cli() {
     if cfg!(feature = "snapshot") {
         return;
@@ -481,13 +495,11 @@ impl Workspace {
             Ok(service) => self.host.controller = Some(service),
             Err(e) => self.notice = e,
         }
-        #[cfg(target_os = "macos")]
         {
             self.host.keep_running =
                 db.get("background_on_close").ok().flatten().as_deref() == Some("1");
         }
     }
-    #[cfg(target_os = "macos")]
     pub(crate) fn toggle_background(&mut self, cx: &mut Context<Self>) {
         if let Some(db) = &self.local {
             let enabled = !self.host.keep_running;

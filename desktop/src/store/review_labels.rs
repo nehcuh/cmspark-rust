@@ -65,3 +65,27 @@ impl ReviewLabels {
         Ok(())
     }
 }
+
+fn time(seconds: f64) -> Result<String> {
+    if !seconds.is_finite() || !(0.0..=359_999.999).contains(&seconds) {
+        return Err(INVALID.into());
+    }
+    let ms = (seconds * 1000.0).round() as u64;
+    Ok(format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        ms / 3600000,
+        ms / 60000 % 60,
+        ms / 1000 % 60,
+        ms % 1000
+    ))
+}
+
+pub(super) fn row_stamp(t0: Option<f64>, t1: Option<f64>, n: usize) -> Result<String> {
+    let label = match (t0, t1) {
+        (Some(a), Some(b)) if b >= a => format!("{}–{}", time(a)?, time(b)?),
+        (Some(a), None) => time(a)?,
+        (None, None) => format!("原文第 {} 行", n + 1),
+        _ => return Err(INVALID.into()),
+    };
+    Ok(label)
+}

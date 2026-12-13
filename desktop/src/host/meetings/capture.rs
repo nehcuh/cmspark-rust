@@ -101,10 +101,11 @@ impl Capture {
     pub fn done(&self) -> bool {
         matches!(self.phase, Phase::Finished | Phase::Failed)
     }
+    pub(super) fn complete(&self) -> bool {
+        self.outcome == Some("complete")
+    }
     pub(super) fn sealed_wave(&self) -> Option<Arc<Recording>> {
-        self.wave
-            .clone()
-            .filter(|_| self.outcome == Some("complete"))
+        self.wave.clone().filter(|_| self.complete())
     }
     pub fn request_stop(&mut self) {
         if self.phase == Phase::Capturing {

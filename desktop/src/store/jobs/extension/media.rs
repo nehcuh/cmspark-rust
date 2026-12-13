@@ -1,5 +1,6 @@
 //! A single private recording backs the archived job and the range reader.
 //! A caller never supplies a filesystem path or a file name.
+mod integrity;
 pub(crate) mod seal;
 use super::*;
 #[cfg(unix)]
@@ -21,6 +22,7 @@ const INVALID: &str = "录制归档无效或已更改";
 struct Stamp(i64, i64, i64, i64);
 
 pub(crate) struct Recording {
+    blocks: integrity::Blocks,
     writer: Writer,
     hash: ring::digest::Context,
     stamp: Stamp,
@@ -53,6 +55,7 @@ impl Recording {
     pub(crate) fn new(dir: &Path) -> Result<Self> {
         let writer = Writer::open(dir, "webm")?;
         Ok(Self {
+            blocks: Default::default(),
             hash: ring::digest::Context::new(&ring::digest::SHA256),
             stamp: stamp(&writer)?,
             writer,
@@ -96,7 +99,10 @@ impl Recording {
             .flat_map(|s| ((*s * 32768.) as i16).to_le_bytes())
             .collect();
         write_pcm(&mut writer, 16_000, &bytes)?;
+        let mut blocks = previous.map(|last| last.blocks.clone()).unwrap_or_default();
+        blocks.append(&bytes);
         Ok(Self {
+            blocks,
             hash: ring::digest::Context::new(&ring::digest::SHA256),
             stamp: stamp(&writer)?,
             writer,
@@ -119,6 +125,16 @@ impl Recording {
     fn check(&self) -> Result<()> {
         if self.stamp != stamp(&self.writer)? {
             return Err(INVALID.into());
+        }
+        if self.is_wave() {
+            let mut header = [0u8; 44];
+            self.writer
+                .file
+                .read_exact_at(&mut header, 0)
+                .map_err(|_| INVALID)?;
+            if header != crate::transcription::pcm_header_at((self.bytes() - 44) as u32, 16_000) {
+                return Err(INVALID.into());
+            }
         }
         Ok(())
     }
@@ -144,6 +160,7 @@ impl Recording {
             .map_err(|_| INVALID)?;
         w.size += bytes.len() as u64;
         self.hash.update(bytes);
+        self.blocks.append(bytes);
         self.stamp = stamp(w)?;
         Ok(())
     }
@@ -153,11 +170,12 @@ impl Recording {
             return Err(INVALID.into());
         }
         self.check()?;
-        let mut bytes = vec![0u8; length];
-        self.writer
-            .file
-            .read_exact_at(&mut bytes, offset)
-            .map_err(|_| INVALID)?;
+        let at = offset as usize;
+        let bytes = self.blocks.read(
+            &self.writer.file,
+            if self.is_wave() { 44 } else { 0 },
+            at..at + length,
+        )?;
         self.check()?;
         Ok(bytes)
     }
@@ -371,6 +389,31 @@ mod tests {
         assert_eq!(&bytes[44..], &[0, 128, 0, 0, 0, 64, 0, 32]);
     }
 
+    #[test]
+    fn ranges_match_the_uploaded_blocks_even_when_the_filesystem_reuses_a_timestamp() {
+        let tmp = crate::store::private_test_dir();
+        let db = Store::open(tmp.path()).unwrap();
+        let dir = db.meeting_dir().unwrap();
+        let head = Recording::wave(&dir, None, 0, &vec![0.125; 40_000]).unwrap();
+        let mut clip = Recording::wave(&dir, Some(&head), 40_000, &vec![0.25; 30_000]).unwrap();
+        assert_eq!(clip.read(42, 4).unwrap(), [2, 0, 0, 16]);
+        assert_eq!(
+            clip.read(44 + 65_536 - 3, 8).unwrap(),
+            [16, 0, 16, 0, 16, 0, 16, 0]
+        );
+        assert_eq!(clip.read(44 + 80_000 - 2, 4).unwrap(), [0, 16, 0, 32]);
+        assert_eq!(clip.read(44 + 140_000 - 2, 2).unwrap(), [0, 32]);
+        assert_eq!(clip.read(0, 140_044).unwrap().len(), 140_044);
+        for at in [44, 44 + 65_536, 44 + 139_999] {
+            clip.writer.file.write_all_at(&[1], at).unwrap();
+            clip.writer.file.sync_all().unwrap();
+            // Simulate a filesystem where the same-size write did not
+            // change the recorded mtime/ctime, on every test platform.
+            clip.stamp = stamp(&clip.writer).unwrap();
+            assert!(clip.read(at, 1).is_err());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn playback_pins_the_file_and_refuses_mutation_or_an_unexpected_link() {
@@ -388,7 +431,6 @@ mod tests {
                     std::fs::write(path, [0; 76]).unwrap();
                 }
                 _ => {
-                    std::thread::sleep(std::time::Duration::from_millis(3));
                     std::fs::write(path, [0; 76]).unwrap();
                 }
             }

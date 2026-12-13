@@ -2,10 +2,15 @@
 //! URL discovery, profile reuse, or client-supplied program/flags.
 use super::{CLOSED, Deadline, worker::Guard};
 use serde_json::{Value, json};
-use std::{
-    io::{self, Read, Write},
-    os::unix::net::UnixStream,
-};
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+type SendPipe = UnixStream;
+#[cfg(unix)]
+type Receive = UnixStream;
+#[cfg(windows)]
+use super::worker::{Receive, SendPipe};
 const INVALID: &str = "浏览器返回了无法识别的消息，请重新打开。";
 const MAX_REPLY: usize = 2 * 1024 * 1024;
 const MAX_COMMAND: usize = 128 * 1024;
@@ -182,8 +187,8 @@ fn navigation_waits_for_the_main_frame_commit_and_its_loader() {
 pub(super) struct Pipe {
     // Declared first so its Drop waits for Chrome before the sockets vanish.
     guard: Guard,
-    send: UnixStream,
-    receive: UnixStream,
+    send: SendPipe,
+    receive: Receive,
     pending: Vec<u8>,
     pub(super) navigation: Navigation,
     id: u64,
@@ -200,16 +205,28 @@ impl Pipe {
             io::ErrorKind::Unsupported => "请在本机 X11 或 Wayland 图形会话中打开临时浏览器。".into(),
             #[cfg(target_os="macos")]
             io::ErrorKind::NotFound => "请先在「应用程序」目录安装 Google Chrome。".into(),
+            #[cfg(windows)]
+            _ => {
+                let _=e;
+                "无法启动临时浏览器，请确认 Program Files 中已安装 Google Chrome，且允许创建私有会话。".into()
+            },
+            #[cfg(unix)]
             _ => "无法启动临时 Chrome 窗口，请检查本机环境。".into(),
         })
     }
 
     fn spawn() -> io::Result<Self> {
-        let (send, input) = UnixStream::pair()?;
-        let (receive, output) = UnixStream::pair()?;
-        send.set_nonblocking(true)?;
-        receive.set_nonblocking(true)?;
-        let guard = Guard::launch(input, output)?;
+        #[cfg(windows)]
+        let (guard, send, receive) = Guard::launch()?;
+        #[cfg(unix)]
+        let (guard, send, receive) = {
+            let (send, input) = UnixStream::pair()?;
+            let (receive, output) = UnixStream::pair()?;
+            send.set_nonblocking(true)?;
+            receive.set_nonblocking(true)?;
+            let guard = Guard::launch(input, output)?;
+            (guard, send, receive)
+        };
         Ok(Self {
             guard,
             send,

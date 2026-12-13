@@ -2,7 +2,6 @@
 use super::*;
 #[cfg(target_os = "macos")]
 use crate::meeting::Source;
-#[cfg(unix)]
 use crate::{browser::Action, store::jobs::Service};
 use crate::{
     runtime::{Model, Request, Runtime, Update},
@@ -22,10 +21,7 @@ pub struct MacWorkspace {
     pub preview: Option<usize>,
     pub file_limit: usize,
     pub searching: Option<Task<()>>,
-    pub menu: Option<menu::Menu>,
     termination: Option<menu::termination::Gate>,
-    mini: Option<AnyWindowHandle>,
-    opening_mini: bool,
     pub auto_transcribe: bool,
     pub live_captions: bool,
     pub captions: Option<crate::meeting::Preview>,
@@ -33,7 +29,6 @@ pub struct MacWorkspace {
     pub caption_languages: bool,
 }
 
-#[cfg(unix)]
 pub struct WebWorkspace {
     pub address: Entity<InputState>,
     pub value: Entity<InputState>,
@@ -43,7 +38,11 @@ pub struct WebWorkspace {
 }
 
 pub struct Studio {
-    #[cfg(unix)]
+    pub menu: Option<menu::Menu>,
+    pub mini: Option<AnyWindowHandle>,
+    pub opening_mini: bool,
+    #[cfg(target_os = "linux")]
+    tray_prompt: bool,
     pub web: WebWorkspace,
     #[cfg(not(target_os = "macos"))]
     speech_model: Option<PathBuf>,
@@ -92,7 +91,6 @@ impl Studio {
 
     pub(crate) fn cancel_approvals(&mut self) {
         self.tools.cancel();
-        #[cfg(unix)]
         {
             self.web.model_review = None;
         }
@@ -124,8 +122,6 @@ impl Studio {
         cx: &mut Context<Workspace>,
         subs: &mut Vec<Subscription>,
     ) -> Self {
-        #[cfg(not(target_os = "macos"))]
-        let _ = tx;
         #[cfg(target_os = "macos")]
         let query = {
             let query = cx.new(|cx| InputState::new(w, cx).placeholder("搜索文件名和正文"));
@@ -136,7 +132,6 @@ impl Studio {
             }));
             query
         };
-        #[cfg(unix)]
         let web = {
             let address = cx.new(|cx| InputState::new(w, cx).placeholder("https://example.com"));
             let goal = cx.new(|cx| InputState::new(w, cx).placeholder("想从这个页面了解什么？"));
@@ -155,13 +150,27 @@ impl Studio {
             }
         };
         let weak = cx.weak_entity();
-        w.on_window_should_close(cx, move |_, cx| {
+        subs.push(cx.on_window_closed(move |cx, id| {
+            // GPUI can deliver this synchronously when try_close removes
+            // Mini. Wait until the existing workspace update has returned.
+            let weak = weak.clone();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |s, cx| {
+                    if s.studio.mini.is_some_and(|h| h.window_id() == id) {
+                        s.studio.mini = None;
+                        if let Some(menu) = &s.studio.menu {
+                            menu.update_mini(false);
+                        }
+                        cx.notify();
+                    }
+                });
+            });
+        }));
+        let weak = cx.weak_entity();
+        w.on_window_should_close(cx, move |w, cx| {
             weak.update(cx, |s, cx| {
-                #[cfg(target_os = "macos")]
-                if s.host.keep_running && !s.studio.quitting && s.studio.mac.menu.is_some() {
-                    s.studio.tools.cancel();
-                    s.studio.mac.desktop.clear();
-                    cx.hide();
+                if s.host.keep_running && !s.studio.quitting && s.can_background() {
+                    s.background(w, cx);
                     return false;
                 }
                 s.try_close(cx)
@@ -183,8 +192,12 @@ impl Studio {
             std::future::ready(())
         }));
         let mut state = Self {
-            #[cfg(unix)]
             web,
+            mini: None,
+            opening_mini: false,
+            #[cfg(target_os = "linux")]
+            tray_prompt: false,
+            menu: db.and_then(|_| menu::Menu::new(tx.clone())),
             tools: crate::ui::tools::Tools::new(w, cx),
             plans: crate::ui::goals::Goals::new(db, w, cx),
             schedules: crate::ui::schedules::Schedules::new(w, cx),
@@ -217,14 +230,11 @@ impl Studio {
                 } else {
                     None
                 },
-                mini: None,
-                opening_mini: false,
                 auto_transcribe: false,
                 live_captions: false,
                 captions: None,
                 caption_prompt: None,
                 caption_languages: false,
-                menu: db.and_then(|_| menu::Menu::new(tx.clone())),
                 termination: None,
             },
         };
@@ -251,7 +261,63 @@ impl Studio {
 }
 
 impl Workspace {
-    #[cfg(target_os = "macos")]
+    pub fn can_background(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.studio.menu.is_some();
+        #[cfg(not(target_os = "macos"))]
+        self.host.controller.is_some()
+    }
+    pub fn background(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_background() || self.studio.quitting {
+            return;
+        }
+        self.studio.cancel_approvals();
+        menu::hide(w, cx);
+        cx.notify();
+    }
+    #[cfg(target_os = "linux")]
+    pub fn tray_command(&mut self, command: menu::Command, w: &mut Window, cx: &mut Context<Self>) {
+        use menu::Command;
+        if !matches!(command, Command::Quit | Command::StopRecording) {
+            self.menu_command(command, w, cx);
+            return;
+        }
+        if self.local.is_none() || self.studio.quitting || self.studio.tray_prompt {
+            return;
+        }
+        let recording = self.studio.runtime.recording().map(|r| r.id);
+        if command == Command::StopRecording && recording.is_none() {
+            return;
+        }
+        self.studio.tray_prompt = true;
+        menu::raise(w, cx);
+        let (message, action) = if command == Command::Quit {
+            ("确定退出 CMspark 并结束任务？", "退出")
+        } else {
+            ("确定停止当前录音？", "停止录音")
+        };
+        let answer = w.prompt(
+            PromptLevel::Warning,
+            message,
+            None,
+            &[PromptButton::cancel("取消"), PromptButton::new(action)],
+            cx,
+        );
+        cx.spawn_in(w, async move |this, cx| {
+            let approved = answer.await == Ok(1);
+            let _ = this.update_in(cx, |s, w, cx| {
+                s.studio.tray_prompt = false;
+                if approved
+                    && !s.studio.quitting
+                    && recording == s.studio.runtime.recording().map(|r| r.id)
+                {
+                    s.menu_command(command, w, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn menu_command(&mut self, command: menu::Command, w: &mut Window, cx: &mut Context<Self>) {
         use menu::Command;
         if self.local.is_none() || (self.studio.quitting && !matches!(command, Command::Quit)) {
@@ -259,34 +325,32 @@ impl Workspace {
         }
         let page = match command {
             Command::ToggleMini => {
-                if self.studio.mac.opening_mini {
+                if self.studio.opening_mini {
                     return;
                 }
-                #[cfg(target_os = "macos")]
-                if let Some(h) = self.studio.mac.mini.take() {
+                if let Some(h) = self.studio.mini.take() {
                     mini::close(h, cx);
-                    if let Some(menu) = &self.studio.mac.menu {
+                    if let Some(menu) = &self.studio.menu {
                         menu.update_mini(false)
                     }
                 } else {
-                    self.studio.mac.opening_mini = true;
+                    self.studio.opening_mini = true;
                     let opened = mini::open(self.cat.clone(), self.tx.clone(), cx);
                     cx.spawn_in(w, async move |this, cx| {
                         let result = opened.await;
                         let _ = this.update_in(cx, |s, w, cx| {
-                            s.studio.mac.opening_mini = false;
+                            s.studio.opening_mini = false;
                             match result {
                                 Ok(h) if s.studio.quitting => mini::close(h, cx),
                                 Ok(h) => {
-                                    s.studio.mac.mini = Some(h);
-                                    if let Some(menu) = &s.studio.mac.menu {
+                                    s.studio.mini = Some(h);
+                                    if let Some(menu) = &s.studio.menu {
                                         menu.update_mini(true)
                                     }
                                 }
                                 Err(e) => {
                                     s.notice = e;
-                                    cx.activate(true);
-                                    w.activate_window()
+                                    menu::raise(w, cx)
                                 }
                             }
                             cx.notify();
@@ -298,6 +362,7 @@ impl Workspace {
                 return;
             }
             Command::StopRecording => {
+                #[cfg(target_os = "macos")]
                 if let Some(captions) = &self.studio.mac.captions {
                     captions.disable();
                 }
@@ -312,8 +377,7 @@ impl Workspace {
                     cx.quit()
                 } else {
                     // Show both a veto and the stalled shutdown prompt if hidden.
-                    cx.activate(true);
-                    w.activate_window();
+                    menu::raise(w, cx);
                 }
                 return;
             }
@@ -324,17 +388,13 @@ impl Workspace {
             Command::Tasks => Page::Tasks,
             Command::Settings => Page::Settings,
         };
-        cx.activate(true);
-        w.activate_window();
+        menu::raise(w, cx);
         self.page(page, w, cx)
     }
     fn release_on_exit(&mut self, cx: &mut Context<Self>) -> bool {
         if self.host.meetings.busy() {
             return false;
         }
-        #[cfg(windows)]
-        let _ = cx;
-        #[cfg(unix)]
         if self.studio.runtime.connected() && !self.studio.runtime.busy(Service::Web) {
             self.run_task(Request::Close, cx);
             // The journal may be unwritable or spawning a worker may fail.
@@ -407,8 +467,7 @@ impl Workspace {
             self.connection_state.revoke();
             self.updates.cancel();
             self.save = None;
-            #[cfg(target_os = "macos")]
-            if let Some(h) = self.studio.mac.mini.take() {
+            if let Some(h) = self.studio.mini.take() {
                 mini::close(h, cx);
             }
             self.studio.cancel_approvals();
@@ -430,9 +489,8 @@ impl Workspace {
         self.studio.limit += COUNT;
         self.reload_jobs(cx)
     }
-    #[cfg(target_os = "macos")]
     pub fn update_menu(&self) {
-        if let Some(menu) = &self.studio.mac.menu {
+        if let Some(menu) = &self.studio.menu {
             let rt = &self.studio.runtime;
             menu.update(
                 rt.recording().is_some_and(|r| r.ready.is_some()),
@@ -441,7 +499,6 @@ impl Workspace {
         }
     }
     pub(crate) fn reload_jobs(&mut self, cx: &mut Context<Self>) {
-        #[cfg(target_os = "macos")]
         self.update_menu();
         if let Some(db) = &self.local
             && let Err(e) = self.studio.refresh(db)
@@ -549,7 +606,6 @@ impl Workspace {
                     .update(cx, |v, cx| v.set_value("", w, cx));
                 self.search_files(cx)
             }
-            #[cfg(unix)]
             Ok(Some(job)) if job.kind.service() == Service::Web => {
                 self.studio.web.field = None;
                 self.studio
@@ -588,7 +644,6 @@ impl Workspace {
         }
     }
 
-    #[cfg(unix)]
     pub fn navigate(&mut self, cx: &mut Context<Self>) {
         if self.studio.runtime.busy(Service::Web) {
             return;
@@ -678,7 +733,6 @@ impl Workspace {
             }
         }
     }
-    #[cfg(unix)]
     pub fn ask_model(&mut self, transcript: Option<u64>, w: &mut Window, cx: &mut Context<Self>) {
         self.request_model(
             transcript,
@@ -689,7 +743,6 @@ impl Workspace {
         )
     }
 
-    #[cfg(unix)]
     pub(crate) fn request_model(
         &mut self,
         transcript: Option<u64>,

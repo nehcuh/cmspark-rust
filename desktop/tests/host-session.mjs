@@ -54,6 +54,13 @@ const model = createServer(async(req,res)=>{
     else if(typeof input.content==="string"&&input.content.startsWith("hold"))pending.set(input.content,done)
     else done()
   }else{
+    if(typeof input.content==="string" && input.content.startsWith("pack-probe-")){
+      res.writeHead(200,{"Content-Type":"application/json"})
+      const respond=()=>res.end(JSON.stringify({choices:[{index:0,message:{role:"assistant",content:"校验结束"},finish_reason:"stop"}],usage}))
+      if(input.content==="pack-probe-wait")pending.set(input.content,respond)
+      else respond()
+      return
+    }
     const receipt=input.role==="tool" ? JSON.parse(input.content) : null
     const denied=receipt?.error_code==="user_denied"
     if(denied)assert(!r.tools)
@@ -160,10 +167,31 @@ try{
   assert(cfg.config_revision)
   for(const id of ["first","second"])await a.rpc("thread.create",{id,alias:id},"thread.created")
   assert.equal((await b.rpc("thread.list",{},"thread.list")).threads.length,2)
+  const {matchingProjectReply}=req("tsx/cjs/api").require(join(repo,"chrome-extension/src/sidepanel/utils/project-request.ts"),here)
+  async function projects(peer,type,data) {
+    const reply=await peer.rpc(type,data)
+    assert(matchingProjectReply(reply,type,data),JSON.stringify(reply))
+    return reply
+  }
+  const op=(revision,data)=>({...data,user_gesture:true,expected_revision:revision,operation_id:crypto.randomUUID()})
+  const initial=await projects(a,"project.list",{})
+  const create=op(initial.revision,{name:" Cafe\u0301 记录 "})
+  assert.equal((await a.rpc("project.create",{...create,user_gesture:false},"project.error")).error_code,"PROJECT_INVALID")
+  const group=await projects(a,"project.create",create)
+  const project_id=group.project.id
+  assert.equal(group.project.name,"Café 记录")
+  assert.equal((await projects(b,"project.create",create)).unchanged,true)
+  assert.equal((await b.rpc("project.rename",op(initial.revision,{project_id,name:"旧名称"}),"project.error")).error_code,"PROJECT_CONFLICT")
+  const groupName=await projects(b,"project.rename",op(group.revision,{project_id,name:"资料汇总"}))
+  const assigned=await projects(a,"thread.project.set",op(groupName.revision,{project_id,thread_id:"first"}))
+  assert.equal((await b.rpc("thread.select",{thread_id:"first"},"thread.messages")).project_id,project_id)
+  assert.equal((await b.rpc("thread.list",{},"thread.list")).threads.find(t=>t.id==="first").project_id,project_id)
   const first={type:"chat.create",thread_id:"first",message:"hold-first",clientMessageId:"one"}
   a.send(first)
   const receipt=await b.next("chat.user","first")
   assert.equal(receipt.client_message_id,"one")
+  const toArchive=op(assigned.revision,{project_id})
+  assert.equal((await b.rpc("project.archive",toArchive,"project.error")).error_code,"PROJECT_THREAD_BUSY")
   await a.next("chat.token","first")
   a.send(first)
   await a.next("chat.user","first")
@@ -180,6 +208,12 @@ try{
   assert.equal(abort.stopped,true)
   assert(!abort.id)
   pending.get("hold-first")()
+  const archived=await projects(b,"project.archive",toArchive)
+  assert.equal((await a.rpc("thread.project.set",op(archived.revision,{project_id,thread_id:"second"}),"project.error")).error_code,"PROJECT_ARCHIVED")
+  const restoredGroup=await projects(a,"project.restore",op(archived.revision,{project_id}))
+  await projects(b,"thread.project.set",op(restoredGroup.revision,{project_id:null,thread_id:"first"}))
+  assert.equal((await a.rpc("thread.select",{thread_id:"first"},"thread.messages")).project_id,null)
+  console.log("PASS original project reply validator, normalized names, conflicts, atomic membership, active task rejection and restore")
   pending.get("hold-second")()
   assert.equal((await a.next("chat.done","second")).content,"来自hold-second")
   const end=await a.next("chat.done","second")
@@ -298,13 +332,33 @@ try{
     const timeout=await a.next("file.upload_error","limit",m=>m.upload_id===slow.upload_id)
     assert.equal(timeout.id,mode==="age-upload"?"initial-stage":"late-finish")
     assert.match(timeout.error,/超时/)
-    a.send({...slow,type:"file.upload.part",data:"]",index:1,id:"late-part"})
-    a.send({...slow,type:"file.upload",part_count:2,id:"late-retry"})
+    const part={...slow,data:"]",index:1,id:"late-part"}
+    const finish={...slow,part_count:2,id:"late-retry"}
+    for(const [type,data] of [["file.upload.part",part],["file.upload",finish]]){
+      const late=await a.rpc(type,data,"file.upload_error")
+      assert.equal(late.upload_id,slow.upload_id)
+      assert.match(late.error,/超时/)
+      a.send({type,...data}) // duplicate RPC
+    }
+    a.send({...slow,type:"file.upload",part_count:2}) // uncorrelated continuation
     await a.rpc("thread.select",{thread_id:"limit"},"thread.messages")
     assert(!a.queue.some(m=>m.type==="file.upload_error" && m.thread_id==="limit"))
     assert(!b.queue.some(m=>m.upload_id===slow.upload_id))
   }
-  console.log("PASS concurrent inline and staged uploads; per-owner abort, timer and arriving-frame expiry report exactly once")
+  const cancelParse={thread_id:"limit",upload_id:crypto.randomUUID()}
+  const beforeCancel=calls.length
+  a.send({...cancelParse,type:"file.upload.part",index:0,data:JSON.stringify([file("must-not-send")])})
+  assert.equal((await a.rpc("chat.create",{thread_id:"limit",message:"must-wait"},"chat.error")).error,"thread_busy")
+  await command("cancel-parse")
+  const processing=await a.next("file.upload_error","limit",m=>m.id==="cancel-upload")
+  assert.equal(processing.upload_id,cancelParse.upload_id)
+  assert.match(processing.error,/取消/)
+  assert((await a.next("chat.aborted","limit",m=>m.id==="cancel-parse")).cancelled)
+  await a.rpc("thread.select",{thread_id:"limit"},"thread.messages")
+  assert(!b.queue.some(m=>m.upload_id===cancelParse.upload_id))
+  assert(!a.queue.some(m=>m.type==="file.upload_error" && m.thread_id==="limit"))
+  assert.equal(calls.length,beforeCancel)
+  console.log("PASS concurrent uploads, per-owner abort, timeout and parser cancellation correlated per RPC")
   const retry={...upload,thread_id:"limit",clientMessageId:"hold-file-id",message:"hold-upload"}
   a.send(retry)
   await a.next("chat.token","limit")
@@ -358,6 +412,30 @@ try{
     const list=await a.rpc("apps.list",{},"apps.list")
     assert.equal(list.entries[0].token,"mac.app.calculator")
     assert.equal(list.entries[0].coordinateAllowed,false)
+    const candidates=(await a.rpc("apps.enumerate",{},"apps.enumerate.result")).candidates
+    assert.equal(candidates.length,4)
+    assert(candidates.every(c=>c.bundleId.startsWith("com.apple.") && !c.path && !c.exe))
+    const calculator={token:"mac.app.calculator",intent:"open",user_gesture:true}
+    assert.equal((await a.rpc("apps.add",{kind:"gui",origin:"manual-paste",path:"/never-probed"},"error")).family,"apps")
+    assert.equal((await a.rpc("apps.window",{...calculator,argv:["inert"]},"error")).family,"apps")
+    assert.equal((await a.rpc("computer.set_enabled",{enabled:true},"error")).family,"apps")
+    assert.equal((await a.rpc("computer.model.get_state",{},"computer.model.state")).canDownload,false)
+    assert.equal((await a.rpc("computer.model.install_deps",{source:"settings"},"error")).family,"computer.model")
+    // No approval ever reaches AppKit. Cancellation and the corresponding
+    // private receipt must remain with the verified originating connection.
+    const proposed=await a.rpc("apps.window",calculator,"computer.task.event")
+    assert.equal(proposed.event,"started")
+    const windowTask={task_id:proposed.taskId}
+    assert.equal((await b.rpc("computer.task.abort",windowTask,"computer.task.abort.ack")).matched,0)
+    assert.equal((await a.rpc("computer.task.abort",windowTask,"computer.task.abort.ack")).matched,1)
+    const cancelledWindow=await a.next("computer.task.event",null,m=>m.taskId===proposed.taskId)
+    assert.equal(cancelledWindow.event,"finished")
+    assert.equal(cancelledWindow.ok,false)
+    assert.equal((await b.rpc("computer.evidence.open",windowTask,"computer.evidence.open.result")).ok,false)
+    assert.equal((await a.rpc("computer.evidence.open",windowTask,"computer.evidence.open.result")).scope,"desktop_receipt")
+    assert.equal((await a.rpc("computer.task.abort",windowTask,"computer.task.abort.ack")).matched,0)
+    assert(!b.queue.some(m=>m.taskId===proposed.taskId))
+    console.log("PASS fixed native targets, rejected paths, no Python installation, owner-only window cancellation and receipt")
     const review=await a.rpc("computer.maximum.review",{},"computer.maximum.reviewed")
     assert.equal(review.scope,"launch_only")
     const grant={review_id:review.review_id,images:false,confirmation_phrase:"我了解风险"}
@@ -419,6 +497,28 @@ try{
   console.log("PASS approved local reads use the host database, exclude note bodies and never run in Chrome")
   const {exerciseFleet}=await import("./host-fleet.mjs")
   await exerciseFleet({a,b,calls,pending,delegation})
+  const {exercisePacks}=await import("./host-packs.mjs")
+  await exercisePacks({a,b,calls,pending})
+  const channel=req("tsx/cjs/api").require(join(repo,"chrome-extension/src/sidepanel/components/history-export-channel.ts"),here)
+  const approveHistory=confirmation_id=>({type:"security.confirmation.response",approved:true,confirmation_id,stop_thread:false,add_to_whitelist:[]})
+  const nextHistory=()=>a.next("security.confirmation.request",null,v=>v.tool_name==="history.export")
+  const scope={thread_id:"second",format:"json"}
+  const operations=(await a.rpc("history.query",{thread_id:"second"},"history.result")).operations
+  assert(operations.some(o=>o.tool_name==="list_tabs"&&o.success===1))
+  assert(!JSON.stringify(operations).includes("example.test"))
+  const askRange=a.rpc("history.export",scope,"history.exported")
+  const previewRange=await nextHistory()
+  b.send(approveHistory(previewRange.confirmation_id))
+  await b.rpc("thread.list",{},"thread.list")
+  assert(!b.queue.some(v=>v.type==="history.exported"))
+  a.send({...approveHistory(previewRange.confirmation_id),approved:false})
+  assert((await askRange).error)
+  const expired=a.rpc("history.export",scope,"history.exported")
+  await nextHistory()
+  await command("expire-history")
+  assert.match((await expired).error,/超时/)
+  const change=a.rpc("history.export",scope,"history.exported")
+  const changePrompt=await nextHistory()
   a.send({type:"chat.create",thread_id:"second",message:"restrict tool"})
   const revoked=await a.next("security.confirmation.request","second")
   await a.rpc("chat.create",{thread_id:"second",message:"do-not-run",enqueue:true},"chat.enqueued")
@@ -429,9 +529,31 @@ try{
   assert(!calls.some(r=>r.messages.at(-1).content==="do-not-run"))
   a.send({type:"chat.create",thread_id:"second",message:"deny"})
   const deny=await a.next("security.confirmation.request","second")
+  a.send(approveHistory(changePrompt.confirmation_id))
+  assert.match((await change).error,/变化/)
   await a.rpc("chat.create",{thread_id:"second",message:"do-not-run-2",enqueue:true},"chat.enqueued")
   a.send({type:"security.confirmation.response",confirmation_id:deny.confirmation_id,approved:false})
   assert.equal((await a.next("chat.done","second")).content,"已尊重拒绝")
+  const eventList=await a.rpc("history.failure_events",scope,"history.failure_events")
+  const event=eventList.events.find(e=>e.outcome==="denied")
+  assert(event&&!event.auto_retry&&event.stage==="confirmation")
+  const subset=channel.requestHistoryExport(event.event_id,"markdown",5000)
+  const exportOne=a.rpc("history.failure_events",{event_id:event.event_id,format:"markdown",limit:1},"history.failure_events")
+  const question=await nextHistory()
+  a.send(approveHistory(question.confirmation_id))
+  assert(channel.deliverHistoryExport(await exportOne))
+  const part=await subset
+  assert(part.ok&&channel.exportText(part).includes("denied"))
+  const expectedRange=channel.requestHistoryRangeExport("json",5000)
+  const report=a.rpc("history.export",scope,"history.exported")
+  a.send(approveHistory((await nextHistory()).confirmation_id))
+  const redacted=await report
+  assert(redacted.data.every(v=>v.thread_id==="second"&&!("params" in v)&&!("result_summary" in v)))
+  assert(redacted.data.some(v=>v.outcome==="cancelled"))
+  assert(!JSON.stringify(redacted).includes("example.test"))
+  assert(channel.deliverHistoryRangeExport(redacted))
+  assert((await expectedRange).ok)
+  console.log("PASS real history panel export channels, denial, cancel, deadline, changed report and socket isolation")
   await delay(100)
   assert(!calls.some(r=>r.messages.at(-1).content==="do-not-run-2"))
   console.log("PASS deny cancels queue and whitelist revocation cancels pending approval")
@@ -515,6 +637,25 @@ try{
   assert.equal(saved.messages.at(-1).interrupted,true)
   assert.equal(saved.messages.at(-1).content,"来自")
   console.log("PASS credential rotation, late data rejection, reconnect and history")
+  rejoined.send({type:"fleet.status"})
+  const detached=(await rejoined.next("fleet.status")).workers.find(w=>w.parent_thread_id==="fleet")
+  assert(detached && !detached.occupied)
+  const orphan={worker_id:detached.id}
+  for(const yes of [false,true]) {
+    const request=rejoined.rpc("worker.pause",orphan,yes?"worker.updated":"error")
+    let pending=false
+    for(let i=0;i<30 && !pending;i++){
+      pending=(await command("worker-check")).pending
+      if(!pending)await delay(10)
+    }
+    assert(pending)
+    await command(yes?"worker-yes":"worker-no")
+    const answer=await request
+    if(yes)assert.equal(answer.worker.paused,true)
+    else assert.equal(answer.error,"WORKER_NOT_OWNED")
+  }
+  assert.equal((await rejoined.rpc("worker.resume",orphan,"worker.updated")).worker.paused,false)
+  console.log("PASS rejoining cannot inherit control, confirmation required for one detached worker")
   await exerciseManagement({client:rejoined, command, calls, pending, connect:client})
   await rejoined.rpc("thread.create",{id:"last-overlay"},"thread.created")
   await rejoined.rpc("overlay.shell.open",{thread_id:"last-overlay"},"overlay.shell.accepted")

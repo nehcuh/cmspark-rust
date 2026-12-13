@@ -14,6 +14,7 @@ export async function exerciseFleet({a,b,calls,pending,delegation}){
     assert.equal(prompt.tool_name,tool)
     assert.equal(prompt.worker_role_label,"并行任务")
     if(preview)assert(prompt.full_preview.includes(preview))
+    if(tool==="board_complete")assert.doesNotMatch(prompt.full_preview,/reviewed_board|supporting_fact_ids|version"/)
     const accept={type:"security.confirmation.response",confirmation_id:prompt.confirmation_id,
       nonce_response:prompt.nonce_challenge,approved:allow}
     b.send(accept)
@@ -57,11 +58,19 @@ export async function exerciseFleet({a,b,calls,pending,delegation}){
   }
   assert.equal((await b.rpc("file.upload.part",{thread_id:first,index:0},"file.upload_error")).error,"WORKER_READ_ONLY")
   assert.equal((await a.rpc("thread.delete",parent,"error")).error,"WORKERS_ACTIVE")
-  const two=await run("spawn_worker",{goal:"independent-check"})
+  const chosen=await run("propose_expert_team",{task:"架构权衡",pack_ids:["expert-architect","expert-architect","missing","meeting-minutes"]})
+  assert.deepEqual(chosen.experts.map(x=>x.pack_id),["expert-architect"])
+  assert.deepEqual(chosen.filtered_invented,["missing","meeting-minutes"])
+  const two=await run("spawn_worker",{goal:"independent-check",pack_id:"expert-architect"},true,"architect-deliverable.md")
+  assert.equal(two.mission_pack_id,"expert-architect")
   assert.equal(one.orchestrator_run_id,two.orchestrator_run_id)
   const worker_id=two.worker_id
   assert.notEqual(first,worker_id)
   await a.next("chat.done",worker_id)
+  const expert=calls.find(v=>v.messages.length===1 && String(v.messages[0].content).includes("independent-check"))
+  assert(!expert.tools && expert.messages[0].content.includes("architect-deliverable.md"))
+  const stats=async()=> (await a.rpc("pack.expert_panel",parent,"pack.expert_panel")).experts.find(v=>v.id==="expert-architect")
+  assert.equal((await stats()).spawn_count,1)
   const both=await run("wait_workers",{})
   assert.equal(both.running,1)
   assert.equal(both.workers.length,2)
@@ -85,9 +94,28 @@ export async function exerciseFleet({a,b,calls,pending,delegation}){
   assert.equal((await run("worker_release",{worker_id})).released,true)
   assert.equal((await status()).worker_count,1)
   assert.equal((await b.rpc("worker.resume",{worker_id},"error")).error,"WORKER_NOT_OWNED")
-  assert.equal((await a.rpc("worker.resume",{worker_id},"error")).error,"WORKER_RELEASED")
+  assert.equal((await a.rpc("worker.resume",{worker_id},"error")).error,"WORKER_NOT_OWNED")
+  await b.rpc("board.get",{thread_id:worker_id},"error")
   assert.equal((await run("worker_release",{worker_id:first})).released,true)
   assert.equal((await status()).worker_count,0)
+  const team={goal:"检查发布说明",members:[{pack_id:"expert-architect",brief:"只读架构备注"},{pack_id:"expert-qa",brief:"单独测试备注"}]}
+  await run("spawn_expert_team",team,false,"单独测试备注")
+  assert.equal((await stats()).spawn_count,1)
+  const group=await run("spawn_expert_team",team,true,"只读架构备注")
+  assert.equal(group.worker_ids.length,2)
+  assert.equal((await stats()).spawn_count,2)
+  for(const id of group.worker_ids){
+    await a.next("chat.done",id)
+    assert.equal((await run("collect_handback",{worker_id:id,report_limit:4000})).has_more,false)
+    assert.equal((await run("worker_release",{worker_id:id})).released,true)
+  }
+  const teamCalls=calls.filter(r=>r.messages.length===1 && String(r.messages[0].content).includes("检查发布说明"))
+  assert.equal(teamCalls.length,2)
+  for(const r of teamCalls){
+    assert(!r.tools)
+    assert.notEqual(r.messages[0].content.includes("只读架构备注"),r.messages[0].content.includes("单独测试备注"))
+  }
+  console.log("PASS expert selection, single worker, rejected and approved team, isolated briefs and usage")
   pending.delete("parallel-hold")
   const live=await run("spawn_worker",{goal:"parallel-hold"})
   await a.next("chat.token",live.worker_id,()=>pending.has("parallel-hold"))

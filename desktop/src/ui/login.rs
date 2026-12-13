@@ -51,13 +51,18 @@ impl Render for Card {
         let status = self.report.as_ref().map(|r| r.status);
         let (detail, action) = match status {
             Some(Status::Off) => (
-                "已关闭。开启后，下次登录 macOS 时将打开独立版主窗口。",
+                "已关闭。开启后，下次登录时将打开独立版主窗口。",
                 Some("开启"),
             ),
             Some(Status::Enabled) => (
-                "已开启。下次登录 macOS 时将打开独立版主窗口。",
+                if cfg!(target_os = "macos") {
+                    "已开启。下次登录时将打开独立版主窗口。"
+                } else {
+                    "已登记启动项。系统允许时，下次登录将打开独立版主窗口。"
+                },
                 Some("关闭"),
             ),
+            #[cfg(target_os = "macos")]
             Some(Status::Approval) => ("需在「系统设置 → 登录项」中允许此应用。", Some("取消注册")),
             Some(Status::Unavailable(reason)) => (reason, None),
             None => ("正在读取系统登录项…", None),
@@ -77,6 +82,7 @@ impl Render for Card {
                     .disabled(self.busy)
                     .on_click(cx.listener(|card, _, _, cx| card.refresh(None, cx))),
             );
+        #[cfg(target_os = "macos")]
         if status == Some(Status::Approval) {
             row = row.child(
                 Button::new("manage-login")

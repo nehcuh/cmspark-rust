@@ -9,13 +9,25 @@ pub(in crate::host::meetings) struct Notes {
     pub(super) name: String,
     pub(super) translated: Vec<Value>,
     pub(super) history: Option<(String, Vec<Value>)>,
-    edited: Option<Vec<Value>>,
-    archive: Option<Arc<Archive>>,
+    pub(super) edits: std::collections::BTreeSet<String>,
+    pub(super) original: Vec<Value>,
+    pub(super) edited: Option<Vec<Value>>,
+    pub(super) archive: Option<Arc<Archive>>,
 }
 impl Notes {
+    pub(in crate::host::meetings) fn imported(&mut self, file: Arc<Archive>, row: Value) {
+        self.archive = Some(file);
+        self.original.push(row);
+        self.edited = Some(self.original.clone());
+    }
     pub(in crate::host::meetings) fn decorate(&self, v: &mut Value) {
         if let Some(lines) = &self.edited {
             v["transcript"] = json!(lines);
+        }
+        if !self.original.is_empty()
+            && let Some(raw) = v["original_transcript"].as_array_mut()
+        {
+            raw.extend(self.original.iter().cloned());
         }
         v["reference_notes"] = json!(self.reference);
         v["reference_name"] = json!(self.name);
@@ -115,7 +127,7 @@ pub(super) enum Outcome {
     Reply(Value),
     Add(String, String, String),
     Reference(String, String, Arc<Archive>),
-    Transcript(Vec<Value>, Arc<Archive>),
+    Transcript(transcript::Edit),
     Minutes {
         minutes: Value,
         file: Arc<Archive>,
@@ -151,23 +163,7 @@ impl Assistant {
                 s.notes.reference = body;
                 Ok(s.updated())
             }
-            Outcome::Transcript(lines, file) => {
-                if s.recording() {
-                    return Err(BUSY);
-                }
-                file.publish(
-                    db,
-                    Kind::Transcribe,
-                    s.source(),
-                    "Chrome 扩展 · 已保存校订稿",
-                )
-                .map_err(|_| SAVE)?;
-                s.notes.archive = Some(file);
-                s.notes.edited = Some(lines);
-                s.notes.changed();
-                s.notes.translated.clear();
-                Ok(s.updated())
-            }
+            Outcome::Transcript(edit) => edit.save(s, db),
             Outcome::Minutes {
                 minutes,
                 file,

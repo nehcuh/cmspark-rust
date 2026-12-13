@@ -1,5 +1,4 @@
 use super::*;
-#[cfg(unix)]
 use crate::browser::Action;
 #[cfg(target_os = "macos")]
 use crate::meeting::Source;
@@ -114,9 +113,6 @@ impl Workspace {
                     v.child(self.extension_meeting(cx))
                 })
                 .child(self.job_list(true, narrow, cx)),
-            #[cfg(windows)]
-            Page::Web => area.child(self.tabs_card(cx)),
-            #[cfg(unix)]
             Page::Web => area
                 .child(self.tabs_card(cx))
                 .child(self.web_card(cx))
@@ -144,11 +140,30 @@ impl Workspace {
                     "切换页面不会打断任务。退出时结束任务，重开后保留记录。",
                     cx,
                 ));
-                #[cfg(target_os = "macos")]
-                let area = area.when(self.studio.mac.menu.is_some(), |v| {
+                let area = area.child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            Button::new("toggle-mini")
+                                .small()
+                                .label(if self.studio.mini.is_some() {
+                                    "隐藏 Mini 小猫"
+                                } else {
+                                    "显示 Mini 小猫"
+                                })
+                                .disabled(self.studio.opening_mini)
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    s.menu_command(menu::Command::ToggleMini, w, cx)
+                                })),
+                        )
+                        .child(muted("点按小猫打开快速对话，拖动移位，右键隐藏。", cx).flex_1()),
+                );
+                let area = area.when(self.can_background(), |v| {
                     v.child(
                         h_flex()
-                            .gap_3()
+                            .gap_2()
+                            .flex_wrap()
                             .child(
                                 Button::new("stay-in-menu")
                                     .small()
@@ -162,12 +177,18 @@ impl Workspace {
                             .child(
                                 Button::new("hide-workspace")
                                     .small()
-                                    .label("隐藏到菜单栏")
-                                    .on_click(cx.listener(|_, _, _, cx| cx.hide())),
+                                    .label(if cfg!(target_os = "macos") {
+                                        "隐藏到菜单栏"
+                                    } else {
+                                        "转入后台"
+                                    })
+                                    .on_click(cx.listener(|s, _, w, cx| s.background(w, cx))),
                             )
                             .child(
                                 muted(
-                                    if self.host.keep_running {
+                                    if !cfg!(target_os = "macos") {
+                                        "重新打开应用即可返回。按 Ctrl+Q 完全退出。"
+                                    } else if self.host.keep_running {
                                         "关窗后继续运行。请从菜单栏退出或按 ⌘Q。"
                                     } else {
                                         "隐藏后任务继续运行。关窗将退出。"
@@ -227,14 +248,27 @@ impl Workspace {
                             || state.busy(),
                     )
                     .on_click(cx.listener(|s, _, _, cx| s.approve_meeting(cx)))
-            }));
+            }))
+            .when(!state.granted(), |card| card
+                .child(muted("侧栏上传音频时，仅保存识别文字。一次一个文件，最长 3 小时。",cx))
+                .child(h_flex().child(Button::new("approve-panel-file").small().label("允许转写一份音频文件")
+                    .disabled(!self.can_share_meeting())
+                    .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_file(cx)))))
+                .child(muted("也可以仅导入和整理一份会议文字，5 分钟内本机保留各版。不启用录音、录屏或模型。",cx))
+                .child(h_flex().child(Button::new("approve-panel-text").small().label("仅允许本次文字编辑")
+                    .disabled(!self.can_share_meeting())
+                    .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_text(cx))))));
         #[cfg(target_os = "macos")]
         let card = card.when(!state.granted(),|card|card
                 .child(muted("也可使用 macOS 当前系统语言进行设备端识别。需系统语音权限，不支持时停止，不会切换到云端。",cx))
                 .child(h_flex().child(Button::new("approve-panel-speech").small().label("允许一次 macOS 系统转写")
                     .disabled(self.host.peers.len()!=1 || self.studio.runtime.busy(Service::Meeting)||state.busy())
                     .on_click(cx.listener(|s,_,_,cx|s.approve_system_speech(cx))))));
-        card.when(state.can_approve_recording(), |card|card
+        card.when(self.can_approve_meeting_edits(),|card|card
+                .child(muted("允许侧栏为刚结束的转写另存校订稿。原稿保留，不会发送给模型。",cx))
+                .child(h_flex().child(Button::new("approve-panel-edits").small().label("允许校订本次转写")
+                    .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_edits(cx))))))
+            .when(state.can_approve_recording(), |card|card
                 .child(muted("可额外允许 Chrome 保存本次录音，或录屏和声音。请先取得参会者同意，开始前仍需在扩展中主动选择共享范围。",cx))
                 .child(h_flex().gap_2().flex_wrap().child(Button::new("approve-panel-wave").small().label("仅本次允许保存录音")
                     .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_wave(cx))))
@@ -243,7 +277,7 @@ impl Workspace {
             .when(state.wave_allowed(),|card|card.child(muted("已允许保留本次麦克风录音，含中断片段。此连接结束或转写完成 5 分钟后，录音仅可在本机访问。",cx)))
             .when(state.video_allowed(),|card|card.child(muted("已允许保留本次录屏和声音，含中断片段。此连接结束或转写完成 5 分钟后，录屏仅可在本机访问。",cx)))
             .when(state.verifying_recording(),|card|card.child(muted("录屏已收齐，正在校验完整音轨。中断后可在下方档案中重新校验。",cx)))
-            .when(state.granted(), |card| {
+            .when(state.granted() && !state.sharing() && !state.importing_file(), |card| {
                 let enabled = state.assistant_enabled();
                 let detail = model.as_ref().map(|m|format!(
                     "{} · {}\n允许本次扩展会议使用转写、笔记、选定的技能和知识、输入的文字生成译文、纪要与答复。仅发送给此地址，本机网关仍可能转发。结果保存在本机，不会自动加入知识库。",
@@ -693,6 +727,20 @@ impl Workspace {
             )
         });
         let buttons = buttons.when(
+            meetings && job.shareable_text() && self.host.server.is_some(),
+            |d| {
+                d.child(
+                    Button::new(("share-meeting", key))
+                        .small()
+                        .ghost()
+                        .label("侧栏只读")
+                        .tooltip("仅向当前 Chrome 连接分享本版转写，选择纪要时同时分享该份纪要")
+                        .disabled(!self.can_share_meeting())
+                        .on_click(cx.listener(move |s, _, w, cx| s.share_meeting(id, w, cx))),
+                )
+            },
+        );
+        let buttons = buttons.when(
             meetings
                 && job.saved()
                 && job.archive_only()
@@ -836,7 +884,6 @@ impl Workspace {
                 },
             )
     }
-    #[cfg(unix)]
     fn web_card(&self, cx: &Context<Self>) -> Div {
         let rt = &self.studio.runtime;
         let busy = rt.busy(Service::Web);
@@ -940,7 +987,6 @@ impl Workspace {
                 )
             })
     }
-    #[cfg(unix)]
     fn page_card(&self, cx: &Context<Self>) -> Div {
         let rt = &self.studio.runtime;
         let Some(page) = &rt.snapshot else {

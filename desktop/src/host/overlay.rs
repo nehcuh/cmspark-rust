@@ -337,7 +337,10 @@ impl Render for Overlay {
             if let Ok(row) = db.host_row(id)
                 && let Some(alias) = row["alias"].as_str().filter(|s| !s.is_empty())
             {
-                title = alias.into();
+                title = match row["mission_pack_name"].as_str() {
+                    Some(name) => format!("{name} · {alias}"),
+                    None => alias.into(),
+                };
             }
             running = db.ticket_for(id).is_some();
             destination = match owner

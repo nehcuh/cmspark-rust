@@ -1,6 +1,5 @@
 //! Native background work is owned by the independent workspace. No localhost
 //! RPC endpoint, inherited Companion session, shell, or implicit retries.
-#[cfg(unix)]
 use crate::browser::{Action, Browser, Snapshot};
 #[cfg(target_os = "macos")]
 use crate::library::Library;
@@ -25,7 +24,6 @@ use std::{
     time::Instant,
 };
 mod model;
-#[cfg(unix)]
 pub use model::Proposal;
 pub use model::{LANGUAGES, Model};
 #[cfg(target_os = "macos")]
@@ -80,13 +78,9 @@ pub enum Request {
     Minutes(u64, Model, MinutesSource),
     #[cfg(target_os = "macos")]
     Review(Model, ReviewTask),
-    #[cfg(unix)]
     Open(String),
-    #[cfg(unix)]
     Operate(Action),
-    #[cfg(unix)]
     Suggest(String, Model),
-    #[cfg(unix)]
     Close,
 }
 impl Request {
@@ -165,9 +159,7 @@ impl Request {
                 task.description()?;
                 (task.kind(), Some(task.doc.job.id), "md")
             }
-            #[cfg(unix)]
             Self::Open(_) => (Kind::Open, None, ""),
-            #[cfg(unix)]
             Self::Operate(a) => (
                 match a {
                     Action::Navigate(_) => Kind::Navigate,
@@ -179,9 +171,7 @@ impl Request {
                 None,
                 "",
             ),
-            #[cfg(unix)]
             Self::Suggest(_, _) => (Kind::Suggest, None, ""),
-            #[cfg(unix)]
             Self::Close => (Kind::Close, None, ""),
         })
     }
@@ -223,7 +213,6 @@ pub enum Update {
     Ready(u64),
     Finished {
         id: u64,
-        #[cfg(unix)]
         browser: Option<Box<Browser>>,
         result: Result<Output>,
     },
@@ -237,11 +226,8 @@ pub enum Output {
     Stored,
     #[cfg(target_os = "macos")]
     Review(Box<crate::store::speakers::PendingResponse>),
-    #[cfg(unix)]
     Page(Snapshot),
-    #[cfg(unix)]
     Advice(Proposal),
-    #[cfg(unix)]
     Closed,
 }
 
@@ -249,13 +235,9 @@ pub enum Output {
 pub struct Runtime {
     runs: Vec<Running>,
     retiring: Arc<AtomicBool>,
-    #[cfg(unix)]
     browser: Option<Box<Browser>>,
-    #[cfg(unix)]
     pub snapshot: Option<Snapshot>,
-    #[cfg(unix)]
     pub advice: Option<Proposal>,
-    #[cfg(unix)]
     pub web_status: String,
     pub media_status: String,
     #[cfg(target_os = "macos")]
@@ -275,12 +257,10 @@ impl Runtime {
     pub fn busy(&self, service: Service) -> bool {
         self.runs.iter().any(|j| j.kind.service() == service)
     }
-    #[cfg(unix)]
     pub fn connected(&self) -> bool {
         self.browser.is_some()
     }
     /// Last resort if we cannot journal or spawn a Close job on exit.
-    #[cfg(unix)]
     pub fn release_browser(&mut self) {
         self.snapshot = None;
         self.advice = None;
@@ -316,14 +296,12 @@ impl Runtime {
             Request::Draft(..) | Request::ScheduledDraft(..) => true,
             #[cfg(target_os = "macos")]
             Request::Minutes(..) | Request::Review(..) => true,
-            #[cfg(unix)]
             Request::Suggest(..) => true,
             _ => false,
         };
         if self.busy(kind.service()) {
             return Err("请等待正在执行的任务结束".into());
         }
-        #[cfg(unix)]
         {
             if matches!(request, Request::Open(_)) && self.connected() {
                 return Err("请先关闭已有的浏览器".into());
@@ -397,7 +375,6 @@ impl Runtime {
             self.file_status.clear();
             self.library = None;
         }
-        #[cfg(unix)]
         let (mut browser, page) = {
             let browser = if kind.service() != Service::Web {
                 None
@@ -447,14 +424,11 @@ impl Runtime {
                             return Err("启动前已取消".into());
                         }
                         match request {
-                            #[cfg(unix)]
                             Request::Open(url) => {
                                 let (session, snapshot) = Browser::open(url.trim(), &signal)?;
                                 browser = Some(Box::new(session));
-                                #[cfg(unix)]
                                 Ok(Output::Page(snapshot))
                             }
-                            #[cfg(unix)]
                             Request::Operate(action) => {
                                 let session = browser.as_mut().ok_or("请重新打开浏览器")?;
                                 session.execute(action, &signal).map(Output::Page)
@@ -526,10 +500,8 @@ impl Runtime {
                             #[cfg(target_os = "macos")]
                             Request::Folder(path) => Library::open(&path, &signal)
                                 .map(|lib| Output::Files(Arc::new(lib))),
-                            #[cfg(unix)]
                             Request::Close => {
                                 drop(browser.take());
-                                #[cfg(unix)]
                                 Ok(Output::Closed)
                             }
                             #[cfg(target_os = "macos")]
@@ -540,7 +512,6 @@ impl Runtime {
                                 })?;
                                 Ok(Output::Review(Box::new(result)))
                             }
-                            #[cfg(unix)]
                             Request::Suggest(goal, model) => {
                                 let page = page.as_ref().ok_or("页面已失效")?;
                                 model
@@ -558,21 +529,18 @@ impl Runtime {
                         }
                     }))
                     .unwrap_or_else(|_| Err("本机任务异常中断，请核对结果".into()));
-                #[cfg(unix)]
                 if signal.load(Ordering::Acquire) || browser.as_mut().is_some_and(|b| !b.is_alive())
                 {
                     drop(browser.take());
                 }
                 let _ = publish(Event::Work(Box::new(Update::Finished {
                     id,
-                    #[cfg(unix)]
                     browser,
                     result,
                 })));
             });
         let Ok(worker) = spawn else {
             let detail = "无法启动本机工作线程";
-            #[cfg(unix)]
             if matches!(kind.service(), Service::Web) && kind != Kind::Suggest {
                 self.release_browser();
                 self.web_status = "临时浏览器已关闭，请重新打开".into();
@@ -592,7 +560,6 @@ impl Runtime {
     }
 
     pub fn apply(&mut self, db: &Store, update: Update) -> Result<Option<Job>> {
-        #[cfg(unix)]
         let session;
         let (id, result) = match update {
             Update::Step {
@@ -630,11 +597,9 @@ impl Runtime {
             }
             Update::Finished {
                 id,
-                #[cfg(unix)]
                 browser,
                 result,
             } => {
-                #[cfg(unix)]
                 {
                     session = browser;
                 }
@@ -653,7 +618,6 @@ impl Runtime {
         if let Some(worker) = run.worker.take() {
             let _ = worker.join();
         }
-        #[cfg(unix)]
         if run.kind == Kind::Suggest && self.browser.as_mut().is_some_and(|b| !b.is_alive()) {
             self.browser = None;
             self.snapshot = None;
@@ -700,15 +664,10 @@ impl Runtime {
                 ("stopped", "已停止页面分析，未执行网页操作")
             }
             _ if cancelled && !media => ("stopped", "已停止。网页操作可能已生效，请核对。"),
-            #[cfg(unix)]
             Ok(Output::Advice(_)) if !self.connected() => ("error", "临时浏览器已退出，请重新打开"),
-            #[cfg(unix)]
             Ok(Output::Page(_)) if session.is_none() => ("error", "临时浏览器已退出，请重新打开"),
-            #[cfg(unix)]
             Ok(Output::Advice(_)) => ("done", "建议已生成，未执行操作"),
-            #[cfg(unix)]
             Ok(Output::Page(_)) => ("done", "网页已更新，请核对页面结果"),
-            #[cfg(unix)]
             Ok(Output::Closed) => ("done", "临时浏览器已关闭"),
             #[cfg(target_os = "macos")]
             Err(_) if cancelled && run.kind.review_result() => {
@@ -766,34 +725,29 @@ impl Runtime {
                 self.tool_output = Some(text);
                 self.tool_output_job = Some(run.id);
             }
-        } else {
-            #[cfg(unix)]
+        } else if run.kind == Kind::Folder {
+            #[cfg(target_os = "macos")]
             {
-                if run.kind == Kind::Folder {
-                    #[cfg(target_os = "macos")]
-                    {
-                        self.file_status = status;
-                        if state == "done"
-                            && let Ok(Output::Files(lib)) = result
-                        {
-                            self.library = Some(lib)
-                        }
-                    }
-                } else {
-                    self.web_status = status;
-                    if !cancelled && run.kind != Kind::Suggest {
-                        self.browser = session
-                    }
-                    if !self.connected() {
-                        self.snapshot = None
-                    }
-                    if state == "done" {
-                        match result {
-                            Ok(Output::Advice(advice)) => self.advice = Some(advice),
-                            Ok(Output::Page(page)) => self.snapshot = Some(page),
-                            _ => {}
-                        }
-                    }
+                self.file_status = status;
+                if state == "done"
+                    && let Ok(Output::Files(lib)) = result
+                {
+                    self.library = Some(lib)
+                }
+            }
+        } else {
+            self.web_status = status;
+            if !cancelled && run.kind != Kind::Suggest {
+                self.browser = session
+            }
+            if !self.connected() {
+                self.snapshot = None
+            }
+            if state == "done" {
+                match result {
+                    Ok(Output::Advice(advice)) => self.advice = Some(advice),
+                    Ok(Output::Page(page)) => self.snapshot = Some(page),
+                    _ => {}
                 }
             }
         }

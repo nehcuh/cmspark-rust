@@ -139,25 +139,9 @@ fn run() -> io::Result<()> {
     let mut command = Command::new(chrome()?);
     command
         .arg(directory)
-        .args([
-            "--remote-debugging-pipe",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-default-apps",
-            "--disable-background-networking",
-            // Returning to the workbench can cover the entire Chrome window.
-            // Keep occlusion from suspending it, but retain document.hidden
-            // checks for minimized windows and inactive tabs.
-            "--disable-backgrounding-occluded-windows",
-            "--disable-component-update",
-            "--disable-extensions",
-            "--disable-sync",
-            // Keep the disposable profile away from the user's Chrome Safe
-            // Storage key. This must apply to visible windows as well.
-            "--use-mock-keychain",
-            "--disable-notifications",
-            "--no-startup-window",
-        ])
+        .arg("--remote-debugging-pipe")
+        .arg("--use-mock-keychain")
+        .args(super::FLAGS)
         .env_clear()
         .env("HOME", profile.path())
         .env("TMPDIR", profile.path())

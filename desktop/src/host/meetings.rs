@@ -1,9 +1,12 @@
 //! A desktop grant covers one local model, one authenticated connection and
 //! one new capture. The extension remains responsible for its device prompt.
-//! No input device or prior desktop transcript is opened by this module.
+//! Prior meeting text can only be read under a separate version-specific
+//! desktop approval. It cannot authorize devices, media or model calls.
 mod assistant;
 mod capture;
+mod import;
 mod media;
+mod share;
 mod speech;
 #[cfg(test)]
 mod tests;
@@ -80,6 +83,9 @@ impl Meeting {
             info["original_transcript"] = json!(c.lines);
         }
         self.notes.decorate(&mut info);
+        if self.capture.is_none() && self.source().is_some() {
+            info["status"] = json!("ready");
+        }
         info
     }
     fn begin(&mut self, m: &Value) -> Api<Value> {
@@ -147,7 +153,10 @@ impl Meeting {
 
 struct Permit {
     peer: u64,
-    model: String,
+    // A text-only permit owns no speech model, worker or microphone grant.
+    model: Option<String>,
+    local_edits: bool,
+    upload: Option<import::Upload>,
     ready: bool,
     deadline: Instant,
     worker: Option<Worker>,
@@ -158,13 +167,17 @@ impl Permit {
         self.meeting.as_ref()?.capture.as_ref()
     }
     fn done(&self) -> bool {
-        self.active().is_some_and(Capture::done)
+        self.model.is_none()
+            || self.upload.as_ref().is_some_and(import::Upload::done)
+            || self.active().is_some_and(Capture::done)
     }
     fn expired(&self) -> bool {
         self.active().is_none_or(|c| c.done()) && self.deadline <= Instant::now()
     }
     fn model_id(&self) -> Option<&str> {
-        (self.ready && !self.expired() && !self.done()).then_some(&self.model)
+        self.model
+            .as_deref()
+            .filter(|_| self.ready && !self.expired() && !self.done())
     }
     fn status(&mut self, code: Option<&'static str>) -> Option<Value> {
         let meeting = self.meeting.as_mut()?;
@@ -219,7 +232,7 @@ impl Permit {
             let result = c.voice(
                 &meeting.id,
                 m,
-                &self.model,
+                self.model.as_deref().ok_or(DENIED)?,
                 &self.worker.as_ref().ok_or(STALE)?.tx,
                 db,
             );
@@ -240,28 +253,37 @@ impl Permit {
                 json!({"type":"meeting.recordings.list_result","v":1,"meeting_id":meeting.id,"recordings":[]}),
             ),
             "meeting.start" => {
+                if self.model.is_none() || self.upload.is_some() {
+                    return Err(DENIED);
+                }
                 if meeting.source().is_some() {
                     return Err("resource_conflict");
                 }
                 let mut ack = meeting.begin(m)?;
-                ack["meetingOnDevice"] = json!(self.model == speech::ID);
+                ack["meetingOnDevice"] = json!(self.model.as_deref() == Some(speech::ID));
                 Ok(ack)
             }
             "meeting.get" => {
                 Ok(json!({"type":"meeting.get_result","v":1,"meeting":meeting.snapshot()}))
             }
             "meeting.end" => {
-                let c = meeting
-                    .capture
-                    .as_ref()
-                    .filter(|c| c.done())
-                    .ok_or("resource_conflict")?;
-                if m.get("queue_contract").is_some()
-                    && (m["queue_contract"] != 1
-                        || m["capture_id"] != c.id
-                        || m["capture_epoch"] != 1)
+                if let Some(c) = meeting.capture.as_ref().filter(|c| c.done()) {
+                    if m.get("queue_contract").is_some()
+                        && (m["queue_contract"] != 1
+                            || m["capture_id"] != c.id
+                            || m["capture_epoch"] != 1)
+                    {
+                        return Err(STALE);
+                    }
+                } else if (self.model.is_some()
+                    && !self.upload.as_ref().is_some_and(import::Upload::done))
+                    || meeting.source().is_none()
+                    || !m.as_object().is_some_and(|o| {
+                        o.keys()
+                            .all(|k| matches!(k.as_str(), "type" | "id" | "v" | "meeting_id"))
+                    })
                 {
-                    return Err(STALE);
+                    return Err("resource_conflict");
                 }
                 meeting
                     .ended
@@ -277,6 +299,7 @@ impl Permit {
 
 #[derive(Default)]
 pub(crate) struct Meetings {
+    sharing: share::Sharing,
     assistant: assistant::Assistant,
     media: media::Media,
     grant: Option<Permit>,
@@ -285,18 +308,40 @@ pub(crate) struct Meetings {
 }
 impl Meetings {
     pub(crate) fn busy(&self) -> bool {
-        self.assistant.busy()
+        self.sharing.pending()
+            || self.assistant.busy()
             || self.media.busy()
             || self.grant.as_ref().is_some_and(|p| !p.done())
             || self.retiring.as_ref().is_some_and(|t| !t.is_finished())
     }
     pub(crate) fn granted(&self) -> bool {
-        self.grant.is_some()
+        self.grant.is_some() || self.sharing()
+    }
+    pub(crate) fn importing_file(&self) -> bool {
+        self.grant
+            .as_ref()
+            .and_then(|p| p.upload.as_ref())
+            .is_some_and(|f| !f.done())
     }
     pub(crate) fn label(&self) -> String {
+        if self.sharing() {
+            return "正在向当前配对的 Chrome 分享所选文字，5 分钟内只读。随时可以结束授权。".into();
+        }
+        if self.sharing.pending() {
+            return "正在核对所选文字和配对连接…".into();
+        }
         if let Some(p) = &self.grant {
+            if let Some(f) = &p.upload {
+                return f.label(p.ready);
+            }
             if let Some(c) = p.active() {
                 if c.done() {
+                    if p.local_edits {
+                        return format!(
+                            "已结束 · 原稿 {} 段，允许当前连接另存校订稿。原始录制和原稿保留。",
+                            c.lines.len()
+                        );
+                    }
                     return format!("已结束 · 原稿 {} 段，断开后仅在本机保留", c.lines.len());
                 }
                 return format!(
@@ -305,7 +350,10 @@ impl Meetings {
                     c.lines.len()
                 );
             }
-            if p.model == speech::ID {
+            if p.model.is_none() {
+                return "已允许当前连接在 5 分钟内导入、校订一份文字。本机保留各版，不允许录音和录屏。".into();
+            }
+            if p.model.as_deref() == Some(speech::ID) {
                 return if p.ready {
                     "已授权一次 macOS 设备端识别，请在 60 秒内从 Chrome 启动。"
                 } else {
@@ -322,7 +370,7 @@ impl Meetings {
         "允许当前唯一配对连接在 60 秒内发起一次转写。只在本机保存原稿并同步给该扩展，不保存音频。请先取得参会者同意。".into()
     }
     fn arm(&mut self, peer: u64, path: Option<&Path>, db: &Store) -> Result<(), String> {
-        if self.busy() {
+        if self.busy() || self.sharing() {
             return Err("请先结束当前扩展转写。".into());
         }
         let name = if let Some(path) = path {
@@ -341,7 +389,9 @@ impl Meetings {
             .map_err(|_| "无法启动转写线程。")?;
         self.grant = Some(Permit {
             peer,
-            model: name.into(),
+            model: Some(name.into()),
+            local_edits: false,
+            upload: None,
             ready: false,
             deadline: Instant::now() + Duration::from_secs(60),
             worker: Some(worker),
@@ -361,11 +411,13 @@ impl Meetings {
         }
     }
     pub(super) fn disconnect(&mut self, peer: u64) {
+        self.sharing.disconnect(peer);
         if self.grant.as_ref().is_some_and(|p| p.peer == peer) {
             self.reset();
         }
     }
     pub(crate) fn reset(&mut self) {
+        self.sharing = share::Sharing::default();
         self.assistant.revoke();
         self.media.revoke();
         self.retire();
@@ -400,6 +452,7 @@ impl Meetings {
             return Ok(
                 json!({"type":"meeting.asr.state","v":1,"state":{"mode":"local","style":"openai",
                 "model":model.unwrap_or(""),"baseUrl":"","normalizedUrl":"","ready":model.is_some(),"keyConfigured":false,
+                "desktop_file":true,"desktop_file_nonce":permit.as_ref().filter(|_|model.is_some()).and_then(|p|p.upload.as_ref()).map(|u|u.nonce.to_string()),
                 "segmentMs":8000,"requestTimeoutMs":330000,"configIdentity":hex::encode(hash)}}),
             );
         }
@@ -420,6 +473,11 @@ impl Meetings {
         if let Ok(reply) = &mut result {
             if kind == "meeting.get" {
                 reply["meeting"]["desktop_video_supported"] = json!(true);
+                if let Some(upload) = &p.upload
+                    && !upload.done()
+                {
+                    reply["meeting"]["desktop_file_nonce"] = json!(upload.nonce.to_string());
+                }
                 reply["meeting"]["desktop_video_allowed"] =
                     json!(self.media.allowed && p.active().is_none());
                 reply["meeting"]["desktop_wave_allowed"] =
@@ -437,6 +495,64 @@ impl Meetings {
 }
 
 impl Workspace {
+    fn meeting_peer(&self) -> Option<u64> {
+        let peer = *self.host.peers.iter().next()?;
+        (self.host.peers.len() == 1
+            && self.host.active(peer)
+            && !self.studio.quitting
+            && !self.studio.migration.busy()
+            && !self.studio.runtime.busy(Service::Meeting)
+            && self.local.is_some())
+        .then_some(peer)
+    }
+    pub(crate) fn can_approve_meeting_edits(&self) -> bool {
+        self.page == crate::Page::Meetings
+            && !self.review_busy()
+            && !self.host.meetings.exiting
+            && !self.host.meetings.assistant_enabled()
+            && !self.host.meetings.busy()
+            && self.host.meetings.grant.as_ref().is_some_and(|p| {
+                !p.local_edits
+                    && !p.expired()
+                    && self.meeting_peer() == Some(p.peer)
+                    && (p
+                        .active()
+                        .is_some_and(|c| c.complete() && c.archive.is_some())
+                        || (p.upload.as_ref().is_some_and(import::Upload::done)
+                            && p.meeting.as_ref().is_some_and(|s| s.source().is_some())))
+            })
+    }
+    pub(crate) fn approve_meeting_edits(&mut self, cx: &mut Context<Self>) {
+        if self.can_approve_meeting_edits()
+            && let Some(p) = self.host.meetings.grant.as_mut()
+        {
+            p.local_edits = true;
+            self.notice.clear();
+        } else {
+            self.notice = "请确认当前配对连接的转写已经完整保存。".into();
+        }
+        cx.notify();
+    }
+    pub(crate) fn approve_meeting_text(&mut self, cx: &mut Context<Self>) {
+        if self.can_share_meeting()
+            && let Some(peer) = self.meeting_peer()
+        {
+            self.host.meetings.grant = Some(Permit {
+                peer,
+                model: None,
+                local_edits: true,
+                upload: None,
+                ready: true,
+                deadline: Instant::now() + Duration::from_secs(300),
+                worker: None,
+                meeting: None,
+            });
+            self.notice.clear();
+        } else {
+            self.notice = "需唯一已配对连接，并先结束其他会议操作。".into();
+        }
+        cx.notify();
+    }
     pub(crate) fn approve_meeting(&mut self, cx: &mut Context<Self>) {
         self.arm_meeting(false, cx)
     }
@@ -484,11 +600,17 @@ impl Workspace {
         cx.notify();
     }
     pub(crate) fn revoke_meeting(&mut self, cx: &mut Context<Self>) {
+        self.end_share();
         if let Some(p) = self.host.meetings.grant.as_mut() {
             let peer = p.peer;
-            if !p.done()
-                && let Some(status) = p.status(Some("aborted"))
-            {
+            let stop = if let Some(u) = p.upload.as_mut() {
+                u.cancel("aborted")
+            } else if !p.done() {
+                p.status(Some("aborted"))
+            } else {
+                None
+            };
+            if let Some(status) = stop {
                 self.host.send(peer, status);
             }
             self.host.send(peer, model_state(None));
@@ -501,6 +623,7 @@ impl Workspace {
     /// general quit gate stops accepting chunks. Don't block the UI thread on
     /// model shutdown and don't treat an interrupted prefix as complete.
     pub(crate) fn drain_meeting_on_exit(&mut self, cx: &mut Context<Self>) -> bool {
+        self.end_share();
         if !self.host.meetings.busy() {
             return false;
         }
@@ -554,6 +677,18 @@ impl Workspace {
     }
 
     pub(super) fn poll_meetings(&mut self, cx: &mut Context<Self>) {
+        self.poll_share(cx);
+        // Revoke before polling staged edits or media. Late workers cannot
+        // publish or send data on an expired or replaced connection.
+        if self
+            .host
+            .meetings
+            .grant
+            .as_ref()
+            .is_some_and(|p| p.expired() || self.meeting_peer() != Some(p.peer))
+        {
+            self.revoke_meeting(cx);
+        }
         self.poll_meeting_assistant(cx);
         self.poll_meeting_media(cx);
         if self
@@ -571,16 +706,6 @@ impl Workspace {
             return;
         };
         let peer = p.peer;
-        if !self.host.active(peer)
-            || p.expired()
-            || self.studio.quitting
-            || self.studio.migration.busy()
-            || self.studio.runtime.busy(Service::Meeting)
-            || self.host.peers.len() != 1
-        {
-            self.revoke_meeting(cx);
-            return;
-        }
         let Some(db) = self.local.as_ref() else {
             self.revoke_meeting(cx);
             return;
@@ -606,10 +731,44 @@ impl Workspace {
         let reply = match event {
             Event::Ready => {
                 p.ready = true;
-                p.deadline = Instant::now() + Duration::from_secs(60);
-                Some(model_state(Some(&p.model)))
+                p.deadline =
+                    Instant::now() + Duration::from_secs(if p.upload.is_some() { 300 } else { 60 });
+                Some(model_state(p.model.as_deref()))
             }
-            Event::Error(code) => p.status(Some(code)),
+            Event::Error(code) => {
+                if let Some(error) = p.upload.as_mut().and_then(|u| u.cancel(code)) {
+                    self.host.send(peer, error);
+                    self.notice = "音频文件识别中断，仅保留已确认的文字。".into();
+                    self.revoke_meeting(cx);
+                    return;
+                }
+                p.status(Some(code))
+            }
+            Event::Saved(commit, gate) if p.upload.is_some() => {
+                let upload = p.upload.as_mut().unwrap();
+                let result = p
+                    .meeting
+                    .as_mut()
+                    .ok_or(STALE)
+                    .and_then(|meeting| upload.accept(db, meeting, commit));
+                match result {
+                    Ok(ack) => {
+                        let _ = gate.send(());
+                        p.deadline = Instant::now()
+                            + Duration::from_secs(if upload.done() { 300 } else { 60 });
+                        let _ = self.studio.refresh(db);
+                        Some(ack)
+                    }
+                    Err(code) => {
+                        if let Some(error) = upload.cancel(code) {
+                            self.host.send(peer, error);
+                        }
+                        self.notice = "文件转写已中断，仅保留本机已确认的文字。".into();
+                        self.revoke_meeting(cx);
+                        return;
+                    }
+                }
+            }
             Event::Saved(commit, gate) => {
                 let Some(c) = p.meeting.as_mut().and_then(|m| m.capture.as_mut()) else {
                     self.revoke_meeting(cx);
@@ -651,12 +810,30 @@ impl Workspace {
         m: &Value,
         cx: &mut Context<Self>,
     ) -> Option<Value> {
-        if self.host.meetings.granted()
-            && (self.host.peers.len() != 1 || self.studio.runtime.busy(Service::Meeting))
+        if self.host.meetings.sharing()
+            && m["type"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("meeting."))
+        {
+            self.poll_share(cx);
+            return Some(self.read_share(peer, m));
+        }
+        if self
+            .host
+            .meetings
+            .grant
+            .as_ref()
+            .is_some_and(|p| p.expired() || self.meeting_peer() != Some(p.peer))
         {
             self.revoke_meeting(cx);
         }
+        if import::handles(m) {
+            return self.upload_frame(peer, m, cx);
+        }
         if assistant::handles(m) {
+            if self.host.meetings.exiting {
+                return Some(error(DENIED, false));
+            }
             return self.meeting_assist_request(peer, m, cx);
         }
         if media::handles(m) {

@@ -23,9 +23,11 @@ const THREAD_SELECT: &str =
     "SELECT t.id,h.public_id,t.title,h.created,t.updated,h.trashed,h.metadata,t.pinned,
 (SELECT count(*) FROM lines WHERE thread=t.id),
 (SELECT substr(body,1,120) FROM lines WHERE thread=t.id AND body<>'' ORDER BY id DESC LIMIT 1)
-,p.public_id,w.run,w.label,w.paused,w.released
+,p.public_id,w.run,w.label,w.paused,w.released,b.project_id,ap.pack,ap.snapshot,(SELECT pack FROM expert_use WHERE child=t.id)
 FROM threads t JOIN host_threads h ON t.id=h.thread
 LEFT JOIN native_workers w ON w.child=t.id LEFT JOIN host_threads p ON p.thread=w.parent
+LEFT JOIN project_bindings b ON b.thread=t.id
+LEFT JOIN active_packs ap ON ap.thread=t.id
 WHERE t.archived=0 AND (w.child IS NULL OR (p.trashed IS NULL AND EXISTS(SELECT 1 FROM threads a WHERE a.id=p.thread AND a.archived=0)))";
 
 fn row_value(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -42,10 +44,15 @@ fn row_value(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let metadata = serde_json::from_str::<serde_json::Map<String, Value>>(&data)
         .map_err(|_| rusqlite::Error::InvalidQuery)?;
     row.as_object_mut().unwrap().extend(metadata);
+    row["project_id"] = json!(r.get::<_, Option<String>>(15)?);
+    if let Some(pack) = r.get::<_, Option<String>>(16)? {
+        crate::store::packs::project(&mut row, pack, r.get(17)?)?;
+    }
     if let Some(stamp) = r.get::<_, Option<i64>>(5)? {
         row["trashed_at"] = json!(iso(stamp));
     }
     if let Some(parent) = r.get::<_, Option<String>>(10)? {
+        row["mission_pack_id"] = json!(r.get::<_, Option<String>>(18)?);
         row["agent_role"] = json!("worker");
         row["parent_thread_id"] = json!(parent);
         row["orchestrator_run_id"] = json!(r.get::<_, String>(11)?);
@@ -60,7 +67,7 @@ impl Store {
     pub fn host_id(&self, id: &str, trash: bool) -> Result<i64> {
         check_id(id)?;
         self.db.query_row("SELECT h.thread FROM host_threads h JOIN threads t ON t.id=h.thread WHERE h.public_id=? AND archived=0 AND (? OR h.trashed IS NULL)
-              AND NOT EXISTS(SELECT 1 FROM native_workers w JOIN threads a ON a.id=w.parent JOIN host_threads p ON p.thread=w.parent WHERE w.child=h.thread AND (p.trashed IS NOT NULL OR a.archived<>0))",params![id,trash],|r|r.get(0)).optional().map_err(db_error)?.ok_or_else(||"thread_not_found".into())
+              AND NOT EXISTS(SELECT 1 FROM native_workers w JOIN threads a ON a.id=w.parent JOIN host_threads p ON p.thread=w.parent WHERE w.child=h.thread AND (w.released IS NOT NULL OR p.trashed IS NOT NULL OR a.archived<>0))",params![id,trash],|r|r.get(0)).optional().map_err(db_error)?.ok_or_else(||"thread_not_found".into())
     }
     pub fn public_id(&self, id: i64) -> Result<String> {
         self.db
@@ -164,7 +171,7 @@ impl Store {
             messages.push(msg);
         }
         Ok(
-            json!({"type":"thread.messages","thread_id":row["id"],"messages":messages,"trashed": !row["trashed_at"].is_null(),
+            json!({"type":"thread.messages","thread_id":row["id"],"project_id":row["project_id"],"messages":messages,"trashed": !row["trashed_at"].is_null(),
             "active_skill_ids":row["active_skill_ids"],"active_knowledge_ids":row["active_knowledge_ids"],
             "run_status":if run.is_some(){"llm"}else{"idle"},"pending_tools":[]}),
         )
@@ -483,6 +490,8 @@ impl Store {
             )
             .map_err(db_error)?;
             tx.execute("INSERT INTO lines(thread,user,body,state) SELECT ?,user,body,state FROM lines WHERE thread=? AND id<=? ORDER BY id",params![id,source,last]).map_err(db_error)?;
+            tx.execute("INSERT INTO active_packs(thread,pack,snapshot) SELECT ?,pack,snapshot FROM active_packs WHERE thread=?",
+                params![id,source]).map_err(db_error)?;
             tx.execute("WITH old AS (SELECT id,row_number() OVER(ORDER BY id) n FROM lines WHERE thread=?1 AND id<=?2),
                  copy AS (SELECT id,row_number() OVER(ORDER BY id) n FROM lines WHERE thread=?3)
                  INSERT INTO host_files(line,digest) SELECT copy.id,f.digest FROM old JOIN host_files f ON f.line=old.id JOIN copy USING(n)",

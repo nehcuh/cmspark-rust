@@ -2,6 +2,8 @@
 //! request and receives only the approved brief. Browser actions, MCP grants,
 //! credentials and approval state are never inherited by another ticket.
 use super::*;
+mod reconnect;
+mod team;
 pub(super) struct Command {
     pub(super) thread: String,
     pub(super) peer: u64,
@@ -21,7 +23,7 @@ impl Owner {
             && host.browser.revision(&self.parent) == Some(self.revision)
     }
 }
-const COMMANDS: [(&str, &str); 14] = [
+const COMMANDS: [(&str, &str); 16] = [
     (
         "ask_user",
         "提出一个是非问题。批准表示肯定。若 record_fact 为真，请用一条明确的陈述句，用户批准后会作为事实保存在当前任务板。回答不授予工具权限。",
@@ -48,7 +50,15 @@ const COMMANDS: [(&str, &str); 14] = [
     ),
     (
         "spawn_worker",
-        "开始一项本地文字分析。提供 goal，或仅提供 plan_id、plan_task_id、plan_task_attempt 三个计划字段。子任务只能读取下列任务说明，不能访问其他会话、调用工具或继续委派。",
+        "开始一项本地文字分析。提供 goal 和可选的专家 pack_id，或仅提供 plan_id、plan_task_id、plan_task_attempt 三个计划字段。子任务只能读取下列任务说明，不能访问其他会话、调用工具或继续委派。",
+    ),
+    (
+        "propose_expert_team",
+        "按任务推荐已启用的专家，可提供候选 pack_ids。只推荐，不启动。",
+    ),
+    (
+        "spawn_expert_team",
+        "一次批准后并行派发 1–4 位专家。每人只收到自己的文字任务，不使用工具。",
     ),
     ("list_workers", "查看本对话派发的子任务和当前状态。"),
     ("wait_workers", "查看一次当前进度，不会轮询或自动重跑。"),
@@ -76,7 +86,9 @@ pub(super) fn definitions() -> Vec<Value> {
             "board_complete"=>(json!({"supporting_fact_ids":{"type":"array","items":{"type":"string"},"maxItems":16},
                 "residual_risks":{"type":"array","items":{"type":"string"},"maxItems":16},"goal_summary":{"type":"string"},
                 "empty_complete":{"type":"boolean"},"empty_complete_reason":{"type":"string"}}),json!([])),
-            "spawn_worker"=>(json!({"goal":{"type":"string","maxLength":2000},"role_label":{"type":"string","maxLength":60},
+            "propose_expert_team"=>(json!({"task":{"type":"string","maxLength":2000},"pack_ids":{"type":"array","maxItems":32,"items":{"type":"string"}}}),json!(["task"])),
+            "spawn_expert_team"=>(json!({"goal":{"type":"string","maxLength":2000},"members":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","properties":{"pack_id":{"type":"string"},"brief":{"type":"string"},"role_label":{"type":"string"}},"required":["pack_id"],"additionalProperties":false}}}),json!(["members"])),
+            "spawn_worker"=>(json!({"pack_id":{"type":"string"},"goal":{"type":"string","maxLength":2000},"role_label":{"type":"string","maxLength":60},
                 "role_prompt":{"type":"string","maxLength":500},"alias":{"type":"string","maxLength":80},
                 "plan_id":{"type":"string"},"plan_task_id":{"type":"string"},"plan_task_attempt":{"type":"integer","minimum":1,"maximum":3}}),json!([])),
             "cooperation_plan"=>(json!({"tasks":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object",
@@ -115,6 +127,7 @@ fn label<'a>(args: &'a Value, key: &str, max: usize) -> Result<&'a str> {
 }
 pub(super) fn prepare(db: &Store, parent: i64, call: &mut ToolRequest) -> Result<()> {
     let args = &mut call.args;
+    team::prepare(db, &call.name, args)?;
     if matches!(call.name.as_str(), "ask_user" | "board_complete") {
         if args.get("reviewed_board").is_some() {
             return Err(INVALID.into());
@@ -179,13 +192,28 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
             "plan_task_attempt",
             "approved_brief",
         ],
-        "spawn_worker" => &["goal", "role_label", "role_prompt", "alias"],
+        "spawn_worker" => &[
+            "goal",
+            "role_label",
+            "role_prompt",
+            "alias",
+            "pack_id",
+            "reviewed_experts",
+        ],
+        "propose_expert_team" => &["task", "pack_ids"],
+        "spawn_expert_team" => &["goal", "members", "reviewed_experts"],
         "list_workers" | "wait_workers" | "board_read" => &[],
         "collect_handback" => &["worker_id", "report_offset", "report_limit"],
         _ => &["worker_id"],
     };
     if obj.keys().any(|k| !keys.contains(&k.as_str())) {
         return Err(INVALID.into());
+    }
+    if name == "spawn_expert_team" || (name == "spawn_worker" && obj.contains_key("pack_id")) {
+        return Ok(Some((name, team::preview(args)?)));
+    }
+    if name == "propose_expert_team" {
+        team::proposed(args)?;
     }
     if name == "ask_user" {
         let q = label(args, "question", 2000)?;
@@ -222,10 +250,35 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
         } else {
             "请核对任务目标和您确认过的事实。"
         };
-        return Ok(Some((
-            name,
-            format!("批准后会关闭当前任务板。{decision}\n{args}"),
-        )));
+        let reviewed = &args["reviewed_board"];
+        let goal = reviewed["goal"].as_str().ok_or(INVALID)?;
+        let mut lines = vec![
+            format!("批准后会关闭当前任务板。{decision}"),
+            format!("任务目标 {}", json!(goal)),
+        ];
+        if let Some(goals) = reviewed["delegated_goals"].as_array() {
+            for g in goals.iter().filter(|g| **g != goal) {
+                lines.push(format!("独立分工 {g}"));
+            }
+        }
+        if let Some(claims) = reviewed["user_confirmed"].as_object() {
+            for claim in claims.values() {
+                lines.push(format!("你已核实 {claim}"));
+            }
+        }
+        if let Some(reason) = args.get("empty_complete_reason") {
+            lines.push(format!("结束理由 {reason}"));
+        }
+        if let Some(summary) = args.get("goal_summary").filter(|s| **s != goal) {
+            lines.push(format!("完成情况 {summary}"));
+        }
+        if let Some(risks) = args["residual_risks"].as_array() {
+            for risk in risks {
+                lines.push(format!("剩余风险 {risk}"));
+            }
+        }
+        lines.push("确认仅用于结束本次任务，不授予新的操作权限。".into());
+        return Ok(Some((name, lines.join("\n"))));
     }
     if name == "spawn_worker" && obj.contains_key("plan_id") {
         let brief = label(args, "approved_brief", 64000)?;
@@ -330,43 +383,88 @@ impl Workspace {
         }
         let worker = args["worker_id"].as_str().unwrap_or_default();
         match command.tool {
-            "spawn_worker" => {
+            "propose_expert_team" => {
+                db.propose_experts(label(args, "task", 2000)?, team::proposed(args)?)
+            }
+            "spawn_expert_team" | "spawn_worker" => {
                 let endpoint = self.active_endpoint()?;
                 if endpoint.provider() != inference::Provider::Local || self.chosen.is_empty() {
                     return Err("local_required".into());
                 }
-                let planned = args.get("plan_id").is_some();
-                let goal = if planned {
-                    label(args, "approved_brief", 64000)?
-                } else {
-                    label(args, "goal", 2000)?
-                };
-                let role = args["role_label"].as_str().unwrap_or("分析助手");
-                let alias = args["alias"].as_str().unwrap_or(role);
-                let brief = format!(
-                    "你是独立的文字分析助手。没有其他会话或工具权限。仅输出分析结果和仍需用户核实的事项。\n角色：{role}\n{}\n任务：{goal}",
-                    args["role_prompt"].as_str().unwrap_or_default()
-                );
                 let revision = run.fleet_revision.ok_or("lease_changed")?;
                 let db = self.local.as_mut().ok_or("offline")?;
-                let launch =
-                    db.dispatch_worker(parent, alias, role, &brief, planned.then_some(args))?;
-                self.host
-                    .track(db, launch.request.ticket, Some(peer), false);
-                let Some(live) = self.host.live.get_mut(&launch.request.ticket) else {
-                    let row = db.host_id(&launch.id, false)?;
-                    db.stop_thread(row)?;
-                    return Err("WORKER_START_FAILED".into());
+                let brief;
+                let members = if command.tool == "spawn_expert_team"
+                    || args.get("pack_id").is_some()
+                {
+                    team::specs(args)?
+                } else {
+                    let planned = args.get("plan_id").is_some();
+                    let goal = if planned {
+                        label(args, "approved_brief", 64000)?
+                    } else {
+                        label(args, "goal", 2000)?
+                    };
+                    let label = args["role_label"].as_str().unwrap_or("分析助手");
+                    let alias = args["alias"].as_str().unwrap_or(label);
+                    brief = format!(
+                        "你是独立的文字分析助手。没有其他会话或工具权限。仅输出分析结果和仍需用户核实的事项。\n角色：{label}\n{}\n任务：{goal}",
+                        args["role_prompt"].as_str().unwrap_or_default()
+                    );
+                    vec![store::fleet::WorkerSpec {
+                        alias,
+                        label,
+                        brief: &brief,
+                        goal,
+                        plan: planned.then_some(args),
+                        expert: None,
+                    }]
                 };
-                self.host.browser.track_worker(&launch.id, peer);
-                live.worker = Some(Owner {
-                    parent: public.clone(),
-                    revision,
-                });
+                let launches = db.dispatch_batch(parent, &members)?;
+                let first = launches.first().ok_or("EMPTY_WORKER")?;
+                let result = if command.tool == "spawn_expert_team" {
+                    json!({"worker_ids":launches.iter().map(|v|&v.id).collect::<Vec<_>>(),"orchestrator_run_id":first.run,
+                        "truncated":false,"invented_filtered":[],"board_mode":true})
+                } else {
+                    json!({"worker_id":first.id,"orchestrator_run_id":first.run,"mission_pack_id":args["pack_id"],
+                        "parent_thread_id":public,"tool_whitelist":[],"started":true})
+                };
+                // Never start inference for a partial team.
+                for launch in &launches {
+                    self.host
+                        .track(db, launch.request.ticket, Some(peer), false);
+                }
+                if launches
+                    .iter()
+                    .any(|l| !self.host.live.contains_key(&l.request.ticket))
+                {
+                    for launch in &launches {
+                        self.host.live.remove(&launch.request.ticket);
+                        db.stop_thread(db.host_id(&launch.id, false)?)?;
+                    }
+                    return Err("WORKER_START_FAILED".into());
+                }
+                for launch in &launches {
+                    self.host.browser.track_worker(&launch.id, peer);
+                    let live = self
+                        .host
+                        .live
+                        .get_mut(&launch.request.ticket)
+                        .ok_or("WORKER_START_FAILED")?;
+                    live.worker = Some(Owner {
+                        parent: public.clone(),
+                        revision,
+                    });
+                }
                 self.host.updated(db, parent);
-                let result = json!({"worker_id":launch.id,"orchestrator_run_id":launch.run,
-                    "parent_thread_id":public,"tool_whitelist":[],"started":true});
-                self.run_text_as(launch.request, endpoint, self.chosen.clone(), vec![]);
+                for launch in launches {
+                    self.run_text_as(
+                        launch.request,
+                        endpoint.clone(),
+                        self.chosen.clone(),
+                        vec![],
+                    );
+                }
                 Ok(result)
             }
             "cooperation_plan" => {
@@ -423,6 +521,7 @@ impl Workspace {
             }
             "worker_release" => {
                 db.release_worker(parent, worker)?;
+                self.host.browser.forget_worker(worker);
                 self.host.broadcast(
                     json!({"type":"thread.deleted","thread_id":worker,"mode":"released"}),
                 );
@@ -450,6 +549,9 @@ impl Workspace {
             let public = label(m, "thread_id", 64)?;
             let result = (|| -> Result<Value> {
                 let (parent, host) = db.board_owner(public)?;
+                if host != public && !self.host.browser.controls_worker(public, peer) {
+                    return Err("WORKER_NOT_OWNED".into());
+                }
                 if kind == "board.get" {
                     let raw = db.board(parent)?;
                     return Ok(
@@ -467,6 +569,9 @@ impl Workspace {
                 )
             })();
             return Ok(result.unwrap_or_else(|e|json!({"type":"error","family":"board","request_type":kind,"thread_id":public,"error":e})));
+        }
+        if !matches!(kind, "worker.pause" | "worker.resume" | "fleet.stop_all") {
+            return Err(INVALID.into());
         }
         let list = db.workers(None)?;
         let all = kind == "fleet.stop_all";
@@ -533,7 +638,9 @@ impl Workspace {
                 self.abort_host(ticket, id, None)?;
             }
             let db = self.local.as_ref().ok_or("offline")?;
-            db.pause_worker(id, kind == "worker.pause")?;
+            if !all {
+                db.pause_worker(id, kind == "worker.pause")?;
+            }
             self.host.updated(db, id);
             if !all {
                 cx.notify();

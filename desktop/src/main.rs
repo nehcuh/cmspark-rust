@@ -7,7 +7,7 @@
 #[cfg(feature = "native-runtime")]
 mod audio_licenses;
 pub mod bridge;
-#[cfg(all(unix, feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 pub mod browser;
 pub mod companion;
 mod connection;
@@ -35,9 +35,9 @@ mod library {
 mod markdown;
 #[cfg(feature = "native-runtime")]
 pub mod meeting;
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 mod menu;
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 mod mini;
 #[cfg(feature = "native-runtime")]
 mod planner;
@@ -104,10 +104,10 @@ enum Event {
     #[cfg(feature = "native-runtime")]
     Tool(host::ToolRequest),
     #[cfg(feature = "native-runtime")]
-    ToolReceipt(u64, String, bool),
+    ToolReceipt(u64, String, store::diagnostics::Outcome),
     #[cfg(feature = "native-runtime")]
     Work(Box<runtime::Update>),
-    #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+    #[cfg(feature = "native-runtime")]
     Menu(menu::Command),
     Models(Arc<std::sync::atomic::AtomicBool>, Result<Vec<String>>),
     Chunk(u64, String),
@@ -174,6 +174,8 @@ struct Workspace {
     archived: bool,
     page: Page,
     panel: Panel,
+    #[cfg(feature = "native-runtime")]
+    library_tab: ui::templates::Tab,
     collapsed: bool,
     drawer: bool,
     search: Entity<InputState>,
@@ -394,6 +396,8 @@ impl Workspace {
                 Page::Chat
             },
             panel: Panel::None,
+            #[cfg(feature = "native-runtime")]
+            library_tab: ui::templates::Tab::Prompts,
             archived: false,
             collapsed: false,
             drawer: false,
@@ -569,15 +573,13 @@ impl Workspace {
                         if ready {
                             cx.quit();
                         } else {
-                            cx.activate(true);
-                            w.activate_window();
+                            menu::raise(w, cx);
                             cx.notify();
                         }
                     }
                     Some(Action::Status) if !self.studio.quitting => request.report(&self.host),
                     Some(action @ (Action::Show | Action::Settings)) if !self.studio.quitting => {
-                        cx.activate(true);
-                        w.activate_window();
+                        menu::raise(w, cx);
                         if action == Action::Settings {
                             self.page(Page::Settings, w, cx);
                         }
@@ -590,23 +592,30 @@ impl Workspace {
             #[cfg(feature = "native-runtime")]
             Event::Host(update) => self.host_event(update, w, cx),
             #[cfg(feature = "native-runtime")]
-            Event::ToolReceipt(ticket, name, success) => {
-                if let Some(db) = &self.local
-                    && let Err(e) = self.host.receipt(db, ticket, &name, success)
-                {
-                    self.notice = e;
+            Event::ToolReceipt(ticket, name, outcome) => {
+                if let Some(db) = &self.local {
+                    let recorded = db.finish_operation(ticket, &name, outcome);
+                    let success = recorded.is_ok() && outcome == store::diagnostics::Outcome::Ok;
+                    if let Err(e) = recorded.and(self.host.receipt(db, ticket, &name, success)) {
+                        self.notice = e;
+                    }
                 }
             }
             #[cfg(feature = "native-runtime")]
             Event::Tool(call) => {
                 if let Some(db) = &self.local {
-                    self.host.dispatch(db, call);
+                    self.host.dispatch_event(db, call);
                 }
             }
             #[cfg(feature = "native-runtime")]
             Event::Work(e) => self.work_event(*e, w, cx),
-            #[cfg(all(target_os = "macos", feature = "native-runtime"))]
-            Event::Menu(command) => self.menu_command(command, w, cx),
+            #[cfg(feature = "native-runtime")]
+            Event::Menu(command) => {
+                #[cfg(target_os = "linux")]
+                self.tray_command(command, w, cx);
+                #[cfg(not(target_os = "linux"))]
+                self.menu_command(command, w, cx);
+            }
             Event::Chunk(ticket, data) => {
                 if let Some(db) = &mut self.local {
                     db.delta(ticket, &data);
@@ -639,7 +648,7 @@ impl Workspace {
                 if let Some(id) = next {
                     self.drain_host(&id, w, cx);
                 }
-                #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+                #[cfg(feature = "native-runtime")]
                 self.update_menu();
             }
             Event::Models(request, result) => {
@@ -921,7 +930,7 @@ impl Workspace {
             self.search.update(cx, |s, cx| s.set_value("", w, cx));
             self.refresh(cx);
         }
-        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        #[cfg(feature = "native-runtime")]
         self.update_menu();
         cx.notify();
     }
@@ -980,7 +989,7 @@ impl Workspace {
                 self.host.retire(ticket);
             }
             self.sync_list(false, cx);
-            #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+            #[cfg(feature = "native-runtime")]
             self.update_menu();
             cx.notify();
         } else {
@@ -1003,7 +1012,7 @@ impl Workspace {
             let out = self.client.stop();
             self.dispatch(out);
         }
-        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        #[cfg(feature = "native-runtime")]
         self.update_menu();
         self.sync_list(false, cx);
         cx.notify();
@@ -1167,9 +1176,12 @@ fn setup() -> Mode {
         else {
             return Mode::Error("未找到可用的本机用户数据目录".into());
         };
-        Store::open(&path)
-            .map(Mode::Local)
-            .unwrap_or_else(Mode::Error)
+        let db = Store::open(&path);
+        #[cfg(feature = "standalone")]
+        if db.is_err() && host::control::raise_existing(&path) {
+            std::process::exit(0);
+        }
+        db.map(Mode::Local).unwrap_or_else(Mode::Error)
     }
 }
 
@@ -1195,7 +1207,7 @@ fn main() {
         host::uploads::worker_entry();
         host::control::cli();
     }
-    #[cfg(all(unix, feature = "native-runtime"))]
+    #[cfg(feature = "native-runtime")]
     browser::run_worker_if_requested();
     let mode = setup();
     #[cfg(all(target_os = "macos", feature = "native-runtime"))]
@@ -1281,7 +1293,7 @@ fn main() {
                                 && s.chars().all(|c| c.is_ascii_alphabetic() || c == '-'))
                             .collect::<String>()
                     ));
-                    #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+                    #[cfg(feature = "native-runtime")]
                     if flag("--mini") {
                         let (tx, _rx) = async_channel::bounded(2);
                         let mini = cx

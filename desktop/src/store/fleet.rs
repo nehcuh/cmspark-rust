@@ -47,6 +47,14 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     ").map_err(db_error)
 }
 
+pub(crate) struct WorkerSpec<'a> {
+    pub alias: &'a str,
+    pub label: &'a str,
+    pub brief: &'a str,
+    pub goal: &'a str,
+    pub plan: Option<&'a Value>,
+    pub expert: Option<&'a Value>,
+}
 pub(crate) struct Dispatch {
     pub id: String,
     pub run: String,
@@ -91,7 +99,7 @@ impl Store {
             .map_err(db_error)
     }
     pub(crate) fn child_ids(&self, parent: i64) -> Result<Vec<String>> {
-        let mut q=self.db.prepare("SELECT h.public_id FROM native_workers w JOIN host_threads h ON w.child=h.thread WHERE w.parent=?").map_err(db_error)?;
+        let mut q=self.db.prepare("SELECT h.public_id FROM native_workers w JOIN host_threads h ON w.child=h.thread WHERE w.parent=? AND w.released IS NULL").map_err(db_error)?;
         q.query_map([parent], |r| r.get(0))
             .map_err(db_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
@@ -100,6 +108,9 @@ impl Store {
     pub(crate) fn board_owner(&self, public: &str) -> Result<(i64, String)> {
         let id = self.host_id(public, false)?;
         let owner = self.worker_parent(id)?.unwrap_or(id);
+        if owner != id && !self.host_row(id)?["worker_released_at"].is_null() {
+            return Err("thread_not_found".into());
+        }
         let key = self.public_id(owner)?;
         self.host_id(&key, false)?;
         Ok((owner, key))
@@ -157,29 +168,54 @@ impl Store {
         label: &str,
         brief: &str,
     ) -> Result<Dispatch> {
-        self.dispatch_worker(parent, alias, label, brief, None)
+        self.dispatch_worker(parent, alias, label, brief, brief, None)
     }
+    #[cfg(test)]
     pub(crate) fn dispatch_worker(
         &mut self,
         parent: i64,
         alias: &str,
         label: &str,
         brief: &str,
+        goal: &str,
         args: Option<&Value>,
     ) -> Result<Dispatch> {
+        let member = WorkerSpec {
+            alias,
+            label,
+            brief,
+            goal,
+            plan: args,
+            expert: None,
+        };
+        self.dispatch_batch(parent, &[member])?
+            .pop()
+            .ok_or_else(|| "EMPTY_WORKER".into())
+    }
+
+    // All rows, plan attempts, board goals, stats and budget share one commit.
+    // No child is scheduled until every member has passed the second check.
+    pub(crate) fn dispatch_batch(
+        &mut self,
+        parent: i64,
+        members: &[WorkerSpec<'_>],
+    ) -> Result<Vec<Dispatch>> {
+        if !(1..=4).contains(&members.len()) {
+            return Err("WORKER_CAP".into());
+        }
         self.check_board_open(parent)?;
         let root = self.host_row(parent)?;
         if self.worker_parent(parent)?.is_some()
             || !root["trashed_at"].is_null()
             || root["execution_policy"] == "plan_readonly"
             || self.ticket_for(parent).is_none()
-            || self.runs.len() >= 8
+            || self.runs.len() + members.len() > 8
         {
             return Err("WORKER_SCOPE_CHANGED".into());
         }
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
         let used:usize=tx.query_row("SELECT COUNT(*) FROM native_workers w WHERE w.released IS NULL AND EXISTS(SELECT 1 FROM lines l WHERE l.thread=w.child AND l.state='live')",[],|r|r.get(0)).map_err(db_error)?;
-        if used >= 5 {
+        if used + members.len() > 5 {
             return Err("WORKER_CAP".into());
         }
         let run = root["orchestrator_run_id"]
@@ -187,56 +223,117 @@ impl Store {
             .map(str::to_owned)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let now = Utc::now().timestamp_millis();
-        tx.execute(
-            "INSERT INTO threads(title,updated) VALUES(?,?)",
-            params![alias, now],
-        )
-        .map_err(db_error)?;
-        let child = tx.last_insert_rowid();
-        let id = self.public_id(child)?;
-        tx.execute(
-            "INSERT INTO native_workers(child,parent,run,label) VALUES(?,?,?,?)",
-            params![child, parent, run, label],
-        )
-        .map_err(db_error)?;
-        tx.execute("UPDATE host_threads SET metadata=json_set(metadata,'$.execution_policy','plan_readonly','$.tool_whitelist',json('[]')) WHERE thread=?",[child]).map_err(db_error)?;
-        let ticket = self.seq.checked_add(1).ok_or("请重启后继续")?;
-        if brief.trim().is_empty() || brief.len() > 128 * 1024 {
-            return Err("WORKER_BRIEF_LIMIT".into());
-        }
-        if let Some(args) = args {
-            self.start_planned(parent, args, &id)?;
-        }
-        // Planned attempts have their own immutable per-task limit. Ad-hoc
-        // workers cannot consume or borrow that budget.
-        let charge = usize::from(args.is_none());
-        let changed = tx
-            .execute(
-                "INSERT INTO native_board(owner,board,created) VALUES(?,?,?) ON CONFLICT(owner)
-            DO UPDATE SET created=created+excluded.created WHERE created+excluded.created<=20",
-                params![parent, new_board().to_string(), charge],
+
+        let mut staged = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for &WorkerSpec {
+            alias,
+            label,
+            brief,
+            goal,
+            plan: args,
+            expert,
+        } in members
+        {
+            if members.len() > 1 && expert.is_none() {
+                return Err("INVALID_TEAM".into());
+            }
+            tx.execute(
+                "INSERT INTO threads(title,updated) VALUES(?,?)",
+                params![alias, now],
             )
             .map_err(db_error)?;
-        if changed != 1 {
-            return Err("WORKER_CREATION_BUDGET".into());
+            let child = tx.last_insert_rowid();
+            let id = self.public_id(child)?;
+            tx.execute(
+                "INSERT INTO native_workers(child,parent,run,label) VALUES(?,?,?,?)",
+                params![child, parent, run, label],
+            )
+            .map_err(db_error)?;
+            tx.execute("UPDATE host_threads SET metadata=json_set(metadata,'$.execution_policy','plan_readonly','$.tool_whitelist',json('[]')) WHERE thread=?",[child]).map_err(db_error)?;
+            let ticket = self
+                .seq
+                .checked_add(staged.len() as u64 + 1)
+                .ok_or("请重启后继续")?;
+            if brief.trim().is_empty() || brief.len() > 128 * 1024 {
+                return Err("WORKER_BRIEF_LIMIT".into());
+            }
+            if let Some(reviewed) = expert {
+                let pack = reviewed["id"].as_str().ok_or("INVALID_TEAM")?;
+                if args.is_some() || !seen.insert(pack) || self.reviewed_expert(pack)? != *reviewed
+                {
+                    return Err("EXPERT_CHANGED".into());
+                }
+                tx.execute(
+                    "INSERT INTO expert_use(child,pack,at) VALUES (?,?,?)",
+                    params![child, pack, Utc::now().to_rfc3339()],
+                )
+                .map_err(db_error)?;
+            }
+            if let Some(args) = args {
+                self.start_planned(parent, args, &id)?;
+            }
+            // Planned attempts have their own immutable per-task limit. Ad-hoc
+            // workers cannot consume or borrow that budget.
+            let charge = usize::from(args.is_none());
+            let changed = tx
+                .execute(
+                    "INSERT INTO native_board(owner,board,created) VALUES(?,?,?) ON CONFLICT(owner)
+            DO UPDATE SET created=created+excluded.created WHERE created+excluded.created<=20",
+                    params![parent, new_board().to_string(), charge],
+                )
+                .map_err(db_error)?;
+            if changed != 1 {
+                return Err("WORKER_CREATION_BUDGET".into());
+            }
+            if args.is_none() {
+                if goal.trim().is_empty() || goal.encode_utf16().count() > 2000 {
+                    return Err("INVALID_GOAL".into());
+                }
+                let mut board = self.board(parent)?;
+                if board["goal"].is_null() {
+                    board["goal"] = json!(goal);
+                }
+                if board.get("delegated_goals").is_none() {
+                    board["delegated_goals"] = json!([]);
+                }
+                board["delegated_goals"]
+                    .as_array_mut()
+                    .ok_or("INVALID_BOARD")?
+                    .push(json!(goal));
+                board["updated_at"] = json!(Utc::now().to_rfc3339());
+                self.store_board(parent, &board)?;
+            }
+            tx.execute("UPDATE host_threads SET metadata=json_set(metadata,'$.orchestrator_run_id',?,'$.agent_role','orchestrator','$.board_mode',json('true')) WHERE thread=?",params![run,parent]).map_err(db_error)?;
+            Self::append_prompt(&tx, child, brief, None, None)?;
+            let row = Self::append_pending(&tx, child)?;
+
+            staged.push((id, child, row, ticket, brief));
         }
-        tx.execute("UPDATE host_threads SET metadata=json_set(metadata,'$.orchestrator_run_id',?,'$.agent_role','orchestrator','$.board_mode',json('true')) WHERE thread=?",params![run,parent]).map_err(db_error)?;
-        Self::append_prompt(&tx, child, brief, None, None)?;
-        let row = Self::append_pending(&tx, child)?;
         tx.commit().map_err(db_error)?;
-        let request = self.activate(
-            child,
-            row,
-            ticket,
-            vec![json!({"role":"user","content":brief})],
-        );
-        Ok(Dispatch { id, run, request })
+        Ok(staged
+            .into_iter()
+            .map(|(id, child, row, ticket, brief)| {
+                let request = self.activate(
+                    child,
+                    row,
+                    ticket,
+                    vec![json!({"role":"user","content":brief})],
+                );
+                Dispatch {
+                    id,
+                    run: run.clone(),
+                    request,
+                }
+            })
+            .collect())
     }
 
     pub(crate) fn workers(&self, parent: Option<i64>) -> Result<Vec<Value>> {
         let mut q=self.db.prepare("SELECT w.child,c.public_id,p.public_id,t.title,w.label,w.run,w.paused,w.released,
             (SELECT CASE WHEN state='' AND blank THEN 'empty' ELSE state END FROM native_reports WHERE thread=w.child ORDER BY id DESC LIMIT 1) AS terminal,
-            (SELECT substr(body,1,160) FROM lines WHERE thread=w.child AND user=1 ORDER BY id LIMIT 1)
+            (SELECT substr(body,1,160) FROM lines WHERE thread=w.child AND user=1 ORDER BY id LIMIT 1),
+            (SELECT pack FROM expert_use WHERE child=w.child)
             FROM native_workers w JOIN host_threads c ON c.thread=w.child JOIN host_threads p ON p.thread=w.parent
             JOIN threads t ON t.id=w.child JOIN threads owner ON owner.id=w.parent
             WHERE (?1 IS NULL OR w.parent=?1) AND c.trashed IS NULL AND p.trashed IS NULL AND t.archived=0 AND owner.archived=0
@@ -250,7 +347,7 @@ impl Store {
                 "alias":r.get::<_,String>(3)?,"worker_role_label":r.get::<_,String>(4)?,
                 "orchestrator_run_id":r.get::<_,String>(5)?,"agent_role":"worker","paused":paused,
                 "status":if paused{"paused"}else{"idle"},"task_status":state,
-                "single_shot":true,"llm_active":running,"occupied":running,"brief":r.get::<_,Option<String>>(9)?,
+                "mission_pack_id":r.get::<_,Option<String>>(10)?,"single_shot":true,"llm_active":running,"occupied":running,"brief":r.get::<_,Option<String>>(9)?,
                 "tab_locks":[],"last_run_terminal":if running{Value::Null}else{json!(state)}}))
         }).map_err(db_error)?.collect::<rusqlite::Result<Vec<Value>>>().map_err(db_error)
     }
@@ -291,7 +388,12 @@ impl Store {
             .optional()
             .map_err(db_error)?
             .ok_or("NO_COMPLETED_REPORT")?;
-        let redacted = host_search::redact(&body).0;
+        let sanitized = host_search::redact(&body).0;
+        let redacted = if sanitized.trim().is_empty() {
+            "[REDACTED]".to_owned()
+        } else {
+            sanitized
+        };
         let begin = host_search::utf16_prefix(&redacted, offset);
         if begin.encode_utf16().count() != offset
             || begin.len() >= redacted.len()
@@ -346,6 +448,74 @@ mod tests {
         db.host_begin(row, "核对当前文稿", None, None).unwrap();
         row
     }
+    #[test]
+    fn changed_expert_or_late_member_failure_rolls_back_all_goals_statistics_and_tickets() {
+        let mut db = Store::memory();
+        let a = parent(&mut db, "owner");
+        let mut save = json!({"type":"pack.save_user","user_gesture":true,"kind":"expert","name":"质检","system_prompt_append":"第一个版本"});
+        let id = db.pack_request(&save, |_| false).unwrap().response["pack_id"].clone();
+        let before = db.reviewed_expert(id.as_str().unwrap()).unwrap();
+        let builtin = db.reviewed_expert("expert-architect").unwrap();
+        save["id"] = id.clone();
+        save["system_prompt_append"] = json!("第二个版本");
+        db.pack_request(&save, |_| false).unwrap();
+        let current = db.reviewed_expert(id.as_str().unwrap()).unwrap();
+        let initial = db.seq;
+        let count = |db: &Store| {
+            db.db
+                .query_row("SELECT count(*) FROM expert_use", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        let mut members = [
+            WorkerSpec {
+                alias: "a",
+                label: "a",
+                brief: "首位",
+                goal: "评审",
+                expert: Some(&builtin),
+                plan: None,
+            },
+            WorkerSpec {
+                alias: "b",
+                label: "b",
+                brief: "次位",
+                goal: "复核",
+                expert: Some(&before),
+                plan: None,
+            },
+        ];
+        assert!(matches!(db.dispatch_batch(a,&members),Err(s) if s=="EXPERT_CHANGED"));
+        members[1].expert = Some(&current);
+        db.db.execute_batch("CREATE TRIGGER block_second BEFORE INSERT ON expert_use WHEN (SELECT count(*) FROM expert_use)=1 BEGIN SELECT RAISE(ABORT,'fault'); END;").unwrap();
+        assert!(db.dispatch_batch(a, &members).is_err());
+        assert_eq!(db.seq, initial);
+        assert_eq!(count(&db), 0);
+        assert!(db.board(a).unwrap().is_null());
+        assert!(db.child_ids(a).unwrap().is_empty());
+        assert_eq!(db.runs.len(), 1);
+        db.db.execute_batch("DROP TRIGGER block_second").unwrap();
+        let team = db.dispatch_batch(a, &members).unwrap();
+        assert_eq!(team.len(), 2);
+        assert_ne!(team[0].request.ticket, team[1].request.ticket);
+        assert_eq!(team[0].run, team[1].run);
+        assert_eq!(count(&db), 2);
+        assert_eq!(
+            db.board(a).unwrap()["delegated_goals"],
+            json!(["评审", "复核"])
+        );
+        assert_eq!(
+            db.db
+                .query_row("SELECT created FROM native_board WHERE owner=?", [a], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        let child = db.host_id(&team[1].id, false).unwrap();
+        assert_eq!(db.host_row(child).unwrap()["mission_pack_id"], id);
+    }
+
     #[test]
     fn worker_relation_is_durable_reports_are_not_forgeable_and_ids_are_not_reusable() {
         let dir = private_test_dir();
@@ -449,7 +619,7 @@ mod tests {
         args["approved_brief"] = json!(brief);
         db.db.execute_batch("CREATE TEMP TRIGGER test_reject BEFORE INSERT ON lines WHEN new.user=0 BEGIN SELECT RAISE(ABORT,'simulated disk failure'); END;").unwrap();
         assert!(
-            db.dispatch_worker(a, "audit", "x", &brief, Some(&args))
+            db.dispatch_worker(a, "audit", "x", &brief, &brief, Some(&args))
                 .is_err()
         );
         assert_eq!(db.cooperation_status(a).unwrap(), state);
@@ -459,7 +629,7 @@ mod tests {
             .execute_batch("DROP TRIGGER temp.test_reject;")
             .unwrap();
         let w = db
-            .dispatch_worker(a, "audit", "x", &brief, Some(&args))
+            .dispatch_worker(a, "audit", "x", &brief, &brief, Some(&args))
             .unwrap();
         db.delta(w.request.ticket, "甲乙丙丁🌱");
         db.finish(w.request.ticket, Ok(())).unwrap();
@@ -522,6 +692,31 @@ mod tests {
         );
         assert!(db.complete_board(a, &exception).is_err());
     }
+    #[test]
+    fn temporary_delegation_displays_all_goals_and_expires_without_parent_ownership() {
+        let mut db = Store::memory();
+        let a = parent(&mut db, "owner");
+        db.add_hint(a, "先阅读原稿").unwrap();
+        assert_eq!(
+            db.board_proposal(a, &json!({"record_fact":true}), false)
+                .unwrap_err(),
+            "BOARD_NOT_OWNED"
+        );
+        let p = db.start_worker(a, "甲", "核查", "检查引用").unwrap();
+        let q = db.start_worker(a, "乙", "核查", "检查日期").unwrap();
+        let mut args = json!({"empty_complete":true,"empty_complete_reason":"用户核验过"});
+        assert!(db.board_proposal(a, &args, true).is_err());
+        for w in [p, q] {
+            db.finish(w.request.ticket, Ok(())).unwrap();
+            db.release_worker(a, &w.id).unwrap();
+            assert!(db.board_owner(&w.id).is_err());
+        }
+        let review = db.board_proposal(a, &args, true).unwrap();
+        assert_eq!(review["delegated_goals"], json!(["检查引用", "检查日期"]));
+        args["reviewed_board"] = review;
+        assert_eq!(db.complete_board(a, &args).unwrap()["status"], "completed");
+    }
+
     #[test]
     fn restart_preserves_hints_and_does_not_resubmit_outstanding_workers() {
         let dir = private_test_dir();

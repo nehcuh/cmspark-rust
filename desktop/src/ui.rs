@@ -5,7 +5,10 @@ mod desktop;
 pub(crate) mod goals;
 #[cfg(feature = "native-runtime")]
 mod host;
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(all(
+    any(target_os = "macos", feature = "standalone"),
+    feature = "native-runtime"
+))]
 mod login;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod migrate;
@@ -22,6 +25,8 @@ pub(crate) mod speakers {
 mod studio;
 #[cfg(feature = "native-runtime")]
 mod tabs;
+#[cfg(feature = "native-runtime")]
+pub(crate) mod templates;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod tools;
 mod updates;
@@ -159,6 +164,13 @@ const STARTERS: [(&str, &str, &str, u32); 6] = [
 ];
 
 impl Workspace {
+    fn library_title(&self) -> &'static str {
+        #[cfg(feature = "native-runtime")]
+        if self.local.is_some() {
+            return "指令与模板";
+        }
+        "常用指令"
+    }
     fn heading(&self) -> String {
         match self.page {
             Page::Meetings => return "会议记录".into(),
@@ -166,7 +178,7 @@ impl Workspace {
             Page::Tasks => return "后台任务".into(),
             Page::Settings => return "设置".into(),
             Page::Resources => return "工作资源".into(),
-            Page::Library => return "常用指令".into(),
+            Page::Library => return self.library_title().into(),
             _ => {}
         }
         if !self.active() {
@@ -369,8 +381,16 @@ impl Workspace {
                     .justify_end()
                     .window_control_area(WindowControlArea::Drag)
                     .child(
-                        tool("collapse", "panel-left", "收起侧栏  ⌘B")
-                            .on_click(cx.listener(|s, _, w, cx| s.toggle(w, cx))),
+                        tool(
+                            "collapse",
+                            "panel-left",
+                            if cfg!(target_os = "macos") {
+                                "收起侧栏  ⌘B"
+                            } else {
+                                "收起侧栏  Ctrl+B"
+                            },
+                        )
+                        .on_click(cx.listener(|s, _, w, cx| s.toggle(w, cx))),
                     ),
             )
             .child(
@@ -402,7 +422,15 @@ impl Workspace {
                     .hover(|d| d.bg(t.button_primary_hover))
                     .child(icon("square-pen"))
                     .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(HOME))
-                    .child(div().text_size(px(12.)).child("⌘ N"))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .child(if cfg!(target_os = "macos") {
+                                "⌘ N"
+                            } else {
+                                "Ctrl+N"
+                            }),
+                    )
                     .on_click(cx.listener(|s, _, w, cx| s.fresh(w, cx))),
             )
             .child(
@@ -443,7 +471,13 @@ impl Workspace {
                         ))
                 },
             )
-            .child(self.side_action("prompts", "panels-top-left", "常用指令", Page::Library, cx))
+            .child(self.side_action(
+                "prompts",
+                "panels-top-left",
+                self.library_title(),
+                Page::Library,
+                cx,
+            ))
             .when(
                 self.linked() || self.local.is_some() && cfg!(feature = "native-runtime"),
                 |v| {
@@ -497,12 +531,28 @@ impl Workspace {
             .when(!side, |r| {
                 r.pl(px(86.))
                     .child(
-                        tool("expand", "panel-left", "展开侧栏  ⌘B")
-                            .on_click(cx.listener(|s, _, w, cx| s.toggle(w, cx))),
+                        tool(
+                            "expand",
+                            "panel-left",
+                            if cfg!(target_os = "macos") {
+                                "展开侧栏  ⌘B"
+                            } else {
+                                "展开侧栏  Ctrl+B"
+                            },
+                        )
+                        .on_click(cx.listener(|s, _, w, cx| s.toggle(w, cx))),
                     )
                     .child(
-                        tool("plus", "square-pen", "新对话  ⌘N")
-                            .on_click(cx.listener(|s, _, w, cx| s.fresh(w, cx))),
+                        tool(
+                            "plus",
+                            "square-pen",
+                            if cfg!(target_os = "macos") {
+                                "新对话  ⌘N"
+                            } else {
+                                "新对话  Ctrl+N"
+                            },
+                        )
+                        .on_click(cx.listener(|s, _, w, cx| s.fresh(w, cx))),
                     )
             })
             .when(self.page != Page::Chat, |r| {
@@ -520,6 +570,13 @@ impl Workspace {
                     .text_size(px(15.))
                     .child(self.heading()),
             )
+            .map(|row| {
+                #[cfg(feature = "native-runtime")]
+                let row = row.when(self.page == Page::Chat, |r| {
+                    r.child(self.template_badge(narrow, cx))
+                });
+                row
+            })
             .child(self.recording_indicator(cx))
             .when(!narrow && !current, |r| {
                 r.child(
@@ -679,6 +736,10 @@ impl Workspace {
         )
     }
 
+    fn prompt_view(&self, area: Div, cx: &Context<Self>) -> Div {
+        area.child(muted("选择一条指令，插入到草稿开头。", cx))
+            .children((0..STARTERS.len()).map(|i| self.starter(i, true, cx)))
+    }
     fn starter(&self, i: usize, detail: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme();
         let (name, title, prompt, color) = STARTERS[i];
@@ -992,7 +1053,7 @@ impl Workspace {
                                     ),
                             )
                             .child(
-                                tool("use-prompt", "wand-sparkles", "插入常用指令").on_click(
+                                tool("use-prompt", "wand-sparkles", self.library_title()).on_click(
                                     cx.listener(|s, _, w, cx| s.page(Page::Library, w, cx)),
                                 ),
                             )
@@ -1274,7 +1335,10 @@ impl Workspace {
             {
                 form = form.child(self.migration_view(cx));
             }
-            #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+            #[cfg(all(
+                any(target_os = "macos", feature = "standalone"),
+                feature = "native-runtime"
+            ))]
             {
                 form = form.child(login::Login);
             }
@@ -1298,7 +1362,11 @@ impl Workspace {
                 ),
             )
             .child(muted(
-                "⌘ N 新对话　　 ⌘ K 搜索　　 ⌘ B 侧栏　　 ⌘ , 设置",
+                if cfg!(target_os = "macos") {
+                    "⌘ N 新对话　　 ⌘ K 搜索　　 ⌘ B 侧栏　　 ⌘ , 设置"
+                } else {
+                    "Ctrl+N 新对话　 Ctrl+K 搜索　 Ctrl+B 侧栏　 Ctrl+, 设置"
+                },
                 cx,
             ))
     }
@@ -1577,17 +1645,12 @@ impl Render for Workspace {
                                 d.child(self.settings_view(cx))
                             })
                             .when(self.page == Page::Library, |d| {
-                                d.child(
-                                    v_flex()
-                                        .max_w(px(640.))
-                                        .mx_auto()
-                                        .p_5()
-                                        .gap_3()
-                                        .child(muted("选择一条指令，插入到草稿开头。", cx))
-                                        .children(
-                                            (0..STARTERS.len()).map(|i| self.starter(i, true, cx)),
-                                        ),
-                                )
+                                let area = v_flex().max_w(px(672.)).mx_auto().p_5().gap_3();
+                                #[cfg(feature = "native-runtime")]
+                                if self.local.is_some() {
+                                    return d.child(self.template_view(area, cx));
+                                }
+                                d.child(self.prompt_view(area, cx))
                             })
                             .when(
                                 matches!(self.page, Page::Meetings | Page::Web | Page::Tasks)

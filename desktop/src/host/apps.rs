@@ -1,6 +1,8 @@
 //! The panel can review a desktop-selected scope but cannot enroll a
 //! program, decide an approval, or supply launch arguments or file paths.
+mod catalog;
 mod grants;
+mod window;
 use super::{Context, Outcome, Result, Value, Workspace, json};
 use crate::desktop::{LaunchReceipt, Target};
 pub(super) use grants::Scope;
@@ -17,6 +19,8 @@ impl LaunchPermit {
 #[derive(Default)]
 pub(crate) struct Apps {
     grants: Grants,
+    catalog: catalog::Catalog,
+    windows: window::Windows,
     chosen: Vec<(Target, String)>,
     running: Option<Waiting>,
 }
@@ -39,7 +43,7 @@ impl Apps {
             .map(|(t, added)| {
                 json!({
                     "token":t.token(),"display_name":t.label(),"kind":"gui","bundleId":t.bundle(),
-                    "added_at":added,"source":"user","enabled":true,"policy":"ai","max_policy":"ai",
+                    "added_at":added,"source":"user","enabled":self.catalog.enabled(*t),"policy":if self.catalog.manual(*t){"manual"}else{"ai"},"max_policy":"ai",
                     "coordinateAllowed":false
                 })
             })
@@ -52,6 +56,8 @@ impl Apps {
         json!({"type":kind,"platform":"darwin","enabled":true,"entries":entries,"presets":[],"coordinate_modes":modes,"scope":"launch_only"})
     }
     pub(super) fn disconnect(&mut self, peer: u64) {
+        self.catalog.disconnect(peer);
+        self.windows.disconnect(peer);
         self.grants.disconnect(peer);
         self.running.take_if(|w| w.peer == peer);
     }
@@ -92,6 +98,8 @@ impl Apps {
         args: &Value,
     ) -> Result<LaunchPermit> {
         if self.running.is_some()
+            || self.windows.busy()
+            || self.catalog.busy()
             || args.as_object().is_none_or(|m| m.len() != 2)
             || args["action"] != "launch"
         {
@@ -100,7 +108,7 @@ impl Apps {
         let token = args["app"].as_str().ok_or(DENIED)?;
         let target = Target::ALL
             .into_iter()
-            .find(|&t| t.token() == token && self.selected(t))
+            .find(|&t| t.token() == token && self.allowed(t))
             .ok_or(DENIED)?;
         if !self.grants.take_action(grant, peer, scope, token) {
             return Err(DENIED.into());
@@ -148,6 +156,7 @@ impl Workspace {
             .apps
             .chosen
             .iter()
+            .filter(|(t, _)| self.host.apps.allowed(*t))
             .map(|(t, _)| (t.token().to_owned(), t.label().to_owned()))
             .collect();
         Scope { model, apps }
@@ -155,6 +164,7 @@ impl Workspace {
     pub(crate) fn select_launch_target(&mut self, t: Target, cx: &mut Context<Self>) {
         self.revoke_launch_grant();
         let apps = &mut self.host.apps;
+        apps.catalog.clear(t);
         if apps.selected(t) {
             apps.chosen.retain(|(other, _)| *other != t);
         } else {
@@ -164,6 +174,10 @@ impl Workspace {
         cx.notify();
     }
     pub(crate) fn revoke_launch_grant(&mut self) {
+        self.cancel_window();
+        if let Some((peer, reply)) = self.host.apps.catalog.cancel() {
+            self.host.send(peer, reply);
+        }
         let mut retired = self.host.apps.grants.owner().map(|(p, _)| p);
         if let Some((p, _, _, _)) = self.host.apps.grants.pending() {
             retired = Some(p);
@@ -184,19 +198,42 @@ impl Workspace {
     }
     pub(super) fn app_request(&mut self, peer: u64, m: &Value, cx: &mut Context<Self>) -> Value {
         let kind = m["type"].as_str().unwrap_or("");
+        if !self.host.browser.panel_surface(peer)
+            && (kind.starts_with("apps.")
+                || matches!(kind, "computer.task.abort" | "computer.evidence.open"))
+        {
+            return json!({"type":"error","family":"apps","error":"请在配对侧栏操作。"});
+        }
         if kind == "apps.list" {
             return self.host.apps.list("apps.list");
         }
-        if kind == "computer.get_state" {
-            return json!({"type":"computer.state","coordinateEnabled":false,"scope":"launch_only"});
+        if kind == "apps.enumerate" {
+            return catalog::candidates();
+        }
+        if matches!(
+            kind,
+            "apps.window" | "computer.task.abort" | "computer.evidence.open"
+        ) {
+            return self.window_request(peer, m, cx);
         }
         if kind.starts_with("apps.") {
-            return json!({"type":"apps.error","error":DENIED,"code":"DESKTOP_REQUIRED"});
+            let scope = self.app_scope();
+            let reply = self.host.apps.propose(peer, m, scope);
+            if reply["type"] == "native.approval.pending" {
+                self.host.status = "请在下方核对应用清单变更。".into();
+                cx.notify();
+            }
+            return reply;
         }
         let scope = self.app_scope();
         let frames = self.host.apps.grants.tick(&scope);
         self.host.send_all(frames);
-        if kind.ends_with(".arm") && (scope.model.is_empty() || scope.apps.is_empty()) {
+        if kind.ends_with(".arm")
+            && (scope.model.is_empty()
+                || scope.apps.is_empty()
+                || self.host.apps.catalog.busy()
+                || self.host.apps.windows.busy())
+        {
             return json!({"type":if kind.starts_with("computer."){"computer.maximum.error"}else{"security.unattended.error"},"error":DENIED});
         }
         let frame = self.host.apps.grants.request(peer, m, &scope);
@@ -210,6 +247,12 @@ impl Workspace {
         frame
     }
     pub(crate) fn app_review(&self) -> Option<(Uuid, String)> {
+        if let Some(review) = self.host.apps.windows.review() {
+            return Some(review);
+        }
+        if let Some(review) = self.host.apps.catalog.review() {
+            return Some(review);
+        }
         let (_, kind, id, scope) = self.host.apps.grants.pending()?;
         let label = match kind {
             Kind::Maximum => "桌面应用",
@@ -230,6 +273,9 @@ impl Workspace {
         ))
     }
     pub(crate) fn confirm_launch(&mut self, id: Uuid, approve: bool, cx: &mut Context<Self>) {
+        if self.answer_window(id, approve, cx) || self.finish_catalog(id, approve, cx) {
+            return;
+        }
         let scope = self.app_scope();
         if let Some((peer, frame)) = self.host.apps.grants.confirm(id, &scope, approve) {
             if self.host.active(peer) {
@@ -247,6 +293,8 @@ impl Workspace {
         cx.notify();
     }
     pub(super) fn app_tick(&mut self, cx: &mut Context<Self>) {
+        self.window_tick(cx);
+        self.catalog_tick(cx);
         if self.host.apps.running.is_none() && self.host.apps.grants.idle() {
             return;
         }

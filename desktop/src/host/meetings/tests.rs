@@ -7,7 +7,9 @@ fn armed() -> Meetings {
     Meetings {
         grant: Some(Permit {
             peer: 1,
-            model: "medium".into(),
+            model: Some("medium".into()),
+            local_edits: false,
+            upload: None,
             ready: true,
             deadline: Instant::now() + Duration::from_secs(60),
             worker: None,
@@ -299,4 +301,28 @@ fn approved_connection_can_be_revoked_from_the_main_window(cx: &mut gpui_kit::Te
         assert!(w.find("select-whisper").visible());
     })
     .unwrap();
+}
+
+#[test]
+fn a_text_grant_cannot_start_a_capture_or_rebind_to_another_connection() {
+    let db = Store::memory();
+    let mut state = armed();
+    state.grant.as_mut().unwrap().model = None;
+    assert!(state.granted());
+    assert!(!state.busy());
+    assert!(!state.can_approve_recording());
+    let cmd = json!({"type":"meeting.create","v":1,"id":"create"});
+    let id = state.request(1, &cmd, &db).unwrap()["meeting"]["id"].clone();
+    let begin = json!({"type":"meeting.start","v":1,"id":"start","meeting_id":id,
+        "queue_contract":1,"expected_capture_epoch":0,"capture_id":Uuid::new_v4().to_string(),
+        "privacy_ack_v1":true,"privacy_ack_v2":true,"live_asr":"local","audio_retained":false});
+    assert_eq!(state.request(1, &begin, &db), Err(DENIED));
+    assert!(state.grant.as_ref().unwrap().active().is_none());
+    let inspect = json!({"type":"meeting.get","v":1,"id":"get","meeting_id":id});
+    assert_eq!(state.request(2, &inspect, &db), Err(DENIED));
+    assert!(state.request(1, &inspect, &db).is_ok());
+    state.grant.as_mut().unwrap().deadline = Instant::now();
+    assert_eq!(state.request(1, &inspect, &db), Err(DENIED));
+    state.disconnect(1);
+    assert!(!state.granted());
 }

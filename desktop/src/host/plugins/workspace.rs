@@ -9,6 +9,7 @@ pub(super) struct Selections {
     bound: HashMap<u64, Selection>,
 }
 struct Selection {
+    ticket: Uuid,
     thread: String,
     row: i64,
     revision: u64,
@@ -55,6 +56,70 @@ impl Selections {
 }
 
 impl Workspace {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn terminal_reply(&self, peer: u64, msg: Value) {
+        if self.host.active(peer) && self.host.peers.contains(&peer) {
+            self.host.send(peer, msg);
+        }
+    }
+
+    // The PTY poll runs even while idle. Keep this check entirely in memory.
+    pub(crate) fn panel_grant(&self, peer: u64, thread: &str) -> Option<Uuid> {
+        let selected = self.host.plugins.workspaces.bound.get(&peer)?;
+        (self.host.active(peer)
+            && self.host.peers.contains(&peer)
+            && self.host.browser.panel_surface(peer)
+            && selected.thread == thread
+            && self.host.browser.gate(peer, thread).is_ok()
+            && self.host.browser.revision(thread) == Some(selected.revision))
+        .then_some(selected.ticket)
+    }
+
+    /// Only the peer and conversation that received this picker grant may
+    /// ask about the directory. A caller-supplied path is never opened.
+    pub(crate) fn panel_directory(&self, peer: u64, thread: &str) -> Option<(Uuid, PathBuf)> {
+        let grant = self.panel_grant(peer, thread)?;
+        let db = self.local.as_ref()?;
+        let selected = self.host.plugins.workspaces.bound.get(&peer)?;
+        (db.host_id(thread, false).ok() == Some(selected.row)
+            && allowed(db, selected.row)
+            && panel::shared_workspace(db, &selected.path).unwrap_or(false)
+            && crate::execution::patch::workspace_id(&selected.path) == Some(selected.identity))
+        .then(|| (grant, selected.path.clone()))
+    }
+
+    pub(super) fn panel_git_status(&self, peer: u64, m: &Value) -> Result<Value> {
+        let thread = m["thread_id"].as_str().ok_or(EXPIRED)?;
+        let (token, path) = self.panel_directory(peer, thread).ok_or(EXPIRED)?;
+        for field in ["workspace_root", "workspace"] {
+            if let Some(hint) = m.get(field)
+                && hint.as_str() != path.to_str()
+            {
+                return Err(EXPIRED.into());
+            }
+        }
+        // Never launch git, inspect arbitrary ancestors, follow worktree
+        // pointers or execute project-defined filters to compute a hint.
+        let mut frame = json!({"type":"coding.git_status","thread_id":thread,
+            "workspace_root":path,"agent_cwd_is_workspace":true,"is_repo":false,
+            "dirty_count":null});
+        match branch(&path) {
+            Ok(Some(name)) => {
+                frame["is_repo"] = json!(true);
+                frame["branch"] = json!(name);
+            }
+            Ok(None) => {}
+            Err(()) => frame["error"] = json!("workspace_status_unavailable"),
+        }
+        if self
+            .panel_directory(peer, thread)
+            .is_none_or(|(current, _)| current != token)
+        {
+            return Err(EXPIRED.into());
+        }
+        Ok(frame)
+    }
+
     pub(super) fn change_plugin_workspace(
         &mut self,
         peer: u64,
@@ -237,6 +302,7 @@ impl Workspace {
                         s.host.plugins.workspaces.bound.insert(
                             peer,
                             Selection {
+                                ticket,
                                 thread,
                                 row,
                                 revision,
@@ -252,5 +318,74 @@ impl Workspace {
         })
         .detach();
         Ok(None)
+    }
+}
+
+fn branch(path: &std::path::Path) -> std::result::Result<Option<String>, ()> {
+    use std::io::Read;
+    let git = path.join(".git");
+    match git.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Ok(meta) if meta.is_dir() && !meta.is_symlink() => {}
+        _ => return Err(()),
+    }
+    let file = crate::library::directory::selected(&git.join("HEAD"), false).map_err(|_| ())?;
+    let mut head = String::new();
+    file.take(513).read_to_string(&mut head).map_err(|_| ())?;
+    if head.len() > 512 {
+        return Err(());
+    }
+    let head = head.strip_suffix('\n').unwrap_or(&head);
+    if matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(Some("HEAD".into()));
+    }
+    let name = head.strip_prefix("ref: refs/heads/").ok_or(())?;
+    if name.is_empty()
+        || name.len() > 180
+        || name.starts_with('-')
+        || name.contains("..")
+        || name
+            .split('/')
+            .any(|s| s.is_empty() || s.starts_with('.') || s.ends_with(".lock"))
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || "-_./".contains(c))
+    {
+        return Err(());
+    }
+    Ok(Some(name.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn status_reads_only_an_ordinary_local_head() {
+        let temp = crate::store::private_test_dir();
+        let root = temp.path().canonicalize().unwrap();
+        assert_eq!(super::branch(&root), Ok(None));
+        let git = root.join(".git");
+        std::fs::write(&git, "gitdir: /unknown").unwrap();
+        assert!(super::branch(&root).is_err());
+        std::fs::remove_file(&git).unwrap();
+        std::fs::create_dir(&git).unwrap();
+        let head = git.join("HEAD");
+        std::fs::write(&head, "ref: refs/heads/topic/演示\n").unwrap();
+        assert_eq!(super::branch(&root), Ok(Some("topic/演示".into())));
+        for bad in [
+            "ref: refs/heads/../x",
+            "ref: refs/heads/fake\nextra",
+            "garbage",
+        ] {
+            std::fs::write(&head, bad).unwrap();
+            assert!(super::branch(&root).is_err());
+        }
+        std::fs::write(&head, "1".repeat(40)).unwrap();
+        assert_eq!(super::branch(&root), Ok(Some("HEAD".into())));
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&head).unwrap();
+            std::os::unix::fs::symlink(root.join("outside"), &head).unwrap();
+            assert!(super::branch(&root).is_err());
+        }
     }
 }

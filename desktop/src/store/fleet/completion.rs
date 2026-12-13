@@ -42,11 +42,22 @@ impl Store {
         if board["status"] != "open" || self.worker_parent(owner)?.is_some() {
             return Err("BOARD_NOT_OPEN".into());
         }
+        // A hint alone is not an active orchestration run. Never present
+        // a write confirmation that cannot have valid provenance.
+        let row = self.host_row(owner)?;
+        if row["agent_role"] != "orchestrator" || row["orchestrator_run_id"].as_str().is_none() {
+            return Err("BOARD_NOT_OWNED".into());
+        }
         let version = hex::encode(digest(&SHA256, board.to_string().as_bytes()).as_ref());
         let mut review = json!({"goal":board["goal"],"version":version});
         if close {
+            review["delegated_goals"] = board["delegated_goals"].clone();
             if board["goal"].as_str().is_none_or(|s| s.trim().is_empty()) {
-                return Err("BOARD_GOAL_REQUIRED".into());
+                let supplied = params["goal_summary"]
+                    .as_str()
+                    .filter(|g| !g.trim().is_empty())
+                    .ok_or("BOARD_GOAL_REQUIRED")?;
+                review["goal"] = json!(supplied);
             }
             if board["intents"]
                 .as_array()

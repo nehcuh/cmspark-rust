@@ -5,6 +5,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
+pub(crate) mod acoustic;
 mod recognizer;
 pub(crate) mod track;
 #[cfg(windows)]

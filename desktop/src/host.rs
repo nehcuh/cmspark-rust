@@ -14,6 +14,7 @@ mod browser;
 pub(crate) mod control;
 pub(crate) mod env;
 mod fleet;
+mod history;
 #[cfg(target_os = "macos")]
 pub(crate) mod listener;
 mod manage;
@@ -69,6 +70,7 @@ pub struct Host {
     loops: HashMap<String, progress::Permit>,
     queued: HashMap<String, VecDeque<(u64, Value)>>,
     browser: browser::Browser,
+    history: history::Exports,
     activity: activity::State,
     pub(crate) env: env::Queue,
     pub(crate) book: book::Book,
@@ -77,7 +79,6 @@ pub struct Host {
     pub(crate) meetings: meetings::Meetings,
     plugins: plugins::State,
     pub resume: bool,
-    #[cfg(target_os = "macos")]
     pub(crate) keep_running: bool,
     pub(crate) controller: Option<control::Server>,
     uploads: uploads::Uploads,
@@ -108,6 +109,7 @@ impl Host {
             loops: HashMap::new(),
             queued: HashMap::new(),
             browser: browser::Browser::new(),
+            history: Default::default(),
             activity: Default::default(),
             env: Default::default(),
             book: Default::default(),
@@ -115,7 +117,6 @@ impl Host {
             apps: Default::default(),
             meetings: Default::default(),
             resume: false,
-            #[cfg(target_os = "macos")]
             keep_running: false,
             controller: None,
             plugins: Default::default(),
@@ -387,12 +388,24 @@ impl Host {
         self.overlay = None;
         self.browser = browser::Browser::new();
         self.live.clear();
+        self.history = Default::default();
         self.loops.clear();
         self.queued.clear();
         self.ticker = None;
         self.tools = false;
     }
-    pub fn dispatch(&mut self, db: &Store, mut call: ToolRequest) {
+    // Event::Tool and Event::ToolReceipt share a FIFO. Only calls from
+    // run_with_tools have that lifecycle (including a final cancellation).
+    pub fn dispatch_event(&mut self, db: &Store, call: ToolRequest) {
+        if call.name != "run_progress_propose"
+            && let Err(e) = db.start_operation(call.ticket, &call.name)
+        {
+            let _ = call.reply.try_send(Err(e));
+            return;
+        }
+        self.dispatch(db, call);
+    }
+    fn dispatch(&mut self, db: &Store, mut call: ToolRequest) {
         let answer = (|| {
             let run = self.live.get(&call.ticket).ok_or("任务已结束")?;
             let peer = run
@@ -403,17 +416,14 @@ impl Host {
             if row["execution_policy"] == "plan_readonly" {
                 return Err("loop_off".into());
             }
+            if !store::packs::permits(&row, &call.name) {
+                return Err("此对话没有授权该工具".into());
+            }
             if call.name == "run_progress_propose" {
                 return self.propose(db, &call);
             }
             if run.feedback.next.is_some() && !self.valid_permit(&run.turn.thread, peer) {
                 return Err("loop_off".into());
-            }
-            if row["tool_whitelist"]
-                .as_array()
-                .is_some_and(|allowed| !allowed.contains(&json!(call.name)))
-            {
-                return Err("此对话没有授权该工具".into());
             }
             if call.name.starts_with("mcp_") {
                 return self.dispatch_mcp(db, &call);
@@ -484,6 +494,7 @@ impl Workspace {
                         s.app_tick(cx);
                         s.plugin_tick(cx);
                         s.host.expire_upload();
+                        s.host.expire_history();
                         s.reap_loops();
                         s.reap_workers(None);
                         let frames = s.host.browser.tick();
@@ -513,6 +524,7 @@ impl Workspace {
         if !self.host.peers.remove(&peer) {
             return;
         }
+        self.host.history.disconnect(peer);
         self.host.meetings.disconnect(peer);
         #[cfg(target_os = "macos")]
         self.host.apps.disconnect(peer);
@@ -708,17 +720,21 @@ impl Workspace {
                         reply,
                     }))
                     .map_err(|_| "窗口已关闭")?;
-                    let result = rx.recv_blocking().map_err(|_| "工具请求已停止")??;
-                    let value = result.recv_blocking().map_err(|_| "工具已停止")??;
+                    let value: Outcome = (|| {
+                        let result = rx.recv_blocking().map_err(|_| "工具请求已停止")??;
+                        result.recv_blocking().map_err(|_| "工具已停止")?
+                    })();
                     if name != "run_progress_propose" {
-                        tx.send_blocking(Event::ToolReceipt(
-                            ticket,
-                            name.to_owned(),
-                            value["success"] == true,
-                        ))
-                        .map_err(|_| "工作区已退出")?;
+                        use store::diagnostics::Outcome;
+                        let outcome = match &value {
+                            Ok(v) if v["success"] == true => Outcome::Ok,
+                            Ok(v) if v["error_code"] == "user_denied" => Outcome::Denied,
+                            _ => Outcome::Failed,
+                        };
+                        tx.send_blocking(Event::ToolReceipt(ticket, name.to_owned(), outcome))
+                            .map_err(|_| "工作区已退出")?;
                     }
-                    Ok(value)
+                    value
                 },
                 |chunk| {
                     let _ = tx.send_blocking(Event::Chunk(ticket, chunk));

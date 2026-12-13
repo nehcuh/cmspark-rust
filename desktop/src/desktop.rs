@@ -1,4 +1,4 @@
-//! Explicit local application commands. No agent or network entry point.
+//! Explicit local application commands. A remote proposal carries no authority.
 //! An app selection never grants a later action. The confirmation owns the
 //! target, the operation, and the identity of the exact process previewed.
 mod macos;
@@ -424,15 +424,21 @@ impl State {
         self.checking.is_some()
     }
     pub fn verify(&mut self, id: Uuid) -> bool {
+        self.verified(id).is_none()
+    }
+    /// None while AppKit is refreshing, Some(true) only after verifying the
+    /// exact process and window state captured by the approved preview.
+    pub(crate) fn verified(&mut self, id: Uuid) -> Option<bool> {
         let Some(check) = self.checking.as_mut().filter(|p| p.id == id) else {
-            return false;
+            return Some(false);
         };
-        self.notice = match check.verify(&AppKit) {
-            Ok(None) => return true,
-            Ok(Some(note)) => note,
-            Err(note) => note.into(),
+        let (note, ok) = match check.verify(&AppKit) {
+            Ok(None) => return None,
+            Ok(Some(note)) => (note, true),
+            Err(note) => (note.into(), false),
         };
+        self.notice = note;
         self.checking = None;
-        false
+        Some(ok)
     }
 }

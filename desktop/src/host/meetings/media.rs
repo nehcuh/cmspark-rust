@@ -410,10 +410,13 @@ impl Meetings {
         !self.media.allowed
             && !self.media.wave_allowed
             && !self.exiting
-            && self
-                .grant
-                .as_ref()
-                .is_some_and(|p| p.ready && !p.expired() && p.active().is_none())
+            && self.grant.as_ref().is_some_and(|p| {
+                p.upload.is_none()
+                    && p.model.is_some()
+                    && p.ready
+                    && !p.expired()
+                    && p.active().is_none()
+            })
     }
     pub(crate) fn video_allowed(&self) -> bool {
         self.media.allowed

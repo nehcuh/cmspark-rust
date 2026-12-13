@@ -5,6 +5,7 @@ use std::time::Instant;
 use uuid::Uuid;
 
 mod display;
+mod panel;
 mod pty;
 #[cfg(test)]
 mod tests;
@@ -17,6 +18,7 @@ pub(super) struct State {
     since: Instant,
     ready: bool,
     stage: Stage,
+    panel: Option<panel::Link>,
 }
 enum Stage {
     Picking,
@@ -98,6 +100,7 @@ impl Workspace {
             && !self.studio.runtime.busy(Service::Tools)
             && self.studio.tools.terminal.as_ref().is_some_and(|s| {
                 s.ticket == ticket
+                    && s.panel.as_ref().is_none_or(|link| link.current(self))
                     && self
                         .local
                         .as_ref()
@@ -126,13 +129,29 @@ impl Workspace {
         let state = self.studio.tools.terminal.as_mut()?;
         match &mut state.stage {
             Stage::Running(shell, _) => {
-                match shell.poll() {
-                    Ok(true) => cx.notify(),
-                    Ok(false) => {}
+                let changed = match shell.poll() {
+                    Ok(changed) => changed,
                     Err(e) => {
                         self.close_terminal(ticket, &e, cx);
                         return None;
                     }
+                };
+                let ready = !state.ready && state.since.elapsed() >= WAIT;
+                if ready {
+                    state.ready = true;
+                }
+                if changed || ready {
+                    cx.notify();
+                }
+                if let Some(link) = state.panel.as_mut()
+                    && let Some(msg) = link.update(shell.screen(), changed)
+                {
+                    let peer = link.route.peer();
+                    if !self.terminal_authorized() {
+                        self.close_terminal(ticket, "工作区授权已失效，已停止终端。", cx);
+                        return None;
+                    }
+                    self.terminal_reply(peer, msg);
                 }
                 Some(Duration::from_millis(42))
             }
@@ -177,6 +196,7 @@ impl Workspace {
                     since: Instant::now(),
                     ready: false,
                     stage: Stage::Picking,
+                    panel: None,
                 });
                 s.studio.mac.desktop.clear();
                 s.notice.clear();
@@ -216,13 +236,7 @@ impl Workspace {
                     });
                 })
                 .detach();
-                cx.spawn(async move |this, cx| {
-                    while let Ok(Some(delay)) = this.update(cx, |s, cx| s.terminal_tick(ticket, cx))
-                    {
-                        cx.background_executor().timer(delay).await;
-                    }
-                })
-                .detach();
+                s.watch_terminal(ticket, None, cx);
             }))
     }
 
@@ -234,6 +248,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if !self.terminal_current(ticket) || !w.is_window_active() {
+            return;
+        }
+        if !self.terminal_authorized() {
+            self.close_terminal(ticket, "工作区授权已失效。", cx);
             return;
         }
         let Some(mut session) = self
@@ -257,6 +275,8 @@ impl Workspace {
                 let focus = cx.focus_handle();
                 focus.focus(w, cx);
                 session.stage = Stage::Running(Box::new(shell), focus);
+                session.since = Instant::now();
+                session.ready = false;
                 self.studio.tools.terminal = Some(session);
             }
             Err(e) => self.notice = e,
@@ -304,6 +324,7 @@ impl Workspace {
         Some(match &session.stage{
             Stage::Picking=>card.child(muted("请选择本机工作目录。",cx)).child(cancel),
             Stage::Review(dir)=>card.child(div().font_weight(FontWeight::SEMIBOLD).child("确认开启本机交互终端"))
+                .when(session.panel.is_some(),|v|v.child("Chrome 请求在所选工作区启动。开启后请单独确认共享当前画面。未共享或关闭标签页会结束本次终端。"))
                 .child(div().rounded(px(9.)).p_3().bg(cx.theme().muted).child(dir.path.display().to_string()))
                 .child("命令拥有当前账户权限，可以读取私密文件、访问网络、修改或删除目录外的内容。所选目录仅指定起始位置。")
                 .child(muted("启动 /bin/bash --noprofile --norc -i。不带入表单参数或模型凭据。临时 HOME 在结束时删除，请将工作保存在项目目录。",cx))
@@ -316,6 +337,15 @@ impl Workspace {
                 let focus=focus.clone();
                 card.child(h_flex().w_full().justify_between().gap_2().flex_wrap()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("本机终端  ·  bash")).child(cancel))
+                    .when_some(session.panel.as_ref(),|v,link|{
+                        if link.shared {
+                            v.child("Chrome 正在只读查看终端画面。请勿输入隐私信息。结束终端即停止共享。")
+                        } else {
+                            v.child("尚未共享。授权后，发起请求的 Chrome 终端页可查看当前画面及后续输出，包括命令和敏感内容。仅在桌面输入，请勿录入密码。")
+                            .child(Button::new("terminal-share").label("仅本次共享只读画面").disabled(!session.ready)
+                                .on_click(cx.listener(move |s,e:&ClickEvent,w,cx|s.share_terminal(ticket,e.click_count(),w,cx))))
+                        }
+                    })
                     .child(div().id("terminal-screen").w_full().min_w_0().rounded(px(10.)).p_3()
                         .font_family("Menlo").line_height(px(17.)).text_size(px(12.5))
                         .bg(rgb(0x151925)).text_color(rgb(0xddeee9))

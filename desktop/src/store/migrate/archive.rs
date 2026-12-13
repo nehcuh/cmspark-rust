@@ -9,7 +9,7 @@ use crate::library::policy::sensitive;
 use serde::Deserialize;
 use std::collections::HashSet;
 
-fn date(iso: &str) -> Result<i64> {
+pub(super) fn date(iso: &str) -> Result<i64> {
     let parsed = chrono::DateTime::parse_from_rfc3339(iso).map_err(|_| INVALID)?;
     Ok(parsed.timestamp_millis())
 }
@@ -22,7 +22,7 @@ fn valid_id(id: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-fn clean(text: String, counts: &mut Counts) -> String {
+pub(super) fn clean(text: String, counts: &mut Counts) -> String {
     if text.contains('\0') || sensitive(&text.to_lowercase()) {
         counts.masked += 1;
         "〔原文含敏感信息，已隐藏〕".into()
@@ -219,10 +219,14 @@ pub(super) fn dialogs(scan: &mut Scan<'_>, dir: &Folder<'_>) -> Result<()> {
             archived,
             turns,
         };
+        let conflicts = scan.batch.counts.conflicts;
         if let Some(item) = scan.item(key("thread", &thread.id), data)? {
             scan.batch.counts.threads += 1;
             scan.batch.counts.messages += visible;
             scan.batch.dialogs.push(item);
+        }
+        if scan.batch.counts.conflicts == conflicts {
+            scan.batch.incarnations.insert(thread.id, thread.created_at);
         }
     }
     Ok(())
@@ -249,20 +253,6 @@ struct Notes {
     stale: Option<bool>,
 }
 
-fn time(seconds: f64) -> Result<String> {
-    if !seconds.is_finite() || !(0.0..=359_999.999).contains(&seconds) {
-        return Err(INVALID.into());
-    }
-    let ms = (seconds * 1000.0).round() as u64;
-    Ok(format!(
-        "{:02}:{:02}:{:02}.{:03}",
-        ms / 3600000,
-        ms / 60000 % 60,
-        ms / 1000 % 60,
-        ms % 1000
-    ))
-}
-
 fn transcript(
     scan: &mut Scan<'_>,
     dir: &Folder<'_>,
@@ -281,12 +271,8 @@ fn transcript(
         if row.text.trim().is_empty() {
             continue;
         }
-        let label = match (row.t0, row.t1) {
-            (Some(a), Some(b)) if b >= a => format!("{}–{}", time(a)?, time(b)?),
-            (Some(a), None) => time(a)?,
-            (None, None) => format!("原文第 {} 行", n + 1),
-            _ => return Err(INVALID.into()),
-        };
+        let label =
+            crate::store::review_labels::row_stamp(row.t0, row.t1, n).map_err(|_| INVALID)?;
         let mut speaker = row
             .speaker
             .unwrap_or_default()

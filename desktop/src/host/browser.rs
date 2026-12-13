@@ -50,6 +50,7 @@ pub(super) struct Browser {
     // Unlike the composer lease (a surface), pause/resume authority belongs
     // to one authenticated socket and outlives a worker's last token.
     workers: BTreeMap<String, u64>,
+    reconnect: Option<(u64, uuid::Uuid)>,
 }
 
 fn name(holder: Holder) -> &'static str {
@@ -117,6 +118,7 @@ impl Browser {
         let Some(client) = self.peers.remove(&peer) else {
             return vec![];
         };
+        self.reconnect.take_if(|(p, _)| *p == peer);
         self.workers.retain(|_, p| *p != peer);
         self.calls.disconnect(peer);
         if !self.owns_overlay(&client) || self.peers.values().any(|p| self.owns_overlay(p)) {
@@ -129,6 +131,35 @@ impl Browser {
 
     fn owns_overlay(&self, client: &Client) -> bool {
         client.surface == Surface::Summoner && self.overlay_owner.as_ref() == Some(&client.instance)
+    }
+
+    pub(super) fn panel_surface(&self, peer: u64) -> bool {
+        self.peers
+            .get(&peer)
+            .is_some_and(|c| c.surface == Surface::Panel)
+    }
+
+    pub(super) fn project_surface(&self, peer: u64) -> bool {
+        self.peers
+            .get(&peer)
+            .is_some_and(|client| matches!(client.surface, Surface::Panel | Surface::Summoner))
+    }
+
+    pub(super) fn orphaned(&self, worker: &str) -> bool {
+        !self.workers.contains_key(worker)
+    }
+
+    pub(super) fn begin_reconnect(&mut self, peer: u64) -> Option<uuid::Uuid> {
+        if self.reconnect.is_some() || !self.peers.contains_key(&peer) {
+            return None;
+        }
+        let id = uuid::Uuid::new_v4();
+        self.reconnect = Some((peer, id));
+        Some(id)
+    }
+
+    pub(super) fn consume_reconnect(&mut self, peer: u64, id: uuid::Uuid) -> bool {
+        self.reconnect.take_if(|r| *r == (peer, id)).is_some()
     }
 
     pub(super) fn track_worker(&mut self, worker: &str, peer: u64) {

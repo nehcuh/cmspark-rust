@@ -764,3 +764,54 @@ fn sharing_destination_after_preview_refuses_import_before_media_creation() {
         f.empty();
     }
 }
+
+#[test]
+fn groups_keep_incarnations_and_local_edits_and_share_the_chat_transaction() {
+    let f = Fixture::new();
+    let project = "7959cf2e-b139-4463-8f51-aead04034cea";
+    let archive = json!({"format_version":1,"revision":3,"projects":[
+        {"id":project,"name":"资料汇总","created_at":AT,"updated_at":AT,"archived_at":null,"creation_name":"old","creation_operation_id":project}
+    ],"bindings":[{"thread_id":"fixture_thread","thread_created_at":AT,"project_id":project}]});
+    let path = f.source.join("projects.json");
+    write(&path, archive.clone());
+    let plan = f.plan().unwrap();
+    assert_eq!((plan.counts.projects, plan.counts.memberships), (1, 1));
+    let mut replacement = archive.clone();
+    replacement["bindings"][0]["thread_created_at"] = json!("2022-01-05T00:01:02Z");
+    write(&path, replacement);
+    assert_eq!(f.plan().unwrap().counts.memberships, 0);
+    assert!(f.confirm(plan, false).is_err());
+    f.empty();
+    write(&path, archive);
+    let plan = f.plan().unwrap();
+    let local = f.db.project_request(
+        &json!({"type":"project.create","user_gesture":true,"name":"资料汇总",
+        "operation_id":project,"expected_revision":0}),
+        |_| false,
+    );
+    assert_eq!(local["revision"], 1);
+    assert!(f.confirm(plan, false).is_err());
+    f.empty();
+    f.db.db.execute_batch("CREATE TRIGGER reject_group BEFORE INSERT ON project_bindings BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    assert!(f.confirm(f.plan().unwrap(), false).is_err());
+    f.empty();
+    f.db.db.execute_batch("DROP TRIGGER reject_group;").unwrap();
+    f.confirm(f.plan().unwrap(), false).unwrap();
+    let groups =
+        f.db.project_request(&json!({"type":"project.list"}), |_| false);
+    assert_eq!(groups["projects"].as_array().unwrap().len(), 2);
+    let thread = &f.db.host_list(&json!({})).unwrap()["threads"][0];
+    assert_eq!(thread["project_id"], groups["projects"][1]["id"]);
+    assert_ne!(thread["project_id"], project);
+    assert_ne!(thread["project_id"], local["project"]["id"]);
+    let moved=f.db.project_request(&json!({"type":"thread.project.set","user_gesture":true,"thread_id":thread["id"],
+        "operation_id":uuid::Uuid::new_v4().to_string(),"expected_revision":groups["revision"],"project_id":null}),|_|false);
+    assert_eq!(moved["type"], "project.changed");
+    let repeated = f.plan().unwrap();
+    assert_eq!(
+        (repeated.counts.projects, repeated.counts.memberships),
+        (0, 0)
+    );
+    f.confirm(repeated, false).unwrap();
+    assert!(f.db.host_list(&json!({})).unwrap()["threads"][0]["project_id"].is_null());
+}

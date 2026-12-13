@@ -44,10 +44,17 @@ pub(crate) struct Uploads {
     running: Vec<Lease>,
     // Bounded tombstones suppress late continuations after a timer notification.
     // No payload or filename is retained.
-    retired: VecDeque<(Instant, Transfer)>,
+    retired: VecDeque<Retired>,
+}
+
+struct Retired {
+    at: Instant,
+    owner: Transfer,
+    replies: VecDeque<String>,
 }
 
 struct Lease {
+    peer: u64,
     thread: String,
     bytes: usize,
     token: Weak<()>,
@@ -104,6 +111,12 @@ pub(crate) struct Image {
 
 impl Uploads {
     #[cfg(test)]
+    pub(super) fn owner_for_test(&self, thread: &str) -> (u64, String) {
+        let owner = &self.stages[thread].owner;
+        (owner.peer, owner.upload.clone())
+    }
+
+    #[cfg(test)]
     pub(super) fn age_for_test(&mut self, thread: &str) -> (u64, String) {
         let stage = self.stages.get_mut(thread).unwrap();
         stage.began -= TTL;
@@ -120,14 +133,16 @@ impl Uploads {
         self.stages.values().any(Stage::active)
     }
     pub(super) fn staging_for(&self, id: &str) -> bool {
-        self.stages.get(id).is_some_and(Stage::active)
+        self.stage_owner(id).is_some()
+    }
+    pub(super) fn stage_owner(&self, id: &str) -> Option<u64> {
+        self.stages
+            .get(id)
+            .filter(|s| s.active())
+            .map(|s| s.owner.peer)
     }
     pub(super) fn abort_stage(&mut self, peer: u64, id: &str) -> bool {
-        if self
-            .stages
-            .get(id)
-            .is_some_and(|s| s.owner.peer == peer && s.active())
-        {
+        if self.stage_owner(id) == Some(peer) {
             self.stages.remove(id);
             true
         } else {
@@ -139,21 +154,45 @@ impl Uploads {
         if self.retired.len() >= MAX_RETIRED {
             self.retired.pop_front();
         }
-        self.retired.push_back((Instant::now(), transfer));
+        self.retired.push_back(Retired {
+            at: Instant::now(),
+            owner: transfer,
+            replies: VecDeque::new(),
+        });
     }
 
+    #[cfg(test)]
     pub(super) fn expired_for(&self, peer: u64, m: &Value) -> bool {
         self.retired
             .iter()
-            .any(|(at, t)| at.elapsed() < TTL && t.matches(peer, m))
+            .any(|t| t.at.elapsed() < TTL && t.owner.matches(peer, m))
+    }
+
+    // A late part without an RPC id needs no second notification. An RPC
+    // retry with a fresh id needs a correlated response, even after a tick.
+    pub(super) fn late_reply(&mut self, peer: u64, m: &Value) -> Option<bool> {
+        let t = self
+            .retired
+            .iter_mut()
+            .find(|t| t.at.elapsed() < TTL && t.owner.matches(peer, m))?;
+        let Some(id) = m["id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 256)
+        else {
+            return Some(false);
+        };
+        if t.owner.request.as_deref() == Some(id) || t.replies.iter().any(|r| r == id) {
+            return Some(false);
+        }
+        if t.replies.len() >= 8 {
+            t.replies.pop_front();
+        }
+        t.replies.push_back(id.to_owned());
+        Some(true)
     }
 
     pub(super) fn expire(&mut self) -> Vec<Transfer> {
-        while self
-            .retired
-            .front()
-            .is_some_and(|(at, _)| at.elapsed() >= TTL)
-        {
+        while self.retired.front().is_some_and(|t| t.at.elapsed() >= TTL) {
             self.retired.pop_front();
         }
         let expired: Vec<_> = self
@@ -169,7 +208,7 @@ impl Uploads {
 
     pub(crate) fn disconnect(&mut self, peer: u64) {
         self.stages.retain(|_, s| s.owner.peer != peer);
-        self.retired.retain(|(_, t)| t.peer != peer);
+        self.retired.retain(|t| t.owner.peer != peer);
     }
 
     pub(crate) fn prepare(&mut self, peer: u64, m: &mut Value) -> Result<Option<Work>> {
@@ -194,6 +233,10 @@ impl Uploads {
         if self.running.iter().any(|w| w.thread == thread) {
             return Err(BUSY.into());
         }
+        // Keep one parser available for a second paired connection. A worker
+        // keeps its slot after disconnect/cancellation until it really exits.
+        let parser_busy =
+            self.running.len() >= MAX_PARSERS || self.running.iter().any(|w| w.peer == peer);
         let used = self
             .stages
             .values()
@@ -210,7 +253,7 @@ impl Uploads {
                         && uuid::Uuid::parse_str(s).is_ok()
                 })
                 .ok_or(PARTS)?;
-            if self.expired_for(peer, m) {
+            if self.late_reply(peer, m).is_some() {
                 return Err(TIMEOUT.into());
             }
             let index = m["index"].as_u64();
@@ -229,6 +272,7 @@ impl Uploads {
                     // The deadline can cross between dispatch and this frame.
                     // Report to this caller and suppress a later timer duplicate.
                     self.retire(stage.owner);
+                    self.late_reply(peer, m);
                     return Err(TIMEOUT.into());
                 }
                 stage
@@ -292,7 +336,7 @@ impl Uploads {
             {
                 return Err(PARTS.into());
             }
-            if self.running.len() >= MAX_PARSERS {
+            if parser_busy {
                 return Err(BUSY.into());
             }
             let map = m.as_object_mut().ok_or(PARTS)?;
@@ -300,9 +344,7 @@ impl Uploads {
             map.remove("part_count");
             Source::Chunked(stage)
         } else {
-            if self.stages.contains_key(&thread)
-                || self.running.len() >= MAX_PARSERS
-                || super::wire::MAX_MSG > remaining
+            if self.stages.contains_key(&thread) || parser_busy || super::wire::MAX_MSG > remaining
             {
                 return Err(BUSY.into());
             }
@@ -330,6 +372,7 @@ impl Uploads {
             Source::Chunked(s) => s.bytes,
         };
         self.running.push(Lease {
+            peer,
             thread,
             bytes,
             token: Arc::downgrade(&lease),

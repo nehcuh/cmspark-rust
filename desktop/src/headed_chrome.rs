@@ -1,8 +1,8 @@
 //! Exercise the shipping supervisor path, never the cfg(test) headless worker.
 //! Standalone example only. The site and all the page's resources are synthetic.
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(unix, not(test)))]
 pub mod browser;
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(all(unix, not(test)))]
 fn main() {
     use browser::{Action, Browser, Snapshot};
     use std::{
@@ -81,7 +81,7 @@ fn main() {
     );
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 fn main() {
-    panic!("This check requires Google Chrome on macOS");
+    panic!("Use the installed browser integration tests on Windows");
 }

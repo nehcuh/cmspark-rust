@@ -319,6 +319,7 @@ pub(super) fn commit(
                 check(stop)?;
                 dialog(tx, item, stop)?;
             }
+            batch.groups.commit(tx, stop)?;
             for meeting in &mut meetings {
                 meeting.save(tx, stop)?;
             }

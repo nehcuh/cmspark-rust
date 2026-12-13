@@ -6,6 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 impl Host {
+    pub(crate) fn template_idle(&self, id: &str) -> bool {
+        self.ensure_removable(id).is_ok()
+            && !self.loops.contains_key(id)
+            && !self.queued.contains_key(id)
+            && !self.browser.busy()
+            && !self.digests.busy_for(id)
+    }
     fn manageable(&self, peer: u64, id: &str) -> bool {
         if self.ensure_removable(id).is_err() {
             return false;
@@ -18,6 +25,89 @@ impl Host {
 }
 
 impl Workspace {
+    pub(super) fn handle_pack(&self, peer: u64, m: &Value) -> Result<()> {
+        let db = self.local.as_ref().ok_or("offline")?;
+        let kind = m["type"].as_str().ok_or("invalid_request")?;
+        let active = self.host.browser.project_surface(peer) && self.host.active(peer);
+        let result = if active {
+            db.pack_request(m, |id| {
+                self.studio.quitting
+                    || !self.host.manageable(peer, id)
+                    || self.host.digests.busy_for(id)
+                    || self.studio.runtime.busy(crate::store::jobs::Service::Tools)
+            })
+        } else {
+            Err("请在配对侧栏操作模板。".into())
+        };
+        let mut reply = match result {
+            Ok(result) => {
+                for thread in result.changed {
+                    self.host
+                        .broadcast(json!({"type":"thread.updated","thread":thread}));
+                }
+                if result.refresh {
+                    self.host
+                        .broadcast(json!({"type":"pack.list","packs":result.response["packs"]}));
+                }
+                result.response
+            }
+            Err(e) => json!({"type":"error","family":"pack","request_type":kind,
+                "error":if e.starts_with("无法读写"){"保存模板失败，请检查存储。"}else{&e}}),
+        };
+        if kind == "pack.save_user" {
+            if let Some(id) = m["request_id"].as_str().filter(|s| {
+                s.len() <= 100
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_'))
+            }) {
+                reply["request_id"] = json!(id);
+            }
+            self.host.send(peer, reply);
+        } else {
+            self.host.response(peer, m, reply);
+        }
+        Ok(())
+    }
+
+    pub(super) fn handle_projects(&self, peer: u64, m: &Value) -> Result<Value> {
+        let db = self.local.as_ref().ok_or("standalone_required")?;
+        if !self.host.browser.project_surface(peer) {
+            return Ok(
+                json!({"type":"project.error","error":"该入口不支持项目整理。","error_code":"PROJECT_METHOD_DENIED"}),
+            );
+        }
+        let response = db.project_request(m, |id| {
+            self.studio.quitting
+                || !self.host.active(peer)
+                || !self.host.manageable(peer, id)
+                || self.host.digests.busy_for(id)
+                || self.studio.runtime.busy(crate::store::jobs::Service::Tools)
+                || self.host.env.busy()
+                || db.host_id(id, true).map_or(true, |row| {
+                    db.ticket_for(row).is_some() || db.ensure_parent_removable(row).is_err()
+                })
+        });
+        if response["type"] == "project.changed" && response["unchanged"] != true {
+            // Management ACKs are private. Other panels get fresh projections,
+            // never a second operation receipt for a request they didn't make.
+            if let Some(thread) = response.get("thread") {
+                self.host
+                    .broadcast(json!({"type":"thread.updated","thread":thread}));
+            }
+            if self.host.peers.len() > 1 {
+                let state = db.project_request(&json!({"type":"project.list"}), |_| true);
+                if state["type"] == "project.state" {
+                    for &other in &self.host.peers {
+                        if other != peer && self.host.browser.project_surface(other) {
+                            self.host.send(other, state.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(response)
+    }
+
     pub(super) fn handle_thread_management(
         &mut self,
         peer: u64,

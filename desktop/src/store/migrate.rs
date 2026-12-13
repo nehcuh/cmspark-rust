@@ -26,6 +26,7 @@ use std::{
 pub(crate) use windows::permissions::private as verify_private;
 
 mod archive;
+mod groups;
 pub(super) mod save;
 mod source;
 #[cfg(unix)]
@@ -63,6 +64,8 @@ fn key(ty: &str, id: &str) -> String {
 #[derive(Default, PartialEq, Eq)]
 pub struct Counts {
     pub threads: usize,
+    pub projects: usize,
+    pub memberships: usize,
     pub messages: usize,
     pub meetings: usize,
     pub transcripts: usize,
@@ -132,6 +135,9 @@ struct Item<T> {
 #[derive(Default)]
 struct Batch {
     dialogs: Vec<Item<Dialog>>,
+    // Projection only, never serialized into the historical chat digest.
+    incarnations: HashMap<String, String>,
+    groups: groups::Groups,
     meetings: Vec<Item<Meeting>>,
     counts: Counts,
     seal: String,
@@ -268,6 +274,8 @@ impl Store {
         )
         .map_err(|_| WRITE)?;
         let worker = Store {
+            #[cfg(feature = "native-runtime")]
+            draft_pack: None,
             db,
             _lock: Some(lock),
             seq: 0,

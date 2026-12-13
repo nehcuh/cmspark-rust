@@ -8,8 +8,11 @@ use gpui_kit::{
     Render, RenderImage, Styled, Task, Window, WindowBackgroundAppearance, WindowBounds,
     WindowKind, WindowOptions, div, img, point, px, size,
 };
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{NSAccessibility, NSFloatingWindowLevel, NSPanel, NSView};
+#[cfg(target_os = "macos")]
 use objc2_foundation::ns_string;
+#[cfg(target_os = "macos")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::Arc;
 
@@ -34,7 +37,7 @@ fn options(visible: Bounds<Pixels>, display: DisplayId) -> WindowOptions {
         kind: WindowKind::PopUp,
         window_background: WindowBackgroundAppearance::Transparent,
         focus: false,
-        show: false, // Present only after configuring the nonactivating panel.
+        show: !cfg!(target_os = "macos"), // AppKit needs manual NSPanel setup.
         is_movable: true,
         app_owns_titlebar_drag: true,
         is_resizable: false,
@@ -43,6 +46,7 @@ fn options(visible: Bounds<Pixels>, display: DisplayId) -> WindowOptions {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn present(window: &Window) -> Option<()> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::AppKit(native) = handle.as_raw() else {
@@ -66,6 +70,16 @@ fn present(window: &Window) -> Option<()> {
     Some(())
 }
 
+#[cfg(not(target_os = "macos"))]
+fn present(window: &mut Window) -> Option<()> {
+    window.set_window_title("CMspark Mini");
+    #[cfg(windows)]
+    if !cfg!(test) {
+        crate::menu::nonactivating(window)?;
+    }
+    Some(())
+}
+
 pub fn open(
     cat: Arc<RenderImage>,
     tx: Sender<Event>,
@@ -81,6 +95,8 @@ pub fn open(
                 cat,
                 tx,
                 press: Press::default(),
+                #[cfg(not(target_os = "macos"))]
+                drag: None,
                 closing: false,
             })
         },
@@ -148,15 +164,25 @@ struct Mini {
     cat: Arc<RenderImage>,
     tx: Sender<Event>,
     press: Press,
+    #[cfg(not(target_os = "macos"))]
+    drag: Option<Point<Pixels>>,
     closing: bool,
 }
 
 impl Mini {
     fn down(&mut self, event: &MouseDownEvent, _: &mut Window, _: &mut Context<Self>) {
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.drag = None;
+        }
         self.press.0 = Some((event.button, event.position));
     }
 
     fn up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.drag = None;
+        }
         if !self.closing
             && let Some(command) = self.press.release(event.button, event.position)
         {
@@ -182,7 +208,26 @@ impl Render for Mini {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::down))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, w, _| {
-                if !s.closing && s.press.moved(e.pressed_button, e.position) {
+                if s.closing {
+                    return;
+                }
+                #[cfg(not(target_os = "macos"))]
+                if let (Some(position), Some(MouseButton::Left)) = (s.drag, e.pressed_button) {
+                    crate::menu::move_panel(w, position);
+                    return;
+                }
+                #[cfg(not(target_os = "macos"))]
+                let start = s.press.0.map(|(_, at)| at);
+                if s.press.moved(e.pressed_button, e.position) {
+                    // X11 override-redirect windows bypass the window manager;
+                    // Win32 GPUI has no native start_window_move callback.
+                    #[cfg(not(target_os = "macos"))]
+                    if let Some(at) = start
+                        && crate::menu::move_panel(w, at)
+                    {
+                        s.drag = Some(at);
+                        return;
+                    }
                     w.start_window_move();
                 }
             }))
@@ -212,7 +257,12 @@ mod tests {
             size: size(px(1200.), px(730.)),
         };
         let config = options(screen, DisplayId::new(1));
-        assert!(!config.focus && !config.show && !config.is_resizable && !config.is_minimizable);
+        assert!(
+            config.show == !cfg!(target_os = "macos")
+                && !config.focus
+                && !config.is_resizable
+                && !config.is_minimizable
+        );
         assert!(config.titlebar.is_none());
         assert_eq!(config.kind, WindowKind::PopUp);
         assert_eq!(
@@ -250,6 +300,34 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn closing_workspace_with_mini_does_not_reenter_the_owner(cx: &mut TestAppContext) {
+        let (workspace, app) = crate::tests::fixture(cx, false);
+        let tx = app.read_with(cx, |s, _| s.tx.clone());
+        let cat = app.read_with(cx, |s, _| s.cat.clone());
+        let handle: AnyWindowHandle = cx
+            .open_window(size(px(EDGE), px(EDGE)), |_, _| Mini {
+                cat,
+                tx,
+                press: Press::default(),
+                #[cfg(not(target_os = "macos"))]
+                drag: None,
+                closing: false,
+            })
+            .into();
+        cx.run_until_parked();
+        cx.update_window(workspace, |_, _, cx| {
+            app.update(cx, |s, cx| {
+                s.studio.mini = Some(handle);
+                assert!(s.try_close(cx));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!cx.windows().contains(&handle));
+        assert!(app.read_with(cx, |s, _| s.studio.quitting && s.studio.mini.is_none()));
+    }
+
+    #[gpui_kit::test]
     fn real_mascot_receives_clicks_only_and_closes_independently(cx: &mut TestAppContext) {
         let (tx, rx) = async_channel::bounded(2);
         cx.update(gpui_kit::init);
@@ -257,6 +335,8 @@ mod tests {
             cat: crate::ui::mascot(cx),
             tx,
             press: Press::default(),
+            #[cfg(not(target_os = "macos"))]
+            drag: None,
             closing: false,
         });
         let handle: AnyWindowHandle = handle.into();

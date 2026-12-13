@@ -3,7 +3,9 @@ use super::*;
 fn owner() -> Permit {
     Permit {
         peer: 1,
-        model: "medium".into(),
+        model: Some("medium".into()),
+        local_edits: false,
+        upload: None,
         ready: true,
         deadline: Instant::now() + Duration::from_secs(60),
         worker: None,

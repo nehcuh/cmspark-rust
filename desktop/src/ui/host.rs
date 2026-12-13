@@ -82,10 +82,16 @@ impl Workspace {
                         ))
                         .child(
                             Button::new("apps-approve")
-                                .label("批准本次启动范围")
-                                .on_click(
-                                    cx.listener(move |s, _, _, cx| s.confirm_launch(id, true, cx)),
-                                ),
+                                .label(host.apps.review_label())
+                                .disabled(!self.app_approval_ready())
+                                .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                                    if w.is_window_active()
+                                        && e.click_count() == 1
+                                        && s.app_approval_ready()
+                                    {
+                                        s.confirm_launch(id, true, cx)
+                                    }
+                                })),
                         ),
                 );
             } else if host.apps.owner().is_some() {

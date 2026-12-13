@@ -11,7 +11,9 @@ use std::sync::{
 type Result<T> = std::result::Result<T, String>;
 
 #[cfg(feature = "native-runtime")]
-mod fleet;
+pub(crate) mod diagnostics;
+#[cfg(feature = "native-runtime")]
+pub(crate) mod fleet;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod host_activity;
 #[cfg(feature = "native-runtime")]
@@ -28,7 +30,11 @@ pub mod migrate;
 #[cfg(feature = "native-runtime")]
 mod observations;
 #[cfg(feature = "native-runtime")]
+pub(crate) mod packs;
+#[cfg(feature = "native-runtime")]
 pub mod plans;
+#[cfg(feature = "native-runtime")]
+mod projects;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod recall;
 #[cfg(feature = "native-runtime")]
@@ -94,6 +100,8 @@ pub struct Store {
     seq: u64,
     runs: Vec<Run>,
     pub selected: i64,
+    #[cfg(feature = "native-runtime")]
+    draft_pack: Option<Box<Value>>,
     pub lines: Vec<Line>,
 }
 
@@ -223,6 +231,12 @@ impl Store {
         #[cfg(feature = "native-runtime")]
         host_resources::init(&db)?;
         #[cfg(feature = "native-runtime")]
+        projects::init(&db)?;
+        #[cfg(feature = "native-runtime")]
+        packs::init(&db)?;
+        #[cfg(feature = "native-runtime")]
+        diagnostics::init(&db)?;
+        #[cfg(feature = "native-runtime")]
         host_activity::init(&db)?;
         #[cfg(feature = "native-runtime")]
         plans::init(&db)?;
@@ -234,6 +248,8 @@ impl Store {
             seq: 0,
             runs: vec![],
             selected: 0,
+            #[cfg(feature = "native-runtime")]
+            draft_pack: None,
             lines: Vec::new(),
         })
     }
@@ -467,6 +483,8 @@ impl Store {
             .take(30)
             .collect();
         let now = Local::now().timestamp_millis();
+        #[cfg(feature = "native-runtime")]
+        let prefix = self.pack_prefix(thread)?;
         let mut id = thread;
         let other;
         let lines = if thread == self.selected {
@@ -483,6 +501,11 @@ impl Store {
             )
             .map_err(db_error)?;
             id = tx.last_insert_rowid();
+            #[cfg(feature="native-runtime")]
+            if let Some(pack)=&self.draft_pack{
+                tx.execute("INSERT INTO active_packs(thread,pack,snapshot) VALUES(?,?,?)",
+                    params![id,pack["id"].as_str(),pack.to_string()]).map_err(db_error)?;
+            }
         } else if tx
             .execute(
                 "UPDATE threads SET updated=?1,title=CASE WHEN title='' THEN ?3 ELSE title END WHERE id=?2 AND archived=0 AND NOT EXISTS (SELECT 1 FROM host_threads WHERE thread=?2 AND trashed IS NOT NULL)",
@@ -559,6 +582,10 @@ impl Store {
             pairs.push(pair);
         }
         let mut messages = Vec::new();
+        #[cfg(feature = "native-runtime")]
+        if let Some(text) = prefix {
+            messages.push(json!({"role":"system","content":text}));
+        }
         for pair in pairs.into_iter().rev() {
             messages.push(json!({"role":"user","content":pair[0].body}));
             messages.push(json!({"role":"assistant","content":pair[1].body}));
@@ -594,6 +621,10 @@ impl Store {
         let row = Self::append_pending(&tx, id)?;
         tx.commit().map_err(db_error)?;
         if foreground {
+            #[cfg(feature = "native-runtime")]
+            if thread == 0 {
+                self.draft_pack = None;
+            }
             self.selected = id;
         }
         if id == self.selected {

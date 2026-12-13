@@ -354,6 +354,7 @@ impl Workspace {
             ));
         }
         if readonly
+            || !crate::store::packs::permits(&row, PROPOSE)
             || !self.host.tools
             || m["unattended"] == true
             || row["tool_whitelist"].as_array().is_some_and(Vec::is_empty)

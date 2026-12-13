@@ -1,11 +1,11 @@
 use super::*;
 
-fn fixture() -> (tempfile::TempDir, Paths) {
+pub(super) fn fixture() -> (tempfile::TempDir, Paths) {
     let tmp = crate::store::private_test_dir();
     let paths = Paths::new(|k| Some(tmp.path().join("User Profile").join(k))).unwrap();
     (tmp, paths)
 }
-fn install(p: &Paths, version: &str, bin: &[u8]) -> Result<()> {
+pub(super) fn install(p: &Paths, version: &str, bin: &[u8]) -> Result<()> {
     apply(
         Action::Install,
         p,

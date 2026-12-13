@@ -7,6 +7,7 @@ impl Assistant {
         m: &Value,
         kind: &str,
         db: &Store,
+        local_edits: bool,
     ) -> Api<Option<Value>> {
         if m["v"] != 1
             || !m["id"].as_str().is_some_and(|id| {
@@ -36,7 +37,7 @@ impl Assistant {
         if kind == MATERIAL && m["action"] == "list" {
             return Ok(Some(s.notes.materials()));
         }
-        if self.model.is_none() {
+        if self.model.is_none() && !(local_edits && transcript::handles(kind)) {
             return Err(DENY);
         }
         if kind == "meeting.translation.cancel" || (kind == LIVE && m["action"] == "cancel") {
@@ -62,6 +63,7 @@ impl Assistant {
             "meeting.translation.prepare" | "meeting.translation.run" => self.translation(s, m, db),
             LIVE => self.live(s, m, db),
             _ if s.recording() => Err(BUSY),
+            _ if transcript::handles(kind) => self.edit(s, m, kind, db),
             MATERIAL | "meeting.import_reference" => self.materials(s, peer, m, db),
             "meeting.prepare_knowledge_export" | EXPORT => self.knowledge(s, m, db),
             "meeting.prepare_minutes" | MINUTES => self.minutes(s, m, db),
@@ -87,42 +89,6 @@ impl Assistant {
                         minutes,
                         manual: true,
                     })
-                })
-            }
-            "meeting.set_transcript" => {
-                only(m, &["text", "source", "silence_cut", "expected_revision"])?;
-                if m["source"] != "user_edit" || m.get("silence_cut").is_some_and(|v| v != false) {
-                    return Err("unsupported");
-                }
-                if m.get("expected_revision")
-                    .is_some_and(|v| v != &s.notes.minutes["revision"])
-                {
-                    return Err(STALE);
-                }
-                let raw = text(&m["text"], 200_000)?.trim();
-                let normalized = |s: &str| {
-                    s.lines()
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                };
-                let body = normalized(raw);
-                if body == normalized(&s.plaintext()) {
-                    return Ok(Some(s.updated()));
-                }
-                if body.lines().count() > 2000 {
-                    return Err("too_long");
-                }
-                self.launch("meeting.set_transcript", &s.id, m, db, move |_, dir, _| {
-                    let lines = body
-                        .lines()
-                        .map(|line| json!({"source":"user_edit","text":line}))
-                        .collect();
-                    Ok(Outcome::Transcript(
-                        lines,
-                        stage(dir, Kind::Transcribe, &body)?,
-                    ))
                 })
             }
             "meeting.set_reference" => {

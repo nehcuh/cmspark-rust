@@ -5,7 +5,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) struct Pending {
     pub(super) peer: u64,
+    // Bounded correlation metadata only. Never retain the file or its name here.
+    request: Value,
     stop: Arc<AtomicBool>,
+}
+pub(super) fn correlation(m: &Value) -> Value {
+    let mut request = json!({});
+    for key in ["id", "thread_id"] {
+        if let Some(id) = m[key].as_str().filter(|s| s.len() <= 256) {
+            request[key] = json!(id);
+        }
+    }
+    if let Some(upload) = m["upload_id"].as_str().filter(|s| s.len() == 36) {
+        request["upload_id"] = json!(upload);
+    }
+    request
 }
 impl Drop for Pending {
     fn drop(&mut self) {
@@ -18,12 +32,23 @@ impl Host {
     }
 
     // The first observer (periodic tick or incoming frame) reports a transfer
-    // exactly once. Correlate an arriving frame before any parsing/gating errors.
+    // once. A later RPC with a different request id still needs its own reply.
     fn expire_uploads_on(&mut self, frame: Option<(u64, &Value)>) -> bool {
-        let mut consumed = frame.is_some_and(|(peer, m)| self.uploads.expired_for(peer, m));
+        let mut consumed = false;
+        if let Some((peer, m)) = frame
+            && let Some(reply) = self.uploads.late_reply(peer, m)
+        {
+            if reply {
+                self.upload_error(peer, m, uploads::TIMEOUT);
+            }
+            consumed = true;
+        }
         for transfer in self.uploads.expire() {
             let matching = frame.filter(|(peer, m)| transfer.matches(*peer, m));
-            consumed |= matching.is_some();
+            if let Some((peer, m)) = matching {
+                self.uploads.late_reply(peer, m);
+                consumed = true;
+            }
             let request = matching
                 .and_then(|(_, m)| m["id"].as_str())
                 .filter(|s| s.len() <= 256)
@@ -60,11 +85,8 @@ impl Host {
             .parsing
             .extract_if(|key, _| thread.is_none_or(|t| t == key))
             .collect();
-        for (thread, pending) in cancelled {
-            self.send(
-                pending.peer,
-                json!({"type":"file.upload_error","thread_id":thread,"error":"已取消附件解析。"}),
-            );
+        for (_, pending) in cancelled {
+            self.upload_error(pending.peer, &pending.request, "已取消附件解析。");
         }
     }
     pub(super) fn upload_error(&self, peer: u64, m: &Value, e: &str) {
@@ -89,6 +111,7 @@ impl Workspace {
         &mut self,
         peer: u64,
         m: &mut Value,
+        request: &Value,
         cx: &mut Context<Self>,
     ) -> Result<()> {
         if self.host.expire_uploads_on(Some((peer, m))) {
@@ -116,7 +139,9 @@ impl Workspace {
             return Ok(());
         };
         // Completed workers can still have their results queued for the UI.
-        if self.host.parsing.len() >= uploads::MAX_PARSERS {
+        if self.host.parsing.len() >= uploads::MAX_PARSERS
+            || self.host.parsing.values().any(|p| p.peer == peer)
+        {
             return Err("thread_busy".into());
         }
         if m.get("enqueue").is_some_and(|v| v != false)
@@ -145,6 +170,7 @@ impl Workspace {
             thread.clone(),
             Pending {
                 peer,
+                request: request.clone(),
                 stop: stop.clone(),
             },
         );
@@ -170,7 +196,9 @@ impl Workspace {
                 {
                     return;
                 }
-                let _pending = s.host.parsing.remove(&thread);
+                let Some(pending) = s.host.parsing.remove(&thread) else {
+                    return;
+                };
                 if s.studio.quitting || !s.host.active(peer) || !s.host.peers.contains(&peer) {
                     return;
                 }
@@ -207,7 +235,7 @@ impl Workspace {
                     s.host_submit(peer, &msg, cx, Some(parsed))
                 })();
                 match submit {
-                    Err(e) => s.host.upload_error(peer, &msg, &e),
+                    Err(e) => s.host.upload_error(peer, &pending.request, &e),
                     Ok(Some(reply)) => s.host.response(peer, &msg, reply),
                     Ok(None) => {}
                 }
@@ -227,6 +255,24 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
 
+    #[test]
+    fn parser_cancel_keeps_only_rpc_identity() {
+        for chunked in [true, false] {
+            let mut m = serde_json::json!({"thread_id":"thread","id":"finish","message":"secret"});
+            let mut expected = serde_json::json!({"thread_id":"thread","id":"finish"});
+            if chunked {
+                m["upload_id"] = serde_json::json!("00112233-4455-4677-8899-aabbccddeeff");
+                m["part_count"] = serde_json::json!(2);
+                expected["upload_id"] = m["upload_id"].clone();
+            }
+            assert_eq!(super::correlation(&m), expected);
+            m["id"] = serde_json::json!("x".repeat(257));
+            m["thread_id"] = serde_json::json!([{"nested":true}]);
+            m["upload_id"] = serde_json::json!(["malformed"]);
+            assert_eq!(super::correlation(&m), serde_json::json!({}));
+        }
+    }
+
     #[gpui_kit::test]
     fn cancellation_and_disconnect_stop_only_their_own_parser(cx: &mut gpui_kit::TestAppContext) {
         let (_window, app) = crate::tests::fixture(cx, false);
@@ -234,6 +280,7 @@ mod tests {
             s.host.peers.extend([12, 13]);
             let pending = |peer| Pending {
                 peer,
+                request: serde_json::json!({"thread_id":"test"}),
                 stop: Arc::new(AtomicBool::new(false)),
             };
             let a = pending(12);

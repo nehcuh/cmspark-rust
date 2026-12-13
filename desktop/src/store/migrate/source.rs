@@ -50,7 +50,7 @@ impl Folder<'_> {
 pub(super) struct Scan<'a> {
     pub batch: Batch,
     pub stop: &'a AtomicBool,
-    known: HashMap<String, String>,
+    pub(super) known: HashMap<String, String>,
     output: Option<&'a Arc<Output>>,
     remaining: usize,
     json: usize,
@@ -59,6 +59,10 @@ pub(super) struct Scan<'a> {
 }
 
 impl Scan<'_> {
+    pub(super) fn seal_project_revision(&mut self, revision: i64) {
+        self.seal.update(b"projects-revision");
+        self.seal.update(&revision.to_le_bytes());
+    }
     fn list<'a>(&mut self, dir: &'a File) -> Result<Folder<'a>> {
         let mut stream = Listing::new(dir).map_err(|_| INVALID)?;
         let mut children = BTreeMap::new();
@@ -226,6 +230,9 @@ pub(super) fn load(
     }
     if threads {
         scan.sub(&files, "threads", archive::dialogs)?;
+    }
+    if files.has("projects.json") {
+        groups::read(&mut scan, &files, db)?;
     }
     if meetings {
         scan.sub(&files, "meetings", archive::meetings)?;

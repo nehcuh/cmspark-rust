@@ -195,7 +195,6 @@ fn import_is_exclusive_and_late_stop_or_old_events_cannot_lose_a_saved_file() {
     assert!(f.runtime.apply(&f.db, Update::Ready(id)).unwrap().is_none());
     let stale = Update::Finished {
         id,
-        #[cfg(unix)]
         browser: None,
         result: Err("stale".into()),
     };
@@ -389,7 +388,6 @@ fn speech_pipeline(key: &str, ext: &str) {
     }
 }
 
-#[cfg(unix)]
 #[test]
 #[ignore = "real private Chrome with a synthetic local site and model"]
 fn web_advice_does_not_click_or_persist_page_content() {

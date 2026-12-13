@@ -1,6 +1,8 @@
 //! A panel transcript is a standalone archive unless explicitly associated
 //! with a separately approved recording from the same panel.
 pub(crate) mod media;
+pub(crate) mod revision;
+pub(crate) mod shared;
 use super::*;
 #[cfg(not(target_os = "macos"))]
 use crate::library::directory::{self, Root};
@@ -187,6 +189,16 @@ impl Archive {
         source: Option<&Archive>,
         label: &str,
     ) -> Result<()> {
+        self.publish_record(db, kind, source, label, None)
+    }
+    fn publish_record(
+        &self,
+        db: &Store,
+        kind: Kind,
+        source: Option<&Archive>,
+        label: &str,
+        revision: Option<&crate::store::review_labels::ReviewLabels>,
+    ) -> Result<()> {
         if self.published.load(Ordering::Acquire)
             || self.path.parent() != Some(&db.meeting_dir()?)
             || !self.size().is_some_and(|n| n > 0 && n <= MAX_TEXT)
@@ -202,37 +214,51 @@ impl Archive {
                 .map(String::from)
                 .ok_or(FAILED)
         };
-        let parent = if let Some(original) = source {
+        let tx = db.db.unchecked_transaction().map_err(db_error)?;
+        let (parent, previous) = if let Some(original) = source {
             if !original.published.load(Ordering::Acquire)
                 || original.path.parent() != self.path.parent()
                 || original.size().is_none_or(|n| n == 0 || n > MAX_TEXT)
             {
                 return Err(FAILED.into());
             }
-            Some(db.db.query_row(
-                "SELECT id FROM native_jobs WHERE kind='Transcribe' AND file=? AND state='done'",
-                [name(original)?],|r|r.get::<_,i64>(0)
-            ).map_err(db_error)?)
+            let (id,media,partial):(u64,Option<u64>,bool)=tx.query_row(
+                "SELECT id,parent,archive_only FROM native_jobs WHERE kind='Transcribe' AND file=? AND state='done'",
+                [name(original)?],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+            ).map_err(db_error)?;
+            if revision.is_some() {
+                if partial {
+                    return Err(FAILED.into());
+                }
+                (media, Some(id))
+            } else {
+                (Some(id), None)
+            }
         } else {
             if kind != Kind::Transcribe {
                 return Err(FAILED.into());
             }
-            None
+            (None, None)
         };
-        db.db
-            .execute(
-                "INSERT INTO native_jobs(kind,parent,started,state,file,detail,archive_only)
+        tx.execute(
+            "INSERT INTO native_jobs(kind,parent,started,state,file,detail,archive_only)
              VALUES(?,?,?,'done',?,?,?)",
-                params![
-                    format!("{kind:?}"),
-                    parent,
-                    Local::now().timestamp(),
-                    name(self)?,
-                    label,
-                    kind == Kind::Transcribe
-                ],
-            )
-            .map_err(db_error)?;
+            params![
+                format!("{kind:?}"),
+                parent,
+                Local::now().timestamp(),
+                name(self)?,
+                label,
+                kind == Kind::Transcribe && revision.is_none()
+            ],
+        )
+        .map_err(db_error)?;
+        if let Some(labels) = revision {
+            let id = tx.last_insert_rowid();
+            crate::store::review_labels::ReviewLabels::prepare(&tx)?;
+            labels.save(&tx, id, previous)?;
+        }
+        tx.commit().map_err(db_error)?;
         self.published.store(true, Ordering::Release);
         Ok(())
     }

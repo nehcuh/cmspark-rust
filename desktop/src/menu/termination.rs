@@ -1,7 +1,9 @@
 //! GPUI 0.3.16 forwards applicationWillTerminate:, which is too late to
 //! decline a Dock quit. Add only the missing optional selector on the
 //! delegate owned by this executable, before AppKit sees it.
-use super::{Actions, Command, Event, Sender};
+use super::{Command, macos::Actions};
+use crate::Event;
+use async_channel::Sender;
 use objc2::{
     MainThreadMarker, ffi,
     runtime::{AnyClass, AnyObject, AnyProtocol, Bool, MethodImplementation, Sel},

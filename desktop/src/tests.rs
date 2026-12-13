@@ -940,7 +940,7 @@ fn close_commits_partial_reply_and_rejects_late_events(cx: &mut TestAppContext) 
     .unwrap();
 }
 
-#[cfg(all(unix, feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 #[gpui_kit::test]
 #[ignore = "Real isolated Chrome, synthetic loopback page and GPUI"]
 fn browser_reviewed_address_is_not_overwritten_by_redacted_snapshots(cx: &mut TestAppContext) {
@@ -1011,7 +1011,7 @@ fn browser_reviewed_address_is_not_overwritten_by_redacted_snapshots(cx: &mut Te
     }
 }
 
-#[cfg(all(unix, feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 #[gpui_kit::test]
 fn web_prompt_rechecks_question_and_snapshot_and_never_sends_on_cancel(cx: &mut TestAppContext) {
     let (win, app) = fixture(cx, false);
@@ -1193,4 +1193,59 @@ fn delete_plan_requires_a_fresh_choice_on_the_same_plan(cx: &mut TestAppContext)
                 .is_none()
         )
     });
+}
+
+#[cfg(feature = "native-runtime")]
+#[gpui_kit::test]
+fn templates_preserve_draft_and_display_scope_in_small_window(cx: &mut TestAppContext) {
+    let (win, app) = fixture(cx, true);
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("composer", cx);
+        w.input("等待审核的草稿", cx);
+        w.click("use-prompt", cx);
+        w.render_frame(cx);
+        w.click("tab-experts", cx);
+        w.render_frame(cx);
+        let choice = ("template-choose", 0usize);
+        let bounds = w.find(choice).bounds();
+        assert!(bounds.right() <= px(440.) && bounds.bottom() <= px(460.));
+        w.click(choice, cx);
+        w.render_frame(cx);
+        assert!(app.read(cx).page == Page::Chat);
+        assert_eq!(
+            app.read(cx).input.read(cx).value().as_ref(),
+            "等待审核的草稿"
+        );
+        assert!(
+            app.read(cx)
+                .local
+                .as_ref()
+                .unwrap()
+                .current_pack()
+                .unwrap()
+                .is_some()
+        );
+        let badge = w.find("chat-template").bounds();
+        assert!(badge.left() > px(0.) && badge.right() <= w.find("theme").bounds().left());
+        w.click("chat-template", cx);
+        w.render_frame(cx);
+        w.click("template-clear", cx);
+        w.render_frame(cx);
+        assert!(
+            app.read(cx)
+                .local
+                .as_ref()
+                .unwrap()
+                .current_pack()
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            app.read(cx).input.read(cx).value().as_ref(),
+            "等待审核的草稿"
+        );
+        assert_eq!(app.read(cx).count(), 0);
+    })
+    .unwrap();
 }

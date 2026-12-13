@@ -14,6 +14,7 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+pub(crate) mod login;
 mod platform;
 use platform::{EXE, ICON, IMAGE};
 
@@ -116,6 +117,7 @@ struct Paths {
     root: PathBuf,
     link: PathBuf,
     data: PathBuf,
+    startup: Option<PathBuf>,
 }
 
 impl Paths {
@@ -147,7 +149,19 @@ impl Paths {
                 return Err(INVALID.into());
             }
         }
-        Ok(Self { root, link, data })
+        #[cfg(target_os = "linux")]
+        let startup = get("XDG_CONFIG_HOME")
+            .filter(|p| p.is_absolute())
+            .or_else(|| get("HOME").map(|p| p.join(".config")))
+            .map(|p| p.join("autostart/io.cmspark.Native.desktop"));
+        #[cfg(windows)]
+        let startup = link.parent().map(|p| p.join("Startup/CMspark Native.lnk"));
+        Ok(Self {
+            root,
+            link,
+            data,
+            startup,
+        })
     }
     fn program(&self) -> PathBuf {
         self.root.join(EXE)
@@ -415,6 +429,7 @@ fn apply(action: Action, p: &Paths, source: Option<(Version, Vec<u8>)>) -> Resul
             for (path, _) in &files {
                 platform::can_remove(path)?;
             }
+            login::uninstall(p)?;
             for (path, expected) in files {
                 remove(&path, expected)?;
             }

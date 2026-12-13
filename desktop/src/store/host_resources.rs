@@ -286,6 +286,9 @@ impl Store {
         }
     }
 
+    pub(super) fn check_pack_document(&self, skill: bool, id: &str) -> Result<()> {
+        self.document(skill, id).map(|_| ())
+    }
     fn document(&self, skill: bool, id: &str) -> Result<Document> {
         let (raw, body, front): (String, String, String) = self
             .db

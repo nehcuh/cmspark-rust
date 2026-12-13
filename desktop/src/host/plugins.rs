@@ -224,16 +224,23 @@ impl Workspace {
         let kind = m["type"].as_str().ok_or(EXPIRED)?;
         let thread = m["thread_id"].as_str().unwrap_or_default();
         let action = match kind {
+            "acp.workspace_status" | "coding.git_status" => {
+                return self.panel_git_status(peer, m).map(Some);
+            }
             "workspace.pick" => return self.pick_plugin_workspace(peer, m, cx),
             "workspace.set" | "workspace.clear" => {
                 return self.change_plugin_workspace(peer, m, cx);
             }
-            // No WebSocket message, including one asserting user_gesture,
-            // is evidence of a local keystroke or permission to open a shell.
+            // An extension may request local review, never type or launch.
+            #[cfg(target_os = "macos")]
+            k if k.starts_with("terminal.") => {
+                return Ok(self.panel_terminal(peer, m, _w, cx));
+            }
+            #[cfg(not(target_os = "macos"))]
             k if k.starts_with("terminal.") => {
                 return Ok(Some(json!({
                     "type":"terminal.error", "code":"native_only",
-                    "error": if cfg!(target_os="macos"){"请在 CMspark 桌面「工作资源 → 程序与工具」中打开交互终端。扩展无法控制本机终端。"}else{"扩展无法控制终端。请在桌面的「工作资源」中核对并运行单次程序。"}
+                    "error":"扩展无法控制终端。请在桌面的「工作资源」中核对并运行单次程序。"
                 })));
             }
             "acp.sessions.list" => {

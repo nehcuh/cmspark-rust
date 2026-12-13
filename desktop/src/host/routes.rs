@@ -68,13 +68,30 @@ impl Workspace {
             return;
         }
         if matches!(m["type"].as_str(), Some("file.upload" | "file.upload.part")) {
-            if let Err(e) = self.receive_upload(peer, &mut m, cx) {
-                self.host.upload_error(peer, &m, &e);
+            let request = attachment::correlation(&m);
+            if let Err(e) = self.receive_upload(peer, &mut m, &request, cx) {
+                self.host.upload_error(peer, &request, &e);
             }
             return;
         }
         match self.host_route(peer, &m, w, cx) {
-            Ok(Some(reply)) => self.host.response(peer, &m, reply),
+            Ok(Some(reply)) => {
+                #[cfg(target_os = "macos")]
+                match m["type"].as_str() {
+                    Some("thread.select") => self.terminal_thread_changed(
+                        peer,
+                        m["thread_id"].as_str().unwrap_or_default(),
+                        cx,
+                    ),
+                    Some("thread.create" | "thread.fork") => self.terminal_thread_changed(
+                        peer,
+                        reply["thread"]["id"].as_str().unwrap_or_default(),
+                        cx,
+                    ),
+                    _ => {}
+                }
+                self.host.response(peer, &m, reply)
+            }
             Ok(None) => {}
             Err(reason) => {
                 let kind = m["type"].as_str().unwrap_or("");
@@ -136,6 +153,17 @@ impl Workspace {
         {
             return Ok(Some(denied));
         }
+        if matches!(
+            kind,
+            "project.list"
+                | "project.create"
+                | "project.rename"
+                | "project.archive"
+                | "project.restore"
+                | "thread.project.set"
+        ) {
+            return self.handle_projects(peer, m).map(Some);
+        }
         if !public.is_empty()
             && !matches!(
                 kind,
@@ -150,6 +178,15 @@ impl Workspace {
             && db.worker_parent(id)?.is_some()
         {
             return Err("WORKER_READ_ONLY".into());
+        }
+        if matches!(
+            kind,
+            "history.query" | "history.export" | "history.failure_events"
+        ) {
+            return Ok(self.host.history_frame(db, peer, m));
+        }
+        if kind == "security.confirmation.response" && self.host.resolve_history(db, peer, m) {
+            return Ok(None);
         }
         let result = match kind {
             "thread.execution_policy.set"
@@ -182,9 +219,27 @@ impl Workspace {
             kind if kind.starts_with("apps.")
                 || kind.starts_with("computer.maximum.")
                 || kind.starts_with("security.unattended.")
-                || kind == "computer.get_state" =>
+                || matches!(kind, "computer.task.abort" | "computer.evidence.open") =>
             {
                 self.app_request(peer, m, cx)
+            }
+            "computer.get_state" => {
+                json!({"type":"computer.state","coordinateEnabled":false,"scope":"launch_only"})
+            }
+            "computer.set_enabled" if m["enabled"] == false => {
+                json!({"type":"computer.state","coordinateEnabled":false,"scope":"launch_only"})
+            }
+            "computer.set_enabled" => {
+                json!({"type":"error","family":"apps","error":"桌面版只允许经本机核对的窗口操作，不提供任意坐标输入。"})
+            }
+            "computer.model.get_state" => {
+                json!({"type":"computer.model.state","modelFamily":"cmspark-native",
+                "modelEnabled":false,"licenseAccepted":false,"modelStatus":"absent","availableVariants":[],
+                "canDownload":false,"canEnable":false,"readinessSummary":"桌面版不使用旧版 Python 坐标模型，请在桌面设置中选择本机模型。"})
+            }
+            k if k.starts_with("computer.model.") => {
+                json!({"type":"error","family":"computer.model",
+                "error":"桌面版无法管理旧版 Python 坐标模型。没有更改本机环境或下载文件。"})
             }
             #[cfg(not(target_os = "macos"))]
             "security.unattended.status" => {
@@ -214,6 +269,13 @@ impl Workspace {
                 if let Some(data) = reply.broadcast {
                     self.host.broadcast(data);
                 }
+                return Ok(None);
+            }
+            "modules.list" => {
+                json!({"type":"modules.list","modules":{},"shell_provision":"unavailable"})
+            }
+            kind if kind.starts_with("pack.") => {
+                self.handle_pack(peer, m)?;
                 return Ok(None);
             }
             kind if kind.starts_with("skill.") || kind.starts_with("knowledge.") => {
@@ -258,14 +320,24 @@ impl Workspace {
                 json!({"type":"mcp.selection_updated","thread_id":public})
             }
             kind if kind.starts_with("terminal.")
-                || matches!(kind, "workspace.pick" | "workspace.set" | "workspace.clear")
+                || matches!(
+                    kind,
+                    "workspace.pick" | "workspace.set" | "workspace.clear" | "coding.git_status"
+                )
                 || kind.starts_with("mcp.")
                 || kind.starts_with("acp.") =>
             {
                 return self.handle_plugin(peer, m, w, cx);
             }
             "board.get" | "board.add_hint" | "fleet.stop_all" | "worker.pause"
-            | "worker.resume" => return self.fleet_request(peer, m, cx).map(Some),
+            | "worker.resume" => {
+                if matches!(kind, "worker.pause" | "worker.resume")
+                    && self.try_reconnect_worker(peer, m, w, cx)?
+                {
+                    return Ok(None);
+                }
+                return self.fleet_request(peer, m, cx).map(Some);
+            }
             "overlay.shell.open" => {
                 let row = db.host_id(public, false)?;
                 if db.ticket_for(row).is_some() {
@@ -406,7 +478,7 @@ impl Workspace {
                     match db.host_remove(&id,mode,m["only_empty"]==true){
                         Ok(frame)=>{
                             deselect|=selected;
-                            self.host.forget_thread(&id);
+                            if mode!="restore"{self.host.forget_thread(&id);}
                             self.host.workers_changed(db, children,mode);
                             if single{
                                 for &p in &self.host.peers{if p!=peer{self.host.send(p,frame.clone());}}
@@ -470,12 +542,19 @@ impl Workspace {
                     self.refresh(cx);
                     return Ok(None);
                 }
+                let parser = self.host.parsing.get(public);
+                if parser.is_some_and(|p| p.peer != peer)
+                    || self
+                        .host
+                        .uploads
+                        .stage_owner(public)
+                        .is_some_and(|p| p != peer)
+                {
+                    return Err("thread_busy".into());
+                }
+                let parsing = parser.is_some();
                 let stage = self.host.uploads.abort_stage(peer, public);
-                let parsing = self.host.parsing_for(public);
                 if parsing {
-                    if self.host.parsing.get(public).is_none_or(|p| p.peer != peer) {
-                        return Err("thread_busy".into());
-                    }
                     self.host.cancel_upload_for(public);
                 }
                 let stop = self.host.stop_progress(db, public)?;
@@ -630,6 +709,9 @@ impl Workspace {
         let scope = serde_json::to_vec(&(
             &context,
             &row["tool_whitelist"],
+            &row["mission_pack_id"],
+            &row["pack_denied_tools"],
+            &db.pack_prefix(id)?,
             &row["execution_policy"],
             self.host.tools,
             &model,
@@ -837,10 +919,14 @@ impl Workspace {
         } else {
             None
         };
-        if let Some(allowed) = row["tool_whitelist"].as_array() {
-            tools.retain(|v| allowed.contains(&v["function"]["name"]));
-        }
-        if self.host.loops.contains_key(&public) && (regen || tools.is_empty()) {
+        tools.retain(|v| {
+            v["function"]["name"]
+                .as_str()
+                .is_some_and(|name| store::packs::permits(&row, name))
+        });
+        if self.host.loops.contains_key(&public)
+            && (regen || tools.is_empty() || !store::packs::permits(&row, "run_progress_propose"))
+        {
             self.host.stop_progress(db, &public)?;
             return Err("loop_off".into());
         }

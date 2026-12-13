@@ -34,7 +34,9 @@ const req = createRequire(new URL("../../../companion/package.json", import.meta
 const { WebSocket } = req("ws")
 const load = file => req("tsx/cjs/api").require(fileURLToPath(new URL("../../../" + file, import.meta.url)), fileURLToPath(import.meta.url))
 const { WSClient } = load("chrome-extension/src/background/ws-client.ts")
+const { readDesktopMeeting } = load("chrome-extension/src/sidepanel/voice/desktop-meeting-share.ts")
 const { createPanelMeetingCapture } = load("chrome-extension/src/sidepanel/voice/meeting-panel-continuous.ts")
+const { fileToWavSegments,transcribeWavViaStt } = load("chrome-extension/src/sidepanel/voice/meeting-audio-import.ts")
 const { meetingDirectoryStore } = load("chrome-extension/src/sidepanel/voice/meeting-directory-store.ts")
 const { createRecordingReader, recordingResponse } = load("chrome-extension/src/background/meeting-recording-playback.ts")
 const { createMeetingVisualRelay }=load("chrome-extension/src/background/meeting-visual-relay.ts")
@@ -466,11 +468,143 @@ try {
   await wait("closed model transport",()=>cancelled)
   assert.equal((await inMeeting("translation.prepare",lang)).code,"assistant_not_approved")
   assert.equal((await inMeeting("get")).meeting.id,meeting)
+  const beforeEdit=calls.length
+  assert.equal((await inMeeting("bulk_speaker",{speaker:"reviewer"})).code,"assistant_not_approved")
+  assert.equal((await command("approve-meeting-edits")).allowed,true)
+  const relabelled=await persist.request(meeting,"meeting.bulk_speaker","meeting.updated",{speaker:"reviewer"})
+  assert.equal(relabelled.transcript[0].speaker,"reviewer")
+  assert.deepEqual(relabelled.original_transcript,saved.original_transcript)
+  assert.equal((await inMeeting("translation.prepare",lang)).code,"assistant_not_approved")
+  assert.equal(readFileSync(original,"utf8"),first)
+  assert.equal(calls.length,beforeEdit)
   let completed=files().length
   console.log("PASS revoked assistant closes in-flight model stream without revoking access to the current meeting")
   await command("revoke-meeting")
   if (movie) assert.equal((await replay()).status,404)
   assert.equal((await rpc("meeting.get", { meeting_id: meeting })).type, "meeting.error")
+  await wait("previous grant retired",async ()=>(await command("meeting-status")).available)
+  for (const answer of ["share-reject","share-confirm"]) {
+    await command("share-last-minutes")
+    await wait("scoped GPUI prompt",async ()=>(await command("share-question")).pending)
+    assert.deepEqual((await rpc("meeting.list")).meetings,[])
+    await command(answer)
+  }
+  await wait("approved desktop share",async ()=>(await command("meeting-status")).sharing)
+  const recent=(await rpc("meeting.list")).meetings
+  assert.equal(recent.length,1)
+  assert(recent[0].desktop_read_only && !recent[0].transcript && !recent[0].minutes)
+  const alias=recent[0].id
+  assert.notEqual(alias,meeting)
+  assert.equal((await rpc("meeting.get",{meeting_id:meeting})).type,"meeting.error")
+  assert.equal((await rpc("meeting.recordings.list",{meeting_id:alias})).type,"meeting.error")
+  assert.equal((await rpc("meeting.delete",{meeting_id:alias})).type,"meeting.error")
+  assert.equal((await rpc("meeting.set_transcript",{meeting_id:alias,text:"forbidden",source:"user_edit"})).type,"meeting.error")
+  let viewed
+  const dismiss=readDesktopMeeting(alias,body=>{viewed=body})
+  await wait("shared meeting opened",()=>!!viewed)
+  assert.equal(viewed.minutes,edited.minutes.raw_md)
+  assert(viewed.transcript.length>0 && !viewed.transcript.includes("SYNTHETIC GLOSSARY"))
+  await command("revoke-meeting")
+  await wait("visible body cleared",()=>viewed===null)
+  dismiss()
+  assert.equal((await rpc("meeting.get",{meeting_id:alias})).type,"meeting.error")
+  assert.equal(files().length,completed)
+  console.log("PASS explicit saved meeting share, unique alias, read-only version and revocation cleared TS preview")
+  const prevCalls=calls.length
+  assert.equal((await command("approve-meeting-text")).granted,true)
+  const owner=(await persist.create({title:"Synthetic notes"})).id
+  const editText=(type,fields={})=>rpc("meeting."+type,{meeting_id:owner,...fields})
+  assert.equal((await editText("asr.get")).state.ready,false)
+  assert.equal((await editText("translation.prepare",lang)).code,"assistant_not_approved")
+  assert.equal((await editText("prepare_minutes",{text:"forbidden"})).code,"assistant_not_approved")
+  assert.equal((await editText("get")).meeting.desktop_wave_allowed,false)
+  assert.equal((await editText("get")).meeting.desktop_video_allowed,false)
+  const input="甲：合成材料\n\n备注: 请核对\n\n12:30 离开"
+  assert.equal((await editText("import_text",{text:input})).type,"meeting.error")
+  assert.equal((await editText("import_text",{text:input,meeting_id:alias,privacy_ack_v1:true})).type,"meeting.error")
+  assert.equal(files().length,completed)
+  const loaded=await persist.request(owner,"meeting.import_text","meeting.imported",{text:input,privacy_ack_v1:true})
+  assert.deepEqual(loaded.transcript.map(r=>r.speaker),["甲",undefined,undefined])
+  assert.equal(loaded.transcript[1].text,"备注: 请核对")
+  assert(await persist.write(owner,"meeting.append_transcript",{source:"stt",text:"最后一段",speaker:"乙"}))
+  const [raw]=(await editText("get")).meeting.original_transcript
+  assert.equal(raw.text,"最后一段")
+  const count=files().length
+  assert.equal(count,completed+2)
+  assert.equal((await editText("append_transcript",raw)).meeting.transcript.length,4)
+  assert.equal((await editText("append_transcript",{...raw,text:"changed"})).type,"meeting.error")
+  assert.equal(files().length,count)
+  const editedRows=await persist.request(owner,"meeting.bulk_speaker","meeting.updated",{speaker:"新署名"})
+  assert(editedRows.transcript.every(r=>r.speaker==="新署名"))
+  assert.deepEqual(editedRows.original_transcript,[raw])
+  const cutRows=await persist.request(owner,"meeting.apply_silence_cut","meeting.updated",{text:"丙: 复核\n丁: 接收"})
+  assert.equal(cutRows.transcript[1].speaker,"丁")
+  const assigned=await persist.request(owner,"meeting.set_speakers","meeting.updated",{assignments:[{index:1,speaker:null}]})
+  assert(!assigned.transcript[1].speaker)
+  assert.equal((await editText("end")).type,"meeting.ended")
+  assert.equal(calls.length,prevCalls)
+  assert.equal(opened,1)
+  assert.equal(files().length,completed+5)
+  assert(files().some(f=>f.endsWith(".txt")&&readFileSync(join(dir,f),"utf8").includes("[原文第 1 行] 甲：合成材料")))
+  await command("revoke-meeting")
+  assert.equal((await editText("get")).type,"meeting.error")
+  assert.equal((await editText("bulk_speaker",{speaker:"late"})).type,"meeting.error")
+  assert.equal(files().length,completed+5)
+  console.log("PASS text-only desktop grant, real TS import, idempotent segment, labels and cut, no model or audio")
+  await wait("new desktop file approval",async ()=>(await command("meeting-status")).available)
+  assert.equal((await rpc("meeting.asr.get")).state.desktop_file_nonce,null)
+  assert.equal((await command("approve-meeting-file")).granted,true)
+  const fileReady=await take(queue,"file model",m=>m.type==="voice.model.state" && m.models[m.localModelId].status==="ready")
+  const target=(await rpc("meeting.asr.get")).state
+  const fileOwner=(await persist.create({title:"Synthetic voice import"})).id
+  const fileRead=()=>persist.request(fileOwner,"meeting.get","meeting.get_result")
+  assert(target.desktop_file && target.ready && target.model===fileReady.localModelId)
+  assert.equal((await fileRead()).desktop_file_nonce,target.desktop_file_nonce)
+  const combined=new Float32Array(45*16000+samples.length)
+  combined.set(samples,45*16000)
+  const fileData=await fileToWavSegments(new Blob([combined]),{
+    encodeOnDemand:true,
+    audioContextFactory:()=>({
+      decodeAudioData:async()=>({sampleRate:16000,numberOfChannels:1,length:combined.length,duration:combined.length/16000,getChannelData:()=>combined}),
+      async close(){},
+    }),
+  })
+  assert(fileData.ok && fileData.segments.length===2)
+  const fileSid=i=>"mtg-imp-native-"+fileOwner+"-"+i+"-"+target.desktop_file_nonce
+  assert.equal(client.send({type:"voice.stt.start",v:1,sessionId:fileSid(0)+"x"}),false)
+  const fileCount=files().length
+  let sendCount=0
+  for (const segment of fileData.segments) {
+    const result=await transcribeWavViaStt({
+      wav:segment.wav,sessionId:fileSid(segment.index),modelId:target.model,lang:"system",
+      desktop:{totalFrames:combined.length,endFrame:Math.round(segment.t1Sec*16000)},
+      send(m){assert(client.send(m));if(m.type==="voice.stt.chunk")sendCount++},
+      onMessage(f){listeners.add(f);return ()=>listeners.delete(f)},
+    })
+    assert.equal(result.ok,true,result.code)
+    if(segment.index===0){
+      assert.equal(result.text,"")
+      assert.equal(files().length,fileCount)
+      assert.equal(sendCount,6)
+      assert.equal(client.send({type:"voice.stt.end",v:1,sessionId:fileSid(0),totalSeq:6}),true)
+      assert.equal((await take(queue,"old file block",m=>m.type==="voice.stt.error"&&m.sessionId===fileSid(0))).code,"stale_capture")
+    }else assert(result.text.length>0)
+  }
+  const imported=await fileRead()
+  assert(imported.ended_at && !imported.privacy.audio_retained)
+  assert.deepEqual(imported.transcript,imported.original_transcript)
+  assert.equal(imported.transcript.length,1)
+  assert.equal(imported.transcript[0].t0,45)
+  assert.equal(imported.transcript[0].t1,combined.length/16000)
+  assert.equal(files().length,fileCount+1)
+  assert(!files().some(n=>n.endsWith(".wav")))
+  assert.equal(calls.length,prevCalls)
+  assert.equal(opened,1)
+  await command("revoke-meeting")
+  await wait("revoke native preview",()=>queue.some(m=>m.type==="voice.model.state"&&m.models[m.localModelId].status==="absent"))
+  assert.equal((await rpc("meeting.asr.get")).state.desktop_file_nonce,null)
+  assert.equal(client.send({type:"voice.stt.start",v:1,sessionId:fileSid(0)}),false)
+  console.log("PASS explicit file-only grant, real TS WAV splitting and Whisper, stale sequence rejection, no saved audio")
   const voice=await approve()
   const denied=await capture(voice.meeting,voice.model,true)
   assert.equal(denied.state.error,"recording_not_approved")

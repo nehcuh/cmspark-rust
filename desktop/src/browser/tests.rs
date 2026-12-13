@@ -647,11 +647,30 @@ fn assert_clean(pid: u32, profile: &std::path::Path) {
     assert!(pid > 1 && pid <= i32::MAX as u32);
     // SAFETY: signal zero only checks for existence. This is the exact
     // child PID returned by the test-only worker handshake.
-    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ESRCH)
-    );
+    #[cfg(unix)]
+    {
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, WAIT_OBJECT_0},
+            System::Threading::*,
+        };
+        // SAFETY: synchronize only the freshly returned test PID.
+        unsafe {
+            let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if !h.is_null() {
+                let result = WaitForSingleObject(h, 0);
+                CloseHandle(h);
+                assert_eq!(result, WAIT_OBJECT_0);
+            }
+        }
+    }
 }
 
 #[test]
@@ -756,4 +775,23 @@ fn reject_worker_without_parent_sockets() {
         .unwrap()
         .status;
     assert_eq!(status.code(), Some(1));
+}
+
+#[test]
+#[ignore = "requires the supported system Chrome/Chromium in a disposable test environment"]
+fn private_chrome_handshake_and_shutdown() {
+    let mut pipe = Pipe::launch().unwrap();
+    let pid = pipe.pid();
+    let profile = pipe.profile().to_path_buf();
+    let stop = AtomicBool::new(false);
+    let reply = pipe
+        .request(None, "Browser.getVersion", json!({}), &Deadline::new(&stop))
+        .unwrap();
+    assert!(
+        reply["protocolVersion"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+    drop(pipe);
+    assert_clean(pid, &profile);
 }

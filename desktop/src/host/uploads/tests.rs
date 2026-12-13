@@ -344,8 +344,13 @@ fn parser_leases_and_uploads_share_the_wire_limit_across_threads() {
 fn independent_parsers_are_bounded_and_detached_workers_keep_their_slots() {
     let mut u = Uploads::default();
     let first = u.prepare(1, &mut inline("a")).unwrap().unwrap();
+    assert_eq!(u.prepare(1, &mut inline("extra")).err().unwrap(), BUSY);
+    u.prepare(1, &mut part(0, "[")).unwrap();
+    u.prepare(1, &mut part(1, "]")).unwrap();
+    assert_eq!(u.prepare(1, &mut finish()).err().unwrap(), BUSY);
     let second = u.prepare(2, &mut inline("b")).unwrap().unwrap();
     u.disconnect(1);
+    assert_eq!(u.prepare(3, &mut inline("c")).err().unwrap(), BUSY);
     assert_eq!(u.prepare(2, &mut inline("c")).err().unwrap(), BUSY);
     u.prepare(2, &mut named_part("d", "[")).unwrap();
     assert_eq!(
@@ -353,9 +358,39 @@ fn independent_parsers_are_bounded_and_detached_workers_keep_their_slots() {
         CANCELLED
     );
     assert_eq!(u.prepare(3, &mut inline("b")).err().unwrap(), BUSY);
-    assert!(u.prepare(2, &mut inline("c")).unwrap().is_some());
+    assert_eq!(u.prepare(2, &mut inline("c")).err().unwrap(), BUSY);
+    assert!(u.prepare(3, &mut inline("c")).unwrap().is_some());
     assert!(second.parse(&AtomicBool::new(false)).is_ok());
     assert!(u.staging_for("d"));
+}
+
+#[test]
+fn timeout_replies_are_bounded_and_scoped_to_peer_thread_upload_and_request() {
+    let mut u = Uploads::default();
+    let mut initial = part(0, "[");
+    initial["id"] = json!("start");
+    u.prepare(7, &mut initial).unwrap();
+    u.age_for_test("first");
+    u.expire();
+    assert_eq!(u.late_reply(7, &initial), Some(false));
+    let mut m = finish();
+    assert_eq!(u.late_reply(7, &m), Some(false));
+    m["id"] = json!("x".repeat(257));
+    assert_eq!(u.late_reply(7, &m), Some(false));
+    for n in 0..32 {
+        m["id"] = json!(n.to_string());
+        assert_eq!(u.late_reply(8, &m), None);
+        assert_eq!(u.late_reply(7, &m), Some(true));
+        assert_eq!(u.late_reply(7, &m), Some(false));
+    }
+    assert_eq!(u.retired[0].replies.len(), 8);
+    assert_eq!(u.late_reply(7, &initial), Some(false));
+    m["thread_id"] = json!("other");
+    assert_eq!(u.late_reply(7, &m), None);
+    u.retired[0].at -= TTL;
+    assert_eq!(u.late_reply(7, &initial), None);
+    u.expire();
+    assert!(u.retired.is_empty());
 }
 
 #[test]
