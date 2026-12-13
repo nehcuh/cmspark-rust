@@ -29,6 +29,7 @@ mod archive;
 mod dialog;
 pub(super) use dialog::protect_legacy_imports;
 mod groups;
+mod ownership;
 pub(super) mod recovery;
 pub(super) mod save;
 mod source;
@@ -129,6 +130,10 @@ struct Meeting {
     title: String,
     started: i64,
     thread: Option<String>,
+    // Preserve the historical meeting projection. The source dialog must
+    // be independently verified on this same scan before it can be opened.
+    #[serde(skip)]
+    owner: Option<ownership::Incarnation>,
     recordings: Vec<Recording>,
     transcript: Option<String>,
     labels: Vec<(String, bool)>,
@@ -181,7 +186,7 @@ struct Item<T> {
 struct Batch {
     dialogs: Vec<Item<Dialog>>,
     // Projection only, never serialized into the historical chat digest.
-    incarnations: HashMap<String, String>,
+    incarnations: HashMap<String, ownership::Incarnation>,
     groups: groups::Groups,
     meetings: Vec<Item<Meeting>>,
     visuals: Vec<Item<Visual>>,

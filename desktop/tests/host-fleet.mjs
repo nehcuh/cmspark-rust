@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-export async function exerciseFleet({a,b,calls,pending,delegation}){
+export async function exerciseFleet({a,b,calls,pending,delegation,command}){
   const limited={thread_id:"limited-fleet"}
   await a.rpc("thread.create",{id:limited.thread_id},"thread.created")
   for(const tool_whitelist of [["list_tabs"],["spawn_worker"],["spawn_worker","fleet_suggest_propose"]]){
@@ -105,6 +105,42 @@ export async function exerciseFleet({a,b,calls,pending,delegation}){
   assert(first)
   await a.next("chat.token",first,()=>pending.has("parallel-hold"))
   assert.equal((await status()).workers.find(w=>w.id===first).llm_active,true)
+  // A text-only child, a tool turn pending on its parent and a separate
+  // manually initiated Mini request must be affected independently.
+  const owner="index-global-off"
+  const restricted="index-check-search_threads-global-off"
+  await a.rpc("thread.create",{id:owner},"thread.created")
+  const indexed=await run("spawn_worker",{goal:restricted,index_read:"search_threads"},true,null,owner)
+  const pendingRead=await a.next("security.confirmation.request",indexed.worker_id)
+  assert.equal(pendingRead.tool_name,"search_threads")
+  pending.delete("mini-hold")
+  const document_id=crypto.randomUUID()
+  const mini=(op,data)=>a.rpc("mini.request",{id:"mini-"+crypto.randomUUID(),document_id,op,mode:"text",...data},"mini.result")
+  const target=await mini("translation_target",{})
+  const translation=mini("translation_run",{text:"mini-hold",language:"简体中文",source_language:"auto",expected_target:target.target.id})
+  a.send({type:"chat.create",...parent,message:"pending-before-tool-revocation"})
+  const revokedParent=await a.next("security.confirmation.request",parent.thread_id)
+  for(let i=0;i<200&&!pending.has("mini-hold");i++)await new Promise(resolve=>setTimeout(resolve,10))
+  assert(pending.has("mini-hold"))
+  assert.equal((await command("toggle")).tools,false)
+  await a.next("chat.aborted",parent.thread_id)
+  await a.next("chat.aborted",indexed.worker_id)
+  await a.rpc("composer.lease.get",parent,"composer.lease")
+  assert.equal((await a.rpc("thread.select",{thread_id:first},"thread.messages")).run_status,"llm")
+  pending.get("mini-hold")()
+  const translated=await translation
+  assert.equal(translated.ok,true,translated.error)
+  assert.equal(translated.translation.source_blocks[0].text,"mini-hold")
+  assert.equal(translated.translation.blocks[0].text,"你好")
+  assert.equal((await command("toggle")).tools,true)
+  for(const old of [revokedParent,pendingRead]){
+    a.send({type:"security.confirmation.response",confirmation_id:old.confirmation_id,approved:true,nonce_response:old.nonce_challenge})
+  }
+  await a.rpc("thread.list",{},"thread.list")
+  assert(!calls.some(r=>r.messages[0].content?.endsWith?.("任务："+restricted)&&r.messages.at(-1).role==="tool"))
+  await run("worker_release",{worker_id:indexed.worker_id},true,null,owner)
+  assert(!a.queue.some(m=>m.type==="tool.execute" || m.type==="chat.aborted" && m.thread_id===first))
+  console.log("PASS closing tools revokes a parent and a worker index approval, keeps the text worker and completes Mini translation")
   const childView=await b.rpc("board.get",{thread_id:first},"board.get")
   assert.equal(childView.writable,false)
   assert.equal(childView.host_thread_id,"fleet")

@@ -781,6 +781,54 @@ impl Workspace {
             )
     }
 
+    fn review_dialog_blocked(&self, cx: &App) -> bool {
+        self.studio.quitting
+            || self.studio.runtime.busy(Service::Meeting)
+            || self.studio.migration.busy()
+            || self.review_busy()
+            || self.review_unsaved(cx)
+    }
+
+    fn open_review_dialog(
+        &mut self,
+        doc: &Arc<Document>,
+        thread: i64,
+        context: uuid::Uuid,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page != Page::Meetings
+            || self.studio.meeting_context != context
+            || self.review_dialog_blocked(cx)
+            || !self
+                .studio
+                .review
+                .as_ref()
+                .and_then(|r| r.doc.as_ref())
+                .is_some_and(|current| Arc::ptr_eq(current, doc))
+        {
+            return;
+        }
+        if self
+            .local
+            .as_ref()
+            .and_then(|db| db.meeting_dialog(&doc.job))
+            != Some(thread)
+        {
+            self.notice = "原对话已不可用，请重新打开会议档案。".into();
+            cx.notify();
+            return;
+        }
+        self.choose(&thread.to_string(), w, cx);
+        if self.page == Page::Chat {
+            #[cfg(not(target_os = "macos"))]
+            self.studio.cancel_approvals();
+            self.host.pair_settings = false;
+            self.archived = false;
+            self.refresh(cx);
+        }
+    }
+
     pub(super) fn speaker_review(&self, cx: &Context<Self>) -> Div {
         let Some(r) = self.studio.review.as_ref() else {
             return div();
@@ -873,12 +921,26 @@ impl Workspace {
             }
             return area;
         }
-        if !doc.related.is_empty() {
+        let original = self.local.as_ref().and_then(|db| db.meeting_dialog(job));
+        if original.is_some() || !doc.related.is_empty() {
             area = area.child(
                 h_flex()
                     .flex_wrap()
                     .gap_2()
                     .child(muted("关联档案", cx))
+                    .when_some(original, |row, thread| {
+                        let context = self.studio.meeting_context;
+                        let doc = doc.clone();
+                        row.child(
+                            Button::new("review-dialog")
+                                .small()
+                                .label("打开原对话")
+                                .disabled(self.review_dialog_blocked(cx))
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.open_review_dialog(&doc, thread, context, w, cx)
+                                })),
+                        )
+                    })
                     .children(doc.related.iter().take(20).map(|j| {
                         let id = j.id;
                         Button::new(("review-related", id as usize))

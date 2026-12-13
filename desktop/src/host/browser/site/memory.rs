@@ -34,6 +34,10 @@ fn measured(req: &Request) -> bool {
 // All numbered targets are ephemeral. Never keep snapshot identifiers, typed
 // values or labels. Only the bounded key and tag enums are durable locators.
 fn locator(req: &Request) -> Option<(&'static str, String)> {
+    // A caller-selected image class or ID is not a durable locator.
+    if req.name == "analyze_image" {
+        return Some((req.name, String::new()));
+    }
     if req.scope.is_some() {
         return None;
     }

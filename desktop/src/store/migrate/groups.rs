@@ -93,7 +93,12 @@ pub(super) fn read(scan: &mut Scan<'_>, dir: &Folder<'_>, db: &Connection) -> Re
             return Err(INVALID.into());
         }
         if !available.contains(&binding.project_id)
-            || scan.batch.incarnations.get(&binding.thread_id) != Some(&binding.thread_created_at)
+            || scan
+                .batch
+                .incarnations
+                .get(&binding.thread_id)
+                .map(|d| &d.created_at)
+                != Some(&binding.thread_created_at)
         {
             scan.batch.counts.skipped += 1;
             continue;

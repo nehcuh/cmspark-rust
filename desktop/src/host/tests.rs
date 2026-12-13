@@ -712,3 +712,93 @@ fn chat_pair_button_copies_without_manual_id_and_keeps_permissions_off(cx: &mut 
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn failed_rotation_cancels_restart_and_stops_every_connection(cx: &mut TestAppContext) {
+    let (win, app) = crate::tests::fixture(cx, false);
+    let dir = crate::store::private_test_dir();
+    cx.update_window(win, |_, _, cx| {
+        app.update(cx, |s, cx| {
+            s.local = Some(Store::open(dir.path()).unwrap());
+            let service = super::wire::Server::start(
+                dir.path(),
+                0,
+                "abcdefghijklmnopabcdefghijklmnop",
+                s.tx.clone(),
+            )
+            .unwrap();
+            s.start_host(service, cx).unwrap();
+            s.local
+                .as_ref()
+                .unwrap()
+                .set(
+                    "restore_paired_extension",
+                    "abcdefghijklmnopabcdefghijklmnop:23401",
+                )
+                .unwrap();
+            s.host.resume = true;
+            s.host.tools = true;
+            s.host.peers.insert(777);
+            std::fs::write(dir.path().join("extension-pairing-v1"), b"broken").unwrap();
+            assert!(s.close_host(true).is_err());
+            assert!(
+                !s.host.resume
+                    && !s.host.tools
+                    && s.host.peers.is_empty()
+                    && s.host.server.is_none()
+            );
+            assert_eq!(
+                s.local
+                    .as_ref()
+                    .unwrap()
+                    .get("restore_paired_extension")
+                    .unwrap()
+                    .as_deref(),
+                Some("")
+            );
+            assert_eq!(
+                std::fs::read(dir.path().join("extension-pairing-v1")).unwrap(),
+                b"broken"
+            );
+        })
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn enrollment_receipt_repairs_id_without_rpc_and_rejects_a_stale_receipt(cx: &mut TestAppContext) {
+    let (win, app) = crate::tests::fixture(cx, false);
+    let dir = crate::store::private_test_dir();
+    let id = "abcdefghijklmnopabcdefghijklmnop";
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.local = Some(Store::open(dir.path()).unwrap());
+            s.host.server =
+                Some(super::wire::Server::start(dir.path(), 0, id, s.tx.clone()).unwrap());
+            s.host_event(super::wire::Update::Enrolled("a".repeat(32)), w, cx);
+            assert!(
+                s.local
+                    .as_ref()
+                    .unwrap()
+                    .get("paired_extension")
+                    .unwrap()
+                    .is_none()
+            );
+            s.host_event(super::wire::Update::Enrolled(id.into()), w, cx);
+            assert_eq!(
+                s.local
+                    .as_ref()
+                    .unwrap()
+                    .get("paired_extension")
+                    .unwrap()
+                    .as_deref(),
+                Some(id)
+            );
+            assert_eq!(s.host.extension.read(cx).value().as_str(), id);
+            assert!(s.host.peers.is_empty() && !s.host.resume && !s.host.tools);
+            assert!(s.host.status.contains("再次粘贴"));
+            s.close_host(false).unwrap();
+        });
+    })
+    .unwrap();
+}

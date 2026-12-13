@@ -49,18 +49,21 @@ impl Host {
         }
         Ok(stopped)
     }
-    pub(crate) fn stop_loops(&mut self, db: &Store, peer: Option<u64>) {
+    pub(crate) fn stop_loops(&mut self, db: &Store, peer: Option<u64>) -> usize {
         let ids = self
             .loops
             .iter()
             .filter(|(_, p)| peer.is_none_or(|c| p.peer == c))
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
+        let mut failed = 0;
         for id in ids {
             if let Err(e) = self.stop_progress(db, &id) {
                 self.status = e;
+                failed += 1;
             }
         }
+        failed
     }
 
     pub(super) fn valid_permit(&self, public: &str, peer: u64) -> bool {

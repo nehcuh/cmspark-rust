@@ -283,10 +283,14 @@ pub(super) fn dialogs(scan: &mut Scan<'_>, dir: &Folder<'_>, db: &Connection) ->
             access,
             previous: None,
         };
-        let conflicts = scan.batch.counts.conflicts;
-        dialog::queue(scan, db, key("thread", &thread.id), data, visible)?;
-        if scan.batch.counts.conflicts == conflicts {
-            scan.batch.incarnations.insert(thread.id, thread.created_at);
+        if let Some(revision) = dialog::queue(scan, db, key("thread", &thread.id), data, visible)? {
+            scan.batch.incarnations.insert(
+                thread.id,
+                ownership::Incarnation {
+                    created_at: thread.created_at,
+                    revision,
+                },
+            );
         }
     }
     Ok(())
@@ -299,6 +303,7 @@ struct Meta {
     started_at: String,
     status: String,
     thread_id: Option<String>,
+    thread_created_at: Option<String>,
 }
 #[derive(Deserialize)]
 struct Segment {
@@ -385,11 +390,21 @@ fn meeting(scan: &mut Scan<'_>, dir: &Folder<'_>, id: &str) -> Result<()> {
     {
         return Err("旧版会议仍在处理，请先在原版确认保存并退出后重试".into());
     }
-    let thread = meta
-        .thread_id
-        .filter(|id| valid_id(id, 64))
-        .map(|id| key("thread", &id));
-    let started = date(&meta.started_at)? / 1000;
+    let started_ms = date(&meta.started_at)?;
+    let thread_id = meta.thread_id.filter(|id| valid_id(id, 64));
+    let owner = thread_id
+        .as_ref()
+        .and_then(|id| scan.batch.incarnations.get(id))
+        .filter(|dialog| {
+            date(&dialog.created_at).is_ok_and(|at| at <= started_ms)
+                && meta
+                    .thread_created_at
+                    .as_ref()
+                    .is_none_or(|at| at == &dialog.created_at)
+        })
+        .cloned();
+    let thread = thread_id.map(|id| key("thread", &id));
+    let started = started_ms / 1000;
     let origin = key("meeting", id);
     let mut labels = vec![];
     let latest = transcript(
@@ -471,6 +486,7 @@ fn meeting(scan: &mut Scan<'_>, dir: &Folder<'_>, id: &str) -> Result<()> {
         title: title(meta.title, &mut scan.batch.counts),
         started,
         thread,
+        owner,
         recordings,
         transcript: latest,
         labels,
@@ -490,6 +506,7 @@ fn meeting(scan: &mut Scan<'_>, dir: &Folder<'_>, id: &str) -> Result<()> {
         data.supplement = Some((origin, previous.clone(), data.recordings.len() == 1));
         origin = key("meeting-original", id);
         data.thread = None;
+        data.owner = None;
         data.recordings.clear();
         data.transcript = None;
         data.labels.clear();

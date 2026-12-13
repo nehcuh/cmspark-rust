@@ -202,7 +202,7 @@ fn load_pairing(
 
 type Pairing = (String, u16, Zeroizing<String>);
 
-pub(super) fn remembered(dir: &Path) -> Result<Option<Pairing>, String> {
+pub(in crate::host) fn remembered(dir: &Path) -> Result<Option<Pairing>, String> {
     let Some(buf) = read(dir).map_err(|_| UNSAFE)? else {
         return Ok(None);
     };

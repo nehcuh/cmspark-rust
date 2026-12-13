@@ -320,7 +320,7 @@ fn first_pairing_pins_only_after_proof_and_rechecks_concurrent_origins() {
     use ring::hmac;
     use tungstenite::{Message, client::IntoClientRequest};
     let dir = isolated();
-    let (tx, _rx) = async_channel::bounded(16);
+    let (tx, rx) = async_channel::bounded(16);
     let server = Server::pair(dir.path(), None, tx.clone()).unwrap();
     let port = server.port();
     let connect = |origin: &str| {
@@ -345,24 +345,53 @@ fn first_pairing_pins_only_after_proof_and_rechecks_concurrent_origins() {
         let mac = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
         let frame = json!({"type":"auth.handshake","native_auth":1,"protocol_version":1,"client_nonce":client_nonce,
             "proof":hex::encode(hmac::sign(&mac,body.as_bytes()))});
-        (socket, Message::text(frame.to_string()))
+        let confirmation = body.replace("|extension|", "|confirm|");
+        let reply = json!({"type":"auth.confirm","proof":hex::encode(hmac::sign(&mac,confirmation.as_bytes()))});
+        (
+            socket,
+            Message::text(frame.to_string()),
+            Message::text(reply.to_string()),
+        )
     };
-    let (mut failed, invalid) = stage(OTHER, "not the code");
+    let (mut failed, invalid, _) = stage(OTHER, "not the code");
     failed.send(invalid).unwrap();
     assert!(failed.read().is_err());
     assert!(!file.exists() && server.extension_id().is_none());
-    let (mut first, proof) = stage(ID, server.pairing_key());
-    let (mut second, other) = stage(OTHER, server.pairing_key());
-    assert!(!file.exists());
+    let (mut interrupted, proof, _) = stage(OTHER, server.pairing_key());
+    interrupted.send(proof).unwrap();
+    assert_eq!(fixture::read(&mut interrupted)["type"], "auth.enroll");
+    drop(interrupted);
+    let (mut first, proof, confirm) = stage(ID, server.pairing_key());
+    let (mut second, other, competing) = stage(OTHER, server.pairing_key());
     first.send(proof).unwrap();
+    second.send(other).unwrap();
+    assert_eq!(fixture::read(&mut first)["type"], "auth.enroll");
+    assert_eq!(fixture::read(&mut second)["type"], "auth.enroll");
+    assert!(!file.exists() && server.extension_id().is_none());
+    first.send(confirm).unwrap();
     assert_eq!(fixture::read(&mut first)["type"], "auth.ok");
     assert_eq!(server.extension_id(), Some(ID));
-    second.send(other).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(Event::Host(Update::Enrolled(bound))) = rx.try_recv() {
+            assert_eq!(bound, ID);
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    second.send(competing).unwrap();
     assert!(second.read().is_err());
     assert!(connect(&format!("chrome-extension://{OTHER}")).is_none());
     assert!(key::resume(dir.path(), OTHER, port).is_err());
     assert!(key::resume(dir.path(), ID, port).unwrap().as_str() == server.pairing_key());
     drop(first);
+    // A failed client-side storage write must be recoverable with the
+    // original code, including after a confirmed pin but before a UI event.
+    let (mut retry, proof, _) = stage(ID, server.pairing_key());
+    retry.send(proof).unwrap();
+    assert_eq!(fixture::read(&mut retry)["type"], "auth.ok");
+    drop(retry);
     drop(server);
     let resumed = Server::pair_on(dir.path(), Some(OTHER), tx, [0, port]).unwrap();
     assert_eq!(resumed.extension_id(), Some(ID));
@@ -422,4 +451,22 @@ fn occupied_remembered_port_cannot_silently_change_the_pairing() {
     let service = Server::pair_on(dir.path(), None, tx, [0, port]).unwrap();
     assert_eq!(service.extension_id(), Some(ID));
     assert!(service.pairing_key() == original.as_str());
+}
+
+#[test]
+fn explicit_first_port_without_id_cannot_overwrite_a_binding() {
+    let dir = isolated();
+    let (tx, _rx) = async_channel::bounded(3);
+    let pending = Server::first_on_port(dir.path(), 0, None, tx.clone()).unwrap();
+    assert!(pending.extension_id().is_none());
+    assert!(
+        pending
+            .pairing_key()
+            .ends_with(&format!(".{}", pending.port()))
+    );
+    drop(pending);
+    assert!(Server::first_on_port(dir.path(), 0, Some(ID), tx.clone()).is_err());
+    let saved = key::load(dir.path(), ID, PORT).unwrap();
+    assert!(Server::first_on_port(dir.path(), 0, None, tx).is_err());
+    assert!(key::resume(dir.path(), ID, PORT).unwrap() == saved);
 }

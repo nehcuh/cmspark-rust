@@ -38,12 +38,15 @@ const STRUCTURE_TAGS: &[&str] = &[
     "blockquote",
 ];
 
+mod download;
 mod locator;
 mod picture;
 
 pub(super) fn definitions() -> Vec<Value> {
     [
         ("list_tabs", "逐次征得同意后列出最多 64 个普通网页的 Chrome 标签编号、来源站和标题。必须先调用此工具，禁止猜测编号。"),
+        ("browser_download","仅在用户明确要保存文件时申请。text 须与可见下载链接完全相同，filenameHint 须是已知的简单 .txt 文件名。仅支持已确认 HTTPS 站点根目录的同名直链。先授权匿名获取，核对文件名和字节数后再次确认保存。"),
+        ("downloads_find","确认后仅查看本次标签列表有效期内，通过 browser_download 从该标签保存的最近一份文本文件是否存在。filenameHint 为原始完整文件名。不会搜索下载历史。"),
         ("screenshot","仅在用户明确要求看图时，申请截取刚列出的当前可见 HTTPS 网页。用户还要在确认台核对图片和接收方。只送当前本机模型，随后直接回答，不能继续调用工具。禁止截取登录、凭据或其他敏感资料。"),
         ("analyze_image","仅在用户要求时分析当前可见 HTTPS 页中一张完整、未遮挡的同源图片，selector 限 img、img#标识 或 img.类名。仅截取可见像素，禁止验证码及敏感资料，不下载文件。用户查看图片再次确认后由当前本机模型直接回答。"),
         ("get_visible_page_structure", "确认后仅列出当前顶层视口中按文档顺序可见的主要区块和标题、段落、列表等标签类型，最多 64 项。不含源码、正文、属性、表单值或链接，不能据此执行操作。"),
@@ -73,6 +76,12 @@ pub(super) fn definitions() -> Vec<Value> {
             return json!({"type":"function","function":{"name":name,"description":description,"parameters":schema}});
         }
         match name {
+            "browser_download"|"downloads_find"=>{
+                fields["filenameHint"]=json!({"type":"string","maxLength":68});
+                if name=="browser_download"{
+                    fields["text"]=json!({"type":"string","maxLength":80});
+                }
+            }
             "screenshot"|"analyze_image"=>{
                 fields["prompt"]=json!({"type":"string","maxLength":256});
                 if name=="analyze_image"{
@@ -141,6 +150,8 @@ pub(super) struct Tab {
     navigation_key: Option<String>,
     horizontal_scroll: bool,
     picture: bool,
+    file: bool,
+    saved: Option<download::Saved>,
     pub snapshot: Option<Snapshot>,
     claim: Option<Claim>,
 }
@@ -208,6 +219,8 @@ impl Request {
         }
         let (name, keys) = match tool {
             "list_tabs" => ("list_tabs", 0),
+            "browser_download" => ("browser_download", 3),
+            "downloads_find" => ("downloads_find", 2),
             "screenshot" => (
                 "screenshot",
                 2 + usize::from(params.get("prompt").is_some()),
@@ -310,6 +323,9 @@ impl Request {
         let mut expected_tag = None;
         let mut capture = None;
         match name {
+            "browser_download" | "downloads_find" => {
+                preview.push_str(&download::preview(name,tab,&mut params)?);
+            }
             "screenshot" | "analyze_image" => {
                 if !tab.picture {
                     return Err("请先在前台打开普通 HTTPS 网页，并用新版扩展重新列出标签页。".into());
@@ -563,6 +579,9 @@ impl Request {
                 return review.check(id, data);
             }
             match self.name {
+                "browser_download" | "downloads_find" => {
+                    return download::receipt(self, tab, id, data);
+                }
                 "create_tab" => created_tab(data, &self.params, catalog, invalidated)?,
                 "close_tab" if data.is_null() => json!({"closed":true,"tabId":id}),
                 "get_element_info" => element_info(data, &self.params, self.expected_tag)?,
@@ -708,6 +727,12 @@ fn list(
                         .filter(|s| valid_key(s))
                         .map(str::to_owned),
                     horizontal_scroll: item["horizontal_scroll"] == true,
+                    saved: None,
+                    file: item["direct_text"] == true
+                        && item["active"] == true
+                        && url.scheme() == "https"
+                        && url.query().is_none()
+                        && url.fragment().is_none(),
                     picture: item["picture_review"] == true
                         && item["active"] == true
                         && url.scheme() == "https"
@@ -776,6 +801,8 @@ fn created_tab(
             navigation_key: Some(navigation.into()),
             horizontal_scroll: false,
             picture: false,
+            saved: None,
+            file: false,
             snapshot: None,
             claim: Some(Claim {
                 token: token.into(),

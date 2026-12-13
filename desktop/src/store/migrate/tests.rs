@@ -185,9 +185,9 @@ fn only_confirmed_fields_survive_and_the_local_chat_can_continue() {
     );
     let rows = f.db.list("发布", false).unwrap();
     let id = rows[0].id;
-    let related:i64=f.db.db.query_row("SELECT count(*) FROM archive_assets a
-        JOIN archive_imports m ON a.origin=m.origin JOIN archive_imports t ON t.origin=m.source_thread WHERE t.thread=?",[id],|r|r.get(0)).unwrap();
-    assert_eq!(related, 3);
+    for job in &jobs {
+        assert_eq!(f.db.meeting_dialog(job), Some(id));
+    }
     f.db.select(id).unwrap();
     assert_eq!(f.db.lines[1].body, "先看日历。\n\n周五。");
     assert!(f.db.lines[2].body.contains("已隐藏"));
@@ -1195,3 +1195,4 @@ fn unsafe_or_malformed_archive_settings_never_become_defaults() {
 }
 
 mod dialog;
+mod ownership;

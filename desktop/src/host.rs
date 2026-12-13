@@ -57,6 +57,8 @@ mod resume;
 mod routes;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tool_revocation;
 pub(crate) mod uploads;
 mod vault;
 pub(crate) mod wire;
@@ -652,10 +654,28 @@ impl Workspace {
         let extension = extension.trim();
         let service = if restoring {
             wire::Server::resume(db.directory()?, port, extension, self.tx.clone())?
+        } else if extension.is_empty() {
+            wire::Server::first_on_port(
+                db.directory()?,
+                port,
+                db.get("paired_extension")?.as_deref(),
+                self.tx.clone(),
+            )?
         } else {
             wire::Server::start(db.directory()?, port, extension, self.tx.clone())?
         };
         self.start_host(service, cx)
+    }
+
+    pub fn reopen_host(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let db = self.local.as_ref().ok_or("请使用独立版本")?;
+        let (id, port, _) = wire::key::remembered(db.directory()?)?.ok_or("请先配对")?;
+        if !matches!(port,p if p==wire::PORT || p==wire::PORT+1)
+            || self.host.extension.read(cx).value().as_str() != id
+        {
+            return Err("扩展或端口已变化，请重新配对。".into());
+        }
+        self.open_host(port, true, cx)
     }
 
     pub fn pair_extension(&mut self, cx: &mut Context<Self>) -> Result<()> {
@@ -819,28 +839,46 @@ impl Workspace {
     pub fn close_host(&mut self, rotate: bool) -> Result<()> {
         self.host.env.revoke(None);
         self.stop_extension_turns();
-        let clear = if !rotate && self.host.resume {
+        // Invalidate the startup grant before attempting rotation. In case of
+        // a crash or failed replacement we cannot resume with the old key.
+        let opted_in = self.host.resume;
+        let clear = if opted_in {
             self.set_host_resume(false)
         } else {
             Ok(())
         };
         let rotated = if rotate {
-            self.host.server.as_mut().ok_or("连接已关闭")?.rotate()
+            self.host
+                .server
+                .as_mut()
+                .ok_or_else(|| "连接已关闭".to_owned())
+                .and_then(wire::Server::rotate)
         } else {
             Ok(())
         };
         for p in self.host.peers.clone() {
             self.host_disconnected(p);
         }
-        if let Err(e) = rotated {
-            self.host.close();
-            return Err(format!("更换配对码失败，已停止监听。旧码可能仍有效。{e}"));
-        }
         self.host.remote_epoch = self.host.remote_epoch.wrapping_add(1);
         self.host.remote = None;
         self.host.tools = false;
         self.drop_overlay();
         self.host.digests.revoke();
+        if let Err(e) = rotated {
+            self.host.close();
+            if clear.is_err() {
+                return Err(format!(
+                    "换码和取消自动连接均失败，已停止监听。旧码可能仍有效，重启前请先取消自动连接。{e}"
+                ));
+            }
+            return Err(format!(
+                "更换配对码失败，已停止监听并关闭自动连接。旧码可能仍有效。{e}"
+            ));
+        }
+        if rotate && opted_in && clear.is_ok() && self.set_host_resume(true).is_err() {
+            self.host.status = "旧码已撤销。请复制新码并重新启用自动连接。".into();
+            return Ok(());
+        }
         if rotate {
             self.host.status = "旧配对码和已连接的扩展均已撤销。请重新复制配对码。".into();
         } else {
@@ -850,11 +888,50 @@ impl Workspace {
         }
         Ok(())
     }
+    fn sync_pairing_id(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        let id = self
+            .host
+            .server
+            .as_ref()
+            .and_then(wire::Server::extension_id)
+            .ok_or("请重新配对")?;
+        let db = self.local.as_ref().ok_or("请使用独立版")?;
+        if self.host.extension.read(cx).value().as_str() != id {
+            self.host
+                .extension
+                .update(cx, |i, cx| i.set_value(id.to_owned(), w, cx));
+        }
+        if db.get("paired_extension")?.as_deref() != Some(id) {
+            db.set("paired_extension", id)?;
+        }
+        Ok(())
+    }
+
     pub fn host_event(&mut self, update: wire::Update, w: &mut Window, cx: &mut Context<Self>) {
         if self.studio.quitting {
             return;
         }
         match update {
+            wire::Update::Enrolled(id)
+                if self.host.peers.is_empty()
+                    && self
+                        .host
+                        .server
+                        .as_ref()
+                        .and_then(wire::Server::extension_id)
+                        == Some(id.as_str()) =>
+            {
+                self.host.status = if self.sync_pairing_id(w, cx).is_ok() {
+                    "扩展身份已验证。若侧栏未连上，请再次粘贴原配对码。"
+                } else {
+                    "扩展身份已验证，但未能保存连接设置。请检查本机存储。"
+                }
+                .into();
+                if self.notice.starts_with("配对码已复制") {
+                    self.notice = self.host.status.clone();
+                }
+                cx.notify();
+            }
             wire::Update::Connect {
                 peer,
                 surface,
@@ -876,23 +953,8 @@ impl Workspace {
                     json!({"type":"computer.state","coordinateEnabled":false}),
                 );
                 self.host.status = "Chrome 扩展已连接。".into();
-                if let Some(id) = self
-                    .host
-                    .server
-                    .as_ref()
-                    .and_then(wire::Server::extension_id)
-                    && let Some(db) = &self.local
-                {
-                    if self.host.extension.read(cx).value().as_str() != id {
-                        self.host
-                            .extension
-                            .update(cx, |i, cx| i.set_value(id.to_owned(), w, cx));
-                    }
-                    if db.get("paired_extension").ok().flatten().as_deref() != Some(id)
-                        && db.set("paired_extension", id).is_err()
-                    {
-                        self.host.status = "已连接。暂时无法保存自动连接设置。".into();
-                    }
+                if self.sync_pairing_id(w, cx).is_err() {
+                    self.host.status = "已连接。暂时无法保存自动连接设置。".into();
                 }
                 if self.notice.starts_with("配对码已复制") {
                     self.notice = self.host.status.clone();
@@ -933,28 +995,60 @@ impl Workspace {
 }
 
 impl Workspace {
+    pub(crate) fn local_host_tools(&self) -> bool {
+        self.connection_state.provider == inference::Provider::Local
+            && self.connection_state.remote.is_none()
+    }
+
     pub fn toggle_host_tools(&mut self) {
-        self.host.tools = !self.host.tools;
         if !self.host.tools {
-            #[cfg(target_os = "macos")]
-            self.revoke_launch_grant();
-            if let Some(db) = &self.local {
-                self.host.stop_loops(db, None);
+            if !self.local_host_tools()
+                || !self
+                    .host
+                    .server
+                    .as_ref()
+                    .is_some_and(|s| s.extension_id().is_some())
+            {
+                self.host.status = "请先配对扩展并切换到本机模型。".into();
+                return;
             }
-            // Tool revocation owns only turns that received tool definitions and
-            // workers launched by those turns. Independent user actions survive.
-            let linked = self
-                .host
-                .live
-                .iter()
-                .filter(|(_, run)| run.tools_offered || run.worker.is_some())
-                .map(|(&ticket, run)| (ticket, run.turn.row))
-                .collect::<Vec<_>>();
-            for (ticket, row) in linked {
-                if let Err(error) = self.abort_host(ticket, row, None) {
-                    self.notice = error;
-                }
+            self.host.tools = true;
+            self.host.status = "已允许本机模型逐次申请工具。".into();
+            return;
+        }
+
+        // No authorization may survive an error while saving the interruption.
+        // Closing a tool turn is narrower than a user stopping a whole board.
+        self.host.tools = false;
+        #[cfg(target_os = "macos")]
+        self.revoke_launch_grant();
+        let mut failed = if let Some(db) = self.local.as_ref() {
+            self.host.stop_loops(db, None)
+        } else {
+            std::mem::take(&mut self.host.loops).len()
+        };
+        let linked = self
+            .host
+            .live
+            .iter()
+            .filter(|(_, run)| run.tools_offered)
+            .map(|(&ticket, run)| (ticket, run.turn.row))
+            .collect::<Vec<_>>();
+        for (ticket, row) in linked {
+            if self.abort_host_turn(ticket, row, None, false).is_err() {
+                // A stale ticket may no longer have a matching database row.
+                // Retire its grants without cancelling another writer's ticket.
+                self.cache.pending.remove(&ticket);
+                self.host.retire(ticket);
+                failed += 1;
             }
+        }
+        if failed > 0 {
+            self.host.status =
+                format!("工具权限已关闭。{failed} 项停止状态未能保存或核实，请重新打开会话检查。");
+            self.notice = self.host.status.clone();
+        } else {
+            self.host.status = "浏览器工具已关闭，已停止使用工具的任务。".into();
         }
     }
     fn stop_extension_turns(&mut self) {
@@ -1069,6 +1163,10 @@ impl Workspace {
         })
     }
     pub fn reset_host_remote(&mut self) {
+        // Changing to a remote provider also retires the local tool grant.
+        if !self.local_host_tools() {
+            self.host.tools = false;
+        }
         self.host.digests.revoke();
         self.host.remote_epoch = self.host.remote_epoch.wrapping_add(1);
         self.host.remote = None;

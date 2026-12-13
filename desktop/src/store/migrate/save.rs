@@ -128,6 +128,7 @@ struct Prepared {
     key: String,
     revision: String,
     thread: Option<String>,
+    owner: Option<ownership::Incarnation>,
     started: i64,
     title: String,
     assets: Vec<Asset>,
@@ -159,6 +160,7 @@ impl Prepared {
             key: item.key,
             revision: item.revision,
             thread: None,
+            owner: None,
             started: data.started,
             title: data.title,
             assets: vec![asset],
@@ -236,6 +238,7 @@ impl Prepared {
             key: item.key,
             revision: item.revision,
             thread: data.thread,
+            owner: data.owner,
             started: data.started,
             title: data.title,
             assets,
@@ -250,6 +253,9 @@ impl Prepared {
             params![self.key, self.revision, self.thread],
         )
         .map_err(|_| WRITE)?;
+        if let Some(owner) = &self.owner {
+            owner.bind(tx, &self.key)?;
+        }
         let (family, mut recording) = if let Some((origin, revision, _)) = &self.supplement {
             // Recheck the prior receipt under the write transaction. Do
             // not overwrite a previous job, its labels, or its parent.
@@ -383,6 +389,12 @@ pub(super) fn commit(
               origin TEXT NOT NULL REFERENCES archive_imports(origin),
               job INTEGER PRIMARY KEY REFERENCES native_jobs(id) ON DELETE CASCADE,
               receipt TEXT REFERENCES archive_imports(origin)
+            );
+            CREATE TABLE IF NOT EXISTS archive_meeting_dialogs (
+              origin TEXT PRIMARY KEY REFERENCES archive_imports(origin) ON DELETE CASCADE,
+              meeting_revision TEXT NOT NULL,
+              public_id TEXT NOT NULL REFERENCES host_threads(public_id) ON DELETE CASCADE,
+              created INTEGER NOT NULL, dialog_revision TEXT NOT NULL
             );",
             )
             .map_err(|_| WRITE)?;

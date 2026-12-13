@@ -64,6 +64,8 @@ pub struct Line {
     pub state: String,
 }
 
+const UNSAVED_STOP: &str = "已中止，停止状态未能保存";
+
 pub struct Request {
     pub ticket: u64,
     pub cancel: Arc<AtomicBool>,
@@ -373,10 +375,18 @@ impl Store {
         {
             return Err("找不到这段对话".into());
         }
+        let mut inactive = lines.len();
         if let Some(run) = self.runs.iter().find(|r| r.thread == id)
             && let Some(last) = lines.last_mut()
         {
             last.body.clone_from(&run.body);
+            inactive -= 1;
+        }
+        for line in lines[..inactive]
+            .iter_mut()
+            .filter(|line| line.state == "live")
+        {
+            line.state = UNSAVED_STOP.into();
         }
         Ok(lines)
     }
@@ -783,6 +793,24 @@ impl Store {
     pub(crate) fn signal_stop(&self, thread: i64) {
         if let Some(run) = self.runs.iter().find(|r| r.thread == thread) {
             run.cancel.store(true, Ordering::Release);
+        }
+    }
+    // A failed SQLite update must not let a late Done event save success
+    // after the host revoked a tool. Startup repairs remaining live markers.
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn discard_cancelled_ticket(&mut self, ticket: u64) {
+        let Some(at) = self
+            .runs
+            .iter()
+            .position(|run| run.ticket == ticket && run.cancel.load(Ordering::Acquire))
+        else {
+            return;
+        };
+        let run = self.runs.remove(at);
+        if self.selected == run.thread
+            && let Some(last) = self.lines.last_mut().filter(|l| l.state == "live")
+        {
+            last.state = UNSAVED_STOP.into();
         }
     }
     pub fn stop_thread(&mut self, thread: i64) -> Result<bool> {

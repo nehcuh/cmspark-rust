@@ -33,6 +33,7 @@ const POLL: Duration = Duration::from_millis(25);
 static NEXT_PEER: AtomicU64 = AtomicU64::new(1);
 
 pub enum Update {
+    Enrolled(String),
     Connect {
         peer: u64,
         surface: &'static str,
@@ -146,6 +147,18 @@ impl Server {
         Self::pair_on(dir, previous, tx, ports)
     }
 
+    pub(super) fn first_on_port(
+        dir: &Path,
+        port: u16,
+        previous: Option<&str>,
+        tx: Sender<Event>,
+    ) -> Result<Self, String> {
+        if previous.is_some_and(|id| !id.is_empty()) || key::remembered(dir)?.is_some() {
+            return Err("已绑定扩展。要更换端口请填写扩展 ID，或点击「配对」沿用原绑定。".into());
+        }
+        Self::open(dir, port, Access::First(Duration::from_secs(300)), tx, None)
+    }
+
     fn pair_on(
         dir: &Path,
         previous: Option<&str>,
@@ -187,20 +200,22 @@ impl Server {
         }
         // Bind first. A port conflict with the existing companion must never
         // invalidate the user's previously paired native extension.
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-            .or_else(|err| match fallback {
-                Some(backup) if err.kind() == std::io::ErrorKind::AddrInUse => {
-                    TcpListener::bind((Ipv4Addr::LOCALHOST, backup))
-                }
-                _ => Err(err),
-            })
-            .map_err(|_| {
-                if let Some(backup) = fallback {
-                    format!("本机端口 {port} 和 {backup} 不可用，请退出旧版后重试。")
-                } else {
-                    format!("本机端口 {port} 已占用。请关闭占用程序，或在「浏览器扩展」的高级设置中更换端口和配对码。")
-                }
-            })?;
+        let bind = |port| TcpListener::bind((Ipv4Addr::LOCALHOST, port));
+        let listener = match (bind(port), fallback) {
+            (Ok(l), _) => l,
+            (Err(e), Some(backup)) if e.kind() == std::io::ErrorKind::AddrInUse => bind(backup)
+                .map_err(|_| format!("本机端口 {port} 和 {backup} 不可用，请退出旧版后重试。"))?,
+            (Err(e), _) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                return Err(format!(
+                    "本机端口 {port} 已占用。请关闭占用程序，或在「浏览器扩展」的高级设置中更换端口和配对码。"
+                ));
+            }
+            (Err(_), _) => {
+                return Err(format!(
+                    "无法在本机端口 {port} 开启连接，请检查本机网络权限。"
+                ));
+            }
+        };
         #[cfg(target_os = "macos")]
         crate::host::listener::isolate(&listener).map_err(|_| "无法独占扩展连接。")?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -435,7 +450,13 @@ impl Rate {
 fn listen(listener: TcpListener, shared: Arc<Shared>) {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     let mut rate = Rate::per_second(32);
+    let mut announced = shared.enrollment.is_none();
     while !shared.closed() {
+        // Reconcile the durable pin even if the panel closes before its
+        // first RPC or the UI queue was full when the proof was accepted.
+        if !announced && let Some(id) = shared.extension.get() {
+            announced = shared.emit(Update::Enrolled(id.clone()));
+        }
         workers.retain(|w| !w.is_finished());
         match listener.accept() {
             Ok((raw, addr))

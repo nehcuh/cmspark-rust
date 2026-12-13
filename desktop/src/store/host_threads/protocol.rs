@@ -164,7 +164,10 @@ impl Store {
             if let Some(s) = r.get::<_, Option<String>>(5).map_err(db_error)? {
                 msg["client_message_id"] = json!(s);
             }
-            if !state.is_empty() && state != "live" {
+            if state == "live" && run.is_none_or(|r| r.row != line) {
+                msg["interrupted"] = json!(true);
+                msg["error"] = json!(crate::store::UNSAVED_STOP);
+            } else if !state.is_empty() && state != "live" {
                 msg["interrupted"] = json!(true);
                 msg["error"] = json!(state);
             }

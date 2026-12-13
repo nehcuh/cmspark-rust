@@ -46,7 +46,7 @@ const model = createServer(async(req,res)=>{
       const ask=JSON.parse(Array.isArray(input.content)?input.content[0].text:input.content)
       assert.equal(ask.target,"简体中文")
       const done=()=>{
-        send(JSON.stringify({version:1,detected:"English",blocks:[{type:"paragraph",text:[{s:"Hello",lang:"English",t:"你好"}]}]}),"stop")
+        send(JSON.stringify({version:1,detected:"English",blocks:[{type:"paragraph",text:[{s:ask.text==="mini-hold"?"mini-hold":"Hello",lang:"English",t:"你好"}]}]}),"stop")
         res.end("data: [DONE]\n\n")
       }
       if(ask.text==="mini-hold")pending.set(ask.text,done)
@@ -113,7 +113,7 @@ const model = createServer(async(req,res)=>{
       return res.end(JSON.stringify({choices:[{index:0,message:{role:"assistant",content:"核对完成"},finish_reason:"stop"}],usage}))
     }
     const denied=receipt?.error_code==="user_denied" || receipt?.data?.status==="completed" && !r.tools
-    const index = r.messages[0].content?.match?.(/^你是独立的文字分析助手。.*任务：index-check-(search_knowledge|search_threads)-(allow|deny|revoke|revoked-denial)$/s)
+    const index = r.messages[0].content?.match?.(/^你是独立的文字分析助手。.*任务：index-check-(search_knowledge|search_threads)-(allow|deny|revoke|revoked-denial|global-off)$/s)
     if(denied)assert(!r.tools)
     else if(index)assert.deepEqual(r.tools.map(t=>t.function.name),[index[1]])
     else assert(r.tools.some(t=>t.function.name==="list_tabs"))
@@ -363,6 +363,11 @@ try{
   }
   await command("overlay-turn")
   await a.next("chat.token","first",()=>pending.has("hold-overlay"))
+  assert.equal((await command("toggle")).tools,true)
+  const overlayAfterTools=await command("toggle")
+  assert(overlayAfterTools.overlay && overlayAfterTools.busy && !overlayAfterTools.tools)
+  assert.equal((await a.rpc("thread.select",{thread_id:"first"},"thread.messages")).run_status,"llm")
+  console.log("PASS closing browser tools preserves the overlay lease and its independent text turn")
   assert.equal((await b.rpc("chat.abort",{thread_id:"first"},"chat.error")).data.error_code,"OVERLAY_STANDBY")
   await b.rpc("composer.lease.release_overlay",{},"composer.lease.released")
   await a.next("composer.lease","first",m=>m.holder==="panel")
@@ -677,7 +682,7 @@ try{
     console.log("PASS real graph wire, manual local catalog organization, metadata-only projection, locked group snapshot and no implicit model call")
   }
   const {exerciseFleet}=await import("./host-fleet.mjs")
-  await exerciseFleet({a,b,calls,pending,delegation})
+  await exerciseFleet({a,b,calls,pending,delegation,command})
   const {exercisePacks}=await import("./host-packs.mjs")
   await exercisePacks({a,b,calls,pending})
   const channel=req("tsx/cjs/api").require(join(repo,"chrome-extension/src/sidepanel/components/history-export-channel.ts"),here)

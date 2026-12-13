@@ -6,7 +6,7 @@ import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { createHash, createPrivateKey, X509Certificate } from "node:crypto"
 import { once } from "node:events"
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs"
+import { mkdirSync, writeFileSync, readdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs"
 import { createServer } from "node:http"
 import { createServer as createSecureServer } from "node:https"
 import { tmpdir } from "node:os"
@@ -75,11 +75,13 @@ const fixture = '<!doctype html><meta charset=utf-8><title>Isolated fixture</tit
 
 let origin, other, tabId, round = 0
 const sessionViews=[]
+const fileBody="Synthetic document fixture"
+const fileRequests=[]
 let flow = "deny"
 const issued = []
 // Keep an explicit decision for every legacy BrowserBridge operation. Newly
 // added names must be reviewed before the integration fixture accepts them.
-const allowed = ["list_tabs","screenshot","analyze_image","create_tab","close_tab","get_page_text","get_visible_page_structure","get_interactive_snapshot",
+const allowed = ["list_tabs","browser_download","downloads_find","screenshot","analyze_image","create_tab","close_tab","get_page_text","get_visible_page_structure","get_interactive_snapshot",
   "get_element_info","click","type","scroll","scroll_to","press_key","wait_for","hover","dblclick","select_option","navigate","fill_form","drag_and_drop"]
 const desktopTools = ["code_review_create","code_review_read","code_review_assess","code_review_render",
   "draft_create","draft_update","draft_read","draft_render","search_threads","thread_recall","use_skill","search_knowledge","browser_sources",
@@ -87,7 +89,7 @@ const desktopTools = ["code_review_create","code_review_read","code_review_asses
 const excluded = [
   // These can include hidden content, other sites, files or unrelated downloads.
   "analyze_image_fetch","get_page_html","upload_file",
-  "browser_download","download","downloads_find","downloads.find",
+  "download","downloads.find",
   // No arbitrary scripts or credential APIs.
   "evaluate","get_cookies","set_cookie","delete_cookie","list_all_cookies",
 ]
@@ -102,6 +104,12 @@ function decide(request) {
     assert.equal("tools" in request, false)
     assert.equal(request.messages.at(-1).role, "tool")
     assert.deepEqual(JSON.parse(request.messages.at(-1).content), { success: false, error_code: "user_denied" })
+    round++
+    return []
+  }
+  if(flow==="file-denied" && round===2){
+    assert.equal("tools" in request,false)
+    assert.deepEqual(JSON.parse(request.messages.at(-1).content),{success:false,error_code:"user_denied"})
     round++
     return []
   }
@@ -133,6 +141,27 @@ function decide(request) {
     const args = name === "list_tabs" || name === "create_tab" ? extra : { tabId, ...extra }
     issued.push(name)
     return { id: "call-" + issued.length, type: "function", function: { name, arguments: JSON.stringify(args) } }
+  }
+  if(flow.startsWith("file-")){
+    const filenameHint=flow==="file-redirect"?"redirect.txt":"report.txt"
+    const bytes=Buffer.byteLength(fileBody)
+    const filename=flow==="file-repeat"?"report (1).txt":filenameHint
+    if (JSON.stringify(request.messages).includes(fileBody))throw Error("File disclosure")
+    switch(round++){
+      case 0:return [tool("list_tabs")]
+      case 1:{
+        tabId=data[0].id
+        const call=tool("browser_download",{text:flow==="file-redirect"?"Redirect":"Report",filenameHint})
+        if(flow!=="file-redirect") issued.push("browser_download")
+        return [call]
+      }
+      case 2:
+        assert.deepEqual(data,{filename,bytes,state:"completed",transport:"downloads",source:"download"})
+        return [tool("downloads_find",{filenameHint})]
+      case 3:
+        assert.deepEqual(data,{matches:[{filename,bytes,source:"cache"}],count:1,search_mode:"current_tab"})
+        return []
+    }
   }
   if(flow.startsWith("picture-")){
     if(round++ === 0) return [tool("list_tabs")]
@@ -341,11 +370,15 @@ async function confirm(name, action = "allow", stage) {
     cockpit = await attach("tabs/cockpit.html")
   }
   const { read, call } = cockpit
+  if(stage==="save") await wait("download review",()=>read('document.querySelector("section pre")?.innerText.includes("第 2 步")'))
   if(stage===2) await wait("second review",()=>read('document.querySelector("section pre")?.innerText.includes("第 2 步")'))
   const code = await wait("review " + name, () => read('(()=>{const s=document.querySelector("input[maxlength=\\"6\\"]")?.closest("section");return s?.innerText.includes("确认抬升 · ' + name + '") && s.innerText.match(/不可粘贴）：([A-F0-9]{6})/)?.[1]})()'))
   const preview = await read('document.querySelector("input[maxlength=\\"6\\"]").closest("section").querySelector("pre").innerText')
   if (name === "code_review_create") assert(preview.includes("https://fixture.invalid/example/demo") && preview.includes("不会读取仓库"))
   else if (name !== "list_tabs") assert(preview.includes(flow==="guest"?other:origin) && preview.includes("#" + tabId))
+  if(stage==="save"){
+    assert(preview.includes("纯文本") && preview.includes(origin+"/report.txt") && preview.includes(Buffer.byteLength(fileBody)+" 字节"))
+  }
   if(stage===1) assert(preview.includes("第 1 步") && preview.includes("不会把图片交给模型"))
   if(stage===2){
     assert(preview.includes("第 2 步") && preview.includes("http://127.0.0.1:"))
@@ -395,12 +428,23 @@ async function confirm(name, action = "allow", stage) {
 let panel
 try {
   const servePage = (req, res) => {
+    if(req.url==="/report.txt" || req.url==="/redirect.txt"){
+      fileRequests.push(req.url)
+      if(req.headers.cookie || req.headers.authorization || req.headers.referer)failure=Error("Non-anonymous file request")
+      if(req.url==="/redirect.txt"){
+        res.writeHead(302,{"Location":other+"/report.txt"})
+        return res.end()
+      }
+      res.writeHead(200,{"Content-Type":"text/plain; charset=utf-8","Content-Length":Buffer.byteLength(fileBody)})
+      return res.end(fileBody)
+    }
     if(req.url==="/chart.svg"){
       res.writeHead(200,{"Content-Type":"image/svg+xml"})
       return res.end('<svg xmlns="http://www.w3.org/2000/svg" width="140" height="80"><rect width="120" height="40" fill="teal"/></svg>')
     }
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" })
     if (req.url === "/") return res.end(fixture)
+    if(req.url==="/files")return res.end('<!doctype html><title>Text links</title><a href="/report.txt" download>Report</a><br><a href="/redirect.txt" download>Redirect</a>')
     if(req.url==="/picture") return res.end('<!doctype html><title>Review</title><h1>Fixture pictures</h1><img style="position:absolute;left:12px;top:105px" class="chart" src="/chart.svg">')
     if (req.url === "/session") {
       sessionViews.push(req.headers.host)
@@ -463,6 +507,13 @@ try {
   other = "https://localhost:" + site
   const ws = Number(key.split(".").at(-1))
   assert(Number.isSafeInteger(ws) && ws > 0)
+  const out=join(profile,"Downloads")
+  mkdirSync(out,{recursive:true})
+  mkdirSync(join(profile,"Default"),{recursive:true})
+  writeFileSync(join(profile,"Default","Preferences"),JSON.stringify({
+    download:{default_directory:out,directory_upgrade:true,prompt_for_download:false},
+    savefile:{default_directory:out},
+  }),{flag:"wx",mode:0o600})
   chrome = spawn(browser, [
     "--headless=new", "--ignore-certificate-errors-spki-list=" + pin, "--user-data-dir=" + profile, "--remote-debugging-pipe", "--load-extension=" + extension,
     "--disable-background-networking", "--disable-component-update", "--no-default-browser-check", "--no-first-run",
@@ -515,6 +566,37 @@ try {
   flow = reviewThread
   await exerciseReview({panel,send,attach,start,received,confirm,wait,records,rust})
   await send("Target.activateTarget", { targetId: page.targetId })
+  tabId=await panel.read("chrome.tabs.query({active:true,lastFocusedWindow:true}).then(t=>t[0].id)")
+  const visit=async path=>{
+    const url=JSON.stringify(origin+path)
+    await panel.read("chrome.tabs.update("+tabId+",{url:"+url+"})")
+    await wait("download fixture",()=>panel.read("chrome.tabs.get("+tabId+").then(t=>t.url==="+url+"&&t.status==='complete')"))
+  }
+  await visit("/files")
+  for(const kind of ["file-redirect","file-denied","file-approved","file-repeat"]){
+    flow=kind
+    const save=kind==="file-approved"||kind==="file-repeat"
+    await start()
+    await confirm("list_tabs")
+    await confirm("browser_download")
+    if(flow==="file-redirect"){
+      await received("chat.error")
+      assert.equal(round,2)
+    } else {
+      await confirm("browser_download",save?"allow":"deny","save")
+      if(save){
+        await confirm("downloads_find")
+        assert.equal(readFileSync(join(out,"report.txt"),"utf8"),fileBody)
+        if(flow==="file-repeat")assert.equal(readFileSync(join(out,"report (1).txt"),"utf8"),fileBody)
+      }
+      await received("chat.done")
+    }
+    if(!save)assert.deepEqual(readdirSync(out),[])
+    await sleep(850)
+  }
+  assert.deepEqual(fileRequests,["/redirect.txt","/report.txt","/report.txt","/report.txt"])
+  console.log("PASS anonymous direct text to isolated Downloads, redirect and denial refused, lookup by task receipt only")
+  await visit("/")
   flow = "deny"
   await start()
   await confirm("list_tabs")
@@ -632,7 +714,16 @@ try {
     assert.equal(await panel.read("window.pictureLeaks"),0)
     assert.equal(issued.length,0)
   }
-  console.log("PASS sensitive controls blocked, private previews, denial and only reviewed viewport/chart pixels to local final answer")
+  flow="picture-reload"
+  await sleep(850)
+  await start()
+  await confirm("list_tabs")
+  await confirm("screenshot","allow",1)
+  await confirm("screenshot","reload",2)
+  await received("chat.error")
+  assert.equal(round,2)
+  assert.equal(await panel.read("window.pictureLeaks"),0)
+  console.log("PASS controls rejected, private previews, denial, reload, only reviewed viewport/chart pixels to local final answer")
 
   const readyPage = async (base,count) => wait("session view "+count, async () => {
     const page = await panel.read("chrome.tabs.get("+tabId+").then(t=>[t.url,t.status])")

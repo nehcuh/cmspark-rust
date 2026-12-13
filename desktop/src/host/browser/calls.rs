@@ -355,17 +355,33 @@ impl Calls {
                             }
                             self.revoke(id, None, None);
                         }
-                        if let Some(review) = &mut req.capture
-                            && review.proof.is_none()
+                        if (req
+                            .capture
+                            .as_ref()
+                            .is_some_and(|review| review.proof.is_none())
+                            || (req.name == "browser_download"
+                                && req.params.get("native_download").is_none()))
                             && let Ok(data) = result
                         {
                             // No picture in a WS confirmation or broadcast. The
                             // Cockpit reads its own preview privately from Chrome.
                             let catalog = &self.catalogs[&p.thread];
-                            let tab = data["tabId"].as_u64().expect("validated picture tab");
+                            let tab = data["tabId"].as_u64().expect("validated tab");
                             let origin = &catalog.tabs[&tab].origin;
-                            req.params = json!({"tabId":tab,"native_preview":data["ticket"]});
-                            req.preview = review.review(data, tab, origin);
+                            if let Some(review) = &mut req.capture {
+                                req.params = json!({"tabId":tab,"native_preview":data["ticket"]});
+                                req.preview = review.review(data, tab, origin);
+                            } else {
+                                let url = format!(
+                                    "{origin}/{}",
+                                    data["filename"].as_str().expect("validated filename")
+                                );
+                                req.preview = format!(
+                                    "第 2 步 · Chrome 标签页 #{tab}\n将 {url} 保存到 Chrome 下载目录。\n纯文本 · {} 字节 · 重名时自动改名。只将文件名和大小交给本机模型。",
+                                    data["bytes"]
+                                );
+                                req.params = json!({"tabId":tab,"native_download":data["ticket"],"filenameHint":data["filename"],"bytes":data["bytes"]});
+                            }
                             req.deadline = catalog.deadline.min(now + Duration::from_secs(45));
                             let timeout = req.deadline.saturating_duration_since(now).as_millis();
                             if timeout == 0 {

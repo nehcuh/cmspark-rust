@@ -183,7 +183,7 @@ pub(super) fn queue(
     key: String,
     mut data: Dialog,
     visible: usize,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let prior = hash(&serde_json::to_vec(&data).map_err(|_| INVALID)?);
     let stamps: Vec<_> = data.turns.iter().map(|turn| &turn.stamp).collect();
     let revision = format!(
@@ -194,7 +194,7 @@ pub(super) fn queue(
     if let Some(previous) = scan.known.get(&key) {
         if previous == &revision {
             counts.duplicates += 1;
-            return Ok(());
+            return Ok(Some(revision));
         }
         if previous.strip_prefix("pending:") != Some(prior.as_str())
             || save::read(db, scan.stop, || {
@@ -203,7 +203,7 @@ pub(super) fn queue(
             .is_none()
         {
             counts.conflicts += 1;
-            return Ok(());
+            return Ok(None);
         }
         data.previous = Some(previous.clone());
         counts.repaired_threads += 1;
@@ -215,10 +215,10 @@ pub(super) fn queue(
     counts.missing_files += data.turns.iter().filter(|t| t.stamp.missing).count();
     scan.batch.dialogs.push(Item {
         key,
-        revision,
+        revision: revision.clone(),
         data,
     });
-    Ok(())
+    Ok(Some(revision))
 }
 
 pub(super) fn save(tx: &Transaction<'_>, item: Item<Dialog>, stop: &AtomicBool) -> Result<()> {

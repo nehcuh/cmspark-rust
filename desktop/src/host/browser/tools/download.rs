@@ -1,0 +1,145 @@
+//! User-confirmed direct text downloads. Model-supplied paths, URLs, history
+//! queries and host-wide filename lookups cannot be represented here.
+use super::{BAD_RECEIPT, INVALID, Request, STALE, Tab, Uuid, Value, json, safe_text};
+
+pub(super) struct Saved {
+    ticket: String,
+    filename: String,
+    basename: String,
+    bytes: u64,
+}
+
+fn allowed(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".txt") else {
+        return false;
+    };
+    (1..=64).contains(&stem.len())
+        && stem.as_bytes()[0].is_ascii_alphanumeric()
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && !matches!(
+            stem.to_ascii_lowercase().as_str(),
+            "con" | "prn" | "aux" | "nul"
+        )
+        && !(stem.len() == 4
+            && matches!(&stem[0..3].to_ascii_lowercase()[..], "com" | "lpt")
+            && stem.as_bytes()[3].is_ascii_digit())
+}
+
+fn matches_filename(requested: &str, actual: &str) -> bool {
+    if requested == actual {
+        return true;
+    }
+    requested
+        .strip_suffix(".txt")
+        .and_then(|stem| actual.strip_prefix(stem))
+        .and_then(|suffix| suffix.strip_prefix(" ("))
+        .and_then(|suffix| suffix.strip_suffix(").txt"))
+        .is_some_and(|n| {
+            (1..=6).contains(&n.len())
+                && !n.starts_with('0')
+                && n.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+pub(super) fn preview(name: &str, tab: &Tab, params: &mut Value) -> Result<String, String> {
+    if !tab.file {
+        return Err("请先列出当前可见的普通 HTTPS 标签页。".into());
+    }
+    let filename = params["filenameHint"].as_str().ok_or(INVALID)?;
+    let origin = &tab.origin;
+    if name == "downloads_find" {
+        let saved = tab
+            .saved
+            .as_ref()
+            .filter(|f| f.filename == filename || f.basename == filename)
+            .ok_or("本次浏览未保存此文件，不会读取其他下载。")?;
+        let prompt = format!(
+            "只核对本次浏览保存的 {} 是否仍在 Chrome 的下载列表中。只向本机模型返回文件名和大小。",
+            saved.basename
+        );
+        params["filenameHint"] = json!(saved.filename);
+        params["saved_download"] = json!(saved.ticket);
+        return Ok(prompt);
+    }
+    if !allowed(filename) {
+        return Err("请提供普通 .txt 文件名，限英文、数字、下划线和短横线。".into());
+    }
+    let text = params["text"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.trim() == *s && s.chars().count() <= 80 && safe_text(s))
+        .ok_or(INVALID)?;
+    Ok(format!(
+        "第 1 步 · 检查当前页唯一可见的下载链接 {}，匿名请求 {origin}/{filename}。\n限 256 KiB 的纯文本，不发送登录凭据，不跟随重定向。此步不会保存文件。",
+        json!(text)
+    ))
+}
+
+pub(super) fn receipt(
+    req: &Request,
+    tab: &mut Tab,
+    id: u64,
+    data: &Value,
+) -> Result<Value, String> {
+    if !tab.file || tab.navigation_key != req.navigation_key || data["tabId"] != id {
+        return Err(STALE.into());
+    }
+    let count = data.as_object().ok_or(BAD_RECEIPT)?.len();
+    let ticket = data["ticket"]
+        .as_str()
+        .filter(|s| {
+            Uuid::parse_str(s).is_ok_and(|id| id.get_version_num() == 4 && id.to_string() == *s)
+        })
+        .ok_or(BAD_RECEIPT)?;
+    let filename = req.params["filenameHint"].as_str().ok_or(BAD_RECEIPT)?;
+    if req.name == "downloads_find" {
+        let saved = tab
+            .saved
+            .as_ref()
+            .filter(|f| f.ticket == ticket && f.filename == filename)
+            .ok_or(BAD_RECEIPT)?;
+        if count != 3 || req.params["saved_download"] != ticket {
+            return Err(BAD_RECEIPT.into());
+        }
+        let matches = if data["exists"].as_bool().ok_or(BAD_RECEIPT)? {
+            vec![json!({"filename":saved.basename,"bytes":saved.bytes,"source":"cache"})]
+        } else {
+            tab.saved = None;
+            vec![]
+        };
+        return Ok(
+            json!({"success":true,"data":{"matches":matches,"count":matches.len(),"search_mode":"current_tab"}}),
+        );
+    }
+    let bytes = data["bytes"]
+        .as_u64()
+        .filter(|n| (1..=262_144).contains(n))
+        .ok_or(BAD_RECEIPT)?;
+    if let Some(token) = req.params.get("native_download") {
+        let basename = data["filename"]
+            .as_str()
+            .filter(|s| matches_filename(filename, s))
+            .ok_or(BAD_RECEIPT)?;
+        if count != 5
+            || token != ticket
+            || data["state"] != "completed"
+            || req.params["bytes"] != bytes
+        {
+            return Err(BAD_RECEIPT.into());
+        }
+        tab.saved = Some(Saved {
+            ticket: ticket.into(),
+            filename: filename.into(),
+            basename: basename.into(),
+            bytes,
+        });
+        return Ok(
+            json!({"success":true,"data":{"filename":basename,"bytes":bytes,"state":"completed","source":"download","transport":"downloads"}}),
+        );
+    }
+    if count != 4 || data["filename"] != filename {
+        return Err(BAD_RECEIPT.into());
+    }
+    Ok(data.clone())
+}

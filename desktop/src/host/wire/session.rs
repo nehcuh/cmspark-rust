@@ -113,6 +113,28 @@ struct Handshake {
     proof: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Confirmation {
+    #[serde(rename = "type")]
+    kind: String,
+    proof: String,
+}
+
+fn handshake_frame<T: serde::de::DeserializeOwned>(
+    socket: &mut WebSocket<Stream>,
+    deadline: Instant,
+) -> Option<T> {
+    while Instant::now() < deadline {
+        match receive(socket)? {
+            None => continue,
+            Some(Message::Text(data)) => return serde_json::from_str(&data).ok(),
+            Some(_) => return None,
+        }
+    }
+    None
+}
+
 fn authenticate(raw: TcpStream, shared: &Shared, id: u64) -> Option<WebSocket<Stream>> {
     let port = raw.local_addr().ok()?.port();
     // BSD inherits the listener's O_NONBLOCK. Restore blocking I/O explicitly.
@@ -155,16 +177,7 @@ fn authenticate(raw: TcpStream, shared: &Shared, id: u64) -> Option<WebSocket<St
         json!({"type":"auth.challenge","native_auth":1,"nonce":nonce}),
     )?;
     socket.get_ref().raw.set_read_timeout(Some(POLL)).ok()?;
-    let auth: Handshake = loop {
-        if Instant::now() >= deadline {
-            return None;
-        }
-        match receive(&mut socket)? {
-            None => continue,
-            Some(Message::Text(data)) => break serde_json::from_str(&data).ok()?,
-            Some(_) => return None,
-        }
-    };
+    let auth: Handshake = handshake_frame(&mut socket, deadline)?;
     if auth.kind != "auth.handshake"
         || auth.native_auth != 1
         || auth.protocol_version != 1
@@ -186,15 +199,37 @@ fn authenticate(raw: TcpStream, shared: &Shared, id: u64) -> Option<WebSocket<St
             extension, auth.client_nonce
         )
     };
+    let original = shared.key.lock().unwrap().clone();
+    let mac = hmac::Key::new(hmac::HMAC_SHA256, original.as_bytes());
+    let verify = |role: &str, proof: &str| {
+        if proof.len() != 64 {
+            return None;
+        }
+        hmac::verify(&mac, transcript(role).as_bytes(), &hex::decode(proof).ok()?).ok()
+    };
+    verify("extension", &auth.proof)?;
+    // First use is a two-sided commit. A client lost before it receives
+    // our enrollment proof must not claim the only available identity.
+    if shared.extension.get().is_none() {
+        if shared.closed() || shared.expired() {
+            return None;
+        }
+        let proof = hex::encode(hmac::sign(&mac, transcript("enroll").as_bytes()));
+        send(
+            &mut socket,
+            json!({"type":"auth.enroll","proof":proof,"native_auth":1}),
+        )?;
+        let confirm: Confirmation = handshake_frame(&mut socket, deadline)?;
+        if confirm.kind != "auth.confirm" {
+            return None;
+        }
+        verify("confirm", &confirm.proof)?;
+    }
     let proof = {
         let key = shared.key.lock().unwrap();
-        let mac = hmac::Key::new(hmac::HMAC_SHA256, key.as_bytes());
-        hmac::verify(
-            &mac,
-            transcript("extension").as_bytes(),
-            &hex::decode(auth.proof).ok()?,
-        )
-        .ok()?;
+        if !Arc::ptr_eq(&key, &original) {
+            return None;
+        }
         let mut peers = shared.peers.lock().unwrap();
         if peers.values().filter(|p| p.authenticated).count() >= MAX_CLIENTS {
             return None;

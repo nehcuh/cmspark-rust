@@ -201,14 +201,24 @@ impl Workspace {
                     ),
             );
             if bound {
+                let local = self.local_host_tools();
                 form=form.child(h_flex().justify_between().flex_wrap().gap_2()
-                    .child(muted(if host.tools{"每次工具调用均需确认。关闭会停止已启用工具的任务，保留单独发起的快速操作。"}else{"浏览器工具默认关闭，需本地模型支持工具调用。"},cx))
-                    .child(Button::new("host-tools").label(if host.tools{"关闭浏览器工具"}else{"启用逐次确认"}).on_click(cx.listener(|s,_,_,cx|{s.toggle_host_tools();cx.notify();}))));
+                    .child(muted(if host.tools{"每次调用均需确认。关闭会停止获准申请工具的任务，保留纯文字子任务和独立快速操作。"}
+                        else if local{"浏览器工具默认关闭，需本机模型支持工具调用。"}
+                        else{"使用远程模型时不能开启浏览器工具。请先切换到本机模型。"},cx))
+                    .child(Button::new("host-tools").disabled(!host.tools && !local).label(if host.tools{"关闭浏览器工具"}else{"启用逐次确认"}).on_click(cx.listener(|s,_,_,cx|{s.toggle_host_tools();cx.notify();}))));
             }
         } else {
             form=form.child(muted("点「配对」复制配对码，在 CMspark 扩展侧栏粘贴即可。配对后扩展可读写对话、切换模型和提交任务。请勿分享配对码。",cx))
                 .child(h_flex().gap_2().flex_wrap()
                     .child(Button::new("host-pair").primary().label("配对").on_click(cx.listener(|s,_,_,cx|s.quick_pair(cx))))
+                    .when(!host.extension.read(cx).value().is_empty(),|r|r.child(Button::new("host-reopen").label("连接已配对扩展").on_click(cx.listener(|s,_,_,cx|{
+                        match s.reopen_host(cx){
+                            Ok(())=>s.host.status="已开启，等待扩展自动重连。".into(),
+                            Err(e)=>s.host.status=e
+                        }
+                        cx.notify();
+                    }))))
                     .child(Button::new("host-advanced").ghost().label(if host.pair_advanced{"收起高级设置"}else{"高级设置"}).on_click(cx.listener(|s,_,_,cx|{
                         s.host.pair_advanced = !s.host.pair_advanced;
                         cx.notify();
@@ -216,7 +226,7 @@ impl Workspace {
             if host.pair_advanced {
                 form = form
                     .child(muted(
-                        "仅在需要更换已绑定的扩展或指定连接端口时填写。更换后原配对码失效。",
+                        "首次指定端口时可以留空。更换已绑定的扩展或端口时需填写 ID，原码将失效。",
                         cx,
                     ))
                     .child(Input::new(&host.extension).large())
@@ -224,7 +234,7 @@ impl Workspace {
                         h_flex()
                             .gap_2()
                             .flex_wrap()
-                            .child(Button::new("host-start").label("指定扩展并配对").on_click(
+                            .child(Button::new("host-start").label("用主端口配对").on_click(
                                 cx.listener(|s, _, _, cx| {
                                     match s.enable_host(PORT, cx) {
                                         Err(e) => s.host.status = e,
@@ -248,7 +258,7 @@ impl Workspace {
                     );
             }
         }
-        if bound || host.resume {
+        if (bound && paired > 0) || host.resume {
             let help = if running {
                 "启动时只恢复连接，联网权限和浏览器工具仍需重新开启。"
             } else {

@@ -852,6 +852,15 @@ impl Workspace {
         id: i64,
         request: Option<(u64, &Value)>,
     ) -> Result<()> {
+        self.abort_host_turn(ticket, id, request, true)
+    }
+    pub(super) fn abort_host_turn(
+        &mut self,
+        ticket: u64,
+        id: i64,
+        request: Option<(u64, &Value)>,
+        stop_children: bool,
+    ) -> Result<()> {
         let db = self.local.as_mut().ok_or("offline")?;
         if db.ticket_for(id) != Some(ticket) {
             return Err("stale_ticket".into());
@@ -859,13 +868,17 @@ impl Workspace {
         self.cache.pending.remove(&ticket);
         // Set the worker cancellation flag before releasing a waiting tool.
         let stopped = db.stop_thread(id);
+        if stopped.is_err() {
+            db.discard_cancelled_ticket(ticket);
+        }
         if let Ok(public) = db.public_id(id) {
             let _ = self.host.stop_progress(db, &public);
         }
         self.host
             .retire_request(ticket, request.filter(|_| matches!(stopped, Ok(true))));
         self.host.updated(db, id);
-        if let Ok(public) = db.public_id(id)
+        if stop_children
+            && let Ok(public) = db.public_id(id)
             && self
                 .host
                 .live
@@ -1097,6 +1110,7 @@ impl Workspace {
             return Err("run_active".into());
         }
         let mut tools = if self.host.tools
+            && self.local_host_tools()
             && local
             && files.is_none()
             && row["execution_policy"] != "plan_readonly"

@@ -1,5 +1,6 @@
 #[path = "site/tests.rs"]
 mod counter;
+mod download;
 mod picture;
 use super::*;
 use async_channel::Receiver;
@@ -178,10 +179,12 @@ fn no_browser_authority_from_raw_frames_unverified_surfaces_or_unlisted_tabs() {
         names,
         [
             "analyze_image",
+            "browser_download",
             "click",
             "close_tab",
             "create_tab",
             "dblclick",
+            "downloads_find",
             "drag_and_drop",
             "fill_form",
             "get_element_info",

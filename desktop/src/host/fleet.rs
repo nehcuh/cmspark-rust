@@ -52,7 +52,9 @@ impl Owner {
             && db.board(owner)?["status"] == "open")
     }
     pub(super) fn authorized(&self, host: &Host, peer: u64, child: &str) -> bool {
-        host.tools
+        // A text-only child has no tool grant to revoke. Parent lease, ownership
+        // and socket checks remain mandatory even after the parent turn ends.
+        (self.index.is_none() || host.tools)
             && host.browser.panel_surface(peer)
             && host.browser.controls_worker(child, peer)
             && host.board_editor(&self.parent, peer)
