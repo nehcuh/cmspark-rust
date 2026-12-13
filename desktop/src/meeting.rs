@@ -29,6 +29,10 @@ impl Source {
 }
 
 #[cfg(target_os = "macos")]
+mod live;
+#[cfg(target_os = "macos")]
+pub(crate) use live::{Live, Preview, Purpose};
+#[cfg(target_os = "macos")]
 mod microphone;
 #[cfg(target_os = "macos")]
 mod screen;
@@ -160,6 +164,17 @@ pub fn record(
     stop: Arc<AtomicBool>,
     ready: impl FnOnce(),
 ) -> Result<(), String> {
+    record_live(source, path, stop, ready, None)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn record_live(
+    source: Source,
+    path: &Path,
+    stop: Arc<AtomicBool>,
+    ready: impl FnOnce(),
+    captions: Option<Live>,
+) -> Result<(), String> {
     use objc2::{MainThreadMarker, rc::autoreleasepool};
     static BUSY: AtomicBool = AtomicBool::new(false);
     struct Permit;
@@ -194,10 +209,13 @@ pub fn record(
         if stop.load(Ordering::Acquire) {
             return Err(CANCELLED.into());
         }
+        let subtitles =
+            captions.and_then(|c| live::Session::start(c, source == Source::ScreenAndMic));
+        let sink = subtitles.as_ref().map(|s| &s.sink);
         match source {
-            Source::Microphone => microphone::capture(path, &stop, ready),
+            Source::Microphone => microphone::capture(path, &stop, ready, sink),
             Source::Screen | Source::ScreenAndMic => {
-                screen::capture(path, source == Source::ScreenAndMic, &stop, ready)
+                screen::capture(path, source == Source::ScreenAndMic, &stop, ready, sink)
             }
         }
     })

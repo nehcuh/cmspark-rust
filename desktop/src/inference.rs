@@ -2,6 +2,10 @@
 //! Remote calls require an in-memory approval bound to one TLS endpoint and credential.
 mod endpoint;
 mod protocol;
+mod vision;
+pub(crate) use vision::Picture;
+#[cfg(feature = "native-runtime")]
+mod tools;
 
 use crate::transport::run;
 pub use endpoint::{Endpoint, Provider, validate_endpoint};
@@ -197,14 +201,39 @@ impl Endpoint {
         cancel: Arc<AtomicBool>,
         request_usage: bool,
         text_limit: Option<(usize, &'static str)>,
+        on_delta: impl FnMut(String),
+    ) -> Result<Option<CacheRead>, String> {
+        self.stream_content(
+            model,
+            (messages, vec![]),
+            cancel,
+            request_usage,
+            text_limit,
+            on_delta,
+        )
+    }
+    pub(crate) fn stream_content(
+        &self,
+        model: &str,
+        content: (Vec<Value>, Vec<Picture>),
+        cancel: Arc<AtomicBool>,
+        request_usage: bool,
+        text_limit: Option<(usize, &'static str)>,
         mut on_delta: impl FnMut(String),
     ) -> Result<Option<CacheRead>, String> {
+        let (messages, pictures) = content;
         let cancel = self.cancellation(&cancel);
         run(|| cancel.check(), async {
-            let payload = self.payload(model, messages, request_usage)?;
+            let mut payload = self.payload(model, messages, request_usage)?;
+            let limit = if pictures.is_empty() {
+                MAX_REQUEST
+            } else {
+                vision::attach(self.provider(), &mut payload, pictures)?;
+                12 * 1024 * 1024
+            };
             let bytes = serde_json::to_vec(&payload).map_err(|_| "无法编码对话")?;
             drop(payload);
-            if bytes.len() > MAX_REQUEST {
+            if bytes.len() > limit {
                 return Err("对话过长，请精简内容或新建对话".into());
             }
             let response = timeout(IDLE_TIMEOUT, self.request(Some((model, bytes)), cancel))

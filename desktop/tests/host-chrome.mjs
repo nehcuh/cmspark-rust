@@ -1,0 +1,183 @@
+import {spawn} from 'node:child_process'
+import {createHash} from 'node:crypto'
+import {mkdtempSync,realpathSync,rmSync} from 'node:fs'
+import http from 'node:http'
+import {createInterface} from 'node:readline'
+import {once} from 'node:events'
+import {setTimeout as delay} from 'node:timers/promises'
+import assert from 'node:assert/strict'
+
+import { tmpdir } from "node:os"
+import { join,resolve } from "node:path"
+import { fileURLToPath } from "node:url"
+const DIR=realpathSync(process.env.CMSPARK_TEST_EXTENSION || fileURLToPath(new URL("../../../chrome-extension/build/chrome-mv3-prod",import.meta.url)))
+const profile=realpathSync(mkdtempSync(join(tmpdir(),"cm-host-"))), ext=createHash('sha256').update(DIR).digest('hex').slice(0,32).replace(/./g,x=>String.fromCharCode(97+parseInt(x,16)))
+const browserPath=process.env.CMSPARK_TEST_CHROME
+assert(browserPath && process.argv[2],"set CMSPARK_TEST_CHROME to Chrome for Testing and provide the Rust test executable")
+const shown=process.argv.includes('--shown')
+const pass=(s)=>console.log('PASS',s)
+async function wait(label,f,ms=6000){
+ const end=Date.now()+ms
+ while(Date.now()<end){const r=await f();if(r)return r;await delay(75)}
+ throw new Error('timeout '+label)
+}
+const siteVisits=[]
+const serve=(req,res)=>{
+ const url=req.url.split('?')[0]
+ siteVisits.push(url)
+ res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'})
+ switch(url){
+ case '/next':res.end('<title>Next page</title><p>Visited synthetic destination</p>');break
+ case '/private':res.end('<title>Private fixture</title><p>DO_NOT_SHARE</p><input type=password hidden value="SYNTHETIC_SECRET">');break
+ case '/other':res.end('<title>Other tab</title><p>OTHER_TAB_MUST_NOT_BE_SHARED</p>');break
+ default:res.end('<!doctype html><html><title>CMspark isolated fixture</title><body><main><h1>Public heading</h1><p>LOOPBACK_VISIBLE_TEXT</p><input type="text" value="PRIVATE_FORM_VALUE"><p hidden>HIDDEN_MUST_NOT_APPEAR</p><a href="/next">Read details</a><a href="/next?private=QUERY">With query</a><a href="#header">Anchor</a><a href="http://127.0.0.1:1/other">Cross origin</a></main></body></html>')
+ }
+}
+const site=http.createServer(serve)
+site.listen(0,'127.0.0.1');await once(site,'listening')
+const origin='http://127.0.0.1:'+site.address().port
+let denied=0
+const block=http.createServer((req,res)=>{denied++;res.writeHead(403);res.end()})
+for(const kind of ['connect','upgrade'])block.on(kind,(_req,socket)=>{denied++;socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')})
+block.listen(0,'127.0.0.1');await once(block,'listening')
+const localEnv={HOME:profile,TMPDIR:profile,PATH:'/usr/bin:/bin:/usr/sbin:/sbin'}
+
+const calls=[]
+const model=http.createServer(async(req,res)=>{
+ let body=""
+ for await(const buf of req)body+=buf
+ const request=JSON.parse(body)
+ calls.push(request.messages.at(-1).content)
+ res.writeHead(200,{"Content-Type":"text/event-stream"})
+ res.end('data: {"choices":[{"delta":{"content":"真实侧栏应答"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+})
+model.listen(0,"127.0.0.1")
+await once(model,"listening")
+const rust=spawn(resolve(process.argv[2]),['--exact','host::tests::paired_workspace','--ignored','--nocapture'],{
+ env:{...localEnv,CMSPARK_HOST_FIXTURE:"isolated",CMSPARK_HOST_EXTENSION:ext,CMSPARK_HOST_MODEL:"http://127.0.0.1:"+model.address().port+"/v1"},
+ cwd:profile,stdio:["pipe","pipe","inherit"]
+})
+const records=[]
+createInterface({input:rust.stdout}).on("line",line=>{
+ if(line.startsWith("NATIVE "))records.push(JSON.parse(line.slice(7)))
+})
+const pairing=(await wait("Rust service",()=>records.find(m=>m.key))).key
+const ports=[site.address().port,Number(pairing.split(".").at(-1))]
+const args=[...(!shown?['--headless=new']:[]),'--remote-debugging-pipe','--user-data-dir='+profile,'--load-extension='+DIR,'--no-default-browser-check','--no-first-run','--disable-background-networking','--disable-sync','--disable-component-update','--disable-default-apps','--disable-domain-reliability','--password-store=basic','--use-mock-keychain','--mute-audio','--window-size=1280,940','--proxy-server=http://127.0.0.1:'+block.address().port,'--proxy-bypass-list=<-loopback>;'+ports.map(n=>'127.0.0.1:'+n).join(';'),'--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',origin+'/']
+const chrome=spawn(browserPath,args,{env:localEnv,stdio:['ignore','ignore','pipe','pipe','pipe']})
+chrome.stderr.resume()
+let seq=1,buf=''
+const callbacks=new Map()
+chrome.stdio[4].setEncoding('utf8')
+chrome.stdio[4].on('data',c=>{
+ let records=(buf+c).split('\x00');buf=records.pop()
+ for(const row of records){
+   const r=JSON.parse(row);const cb=callbacks.get(r.id)
+   if(!cb)continue
+   callbacks.delete(r.id);clearTimeout(cb.timer)
+   if(r.error)cb.reject(new Error(cb.method+': '+r.error.message))
+   else cb.resolve(r.result)
+ }
+})
+function send(method,params={},sessionId){
+ const id=seq++
+ return new Promise((resolve,reject)=>{
+  const timer=setTimeout(()=>{callbacks.delete(id);reject(new Error('CDP timeout '+method))},5500)
+  callbacks.set(id,{method,resolve,reject,timer})
+  chrome.stdio[3].write(JSON.stringify({id,method,params,sessionId})+'\x00')
+ })
+}
+const targets=async()=>(await send('Target.getTargets')).targetInfos
+const findTarget=async(url)=>(await targets()).find(t=>t.url===url)
+const attach=async targetId=>(await send('Target.attachToTarget',{targetId,flatten:true})).sessionId
+async function read(s,expr){
+ const r=await send('Runtime.evaluate',{expression:expr,returnByValue:true,awaitPromise:true},s)
+ if(r.exceptionDetails)throw new Error('read DOM '+r.exceptionDetails.exception?.description)
+ return r.result.value
+}
+const inspect=s=>read(s,'({path:location.pathname,visible:!document.hidden,focus:document.hasFocus(),state:document.readyState,title:document.title,buttons:[...document.querySelectorAll("button")].filter(b=>b.offsetWidth).map(b=>b.textContent.trim()||b.title||b.ariaLabel).slice(0,35)})')
+const buttons=(s,text)=>read(s,'[...document.querySelectorAll("button")].some(b=>b.offsetWidth && b.textContent.trim()==='+JSON.stringify(text)+')')
+async function click(s,name){
+ let point=await wait('visible button '+name,()=>read(s, `(()=>{const e=${name.startsWith('#')?'document.querySelector('+JSON.stringify(name)+')':'[...document.querySelectorAll("button")].find(b=>b.textContent.trim()==='+JSON.stringify(name)+'&&b.offsetWidth&&!b.disabled&&b.getAttribute("aria-disabled")!=="true")'};if(!e)return null;e.scrollIntoView({block:"center",behavior:"instant"});const r=e.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;return e.contains(document.elementFromPoint(x,y))?{x,y}:null})()`))
+ await send('Input.dispatchMouseEvent',{type:'mouseMoved',...point},s)
+ await send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',buttons:1,clickCount:1,...point},s)
+ await send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',buttons:0,clickCount:1,...point},s).catch(e=>{if(name!=='打开侧边栏')throw e})
+ await delay(110)
+}
+let panel,web,webId
+const extBase='chrome-extension://'+ext+'/'
+async function pageText(s){return read(s,'document.body?.innerText||""')}
+async function setup(){
+ console.log('Browser', (await send('Browser.getVersion')).product,'headed',shown,'extension',ext)
+ const worker=await wait('MV3 worker',()=>findTarget(extBase+'static/background/index.js'),8500)
+ assert.equal(worker.type,'service_worker');pass('MV3 service worker loaded from production build')
+ const top=await wait('synthetic page',()=>findTarget(origin+'/'));webId=top.targetId
+ web=await attach(webId)
+ await wait('fixture',async()=>(await pageText(web)).includes('LOOPBACK_VISIBLE_TEXT'))
+ const popupId=(await send('Target.createTarget',{url:extBase+'popup.html'})).targetId
+ const popup=await attach(popupId)
+ await wait('popup rendered',()=>buttons(popup,'打开侧边栏'))
+ console.log('Popup',await inspect(popup))
+ await click(popup,'打开侧边栏')
+ const target=await wait('real sidepanel',()=>findTarget(extBase+'sidepanel.html'))
+ panel=await attach(target.targetId)
+ await wait('side panel rendered',async()=>(await pageText(panel)).length>6,9000)
+ await delay(1250)
+ console.log('Panel',target.type,await inspect(panel))
+ console.log('Window',await read(panel,'chrome.windows.getCurrent().then(w=>({focused:w.focused,normal:w.type==="normal"}))'))
+ console.log('Active site',await read(panel,'chrome.tabs.query({active:true,currentWindow:true}).then(t=>t[0]?.url)').then(u=>u===origin+'/'))
+ pass('Chrome popup opened actual sidepanel.html through sidePanel API')
+}
+try{
+ await setup()
+
+ await read(panel,'(()=>{window.frameTypes=[];chrome.runtime.onMessage.addListener(m=>{window.frameTypes.push([m.type,m.thread_id??m.thread?.id,m.error,m.request_type])})})()')
+ const paired=await read(panel,'chrome.runtime.sendMessage({type:"ws.setSecret",secret:'+JSON.stringify(pairing)+'})')
+ assert.equal(paired?.ok,true)
+ await delay(1400)
+
+ await read(panel,'document.querySelector("textarea").id="real-composer"')
+ await click(panel,"#real-composer")
+ await send('Input.insertText',{text:"真实侧栏问题"},panel)
+ await delay(200)
+ assert.equal(await read(panel,'document.querySelector("textarea").value'),"真实侧栏问题")
+ await click(panel,"开始第一则对话")
+ await wait("created",async()=>!(await buttons(panel,"开始第一则对话")))
+ assert.equal(calls.length,0)
+ assert.equal(await read(panel,'document.querySelector("textarea").value'),"真实侧栏问题")
+ await read(panel,'document.querySelector("textarea").id="real-composer"')
+ await click(panel,"#real-composer")
+ await send("Input.dispatchKeyEvent",{type:"rawKeyDown",key:"Enter",code:"Enter",windowsVirtualKeyCode:13},panel)
+ await send("Input.dispatchKeyEvent",{type:"keyUp",key:"Enter",code:"Enter",windowsVirtualKeyCode:13},panel)
+ await wait("real side panel response",async()=>(await pageText(panel)).includes("真实侧栏应答"))
+ assert.equal(calls.length,1)
+ assert.equal(calls[0],"真实侧栏问题")
+ const txt=await read(panel,'document.querySelector(".cm-chat-content").innerText')
+ assert.equal(txt.split("真实侧栏问题").length,2)
+ assert.equal(txt.split("真实侧栏应答").length,2)
+ pass("one composed question, one actual local HTTP request, one visible streamed reply")
+ rust.stdin.write("desktop\n")
+ await wait("desktop commit",()=>calls.length===2)
+ await delay(450)
+ assert.deepEqual(await read(panel,'window.frameTypes.filter(v=>v[2]).map(v=>v[3])'),[])
+ const thread=await read(panel,'window.frameTypes.filter(m=>m[0]==="chat.done").at(-1)?.[1]')
+ assert(thread)
+ await read(panel,'chrome.runtime.sendMessage({type:"thread.select",threadId:'+JSON.stringify(thread)+'})')
+ await wait("desktop history",()=>read(panel,'window.frameTypes.some(v=>v[0]==="thread.messages"&&v[1]==='+JSON.stringify(thread)+')'))
+ assert.equal(await read(panel,'document.querySelector(".cm-chat-content").innerText.includes("desktop")'),false)
+ pass("desktop commit visible over authenticated MV3, stale selection cannot replace current thread")
+}catch(e){
+ console.error("FAIL",e.stack)
+ if(panel)console.log("events",calls.length,JSON.stringify(await read(panel,"window.frameTypes")).slice(-1200))
+ if(chrome.exitCode===null){
+   console.log('Targets',await targets().then(ts=>ts.map(t=>[t.type,t.url.split('?')[0].slice(0,122)])).catch(()=>[]))
+   if(panel)console.log('Visible',await inspect(panel).catch(()=>null),await pageText(panel).then(s=>s.slice(0,440)).catch(()=>null))
+ }
+ process.exitCode=1
+}finally{
+ console.log('Denied outside fixture allowlist:',denied)
+ if(chrome.exitCode===null){await send('Browser.close').catch(()=>null);await Promise.race([once(chrome,'exit'),delay(950)]);if(chrome.exitCode===null)chrome.kill()}
+ const exited=rust.exitCode==null ? once(rust,"exit") : Promise.resolve()
+ rust.stdin.end("quit\n");await exited
+ model.closeAllConnections();model.close();rmSync(profile,{recursive:true,force:true});site.closeAllConnections();site.close();block.closeAllConnections();block.close()
+}

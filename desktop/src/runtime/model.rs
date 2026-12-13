@@ -317,7 +317,7 @@ mod stream_tests {
             // disconnect before the loopback fixture's read timeout.
             assert_eq!(socket.read(&mut [0]).unwrap(), 0);
         });
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::store::private_test_dir();
         let db = Store::open(dir.path()).unwrap();
         let mut runtime = Runtime::default();
         let (tx, rx) = async_channel::unbounded();

@@ -302,7 +302,7 @@ fn cache_counts_weight_by_input_and_ignore_stale_or_duplicate_tickets() {
             }),
         ),
     ] {
-        stats.ticket = Some(ticket);
+        stats.pending.insert(ticket);
         stats.record(ticket - 1, None);
         stats.record(ticket, read);
         stats.record(ticket, read);
@@ -460,7 +460,7 @@ fn remote_approval_is_session_scoped_and_revoked_on_change(cx: &mut TestAppConte
         assert_eq!(state.local.as_ref().unwrap().get("model").unwrap(), None);
         let worker = state.active_endpoint().unwrap();
         app.update(cx, |s, _| {
-            s.cache.ticket = Some(77);
+            s.cache.pending.insert(77);
             s.cache.record(
                 77,
                 Some(super::inference::CacheRead {
@@ -468,7 +468,7 @@ fn remote_approval_is_session_scoped_and_revoked_on_change(cx: &mut TestAppConte
                     cached: 90,
                 }),
             );
-            s.cache.ticket = Some(78);
+            s.cache.pending.insert(78);
         });
         w.click("preferences", cx);
         assert!(app.read(cx).cache_summary(cx).contains("90.0%"));

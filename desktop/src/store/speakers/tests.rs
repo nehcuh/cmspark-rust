@@ -340,3 +340,95 @@ fn real_truncation_is_not_treated_as_submillisecond_decoder_rounding() {
     assert!(f.worker.group(&mut doc, 2, &f.stop).is_err());
     assert!(doc.rows.iter().all(|row| row.speaker.is_empty()));
 }
+
+#[test]
+fn knowledge_publishes_only_the_selected_version_and_deduplicates_competing_tickets() {
+    use serde_json::json;
+    use std::sync::Arc;
+    let f = Fixture::new();
+    let count = || {
+        f.db.host_resources(&json!({"type":"knowledge.list"}))
+            .unwrap()
+            .response["docs"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let doc = Arc::new(f.open());
+    let prepare = || f.worker.preview_knowledge(doc.clone(), &f.stop);
+    let first = prepare().unwrap();
+    let late = prepare().unwrap();
+    assert_eq!(count(), 0);
+    assert!(!first.description.contains("第0段"));
+    f.worker.publish_knowledge(first, &f.stop).unwrap();
+    assert!(prepare().is_err());
+    assert!(f.worker.publish_knowledge(late, &f.stop).is_err());
+    assert_eq!(count(), 1);
+    let list =
+        f.db.host_resources(&json!({"type":"knowledge.list"}))
+            .unwrap();
+    let id = &list.response["docs"][0]["id"];
+    let doc =
+        f.db.host_resources(&json!({"type":"knowledge.get","id":id}))
+            .unwrap();
+    assert_eq!(
+        doc.response["doc"]["body"].as_str().unwrap().trim(),
+        f.original.trim()
+    );
+    assert!(!doc.response.to_string().contains("# 纪要"));
+    let notes = f.worker.load(f.notes.id, &f.stop).unwrap();
+    let separate = f
+        .worker
+        .preview_knowledge(Arc::new(notes), &f.stop)
+        .unwrap();
+    f.worker.publish_knowledge(separate, &f.stop).unwrap();
+    assert_eq!(count(), 2);
+}
+
+#[test]
+fn knowledge_refuses_unsaved_replaced_cancelled_sensitive_and_audio_sources() {
+    use std::sync::Arc;
+    let f = Fixture::new();
+    let audio = f.worker.load(f.media.id, &f.stop).unwrap();
+    assert!(
+        f.worker
+            .preview_knowledge(Arc::new(audio), &f.stop)
+            .is_err()
+    );
+    let mut draft = f.open();
+    draft.edit(0, "甲", "未保存修改", false).unwrap();
+    assert!(
+        f.worker
+            .preview_knowledge(Arc::new(draft), &f.stop)
+            .is_err()
+    );
+    let cancelled = f
+        .worker
+        .preview_knowledge(Arc::new(f.open()), &f.stop)
+        .unwrap();
+    assert!(
+        f.worker
+            .publish_knowledge(cancelled, &AtomicBool::new(true))
+            .is_err()
+    );
+    let stale = f
+        .worker
+        .preview_knowledge(Arc::new(f.open()), &f.stop)
+        .unwrap();
+    fs::write(
+        f.path(&f.transcript),
+        "[00:00:00.000–00:00:01.000] Authorization: Bearer abcdefghijklmnop",
+    )
+    .unwrap();
+    assert!(f.worker.publish_knowledge(stale, &f.stop).is_err());
+    assert!(
+        f.worker
+            .preview_knowledge(Arc::new(f.open()), &f.stop)
+            .is_err()
+    );
+    let count: i64 =
+        f.db.db
+            .query_row("SELECT count(*) FROM panel_documents", [], |r| r.get(0))
+            .unwrap();
+    assert_eq!(count, 0);
+}

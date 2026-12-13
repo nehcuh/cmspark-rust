@@ -1,0 +1,314 @@
+// After nvm use: CMSPARK_TEST_CHROME=/path/to/Chrome-for-Testing node
+// tests/host-browser-real.mjs /absolute/path/to/the/standalone/Rust/test/binary
+// The real production extension drives the test page. The runner attaches only
+// to its own extension UI and never to the tab owned by chrome.debugger.
+import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
+import { createHash } from "node:crypto"
+import { once } from "node:events"
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs"
+import { createServer } from "node:http"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { createInterface } from "node:readline"
+import { setTimeout as sleep } from "node:timers/promises"
+import { fileURLToPath } from "node:url"
+
+const extension = realpathSync(process.env.CMSPARK_TEST_EXTENSION ||
+  fileURLToPath(new URL("../../../chrome-extension/build/chrome-mv3-prod", import.meta.url)))
+const extensionId = createHash("sha256").update(extension).digest("hex").slice(0, 32)
+  .replace(/./g, x => String.fromCharCode(97 + parseInt(x, 16)))
+const browser = process.env.CMSPARK_TEST_CHROME
+assert(browser && process.argv[2], "Supply Chrome for Testing and the standalone test executable")
+const bin = resolve(process.argv[2])
+const profile = realpathSync(mkdtempSync(join(tmpdir(), "cm-browser-real-")))
+const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
+  ...Object.fromEntries(["HOME", "TMPDIR", "TEMP", "TMP", "USERPROFILE",
+    "LOCALAPPDATA", "APPDATA", "XDG_DATA_HOME", "CMSPARK_DATA_DIR"].map(k => [k, profile])) }
+const hosts = []
+async function listen(fn) {
+  const server = createServer(fn)
+  hosts.push(server)
+  server.listen(0, "127.0.0.1")
+  await once(server, "listening")
+  return server.address().port
+}
+let failure, rust, chrome, send
+async function wait(name, test) {
+  const end = Date.now() + 8000
+  while (Date.now() < end) {
+    if (failure) throw failure
+    if (rust?.exitCode != null || chrome?.exitCode != null) throw Error("Child exited during " + name)
+    const result = await test()
+    if (result) return result
+    await sleep(35)
+  }
+  throw Error("Timeout waiting for " + name)
+}
+
+const base = "chrome-extension://" + extensionId + "/"
+const pageEvents = []
+const phrase = "测试🌱"
+const fixture = '<!doctype html><meta charset=utf-8><title>Isolated fixture</title>' +
+  '<main><h1>Local fixture</h1><input aria-label="Search"><button>Apply</button>' +
+  '<input type=password value=HIDDEN_SECRET><p hidden>HIDDEN_TEXT</p>' +
+  '<p style="height:6000px">VISIBLE_TEXT</p></main>' +
+  '<script>const field = document.querySelector("input");' +
+  'field.oninput=()=>fetch(field.value==="测试🌱"?"/typed":"/unexpected");' +
+  'document.querySelector("button").onclick=()=>fetch(field.value==="测试🌱"?"/clicked":"/unexpected");' +
+  'addEventListener("keydown", e=>{if(e.key==="PageDown")fetch("/paged")});' +
+  'addEventListener("scroll",()=>{if(scrollY>0)fetch("/scrolled")},{once:true})</script>'
+
+let origin, tabId, round = 0
+let flow = "deny"
+const issued = []
+// Keep an explicit decision for every legacy BrowserBridge operation. Newly
+// added names must be reviewed before the integration fixture accepts them.
+const allowed = ["list_tabs","create_tab","close_tab","get_page_text","get_interactive_snapshot",
+  "get_element_info","click","type","scroll","scroll_to","press_key","wait_for"]
+const excluded = [
+  // These legacy actions lack a document-bound single-use control or verified task ownership.
+  "navigate","dblclick","fill_form","hover","select_option","drag_and_drop",
+  // These can include hidden content, other sites, files or unrelated downloads.
+  "screenshot","analyze_image","analyze_image_fetch","get_page_html","upload_file",
+  "browser_download","download","downloads_find","downloads.find",
+  // No arbitrary scripts or credential APIs.
+  "evaluate","get_cookies","set_cookie","delete_cookie","list_all_cookies",
+]
+const source = readFileSync(new URL("../../../chrome-extension/src/background/browser-bridge.ts", import.meta.url), "utf8")
+const bridge = source.slice(source.indexOf("switch (toolName)"), source.indexOf("Unknown tool:"))
+const legacy = Array.from(bridge.matchAll(/case\s+"([^"]+)":/g), m => m[1])
+assert.deepEqual([...legacy,"get_interactive_snapshot"].sort(), [...allowed,...excluded].sort())
+function decide(request) {
+  assert.equal(request.stream, false)
+  assert.deepEqual(request.tools.map(t => t.function.name).sort(), [...allowed].sort())
+  assert(!JSON.stringify(request.messages).includes("HIDDEN_"))
+  const results = request.messages.filter(m => m.role === "tool").map(m => JSON.parse(m.content))
+  assert(results.every(x => x.success))
+  const data = results.at(-1)?.data
+  const tool = (name, extra = {}) => {
+    assert(request.tools.some(t => t.function.name === name))
+    const args = name === "list_tabs" ? {} : { tabId, ...extra }
+    issued.push(name)
+    return { id: "call-" + issued.length, type: "function", function: { name, arguments: JSON.stringify(args) } }
+  }
+  const locate = label => {
+    assert.equal(data.complete, true)
+    assert.equal(data.rows.length, 2)
+    const row = data.rows.find(r => r.label === label)
+    assert(row && !row.ambiguous)
+    return { snapshot_id: data.snapshot_id, element_id: row.id }
+  }
+  switch (round++) {
+    case 0: return [tool("list_tabs")]
+    case 1:
+      assert.equal(data.length, 1)
+      assert.equal(data[0].origin, origin)
+      tabId = data[0].id
+      if (flow === "deny") return [tool("get_interactive_snapshot")]
+      return [tool("wait_for", { selector: "main" }), tool("get_page_text"), tool("get_interactive_snapshot")]
+    case 2:
+      if (flow === "allow") {
+        assert.equal(results[1].data.present, true)
+        assert.match(results[2].data.text, /VISIBLE_TEXT/)
+      }
+      return [tool("type", { ...locate("Search"), value: phrase })]
+    case 3:
+      assert.equal(flow, "allow")
+      assert.deepEqual(data, { typed: true, chars: 3, locator_kind: "snapshot" })
+      return [tool("get_interactive_snapshot")]
+    case 4: return [tool("get_element_info", locate("Apply"))]
+    case 5:
+      assert.equal(data.tag, "button")
+      assert(data.width > 0 && data.height > 0)
+      assert(!("text" in data))
+      return [tool("get_interactive_snapshot")]
+    case 6: return [tool("click", locate("Apply")), tool("scroll_to", { deltaY: 420 }), tool("press_key", { key: "PageDown" })]
+    case 7:
+      assert.equal(results.at(-3).data.clicked, true)
+      assert.equal(results.at(-2).data.deltaRequested, 420)
+      assert.equal(data.key_sent, "PageDown")
+      return []
+    default: throw Error("Unexpected model call")
+  }
+}
+
+function pipe(child) {
+  let index = 0, buffer = ""
+  const pending = new Map()
+  child.stdio[4].setEncoding("utf8").on("data", text => {
+    const rows = (buffer + text).split("\0")
+    buffer = rows.pop()
+    for (const raw of rows) {
+      const msg = JSON.parse(raw)
+      pending.get(msg.id)?.(msg)
+    }
+  })
+  return (method, params = {}, sessionId) => new Promise((ok, fail) => {
+    const id = ++index
+    const timer = setTimeout(() => fail(Error("CDP timeout " + method)), 5000)
+    pending.set(id, msg => {
+      clearTimeout(timer)
+      pending.delete(id)
+      msg.error ? fail(Error(method + " failed")) : ok(msg.result)
+    })
+    child.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + "\0")
+  })
+}
+async function attach(path) {
+  assert(["sidepanel.html", "tabs/cockpit.html"].includes(path))
+  const page = await wait(path, async () => (await send("Target.getTargets")).targetInfos.find(t => t.url === base + path))
+  const { sessionId } = await send("Target.attachToTarget", { targetId: page.targetId, flatten: true })
+  const call = (method, params) => send(method, params, sessionId)
+  const read = async expression => {
+    const result = await call("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true })
+    if (result.exceptionDetails) throw Error("Extension UI unavailable")
+    return result.result.value
+  }
+  return { read, call, id: page.targetId }
+}
+let cockpit
+async function confirm(name, accept = true) {
+  await wait("model tool " + name, () => issued.length)
+  assert.equal(issued.shift(), name)
+  if (!cockpit || !(await send("Target.getTargets")).targetInfos.some(t => t.targetId === cockpit.id)) {
+    cockpit = await attach("tabs/cockpit.html")
+  }
+  const { read, call } = cockpit
+  const code = await wait("review " + name, () => read('(()=>{const s=document.querySelector("input[maxlength=\\"6\\"]")?.closest("section");return s?.innerText.includes("确认抬升 · ' + name + '") && s.innerText.match(/不可粘贴）：([A-F0-9]{6})/)?.[1]})()'))
+  const preview = await read('document.querySelector("input[maxlength=\\"6\\"]").closest("section").querySelector("pre").innerText')
+  if (name !== "list_tabs") assert(preview.includes(origin) && preview.includes("#" + tabId))
+  if (name === "type") assert(preview.includes(phrase) && preview.includes("Search"))
+  if (name === "click" || name === "get_element_info") assert(preview.includes("Apply"))
+  const click = async target => {
+    const point = await wait("enabled " + target, () => read('(()=>{const input=document.querySelector("input[maxlength=\\"6\\"]");const el=' +
+      (target === "input" ? 'input' : '[...input.closest("section").querySelectorAll("button")].find(b=>b.textContent.trim()==="' + target + '")') +
+      ';if(!el||el.disabled)return;el.scrollIntoView({block:"center",behavior:"instant"});const r=el.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;if(el.contains(document.elementFromPoint(x,y)))return {x,y}})()'))
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      await call("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 })
+    }
+  }
+  if (accept) {
+    await click("input")
+    for (const key of code) {
+      await call("Input.dispatchKeyEvent", { type: "keyDown", key, text: key })
+      await call("Input.dispatchKeyEvent", { type: "keyUp", key })
+    }
+  }
+  await click(accept ? "允许" : "拒绝")
+  console.log("Reviewed", name, accept ? "allow" : "deny")
+}
+
+let panel
+try {
+  const site = await listen((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" })
+    if (req.url === "/") return res.end(fixture)
+    if (req.url !== "/favicon.ico") pageEvents.push(req.url)
+    res.end()
+  })
+  origin = "http://127.0.0.1:" + site
+  const model = await listen(async (req, res) => {
+    try {
+      assert.equal(req.url, "/v1/chat/completions")
+      let body = ""
+      for await (const chunk of req) body += chunk
+      const tool_calls = decide(JSON.parse(body))
+      const message = tool_calls.length ? { role: "assistant", content: null, tool_calls } : { role: "assistant", content: "Fixture complete" }
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ choices: [{ index: 0, finish_reason: tool_calls.length ? "tool_calls" : "stop", message }] }))
+    } catch (e) {
+      failure = e
+      res.writeHead(400).end()
+    }
+  })
+  const block = await listen((_, res) => res.writeHead(403).end())
+  for (const event of ["connect", "upgrade"]) {
+    hosts.at(-1).on(event, (_, socket) => socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"))
+  }
+  const records = []
+  rust = spawn(bin, ["--exact", "host::tests::paired_workspace", "--ignored", "--nocapture"], {
+    env: { ...env, CMSPARK_HOST_EXTENSION: extensionId, CMSPARK_HOST_FIXTURE: "isolated",
+      CMSPARK_HOST_MODEL: "http://127.0.0.1:" + model + "/v1" },
+    cwd: profile, stdio: ["pipe", "pipe", "inherit"],
+  })
+  createInterface({ input: rust.stdout }).on("line", line => {
+    if (line.startsWith("NATIVE ")) records.push(JSON.parse(line.slice(7)))
+  })
+  const key = await wait("pairing", () => records.find(r => r.key)?.key)
+  const ws = Number(key.split(".").at(-1))
+  assert(Number.isSafeInteger(ws) && ws > 0)
+  chrome = spawn(browser, [
+    "--headless=new", "--user-data-dir=" + profile, "--remote-debugging-pipe", "--load-extension=" + extension,
+    "--disable-background-networking", "--disable-component-update", "--no-default-browser-check", "--no-first-run",
+    "--disable-sync", "--disable-default-apps", "--password-store=basic", "--use-mock-keychain", "--mute-audio",
+    "--proxy-server=http://127.0.0.1:" + block, "--proxy-bypass-list=<-loopback>;127.0.0.1:" + site + ";127.0.0.1:" + ws,
+    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", origin + "/",
+  ], { cwd: profile, env, stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] })
+  send = pipe(chrome)
+  console.log("Testing with", (await send("Browser.getVersion")).product)
+  await wait("production extension", async () => (await send("Target.getTargets")).targetInfos
+    .some(t => t.type === "service_worker" && t.url.startsWith(base)))
+  await send("Target.createTarget", { url: base + "sidepanel.html" })
+  panel = await attach("sidepanel.html")
+  await wait("extension UI", () => panel.read("document.body?.innerText.length>5"))
+  await panel.read('(()=>{window.events=[];chrome.runtime.onMessage.addListener(m=>{events.push([m.type,m.thread_id||m.thread?.id,m.request_type])})})()')
+  const message = async m => {
+    const answer = await panel.read("chrome.runtime.sendMessage(" + JSON.stringify(m) + ")")
+    assert.equal(answer?.ok, true)
+  }
+  await message({ type: "ws.setSecret", secret: key })
+  await sleep(1200)
+  rust.stdin.write("toggle\n")
+  const enabled = await wait("enable tools", () => records.find(v => v.action === "toggle"))
+  assert(enabled.tools && enabled.peers === 1)
+  // Keep the test page in the foreground of its window. Chrome defers
+  // scroll event delivery while the extension UI covers a background tab.
+  const page = (await send("Target.getTargets")).targetInfos.find(t => t.url === origin + "/")
+  await send("Target.activateTarget", { targetId: page.targetId })
+  const received = kind => wait(kind, () => panel.read("events.some(([k,t])=>k===" + JSON.stringify(kind) + " && t===" + JSON.stringify(flow) + ")"))
+  const start = async () => {
+    round = 0
+    await message({ type: "thread.create", alias: "Fixture " + flow, id: flow })
+    await received("thread.created")
+    await message({ type: "chat.send", threadId: flow, message: "Synthetic " + flow, chat_context: { include_page: false } })
+  }
+  await start()
+  await confirm("list_tabs")
+  await confirm("get_interactive_snapshot")
+  await confirm("type", false)
+  await received("chat.error")
+  assert.deepEqual(pageEvents, [])
+  console.log("PASS denied type sends no event to the page")
+  await sleep(850)
+  flow = "allow"
+  await start()
+  for (const name of ["list_tabs", "wait_for", "get_page_text", "get_interactive_snapshot", "type",
+    "get_interactive_snapshot", "get_element_info", "get_interactive_snapshot", "click", "scroll_to", "press_key"]) {
+    await confirm(name)
+    if (name === "scroll_to") await wait("real scroll", () => pageEvents.includes("/scrolled"))
+  }
+  await received("chat.done")
+  await wait("PageDown", () => pageEvents.includes("/paged"))
+  assert.deepEqual(pageEvents, ["/typed", "/clicked", "/scrolled", "/paged"])
+  assert.equal(round, 8)
+  assert.equal(issued.length, 0)
+  console.log("PASS real Rust tool loop, MV3 cockpit and synthetic page input, click, scroll and key events")
+} catch (e) {
+  console.error("FAIL", e.message, "model rounds", round, "page events", pageEvents)
+  if (panel) console.error("Frame types", await panel.read("events.slice(-12).map(x=>x[2]||x[0])").catch(() => []))
+  process.exitCode = 1
+} finally {
+  if (chrome && chrome.exitCode == null) {
+    await send("Browser.close").catch(() => {})
+    if (chrome.exitCode == null) await Promise.race([once(chrome, "exit"), sleep(1500)])
+    if (chrome.exitCode == null) chrome.kill()
+  }
+  if (rust && rust.exitCode == null) {
+    rust.stdin.end("quit\n")
+    await Promise.race([once(rust, "exit"), sleep(4000)])
+    if (rust.exitCode !== 0) { rust.kill(); process.exitCode = 1 }
+  }
+  for (const server of hosts) { server.closeAllConnections(); server.close() }
+  rmSync(profile, { recursive: true, force: true, maxRetries: 3 })
+}

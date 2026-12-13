@@ -235,6 +235,15 @@ pub(crate) mod fixture {
         cert_name: &str,
         respond: impl FnOnce(Server) + Send + 'static,
     ) -> (Peer, thread::JoinHandle<()>) {
+        let mut once = Some(respond);
+        tls_sequence(cert_name, 1, move |_, peer| once.take().unwrap()(peer))
+    }
+
+    pub fn tls_sequence(
+        cert_name: &str,
+        count: usize,
+        mut respond: impl FnMut(usize, Server) + Send + 'static,
+    ) -> (Peer, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let pair = generate_simple_self_signed(vec![cert_name.to_owned()]).unwrap();
         let cert = pair.cert.der().clone();
@@ -245,12 +254,27 @@ pub(crate) mod fixture {
             .unwrap();
         let peer = (listener.local_addr().unwrap(), cert);
         let server = thread::spawn(move || {
-            let (socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let connection = ServerConnection::new(Arc::new(config)).unwrap();
-            respond(StreamOwned::new(connection, socket));
+            let config = Arc::new(config);
+            listener.set_nonblocking(true).unwrap();
+            for i in 0..count {
+                let start = std::time::Instant::now();
+                let socket = loop {
+                    if let Ok((s, _)) = listener.accept() {
+                        break s;
+                    }
+                    assert!(
+                        start.elapsed() < Duration::from_secs(5),
+                        "missing TLS exchange"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let connection = ServerConnection::new(config.clone()).unwrap();
+                respond(i, StreamOwned::new(connection, socket));
+            }
         });
         (peer, server)
     }

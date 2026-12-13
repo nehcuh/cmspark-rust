@@ -1,0 +1,214 @@
+use super::*;
+use serde_json::json;
+use std::fs;
+
+const ID: &str = "abcdefghijklmnopabcdefghijklmnop";
+const OTHER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn isolated() -> tempfile::TempDir {
+    let mut dir = tempfile::Builder::new();
+    dir.prefix("cmspark-wire-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        dir.permissions(fs::Permissions::from_mode(0o700));
+    }
+    dir.tempdir().unwrap()
+}
+
+#[test]
+fn native_pairing_is_independent_private_and_bound_to_endpoint() {
+    let dir = isolated();
+    let path = dir.path();
+    let legacy = path.join("ws_secret");
+    fs::write(&legacy, "f".repeat(64)).unwrap();
+    let first = key::load(path, ID, PORT).unwrap();
+    assert!(first.starts_with("cmspark-rust-v1.") && first.len() == 80);
+    assert!(!first.ends_with(&"f".repeat(64)));
+    assert!(key::load(path, ID, PORT).unwrap() == first);
+    let custom = key::load(path, ID, PORT + 1).unwrap();
+    assert!(custom.ends_with(".23402") && !custom.starts_with(&**first));
+    let other = key::load(path, OTHER, PORT + 1).unwrap();
+    assert!(other != custom);
+    let back = key::load(path, ID, PORT + 1).unwrap();
+    assert!(back != custom && back != other);
+    assert!(key::replace(path, ID, PORT + 1, &custom).is_err());
+    assert!(back == key::load(path, ID, PORT + 1).unwrap());
+    assert_eq!(fs::read_to_string(legacy).unwrap(), "f".repeat(64));
+    let pair = path.join("extension-pairing-v1");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(pair.metadata().unwrap().mode() & 0o777, 0o600);
+    }
+    #[cfg(windows)]
+    assert!(
+        !fs::read(&pair)
+            .unwrap()
+            .windows(back.len())
+            .any(|w| w == back.as_bytes())
+    );
+    fs::write(&pair, "corrupt").unwrap();
+    assert!(key::load(path, ID, PORT).is_err());
+    assert_eq!(fs::read_to_string(&pair).unwrap(), "corrupt");
+}
+
+#[test]
+#[cfg(unix)]
+fn pairing_refuses_aliases_and_shared_permissions() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = isolated();
+    let path = dir.path();
+    let other = path.join("other");
+    let pair = path.join("extension-pairing-v1");
+    symlink(&other, &pair).unwrap();
+    assert!(key::load(path, ID, PORT).is_err());
+    assert!(!other.exists());
+    fs::remove_file(&pair).unwrap();
+    key::load(path, ID, PORT).unwrap();
+    fs::hard_link(&pair, &other).unwrap();
+    assert!(key::load(path, ID, PORT).is_err());
+    fs::remove_file(other).unwrap();
+    fs::set_permissions(&pair, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(key::load(path, ID, PORT).is_err());
+    fs::set_permissions(&pair, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(key::load(path, ID, PORT).is_err());
+}
+
+#[test]
+fn invalid_id_and_busy_port_cannot_change_keys_or_block_shutdown() {
+    let dir = isolated();
+    let (tx, _rx) = async_channel::bounded(1);
+    for bad in [
+        "",
+        "a",
+        "abcdefghijklmnopabcdefghijklmnox",
+        "chrome-extension://bad",
+    ] {
+        assert!(Server::start(dir.path(), 0, bad, tx.clone()).is_err());
+    }
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    let mut server = Server::start(dir.path(), 0, ID, tx.clone()).unwrap();
+    let port = server.port();
+    let addr = (Ipv4Addr::LOCALHOST, port);
+    let _silent = TcpStream::connect(addr).unwrap();
+    assert!(Server::start(dir.path(), port, OTHER, tx).is_err());
+    assert!(key::load(dir.path(), ID, port).unwrap().as_str() == server.pairing_key());
+    fs::write(dir.path().join("extension-pairing-v1"), "damaged").unwrap();
+    assert!(server.rotate().is_err());
+    assert!(TcpStream::connect(addr).is_err());
+    server.stop();
+}
+
+#[test]
+fn bounded_queue_does_not_move_frames_between_peers_or_reuse_ids() {
+    let dir = isolated();
+    let (tx, _rx) = async_channel::bounded(1);
+    let mut server = Server::start(dir.path(), 0, ID, tx).unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let attach = |id| {
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let (queue, rx) = sync_channel(1);
+        server.shared.peers.lock().unwrap().insert(
+            id,
+            Peer {
+                socket,
+                authenticated: id != 2,
+                pending: Arc::new(AtomicUsize::new(0)),
+                queue,
+            },
+        );
+        (client, rx)
+    };
+    let (_a, rx) = attach(1);
+    let (_b, pending) = attach(2);
+    let (_c, other) = attach(3);
+    assert!(!server.send(2, json!("preauth")));
+    assert!(server.send(1, json!(123)));
+    assert!(!server.send(1, json!(456)));
+    assert!(!server.active(1));
+    assert_eq!(rx.recv().unwrap(), "123");
+    assert!(server.active(3));
+    assert!(other.try_recv().is_err() && pending.try_recv().is_err());
+    server.disconnect(3);
+    assert!(!server.send(3, json!("late")));
+    server.rotate().unwrap();
+    assert!(server.shared.peers.lock().unwrap().is_empty());
+    assert!(server.pairing_key() == key::load(dir.path(), ID, server.port()).unwrap().as_str());
+    let mut rate = Rate::per_second(2);
+    assert!(rate.allow(2));
+    assert!(!rate.allow(1));
+    rate.since -= Duration::from_secs(1);
+    assert!(rate.allow(1));
+}
+
+/// Run by tests/host-wire.mjs. No production control messages, files, user
+/// profiles or listening ports. The throwaway pairing code travels exclusively
+/// through the runner's private pipe, never an argument, env var or test log.
+#[test]
+#[ignore = "requires the isolated extension client runner"]
+fn extension_fixture() {
+    assert_eq!(
+        std::env::var("CMSPARK_WIRE_FIXTURE").as_deref(),
+        Ok("isolated")
+    );
+    let dir = isolated();
+    let (tx, rx) = async_channel::bounded(32);
+    let mut server = Server::start(dir.path(), 0, ID, tx).unwrap();
+    let announce = |s: &Server| println!("WIRE {}", json!({"key":s.pairing_key(),"port":s.port()}));
+    announce(&server);
+    let mut uploads = crate::host::uploads::Uploads::default();
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(45));
+        let Ok(Event::Host(update)) = rx.try_recv() else {
+            thread::sleep(Duration::from_millis(3));
+            continue;
+        };
+        match update {
+            Update::Connect {
+                peer,
+                surface,
+                client_instance_id,
+            } if server.active(peer) => {
+                assert_eq!(surface, "panel");
+                server.send(
+                    peer,
+                    json!({"type":"connected","peer":peer,"instance":client_instance_id}),
+                );
+            }
+            Update::Frame(peer, mut msg) if server.active(peer) => match msg["type"].as_str() {
+                Some("file.upload" | "file.upload.part") => {
+                    if let Some(work) = uploads.prepare(peer, &mut msg).unwrap() {
+                        assert!(msg.get("files").is_none() && msg.get("upload_id").is_none());
+                        let parsed = work.parse(&AtomicBool::new(false)).unwrap();
+                        assert!(parsed.text.contains("待办"));
+                        assert!(server.send(
+                            peer,
+                            json!({"type":"file.uploaded","files":parsed.names,
+                            "thread_id":msg["thread_id"]})
+                        ));
+                    }
+                }
+                Some("fixture.echo") => {
+                    assert!(msg.get("__cmspark_surface").is_none());
+                    assert!(server.send(
+                        peer,
+                        json!({"type":"fixture.reply","id":msg["id"],"peer":peer})
+                    ));
+                }
+                Some("fixture.rotate") => {
+                    server.rotate().unwrap();
+                    assert!(!server.active(peer));
+                    announce(&server);
+                }
+                Some("fixture.finish") => break,
+                _ => panic!("unrecognized fixture frame"),
+            },
+            _ => {}
+        }
+    }
+    server.stop();
+}

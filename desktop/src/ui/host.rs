@@ -1,0 +1,67 @@
+use super::*;
+use crate::host::wire::PORT;
+
+impl Workspace {
+    pub(super) fn host_view(&self, cx: &Context<Self>) -> Div {
+        let host = &self.host;
+        let running = host.server.is_some();
+        let paired = host.peers.len();
+        let description = if let Some(server) = &host.server {
+            format!("仅本机 · 端口 {} · {} 个扩展已连接", server.port(), paired)
+        } else {
+            "已关闭 · 仅允许指定的 Chrome 扩展".into()
+        };
+        let mut form = v_flex()
+            .gap_3()
+            .pt_5()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex().gap_2().child(badge("link", 0x258d80, cx)).child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("浏览器扩展"))
+                        .child(muted(description, cx)),
+                ),
+            );
+        if running && self.connection_state.remote.is_some() {
+            form=form.child(muted(format!("{} · 允许联网后，扩展发起的消息、附件、会话历史与所选资料会发到此模型。更换模型或配对码会撤销。",self.destination()),cx))
+                .child(Button::new("host-remote").label(if self.host_remote(){"撤销扩展联网并停止任务"}else{"允许扩展本次使用此远程模型"}).on_click(cx.listener(|s,_,_,cx|s.toggle_host_remote(cx))));
+        }
+        if running {
+            form=form.child(h_flex().flex_wrap().gap_2().justify_between()
+                .child(muted("启动时只恢复连接，联网权限和浏览器工具仍需重新开启。",cx))
+                .child(Button::new("host-resume").label(if host.resume{"取消启动时连接"}else{"启动时自动连接"}).on_click(cx.listener(|s,_,_,cx|{if let Err(e)=s.set_host_resume(!s.host.resume){s.host.status=e;}cx.notify();}))))
+                .child(muted("把完整配对码粘贴到新版扩展的连接设置，会替换扩展之前的配对码。请勿分享剪贴板内容。",cx))
+                .child(h_flex().gap_2().flex_wrap()
+                    .child(Button::new("host-copy").primary().label("复制配对码").on_click(cx.listener(|s,_,_,cx|{
+                        if let Some(server)=&s.host.server{
+                            cx.write_to_clipboard(ClipboardItem::new_string(server.pairing_key().to_owned()));
+                            s.host.status="已复制，请在新版扩展中完成配对。".into();cx.notify();
+                        }
+                    })))
+                    .child(Button::new("host-rotate").label("撤销并换码").on_click(cx.listener(|s,_,_,cx|{
+                        if let Err(e)=s.close_host(true){s.host.status=e;}
+                        cx.notify();
+                    })))
+                    .child(Button::new("host-stop").ghost().label("关闭连接").on_click(cx.listener(|s,_,_,cx|{
+                        if let Err(e)=s.close_host(false){s.host.status=e;}
+                        cx.notify();
+                    }))))
+                .child(h_flex().justify_between().flex_wrap().gap_2()
+                    .child(muted(if host.tools{"每次读写均需确认。关闭会停止扩展任务。"}else{"浏览器工具默认关闭，需本地模型支持工具调用。"},cx))
+                    .child(Button::new("host-tools").label(if host.tools{"关闭浏览器工具"}else{"启用逐次确认"}).on_click(cx.listener(|s,_,_,cx|{s.toggle_host_tools();cx.notify();}))));
+        } else {
+            form=form.child(muted("开启后，配对的扩展可读写本机对话、切换本地模型并提交任务。请先更新扩展，从扩展详情复制 ID。",cx))
+                .child(Input::new(&host.extension).large())
+                .child(h_flex().gap_2().flex_wrap().child(Button::new("host-start").label("开启本机连接").on_click(cx.listener(|s,_,_,cx|{
+                    if let Err(e)=s.enable_host(PORT,cx){s.host.status=e;}cx.notify();
+                }))).child(Button::new("host-parallel").ghost().label("用备用端口开启").on_click(cx.listener(|s,_,_,cx|{
+                    if let Err(e)=s.enable_host(PORT+1,cx){s.host.status=e;}cx.notify();
+                }))));
+        }
+        form.when(!host.status.is_empty(), |f| {
+            f.child(muted(host.status.clone(), cx))
+        })
+    }
+}

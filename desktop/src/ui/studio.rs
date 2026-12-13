@@ -3,6 +3,9 @@ use crate::store::jobs::{Job, Kind, Service};
 #[cfg(target_os = "macos")]
 use crate::{browser::Action, meeting::Source, runtime::Request};
 
+#[cfg(target_os = "macos")]
+mod captions;
+
 pub(super) fn box_view(cx: &App) -> Div {
     v_flex()
         .w_full()
@@ -42,6 +45,16 @@ impl Workspace {
     #[cfg(target_os = "macos")]
     pub(super) fn recording_indicator(&self, cx: &Context<Self>) -> Div {
         let Some(r) = self.studio.runtime.recording() else {
+            if self.host.meetings.busy() && self.host.meetings.granted() {
+                return h_flex().child(
+                    Button::new("revoke-panel-indicator")
+                        .small()
+                        .ghost()
+                        .icon(icon("square").size(px(12.)).text_color(rgb(0xdc5063)))
+                        .label("撤销扩展转写")
+                        .on_click(cx.listener(|s, _, _, cx| s.revoke_meeting(cx))),
+                );
+            }
             return div();
         };
         let id = r.id;
@@ -85,6 +98,9 @@ impl Workspace {
                 let first = reviewing && self.studio.runtime.recording().is_none();
                 area.when(first, |v| v.child(self.speaker_review(cx)))
                     .child(self.capture_card(narrow, cx))
+                    .when(self.host.server.is_some(), |v| {
+                        v.child(self.extension_meeting(cx))
+                    })
                     .when(reviewing && !first, |v| v.child(self.speaker_review(cx)))
                     .child(self.job_list(true, narrow, cx))
             }
@@ -145,10 +161,39 @@ impl Workspace {
                     )
                 })
                 .child(self.plans_view(cx))
+                .child(self.schedules_view(cx))
                 .child(self.job_list(false, narrow, cx))
             }
             _ => area,
         }
+    }
+    #[cfg(target_os = "macos")]
+    fn extension_meeting(&self, cx: &Context<Self>) -> Div {
+        let state = &self.host.meetings;
+        box_view(cx)
+            .child(heading(
+                "globe",
+                0x17837c,
+                "Chrome 会议转写",
+                state.label(),
+                cx,
+            ))
+            .child(h_flex().child(if state.granted() {
+                Button::new("revoke-panel-meeting")
+                    .small()
+                    .label("结束授权")
+                    .on_click(cx.listener(|s, _, _, cx| s.revoke_meeting(cx)))
+            } else {
+                Button::new("approve-panel-meeting")
+                    .small()
+                    .label("允许一次并保存原稿")
+                    .disabled(
+                        self.host.peers.len() != 1
+                            || self.studio.runtime.busy(Service::Meeting)
+                            || state.busy(),
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| s.approve_meeting(cx)))
+            }))
     }
     #[cfg(target_os = "macos")]
     fn capture_card(&self, narrow: bool, cx: &Context<Self>) -> Div {
@@ -226,6 +271,7 @@ impl Workspace {
                             d.child(
                                 Button::new("record")
                                     .primary()
+                                    .disabled(self.host.meetings.busy())
                                     .icon(icon("circle").size(px(13.)))
                                     .label(if source == Source::Microphone {
                                         "开始录音"
@@ -233,7 +279,17 @@ impl Workspace {
                                         "选择画面并录制"
                                     })
                                     .on_click(cx.listener(move |s, _, _, cx| {
-                                        s.run_task(Request::Record(source), cx)
+                                        let mac = &mut s.studio.mac;
+                                        mac.caption_prompt = None;
+                                        mac.caption_languages = false;
+                                        let live = mac.model.clone().filter(|_| mac.live_captions)
+                                            .map(crate::meeting::Live::new);
+                                        let (request, preview) = live.unzip();
+                                        mac.captions = preview;
+                                        s.run_task(Request::Record(source, request), cx);
+                                        if s.studio.runtime.recording().is_none() {
+                                            s.studio.mac.captions = None;
+                                        }
                                     })),
                             )
                         },
@@ -288,9 +344,59 @@ impl Workspace {
                                     cx.notify()
                                 })),
                         )
+                        .flex_wrap()
+                        .child(
+                            Button::new("live-captions")
+                                .small()
+                                .ghost()
+                                .icon(icon(if self.studio.mac.live_captions {
+                                    "square-check"
+                                } else {
+                                    "square"
+                                }))
+                                .label("录制时显示字幕")
+                                .tooltip("每隔几秒在本机识别。停止后会从录制文件重新转写，保存完整记录。")
+                                .disabled(busy)
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.studio.mac.live_captions = !s.studio.mac.live_captions;
+                                    cx.notify()
+                                })),
+                        )
                         .child(muted("仅本次运行", cx)),
                 )
             })
+            .when(self.studio.mac.live_captions && !busy, |v| {
+                v.child(muted("字幕仅在录制时预览。结束后会重新转写保存。麦克风不足一秒的短时断流会补入静音。", cx))
+            })
+            .when_some(
+                self.studio.mac.captions.as_ref().filter(|_| {
+                    rt.recording().is_some_and(|r| r.ready.is_some() && !r.stopping())
+                }),
+                |v, captions| {
+                    let display = captions.display();
+                    v.child(
+                        v_flex()
+                            .bg(t.muted)
+                            .rounded(px(12.))
+                            .p_3()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(icon("audio-lines").size(px(15.)).text_color(t.primary))
+                                    .child(div().font_weight(FontWeight::SEMIBOLD).child("本机字幕"))
+                                    .child(muted(display.status, cx).flex_1()),
+                            )
+                            .when(display.incomplete, |v| {
+                                v.child(muted("曾出现音频间断或字幕延迟，请在录制后核对原始文件和完整转写。", cx))
+                            })
+                            .children(display.lines.into_iter().map(|line| {
+                                v_flex().gap_1().child(div().text_size(px(14.)).child(line))
+                            }))
+                            .child(self.caption_controls(captions,cx)),
+                    )
+                },
+            )
             .when(!rt.media_status.is_empty(), |v| {
                 v.child(muted(rt.media_status.clone(), cx).text_color(t.secondary_foreground))
             })
@@ -322,6 +428,12 @@ impl Workspace {
                     .label(stop)
                     .disabled(j.stopping())
                     .on_click(cx.listener(move |s, _, _, cx| {
+                        #[cfg(target_os = "macos")]
+                        if service == Service::Meeting
+                            && let Some(captions) = &s.studio.mac.captions
+                        {
+                            captions.disable();
+                        }
                         s.studio.runtime.stop(id);
                         cx.notify()
                     })),
@@ -480,7 +592,14 @@ impl Workspace {
                 )
             })
             .when(meetings && job.saved() && job.archive_only(), |d| {
-                d.child(muted("未完整或来源不明的 WebM 仅归档", cx))
+                d.child(muted(
+                    if job.kind == Kind::Transcribe {
+                        "实时转写片段 · 仅归档"
+                    } else {
+                        "未完整或来源不明的 WebM 仅归档"
+                    },
+                    cx,
+                ))
             })
             .when(
                 meetings && job.saved() && job.kind.media() && !job.archive_only(),

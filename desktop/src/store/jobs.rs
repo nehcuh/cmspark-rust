@@ -6,6 +6,9 @@ use chrono::{DateTime, Local};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+pub(crate) mod extension;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Service {
     Meeting,

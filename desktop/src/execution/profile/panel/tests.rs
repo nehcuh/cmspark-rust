@@ -1,0 +1,175 @@
+use super::*;
+use std::{fs, os::unix::fs::PermissionsExt};
+
+fn review(db: &Store, m: Value) -> Box<Change> {
+    let Reply::Review(change) = prepare(db, &m).unwrap() else {
+        panic!("must wait for desktop consent")
+    };
+    change
+}
+fn add() -> Value {
+    json!({"type":"mcp.add","name":"schedule","server":{
+    "transport":"http","url":"https://example.test/mcp","enabled":true,"trust_level":"first-use"}})
+}
+
+#[test]
+fn exact_mcp_server_form_requires_approval_without_binding_wider_authority() {
+    let db = Store::memory();
+    assert!(!enabled(&db).unwrap());
+    let c = review(&db, add());
+    assert!(c.summary.contains("https://example.test/mcp"));
+    assert!(list(&db).unwrap().is_empty());
+    let reply = c.approve(&db).unwrap();
+    assert!(enabled(&db).unwrap());
+    assert_eq!(reply["type"], "mcp.servers.updated");
+    assert_eq!(reply["servers"][0]["config"]["trust_level"], "manual");
+    assert_eq!(reply["servers"][0]["connection"]["status"], "disconnected");
+    assert!(!reply.to_string().contains("example.test"));
+    let stale = review(&db, json!({"type":"mcp.delete","name":"schedule"}));
+    let toggle = review(
+        &db,
+        json!({"type":"mcp.toggle_server","name":"schedule","enabled":false}),
+    );
+    assert_eq!(toggle.approve(&db).unwrap()["servers"][0]["enabled"], false);
+    assert!(stale.approve(&db).is_err());
+    let p = list(&db).unwrap().remove(0);
+    assert!(p.prepare(Mode::List, "", "").is_err());
+    let change = review(
+        &db,
+        json!({"type":"mcp.update","name":"schedule","patch":{
+        "transport":"http","enabled":true,"url":"https://other.test/mcp","trust_level":"manual"}}),
+    );
+    change.approve(&db).unwrap();
+    let p = list(&db).unwrap().remove(0);
+    assert!(
+        p.prepare(Mode::List, "", "")
+            .unwrap()
+            .preview
+            .contains("https://other.test/mcp")
+    );
+    let revoke = json!({"type":"mcp.confirm.revoke","server":"schedule"});
+    let Reply::Ready(answer) = prepare(&db, &revoke).unwrap() else {
+        panic!()
+    };
+    assert_eq!(answer["session_scope"], "current_connection");
+    assert_eq!(answer["cached_grants"], 0);
+    let global = review(&db, json!({"type":"mcp.toggle_enabled","enabled":false}));
+    assert!(available(&db, &p));
+    global.approve(&db).unwrap();
+    assert!(!available(&db, &p));
+    let drop = review(&db, json!({"type":"mcp.delete","name":"schedule"}));
+    drop.approve(&db).unwrap();
+    assert!(list(&db).unwrap().is_empty());
+}
+
+#[test]
+fn no_secret_transfer_trust_promotion_private_server_probe_or_foreign_grant() {
+    let db = Store::memory();
+    let target = Target::HttpsOrLoopback {
+        url: "https://safe.test/mcp".into(),
+    };
+    let p = Profile::new("schedule", target.clone(), true, "keychain-secret", "").unwrap();
+    change(&db, &p, false).unwrap();
+    let hidden = Profile::new("hidden", target, false, "", "").unwrap();
+    change(&db, &hidden, false).unwrap();
+    for m in [
+        json!({"type":"mcp.delete","name":"schedule"}),
+        json!({"type":"mcp.toggle_server","name":"hidden","enabled":true}),
+        json!({"type":"mcp.update","name":"schedule","patch":add()["server"]}),
+        json!({"type":"mcp.confirm.revoke","server":"schedule","session_id":"foreign"}),
+        json!({"type":"mcp.confirm.revoke","server":"schedule","session":null}),
+        json!({"type":"mcp.add","name":"run","server":{"transport":"stdio","command":"node","cwd":"/tmp"}}),
+        json!({"type":"mcp.add","name":"run","server":{"transport":"stdio","command":"/bin/sh","cwd":"/tmp","env":{"API_KEY":"fixture-secret"}}}),
+        json!({"type":"mcp.toggle_enabled","enabled":true,"extra":null}),
+        json!({"type":"mcp.call","server":"schedule"}),
+    ] {
+        assert!(prepare(&db, &m).is_err());
+    }
+    for (field, v) in [
+        ("trust_level", json!("trusted")),
+        ("headers", json!({"Authorization":"Bearer fixture-secret"})),
+        ("security_capabilities", json!(["exec"])),
+        ("url", json!("http://outside.test")),
+    ] {
+        let mut m = add();
+        m["server"][field] = v;
+        assert!(prepare(&db, &m).is_err());
+    }
+    let c = review(
+        &db,
+        json!({"type":"mcp.toggle_server","name":"schedule","enabled":false}),
+    );
+    c.approve(&db).unwrap();
+    let changed = list(&db).unwrap().remove(0);
+    assert_eq!(changed.account().unwrap(), p.account().unwrap());
+    assert!(changed.authenticated() && changed.disabled);
+    assert!(!db.get(KEY).unwrap().unwrap().contains("keychain-secret"));
+    assert!(
+        !public_list(&db, "mcp.list")
+            .unwrap()
+            .to_string()
+            .contains("hidden")
+    );
+}
+
+#[test]
+fn panel_program_saves_never_launch_and_acp_only_uses_exact_enrolled_workspace() {
+    let tmp = tempfile::Builder::new()
+        .prefix("acp-panel-")
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let exe = tmp.path().join("agent");
+    fs::write(&exe, "#!/bin/sh\ntouch launched\n").unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let db = Store::memory();
+    let cfg = json!({"type":"mcp.add","name":"local","server":{"transport":"stdio",
+        "command":exe,"args":["run"],"cwd":tmp.path(),"enabled":true,"trust_level":"manual"}});
+    let reply = review(&db, cfg).approve(&db).unwrap();
+    assert!(!reply.to_string().contains(tmp.path().to_str().unwrap()));
+    let entry = Profile::new(
+        "agent",
+        Target::Program {
+            root: tmp.path().into(),
+            program: exe.clone(),
+            args: "[]".into(),
+            agent: true,
+        },
+        false,
+        "",
+        "",
+    )
+    .unwrap();
+    change(&db, &entry, false).unwrap();
+    let ask = json!({"type":"acp.ui_start","thread_id":"T","agent_id":"agent","workspace_root":tmp.path(),
+        "goal":"Review README","mode":"review_readonly","cloud_disclosure_accepted":true,
+        "page_context":"HIDDEN_METADATA","page_url":"https://private.test"});
+    assert!(agent(&db, &ask).is_err());
+    let share = review(&db, json!({"type":"acp.adopt_discovered"}));
+    assert!(agent(&db, &ask).is_err());
+    assert_eq!(share.approve(&db).unwrap()["adopted"], 1);
+    let (_, preview) = agent(&db, &ask).unwrap();
+    assert!(
+        preview.preview.contains(tmp.path().to_str().unwrap())
+            && preview.preview.contains("Review README")
+    );
+    assert!(!preview.preview.contains("HIDDEN_METADATA"));
+    for (k, v) in [
+        ("workspace_root", json!("/tmp")),
+        ("cloud_disclosure_accepted", json!(false)),
+        ("mode", json!("propose_diff")),
+        ("command", json!("/other")),
+        ("session_id", json!("foreign")),
+        ("agent_id", json!("local")),
+    ] {
+        let mut bad = ask.clone();
+        bad[k] = v;
+        assert!(agent(&db, &bad).is_err());
+    }
+    assert!(!tmp.path().join("launched").exists());
+    fs::remove_file(exe).unwrap();
+    let Reply::Ready(answer) = prepare(&db, &json!({"type":"acp.rediscover"})).unwrap() else {
+        panic!()
+    };
+    assert_eq!(answer["enabled"], false);
+    assert!(!answer.to_string().contains(tmp.path().to_str().unwrap()));
+}

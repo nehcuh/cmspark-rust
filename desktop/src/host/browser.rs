@@ -1,0 +1,309 @@
+//! Composer CAS and one-shot browser calls for authenticated extension sockets.
+//! All transitions run on the host's event loop. Only dispatch (from the model
+//! worker) can start an operation. Socket frames can only answer an existing one.
+mod calls;
+#[cfg(test)]
+mod tests;
+mod tools;
+
+use cmspark_lease::{Error, Holder, Registry, State};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+type Events = Vec<(u64, Value)>;
+
+pub(super) fn tools() -> Vec<Value> {
+    tools::definitions()
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Surface {
+    Panel,
+    Tray,
+    Summoner,
+}
+
+impl Surface {
+    fn holder(self) -> Holder {
+        match self {
+            Self::Panel | Self::Tray => Holder::Panel,
+            Self::Summoner => Holder::Overlay,
+        }
+    }
+}
+
+struct Client {
+    surface: Surface,
+    instance: String,
+}
+
+#[derive(Default)]
+pub(super) struct Browser {
+    peers: BTreeMap<u64, Client>,
+    registry: Registry,
+    overlay_owner: Option<String>,
+    calls: calls::Calls,
+}
+
+fn name(holder: Holder) -> &'static str {
+    match holder {
+        Holder::Panel => "panel",
+        Holder::Overlay => "overlay",
+    }
+}
+
+fn state_value(s: &State) -> Value {
+    json!({"thread_id":s.thread_id, "holder":name(s.holder), "rev":s.rev})
+}
+
+fn notification(s: &State) -> Value {
+    let mut msg = state_value(s);
+    msg["type"] = json!("composer.lease");
+    msg
+}
+
+fn error(code: &str) -> Value {
+    json!({"type":"error", "error":code, "error_code":code})
+}
+
+fn lease_error(err: Error) -> Value {
+    match err {
+        Error::EmptyThread => error("INVALID_THREAD_ID"),
+        Error::RevisionExhausted => error("LEASE_REV_EXHAUSTED"),
+        Error::RevisionMismatch(state) => {
+            let mut msg = state_value(&state);
+            msg["type"] = json!("composer.lease.error");
+            msg["error"] = json!("LEASE_REV_MISMATCH");
+            msg["error_code"] = json!("LEASE_REV_MISMATCH");
+            msg
+        }
+    }
+}
+
+fn valid_thread(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.trim() == id && !id.contains(char::is_control)
+}
+
+impl Browser {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    /// The transport assigns a unique peer and instance id *after* authentication.
+    /// Never update the owner of a pending operation using client-supplied fields.
+    pub(super) fn connect(&mut self, peer: u64, surface: &str, client_instance_id: &str) {
+        let surface = match surface {
+            "panel" => Surface::Panel,
+            "tray" => Surface::Tray,
+            "summoner" => Surface::Summoner,
+            _ => return,
+        };
+        if !client_instance_id.is_empty() {
+            self.peers.entry(peer).or_insert_with(|| Client {
+                surface,
+                instance: client_instance_id.into(),
+            });
+        }
+    }
+
+    pub(super) fn disconnect(&mut self, peer: u64) -> Events {
+        let Some(client) = self.peers.remove(&peer) else {
+            return vec![];
+        };
+        self.calls.disconnect(peer);
+        if !self.owns_overlay(&client) || self.peers.values().any(|p| self.owns_overlay(p)) {
+            return vec![];
+        }
+        let mut events = vec![];
+        let _ = self.release_overlay(&mut events);
+        events
+    }
+
+    fn owns_overlay(&self, client: &Client) -> bool {
+        client.surface == Surface::Summoner && self.overlay_owner.as_ref() == Some(&client.instance)
+    }
+
+    pub(super) fn revision(&self, thread: &str) -> Option<u64> {
+        self.registry.get(thread).ok().map(|state| state.rev)
+    }
+    pub(super) fn gate(&self, peer: u64, thread: &str) -> Result<(), Value> {
+        let client = self
+            .peers
+            .get(&peer)
+            .ok_or_else(|| error("PEER_NOT_CONNECTED"))?;
+        if !valid_thread(thread) {
+            return Err(error("INVALID_THREAD_ID"));
+        }
+        let state = self.registry.get(thread).map_err(lease_error)?;
+        if client.surface == Surface::Summoner
+            && (state.holder != Holder::Overlay || !self.owns_overlay(client))
+        {
+            return Err(error("OVERLAY_THREAD_MISMATCH"));
+        }
+        if state.holder != client.surface.holder() {
+            return Err(json!({"type":"chat.error", "thread_id":thread,
+                "error":"OVERLAY_STANDBY: composer is on the other surface",
+                "data":{"error_code":"OVERLAY_STANDBY","holder":name(state.holder)}}));
+        }
+        Ok(())
+    }
+
+    fn changed(&mut self, state: &State, except: Option<u64>, events: &mut Events) {
+        events.extend(self.stop(&state.thread_id));
+        let msg = notification(state);
+        events.extend(
+            self.peers
+                .keys()
+                .filter(|&&id| Some(id) != except)
+                .map(|&id| (id, msg.clone())),
+        );
+    }
+
+    fn release_overlay(&mut self, events: &mut Events) -> Result<Value, Value> {
+        let released = self
+            .registry
+            .release_all_overlay(None)
+            .map_err(lease_error)?;
+        self.overlay_owner = None;
+        if let Some(state) = &released {
+            self.changed(state, None, events);
+        }
+        Ok(
+            json!({"type":"composer.lease.released", "released":released.iter().map(state_value).collect::<Vec<_>>()}),
+        )
+    }
+
+    fn composer(
+        &mut self,
+        peer: u64,
+        kind: &str,
+        msg: &Value,
+        events: &mut Events,
+    ) -> Result<Value, Value> {
+        let client = &self.peers[&peer];
+        if kind == "composer.lease.release_overlay" {
+            if client.surface == Surface::Summoner
+                && !self.owns_overlay(client)
+                && self.overlay_owner.is_some()
+            {
+                return Err(error("OVERLAY_THREAD_MISMATCH"));
+            }
+            return self.release_overlay(events);
+        }
+        let id = msg["thread_id"]
+            .as_str()
+            .filter(|id| valid_thread(id))
+            .ok_or_else(|| error("INVALID_THREAD_ID"))?;
+        let current = self.registry.get(id).map_err(lease_error)?;
+        if kind == "composer.lease.get" {
+            return Ok(notification(&current));
+        }
+        let rev = msg["rev"]
+            .as_u64()
+            .ok_or_else(|| error("LEASE_REV_REQUIRED"))?;
+        let holder = client.surface.holder();
+        if holder == Holder::Overlay && self.overlay_owner.is_some() && !self.owns_overlay(client) {
+            return Err(error("OVERLAY_THREAD_MISMATCH"));
+        }
+        let change = match kind {
+            "composer.lease.claim" if msg["holder"] == name(holder) => {
+                self.registry.claim(id, holder, rev)
+            }
+            "composer.lease.claim" => return Err(error("LEASE_HOLDER_SURFACE_MISMATCH")),
+            "composer.lease.release"
+                if holder == Holder::Overlay && current.holder != Holder::Overlay =>
+            {
+                return Err(error("OVERLAY_THREAD_MISMATCH"));
+            }
+            "composer.lease.release" => self.registry.release(id, rev),
+            _ => return Err(error("UNSUPPORTED_LEASE_METHOD")),
+        }
+        .map_err(lease_error)?;
+        if change.state.holder == Holder::Overlay {
+            self.overlay_owner = Some(client.instance.clone());
+        } else if current.holder == Holder::Overlay {
+            self.overlay_owner = None;
+        }
+        self.changed(&change.state, Some(peer), events);
+        if let Some(state) = &change.released {
+            self.changed(state, None, events);
+        }
+        let mut response = notification(&change.state);
+        if kind == "composer.lease.claim" {
+            response["released_siblings"] =
+                json!(change.released.iter().map(state_value).collect::<Vec<_>>());
+        }
+        Ok(response)
+    }
+
+    pub(super) fn handle(&mut self, peer: u64, msg: &Value) -> Events {
+        let Some(client) = self.peers.get(&peer) else {
+            return vec![];
+        };
+        let mut events = self.calls.tick();
+        let kind = msg["type"].as_str().unwrap_or("");
+        if kind.starts_with("composer.lease.") {
+            let mut reply = self
+                .composer(peer, kind, msg, &mut events)
+                .unwrap_or_else(|v| v);
+            if let Some(id) = msg["id"].as_str().filter(|s| s.len() <= 128) {
+                reply["id"] = json!(id);
+            }
+            events.push((peer, reply));
+        } else if client.surface == Surface::Panel {
+            events.extend(self.calls.handle(peer, kind, msg));
+        }
+        events
+    }
+
+    pub(super) fn stop_target(&self, peer: u64, msg: &Value) -> Option<&str> {
+        self.calls.stop_target(peer, msg)
+    }
+
+    pub(super) fn stop(&mut self, thread: &str) -> Events {
+        self.calls.stop(thread)
+    }
+
+    // Only the native window can be an overlay. Wire peers start at one and
+    // cannot set their surface through a message field.
+    pub(super) fn take_overlay(&mut self, thread: &str) -> Result<Events, String> {
+        let rev = self.registry.get(thread).map_err(|_| "对话不可用")?.rev;
+        self.connect(0, "summoner", "native");
+        let mut events = vec![];
+        self.composer(
+            0,
+            "composer.lease.claim",
+            &json!({"thread_id":thread,"holder":"overlay","rev":rev}),
+            &mut events,
+        )
+        .map_err(|_| "暂时无法切换到浮窗")?;
+        Ok(events)
+    }
+    pub(super) fn in_overlay(&self, thread: &str) -> bool {
+        self.gate(0, thread).is_ok()
+    }
+    pub(super) fn busy(&self) -> bool {
+        self.calls.busy()
+    }
+    pub(super) fn tick(&mut self) -> Events {
+        self.calls.tick()
+    }
+
+    pub(super) fn dispatch(
+        &mut self,
+        peer: u64,
+        thread: &str,
+        tool_name: &str,
+        args: Value,
+    ) -> Result<calls::Dispatch, String> {
+        if self
+            .peers
+            .get(&peer)
+            .is_none_or(|p| p.surface != Surface::Panel)
+            || self.gate(peer, thread).is_err()
+        {
+            return Err("请从持有当前对话编辑权的已配对 Chrome 侧栏发起浏览器任务。".into());
+        }
+        self.calls.dispatch(peer, thread, tool_name, args)
+    }
+}

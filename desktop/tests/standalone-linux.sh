@@ -37,5 +37,16 @@ sleep 1
 [[ "$binary" -ef "/proc/$owned/exe" && $(window) == "$id" ]]
 if pgrep -P "$owned"; then echo "Unexpected child process" >&2; exit 1; else [[ $? == 1 ]]; fi
 [[ $(sqlite3 -readonly "$db" 'PRAGMA integrity_check; SELECT count(*) FROM threads; SELECT count(*) FROM native_jobs;') == $'ok\n0\n0' ]]
+# An older notebook-only executable can still create threads and native_jobs.
+# Check that this release also initialized the local extension backend without
+# restoring a pairing, any personal data, or an executable schedule.
+[[ ! -e "$(dirname "$db")/extension-pairing-v1" ]]
+[[ $(sqlite3 -readonly "$db" '
+  SELECT 1 FROM panel_activity WHERE singleton=1 AND revision=0
+    AND NOT EXISTS(SELECT 1 FROM host_files)
+    AND NOT EXISTS(SELECT 1 FROM panel_documents)
+    AND NOT EXISTS(SELECT 1 FROM panel_activity_images)
+    AND NOT EXISTS(SELECT 1 FROM panel_personal_todos)
+    AND NOT EXISTS(SELECT 1 FROM native_schedules);') == 1 ]]
 kill -0 "$owned"
 echo "PASS  standalone release, visible X11 window, empty isolated SQLite database"

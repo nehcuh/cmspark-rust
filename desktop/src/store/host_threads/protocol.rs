@@ -1,0 +1,429 @@
+use super::*;
+
+fn check_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return Err("invalid_thread_id".into());
+    }
+    Ok(())
+}
+
+pub struct Turn {
+    pub thread: String,
+    pub row: i64,
+    pub user: Value,
+    pub reply: String,
+}
+
+const THREAD_SELECT: &str =
+    "SELECT t.id,h.public_id,t.title,h.created,t.updated,h.trashed,h.metadata,t.pinned,
+(SELECT count(*) FROM lines WHERE thread=t.id),
+(SELECT substr(body,1,120) FROM lines WHERE thread=t.id AND body<>'' ORDER BY id DESC LIMIT 1)
+FROM threads t JOIN host_threads h ON t.id=h.thread WHERE t.archived=0";
+
+fn row_value(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let data: String = r.get(6)?;
+    let mut row = json!({
+        "id":r.get::<_,String>(1)?,"alias":r.get::<_,String>(2)?,
+        "created_at":iso(r.get(3)?),"updated_at":iso(r.get(4)?),
+        "pinned":r.get::<_,bool>(7)?,"message_count":r.get::<_,i64>(8)?,
+        "preview":r.get::<_,Option<String>>(9)?.unwrap_or_default(),
+        "config_override":{},"tool_whitelist":null,"pinned_tabs":[],"active_skill_ids":[],
+        "active_knowledge_ids":[],"skill_selection_mode":"auto","knowledge_selection_mode":"auto",
+        "mcp_selection_mode":"auto","active_mcp_server_ids":[],"mission_board":null,"board_mode":false
+    });
+    let metadata = serde_json::from_str::<serde_json::Map<String, Value>>(&data)
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    row.as_object_mut().unwrap().extend(metadata);
+    if let Some(stamp) = r.get::<_, Option<i64>>(5)? {
+        row["trashed_at"] = json!(iso(stamp));
+    }
+    Ok(row)
+}
+
+impl Store {
+    pub fn host_id(&self, id: &str, trash: bool) -> Result<i64> {
+        check_id(id)?;
+        self.db.query_row("SELECT h.thread FROM host_threads h JOIN threads t ON t.id=h.thread WHERE h.public_id=? AND archived=0 AND (? OR trashed IS NULL)",params![id,trash],|r|r.get(0)).optional().map_err(db_error)?.ok_or_else(||"thread_not_found".into())
+    }
+    pub fn public_id(&self, id: i64) -> Result<String> {
+        self.db
+            .query_row(
+                "SELECT public_id FROM host_threads WHERE thread=?",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(db_error)
+    }
+    pub fn host_row(&self, id: i64) -> Result<Value> {
+        self.db
+            .query_row(&format!("{THREAD_SELECT} AND t.id=?"), [id], row_value)
+            .map_err(db_error)
+    }
+    pub fn host_list(&self, m: &Value) -> Result<Value> {
+        let trash = m["only_trashed"] == true;
+        let all = trash || m["include_trashed"] == true;
+        let mut stmt=self.db.prepare(&format!("{THREAD_SELECT} AND (?1 OR h.trashed IS NULL) AND (NOT ?2 OR h.trashed IS NOT NULL) ORDER BY t.pinned DESC,t.updated DESC,t.id DESC")).map_err(db_error)?;
+        let rows = stmt
+            .query_map([all, trash], row_value)
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db_error)?;
+        let count: i64 = self
+            .db
+            .query_row(
+                "SELECT count(*) FROM host_threads h JOIN threads t ON t.id=h.thread WHERE trashed IS NOT NULL AND t.archived=0",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        Ok(
+            json!({"type":"thread.list","threads":rows,"trash_count":count,"include_trashed":all,"only_trashed":trash,"list_scope":if trash{"trash"}else if all{"all"}else{"active"}}),
+        )
+    }
+    pub fn host_search_rows(&self) -> Result<Vec<Value>> {
+        // Search and preview have separate disclosure scopes. Search never reads the transcript.
+        let mut stmt=self.db.prepare("SELECT h.public_id,t.title,t.updated FROM threads t JOIN host_threads h ON h.thread=t.id WHERE t.archived=0 AND h.trashed IS NULL ORDER BY t.updated DESC,t.id DESC").map_err(db_error)?;
+        stmt.query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"alias":r.get::<_,String>(1)?,"updated_at":iso(r.get(2)?)}))).map_err(db_error)?.collect::<rusqlite::Result<_>>().map_err(db_error)
+    }
+    /// References use the same bounded, redacted preview as thread.peek. Never
+    /// trust display titles or excerpts supplied by the sender.
+    pub fn host_preview(&self, public: &str) -> Result<Value> {
+        let id = self.host_id(public, false)?;
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT user,body FROM lines WHERE thread=? AND state='' ORDER BY id DESC LIMIT 8",
+            )
+            .map_err(db_error)?;
+        let mut messages=stmt.query_map([id],|r|Ok(json!({"role":if r.get::<_,bool>(0)?{"user"}else{"assistant"},"content":r.get::<_,String>(1)?}))).map_err(db_error)?.collect::<rusqlite::Result<Vec<Value>>>().map_err(db_error)?;
+        messages.reverse();
+        crate::store::host_search::peek(&self.host_row(id)?, &messages)
+    }
+    pub fn host_history(&self, id: i64) -> Result<Value> {
+        let row = self.host_row(id)?;
+        let run = self.runs.iter().find(|r| r.thread == id);
+        let mut stmt=self.db.prepare("SELECT m.public_id,l.user,l.body,m.created,l.state,m.submission,l.id FROM lines l JOIN host_messages m ON l.id=m.line WHERE l.thread=? ORDER BY l.id").map_err(db_error)?;
+        let mut messages = vec![];
+        let mut rows = stmt.query([id]).map_err(db_error)?;
+        let mut size = 0usize;
+        while let Some(r) = rows.next().map_err(db_error)? {
+            let line: i64 = r.get(6).map_err(db_error)?;
+            let body = if let Some(active) = run.filter(|a| a.row == line) {
+                active.body.clone()
+            } else {
+                r.get::<_, String>(2).map_err(db_error)?
+            };
+            size += body.len() + 192;
+            if size > 8 * 1024 * 1024 {
+                return Err("history_too_large".into());
+            }
+            let state: String = r.get(4).map_err(db_error)?;
+            let mut msg = json!({"id":r.get::<_,String>(0).map_err(db_error)?,"thread_id":row["id"],
+              "role": if r.get::<_,bool>(1).map_err(db_error)?{"user"}else{"assistant"},
+              "content":body,"created_at":iso(r.get(3).map_err(db_error)?)});
+            if let Some(s) = r.get::<_, Option<String>>(5).map_err(db_error)? {
+                msg["client_message_id"] = json!(s);
+            }
+            if !state.is_empty() && state != "live" {
+                msg["interrupted"] = json!(true);
+                msg["error"] = json!(state);
+            }
+            messages.push(msg);
+        }
+        Ok(
+            json!({"type":"thread.messages","thread_id":row["id"],"messages":messages,"trashed": !row["trashed_at"].is_null(),
+            "active_skill_ids":row["active_skill_ids"],"active_knowledge_ids":row["active_knowledge_ids"],
+            "run_status":if run.is_some(){"llm"}else{"idle"},"pending_tools":[]}),
+        )
+    }
+    pub fn ticket_for(&self, id: i64) -> Option<u64> {
+        self.runs.iter().find(|r| r.thread == id).map(|r| r.ticket)
+    }
+    pub fn host_turn(&self, ticket: u64) -> Result<Turn> {
+        let active = self
+            .runs
+            .iter()
+            .find(|r| r.ticket == ticket)
+            .ok_or("stale_ticket")?;
+        let thread = self.public_id(active.thread)?;
+        self.db.query_row("SELECT m.public_id,l.body,m.created,m.submission,(SELECT public_id FROM host_messages WHERE line=?1) FROM host_messages m JOIN lines l ON m.line=l.id WHERE l.thread=?2 AND l.id<?1 AND l.user=1 ORDER BY l.id DESC LIMIT 1",params![active.row,active.thread],|r|{
+            let mut user=json!({"type":"chat.user","thread_id":thread,"message_id":r.get::<_,String>(0)?,"content":r.get::<_,String>(1)?,"created_at":iso(r.get(2)?)});
+            if let Some(s)=r.get::<_,Option<String>>(3)? {user["client_message_id"]=json!(s);}
+            Ok(Turn{thread,row:active.thread,user,reply:r.get(4)?})
+        }).map_err(db_error)
+    }
+    pub fn host_reply(&self, turn: &Turn) -> Result<String> {
+        self.db.query_row("SELECT body FROM lines l JOIN host_messages m ON l.id=m.line WHERE m.public_id=? AND l.thread=? AND l.state='' AND l.user=0",params![turn.reply,turn.row],|r|r.get(0)).map_err(db_error)
+    }
+    pub fn live_tickets(&self) -> Vec<u64> {
+        self.runs.iter().map(|r| r.ticket).collect()
+    }
+    pub fn last_message_id(&self, id: i64) -> Result<Option<String>> {
+        self.db
+            .query_row(
+                "SELECT public_id FROM host_messages WHERE thread=? ORDER BY line DESC LIMIT 1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)
+    }
+    pub fn host_replay(
+        &self,
+        id: i64,
+        client: &str,
+        body: &str,
+        digest: Option<&str>,
+    ) -> Result<bool> {
+        if self
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM retired_submissions WHERE thread=? AND submission=?)",
+                params![id, client],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(db_error)?
+        {
+            return Err("submission_superseded".into());
+        }
+        let old:Option<(String,Option<String>)>=self.db.query_row("SELECT body,f.digest FROM lines l JOIN host_messages m ON l.id=m.line LEFT JOIN host_files f ON f.line=l.id WHERE m.thread=? AND m.submission=?",params![id,client],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db_error)?;
+        match old {
+            Some((s, d)) if s != body || d.as_deref() != digest => {
+                Err("client_message_conflict".into())
+            }
+            Some(_) => Ok(true),
+            None => Ok(false),
+        }
+    }
+    pub fn host_begin(
+        &mut self,
+        id: i64,
+        body: &str,
+        client: Option<&str>,
+        digest: Option<&str>,
+    ) -> Result<Request> {
+        if id <= 0 {
+            return Err("thread_not_found".into());
+        }
+        self.begin_for(id, body, false, (client, digest), false, None)
+    }
+    pub fn host_regenerate(
+        &mut self,
+        id: i64,
+        message: &str,
+        edit: Option<&Value>,
+    ) -> Result<Request> {
+        let (row,body,user):(i64,String,bool)=self.db.query_row(
+            "SELECT u.id,u.body,l.user FROM lines l JOIN host_messages m ON l.id=m.line JOIN lines u ON u.thread=l.thread AND u.user=1 AND u.id<=l.id WHERE m.public_id=? AND l.thread=? ORDER BY u.id DESC LIMIT 1",
+            params![message,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(db_error)?.ok_or("message_not_found")?;
+        let selected = match edit.filter(|v| !v.is_null()) {
+            None => body.as_str(),
+            Some(v) if user => v.as_str().ok_or("invalid_edit")?,
+            _ => return Err("cannot_edit_reply".into()),
+        };
+        self.begin_for(id, selected, false, (None, None), false, Some(row))
+    }
+    pub fn host_create(&self, m: &Value) -> Result<Value> {
+        let alias = title(&m["alias"])?;
+        let custom = self.panel_model(&m["config_override"])?.is_some();
+        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        tx.execute(
+            "INSERT INTO threads(title,updated) VALUES(?,?)",
+            params![alias, Local::now().timestamp_millis()],
+        )
+        .map_err(db_error)?;
+        let id = tx.last_insert_rowid();
+        if let Some(public) = m.get("id") {
+            let public = public.as_str().ok_or("invalid_thread_id")?;
+            check_id(public)?;
+            tx.execute(
+                "UPDATE host_threads SET public_id=? WHERE thread=?",
+                params![public, id],
+            )
+            .map_err(|_| "duplicate_thread_id")?;
+        }
+        if custom {
+            self.write_host_update(
+                id,
+                &json!({"updates":{"config_override":m["config_override"]}}),
+            )?;
+        }
+        let row = self.host_row(id)?;
+        tx.commit().map_err(db_error)?;
+        Ok(json!({"type":"thread.created","thread":row}))
+    }
+    pub fn host_update(&self, id: i64, m: &Value) -> Result<Value> {
+        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let reply = self.write_host_update(id, m)?;
+        tx.commit().map_err(db_error)?;
+        Ok(reply)
+    }
+    pub(crate) fn write_host_update(&self, id: i64, m: &Value) -> Result<Value> {
+        if self.db.is_autocommit() {
+            return Err("transaction_required".into());
+        }
+        let updates = m["updates"]
+            .as_object()
+            .filter(|o| !o.is_empty())
+            .ok_or("invalid_updates")?;
+        let tx = &self.db;
+        let raw: String = tx
+            .query_row(
+                "SELECT metadata FROM host_threads WHERE thread=? AND trashed IS NULL",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        let mut meta: Value = serde_json::from_str(&raw).map_err(|_| "invalid_thread")?;
+        if let Some(scope) = m.get("expected_knowledge_scope") {
+            let current = self.host_row(id)?;
+            if updates.len() != 1
+                || m["updates"]["knowledge_selection_mode"] != "manual"
+                || scope["mode"] != current["knowledge_selection_mode"]
+                || scope["selected"] != current["active_knowledge_ids"]
+            {
+                return Err("STALE_KNOWLEDGE_SCOPE".into());
+            }
+        }
+        for (key, v) in updates {
+            let valid = match key.as_str() {
+                "alias" if v.is_string() => {
+                    changed_thread(tx.execute(
+                        "UPDATE threads SET title=? WHERE id=?",
+                        params![title(v)?, id],
+                    ))?;
+                    continue;
+                }
+                "tool_whitelist" if v.is_null() => true,
+                "tool_whitelist"
+                | "user_tags"
+                | "active_skill_ids"
+                | "active_mcp_server_ids"
+                | "active_knowledge_ids" => v.as_array().is_some_and(|a| {
+                    a.len() <= 256
+                        && a.iter()
+                            .all(|i| i.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 256))
+                }),
+                "pinned_tabs" => v
+                    .as_array()
+                    .is_some_and(|a| a.len() <= 100 && a.iter().all(|i| i.as_u64().is_some())),
+                "skill_selection_mode" | "knowledge_selection_mode" | "mcp_selection_mode" => {
+                    matches!(v.as_str(), Some("auto" | "manual" | "all"))
+                }
+                "knowledge_smart_match" | "knowledge_route_by_group" => v.is_boolean(),
+                "topic_folder" => v.is_null() || v.as_str().is_some_and(|s| s.len() <= 256),
+                "config_override" => {
+                    self.panel_model(v)?;
+                    true
+                }
+                _ => false,
+            };
+            if !valid {
+                return Err("unsupported_thread_setting".into());
+            }
+            meta[key] = v.clone();
+        }
+        let encoded = meta.to_string();
+        if encoded.len() > 65536 {
+            return Err("metadata_too_large".into());
+        }
+        changed_thread(tx.execute(
+            "UPDATE host_threads SET metadata=? WHERE thread=?",
+            params![encoded, id],
+        ))?;
+        let row = self.host_row(id)?;
+        Ok(json!({"type":"thread.updated","thread":row}))
+    }
+
+    pub fn host_remove(&self, public: &str, mode: &str, only_empty: bool) -> Result<Value> {
+        let id = self.host_id(public, true)?;
+        if self.ticket_for(id).is_some() {
+            return Err("thread_busy".into());
+        }
+        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        if only_empty && (mode!="hard" || tx.query_row("SELECT EXISTS(SELECT 1 FROM lines WHERE thread=?1 UNION ALL SELECT 1 FROM drafts WHERE thread=?1 AND length(body)>0)",[id],|r|r.get::<_,bool>(0)).map_err(db_error)?) {return Err("not_empty".into());}
+        let reply = match mode {
+            "hard" => {
+                tx.execute("DELETE FROM drafts WHERE thread=?", [id])
+                    .map_err(db_error)?;
+                changed_thread(tx.execute("DELETE FROM threads WHERE id=?", [id]))?;
+                json!({"type":"thread.deleted","thread_id":public,"mode":"hard"})
+            }
+            "trash" => {
+                changed_thread(tx.execute(
+                    "UPDATE host_threads SET trashed=COALESCE(trashed,?) WHERE thread=?",
+                    params![Local::now().timestamp_millis(), id],
+                ))?;
+                json!({"type":"thread.trashed","thread_id":public,"thread":self.host_row(id)?,"mode":"trash"})
+            }
+            "restore" => {
+                changed_thread(tx.execute(
+                    "UPDATE host_threads SET trashed=NULL WHERE thread=? AND trashed IS NOT NULL",
+                    [id],
+                ))?;
+                json!({"type":"thread.updated","thread":self.host_row(id)?})
+            }
+            _ => return Err("invalid_mode".into()),
+        };
+        tx.commit().map_err(db_error)?;
+        Ok(reply)
+    }
+
+    pub fn host_fork(&self, source: i64, m: &Value) -> Result<Value> {
+        let through = m["message_id"].as_str().ok_or("missing_message")?;
+        if self.ticket_for(source).is_some() {
+            return Err("thread_busy".into());
+        }
+        let op = m
+            .get("operation_id")
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 256)
+                    .ok_or("invalid_operation_id")
+            })
+            .transpose()?;
+        let alias = title(&m["alias"])?;
+        let origin = format!("{source}/{through}/{alias}");
+        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let existing = tx
+            .query_row(
+                "SELECT thread,fork_origin FROM host_threads WHERE fork_key=?",
+                [op],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let id = if let Some((id, key)) = existing {
+            if key != origin {
+                return Err("operation_conflict".into());
+            }
+            id
+        } else {
+            let last:i64=tx.query_row("SELECT l.id FROM lines l JOIN host_messages h ON l.id=h.line WHERE l.thread=? AND h.public_id=? AND l.user=0 AND l.state=''",params![source,through],|r|r.get(0)).optional().map_err(db_error)?.ok_or("invalid_fork_point")?;
+            tx.execute("INSERT INTO threads(title,updated) SELECT COALESCE(NULLIF(?,''),title),? FROM threads WHERE id=?",params![alias,Local::now().timestamp_millis(),source]).map_err(db_error)?;
+            let id = tx.last_insert_rowid();
+            tx.execute(
+                "UPDATE host_threads SET fork_key=?,fork_origin=?,metadata=(SELECT metadata FROM host_threads WHERE thread=?) WHERE thread=?",
+                params![op, origin, source,id],
+            )
+            .map_err(db_error)?;
+            tx.execute("INSERT INTO lines(thread,user,body,state) SELECT ?,user,body,state FROM lines WHERE thread=? AND id<=? ORDER BY id",params![id,source,last]).map_err(db_error)?;
+            tx.execute("WITH old AS (SELECT id,row_number() OVER(ORDER BY id) n FROM lines WHERE thread=?1 AND id<=?2),
+                 copy AS (SELECT id,row_number() OVER(ORDER BY id) n FROM lines WHERE thread=?3)
+                 INSERT INTO host_files(line,digest) SELECT copy.id,f.digest FROM old JOIN host_files f ON f.line=old.id JOIN copy USING(n)",
+                params![source,last,id]).map_err(db_error)?;
+            id
+        };
+        let mut reply = json!({"type":"thread.forked","thread":self.host_row(id)?,"messages":self.host_history(id)?["messages"]});
+        if let Some(op) = op {
+            reply["operation_id"] = json!(op);
+        }
+        tx.commit().map_err(db_error)?;
+        Ok(reply)
+    }
+}

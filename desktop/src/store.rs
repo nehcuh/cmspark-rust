@@ -11,11 +11,22 @@ use std::sync::{
 type Result<T> = std::result::Result<T, String>;
 
 #[cfg(feature = "native-runtime")]
+pub(crate) mod host_activity;
+#[cfg(feature = "native-runtime")]
+pub(crate) mod host_config;
+#[cfg(feature = "native-runtime")]
+pub(crate) mod host_resources;
+#[cfg(feature = "native-runtime")]
+pub(crate) mod host_search;
+pub(crate) mod host_threads;
+#[cfg(feature = "native-runtime")]
 pub mod jobs;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub mod migrate;
 #[cfg(feature = "native-runtime")]
 pub mod plans;
+#[cfg(feature = "native-runtime")]
+pub(crate) mod schedules;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub mod speakers;
 // Same predicate and source bytes as the selected Anneal unit in rust/verification.
@@ -55,7 +66,7 @@ pub struct Store {
     db: Connection,
     _lock: Option<File>,
     seq: u64,
-    run: Option<Run>,
+    runs: Vec<Run>,
     pub selected: i64,
     pub lines: Vec<Line>,
 }
@@ -178,18 +189,36 @@ impl Store {
         .map_err(db_error)?;
         #[cfg(feature = "native-runtime")]
         jobs::recover(&db)?;
+        host_threads::init(&db)?;
+        #[cfg(feature = "native-runtime")]
+        host_config::init(&db)?;
+        #[cfg(feature = "native-runtime")]
+        host_resources::init(&db)?;
+        #[cfg(feature = "native-runtime")]
+        host_activity::init(&db)?;
         #[cfg(feature = "native-runtime")]
         plans::init(&db)?;
+        #[cfg(feature = "native-runtime")]
+        schedules::init(&db)?;
         Ok(Self {
             db,
             _lock: lock,
             seq: 0,
-            run: None,
+            runs: vec![],
             selected: 0,
             lines: Vec::new(),
         })
     }
 
+    #[cfg(feature = "native-runtime")]
+    pub fn directory(&self) -> Result<&Path> {
+        self.db
+            .path()
+            .map(Path::new)
+            .and_then(Path::parent)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| "配对需要独立的本地数据目录".into())
+    }
     pub fn get(&self, k: &str) -> Result<Option<String>> {
         self.db
             .query_row("SELECT v FROM preferences WHERE k=?", [k], |r| r.get(0))
@@ -206,9 +235,14 @@ impl Store {
 
     pub fn set_connection(&self, base: &str, model: &str) -> Result<()> {
         // A remote authorization must never become a startup preference.
-        crate::inference::validate_base(base)?;
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
-        let written = tx
+        self.write_connection(base, model)?;
+        tx.commit().map_err(db_error)
+    }
+    fn write_connection(&self, base: &str, model: &str) -> Result<()> {
+        crate::inference::validate_base(base)?;
+        let written = self
+            .db
             .execute(
                 "INSERT INTO preferences(k, v) VALUES ('base', ?1), ('model', ?2)
              ON CONFLICT(k) DO UPDATE SET v=excluded.v",
@@ -218,14 +252,14 @@ impl Store {
         if written != 2 {
             return Err("未能完整保存模型连接".into());
         }
-        tx.commit().map_err(db_error)
+        Ok(())
     }
 
     pub fn list(&self, query: &str, archived: bool) -> Result<Vec<Thread>> {
         let mut stmt = self
             .db
             .prepare(
-                "SELECT id,title,updated,pinned FROM threads t WHERE archived=?1 AND
+                "SELECT id,title,updated,pinned FROM threads t WHERE archived=?1 AND NOT EXISTS (SELECT 1 FROM host_threads h WHERE h.thread=t.id AND h.trashed IS NOT NULL) AND
           (?2='' OR instr(lower(title),lower(?2))>0 OR EXISTS
             (SELECT 1 FROM lines WHERE thread=t.id AND instr(lower(body),lower(?2))>0))
           ORDER BY pinned DESC, updated DESC, id DESC",
@@ -249,6 +283,11 @@ impl Store {
     }
 
     pub fn select(&mut self, id: i64) -> Result<()> {
+        self.lines = self.read_lines(id)?;
+        self.selected = id;
+        Ok(())
+    }
+    fn read_lines(&self, id: i64) -> Result<Vec<Line>> {
         let mut stmt = self
             .db
             .prepare("SELECT user,body,state FROM lines WHERE thread=? ORDER BY id")
@@ -264,18 +303,25 @@ impl Store {
             .map_err(db_error)?
             .collect::<rusqlite::Result<_>>()
             .map_err(db_error)?;
-        if id != 0 && lines.is_empty() {
+        if id != 0
+            && lines.is_empty()
+            && !self
+                .db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM threads WHERE id=?)",
+                    [id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(db_error)?
+        {
             return Err("找不到这段对话".into());
         }
-        if let Some(run) = &self.run
-            && run.thread == id
+        if let Some(run) = self.runs.iter().find(|r| r.thread == id)
             && let Some(last) = lines.last_mut()
         {
             last.body.clone_from(&run.body);
         }
-        self.lines = lines;
-        self.selected = id;
-        Ok(())
+        Ok(lines)
     }
 
     pub fn draft(&self) -> Result<String> {
@@ -345,14 +391,25 @@ impl Store {
     }
 
     pub fn busy(&self) -> bool {
-        self.run.is_some()
+        !self.runs.is_empty()
     }
     pub fn sending(&self) -> bool {
-        self.run.as_ref().is_some_and(|r| r.thread == self.selected)
+        self.runs.iter().any(|r| r.thread == self.selected)
     }
     pub fn begin(&mut self, body: &str, retry: bool) -> Result<Request> {
-        if self.busy() {
-            return Err("另一个回复正在生成".into());
+        self.begin_for(self.selected, body, retry, (None, None), true, None)
+    }
+    fn begin_for(
+        &mut self,
+        thread: i64,
+        body: &str,
+        retry: bool,
+        (submission, attachment): (Option<&str>, Option<&str>),
+        foreground: bool,
+        replace_from: Option<i64>,
+    ) -> Result<Request> {
+        if self.runs.len() >= 8 || self.runs.iter().any(|r| r.thread == thread) {
+            return Err("已有回复正在生成，请稍后重试".into());
         }
         if body.trim().is_empty() || body.len() > 128 * 1024 {
             return Err("单条消息须在 128 KB 以内且不能为空".into());
@@ -366,7 +423,14 @@ impl Store {
             .take(30)
             .collect();
         let now = Local::now().timestamp_millis();
-        let mut id = self.selected;
+        let mut id = thread;
+        let other;
+        let lines = if thread == self.selected {
+            &self.lines
+        } else {
+            other = self.read_lines(thread)?;
+            &other
+        };
         let tx = self.db.transaction().map_err(db_error)?;
         if id == 0 {
             tx.execute(
@@ -377,18 +441,63 @@ impl Store {
             id = tx.last_insert_rowid();
         } else if tx
             .execute(
-                "UPDATE threads SET updated=? WHERE id=? AND archived=0",
-                params![now, id],
+                "UPDATE threads SET updated=?1,title=CASE WHEN title='' THEN ?3 ELSE title END WHERE id=?2 AND archived=0 AND NOT EXISTS (SELECT 1 FROM host_threads WHERE thread=?2 AND trashed IS NOT NULL)",
+                params![now, id, title],
             )
             .map_err(db_error)?
             != 1
         {
             return Err("请先恢复已归档的对话".into());
         }
+        if retry || replace_from.is_some() {
+            let missing:bool=tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM host_files WHERE line=COALESCE(?1,(SELECT max(id) FROM lines WHERE user=1 AND thread=?2)))",
+                params![replace_from,id],|r|r.get(0)).map_err(db_error)?;
+            if missing {
+                return Err("请重新附上原始文件后发送".into());
+            }
+        }
+        let keep = if let Some(row) = replace_from {
+            let count: usize = tx
+                .query_row(
+                    "SELECT count(*) FROM lines WHERE thread=? AND id<?",
+                    params![id, row],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)?;
+            if count >= lines.len() || !lines[count].user {
+                return Err("对话记录已变化".into());
+            }
+            // A later retry of an edited or pruned prompt must never run as a new instruction.
+            tx.execute("INSERT OR IGNORE INTO retired_submissions(thread,submission)
+                SELECT m.thread,m.submission FROM host_messages m JOIN lines l ON m.line=l.id
+                WHERE m.thread=?1 AND (m.line>?2 OR (m.line=?2 AND l.body<>?3)) AND m.submission IS NOT NULL",params![id,row,body]).map_err(db_error)?;
+            if lines[count].body != body {
+                tx.execute("UPDATE host_messages SET submission=NULL,public_id=lower(hex(randomblob(16))) WHERE line=?",[row]).map_err(db_error)?;
+            }
+            tx.execute(
+                "DELETE FROM lines WHERE thread=? AND id>?",
+                params![id, row],
+            )
+            .map_err(db_error)?;
+            let changed = tx
+                .execute(
+                    "UPDATE lines SET body=? WHERE id=? AND thread=? AND user=1",
+                    params![body, row, id],
+                )
+                .map_err(db_error)?;
+            if changed != 1 {
+                return Err("对话记录已变化".into());
+            }
+            count
+        } else {
+            lines.len()
+        };
+        let lines = &lines[..keep];
         // Keep completed turns intact and avoid sending failed or unfinished answers.
         let mut pairs = Vec::new();
         let mut total = body.len();
-        let (turns, remainder) = self.lines.as_chunks::<2>();
+        let (turns, remainder) = lines.as_chunks::<2>();
         if !remainder.is_empty() {
             return Err("对话记录不完整，请重新核对历史".into());
         }
@@ -412,9 +521,8 @@ impl Store {
         }
         messages.push(json!({"role":"user","content":body}));
         if retry {
-            if !self.lines.last().is_some_and(|l| !l.state.is_empty())
-                || self
-                    .lines
+            if !lines.last().is_some_and(|l| !l.state.is_empty())
+                || lines
                     .iter()
                     .rev()
                     .nth(1)
@@ -432,14 +540,27 @@ impl Store {
             if changed != 1 {
                 return Err("对话记录已变化，无法重试".into());
             }
-        } else {
-            tx.execute("DELETE FROM drafts WHERE thread=?", [self.selected])
-                .map_err(db_error)?;
+        } else if replace_from.is_none() {
+            if foreground {
+                tx.execute("DELETE FROM drafts WHERE thread=?", [thread])
+                    .map_err(db_error)?;
+            }
             tx.execute(
                 "INSERT INTO lines(thread,user,body,state) VALUES (?,1,?,'')",
                 params![id, body],
             )
             .map_err(db_error)?;
+            let line = tx.last_insert_rowid();
+            if let Some(digest) = attachment {
+                tx.execute(
+                    "INSERT INTO host_files(line,digest) VALUES (?,?)",
+                    params![line, digest],
+                )
+                .map_err(db_error)?;
+            }
+            if let Some(client) = submission {
+                host_threads::identify(&tx, line, client)?;
+            }
         }
         tx.execute(
             "INSERT INTO lines(thread,user,body,state) VALUES (?,0,'','live')",
@@ -448,24 +569,29 @@ impl Store {
         .map_err(db_error)?;
         let row = tx.last_insert_rowid();
         tx.commit().map_err(db_error)?;
-        self.selected = id;
         self.seq = ticket;
-        if retry {
-            self.lines.pop();
-        } else {
+        if foreground {
+            self.selected = id;
+        }
+        if id == self.selected {
+            self.lines.truncate(keep);
+            if retry {
+                self.lines.pop();
+            } else {
+                self.lines.push(Line {
+                    user: true,
+                    body: body.into(),
+                    state: String::new(),
+                });
+            }
             self.lines.push(Line {
-                user: true,
-                body: body.into(),
-                state: String::new(),
+                user: false,
+                body: String::new(),
+                state: "live".into(),
             });
         }
-        self.lines.push(Line {
-            user: false,
-            body: String::new(),
-            state: "live".into(),
-        });
         let cancel = Arc::new(AtomicBool::new(false));
-        self.run = Some(Run {
+        self.runs.push(Run {
             ticket,
             cancel: cancel.clone(),
             row,
@@ -480,9 +606,9 @@ impl Store {
     }
     pub fn delta(&mut self, ticket: u64, chunk: &str) -> bool {
         let Some(run) = self
-            .run
-            .as_mut()
-            .filter(|r| revision::matches_revision(r.ticket, ticket))
+            .runs
+            .iter_mut()
+            .find(|r| revision::matches_revision(r.ticket, ticket))
         else {
             return false;
         };
@@ -498,9 +624,9 @@ impl Store {
     /// True only for the ticket that actually committed a response.
     pub fn finish(&mut self, ticket: u64, result: Result<()>) -> Result<bool> {
         let Some(run) = self
-            .run
-            .as_ref()
-            .filter(|r| revision::matches_revision(r.ticket, ticket))
+            .runs
+            .iter()
+            .find(|r| revision::matches_revision(r.ticket, ticket))
         else {
             return Ok(false);
         };
@@ -521,7 +647,7 @@ impl Store {
             // draft attached to its thread while reloading the durable result.
             let thread = run.thread;
             run.cancel.store(true, Ordering::Release);
-            self.run = None;
+            self.runs.retain(|r| r.ticket != ticket);
             if self.selected == thread {
                 self.lines.clear();
                 self.select(thread)?;
@@ -533,15 +659,26 @@ impl Store {
         {
             last.state = state;
         }
-        self.run = None;
+        self.runs.retain(|r| r.ticket != ticket);
         Ok(true)
     }
     pub fn stop(&mut self) -> Result<()> {
-        if let Some(run) = &self.run {
-            run.cancel.store(true, Ordering::Release);
-            self.finish(run.ticket, Err("已停止生成".into()))?;
+        let ids: Vec<_> = self.runs.iter().map(|r| r.thread).collect();
+        let mut result = Ok(());
+        for id in ids {
+            if let Err(e) = self.stop_thread(id) {
+                result = Err(e);
+            }
         }
-        Ok(())
+        result
+    }
+    pub fn stop_thread(&mut self, thread: i64) -> Result<bool> {
+        if let Some(run) = self.runs.iter().find(|r| r.thread == thread) {
+            run.cancel.store(true, Ordering::Release);
+            self.finish(run.ticket, Err("已停止生成".into()))
+        } else {
+            Ok(false)
+        }
     }
 }
 impl Drop for Store {
@@ -550,14 +687,50 @@ impl Drop for Store {
     }
 }
 
+/// Test stores must satisfy the same ownership rules on every runner, even
+/// when the process inherits a permissive umask. Never change process umask.
+#[cfg(test)]
+pub(crate) fn private_test_dir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("cmspark-private-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir().unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(unix)]
     #[test]
+    fn writable_by_others_is_rejected_before_any_store_file_is_created() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = private_test_dir();
+        assert_eq!(
+            fs::metadata(tmp.path()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let child = tmp.path().join("unsafe");
+        fs::create_dir(&child).unwrap();
+        for mode in [0o770, 0o707] {
+            fs::set_permissions(&child, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(Store::open(&child).is_err());
+            assert_eq!(
+                fs::metadata(&child).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+            assert_eq!(fs::read_dir(&child).unwrap().count(), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn symlinked_directory_lock_or_database_never_writes_through() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-        let tmp = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+        let tmp = private_test_dir();
         let target = tmp.path().join("target");
         let path = tmp.path().join("data");
         fs::create_dir(&target).unwrap();
@@ -565,7 +738,7 @@ mod tests {
         assert!(Store::open(&path).is_err());
         assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
         fs::remove_file(&path).unwrap();
-        fs::create_dir(&path).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         for name in ["native.lock", "conversations.sqlite3"] {
             let other = target.join(name);
             symlink(&other, path.join(name)).unwrap();
@@ -591,7 +764,7 @@ mod tests {
     #[test]
     fn existing_store_is_private_and_never_tightens_a_hardlink_target() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = private_test_dir();
         let root = tmp.path().join("native");
         let db = root.join("conversations.sqlite3");
         drop(Store::open(&root).unwrap());
@@ -726,7 +899,7 @@ mod tests {
     }
     #[test]
     fn persistence_search_archive_and_lock() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = private_test_dir();
         let mut s = Store::open(dir.path()).unwrap();
         assert!(Store::open(dir.path()).is_err());
         let a = s.begin("标题", false).unwrap();

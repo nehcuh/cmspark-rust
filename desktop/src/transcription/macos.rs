@@ -323,6 +323,35 @@ impl Windows {
     }
 }
 
+/// Own a verified model on the caption worker for the duration of one recording.
+/// The caller supplies absolute sample indices at 16 kHz. No rolling text is
+/// passed as a prompt or published as a completed transcript.
+pub(crate) struct Captioner(WhisperState);
+
+impl Captioner {
+    pub(crate) fn open(path: &Path, stop: &AtomicBool) -> Result<Self> {
+        load_model(path, stop).map(Self)
+    }
+
+    pub(crate) fn window(
+        &mut self,
+        start: usize,
+        pcm: &[f32],
+        stop: &AtomicBool,
+    ) -> Result<String> {
+        if pcm.is_empty()
+            || pcm.len() > WINDOW
+            || start.saturating_add(pcm.len()) > MAX_FRAMES
+            || pcm.iter().any(|v| !v.is_finite())
+        {
+            return Err(BAD_AUDIO.into());
+        }
+        let mut text = String::new();
+        recognize(&mut self.0, stop, start, pcm, &mut text)?;
+        Ok(text)
+    }
+}
+
 pub(super) fn transcribe(media: &Path, model: &Path, stop: &AtomicBool) -> Result<String> {
     check(stop)?;
     let mut transcript = String::new();

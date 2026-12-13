@@ -6,6 +6,7 @@ use crate::{
     protocol::{self, Operation, Transport},
 };
 use serde_json::Value;
+pub(crate) mod profile;
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -58,7 +59,7 @@ impl Mode {
         }
     }
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
 struct Identity {
     dev: u64,
     ino: u64,
@@ -105,6 +106,7 @@ pub struct Prepared {
     pub preview: String,
     route: Route,
     created: Instant,
+    credential: Option<profile::Credential>,
 }
 enum Route {
     Local(Program),
@@ -199,6 +201,7 @@ impl Prepared {
             preview,
             route,
             created: Instant::now(),
+            credential: None,
         }
     }
     fn operation(
@@ -267,20 +270,66 @@ impl Prepared {
             && self.created.elapsed() < Duration::from_secs(90)
     }
     pub fn execute(self, stop: &AtomicBool) -> Result<String> {
+        self.execute_with(stop, profile::read)
+    }
+
+    fn execute_with(
+        self,
+        stop: &AtomicBool,
+        get: impl FnOnce(&str) -> Result<zeroize::Zeroizing<String>>,
+    ) -> Result<String> {
         if stop.load(Ordering::Acquire) {
             return Err("已取消".into());
         }
         if self.created.elapsed() > Duration::from_secs(90) {
             return Err("确认已超时，请再次核对。".into());
         }
-        match self.route {
-            Route::Http(destination, op) => destination.execute(op, stop),
-            Route::Local(program) => program.execute(self.created, stop),
+        let secret = self
+            .credential
+            .as_ref()
+            .map(|slot| get(&slot.account))
+            .transpose()?;
+        // The OS may have asked for authorization since the first check.
+        if stop.load(Ordering::Acquire) || self.created.elapsed() > Duration::from_secs(90) {
+            return Err("已取消或本次确认已过期。".into());
         }
+        let result = match self.route {
+            Route::Http(mut destination, op) => {
+                if let Some(token) = &secret {
+                    destination.authorize(token)?;
+                }
+                destination.execute(op, stop)
+            }
+            Route::Local(program) => {
+                let env = self
+                    .credential
+                    .as_ref()
+                    .and_then(|c| c.variable.as_deref())
+                    .zip(secret.as_ref().map(|s| s.as_str()));
+                program.execute(self.created, stop, env)
+            }
+        };
+        if let Some(token) = &secret {
+            // A tool may echo a key on stderr or in an otherwise valid reply.
+            // No raw diagnostics or reflected key enters the job journal or UI.
+            return match result {
+                Ok(body) if !body.contains(token.as_str()) => Ok(body),
+                Ok(_) => Err("服务返回了本次凭据，已隐藏响应。".into()),
+                Err(_) => Err(
+                    "已停止或服务未能完成，凭据相关诊断已隐藏。操作可能已生效，请先核对。".into(),
+                ),
+            };
+        }
+        result
     }
 }
 impl Program {
-    fn execute(self, created: Instant, stop: &AtomicBool) -> Result<String> {
+    fn execute(
+        self,
+        created: Instant,
+        stop: &AtomicBool,
+        credential: Option<(&str, &str)>,
+    ) -> Result<String> {
         let root = File::options()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -308,6 +357,9 @@ impl Program {
         cmd.env_clear().env("TMPDIR", scratch.path());
         if self.op.is_some() {
             cmd.env("HOME", scratch.path());
+            if let Some((name, token)) = credential {
+                cmd.env(name, token);
+            }
         }
         cmd.args(&self.args)
             .process_group(0)

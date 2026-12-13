@@ -7,7 +7,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Request, Response, StatusCode,
     body::{Bytes, Incoming},
-    header::{ACCEPT, CONNECTION, CONTENT_TYPE, HOST, HeaderValue},
+    header::{ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, HeaderValue},
 };
 use std::{
     net::SocketAddr,
@@ -30,6 +30,7 @@ pub(crate) struct Destination {
     authority: String,
     path: String,
     route: Route,
+    authorization: Option<HeaderValue>,
 }
 impl Destination {
     pub(crate) fn parse(base: &str) -> Result<Self> {
@@ -63,7 +64,22 @@ impl Destination {
             route,
             authority: authority.to_owned(),
             path: format!("/{raw}"),
+            authorization: None,
         })
+    }
+
+    pub(crate) fn authorize(&mut self, token: &str) -> Result<()> {
+        if !matches!(self.route, Route::Remote(_))
+            || self.authorization.is_some()
+            || !super::valid_credential(token)
+        {
+            return Err("仅可为已确认的 HTTPS 服务设置一次 Bearer 凭据。".into());
+        }
+        let value = zeroize::Zeroizing::new(format!("Bearer {token}"));
+        let mut header = HeaderValue::from_str(&value).map_err(|_| INVALID)?;
+        header.set_sensitive(true);
+        self.authorization = Some(header);
+        Ok(())
     }
     pub(crate) fn execute(self, op: Operation, stop: &AtomicBool) -> Result<String> {
         if matches!(op, Operation::AcpPrompt { .. }) {
@@ -130,6 +146,9 @@ impl Link<'_> {
             .header(CONNECTION, "close");
         if let Some(id) = &self.session {
             req = req.header(SESSION, id)
+        }
+        if let Some(header) = &self.dest.authorization {
+            req = req.header(AUTHORIZATION, header)
         }
         if let Some(version) = &self.version {
             req = req.header("mcp-protocol-version", version)

@@ -36,14 +36,27 @@ fn incoming(server: &TcpListener) -> (TcpStream, String, Value) {
     (socket, headers, body)
 }
 fn request(socket: &mut impl Read) -> (String, Value) {
+    read_request(socket, None)
+}
+fn read_request(socket: &mut impl Read, bearer: Option<&str>) -> (String, Value) {
     let mut reader = BufReader::new(socket);
     let mut h = String::new();
     while !h.ends_with("\r\n\r\n") {
         assert!(reader.read_line(&mut h).unwrap() > 0)
     }
+    let auth = h
+        .lines()
+        .filter_map(|line| line.split_once(": "))
+        .filter(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+        .map(|(_, v)| v)
+        .collect::<Vec<_>>();
+    match bearer {
+        Some(token) => assert!(auth.len() == 1 && auth[0] == format!("Bearer {token}")),
+        None => assert!(auth.is_empty()),
+    }
     let h = h.to_lowercase();
     assert!(h.contains("accept: application/json, text/event-stream"));
-    for bad in ["authorization", "cookie", "api-key", "proxy-", "referer"] {
+    for bad in ["cookie", "api-key", "proxy-", "referer"] {
         assert!(!h.contains(bad))
     }
     let len = h
@@ -311,4 +324,71 @@ fn https_uses_exact_host_path_without_credentials_and_refuses_redirect() {
     let result = dest.execute(Operation::McpList, &AtomicBool::new(false));
     server.join().unwrap();
     assert_eq!(result.unwrap_err(), LOST)
+}
+
+#[test]
+fn bearer_bound_to_fresh_tls_session_and_never_replayed_after_redirect() {
+    let token = "Fixture-Bearer-1095";
+    let mut insecure = Destination::parse("http://127.0.0.1:8123/mcp").unwrap();
+    assert!(insecure.authorize(token).is_err());
+    let trap = TcpListener::bind("127.0.0.1:0").unwrap();
+    trap.set_nonblocking(true).unwrap();
+    let location = format!("Location: http://{}/stolen\r\n", trap.local_addr().unwrap());
+    let (peer, server) =
+        transport::fixture::tls_sequence("server.test", 4, move |i, mut socket| {
+            let (headers, msg) = read_request(&mut socket, Some(token));
+            assert!(headers.contains("host: server.test\r\n"));
+            assert!(!msg.to_string().contains(token));
+            if i > 0 {
+                assert!(headers.contains("mcp-session-id: owned_session\r\n"));
+            }
+            match i {
+                0 => {
+                    assert_eq!(msg["method"], "initialize");
+                    answer(
+                        socket,
+                        "200 OK",
+                        "application/json",
+                        "Mcp-Session-Id: owned_session\r\n",
+                        &init(),
+                    );
+                }
+                1 => {
+                    assert_eq!(msg["method"], "notifications/initialized");
+                    answer(socket, "202 Accepted", "text/plain", "", "");
+                }
+                2 => {
+                    assert_eq!(msg["method"], "tools/list");
+                    answer(
+                        socket,
+                        "307 Temporary Redirect",
+                        "text/plain",
+                        &location,
+                        "",
+                    );
+                }
+                _ => {
+                    assert!(headers.starts_with("delete /tools http/1.1"));
+                    answer(socket, "204 No Content", "text/plain", "", "");
+                }
+            }
+        });
+    let mut dest = Destination::parse("https://server.test/tools").unwrap();
+    assert!(dest.authorize("bad\r\nOther: value").is_err());
+    dest.authorize(token).unwrap();
+    assert!(dest.authorization.as_ref().unwrap().is_sensitive());
+    assert!(dest.authorize("replacement").is_err());
+    let Route::Remote(remote) = &mut dest.route else {
+        panic!()
+    };
+    remote.fixture = Some(peer);
+    let error = dest
+        .execute(Operation::McpList, &AtomicBool::new(false))
+        .unwrap_err();
+    assert_eq!(error, LOST);
+    server.join().unwrap();
+    assert_eq!(
+        trap.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }

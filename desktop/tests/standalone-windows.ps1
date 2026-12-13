@@ -16,7 +16,15 @@ public static class StandaloneSmoke {
     [DllImport("winsqlite3.dll")] static extern int sqlite3_close(IntPtr db);
     public static bool Check(string path) {
         IntPtr db = IntPtr.Zero, stmt = IntPtr.Zero;
-        const string sql = "SELECT 1 FROM pragma_integrity_check WHERE integrity_check='ok' AND NOT EXISTS(SELECT 1 FROM threads) AND NOT EXISTS(SELECT 1 FROM native_jobs)";
+        const string sql = @"SELECT 1 FROM pragma_integrity_check WHERE integrity_check='ok'
+            AND NOT EXISTS(SELECT 1 FROM threads)
+            AND NOT EXISTS(SELECT 1 FROM native_jobs)
+            AND EXISTS(SELECT 1 FROM panel_activity WHERE singleton=1 AND revision=0)
+            AND NOT EXISTS(SELECT 1 FROM host_files)
+            AND NOT EXISTS(SELECT 1 FROM panel_documents)
+            AND NOT EXISTS(SELECT 1 FROM panel_activity_images)
+            AND NOT EXISTS(SELECT 1 FROM panel_personal_todos)
+            AND NOT EXISTS(SELECT 1 FROM native_schedules)";
         try {
             return sqlite3_open_v2(path, out db, 1, IntPtr.Zero) == 0
                 && sqlite3_prepare_v2(db, sql, -1, out stmt, IntPtr.Zero) == 0
@@ -59,6 +67,9 @@ try {
         throw 'Closing the release window did not exit cleanly'
     }
     if (-not [StandaloneSmoke]::Check($db)) { throw 'Expected a healthy, empty standalone database' }
+    if ([IO.File]::Exists((Join-Path ([IO.Path]::GetDirectoryName($db)) 'extension-pairing-v1'))) {
+        throw 'Extension pairing must be off on first launch'
+    }
 } finally {
     try {
         if ($app -and -not $app.HasExited) {

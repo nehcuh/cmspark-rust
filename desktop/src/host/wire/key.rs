@@ -1,0 +1,212 @@
+//! Native pairing lives only in the explicitly selected, locked Store. Never
+//! discover, import or reset a Node companion's shared secret.
+use ring::rand::{SecureRandom, SystemRandom};
+use std::{
+    fs::{self, File},
+    io::{self, ErrorKind, Read, Write},
+    path::Path,
+};
+use zeroize::Zeroizing;
+
+const FILE: &str = "extension-pairing-v1";
+const PREFIX: &str = "cmspark-rust-v1.";
+const UNSAFE: &str = "无法安全读取本机扩展配对文件，请检查数据目录权限。";
+const FAILED: &str = "无法保存扩展配对码，请检查磁盘或目录权限。";
+
+pub(super) fn random<const N: usize>() -> Result<String, String> {
+    let mut bytes = Zeroizing::new([0; N]);
+    SystemRandom::new()
+        .fill(bytes.as_mut())
+        .map_err(|_| "系统随机数不可用。")?;
+    Ok(hex::encode(bytes.as_ref()))
+}
+
+#[cfg(unix)]
+fn safe(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions.
+    meta.uid() == unsafe { libc::geteuid() }
+        && meta.mode() & 0o077 == 0
+        && (meta.is_dir() || meta.nlink() == 1)
+}
+
+#[cfg(windows)]
+fn safe(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & 0x400 == 0 // FILE_ATTRIBUTE_REPARSE_POINT
+}
+
+fn read(dir: &Path) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    let meta = dir.symlink_metadata()?;
+    if !dir.is_absolute() || !meta.is_dir() || !safe(&meta) {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = match options.open(dir.join(FILE)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || !safe(&meta) || meta.len() > 4096 {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    let mut buf = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+    file.take(4096).read_to_end(&mut buf)?;
+    #[cfg(windows)]
+    let buf = dpapi(&mut buf, false)?;
+    Ok(Some(buf))
+}
+
+fn issue(
+    dir: &Path,
+    extension: &str,
+    port: u16,
+    replace: bool,
+) -> Result<Zeroizing<String>, String> {
+    let mut secret = Zeroizing::new(random::<32>()?);
+    secret.insert_str(0, PREFIX);
+    if port != super::PORT {
+        secret.push('.');
+        secret.push_str(&port.to_string());
+    }
+    let mut buf = Zeroizing::new(extension.as_bytes().to_vec());
+    buf.extend_from_slice(secret.as_bytes());
+    #[cfg(windows)]
+    let buf = dpapi(&mut buf, true).map_err(|_| FAILED)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|_| FAILED)?;
+    let meta = file.as_file().metadata().map_err(|_| FAILED)?;
+    if !safe(&meta) {
+        return Err(UNSAFE.into());
+    }
+    file.write_all(&buf)
+        .and_then(|_| file.as_file().sync_all())
+        .map_err(|_| FAILED)?;
+    if replace {
+        file.persist(dir.join(FILE)).map_err(|_| FAILED)?;
+    } else {
+        file.persist_noclobber(dir.join(FILE)).map_err(|_| FAILED)?;
+    }
+    #[cfg(unix)]
+    if let Ok(parent) = File::open(dir) {
+        let _ = parent.sync_all();
+    }
+    Ok(secret)
+}
+
+pub(super) fn load(dir: &Path, extension: &str, port: u16) -> Result<Zeroizing<String>, String> {
+    let Some(buf) = read(dir).map_err(|_| UNSAFE)? else {
+        return issue(dir, extension, port, false);
+    };
+    let text = std::str::from_utf8(&buf).map_err(|_| UNSAFE)?;
+    let (id, key) = text.split_at_checked(32).ok_or(UNSAFE)?;
+    let secret = key.strip_prefix(PREFIX).ok_or(UNSAFE)?;
+    let (hex, saved) = match secret.split_once('.') {
+        Some((hex, suffix)) => (hex, suffix.parse::<u16>().map_err(|_| UNSAFE)?),
+        None => (secret, super::PORT),
+    };
+    if !id.bytes().all(|b| matches!(b, b'a'..=b'p'))
+        || hex.len() != 64
+        || !hex.bytes().all(|b| matches!(b, b'0'..=b'9'|b'a'..=b'f'))
+    {
+        return Err(UNSAFE.into());
+    }
+    if id != extension || saved != port {
+        // The previous endpoint cannot regain a valid key by being selected later.
+        return issue(dir, extension, port, true);
+    }
+    Ok(Zeroizing::new(key.to_owned()))
+}
+
+pub(super) fn replace(
+    dir: &Path,
+    extension: &str,
+    port: u16,
+    old: &str,
+) -> Result<Zeroizing<String>, String> {
+    let buf = read(dir).map_err(|_| UNSAFE)?.ok_or(UNSAFE)?;
+    if buf.strip_prefix(extension.as_bytes()) != Some(old.as_bytes()) {
+        return Err(UNSAFE.into());
+    }
+    issue(dir, extension, port, true)
+}
+
+/// Current-user protection, no prompts, no system-wide or plaintext fallback.
+#[cfg(windows)]
+fn dpapi(input: &mut [u8], protect: bool) -> io::Result<Zeroizing<Vec<u8>>> {
+    use std::{
+        ffi::c_void,
+        ptr::{null, null_mut},
+    };
+    use zeroize::Zeroize;
+    #[repr(C)]
+    struct Blob {
+        size: u32,
+        data: *mut u8,
+    }
+    #[link(name = "Crypt32")]
+    unsafe extern "system" {
+        fn CryptProtectData(
+            src: *const Blob,
+            descr: *const u16,
+            entropy: *const Blob,
+            reserved: *mut c_void,
+            prompt: *const c_void,
+            flags: u32,
+            dst: *mut Blob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            src: *const Blob,
+            descr: *mut *mut u16,
+            entropy: *const Blob,
+            reserved: *mut c_void,
+            prompt: *const c_void,
+            flags: u32,
+            dst: *mut Blob,
+        ) -> i32;
+    }
+    #[link(name = "Kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(handle: *mut c_void) -> *mut c_void;
+    }
+    let src = Blob {
+        size: input.len() as u32,
+        data: input.as_mut_ptr(),
+    };
+    let mut dst = Blob {
+        size: 0,
+        data: null_mut(),
+    };
+    // SAFETY: input is bounded to 4096 bytes and remains valid throughout the
+    // synchronous call. All optional parameters are null. DPAPI allocates dst.
+    let ok = unsafe {
+        if protect {
+            CryptProtectData(&src, null(), null(), null_mut(), null(), 1, &mut dst)
+        } else {
+            CryptUnprotectData(&src, null_mut(), null(), null_mut(), null(), 1, &mut dst)
+        }
+    };
+    if ok == 0 || dst.data.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful DPAPI output is writable for dst.size bytes and
+    // must be released by LocalFree. No references survive this block.
+    unsafe {
+        let bytes = std::slice::from_raw_parts_mut(dst.data, dst.size as usize);
+        let copy = Zeroizing::new(bytes.to_vec());
+        bytes.zeroize();
+        LocalFree(dst.data.cast());
+        Ok(copy)
+    }
+}

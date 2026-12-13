@@ -1,0 +1,77 @@
+//! Wire IDs live beside the existing rows. A desktop-created thread, a restored
+//! archive and a panel-created thread use the same journal and foreign keys.
+use super::*;
+
+pub(super) fn init(db: &Connection) -> Result<()> {
+    db.execute_batch("
+    BEGIN IMMEDIATE;
+    CREATE TABLE IF NOT EXISTS host_threads(
+      thread INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+      public_id TEXT UNIQUE NOT NULL DEFAULT(lower(hex(randomblob(12)))),
+      created INTEGER NOT NULL, trashed INTEGER,
+      metadata TEXT NOT NULL DEFAULT '{}',
+      fork_key TEXT UNIQUE, fork_origin TEXT
+    );
+    CREATE TABLE IF NOT EXISTS host_messages(
+      line INTEGER PRIMARY KEY REFERENCES lines(id) ON DELETE CASCADE,
+      thread INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+      public_id TEXT NOT NULL UNIQUE DEFAULT(lower(hex(randomblob(16)))),
+      created INTEGER NOT NULL, submission TEXT, UNIQUE(thread,submission)
+    );
+    CREATE TABLE IF NOT EXISTS host_files(
+      line INTEGER PRIMARY KEY REFERENCES lines(id) ON DELETE CASCADE, digest TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS retired_submissions(
+      thread INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+      submission TEXT NOT NULL, PRIMARY KEY(thread,submission)
+    );
+    CREATE TRIGGER IF NOT EXISTS host_add_thread AFTER INSERT ON threads BEGIN
+        INSERT INTO host_threads(thread,created) VALUES(new.id,new.updated);
+    END;
+    CREATE TRIGGER IF NOT EXISTS host_add_line AFTER INSERT ON lines BEGIN
+        INSERT INTO host_messages(line,thread,created) VALUES(new.id,new.thread,CAST(unixepoch('subsec')*1000 AS INTEGER));
+    END;
+    INSERT INTO host_threads(thread,created) SELECT id,updated FROM threads t
+      WHERE NOT EXISTS(SELECT 1 FROM host_threads h WHERE h.thread=t.id);
+    INSERT INTO host_messages(line,thread,created) SELECT l.id,l.thread,t.updated FROM lines l
+      JOIN threads t ON l.thread=t.id WHERE NOT EXISTS(SELECT 1 FROM host_messages m WHERE m.line=l.id);
+    COMMIT;").map_err(db_error)
+}
+
+pub(super) fn identify(db: &Connection, row: i64, client: &str) -> Result<()> {
+    if client.is_empty() || client.len() > 256 || client.contains(char::is_control) {
+        return Err("invalid_client_message_id".into());
+    }
+    changed_thread(db.execute(
+        "UPDATE host_messages SET submission=? WHERE line=?",
+        params![client, row],
+    ))
+}
+
+#[cfg(feature = "native-runtime")]
+fn iso(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_default()
+}
+#[cfg(feature = "native-runtime")]
+fn title(alias: &Value) -> Result<String> {
+    if alias.is_null() {
+        return Ok(String::new());
+    }
+    Ok(alias
+        .as_str()
+        .ok_or("invalid_alias")?
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect())
+}
+
+#[cfg(feature = "native-runtime")]
+mod protocol;
+#[cfg(feature = "native-runtime")]
+pub use protocol::*;
+
+#[cfg(all(test, feature = "native-runtime"))]
+mod tests;

@@ -8,6 +8,7 @@ use crate::{
     store::jobs::Service,
 };
 use std::path::PathBuf;
+mod profiles;
 
 pub struct Tools {
     pub show: bool,
@@ -20,6 +21,7 @@ pub struct Tools {
     target: Entity<TextareaState>,
     content: Entity<TextareaState>,
     pub pending: Option<Prepared>,
+    profiles: profiles::Profiles,
 }
 impl Tools {
     pub fn new(w: &mut Window, cx: &mut Context<Workspace>) -> Self {
@@ -35,6 +37,7 @@ impl Tools {
             program: None,
             directory: None,
             pending: None,
+            profiles: Default::default(),
             arguments: cx.new(|cx| {
                 TextareaState::new(w, cx)
                     .auto_grow(1, 4)
@@ -53,6 +56,13 @@ impl Tools {
         }
     }
     fn prepare(&self, cx: &App) -> Result<Prepared> {
+        if let Some(entry) = &self.profiles.selected {
+            return entry.prepare(
+                self.mode,
+                &self.target.read(cx).value(),
+                &self.content.read(cx).value(),
+            );
+        }
         if self.mode.mcp() && self.http {
             return Prepared::http(
                 self.mode,
@@ -127,6 +137,9 @@ impl Workspace {
                             s.studio.cancel_approvals();
                             s.studio.mac.tools.show = show;
                             s.notice.clear();
+                            if show {
+                                s.load_profiles();
+                            }
                             cx.notify()
                         }))
                 }),
@@ -145,6 +158,14 @@ impl Workspace {
         if rt.busy(Service::Tools) {
             return panel.child(self.progress(Service::Tools, cx));
         }
+        if let Some(form) = self.profile_editing(cx) {
+            return panel.child(form);
+        }
+        if t.plugin_idle()
+            && let Some(card) = self.plugin_card(cx)
+        {
+            return panel.child(card);
+        }
         if let Some(p) = &t.pending {
             let ticket = p.ticket;
             return panel.child(div().font_weight(FontWeight::SEMIBOLD).child("确认运行范围"))
@@ -153,7 +174,10 @@ impl Workspace {
                 .child(h_flex().gap_2().justify_between().w_full()
                    .child(Button::new("deny-process").label("取消").on_click(cx.listener(|s,_,_,cx|{s.studio.mac.tools.pending=None;cx.notify()})))
                    .child(Button::new("confirm-process").primary().label("仅批准本次").disabled(!p.can_confirm(ticket,1)).on_click(cx.listener(move |s,e:&ClickEvent,w,cx|{
-                       if s.page==Page::Resources&&s.studio.mac.tools.show&&w.is_window_active()&&let Some(p)=s.studio.mac.tools.pending.take_if(|p|p.can_confirm(ticket,e.click_count())){s.run_task(Request::Execute(Box::new(p)),cx)}
+                       if s.page==Page::Resources&&s.studio.mac.tools.show&&w.is_window_active()&&let Some(p)=s.studio.mac.tools.pending.take_if(|p|p.can_confirm(ticket,e.click_count())){
+                           if s.studio.mac.tools.current(s.local.as_ref()) {s.run_task(Request::Execute(Box::new(p)),cx)}
+                           else {s.notice="连接已变化，请重新选择。".into();s.load_profiles();cx.notify();}
+                       }
                    }))));
         }
         let choice = |folder: bool, caption: &'static str, path: &Option<PathBuf>| {
@@ -178,6 +202,7 @@ impl Workspace {
                 )
         };
         panel = panel
+            .child(self.profiles_view(cx))
             .child(
                 h_flex()
                     .gap_1()
@@ -190,6 +215,9 @@ impl Workspace {
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 let tools = &mut s.studio.mac.tools;
                                 if tools.mode != mode {
+                                    if mode==Mode::Terminal||mode.mcp()!=tools.mode.mcp(){
+                                        tools.profiles.selected=None;
+                                    }
                                     tools.mode = mode;
                                     tools.target.update(cx, |v, cx| v.set_value("", w, cx));
                                     tools.content.update(cx, |v, cx| v.set_value("", w, cx));
@@ -198,6 +226,7 @@ impl Workspace {
                             }))
                     })),
             )
+            .when(t.profiles.selected.is_none(),|v|v
             .when(t.mode.mcp(),|v|v.child(h_flex().gap_2().children([(false,"本机程序"),(true,"HTTP 服务")].into_iter().enumerate().map(|(i,(remote,label))|{
                 Button::new(("mcp-transport",i)).small().label(label)
                 .when_else(remote==t.http,|b|b.primary(),|b|b.ghost())
@@ -214,7 +243,7 @@ impl Workspace {
             .when_else(t.mode.mcp() && t.http, |v|v.child(Textarea::new(&t.endpoint)), |v|v
                 .child(choice(false, "选择程序", &t.program))
                 .child(choice(true, "选择目录", &t.directory))
-                .child(Textarea::new(&t.arguments)))
+                .child(Textarea::new(&t.arguments))))
             .when(!matches!(t.mode, Mode::List | Mode::Terminal), |v| {
                 v.child(Textarea::new(&t.target))
             })
@@ -225,15 +254,16 @@ impl Workspace {
                 match t.mode {
                     Mode::Agent => "仅接收文本答复。智能体的权限申请、文件和终端反向请求会被拒绝。",
                     Mode::Terminal => "逐个传递参数。仅显示标准输出，超时 3 分钟。请勿填写凭据。",
-                    _ if t.http => "支持公网 HTTPS 和本机回环 HTTP。仅匿名访问，不带登录信息，不跟随跳转。请勿在地址或参数中填写凭据。",
-                    _ => "每次新建 MCP 会话。运行目录查询也会启动所选服务，请勿填写凭据。",
+                    _ if t.http => "支持公网 HTTPS 和本机回环 HTTP，不跟随跳转。需要 Bearer 凭据时，请先将 HTTPS 地址保存为连接。",
+                    _ => "每次新建 MCP 会话。运行目录查询也会启动所选服务，请勿在启动参数中填写凭据。",
                 },
                 cx,
             ))
             .child(
-                h_flex().child(
+                h_flex().gap_2().flex_wrap().child(
                     Button::new("prepare-process")
                         .label("核对本次运行")
+                        .disabled(t.profiles.selected.is_some() && !t.current(self.local.as_ref()))
                         .primary()
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.notice.clear();
@@ -286,7 +316,7 @@ impl Workspace {
                             }
                             cx.notify()
                         })),
-                ),
+                ).when(t.mode!=Mode::Terminal && t.profiles.selected.is_none(), |v|v.child(self.profile_button(cx))),
             );
         panel
             .when(!rt.tool_status.is_empty(), |v| {

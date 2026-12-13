@@ -67,12 +67,14 @@ pub enum Request {
     Execute(Box<crate::execution::Prepared>),
     Plan(String, Option<Model>),
     Draft(u64, u64, Model),
+    /// Same worker as Draft. Check the exact payload approved before the delay.
+    ScheduledDraft(u64, u64, Model, crate::store::schedules::Batch),
     #[cfg(target_os = "macos")]
     Folder(PathBuf),
     #[cfg(target_os = "macos")]
     LegacyFolder(PathBuf),
     #[cfg(target_os = "macos")]
-    Record(Source),
+    Record(Source, Option<meeting::Live>),
     #[cfg(target_os = "macos")]
     Import(PathBuf),
     #[cfg(target_os = "macos")]
@@ -106,7 +108,7 @@ impl Request {
                     "",
                 )
             }
-            Self::Draft(id, _, _) => (Kind::Draft, Some(*id), ""),
+            Self::Draft(id, ..) | Self::ScheduledDraft(id, ..) => (Kind::Draft, Some(*id), ""),
             Self::Plan(goal, _) => {
                 if goal.trim().is_empty() || goal.chars().count() > 4096 {
                     return Err("请写下任务目标，最多 4096 字".into());
@@ -116,7 +118,7 @@ impl Request {
             #[cfg(target_os = "macos")]
             Self::LegacyFolder(_) | Self::Folder(_) => (Kind::Folder, None, ""),
             #[cfg(target_os = "macos")]
-            Self::Record(s) => (
+            Self::Record(s, _) => (
                 match s {
                     Source::Microphone => Kind::Microphone,
                     Source::Screen => Kind::Screen,
@@ -195,6 +197,10 @@ pub struct Running {
 }
 
 impl Running {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn cancel_token(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
+    }
     pub fn stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
@@ -314,7 +320,7 @@ impl Runtime {
         let (kind, parent, ext) = request.spec()?;
         let uses_model = match &request {
             Request::Plan(_, model) => model.is_some(),
-            Request::Draft(..) => true,
+            Request::Draft(..) | Request::ScheduledDraft(..) => true,
             #[cfg(target_os = "macos")]
             Request::Minutes(..) | Request::Suggest(..) | Request::Review(..) => true,
             #[cfg(target_os = "macos")]
@@ -341,27 +347,22 @@ impl Runtime {
                 return Err("请先读取网页并填写任务目标（不超过 8 KB）".into());
             }
         }
-        let batch = if let Request::Draft(id, rev, _) = &request {
-            let saved = db
-                .plan(Some(*id))?
-                .filter(|p| p.revision == *rev)
-                .ok_or("任务清单已变化，请重新核对。")?;
-            let steps: Vec<_> = saved
-                .plan
-                .steps()
-                .into_iter()
-                .enumerate()
-                .filter_map(|(i, (step, proof))| {
-                    (proof.is_none() && !saved.drafts.contains_key(&i)).then_some((i, step))
-                })
-                .collect();
-            if steps.is_empty() {
-                return Err("没有待起草的步骤。".into());
-            }
-            Some((saved.plan.goal().to_owned(), steps))
-        } else {
-            None
-        };
+        let batch =
+            if let Request::Draft(id, rev, _) | Request::ScheduledDraft(id, rev, ..) = &request {
+                let saved = db
+                    .plan(Some(*id))?
+                    .filter(|p| p.revision == *rev)
+                    .ok_or("任务清单已变化，请重新核对。")?;
+                let batch = saved.draft_batch()?;
+                if let Request::ScheduledDraft(_, _, _, approved) = &request
+                    && approved != &batch
+                {
+                    return Err("预约内容已变化，请重新核对。".into());
+                }
+                Some(batch)
+            } else {
+                None
+            };
         if kind.service() == Service::Goals {
             self.plan_status.clear();
         }
@@ -463,7 +464,8 @@ impl Runtime {
                             Request::Execute(invocation) => {
                                 invocation.execute(&signal).map(Output::Text)
                             }
-                            Request::Draft(plan, revision, model) => {
+                            Request::Draft(plan, revision, model)
+                            | Request::ScheduledDraft(plan, revision, model, _) => {
                                 let (goal, steps) = batch.ok_or("未找到任务清单")?;
                                 for (index, step) in steps {
                                     if signal.load(Ordering::Acquire) {
@@ -838,7 +840,7 @@ fn save(
 ) -> Result<()> {
     let source = || source.as_deref().ok_or("未找到原始文件".to_owned());
     match task {
-        Request::Record(s) => meeting::record(s, out, stop, ready)?,
+        Request::Record(s, live) => meeting::record_live(s, out, stop, ready, live)?,
         Request::Import(input) => crate::store::migrate::publish_private(
             out,
             &stop,

@@ -2,7 +2,7 @@
 
 GitHub: [#1086](https://github.com/nehcuh/cmspark/issues/1086) · [迁移门槛](../../docs/superpowers/plans/2026-12-12-rust-core.md) · [证明边界](../verification/README.md)
 
-本 crate 不发布，不接收真实请求。产品唯一写入方仍为 [ComposerLeaseRegistry](../../companion/src/ws/composer-lease.ts)。候选用单个 `overlay` 标识和按线程存储的版本号表示相同状态。抢占前检查双方能否递增，任何业务错误都不得部分写入。Rust 核心不依赖第三方库，JSON 仅用于测试。
+本 crate 不单独发布。[独立版扩展宿主](../desktop/src/host/browser.rs)在认证后调用 Rust 注册表。旧版继续使用 [ComposerLeaseRegistry](../../companion/src/ws/composer-lease.ts)。两者分别管理各自的会话。Rust 用单个 `overlay` 标识和按线程存储的版本号表示相同状态。抢占前检查双方能否递增，任何业务错误都不得部分写入。Rust 核心不依赖第三方库，JSON 仅用于测试。
 
 从仓库根目录运行，使用 `.nvmrc`、稳定 Rust 与已锁定的 Cargo 依赖。Node 可能提示重新解析 TS 的模块类型，不影响实际导入。
 

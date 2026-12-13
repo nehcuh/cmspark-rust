@@ -1,0 +1,321 @@
+//! One bounded, peer-owned upload at a time. GPUI only transfers ownership
+//! of frame strings. Decoding, concatenation and parsing run on a worker.
+use crate::Result;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use ring::digest::{Context, SHA256};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+mod document;
+mod picture;
+mod worker;
+pub(crate) use worker::worker_entry;
+#[cfg(test)]
+mod tests;
+
+const MIB: usize = 1024 * 1024;
+const MAX_DOC: usize = 10 * MIB;
+const MAX_WIRE: usize = (100 * MIB).div_ceil(3) * 4 + MIB;
+const MAX_TEXT: usize = 128 * 1024;
+const TTL: Duration = Duration::from_secs(120);
+const INVALID: &str = "附件内容或文件名无效，请重新选择。";
+const PARTS: &str = "附件传输未完成、已过期或超过总大小限制，请重新上传。";
+const BUSY: &str = "已有其他附件正在传输或解析，请稍后再试。";
+const TOO_LONG: &str = "附件文本合计超过 128 KiB，请拆分后再发送。";
+const CANCELLED: &str = "已取消附件解析。";
+
+#[derive(Default)]
+pub(crate) struct Uploads {
+    stage: Option<Stage>,
+    running: Weak<()>,
+}
+
+struct Stage {
+    peer: u64,
+    thread: String,
+    id: String,
+    began: Instant,
+    bytes: usize,
+    parts: Vec<String>,
+}
+
+pub(crate) struct Work {
+    source: Source,
+    _lease: Arc<()>,
+}
+
+enum Source {
+    Inline(Value),
+    Chunked(Stage),
+}
+
+pub(crate) struct Parsed {
+    pub names: Vec<String>,
+    pub text: String,
+    pub digest: String,
+    pub images: Vec<Image>,
+}
+
+pub(crate) struct Image {
+    pub mime: String,
+    pub data: String,
+}
+
+impl Uploads {
+    pub(crate) fn expire(&mut self) {
+        self.stage.take_if(|s| s.began.elapsed() >= TTL);
+    }
+
+    pub(crate) fn disconnect(&mut self, peer: u64) {
+        self.stage.take_if(|s| s.peer == peer);
+    }
+
+    pub(crate) fn prepare(&mut self, peer: u64, m: &mut Value) -> Result<Option<Work>> {
+        self.expire();
+        if self.running.upgrade().is_some() {
+            return Err(BUSY.into());
+        }
+        let thread = m["thread_id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+            .ok_or(INVALID)?;
+        let kind = m["type"].as_str().ok_or(INVALID)?;
+        if !matches!(kind, "file.upload.part" | "file.upload")
+            || ["path", "dir_path", "file_path"]
+                .iter()
+                .any(|k| m.get(k).is_some())
+        {
+            return Err(INVALID.into());
+        }
+        let source = if kind == "file.upload.part" || m.get("upload_id").is_some() {
+            let id = m["upload_id"]
+                .as_str()
+                .filter(|s| {
+                    s.len() == 36
+                        && s.bytes().all(|b| matches!(b,b'a'..=b'f'|b'0'..=b'9'|b'-'))
+                        && uuid::Uuid::parse_str(s).is_ok()
+                })
+                .ok_or(PARTS)?;
+            let index = m["index"].as_u64();
+            if self.stage.is_none() && kind == "file.upload.part" && index == Some(0) {
+                self.stage = Some(Stage {
+                    peer,
+                    thread: thread.into(),
+                    id: id.into(),
+                    began: Instant::now(),
+                    bytes: 0,
+                    parts: vec![],
+                });
+            }
+            let matches = self
+                .stage
+                .as_ref()
+                .is_some_and(|s| s.peer == peer && s.thread == thread && s.id == id);
+            if !matches {
+                return Err(PARTS.into());
+            }
+            // Take first. Out-of-order, ambiguous or oversized batches cannot
+            // be subsequently completed with different or missing parts.
+            let mut stage = self.stage.take().ok_or(PARTS)?;
+            if m.get("files").is_some() {
+                return Err(PARTS.into());
+            }
+            if kind == "file.upload.part" {
+                let Value::String(data) = m["data"].take() else {
+                    return Err(PARTS.into());
+                };
+                if index != Some(stage.parts.len() as u64)
+                    || stage.parts.len() >= MAX_WIRE.div_ceil(MIB)
+                    || data.is_empty()
+                    || data.len() > 2 * MIB
+                    || stage.bytes + data.len() > MAX_WIRE
+                    || m.get("part_count").is_some()
+                {
+                    return Err(PARTS.into());
+                }
+                // JS slices at UTF-16 boundaries. Check the rare non-ASCII
+                // overrun on the worker, without scanning a MiB per UI event.
+                stage.bytes += data.len();
+                stage.parts.push(data);
+                self.stage = Some(stage);
+                return Ok(None);
+            }
+            if m["part_count"].as_u64() != Some(stage.parts.len() as u64)
+                || index.is_some()
+                || m.get("data").is_some()
+            {
+                return Err(PARTS.into());
+            }
+            let map = m.as_object_mut().ok_or(PARTS)?;
+            map.remove("upload_id");
+            map.remove("part_count");
+            Source::Chunked(stage)
+        } else {
+            if self.stage.is_some() {
+                return Err(BUSY.into());
+            }
+            if ["part_count", "index", "data"]
+                .iter()
+                .any(|k| m.get(k).is_some())
+            {
+                return Err(PARTS.into());
+            }
+            let files = m
+                .as_object_mut()
+                .and_then(|o| o.remove("files"))
+                .ok_or(INVALID)?;
+            if !files
+                .as_array()
+                .is_some_and(|a| (1..=10).contains(&a.len()))
+            {
+                return Err(INVALID.into());
+            }
+            Source::Inline(files)
+        };
+        let lease = Arc::new(());
+        self.running = Arc::downgrade(&lease);
+        Ok(Some(Work {
+            source,
+            _lease: lease,
+        }))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    name: String,
+    #[serde(rename = "type")]
+    mime: String,
+    content: String,
+    size: Option<usize>,
+    #[serde(rename = "compressed")]
+    _compressed: Option<bool>,
+}
+
+// Limit the number of objects during deserialization, not after allocating
+// an untrusted array. The WS reader already bounds inline JSON structure.
+struct Files(Vec<File>);
+impl<'de> Deserialize<'de> for Files {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Files;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("one to ten attachments")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Files, A::Error> {
+                let mut files = vec![];
+                while let Some(file) = seq.next_element()? {
+                    if files.len() >= 10 {
+                        return Err(serde::de::Error::custom(INVALID));
+                    }
+                    files.push(file);
+                }
+                if files.is_empty() {
+                    return Err(serde::de::Error::custom(INVALID));
+                }
+                Ok(Files(files))
+            }
+        }
+        d.deserialize_seq(Visitor)
+    }
+}
+
+fn check(stop: &AtomicBool) -> Result<()> {
+    if stop.load(Ordering::Acquire) {
+        Err(CANCELLED.into())
+    } else {
+        Ok(())
+    }
+}
+
+impl Work {
+    pub(crate) fn parse(self, stop: &AtomicBool) -> Result<Parsed> {
+        check(stop)?;
+        let Files(files) = match self.source {
+            Source::Inline(v) => serde_json::from_value(v).map_err(|_| INVALID)?,
+            Source::Chunked(s) => {
+                let mut joined = String::with_capacity(s.bytes);
+                for chunk in s.parts {
+                    check(stop)?;
+                    if chunk.len() > MIB && chunk.encode_utf16().count() > MIB {
+                        return Err(PARTS.into());
+                    }
+                    joined.push_str(&chunk);
+                }
+                serde_json::from_str(&joined).map_err(|_| PARTS)?
+            }
+        };
+        let mut names = vec![];
+        let mut text = String::new();
+        let mut images = vec![];
+        let mut budget = picture::Budget::default();
+        let mut context = Context::new(&SHA256);
+        context.update(b"cmspark.attachments.v1");
+        for f in files {
+            check(stop)?;
+            if f.name.trim().is_empty() || f.name.len()>512 || f.name.starts_with('.')
+                || f.name.chars().any(|c| c.is_control() || matches!(c,'/'|'\\'|':'|'"'|'<'|'>'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{feff}'))
+                || f.mime.len()>256 || f.mime.chars().any(char::is_control)
+                || f.content.is_empty() || f.content.len()>MAX_DOC.div_ceil(3)*4 {
+                return Err(INVALID.into());
+            }
+            let mime = f
+                .mime
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if mime.is_empty() {
+                return Err(INVALID.into());
+            }
+            let data = STANDARD.decode(f.content).map_err(|_| INVALID)?;
+            if data.is_empty() || data.len() > MAX_DOC || f.size.is_some_and(|n| n != data.len()) {
+                return Err(INVALID.into());
+            }
+            for field in [f.name.as_bytes(), mime.as_bytes(), &data] {
+                context.update(&(field.len() as u64).to_be_bytes());
+                context.update(field);
+            }
+            let ext = f
+                .name
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(ext.as_str(), "heic" | "heif" | "svg" | "wps" | "dps" | "et") {
+                return Err(INVALID.into());
+            }
+            if mime.starts_with("image/") {
+                images.push(budget.add(&mime, &data)?);
+            } else {
+                let body = document::extract(&ext, &mime, &data, stop)?;
+                let attachment = serde_json::json!({"filename":&f.name,"text":body}).to_string();
+                if text.len() + attachment.len() + 1 > MAX_TEXT {
+                    return Err(TOO_LONG.into());
+                }
+                text.push_str(&attachment);
+                text.push('\n');
+            }
+            names.push(f.name);
+        }
+        check(stop)?;
+        Ok(Parsed {
+            names,
+            text,
+            digest: hex::encode(context.finish()),
+            images,
+        })
+    }
+}

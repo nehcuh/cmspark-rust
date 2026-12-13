@@ -13,9 +13,13 @@ mod connection;
 mod desktop;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod execution;
+#[cfg(feature = "native-runtime")]
+mod host;
 pub mod inference;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod library;
+#[cfg(feature = "native-runtime")]
+mod markdown;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub mod meeting;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
@@ -81,6 +85,10 @@ enum Panel {
 }
 enum Event {
     #[cfg(feature = "native-runtime")]
+    Host(host::wire::Update),
+    #[cfg(feature = "native-runtime")]
+    Tool(host::ToolRequest),
+    #[cfg(feature = "native-runtime")]
     Work(Box<runtime::Update>),
     #[cfg(all(target_os = "macos", feature = "native-runtime"))]
     Menu(menu::Command),
@@ -95,7 +103,7 @@ type Transport = (mpsc::Sender<Value>, mpsc::Receiver<Value>);
 // Discard a pending ticket on a connection change, even if the server replies later.
 #[derive(Default)]
 struct CacheStats {
-    ticket: Option<u64>,
+    pending: std::collections::HashSet<u64>,
     known: u64,
     unknown: u64,
     input: u128,
@@ -104,10 +112,9 @@ struct CacheStats {
 
 impl CacheStats {
     fn record(&mut self, ticket: u64, read: Option<inference::CacheRead>) {
-        if self.ticket != Some(ticket) {
+        if !self.pending.remove(&ticket) {
             return;
         }
-        self.ticket = None;
         if let Some(read) = read {
             self.known += 1;
             self.input += u128::from(read.input);
@@ -135,6 +142,8 @@ impl CacheStats {
 }
 
 struct Workspace {
+    #[cfg(feature = "native-runtime")]
+    host: host::Host,
     #[cfg(feature = "native-runtime")]
     tabs: tabs::State,
     #[cfg(feature = "native-runtime")]
@@ -268,6 +277,8 @@ impl Workspace {
             cx.on_app_quit(|s, cx| {
                 #[cfg(feature = "native-runtime")]
                 s.tabs.clear();
+                #[cfg(feature = "native-runtime")]
+                s.host.close();
                 let _ = s.stash(cx);
                 if let Some(db) = &mut s.local {
                     let _ = db.stop();
@@ -333,6 +344,8 @@ impl Workspace {
         let independent = standalone && cfg!(target_os = "macos");
         let mut app = Self {
             #[cfg(feature = "native-runtime")]
+            host: host::Host::new(local.as_ref(), w, cx),
+            #[cfg(feature = "native-runtime")]
             tabs: Default::default(),
             #[cfg(feature = "native-runtime")]
             studio,
@@ -391,6 +404,10 @@ impl Workspace {
         if independent && flag("--tools") {
             app.studio.mac.tools.show = true
         }
+        #[cfg(feature = "native-runtime")]
+        app.start_activity_watch(cx);
+        #[cfg(all(feature = "native-runtime", not(feature = "snapshot")))]
+        app.restore_host(cx);
         app.load_draft(w, cx);
         app.sync_list(true, cx);
         app
@@ -517,18 +534,35 @@ impl Workspace {
     fn receive(&mut self, e: Event, w: &mut Window, cx: &mut Context<Self>) {
         match e {
             #[cfg(feature = "native-runtime")]
+            Event::Host(update) => self.host_event(update, w, cx),
+            #[cfg(feature = "native-runtime")]
+            Event::Tool(call) => {
+                if let Some(db) = &self.local {
+                    self.host.dispatch(db, call);
+                }
+            }
+            #[cfg(feature = "native-runtime")]
             Event::Work(e) => self.work_event(*e, w, cx),
             #[cfg(all(target_os = "macos", feature = "native-runtime"))]
             Event::Menu(command) => self.menu_command(command, w, cx),
             Event::Chunk(ticket, data) => {
                 if let Some(db) = &mut self.local {
                     db.delta(ticket, &data);
+                    #[cfg(feature = "native-runtime")]
+                    self.host.token(ticket, data);
                 }
             }
             Event::Done(ticket, result) => {
+                #[cfg(feature = "native-runtime")]
+                let mut next = None;
                 if let Some(db) = &mut self.local {
                     let usage = result.as_ref().ok().copied();
-                    match db.finish(ticket, result.map(|_| ())) {
+                    let finished = db.finish(ticket, result.clone().map(|_| ()));
+                    #[cfg(feature = "native-runtime")]
+                    {
+                        next = self.host.finished(db, ticket, &result, &finished);
+                    }
+                    match finished {
                         Ok(true) => {
                             if let Some(read) = usage {
                                 self.cache.record(ticket, read);
@@ -537,6 +571,11 @@ impl Workspace {
                         Ok(false) => {}
                         Err(e) => self.notice = e,
                     }
+                    self.cache.pending.remove(&ticket);
+                }
+                #[cfg(feature = "native-runtime")]
+                if let Some(id) = next {
+                    self.drain_host(&id, w, cx);
                 }
                 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
                 self.update_menu();
@@ -737,9 +776,15 @@ impl Workspace {
             cx.notify();
             return;
         }
+        #[cfg(feature = "native-runtime")]
+        if !self.panel_owns_input() {
+            self.notice = "此对话正在浮窗中编辑，请先交还侧栏。".into();
+            cx.notify();
+            return;
+        }
         if self.unread_draft
             || self.disconnected
-            || self.busy()
+            || (self.busy() && (self.linked() || self.sending()))
             || self.archived
             || self.local.is_none() && !self.linked()
         {
@@ -788,23 +833,9 @@ impl Workspace {
                     return;
                 }
             };
-            let ticket = req.ticket;
-            self.cache.ticket = Some(ticket);
-            let request_usage = self.request_usage;
-            let tx = self.tx.clone();
-            let model = self.chosen.clone();
-            std::thread::spawn(move || {
-                let result = destination.stream_measured(
-                    &model,
-                    req.messages,
-                    req.cancel,
-                    request_usage,
-                    |chunk| {
-                        let _ = tx.send_blocking(Event::Chunk(ticket, chunk));
-                    },
-                );
-                let _ = tx.send_blocking(Event::Done(ticket, result));
-            });
+            #[cfg(feature = "native-runtime")]
+            self.host.track(db, req.ticket, None, retry);
+            self.run_text(req, destination);
             if !retry {
                 self.set_input(String::new(), w, cx);
             }
@@ -817,12 +848,66 @@ impl Workspace {
         self.update_menu();
         cx.notify();
     }
+    fn run_text(&mut self, req: store::Request, destination: inference::Endpoint) {
+        self.run_text_as(req, destination, self.chosen.clone(), vec![]);
+    }
+    fn run_text_as(
+        &mut self,
+        req: store::Request,
+        destination: inference::Endpoint,
+        model: String,
+        pictures: Vec<inference::Picture>,
+    ) {
+        let ticket = req.ticket;
+        if model == self.chosen && destination.base() == self.endpoint {
+            self.cache.pending.insert(ticket);
+        }
+        let request_usage = self.request_usage;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = destination.stream_content(
+                &model,
+                (req.messages, pictures),
+                req.cancel,
+                request_usage,
+                None,
+                |chunk| {
+                    let _ = tx.send_blocking(Event::Chunk(ticket, chunk));
+                },
+            );
+            let _ = tx.send_blocking(Event::Done(ticket, result));
+        });
+    }
+
+    fn stop_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(db) = &mut self.local {
+            #[cfg(feature = "native-runtime")]
+            let active = db.ticket_for(db.selected);
+            if let Err(e) = db.stop_thread(db.selected) {
+                self.notice = e;
+            }
+            #[cfg(feature = "native-runtime")]
+            if let Some(ticket) = active {
+                self.cache.pending.remove(&ticket);
+                self.host.retire(ticket);
+            }
+            self.sync_list(false, cx);
+            #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+            self.update_menu();
+            cx.notify();
+        } else {
+            self.stop(cx);
+        }
+    }
+
     fn stop(&mut self, cx: &mut Context<Self>) {
         if let Some(db) = &mut self.local {
-            self.cache.ticket = None;
+            self.cache.pending.clear();
             if let Err(e) = db.stop() {
                 self.notice = e
             }
+            #[cfg(feature = "native-runtime")]
+            self.host.retire_all();
         } else {
             let out = self.client.stop();
             self.dispatch(out);
@@ -840,6 +925,8 @@ impl Workspace {
                 cx.notify();
                 return;
             }
+            #[cfg(feature = "native-runtime")]
+            self.host.updated(db, db.selected);
             self.refresh(cx);
         } else {
             let out = self.client.rename(&title);
@@ -855,6 +942,8 @@ impl Workspace {
         }
         self.panel = Panel::None;
         if let Some(db) = &mut self.local {
+            #[cfg(feature = "native-runtime")]
+            let prior = db.public_id(db.selected).ok();
             if let Err(e) = if delete {
                 db.delete()
             } else {
@@ -864,6 +953,8 @@ impl Workspace {
                 cx.notify();
                 return;
             }
+            #[cfg(feature = "native-runtime")]
+            self.host.list_changed(db, prior.filter(|_| delete));
             self.load_draft(w, cx);
             self.refresh(cx);
             self.sync_list(true, cx);
@@ -969,6 +1060,8 @@ actions!(
     [Quit, NewChat, FindChat, Preferences, ToggleSidebar]
 );
 fn main() {
+    #[cfg(feature = "native-runtime")]
+    host::uploads::worker_entry();
     #[cfg(all(target_os = "macos", feature = "native-runtime"))]
     browser::run_worker_if_requested();
     let mode = setup();

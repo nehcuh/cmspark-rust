@@ -294,6 +294,39 @@ struct Writer {
 }
 
 impl Writer {
+    /// Recover only a short, precisely measured positive hole on the same
+    /// capture clock. The live preview flags the gap. Do not concatenate
+    /// speech across missing time, adopt another device, or infer wall time.
+    fn append_live(
+        &mut self,
+        path: &Path,
+        chunk: Chunk,
+        stop: &AtomicBool,
+        sink: &super::live::Sink,
+    ) -> Result<(), String> {
+        if chunk.len == 0 || chunk.len > BLOCK_BYTES || !chunk.len.is_multiple_of(2) {
+            return Err(GAP.into());
+        }
+        if let (Some(next), Some(start), Some(wav)) =
+            (self.next_sample, chunk.sample_time, self.wav.as_mut())
+        {
+            let gap = start - next;
+            if gap.fract() == 0. && (1.0..RATE as f64).contains(&gap) {
+                let pad = vec![0; gap as usize * 2];
+                wav.push(&pad)?;
+                self.next_sample = Some(start);
+                sink.skipped();
+            }
+        }
+        let at = self.wav.as_ref().map_or(0, |wav| wav.bytes as usize / 2);
+        let bytes = chunk.data;
+        let len = chunk.len;
+        self.append(path, chunk, stop)?;
+        sink.begin();
+        sink.push_mic(at, &bytes[..len]);
+        Ok(())
+    }
+
     fn append(&mut self, path: &Path, chunk: Chunk, stop: &AtomicBool) -> Result<(), String> {
         if let Some(start) = chunk.sample_time
             && (!start.is_finite() || self.next_sample.is_some_and(|t| (start - t).abs() > 0.5))
@@ -326,7 +359,12 @@ impl Writer {
     }
 }
 
-pub(super) fn capture(path: &Path, stop: &AtomicBool, ready: impl FnOnce()) -> Result<(), String> {
+pub(super) fn capture(
+    path: &Path,
+    stop: &AtomicBool,
+    ready: impl FnOnce(),
+    captions: Option<&super::live::Sink>,
+) -> Result<(), String> {
     let mut input = Input::open()?;
     if stop.load(Ordering::Acquire) {
         return Err(CANCELLED.into());
@@ -357,7 +395,11 @@ pub(super) fn capture(path: &Path, stop: &AtomicBool, ready: impl FnOnce()) -> R
             }
             match input.rx.recv_timeout(POLL) {
                 Ok(chunk) => {
-                    writer.append(path, chunk, stop)?;
+                    if let Some(sink) = captions {
+                        writer.append_live(path, chunk, stop, sink)?;
+                    } else {
+                        writer.append(path, chunk, stop)?;
+                    }
                     last = Instant::now();
                     if let Some(callback) = ready.take() {
                         callback();
@@ -370,10 +412,10 @@ pub(super) fn capture(path: &Path, stop: &AtomicBool, ready: impl FnOnce()) -> R
     })();
     let closed = input.close();
     let flushed = if result.is_ok() && ready.is_none() {
-        input
-            .rx
-            .try_iter()
-            .try_for_each(|chunk| writer.append(path, chunk, stop))
+        input.rx.try_iter().try_for_each(|chunk| match captions {
+            Some(sink) => writer.append_live(path, chunk, stop, sink),
+            None => writer.append(path, chunk, stop),
+        })
     } else {
         Ok(())
     };
@@ -489,6 +531,40 @@ mod tests {
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn live_mic_recovers_measured_subsecond_holes_without_switching_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gap.wav");
+        let stop = AtomicBool::new(false);
+        let (live, preview) = crate::meeting::Live::new(dir.path().join("unused"));
+        let session = crate::meeting::live::Session::start(live, false).unwrap();
+        let mut writer = Writer::default();
+        writer
+            .append_live(&path, chunk(0.), &stop, &session.sink)
+            .unwrap();
+        writer
+            .append_live(&path, chunk(1280.), &stop, &session.sink)
+            .unwrap();
+        assert!(preview.display().incomplete);
+        for stamp in [1919., 1921.25, 1920. + RATE as f64, f64::INFINITY] {
+            assert_eq!(
+                writer
+                    .append_live(&path, chunk(stamp), &stop, &session.sink)
+                    .unwrap_err(),
+                GAP
+            );
+        }
+        writer.finish(&path, Ok(())).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[..44], &header(3 * BLOCK_BYTES as u32));
+        assert_eq!(&bytes[44..44 + BLOCK_BYTES], &chunk(0.).data);
+        assert_eq!(
+            &bytes[44 + BLOCK_BYTES..44 + 2 * BLOCK_BYTES],
+            &[0; BLOCK_BYTES]
+        );
+        assert_eq!(&bytes[44 + 2 * BLOCK_BYTES..], &chunk(1280.).data);
     }
 
     #[test]

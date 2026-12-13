@@ -1,0 +1,291 @@
+//! Opt-in loopback endpoint for the extension service worker. Authentication and
+//! the bounded per-client writer live here. Application RPCs stay on the UI thread.
+mod key;
+mod session;
+#[cfg(test)]
+mod tests;
+
+use crate::Event;
+use async_channel::Sender;
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc::{SyncSender, sync_channel},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+pub const PORT: u16 = 23401;
+const MAX_PENDING: usize = 8;
+const MAX_CLIENTS: usize = 8;
+const MAX_MSG: usize = 10 * 1024 * 1024;
+const MAX_OUTBOX: usize = 256;
+const POLL: Duration = Duration::from_millis(25);
+static NEXT_PEER: AtomicU64 = AtomicU64::new(1);
+
+pub enum Update {
+    Connect {
+        peer: u64,
+        surface: &'static str,
+        client_instance_id: String,
+    },
+    Frame(u64, Value),
+    Disconnect(u64),
+}
+
+pub struct Server {
+    dir: PathBuf,
+    port: u16,
+    key: Arc<Zeroizing<String>>,
+    shared: Arc<Shared>,
+    worker: Option<JoinHandle<()>>,
+}
+
+struct Shared {
+    extension: String,
+    tx: Sender<Event>,
+    closing: AtomicBool,
+    peers: Mutex<HashMap<u64, Peer>>,
+    key: Mutex<Arc<Zeroizing<String>>>,
+}
+
+struct Peer {
+    socket: TcpStream,
+    authenticated: bool,
+    pending: Arc<AtomicUsize>,
+    queue: SyncSender<String>,
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+
+impl Server {
+    /// The caller holds the native Store's exclusive lock on this directory.
+    pub fn start(
+        dir: &Path,
+        port: u16,
+        extension: &str,
+        tx: Sender<Event>,
+    ) -> Result<Self, String> {
+        if extension.len() != 32 || !extension.bytes().all(|b| matches!(b, b'a'..=b'p')) {
+            return Err("请从 Chrome 扩展程序详情复制 32 位扩展 ID。".into());
+        }
+        if port != 0 && port < 1024 {
+            return Err("请选择 1024 到 65535 之间的本机端口。".into());
+        }
+        // Bind first. A port conflict with the existing companion must never
+        // invalidate the user's previously paired native extension.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+            .map_err(|_| format!("本机端口 {port} 不可用，请退出旧版或关闭占用此端口的程序。"))?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let key = Arc::new(key::load(dir, extension, port)?);
+        let shared = Arc::new(Shared {
+            extension: extension.to_owned(),
+            tx,
+            closing: AtomicBool::new(false),
+            peers: Mutex::default(),
+            key: Mutex::new(key.clone()),
+        });
+        let service = shared.clone();
+        let worker = thread::Builder::new()
+            .name("extension-listener".into())
+            .spawn(move || listen(listener, service))
+            .map_err(|_| "无法启动本机扩展服务。")?;
+        Ok(Self {
+            dir: dir.to_owned(),
+            port,
+            key,
+            shared,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn pairing_key(&self) -> &str {
+        &self.key
+    }
+
+    /// Revoke authenticated and in-progress sockets in the same critical
+    /// section as the in-memory key change. Never reuse a peer ID on restart.
+    pub fn rotate(&mut self) -> Result<(), String> {
+        if self.worker.is_none() {
+            return Err("扩展服务已关闭。".into());
+        }
+        let next = match key::replace(&self.dir, &self.shared.extension, self.port, &self.key) {
+            Ok(next) => next,
+            Err(e) => {
+                self.stop();
+                return Err(format!("{e} 服务已停止，无法确认旧配对码已失效。"));
+            }
+        };
+        let mut key = self.shared.key.lock().unwrap();
+        self.shared.peers.lock().unwrap().clear();
+        self.key = Arc::new(next);
+        *key = self.key.clone();
+        Ok(())
+    }
+
+    /// Check at dispatch time, including events queued before a revocation.
+    pub fn active(&self, peer: u64) -> bool {
+        self.shared
+            .peers
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .is_some_and(|p| p.authenticated)
+    }
+
+    /// No socket I/O on the UI thread. Disconnect slow consumers rather than
+    /// dropping an arbitrary part of a stream or rerouting it to a new socket.
+    pub fn send(&self, peer: u64, value: Value) -> bool {
+        if !self.active(peer) {
+            return false;
+        }
+        let frame = value.to_string();
+        let mut peers = self.shared.peers.lock().unwrap();
+        let Some(p) = peers.get(&peer) else {
+            return false;
+        };
+        if p.pending.fetch_add(frame.len(), Ordering::Relaxed) + frame.len() > MAX_MSG
+            || p.queue.try_send(frame).is_err()
+        {
+            peers.remove(&peer);
+            return false;
+        }
+        true
+    }
+
+    pub fn disconnect(&self, peer: u64) {
+        self.shared.peers.lock().unwrap().remove(&peer);
+    }
+
+    pub fn stop(&mut self) {
+        self.shared.closing.store(true, Ordering::Release);
+        self.shared.peers.lock().unwrap().clear();
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Shared {
+    fn closed(&self) -> bool {
+        self.closing.load(Ordering::Acquire) || self.tx.is_closed()
+    }
+
+    fn emit(&self, update: Update) -> bool {
+        self.tx.try_send(Event::Host(update)).is_ok()
+    }
+
+    fn attach(self: &Arc<Self>, raw: TcpStream) -> Option<JoinHandle<()>> {
+        let socket = raw.try_clone().ok()?;
+        let mut peers = self.peers.lock().unwrap();
+        if self.closed() || peers.values().filter(|p| !p.authenticated).count() >= MAX_PENDING {
+            return None;
+        }
+        let id = NEXT_PEER.fetch_add(1, Ordering::Relaxed);
+        let pending = Arc::new(AtomicUsize::new(0));
+        let (queue, rx) = sync_channel(MAX_OUTBOX);
+        peers.insert(
+            id,
+            Peer {
+                socket,
+                authenticated: false,
+                pending: pending.clone(),
+                queue,
+            },
+        );
+        let shared = self.clone();
+        let worker = thread::Builder::new()
+            .name(format!("extension-{id}"))
+            .spawn(move || {
+                let connected = session::serve(raw, &shared, id, rx, &pending);
+                shared.peers.lock().unwrap().remove(&id);
+                // After a full UI queue, keep the bounded worker slot until
+                // cleanup is observed. Never block Server::stop on the UI.
+                if connected {
+                    while !shared.closed() && !shared.emit(Update::Disconnect(id)) {
+                        thread::sleep(POLL);
+                    }
+                }
+            })
+            .ok();
+        if worker.is_none() {
+            peers.remove(&id);
+        }
+        worker
+    }
+}
+
+struct Rate {
+    since: Instant,
+    left: usize,
+    limit: usize,
+}
+
+impl Rate {
+    fn per_second(limit: usize) -> Self {
+        Self {
+            since: Instant::now(),
+            left: limit,
+            limit,
+        }
+    }
+
+    fn allow(&mut self, units: usize) -> bool {
+        if self.since.elapsed() >= Duration::from_secs(1) {
+            *self = Self::per_second(self.limit);
+        }
+        let Some(left) = self.left.checked_sub(units) else {
+            return false;
+        };
+        self.left = left;
+        true
+    }
+}
+
+fn listen(listener: TcpListener, shared: Arc<Shared>) {
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let mut rate = Rate::per_second(32);
+    while !shared.closed() {
+        workers.retain(|w| !w.is_finished());
+        match listener.accept() {
+            Ok((raw, addr))
+                if addr.ip() == Ipv4Addr::LOCALHOST
+                    && workers.len() < MAX_CLIENTS + MAX_PENDING
+                    && rate.allow(1) =>
+            {
+                if let Some(worker) = shared.attach(raw) {
+                    workers.push(worker);
+                }
+            }
+            _ => thread::park_timeout(POLL),
+        }
+    }
+    drop(listener);
+    shared.peers.lock().unwrap().clear();
+    for worker in workers {
+        let _ = worker.join();
+    }
+}

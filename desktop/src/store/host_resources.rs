@@ -1,0 +1,402 @@
+//! The paired panel's installed, passive documents. No existing profile,
+//! workspace directory, URL, executable or environment is opened by this API.
+use super::{Connection, OptionalExtension, Result, Store, Value, db_error, json, params};
+use ring::digest::{SHA256, digest};
+
+mod context;
+mod document;
+mod folders;
+use document::Document;
+#[cfg(test)]
+mod tests;
+
+const LIMIT: usize = 500;
+const MISSING: &str = "所选资料已失效，请刷新后重新选择。";
+const INVALID: &str = "资料格式不正确";
+const UNSUPPORTED: &str =
+    "独立版仅支持在侧栏导入本机 Markdown 或纯文本，不能通过此接口读取路径或网址。";
+
+pub(super) fn init(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS panel_documents(
+            skill INTEGER NOT NULL, id TEXT NOT NULL, metadata TEXT NOT NULL,
+            body TEXT NOT NULL, front TEXT NOT NULL, fingerprint BLOB NOT NULL,
+            PRIMARY KEY(skill,id)
+         );
+         CREATE INDEX IF NOT EXISTS panel_duplicate ON panel_documents(skill,fingerprint);
+         CREATE TABLE IF NOT EXISTS panel_folders(
+            bucket TEXT NOT NULL, path TEXT NOT NULL, description TEXT NOT NULL,
+            PRIMARY KEY(bucket,path)
+         );",
+    )
+    .map_err(db_error)
+}
+
+pub(crate) struct Reply {
+    pub response: Value,
+    pub broadcast: Vec<Value>,
+}
+
+fn required<'a>(m: &'a Value, key: &str) -> Result<&'a str> {
+    m[key]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 256 && !s.contains(char::is_control))
+        .ok_or_else(|| INVALID.into())
+}
+
+fn gesture(m: &Value) -> Result<()> {
+    if m["user_gesture"] != true {
+        return Err("此操作需要用户在侧栏确认。".into());
+    }
+    Ok(())
+}
+
+fn fingerprint(text: &str) -> Vec<u8> {
+    digest(&SHA256, text.trim().as_bytes()).as_ref().to_vec()
+}
+
+impl Store {
+    pub(crate) fn host_resources(&self, m: &Value) -> Result<Reply> {
+        let kind = required(m, "type")?;
+        let mut broadcast = Vec::new();
+        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let response = match kind {
+            "skill.list" | "skill.refresh" => {
+                let mut response = self.panel_list(true)?;
+                if kind == "skill.refresh" {
+                    response["refreshed"] = json!(true);
+                }
+                response
+            }
+            "knowledge.list" => self.panel_list(false)?,
+            "knowledge.preview_cancel" => json!({"type":kind,"id":required(m,"id")?,"ok":true}),
+            "knowledge.preview" | "knowledge.import" => {
+                let reply = self.write_host_knowledge(m)?;
+                tx.commit().map_err(db_error)?;
+                return Ok(reply);
+            }
+            "skill.import" | "skill.import-files" => {
+                let doc = Document::parse(m, true)?;
+                self.write_document(true, &doc, false)?;
+                let list = self.panel_list(true)?;
+                broadcast.push(list.clone());
+                list
+            }
+            "skill.activate" | "skill.deactivate" => {
+                let name = required(m, "skill_name")?;
+                let active = kind == "skill.activate";
+                if active {
+                    self.document(true, name)?;
+                }
+                broadcast.push(self.select_document(
+                    required(m, "thread_id")?,
+                    true,
+                    name,
+                    active,
+                )?);
+                json!({"type":if active {"skill.activated"} else {"skill.deactivated"},"skill_name":name})
+            }
+            "skill.export" | "knowledge.export" => {
+                let skill = kind == "skill.export";
+                if !skill {
+                    gesture(m)?;
+                }
+                let doc =
+                    self.document(skill, required(m, if skill { "skill_name" } else { "id" })?)?;
+                let content = doc.markdown(skill)?;
+                if skill {
+                    json!({"type":"skill.exported","skill_name":doc.id(),"format":"markdown","content":content})
+                } else {
+                    json!({"type":"knowledge.exported","format":"markdown","filename":format!("{}.md",doc.id()),"content":content,"redacted_hits":0})
+                }
+            }
+            "skill.delete" | "knowledge.delete" => {
+                let skill = kind == "skill.delete";
+                if !skill {
+                    gesture(m)?;
+                }
+                let id = required(m, if skill { "skill_name" } else { "id" })?;
+                self.remove_document(skill, id, &mut broadcast)?;
+                broadcast.push(self.panel_list(skill)?);
+                if skill {
+                    json!({"type":"skill.deleted","skill_name":id})
+                } else {
+                    json!({"type":"knowledge.deleted","id":id})
+                }
+            }
+            "knowledge.get" | "knowledge.related" => {
+                let id = required(m, "id")?;
+                let mut doc = self.document(false, id)?;
+                let list = self.panel_list(false)?;
+                let tags = doc.meta["tags"].as_array().ok_or(INVALID)?;
+                let related = list["docs"]
+                    .as_array()
+                    .ok_or(INVALID)?
+                    .iter()
+                    .filter(|d| {
+                        d["id"] != id
+                            && d["tags"]
+                                .as_array()
+                                .is_some_and(|t| t.iter().any(|tag| tags.contains(tag)))
+                    })
+                    .take(3)
+                    .map(|d| json!({"id":d["id"],"title":d["title"]}))
+                    .collect::<Vec<_>>();
+                if kind == "knowledge.related" {
+                    json!({"type":kind,"id":id,"related":related})
+                } else {
+                    doc.meta["related"] = json!(related);
+                    doc.meta["char_count"] = json!(doc.body.encode_utf16().count());
+                    doc.meta["truncated"] = json!(false);
+                    doc.meta["body"] = Value::String(doc.body);
+                    json!({"type":"knowledge.doc","doc":doc.meta})
+                }
+            }
+            "knowledge.update" => {
+                gesture(m)?;
+                let id = required(m, "id")?;
+                let mut doc = self.document(false, id)?;
+                doc.update(m)?;
+                self.write_document(false, &doc, true)?;
+                broadcast.push(self.panel_list(false)?);
+                json!({"type":"knowledge.updated","id":id,"title":doc.meta["title"]})
+            }
+            "knowledge.move"
+            | "knowledge.folder_create"
+            | "knowledge.folder_rename"
+            | "knowledge.folder_update"
+            | "knowledge.folder_delete" => {
+                if let Err(error) = gesture(m).and_then(|_| self.panel_folder(kind, m)) {
+                    let error = if error.starts_with("无法读写") {
+                        "资料未保存"
+                    } else {
+                        &error
+                    };
+                    return Ok(Reply {
+                        response: json!({"type":"error","family":"knowledge_folder","error":error}),
+                        broadcast: vec![],
+                    });
+                }
+                let list = self.panel_list(false)?;
+                broadcast.push(list.clone());
+                list
+            }
+            _ => return Err(UNSUPPORTED.into()),
+        };
+        tx.commit().map_err(db_error)?;
+        Ok(Reply {
+            response,
+            broadcast,
+        })
+    }
+
+    // Both the panel and the meeting archive call this inside their own
+    // transaction. A cancelled archive export must roll back the document too.
+    pub(crate) fn write_host_knowledge(&self, m: &Value) -> Result<Reply> {
+        if self.db.is_autocommit()
+            || !matches!(
+                m["type"].as_str(),
+                Some("knowledge.preview" | "knowledge.import")
+            )
+        {
+            return Err(INVALID.into());
+        }
+        let preview = m["type"] == "knowledge.preview";
+        if !preview {
+            gesture(m)?;
+        }
+        if m.get("force").is_some_and(|v| !v.is_boolean()) {
+            return Err(INVALID.into());
+        }
+        let entry = Document::parse(m, false)?;
+        let duplicate = self
+            .db
+            .query_row(
+                "SELECT id,json_extract(metadata,'$.title') FROM panel_documents
+             WHERE skill=0 AND fingerprint=? ORDER BY id LIMIT 1",
+                [fingerprint(&entry.body)],
+                |row| Ok(json!({"id":row.get::<_,String>(0)?,"title":row.get::<_,String>(1)?})),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let mut broadcast = vec![];
+        let response = if preview {
+            let mut reply = json!({"type":"knowledge.preview","title":entry.meta["title"],
+                "description":entry.meta["description"],"tags":entry.meta["tags"],
+                "preview":entry.body.chars().take(500).collect::<String>(),
+                "char_count":entry.body.encode_utf16().count()});
+            if m.get("id").is_some() {
+                reply["id"] = json!(required(m, "id")?);
+            }
+            if let Some(dup) = duplicate {
+                reply["duplicate_of"] = dup;
+            }
+            reply
+        } else if let Some(dup) = duplicate
+            && m["force"] != true
+        {
+            json!({"type":"knowledge.import_rejected","duplicate_of":dup,"error":"已有相同正文，请核对后选择仍导入。"})
+        } else {
+            self.write_document(false, &entry, false)?;
+            if m.get("pin_thread_id").is_some() {
+                broadcast.push(self.select_document(
+                    required(m, "pin_thread_id")?,
+                    false,
+                    entry.id(),
+                    true,
+                )?);
+            }
+            let mut list = self.panel_list(false)?;
+            broadcast.push(list.clone());
+            list["imported"] = json!({"id":entry.id(),"title":entry.meta["title"],"folder":""});
+            list
+        };
+        Ok(Reply {
+            response,
+            broadcast,
+        })
+    }
+
+    fn panel_list(&self, skill: bool) -> Result<Value> {
+        let mut query = self
+            .db
+            .prepare("SELECT metadata FROM panel_documents WHERE skill=? ORDER BY rowid")
+            .map_err(db_error)?;
+        let docs = query
+            .query_map([skill], |r| r.get::<_, String>(0))
+            .map_err(db_error)?
+            .map(|r| {
+                serde_json::from_str::<Value>(&r.map_err(db_error)?)
+                    .map_err(|_| INVALID.to_string())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if skill {
+            Ok(json!({"type":"skill.list","skills":docs}))
+        } else {
+            Ok(json!({"type":"knowledge.list","docs":docs,"folders":self.panel_folders()?}))
+        }
+    }
+
+    fn document(&self, skill: bool, id: &str) -> Result<Document> {
+        let (raw, body, front): (String, String, String) = self
+            .db
+            .query_row(
+                "SELECT metadata,body,front FROM panel_documents WHERE skill=? AND id=?",
+                params![skill, id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(db_error)?
+            .ok_or(MISSING)?;
+        let meta = serde_json::from_str(&raw).map_err(|_| INVALID)?;
+        let doc = Document { meta, body, front };
+        if doc.id() != id {
+            return Err(INVALID.into());
+        }
+        doc.validate()?;
+        Ok(doc)
+    }
+
+    fn write_document(&self, skill: bool, doc: &Document, edit: bool) -> Result<()> {
+        doc.validate()?;
+        let sql = if edit {
+            "UPDATE panel_documents SET metadata=?3,body=?4,front=?5,fingerprint=?6 WHERE skill=?1 AND id=?2"
+        } else {
+            "INSERT OR IGNORE INTO panel_documents(skill,id,metadata,body,front,fingerprint) VALUES(?,?,?,?,?,?)"
+        };
+        let changed = self
+            .db
+            .execute(
+                sql,
+                params![
+                    skill,
+                    doc.id(),
+                    doc.meta.to_string(),
+                    doc.body,
+                    doc.front,
+                    fingerprint(&doc.body)
+                ],
+            )
+            .map_err(db_error)?;
+        if changed != 1 {
+            return Err("保存失败，可能已存在同名技能。".into());
+        }
+        let (count, bytes): (usize, usize) = self
+            .db
+            .query_row(
+                "SELECT count(*),sum(octet_length(body)+octet_length(front)+octet_length(metadata))
+            FROM panel_documents",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(db_error)?;
+        if count > LIMIT || bytes > 8 * 1024 * 1024 {
+            return Err("已达本机资料上限（500 项、8 MiB）。".into());
+        }
+        Ok(())
+    }
+
+    fn select_document(&self, public: &str, skill: bool, id: &str, active: bool) -> Result<Value> {
+        let thread = self.host_id(public, false)?;
+        let row = self.host_row(thread)?;
+        let key = if skill {
+            "active_skill_ids"
+        } else {
+            "active_knowledge_ids"
+        };
+        let mut ids = row[key].as_array().ok_or(INVALID)?.clone();
+        ids.retain(|v| v != id);
+        if active {
+            ids.push(json!(id));
+        }
+        if ids.len() > 32 {
+            return Err("每类最多选择 32 项资料。".into());
+        }
+        let mut updates = json!({key:ids});
+        if !skill {
+            updates["knowledge_selection_mode"] = json!("manual");
+        }
+        self.write_host_update(thread, &json!({"updates":updates}))
+    }
+
+    fn remove_document(&self, skill: bool, id: &str, broadcast: &mut Vec<Value>) -> Result<()> {
+        let deleted = self
+            .db
+            .execute(
+                "DELETE FROM panel_documents WHERE skill=? AND id=?",
+                params![skill, id],
+            )
+            .map_err(db_error)?;
+        if deleted != 1 {
+            return Err(MISSING.into());
+        }
+        // Clear stale references even on trashed threads; restoring a chat must
+        // never select a new skill merely because it reused a deleted name.
+        let path = if skill {
+            "$.active_skill_ids"
+        } else {
+            "$.active_knowledge_ids"
+        };
+        let mut stmt = self
+            .db
+            .prepare(
+                "UPDATE host_threads SET metadata=json_set(metadata,?1,
+            (SELECT json_group_array(value) FROM json_each(metadata,?1) WHERE value<>?2))
+            WHERE EXISTS (SELECT 1 FROM json_each(metadata,?1) WHERE value=?2) RETURNING thread",
+            )
+            .map_err(db_error)?;
+        let changed = stmt
+            .query_map(params![path, id], |r| r.get::<_, i64>(0))
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db_error)?;
+        for thread in changed {
+            if let Ok(row) = self.host_row(thread)
+                && row["trashed_at"].is_null()
+            {
+                broadcast.push(json!({"type":"thread.updated","thread":row}));
+            }
+        }
+        Ok(())
+    }
+}

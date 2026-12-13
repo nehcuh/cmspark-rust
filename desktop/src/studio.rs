@@ -32,11 +32,16 @@ pub struct MacWorkspace {
     mini: Option<AnyWindowHandle>,
     opening_mini: bool,
     pub auto_transcribe: bool,
+    pub live_captions: bool,
+    pub captions: Option<crate::meeting::Preview>,
+    pub caption_prompt: Option<uuid::Uuid>,
+    pub caption_languages: bool,
     model_review: Option<uuid::Uuid>,
 }
 
 pub struct Studio {
     pub plans: crate::ui::goals::Goals,
+    pub schedules: crate::ui::schedules::Schedules,
     pub runtime: Runtime,
     pub meetings: Vec<Job>,
     pub history: Vec<Job>,
@@ -56,8 +61,16 @@ impl Studio {
 
     #[cfg(target_os = "macos")]
     pub(crate) fn cancel_approvals(&mut self) {
+        if let Some(review) = &mut self.mac.review {
+            review.cancel_knowledge_prompt();
+        }
+        self.mac.caption_prompt = None;
+        self.mac.caption_languages = false;
+        if let Some(captions) = &self.mac.captions {
+            captions.disable();
+        }
         self.mac.model_review = None;
-        self.mac.tools.pending = None;
+        self.mac.tools.cancel();
         self.mac.desktop.clear();
     }
     pub fn new(
@@ -109,6 +122,7 @@ impl Studio {
         }));
         let mut state = Self {
             plans: crate::ui::goals::Goals::new(db, w, cx),
+            schedules: crate::ui::schedules::Schedules::new(w, cx),
             runtime: Runtime::default(),
             meetings: vec![],
             history: vec![],
@@ -140,6 +154,10 @@ impl Studio {
                 mini: None,
                 opening_mini: false,
                 auto_transcribe: false,
+                live_captions: false,
+                captions: None,
+                caption_prompt: None,
+                caption_languages: false,
                 model_review: None,
                 menu: db.and_then(|_| menu::Menu::new(tx.clone())),
                 termination: None,
@@ -160,6 +178,7 @@ impl Studio {
         state
     }
     pub(crate) fn refresh(&mut self, db: &Store) -> Result<()> {
+        self.schedules.refresh(db)?;
         self.history = db.jobs(false, self.limit)?;
         self.meetings = db.jobs(true, self.limit)?;
         Ok(())
@@ -214,6 +233,9 @@ impl Workspace {
                 return;
             }
             Command::StopRecording => {
+                if let Some(captions) = &self.studio.mac.captions {
+                    captions.disable();
+                }
                 if let Some(r) = self.studio.runtime.recording() {
                     self.studio.runtime.stop(r.id)
                 }
@@ -379,7 +401,7 @@ impl Workspace {
             return;
         }
         #[cfg(target_os = "macos")]
-        let recording = matches!(req, Request::Record(_));
+        let recording = matches!(req, Request::Record(..));
         self.notice.clear();
         match self.studio.runtime.submit(db, &self.tx, req) {
             Err(e) => self.notice = e,
@@ -394,6 +416,7 @@ impl Workspace {
                                 if s.studio.runtime.recording().map(|r| r.id) != id {
                                     return false;
                                 }
+                                s.update_captions();
                                 cx.notify();
                                 true
                             })
@@ -419,7 +442,9 @@ impl Workspace {
             Ok(Some(job))
                 if job.kind.media()
                     && job.saved()
-                    && self.studio.mac.auto_transcribe
+                    && (self.studio.mac.auto_transcribe
+                        || (job.kind != crate::store::jobs::Kind::Import
+                            && self.studio.mac.captions.is_some()))
                     && !self.studio.quitting =>
             {
                 if let Some(model) = self.studio.mac.model.clone() {
@@ -466,6 +491,14 @@ impl Workspace {
                 }
             }
             _ => {}
+        }
+        #[cfg(target_os = "macos")]
+        if self.studio.runtime.recording().is_none()
+            && let Some(captions) = self.studio.mac.captions.take()
+            && captions.display().incomplete
+            && self.notice.is_empty()
+        {
+            self.notice = "录制时出现音频间断或字幕延迟，请核对录制文件和完整转写。".into();
         }
         if draft {
             self.refresh_drafts()
@@ -895,6 +928,34 @@ impl Workspace {
 mod tests {
     use crate::{menu, tests::fixture};
     use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn captions_are_opt_in_and_do_not_open_a_device_or_change_import_policy(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app) = fixture(cx, false);
+        cx.update_window(window, |_, w, cx| {
+            app.update(cx, |s, _| {
+                s.studio.mac.model = Some("unused-model".into());
+            });
+            w.render_frame(cx);
+            w.click("meetings", cx);
+            assert!(w.find("live-captions").visible());
+            assert!(!app.read(cx).studio.mac.live_captions);
+            w.click("live-captions", cx);
+            assert!(app.read(cx).studio.mac.live_captions);
+            w.click(("capture-mode", 2_usize), cx);
+            w.click("web", cx);
+            w.click("meetings", cx);
+            assert!(app.read(cx).studio.mac.live_captions);
+            assert!(!app.read(cx).studio.mac.auto_transcribe);
+            assert!(app.read(cx).studio.mac.captions.is_none());
+            assert!(app.read(cx).studio.runtime.running().is_empty());
+            w.click("live-captions", cx);
+            assert!(!app.read(cx).studio.mac.live_captions);
+        })
+        .unwrap();
+    }
 
     #[gpui_kit::test]
     fn stalled_exit_requires_a_live_confirmation_before_releasing_appkit(cx: &mut TestAppContext) {

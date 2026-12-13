@@ -23,6 +23,14 @@ pub enum Operation {
 }
 const BAD: &str = "服务协议或响应不符合预期，操作可能已生效，请核对。";
 const LIMIT: &str = "服务响应超出限制";
+// Keep credentials printable and unambiguous when detecting raw or JSON
+// reflected tokens. Never allow whitespace or header delimiters CR/LF.
+pub(crate) fn valid_credential(token: &str) -> bool {
+    (1..=4096).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
+}
 struct Client<'a, T> {
     link: &'a mut T,
     serial: u64,

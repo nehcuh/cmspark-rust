@@ -1,0 +1,568 @@
+//! Paired panel service. Only authenticated frames enter the GPUI event queue.
+//! The journal and connection approvals remain owned by the desktop window.
+use super::*;
+use serde_json::json;
+use std::collections::{HashSet, VecDeque};
+use store::host_threads::Turn;
+
+mod activity;
+mod attachment;
+mod browser;
+#[cfg(target_os = "macos")]
+mod meetings;
+mod overlay;
+#[cfg(target_os = "macos")]
+mod plugins;
+mod resume;
+mod routes;
+#[cfg(test)]
+mod tests;
+pub(crate) mod uploads;
+pub(crate) mod wire;
+
+type Outcome = Result<Value>;
+pub(crate) struct ToolRequest {
+    ticket: u64,
+    name: String,
+    args: Value,
+    reply: async_channel::Sender<Result<async_channel::Receiver<Outcome>>>,
+}
+struct Live {
+    turn: Turn,
+    peer: Option<u64>,
+    pending: String,
+    files: Vec<String>,
+}
+
+pub struct Host {
+    pub extension: Entity<InputState>,
+    pub server: Option<wire::Server>,
+    pub status: String,
+    pub tools: bool,
+    remote: Option<(inference::Endpoint, String)>,
+    pub peers: HashSet<u64>,
+    live: HashMap<u64, Live>,
+    queued: HashMap<String, VecDeque<(u64, Value)>>,
+    browser: browser::Browser,
+    activity: activity::State,
+    #[cfg(target_os = "macos")]
+    pub(crate) meetings: meetings::Meetings,
+    #[cfg(target_os = "macos")]
+    plugins: plugins::State,
+    pub resume: bool,
+    uploads: uploads::Uploads,
+    parsing: Option<attachment::Pending>,
+    overlay: Option<(uuid::Uuid, String)>,
+    ticker: Option<Task<()>>,
+}
+
+impl Host {
+    pub fn new(local: Option<&Store>, w: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let extension = local
+            .and_then(|s| s.get("paired_extension").ok().flatten())
+            .unwrap_or_default();
+        Self {
+            extension: cx.new(|cx| {
+                InputState::new(w, cx)
+                    .placeholder("Chrome 扩展 ID · 32 位")
+                    .default_value(extension)
+            }),
+            server: None,
+            status: String::new(),
+            tools: false,
+            remote: None,
+            peers: HashSet::new(),
+            live: HashMap::new(),
+            queued: HashMap::new(),
+            browser: browser::Browser::new(),
+            activity: Default::default(),
+            #[cfg(target_os = "macos")]
+            meetings: Default::default(),
+            resume: false,
+            #[cfg(target_os = "macos")]
+            plugins: Default::default(),
+            uploads: Default::default(),
+            parsing: None,
+            overlay: None,
+            ticker: None,
+        }
+    }
+    fn active(&self, peer: u64) -> bool {
+        self.server.as_ref().is_some_and(|s| s.active(peer))
+    }
+    fn send(&self, peer: u64, msg: Value) {
+        if let Some(server) = &self.server
+            && !server.send(peer, msg)
+        {
+            server.disconnect(peer);
+        }
+    }
+    fn send_all(&self, events: Vec<(u64, Value)>) {
+        for (peer, value) in events {
+            if peer != 0 {
+                self.send(peer, value);
+            }
+        }
+    }
+    fn broadcast(&self, msg: Value) {
+        for &peer in &self.peers {
+            self.send(peer, msg.clone());
+        }
+    }
+    fn response(&self, peer: u64, m: &Value, mut reply: Value) {
+        if let Some(id) = m["id"].as_str().filter(|s| s.len() <= 256) {
+            reply["id"] = json!(id);
+        }
+        self.send(peer, reply);
+    }
+    pub fn config_changed(&self, db: &Store) {
+        if !self.peers.is_empty() {
+            self.broadcast(db.host_config(&json!({"type":"config.get"})).response);
+        }
+    }
+    pub fn updated(&self, db: &Store, id: i64) {
+        if !self.peers.is_empty()
+            && let Ok(row) = db.host_row(id)
+        {
+            self.broadcast(json!({"type":"thread.updated","thread":row}));
+        }
+    }
+    pub fn list_changed(&self, db: &Store, deleted: Option<String>) {
+        if let Some(id) = deleted {
+            self.broadcast(json!({"type":"thread.deleted","thread_id":id,"mode":"hard"}));
+        }
+        if !self.peers.is_empty()
+            && let Ok(rows) = db.host_list(&Value::Null)
+        {
+            self.broadcast(rows);
+        }
+    }
+    pub fn track(&mut self, db: &Store, ticket: u64, peer: Option<u64>, retry: bool) {
+        if self.server.is_none() {
+            return;
+        }
+        if let Ok(turn) = db.host_turn(ticket) {
+            self.updated(db, turn.row);
+            if retry {
+                if let Ok(history) = db.host_history(turn.row) {
+                    self.broadcast(history);
+                }
+            } else {
+                self.broadcast(turn.user.clone());
+            }
+            self.live.insert(
+                ticket,
+                Live {
+                    turn,
+                    peer,
+                    pending: String::new(),
+                    files: vec![],
+                },
+            );
+        }
+    }
+    pub fn token(&mut self, ticket: u64, data: String) {
+        if let Some(run) = self.live.get_mut(&ticket) {
+            run.pending.push_str(&data);
+            if run.pending.len() >= 32 * 1024 {
+                self.flush(ticket);
+            }
+        }
+    }
+    fn flush(&mut self, ticket: u64) {
+        let Some(run) = self.live.get_mut(&ticket) else {
+            return;
+        };
+        if !run.pending.is_empty() {
+            let message = json!({"type":"chat.token","thread_id":run.turn.thread,"content":std::mem::take(&mut run.pending)});
+            self.broadcast(message);
+        }
+    }
+    pub fn finished(
+        &mut self,
+        db: &Store,
+        ticket: u64,
+        result: &Result<Option<inference::CacheRead>>,
+        commit: &Result<bool>,
+    ) -> Option<String> {
+        self.flush(ticket);
+        let run = self.live.remove(&ticket)?;
+        let id = run.turn.thread.as_str();
+        let frames = self.browser.stop(id);
+        self.send_all(frames);
+        let reply = if matches!(commit, Ok(true)) && result.is_ok() {
+            db.host_reply(&run.turn).map(|body|json!({"type":"chat.done","thread_id":id,"message_id":run.turn.reply,"content":body,"finish_reason":"stop"}))
+        } else {
+            Err(if commit.is_err() {
+                "回复保存失败，请重新打开会话".to_owned()
+            } else {
+                result
+                    .as_ref()
+                    .err()
+                    .cloned()
+                    .unwrap_or_else(|| "任务已停止".into())
+            })
+        };
+        let terminal_ok = reply.is_ok();
+        self.broadcast(
+            reply.unwrap_or_else(|e| json!({"type":"chat.error","thread_id":id,"error":e})),
+        );
+        if !run.files.is_empty()
+            && let Some(peer) = run.peer
+        {
+            self.send(
+                peer,
+                json!({"type":"file.uploaded","thread_id":id,"files":run.files}),
+            );
+        }
+        self.updated(db, run.turn.row);
+        if !terminal_ok {
+            self.queued.remove(id);
+            return None;
+        }
+        Some(run.turn.thread)
+    }
+    pub fn retire(&mut self, ticket: u64) {
+        self.retire_request(ticket, None);
+    }
+    fn retire_request(&mut self, ticket: u64, request: Option<(u64, &Value)>) {
+        if let Some(run) = self.live.remove(&ticket) {
+            let id = &run.turn.thread;
+            if !run.files.is_empty()
+                && let Some(peer) = run.peer
+            {
+                self.send(
+                    peer,
+                    json!({"type":"file.uploaded","thread_id":id,"files":run.files}),
+                );
+            }
+            self.queued.remove(id);
+            let frames = self.browser.stop(id);
+            self.send_all(frames);
+            let msg = json!({"type":"chat.aborted","thread_id":id,"stopped":true,"cancelled":true});
+            for &p in &self.peers {
+                if let Some((_, m)) = request.filter(|(owner, _)| *owner == p) {
+                    self.response(p, m, msg.clone());
+                } else {
+                    self.send(p, msg.clone());
+                }
+            }
+        }
+    }
+    pub fn retire_all(&mut self) {
+        self.cancel_upload();
+        self.queued.clear();
+        for ticket in self.live.keys().copied().collect::<Vec<_>>() {
+            self.retire(ticket);
+        }
+    }
+    pub fn close(&mut self) {
+        self.remote = None;
+        self.cancel_upload();
+        self.uploads = Default::default();
+        self.activity.stop();
+        #[cfg(target_os = "macos")]
+        {
+            self.meetings.reset();
+            self.plugins = Default::default();
+        }
+        if let Some(mut server) = self.server.take() {
+            server.stop();
+        }
+        self.peers.clear();
+        self.overlay = None;
+        self.browser = browser::Browser::new();
+        self.live.clear();
+        self.queued.clear();
+        self.ticker = None;
+        self.tools = false;
+    }
+    pub fn dispatch(&mut self, db: &Store, call: ToolRequest) {
+        let answer = (|| {
+            let run = self.live.get(&call.ticket).ok_or("任务已结束")?;
+            let peer = run
+                .peer
+                .filter(|p| self.active(*p) && self.tools)
+                .ok_or("浏览器连接或授权已失效")?;
+            let row = db.host_row(run.turn.row)?;
+            if row["tool_whitelist"]
+                .as_array()
+                .is_some_and(|allowed| !allowed.contains(&json!(call.name)))
+            {
+                return Err("此对话没有授权该工具".into());
+            }
+            let (frames, rx) =
+                self.browser
+                    .dispatch(peer, &run.turn.thread, &call.name, call.args)?;
+            self.send_all(frames);
+            Ok(rx)
+        })();
+        let _ = call.reply.try_send(answer);
+    }
+}
+
+impl Workspace {
+    pub fn enable_host(&mut self, port: u16, cx: &mut Context<Self>) -> Result<()> {
+        if self.host.server.is_some() || self.studio.quitting {
+            return Err("请先关闭当前配对".into());
+        }
+        let db = self.local.as_ref().ok_or("请使用独立版本")?;
+        let extension = self.host.extension.read(cx).value();
+        let extension = extension.trim();
+        let service = wire::Server::start(db.directory()?, port, extension, self.tx.clone())?;
+        if let Some(saved) = db.get("restore_paired_extension")?
+            && !saved.is_empty()
+            && saved != format!("{}:{}", extension, service.port())
+        {
+            db.set("restore_paired_extension", "")?;
+            self.host.resume = false;
+        }
+        db.set("paired_extension", extension)?;
+        self.host.server = Some(service);
+        for ticket in db.live_tickets() {
+            self.host.track(db, ticket, None, true);
+        }
+        self.host.status = "已开启。请将配对码粘贴到新版扩展的连接设置中。".into();
+        self.host.ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
+                if this
+                    .update(cx, |s, cx| {
+                        for t in s.host.live.keys().copied().collect::<Vec<_>>() {
+                            s.host.flush(t);
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
+                            s.poll_meetings(cx);
+                            s.plugin_tick(cx);
+                        }
+                        s.host.uploads.expire();
+                        let frames = s.host.browser.tick();
+                        s.host.send_all(frames);
+                        let gone = s
+                            .host
+                            .peers
+                            .iter()
+                            .filter(|p| !s.host.active(**p))
+                            .copied()
+                            .collect::<Vec<_>>();
+                        for peer in gone {
+                            s.host_disconnected(peer);
+                            s.refresh(cx);
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+        Ok(())
+    }
+    fn host_disconnected(&mut self, peer: u64) {
+        if !self.host.peers.remove(&peer) {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.host.meetings.disconnect(peer);
+            self.host.plugins.disconnect(peer);
+        }
+        self.host.uploads.disconnect(peer);
+        if self.host.parsing.as_ref().is_some_and(|p| p.peer == peer) {
+            self.host.cancel_upload();
+        }
+        if self.host.peers.is_empty() {
+            self.host.remote = None;
+            self.drop_overlay();
+        }
+        let events = self.host.browser.disconnect(peer);
+        self.host.send_all(events);
+        self.host.queued.retain(|_, q| {
+            q.retain(|(p, _)| *p != peer);
+            !q.is_empty()
+        });
+        for (ticket, id) in self
+            .host
+            .live
+            .iter()
+            .filter(|(_, r)| r.peer == Some(peer))
+            .map(|(t, r)| (*t, r.turn.row))
+            .collect::<Vec<_>>()
+        {
+            if let Err(e) = self.abort_host(ticket, id, None) {
+                self.notice = e;
+            }
+        }
+    }
+    pub fn close_host(&mut self, rotate: bool) -> Result<()> {
+        let clear = if !rotate && self.host.resume {
+            self.set_host_resume(false)
+        } else {
+            Ok(())
+        };
+        let rotated = if rotate {
+            self.host.server.as_mut().ok_or("连接已关闭")?.rotate()
+        } else {
+            Ok(())
+        };
+        for p in self.host.peers.clone() {
+            self.host_disconnected(p);
+        }
+        if let Err(e) = rotated {
+            self.host.close();
+            return Err(format!("更换配对码失败，已停止监听。旧码可能仍有效。{e}"));
+        }
+        self.host.remote = None;
+        self.drop_overlay();
+        if rotate {
+            self.host.status = "旧配对码和已连接的扩展均已撤销。请重新复制配对码。".into();
+        } else {
+            self.host.close();
+            self.host.status = "已关闭扩展连接。".into();
+            clear.map_err(|_| "连接已关闭，但未能取消下次自动连接。请检查磁盘后重试。")?;
+        }
+        Ok(())
+    }
+    pub fn host_event(&mut self, update: wire::Update, w: &mut Window, cx: &mut Context<Self>) {
+        if self.studio.quitting {
+            return;
+        }
+        match update {
+            wire::Update::Connect {
+                peer,
+                surface,
+                client_instance_id,
+            } if self.host.active(peer) => {
+                self.host.peers.insert(peer);
+                self.host
+                    .browser
+                    .connect(peer, surface, &client_instance_id);
+                self.host.send(peer, json!({"type":"connected"}));
+                self.host.send(
+                    peer,
+                    json!({"type":"computer.state","coordinateEnabled":false}),
+                );
+                self.host.status = "配对成功，会话与这台电脑同步。".into();
+            }
+            wire::Update::Disconnect(p) => {
+                self.host_disconnected(p);
+                self.refresh(cx);
+            }
+            wire::Update::Frame(p, m) if self.host.active(p) && self.host.peers.contains(&p) => {
+                self.handle_host(p, m, w, cx)
+            }
+            _ => {}
+        }
+    }
+    pub fn drain_host(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
+        while let Some((p, m)) = self.host.queued.get_mut(id).and_then(|q| q.pop_front()) {
+            if self.host.active(p) {
+                self.handle_host(p, m, w, cx);
+                if self.host.live.values().any(|r| r.turn.thread == id) {
+                    return;
+                }
+            }
+        }
+        self.host.queued.remove(id);
+    }
+}
+
+impl Workspace {
+    pub fn toggle_host_tools(&mut self) {
+        self.host.tools = !self.host.tools;
+        if !self.host.tools {
+            self.stop_extension_turns();
+        }
+    }
+    fn stop_extension_turns(&mut self) {
+        self.host.cancel_upload();
+        self.host.queued.clear();
+        let tickets = self
+            .host
+            .live
+            .iter()
+            .filter(|(_, r)| r.peer.is_some())
+            .map(|(&ticket, r)| (ticket, r.turn.row))
+            .collect::<Vec<_>>();
+        for (ticket, row) in tickets {
+            if let Err(e) = self.abort_host(ticket, row, None) {
+                self.notice = e;
+            }
+        }
+    }
+    fn run_with_tools(
+        &mut self,
+        request: store::Request,
+        endpoint: inference::Endpoint,
+        tools: Vec<Value>,
+        model: String,
+    ) {
+        let ticket = request.ticket;
+        if model == self.chosen && endpoint.base() == self.endpoint {
+            self.cache.pending.insert(ticket);
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let cancel = request.cancel;
+            let result = endpoint.with_tools(
+                &model,
+                request.messages,
+                cancel.clone(),
+                tools,
+                |name, args| {
+                    let (reply, rx) = async_channel::bounded(1);
+                    tx.send_blocking(Event::Tool(ToolRequest {
+                        ticket,
+                        name: name.to_owned(),
+                        args,
+                        reply,
+                    }))
+                    .map_err(|_| "窗口已关闭")?;
+                    let result = rx.recv_blocking().map_err(|_| "工具请求已停止")??;
+                    result.recv_blocking().map_err(|_| "工具已停止")?
+                },
+                |chunk| {
+                    let _ = tx.send_blocking(Event::Chunk(ticket, chunk));
+                },
+            );
+            let _ = tx.send_blocking(Event::Done(ticket, result));
+        });
+    }
+}
+
+impl Workspace {
+    pub fn host_remote(&self) -> bool {
+        self.host.remote.as_ref().is_some_and(|(endpoint, model)| {
+            model == &self.chosen
+                && self
+                    .active_endpoint()
+                    .is_ok_and(|current| current.same_connection(endpoint))
+        })
+    }
+    pub fn reset_host_remote(&mut self) {
+        self.host.remote = None;
+        self.host.cancel_upload();
+    }
+    pub fn toggle_host_remote(&mut self, cx: &mut Context<Self>) {
+        if self.host_remote() {
+            self.host.remote = None;
+            self.stop_extension_turns();
+            self.host.status = "已撤销扩展联网权限，扩展任务已停止。".into();
+        } else if self.host.server.is_some()
+            && self.approved(cx)
+            && !self.chosen.is_empty()
+            && let Ok(endpoint) = self.active_endpoint()
+            && endpoint.provider() != inference::Provider::Local
+        {
+            self.host.remote = Some((endpoint, self.chosen.clone()));
+            self.host.status = "仅本次连接允许发送到已确认的模型。".into();
+        } else {
+            self.host.status = "请先在桌面确认并启用这个远程模型。".into();
+        }
+        cx.notify();
+    }
+}

@@ -8,6 +8,8 @@ use std::{
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
+pub(crate) use macos::Captioner;
+#[cfg(target_os = "macos")]
 pub(crate) use macos::decode;
 
 /// A magic number cannot distinguish a playable Opus track from a video-only

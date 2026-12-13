@@ -41,7 +41,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::store::private_test_dir();
         let db = Store::open(root.path()).unwrap();
         let (tx, rx) = async_channel::unbounded();
         Self {

@@ -1,0 +1,390 @@
+//! Panel actions are proposals for a single, short-lived desktop approval.
+//! Only the confirmed, already-prepared job reaches Runtime::submit. Replies
+//! contain lifecycle state, never arguments, credentials, local paths or output.
+use super::*;
+use crate::{
+    execution::{
+        Prepared,
+        profile::{self, Profile, panel},
+    },
+    runtime::Request,
+    store::jobs::{Kind, Service},
+};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
+use uuid::Uuid;
+#[cfg(test)]
+mod tests;
+
+const EXPIRED: &str = "本次请求已失效，请重新提交。";
+const BUSY: &str = "请先在桌面的「程序与工具」完成当前操作。";
+const WAIT: Duration = Duration::from_millis(550);
+const TTL: Duration = Duration::from_secs(90);
+
+#[derive(Default)]
+pub(super) struct State {
+    pending: Option<Pending>,
+    running: Option<Running>,
+}
+struct Pending {
+    ticket: Uuid,
+    peer: u64,
+    request: Value,
+    received: Instant,
+    ready: bool,
+    action: Action,
+}
+enum Action {
+    Manage(Box<panel::Change>),
+    Agent(Session, Box<Prepared>),
+}
+struct Session {
+    id: Uuid,
+    peer: u64,
+    thread: String,
+    revision: u64,
+    row: i64,
+    entry: Box<Profile>,
+}
+struct Running {
+    session: Session,
+    job: u64,
+    cancel: Arc<AtomicBool>,
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+impl State {
+    pub(super) fn disconnect(&mut self, peer: u64) {
+        self.pending.take_if(|p| p.peer == peer);
+        self.running.take_if(|p| p.session.peer == peer);
+    }
+}
+impl Host {
+    pub(crate) fn profiles_changed(&self, db: &Store) {
+        if self.peers.is_empty() {
+            return;
+        }
+        for kind in ["mcp.list", "acp.list"] {
+            if let Ok(reply) = profile::public_list(db, kind) {
+                self.broadcast(reply);
+            }
+        }
+        self.config_changed(db);
+    }
+}
+
+impl Session {
+    fn valid(&self, s: &Workspace) -> bool {
+        let Some(db) = s.local.as_ref() else {
+            return false;
+        };
+        s.host.active(self.peer)
+            && s.host.peers.contains(&self.peer)
+            && s.host.browser.gate(self.peer, &self.thread).is_ok()
+            && s.host.browser.revision(&self.thread) == Some(self.revision)
+            && db.host_id(&self.thread, false).ok() == Some(self.row)
+            && db
+                .host_row(self.row)
+                .is_ok_and(|v| v["agent_role"] != "worker")
+            && profile::list(db).is_ok_and(|profiles| profiles.contains(&self.entry))
+    }
+    fn frame(&self, kind: &str, state: &str) -> Value {
+        json!({"type":kind,"session_id":self.id.to_string(),"thread_id":self.thread,
+               "agent_id":self.entry.name,"mode":"review_readonly","state":state,"transport":"acp"})
+    }
+    fn owned(&self, peer: u64, m: &Value) -> bool {
+        self.peer == peer && m["thread_id"] == self.thread && m["session_id"] == self.id.to_string()
+    }
+}
+
+impl Pending {
+    fn allow(&self, ticket: Uuid, clicks: usize) -> bool {
+        self.ticket == ticket
+            && self.ready
+            && clicks <= 1
+            && (WAIT..TTL).contains(&self.received.elapsed())
+    }
+    fn reject(&self, host: &Host, reason: &str) {
+        let mut reply = match &self.action {
+            Action::Manage(_) => json!({"type":"error","family":"mcp"}),
+            Action::Agent(session, _) => session.frame("acp.ui_start.denied", "closed"),
+        };
+        reply["request_type"] = self.request["type"].clone();
+        reply["error"] = json!(reason);
+        host.response(self.peer, &self.request, reply);
+        if let Action::Agent(session, _) = &self.action {
+            let mut closed = session.frame("acp.session.event", "closed");
+            closed["error"] = json!(reason);
+            host.send(self.peer, closed);
+        }
+    }
+}
+
+impl Workspace {
+    pub(super) fn handle_plugin(
+        &mut self,
+        peer: u64,
+        m: &Value,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<Value>> {
+        let db = self.local.as_ref().ok_or(EXPIRED)?;
+        if self.studio.quitting || !self.host.active(peer) || !self.host.peers.contains(&peer) {
+            return Err(EXPIRED.into());
+        }
+        let kind = m["type"].as_str().ok_or(EXPIRED)?;
+        let thread = m["thread_id"].as_str().unwrap_or_default();
+        let action = match kind {
+            "acp.sessions.list" => {
+                let request = m["request_id"]
+                    .as_str()
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.len() <= 100
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b":-_".contains(&b))
+                    })
+                    .ok_or(EXPIRED)?;
+                if db.host_row(db.host_id(thread, false)?)?["agent_role"] == "worker" {
+                    return Err(EXPIRED.into());
+                }
+                self.host.browser.gate(peer, thread).map_err(|_| EXPIRED)?;
+                // Native one-shot invocations have no resumable sessions.
+                return Ok(Some(
+                    json!({"type":"acp.sessions.list_result","thread_id":thread,
+                    "request_id":request,"status":"disabled","rows":[]}),
+                ));
+            }
+            "acp.session.cancel" => {
+                let state = &mut self.host.plugins;
+                if let Some(p) = state
+                    .pending
+                    .take_if(|p| matches!(&p.action,Action::Agent(s,_) if s.owned(peer,m)))
+                {
+                    p.reject(&self.host, "user_denied");
+                    cx.notify();
+                } else if let Some(run) = &state.running
+                    && run.session.owned(peer, m)
+                {
+                    run.cancel.store(true, Ordering::Release);
+                } else {
+                    return Err(EXPIRED.into());
+                }
+                return Ok(Some(
+                    json!({"type":"acp.session.cancel.ack","thread_id":thread,"session_id":m["session_id"]}),
+                ));
+            }
+            "acp.ui_start" => {
+                let row = db.host_id(thread, false)?;
+                if db.host_row(row)?["agent_role"] == "worker" {
+                    return Err(EXPIRED.into());
+                }
+                self.host.browser.gate(peer, thread).map_err(|_| EXPIRED)?;
+                let revision = self.host.browser.revision(thread).ok_or(EXPIRED)?;
+                if db.ticket_for(row).is_some() || self.host.parsing_for(thread) {
+                    return Err(BUSY.into());
+                }
+                let (entry, prepared) = panel::agent(db, m)?;
+                Action::Agent(
+                    Session {
+                        id: Uuid::new_v4(),
+                        peer,
+                        thread: thread.into(),
+                        row,
+                        revision,
+                        entry: Box::new(entry),
+                    },
+                    Box::new(prepared),
+                )
+            }
+            _ => match panel::prepare(db, m)? {
+                panel::Reply::Ready(value) => return Ok(Some(value)),
+                panel::Reply::Review(change) => Action::Manage(change),
+            },
+        };
+        if self.host.plugins.pending.is_some()
+            || self.host.plugins.running.is_some()
+            || self.studio.runtime.busy(Service::Tools)
+            || !self.studio.mac.tools.plugin_idle()
+        {
+            return Err(BUSY.into());
+        }
+        let mut request = json!({"type":kind});
+        if let Some(id) = m["id"].as_str().filter(|s| s.len() <= 256) {
+            request["id"] = json!(id);
+        }
+        if let Action::Agent(session, _) = &action {
+            let mut frame = session.frame("acp.session.event", "offered");
+            frame["progress_tail"] = json!("请在桌面「工作资源 → 程序与工具」确认本次运行。");
+            self.host.send(peer, frame);
+        }
+        self.host.plugins.pending = Some(Pending {
+            ticket: Uuid::new_v4(),
+            peer,
+            received: Instant::now(),
+            ready: false,
+            request,
+            action,
+        });
+        self.notice = "Chrome 请求审批，请在「工作资源 → 程序与工具」中核对。".into();
+        cx.notify();
+        Ok(None)
+    }
+
+    pub(super) fn plugin_tick(&mut self, cx: &mut Context<Self>) {
+        let state = &mut self.host.plugins;
+        if let Some(p) = state.pending.take_if(|p| p.received.elapsed() >= TTL) {
+            p.reject(&self.host, EXPIRED);
+            if self.notice.starts_with("Chrome 请求审批") {
+                self.notice = EXPIRED.into();
+            }
+            cx.notify();
+        } else if let Some(p) = &mut state.pending
+            && !p.ready
+            && p.received.elapsed() >= WAIT
+        {
+            p.ready = true;
+            cx.notify();
+        }
+        let Some(run) = &self.host.plugins.running else {
+            return;
+        };
+        let busy = self
+            .studio
+            .runtime
+            .running()
+            .iter()
+            .any(|r| r.id == run.job);
+        if busy && run.session.valid(self) {
+            return;
+        }
+        let Some(run) = self.host.plugins.running.take() else {
+            return;
+        };
+        let mut event = run.session.frame("acp.session.event", "closed");
+        let done = self
+            .local
+            .as_ref()
+            .and_then(|db| db.job(run.job).ok())
+            .is_some_and(|j| j.saved());
+        if done && !busy {
+            event["handback"] = json!("已完成，结果仅在桌面的「程序与工具」中显示。");
+        } else {
+            event["error"] = json!("已停止或执行失败，请在桌面核对。");
+        }
+        self.host.send(run.session.peer, event);
+        cx.notify();
+    }
+
+    pub(crate) fn plugin_review(&self) -> Option<(Uuid, &str, bool, bool)> {
+        let p = self.host.plugins.pending.as_ref()?;
+        let (summary, run) = match &p.action {
+            Action::Manage(change) => (change.summary.as_str(), false),
+            Action::Agent(_, prep) => (prep.preview.as_str(), true),
+        };
+        Some((p.ticket, summary, p.allow(p.ticket, 1), run))
+    }
+
+    pub(crate) fn answer_plugin(
+        &mut self,
+        id: Uuid,
+        approve: bool,
+        clicks: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p) = self
+            .host
+            .plugins
+            .pending
+            .take_if(|p| p.ticket == id && (!approve || p.allow(id, clicks)))
+        else {
+            return;
+        };
+        cx.notify();
+        if !approve {
+            p.reject(&self.host, "user_denied");
+            self.notice = "已拒绝扩展请求。".into();
+            return;
+        }
+        if self.studio.quitting
+            || self.studio.mac.migration.busy()
+            || !self.host.active(p.peer)
+            || !self.host.peers.contains(&p.peer)
+            || self.page != Page::Resources
+            || !self.studio.mac.tools.show
+            || !self.studio.mac.tools.plugin_idle()
+            || !w.is_window_active()
+            || self.studio.runtime.busy(Service::Tools)
+        {
+            p.reject(&self.host, EXPIRED);
+            self.notice = EXPIRED.into();
+            return;
+        }
+        let Some(db) = self.local.as_ref() else {
+            return;
+        };
+        match p.action {
+            Action::Manage(change) => match change.approve(db) {
+                Ok(reply) => {
+                    self.host.response(p.peer, &p.request, reply.clone());
+                    for &other in &self.host.peers {
+                        if other != p.peer {
+                            self.host.send(other, reply.clone());
+                        }
+                    }
+                    self.host.config_changed(db);
+                    self.load_profiles();
+                    self.notice = "已更新本机连接。".into();
+                }
+                Err(_) => {
+                    self.notice = "连接已变化或设置无效，请在桌面确认。".into();
+                    self.host.response(p.peer,&p.request,json!({"type":"error","request_type":p.request["type"],"error":self.notice}));
+                }
+            },
+            Action::Agent(session, prepared) => {
+                if !session.valid(self)
+                    || db.ticket_for(session.row).is_some()
+                    || self.host.parsing_for(&session.thread)
+                    || !prepared.can_confirm(prepared.ticket, clicks)
+                {
+                    let mut denied = session.frame("acp.ui_start.denied", "closed");
+                    denied["error"] = json!(EXPIRED);
+                    self.host.response(p.peer, &p.request, denied);
+                    self.notice = EXPIRED.into();
+                    return;
+                }
+                self.run_task(Request::Execute(prepared), cx);
+                if let Some(job) = self
+                    .studio
+                    .runtime
+                    .running()
+                    .iter()
+                    .find(|j| j.kind == Kind::Agent)
+                {
+                    self.host.response(
+                        p.peer,
+                        &p.request,
+                        session.frame("acp.ui_start.accepted", "running"),
+                    );
+                    self.host
+                        .send(p.peer, session.frame("acp.session.event", "running"));
+                    self.host.plugins.running = Some(Running {
+                        session,
+                        job: job.id,
+                        cancel: job.cancel_token(),
+                    });
+                } else {
+                    let mut denied = session.frame("acp.ui_start.denied", "closed");
+                    denied["error"] = json!(BUSY);
+                    self.host.response(p.peer, &p.request, denied);
+                }
+            }
+        }
+    }
+}

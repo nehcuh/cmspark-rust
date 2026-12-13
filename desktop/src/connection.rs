@@ -53,13 +53,15 @@ impl Drop for State {
 impl Workspace {
     fn stop_model_requests(&mut self, cx: &mut Context<Self>) {
         #[cfg(feature = "native-runtime")]
+        self.reset_host_remote();
+        #[cfg(feature = "native-runtime")]
         self.studio.runtime.stop_model_jobs();
         if self.local.as_ref().is_some_and(Store::busy) {
             self.stop(cx);
         }
         self.cache = CacheStats::default();
     }
-    fn invalidate_approval(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn invalidate_approval(&mut self, cx: &mut Context<Self>) {
         self.connection_state.revoke();
         self.stop_model_requests(cx);
         self.chosen.clear();
@@ -291,6 +293,10 @@ impl Workspace {
             self.chosen = name;
             self.endpoint = base;
             self.secret = if local { key } else { Default::default() };
+            #[cfg(feature = "native-runtime")]
+            if let Some(db) = self.local.as_ref() {
+                self.host.config_changed(db);
+            }
             self.page(Page::Chat, w, cx);
         } else if self.connection_state.request.is_none() {
             let cancel = Arc::new(AtomicBool::new(false));

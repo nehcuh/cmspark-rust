@@ -17,7 +17,9 @@ use std::{
 use uuid::Uuid;
 
 mod acoustic;
+mod knowledge;
 mod response;
+pub(crate) use knowledge::KnowledgePreview;
 pub use response::PendingResponse;
 #[cfg(test)]
 mod tests;

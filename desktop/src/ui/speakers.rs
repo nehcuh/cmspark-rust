@@ -3,7 +3,7 @@ use super::*;
 use crate::runtime::{LANGUAGES, ReviewAction, ReviewTask};
 use crate::store::{
     jobs::{Kind, Service},
-    speakers::{Archive, Document},
+    speakers::{Archive, Document, KnowledgePreview},
 };
 use std::{
     path::PathBuf,
@@ -21,6 +21,7 @@ pub(crate) struct Review {
     changed: bool,
     confirming_close: bool,
     active: Option<Arc<AtomicBool>>,
+    knowledge_prompt: Option<uuid::Uuid>,
     status: String,
 }
 
@@ -33,6 +34,12 @@ impl Drop for Review {
 }
 
 impl Review {
+    pub(crate) fn cancel_knowledge_prompt(&mut self) {
+        if self.knowledge_prompt.take().is_some() {
+            self.status = "已取消，没有添加到知识库。".into();
+        }
+    }
+
     fn new(w: &mut Window, cx: &mut Context<Workspace>) -> Self {
         Self {
             doc: None,
@@ -51,6 +58,7 @@ impl Review {
             changed: false,
             confirming_close: false,
             active: None,
+            knowledge_prompt: None,
             status: String::new(),
         }
     }
@@ -85,6 +93,8 @@ enum Work {
     Group(Arc<Document>, usize),
     Save(Arc<Document>),
     Export(Arc<Document>, PathBuf),
+    PreviewKnowledge(Arc<Document>),
+    AddKnowledge(KnowledgePreview),
 }
 
 enum Done {
@@ -92,6 +102,8 @@ enum Done {
     Grouped(Arc<Document>, usize),
     Saved(u64, Option<Arc<Document>>),
     Exported,
+    AskKnowledge(KnowledgePreview),
+    AddedKnowledge,
 }
 
 fn perform(db: Archive, work: Work, stop: &AtomicBool) -> Result<Done> {
@@ -108,6 +120,11 @@ fn perform(db: Archive, work: Work, stop: &AtomicBool) -> Result<Done> {
         Work::Export(doc, path) => {
             db.export(&doc, &path, stop)?;
             Ok(Done::Exported)
+        }
+        Work::PreviewKnowledge(doc) => db.preview_knowledge(doc, stop).map(Done::AskKnowledge),
+        Work::AddKnowledge(ticket) => {
+            db.publish_knowledge(ticket, stop)?;
+            Ok(Done::AddedKnowledge)
         }
     }
 }
@@ -187,6 +204,7 @@ impl Workspace {
             }
         };
         let stop = Arc::new(AtomicBool::new(false));
+        r.knowledge_prompt = None;
         r.active = Some(stop.clone());
         r.confirming_close = false;
         r.status = match work {
@@ -194,6 +212,8 @@ impl Workspace {
             Work::Group(..) => "正在本机分析原录音，原稿保持不变…",
             Work::Save(_) => "正在保存新复核稿…",
             Work::Export(..) => "正在导出会议副本…",
+            Work::PreviewKnowledge(_) => "正在核对本版文字及知识库中的重复内容…",
+            Work::AddKnowledge(_) => "正在写入本机知识库…",
         }
         .into();
         cx.notify();
@@ -240,7 +260,76 @@ impl Workspace {
                         s.reload_jobs(cx);
                     }
                     Ok(Done::Exported) => r.status = "已导出副本。".into(),
+                    Ok(Done::AskKnowledge(ticket)) => s.confirm_knowledge(ticket, w, cx),
+                    Ok(Done::AddedKnowledge) => {
+                        r.status = "已添加到本机知识库。请在配对侧栏刷新资料列表后查看。".into()
+                    }
                     Err(e) => r.status = e,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_knowledge(
+        &mut self,
+        ticket: KnowledgePreview,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(r) = &mut self.studio.mac.review else {
+            return;
+        };
+        if self.page != Page::Meetings
+            || self.studio.quitting
+            || r.changed
+            || r.pending(cx)
+            || !r
+                .doc
+                .as_ref()
+                .is_some_and(|d| Arc::ptr_eq(d, &ticket.source))
+        {
+            r.status = "当前版本已变化，请重新核对。".into();
+            return;
+        }
+        let id = uuid::Uuid::new_v4();
+        r.knowledge_prompt = Some(id);
+        r.status = "等待确认写入本机知识库。".into();
+        let answer = w.prompt(
+            PromptLevel::Warning,
+            "将这版会议文字保存到本机知识库？",
+            Some(&ticket.description),
+            &[
+                PromptButton::cancel("取消"),
+                PromptButton::new("仅添加这版"),
+            ],
+            cx,
+        );
+        cx.spawn_in(w, async move |this, cx| {
+            let confirmed = answer.await == Ok(1);
+            let _ = this.update_in(cx, |s, w, cx| {
+                let Some(r) = &mut s.studio.mac.review else {
+                    return;
+                };
+                if r.knowledge_prompt != Some(id) {
+                    return;
+                }
+                r.knowledge_prompt = None;
+                if !confirmed {
+                    r.status = "已取消，没有添加到知识库。".into();
+                } else if s.page != Page::Meetings
+                    || s.studio.quitting
+                    || r.changed
+                    || r.pending(cx)
+                    || !r
+                        .doc
+                        .as_ref()
+                        .is_some_and(|d| Arc::ptr_eq(d, &ticket.source))
+                {
+                    r.status = "当前版本已变化，没有添加到知识库。".into();
+                } else {
+                    s.review_task(Work::AddKnowledge(ticket), w, cx);
                 }
                 cx.notify();
             });
@@ -683,6 +772,25 @@ impl Workspace {
                 .flex_wrap()
                 .gap_2()
                 .justify_end()
+                .when(matches!(job.kind, Kind::Transcribe | Kind::Minutes), |d| {
+                    d.child(
+                        Button::new("review-knowledge")
+                            .small()
+                            .label("存入本机知识库")
+                            .tooltip("仅添加已保存的本版文字，不包含关联录制或其他版本")
+                            .disabled(r.changed || r.pending(cx) || r.knowledge_prompt.is_some())
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                if let Some(r) = &s.studio.mac.review
+                                    && !r.changed
+                                    && !r.pending(cx)
+                                    && r.knowledge_prompt.is_none()
+                                    && let Some(doc) = r.doc.clone()
+                                {
+                                    s.review_task(Work::PreviewKnowledge(doc), w, cx);
+                                }
+                            })),
+                    )
+                })
                 .child(
                     Button::new("review-export")
                         .small()
@@ -718,6 +826,92 @@ mod tests {
         fs,
         sync::{Arc, atomic::AtomicBool},
     };
+
+    #[gpui_kit::test]
+    fn only_an_uninterrupted_knowledge_prompt_can_add_the_saved_review(cx: &mut TestAppContext) {
+        use serde_json::json;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Store::open(dir.path()).unwrap();
+        let recording = db.start_job(Kind::Import, None, "wav").unwrap();
+        db.finish_job(recording.id, "done", "已保存").unwrap();
+        let transcript = db
+            .start_job(Kind::Transcribe, Some(recording.id), "txt")
+            .unwrap();
+        db.finish_job(transcript.id, "done", "已保存").unwrap();
+        let job = db
+            .start_job(Kind::Minutes, Some(transcript.id), "md")
+            .unwrap();
+        let path = job.path(&db.meeting_dir().unwrap()).unwrap();
+        fs::write(&path, "合成知识库导出测试").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        db.finish_job(job.id, "done", "已保存").unwrap();
+        let doc = Arc::new(
+            db.archive_handle()
+                .unwrap()
+                .load(job.id, &AtomicBool::new(false))
+                .unwrap(),
+        );
+        let (window, app) = fixture(cx, false);
+        cx.update_window(window, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.local = Some(db);
+                s.page(Page::Meetings, w, cx);
+                let mut r = Review::new(w, cx);
+                r.doc = Some(doc.clone());
+                r.show(0, w, cx);
+                s.studio.mac.review = Some(r);
+            })
+        })
+        .unwrap();
+        for action in ["cancel", "leave", "accept", "repeat"] {
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                assert!(w.find("review-knowledge").visible());
+                w.click("review-knowledge", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            if action == "repeat" {
+                assert!(!cx.has_pending_prompt());
+            } else {
+                let detail = cx.pending_prompt().unwrap().1;
+                assert!(
+                    detail.contains("本版纪要")
+                        && detail.contains("Chrome")
+                        && !detail.contains("合成知识库导出测试")
+                );
+                if action == "leave" {
+                    cx.update_window(window, |_, w, cx| {
+                        app.update(cx, |s, cx| {
+                            s.page(Page::Web, w, cx);
+                            s.page(Page::Meetings, w, cx);
+                        })
+                    })
+                    .unwrap();
+                }
+                cx.simulate_prompt_answer(if action == "cancel" {
+                    "取消"
+                } else {
+                    "仅添加这版"
+                });
+            }
+            cx.run_until_parked();
+            let count = cx.update(|cx| {
+                app.read(cx)
+                    .local
+                    .as_ref()
+                    .unwrap()
+                    .host_resources(&json!({"type":"knowledge.list"}))
+                    .unwrap()
+                    .response["docs"]
+                    .as_array()
+                    .unwrap()
+                    .len()
+            });
+            assert_eq!(count, usize::from(matches!(action, "accept" | "repeat")));
+        }
+    }
 
     #[gpui_kit::test]
     fn review_prompt_requires_the_same_saved_version_row_question_and_model(

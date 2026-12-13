@@ -1,0 +1,81 @@
+//! Explicit opt-in. Restore exactly the previously approved extension and
+//! loopback port. Never fall back to an arbitrary listener or restore tools.
+use super::*;
+const KEY: &str = "restore_paired_extension";
+impl Workspace {
+    pub(crate) fn set_host_resume(&mut self, enabled: bool) -> Result<()> {
+        let db = self.local.as_ref().ok_or("请使用独立版")?;
+        let value = if enabled {
+            let service = self.host.server.as_ref().ok_or("请先开启连接")?;
+            let extension = db.get("paired_extension")?.ok_or("请重新配对")?;
+            if !matches!(service.port(),p if p==wire::PORT || p==wire::PORT+1) {
+                return Err("请选择常规连接端口".into());
+            }
+            format!("{}:{}", extension, service.port())
+        } else {
+            String::new()
+        };
+        db.set(KEY, &value)?;
+        self.host.resume = enabled;
+        self.host.status = if enabled {
+            "下次启动将自动连接这个扩展。"
+        } else {
+            "已取消启动时连接。"
+        }
+        .into();
+        Ok(())
+    }
+    #[cfg(not(feature = "snapshot"))]
+    pub(crate) fn restore_host(&mut self, cx: &mut Context<Self>) {
+        let Some(db) = &self.local else { return };
+        let Ok(Some(value)) = db.get(KEY) else { return };
+        if value.is_empty() {
+            return;
+        }
+        let port = resume_port(&value, &self.host.extension.read(cx).value());
+        let Some(port) = port else {
+            self.host.status = "连接设置已变化，请手动配对。".into();
+            return;
+        };
+        match self.enable_host(port, cx) {
+            Ok(()) => {
+                self.host.resume = true;
+                self.host.status = "已恢复本机连接，等待配对的扩展。".into();
+            }
+            Err(e) => {
+                self.host.status = e.clone();
+                self.notice = e;
+            }
+        }
+    }
+}
+#[cfg(any(not(feature = "snapshot"), test))]
+fn resume_port(value: &str, extension: &str) -> Option<u16> {
+    let (stored, port) = value.split_once(':')?;
+    let port = port.parse::<u16>().ok()?;
+    (stored == extension
+        && stored.len() == 32
+        && stored.bytes().all(|b| matches!(b, b'a'..=b'p'))
+        && (port == wire::PORT || port == wire::PORT + 1))
+        .then_some(port)
+}
+#[cfg(test)]
+mod tests {
+    use super::{resume_port, wire};
+    #[test]
+    fn changed_extension_ephemeral_port_and_partial_preferences_do_not_reopen() {
+        let id = "a".repeat(32);
+        let value = format!("{id}:{}", wire::PORT);
+        assert_eq!(resume_port(&value, &id), Some(wire::PORT));
+        assert_eq!(resume_port(&value, &"b".repeat(32)), None);
+        for bad in [
+            "",
+            &id,
+            &format!("{id}:0"),
+            &format!("{id}:5555"),
+            &format!("{}:{}", "z".repeat(32), wire::PORT),
+        ] {
+            assert!(resume_port(bad, &id).is_none());
+        }
+    }
+}

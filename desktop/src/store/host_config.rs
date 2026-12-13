@@ -1,0 +1,422 @@
+//! Paired extension settings. Only the saved local connection crosses this boundary.
+//! Neither a remote approval nor any in-memory credential is a Store preference.
+use super::{Connection, Store, Value, db_error, json};
+use crate::inference::validate_base;
+
+mod profiles;
+use profiles::Profile;
+#[cfg(test)]
+mod tests;
+
+type Result<T> = std::result::Result<T, &'static str>;
+const STORAGE: &str = "CONFIG_STORAGE_ERROR";
+const INVALID: &str = "INVALID_CONFIG";
+const RESTRICTED: &str = "独立版不支持从扩展修改此设置。请在桌面端检查可用功能。";
+const SECRET: &str = "凭证仅可在桌面端输入，本次运行有效。";
+const REVISION: &str = "INVALID_CONFIG_REVISION";
+
+pub(crate) struct Reply {
+    pub response: Value,
+    pub broadcast: Option<Value>,
+    pub model_changed: bool,
+}
+
+impl Reply {
+    fn only(response: Value) -> Self {
+        Self {
+            response,
+            broadcast: None,
+            model_changed: false,
+        }
+    }
+}
+
+// A Store owns the only writer for its directory. TEMP gives each open a new
+// epoch; rollbacks also undo its sequence and invalidate no outstanding drafts.
+// Observe GPUI writes too, including A -> B -> A and INSERT OR REPLACE.
+pub(super) fn init(db: &Connection) -> super::Result<()> {
+    db.execute_batch(
+        "CREATE TEMP TABLE host_revision(
+           epoch TEXT NOT NULL, seq INTEGER NOT NULL CHECK(seq BETWEEN 0 AND 9007199254740991)
+         );
+         INSERT INTO host_revision VALUES (lower(hex(randomblob(16))),0);
+         CREATE TEMP TRIGGER host_insert AFTER INSERT ON main.preferences
+         WHEN NEW.k IN ('base','model','conversation_font_size','send_shortcut','local_profiles','chat_profile')
+         BEGIN
+           UPDATE host_revision SET seq=seq+1;
+           DELETE FROM preferences WHERE NEW.k IN ('base','model') AND k='chat_profile';
+         END;
+         CREATE TEMP TRIGGER host_update AFTER UPDATE OF v ON main.preferences
+         WHEN NEW.v<>OLD.v AND NEW.k IN ('base','model')
+         BEGIN
+           UPDATE host_revision SET seq=seq+1;
+           DELETE FROM preferences WHERE k='chat_profile';
+         END;
+         CREATE TEMP TRIGGER host_delete AFTER DELETE ON main.preferences
+         WHEN OLD.k IN ('base','model','conversation_font_size','send_shortcut','local_profiles','chat_profile')
+         BEGIN
+           UPDATE host_revision SET seq=seq+1;
+           DELETE FROM preferences WHERE OLD.k IN ('base','model') AND k='chat_profile';
+         END;"
+    ).map_err(db_error)
+}
+
+#[derive(Clone, PartialEq)]
+struct Snapshot {
+    base: String,
+    model: String,
+    font: String,
+    shortcut: String,
+    profiles: Vec<Profile>,
+    selected: Option<String>,
+}
+
+fn revision(db: &Connection) -> Result<String> {
+    db.query_row(
+        "SELECT epoch || ':' || seq FROM temp.host_revision",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|_| STORAGE)
+}
+
+impl Store {
+    pub(crate) fn host_config(&self, request: &Value) -> Reply {
+        let id = request.get("id");
+        if id.is_some_and(|id| {
+            !id.as_str().is_some_and(|id| {
+                (1..=100).contains(&id.len())
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b":_-".contains(&b))
+            })
+        }) {
+            return Reply::only(json!({"type":"error","error":"INVALID_CONFIG_REQUEST_ID"}));
+        }
+        let mut reply = self
+            .config_transaction(request)
+            .unwrap_or_else(|error| Reply::only(json!({"type":"error","error":error})));
+        #[cfg(target_os = "macos")]
+        for frame in std::iter::once(&mut reply.response).chain(reply.broadcast.iter_mut()) {
+            if frame["type"] == "config.updated" {
+                frame["config"]["mcp"]["enabled"] =
+                    json!(crate::execution::profile::panel::enabled(self).unwrap_or(false));
+                frame["config"]["acp"]["enabled"] = json!(
+                    crate::execution::profile::public_list(self, "acp.list")
+                        .is_ok_and(|a| a["enabled"] == true)
+                );
+            }
+        }
+        if let Some(id) = id {
+            reply.response["id"] = id.clone();
+        }
+        reply
+    }
+
+    fn config_transaction(&self, request: &Value) -> Result<Reply> {
+        let kind = request["type"].as_str().ok_or(INVALID)?;
+        let patch = match kind {
+            "config.get" | "settings.get" | "model.center.get" => None,
+            "config.set" => Some("config"),
+            "settings.set" => Some("settings"),
+            "model.center.save" => Some("action"),
+            _ => return Err(RESTRICTED),
+        };
+        if request.as_object().ok_or(INVALID)?.keys().any(|k| {
+            k != "type"
+                && k != "id"
+                && patch.is_none_or(|field| k != field && k != "config_revision")
+        }) {
+            return Err(RESTRICTED);
+        }
+        let tx = self.db.unchecked_transaction().map_err(|_| STORAGE)?;
+        let before = Snapshot::read(self)?;
+        let current = revision(&tx)?;
+        let Some(field) = patch else {
+            return Ok(Reply::only(before.response(kind, &current)));
+        };
+        let data = &request[field];
+        let expected = request.get("config_revision");
+        if let Some(expected) = expected {
+            let expected = expected
+                .as_str()
+                .filter(|s| (1..=128).contains(&s.len()))
+                .ok_or(REVISION)?;
+            if expected != current {
+                if kind != "config.set" {
+                    return Err("CONFIG_REVISION_CONFLICT");
+                }
+                let mut conflict = before.config(&current);
+                conflict["type"] = json!("config.conflict");
+                return Ok(Reply::only(conflict));
+            }
+        } else if kind != "config.set" || request.get("id").is_some() {
+            return Err(REVISION);
+        }
+        let mut next = before.clone();
+        match kind {
+            "model.center.save" => next.action(data)?,
+            "settings.set" => next.llm(object(data)?.iter())?,
+            _ => next.patch(data, expected.is_some())?,
+        }
+        let model_changed = before.base != next.base || before.model != next.model;
+        if model_changed {
+            if kind != "model.center.save" {
+                next.selected = None;
+            }
+            self.write_connection(&next.base, &next.model)
+                .map_err(|_| STORAGE)?;
+        }
+        if before.font != next.font {
+            self.set("conversation_font_size", &next.font)
+                .map_err(|_| STORAGE)?;
+        }
+        if before.shortcut != next.shortcut {
+            self.set("send_shortcut", &next.shortcut)
+                .map_err(|_| STORAGE)?;
+        }
+        if before.profiles != next.profiles {
+            let value = serde_json::to_string(&next.profiles).map_err(|_| STORAGE)?;
+            self.set("local_profiles", &value).map_err(|_| STORAGE)?;
+        }
+        if before.selected != next.selected {
+            if let Some(id) = &next.selected {
+                self.set("chat_profile", id).map_err(|_| STORAGE)?;
+            } else {
+                tx.execute("DELETE FROM preferences WHERE k='chat_profile'", [])
+                    .map_err(|_| STORAGE)?;
+            }
+        }
+        let saved = revision(&tx)?;
+        if (before != next && saved == current) || Snapshot::read(self)? != next {
+            return Err(STORAGE);
+        }
+        tx.commit().map_err(|_| STORAGE)?;
+        let mut response = next.response(kind, &saved);
+        if kind == "config.set" && expected.is_some() {
+            response["config_applied_revision"] = json!(saved);
+        }
+        Ok(Reply {
+            response,
+            broadcast: (current != saved).then(|| next.config(&saved)),
+            model_changed,
+        })
+    }
+}
+
+impl Snapshot {
+    fn read(store: &Store) -> Result<Self> {
+        let get = |key| store.get(key).map_err(|_| STORAGE);
+        let base = get("base")?;
+        let model = if base.is_some() {
+            get("model")?.unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let base = base.unwrap_or_else(|| crate::DEFAULT_BASE.into());
+        let font = get("conversation_font_size")?.unwrap_or_else(|| "standard".into());
+        let shortcut = get("send_shortcut")?.unwrap_or_else(|| "Enter".into());
+        let profiles = profiles::read(get("local_profiles")?)?;
+        let selected = get("chat_profile")?;
+        if validate_base(&base).is_err()
+            || (!model.is_empty() && !valid_model(&model))
+            || !valid_font(&font)
+            || !valid_shortcut(&shortcut)
+            || selected.as_ref().is_some_and(|id| {
+                !profiles
+                    .iter()
+                    .any(|p| p.id == *id && p.base_url == base && p.model_name == model)
+            })
+        {
+            return Err(STORAGE);
+        }
+        Ok(Self {
+            base,
+            model,
+            font,
+            shortcut,
+            profiles,
+            selected,
+        })
+    }
+
+    fn settings(&self) -> Value {
+        json!({
+            "base_url":self.base, "model_name":self.model, "api_key":"",
+            "protocol":"openai", "client_header_profile":"none", "auth_style":"auto",
+            "native_vision":"off", "context_compaction":"off", "context_compaction_m2":false
+        })
+    }
+
+    fn config(&self, revision: &str) -> Value {
+        // Explicit projection, never serialize the preferences map or a request.
+        json!({
+            "type":"config.updated", "source":"companion", "config_revision":revision,
+            "config":{
+                "llm":self.settings(),
+                "summoner":{"conversation_font_size":self.font, "send_shortcut":self.shortcut},
+                "security":{"auto_approve_dangerous":false, "auto_approve_enterprise_tools":false, "allow_all_schemes":false},
+                "trusted_domains":[], "auto_approved_domains":[],
+                "vision":{"enabled":false,"api_key":"","base_url":"","model_name":"","reuse_main_model":false},
+                "acp":{"enabled":false}, "mcp":{"enabled":false}, "embedded_terminal":{"enabled":false}
+            }
+        })
+    }
+
+    fn response(&self, kind: &str, revision: &str) -> Value {
+        match kind {
+            "settings.get" | "settings.set" => json!({
+                "type": if kind == "settings.get" {"settings.result"} else {"settings.saved"},
+                "settings": self.settings(), "config_revision":revision
+            }),
+            "model.center.get" | "model.center.save" => self.center(revision),
+            _ => self.config(revision),
+        }
+    }
+
+    fn patch(&mut self, patch: &Value, has_revision: bool) -> Result<()> {
+        let fields = object(patch)?;
+        let mut flat = Vec::new();
+        for (key, value) in fields {
+            match key.as_str() {
+                "summoner" => {
+                    for (key, value) in object(value)? {
+                        match key.as_str() {
+                            "conversation_font_size" => {
+                                self.font = value
+                                    .as_str()
+                                    .filter(|v| valid_font(v))
+                                    .ok_or("INVALID_CONVERSATION_FONT_SIZE")?
+                                    .into()
+                            }
+                            "send_shortcut" => {
+                                self.shortcut = value
+                                    .as_str()
+                                    .filter(|v| valid_shortcut(v))
+                                    .ok_or("INVALID_SEND_SHORTCUT")?
+                                    .into()
+                            }
+                            _ => return Err(RESTRICTED),
+                        }
+                    }
+                }
+                "security" => {
+                    for (key, value) in object(value)? {
+                        disarm(key, value)?;
+                    }
+                }
+                "auto_approve_dangerous"
+                | "auto_approve_enterprise_tools"
+                | "allow_all_schemes" => disarm(key, value)?,
+                "project_directory" => return Err("PROJECT_DIRECTORY_PICKER_REQUIRED"),
+                "llm" => (),
+                _ => {
+                    flat.push((key, value));
+                }
+            }
+        }
+        // Legacy disarm + shortcut writes are unversioned. A destination change
+        // always requires the config.get revision, including flat model fields.
+        if let Some(llm) = fields.get("llm") {
+            if !flat.is_empty() {
+                return Err(INVALID);
+            }
+            self.llm(object(llm)?.iter())?;
+        } else if !flat.is_empty() {
+            self.llm(flat.into_iter())?;
+        } else {
+            return Ok(());
+        }
+        has_revision.then_some(()).ok_or(REVISION)
+    }
+
+    fn llm<'a>(&mut self, fields: impl Iterator<Item = (&'a String, &'a Value)>) -> Result<()> {
+        let current = self.settings();
+        for (key, value) in fields {
+            match key.as_str() {
+                "base_url" => {
+                    let base = value.as_str().ok_or("MODEL_ENDPOINT_INVALID")?;
+                    validate_base(base)
+                        .map_err(|_| "仅支持本机模型地址。远端服务需要在桌面端单独授权。")?;
+                    self.base = base.into();
+                }
+                "model_name" => {
+                    self.model = value
+                        .as_str()
+                        .filter(|v| valid_model(v))
+                        .ok_or("MODEL_NOT_CONFIGURED")?
+                        .into()
+                }
+                "api_key" if matches!(value.as_str(), Some("" | "***")) => (),
+                "api_key" | "extra_headers" => return Err(SECRET),
+                _ if current.get(key) == Some(value) => (),
+                _ => return Err(RESTRICTED),
+            }
+        }
+        if self.model.is_empty() {
+            return Err("MODEL_NOT_CONFIGURED");
+        }
+        Ok(())
+    }
+}
+
+fn object(data: &Value) -> Result<&serde_json::Map<String, Value>> {
+    let fields = data
+        .as_object()
+        .filter(|fields| !fields.is_empty())
+        .ok_or(INVALID)?;
+    if fields
+        .keys()
+        .any(|k| matches!(k.as_str(), "__proto__" | "prototype" | "constructor"))
+    {
+        return Err("Invalid config keys detected");
+    }
+    Ok(fields)
+}
+
+fn disarm(key: &str, value: &Value) -> Result<()> {
+    if matches!(
+        key,
+        "auto_approve_dangerous" | "auto_approve_enterprise_tools" | "allow_all_schemes"
+    ) && value == false
+    {
+        Ok(())
+    } else {
+        Err(RESTRICTED)
+    }
+}
+
+fn valid_font(value: &str) -> bool {
+    matches!(value, "small" | "standard" | "large")
+}
+
+fn valid_shortcut(value: &str) -> bool {
+    matches!(value, "Enter" | "Cmd+Enter" | "Ctrl+Enter")
+}
+
+fn valid_model(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 512
+        && value.trim() == value
+        && !value.contains(char::is_control)
+}
+
+impl Store {
+    // A thread override cannot supply an arbitrary URL, key or protocol. Resolve
+    // the ID every time, including after a profile is deleted or replaced.
+    pub(crate) fn panel_model(&self, value: &Value) -> super::Result<Option<(String, String)>> {
+        if value.is_null() || value == &json!({}) {
+            return Ok(None);
+        }
+        let id = value["profile_id"]
+            .as_str()
+            .filter(|_| value.as_object().is_some_and(|m| m.len() == 1))
+            .ok_or("请选择已保存的本机模型方案")?;
+        let profile = profiles::read(self.get("local_profiles")?)
+            .map_err(str::to_owned)?
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or("所选模型方案已删除")?;
+        Ok(Some((profile.base_url, profile.model_name)))
+    }
+}

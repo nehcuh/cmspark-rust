@@ -58,6 +58,7 @@ enum Event {
 struct Signals {
     events: Sender<Event>,
     mic_received: AtomicBool,
+    captions: Option<super::live::Sink>,
 }
 
 fn valid_sample(buffer: &CMSampleBuffer) -> bool {
@@ -66,8 +67,8 @@ fn valid_sample(buffer: &CMSampleBuffer) -> bool {
 }
 
 define_class!(
-    // SAFETY: NSObject has no subclassing requirements. The only ivar is a
-    // thread-safe sender and atomic flag. No borrowed object escapes a callback.
+    // SAFETY: NSObject has no subclassing requirements. All ivars are
+    // thread-safe, and no borrowed object escapes a callback.
     #[unsafe(super = NSObject)]
     #[name = "CMSparkNativeRecordingObserver"]
     #[ivars = Signals]
@@ -135,9 +136,14 @@ define_class!(
 
 impl Observer {
     fn new(tx: Sender<Event>) -> Retained<Self> {
+        Self::with_captions(tx, None)
+    }
+
+    fn with_captions(tx: Sender<Event>, captions: Option<super::live::Sink>) -> Retained<Self> {
         let this = Self::alloc().set_ivars(Signals {
             events: tx,
             mic_received: AtomicBool::new(false),
+            captions,
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -147,13 +153,22 @@ impl Observer {
     }
 
     fn observe(&self, kind: SCStreamOutputType, buffer: &CMSampleBuffer) {
-        // SCK can mix both sources into one MP4 track. Verify the requested
-        // input directly without accessing, retaining or copying its PCM.
+        // SCK can mix both sources into one MP4 track. The mic receipt remains
+        // independent of whether the user opted in to read live PCM.
         if kind == SCStreamOutputType::Microphone
             && !self.ivars().mic_received.load(Ordering::Relaxed)
             && valid_sample(buffer)
         {
             self.ivars().mic_received.store(true, Ordering::Release);
+        }
+        if let Some(sink) = &self.ivars().captions
+            && matches!(
+                kind,
+                SCStreamOutputType::Microphone | SCStreamOutputType::Audio
+            )
+            && valid_sample(buffer)
+        {
+            sink.push_screen(buffer);
         }
     }
 
@@ -272,15 +287,28 @@ impl Recording {
                 &config,
                 Some(ProtocolObject::from_ref(observer)),
             );
-            let mic_queue = mic.then(|| DispatchQueue::new("io.cmspark.native.screen.mic", None));
+            let live = observer.ivars().captions.is_some();
+            let mic_queue =
+                (mic || live).then(|| DispatchQueue::new("io.cmspark.native.screen.audio", None));
             if let Some(queue) = &mic_queue {
-                stream
-                    .addStreamOutput_type_sampleHandlerQueue_error(
-                        ProtocolObject::from_ref(observer),
-                        SCStreamOutputType::Microphone,
-                        Some(queue),
-                    )
-                    .map_err(|_| MIC_ERROR)?;
+                if mic {
+                    stream
+                        .addStreamOutput_type_sampleHandlerQueue_error(
+                            ProtocolObject::from_ref(observer),
+                            SCStreamOutputType::Microphone,
+                            Some(queue),
+                        )
+                        .map_err(|_| MIC_ERROR)?;
+                }
+                if live {
+                    stream
+                        .addStreamOutput_type_sampleHandlerQueue_error(
+                            ProtocolObject::from_ref(observer),
+                            SCStreamOutputType::Audio,
+                            Some(queue),
+                        )
+                        .map_err(|_| "无法订阅系统声音，请关闭实时字幕后重新开始录制。")?;
+                }
             }
             stream
                 .addRecordingOutput_error(&output)
@@ -631,6 +659,7 @@ pub(super) fn capture(
     mic: bool,
     stop: &AtomicBool,
     ready: impl FnOnce(),
+    captions: Option<&super::live::Sink>,
 ) -> Result<(), String> {
     // Picker cancellation/update callbacks must not leak into the recorder.
     // Drop the registration as soon as we own the retained content filter.
@@ -646,7 +675,7 @@ pub(super) fn capture(
     let mut movie = Movie::new(path)?;
     let url = NSURL::from_file_path(&movie.path).ok_or(SAVE_ERROR)?;
     let (tx, rx) = mpsc::channel();
-    let observer = Observer::new(tx.clone());
+    let observer = Observer::with_captions(tx.clone(), captions.cloned());
     let mut recording = Recording::start(selected, mic, &url, &observer)?;
     let mut receipts = Receipts::default();
     let result = (|| {
@@ -655,6 +684,9 @@ pub(super) fn capture(
             return Err(CANCELLED.to_owned());
         }
         movie.started();
+        if let Some(sink) = captions {
+            sink.begin();
+        }
         ready();
         let time = Instant::now();
         loop {

@@ -3,10 +3,14 @@ use super::*;
 mod desktop;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod goals;
+#[cfg(feature = "native-runtime")]
+mod host;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod login;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub(crate) mod migrate;
+#[cfg(feature = "native-runtime")]
+pub(crate) mod schedules;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub(crate) mod speakers;
 #[cfg(feature = "native-runtime")]
@@ -897,7 +901,7 @@ impl Workspace {
         let disabled = unavailable
             || self.unread_draft
             || (!running
-                && (self.busy()
+                && (self.linked() && self.busy()
                     || text.trim().is_empty()
                     || self.linked()
                         && (!self.client.online || self.active() && !self.client.can_send())));
@@ -1020,7 +1024,7 @@ impl Workspace {
                                             return;
                                         }
                                         if running {
-                                            s.stop(cx)
+                                            s.stop_selected(cx)
                                         } else {
                                             s.submit(false, w, cx)
                                         }
@@ -1266,6 +1270,10 @@ impl Workspace {
             #[cfg(all(target_os = "macos", feature = "native-runtime"))]
             {
                 form = form.child(self.migration_view(cx)).child(login::Login);
+            }
+            #[cfg(feature = "native-runtime")]
+            {
+                form = form.child(self.host_view(cx));
             }
             form = form.child(self.updates_view(cx));
         }
@@ -1521,7 +1529,7 @@ impl Render for Workspace {
                             r.child(
                                 Button::new("stop-other")
                                     .small()
-                                    .label("停止生成")
+                                    .label("停止全部生成")
                                     .on_click(cx.listener(|s, _, _, cx| s.stop(cx))),
                             )
                         }),

@@ -1,0 +1,932 @@
+use super::*;
+use async_channel::Receiver;
+use uuid::Uuid;
+
+type ResultRx = Receiver<Result<Value, String>>;
+
+fn fixture() -> Browser {
+    let mut browser = Browser::new();
+    for (id, surface) in [(1, "panel"), (2, "panel"), (3, "summoner"), (4, "tray")] {
+        browser.connect(id, surface, &format!("id-{id}"));
+    }
+    browser
+}
+
+fn reply(b: &mut Browser, peer: u64, msg: Value) -> Value {
+    b.handle(peer, &msg).pop().unwrap().1
+}
+
+fn prepare(b: &mut Browser, thread: &str, name: &str, args: Value) -> (Value, ResultRx) {
+    let (events, rx) = b.dispatch(1, thread, name, args).unwrap();
+    assert_eq!(events.len(), 1);
+    let (peer, request) = &events[0];
+    assert_eq!(*peer, 1);
+    assert_eq!(request["type"], "security.confirmation.request");
+    assert_eq!(request["auto_confirm_eligible"], false);
+    assert_eq!(request["tool_name"], name);
+    assert_eq!(request["nonce_challenge"].as_str().unwrap().len(), 6);
+    (request.clone(), rx)
+}
+
+fn approve(req: &Value) -> Value {
+    json!({"type":"security.confirmation.response","confirmation_id":req["confirmation_id"],
+        "approved":true,"nonce_response":req["nonce_challenge"]})
+}
+
+fn execute(b: &mut Browser, req: &Value) -> Value {
+    let events = b.handle(1, &approve(req));
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].1["type"], "security.confirmation.resolved");
+    assert_eq!(events[0].1["approved"], true);
+    assert_eq!(events[1].0, 1);
+    let call = &events[1].1;
+    assert_eq!(call["type"], "tool.execute");
+    assert_ne!(call["tool_call_id"], req["confirmation_id"]);
+    call.clone()
+}
+
+fn receipt(call: &Value, data: Value) -> Value {
+    json!({"type":"tool.result","tool_call_id":call["tool_call_id"],"result":{"success":true,"data":data}})
+}
+
+fn list(b: &mut Browser, thread: &str) {
+    let (req, rx) = prepare(b, thread, "list_tabs", json!({}));
+    let call = execute(b, &req);
+    let msg = receipt(
+        &call,
+        json!([
+            {"id":1,"url":"file:///secret","title":"secret"},
+            {"id":2,"url":"chrome://settings","title":"Chrome"},
+            {"id":3,"url":"https://user:secret@ex.test","title":"secret"},
+            {"id":4,"url":"https://ex.test/p?secret#secret","title":"https://ex.test/?secret","junk":"secret"}
+        ]),
+    );
+    assert!(b.handle(1, &msg).is_empty());
+    let v = rx.try_recv().unwrap().unwrap();
+    assert_eq!(
+        v["data"],
+        json!([{"id":4,"origin":"https://ex.test","title":"","active":false}])
+    );
+}
+
+fn snapshot(b: &mut Browser, complete: bool, ambiguous: bool) -> (Value, Value) {
+    let (req, rx) = prepare(b, "a", "get_interactive_snapshot", json!({"tabId":4}));
+    let call = execute(b, &req);
+    let scope = &call["locator_scope"];
+    assert_eq!(scope["thread_id"], "a");
+    assert_eq!(scope["scope_id"].as_str().unwrap().len(), 64);
+    let id = Uuid::new_v4().to_string();
+    let msg = receipt(
+        &call,
+        json!({"snapshot_id":id,"expires_in_ms":30000,
+        "complete":complete, "rows":[{"id":1,"role":"button","label":"确定","state":"ready",
+        "can_click":true,"can_type":false,"ambiguous":ambiguous},
+        {"id":2,"role":"textbox","label":"搜索","state":"empty",
+        "can_click":true,"can_type":true,"ambiguous":false}],"table":"dropped"}),
+    );
+    b.handle(1, &msg);
+    assert!(
+        !rx.try_recv()
+            .unwrap()
+            .unwrap()
+            .to_string()
+            .contains("dropped")
+    );
+    (
+        json!({"tabId":4,"snapshot_id":id,"element_id":1}),
+        scope.clone(),
+    )
+}
+
+#[test]
+fn registry_controls_composition_sibling_broadcast_and_disconnect() {
+    let mut b = fixture();
+    let claim = |id: &str, rev: u64| {
+        json!({"type":"composer.lease.claim","thread_id":id,
+        "holder":"overlay","rev":rev,"__cmspark_surface":"summoner"})
+    };
+    assert_eq!(
+        reply(&mut b, 1, claim("a", 0))["error_code"],
+        "LEASE_HOLDER_SURFACE_MISMATCH"
+    );
+    assert_eq!(reply(&mut b, 3, claim("a", 0))["rev"], 1);
+    assert_eq!(
+        b.gate(1, "a").unwrap_err()["data"]["error_code"],
+        "OVERLAY_STANDBY"
+    );
+    assert!(b.gate(3, "a").is_ok());
+    assert_eq!(
+        reply(&mut b, 3, claim("a", 0))["error_code"],
+        "LEASE_REV_MISMATCH"
+    );
+    b.connect(5, "summoner", "different");
+    assert!(b.gate(5, "a").is_err());
+    assert_eq!(
+        reply(&mut b, 5, json!({"type":"composer.lease.release_overlay"}))["error_code"],
+        "OVERLAY_THREAD_MISMATCH"
+    );
+    let changes = b.handle(3, &claim("b", 0));
+    assert!(changes.iter().any(|(peer, m)| *peer == 1
+        && m["thread_id"] == "a"
+        && m["holder"] == "panel"
+        && m["rev"] == 2));
+    assert_eq!(
+        changes.last().unwrap().1["released_siblings"][0]["thread_id"],
+        "a"
+    );
+    assert!(b.gate(1, "a").is_ok());
+    b.connect(6, "summoner", "id-3");
+    assert!(b.disconnect(3).is_empty());
+    assert!(b.gate(6, "b").is_ok());
+    assert_eq!(b.disconnect(6)[0].1["holder"], "panel");
+    assert_eq!(
+        reply(
+            &mut b,
+            1,
+            json!({"type":"composer.lease.get","thread_id":"b"})
+        )["rev"],
+        2
+    );
+    assert_eq!(
+        reply(
+            &mut b,
+            1,
+            json!({"type":"composer.lease.release","thread_id":"b","rev":2})
+        )["rev"],
+        3
+    );
+}
+
+#[test]
+fn no_browser_authority_from_raw_frames_unverified_surfaces_or_unlisted_tabs() {
+    let mut b = fixture();
+    b.connect(8, "extension", "invalid");
+    for peer in [3, 4, 7, 8] {
+        assert!(b.dispatch(peer, "a", "list_tabs", json!({})).is_err());
+    }
+    assert_eq!(tools().len(), 12);
+    for schema in tools() {
+        let name = schema["function"]["name"].as_str().unwrap();
+        assert_eq!(
+            schema["function"]["parameters"]["additionalProperties"],
+            false
+        );
+        if name != "list_tabs" {
+            assert!(b.dispatch(1, "a", name, json!({"tabId":4})).is_err());
+        }
+    }
+    assert!(
+        b.handle(1, &json!({"type":"tool.execute","tool_name":"evaluate"}))
+            .is_empty()
+    );
+    assert!(
+        b.dispatch(1, "a", "list_tabs", json!({"anything":true}))
+            .is_err()
+    );
+    list(&mut b, "a");
+    for name in [
+        "evaluate",
+        "navigate",
+        "close_tab",
+        "browser_download",
+        "get_page_html",
+        "upload_file",
+    ] {
+        assert!(b.dispatch(1, "a", name, json!({"tabId":4})).is_err());
+    }
+    for id in [0, 1, 2, 3, 5] {
+        assert!(
+            b.dispatch(1, "a", "get_page_text", json!({"tabId":id}))
+                .is_err()
+        );
+    }
+    for (peer, thread) in [(2, "a"), (1, "b")] {
+        assert!(
+            b.dispatch(peer, thread, "get_page_text", json!({"tabId":4}))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn response_bound_to_peer_phase_live_receiver_and_server_thread() {
+    let mut b = fixture();
+    let (req, rx) = prepare(&mut b, "a", "list_tabs", json!({}));
+    let mut stop = approve(&req);
+    stop["stop_thread"] = json!(true);
+    stop["stop_thread_id"] = json!("someone-else");
+    assert_eq!(b.stop_target(2, &stop), None);
+    assert_eq!(b.stop_target(1, &stop), Some("a"));
+    assert!(b.handle(2, &stop).is_empty());
+    assert!(
+        b.handle(
+            1,
+            &json!({"type":"tool.result","tool_call_id":req["confirmation_id"]})
+        )
+        .is_empty()
+    );
+    assert_eq!(reply(&mut b, 1, stop.clone())["approved"], false);
+    assert!(rx.try_recv().unwrap().is_err());
+    assert_eq!(b.stop_target(1, &stop), None);
+    assert!(b.handle(1, &approve(&req)).is_empty());
+    for key in ["approved", "nonce_response"] {
+        let (req, rx) = prepare(&mut b, "a", "list_tabs", json!({}));
+        let mut bad = approve(&req);
+        bad[key] = json!(false);
+        assert_eq!(reply(&mut b, 1, bad)["approved"], false);
+        assert!(rx.try_recv().unwrap().is_err());
+    }
+    let (req, rx) = prepare(&mut b, "a", "list_tabs", json!({}));
+    drop(rx);
+    assert_eq!(
+        reply(&mut b, 1, approve(&req))["type"],
+        "security.confirmation.expired"
+    );
+    let (req, rx) = prepare(&mut b, "a", "list_tabs", json!({}));
+    let call = execute(&mut b, &req);
+    let ok = receipt(&call, json!([]));
+    assert!(b.handle(1, &approve(&req)).is_empty());
+    assert!(b.handle(2, &ok).is_empty());
+    assert!(rx.try_recv().is_err());
+    assert!(b.handle(1, &ok).is_empty());
+    assert_eq!(rx.try_recv().unwrap().unwrap()["success"], true);
+    assert!(b.handle(1, &ok).is_empty());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn snapshot_uses_the_original_scope_and_labels_exactly_once() {
+    let mut b = fixture();
+    list(&mut b, "a");
+    for (complete, ambiguous) in [(false, false), (true, true)] {
+        let (args, _) = snapshot(&mut b, complete, ambiguous);
+        assert!(b.dispatch(1, "a", "click", args).is_err());
+    }
+    let (args, scope) = snapshot(&mut b, true, false);
+    for (key, v) in [
+        ("selector", json!("#x")),
+        ("element_id", json!(0)),
+        ("snapshot_id", json!("replay")),
+        ("text", json!("x")),
+    ] {
+        let mut bad = args.clone();
+        bad[key] = v;
+        assert!(b.dispatch(1, "a", "click", bad).is_err());
+    }
+    let (req, rx) = prepare(&mut b, "a", "click", args.clone());
+    assert!(req["full_preview"].as_str().unwrap().contains("确定"));
+    let call = execute(&mut b, &req);
+    assert_eq!(call["locator_scope"], scope);
+    b.handle(
+        1,
+        &receipt(
+            &call,
+            json!({"clicked":true,"locator_kind":"snapshot","secret":"drop"}),
+        ),
+    );
+    assert_eq!(
+        rx.try_recv().unwrap().unwrap()["data"],
+        json!({"clicked":true,"locator_kind":"snapshot"})
+    );
+    assert!(b.dispatch(1, "a", "click", args).is_err());
+
+    let (mut args, scope) = snapshot(&mut b, true, false);
+    args["value"] = json!("x");
+    assert!(b.dispatch(1, "a", "type", args.clone()).is_err());
+    args["element_id"] = json!(2);
+    for s in ["\u{202e}", "a\nb", &"x".repeat(257)] {
+        args["value"] = json!(s);
+        assert!(b.dispatch(1, "a", "type", args.clone()).is_err());
+    }
+    args["value"] = json!("查询");
+    let (req, rx) = prepare(&mut b, "a", "type", args);
+    assert!(req["full_preview"].as_str().unwrap().contains("查询"));
+    let call = execute(&mut b, &req);
+    assert_eq!(call["locator_scope"], scope);
+    b.handle(
+        1,
+        &receipt(
+            &call,
+            json!({"typed":true,"locator_kind":"snapshot","chars":2}),
+        ),
+    );
+    assert_eq!(rx.try_recv().unwrap().unwrap()["data"]["typed"], true);
+}
+
+#[test]
+fn tab_reservation_force_release_drain_and_late_reply_are_isolated() {
+    let mut b = fixture();
+    list(&mut b, "a");
+    list(&mut b, "b");
+    let action =
+        |b: &mut Browser, thread: &str| b.dispatch(1, thread, "get_page_text", json!({"tabId":4}));
+    let release = json!({"type":"tab.force_release","tab_id":4});
+    let fleet = json!({"type":"fleet.status"});
+    let (req, rx) = prepare(&mut b, "a", "get_page_text", json!({"tabId":4}));
+    assert!(action(&mut b, "b").is_err());
+    assert_eq!(
+        reply(&mut b, 1, fleet.clone())["locks"][0]["state"],
+        "SOFT_RESERVED"
+    );
+    assert_eq!(reply(&mut b, 2, release.clone())["rejected_pending"], 0);
+    let call = execute(&mut b, &req);
+    assert_eq!(
+        reply(&mut b, 1, fleet.clone())["locks"][0]["state"],
+        "HARD_HELD"
+    );
+    let released = reply(&mut b, 1, release);
+    assert_eq!(released["rejected_pending"], 1);
+    assert_eq!(released["fleet"]["locks"][0]["state"], "FORCE_RELEASING");
+    assert!(rx.try_recv().unwrap().is_err());
+    list(&mut b, "b");
+    assert!(action(&mut b, "b").is_err());
+    b.handle(2, &receipt(&call, json!({})));
+    assert!(action(&mut b, "b").is_err());
+    b.handle(1, &receipt(&call, json!({})));
+    assert_eq!(reply(&mut b, 1, fleet)["lock_count"], 0);
+    let (_, rx) = action(&mut b, "b").unwrap();
+    b.handle(1, &receipt(&call, json!({})));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(b.stop("b")[0].1["type"], "security.confirmation.expired");
+    assert!(rx.try_recv().unwrap().is_err());
+    assert!(action(&mut b, "b").is_err());
+}
+
+#[test]
+fn navigation_disconnect_and_lease_transfer_revoke_even_before_confirmation() {
+    for trigger in ["navigation", "disconnect", "transfer"] {
+        let mut b = fixture();
+        list(&mut b, "a");
+        let (req, rx) = prepare(&mut b, "a", "get_page_text", json!({"tabId":4}));
+        match trigger {
+            "navigation" => {
+                b.handle(1, &json!({"type":"tab.navigated","tabId":4}));
+            }
+            "disconnect" => {
+                b.disconnect(1);
+                b.connect(1, "panel", "new-instance");
+            }
+            _ => {
+                b.handle(3,&json!({"type":"composer.lease.claim","thread_id":"a","holder":"overlay","rev":0}));
+                b.handle(1, &json!({"type":"composer.lease.release_overlay"}));
+            }
+        }
+        assert!(rx.try_recv().unwrap().is_err());
+        assert!(b.handle(1, &approve(&req)).is_empty());
+        assert!(
+            b.dispatch(1, "a", "get_page_text", json!({"tabId":4}))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn changed_target_or_malformed_ack_never_reaches_the_model() {
+    let mut b = fixture();
+    list(&mut b, "a");
+    for valid in [false, true] {
+        let (req, rx) = prepare(&mut b, "a", "get_page_text", json!({"tabId":4}));
+        let call = execute(&mut b, &req);
+        let origin = if valid {
+            "https://ex.test"
+        } else {
+            "https://evil.test"
+        };
+        b.handle(
+            1,
+            &receipt(
+                &call,
+                json!({"text":"中".repeat(10000),
+            "provenance":{"capture_status":"eligible","frame":"top","scope":{"kind":"document"},
+                "target":{"tab_id":4,"origin":origin,"path":"/p","secret":true}}}),
+            ),
+        );
+        let result = rx.try_recv().unwrap();
+        if valid {
+            let data = result.unwrap();
+            assert_eq!(data["data"]["truncated"], true);
+            assert_eq!(data["data"]["text"].as_str().unwrap().len(), 24576);
+            assert!(!data.to_string().contains("secret"));
+        } else {
+            assert!(result.is_err());
+        }
+    }
+    let (req, rx) = prepare(&mut b, "a", "list_tabs", json!({}));
+    let call = execute(&mut b, &req);
+    let mut bad = receipt(&call, json!([]));
+    bad["error"] = json!({"message":"secret"});
+    b.handle(1, &bad);
+    assert!(!rx.try_recv().unwrap().unwrap_err().contains("secret"));
+}
+
+/// Run after nvm use via cargo test --locked --features standalone --bin
+/// cmspark-native -- --ignored --exact host::browser::tests::two_ws_clients
+#[test]
+#[ignore = "requires the repository Node and TypeScript dependencies"]
+fn two_ws_clients() {
+    use crate::{
+        Event,
+        host::wire::{Server, Update},
+    };
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    #[cfg(unix)]
+    let dir = {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    };
+    #[cfg(not(unix))]
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = async_channel::bounded(32);
+    let extension = "abcdefghijklmnopabcdefghijklmnop";
+    let server = Server::start(dir.path(), 0, extension, tx).unwrap();
+    let mut node = Command::new("node")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/host-browser.mjs"
+        ))
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .envs(
+            [
+                "HOME",
+                "TMPDIR",
+                "TEMP",
+                "TMP",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "USERPROFILE",
+            ]
+            .map(|k| (k, dir.path())),
+        )
+        .env(
+            "SystemRoot",
+            std::env::var_os("SystemRoot").unwrap_or_default(),
+        )
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = json!({"id":extension,"key":server.pairing_key(),"port":server.port()});
+    node.stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+
+    let mut b = Browser::new();
+    let mut task: Option<(u64, ResultRx)> = None;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = node.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(25) {
+            let _ = node.kill();
+            let _ = node.wait();
+            panic!("extension client fixture timed out")
+        }
+        let mut events = b.tick();
+        match rx.try_recv() {
+            Ok(Event::Host(Update::Connect {
+                peer,
+                surface,
+                client_instance_id,
+            })) => b.connect(peer, surface, &client_instance_id),
+            Ok(Event::Host(Update::Disconnect(peer))) => events.extend(b.disconnect(peer)),
+            Ok(Event::Host(Update::Frame(peer, m))) if server.active(peer) => {
+                // Only this test runner simulates the model's decisions.
+                match m["type"].as_str() {
+                    Some("fixture.pause") => {
+                        // Hold the consumer while six ordinary envelopes and
+                        // then a >256 KiB receipt arrive on the same socket.
+                        assert!(server.send(peer, json!({"type":"fixture.paused"})));
+                        let since = Instant::now();
+                        while rx.len() < 6 && since.elapsed() < Duration::from_secs(2) {
+                            std::thread::sleep(Duration::from_millis(3));
+                        }
+                        std::thread::sleep(Duration::from_millis(120));
+                        assert_eq!(
+                            rx.len(),
+                            6,
+                            "the large receipt must remain behind backpressure"
+                        );
+                    }
+                    Some(kind) if kind.starts_with("fixture.") => {
+                        assert!(task.is_none());
+                        let (name, args) = match kind {
+                            "fixture.list" => ("list_tabs", json!({})),
+                            "fixture.read" => ("get_page_text", json!({"tabId":4})),
+                            "fixture.wait" => ("wait_for", json!({"tabId":4})),
+                            "fixture.scroll" => ("scroll", json!({"tabId":4,"deltaY":420})),
+                            "fixture.key" => ("press_key", json!({"tabId":4,"key":"PageDown"})),
+                            "fixture.create" => ("create_tab", json!({"url":"https://ex.test/"})),
+                            "fixture.close" => ("close_tab", json!({"tabId":5})),
+                            _ => panic!("unexpected fixture decision"),
+                        };
+                        match b.dispatch(peer, "a", name, args) {
+                            Ok((frames, answer)) => {
+                                events.extend(frames);
+                                task = Some((peer, answer));
+                            }
+                            Err(_) => events.push((peer, json!({"type":"fixture.blocked"}))),
+                        }
+                    }
+                    _ => events.extend(b.handle(peer, &m)),
+                }
+            }
+            _ => std::thread::sleep(Duration::from_millis(3)),
+        }
+        if let Some((peer, answer)) = &task
+            && let Ok(result) = answer.try_recv()
+        {
+            events.push((*peer, json!({"type":"fixture.answer","value":result.ok()})));
+            task = None;
+        }
+        for (peer, msg) in events {
+            assert!(server.send(peer, msg));
+        }
+    }
+}
+
+#[test]
+fn pending_lists_drop_navigated_titles_and_grants_but_keep_other_tabs() {
+    for event in [
+        json!({"type":"tab.navigated","tabId":4,"url":"https://new.test"}),
+        json!({"type":"tab.force_release","tab_id":4}),
+    ] {
+        let mut b = fixture();
+        let (req, rx) = prepare(&mut b, "a", "list_tabs", json!({}));
+        let call = execute(&mut b, &req);
+        b.handle(1, &event);
+        b.handle(2, &json!({"type":"tab.navigated","tabId":5}));
+        b.handle(
+            1,
+            &receipt(
+                &call,
+                json!([
+                    {"id":4,"title":"stale","url":"https://ex.test/stale"},
+                    {"id":5,"title":"fresh","url":"https://ex.test/current"}
+                ]),
+            ),
+        );
+        let result = rx.try_recv().unwrap().unwrap();
+        assert!(!result.to_string().contains("stale"));
+        assert_eq!(result["data"].as_array().unwrap().len(), 1);
+        assert_eq!(result["data"][0]["id"], 5);
+        assert!(
+            b.dispatch(1, "a", "get_page_text", json!({"tabId":4}))
+                .is_err()
+        );
+        assert!(
+            b.dispatch(1, "a", "get_page_text", json!({"tabId":5}))
+                .is_ok()
+        );
+    }
+    let mut b = fixture();
+    let (req, rx) = prepare(&mut b, "a", "list_tabs", json!({}));
+    let call = execute(&mut b, &req);
+    for tab in 1..=128 {
+        b.handle(1, &json!({"type":"tab.navigated","tabId":tab}));
+    }
+    assert!(rx.try_recv().unwrap().is_err());
+    assert!(!b.busy());
+    assert!(b.handle(1, &receipt(&call, json!([]))).is_empty());
+}
+
+#[test]
+fn page_controls_reject_unlisted_sites_overrides_and_unverifiable_receipts() {
+    let mut b = fixture();
+    list(&mut b, "a");
+    for (name, args) in [
+        ("wait_for", json!({"tabId":4,"selector":"#private"})),
+        ("wait_for", json!({"tabId":4,"timeout":60000})),
+        ("press_key", json!({"tabId":4,"key":"Enter"})),
+        ("press_key", json!({"tabId":4,"key":"PageUp","modifiers":1})),
+        ("press_key", json!({"tabId":99,"key":"PageUp"})),
+        ("scroll", json!({"tabId":4,"deltaY":0})),
+        ("scroll", json!({"tabId":4,"deltaY":1.5})),
+        ("scroll", json!({"tabId":4,"deltaY":-1201})),
+        ("scroll", json!({"tabId":4,"deltaY":1201})),
+        ("scroll", json!({"tabId":4,"deltaY":100,"x":1})),
+        (
+            "create_tab",
+            json!({"url":"https://ex.test/","active":true}),
+        ),
+        ("close_tab", json!({"tabId":4,"__task_tab_cleanup":{}})),
+    ] {
+        assert!(b.dispatch(1, "a", name, args).is_err());
+    }
+    for url in [
+        "http://ex.test/",
+        "https://ex.test",
+        "https://ex.test/p",
+        "https://ex.test/?secret",
+        "https://ex.test/#",
+        "https://evil.test/",
+        "https://ex.test@evil.test/",
+        "https://ex.test.evil.test/",
+        "https://ex.test:444/",
+    ] {
+        assert!(
+            b.dispatch(1, "a", "create_tab", json!({"url":url}))
+                .is_err()
+        );
+    }
+    assert!(!b.busy());
+    let (old, _) = snapshot(&mut b, true, false);
+    for (name, args, expected, bad) in [
+        (
+            "wait_for",
+            json!({"tabId":4}),
+            json!({"tabId":4,"network_idle":true,"timeout":5000,"settle_ms":400}),
+            json!({"mode":"selector","settle_ms":400}),
+        ),
+        (
+            "press_key",
+            json!({"tabId":4,"key":"PageUp"}),
+            json!({"tabId":4,"key":"PageUp","code":"PageUp"}),
+            json!({"key":"Enter"}),
+        ),
+        (
+            "scroll",
+            json!({"tabId":4,"deltaY":-1200}),
+            json!({"tabId":4,"deltaY":-1200}),
+            json!({"moved":true,"deltaRequested":1200}),
+        ),
+    ] {
+        let (prompt, rx) = prepare(&mut b, "a", name, args);
+        let call = execute(&mut b, &prompt);
+        assert_eq!(call["params"], expected);
+        b.handle(1, &receipt(&call, bad));
+        assert!(rx.try_recv().unwrap().is_err());
+    }
+    assert!(b.dispatch(1, "a", "click", old).is_err());
+}
+
+fn created(id: u64) -> Value {
+    json!({"id":id,"url":"https://ex.test/","title":"private","task_tab":{
+        "token":Uuid::new_v4().to_string(),"target":{"kind":"browser","tab_id":id,
+        "url":"https://ex.test/","origin":"https://ex.test","path":"/","navigation_key":"a".repeat(64)}}})
+}
+
+#[test]
+fn creation_requires_a_fresh_exact_task_claim_without_redirect_or_revocation() {
+    let mut b = fixture();
+    list(&mut b, "a");
+    for case in [
+        "missing",
+        "origin",
+        "redirect",
+        "id",
+        "reuse",
+        "token",
+        "fingerprint",
+        "navigated",
+        "revoked",
+    ] {
+        let (req, rx) = prepare(&mut b, "a", "create_tab", json!({"url":"https://ex.test/"}));
+        let call = execute(&mut b, &req);
+        let mut data = created(5);
+        match case {
+            "missing" => data["task_tab"] = Value::Null,
+            "origin" => data["task_tab"]["target"]["origin"] = json!("https://evil.test"),
+            "redirect" => data["url"] = json!("https://ex.test/?other"),
+            "id" => data["task_tab"]["target"]["tab_id"] = json!(6),
+            "reuse" => data = created(4),
+            "token" => data["task_tab"]["token"] = json!("model-supplied-token"),
+            "fingerprint" => data["task_tab"]["target"]["navigation_key"] = json!("g".repeat(64)),
+            "navigated" => {
+                b.handle(
+                    1,
+                    &json!({"type":"tab.navigated","tabId":5,"url":"https://evil.test/"}),
+                );
+                b.handle(
+                    1,
+                    &json!({"type":"tab.navigated","tabId":5,"url":"https://ex.test/"}),
+                );
+            }
+            "revoked" => {
+                b.handle(1, &json!({"type":"tab.force_release","tab_id":5}));
+            }
+            _ => unreachable!(),
+        }
+        b.handle(1, &receipt(&call, data));
+        assert!(rx.try_recv().unwrap().is_err(), "{case}");
+        assert!(
+            b.dispatch(1, "a", "get_page_text", json!({"tabId":5}))
+                .is_err()
+        );
+        assert!(b.dispatch(1, "a", "close_tab", json!({"tabId":4})).is_err());
+    }
+}
+
+#[test]
+fn cleanup_token_is_private_consumed_once_and_bound_to_the_creating_task() {
+    let mut b = fixture();
+    list(&mut b, "a");
+    let (req, rx) = prepare(&mut b, "a", "create_tab", json!({"url":"https://ex.test/"}));
+    assert_eq!(req["tab_id"], 4);
+    let call = execute(&mut b, &req);
+    assert_eq!(
+        call["params"],
+        json!({"url":"https://ex.test/","active":false,"wait_for_load":true})
+    );
+    let owner = &call["task_context"];
+    assert_eq!(owner["thread_id"], "a");
+    assert!(Uuid::parse_str(owner["execution_id"].as_str().unwrap()).is_ok());
+    let data = created(5);
+    b.handle(
+        1,
+        &json!({"type":"tab.navigated","tabId":5,"url":"https://ex.test/"}),
+    );
+    b.handle(1, &receipt(&call, data.clone()));
+    assert_eq!(
+        rx.try_recv().unwrap().unwrap()["data"],
+        json!({"id":5,"origin":"https://ex.test"})
+    );
+    let (req, rx) = prepare(&mut b, "b", "list_tabs", json!({}));
+    let other = execute(&mut b, &req);
+    b.handle(1, &receipt(&other, json!([data])));
+    let token = data["task_tab"]["token"].as_str().unwrap();
+    assert!(!rx.try_recv().unwrap().unwrap().to_string().contains(token));
+    for (peer, thread) in [(1, "b"), (2, "a")] {
+        assert!(
+            b.dispatch(peer, thread, "close_tab", json!({"tabId":5}))
+                .is_err()
+        );
+    }
+    assert!(
+        b.dispatch(
+            1,
+            "a",
+            "close_tab",
+            json!({"tabId":5,"__task_tab_cleanup":{"automatic":false}})
+        )
+        .is_err()
+    );
+    let (req, rx) = prepare(&mut b, "a", "close_tab", json!({"tabId":5}));
+    assert!(!req.to_string().contains(token));
+    assert!(
+        b.dispatch(1, "b", "scroll", json!({"tabId":5,"deltaY":100}))
+            .is_err()
+    );
+    let close = execute(&mut b, &req);
+    assert_eq!(&close["task_context"], owner);
+    assert_eq!(
+        close["params"],
+        json!({"tabId":5,"__task_tab_cleanup":{
+        "automatic":true,"token":token,"navigation_key":"a".repeat(64)}})
+    );
+    b.handle(1, &receipt(&close, Value::Null));
+    assert_eq!(
+        rx.try_recv().unwrap().unwrap()["data"],
+        json!({"closed":true,"tabId":5})
+    );
+    for thread in ["a", "b"] {
+        assert!(
+            b.dispatch(1, thread, "get_page_text", json!({"tabId":5}))
+                .is_err()
+        );
+        assert!(
+            b.dispatch(1, thread, "close_tab", json!({"tabId":5}))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn structure_probe_uses_the_fixed_tag_and_only_reports_presence() {
+    let mut b = fixture();
+    list(&mut b, "a");
+    for selector in ["h1,button", "article ", "input", "body", "main:first-child"] {
+        assert!(
+            b.dispatch(1, "a", "wait_for", json!({"tabId":4,"selector":selector}))
+                .is_err()
+        );
+    }
+    for tag in ["h1", "main", "article"] {
+        let (prompt, rx) = prepare(&mut b, "a", "wait_for", json!({"tabId":4,"selector":tag}));
+        assert!(
+            prompt["full_preview"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("<{tag}>"))
+        );
+        let call = execute(&mut b, &prompt);
+        assert_eq!(
+            call["params"],
+            json!({"tabId":4,"selector":tag,"interval":500,"timeout":5000})
+        );
+        b.handle(
+            1,
+            &receipt(
+                &call,
+                json!({"elapsed_ms":120,"probe_channel":"scripting","text":"hidden"}),
+            ),
+        );
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap()["data"],
+            json!({"present":true,"tag":tag,"visibility_verified":false})
+        );
+    }
+    for bad in [
+        json!({"mode":"network_idle","settle_ms":400}),
+        json!({"elapsed_ms":120,"probe_channel":"unknown"}),
+        json!({"elapsed_ms":15001,"probe_channel":"cdp"}),
+    ] {
+        let (prompt, rx) = prepare(
+            &mut b,
+            "a",
+            "wait_for",
+            json!({"tabId":4,"selector":"main"}),
+        );
+        let call = execute(&mut b, &prompt);
+        b.handle(1, &receipt(&call, bad));
+        assert!(rx.try_recv().unwrap().is_err());
+    }
+    assert!(
+        b.dispatch(1, "a", "scroll_to", json!({"tabId":4,"selector":"input"}))
+            .is_err()
+    );
+    assert!(
+        b.dispatch(1, "a", "scroll_to", json!({"tabId":4,"deltaY":-1201}))
+            .is_err()
+    );
+}
+
+#[test]
+fn sizing_a_unique_control_cannot_read_form_or_changed_page_text() {
+    let mut b = fixture();
+    list(&mut b, "a");
+    let info = "get_element_info";
+    let (args, _) = snapshot(&mut b, true, true);
+    assert!(b.dispatch(1, "a", info, args).is_err());
+    let (mut field, _) = snapshot(&mut b, true, false);
+    field["element_id"] = json!(2);
+    assert!(b.dispatch(1, "a", info, field).is_err());
+    for (key, value) in [
+        ("text", json!("private")),
+        ("tag", json!("input")),
+        ("visible", json!(false)),
+        ("width", json!(0)),
+        ("height", json!(16385)),
+        ("x", json!(14)),
+    ] {
+        let (args, _) = snapshot(&mut b, true, false);
+        let mut forged = args.clone();
+        forged["selector"] = json!("input");
+        assert!(b.dispatch(1, "a", info, forged).is_err());
+        let (prompt, rx) = prepare(&mut b, "a", info, args.clone());
+        let call = execute(&mut b, &prompt);
+        assert_eq!(call["params"], json!({"tabId":4,"selector":"button"}));
+        assert!(call.get("locator_scope").is_none());
+        let mut data = json!({"tag":"button","text":"确定","visible":true,"width":50.4,"height":20.9,"other":"private"});
+        data[key] = value;
+        b.handle(1, &receipt(&call, data));
+        let result = rx.try_recv().unwrap();
+        if key == "x" {
+            assert_eq!(
+                result.unwrap()["data"],
+                json!({"tag":"button","width":50,"height":21})
+            );
+        } else {
+            assert!(!result.unwrap_err().contains("private"));
+        }
+        assert!(b.dispatch(1, "a", "click", args).is_err());
+    }
+    let (request, rx) = prepare(&mut b, "a", "get_interactive_snapshot", json!({"tabId":4}));
+    let call = execute(&mut b, &request);
+    let id = Uuid::new_v4().to_string();
+    let rows: Vec<_> = (1..=2)
+        .map(|n| {
+            json!({"id":n,"role":"button","label":n.to_string(),
+        "state":"ready","can_click":true,"can_type":false,"ambiguous":false})
+        })
+        .collect();
+    b.handle(
+        1,
+        &receipt(
+            &call,
+            json!({"snapshot_id":id,"expires_in_ms":30000,"complete":true,"rows":rows}),
+        ),
+    );
+    assert!(rx.try_recv().unwrap().is_ok());
+    assert!(
+        b.dispatch(
+            1,
+            "a",
+            info,
+            json!({"tabId":4,"element_id":1,"snapshot_id":id})
+        )
+        .is_err()
+    );
+}

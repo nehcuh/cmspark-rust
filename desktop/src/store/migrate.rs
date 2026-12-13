@@ -242,7 +242,7 @@ impl Store {
             db,
             _lock: Some(lock),
             seq: 0,
-            run: None,
+            runs: vec![],
             selected: 0,
             lines: Vec::new(),
         };
