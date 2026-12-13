@@ -59,14 +59,18 @@ impl Endpoint {
                 cached: 0,
             });
 
+            let mut denied = false;
             for round in 1..=MAX_ROUNDS {
                 cancel.check()?;
-                let payload = json!({
+                let mut payload = json!({
                     "model": model,
                     "messages": messages,
                     "tools": tools,
                     "stream": false,
                 });
+                if denied {
+                    payload.as_object_mut().ok_or(BAD_RESPONSE)?.remove("tools");
+                }
                 let bytes = serde_json::to_vec(&payload).map_err(|_| "无法编码对话")?;
                 if bytes.len() > MAX_REQUEST {
                     return Err("对话过长，请精简内容或新建对话".into());
@@ -85,6 +89,9 @@ impl Endpoint {
                 let value = parse(&bytes)?;
                 accumulate_usage(&mut cache, &value["usage"]);
                 let reply = parse_reply(&value, &allowed)?;
+                if denied && !reply.calls.is_empty() {
+                    return Err("本次操作未获许可，已停止继续调用工具。".into());
+                }
                 let mut visible = |text: String| {
                     if !cancel.stopped() {
                         emit(text);
@@ -111,6 +118,7 @@ impl Endpoint {
                     let result = call(&tool_call.name, tool_call.parsed)
                         .map_err(|_| TOOL_FAILED.to_owned())?;
                     cancel.check()?;
+                    denied = result["error_code"] == "user_denied" && result["success"] == false;
                     let content =
                         serde_json::to_string(&result).map_err(|_| TOOL_FAILED.to_owned())?;
                     if content.len() > MAX_REPLY {
@@ -121,6 +129,26 @@ impl Endpoint {
                         "tool_call_id": tool_call.id,
                         "content": content,
                     }));
+                    if denied {
+                        // End this batch. Every other proposed operation is
+                        // explicitly skipped to keep the protocol well-formed.
+                        let proposal = messages
+                            .iter()
+                            .rposition(|m| m["role"] == "assistant")
+                            .ok_or(BAD_RESPONSE)?;
+                        let done = messages.len() - proposal - 1;
+                        let remaining = messages[proposal]["tool_calls"]
+                            .as_array()
+                            .ok_or(BAD_RESPONSE)?
+                            .iter()
+                            .skip(done)
+                            .map(|v| v["id"].clone())
+                            .collect::<Vec<_>>();
+                        for id in remaining {
+                            messages.push(json!({"role":"tool","tool_call_id":id,"content":"{\"success\":false,\"error_code\":\"skipped_after_denial\"}"}));
+                        }
+                        break;
+                    }
                 }
             }
             Err("工具调用轮次过多".into())
@@ -236,9 +264,16 @@ fn parse_reply(value: &Value, allowed: &HashSet<String>) -> Result<Reply, String
     }
     let mut ids = HashSet::new();
     let mut parsed = Vec::with_capacity(calls.len());
-    for call in calls {
+    for (index, call) in calls.iter().enumerate() {
         let object = call.as_object().ok_or(BAD_RESPONSE)?;
-        if object.len() != 3 || call["type"] != "function" {
+        if object
+            .keys()
+            .any(|k| !matches!(k.as_str(), "type" | "function" | "id" | "index"))
+            || object
+                .get("index")
+                .is_some_and(|v| v.as_u64() != Some(index as u64))
+            || call["type"] != "function"
+        {
             return Err(BAD_RESPONSE.into());
         }
         let id = call["id"].as_str().ok_or(BAD_RESPONSE)?;

@@ -1,0 +1,391 @@
+//! The speech grant never authorizes generative inference. The desktop
+//! separately pins a single local connection for the current paired panel.
+//! Preview tokens and model replies cannot cross that boundary.
+mod content;
+mod generation;
+mod resources;
+mod service;
+#[cfg(test)]
+mod tests;
+
+use super::{Api, Context, Meeting, Meetings, Service, Store, Uuid, Value, Workspace, json};
+use crate::{
+    inference::Provider,
+    library::policy,
+    runtime::Model,
+    store::jobs::{
+        Kind,
+        extension::{Archive, Writer},
+    },
+};
+pub(super) use content::Notes;
+use content::{Outcome, stage};
+use ring::digest::{SHA256, digest};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+const DENY: &str = "assistant_not_approved";
+const BAD: &str = "invalid_message";
+const STALE: &str = "consent_changed";
+const BUSY: &str = "meeting_busy";
+const FAILED: &str = "model_failed";
+const SAVE: &str = "save_failed";
+const LIVE: &str = "meeting.live";
+const TRANSLATE: &str = "meeting.translation";
+const EDIT: &str = "meeting.assist";
+const MINUTES: &str = "meeting.generate_minutes";
+const EXPORT: &str = "meeting.export_knowledge";
+const MATERIAL: &str = "meeting.material";
+
+pub(super) fn handles(m: &Value) -> bool {
+    matches!(
+        m["type"].as_str(),
+        Some(
+            LIVE | EDIT
+                | MINUTES
+                | MATERIAL
+                | EXPORT
+                | "meeting.prepare_knowledge_export"
+                | "meeting.prepare_assist"
+                | "meeting.prepare_minutes"
+                | "meeting.save_minutes"
+                | "meeting.set_transcript"
+                | "meeting.set_reference"
+                | "meeting.import_reference"
+                | "meeting.translation.list"
+                | "meeting.translation.prepare"
+                | "meeting.translation.run"
+                | "meeting.translation.cancel"
+        )
+    )
+}
+
+fn fault(kind: &str, code: &str) -> Value {
+    let message = match code {
+        DENY => "请先在桌面会议页为当前配对连接单独允许本机翻译与会议助手。",
+        STALE | "minutes_consent_changed" | "assist_context_expired" => {
+            "本次确认已失效，内容、模型或会话可能已变化，请重新核对。"
+        }
+        BUSY => "本次会议还有操作进行中，请等待后再试。",
+        SAVE => "写入本机会议档案失败，未登记为已保存。",
+        "too_long" => "会议材料超出上限，请缩短文字后重试。",
+        "stale" => "本段转写已变化，请重新选择。",
+        "blocked" => "文字中可能含有凭据，未发送。请移除敏感信息后重试。",
+        "aborted" => "本次操作已取消或超时。",
+        "empty_transcript" => "请先保存转写。",
+        "minutes_required" => "请先生成当前版本的纪要。",
+        "unsupported" => "当前版本仅支持本场会议的文字，不支持该选项。",
+        FAILED => "本机模型没有返回可核对的完整结果，请重试。原稿不受影响。",
+        _ => "本次会议请求无效，请核对输入后重试。",
+    };
+    let name = if kind.starts_with(TRANSLATE) {
+        "meeting.translation.error"
+    } else if kind == LIVE {
+        "meeting.live.error"
+    } else if kind == MATERIAL {
+        "meeting.material.error"
+    } else {
+        "meeting.error"
+    };
+    json!({"type":name,"v":1,"code":code,"message":message})
+}
+
+fn hash(s: &str) -> String {
+    hex::encode(digest(&SHA256, s.as_bytes()))
+}
+fn uid() -> String {
+    Uuid::new_v4().to_string()
+}
+fn len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+fn clean(s: &str, max: usize) -> Api<&str> {
+    if s.len() > max.saturating_mul(4) || len(s) > max {
+        return Err("too_long");
+    }
+    if s.chars().any(|c| {
+        c.is_control() && !matches!(c, '\n' | '\r' | '\t')
+            || matches!(c,'\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }) {
+        return Err(BAD);
+    }
+    if policy::sensitive(&s.to_lowercase()) {
+        return Err("blocked");
+    }
+    Ok(s)
+}
+fn text(v: &Value, max: usize) -> Api<&str> {
+    clean(v.as_str().filter(|s| !s.trim().is_empty()).ok_or(BAD)?, max)
+}
+fn only(m: &Value, fields: &[&str]) -> Api<()> {
+    if m.as_object().is_some_and(|o| {
+        o.keys().all(|k| {
+            matches!(k.as_str(), "type" | "v" | "id" | "meeting_id") || fields.contains(&k.as_str())
+        })
+    }) {
+        Ok(())
+    } else {
+        Err(BAD)
+    }
+}
+
+struct Token {
+    id: String,
+    scope: String,
+    until: Instant,
+    cursor: usize,
+}
+
+struct Pending {
+    lane: &'static str,
+    owner: String,
+    request: String,
+    token: Option<String>,
+    deadline: Instant,
+    stop: Arc<AtomicBool>,
+    task: JoinHandle<Api<Outcome>>,
+}
+impl Pending {
+    fn cancel(&self) {
+        self.stop.store(true, Ordering::Release)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Assistant {
+    catalog: BTreeMap<String, (String, String, String)>,
+    model: Option<Arc<Model>>,
+    tickets: BTreeMap<&'static str, Token>,
+    pending: Vec<Pending>,
+}
+
+impl Drop for Assistant {
+    fn drop(&mut self) {
+        self.revoke()
+    }
+}
+
+impl Assistant {
+    pub(super) fn busy(&self) -> bool {
+        !self.pending.is_empty()
+    }
+    pub(super) fn revoke(&mut self) {
+        self.model = None;
+        self.catalog.clear();
+        self.tickets.clear();
+        for job in &self.pending {
+            job.cancel()
+        }
+    }
+
+    fn matches(&self, target: Option<Model>) -> bool {
+        self.model.as_ref().is_some_and(|m| {
+            target.is_some_and(|now| {
+                m.name == now.name
+                    && m.usage == now.usage
+                    && m.endpoint.same_connection(&now.endpoint)
+            })
+        })
+    }
+    fn prepare(&mut self, lane: &'static str, scope: String, seconds: u64) -> Api<String> {
+        if self.pending.iter().any(|p| p.lane == lane) {
+            return Err(BUSY);
+        }
+        let id = uid();
+        self.tickets.insert(
+            lane,
+            Token {
+                id: id.clone(),
+                scope,
+                until: Instant::now() + Duration::from_secs(seconds),
+                cursor: 0,
+            },
+        );
+        Ok(id)
+    }
+    fn verify(&mut self, lane: &'static str, key: &Value, scope: &str, single: bool) -> Api<usize> {
+        let token = self
+            .tickets
+            .get(lane)
+            .filter(|t| t.id == *key && t.until > Instant::now() && t.scope == scope)
+            .ok_or(STALE)?;
+        let cursor = token.cursor;
+        if single {
+            self.tickets.remove(lane);
+        }
+        Ok(cursor)
+    }
+    fn cancel(&mut self, lane: &str, token: &Value) {
+        if self.tickets.get(lane).is_some_and(|t| t.id == *token) {
+            self.tickets.remove(lane);
+        }
+        for p in &self.pending {
+            if p.lane == lane && p.token.as_deref().is_some_and(|id| id == token) {
+                p.cancel()
+            }
+        }
+    }
+    fn launch(
+        &mut self,
+        lane: &'static str,
+        owner: &str,
+        m: &Value,
+        db: &Store,
+        run: impl FnOnce(&Model, &Path, Arc<AtomicBool>) -> Api<Outcome> + Send + 'static,
+    ) -> Api<Option<Value>> {
+        let model = self.model.clone().ok_or(DENY)?;
+        let dir = db.meeting_dir().map_err(|_| SAVE)?;
+        let cancel: Arc<AtomicBool> = Arc::default();
+        let stop = cancel.clone();
+        let request = text(&m["id"], 200)?.to_owned();
+        let seconds = match lane {
+            TRANSLATE => 60,
+            LIVE => 120,
+            MATERIAL => 12,
+            MINUTES | EDIT => 165,
+            _ => 7,
+        };
+        let task = std::thread::Builder::new()
+            .name("panel-meeting-text".into())
+            .spawn(move || {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("aborted");
+                }
+                run(&model, &dir, cancel)
+            })
+            .map_err(|_| BUSY)?;
+        self.pending.push(Pending {
+            lane,
+            owner: owner.into(),
+            request,
+            token: m["token"].as_str().map(str::to_owned),
+            stop,
+            deadline: Instant::now() + Duration::from_secs(seconds),
+            task,
+        });
+        Ok(None)
+    }
+    fn poll(
+        &mut self,
+        meeting: Option<&mut Meeting>,
+        db: Option<&Store>,
+    ) -> Option<(String, Value)> {
+        for p in &self.pending {
+            if p.deadline <= Instant::now() {
+                p.cancel();
+            }
+        }
+        let index = self.pending.iter().position(|p| p.task.is_finished())?;
+        let p = self.pending.swap_remove(index);
+        let result = p.task.join().unwrap_or(Err(FAILED));
+        let db = db?;
+        let meeting = meeting.filter(|s| s.id == p.owner || p.owner.is_empty())?;
+        let result = if self.model.is_none() || p.stop.load(Ordering::Acquire) {
+            Err("aborted")
+        } else {
+            result.and_then(|result| self.accept(meeting, db, result))
+        };
+        Some((p.request, result.unwrap_or_else(|e| fault(p.lane, e))))
+    }
+}
+impl Meetings {
+    pub(crate) fn assistant_enabled(&self) -> bool {
+        self.assistant.model.is_some()
+    }
+}
+impl Workspace {
+    fn assistant_target(&self) -> Option<Model> {
+        let p = self.host.meetings.grant.as_ref()?;
+        if self.host.peers.len() != 1
+            || !self.host.active(p.peer)
+            || self.host.meetings.exiting
+            || p.expired()
+            || self.studio.quitting
+            || self.studio.mac.migration.busy()
+            || self.studio.runtime.busy(Service::Meeting)
+            || self.chosen.trim().is_empty()
+        {
+            return None;
+        }
+        let endpoint = self.active_endpoint().ok()?;
+        (endpoint.provider() == Provider::Local).then(|| Model {
+            endpoint,
+            name: self.chosen.clone(),
+            usage: self.request_usage,
+        })
+    }
+    pub(crate) fn approve_meeting_assistant(&mut self, cx: &mut Context<Self>) {
+        if let Some(model) = self.assistant_target()
+            && !self.host.meetings.assistant_enabled()
+        {
+            self.host.meetings.assistant.model = Some(Arc::new(model));
+            self.notice.clear();
+        } else {
+            self.notice = "请确认已为当前 Chrome 连接授权本次转写，并在设置中选择本机模型。".into();
+        }
+        cx.notify();
+    }
+    pub(crate) fn revoke_meeting_assistant(&mut self, cx: &mut Context<Self>) {
+        self.host.meetings.assistant.revoke();
+        self.notice = "已停止扩展助手。已交给模型的文字无法撤回，转写仍可独立使用。".into();
+        cx.notify();
+    }
+    fn check_assistant(&mut self, cx: &mut Context<Self>) {
+        if self.host.meetings.assistant_enabled()
+            && !self
+                .host
+                .meetings
+                .assistant
+                .matches(self.assistant_target())
+        {
+            self.revoke_meeting_assistant(cx);
+        }
+    }
+    pub(super) fn poll_meeting_assistant(&mut self, cx: &mut Context<Self>) {
+        self.check_assistant(cx);
+        let s = &mut self.host.meetings;
+        if !s.assistant.busy() {
+            return;
+        }
+        let peer = s.grant.as_ref().map(|p| p.peer);
+        let meeting = s.grant.as_mut().and_then(|p| p.meeting.as_mut());
+        if let Some((id, response)) = s.assistant.poll(meeting, self.local.as_ref())
+            && let Some(peer) = peer
+        {
+            self.host.response(peer, &json!({"id":id}), response);
+            if let Some(db) = &self.local {
+                let _ = self.studio.refresh(db);
+            }
+            cx.notify();
+        }
+    }
+    pub(super) fn meeting_assist_request(
+        &mut self,
+        peer: u64,
+        m: &Value,
+        cx: &mut Context<Self>,
+    ) -> Option<Value> {
+        self.check_assistant(cx);
+        let kind = m["type"].as_str().unwrap_or_default();
+        let s = &mut self.host.meetings;
+        let action = (|| {
+            let p = s
+                .grant
+                .as_mut()
+                .filter(|p| p.peer == peer && p.ready && !p.expired())
+                .ok_or(DENY)?;
+            let meeting = p.meeting.as_mut().ok_or(DENY)?;
+            let db = self.local.as_ref().ok_or(DENY)?;
+            s.assistant.route(meeting, peer, m, kind, db)
+        })();
+        action.unwrap_or_else(|e| Some(fault(kind, e)))
+    }
+}

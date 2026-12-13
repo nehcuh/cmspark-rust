@@ -4,7 +4,7 @@ set -euo pipefail
 [[ $(uname -s) == Linux && $# == 1 && -x "$1" && -n ${DISPLAY:-} ]] || {
   echo "Usage: xvfb-run -a bash tests/standalone-linux.sh <release-binary>" >&2; exit 2
 }
-for tool in setsid xdotool sqlite3 pgrep; do command -v "$tool" >/dev/null; done
+for tool in setsid xdotool sqlite3 pgrep timeout; do command -v "$tool" >/dev/null; done
 binary=$(realpath "$1")
 sandbox=$(mktemp -d /tmp/cmspark-native.XXXXXXXX)
 owned=""
@@ -49,4 +49,27 @@ if pgrep -P "$owned"; then echo "Unexpected child process" >&2; exit 1; else [[ 
     AND NOT EXISTS(SELECT 1 FROM panel_personal_todos)
     AND NOT EXISTS(SELECT 1 FROM native_schedules);') == 1 ]]
 kill -0 "$owned"
-echo "PASS  standalone release, visible X11 window, empty isolated SQLite database"
+
+# Exercise the same authenticated lifecycle channel as a second invocation.
+# Require proof of the process we just started, then use the normal quit path.
+control="$(dirname "$db")/native-control-v1"
+[[ -f "$control" && ! -L "$control" ]]
+for action in status show stop; do
+  reply=$(timeout 8 "$binary" "--$action")
+  [[ "$reply" == *'"accepted":true'* && "$reply" == *"\"method\":\"$action\""* ]]
+  [[ "$reply" =~ \"pid\":$owned([,}]) ]]
+done
+for ((i=0; i<50; i++)); do
+  kill -0 "$owned" 2>/dev/null || break
+  sleep 0.1
+done
+[[ $i -lt 50 ]] || { echo "Authenticated stop did not exit the application" >&2; exit 1; }
+wait "$owned"
+owned=""
+[[ ! -e "$control" ]]
+if timeout 8 "$binary" --status 2>/dev/null; then
+  echo "Stale status accepted after shutdown" >&2; exit 1
+else
+  [[ $? == 1 ]]
+fi
+echo "PASS  standalone release, visible X11 window, isolated SQLite database, status, show and clean stop"

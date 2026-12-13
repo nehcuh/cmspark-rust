@@ -30,6 +30,8 @@ mod model;
 pub use model::Model;
 #[cfg(target_os = "macos")]
 pub use model::{LANGUAGES, Proposal, ReviewAction, ReviewTask};
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+pub(crate) use model::{json_body, verified_notes};
 
 /// A private, immutable copy of exactly the transcript reviewed for release.
 /// A changed file or a new approval session must never substitute its content.

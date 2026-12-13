@@ -56,14 +56,15 @@ pub(super) struct Capture {
     pub received: usize,
     pub committed: usize,
     pub lines: Vec<Value>,
-    archive: Option<Arc<Archive>>,
+    pub(super) archive: Option<Arc<Archive>>,
     phase: Phase,
     reason: Option<&'static str>,
     code: Option<&'static str>,
     outcome: Option<&'static str>,
     partial: Vec<f32>,
-    recent: VecDeque<(usize, String)>,
+    recent: VecDeque<(usize, ring::digest::Digest)>,
     phase_at: Instant,
+    stop_requested: Option<Instant>,
     last_packet: Instant,
     pending_since: Option<Instant>,
 }
@@ -85,12 +86,21 @@ impl Capture {
             partial: vec![],
             recent: VecDeque::new(),
             phase_at: now,
+            stop_requested: None,
             last_packet: now,
             pending_since: None,
         }
     }
     pub fn done(&self) -> bool {
         matches!(self.phase, Phase::Finished | Phase::Failed)
+    }
+    pub fn request_stop(&mut self) {
+        if self.phase == Phase::Capturing {
+            self.stop_requested.get_or_insert_with(Instant::now);
+            self.reason = Some("user_stop");
+        } else if self.phase == Phase::Starting {
+            self.fail("aborted");
+        }
     }
     pub fn expired(&self) -> Option<&'static str> {
         if self.done() {
@@ -104,6 +114,13 @@ impl Capture {
         }
         let elapsed = self.phase_at.elapsed().as_secs();
         match self.phase {
+            Phase::Capturing
+                if self
+                    .stop_requested
+                    .is_some_and(|s| s.elapsed() >= Duration::from_secs(2)) =>
+            {
+                Some("capture_flush_timeout")
+            }
             Phase::Starting if elapsed >= 30 => Some("startup_timeout"),
             Phase::Capturing if self.last_packet.elapsed().as_secs() >= 10 || elapsed >= 10800 => {
                 Some("network_unknown")
@@ -154,7 +171,7 @@ impl Capture {
         };
         let mut out = json!({"type":"meeting.capture.status","v":1,"queue_contract":1,
             "meeting_id":meeting,"capture_id":self.id,"capture_epoch":1,"phase":phase,
-            "input_open":self.phase==Phase::Capturing,"server_received_end":self.received,
+            "input_open":self.phase==Phase::Capturing && self.stop_requested.is_none(),"server_received_end":self.received,
             "processed_end":self.committed,"committed_end":self.committed,"saved_text_segments":self.lines.len(),
             "resident_seconds":if self.done(){0.}else{pending as f64/RATE as f64},
             "sealed_segments":jobs.saturating_sub(1),"inflight_segment":(jobs>0).then_some(self.committed/SEGMENT),
@@ -251,11 +268,12 @@ impl Capture {
         if m["sample_offset"] != offset {
             return Err(BAD);
         }
+        let bytes = STANDARD.decode(raw).map_err(|_| BAD)?;
+        if bytes.len() != count * 2 {
+            return Err(BAD);
+        }
+        let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
         if offset == self.received && self.grant().contains(&(n - 1)) {
-            let bytes = STANDARD.decode(raw).map_err(|_| BAD)?;
-            if bytes.len() != count * 2 {
-                return Err(BAD);
-            }
             self.partial.extend(
                 bytes
                     .as_chunks::<2>()
@@ -268,17 +286,15 @@ impl Capture {
             if self.recent.len() == RECENT {
                 self.recent.pop_front();
             }
-            self.recent.push_back((n, raw.to_owned()));
+            self.recent.push_back((n, digest));
             if self.partial.len() == SEGMENT {
                 self.submit(tx)?;
             }
         } else if !self
             .recent
             .iter()
-            .any(|(credit, old)| *credit == n && old == raw)
+            .any(|(credit, old)| *credit == n && old.as_ref() == digest.as_ref())
         {
-            return Err(BAD);
-        } else if STANDARD.decode(raw).map_err(|_| BAD)?.len() != count * 2 {
             return Err(BAD);
         }
         let mut ack = self.status(meeting);
@@ -297,6 +313,9 @@ impl Capture {
         if m["sessionId"] != self.id || m["capture_epoch"] != 1 || m["queue_contract"] != 1 {
             return Err("stale_capture");
         }
+        if let Some(code) = self.expired() {
+            self.fail(code);
+        }
         if self.done() {
             return Ok(self.status(meeting));
         }
@@ -305,7 +324,13 @@ impl Capture {
                 if m["privacy_ack_v2"] != true {
                     return Err("need_privacy_ack");
                 }
-                if m["modelId"] != model {
+                if if model == super::speech::ID {
+                    m["engine"] != "system"
+                        || m.get("modelId").is_some_and(|id| id != super::speech::ID)
+                        || m.get("lang").is_some_and(|v| v != "system")
+                } else {
+                    m["modelId"] != model || m.get("engine").is_some()
+                } {
                     return Err("invalid_model");
                 }
                 if !keys(
@@ -313,6 +338,7 @@ impl Capture {
                     &[
                         "privacy_ack_v2",
                         "modelId",
+                        "engine",
                         "lang",
                         "channels",
                         "sampleRate",

@@ -138,12 +138,32 @@ impl Workspace {
                         h_flex()
                             .gap_3()
                             .child(
+                                Button::new("stay-in-menu")
+                                    .small()
+                                    .label(if self.host.keep_running {
+                                        "关闭窗口时退出"
+                                    } else {
+                                        "关闭窗口后保留后台"
+                                    })
+                                    .on_click(cx.listener(|s, _, _, cx| s.toggle_background(cx))),
+                            )
+                            .child(
                                 Button::new("hide-workspace")
                                     .small()
                                     .label("隐藏到菜单栏")
                                     .on_click(cx.listener(|_, _, _, cx| cx.hide())),
                             )
-                            .child(muted("任务继续执行，可在菜单栏返回或停止录制。", cx).flex_1()),
+                            .child(
+                                muted(
+                                    if self.host.keep_running {
+                                        "关窗后继续运行。请从菜单栏退出或按 ⌘Q。"
+                                    } else {
+                                        "隐藏后任务继续运行。关窗将退出。"
+                                    },
+                                    cx,
+                                )
+                                .flex_1(),
+                            ),
                     )
                 });
                 area.when(self.busy(), |v| {
@@ -170,6 +190,9 @@ impl Workspace {
     #[cfg(target_os = "macos")]
     fn extension_meeting(&self, cx: &Context<Self>) -> Div {
         let state = &self.host.meetings;
+        let model = self.active_endpoint().ok().filter(|e| {
+            e.provider() == crate::inference::Provider::Local && !self.chosen.trim().is_empty()
+        });
         box_view(cx)
             .child(heading(
                 "globe",
@@ -186,7 +209,7 @@ impl Workspace {
             } else {
                 Button::new("approve-panel-meeting")
                     .small()
-                    .label("允许一次并保存原稿")
+                    .label("允许一次 Whisper 转写")
                     .disabled(
                         self.host.peers.len() != 1
                             || self.studio.runtime.busy(Service::Meeting)
@@ -194,6 +217,26 @@ impl Workspace {
                     )
                     .on_click(cx.listener(|s, _, _, cx| s.approve_meeting(cx)))
             }))
+            .when(!state.granted(),|card|card
+                .child(muted("也可使用 macOS 当前系统语言进行设备端识别。需系统语音权限，不支持时停止，不会切换到云端。",cx))
+                .child(h_flex().child(Button::new("approve-panel-speech").small().label("允许一次 macOS 系统转写")
+                    .disabled(self.host.peers.len()!=1 || self.studio.runtime.busy(Service::Meeting)||state.busy())
+                    .on_click(cx.listener(|s,_,_,cx|s.approve_system_speech(cx))))))
+            .when(state.granted(), |card| {
+                let enabled = state.assistant_enabled();
+                let detail = model.as_ref().map(|m|format!(
+                    "{} · {}\n允许本次扩展会议使用转写、笔记、选定的技能和知识、输入的文字生成译文、纪要与答复。仅发送给此地址，本机网关仍可能转发。结果保存在本机，不会自动加入知识库。",
+                    self.chosen,m.base()
+                )).unwrap_or_else(||"翻译与会议助手需单独授权，请先选择本机对话模型。".into());
+                card.child(muted(detail,cx)).child(h_flex().child(if enabled {
+                    Button::new("end-panel-assistant").small().label("撤销助手授权")
+                    .on_click(cx.listener(|s,_,_,cx|s.revoke_meeting_assistant(cx)))
+                } else {
+                    Button::new("approve-panel-assistant").small().label("仅本次允许翻译与会议助手")
+                    .disabled(model.is_none())
+                    .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_assistant(cx)))
+                }))
+            })
     }
     #[cfg(target_os = "macos")]
     fn capture_card(&self, narrow: bool, cx: &Context<Self>) -> Div {

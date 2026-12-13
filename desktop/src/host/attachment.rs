@@ -14,10 +14,17 @@ impl Drop for Pending {
     }
 }
 impl Host {
-    pub(super) fn parsing_for(&self, public: &str) -> bool {
-        self.parsing.as_ref().is_some_and(|p| p.thread == public)
+    pub(crate) fn parsing_for(&self, public: &str) -> bool {
+        self.uploads.staging_for(public)
+            || self.parsing.as_ref().is_some_and(|p| p.thread == public)
     }
     pub(super) fn cancel_upload(&mut self) {
+        if let Some((peer, thread)) = self.uploads.cancel_stage() {
+            self.send(
+                peer,
+                json!({"type":"file.upload_error","thread_id":thread,"error":"已取消附件传输。"}),
+            );
+        }
         if let Some(p) = self.parsing.take() {
             self.send(
                 p.peer,
@@ -60,7 +67,7 @@ impl Workspace {
             .gate(peer, &thread)
             .map_err(|_| "请先切换回侧栏对话。")?;
         let id = db.host_id(&thread, false)?;
-        if db.ticket_for(id).is_some() || self.host.parsing.is_some() {
+        if self.host.parsing.is_some() {
             return Err("thread_busy".into());
         }
         let Some(work) = self.host.uploads.prepare(peer, m)? else {
@@ -73,7 +80,18 @@ impl Workspace {
         {
             return Err("invalid_upload".into());
         }
-        let before = self.host_scope(id, m)?;
+        let replay = match m["clientMessageId"].as_str() {
+            Some(key) if !key.is_empty() && key.len() <= 256 => db.has_upload_receipt(id, key)?,
+            _ => false,
+        };
+        if !replay && db.ticket_for(id).is_some() {
+            return Err("thread_busy".into());
+        }
+        let before = if replay {
+            None
+        } else {
+            Some(self.host_scope(id, m)?)
+        };
         let last = db.last_message_id(id)?;
         let revision = self.host.browser.revision(&thread).ok_or("invalid_lease")?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -86,7 +104,7 @@ impl Workspace {
             peer,
             json!({"type":"file.upload_status","phase":"parse","thread_id":thread}),
         );
-        let mut msg = m.take();
+        let msg = m.take();
         cx.spawn(async move |this, cx| {
             let worker = stop.clone();
             let result = cx
@@ -117,22 +135,28 @@ impl Workspace {
                         return Err("migration_busy".into());
                     }
                     let db = s.local.as_ref().ok_or("offline")?;
-                    let current = s.host_scope(id, &msg)?;
-                    if current.row != before.row
-                        || current.fingerprint != before.fingerprint
-                        || !before.endpoint.same_connection(&current.endpoint)
-                        || db.last_message_id(id)? != last
-                        || db.host_id(&thread, false)? != id
+                    if db.host_id(&thread, false)? != id
                         || s.host.browser.revision(&thread) != Some(revision)
                         || s.host.browser.gate(peer, &thread).is_err()
                     {
                         return Err("对话或授权已变化，请重新上传。".into());
                     }
-                    msg["message"] = json!(format!(
-                        "{}\n📎 {}",
-                        msg["message"].as_str().unwrap_or_default(),
-                        parsed.names.join(", ")
-                    ));
+                    if let Some(before) = before {
+                        let current = s.host_scope(id, &msg)?;
+                        if current.row != before.row
+                            || current.fingerprint != before.fingerprint
+                            || !before.endpoint.same_connection(&current.endpoint)
+                            || db.last_message_id(id)? != last
+                        {
+                            return Err("对话或授权已变化，请重新上传。".into());
+                        }
+                    } else if !db.has_upload_receipt(
+                        id,
+                        msg["clientMessageId"].as_str().ok_or("missing_receipt")?,
+                    )? {
+                        // A replay that lost its receipt cannot become a new turn.
+                        return Err("missing_receipt".into());
+                    }
                     s.host_submit(peer, &msg, cx, Some(parsed))
                 })();
                 match submit {

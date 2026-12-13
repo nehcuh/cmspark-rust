@@ -129,7 +129,7 @@ fn bounded_queue_does_not_move_frames_between_peers_or_reuse_ids() {
     assert!(server.send(1, json!(123)));
     assert!(!server.send(1, json!(456)));
     assert!(!server.active(1));
-    assert_eq!(rx.recv().unwrap(), "123");
+    assert_eq!(rx.recv().unwrap().frame, "123");
     assert!(server.active(3));
     assert!(other.try_recv().is_err() && pending.try_recv().is_err());
     server.disconnect(3);
@@ -179,36 +179,117 @@ fn extension_fixture() {
                     json!({"type":"connected","peer":peer,"instance":client_instance_id}),
                 );
             }
-            Update::Frame(peer, mut msg) if server.active(peer) => match msg["type"].as_str() {
-                Some("file.upload" | "file.upload.part") => {
-                    if let Some(work) = uploads.prepare(peer, &mut msg).unwrap() {
-                        assert!(msg.get("files").is_none() && msg.get("upload_id").is_none());
-                        let parsed = work.parse(&AtomicBool::new(false)).unwrap();
-                        assert!(parsed.text.contains("待办"));
+            Update::Frame(peer, mut msg, _credit) if server.active(peer) => {
+                match msg["type"].as_str() {
+                    Some("file.upload" | "file.upload.part") => {
+                        if let Some(work) = uploads.prepare(peer, &mut msg).unwrap() {
+                            assert!(msg.get("files").is_none() && msg.get("upload_id").is_none());
+                            let parsed = work.parse(&AtomicBool::new(false)).unwrap();
+                            assert!(parsed.text.contains("待办"));
+                            assert!(server.send(
+                                peer,
+                                json!({"type":"file.uploaded","files":parsed.names,
+                            "thread_id":msg["thread_id"]})
+                            ));
+                        }
+                    }
+                    Some("fixture.echo") => {
+                        assert!(msg.get("__cmspark_surface").is_none());
                         assert!(server.send(
                             peer,
-                            json!({"type":"file.uploaded","files":parsed.names,
-                            "thread_id":msg["thread_id"]})
+                            json!({"type":"fixture.reply","id":msg["id"],"peer":peer})
                         ));
                     }
+                    Some("fixture.rotate") => {
+                        server.rotate().unwrap();
+                        assert!(!server.active(peer));
+                        announce(&server);
+                    }
+                    Some("fixture.finish") => break,
+                    _ => panic!("unrecognized fixture frame"),
                 }
-                Some("fixture.echo") => {
-                    assert!(msg.get("__cmspark_surface").is_none());
-                    assert!(server.send(
-                        peer,
-                        json!({"type":"fixture.reply","id":msg["id"],"peer":peer})
-                    ));
-                }
-                Some("fixture.rotate") => {
-                    server.rotate().unwrap();
-                    assert!(!server.active(peer));
-                    announce(&server);
-                }
-                Some("fixture.finish") => break,
-                _ => panic!("unrecognized fixture frame"),
-            },
+            }
             _ => {}
         }
+    }
+    server.stop();
+}
+
+#[test]
+fn full_app_queue_and_blocked_writer_preserve_legal_punctuation_and_single_delivery() {
+    use tungstenite::Message;
+    let dir = isolated();
+    let (mut server, mut socket, id, rx) = fixture::paired(dir.path(), true);
+    let pending = server
+        .shared
+        .peers
+        .lock()
+        .unwrap()
+        .get(&id)
+        .unwrap()
+        .pending
+        .clone();
+    // Concurrent model traffic occupies every app slot, including when the
+    // handshake completes. A large upload must not stop connection liveness.
+    while !server.shared.tx.is_full() {
+        server
+            .shared
+            .tx
+            .try_send(Event::Host(Update::Disconnect(0)))
+            .unwrap();
+    }
+    let text = ",{[\\\",".repeat(15000);
+    let large = "X".repeat(700 * 1024);
+    for m in [
+        json!({"type":"chat.create","message":text}),
+        json!({"type":"file.upload.part","data":large}),
+        json!({"type":"system.ping","id":"responsive"}),
+    ] {
+        socket.send(Message::text(m.to_string())).unwrap();
+    }
+    assert_eq!(fixture::read(&mut socket)["id"], "responsive");
+    // Trigger actual partial writes, not a mock of WebSocket::send.
+    let history = "1234".repeat(2 * 1024 * 1024);
+    assert!(server.send(id, json!({"type":"history","body":history})));
+    assert!(server.send(id, json!({"type":"after"})));
+    thread::sleep(Duration::from_millis(2150));
+    assert!(server.active(id));
+    socket
+        .send(Message::text(
+            r#"{"type":"system.ping","id":"during-history"}"#,
+        ))
+        .unwrap();
+    socket
+        .send(Message::Ping(b"alive".to_vec().into()))
+        .unwrap();
+    assert_eq!(fixture::read(&mut socket)["body"], history);
+    assert_eq!(fixture::read(&mut socket)["type"], "after");
+    assert_eq!(
+        fixture::read(&mut socket),
+        json!({"type":"system.pong","id":"during-history"})
+    );
+    assert_eq!(
+        socket.read().unwrap(),
+        Message::Pong(b"alive".to_vec().into())
+    );
+    for _ in 0..16 {
+        assert!(matches!(
+            rx.recv_blocking(),
+            Ok(Event::Host(Update::Disconnect(0)))
+        ));
+    }
+    for (field, expected) in [("message", text), ("data", large)] {
+        let Event::Host(Update::Frame(peer, v, credit)) = rx.recv_blocking().unwrap() else {
+            panic!()
+        };
+        assert_eq!(peer, id);
+        assert_eq!(v[field].as_str().unwrap().len(), expected.len());
+        assert!(credit.used.load(Ordering::Acquire) >= expected.len());
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while pending.load(Ordering::Acquire) != 0 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
     }
     server.stop();
 }

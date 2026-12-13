@@ -27,6 +27,19 @@ pub(crate) struct Writer {
 
 impl Writer {
     pub(crate) fn new(dir: &Path) -> Result<Self> {
+        Self::open(dir, "txt")
+    }
+
+    pub(crate) fn stage(dir: &Path, kind: Kind, contents: &str) -> Result<Arc<Archive>> {
+        let ext = match kind {
+            Kind::Transcribe => "txt",
+            Kind::Minutes | Kind::Translation => "md",
+            _ => return Err(FAILED.into()),
+        };
+        Self::open(dir, ext)?.append(contents)
+    }
+
+    fn open(dir: &Path, ext: &str) -> Result<Self> {
         let meta = dir.symlink_metadata().map_err(|_| FAILED)?;
         if !dir.is_absolute()
             || !meta.is_dir()
@@ -35,7 +48,7 @@ impl Writer {
         {
             return Err(FAILED.into());
         }
-        let path = dir.join(format!("{}.txt", Uuid::new_v4()));
+        let path = dir.join(format!("{}.{ext}", Uuid::new_v4()));
         let file = File::options()
             .append(true)
             .create_new(true)
@@ -74,6 +87,65 @@ impl Writer {
 }
 
 impl Archive {
+    // A derived document is a new job. Publish only after the UI has
+    // revalidated this connection and its model grant, never on the worker.
+    pub(crate) fn publish(
+        &self,
+        db: &Store,
+        kind: Kind,
+        source: Option<&Archive>,
+        label: &str,
+    ) -> Result<()> {
+        if self.published.load(Ordering::Acquire)
+            || self.path.parent() != Some(&db.meeting_dir()?)
+            || !self.size().is_some_and(|n| n > 0 && n <= MAX_TEXT)
+            || !kind.extension_allowed(self.path.extension().and_then(|s| s.to_str()).unwrap_or(""))
+            || !matches!(kind, Kind::Transcribe | Kind::Minutes | Kind::Translation)
+        {
+            return Err(FAILED.into());
+        }
+        let name = |a: &Archive| {
+            a.path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(String::from)
+                .ok_or(FAILED)
+        };
+        let parent = if let Some(original) = source {
+            if !original.published.load(Ordering::Acquire)
+                || original.path.parent() != self.path.parent()
+                || original.size().is_none_or(|n| n == 0 || n > MAX_TEXT)
+            {
+                return Err(FAILED.into());
+            }
+            Some(db.db.query_row(
+                "SELECT id FROM native_jobs WHERE kind='Transcribe' AND file=? AND state='done'",
+                [name(original)?],|r|r.get::<_,i64>(0)
+            ).map_err(db_error)?)
+        } else {
+            if kind != Kind::Transcribe {
+                return Err(FAILED.into());
+            }
+            None
+        };
+        db.db
+            .execute(
+                "INSERT INTO native_jobs(kind,parent,started,state,file,detail,archive_only)
+             VALUES(?,?,?,'done',?,?,?)",
+                params![
+                    format!("{kind:?}"),
+                    parent,
+                    Local::now().timestamp(),
+                    name(self)?,
+                    label,
+                    kind == Kind::Transcribe
+                ],
+            )
+            .map_err(db_error)?;
+        self.published.store(true, Ordering::Release);
+        Ok(())
+    }
+
     fn size(&self) -> Option<u64> {
         let meta = self.path.symlink_metadata().ok()?;
         (meta.is_file()

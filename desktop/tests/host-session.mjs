@@ -10,6 +10,7 @@ import { join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { createInterface } from "node:readline"
 import { setTimeout as delay } from "node:timers/promises"
+import { exerciseManagement, digestFixture } from "./host-manage.mjs"
 
 const here = fileURLToPath(import.meta.url), desktop = resolve(here, "../..")
 const repo = resolve(desktop, "../..")
@@ -35,22 +36,31 @@ const model = createServer(async(req,res)=>{
   if(r.stream){
     res.writeHead(200,{"Content-Type":"text/event-stream"})
     const send = (content,finish_reason=null) => res.write("data: "+JSON.stringify({choices:[{delta:{content},finish_reason}]})+"\n\n")
+    if (digestFixture(r, send, res, pending)) return
     send("来自")
     function done(){
       if(input.content==="long-output"){
         for(let i=0;i<320;i++)send("a".repeat(1024))
         send("完","stop")
-      }else send(Array.isArray(input.content)?"收到图片":input.content,"stop")
+      }else send(Array.isArray(input.content)?"收到图片":input.content.split("\n\n本轮用户请求\n").at(-1).slice(0,4000),"stop")
       res.end("data: "+JSON.stringify({choices:[],usage})+"\n\ndata: [DONE]\n\n")
     }
-    if(typeof input.content==="string"&&input.content.startsWith("hold"))pending.set(input.content,done)
+    if(typeof input.content==="string"&&input.content.includes("hold-upload"))pending.set("hold-upload",done)
+    else if(typeof input.content==="string"&&input.content.startsWith("hold"))pending.set(input.content,done)
     else done()
   }else{
-    assert(r.tools.some(t=>t.function.name==="list_tabs"))
-    const finish=input.role==="tool"
-    if(finish)assert.equal(JSON.parse(input.content).success,true)
-    const message=finish ? {role:"assistant",content:"已列出标签"} :
-      {role:"assistant",content:null,tool_calls:[{id:"local-call",type:"function",function:{name:"list_tabs",arguments:"{}"}}]}
+    const receipt=input.role==="tool" ? JSON.parse(input.content) : null
+    const denied=receipt?.error_code==="user_denied"
+    if(denied)assert(!r.tools)
+    else assert(r.tools.some(t=>t.function.name==="list_tabs"))
+    const proposed=receipt?.data?.items
+    const finish=!!receipt && !proposed
+    const propose=input.content==="loop-check"
+    if(propose)assert(r.tools.some(t=>t.function.name==="run_progress_propose"))
+    const items=["观察原页","复核结果"].map(text=>({text,tool:"list_tabs",done:true}))
+    const action=propose?{name:"run_progress_propose",arguments:JSON.stringify({items})}:{name:"list_tabs",arguments:"{}"}
+    const message=finish ? {role:"assistant",content:denied?"已尊重拒绝":"已列出标签"} :
+      {role:"assistant",content:null,tool_calls:[{index:0,id:propose?"plan-call":"local-call",type:"function",function:action}]}
     res.writeHead(200,{"Content-Type":"application/json"})
     res.end(JSON.stringify({choices:[{index:0,message,finish_reason:finish?"stop":"tool_calls"}],usage}))
   }
@@ -108,8 +118,31 @@ try{
     await next("connected")
     return {queue,c,send,next,rpc}
   }
-  const a=await client(), b=await client()
+  const a=await client()
+  assert.equal((await a.rpc("user_env.set",{vars:{SAMPLE_TOKEN:"nop"},user_gesture:true},"error")).error_code,"DESKTOP_APPROVAL_REQUIRED")
+  await command("enable-vars")
+  assert.equal((await a.rpc("user_env.set",{vars:{SAMPLE_TOKEN:"nop"}},"error")).error_code,"DESKTOP_APPROVAL_REQUIRED")
+  const b=await client()
+  assert.equal((await b.rpc("user_env.set",{vars:{SAMPLE_TOKEN:"nop"},user_gesture:true},"error")).error_code,"DESKTOP_APPROVAL_REQUIRED")
   assert.equal((await command("status")).peers,2)
+  const synthetic="never-expose-synthetic-value"
+  const stored=await a.rpc("user_env.set",{user_gesture:true,vars:{SAMPLE_TOKEN:synthetic,BLANK:""}},"user_env.updated")
+  const broadcast=await b.next("user_env.updated")
+  assert.deepEqual(broadcast.keys,[{name:"BLANK",masked:"***"},{name:"SAMPLE_TOKEN",masked:"***"}])
+  assert.deepEqual(stored.keys,broadcast.keys)
+  assert(!broadcast.id)
+  assert(!JSON.stringify([stored,broadcast]).includes(synthetic))
+  const invalid=await a.rpc("user_env.set",{user_gesture:true,vars:{SAMPLE_TOKEN:"rejected",PATH:"bad"}},"error")
+  assert.equal(invalid.family,"user_env")
+  assert.equal(invalid.error_code,"RESERVED_KEY")
+  const reread=await a.rpc("user_env.list",{},"user_env.list")
+  assert.equal(reread.updated_at,stored.updated_at)
+  assert(!JSON.stringify(reread).includes(synthetic))
+  assert.equal((await a.rpc("user_env.set",{user_gesture:true,vars:{SAMPLE_TOKEN:"***"}},"user_env.updated")).updated_at,stored.updated_at)
+  await b.next("user_env.updated")
+  await a.rpc("user_env.delete",{user_gesture:true,keys:["SAMPLE_TOKEN","BLANK"]},"user_env.updated")
+  assert.equal((await b.next("user_env.updated")).count,0)
+  console.log("PASS sealed secret mutations, redacted snapshots and two-client consistency")
   const cfg=await a.rpc("config.get",{},"config.updated")
   assert(cfg.config_revision)
   for(const id of ["first","second"])await a.rpc("thread.create",{id,alias:id},"thread.created")
@@ -121,7 +154,9 @@ try{
   await a.next("chat.token","first")
   a.send(first)
   await a.next("chat.user","first")
-  assert.equal((await a.next("chat.user","first")).message_id,receipt.message_id)
+  const running=await a.next("chat.user","first")
+  assert.equal(running.message_id,receipt.message_id)
+  assert.equal(running.replay_state,"running")
   assert.equal(calls.length,1)
   assert.equal((await b.rpc("thread.select",{thread_id:"first"},"thread.messages")).run_status,"llm")
   b.send({type:"chat.create",thread_id:"second",message:"hold-second",clientMessageId:"two"})
@@ -160,7 +195,7 @@ try{
   assert.deepEqual(restricted.thread.tool_whitelist,[])
   await a.rpc("thread.update",{thread_id:"second",updates:{tool_whitelist:null}},"thread.updated")
   a.send({...first,id:"replay"})
-  await a.next("chat.user","first",m=>m.id==="replay")
+  assert.equal((await a.next("chat.user","first",m=>m.id==="replay")).replay_state,"interrupted")
   assert.equal((await a.next("thread.messages","first",m=>m.run_status==="idle")).messages.at(-1).interrupted,true)
   assert.equal(calls.filter(r=>r.messages.at(-1).content==="hold-first").length,1)
   console.log("PASS native overlay lease, panel revocation, restricted fork and interrupted replay")
@@ -172,14 +207,16 @@ try{
   assert.equal((await a.next("chat.user","docs")).content,"总结\n📎 memo.txt")
   assert.equal((await a.next("chat.done","docs")).content,"来自总结\n📎 memo.txt")
   assert.deepEqual((await a.next("file.uploaded","docs")).files,["memo.txt"])
-  assert.match(calls.at(-1).messages.at(-2).content,/唯一附件正文/)
+  assert.match(calls.at(-1).messages.at(-1).content,/唯一附件正文/)
   assert(!calls.at(-1).tools)
   const total=calls.length
   const storedUpload=await b.rpc("thread.select",{thread_id:"docs"},"thread.messages")
   assert(!JSON.stringify(storedUpload).includes("唯一附件正文"))
   assert(!b.queue.some(m=>m.type==="file.uploaded"))
   a.send(upload)
-  assert.equal((await a.next("file.uploaded","docs")).duplicate,true)
+  const ack=await a.next("file.uploaded","docs")
+  assert.equal(ack.duplicate,true)
+  assert.equal(ack.replay_state,"completed")
   a.send({...upload,files:[file("替换")]})
   assert.equal((await a.next("file.upload_error","docs")).error,"client_message_conflict")
   a.send({...upload,files:[{...file("err"),name:"../bad.txt"}]})
@@ -194,10 +231,40 @@ try{
   assert(!JSON.stringify(vision).includes("唯一附件正文"))
   assert(!JSON.stringify(await b.rpc("thread.select",{thread_id:"docs"},"thread.messages")).includes("base64"))
   console.log("PASS attachments, no raw replay, digest conflict, transient content, image payload and no tool use")
+  await a.rpc("thread.create",{id:"limit"},"thread.created")
+  const staged={thread_id:"limit",upload_id:"72159086-7095-47f4-8baf-3180d6e1311f"}
+  a.send({...staged,type:"file.upload.part",data:"[",index:0})
+  assert.equal((await a.rpc("chat.create",{thread_id:"limit",message:"must-wait"},"chat.error")).error,"thread_busy")
+  assert.equal((await b.rpc("chat.abort",{thread_id:"limit"},"chat.error")).error,"thread_busy")
+  const cancelled=await a.rpc("chat.abort",{thread_id:"limit"},"chat.aborted")
+  assert(cancelled.cancelled && !cancelled.stopped)
+  await a.rpc("file.upload",{...staged,part_count:1},"file.upload_error")
+  const retry={...upload,thread_id:"limit",clientMessageId:"hold-file-id",message:"hold-upload"}
+  a.send(retry)
+  await a.next("chat.token","limit")
+  const probe={thread_id:"limit",clientMessageId:"hold-file-id"}
+  assert.equal((await b.rpc("chat.receipt",probe,"chat.receipt")).replay_state,"running")
+  a.send(retry)
+  assert.equal((await a.next("file.uploaded","limit",m=>m.duplicate)).replay_state,"running")
+  a.send({...retry,files:[file("substitution")]})
+  assert.equal((await a.next("file.upload_error","limit")).error,"client_message_conflict")
+  assert.equal(calls.filter(v=>v.messages.at(-1).content?.includes?.("hold-upload")).length,1)
+  pending.get("hold-upload")()
+  await a.next("chat.done","limit")
+  await a.next("file.uploaded","limit")
+  assert.equal((await b.rpc("chat.receipt",probe,"chat.receipt")).replay_state,"completed")
+  await a.rpc("thread.create",{id:"boundary"},"thread.created")
+  const near="?".repeat(128*1024)
+  await a.rpc("file.upload",{thread_id:"limit",message:near+"x",files:[file("a")]},"file.upload_error")
+  a.send({...upload,thread_id:"boundary",clientMessageId:"edge",message:near})
+  assert.equal((await a.next("chat.user","boundary")).content,near+"\n📎 memo.txt")
+  await a.next("chat.done","boundary")
+  await a.next("file.uploaded","boundary")
+  console.log("PASS upload peer isolation, abort, exact 128 KiB prompt + attachment name")
   const ref={type:"thread",id:"docs",mode:"summary_card",title:"never trust this title"}
   a.send({type:"chat.create",thread_id:"second",message:"use refs",context_refs:[ref]})
   await a.next("chat.done","second")
-  const excerpt=calls.at(-1).messages.at(-2).content
+  const excerpt=calls.at(-1).messages.at(-1).content
   assert.match(excerpt,/memo.txt/)
   assert(!excerpt.includes(ref.title))
   await a.rpc("chat.create",{thread_id:"second",message:"unsafe",context_refs:[{...ref,mode:"full"}]},"chat.error")
@@ -206,6 +273,18 @@ try{
   assert.equal(long.content,"来自"+"a".repeat(320*1024)+"完")
   assert.equal((await b.rpc("thread.select",{thread_id:"docs"},"thread.messages")).messages.at(-1).content,long.content)
   console.log("PASS redacted local references, rejected full scope and 320 KiB streamed reply + durable history")
+  a.send({type:"chat.create",thread_id:"second",message:"hold-queue"})
+  await a.next("chat.token","second",m=>pending.has("hold-queue"))
+  await a.rpc("chat.create",{thread_id:"second",id:"front",message:"skip-front",context_refs:[ref],enqueue:true},"chat.enqueued")
+  await a.rpc("chat.create",{thread_id:"second",id:"back",message:"skip-back",enqueue:true},"chat.enqueued")
+  await a.rpc("thread.delete",{thread_id:"docs",mode:"trash"},"thread.trashed")
+  pending.get("hold-queue")()
+  await a.next("chat.done","second")
+  await a.next("chat.error","second",m=>m.id==="front")
+  assert.equal((await a.next("chat.error","second",m=>m.id==="back")).error,"queued_predecessor_failed")
+  assert(!calls.some(r=>r.messages.at(-1).content?.startsWith?.("skip-")))
+  await a.rpc("thread.restore",{thread_id:"docs"},"thread.restored")
+  console.log("PASS invalidated first queue item closes later items with original request IDs")
   await command("toggle")
   a.send({type:"chat.create",thread_id:"second",message:"tabs"})
   const prompt=await a.next("security.confirmation.request","second")
@@ -229,10 +308,40 @@ try{
   const deny=await a.next("security.confirmation.request","second")
   await a.rpc("chat.create",{thread_id:"second",message:"do-not-run-2",enqueue:true},"chat.enqueued")
   a.send({type:"security.confirmation.response",confirmation_id:deny.confirmation_id,approved:false})
-  await a.next("chat.error","second")
+  assert.equal((await a.next("chat.done","second")).content,"已尊重拒绝")
   await delay(100)
   assert(!calls.some(r=>r.messages.at(-1).content==="do-not-run-2"))
   console.log("PASS deny cancels queue and whitelist revocation cancels pending approval")
+  a.send({type:"chat.create",thread_id:"second",message:"stop without retry"})
+  const hard=await a.next("security.confirmation.request","second")
+  const previous=calls.length
+  a.send({type:"security.confirmation.response",confirmation_id:hard.confirmation_id,approved:false,stop_thread:true})
+  await a.next("security.confirmation.resolved",null,m=>m.confirmation_id===hard.confirmation_id)
+  await a.next("chat.aborted","second")
+  assert.equal(calls.length,previous)
+  await a.rpc("thread.create",{id:"loop"},"thread.created")
+  const turn={thread_id:"loop",user_gesture:true}
+  await a.rpc("thread.execution_policy.set",{...turn,policy:"plan_readonly"},"thread.execution_policy.updated")
+  await a.rpc("task_loop.arm",turn,"error")
+  await a.rpc("thread.update",{...turn,updates:{execution_policy:"default"}},"error")
+  await a.rpc("thread.execution_policy.set",{...turn,policy:"default"},"thread.execution_policy.updated")
+  assert.equal((await a.rpc("task_loop.arm",turn,"task_loop.armed")).started,false)
+  await b.rpc("chat.create",{thread_id:"loop",message:"intruder"},"chat.error")
+  a.send({type:"chat.create",thread_id:"loop",message:"loop-check"})
+  for(let i=0;i<2;i++){
+    const approval=await a.next("security.confirmation.request","loop")
+    const row=(await a.rpc("thread.list",{},"thread.list")).threads.find(t=>t.id==="loop")
+    assert.equal(row.run_progress.items.filter(t=>t.done).length,i)
+    a.send({...approve,confirmation_id:approval.confirmation_id,nonce_response:approval.nonce_challenge})
+    const exec=await a.next("tool.execute")
+    a.send({type:"tool.result",tool_call_id:exec.tool_call_id,result:{success:true,data:[{id:9,url:"https://example.test/page",title:"样本"}]}})
+    await a.next("chat.done","loop")
+  }
+  const completed=await a.next("task_loop.status","loop",v=>v.status==="completed")
+  assert.equal(completed.done,2)
+  const copy=await a.rpc("thread.fork",{thread_id:"loop",message_id:(await a.rpc("thread.select",{thread_id:"loop"})).messages.at(-1).id},"thread.forked")
+  assert(!copy.thread.loop_state&&!copy.thread.run_progress)
+  console.log("PASS read-only policy, no model self-grading, lease, two approved receipts, bounded continuation and fork isolation")
   a.send({type:"chat.create",thread_id:"second",message:"stop tool"})
   const late=await a.next("security.confirmation.request","second")
   await command("toggle")
@@ -242,7 +351,9 @@ try{
   console.log("PASS model tool loop, cross-peer rejection, revocation, late approval")
   a.send({type:"chat.create",thread_id:"first",message:"hold-rotate"})
   await a.next("chat.token","first")
+  await command("toggle")
   const rotated=await command("rotate")
+  assert.equal(rotated.tools,false)
   assert.notEqual(rotated.key,key)
   assert.equal(rotated.busy,false)
   assert.equal(rotated.peers,0)
@@ -254,6 +365,7 @@ try{
   assert.equal(saved.messages.at(-1).interrupted,true)
   assert.equal(saved.messages.at(-1).content,"来自")
   console.log("PASS credential rotation, late data rejection, reconnect and history")
+  await exerciseManagement({client:rejoined, command, calls, pending, connect:client})
   child.stdin.end("quit\n")
   assert.equal((await exit)[0],0)
 }finally{

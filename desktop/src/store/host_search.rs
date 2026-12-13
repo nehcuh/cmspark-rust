@@ -156,7 +156,7 @@ fn utf16_len(text: &str) -> usize {
 
 /// `str.slice(0, units)`. ECMAScript would cut a surrogate pair in two and
 /// keep a lone half; a Rust string cannot hold one, so stop before the pair.
-fn utf16_prefix(text: &str, units: usize) -> &str {
+pub(crate) fn utf16_prefix(text: &str, units: usize) -> &str {
     let mut used = 0;
     let mut end = 0;
     for c in text.chars() {
@@ -401,7 +401,7 @@ fn replace_all(text: &str, hits: &mut usize, matched: fn(&[u8], usize) -> Option
 /// `redactSecrets`: the replaced text and the number of replacements. The PEM
 /// pass runs first; the token pass alone would leave the base64 body of a
 /// BEGIN-only block in the preview.
-fn redact(text: &str) -> (String, usize) {
+pub(crate) fn redact(text: &str) -> (String, usize) {
     let mut hits = 0;
     let body = replace_all(text, &mut hits, pem_end);
     let out = replace_all(&body, &mut hits, token_end);
@@ -411,7 +411,7 @@ fn redact(text: &str) -> (String, usize) {
 const DOCUMENT_OPEN: &str = "<document filename=\"";
 
 /// `.replace(/<document filename="[^"]*">/g, "")` over one message body.
-fn without_document_tags(text: &str) -> String {
+pub(crate) fn without_document_tags(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find(DOCUMENT_OPEN) {
@@ -696,15 +696,15 @@ fn search_thread_rows(rows: &[Value], query: &str, limit: usize) -> (Vec<Hit>, b
 
 // Peek.
 
-struct Distilled {
-    markdown: String,
-    title: String,
-    hits: usize,
+pub(crate) struct Distilled {
+    pub(crate) markdown: String,
+    pub(crate) title: String,
+    pub(crate) hits: usize,
 }
 
 /// `distillThreadMarkdown` over the messages as `peekThreadDistilled` passes
 /// them: `role` and a string `content`, everything else dropped.
-fn distill(thread: &Value, messages: &[Value]) -> Distilled {
+pub(crate) fn distill(thread: &Value, messages: &[Value]) -> Distilled {
     let digest = Digest::read(thread);
     // Title: the first 80 units of `digest.tldr`, else the trimmed alias.
     let source = match digest.tldr {

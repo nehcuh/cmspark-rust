@@ -1,6 +1,8 @@
 //! Opt-in loopback endpoint for the extension service worker. Authentication and
 //! the bounded per-client writer live here. Application RPCs stay on the UI thread.
-mod key;
+#[cfg(test)]
+pub(crate) mod fixture;
+pub(super) mod key;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -36,7 +38,7 @@ pub enum Update {
         surface: &'static str,
         client_instance_id: String,
     },
-    Frame(u64, Value),
+    Frame(u64, Value, Credit),
     Disconnect(u64),
 }
 
@@ -60,7 +62,36 @@ struct Peer {
     socket: TcpStream,
     authenticated: bool,
     pending: Arc<AtomicUsize>,
-    queue: SyncSender<String>,
+    queue: SyncSender<Outbound>,
+}
+
+// Lifetime accounting for each direction of one connection. A frame keeps
+// its charge while queued, during GPUI dispatch or a partial socket write,
+// and releases it on every failure path including rotation/disconnect.
+pub struct Credit {
+    used: Arc<AtomicUsize>,
+    cost: usize,
+}
+
+impl Credit {
+    fn reserve(used: &Arc<AtomicUsize>, cost: usize) -> Self {
+        used.fetch_add(cost, Ordering::AcqRel);
+        Self {
+            used: used.clone(),
+            cost,
+        }
+    }
+}
+
+impl Drop for Credit {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.cost, Ordering::AcqRel);
+    }
+}
+
+struct Outbound {
+    frame: String,
+    credit: Credit,
 }
 
 impl Drop for Peer {
@@ -87,6 +118,8 @@ impl Server {
         // invalidate the user's previously paired native extension.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .map_err(|_| format!("本机端口 {port} 不可用，请退出旧版或关闭占用此端口的程序。"))?;
+        #[cfg(target_os = "macos")]
+        crate::host::listener::isolate(&listener).map_err(|_| "无法独占扩展连接。")?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let key = Arc::new(key::load(dir, extension, port)?);
@@ -160,8 +193,13 @@ impl Server {
         let Some(p) = peers.get(&peer) else {
             return false;
         };
-        if p.pending.fetch_add(frame.len(), Ordering::Relaxed) + frame.len() > MAX_MSG
-            || p.queue.try_send(frame).is_err()
+        if frame.len() > MAX_MSG.saturating_sub(p.pending.load(Ordering::Acquire))
+            || p.queue
+                .try_send(Outbound {
+                    credit: Credit::reserve(&p.pending, frame.len()),
+                    frame,
+                })
+                .is_err()
         {
             peers.remove(&peer);
             return false;
@@ -220,7 +258,7 @@ impl Shared {
         let worker = thread::Builder::new()
             .name(format!("extension-{id}"))
             .spawn(move || {
-                let connected = session::serve(raw, &shared, id, rx, &pending);
+                let connected = session::serve(raw, &shared, id, rx);
                 shared.peers.lock().unwrap().remove(&id);
                 // After a full UI queue, keep the bounded worker slot until
                 // cleanup is observed. Never block Server::stop on the UI.

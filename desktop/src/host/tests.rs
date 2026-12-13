@@ -87,7 +87,9 @@ fn paired_workspace(cx: &mut TestAppContext) {
                                 status["key"] =
                                     json!(s.host.server.as_ref().unwrap().pairing_key());
                             }
+                            "enable-vars" => s.toggle_variable_edits(),
                             "toggle" => s.toggle_host_tools(),
+                            "toggle-digests" => s.enable_local_digests(),
                             "desktop" => {
                                 s.fresh(w, cx);
                                 s.set_input("desktop".into(), w, cx);
@@ -104,6 +106,14 @@ fn paired_workspace(cx: &mut TestAppContext) {
                             }
                             #[cfg(target_os = "macos")]
                             "revoke-meeting" => s.revoke_meeting(cx),
+                            #[cfg(target_os = "macos")]
+                            "quit-meeting" => {
+                                status["accepted"] = json!(s.try_close(cx));
+                            }
+                            #[cfg(target_os = "macos")]
+                            "approve-assistant" => s.approve_meeting_assistant(cx),
+                            #[cfg(target_os = "macos")]
+                            "revoke-assistant" => s.revoke_meeting_assistant(cx),
                             "status" => {}
                             "stop" => s.stop_selected(cx),
                             _ => panic!("unexpected test command"),
@@ -111,6 +121,7 @@ fn paired_workspace(cx: &mut TestAppContext) {
                         let db = s.local.as_ref().unwrap();
                         status["busy"] = json!(db.busy());
                         status["tools"] = json!(s.host.tools);
+                        status["digests"] = json!(s.host.digests.enabled());
                         status["model"] = json!(s.chosen);
                         status["peers"] = json!(s.host.peers.len());
                         status["threads"] = json!(db.list("", false).unwrap().len());

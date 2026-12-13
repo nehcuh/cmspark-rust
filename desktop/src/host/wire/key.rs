@@ -13,7 +13,7 @@ const PREFIX: &str = "cmspark-rust-v1.";
 const UNSAFE: &str = "无法安全读取本机扩展配对文件，请检查数据目录权限。";
 const FAILED: &str = "无法保存扩展配对码，请检查磁盘或目录权限。";
 
-pub(super) fn random<const N: usize>() -> Result<String, String> {
+pub(in crate::host) fn random<const N: usize>() -> Result<String, String> {
     let mut bytes = Zeroizing::new([0; N]);
     SystemRandom::new()
         .fill(bytes.as_mut())
@@ -37,6 +37,21 @@ fn safe(meta: &fs::Metadata) -> bool {
 }
 
 fn read(dir: &Path) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    read_named(dir, FILE)
+}
+
+pub(in crate::host) fn read_named(
+    dir: &Path,
+    name: &str,
+) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    read_limited(dir, name, 4096)
+}
+
+pub(in crate::host) fn read_limited(
+    dir: &Path,
+    name: &str,
+    limit: u64,
+) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
     let meta = dir.symlink_metadata()?;
     if !dir.is_absolute() || !meta.is_dir() || !safe(&meta) {
         return Err(ErrorKind::PermissionDenied.into());
@@ -53,17 +68,20 @@ fn read(dir: &Path) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
     }
-    let file = match options.open(dir.join(FILE)) {
+    let file = match options.open(dir.join(name)) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     let meta = file.metadata()?;
-    if !meta.is_file() || !safe(&meta) || meta.len() > 4096 {
+    if !meta.is_file() || !safe(&meta) || meta.len() > limit {
         return Err(ErrorKind::PermissionDenied.into());
     }
     let mut buf = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
-    file.take(4096).read_to_end(&mut buf)?;
+    file.take(limit + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > limit {
+        return Err(ErrorKind::InvalidData.into());
+    }
     #[cfg(windows)]
     let buf = dpapi(&mut buf, false)?;
     Ok(Some(buf))
@@ -83,6 +101,22 @@ fn issue(
     }
     let mut buf = Zeroizing::new(extension.as_bytes().to_vec());
     buf.extend_from_slice(secret.as_bytes());
+    save_named(dir, FILE, buf, replace)?;
+    Ok(secret)
+}
+
+pub(in crate::host) fn save_named(
+    dir: &Path,
+    name: &str,
+    buf: Zeroizing<Vec<u8>>,
+    replace: bool,
+) -> Result<(), String> {
+    let meta = dir.symlink_metadata().map_err(|_| UNSAFE)?;
+    if !dir.is_absolute() || !meta.is_dir() || !safe(&meta) {
+        return Err(UNSAFE.into());
+    }
+    #[cfg(windows)]
+    let mut buf = buf;
     #[cfg(windows)]
     let buf = dpapi(&mut buf, true).map_err(|_| FAILED)?;
     let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|_| FAILED)?;
@@ -94,15 +128,15 @@ fn issue(
         .and_then(|_| file.as_file().sync_all())
         .map_err(|_| FAILED)?;
     if replace {
-        file.persist(dir.join(FILE)).map_err(|_| FAILED)?;
+        file.persist(dir.join(name)).map_err(|_| FAILED)?;
     } else {
-        file.persist_noclobber(dir.join(FILE)).map_err(|_| FAILED)?;
+        file.persist_noclobber(dir.join(name)).map_err(|_| FAILED)?;
     }
     #[cfg(unix)]
     if let Ok(parent) = File::open(dir) {
         let _ = parent.sync_all();
     }
-    Ok(secret)
+    Ok(())
 }
 
 pub(super) fn load(dir: &Path, extension: &str, port: u16) -> Result<Zeroizing<String>, String> {
@@ -181,14 +215,14 @@ fn dpapi(input: &mut [u8], protect: bool) -> io::Result<Zeroizing<Vec<u8>>> {
         fn LocalFree(handle: *mut c_void) -> *mut c_void;
     }
     let src = Blob {
-        size: input.len() as u32,
+        size: u32::try_from(input.len()).map_err(|_| ErrorKind::InvalidInput)?,
         data: input.as_mut_ptr(),
     };
     let mut dst = Blob {
         size: 0,
         data: null_mut(),
     };
-    // SAFETY: input is bounded to 4096 bytes and remains valid throughout the
+    // SAFETY: input is bounded and fits a DWORD and remains valid throughout the
     // synchronous call. All optional parameters are null. DPAPI allocates dst.
     let ok = unsafe {
         if protect {

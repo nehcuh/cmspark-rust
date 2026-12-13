@@ -81,6 +81,14 @@ const legacy = Array.from(bridge.matchAll(/case\s+"([^"]+)":/g), m => m[1])
 assert.deepEqual([...legacy,"get_interactive_snapshot"].sort(), [...allowed,...excluded].sort())
 function decide(request) {
   assert.equal(request.stream, false)
+  if (flow === "stop") assert.equal(round, 0, "Stopping must not trigger another model call")
+  if (flow === "deny" && round === 3) {
+    assert.equal("tools" in request, false)
+    assert.equal(request.messages.at(-1).role, "tool")
+    assert.deepEqual(JSON.parse(request.messages.at(-1).content), { success: false, error_code: "user_denied" })
+    round++
+    return []
+  }
   assert.deepEqual(request.tools.map(t => t.function.name).sort(), [...allowed].sort())
   assert(!JSON.stringify(request.messages).includes("HIDDEN_"))
   const results = request.messages.filter(m => m.role === "tool").map(m => JSON.parse(m.content))
@@ -168,7 +176,7 @@ async function attach(path) {
   return { read, call, id: page.targetId }
 }
 let cockpit
-async function confirm(name, accept = true) {
+async function confirm(name, action = "allow") {
   await wait("model tool " + name, () => issued.length)
   assert.equal(issued.shift(), name)
   if (!cockpit || !(await send("Target.getTargets")).targetInfos.some(t => t.targetId === cockpit.id)) {
@@ -188,15 +196,15 @@ async function confirm(name, accept = true) {
       await call("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 })
     }
   }
-  if (accept) {
+  if (action === "allow") {
     await click("input")
     for (const key of code) {
       await call("Input.dispatchKeyEvent", { type: "keyDown", key, text: key })
       await call("Input.dispatchKeyEvent", { type: "keyUp", key })
     }
   }
-  await click(accept ? "允许" : "拒绝")
-  console.log("Reviewed", name, accept ? "allow" : "deny")
+  await click({allow: "允许", deny: "拒绝", stop: "拒绝并停止"}[action])
+  console.log("Reviewed", name, action)
 }
 
 let panel
@@ -252,7 +260,7 @@ try {
   await send("Target.createTarget", { url: base + "sidepanel.html" })
   panel = await attach("sidepanel.html")
   await wait("extension UI", () => panel.read("document.body?.innerText.length>5"))
-  await panel.read('(()=>{window.events=[];chrome.runtime.onMessage.addListener(m=>{events.push([m.type,m.thread_id||m.thread?.id,m.request_type])})})()')
+  await panel.read('(()=>{window.events=[];chrome.runtime.onMessage.addListener(m=>{events.push([m.type,m.thread_id||m.thread?.id,m.request_type,m.stop_thread,m.stop_thread_id])})})()')
   const message = async m => {
     const answer = await panel.read("chrome.runtime.sendMessage(" + JSON.stringify(m) + ")")
     assert.equal(answer?.ok, true)
@@ -276,10 +284,20 @@ try {
   await start()
   await confirm("list_tabs")
   await confirm("get_interactive_snapshot")
-  await confirm("type", false)
-  await received("chat.error")
+  await confirm("type", "deny")
+  await received("chat.done")
+  assert.equal(round,4)
   assert.deepEqual(pageEvents, [])
-  console.log("PASS denied type sends no event to the page")
+  console.log("PASS denied type sends no event to the page and permits one tool-free response")
+  await sleep(850)
+  flow = "stop"
+  await start()
+  await confirm("list_tabs", "stop")
+  await received("chat.aborted")
+  assert(await panel.read('events.some(([k,,,s,t])=>k==="security.confirmation.response"&&s&&t==="stop")'))
+  assert.equal(round, 1)
+  assert.deepEqual(pageEvents, [])
+  console.log("PASS stop cancels the entire task without another model request")
   await sleep(850)
   flow = "allow"
   await start()

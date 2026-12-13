@@ -8,11 +8,17 @@ use store::host_threads::Turn;
 mod activity;
 mod attachment;
 mod browser;
+pub(crate) mod control;
+pub(crate) mod env;
+#[cfg(target_os = "macos")]
+pub(crate) mod listener;
+mod manage;
 #[cfg(target_os = "macos")]
 mod meetings;
 mod overlay;
 #[cfg(target_os = "macos")]
 mod plugins;
+mod progress;
 mod resume;
 mod routes;
 #[cfg(test)]
@@ -30,8 +36,10 @@ pub(crate) struct ToolRequest {
 struct Live {
     turn: Turn,
     peer: Option<u64>,
+    overlay: bool,
     pending: String,
     files: Vec<String>,
+    feedback: progress::Feedback,
 }
 
 pub struct Host {
@@ -39,17 +47,24 @@ pub struct Host {
     pub server: Option<wire::Server>,
     pub status: String,
     pub tools: bool,
+    pub(crate) digests: manage::Digests,
     remote: Option<(inference::Endpoint, String)>,
+    remote_epoch: u64,
     pub peers: HashSet<u64>,
     live: HashMap<u64, Live>,
+    loops: HashMap<String, progress::Permit>,
     queued: HashMap<String, VecDeque<(u64, Value)>>,
     browser: browser::Browser,
     activity: activity::State,
+    pub(crate) env: env::Queue,
     #[cfg(target_os = "macos")]
     pub(crate) meetings: meetings::Meetings,
     #[cfg(target_os = "macos")]
     plugins: plugins::State,
     pub resume: bool,
+    #[cfg(target_os = "macos")]
+    pub(crate) keep_running: bool,
+    pub(crate) controller: Option<control::Server>,
     uploads: uploads::Uploads,
     parsing: Option<attachment::Pending>,
     overlay: Option<(uuid::Uuid, String)>,
@@ -70,15 +85,22 @@ impl Host {
             server: None,
             status: String::new(),
             tools: false,
+            digests: Default::default(),
             remote: None,
+            remote_epoch: 0,
             peers: HashSet::new(),
             live: HashMap::new(),
+            loops: HashMap::new(),
             queued: HashMap::new(),
             browser: browser::Browser::new(),
             activity: Default::default(),
+            env: Default::default(),
             #[cfg(target_os = "macos")]
             meetings: Default::default(),
             resume: false,
+            #[cfg(target_os = "macos")]
+            keep_running: false,
+            controller: None,
             #[cfg(target_os = "macos")]
             plugins: Default::default(),
             uploads: Default::default(),
@@ -142,6 +164,7 @@ impl Host {
             return;
         }
         if let Ok(turn) = db.host_turn(ticket) {
+            self.digests.stop_thread(&turn.thread);
             self.updated(db, turn.row);
             if retry {
                 if let Ok(history) = db.host_history(turn.row) {
@@ -155,8 +178,10 @@ impl Host {
                 Live {
                     turn,
                     peer,
+                    overlay: false,
                     pending: String::new(),
                     files: vec![],
+                    feedback: Default::default(),
                 },
             );
         }
@@ -204,6 +229,16 @@ impl Host {
             })
         };
         let terminal_ok = reply.is_ok();
+        if let Err(e) = self.finish_progress(
+            db,
+            &run,
+            terminal_ok,
+            result.as_ref().ok().and_then(|r| *r).map_or(0, |r| r.input),
+        ) {
+            self.status = e;
+            self.loops.remove(id);
+            self.queued.remove(id);
+        }
         self.broadcast(
             reply.unwrap_or_else(|e| json!({"type":"chat.error","thread_id":id,"error":e})),
         );
@@ -250,6 +285,7 @@ impl Host {
         }
     }
     pub fn retire_all(&mut self) {
+        self.digests.stop(None);
         self.cancel_upload();
         self.queued.clear();
         for ticket in self.live.keys().copied().collect::<Vec<_>>() {
@@ -257,9 +293,11 @@ impl Host {
         }
     }
     pub fn close(&mut self) {
+        self.env.revoke(None);
+        self.digests.revoke();
         self.remote = None;
         self.cancel_upload();
-        self.uploads = Default::default();
+
         self.activity.stop();
         #[cfg(target_os = "macos")]
         {
@@ -273,11 +311,12 @@ impl Host {
         self.overlay = None;
         self.browser = browser::Browser::new();
         self.live.clear();
+        self.loops.clear();
         self.queued.clear();
         self.ticker = None;
         self.tools = false;
     }
-    pub fn dispatch(&mut self, db: &Store, call: ToolRequest) {
+    pub fn dispatch(&mut self, db: &Store, mut call: ToolRequest) {
         let answer = (|| {
             let run = self.live.get(&call.ticket).ok_or("任务已结束")?;
             let peer = run
@@ -285,6 +324,15 @@ impl Host {
                 .filter(|p| self.active(*p) && self.tools)
                 .ok_or("浏览器连接或授权已失效")?;
             let row = db.host_row(run.turn.row)?;
+            if row["execution_policy"] == "plan_readonly" {
+                return Err("loop_off".into());
+            }
+            if call.name == "run_progress_propose" {
+                return self.propose(db, &call);
+            }
+            if run.feedback.next.is_some() && !self.loops.contains_key(&run.turn.thread) {
+                return Err("loop_off".into());
+            }
             if row["tool_whitelist"]
                 .as_array()
                 .is_some_and(|allowed| !allowed.contains(&json!(call.name)))
@@ -293,7 +341,7 @@ impl Host {
             }
             let (frames, rx) =
                 self.browser
-                    .dispatch(peer, &run.turn.thread, &call.name, call.args)?;
+                    .dispatch(peer, &run.turn.thread, &call.name, call.args.take())?;
             self.send_all(frames);
             Ok(rx)
         })();
@@ -371,13 +419,22 @@ impl Workspace {
             self.host.meetings.disconnect(peer);
             self.host.plugins.disconnect(peer);
         }
+        self.host.env.revoke(Some(peer));
         self.host.uploads.disconnect(peer);
+        self.host.digests.stop(Some(peer));
+        if let Some(db) = self.local.as_ref() {
+            self.host.stop_loops(db, Some(peer));
+        }
         if self.host.parsing.as_ref().is_some_and(|p| p.peer == peer) {
             self.host.cancel_upload();
         }
         if self.host.peers.is_empty() {
+            if self.host.remote.is_some() {
+                self.stop_extension_turns();
+            }
+            self.host.remote_epoch = self.host.remote_epoch.wrapping_add(1);
             self.host.remote = None;
-            self.drop_overlay();
+            self.host.tools = false;
         }
         let events = self.host.browser.disconnect(peer);
         self.host.send_all(events);
@@ -399,6 +456,8 @@ impl Workspace {
         }
     }
     pub fn close_host(&mut self, rotate: bool) -> Result<()> {
+        self.host.env.revoke(None);
+        self.stop_extension_turns();
         let clear = if !rotate && self.host.resume {
             self.set_host_resume(false)
         } else {
@@ -416,8 +475,11 @@ impl Workspace {
             self.host.close();
             return Err(format!("更换配对码失败，已停止监听。旧码可能仍有效。{e}"));
         }
+        self.host.remote_epoch = self.host.remote_epoch.wrapping_add(1);
         self.host.remote = None;
+        self.host.tools = false;
         self.drop_overlay();
+        self.host.digests.revoke();
         if rotate {
             self.host.status = "旧配对码和已连接的扩展均已撤销。请重新复制配对码。".into();
         } else {
@@ -452,22 +514,40 @@ impl Workspace {
                 self.host_disconnected(p);
                 self.refresh(cx);
             }
-            wire::Update::Frame(p, m) if self.host.active(p) && self.host.peers.contains(&p) => {
+            wire::Update::Frame(p, m, _credit)
+                if self.host.active(p) && self.host.peers.contains(&p) =>
+            {
+                if m.get("native_expected_context").is_some() {
+                    self.host
+                        .response(p, &m, json!({"type":"error","error":"reserved_field"}));
+                    return;
+                }
                 self.handle_host(p, m, w, cx)
             }
             _ => {}
         }
     }
     pub fn drain_host(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
-        while let Some((p, m)) = self.host.queued.get_mut(id).and_then(|q| q.pop_front()) {
+        if let Some((p, m)) = self.host.queued.get_mut(id).and_then(|q| q.pop_front()) {
             if self.host.active(p) {
                 self.handle_host(p, m, w, cx);
-                if self.host.live.values().any(|r| r.turn.thread == id) {
-                    return;
-                }
+            }
+            if self.host.live.values().any(|r| r.turn.thread == id) {
+                return;
+            }
+            if let Some(db) = &self.local {
+                let _ = self.host.stop_progress(db, id);
             }
         }
-        self.host.queued.remove(id);
+        if let Some(q) = self.host.queued.remove(id) {
+            for (peer, m) in q {
+                self.host.response(
+                    peer,
+                    &m,
+                    json!({"type":"chat.error","thread_id":id,"error":"queued_predecessor_failed"}),
+                );
+            }
+        }
     }
 }
 
@@ -479,13 +559,17 @@ impl Workspace {
         }
     }
     fn stop_extension_turns(&mut self) {
+        self.host.digests.stop(None);
         self.host.cancel_upload();
+        if let Some(db) = self.local.as_ref() {
+            self.host.stop_loops(db, None);
+        }
         self.host.queued.clear();
         let tickets = self
             .host
             .live
             .iter()
-            .filter(|(_, r)| r.peer.is_some())
+            .filter(|(_, r)| r.peer.is_some() || r.overlay)
             .map(|(&ticket, r)| (ticket, r.turn.row))
             .collect::<Vec<_>>();
         for (ticket, row) in tickets {
@@ -523,7 +607,16 @@ impl Workspace {
                     }))
                     .map_err(|_| "窗口已关闭")?;
                     let result = rx.recv_blocking().map_err(|_| "工具请求已停止")??;
-                    result.recv_blocking().map_err(|_| "工具已停止")?
+                    let value = result.recv_blocking().map_err(|_| "工具已停止")??;
+                    if name != "run_progress_propose" {
+                        tx.send_blocking(Event::ToolReceipt(
+                            ticket,
+                            name.to_owned(),
+                            value["success"] == true,
+                        ))
+                        .map_err(|_| "工作区已退出")?;
+                    }
+                    Ok(value)
                 },
                 |chunk| {
                     let _ = tx.send_blocking(Event::Chunk(ticket, chunk));
@@ -544,11 +637,14 @@ impl Workspace {
         })
     }
     pub fn reset_host_remote(&mut self) {
+        self.host.digests.revoke();
+        self.host.remote_epoch = self.host.remote_epoch.wrapping_add(1);
         self.host.remote = None;
-        self.host.cancel_upload();
+        self.stop_extension_turns();
     }
     pub fn toggle_host_remote(&mut self, cx: &mut Context<Self>) {
         if self.host_remote() {
+            self.host.remote_epoch = self.host.remote_epoch.wrapping_add(1);
             self.host.remote = None;
             self.stop_extension_turns();
             self.host.status = "已撤销扩展联网权限，扩展任务已停止。".into();

@@ -1,0 +1,176 @@
+//! The extension sees a receipt, never the agent's session ID or response.
+//! An idle, retained client is accessible only to its original peer and lease.
+use super::*;
+use crate::execution::{Conversation, Mode};
+
+pub(super) struct Previous {
+    pub session: Session,
+    completed: Instant,
+}
+impl State {
+    pub(super) fn retained(&self) -> Option<&Session> {
+        self.previous
+            .as_ref()
+            .map(|p| &p.session)
+            .filter(|s| s.link.is_some())
+    }
+}
+impl Session {
+    pub(super) fn scope(&self, s: &Workspace) -> bool {
+        self.link.as_ref().is_none_or(Conversation::active)
+            && s.host.plugins.workspaces.matches(
+                self.peer,
+                &self.thread,
+                self.row,
+                self.revision,
+                self.entry.agent_root(),
+            )
+    }
+}
+impl Workspace {
+    pub(super) fn next_agent_turn(&mut self, peer: u64, m: &Value) -> Result<Action> {
+        let p = &self.host.plugins;
+        if p.pending.is_some()
+            || p.running.is_some()
+            || self.studio.runtime.busy(Service::Tools)
+            || !self.studio.mac.tools.plugin_idle()
+        {
+            return Err(BUSY.into());
+        }
+        let old = p.previous.as_ref().ok_or(EXPIRED)?;
+        let session = &old.session;
+        let live = session.link.is_some();
+        let prompt = m["type"] == "acp.session.prompt";
+        let field = if prompt { "text" } else { "goal" };
+        if !session.owned(peer, m)
+            || (!prompt && live)
+            || old.completed.elapsed() >= Duration::from_secs(300)
+            || !session.valid(self)
+            || m.get("mode").is_some_and(|v| v != "review_readonly")
+            || m.as_object().ok_or(EXPIRED)?.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "type" | "id" | "operation_id" | "thread_id" | "session_id" | "mode"
+                ) && k != field
+            })
+        {
+            return Err(EXPIRED.into());
+        }
+        let db = self.local.as_ref().ok_or(EXPIRED)?;
+        if db.ticket_for(session.row).is_some() || self.host.parsing_for(&session.thread) {
+            return Err(BUSY.into());
+        }
+        let text = m[field]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(EXPIRED)?;
+        let mut prepared = session.entry.prepare(Mode::Agent, text, "")?;
+        if let Some(context) = &session.link {
+            context.attach(&mut prepared)?
+        } else {
+            prepared
+                .preview
+                .push_str("\n上一进程已结束。本轮新建智能体会话，不带入历史文本。");
+        }
+        let mut session = self.host.plugins.previous.take().ok_or(EXPIRED)?.session;
+        session.parent = (!live).then_some(session.id);
+        if !live {
+            session.id = Uuid::new_v4();
+        }
+        Ok(Action::Agent(session, Box::new(prepared)))
+    }
+    pub(super) fn completed_agent(&mut self, session: Session, cx: &mut Context<Self>) {
+        let live = session.link.is_some();
+        let mut event = session.frame("acp.session.event", if live { "running" } else { "closed" });
+        if live {
+            event["progress_tail"] =
+                json!("本轮已完成，可继续提问。每次都需桌面批准，结果仅在桌面显示。");
+        } else {
+            event["handback"] = json!("已完成，结果仅在桌面的「程序与工具」中显示。");
+        }
+        self.host.send(session.peer, event);
+        self.host.plugins.previous = Some(Previous {
+            session,
+            completed: Instant::now(),
+        });
+        cx.notify();
+    }
+    pub(super) fn expire_agent(&mut self, cx: &mut Context<Self>) {
+        let Some(last) = &self.host.plugins.previous else {
+            return;
+        };
+        if last.completed.elapsed() >= Duration::from_secs(300)
+            || last.session.link.is_some()
+                && (self.studio.quitting
+                    || self.studio.mac.migration.busy()
+                    || !last.session.valid(self))
+        {
+            self.end_agent(last.session.id, cx);
+        }
+    }
+    pub(crate) fn held_agent(&self) -> Option<(Uuid, String)> {
+        self.host
+            .plugins
+            .retained()
+            .map(|s| (s.id, s.entry.name.clone()))
+    }
+    pub(crate) fn end_agent(&mut self, ticket: Uuid, cx: &mut Context<Self>) {
+        if let Some(last) = self
+            .host
+            .plugins
+            .previous
+            .take_if(|p| p.session.id == ticket)
+            && last.session.link.is_some()
+        {
+            self.host.send(
+                last.session.peer,
+                last.session.frame("acp.session.event", "closed"),
+            );
+            cx.notify();
+        }
+    }
+    pub(crate) fn can_hold_agent(&self, id: Uuid) -> bool {
+        self.host.plugins.pending.as_ref().is_some_and(|p| {
+            p.ticket == id && matches!(&p.action,Action::Agent(session,_) if session.link.is_none())
+        })
+    }
+    pub(crate) fn hold_agent(
+        &mut self,
+        id: Uuid,
+        clicks: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !w.is_window_active() || self.page != Page::Resources || !self.studio.mac.tools.show {
+            return;
+        }
+        let Some(p) = self
+            .host
+            .plugins
+            .pending
+            .as_mut()
+            .filter(|p| p.allow(id, clicks))
+        else {
+            return;
+        };
+        let Action::Agent(session, prepared) = &mut p.action else {
+            return;
+        };
+        if session.link.is_some() {
+            return;
+        }
+        let context = Conversation::new(&session.entry).and_then(|link| {
+            link.attach(prepared)?;
+            Ok(link)
+        });
+        match context {
+            Ok(link) => session.link = Some(link),
+            Err(error) => {
+                self.notice = error;
+                cx.notify();
+                return;
+            }
+        }
+        self.answer_plugin(id, true, clicks, w, cx)
+    }
+}

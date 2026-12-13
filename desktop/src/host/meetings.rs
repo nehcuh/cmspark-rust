@@ -1,7 +1,11 @@
 //! A desktop grant covers one local model, one authenticated connection and
 //! one new capture. The extension remains responsible for its device prompt.
 //! No input device or prior desktop transcript is opened by this module.
+mod assistant;
 mod capture;
+mod speech;
+#[cfg(test)]
+mod tests;
 mod worker;
 use super::{Context, Store, Value, Workspace, json};
 use crate::store::jobs::Service;
@@ -41,12 +45,18 @@ fn error(code: &str, voice: bool) -> Value {
     json!({"type":if voice{"voice.stt.error"}else{"meeting.error"},"v":1,"code":code,"message":message})
 }
 fn model_state(model: Option<&str>) -> Value {
+    if model == Some(speech::ID) {
+        let mut state = model_state(None);
+        state["meetingOnDevice"] = json!(true);
+        return state;
+    }
     let id = model.unwrap_or("medium");
     json!({"type":"voice.model.state","v":1,"sttEngine":"local","localModelId":id,
         "models":{(id):{"status":if model.is_some(){"ready"}else{"absent"}}},"binary":{"status":"ready"}})
 }
 
 struct Meeting {
+    notes: assistant::Notes,
     id: String,
     title: String,
     started: String,
@@ -66,6 +76,7 @@ impl Meeting {
             info["transcript"] = json!(c.lines);
             info["original_transcript"] = json!(c.lines);
         }
+        self.notes.decorate(&mut info);
         info
     }
     fn begin(&mut self, m: &Value) -> Api<Value> {
@@ -176,6 +187,7 @@ impl Permit {
                 .transpose()?
                 .unwrap_or("Chrome 扩展会议");
             let session = Meeting {
+                notes: Default::default(),
                 id: Uuid::new_v4().to_string(),
                 title: title.into(),
                 started: chrono::Utc::now().to_rfc3339(),
@@ -197,19 +209,37 @@ impl Permit {
             {
                 return Ok(c.status(&meeting.id));
             }
-            return c.voice(
+            let result = c.voice(
                 &meeting.id,
                 m,
                 &self.model,
                 &self.worker.as_ref().ok_or(STALE)?.tx,
                 db,
             );
+            if let Err(code) = result
+                && code != STALE
+            {
+                // Reject a broken prefix and release its worker. A stale
+                // capture ID or epoch must never poison a legitimate owner.
+                c.fail(code);
+            }
+            return result;
         }
         if m.get("meeting_id").unwrap_or(&m["id"]) != &meeting.id {
             return Err(STALE);
         }
         match kind {
-            "meeting.start" => meeting.begin(m),
+            "meeting.recordings.list" => Ok(
+                json!({"type":"meeting.recordings.list_result","v":1,"meeting_id":meeting.id,"recordings":[]}),
+            ),
+            "meeting.start" => {
+                if meeting.source().is_some() {
+                    return Err("resource_conflict");
+                }
+                let mut ack = meeting.begin(m)?;
+                ack["meetingOnDevice"] = json!(self.model == speech::ID);
+                Ok(ack)
+            }
             "meeting.get" => {
                 Ok(json!({"type":"meeting.get_result","v":1,"meeting":meeting.snapshot()}))
             }
@@ -240,12 +270,15 @@ impl Permit {
 
 #[derive(Default)]
 pub(crate) struct Meetings {
+    assistant: assistant::Assistant,
     grant: Option<Permit>,
+    exiting: bool,
     retiring: Option<JoinHandle<()>>,
 }
 impl Meetings {
     pub(crate) fn busy(&self) -> bool {
-        self.grant.as_ref().is_some_and(|p| !p.done())
+        self.assistant.busy()
+            || self.grant.as_ref().is_some_and(|p| !p.done())
             || self.retiring.as_ref().is_some_and(|t| !t.is_finished())
     }
     pub(crate) fn granted(&self) -> bool {
@@ -263,6 +296,14 @@ impl Meetings {
                     c.lines.len()
                 );
             }
+            if p.model == speech::ID {
+                return if p.ready {
+                    "已授权一次 macOS 设备端识别，请在 60 秒内从 Chrome 启动。"
+                } else {
+                    "正在检查系统语音权限与设备端识别能力…"
+                }
+                .into();
+            }
             return if p.ready {
                 "已允许下一次转写，请在 60 秒内从 Chrome 启动".into()
             } else {
@@ -271,19 +312,22 @@ impl Meetings {
         }
         "允许当前唯一配对连接在 60 秒内发起一次转写。只在本机保存原稿并同步给该扩展，不保存音频。请先取得参会者同意。".into()
     }
-    fn arm(&mut self, peer: u64, path: &Path, db: &Store) -> Result<(), String> {
+    fn arm(&mut self, peer: u64, path: Option<&Path>, db: &Store) -> Result<(), String> {
         if self.busy() {
             return Err("请先结束当前扩展转写。".into());
         }
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.strip_prefix("ggml-"))
-            .and_then(|s| s.strip_suffix(".bin"))
-            .filter(|s| matches!(*s, "small" | "medium" | "large-v3-turbo"))
-            .ok_or("请先选择受支持的 Whisper 模型。")?;
-        let worker =
-            Worker::start(path.to_owned(), db.meeting_dir()?).map_err(|_| "无法启动转写线程。")?;
+        let name = if let Some(path) = path {
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix("ggml-"))
+                .and_then(|s| s.strip_suffix(".bin"))
+                .filter(|s| matches!(*s, "small" | "medium" | "large-v3-turbo"))
+                .ok_or("请先选择受支持的 Whisper 模型。")?
+        } else {
+            speech::ID
+        };
+        let worker = Worker::start(path.map(Path::to_owned), db.meeting_dir()?)
+            .map_err(|_| "无法启动转写线程。")?;
         self.grant = Some(Permit {
             peer,
             model: name.into(),
@@ -307,7 +351,8 @@ impl Meetings {
             self.reset();
         }
     }
-    pub(super) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
+        self.assistant.revoke();
         self.retire();
         self.grant = None;
     }
@@ -318,6 +363,9 @@ impl Meetings {
             .as_mut()
             .filter(|p| p.peer == peer && !p.expired());
         let model = permit.as_ref().and_then(|p| p.model_id());
+        if kind == "voice.system.state" {
+            return Ok(speech::status(model == Some(speech::ID)));
+        }
         if kind == "voice.model.get_state" {
             return Ok(model_state(model));
         }
@@ -354,8 +402,15 @@ impl Meetings {
 
 impl Workspace {
     pub(crate) fn approve_meeting(&mut self, cx: &mut Context<Self>) {
+        self.arm_meeting(false, cx)
+    }
+    pub(crate) fn approve_system_speech(&mut self, cx: &mut Context<Self>) {
+        self.arm_meeting(true, cx)
+    }
+    fn arm_meeting(&mut self, system: bool, cx: &mut Context<Self>) {
         let result = (|| -> Result<(), String> {
             if self.host.peers.len() != 1
+                || self.host.meetings.exiting
                 || self.studio.quitting
                 || self.studio.mac.migration.busy()
                 || self.studio.runtime.busy(Service::Meeting)
@@ -367,12 +422,17 @@ impl Workspace {
             if !self.host.active(peer) {
                 return Err("请先连接 Chrome。".into());
             }
-            let path = self
-                .studio
-                .mac
-                .model
-                .as_ref()
-                .ok_or("请先选择本机 Whisper 模型。")?;
+            let path = if system {
+                None
+            } else {
+                Some(
+                    self.studio
+                        .mac
+                        .model
+                        .as_deref()
+                        .ok_or("请先选择本机 Whisper 模型。")?,
+                )
+            };
             self.host.meetings.arm(
                 peer,
                 path,
@@ -398,7 +458,74 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The panel owns its audio graph. Request a normal flush before the
+    /// general quit gate stops accepting chunks. Don't block the UI thread on
+    /// model shutdown and don't treat an interrupted prefix as complete.
+    pub(crate) fn drain_meeting_on_exit(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.host.meetings.busy() {
+            return false;
+        }
+        if self.host.meetings.exiting {
+            return true;
+        }
+        self.host.meetings.exiting = true;
+        self.host.meetings.assistant.revoke();
+        if let Some(p) = self.host.meetings.grant.as_mut()
+            && let Some(meeting) = &mut p.meeting
+            && let Some(c) = &mut meeting.capture
+        {
+            let peer = p.peer;
+            c.request_stop();
+            let msg = c.status(&meeting.id);
+            let done = c.done();
+            self.host.send(peer, msg);
+            if done {
+                self.host.meetings.retire();
+            }
+        } else {
+            self.revoke_meeting(cx);
+        }
+        self.notice = "正在停止扩展采集并保存已收到的转写…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                if this
+                    .update(cx, |s, cx| {
+                        if s.host.meetings.busy() {
+                            return false;
+                        }
+                        s.host.meetings.exiting = false;
+                        if s.try_close(cx) {
+                            cx.quit();
+                        }
+                        true
+                    })
+                    .unwrap_or(true)
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        true
+    }
+
     pub(super) fn poll_meetings(&mut self, cx: &mut Context<Self>) {
+        self.poll_meeting_assistant(cx);
+        if self
+            .host
+            .meetings
+            .retiring
+            .as_ref()
+            .is_some_and(|t| t.is_finished())
+            && let Some(handle) = self.host.meetings.retiring.take()
+        {
+            let _ = handle.join();
+            cx.notify();
+        }
         let Some(p) = self.host.meetings.grant.as_ref() else {
             return;
         };
@@ -431,6 +558,10 @@ impl Workspace {
             }
             Err(TryRecvError::Disconnected) => Event::Error("infer_failed"),
         };
+        let startup_error = match &event {
+            Event::Error(v) => Some(*v),
+            _ => None,
+        };
         let reply = match event {
             Event::Ready => {
                 p.ready = true;
@@ -451,7 +582,16 @@ impl Workspace {
             }
         };
         let Some(reply) = reply else {
-            self.notice = "转写线程不可用，请重新选择或校验模型。".into();
+            self.notice = match startup_error {
+                Some(speech::DENIED) => {
+                    "未取得系统语音权限。可在系统设置的隐私与安全性中授权，或手动改用本机 Whisper。"
+                }
+                Some(speech::UNAVAILABLE) => {
+                    "当前系统语言不支持设备端识别或暂时不可用。请手动改用本机 Whisper。"
+                }
+                _ => "转写线程不可用，请重新选择或校验模型。",
+            }
+            .into();
             self.revoke_meeting(cx);
             return;
         };
@@ -467,16 +607,33 @@ impl Workspace {
         peer: u64,
         m: &Value,
         cx: &mut Context<Self>,
-    ) -> Value {
+    ) -> Option<Value> {
         if self.host.meetings.granted()
             && (self.host.peers.len() != 1 || self.studio.runtime.busy(Service::Meeting))
         {
             self.revoke_meeting(cx);
         }
+        if assistant::handles(m) {
+            return self.meeting_assist_request(peer, m, cx);
+        }
         let Some(db) = self.local.as_ref() else {
-            return error(DENIED, false);
+            return Some(error(DENIED, false));
         };
+        let was_active = self
+            .host
+            .meetings
+            .grant
+            .as_ref()
+            .is_some_and(|p| p.peer == peer && !p.done());
         let response = self.host.meetings.request(peer, m, db);
+        if was_active
+            && response.is_err()
+            && let Some(p) = self.host.meetings.grant.as_mut()
+            && p.done()
+            && let Some(msg) = p.status(None)
+        {
+            self.host.send(peer, msg);
+        }
         if !matches!(
             m["type"].as_str(),
             Some("voice.stt.chunk" | "voice.stt.partial_request" | "meeting.get")
@@ -486,13 +643,13 @@ impl Workspace {
             }
             cx.notify();
         }
-        response.unwrap_or_else(|code| {
+        Some(response.unwrap_or_else(|code| {
             error(
                 code,
                 m["type"]
                     .as_str()
                     .is_some_and(|s| s.starts_with("voice.stt.")),
             )
-        })
+        }))
     }
 }

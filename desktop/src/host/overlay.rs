@@ -10,7 +10,17 @@ use component::{
 };
 use uuid::Uuid;
 
+use gpui_kit::{PromptButton, PromptLevel};
+struct Consent {
+    endpoint: inference::Endpoint,
+    fingerprint: String,
+    draft: String,
+    last: Option<String>,
+    epoch: u64,
+    started: std::time::Instant,
+}
 struct Overlay {
+    waiting: bool,
     workspace: WeakEntity<Workspace>,
     token: Uuid,
     thread: String,
@@ -60,7 +70,7 @@ impl Workspace {
                             secondary: false
                         }
                     ) {
-                        overlay.submit(false, w, cx);
+                        overlay.submit(overlay.running(cx), None, w, cx);
                     }
                 })];
                 if let Some(owner) = weak.upgrade() {
@@ -81,6 +91,7 @@ impl Workspace {
                 input.update(cx, |i, cx| i.focus(w, cx));
                 Overlay {
                     workspace: weak,
+                    waiting: false,
                     token,
                     thread,
                     input,
@@ -147,15 +158,31 @@ impl Overlay {
                 && app.host.browser.in_overlay(&self.thread)
         })
     }
-    fn submit(&mut self, stop: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.owns(cx) {
+    fn running(&self, cx: &App) -> bool {
+        self.workspace.upgrade().is_some_and(|owner| {
+            owner.read(cx).local.as_ref().is_some_and(|db| {
+                db.host_id(&self.thread, false)
+                    .ok()
+                    .and_then(|id| db.ticket_for(id))
+                    .is_some()
+            })
+        })
+    }
+    fn submit(
+        &mut self,
+        stop: bool,
+        approved: Option<Consent>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.waiting || !self.owns(cx) {
             return;
         }
         let body = self.input.read(cx).value();
         let Some(owner) = self.workspace.upgrade() else {
             return;
         };
-        let result = owner.update(cx, |app, cx| -> Result<()> {
+        let result = owner.update(cx, |app, cx| -> Result<Option<Consent>> {
             let db = app.local.as_ref().ok_or("对话不可用")?;
             let id = db.host_id(&self.thread, false)?;
             if stop {
@@ -163,26 +190,89 @@ impl Overlay {
                     app.abort_host(ticket, id, None)?;
                     cx.notify();
                 }
-                return Ok(());
+                return Ok(None);
             }
             if body.trim().is_empty() {
                 return Err("请输入消息".into());
             }
-            let endpoint = app.active_endpoint()?;
-            if app.chosen.is_empty() || endpoint.provider() != inference::Provider::Local {
-                return Err("请先在桌面启用本机模型".into());
+            if app.host.parsing_for(&self.thread) {
+                return Err("请等待附件传输完成。".into());
+            }
+            let scope = app.host_scope(id, &json!({"thread_id":self.thread}))?;
+            if db.ticket_for(id).is_some() {
+                return Err("本轮仍在生成，请先停止。".into());
+            }
+            if let Some(a) = approved {
+                if a.started.elapsed() > Duration::from_secs(60)
+                    || a.epoch != app.host.remote_epoch
+                    || a.draft != body.as_str()
+                    || a.last != db.last_message_id(id)?
+                    || a.fingerprint != scope.fingerprint
+                    || !a.endpoint.same_connection(&scope.endpoint)
+                {
+                    return Err("模型、授权或内容已变化，请重新核对。".into());
+                }
+            } else if scope.endpoint.provider() != inference::Provider::Local {
+                return Ok(Some(Consent {
+                    endpoint: scope.endpoint,
+                    fingerprint: scope.fingerprint,
+                    draft: body.to_string(),
+                    last: db.last_message_id(id)?,
+                    epoch: app.host.remote_epoch,
+                    started: std::time::Instant::now(),
+                }));
             }
             let db = app.local.as_mut().ok_or("对话不可用")?;
-            let req = db.host_begin(id, &body, None, None)?;
+            let mut req = db.host_begin(id, &body, None, None)?;
+            if let Some(ctx) = scope.context
+                && let Some(last) = req.messages.last_mut()
+            {
+                last["content"] = json!(format!(
+                    "{}\n\n本轮用户请求\n{}",
+                    ctx["content"].as_str().unwrap_or_default(),
+                    body
+                ));
+            }
             app.host.track(db, req.ticket, None, false);
-            app.run_text(req, endpoint);
+            if let Some(live) = app.host.live.get_mut(&req.ticket) {
+                live.overlay = true;
+            }
+            app.run_text_as(req, scope.endpoint, scope.model, vec![]);
             app.refresh(cx);
             cx.notify();
-            Ok(())
+            Ok(None)
         });
         match result {
             Err(e) => self.error = e,
-            Ok(()) => {
+            Ok(Some(grant)) => {
+                self.waiting = true;
+                let answer = w.prompt(
+                    PromptLevel::Warning,
+                    "发送给远程模型？",
+                    Some(&format!(
+                        "本条消息、对话历史和所选资料将发送至 {} · {}。",
+                        grant.endpoint.base(),
+                        owner.read(cx).chosen
+                    )),
+                    &[
+                        PromptButton::cancel("保留草稿"),
+                        PromptButton::new("允许本次发送"),
+                    ],
+                    cx,
+                );
+                cx.spawn_in(w, async move |this, cx| {
+                    let ok = answer.await == Ok(1);
+                    let _ = this.update_in(cx, |s, w, cx| {
+                        s.waiting = false;
+                        if ok {
+                            s.submit(false, Some(grant), w, cx);
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Ok(None) => {
                 self.error.clear();
                 if !stop {
                     self.input.update(cx, |i, cx| i.set_value("", w, cx));
@@ -197,6 +287,7 @@ impl Render for Overlay {
         let mut title = "快速对话".to_owned();
         let mut body = String::new();
         let mut running = false;
+        let mut destination = "模型未就绪".to_owned();
         if self.owns(cx)
             && let Some(owner) = self.workspace.upgrade()
             && let Some(db) = &owner.read(cx).local
@@ -209,6 +300,16 @@ impl Render for Overlay {
                 title = alias.into();
             }
             running = db.ticket_for(id).is_some();
+            destination = match owner
+                .read(cx)
+                .host_scope(id, &json!({"thread_id":self.thread}))
+            {
+                Ok(scope) if scope.endpoint.provider() == inference::Provider::Local => {
+                    format!("本机 · {}", scope.model)
+                }
+                Ok(scope) => format!("远程 · {} · {}", scope.model, scope.endpoint.base()),
+                Err(e) => e,
+            };
             if let Some(list) = history["messages"].as_array() {
                 for entry in list.iter().rev().take(12).rev() {
                     let name = if entry["role"] == "user" {
@@ -264,7 +365,7 @@ impl Render for Overlay {
                             .text_size(px(12.))
                             .text_color(theme.muted_foreground)
                             .child(if self.error.is_empty() {
-                                "本机模型 · 仅文字".into()
+                                destination
                             } else {
                                 self.error.clone()
                             }),
@@ -272,9 +373,11 @@ impl Render for Overlay {
                     .child(
                         Button::new("overlay-send")
                             .primary()
-                            .disabled(!self.owns(cx))
+                            .disabled(self.waiting || !self.owns(cx))
                             .label(if running { "停止" } else { "发送" })
-                            .on_click(cx.listener(move |s, _, w, cx| s.submit(running, w, cx))),
+                            .on_click(
+                                cx.listener(move |s, _, w, cx| s.submit(running, None, w, cx)),
+                            ),
                     ),
             )
     }

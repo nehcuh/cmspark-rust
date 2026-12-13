@@ -22,6 +22,21 @@ pub(crate) fn available(db: &Store, entry: &Profile) -> bool {
     !entry.disabled && (!entry.shared || !entry.mode().mcp() || enabled(db).unwrap_or(false))
 }
 
+pub(crate) fn shared_workspace(db: &Store, path: &std::path::Path) -> Result<bool> {
+    if !path.is_absolute()
+        || path.to_str().is_none_or(|p| {
+            p.len() > 8192 || unsafe_text(p) || policy::sensitive(&p.to_lowercase())
+        })
+    {
+        return Ok(false);
+    }
+    Ok(list(db)?.iter().any(|p| {
+        p.shared
+            && !p.disabled
+            && matches!(&p.target,Target::Program{agent:true,root,..} if root==path)
+    }))
+}
+
 pub(crate) enum Reply {
     Ready(Value),
     Review(Box<Change>),

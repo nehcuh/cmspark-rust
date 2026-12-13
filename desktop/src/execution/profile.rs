@@ -116,6 +116,14 @@ fn env_name(name: &str) -> bool {
 }
 
 impl Profile {
+    pub(crate) fn agent_root(&self) -> Option<&str> {
+        match &self.target {
+            Target::Program {
+                agent: true, root, ..
+            } if self.shared && !self.disabled => root.to_str(),
+            _ => None,
+        }
+    }
     pub(crate) fn check_review(&self, binding: Option<&str>) -> Result<()> {
         if let Auth::Environment { identity, .. } = &self.auth
             && binding != Some(identity)
@@ -227,6 +235,7 @@ impl Profile {
         prepared
             .preview
             .push_str(&format!("\n连接  {} · {label}", self.name));
+        prepared.provider = Some(self.account()?);
         if self.authenticated() {
             prepared.credential = Some(Credential {
                 account: self.account()?,

@@ -31,6 +31,9 @@ export const dispatch = action => { state = agentReducer(state, action) }
 const listeners = new Set()
 export const emit = message => { for (const fn of [...listeners]) fn(message) }
 const cleanups = []
+export function disposePanel() {
+  for (const dispose of cleanups.splice(0)) dispose()
+}
 const react = createRequire(join(extension, "package.json"))("react")
 react.useContext = () => ({ state, dispatch })
 react.useRef = current => ({ current })
@@ -84,7 +87,7 @@ export function connect(name) {
   return {
     exchange: send,
     close: async () => {
-      for (const dispose of cleanups) dispose()
+      disposePanel()
       await tail
       child.stdin.end()
       const [code] = await exited

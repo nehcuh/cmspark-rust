@@ -37,7 +37,7 @@ pub(super) struct Worker {
     handle: Option<JoinHandle<()>>,
 }
 impl Worker {
-    pub fn start(path: PathBuf, dir: PathBuf) -> Result<Self, &'static str> {
+    pub fn start(path: Option<PathBuf>, dir: PathBuf) -> Result<Self, &'static str> {
         let (tx, input) = mpsc::sync_channel(CAPACITY.div_ceil(SEGMENT));
         let (out, rx) = mpsc::sync_channel(CAPACITY.div_ceil(SEGMENT) + 2);
         let stop = Arc::new(AtomicBool::new(false));
@@ -69,14 +69,24 @@ impl Drop for Worker {
 }
 
 fn run(
-    path: PathBuf,
+    path: Option<PathBuf>,
     dir: PathBuf,
     input: Receiver<Segment>,
     out: &SyncSender<Event>,
     stop: &AtomicBool,
 ) -> Result<(), &'static str> {
-    let (live, _) = Live::new(path);
-    let mut engine = live.open(stop).map_err(|_| "model_missing")?;
+    let mut whisper = if let Some(path) = path {
+        let (live, _) = Live::new(path);
+        let engine = live.open(stop).map_err(|_| "model_missing")?;
+        Some((live, engine))
+    } else {
+        None
+    };
+    let speech = if whisper.is_none() {
+        Some(super::speech::Speech::open(stop)?)
+    } else {
+        None
+    };
     let mut writer = None;
     out.try_send(Event::Ready).map_err(|_| "aborted")?;
     while let Ok(Segment { start, samples }) = input.recv() {
@@ -85,8 +95,13 @@ fn run(
         }
         let end = start + samples.len();
         let stamped = if samples.chunks(320).any(Live::audible) {
-            live.recognize(&mut engine, start, &samples, stop)
-                .map_err(|_| "infer_failed")?
+            if let Some((live, engine)) = &mut whisper {
+                live.recognize(engine, start, &samples, stop)
+                    .map_err(|_| "infer_failed")?
+            } else {
+                let speech = speech.as_ref().ok_or("infer_failed")?;
+                objc2::rc::autoreleasepool(|_| speech.recognize(start, &samples, stop))?
+            }
         } else {
             String::new()
         };

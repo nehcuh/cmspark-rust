@@ -1,4 +1,5 @@
-//! One user-initiated exchange. Never advertise filesystem, sampler, or terminal access.
+//! Each request is a separate user approval, even on a retained stdio link.
+//! Never advertise filesystem, sampler, or terminal access.
 //! A server cannot turn its response into permission to start another action.
 use crate::Result;
 use serde_json::{Value, json};
@@ -33,11 +34,22 @@ pub(crate) fn valid_credential(token: &str) -> bool {
 }
 struct Client<'a, T> {
     link: &'a mut T,
-    serial: u64,
+    context: &'a mut Context,
     remaining: usize,
     text: String,
 }
-fn control_reply(op: &str, token: &Value) -> Result<Value> {
+// Only this state crosses an approved turn boundary. Do not retain returned
+// content, server instructions or tool declarations in the client.
+#[derive(Default)]
+pub(crate) struct Context {
+    serial: u64,
+    established: Option<Established>,
+}
+enum Established {
+    Mcp([bool; 3]),
+    Acp { cwd: String, id: String },
+}
+pub(crate) fn control_reply(op: &str, token: &Value) -> Result<Value> {
     if !token.is_string() && !token.is_number() {
         return Err(BAD.into());
     }
@@ -55,8 +67,8 @@ fn control_reply(op: &str, token: &Value) -> Result<Value> {
 }
 impl<T: Transport> Client<'_, T> {
     fn request(&mut self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
-        self.serial += 1;
-        let id = self.serial;
+        self.context.serial += 1;
+        let id = self.context.serial;
         self.link
             .send(&json!({"jsonrpc":"2.0","method":method,"id":id,"params":params}))?;
         while self.remaining > 0 {
@@ -105,19 +117,32 @@ impl<T: Transport> Client<'_, T> {
         Err(LIMIT.into())
     }
     fn acp(&mut self, cwd: String, prompt: String) -> Result<String> {
-        let info=self.request("initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"CMspark","version":version()}}),None)?;
-        if info["protocolVersion"] != 1 {
-            return Err("智能体未协商 ACP v1".into());
-        }
-        let created = self.request("session/new", json!({"cwd":cwd,"mcpServers":[]}), None)?;
-        let id = created["sessionId"]
-            .as_str()
-            .filter(|v| !v.is_empty() && v.len() <= 1024)
-            .ok_or(BAD)?;
+        let id = match &self.context.established {
+            Some(Established::Acp { cwd: path, id }) if &cwd == path => id.clone(),
+            Some(_) => return Err(BAD.into()),
+            None => {
+                let info=self.request("initialize",json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"CMspark","version":version()}}),None)?;
+                if info["protocolVersion"] != 1 {
+                    return Err("智能体未协商 ACP v1".into());
+                }
+                let created =
+                    self.request("session/new", json!({"cwd":cwd,"mcpServers":[]}), None)?;
+                let id = created["sessionId"]
+                    .as_str()
+                    .filter(|v| !v.is_empty() && v.len() <= 1024)
+                    .ok_or(BAD)?
+                    .to_owned();
+                self.context.established = Some(Established::Acp {
+                    cwd,
+                    id: id.clone(),
+                });
+                id
+            }
+        };
         let result = self.request(
             "session/prompt",
             json!({"sessionId":id,"prompt":[{"type":"text","text":prompt}]}),
-            Some(id),
+            Some(&id),
         )?;
         if result["stopReason"] != "end_turn" || self.text.trim().is_empty() {
             return Err("智能体未正常返回完整的文本答复。".into());
@@ -129,14 +154,19 @@ fn version() -> &'static str {
     option_env!("CMSPARK_NATIVE_VERSION").unwrap_or("dev")
 }
 pub fn run(op: Operation, link: &mut impl Transport) -> Result<String> {
-    let mut client = Client {
-        link,
-        serial: 0,
-        remaining: 8192,
-        text: String::new(),
-    };
-    match op {
-        Operation::AcpPrompt { cwd, prompt } => client.acp(cwd, prompt),
-        _ => client.mcp(op),
+    Context::default().run(op, link)
+}
+impl Context {
+    pub(crate) fn run(&mut self, op: Operation, link: &mut impl Transport) -> Result<String> {
+        let mut client = Client {
+            link,
+            context: self,
+            remaining: 8192,
+            text: String::new(),
+        };
+        match op {
+            Operation::AcpPrompt { cwd, prompt } => client.acp(cwd, prompt),
+            _ => client.mcp(op),
+        }
     }
 }

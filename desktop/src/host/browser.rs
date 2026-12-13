@@ -240,8 +240,20 @@ impl Browser {
         let Some(client) = self.peers.get(&peer) else {
             return vec![];
         };
-        let mut events = self.calls.tick();
         let kind = msg["type"].as_str().unwrap_or("");
+        // The route signals worker cancellation before acknowledging an
+        // explicit stop. A fast worker may already have dropped its receiver.
+        // Consume only this refusal before reaping closed receivers, never an
+        // approval. Calls::handle still checks the peer and confirmation id.
+        if client.surface == Surface::Panel
+            && kind == "security.confirmation.response"
+            && msg["stop_thread"] == true
+        {
+            let mut events = self.calls.handle(peer, kind, msg);
+            events.extend(self.calls.tick());
+            return events;
+        }
+        let mut events = self.calls.tick();
         if kind.starts_with("composer.lease.") {
             let mut reply = self
                 .composer(peer, kind, msg, &mut events)

@@ -1,0 +1,239 @@
+use super::*;
+use crate::store::jobs::extension::Writer;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use std::sync::mpsc::sync_channel;
+
+fn armed() -> Meetings {
+    Meetings {
+        grant: Some(Permit {
+            peer: 1,
+            model: "medium".into(),
+            ready: true,
+            deadline: Instant::now() + Duration::from_secs(60),
+            worker: None,
+            meeting: None,
+        }),
+        ..Default::default()
+    }
+}
+#[test]
+fn one_grant_one_peer_one_capture_and_never_existing_data() {
+    let db = Store::memory();
+    let mut state = Meetings::default();
+    let create = json!({"type":"meeting.create","v":1,"title":"synthetic"});
+    assert_eq!(state.request(1, &create, &db), Err(DENIED));
+    state = armed();
+    let opened = state.request(1, &create, &db).unwrap();
+    let id = &opened["meeting"]["id"];
+    let read = json!({"type":"meeting.get","v":1,"meeting_id":id});
+    assert!(state.request(1, &create, &db).is_err());
+    assert_eq!(state.request(2, &read, &db), Err(DENIED));
+    assert_eq!(
+        state
+            .request(2, &json!({"type":"meeting.list","v":1}), &db)
+            .unwrap()["meetings"],
+        json!([])
+    );
+    state.disconnect(2);
+    assert!(state.request(1, &read, &db).is_ok());
+    let start = json!({"type":"meeting.start","v":1,"id":"begin","meeting_id":id,"queue_contract":1,"expected_capture_epoch":0,
+        "capture_id":Uuid::new_v4().to_string(),"privacy_ack_v1":true,"privacy_ack_v2":true,"live_asr":"local","audio_retained":false});
+    for (key, value) in [
+        ("privacy_ack_v1", json!(false)),
+        ("privacy_ack_v2", json!(false)),
+        ("expected_capture_epoch", json!(1)),
+        ("meeting_id", json!("previous")),
+        ("save_recording", json!(true)),
+        ("audio_retained", json!(true)),
+        ("live_asr", json!("a".repeat(64))),
+        ("capture_id", json!("fake")),
+        ("unrecognized", json!(true)),
+        ("queue_contract", json!(0)),
+    ] {
+        let mut bad = start.clone();
+        bad[key] = value;
+        assert!(state.request(1, &bad, &db).is_err(), "{key}");
+    }
+    assert_eq!(state.request(2, &start, &db), Err(DENIED));
+    assert_eq!(
+        state.request(1, &start, &db).unwrap()["type"],
+        "meeting.started"
+    );
+    assert!(state.request(1, &start, &db).is_err());
+    assert!(
+        state
+            .request(1, &json!({"type":"meeting.end","v":1,"meeting_id":id}), &db)
+            .is_err()
+    );
+    state.disconnect(1);
+    assert_eq!(state.request(1, &read, &db), Err(DENIED));
+    let mut replacement = armed();
+    replacement.grant.as_mut().unwrap().deadline = Instant::now();
+    assert_eq!(replacement.request(1, &create, &db), Err(DENIED));
+}
+
+fn voice(kind: &str) -> Value {
+    let mut data = json!({"type":format!("voice.stt.{kind}"),"sessionId":"fixture","capture_epoch":1,"queue_contract":1,"v":1});
+    if kind == "start" {
+        data["format"] = json!("pcm_s16le");
+        data["sampleRate"] = json!(16000);
+        data["channels"] = json!(1);
+        data["privacy_ack_v2"] = json!(true);
+        data["modelId"] = json!("medium");
+    }
+    data
+}
+
+fn chunk(n: usize, size: usize) -> Value {
+    let mut frame = voice("chunk");
+    frame["credit_id"] = json!(n);
+    frame["sample_offset"] = json!((n - 1) * 640);
+    frame["frame_count"] = json!(size);
+    frame["data"] = json!(STANDARD.encode(vec![0; size * 2]));
+    frame
+}
+fn end(size: usize) -> Value {
+    let mut frame = voice("end");
+    frame["stop_reason"] = json!("user_stop");
+    frame["last_credit_id"] = json!(size.div_ceil(640));
+    frame["final_sample_end"] = json!(size);
+    frame
+}
+#[test]
+fn strict_credit_offsets_retry_and_end_require_exact_contiguous_bytes() {
+    let db = Store::memory();
+    let (tx, rx) = sync_channel(8);
+    let mut c = Capture::new("fixture".into(), None);
+    let call = |c: &mut Capture, m: &Value| c.voice("meeting", m, "medium", &tx, &db);
+    for (key, value) in [
+        ("sessionId", json!("stale")),
+        ("modelId", json!("small")),
+        ("engine", json!("system")),
+        ("privacy_ack_v2", json!(false)),
+        ("channels", json!(2)),
+        ("sampleRate", json!(44100)),
+    ] {
+        let mut bad = voice("start");
+        bad[key] = value;
+        assert!(call(&mut c, &bad).is_err());
+    }
+    let ack = call(&mut c, &voice("start")).unwrap();
+    assert_eq!(ack["credits"].as_array().unwrap().len(), 8);
+    for bad in [chunk(2, 640), chunk(1, 641), chunk(1, 0)] {
+        assert!(call(&mut c, &bad).is_err());
+    }
+    let first = chunk(1, 640);
+    let mut bad = first.clone();
+    bad["data"] = json!("?".repeat(1708));
+    assert!(call(&mut c, &bad).is_err());
+    assert_eq!(c.received, 0);
+    let saved = call(&mut c, &first).unwrap();
+    assert_eq!(saved["accepted_through"], 640);
+    assert_eq!(saved["committed_end"], 0);
+    assert_eq!(call(&mut c, &first).unwrap(), saved);
+    bad["data"] = json!(STANDARD.encode(vec![1; 1280]));
+    assert!(call(&mut c, &bad).is_err());
+    c.request_stop();
+    assert_eq!(c.status("meeting")["input_open"], false);
+    assert_eq!(call(&mut c, &chunk(2, 97)).unwrap()["credits"], json!([]));
+    assert!(call(&mut c, &chunk(3, 1)).is_err());
+    assert!(call(&mut c, &end(640)).is_err());
+    let draining = call(&mut c, &end(737)).unwrap();
+    assert_eq!(draining["phase"], "draining");
+    assert_eq!(draining["committed_end"], 0);
+    assert_eq!(rx.try_recv().unwrap().samples.len(), 737);
+    c.accept(
+        &db,
+        worker::Commit {
+            start: 0,
+            end: 737,
+            text: String::new(),
+            archive: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(c.status("meeting")["completion"]["outcome"], "complete");
+}
+
+#[test]
+fn credit_limit_and_cancellation_block_late_delivery() {
+    let db = Store::memory();
+    let (tx, _rx) = sync_channel(8);
+    let mut c = Capture::new("fixture".into(), None);
+    c.voice("m", &voice("start"), "medium", &tx, &db).unwrap();
+    let mut data = chunk(1, 640);
+    for n in 0..CAPACITY / 640 {
+        data["credit_id"] = json!(n + 1);
+        data["sample_offset"] = json!(n * 640);
+        c.voice("m", &data, "medium", &tx, &db).unwrap();
+    }
+    assert_eq!(c.status("m")["credits"], json!([]));
+    assert!(
+        c.voice("m", &chunk(CAPACITY / 640 + 1, 640), "medium", &tx, &db)
+            .is_err()
+    );
+    assert_eq!(
+        c.voice("m", &voice("abort"), "medium", &tx, &db).unwrap()["completion"]["outcome"],
+        "cancelled"
+    );
+    assert!(
+        c.accept(
+            &db,
+            worker::Commit {
+                start: 0,
+                end: SEGMENT,
+                text: "late".into(),
+                archive: None
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(c.status("m")["committed_end"], 0);
+}
+
+#[test]
+fn saved_prefix_survives_disconnect_and_cannot_follow_a_replaced_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Store::open(tmp.path()).unwrap();
+    let dir = db.meeting_dir().unwrap();
+    let mut file = Writer::new(&dir).unwrap();
+    let text = "[00:00:00.000–00:00:01.000] synthetic\n";
+    let archive = file.append(text).unwrap();
+    let mut c = Capture::new("fixture".into(), None);
+    c.received = SEGMENT;
+    c.accept(
+        &db,
+        worker::Commit {
+            start: 0,
+            end: SEGMENT,
+            text: "synthetic".into(),
+            archive: Some(archive),
+        },
+    )
+    .unwrap();
+    assert_eq!(c.status("m")["saved_text_segments"], 1);
+    let job = db.jobs(true, 5).unwrap().remove(0);
+    assert!(job.saved() && job.archive_only());
+    let path = job.existing(&dir).unwrap();
+    let old = dir.join("old");
+    std::fs::rename(&path, &old).unwrap();
+    std::fs::write(&path, "replacement").unwrap();
+    assert!(file.append("refused").is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::rename(&old, &path).unwrap();
+    let link = dir.join("link");
+    std::fs::hard_link(&path, &link).unwrap();
+    assert!(file.append("refused").is_err());
+    std::fs::remove_file(link).unwrap();
+    drop(file);
+    drop(c);
+    drop(db);
+    let db = Store::open(tmp.path()).unwrap();
+    let recovered = db.jobs(true, 5).unwrap().remove(0);
+    assert!(recovered.archive_only());
+    assert_eq!(
+        std::fs::read_to_string(recovered.existing(&dir).unwrap()).unwrap(),
+        text
+    );
+}

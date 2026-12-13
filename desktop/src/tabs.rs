@@ -124,6 +124,8 @@ impl State {
             return Err(INVALID);
         }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| FAILED)?;
+        #[cfg(target_os = "macos")]
+        crate::host::listener::isolate(&listener).map_err(|_| FAILED)?;
         let port = listener.local_addr().map_err(|_| FAILED)?.port();
         let key = Zeroizing::new(Uuid::new_v4().simple().to_string());
         let code = Zeroizing::new(format!("CM1-{port}-{}", key.as_str()));

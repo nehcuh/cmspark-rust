@@ -69,6 +69,20 @@ pub(crate) struct Image {
 }
 
 impl Uploads {
+    pub(super) fn cancel_stage(&mut self) -> Option<(u64, String)> {
+        self.stage.take().map(|s| (s.peer, s.thread))
+    }
+    pub(super) fn has_stage(&self) -> bool {
+        self.stage.is_some()
+    }
+    pub(super) fn staging_for(&self, id: &str) -> bool {
+        self.stage.as_ref().is_some_and(|s| s.thread == id)
+    }
+    pub(super) fn abort_stage(&mut self, peer: u64, id: &str) -> bool {
+        self.stage
+            .take_if(|s| s.peer == peer && s.thread == id)
+            .is_some()
+    }
     pub(crate) fn expire(&mut self) {
         self.stage.take_if(|s| s.began.elapsed() >= TTL);
     }

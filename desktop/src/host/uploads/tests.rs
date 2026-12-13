@@ -70,6 +70,27 @@ fn multipart_is_single_use_bound_to_peer_thread_and_metadata() {
 }
 
 #[test]
+fn staged_ownership_and_model_revocation_cannot_unlock_an_unrelated_worker() {
+    let mut u = Uploads::default();
+    u.prepare(14, &mut part(0, "[")).unwrap();
+    assert!(u.staging_for("first") && !u.staging_for("other"));
+    assert!(!u.abort_stage(15, "first") && !u.abort_stage(14, "other"));
+    assert!(u.abort_stage(14, "first"));
+    assert!(!u.staging_for("first") && u.prepare(14, &mut part(1, "]")).is_err());
+    u.prepare(14, &mut part(0, "[")).unwrap();
+    assert_eq!(u.cancel_stage(), Some((14, "first".to_owned())));
+    assert!(u.cancel_stage().is_none());
+    assert!(u.prepare(14, &mut finish()).is_err());
+    let mut message = json!({"type":"file.upload","thread_id":"first","files":[file("one.csv","text/csv",b"a,b")]});
+    let work = u.prepare(14, &mut message).unwrap().unwrap();
+    assert!(u.cancel_stage().is_none());
+    u.disconnect(14);
+    assert!(u.prepare(15, &mut part(0, "[")).is_err());
+    assert_eq!(work.parse(&AtomicBool::new(true)).err().unwrap(), CANCELLED);
+    assert!(u.prepare(15, &mut part(0, "[")).is_ok());
+}
+
+#[test]
 fn incomplete_ambiguous_expired_cancelled_and_disconnected_batches_are_discarded() {
     let mut u = Uploads::default();
     assert!(u.prepare(1, &mut part(1, "[]")).is_err());

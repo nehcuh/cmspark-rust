@@ -188,17 +188,26 @@ fn live_sdks() {
             "FIXTURE_TOKEN",
         )
         .unwrap();
-        let mut prepared = p.prepare(mode, "lookup", "{}").unwrap();
-        assert!(!prepared.can_confirm(prepared.ticket, 1));
-        prepared.created -= std::time::Duration::from_secs(1);
-        assert!(prepared.can_confirm(prepared.ticket, 1));
-        let text = prepared
-            .execute_with(&AtomicBool::new(false), |slot| {
-                assert_eq!(slot, p.account().unwrap());
-                Ok(Zeroizing::new(TOKEN.into()))
-            })
-            .unwrap();
-        assert!(text.contains(&format!("{name}-verified")));
-        assert!(!text.contains(TOKEN));
+        let link = crate::execution::Conversation::new(&p).unwrap();
+        for turn in [0, 1, 2] {
+            let mut prepared = p.prepare(mode, "lookup", "{}").unwrap();
+            if turn > 0 {
+                link.attach(&mut prepared).unwrap();
+            }
+            assert!(!prepared.can_confirm(prepared.ticket, 1));
+            prepared.created -= std::time::Duration::from_secs(1);
+            assert!(prepared.can_confirm(prepared.ticket, 1));
+            let text = prepared
+                .execute_with(&AtomicBool::new(false), |slot| {
+                    assert_eq!(slot, p.account().unwrap());
+                    Ok(Zeroizing::new(TOKEN.into()))
+                })
+                .unwrap();
+            assert!(
+                text.contains(&format!("{name}-verified-{}", turn.max(1))),
+                "{name} {turn}"
+            );
+            assert!(!text.contains(TOKEN));
+        }
     }
 }

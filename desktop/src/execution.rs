@@ -6,7 +6,9 @@ use crate::{
     protocol::{self, Operation, Transport},
 };
 use serde_json::Value;
+mod conversation;
 pub(crate) mod profile;
+pub(crate) use conversation::Conversation;
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -107,6 +109,8 @@ pub struct Prepared {
     route: Route,
     created: Instant,
     credential: Option<profile::Credential>,
+    provider: Option<String>,
+    lease: Option<conversation::Lease>,
 }
 enum Route {
     Local(Program),
@@ -202,6 +206,8 @@ impl Prepared {
             route,
             created: Instant::now(),
             credential: None,
+            provider: None,
+            lease: None,
         }
     }
     fn operation(
@@ -278,6 +284,20 @@ impl Prepared {
         stop: &AtomicBool,
         get: impl FnOnce(&str) -> Result<zeroize::Zeroizing<String>>,
     ) -> Result<String> {
+        let lease = self.lease.clone();
+        let result = self.run_approved(stop, get);
+        if result.is_err()
+            && let Some(lease) = lease
+        {
+            lease.revoke();
+        }
+        result
+    }
+    fn run_approved(
+        self,
+        stop: &AtomicBool,
+        get: impl FnOnce(&str) -> Result<zeroize::Zeroizing<String>>,
+    ) -> Result<String> {
         if stop.load(Ordering::Acquire) {
             return Err("已取消".into());
         }
@@ -306,7 +326,11 @@ impl Prepared {
                     .as_ref()
                     .and_then(|c| c.variable.as_deref())
                     .zip(secret.as_ref().map(|s| s.as_str()));
-                program.execute(self.created, stop, env)
+                if let Some(lease) = self.lease {
+                    lease.execute(program, self.created, stop, env)
+                } else {
+                    program.execute(self.created, stop, env)
+                }
             }
         };
         if let Some(token) = &secret {
@@ -324,12 +348,7 @@ impl Prepared {
     }
 }
 impl Program {
-    fn execute(
-        self,
-        created: Instant,
-        stop: &AtomicBool,
-        credential: Option<(&str, &str)>,
-    ) -> Result<String> {
+    fn directory(&self) -> Result<File> {
         let root = File::options()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -341,15 +360,24 @@ impl Program {
         {
             return Err(CHANGED.into());
         }
+        if self.selected.canonicalize().as_ref().ok() != Some(&self.exe) {
+            return Err(CHANGED.into());
+        }
+        Ok(root)
+    }
+    fn start<'a>(
+        &self,
+        root: File,
+        created: Instant,
+        stop: &'a AtomicBool,
+        credential: Option<(&str, &str)>,
+    ) -> Result<(Session<'a>, tempfile::TempDir)> {
         // Isolate program caches and temporary files without disclosing the
         // user's real home directory, credentials, or environment.
         let scratch = tempfile::Builder::new()
             .prefix("cmspark-tool-")
             .tempdir()
             .map_err(|_| "无法创建临时工作目录。")?;
-        if self.selected.canonicalize().as_ref().ok() != Some(&self.exe) {
-            return Err(CHANGED.into());
-        }
         // Keep the reviewed binary as exec target, but preserve argv[0] for
         // virtual environments and multi-call executables.
         let mut cmd = Command::new(&self.exe);
@@ -389,7 +417,15 @@ impl Program {
         if stop.load(Ordering::Acquire) || created.elapsed() > Duration::from_secs(90) {
             return Err("已取消或本次确认已过期。".into());
         }
-        let mut process = Session::launch(cmd, stop)?;
+        Ok((Session::launch(cmd, stop)?, scratch))
+    }
+    fn execute(
+        self,
+        created: Instant,
+        stop: &AtomicBool,
+        credential: Option<(&str, &str)>,
+    ) -> Result<String> {
+        let (mut process, _scratch) = self.start(self.directory()?, created, stop, credential)?;
         let outcome = if let Some(op) = self.op {
             let result = protocol::run(op, &mut process);
             process.finish_protocol();

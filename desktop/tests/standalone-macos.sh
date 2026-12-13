@@ -17,7 +17,7 @@ app="$sandbox/CMspark Native.app"
 binary="$app/Contents/MacOS/CMsparkNative"
 codesign --verify --strict --deep "$app"
 [[ -x "$binary" && -s "$app/Contents/Resources/whisper-licenses.txt" ]]
-for key in NSMicrophoneUsageDescription NSAudioCaptureUsageDescription NSScreenCaptureUsageDescription; do
+for key in NSSpeechRecognitionUsageDescription NSMicrophoneUsageDescription NSAudioCaptureUsageDescription NSScreenCaptureUsageDescription; do
   plutil -extract "$key" raw -expect string "$app/Contents/Info.plist" >/dev/null
 done
 # A system dylib (including a framework written in Swift) is not a bundled helper.
@@ -26,9 +26,13 @@ done
 otool -L "$binary" | awk 'NR>1 && $1 !~ /^\/(usr\/lib|System\/Library)\// { print "Unexpected library", $1; bad=1 } END { exit bad }'
 if grep -aEq '工作台设计评审|离线模拟回复|把评审记录整理成行动清单' "$binary"; then echo "Fixture in build" >&2; exit 1; fi
 db="$sandbox/Library/Application Support/CMspark Native/conversations.sqlite3"
+control() {
+  env HOME="$sandbox" CFFIXED_USER_HOME="$sandbox" TMPDIR="$sandbox" PATH=/usr/bin:/bin "$binary" "--$1"
+}
+if control status 2>/dev/null; then echo "stale control endpoint" >&2; exit 1; fi
 run_workspace() {
   # Even the old arguments cannot select the linked host in this package.
-  env HOME="$sandbox" PATH=/usr/bin:/bin "$binary" --companion "$1" >"$sandbox/app.log" 2>&1 &
+  env HOME="$sandbox" CFFIXED_USER_HOME="$sandbox" TMPDIR="$sandbox" PATH=/usr/bin:/bin "$binary" --companion "$1" >"$sandbox/app.log" 2>&1 &
   owned=$!
   local i
   for ((i=0;i<100;i++)); do
@@ -41,13 +45,26 @@ run_workspace() {
   if pgrep -P "$owned"; then echo "Unexpected child process" >&2; exit 1; fi
   [[ "$(sqlite3 -readonly "$db" 'PRAGMA integrity_check')" == ok ]]
   [[ "$(sqlite3 -readonly "$db" 'SELECT count(*) FROM threads')" == 0 ]]
-  kill -TERM "$owned"
-  wait "$owned" 2>/dev/null || true
+  local action response
+  for action in status show stop; do
+    response="$(control "$action")"
+    [[ "$(plutil -extract pid raw -o - - <<< "$response")" == "$owned" ]]
+    [[ "$(plutil -extract method raw -o - - <<< "$response")" == "$action" ]]
+    [[ "$(plutil -extract accepted raw -o - - <<< "$response")" == true ]]
+  done
+  for ((i=0;i<150;i++)); do
+    kill -0 "$owned" 2>/dev/null || break
+    sleep 0.05
+  done
+  if kill -0 "$owned" 2>/dev/null; then echo "workspace failed to stop" >&2; exit 1; fi
+  wait "$owned"
   owned=""
+  [[ ! -e "$(dirname "$db")/native-control-v1" ]]
+  if control status 2>/dev/null; then echo "control endpoint survived quit" >&2; exit 1; fi
 }
 run_workspace --meeting
 [[ "$(sqlite3 "$db" 'SELECT count(*) FROM native_jobs')" == 0 ]]
 sqlite3 "$db" "INSERT INTO native_jobs (kind,started,state,file) VALUES ('Click',0,'running','')"
 run_workspace --jobs
 [[ "$(sqlite3 "$db" "SELECT kind||'/'||state FROM native_jobs")" == "Click/interrupted" ]]
-echo "PASS  signed standalone bundle, system libraries, isolated startup, interruption without replay"
+echo "PASS  signed standalone bundle, system libraries, isolated startup, authenticated UI status/show/stop, interruption without replay"

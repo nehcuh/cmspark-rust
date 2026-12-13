@@ -131,7 +131,7 @@ impl<T: Transport> Client<'_, T> {
         }
         Err(LIMIT.into())
     }
-    pub(super) fn mcp(&mut self, op: Operation) -> Result<String> {
+    fn initialize_mcp(&mut self) -> Result<[bool; 3]> {
         let info=self.request("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"CMspark","version":version()}}),None)?;
         if !matches!(
             info["protocolVersion"].as_str(),
@@ -144,7 +144,24 @@ impl<T: Transport> Client<'_, T> {
             .negotiated(info["protocolVersion"].as_str().ok_or(BAD)?)?;
         self.link
             .send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
-        let available = |cap: &str| info["capabilities"][cap].is_object();
+        Ok(["tools", "resources", "prompts"].map(|cap| info["capabilities"][cap].is_object()))
+    }
+    pub(super) fn mcp(&mut self, op: Operation) -> Result<String> {
+        let caps = match self.context.established {
+            Some(Established::Mcp(caps)) => caps,
+            Some(_) => return Err(BAD.into()),
+            None => {
+                let caps = self.initialize_mcp()?;
+                self.context.established = Some(Established::Mcp(caps));
+                caps
+            }
+        };
+        let available = |cap: &str| match cap {
+            "tools" => caps[0],
+            "resources" => caps[1],
+            "prompts" => caps[2],
+            _ => false,
+        };
         let cap = match op {
             Operation::McpList => {
                 let mut all = json!({});

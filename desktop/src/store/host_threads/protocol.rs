@@ -28,11 +28,11 @@ FROM threads t JOIN host_threads h ON t.id=h.thread WHERE t.archived=0";
 fn row_value(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let data: String = r.get(6)?;
     let mut row = json!({
-        "id":r.get::<_,String>(1)?,"alias":r.get::<_,String>(2)?,
+        "execution_policy":"default","id":r.get::<_,String>(1)?,"alias":r.get::<_,String>(2)?,
         "created_at":iso(r.get(3)?),"updated_at":iso(r.get(4)?),
         "pinned":r.get::<_,bool>(7)?,"message_count":r.get::<_,i64>(8)?,
         "preview":r.get::<_,Option<String>>(9)?.unwrap_or_default(),
-        "config_override":{},"tool_whitelist":null,"pinned_tabs":[],"active_skill_ids":[],
+        "config_override":{},"digest":null,"tool_whitelist":null,"pinned_tabs":[],"active_skill_ids":[],
         "active_knowledge_ids":[],"skill_selection_mode":"auto","knowledge_selection_mode":"auto",
         "mcp_selection_mode":"auto","active_mcp_server_ids":[],"mission_board":null,"board_mode":false
     });
@@ -87,13 +87,29 @@ impl Store {
     }
     pub fn host_search_rows(&self) -> Result<Vec<Value>> {
         // Search and preview have separate disclosure scopes. Search never reads the transcript.
-        let mut stmt=self.db.prepare("SELECT h.public_id,t.title,t.updated FROM threads t JOIN host_threads h ON h.thread=t.id WHERE t.archived=0 AND h.trashed IS NULL ORDER BY t.updated DESC,t.id DESC").map_err(db_error)?;
-        stmt.query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"alias":r.get::<_,String>(1)?,"updated_at":iso(r.get(2)?)}))).map_err(db_error)?.collect::<rusqlite::Result<_>>().map_err(db_error)
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT h.public_id,t.title,t.updated,json_extract(h.metadata,'$.digest')
+             FROM threads t JOIN host_threads h ON h.thread=t.id
+             WHERE t.archived=0 AND h.trashed IS NULL ORDER BY t.updated DESC,t.id DESC",
+            )
+            .map_err(db_error)?;
+        stmt.query_map([], |r| {
+            let mut row = json!({"id":r.get::<_,String>(0)?,"alias":r.get::<_,String>(1)?,"updated_at":iso(r.get(2)?)});
+            if let Some(raw) = r.get::<_,Option<String>>(3)? {
+                row["digest"] = serde_json::from_str(&raw).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            }
+            Ok(row)
+        }).map_err(db_error)?.collect::<rusqlite::Result<_>>().map_err(db_error)
     }
     /// References use the same bounded, redacted preview as thread.peek. Never
     /// trust display titles or excerpts supplied by the sender.
     pub fn host_preview(&self, public: &str) -> Result<Value> {
         let id = self.host_id(public, false)?;
+        crate::store::host_search::peek(&self.host_row(id)?, &self.preview_messages(id)?)
+    }
+    pub(super) fn preview_messages(&self, id: i64) -> Result<Vec<Value>> {
         let mut stmt = self
             .db
             .prepare(
@@ -102,7 +118,7 @@ impl Store {
             .map_err(db_error)?;
         let mut messages=stmt.query_map([id],|r|Ok(json!({"role":if r.get::<_,bool>(0)?{"user"}else{"assistant"},"content":r.get::<_,String>(1)?}))).map_err(db_error)?.collect::<rusqlite::Result<Vec<Value>>>().map_err(db_error)?;
         messages.reverse();
-        crate::store::host_search::peek(&self.host_row(id)?, &messages)
+        Ok(messages)
     }
     pub fn host_history(&self, id: i64) -> Result<Value> {
         let row = self.host_row(id)?;
@@ -172,6 +188,9 @@ impl Store {
             )
             .optional()
             .map_err(db_error)
+    }
+    pub(crate) fn has_upload_receipt(&self, id: i64, key: &str) -> Result<bool> {
+        self.db.query_row("SELECT EXISTS (SELECT 1 FROM host_messages m JOIN host_files f ON f.line=m.line WHERE m.thread=? AND m.submission=?)",params![id,key],|r|r.get(0)).map_err(db_error)
     }
     pub fn host_replay(
         &self,
@@ -257,6 +276,30 @@ impl Store {
         tx.commit().map_err(db_error)?;
         Ok(json!({"type":"thread.created","thread":row}))
     }
+    // Only a local transition can persist progress or execution policy.
+    pub(crate) fn save_loop(
+        &self,
+        id: i64,
+        task: &crate::store::task_loop::TaskLoop,
+        readonly: bool,
+    ) -> Result<()> {
+        let snapshot = task.snapshot();
+        if readonly && task.active() {
+            return Err("loop_off".into());
+        }
+        let sql = "UPDATE host_threads SET metadata=json_set(metadata,
+            '$.execution_policy',?1,'$.loop_state',json(?2),'$.run_progress',json(?3))
+            WHERE thread=?4 AND trashed IS NULL";
+        changed_thread(self.db.execute(
+            sql,
+            params![
+                if readonly { "plan_readonly" } else { "default" },
+                snapshot["loop_state"].to_string(),
+                snapshot["run_progress"].to_string(),
+                id
+            ],
+        ))
+    }
     pub fn host_update(&self, id: i64, m: &Value) -> Result<Value> {
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
         let reply = self.write_host_update(id, m)?;
@@ -341,12 +384,21 @@ impl Store {
     }
 
     pub fn host_remove(&self, public: &str, mode: &str, only_empty: bool) -> Result<Value> {
+        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let reply = self.write_remove(public, mode, only_empty)?;
+        tx.commit().map_err(db_error)?;
+        Ok(reply)
+    }
+    pub(super) fn write_remove(&self, public: &str, mode: &str, only_empty: bool) -> Result<Value> {
+        if self.db.is_autocommit() {
+            return Err("transaction_required".into());
+        }
         let id = self.host_id(public, true)?;
         if self.ticket_for(id).is_some() {
             return Err("thread_busy".into());
         }
-        let tx = self.db.unchecked_transaction().map_err(db_error)?;
-        if only_empty && (mode!="hard" || tx.query_row("SELECT EXISTS(SELECT 1 FROM lines WHERE thread=?1 UNION ALL SELECT 1 FROM drafts WHERE thread=?1 AND length(body)>0)",[id],|r|r.get::<_,bool>(0)).map_err(db_error)?) {return Err("not_empty".into());}
+        let tx = &self.db;
+        if only_empty && (mode!="hard" || tx.query_row("SELECT EXISTS(SELECT 1 FROM lines WHERE thread=?1 UNION ALL SELECT 1 FROM drafts WHERE thread=?1 AND body<>'')",[id],|r|r.get::<_,bool>(0)).map_err(db_error)?) {return Err("not_empty".into());}
         let reply = match mode {
             "hard" => {
                 tx.execute("DELETE FROM drafts WHERE thread=?", [id])
@@ -370,7 +422,6 @@ impl Store {
             }
             _ => return Err("invalid_mode".into()),
         };
-        tx.commit().map_err(db_error)?;
         Ok(reply)
     }
 
@@ -408,7 +459,7 @@ impl Store {
             tx.execute("INSERT INTO threads(title,updated) SELECT COALESCE(NULLIF(?,''),title),? FROM threads WHERE id=?",params![alias,Local::now().timestamp_millis(),source]).map_err(db_error)?;
             let id = tx.last_insert_rowid();
             tx.execute(
-                "UPDATE host_threads SET fork_key=?,fork_origin=?,metadata=(SELECT metadata FROM host_threads WHERE thread=?) WHERE thread=?",
+                "UPDATE host_threads SET fork_key=?,fork_origin=?,metadata=(SELECT json_remove(metadata,'$.loop_state','$.run_progress','$.digest') FROM host_threads WHERE thread=?) WHERE thread=?",
                 params![op, origin, source,id],
             )
             .map_err(db_error)?;

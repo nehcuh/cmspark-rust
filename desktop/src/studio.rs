@@ -102,7 +102,17 @@ impl Studio {
         };
         let weak = cx.weak_entity();
         w.on_window_should_close(cx, move |_, cx| {
-            weak.update(cx, |s, cx| s.try_close(cx)).unwrap_or(true)
+            weak.update(cx, |s, cx| {
+                #[cfg(target_os = "macos")]
+                if s.host.keep_running && !s.studio.quitting && s.studio.mac.menu.is_some() {
+                    s.studio.mac.tools.cancel();
+                    s.studio.mac.desktop.clear();
+                    cx.hide();
+                    return false;
+                }
+                s.try_close(cx)
+            })
+            .unwrap_or(true)
         });
         let weak = cx.weak_entity();
         App::on_action(cx, move |_: &Quit, cx| {
@@ -116,6 +126,7 @@ impl Studio {
                 s.studio.cancel_approvals();
                 s.studio.mac.migration.cancel();
                 s.cancel_review();
+                s.host.meetings.reset();
             }
             s.studio.runtime.stop_all();
             std::future::ready(())
@@ -264,6 +275,10 @@ impl Workspace {
         self.page(page, w, cx)
     }
     fn release_on_exit(&mut self, cx: &mut Context<Self>) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.host.meetings.busy() {
+            return false;
+        }
         #[cfg(not(target_os = "macos"))]
         let _ = cx;
         #[cfg(target_os = "macos")]
@@ -286,6 +301,11 @@ impl Workspace {
         if self.local.is_none() {
             return true;
         }
+        if self.host.env.busy() {
+            self.notice = "本机变量正在保存，请稍候再退出。".into();
+            cx.notify();
+            return false;
+        }
         #[cfg(target_os = "macos")]
         if self.review_busy() {
             self.cancel_review();
@@ -305,6 +325,10 @@ impl Workspace {
             self.page = Page::Meetings;
             self.notice = "会议复核稿尚未保存，请先保存或明确放弃修改。".into();
             cx.notify();
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        if self.drain_meeting_on_exit(cx) {
             return false;
         }
         if !self.studio.quitting {

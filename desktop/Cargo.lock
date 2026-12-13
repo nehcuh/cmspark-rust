@@ -1162,6 +1162,7 @@ name = "cmspark-native"
 version = "0.0.0"
 dependencies = [
  "async-channel",
+ "async-io",
  "base64 0.22.1",
  "block2 0.6.2",
  "chrono",
@@ -1185,7 +1186,9 @@ dependencies = [
  "objc2-core-services",
  "objc2-foundation 0.3.2",
  "objc2-screen-capture-kit",
+ "objc2-speech",
  "objc2-user-notifications",
+ "oo7",
  "pdf-extract",
  "pinyin",
  "png",
@@ -1203,6 +1206,7 @@ dependencies = [
  "tungstenite",
  "url",
  "uuid",
+ "vt100",
  "webpki-roots",
  "whisper-rs",
  "windows-sys 0.61.2",
@@ -5428,6 +5432,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-speech"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f9eb609f9d2a25e0f8b76954f3acaa58348ce2a91285fe867643b2224ac4d263"
+dependencies = [
+ "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-avf-audio",
+ "objc2-core-media",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
 name = "objc2-ui-kit"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8215,6 +8232,27 @@ checksum = "fb067e4cbd1ff067d1df46c9194b5de0e98efd2810bbc95c5d5e5f25a3231150"
 dependencies = [
  "cc",
  "libc",
+]
+
+[[package]]
+name = "vt100"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "054ff75fb8fa83e609e685106df4faeffdf3a735d3c74ebce97ec557d5d36fd9"
+dependencies = [
+ "itoa",
+ "unicode-width",
+ "vte",
+]
+
+[[package]]
+name = "vte"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd"
+dependencies = [
+ "arrayvec",
+ "memchr",
 ]
 
 [[package]]

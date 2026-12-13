@@ -30,7 +30,7 @@ pub struct Proposal {
 }
 
 #[cfg(target_os = "macos")]
-fn json_body(text: &str) -> &str {
+pub(crate) fn json_body(text: &str) -> &str {
     let s = text.trim();
     if let Some(code) = s.strip_prefix("```json").or_else(|| s.strip_prefix("```"))
         && let Some(body) = code.strip_suffix("```")
@@ -41,7 +41,7 @@ fn json_body(text: &str) -> &str {
 }
 
 impl Model {
-    fn complete(
+    pub(crate) fn complete(
         &self,
         system: &str,
         data: serde_json::Value,
@@ -217,7 +217,7 @@ struct Item {
 }
 
 #[cfg(target_os = "macos")]
-fn verified_notes(result: &str, rows: &[&str]) -> Result<String> {
+pub(crate) fn verified_notes(result: &str, rows: &[&str]) -> Result<String> {
     let invalid = "纪要中有无法对应原文的引用，请检查转写后重试";
     let notes: Notes = serde_json::from_str(json_body(result))
         .map_err(|_| "模型未返回带引用的纪要，已保留原文")?;

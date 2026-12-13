@@ -43,6 +43,7 @@ cat > "$app/Contents/Info.plist" <<EOF
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>选择系统语音识别后，CMspark 在本机将你提交的语音转换为文字。</string>
 <key>NSMicrophoneUsageDescription</key><string>CMspark 使用麦克风录制并转写你开始的会议。</string>
 <key>NSAudioCaptureUsageDescription</key><string>CMspark 录制并转写你选择的会议声音。</string>
 <key>NSScreenCaptureUsageDescription</key><string>CMspark 录制你为视频会议选择的窗口或屏幕。</string>

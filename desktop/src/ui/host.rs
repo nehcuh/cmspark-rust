@@ -28,7 +28,59 @@ impl Workspace {
             form=form.child(muted(format!("{} · 允许联网后，扩展发起的消息、附件、会话历史与所选资料会发到此模型。更换模型或配对码会撤销。",self.destination()),cx))
                 .child(Button::new("host-remote").label(if self.host_remote(){"撤销扩展联网并停止任务"}else{"允许扩展本次使用此远程模型"}).on_click(cx.listener(|s,_,_,cx|s.toggle_host_remote(cx))));
         }
+        if running && paired > 0 && self.connection_state.remote.is_none() {
+            form = form.child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .justify_between()
+                    .child(muted(
+                        format!(
+                            "仅本次连接 · {} · {} · 最后 8 条脱敏摘录",
+                            self.endpoint, self.chosen
+                        ),
+                        cx,
+                    ))
+                    .child(
+                        Button::new("host-digest")
+                            .label(if host.digests.enabled() {
+                                "停用本机摘要"
+                            } else {
+                                "允许本次生成摘要"
+                            })
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.enable_local_digests();
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
         if running {
+            if paired > 0 {
+                let granted = host.peers.iter().any(|p| host.env.enabled(*p));
+                form = form.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .justify_between()
+                        .child(muted(
+                            "仅允许指定扩展增删和更新本机变量。不会向它回传密钥。",
+                            cx,
+                        ))
+                        .child(
+                            Button::new("host-edit-vars")
+                                .label(if granted {
+                                    "关闭变量编辑"
+                                } else {
+                                    "允许编辑 5 分钟"
+                                })
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.toggle_variable_edits();
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
             form=form.child(h_flex().flex_wrap().gap_2().justify_between()
                 .child(muted("启动时只恢复连接，联网权限和浏览器工具仍需重新开启。",cx))
                 .child(Button::new("host-resume").label(if host.resume{"取消启动时连接"}else{"启动时自动连接"}).on_click(cx.listener(|s,_,_,cx|{if let Err(e)=s.set_host_resume(!s.host.resume){s.host.status=e;}cx.notify();}))))

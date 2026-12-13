@@ -22,6 +22,8 @@ fn prepare(b: &mut Browser, thread: &str, name: &str, args: Value) -> (Value, Re
     let (peer, request) = &events[0];
     assert_eq!(*peer, 1);
     assert_eq!(request["type"], "security.confirmation.request");
+    assert_eq!(request["thread_id"], thread);
+    assert_eq!(request["worker_id"], thread);
     assert_eq!(request["auto_confirm_eligible"], false);
     assert_eq!(request["tool_name"], name);
     assert_eq!(request["nonce_challenge"].as_str().unwrap().len(), 6);
@@ -209,6 +211,28 @@ fn no_browser_authority_from_raw_frames_unverified_surfaces_or_unlisted_tabs() {
 }
 
 #[test]
+fn explicit_stop_resolves_even_if_the_worker_immediately_observes_cancellation() {
+    let mut b = fixture();
+    let (req, rx) = prepare(&mut b, "a", "list_tabs", json!({}));
+    let stop = json!({"type":"security.confirmation.response",
+        "confirmation_id":req["confirmation_id"], "approved":false,"stop_thread":true});
+    assert_eq!(b.stop_target(1, &stop), Some("a"));
+    // The route first sets the worker cancellation token. If the worker
+    // observes it before the UI acknowledges the click, its receiver closes.
+    drop(rx);
+    assert_eq!(
+        b.handle(1, &stop),
+        vec![(
+            1,
+            json!({"type":"security.confirmation.resolved",
+            "confirmation_id":req["confirmation_id"],"approved":false})
+        )]
+    );
+    assert!(b.handle(1, &stop).is_empty());
+    assert!(b.tick().is_empty());
+}
+
+#[test]
 fn response_bound_to_peer_phase_live_receiver_and_server_thread() {
     let mut b = fixture();
     let (req, rx) = prepare(&mut b, "a", "list_tabs", json!({}));
@@ -229,13 +253,21 @@ fn response_bound_to_peer_phase_live_receiver_and_server_thread() {
     assert!(rx.try_recv().unwrap().is_err());
     assert_eq!(b.stop_target(1, &stop), None);
     assert!(b.handle(1, &approve(&req)).is_empty());
-    for key in ["approved", "nonce_response"] {
+    for key in ["approved", "nonce_response", "stop_thread"] {
         let (req, rx) = prepare(&mut b, "a", "list_tabs", json!({}));
         let mut bad = approve(&req);
-        bad[key] = json!(false);
+        bad[key] = json!("false");
         assert_eq!(reply(&mut b, 1, bad)["approved"], false);
         assert!(rx.try_recv().unwrap().is_err());
     }
+    let (req, rx) = prepare(&mut b, "a", "list_tabs", json!({}));
+    let denied = json!({"type":"security.confirmation.response","confirmation_id":req["confirmation_id"],"approved":false,"stop_thread":false});
+    assert_eq!(reply(&mut b, 1, denied)["approved"], false);
+    assert_eq!(
+        rx.try_recv().unwrap().unwrap(),
+        json!({"success":false,"error_code":"user_denied"})
+    );
+    assert!(b.handle(1, &approve(&req)).is_empty());
     let (req, rx) = prepare(&mut b, "a", "list_tabs", json!({}));
     drop(rx);
     assert_eq!(
@@ -444,7 +476,10 @@ fn two_ws_clients() {
     };
     #[cfg(not(unix))]
     let dir = tempfile::tempdir().unwrap();
-    let (tx, rx) = async_channel::bounded(32);
+    // Keep the event queue larger than the per-socket wire budget, so this
+    // exercises actual read backpressure and not the channel's capacity.
+    const EXTRA_FRAMES: usize = 63;
+    let (tx, rx) = async_channel::bounded(128);
     let extension = "abcdefghijklmnopabcdefghijklmnop";
     let server = Server::start(dir.path(), 0, extension, tx).unwrap();
     let mut node = Command::new("node")
@@ -502,21 +537,24 @@ fn two_ws_clients() {
                 client_instance_id,
             })) => b.connect(peer, surface, &client_instance_id),
             Ok(Event::Host(Update::Disconnect(peer))) => events.extend(b.disconnect(peer)),
-            Ok(Event::Host(Update::Frame(peer, m))) if server.active(peer) => {
+            Ok(Event::Host(Update::Frame(peer, m, _credit))) if server.active(peer) => {
                 // Only this test runner simulates the model's decisions.
                 match m["type"].as_str() {
                     Some("fixture.pause") => {
-                        // Hold the consumer while six ordinary envelopes and
-                        // then a >256 KiB receipt arrive on the same socket.
-                        assert!(server.send(peer, json!({"type":"fixture.paused"})));
+                        // The pause frame itself owns one of the 64 credits.
+                        // Fill all others before a >256 KiB receipt arrives.
+                        assert!(
+                            server
+                                .send(peer, json!({"type":"fixture.paused","slots":EXTRA_FRAMES}))
+                        );
                         let since = Instant::now();
-                        while rx.len() < 6 && since.elapsed() < Duration::from_secs(2) {
+                        while rx.len() < EXTRA_FRAMES && since.elapsed() < Duration::from_secs(2) {
                             std::thread::sleep(Duration::from_millis(3));
                         }
                         std::thread::sleep(Duration::from_millis(120));
                         assert_eq!(
                             rx.len(),
-                            6,
+                            EXTRA_FRAMES,
                             "the large receipt must remain behind backpressure"
                         );
                     }
@@ -567,13 +605,14 @@ fn pending_lists_drop_navigated_titles_and_grants_but_keep_other_tabs() {
         let (req, rx) = prepare(&mut b, "a", "list_tabs", json!({}));
         let call = execute(&mut b, &req);
         b.handle(1, &event);
-        b.handle(2, &json!({"type":"tab.navigated","tabId":5}));
+        b.handle(2, &json!({"type":"tab.navigated","tabId":6}));
         b.handle(
             1,
             &receipt(
                 &call,
                 json!([
                     {"id":4,"title":"stale","url":"https://ex.test/stale"},
+                    {"id":6,"title":"stale","url":"https://another.test/stale"},
                     {"id":5,"title":"fresh","url":"https://ex.test/current"}
                 ]),
             ),
@@ -929,4 +968,61 @@ fn sizing_a_unique_control_cannot_read_form_or_changed_page_text() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn colliding_tab_numbers_lock_and_revoke_across_sockets_without_sharing_private_claims() {
+    let mut b = fixture();
+    let acquire = |b: &mut Browser| {
+        let (prompts, rx) = b.dispatch(2, "other", "list_tabs", json!({})).unwrap();
+        let call = b.handle(2, &approve(&prompts[0].1)).pop().unwrap().1;
+        b.handle(
+            2,
+            &receipt(&call, json!([{"id":4,"url":"https://other.test/"}])),
+        );
+        assert!(rx.try_recv().unwrap().is_ok());
+    };
+    let attempt = |b: &mut Browser| b.dispatch(2, "other", "get_page_text", json!({"tabId":4}));
+    list(&mut b, "a");
+    acquire(&mut b);
+    let (prompt, rx) = prepare(&mut b, "a", "get_page_text", json!({"tabId":4}));
+    assert!(attempt(&mut b).is_err());
+    assert_eq!(
+        reply(&mut b, 2, json!({"type":"fleet.status"}))["lock_count"],
+        0
+    );
+    let release = reply(&mut b, 2, json!({"type":"tab.force_release","tab_id":4}));
+    assert_eq!(release["rejected_pending"], 0);
+    assert!(rx.try_recv().is_err());
+    let nav = json!({"type":"tab.navigated","tabId":4,"url":"https://other.test/changed"});
+    let expired = b.handle(2, &nav);
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].0, 1);
+    assert_eq!(expired[0].1["type"], "security.confirmation.expired");
+    assert!(rx.try_recv().unwrap().is_err());
+    assert!(b.handle(1, &approve(&prompt)).is_empty());
+
+    list(&mut b, "a");
+    let (prompt, rx) = prepare(&mut b, "a", "scroll", json!({"tabId":4,"deltaY":200}));
+    let call = execute(&mut b, &prompt);
+    acquire(&mut b);
+    assert!(attempt(&mut b).is_err());
+    b.handle(2, &nav);
+    assert!(rx.try_recv().unwrap().is_err());
+    acquire(&mut b);
+    let late = receipt(&call, json!({"moved":true,"deltaRequested":200}));
+    b.handle(2, &late);
+    assert!(attempt(&mut b).is_err());
+    b.handle(1, &late);
+    assert!(attempt(&mut b).is_ok());
+    b.stop("other");
+
+    list(&mut b, "a");
+    acquire(&mut b);
+    let (args, _) = snapshot(&mut b, true, false);
+    let (prompts, rx) = attempt(&mut b).unwrap();
+    let call = b.handle(2, &approve(&prompts[0].1)).pop().unwrap().1;
+    b.handle(2, &receipt(&call, json!({})));
+    assert!(rx.try_recv().unwrap().is_err());
+    assert!(b.dispatch(1, "a", "click", args).is_err());
 }

@@ -40,11 +40,25 @@ impl Read for Stream {
                 if Instant::now() + wait >= self.deadline {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
+                if wait > POLL {
+                    thread::sleep(POLL);
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
                 thread::sleep(wait);
                 self.bytes = Rate::per_second(AUTHENTICATED_BYTES);
             }
             let cap = self.bytes.left.min(buf.len());
-            self.raw.read(&mut buf[..cap])?
+            let read = self.raw.read(&mut buf[..cap]);
+            // The authenticated Windows socket is nonblocking in both
+            // directions. Keep the same polling interval on an idle reader.
+            #[cfg(windows)]
+            if read
+                .as_ref()
+                .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+            {
+                thread::sleep(POLL);
+            }
+            read?
         } else {
             self.raw.read(buf)?
         };
@@ -182,9 +196,23 @@ fn authenticate(raw: TcpStream, shared: &Shared, id: u64) -> Option<WebSocket<St
         "chat_context_controls":1,"file_upload_parts":1}),
     )?;
     socket.set_config(|config| {
+        config.max_write_buffer_size = MAX_MSG + 128 * 1024;
         config.max_frame_size = Some(MAX_MSG);
         config.max_message_size = Some(MAX_MSG);
     });
+    // A blocking Winsock send can time out after accepting a partial prefix.
+    // There is no byte count on WSAETIMEDOUT, so retrying the original buffer
+    // can inject a second frame header into the first one. After the bounded
+    // handshake, use nonblocking sends with explicit partial byte counts.
+    #[cfg(windows)]
+    {
+        let raw = &socket.get_ref().raw;
+        raw.set_read_timeout(None).ok()?;
+        raw.set_write_timeout(None).ok()?;
+        raw.set_nonblocking(true).ok()?;
+    }
+    #[cfg(not(windows))]
+    socket.get_ref().raw.set_write_timeout(Some(POLL)).ok()?;
     socket.get_mut().bytes = Rate::per_second(AUTHENTICATED_BYTES);
     Some(socket)
 }
@@ -208,41 +236,99 @@ fn receive(socket: &mut WebSocket<Stream>) -> Option<Option<Message>> {
     }
 }
 
-fn dispatch(socket: &mut WebSocket<Stream>, shared: &Shared, id: u64, data: &str) -> Option<()> {
-    // Bound queued large payloads as well as bytes per second. A compact
-    // nested array must not expand into millions of serde_json::Values.
-    if data.len() > SOFT_LIMIT
-        || (data.len() > 32 * 1024
-            && data
-                .bytes()
-                .filter(|b| matches!(b, b',' | b'[' | b'{'))
-                .nth(32 * 1024)
-                .is_some())
-    {
+// Independent per-socket budget, including frames already sent to GPUI.
+// Once it fills, pause socket reads. Still service writes and shutdown.
+// One final frame can cross the soft limit, bounded by MAX_MSG.
+const WINDOW: usize = 4 * 1024 * 1024;
+#[derive(Default)]
+struct Inbox {
+    used: Arc<AtomicUsize>,
+    waiting: std::collections::VecDeque<Update>,
+}
+
+impl Inbox {
+    fn push(&mut self, id: u64, msg: Value, cost: usize) {
+        let credit = Credit::reserve(&self.used, cost.max(WINDOW / 64));
+        self.waiting.push_back(Update::Frame(id, msg, credit));
+    }
+    fn full(&self) -> bool {
+        self.used.load(Ordering::Acquire) >= WINDOW
+    }
+    fn flush(&mut self, shared: &Shared) -> Option<()> {
+        while let Some(update) = self.waiting.pop_front() {
+            match shared.tx.try_send(Event::Host(update)) {
+                Ok(()) => (),
+                Err(async_channel::TrySendError::Full(Event::Host(update))) => {
+                    self.waiting.push_front(update);
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+}
+
+// Count structure only outside JSON strings. Escaped quotes and backslashes
+// must not turn CSV punctuation or pasted source into array/object delimiters.
+fn frame_cost(data: &str) -> Option<usize> {
+    if data.len() > SOFT_LIMIT {
         return None;
     }
-    // Backpressure the authenticated reader before expanding large frames. The
-    // window also receives model tokens; a burst is not a protocol violation.
-    let until = Instant::now() + Duration::from_secs(2);
-    let limit = if data.len() > 256 * 1024 { 4 } else { 64 };
-    while shared.tx.len() >= limit {
-        if shared.closed() || Instant::now() >= until {
-            return None;
+    let mut nodes = 0;
+    let mut quoted = false;
+    let mut iter = data.bytes();
+    while let Some(b) = iter.next() {
+        match b {
+            b'\\' if quoted => {
+                iter.next()?;
+            }
+            b'"' => quoted = !quoted,
+            b',' | b'[' | b'{' if !quoted => {
+                nodes += 1;
+                if nodes > 32 * 1024 {
+                    return None;
+                }
+            }
+            _ => (),
         }
-        thread::sleep(Duration::from_millis(3));
     }
+    Some(data.len() + nodes * 64)
+}
+
+// Tungstenite retains an incompletely written frame. Only flush the stored
+// suffix after a temporary timeout. Resending the frame could duplicate it.
+fn written(result: tungstenite::Result<()>) -> Option<bool> {
+    match result {
+        Ok(()) => Some(true),
+        #[cfg(windows)]
+        Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::TimedOut => None,
+        Err(tungstenite::Error::Io(e))
+            if matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) =>
+        {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+fn dispatch(outbox: &mut Outbox, inbox: &mut Inbox, id: u64, data: &str) -> Option<()> {
+    let cost = frame_cost(data)?;
     let mut value: Value = serde_json::from_str(data).ok()?;
     let fields = value.as_object_mut()?;
     match fields.get("type")?.as_str()? {
         "system.ping" => {
             let mut pong = json!({"type":"system.pong"});
             if let Some(correlation) = fields.remove("id") {
-                if !correlation.is_string() && !correlation.is_number() {
+                if !correlation.as_str().is_some_and(|id| id.len() <= 256)
+                    && !correlation.is_number()
+                {
                     return None;
                 }
-                // Only the dedicated per-connection probe used by
-                // createMeetingRuntimeChannel negotiates queue contract v1.
-                // This is capability discovery, never recording permission.
+                // Capability discovery only, never recording permission.
                 #[cfg(target_os = "macos")]
                 if correlation
                     .as_str()
@@ -252,25 +338,77 @@ fn dispatch(socket: &mut WebSocket<Stream>, shared: &Shared, id: u64, data: &str
                 }
                 pong["id"] = correlation;
             }
-            send(socket, pong)
+            outbox.pong = Some(Message::text(pong.to_string()));
         }
-        kind if kind.is_empty() || kind.len() > 128 || kind.starts_with("auth.") => None,
+        kind if kind.is_empty() || kind.len() > 128 || kind.starts_with("auth.") => return None,
         _ => {
             fields.remove("__cmspark_surface");
-            let mut frame = Event::Host(Update::Frame(id, value));
-            loop {
-                match shared.tx.try_send(frame) {
-                    Ok(()) => return Some(()),
-                    Err(async_channel::TrySendError::Full(f))
-                        if !shared.closed() && Instant::now() < until =>
-                    {
-                        thread::sleep(Duration::from_millis(3));
-                        frame = f;
-                    }
-                    _ => return None,
-                }
+            inbox.push(id, value, cost);
+        }
+    }
+    Some(())
+}
+
+// There can be only one incomplete WebSocket frame. Its bytes stay
+// charged to the peer until flush completes. A heartbeat, an automatic
+// protocol Pong and a JSON system.pong must all respect the same boundary.
+struct Outbox {
+    writing: Option<Credit>,
+    pong: Option<Message>,
+    ping: Instant,
+    waiting: bool,
+}
+impl Outbox {
+    fn new() -> Self {
+        Self {
+            writing: None,
+            pong: None,
+            ping: Instant::now() + HEARTBEAT,
+            waiting: false,
+        }
+    }
+    fn deadline(&self) -> Instant {
+        self.ping
+            + if self.waiting {
+                Duration::ZERO
+            } else {
+                HEARTBEAT
+            }
+    }
+    fn progress(
+        &mut self,
+        socket: &mut WebSocket<impl Read + Write>,
+        queue: &Receiver<Outbound>,
+    ) -> Option<bool> {
+        if Instant::now() >= self.deadline() {
+            return None;
+        }
+        if !written(socket.flush())? {
+            return Some(false);
+        }
+        drop(self.writing.take());
+        if let Some(pong) = self.pong.take()
+            && !written(socket.send(pong))?
+        {
+            return Some(false);
+        }
+        if Instant::now() >= self.ping {
+            if self.waiting {
+                return None;
+            }
+            self.waiting = true;
+            self.ping = Instant::now() + HEARTBEAT;
+            if !written(socket.send(Message::Ping(Default::default())))? {
+                return Some(false);
             }
         }
+        for Outbound { credit, frame } in queue.try_iter().take(32) {
+            if !written(socket.send(Message::text(frame)))? {
+                self.writing = Some(credit);
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 }
 
@@ -278,26 +416,29 @@ fn pump(
     socket: &mut WebSocket<Stream>,
     shared: &Shared,
     id: u64,
-    queue: Receiver<String>,
-    pending: &AtomicUsize,
+    queue: Receiver<Outbound>,
 ) -> Option<()> {
-    let mut ping = Instant::now() + HEARTBEAT;
-    let mut waiting = false;
+    let mut inbox = Inbox::default();
+    inbox.waiting.push_back(Update::Connect {
+        peer: id,
+        surface: "panel",
+        client_instance_id: uuid::Uuid::new_v4().to_string(),
+    });
     let mut rate = Rate::per_second(256);
-    while !shared.closed() {
-        if Instant::now() >= ping {
-            if waiting {
-                return None;
-            }
-            socket.send(Message::Ping(Default::default())).ok()?;
-            waiting = true;
-            ping = Instant::now() + HEARTBEAT;
+    let mut outbox = Outbox::new();
+    while !shared.closed() && shared.peers.lock().unwrap().contains_key(&id) {
+        inbox.flush(shared)?;
+        socket.get_mut().deadline = outbox.deadline();
+        let started = Instant::now();
+        if !outbox.progress(socket, &queue)? {
+            // Even a read may cause tungstenite to enqueue an automatic Pong.
+            // Apply TCP backpressure until the writer has room again.
+            thread::sleep(POLL.saturating_sub(started.elapsed()));
+            continue;
         }
-        socket.get_mut().deadline = ping + if waiting { Duration::ZERO } else { HEARTBEAT };
-        for frame in queue.try_iter().take(32) {
-            let n = frame.len();
-            socket.send(Message::text(frame)).ok()?;
-            pending.fetch_sub(n, Ordering::Relaxed);
+        if inbox.full() {
+            thread::sleep(Duration::from_millis(3));
+            continue;
         }
         let Some(msg) = receive(socket)? else {
             continue;
@@ -306,33 +447,125 @@ fn pump(
             return None;
         }
         match msg {
-            Message::Pong(_) => waiting = false,
-            Message::Ping(_) => socket.flush().ok()?,
-            Message::Text(data) => dispatch(socket, shared, id, &data)?,
+            Message::Pong(_) => outbox.waiting = false,
+            Message::Ping(_) => (), // automatic reply is flushed at the next pump iteration
+            Message::Text(data) => dispatch(&mut outbox, &mut inbox, id, &data)?,
             _ => return None,
         }
     }
     Some(())
 }
 
-/// Return true only when the UI has observed (or queued) a Connect event.
-pub(super) fn serve(
-    raw: TcpStream,
-    shared: &Shared,
-    id: u64,
-    queue: Receiver<String>,
-    pending: &AtomicUsize,
-) -> bool {
+// A full application queue delays the Connect notification. It must never
+// discard an otherwise valid handshake or let its first Frame overtake it.
+pub(super) fn serve(raw: TcpStream, shared: &Shared, id: u64, queue: Receiver<Outbound>) -> bool {
     let Some(mut socket) = authenticate(raw, shared, id) else {
         return false;
     };
-    let connected = shared.emit(Update::Connect {
-        peer: id,
-        surface: "panel",
-        client_instance_id: uuid::Uuid::new_v4().to_string(),
-    });
-    if connected {
-        let _ = pump(&mut socket, shared, id, queue, pending);
+    let _ = pump(&mut socket, shared, id, queue);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn winsock_timeout_has_no_reliable_byte_count_for_a_retry() {
+        let send_error = |code| Err(tungstenite::Error::Io(io::Error::from_raw_os_error(code)));
+        assert_eq!(written(send_error(10035)), Some(false)); // WSAEWOULDBLOCK
+        assert_eq!(written(send_error(10060)), None); // WSAETIMEDOUT
     }
-    connected
+
+    #[test]
+    fn heartbeat_and_json_pong_wait_for_the_same_partial_frame() {
+        use tungstenite::protocol::Role;
+        struct Slow {
+            room: usize,
+            sent: Vec<u8>,
+        }
+        impl Read for Slow {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+        impl Write for Slow {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.room == 0 {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                let n = buf.len().min(self.room);
+                self.sent.extend_from_slice(&buf[..n]);
+                self.room -= n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let config = WebSocketConfig::default()
+            .write_buffer_size(0)
+            .max_write_buffer_size(512);
+        let mut socket = WebSocket::from_raw_socket(
+            Slow {
+                room: 1,
+                sent: vec![],
+            },
+            Role::Server,
+            Some(config),
+        );
+        let (tx, rx) = sync_channel(1);
+        let pending = Arc::new(AtomicUsize::new(0));
+        let history = "x".repeat(508); // 512 bytes including the frame header
+        tx.send(Outbound {
+            frame: history.clone(),
+            credit: Credit::reserve(&pending, 508),
+        })
+        .unwrap();
+        let mut outbox = Outbox::new();
+        assert_eq!(outbox.progress(&mut socket, &rx), Some(false));
+        outbox.ping = Instant::now();
+        dispatch(
+            &mut outbox,
+            &mut Inbox::default(),
+            1,
+            r#"{"type":"system.ping","id":"waiting"}"#,
+        )
+        .unwrap();
+        for _ in 0..4 {
+            assert_eq!(outbox.progress(&mut socket, &rx), Some(false));
+            assert!(outbox.pong.is_some() && !outbox.waiting);
+            assert_eq!(pending.load(Ordering::Acquire), 508);
+        }
+        socket.get_mut().room = 4096;
+        assert_eq!(outbox.progress(&mut socket, &rx), Some(true));
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+        assert!(outbox.pong.is_none() && outbox.waiting);
+        let mut reader = WebSocket::from_raw_socket(
+            io::Cursor::new(socket.get_ref().sent.clone()),
+            Role::Client,
+            None,
+        );
+        assert_eq!(reader.read().unwrap(), Message::text(history));
+        let frame: Value = serde_json::from_str(reader.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(frame, json!({"type":"system.pong","id":"waiting"}));
+        assert_eq!(reader.read().unwrap(), Message::Ping(Default::default()));
+        outbox.ping = Instant::now();
+        assert_eq!(outbox.progress(&mut socket, &rx), None);
+    }
+
+    #[test]
+    fn json_structure_guard_preserves_string_escapes_and_bounds_expansion() {
+        let data = json!({"body":"\\\"{,[".repeat(40_000)}).to_string();
+        assert!(frame_cost(&data).is_some());
+        let bomb = format!("[{}0]", "0,".repeat(33_000));
+        assert!(frame_cost(&bomb).is_none());
+        let mut inbox = Inbox::default();
+        for _ in 0..64 {
+            inbox.push(1, Value::Null, 2);
+        }
+        assert!(inbox.full());
+        inbox.waiting.clear();
+        assert_eq!(inbox.used.load(Ordering::Acquire), 0);
+    }
 }

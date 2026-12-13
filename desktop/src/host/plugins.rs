@@ -17,6 +17,8 @@ use std::{
 use uuid::Uuid;
 #[cfg(test)]
 mod tests;
+mod turns;
+mod workspace;
 
 const EXPIRED: &str = "本次请求已失效，请重新提交。";
 const BUSY: &str = "请先在桌面的「程序与工具」完成当前操作。";
@@ -27,6 +29,8 @@ const TTL: Duration = Duration::from_secs(90);
 pub(super) struct State {
     pending: Option<Pending>,
     running: Option<Running>,
+    previous: Option<turns::Previous>,
+    workspaces: workspace::Selections,
 }
 struct Pending {
     ticket: Uuid,
@@ -34,6 +38,7 @@ struct Pending {
     request: Value,
     received: Instant,
     ready: bool,
+    revoked: bool,
     action: Action,
 }
 enum Action {
@@ -47,21 +52,51 @@ struct Session {
     revision: u64,
     row: i64,
     entry: Box<Profile>,
+    link: Option<crate::execution::Conversation>,
+    parent: Option<Uuid>,
 }
 struct Running {
     session: Session,
     job: u64,
-    cancel: Arc<AtomicBool>,
+    cancel: Cancel,
 }
-impl Drop for Running {
+struct Cancel(Arc<AtomicBool>);
+impl Drop for Cancel {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
+        self.0.store(true, Ordering::Release);
     }
 }
 impl State {
+    pub(super) fn busy_for(&self, thread: &str) -> bool {
+        self.workspaces.selecting(thread)
+            || self.retained().is_some_and(|s| s.thread == thread)
+            || self.pending.as_ref().is_some_and(
+                |p| matches!(&p.action,Action::Agent(session,_) if session.thread==thread),
+            )
+            || self
+                .running
+                .as_ref()
+                .is_some_and(|r| r.session.thread == thread)
+    }
     pub(super) fn disconnect(&mut self, peer: u64) {
+        self.workspaces.disconnect(peer);
         self.pending.take_if(|p| p.peer == peer);
         self.running.take_if(|p| p.session.peer == peer);
+        self.previous.take_if(|p| p.session.peer == peer);
+    }
+    pub(super) fn stop_thread(&mut self, thread: &str) {
+        self.workspaces.revoke(thread);
+        self.previous.take_if(|p| p.session.thread == thread);
+        if let Some(p) = self.pending.as_mut()
+            && matches!(&p.action,Action::Agent(session,_) if session.thread==thread)
+        {
+            p.revoked = true;
+        }
+        if let Some(run) = &self.running
+            && run.session.thread == thread
+        {
+            run.cancel.0.store(true, Ordering::Release);
+        }
     }
 }
 impl Host {
@@ -88,17 +123,36 @@ impl Session {
             && s.host.browser.gate(self.peer, &self.thread).is_ok()
             && s.host.browser.revision(&self.thread) == Some(self.revision)
             && db.host_id(&self.thread, false).ok() == Some(self.row)
-            && db
-                .host_row(self.row)
-                .is_ok_and(|v| v["agent_role"] != "worker")
+            && workspace::allowed(db, self.row)
+            && self.scope(s)
             && profile::list(db).is_ok_and(|profiles| profiles.contains(&self.entry))
     }
     fn frame(&self, kind: &str, state: &str) -> Value {
-        json!({"type":kind,"session_id":self.id.to_string(),"thread_id":self.thread,
-               "agent_id":self.entry.name,"mode":"review_readonly","state":state,"transport":"acp"})
+        let mut frame = json!({"type":kind,"session_id":self.id.to_string(),"thread_id":self.thread,
+               "agent_id":self.entry.name,"mode":"review_readonly","state":state,"transport":"acp"});
+        if let Some(parent) = self.parent {
+            frame["parent_session_id"] = json!(parent.to_string());
+        }
+        frame
     }
     fn owned(&self, peer: u64, m: &Value) -> bool {
         self.peer == peer && m["thread_id"] == self.thread && m["session_id"] == self.id.to_string()
+    }
+    fn deny(&self, host: &Host, request: &Value, reason: &str) {
+        let mut reply = self.frame(
+            if request["type"] == "acp.session.prompt" {
+                "acp.session.prompt.denied"
+            } else {
+                "acp.ui_start.denied"
+            },
+            "closed",
+        );
+        reply["error"] = json!(reason);
+        reply["request_type"] = request["type"].clone();
+        host.response(self.peer, request, reply);
+        let mut closed = self.frame("acp.session.event", "closed");
+        closed["error"] = json!(reason);
+        host.send(self.peer, closed);
     }
 }
 
@@ -106,21 +160,17 @@ impl Pending {
     fn allow(&self, ticket: Uuid, clicks: usize) -> bool {
         self.ticket == ticket
             && self.ready
+            && !self.revoked
             && clicks <= 1
             && (WAIT..TTL).contains(&self.received.elapsed())
     }
     fn reject(&self, host: &Host, reason: &str) {
-        let mut reply = match &self.action {
-            Action::Manage(_) => json!({"type":"error","family":"mcp"}),
-            Action::Agent(session, _) => session.frame("acp.ui_start.denied", "closed"),
-        };
-        reply["request_type"] = self.request["type"].clone();
-        reply["error"] = json!(reason);
-        host.response(self.peer, &self.request, reply);
-        if let Action::Agent(session, _) = &self.action {
-            let mut closed = session.frame("acp.session.event", "closed");
-            closed["error"] = json!(reason);
-            host.send(self.peer, closed);
+        match &self.action {
+            Action::Agent(session,_)=>session.deny(host,&self.request,reason),
+            Action::Manage(_)=>host.response(self.peer,&self.request,json!({
+                "type":"error","family":if self.request["type"]=="acp.adopt_discovered"{"acp"}else{"mcp"},
+                "request_type":self.request["type"],"error":reason
+            })),
         }
     }
 }
@@ -140,6 +190,18 @@ impl Workspace {
         let kind = m["type"].as_str().ok_or(EXPIRED)?;
         let thread = m["thread_id"].as_str().unwrap_or_default();
         let action = match kind {
+            "workspace.pick" => return self.pick_plugin_workspace(peer, m, cx),
+            "workspace.set" | "workspace.clear" => {
+                return self.change_plugin_workspace(peer, m, cx);
+            }
+            // No WebSocket message, including one asserting user_gesture,
+            // is evidence of a local keystroke or permission to open a shell.
+            k if k.starts_with("terminal.") => {
+                return Ok(Some(json!({
+                    "type":"terminal.error", "code":"native_only",
+                    "error":"请在 CMspark 桌面「工作资源 → 程序与工具」中打开交互终端。扩展无法控制本机终端。"
+                })));
+            }
             "acp.sessions.list" => {
                 let request = m["request_id"]
                     .as_str()
@@ -171,7 +233,10 @@ impl Workspace {
                 } else if let Some(run) = &state.running
                     && run.session.owned(peer, m)
                 {
-                    run.cancel.store(true, Ordering::Release);
+                    run.cancel.0.store(true, Ordering::Release);
+                } else if let Some(id) = state.retained().filter(|s| s.owned(peer, m)).map(|s| s.id)
+                {
+                    self.end_agent(id, cx);
                 } else {
                     return Err(EXPIRED.into());
                 }
@@ -179,15 +244,25 @@ impl Workspace {
                     json!({"type":"acp.session.cancel.ack","thread_id":thread,"session_id":m["session_id"]}),
                 ));
             }
+            "acp.session.prompt" | "acp.session.followup" => self.next_agent_turn(peer, m)?,
             "acp.ui_start" => {
                 let row = db.host_id(thread, false)?;
-                if db.host_row(row)?["agent_role"] == "worker" {
+                if !workspace::allowed(db, row) {
                     return Err(EXPIRED.into());
                 }
                 self.host.browser.gate(peer, thread).map_err(|_| EXPIRED)?;
                 let revision = self.host.browser.revision(thread).ok_or(EXPIRED)?;
                 if db.ticket_for(row).is_some() || self.host.parsing_for(thread) {
                     return Err(BUSY.into());
+                }
+                if !self.host.plugins.workspaces.matches(
+                    peer,
+                    thread,
+                    row,
+                    revision,
+                    m["workspace_root"].as_str(),
+                ) {
+                    return Err("请先在桌面确认已注册的工作目录。".into());
                 }
                 let (entry, prepared) = panel::agent(db, m)?;
                 Action::Agent(
@@ -198,6 +273,8 @@ impl Workspace {
                         row,
                         revision,
                         entry: Box::new(entry),
+                        link: None,
+                        parent: None,
                     },
                     Box::new(prepared),
                 )
@@ -209,6 +286,7 @@ impl Workspace {
         };
         if self.host.plugins.pending.is_some()
             || self.host.plugins.running.is_some()
+            || self.host.plugins.retained().is_some()
             || self.studio.runtime.busy(Service::Tools)
             || !self.studio.mac.tools.plugin_idle()
         {
@@ -228,6 +306,7 @@ impl Workspace {
             peer,
             received: Instant::now(),
             ready: false,
+            revoked: false,
             request,
             action,
         });
@@ -237,8 +316,12 @@ impl Workspace {
     }
 
     pub(super) fn plugin_tick(&mut self, cx: &mut Context<Self>) {
+        self.expire_agent(cx);
         let state = &mut self.host.plugins;
-        if let Some(p) = state.pending.take_if(|p| p.received.elapsed() >= TTL) {
+        if let Some(p) = state
+            .pending
+            .take_if(|p| p.revoked || p.received.elapsed() >= TTL)
+        {
             p.reject(&self.host, EXPIRED);
             if self.notice.starts_with("Chrome 请求审批") {
                 self.notice = EXPIRED.into();
@@ -266,18 +349,18 @@ impl Workspace {
         let Some(run) = self.host.plugins.running.take() else {
             return;
         };
-        let mut event = run.session.frame("acp.session.event", "closed");
         let done = self
             .local
             .as_ref()
             .and_then(|db| db.job(run.job).ok())
             .is_some_and(|j| j.saved());
-        if done && !busy {
-            event["handback"] = json!("已完成，结果仅在桌面的「程序与工具」中显示。");
+        if done && !busy && !run.cancel.0.load(Ordering::Acquire) && run.session.valid(self) {
+            self.completed_agent(run.session, cx);
         } else {
+            let mut event = run.session.frame("acp.session.event", "closed");
             event["error"] = json!("已停止或执行失败，请在桌面核对。");
+            self.host.send(run.session.peer, event);
         }
-        self.host.send(run.session.peer, event);
         cx.notify();
     }
 
@@ -353,9 +436,7 @@ impl Workspace {
                     || self.host.parsing_for(&session.thread)
                     || !prepared.can_confirm(prepared.ticket, clicks)
                 {
-                    let mut denied = session.frame("acp.ui_start.denied", "closed");
-                    denied["error"] = json!(EXPIRED);
-                    self.host.response(p.peer, &p.request, denied);
+                    session.deny(&self.host, &p.request, EXPIRED);
                     self.notice = EXPIRED.into();
                     return;
                 }
@@ -370,19 +451,24 @@ impl Workspace {
                     self.host.response(
                         p.peer,
                         &p.request,
-                        session.frame("acp.ui_start.accepted", "running"),
+                        session.frame(
+                            if p.request["type"] == "acp.session.prompt" {
+                                "acp.session.prompt.accepted"
+                            } else {
+                                "acp.ui_start.accepted"
+                            },
+                            "running",
+                        ),
                     );
                     self.host
                         .send(p.peer, session.frame("acp.session.event", "running"));
                     self.host.plugins.running = Some(Running {
                         session,
                         job: job.id,
-                        cancel: job.cancel_token(),
+                        cancel: Cancel(job.cancel_token()),
                     });
                 } else {
-                    let mut denied = session.frame("acp.ui_start.denied", "closed");
-                    denied["error"] = json!(BUSY);
-                    self.host.response(p.peer, &p.request, denied);
+                    session.deny(&self.host, &p.request, BUSY);
                 }
             }
         }

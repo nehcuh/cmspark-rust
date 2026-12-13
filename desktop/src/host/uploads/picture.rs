@@ -2,7 +2,9 @@
 //! first frame. A fresh encoder drops metadata, ancillary chunks and trailers.
 use super::{Image, MIB, Result, STANDARD};
 use base64::Engine as _;
-use image::{ImageFormat, ImageReader, Limits, codecs::jpeg::JpegEncoder};
+use image::{
+    DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, codecs::jpeg::JpegEncoder,
+};
 use std::io::Cursor;
 
 const INVALID: &str = "无法解码图片，请使用 PNG、JPEG、GIF 或 WebP。";
@@ -36,16 +38,20 @@ impl Budget {
         limits.max_image_width = Some(8192);
         limits.max_image_height = Some(8192);
         limits.max_alloc = Some(96 * MIB as u64);
-        let reader = || {
-            let mut r = ImageReader::with_format(Cursor::new(bytes), format);
-            r.limits(limits.clone());
-            r
-        };
-        let (w, h) = reader().into_dimensions().map_err(|_| INVALID)?;
-        if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 16_000_000 {
+        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+        reader.limits(limits);
+        let mut decoder = reader.into_decoder().map_err(|_| INVALID)?;
+        let (w, h) = decoder.dimensions();
+        if w == 0
+            || h == 0
+            || u64::from(w) * u64::from(h) > 16_000_000
+            || decoder.total_bytes() > 96 * MIB as u64
+        {
             return Err(SIZE.into());
         }
-        let mut image = reader().decode().map_err(|_| INVALID)?;
+        let orientation = decoder.orientation().map_err(|_| INVALID)?;
+        let mut image = DynamicImage::from_decoder(decoder).map_err(|_| INVALID)?;
+        image.apply_orientation(orientation);
         if w.max(h) > 2048 {
             image = image.thumbnail(2048, 2048);
         }

@@ -32,6 +32,7 @@ function ignored(name) {
 for (const name of ["config", "resources", "activity", "wire", "session"]) fixture(name)
 ignored("host::browser::tests::two_ws_clients")
 if (process.platform === "darwin") ignored("execution::profile::tests::live_sdks")
+if (process.platform === "darwin" && process.env.CMSPARK_SYNTHETIC_WAV && process.env.CMSPARK_TEST_WHISPER_GGML) fixture("meetings")
 if (process.env.CMSPARK_TEST_CHROME) {
   fixture("chrome")
   fixture("browser-real")

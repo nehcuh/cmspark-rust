@@ -8,7 +8,9 @@ use crate::{
     store::jobs::Service,
 };
 use std::path::PathBuf;
+mod conversation;
 mod profiles;
+mod terminal;
 
 pub struct Tools {
     pub show: bool,
@@ -22,6 +24,8 @@ pub struct Tools {
     content: Entity<TextareaState>,
     pub pending: Option<Prepared>,
     profiles: profiles::Profiles,
+    terminal: Option<terminal::State>,
+    conversation: Option<conversation::Selection>,
 }
 impl Tools {
     pub fn new(w: &mut Window, cx: &mut Context<Workspace>) -> Self {
@@ -38,6 +42,8 @@ impl Tools {
             directory: None,
             pending: None,
             profiles: Default::default(),
+            terminal: None,
+            conversation: None,
             arguments: cx.new(|cx| {
                 TextareaState::new(w, cx)
                     .auto_grow(1, 4)
@@ -57,11 +63,15 @@ impl Tools {
     }
     fn prepare(&self, cx: &App) -> Result<Prepared> {
         if let Some(entry) = &self.profiles.selected {
-            return entry.prepare(
+            let mut p = entry.prepare(
                 self.mode,
                 &self.target.read(cx).value(),
                 &self.content.read(cx).value(),
-            );
+            )?;
+            if let Some(selected) = &self.conversation {
+                selected.link.attach(&mut p)?;
+            }
+            return Ok(p);
         }
         if self.mode.mcp() && self.http {
             return Prepared::http(
@@ -158,6 +168,40 @@ impl Workspace {
         if rt.busy(Service::Tools) {
             return panel.child(self.progress(Service::Tools, cx));
         }
+        if let Some(card) = self.terminal_card(cx) {
+            return panel.child(card);
+        }
+        if let Some((id, name)) = self.held_agent() {
+            return panel
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(format!("ACP · {name} · 等待 Chrome 追问"))
+                        .child(
+                            Button::new("end-agent")
+                                .label("结束会话")
+                                .on_click(cx.listener(move |s, _, _, cx| s.end_agent(id, cx))),
+                        ),
+                )
+                .child(muted(
+                    "保留本机进程与上下文。每轮都要单独核对，空闲 5 分钟会自动关闭。",
+                    cx,
+                ))
+                .when_some(rt.tool_output.as_ref(), |v, text| {
+                    v.child(
+                        div()
+                            .id("agent-response")
+                            .max_h(px(300.))
+                            .overflow_y_scroll()
+                            .p_3()
+                            .rounded(px(9.))
+                            .bg(cx.theme().muted)
+                            .child(text.clone()),
+                    )
+                });
+        }
         if let Some(form) = self.profile_editing(cx) {
             return panel.child(form);
         }
@@ -172,11 +216,11 @@ impl Workspace {
                 .child(div().id("command-preview").max_h(px(176.)).overflow_y_scroll().bg(cx.theme().muted).p_3().rounded(px(9.)).child(p.preview.clone()))
                 .child(muted(if p.via_http() {"向所列服务发送初始化、目录查询和本次操作。服务可能产生外部更改。结束时尝试关闭本次会话。批准在 90 秒内有效。"} else {"程序拥有当前账户的权限，可访问网络和目录外的文件。请确认程序来源和参数可信。工作目录只指定起始位置。批准在 90 秒内有效。"},cx))
                 .child(h_flex().gap_2().justify_between().w_full()
-                   .child(Button::new("deny-process").label("取消").on_click(cx.listener(|s,_,_,cx|{s.studio.mac.tools.pending=None;cx.notify()})))
+                .child(Button::new("deny-process").label("取消").on_click(cx.listener(|s,_,_,cx|{s.studio.mac.tools.cancel();cx.notify()})))
                    .child(Button::new("confirm-process").primary().label("仅批准本次").disabled(!p.can_confirm(ticket,1)).on_click(cx.listener(move |s,e:&ClickEvent,w,cx|{
                        if s.page==Page::Resources&&s.studio.mac.tools.show&&w.is_window_active()&&let Some(p)=s.studio.mac.tools.pending.take_if(|p|p.can_confirm(ticket,e.click_count())){
                            if s.studio.mac.tools.current(s.local.as_ref()) {s.run_task(Request::Execute(Box::new(p)),cx)}
-                           else {s.notice="连接已变化，请重新选择。".into();s.load_profiles();cx.notify();}
+                           else {s.notice="连接已变化，请重新选择。".into();s.studio.mac.tools.cancel();s.load_profiles();cx.notify();}
                        }
                    }))));
         }
@@ -203,6 +247,7 @@ impl Workspace {
         };
         panel = panel
             .child(self.profiles_view(cx))
+            .when_some(self.conversation_controls(cx), |v, controls|v.child(controls))
             .child(
                 h_flex()
                     .gap_1()
@@ -216,6 +261,7 @@ impl Workspace {
                                 let tools = &mut s.studio.mac.tools;
                                 if tools.mode != mode {
                                     if mode==Mode::Terminal||mode.mcp()!=tools.mode.mcp(){
+                                        tools.conversation=None;
                                         tools.profiles.selected=None;
                                     }
                                     tools.mode = mode;
@@ -226,6 +272,10 @@ impl Workspace {
                             }))
                     })),
             )
+            .when(t.mode == Mode::Terminal, |v|v.child(
+                h_flex().gap_2().flex_wrap().child(self.terminal_button(cx))
+                    .child(muted("单独选择目录，只接受本机键入。",cx))
+            ))
             .when(t.profiles.selected.is_none(),|v|v
             .when(t.mode.mcp(),|v|v.child(h_flex().gap_2().children([(false,"本机程序"),(true,"HTTP 服务")].into_iter().enumerate().map(|(i,(remote,label))|{
                 Button::new(("mcp-transport",i)).small().label(label)
@@ -254,6 +304,7 @@ impl Workspace {
                 match t.mode {
                     Mode::Agent => "仅接收文本答复。智能体的权限申请、文件和终端反向请求会被拒绝。",
                     Mode::Terminal => "逐个传递参数。仅显示标准输出，超时 3 分钟。请勿填写凭据。",
+                    _ if t.conversation.is_some() => "沿用已确认的服务进程，每次调用前重新核对目录、参数和凭据。",
                     _ if t.http => "支持公网 HTTPS 和本机回环 HTTP，不跟随跳转。需要 Bearer 凭据时，请先将 HTTPS 地址保存为连接。",
                     _ => "每次新建 MCP 会话。运行目录查询也会启动所选服务，请勿在启动参数中填写凭据。",
                 },

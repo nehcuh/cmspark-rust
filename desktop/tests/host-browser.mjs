@@ -118,6 +118,7 @@ try {
   const begin = async name => {
     a.send({ type: "fixture." + name })
     const m = await a.next("security.confirmation.request")
+    assert.equal(m.worker_id, "a")
     assert.match(m.nonce_challenge, /^[0-9A-F]{6}$/)
     return respond({ confirmation_id: m.confirmation_id, approved: true, nonce_response: m.nonce_challenge })
   }
@@ -132,7 +133,7 @@ try {
   })
   a.send({ ...await begin("list"), approved: false })
   assert.equal((await a.next("security.confirmation.resolved")).approved, false)
-  assert.equal((await a.next("fixture.answer")).value, null)
+  assert.deepEqual((await a.next("fixture.answer")).value, { success: false, error_code: "user_denied" })
   const allow = await begin("list")
   b.send(allow)
   await b.barrier()
@@ -152,10 +153,10 @@ try {
   const heavy = await receipt(await authorize(await begin("read")))
   assert(Buffer.byteLength(JSON.stringify(heavy)) > 256 * 1024)
   a.send({ type: "fixture.pause" })
-  await a.next("fixture.paused")
-  for (let i = 0; i < 6; i++) a.send({ type: "fleet.status" })
+  const { slots } = await a.next("fixture.paused")
+  for (let i = 0; i < slots; i++) a.send({ type: "fleet.status" })
   a.send(heavy)
-  for (let i = 0; i < 6; i++) await a.next("fleet.status")
+  for (let i = 0; i < slots; i++) await a.next("fleet.status")
   const text = (await a.next("fixture.answer")).value.data
   assert.equal(Buffer.byteLength(text.text), 24 * 1024)
   assert.equal(text.truncated, true)
@@ -197,7 +198,16 @@ try {
   assert.equal((await a.barrier()).lock_count, 0)
   a.send({ type: "fixture.read" })
   await a.next("fixture.blocked")
-  console.log("PASS two authenticated WSClients, lease CAS, forged reply, >256KiB backpressure, scroll/key/wait, create/guarded close, edited-tab refusal, revocation and late replies")
+  a.send(await receipt(await authorize(await begin("list"))))
+  await a.next("fixture.answer")
+  const outdated = await begin("read")
+  b.send({ type: "tab.navigated", tabId: 4, url: "https://other.test/" })
+  assert.equal((await a.next("security.confirmation.expired")).confirmation_id, outdated.confirmation_id)
+  assert.equal((await a.next("fixture.answer")).value, null)
+  a.send(outdated)
+  assert.equal((await a.barrier()).lock_count, 0)
+  assert.equal((await b.barrier()).lock_count, 0)
+  console.log("PASS two authenticated WSClients, lease CAS, forged reply, >256KiB backpressure, scroll/key/wait, create/guarded close, edited-tab refusal, cross-socket navigation, revocation and late replies")
 } finally {
   for (const socket of sockets) socket.terminate()
 }

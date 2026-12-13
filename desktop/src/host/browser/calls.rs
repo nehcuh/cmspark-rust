@@ -85,15 +85,13 @@ impl Calls {
         let catalog = self.catalogs.get(thread).filter(|c| c.peer == peer);
         let req = Request::new(catalog, tool, args)?;
         if let Some(tab) = req.tab {
-            // The lock covers confirmation too. A stale dispatch cannot renew it.
-            if self
-                .pending
-                .values()
-                .any(|p| p.peer == peer && p.tab == Some(tab))
-            {
+            // Sockets have no trustworthy profile identifier. A reconnect or
+            // another authenticated socket may refer to the same Chrome tab.
+            // Serialize collisions conservatively, even during confirmation.
+            if self.pending.values().any(|p| p.tab == Some(tab)) {
                 return Err("该标签页正在确认、执行或等待已停止操作的回执，请稍后重试。".into());
             }
-            for c in self.catalogs.values_mut().filter(|c| c.peer == peer) {
+            for c in self.catalogs.values_mut() {
                 if let Some(t) = c.tabs.get_mut(&tab) {
                     t.snapshot = None;
                     if req.name == "close_tab" {
@@ -117,9 +115,13 @@ impl Calls {
         // review with the unabridged preview and a per-request manual code.
         let nonce = Uuid::new_v4().simple().to_string()[..6].to_ascii_uppercase();
         let id = Uuid::new_v4().to_string();
+        // Both existing confirmation UIs use worker_id (not thread_id) for
+        // "deny and stop" and send a separate chat.abort. Stamp the server's
+        // actual executing thread; the foreground thread can change or be null.
         let mut msg = json!({
             "type":"security.confirmation.request", "confirmation_id":id,
             "nonce_challenge":nonce, "tool_name":req.name, "thread_id":thread,
+            "worker_id":thread, "worker_role_label":"浏览器任务",
             "requested_at":Utc::now().to_rfc3339(), "timeout_ms":timeout,
             "dangerous_apis":[req.name], "risk_score":90, "risk_level":"high",
             "risk_category":"browser", "auto_confirm_eligible":false,
@@ -179,18 +181,26 @@ impl Calls {
                 }; // drain completed
                 let now = Instant::now();
                 if let Phase::Confirm(nonce) = &p.phase {
-                    let approved = msg["approved"] == true
-                        && msg["stop_thread"] != true
-                        && msg["nonce_response"] == nonce.as_str()
+                    let current = msg.get("stop_thread").is_none_or(|v| v == false)
                         && now < p.deadline
                         && !tx.is_closed();
+                    let approved = current
+                        && msg["approved"] == true
+                        && msg["nonce_response"] == nonce.as_str();
                     let mut out = vec![(
                         peer,
                         json!({"type":"security.confirmation.resolved",
                         "confirmation_id":id,"approved":approved}),
                     )];
                     if !approved {
-                        let _ = tx.try_send(Err("用户未授权本次操作，已取消。".into()));
+                        // Only an explicit single refusal may produce a final
+                        // tool-free response. Stops and malformed frames fail.
+                        let reply = if current && msg["approved"] == false {
+                            Ok(json!({"success":false,"error_code":"user_denied"}))
+                        } else {
+                            Err("本次确认未通过，已取消操作。".into())
+                        };
+                        let _ = tx.try_send(reply);
                         return out;
                     }
                     // Never reuse the confirmation id or any id supplied by the model.
@@ -225,7 +235,7 @@ impl Calls {
                             && result.is_ok()
                             && let Some(id) = req.tab
                         {
-                            self.revoke(peer, id, None);
+                            self.revoke(id, None, None);
                         }
                         if tx.try_send(result).is_err() {
                             self.catalogs.remove(&p.thread);
@@ -239,7 +249,7 @@ impl Calls {
                 let Some(tab) = tab_id(&msg["tab_id"]) else {
                     return vec![(peer, error("INVALID_TAB_ID"))];
                 };
-                let (mut out, count, draining) = self.revoke(peer, tab, None);
+                let (mut out, count, draining) = self.revoke(tab, Some(peer), None);
                 out.push((
                     peer,
                     json!({"type":"tab.force_release_result", "tab_id":tab,
@@ -247,8 +257,10 @@ impl Calls {
                 ));
                 out
             }
-            "tab.navigated" => tab_id(&msg["tabId"])
-                .map_or_else(Vec::new, |id| self.revoke(peer, id, msg["url"].as_str()).0),
+            "tab.navigated" => tab_id(&msg["tabId"]).map_or_else(Vec::new, |id| {
+                self.revoke(id, None, msg["url"].as_str().map(|url| (peer, url)))
+                    .0
+            }),
             _ => vec![],
         }
     }
@@ -266,19 +278,29 @@ impl Calls {
             "locks":locks,"lock_count":locks.len()})
     }
 
-    fn revoke(&mut self, peer: u64, tab: u64, url: Option<&str>) -> (Events, usize, bool) {
-        for c in self.catalogs.values_mut().filter(|c| c.peer == peer) {
+    // A manual release applies only to the caller. Navigation and confirmed
+    // closure invalidate all collisions without sharing another peer's fleet.
+    fn revoke(
+        &mut self,
+        tab: u64,
+        owner: Option<u64>,
+        opening: Option<(u64, &str)>,
+    ) -> (Events, usize, bool) {
+        let applies = |peer| owner.is_none_or(|id| id == peer);
+        for c in self.catalogs.values_mut().filter(|c| applies(c.peer)) {
             c.tabs.remove(&tab);
         }
         for p in self
             .pending
             .values_mut()
-            .filter(|p| p.peer == peer && matches!(p.phase, Phase::Execute))
+            .filter(|p| applies(p.peer) && matches!(p.phase, Phase::Execute))
         {
             // The browser announces a freshly created tab's first URL before
             // the task claim is returned. Only that exact URL is expected.
             let creating_other_url = p.work.as_ref().is_some_and(|(req, _)| {
-                req.name == "create_tab" && req.params["url"].as_str() != url
+                req.name == "create_tab"
+                    && !opening
+                        .is_some_and(|(peer, url)| peer == p.peer && req.params["url"] == url)
             });
             if (p.tab.is_none() || creating_other_url) && p.invalidated.len() < 128 {
                 p.invalidated.insert(tab);
@@ -287,7 +309,7 @@ impl Calls {
         let mut count = 0;
         let mut draining = false;
         let events = self.cancel(|p| {
-            if p.peer != peer {
+            if !applies(p.peer) {
                 return false;
             }
             if p.tab == Some(tab) {

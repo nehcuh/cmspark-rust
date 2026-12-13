@@ -29,6 +29,8 @@ pub mod plans;
 pub(crate) mod schedules;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub mod speakers;
+#[cfg(feature = "native-runtime")]
+pub(crate) mod task_loop;
 // Same predicate and source bytes as the selected Anneal unit in rust/verification.
 #[path = "../../lease/src/revision.rs"]
 pub(crate) mod revision;
@@ -411,7 +413,15 @@ impl Store {
         if self.runs.len() >= 8 || self.runs.iter().any(|r| r.thread == thread) {
             return Err("已有回复正在生成，请稍后重试".into());
         }
-        if body.trim().is_empty() || body.len() > 128 * 1024 {
+        // At most ten validated 512-byte filenames plus the display marker.
+        // The wire request has a separate 128 KiB bound on the original text.
+        let limit = 128 * 1024
+            + if attachment.is_some() {
+                10 * 512 + 24
+            } else {
+                0
+            };
+        if body.trim().is_empty() || body.len() > limit {
             return Err("单条消息须在 128 KB 以内且不能为空".into());
         }
         let ticket = self.seq.checked_add(1).ok_or("请重启后继续")?;
@@ -671,6 +681,12 @@ impl Store {
             }
         }
         result
+    }
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn signal_stop(&self, thread: i64) {
+        if let Some(run) = self.runs.iter().find(|r| r.thread == thread) {
+            run.cancel.store(true, Ordering::Release);
+        }
     }
     pub fn stop_thread(&mut self, thread: i64) -> Result<bool> {
         if let Some(run) = self.runs.iter().find(|r| r.thread == thread) {

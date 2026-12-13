@@ -25,6 +25,8 @@ struct Editor {
 impl Tools {
     pub(crate) fn plugin_idle(&self) -> bool {
         self.pending.is_none()
+            && self.terminal.is_none()
+            && self.conversation.is_none()
             && self.profiles.editor.is_none()
             && self.profiles.removing.is_none()
             && !self.profiles.saving
@@ -32,17 +34,22 @@ impl Tools {
 
     pub(crate) fn cancel(&mut self) {
         self.pending = None;
+        self.terminal = None;
+        self.conversation = None;
         self.profiles.editor = None;
         self.profiles.removing = None;
     }
 
     pub(super) fn current(&self, db: Option<&Store>) -> bool {
-        self.profiles.selected.as_ref().is_none_or(|p| {
-            db.is_some_and(|db| {
-                profile::panel::available(db, p)
-                    && profile::list(db).is_ok_and(|list| list.contains(p))
+        self.conversation
+            .as_ref()
+            .is_none_or(|s| s.link.active() && db.is_some_and(|db| db.selected == s.thread))
+            && self.profiles.selected.as_ref().is_none_or(|p| {
+                db.is_some_and(|db| {
+                    profile::panel::available(db, p)
+                        && profile::list(db).is_ok_and(|list| list.contains(p))
+                })
             })
-        })
     }
 
     fn destination(&self, cx: &App) -> Result<Target> {
@@ -78,7 +85,7 @@ impl Workspace {
     pub(super) fn plugin_card(&self, cx: &Context<Self>) -> Option<Div> {
         let (id, summary, ready, run) = self.plugin_review()?;
         let description = if run {
-            "仅批准这一次审查。程序拥有当前账户权限，可能访问其他目录或联网。系统会拒绝 ACP 反向文件和终端请求，输出只在本机显示。"
+            "本次只批准一轮。程序拥有当前账户权限，可能访问其他目录或联网。反向文件和终端请求会被拒绝，输出只在桌面显示。"
         } else {
             "请核对连接和启动参数。本次只更新设置，不授予自动执行权限。"
         };
@@ -101,6 +108,23 @@ impl Workspace {
                         .child(summary.to_owned()),
                 )
                 .child(muted(description, cx))
+                .when(self.can_hold_agent(id), |v| {
+                    v.child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                Button::new("plugin-retain")
+                                    .small()
+                                    .label("运行并保留上下文")
+                                    .disabled(!ready)
+                                    .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                                        s.hold_agent(id, e.click_count(), w, cx)
+                                    })),
+                            )
+                            .child(muted("保留同一进程，空闲 5 分钟关闭。追问仍需审批。", cx)),
+                    )
+                })
                 .child(
                     h_flex()
                         .justify_between()
@@ -138,6 +162,7 @@ impl Workspace {
             .is_some_and(|p| !profiles.rows.contains(p))
         {
             profiles.selected = None;
+            self.studio.mac.tools.cancel();
         }
     }
 
@@ -168,6 +193,66 @@ impl Workspace {
             }
             Err(e) => self.notice = e,
         }
+        cx.notify();
+    }
+
+    fn save_from_env(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self
+            .local
+            .as_ref()
+            .and_then(|s| s.directory().ok())
+            .map(std::path::Path::to_owned)
+        else {
+            return;
+        };
+        let profiles = &mut self.studio.mac.tools.profiles;
+        let Some(editor) = profiles.editor.as_ref() else {
+            return;
+        };
+        if profiles.saving
+            || !matches!(editor.target, Target::Program { .. })
+            || self.studio.quitting
+        {
+            return;
+        }
+        if !editor.secret.read(cx).value().is_empty() {
+            self.notice = "请清空密钥框，再复制同名变量。".into();
+            cx.notify();
+            return;
+        }
+        let field = editor.variable.clone();
+        let name = editor.name.read(cx).value().trim().to_owned();
+        let variable = field.read(cx).value().trim().to_owned();
+        let target = editor.target.clone();
+        let binding = editor.binding.clone();
+        let shared = editor.shared;
+        profiles.saving = true;
+        let task = cx.background_spawn(async move {
+            let value = crate::host::env::for_profile(&dir, &variable)?;
+            let entry = Profile::new(&name, target, shared, &value, &variable)?;
+            entry.check_review(binding.as_deref())?;
+            Ok::<_, String>((entry, value))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                let profiles = &mut s.studio.mac.tools.profiles;
+                profiles.saving = false;
+                if profiles
+                    .editor
+                    .as_ref()
+                    .is_some_and(|e| e.variable == field)
+                    && !s.studio.quitting
+                {
+                    match result {
+                        Ok((entry, value)) => s.change_profile(entry, Some(value), cx),
+                        Err(e) => s.notice = e,
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -409,6 +494,8 @@ impl Workspace {
             .when(env,|v|v.child(Input::new(&editor.variable).aria_label("凭据变量名")))
             .when(secure,|v|v.child(Input::new(&editor.secret).aria_label("连接密钥"))
                 .child(muted(if env {"批准后，所选程序及其子进程可以读取该变量。"}else{"批准后，仅向此 HTTPS 地址附加 Bearer 凭据。"},cx)))
+            .when(env,|v|v.child(muted("也可留空密钥，按变量名复制到此连接的钥匙串。之后修改或删除原变量不会更新副本。",cx))
+                .child(Button::new("profile-from-env").small().label("复制同名变量并保存连接").on_click(cx.listener(|s,_,_,cx|s.save_from_env(cx)))))
             .child(h_flex().flex_wrap().gap_2()
                 .child(Button::new("profile-share").small().label(if editor.shared {"已允许扩展查看名称"}else{"允许扩展查看名称"})
                     .when(editor.shared,|b|b.primary())

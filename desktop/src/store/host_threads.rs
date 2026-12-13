@@ -31,10 +31,24 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     CREATE TRIGGER IF NOT EXISTS host_add_line AFTER INSERT ON lines BEGIN
         INSERT INTO host_messages(line,thread,created) VALUES(new.id,new.thread,CAST(unixepoch('subsec')*1000 AS INTEGER));
     END;
+    CREATE TRIGGER IF NOT EXISTS host_digest_insert AFTER INSERT ON lines BEGIN
+        UPDATE host_threads SET metadata=json_remove(metadata,'$.digest')
+            WHERE thread=new.thread AND json_type(metadata,'$.digest') IS NOT NULL;
+    END;
+    CREATE TRIGGER IF NOT EXISTS host_digest_delete AFTER DELETE ON lines BEGIN
+        UPDATE host_threads SET metadata=json_remove(metadata,'$.digest')
+            WHERE thread=old.thread AND json_type(metadata,'$.digest') IS NOT NULL;
+    END;
+    CREATE TRIGGER IF NOT EXISTS host_digest_edit AFTER UPDATE OF user,body,state,thread ON lines BEGIN
+        UPDATE host_threads SET metadata=json_remove(metadata,'$.digest')
+            WHERE thread IN (old.thread,new.thread) AND json_type(metadata,'$.digest') IS NOT NULL;
+    END;
     INSERT INTO host_threads(thread,created) SELECT id,updated FROM threads t
       WHERE NOT EXISTS(SELECT 1 FROM host_threads h WHERE h.thread=t.id);
     INSERT INTO host_messages(line,thread,created) SELECT l.id,l.thread,t.updated FROM lines l
       JOIN threads t ON l.thread=t.id WHERE NOT EXISTS(SELECT 1 FROM host_messages m WHERE m.line=l.id);
+    UPDATE host_threads SET metadata=json_set(metadata,'$.loop_state.status','stopped_user')
+      WHERE json_extract(metadata,'$.loop_state.status')='active';
     COMMIT;").map_err(db_error)
 }
 
@@ -68,6 +82,8 @@ fn title(alias: &Value) -> Result<String> {
         .collect())
 }
 
+#[cfg(feature = "native-runtime")]
+pub(crate) mod manage;
 #[cfg(feature = "native-runtime")]
 mod protocol;
 #[cfg(feature = "native-runtime")]

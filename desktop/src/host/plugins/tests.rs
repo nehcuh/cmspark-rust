@@ -1,69 +1,24 @@
 use super::{TTL, WAIT};
+use crate::host::wire::fixture::{paired, read};
 use crate::{
-    Event, Page,
+    Page,
     execution::profile::{self, Profile, Target},
-    host::wire,
     store::private_test_dir,
     tests::fixture,
 };
 use gpui_kit::{AppContext, TestAppContext, px, test::TestWindowExt};
-use ring::hmac;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     fs,
-    net::TcpStream,
     os::unix::fs::PermissionsExt,
     time::{Duration, Instant},
 };
-use tungstenite::{Message, WebSocket, client::IntoClientRequest};
-
-fn read(socket: &mut WebSocket<TcpStream>) -> Value {
-    serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap()
-}
-
-// Authenticate with our private, ephemeral listener only. No startup app,
-// saved extension, system profiles, Keychain records or remote services.
-fn paired(
-    dir: &std::path::Path,
-) -> (
-    wire::Server,
-    WebSocket<TcpStream>,
-    u64,
-    async_channel::Receiver<Event>,
-) {
-    let extension = "abcdefghijklmnopabcdefghijklmnop";
-    let (tx, rx) = async_channel::bounded(16);
-    let server = wire::Server::start(dir, 0, extension, tx).unwrap();
-    let port = server.port();
-    let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    let mut request = format!("ws://127.0.0.1:{port}/")
-        .into_client_request()
-        .unwrap();
-    request.headers_mut().insert(
-        "origin",
-        format!("chrome-extension://{extension}").parse().unwrap(),
-    );
-    let (mut socket, _) = tungstenite::client(request, tcp).unwrap();
-    let nonce = read(&mut socket)["nonce"].as_str().unwrap().to_owned();
-    let client_nonce = "1234567890abcdef".repeat(2);
-    let body = format!("CMspark/ws/v1|extension|{port}|{extension}|{nonce}|{client_nonce}");
-    let mac = hmac::Key::new(hmac::HMAC_SHA256, server.pairing_key().as_bytes());
-    let frame = json!({"type":"auth.handshake","native_auth":1,"protocol_version":1,"client_nonce":client_nonce,
-        "proof":hex::encode(hmac::sign(&mac,body.as_bytes()))});
-    socket.send(Message::text(frame.to_string())).unwrap();
-    assert_eq!(read(&mut socket)["type"], "auth.ok");
-    let Event::Host(wire::Update::Connect { peer, .. }) = rx.recv_blocking().unwrap() else {
-        panic!()
-    };
-    (server, socket, peer, rx)
-}
 
 #[gpui_kit::test]
 fn desktop_controls_require_fresh_single_click_and_live_peer(cx: &mut TestAppContext) {
     for small in [false, true] {
         let dir = private_test_dir();
-        let (server, _socket, peer, _rx) = paired(dir.path());
+        let (server, _socket, peer, _rx) = paired(dir.path(), false);
         let (win, app) = fixture(cx, small);
         cx.update_window(win, |_, w, cx| {
             w.activate_window();
@@ -122,6 +77,11 @@ fn desktop_controls_require_fresh_single_click_and_live_peer(cx: &mut TestAppCon
 
 #[gpui_kit::test]
 fn acp_review_requires_scope_and_only_returns_native_lifecycle(cx: &mut TestAppContext) {
+    for keep in [false, true] {
+        exercise_agent(cx, keep)
+    }
+}
+fn exercise_agent(cx: &mut TestAppContext, keep: bool) {
     let dir = private_test_dir();
     let root = dir.path().canonicalize().unwrap();
     let exe = root.join("test-agent");
@@ -134,6 +94,10 @@ echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"test"}}'
 read -r request
 echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"DESKTOP_ONLY"}}}}'
 echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+read -r request || exit 0
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"DESKTOP_ONLY_2"}}}}'
+echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+read -r request || exit 0
 "#).unwrap();
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
     let p = Profile::new(
@@ -149,69 +113,224 @@ echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
         "",
     )
     .unwrap();
-    let (server, mut socket, peer, _rx) = paired(&root);
+    let (server, mut socket, peer, _rx) = paired(&root, false);
     let (win, app) = fixture(cx, false);
     let (events, work) = async_channel::bounded(16);
     let ui = cx.update(|cx| app.update(cx, |s, _| std::mem::replace(&mut s.tx, events)));
-    cx.update_window(win,|_,w,cx|{
-        w.activate_window();
-        app.update(cx,|s,cx|{
-            let db=s.local.as_ref().unwrap();
-            db.host_create(&json!({"id":"thread","alias":"fixture"})).unwrap();
-            profile::change(db,&p,false).unwrap();
-            s.host.server=Some(server);
-            s.host.peers.insert(peer);
-            s.host.browser.connect(peer,"panel","fixture");
-            s.page(Page::Resources,w,cx);
-            s.studio.mac.tools.show=true;
-            let start=json!({"type":"acp.ui_start","thread_id":"thread","agent_id":"audit",
-                "workspace_root":root,"goal":"Review this","mode":"review_readonly","cloud_disclosure_accepted":true});
-            s.handle_plugin(peer,&start,w,cx).unwrap();
-            assert!(s.studio.runtime.running().is_empty());
-        });
-    }).unwrap();
-    let offered = read(&mut socket);
-    assert_eq!(offered["state"], "offered");
-    cx.run_until_parked();
-    std::thread::sleep(WAIT + Duration::from_millis(20));
+    let start = json!({"type":"acp.ui_start","thread_id":"thread","agent_id":"audit",
+        "workspace_root":root,"goal":"Review this","mode":"review_readonly","cloud_disclosure_accepted":true});
     cx.update_window(win, |_, w, cx| {
-        app.update(cx, |s, cx| s.plugin_tick(cx));
-        w.render_frame(cx);
-        assert!(w.is_window_active());
-        w.click("plugin-approve", cx);
-        let s = app.read(cx);
-        assert!(s.host.plugins.running.is_some(), "{}", s.notice);
+        w.activate_window();
+        app.update(cx, |s, cx| {
+            let db = s.local.as_ref().unwrap();
+            db.host_create(&json!({"id":"thread","alias":"fixture"}))
+                .unwrap();
+            profile::change(db, &p, false).unwrap();
+            s.host.server = Some(server);
+            s.host.peers.insert(peer);
+            s.host.browser.connect(peer, "panel", "fixture");
+            s.page(Page::Resources, w, cx);
+            s.studio.mac.tools.show = true;
+            assert!(s.handle_plugin(peer, &start, w, cx).is_err());
+            for kind in ["terminal.open", "terminal.input", "terminal.tail.read"] {
+                let request = json!({"type":kind,"user_gesture":true,"thread_id":"thread",
+                    "cwd":root,"argv":["not-a-command"],"b64":"ZmFrZQ=="});
+                let reply = s.handle_plugin(peer, &request, w, cx).unwrap().unwrap();
+                assert_eq!(reply["type"], "terminal.error");
+                assert_eq!(reply["code"], "native_only");
+                assert!(!reply.to_string().contains(root.to_str().unwrap()));
+                assert!(s.studio.mac.tools.plugin_idle());
+            }
+        });
     })
     .unwrap();
-    let until = Instant::now() + Duration::from_secs(6);
-    loop {
-        while let Ok(update) = work.try_recv() {
-            ui.try_send(update).unwrap();
+    let set = json!({"type":"workspace.set","thread_id":"thread","path":root});
+    for (index, selected) in [
+        None,
+        Some(root.join("not-enrolled")),
+        Some(root.clone()),
+        Some(root.clone()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cx.update_window(win,|_,w,cx|{
+            app.update(cx,|s,cx|{
+                let pick=json!({"type":"workspace.pick","thread_id":"thread","initial_path":"/never-used"});
+                assert!(s.handle_plugin(peer,&pick,w,cx).unwrap().is_none());
+            });
+        }).unwrap();
+        cx.run_until_parked();
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|options| {
+            assert!(!options.files && options.directories && !options.multiple);
+            selected.clone().map(|p| vec![p])
+        });
+        cx.run_until_parked();
+        let answer = read(&mut socket);
+        assert_eq!(answer["type"], "workspace.pick_result");
+        let accepted = selected.as_ref() == Some(&root);
+        if accepted {
+            assert_eq!(answer["path"], json!(root));
+            assert_eq!(answer["bound"], true);
+            assert_eq!(answer["thread"]["id"], "thread");
+            assert_eq!(answer["thread"]["workspace_root"], json!(root));
+        } else {
+            assert!(answer.get("path").is_none() && !answer.to_string().contains("not-enrolled"));
+        }
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                let mut other = set.clone();
+                other["path"] = json!(root.join("not-enrolled"));
+                assert!(s.handle_plugin(peer, &other, w, cx).is_err());
+                let result = s.handle_plugin(peer, &set, w, cx);
+                assert_eq!(result.is_ok(), accepted);
+                if accepted {
+                    let result = result.unwrap().unwrap();
+                    assert_eq!(result["type"], "workspace.set_result");
+                    assert_eq!(result["thread"]["workspace_root"], json!(root));
+                    let db = s.local.as_ref().unwrap();
+                    let row = db.host_id("thread", false).unwrap();
+                    assert!(db.host_row(row).unwrap()["workspace_root"].is_null());
+                    let clear = json!({"type":"workspace.clear","thread_id":"thread"});
+                    assert_eq!(
+                        s.handle_plugin(peer, &clear, w, cx).unwrap().unwrap()["code"],
+                        "user_gesture_required"
+                    );
+                }
+                if index == 2 {
+                    let clear =
+                        json!({"type":"workspace.clear","thread_id":"thread","user_gesture":true});
+                    let reply = s.handle_plugin(peer, &clear, w, cx).unwrap().unwrap();
+                    assert_eq!(reply["type"], "workspace.clear_result");
+                    assert!(reply["thread"]["workspace_root"].is_null());
+                    assert!(s.handle_plugin(peer, &set, w, cx).is_err());
+                    assert!(s.handle_plugin(peer, &start, w, cx).is_err());
+                    return;
+                }
+                assert_eq!(s.handle_plugin(peer, &start, w, cx).is_ok(), accepted);
+                assert!(s.studio.runtime.running().is_empty());
+            });
+        })
+        .unwrap();
+    }
+    let offered = read(&mut socket);
+    assert_eq!(offered["state"], "offered");
+    let next = json!({"type":"acp.session.prompt","session_id":offered["session_id"],"thread_id":"thread","text":"Second private turn"});
+    for turn in 1..=if keep { 2 } else { 1 } {
+        if turn == 2 {
+            cx.update_window(win, |_, w, cx| {
+                app.update(cx, |s, cx| {
+                    assert!(s.held_agent().is_some());
+                    for field in ["session_id", "thread_id", "argv", "workspace_root"] {
+                        let mut bad = next.clone();
+                        bad[field] = json!("other");
+                        assert!(s.handle_plugin(peer, &bad, w, cx).is_err());
+                    }
+                    assert!(s.handle_plugin(peer, &next, w, cx).unwrap().is_none());
+                    assert!(s.handle_plugin(peer, &next, w, cx).is_err());
+                    assert!(s.studio.runtime.running().is_empty());
+                });
+                w.render_frame(cx);
+                assert_eq!(w.find("plugin-approve").disabled(), Some(true));
+            })
+            .unwrap();
+            assert_eq!(read(&mut socket)["state"], "offered");
         }
         cx.run_until_parked();
-        let done = cx.update(|cx| {
-            app.update(cx, |s, cx| {
-                s.plugin_tick(cx);
-                s.host.plugins.running.is_none()
-            })
-        });
-        if done {
-            break;
+        std::thread::sleep(WAIT + Duration::from_millis(20));
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| s.plugin_tick(cx));
+            w.render_frame(cx);
+            assert!(w.is_window_active());
+            w.click(
+                if keep && turn == 1 {
+                    "plugin-retain"
+                } else {
+                    "plugin-approve"
+                },
+                cx,
+            );
+            let s = app.read(cx);
+            assert!(s.host.plugins.running.is_some(), "{}", s.notice);
+        })
+        .unwrap();
+        let until = Instant::now() + Duration::from_secs(6);
+        loop {
+            while let Ok(update) = work.try_recv() {
+                ui.try_send(update).unwrap();
+            }
+            cx.run_until_parked();
+            let done = cx.update(|cx| {
+                app.update(cx, |s, cx| {
+                    s.plugin_tick(cx);
+                    s.host.plugins.running.is_none()
+                })
+            });
+            if done {
+                break;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(Instant::now() < until);
-        std::thread::sleep(Duration::from_millis(5));
+        cx.update(|cx| {
+            assert_eq!(
+                app.read(cx).studio.runtime.tool_output.as_deref(),
+                Some(if turn == 1 {
+                    "DESKTOP_ONLY"
+                } else {
+                    "DESKTOP_ONLY_2"
+                })
+            )
+        });
+        for (i, state) in [
+            "running",
+            "running",
+            if keep { "running" } else { "closed" },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let msg = read(&mut socket);
+            if i == 0 && turn == 2 {
+                assert_eq!(msg["type"], "acp.session.prompt.accepted");
+            }
+            assert_eq!(msg["state"], state);
+            assert_eq!(msg["session_id"], offered["session_id"]);
+            assert!(!msg.to_string().contains("DESKTOP_ONLY"));
+            assert!(!msg.to_string().contains(root.to_str().unwrap()));
+        }
     }
-    cx.update(|cx| {
-        assert_eq!(
-            app.read(cx).studio.runtime.tool_output.as_deref(),
-            Some("DESKTOP_ONLY")
-        )
-    });
-    for state in ["running", "running", "closed"] {
-        let msg = read(&mut socket);
-        assert_eq!(msg["state"], state);
-        assert_eq!(msg["session_id"], offered["session_id"]);
-        assert!(!msg.to_string().contains("DESKTOP_ONLY"));
-        assert!(!msg.to_string().contains(root.to_str().unwrap()));
+    if keep {
+        cx.update_window(win,|_,w,cx|{
+            app.update(cx,|s,cx|{
+                let cancel=json!({"type":"acp.session.cancel","session_id":offered["session_id"],"thread_id":"thread"});
+                assert_eq!(s.handle_plugin(peer,&cancel,w,cx).unwrap().unwrap()["type"],"acp.session.cancel.ack");
+                assert!(s.handle_plugin(peer,&next,w,cx).is_err());
+                assert!(s.held_agent().is_none());
+            });
+        }).unwrap();
+        assert_eq!(read(&mut socket)["state"], "closed");
     }
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            let follow=json!({"type":"acp.session.followup","session_id":offered["session_id"],"thread_id":"thread","goal":"Review again"});
+            s.handle_plugin(peer, if keep{&start}else{&follow}, w, cx).unwrap();
+            assert!(s.host.plugins.busy_for("thread"));
+            assert!(!s.host.plugins.busy_for("other"));
+            let db = s.local.as_ref().unwrap();
+            let row = db.host_id("thread", false).unwrap();
+            db.save_loop(row, &Default::default(), true).unwrap();
+            assert!(!super::workspace::allowed(db, row));
+            s.host.plugins.stop_thread("thread");
+            s.plugin_tick(cx);
+            assert!(!s.host.plugins.busy_for("thread"));
+            assert!(s.handle_plugin(peer, &start, w, cx).is_err());
+            assert!(s.studio.runtime.running().is_empty());
+        });
+    })
+    .unwrap();
+    assert_eq!(read(&mut socket)["state"], "offered");
+    assert_eq!(read(&mut socket)["type"], "acp.ui_start.denied");
+    assert_eq!(read(&mut socket)["state"], "closed");
 }

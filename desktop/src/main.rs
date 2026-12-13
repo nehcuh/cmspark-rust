@@ -87,7 +87,11 @@ enum Event {
     #[cfg(feature = "native-runtime")]
     Host(host::wire::Update),
     #[cfg(feature = "native-runtime")]
+    Control(host::control::Request),
+    #[cfg(feature = "native-runtime")]
     Tool(host::ToolRequest),
+    #[cfg(feature = "native-runtime")]
+    ToolReceipt(u64, String, bool),
     #[cfg(feature = "native-runtime")]
     Work(Box<runtime::Update>),
     #[cfg(all(target_os = "macos", feature = "native-runtime"))]
@@ -278,7 +282,13 @@ impl Workspace {
                 #[cfg(feature = "native-runtime")]
                 s.tabs.clear();
                 #[cfg(feature = "native-runtime")]
-                s.host.close();
+                {
+                    s.host.controller = None;
+                    if let Some(db) = &s.local {
+                        s.host.stop_loops(db, None);
+                    }
+                    s.host.close();
+                }
                 let _ = s.stash(cx);
                 if let Some(db) = &mut s.local {
                     let _ = db.stop();
@@ -405,7 +415,10 @@ impl Workspace {
             app.studio.mac.tools.show = true
         }
         #[cfg(feature = "native-runtime")]
-        app.start_activity_watch(cx);
+        {
+            app.start_activity_watch(cx);
+            app.start_control();
+        }
         #[cfg(all(feature = "native-runtime", not(feature = "snapshot")))]
         app.restore_host(cx);
         app.load_draft(w, cx);
@@ -534,7 +547,40 @@ impl Workspace {
     fn receive(&mut self, e: Event, w: &mut Window, cx: &mut Context<Self>) {
         match e {
             #[cfg(feature = "native-runtime")]
+            Event::Control(request) => {
+                use host::control::Action;
+                match request.action() {
+                    Some(Action::Stop) => {
+                        let ready = self.try_close(cx);
+                        request.answer(ready || self.studio.quitting);
+                        if ready {
+                            cx.quit();
+                        } else {
+                            cx.activate(true);
+                            w.activate_window();
+                            cx.notify();
+                        }
+                    }
+                    Some(Action::Status) => request.answer(!self.studio.quitting),
+                    Some(Action::Show) if !self.studio.quitting => {
+                        cx.activate(true);
+                        w.activate_window();
+                        cx.notify();
+                        request.answer(true);
+                    }
+                    _ => request.answer(false),
+                }
+            }
+            #[cfg(feature = "native-runtime")]
             Event::Host(update) => self.host_event(update, w, cx),
+            #[cfg(feature = "native-runtime")]
+            Event::ToolReceipt(ticket, name, success) => {
+                if let Some(db) = &self.local
+                    && let Err(e) = self.host.receipt(db, ticket, &name, success)
+                {
+                    self.notice = e;
+                }
+            }
             #[cfg(feature = "native-runtime")]
             Event::Tool(call) => {
                 if let Some(db) = &self.local {
@@ -777,6 +823,17 @@ impl Workspace {
             return;
         }
         #[cfg(feature = "native-runtime")]
+        if self
+            .local
+            .as_ref()
+            .and_then(|db| db.public_id(db.selected).ok())
+            .is_some_and(|id| self.host.parsing_for(&id))
+        {
+            self.notice = "此对话正在接收附件，请稍候。".into();
+            cx.notify();
+            return;
+        }
+        #[cfg(feature = "native-runtime")]
         if !self.panel_owns_input() {
             self.notice = "此对话正在浮窗中编辑，请先交还侧栏。".into();
             cx.notify();
@@ -889,6 +946,9 @@ impl Workspace {
             #[cfg(feature = "native-runtime")]
             if let Some(ticket) = active {
                 self.cache.pending.remove(&ticket);
+                if let Ok(public) = db.public_id(db.selected) {
+                    let _ = self.host.stop_progress(db, &public);
+                }
                 self.host.retire(ticket);
             }
             self.sync_list(false, cx);
@@ -907,7 +967,10 @@ impl Workspace {
                 self.notice = e
             }
             #[cfg(feature = "native-runtime")]
-            self.host.retire_all();
+            {
+                self.host.stop_loops(db, None);
+                self.host.retire_all();
+            }
         } else {
             let out = self.client.stop();
             self.dispatch(out);
@@ -1061,7 +1124,10 @@ actions!(
 );
 fn main() {
     #[cfg(feature = "native-runtime")]
-    host::uploads::worker_entry();
+    {
+        host::uploads::worker_entry();
+        host::control::cli();
+    }
     #[cfg(all(target_os = "macos", feature = "native-runtime"))]
     browser::run_worker_if_requested();
     let mode = setup();

@@ -161,3 +161,59 @@ fn acp_declines_write_and_access_ignores_thoughts_and_binds_updates() {
         assert_eq!(m.sent[4]["result"]["outcome"]["outcome"], "cancelled")
     }
 }
+
+#[test]
+fn retained_mcp_still_checks_current_catalog_and_increments_rpc_ids() {
+    let mut m = Mock::server("tools");
+    let mut context = Context::default();
+    m.add(2, json!({"tools":[tool()]}));
+    m.add(3, json!({"content":[]}));
+    m.add(4, json!({"tools":[]}));
+    context.run(call(), &mut m).unwrap();
+    assert!(context.run(call(), &mut m).is_err());
+    assert_eq!(
+        m.sent
+            .iter()
+            .filter(|r| r["method"] == "initialize")
+            .count(),
+        1
+    );
+    assert_eq!(
+        m.sent
+            .iter()
+            .filter(|r| r["method"] == "tools/call")
+            .count(),
+        1
+    );
+    assert_eq!(m.sent.last().unwrap()["id"], 4);
+    assert_eq!(m.sent.last().unwrap()["method"], "tools/list");
+    let prompt = Operation::AcpPrompt {
+        cwd: "/synthetic".into(),
+        prompt: "private".into(),
+    };
+    assert!(context.run(prompt, &mut m).is_err());
+}
+
+#[test]
+fn retained_agent_rejects_other_directories_and_foreign_session_updates() {
+    let mut m = Mock::default();
+    let mut context = Context::default();
+    let prompt = |cwd: &str| Operation::AcpPrompt {
+        cwd: cwd.to_owned(),
+        prompt: "private".into(),
+    };
+    m.add(1, json!({"protocolVersion":1}));
+    m.add(2, json!({"sessionId":"owned"}));
+    let update = |id: &str| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":id,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"first"}}}});
+    m.incoming.push_back(update("owned"));
+    m.add(3, json!({"stopReason":"end_turn"}));
+    assert_eq!(context.run(prompt("/synthetic"), &mut m).unwrap(), "first");
+    assert!(context.run(prompt("/elsewhere"), &mut m).is_err());
+    assert!(context.run(call(), &mut m).is_err());
+    assert_eq!(m.sent.len(), 3);
+    m.incoming.push_back(update("other"));
+    m.add(4, json!({"stopReason":"end_turn"}));
+    assert!(context.run(prompt("/synthetic"), &mut m).is_err());
+    assert_eq!(m.sent.len(), 4);
+    assert_eq!(m.sent[3]["params"]["sessionId"], "owned");
+}
