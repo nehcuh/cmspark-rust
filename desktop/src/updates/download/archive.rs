@@ -1,4 +1,4 @@
-//! Verify the central directory and local names for a Native ditto archive.
+//! Verify the central directory and local names for a Native archive.
 //! Do not decompress, extract or execute any bundled file.
 use super::MAX_ZIP;
 use std::{
@@ -6,7 +6,20 @@ use std::{
     io::{Read, Seek, SeekFrom},
 };
 
-// Native archives are single-disk, non-ZIP64 ditto output with one app bundle.
+#[cfg(target_os = "linux")]
+const LAUNCHER: &str = "cmspark-native";
+#[cfg(windows)]
+const LAUNCHER: &str = "CMsparkNative.exe";
+#[cfg(not(target_os = "macos"))]
+const FILES: [(&str, u16); 3] = [
+    (LAUNCHER, 0o100755),
+    ("README.txt", 0o100644),
+    ("audio-licenses.txt", 0o100644),
+];
+
+// Native archives are single-disk, non-ZIP64. Outside macOS require the
+// exact flat format produced by examples/package-native.rs. No gaps, extra
+// fields, data descriptors, alternate names, links or hidden payloads.
 pub(super) fn verify_layout(file: &mut File, size: u64) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     let invalid = || Error::from(ErrorKind::InvalidData);
@@ -23,11 +36,15 @@ pub(super) fn verify_layout(file: &mut File, size: u64) -> std::io::Result<()> {
         return Err(invalid());
     }
     file.seek(SeekFrom::Start(offset))?;
-    let mut launcher = false;
-    let mut plist = false;
+    #[cfg(not(target_os = "macos"))]
+    if usize::from(count) != FILES.len() {
+        return Err(invalid());
+    }
+    #[cfg(target_os = "macos")]
+    let (mut launcher, mut plist) = (false, false);
     let mut last_end = 0u64;
     let mut expanded = 0u64;
-    for _ in 0..count {
+    for _index in 0..count {
         let mut header = [0u8; 46];
         file.read_exact(&mut header)?;
         let len = |i: usize| u16::from_le_bytes([header[i], header[i + 1]]);
@@ -55,6 +72,19 @@ pub(super) fn verify_layout(file: &mut File, size: u64) -> std::io::Result<()> {
         {
             return Err(invalid());
         }
+        #[cfg(not(target_os = "macos"))]
+        if (path, len(40)) != FILES[usize::from(_index)]
+            || len(38) != 0
+            || len(8) != 0
+            || len(30) != 0
+            || len(32) != 0
+            || !(1..=256 * 1024 * 1024).contains(&field(24))
+            || field(20) == 0
+            || field(42) != last_end
+        {
+            return Err(invalid());
+        }
+        #[cfg(target_os = "macos")]
         match path {
             "CMspark Native.app/Contents/MacOS/CMsparkNative" => {
                 if launcher || field(24) == 0 {
@@ -85,6 +115,10 @@ pub(super) fn verify_layout(file: &mut File, size: u64) -> std::io::Result<()> {
         {
             return Err(invalid());
         }
+        #[cfg(not(target_os = "macos"))]
+        if local[4..30] != header[6..32] {
+            return Err(invalid());
+        }
         let mut local_name = vec![0u8; name.len()];
         file.read_exact(&mut local_name)?;
         last_end = file.stream_position()?
@@ -95,7 +129,15 @@ pub(super) fn verify_layout(file: &mut File, size: u64) -> std::io::Result<()> {
         }
         file.seek(SeekFrom::Start(next))?;
     }
-    if !launcher || !plist || file.stream_position()? != offset + length {
+    #[cfg(target_os = "macos")]
+    if !launcher || !plist {
+        return Err(invalid());
+    }
+    #[cfg(not(target_os = "macos"))]
+    if last_end != offset {
+        return Err(invalid());
+    }
+    if file.stream_position()? != offset + length {
         return Err(invalid());
     }
     Ok(())

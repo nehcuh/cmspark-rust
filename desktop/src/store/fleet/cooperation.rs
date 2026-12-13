@@ -67,9 +67,9 @@ impl Store {
         let mut changed = false;
         for worker in plan.running() {
             let (message,state,empty,collected):(String,String,bool,bool)=self.db.query_row(
-                "SELECT m.public_id,l.state,trim(l.body)='',w.collected IS l.id
-                 FROM native_workers w JOIN host_threads h ON h.thread=w.child JOIN lines l ON l.thread=w.child
-                 JOIN host_messages m ON m.line=l.id WHERE w.parent=? AND h.public_id=? AND l.user=0 ORDER BY l.id DESC LIMIT 1",
+                "SELECT m.public_id,l.state,l.blank,w.collected IS l.id
+                 FROM native_workers w JOIN host_threads h ON h.thread=w.child JOIN native_reports l ON l.thread=w.child
+                 JOIN host_messages m ON m.line=l.id WHERE w.parent=? AND h.public_id=? ORDER BY l.id DESC LIMIT 1",
                 params![owner,worker],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(db_error)?.ok_or("PLAN_WORKER_MISSING")?;
             if state == "live" || (state.is_empty() && !empty && !collected) {
                 continue;
@@ -141,6 +141,7 @@ impl Store {
     }
 
     pub(crate) fn create_cooperation(&self, owner: i64, args: &Value) -> Result<Value> {
+        self.check_board_open(owner)?;
         let plan = Plan::new(args)?;
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
         if self.worker_parent(owner)?.is_some() || self.load_cooperation(owner)?.is_some() {
@@ -152,18 +153,29 @@ impl Store {
             .map(str::to_owned)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         tx.execute("UPDATE host_threads SET metadata=json_set(metadata,'$.orchestrator_run_id',?,'$.agent_role','orchestrator','$.board_mode',json('true')) WHERE thread=?",params![run,owner]).map_err(db_error)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO native_board(owner,board) VALUES(?,?)",
-            params![owner, new_board().to_string()],
-        )
-        .map_err(db_error)?;
         self.save_cooperation(owner, &plan)?;
+        let mut board = self.board(owner)?;
+        if board.is_null() {
+            board = new_board();
+        }
+        let goals = args["tasks"]
+            .as_array()
+            .ok_or("INVALID_TASKS")?
+            .iter()
+            .filter_map(|t| t["goal"].as_str())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        board["goal"] = json!(host_search::utf16_prefix(&goals, 4000));
+        board["updated_at"] = json!(Utc::now().to_rfc3339());
+        self.project_intents(owner, &mut board)?;
+        self.store_board(owner, &board)?;
         tx.commit().map_err(db_error)?;
         Ok(plan.status())
     }
 
     pub(crate) fn review_cooperation(&self, owner: i64, args: &Value) -> Result<Value> {
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        self.check_board_open(owner)?;
         let mut plan = self.current_plan(owner)?;
         let (key, message, report) = plan.ready_for_review(args)?;
         let body:String=tx.query_row("SELECT l.body FROM native_workers w JOIN host_threads h ON h.thread=w.child
@@ -189,7 +201,8 @@ impl Store {
             let status=if task["accepted"]==true {"done"} else if task["runtime_status"]=="running" {"claimed"} else {"open"};
             let worker=task["attempts"].as_array().and_then(|a|a.last()).filter(|_|status=="claimed").map(|a|&a["worker_id"]);
             json!({"id":task["id"],"description":task["goal"],"status":status,"priority":"normal",
-                "claimed_by_worker_id":worker,"heartbeat_at":null,"parent_fact_ids":[],"result_fact_ids":[],
+                "claimed_by_worker_id":worker,"runtime_status":task["runtime_status"],"next_action":task["next_action"],
+                "heartbeat_at":null,"parent_fact_ids":[],"result_fact_ids":[],
                 "depends_on_intent_ids":task["depends_on"],"created_at":at,"updated_at":at,"provenance":provenance})
         }).collect::<Vec<_>>();
         board["intents"] = json!(intents);

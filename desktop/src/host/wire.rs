@@ -27,7 +27,7 @@ use zeroize::Zeroizing;
 pub const PORT: u16 = 23401;
 const MAX_PENDING: usize = 8;
 const MAX_CLIENTS: usize = 8;
-const MAX_MSG: usize = 10 * 1024 * 1024;
+pub(super) const MAX_MSG: usize = 10 * 1024 * 1024;
 const MAX_OUTBOX: usize = 256;
 const POLL: Duration = Duration::from_millis(25);
 static NEXT_PEER: AtomicU64 = AtomicU64::new(1);

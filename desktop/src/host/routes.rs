@@ -176,7 +176,7 @@ impl Workspace {
                 {
                     return Err("invalid_idle_request".into());
                 }
-                json!({"type":"cockpit.idle.result","state":if db.busy()||self.host.env.busy()||self.host.book.busy||self.host.uploads.has_stage()||self.host.parsing.is_some()||self.host.browser.busy(){"BUSY"}else{"IDLE"}})
+                json!({"type":"cockpit.idle.result","state":if db.busy()||self.host.env.busy()||self.host.book.busy||self.host.uploads.has_stage()||!self.host.parsing.is_empty()||self.host.browser.busy(){"BUSY"}else{"IDLE"}})
             }
             #[cfg(target_os = "macos")]
             kind if kind.starts_with("apps.")
@@ -473,10 +473,10 @@ impl Workspace {
                 let stage = self.host.uploads.abort_stage(peer, public);
                 let parsing = self.host.parsing_for(public);
                 if parsing {
-                    if self.host.parsing.as_ref().is_none_or(|p| p.peer != peer) {
+                    if self.host.parsing.get(public).is_none_or(|p| p.peer != peer) {
                         return Err("thread_busy".into());
                     }
-                    self.host.cancel_upload();
+                    self.host.cancel_upload_for(public);
                 }
                 let stop = self.host.stop_progress(db, public)?;
                 let children = self.reap_workers(Some(public));

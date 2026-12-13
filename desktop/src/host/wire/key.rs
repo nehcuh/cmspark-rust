@@ -54,6 +54,24 @@ pub(in crate::host) fn read_limited(
 ) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
     #[cfg(windows)]
     let binding = crate::host::vault::binding(dir, name)?;
+    let Some(file) = private_file(dir, name)? else {
+        return Ok(None);
+    };
+    let size = file.metadata()?.len();
+    if size > limit {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    let mut buf = Zeroizing::new(Vec::with_capacity(size as usize));
+    file.take(limit + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > limit {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    #[cfg(windows)]
+    let buf = dpapi(&mut buf, false, binding.as_ref().map(|b| b.1))?;
+    Ok(Some(buf))
+}
+
+pub(in crate::host) fn private_file(dir: &Path, name: &str) -> io::Result<Option<File>> {
     let meta = dir.symlink_metadata()?;
     if !dir.is_absolute() || !meta.is_dir() || !safe(&meta) {
         return Err(ErrorKind::PermissionDenied.into());
@@ -76,17 +94,10 @@ pub(in crate::host) fn read_limited(
         Err(e) => return Err(e),
     };
     let meta = file.metadata()?;
-    if !meta.is_file() || !safe(&meta) || meta.len() > limit {
+    if !meta.is_file() || !safe(&meta) {
         return Err(ErrorKind::PermissionDenied.into());
     }
-    let mut buf = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
-    file.take(limit + 1).read_to_end(&mut buf)?;
-    if buf.len() as u64 > limit {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    #[cfg(windows)]
-    let buf = dpapi(&mut buf, false, binding.as_ref().map(|b| b.1))?;
-    Ok(Some(buf))
+    Ok(Some(file))
 }
 
 fn issue(

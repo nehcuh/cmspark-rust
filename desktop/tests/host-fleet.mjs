@@ -26,6 +26,18 @@ export async function exerciseFleet({a,b,calls,pending,delegation}){
     assert.equal(reply.success,allow)
     return reply.data
   }
+  async function expiredApproval(tool,args){
+    const message="delegate-"+delegation.size
+    delegation.set(message,[tool,args])
+    a.send({type:"chat.create",...parent,message})
+    const prompt=await a.next("security.confirmation.request","fleet")
+    assert.equal(prompt.tool_name,tool)
+    await b.rpc("board.add_hint",{...parent,text:"审批期间收到新的信息"},"board.add_hint_result")
+    a.send({type:"security.confirmation.response",confirmation_id:prompt.confirmation_id,
+      nonce_response:prompt.nonce_challenge,approved:true})
+    await a.next("chat.error","fleet")
+    assert(!calls.some(v=>v.messages.at(-1).role==="tool" && v.messages.some(m=>m.content===message)))
+  }
   const status=async()=>{a.send({type:"fleet.status"});return a.next("fleet.status")}
   await run("spawn_worker",{goal:"not-approved"},false)
   assert.equal((await status()).worker_count,0)
@@ -59,7 +71,10 @@ export async function exerciseFleet({a,b,calls,pending,delegation}){
   await a.rpc("worker.resume",{worker_id:first},"worker.updated")
   assert.equal((await a.rpc("thread.select",{thread_id:first},"thread.messages")).messages.at(-1).interrupted,true)
   await a.rpc("chat.create",{thread_id:first,message:"manual-tamper"},"chat.error")
+  assert.equal((await b.rpc("worker.pause",{worker_id},"error")).error,"WORKER_NOT_OWNED")
+  assert.equal((await status()).workers.find(w=>w.id===worker_id).paused,false)
   assert.equal((await a.rpc("worker.pause",{worker_id},"worker.updated")).worker.paused,true)
+  assert.equal((await b.rpc("worker.resume",{worker_id},"error")).error,"WORKER_NOT_OWNED")
   for(let i=0;i<2;i++)assert.equal((await a.rpc("worker.resume",{worker_id},"worker.updated")).worker.paused,false)
   assert.equal((await b.rpc("chat.abort",{thread_id:worker_id},"chat.error")).error,"WORKER_READ_ONLY")
   assert.equal((await b.rpc("thread.fork",{thread_id:worker_id},"error")).error,"WORKER_READ_ONLY")
@@ -69,7 +84,8 @@ export async function exerciseFleet({a,b,calls,pending,delegation}){
   assert.equal(result.trust,"llm_asserted")
   assert.equal((await run("worker_release",{worker_id})).released,true)
   assert.equal((await status()).worker_count,1)
-  assert.equal((await b.rpc("worker.resume",{worker_id},"error")).error,"WORKER_RELEASED")
+  assert.equal((await b.rpc("worker.resume",{worker_id},"error")).error,"WORKER_NOT_OWNED")
+  assert.equal((await a.rpc("worker.resume",{worker_id},"error")).error,"WORKER_RELEASED")
   assert.equal((await run("worker_release",{worker_id:first})).released,true)
   assert.equal((await status()).worker_count,0)
   pending.delete("parallel-hold")
@@ -135,7 +151,7 @@ export async function exerciseFleet({a,b,calls,pending,delegation}){
   pending.get("parallel-hold")()
   assert.equal((await a.rpc("thread.select",{thread_id:waiting.worker_id},"thread.messages")).messages.at(-1).interrupted,true)
   await a.rpc("config.set",{config_revision:revised.config_revision,config:{model_name:cfg.config.llm.model_name}},"config.updated")
-  for(const children of [[waiting.worker_id,"fleet"],["fleet",waiting.worker_id]]){
+  for(const children of [[waiting.worker_id,first,"fleet"],["fleet",worker_id,waiting.worker_id]]){
     const trashed=await a.rpc("thread.batch_delete",{thread_ids:children,mode:"trash"},"thread.batch_deleted")
     assert.deepEqual(trashed.failed,[])
     assert.deepEqual([...trashed.ok].sort(),[...children].sort())
@@ -146,6 +162,35 @@ export async function exerciseFleet({a,b,calls,pending,delegation}){
     assert.deepEqual(restored.failed,[])
     assert.deepEqual([...restored.restored].sort(),[...children].sort())
   }
+  assert.deepEqual((await run("list_tab_locks",{})).locks,[])
+  const follow=await run("spawn_worker",{plan_id,plan_task_id:"digest",plan_task_attempt:1},true,"综合可靠结论")
+  await a.next("chat.done",follow.worker_id)
+  const proof=await run("collect_handback",{worker_id:follow.worker_id})
+  const task=(await run("cooperation_status",{})).tasks[1]
+  assert.equal((await run("cooperation_review",{plan_id,task_id:"digest",source_version:task.source_version,conflicts:[],
+    criteria:[{id:"publish",passed:true,reason:"引用已记录",refs:[proof.message_id]}]})).accepted,true)
+  assert.equal((await status()).open_intent_count,0)
+  const check={question:"已对照两份资料的原句",record_fact:true}
+  await expiredApproval("ask_user",check)
+  await run("ask_user",check,false,"保存到当前任务板")
+  assert.deepEqual((await b.rpc("board.get",parent,"board.get")).raw_board.facts,[])
+  const answer=await run("ask_user",check,true,"保存到当前任务板")
+  assert.equal(answer.answer,"approved")
+  assert.equal(answer.tool_authorization,false)
+  const facts=(await b.rpc("board.get",parent,"board.get")).raw_board.facts
+  assert.equal(facts.length,1)
+  assert.equal(facts[0].id,answer.fact_id)
+  assert.equal(facts[0].trust,"user_confirmed")
+  const close={supporting_fact_ids:[answer.fact_id],residual_risks:["未核查第三份资料"]}
+  await expiredApproval("board_complete",close)
+  await run("board_complete",close,false,check.question)
+  assert.equal((await a.rpc("board.get",parent,"board.get")).raw_board.status,"open")
+  const complete=await run("board_complete",close,true,"未核查第三份资料")
+  assert.equal(complete.status,"completed")
+  const sealed=(await a.rpc("board.get",parent,"board.get")).raw_board
+  assert.equal(sealed.completed_by.actor_type,"user")
+  assert.equal((await a.rpc("board.add_hint",{...parent,text:"late"},"error")).error,"BOARD_CLOSED")
+  console.log("PASS evidence-backed user decision, denied fact and closure, separate final board approval")
   console.log("PASS model replacement cancels live worker and both batch orders follow the parent")
   console.log("PASS immutable task plan, full brief in confirmation, partial receipt, journal-bound review and dependent board")
   console.log("PASS parent user context change cancels child after parent has finished")

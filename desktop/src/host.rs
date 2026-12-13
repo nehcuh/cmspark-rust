@@ -81,7 +81,7 @@ pub struct Host {
     pub(crate) keep_running: bool,
     pub(crate) controller: Option<control::Server>,
     uploads: uploads::Uploads,
-    parsing: Option<attachment::Pending>,
+    parsing: HashMap<String, attachment::Pending>,
     overlay: Option<(uuid::Uuid, String)>,
     ticker: Option<Task<()>>,
 }
@@ -120,7 +120,7 @@ impl Host {
             controller: None,
             plugins: Default::default(),
             uploads: Default::default(),
-            parsing: None,
+            parsing: HashMap::new(),
             overlay: None,
             ticker: None,
         }
@@ -180,9 +180,7 @@ impl Host {
         Ok(())
     }
     pub(crate) fn forget_thread(&mut self, id: &str) {
-        if self.parsing_for(id) {
-            self.cancel_upload();
-        }
+        self.cancel_upload_for(id);
         self.digests.stop_thread(id);
         self.loops.remove(id);
         self.plugins.stop_thread(id);
@@ -210,6 +208,9 @@ impl Host {
                 }
             } else {
                 self.forget_thread(&key);
+                if mode == "hard" {
+                    self.browser.forget_worker(&key);
+                }
                 self.broadcast(json!({"type":"thread.deleted","thread_id":key,"mode":mode}));
             }
         }
@@ -522,10 +523,11 @@ impl Workspace {
         if let Some(db) = self.local.as_ref() {
             self.host.stop_loops(db, Some(peer));
         }
-        if self.host.parsing.as_ref().is_some_and(|p| p.peer == peer) {
-            self.host.cancel_upload();
-        }
+        self.host.parsing.retain(|_, p| p.peer != peer);
         if self.host.peers.is_empty() {
+            if self.host.server.is_some() {
+                self.host.status = "扩展已断开，等待重新连接。".into();
+            }
             // The paired overlay belongs to this session. Independent desktop
             // turns own neither an extension peer nor the overlay lease.
             self.stop_extension_turns();
@@ -606,7 +608,7 @@ impl Workspace {
                     peer,
                     json!({"type":"computer.state","coordinateEnabled":false}),
                 );
-                self.host.status = "配对成功，会话与这台电脑同步。".into();
+                self.host.status = "已验证扩展身份。请在扩展中核对连接状态。".into();
             }
             wire::Update::Disconnect(p) => {
                 self.host_disconnected(p);

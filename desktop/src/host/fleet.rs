@@ -21,7 +21,19 @@ impl Owner {
             && host.browser.revision(&self.parent) == Some(self.revision)
     }
 }
-const COMMANDS: [(&str, &str); 11] = [
+const COMMANDS: [(&str, &str); 14] = [
+    (
+        "ask_user",
+        "提出一个是非问题。批准表示肯定。若 record_fact 为真，请用一条明确的陈述句，用户批准后会作为事实保存在当前任务板。回答不授予工具权限。",
+    ),
+    (
+        "list_tab_locks",
+        "查看当前配对连接的标签占用情况。不能查看其他连接的标签。",
+    ),
+    (
+        "board_complete",
+        "核对已完成的计划。提供用户确认的事实编号；无独立证据时须明确提出 empty_complete 并说明理由。最终须经用户确认。",
+    ),
     (
         "cooperation_plan",
         "建立当前会话的固定协作计划，1–32 项，每项 1–8 条验收标准。仅限无工具文字任务，不会自动开始或重试。",
@@ -59,6 +71,11 @@ const INVALID: &str = "INVALID_WORKER_ARGUMENTS";
 pub(super) fn definitions() -> Vec<Value> {
     COMMANDS.into_iter().map(|(name,desc)|{
         let (properties,required)=match name{
+            "ask_user"=>(json!({"question":{"type":"string","maxLength":2000},"record_fact":{"type":"boolean"}}),json!(["question"])),
+            "list_tab_locks"=>(json!({}),json!([])),
+            "board_complete"=>(json!({"supporting_fact_ids":{"type":"array","items":{"type":"string"},"maxItems":16},
+                "residual_risks":{"type":"array","items":{"type":"string"},"maxItems":16},"goal_summary":{"type":"string"},
+                "empty_complete":{"type":"boolean"},"empty_complete_reason":{"type":"string"}}),json!([])),
             "spawn_worker"=>(json!({"goal":{"type":"string","maxLength":2000},"role_label":{"type":"string","maxLength":60},
                 "role_prompt":{"type":"string","maxLength":500},"alias":{"type":"string","maxLength":80},
                 "plan_id":{"type":"string"},"plan_task_id":{"type":"string"},"plan_task_attempt":{"type":"integer","minimum":1,"maximum":3}}),json!([])),
@@ -98,6 +115,18 @@ fn label<'a>(args: &'a Value, key: &str, max: usize) -> Result<&'a str> {
 }
 pub(super) fn prepare(db: &Store, parent: i64, call: &mut ToolRequest) -> Result<()> {
     let args = &mut call.args;
+    if matches!(call.name.as_str(), "ask_user" | "board_complete") {
+        if args.get("reviewed_board").is_some() {
+            return Err(INVALID.into());
+        }
+        if call.name == "board_complete" || args["record_fact"] == true {
+            if !args.is_object() {
+                return Err(INVALID.into());
+            }
+            args["reviewed_board"] =
+                db.board_proposal(parent, args, call.name == "board_complete")?;
+        }
+    }
     if call.name == "spawn_worker" && args.get("plan_id").is_some() {
         let fields = args.as_object().ok_or(INVALID)?;
         if fields.len() != 3
@@ -125,6 +154,16 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
     };
     let obj = args.as_object().ok_or(INVALID)?;
     let keys: &[&str] = match name {
+        "ask_user" => &["question", "record_fact", "reviewed_board"],
+        "list_tab_locks" => &[],
+        "board_complete" => &[
+            "supporting_fact_ids",
+            "empty_complete",
+            "empty_complete_reason",
+            "residual_risks",
+            "goal_summary",
+            "reviewed_board",
+        ],
         "cooperation_status" => &[],
         "cooperation_plan" => &["tasks"],
         "cooperation_review" => &[
@@ -147,6 +186,46 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
     };
     if obj.keys().any(|k| !keys.contains(&k.as_str())) {
         return Err(INVALID.into());
+    }
+    if name == "ask_user" {
+        let q = label(args, "question", 2000)?;
+        if args.get("record_fact").is_some_and(|v| !v.is_boolean()) || q.contains('\n') {
+            return Err(INVALID.into());
+        }
+        let action = if args["record_fact"] == true {
+            "批准会将以下陈述作为您确认的事实保存到当前任务板。"
+        } else {
+            "批准表示是，拒绝表示否。"
+        };
+        let goal = args["reviewed_board"]["goal"]
+            .as_str()
+            .map(|s| format!("任务目标 {}\n", json!(s)))
+            .unwrap_or_default();
+        return Ok(Some((
+            name,
+            format!("{action}\n{goal}{}\n此回答不会授权任何后续操作。", json!(q)),
+        )));
+    }
+    if name == "board_complete" {
+        for k in ["empty_complete_reason", "goal_summary"] {
+            if obj.contains_key(k) {
+                label(args, k, 2000)?;
+            }
+        }
+        if let Some(risks) = obj.get("residual_risks") {
+            for risk in risks.as_array().filter(|v| v.len() <= 16).ok_or(INVALID)? {
+                label(&json!({"risk":risk}), "risk", 2000)?;
+            }
+        }
+        let decision = if args["empty_complete"] == true {
+            "没有独立核实的证据。仅在您接受下述理由与风险后，才可结束任务。"
+        } else {
+            "请核对任务目标和您确认过的事实。"
+        };
+        return Ok(Some((
+            name,
+            format!("批准后会关闭当前任务板。{decision}\n{args}"),
+        )));
     }
     if name == "spawn_worker" && obj.contains_key("plan_id") {
         let brief = label(args, "approved_brief", 64000)?;
@@ -279,6 +358,7 @@ impl Workspace {
                     db.stop_thread(row)?;
                     return Err("WORKER_START_FAILED".into());
                 };
+                self.host.browser.track_worker(&launch.id, peer);
                 live.worker = Some(Owner {
                     parent: public.clone(),
                     revision,
@@ -294,6 +374,19 @@ impl Workspace {
                 self.host.updated(db, parent);
                 Ok(plan)
             }
+            "ask_user" => {
+                let question = label(args, "question", 2000)?;
+                let fact = if args["record_fact"] == true {
+                    Some(db.confirm_fact(parent, args)?)
+                } else {
+                    None
+                };
+                Ok(
+                    json!({"question":question,"answer":"approved","fact_id":fact,"tool_authorization":false}),
+                )
+            }
+            "board_complete" => db.complete_board(parent, args),
+            "list_tab_locks" => Ok(json!({"locks":self.host.browser.list_locks(peer)})),
             "cooperation_status" => db.cooperation_status(parent),
             "cooperation_review" => db.review_cooperation(parent, args),
             "board_read" => Ok(
@@ -382,12 +475,18 @@ impl Workspace {
         } else {
             Some(label(m, "worker_id", 64)?)
         };
-        if let Some(public) = focus
-            && let Ok(row) = db.host_id(public, false)
-            && db.worker_parent(row)?.is_some()
-            && !db.host_row(row)?["worker_released_at"].is_null()
-        {
-            return Err("WORKER_RELEASED".into());
+        if let Some(public) = focus {
+            if !self.host.browser.controls_worker(public, peer) {
+                return Err("WORKER_NOT_OWNED".into());
+            }
+            let owner = db.batch_owner(public)?.ok_or("WORKER_NOT_OWNED")?;
+            if self.host.browser.gate(peer, &owner).is_err() {
+                return Err("WORKER_NOT_OWNED".into());
+            }
+            let row = db.host_id(public, false)?;
+            if !db.host_row(row)?["worker_released_at"].is_null() {
+                return Err("WORKER_RELEASED".into());
+            }
         }
         let run = m
             .get("orchestrator_run_id")
@@ -408,7 +507,8 @@ impl Workspace {
             let public = w["id"].as_str().ok_or(INVALID)?;
             let owner = w["parent_thread_id"].as_str().ok_or(INVALID)?;
             let id = db.host_id(public, false)?;
-            if self.host.browser.gate(peer, owner).is_err()
+            if !self.host.browser.controls_worker(public, peer)
+                || self.host.browser.gate(peer, owner).is_err()
                 || db
                     .ticket_for(id)
                     .and_then(|ticket| self.host.live.get(&ticket))

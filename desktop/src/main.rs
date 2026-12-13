@@ -7,7 +7,7 @@
 #[cfg(feature = "native-runtime")]
 mod audio_licenses;
 pub mod bridge;
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(all(unix, feature = "native-runtime"))]
 pub mod browser;
 pub mod companion;
 mod connection;
@@ -33,7 +33,7 @@ mod library {
 }
 #[cfg(feature = "native-runtime")]
 mod markdown;
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 pub mod meeting;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod menu;
@@ -1195,7 +1195,7 @@ fn main() {
         host::uploads::worker_entry();
         host::control::cli();
     }
-    #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+    #[cfg(all(unix, feature = "native-runtime"))]
     browser::run_worker_if_requested();
     let mode = setup();
     #[cfg(all(target_os = "macos", feature = "native-runtime"))]

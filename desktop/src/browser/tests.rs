@@ -241,7 +241,7 @@ fn find(snapshot: &Snapshot, label: &str) -> u64 {
 }
 
 #[test]
-#[ignore = "requires Google Chrome on macOS, only uses isolated synthetic loopback pages"]
+#[ignore = "requires an installed system Chrome or Chromium, only uses isolated synthetic loopback pages"]
 fn chrome_pipe_loopback() {
     let site = Site::start();
     let cancel = AtomicBool::new(false);
@@ -383,7 +383,7 @@ fn chrome_pipe_loopback() {
 }
 
 #[test]
-#[ignore = "requires Google Chrome on macOS, only uses isolated synthetic loopback pages"]
+#[ignore = "requires an installed system Chrome or Chromium, only uses isolated synthetic loopback pages"]
 fn chrome_pipe_control_limit_and_tail_ambiguity() {
     let site = Site::start();
     let cancel = AtomicBool::new(false);
@@ -414,7 +414,7 @@ fn chrome_pipe_control_limit_and_tail_ambiguity() {
 }
 
 #[test]
-#[ignore = "requires Google Chrome on macOS, only uses isolated synthetic loopback pages"]
+#[ignore = "requires an installed system Chrome or Chromium, only uses isolated synthetic loopback pages"]
 fn chrome_pipe_same_document_navigation_and_back() {
     let site = Site::start();
     let cancel = AtomicBool::new(false);
@@ -463,7 +463,7 @@ fn chrome_pipe_same_document_navigation_and_back() {
 }
 
 #[test]
-#[ignore = "requires Google Chrome on macOS, only uses isolated synthetic loopback pages"]
+#[ignore = "requires an installed system Chrome or Chromium, only uses isolated synthetic loopback pages"]
 fn chrome_pipe_commit_loading_redirect_and_cross_origin() {
     let site = Site::start();
     let other = Site::start();
@@ -492,7 +492,7 @@ fn chrome_pipe_commit_loading_redirect_and_cross_origin() {
 }
 
 #[test]
-#[ignore = "requires Google Chrome on macOS, only uses isolated synthetic loopback pages"]
+#[ignore = "requires an installed system Chrome or Chromium, only uses isolated synthetic loopback pages"]
 fn chrome_pipe_commit_direct_rejection_retains_current_scope() {
     let site = Site::start();
     let other = Site::start();
@@ -513,7 +513,7 @@ fn chrome_pipe_commit_direct_rejection_retains_current_scope() {
 }
 
 #[test]
-#[ignore = "requires Google Chrome on macOS, only uses isolated synthetic loopback pages"]
+#[ignore = "requires an installed system Chrome or Chromium, only uses isolated synthetic loopback pages"]
 fn chrome_pipe_commit_click_204_or_attachment_is_not_a_success() {
     let site = Site::start();
     let stop = AtomicBool::new(false);
@@ -540,7 +540,7 @@ fn chrome_pipe_commit_click_204_or_attachment_is_not_a_success() {
 }
 
 #[test]
-#[ignore = "requires Google Chrome on macOS, only uses isolated synthetic loopback pages"]
+#[ignore = "requires an installed system Chrome or Chromium, only uses isolated synthetic loopback pages"]
 fn chrome_pipe_commit_error_page_is_never_read() {
     let site = Site::start();
     let stop = AtomicBool::new(false);
@@ -560,7 +560,7 @@ fn chrome_pipe_commit_error_page_is_never_read() {
 }
 
 #[test]
-#[ignore = "requires Google Chrome on macOS, only uses isolated synthetic loopback pages"]
+#[ignore = "requires an installed system Chrome or Chromium, only uses isolated synthetic loopback pages"]
 fn chrome_pipe_slow_commit_never_exposes_the_old_selection() {
     let site = Site::start();
     let cancel = AtomicBool::new(false);
@@ -583,7 +583,7 @@ fn chrome_pipe_slow_commit_never_exposes_the_old_selection() {
 }
 
 #[test]
-#[ignore = "requires Google Chrome on macOS, only uses isolated synthetic loopback pages"]
+#[ignore = "requires an installed system Chrome or Chromium, only uses isolated synthetic loopback pages"]
 fn chrome_pipe_minimized_window_refuses_reads_and_actions() {
     let site = Site::start();
     let cancel = AtomicBool::new(false);
@@ -615,7 +615,7 @@ fn chrome_pipe_minimized_window_refuses_reads_and_actions() {
 }
 
 #[test]
-#[ignore = "requires Google Chrome on macOS, only uses isolated synthetic loopback pages"]
+#[ignore = "requires an installed system Chrome or Chromium, only uses isolated synthetic loopback pages"]
 fn chrome_pipe_cancel_navigation() {
     let site = Site::start();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -655,7 +655,7 @@ fn assert_clean(pid: u32, profile: &std::path::Path) {
 }
 
 #[test]
-#[ignore = "requires Google Chrome on macOS, only uses isolated synthetic loopback pages"]
+#[ignore = "requires an installed system Chrome or Chromium, only uses isolated synthetic loopback pages"]
 fn chrome_pipe_timeout() {
     let site = Site::start();
     let cancel = AtomicBool::new(false);
@@ -677,7 +677,7 @@ fn chrome_pipe_timeout() {
 }
 
 #[test]
-#[ignore = "requires Google Chrome on macOS, only uses isolated synthetic loopback pages"]
+#[ignore = "requires an installed system Chrome or Chromium, only uses isolated synthetic loopback pages"]
 fn chrome_pipe_browser_exit() {
     let site = Site::start();
     let cancel = AtomicBool::new(false);
@@ -700,7 +700,7 @@ fn chrome_pipe_browser_exit() {
 }
 
 #[test]
-#[ignore = "requires Google Chrome on macOS, deliberately exits the synthetic owner without Drop"]
+#[ignore = "requires an installed system Chrome or Chromium, deliberately exits the synthetic owner without Drop"]
 fn chrome_pipe_owner_loss() {
     const TEST: &str = "browser::tests::chrome_pipe_owner_loss";
     if std::env::args_os().nth(2).is_some_and(|s| s == TEST)

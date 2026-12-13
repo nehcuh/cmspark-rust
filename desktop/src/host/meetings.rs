@@ -446,7 +446,6 @@ impl Workspace {
     }
     fn arm_meeting(&mut self, system: bool, cx: &mut Context<Self>) {
         let result = (|| -> Result<(), String> {
-            #[cfg(target_os = "macos")]
             if self.review_busy() {
                 return Err("请先停止回听或等待会议校阅完成。".into());
             }

@@ -1,5 +1,5 @@
 //! Reuse the standalone transport. Advice is data, never an executable command.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 use crate::browser::Snapshot;
 use crate::{Result, inference};
 use serde::Deserialize;
@@ -32,7 +32,7 @@ pub struct Model {
     pub usage: bool,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[derive(Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Proposal {
@@ -85,7 +85,7 @@ impl Model {
         let output = self.complete(crate::planner::SYSTEM, json!({"goal":goal}), stop)?;
         crate::planner::Plan::new(goal, &output)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     pub fn suggest(&self, goal: &str, page: &Snapshot, stop: Arc<AtomicBool>) -> Result<Proposal> {
         let choices = page
             .elements

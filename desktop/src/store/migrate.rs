@@ -8,12 +8,12 @@ use ring::digest::{Context, SHA256, digest};
 use serde::Serialize;
 use stage::Output;
 #[cfg(windows)]
-pub(crate) use stage::create_private;
-#[cfg(windows)]
 pub(super) use stage::discard_private;
 #[cfg(all(windows, feature = "standalone"))]
 pub(crate) use stage::private_directory;
 pub(crate) use stage::publish_private;
+#[cfg(windows)]
+pub(crate) use stage::{create_private, playback_cache};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
@@ -246,8 +246,7 @@ pub struct Target {
 
 impl Store {
     // Avoid Store::init here: opening a worker must never run crash recovery.
-    #[cfg(target_os = "macos")]
-    pub(super) fn meeting_worker(&self) -> Result<Store> {
+    pub(crate) fn meeting_worker(&self) -> Result<Store> {
         Ok(self.migration_target(false)?.worker)
     }
 

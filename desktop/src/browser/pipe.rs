@@ -194,6 +194,11 @@ pub(super) struct Pipe {
 impl Pipe {
     pub(super) fn launch() -> Result<Self, String> {
         Self::spawn().map_err(|e| match e.kind() {
+            #[cfg(target_os="linux")]
+            io::ErrorKind::NotFound => "请先安装系统版 Google Chrome 或 Chromium。仅允许系统所有、不可由普通用户改写的原生程序。".into(),
+            #[cfg(target_os="linux")]
+            io::ErrorKind::Unsupported => "请在本机 X11 或 Wayland 图形会话中打开临时浏览器。".into(),
+            #[cfg(target_os="macos")]
             io::ErrorKind::NotFound => "请先在「应用程序」目录安装 Google Chrome。".into(),
             _ => "无法启动临时 Chrome 窗口，请检查本机环境。".into(),
         })

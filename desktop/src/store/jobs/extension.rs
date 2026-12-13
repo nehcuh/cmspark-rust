@@ -53,7 +53,11 @@ impl Writer {
     }
 
     fn open(dir: &Path, ext: &str) -> Result<Self> {
-        let name = format!("{}.{ext}", Uuid::new_v4());
+        Self::create(dir, Uuid::new_v4(), ext)
+    }
+
+    fn create(dir: &Path, id: Uuid, ext: &str) -> Result<Self> {
+        let name = format!("{id}.{ext}");
         let path = dir.join(&name);
         #[cfg(not(target_os = "macos"))]
         let root = Root::open(dir).map_err(|_| FAILED)?;

@@ -47,6 +47,9 @@ pub(super) struct Browser {
     registry: Registry,
     overlay_owner: Option<String>,
     calls: calls::Calls,
+    // Unlike the composer lease (a surface), pause/resume authority belongs
+    // to one authenticated socket and outlives a worker's last token.
+    workers: BTreeMap<String, u64>,
 }
 
 fn name(holder: Holder) -> &'static str {
@@ -114,6 +117,7 @@ impl Browser {
         let Some(client) = self.peers.remove(&peer) else {
             return vec![];
         };
+        self.workers.retain(|_, p| *p != peer);
         self.calls.disconnect(peer);
         if !self.owns_overlay(&client) || self.peers.values().any(|p| self.owns_overlay(p)) {
             return vec![];
@@ -125,6 +129,18 @@ impl Browser {
 
     fn owns_overlay(&self, client: &Client) -> bool {
         client.surface == Surface::Summoner && self.overlay_owner.as_ref() == Some(&client.instance)
+    }
+
+    pub(super) fn track_worker(&mut self, worker: &str, peer: u64) {
+        self.workers.insert(worker.to_owned(), peer);
+    }
+
+    pub(super) fn controls_worker(&self, worker: &str, peer: u64) -> bool {
+        self.workers.get(worker) == Some(&peer)
+    }
+
+    pub(super) fn forget_worker(&mut self, worker: &str) {
+        self.workers.remove(worker);
     }
 
     pub(super) fn revision(&self, thread: &str) -> Option<u64> {
@@ -309,6 +325,9 @@ impl Browser {
     }
     pub(super) fn in_overlay(&self, thread: &str) -> bool {
         self.gate(0, thread).is_ok()
+    }
+    pub(super) fn list_locks(&self, peer: u64) -> Value {
+        self.calls.fleet(peer)["locks"].take()
     }
     pub(super) fn busy(&self) -> bool {
         self.calls.busy()

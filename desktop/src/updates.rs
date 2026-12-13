@@ -1,6 +1,6 @@
 //! Manual release checks. Only an explicitly requested and verified Native zip
 //! can be saved. Never unpack, execute, or replace an application.
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 pub mod download;
 use crate::transport::{self, TlsTarget};
 use http_body_util::{BodyExt, Full, Limited};
@@ -228,7 +228,7 @@ impl Release {
 
 #[derive(Default)]
 pub struct State {
-    #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+    #[cfg(feature = "native-runtime")]
     pub download: download::State,
     pending: Option<Arc<AtomicBool>>,
     pub last: Option<Release>,
@@ -237,11 +237,11 @@ pub struct State {
 
 impl State {
     pub fn downloading(&self) -> bool {
-        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        #[cfg(feature = "native-runtime")]
         {
             self.download.active.is_some()
         }
-        #[cfg(not(all(target_os = "macos", feature = "native-runtime")))]
+        #[cfg(not(feature = "native-runtime"))]
         {
             false
         }
@@ -254,7 +254,7 @@ impl State {
         if self.busy() || self.downloading() {
             return None;
         }
-        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        #[cfg(feature = "native-runtime")]
         {
             self.download.message.clear();
         }
@@ -265,7 +265,7 @@ impl State {
     }
 
     pub fn cancel(&mut self) {
-        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        #[cfg(feature = "native-runtime")]
         if let Some(job) = &self.download.active {
             job.cancel();
         }

@@ -42,6 +42,8 @@ GitHub: [#1094](https://github.com/nehcuh/cmspark/issues/1094) · [迁移计划]
 
 使用支持工具调用的本机模型。在原对话提出需求，例如“分别检查这两段说明，列出矛盾和需要核对的原句”。创建计划、启动子任务、读取报告和复核都需要在侧栏逐次确认。每个子任务只收到任务说明，不共享其他会话和工具权限。并行上限为 5 项。计划最多包含 32 项任务，每项最多尝试 3 次。前置任务的报告收齐、各项标准复核通过后，才能派发依赖它的任务。
 
+任务板显示步骤依赖、待复核结果、你已确认的事实和结束时仍需留意的问题。只有在确认框明确说明需要保存时，肯定答复才写入事实。确认事实和结束任务分开处理。结束前必须核对支持本次结论的事实，或明确确认没有依据仍可结束的理由。审批期间如果有人补充了信息，需要重新核对。已结束的任务板只读。
+
 “停止并暂停”会中断当前生成。“解除暂停”不会重放请求。主对话归档前须先结束活跃子任务，永久删除主对话也会删除其子任务。报告里的逐字引文和消息编号可以核对来源，模型判断仍需人工检查。
 
 在侧栏的编程助手中，可选择已在桌面分享的 ACP 连接。命令和参数保留在桌面。补丁需要逐次核对，最多新增或修改 8 个普通 UTF-8 文件。每个文件单独替换。中途失败时请检查已完成的文件。
@@ -49,6 +51,10 @@ GitHub: [#1094](https://github.com/nehcuh/cmspark/issues/1094) · [迁移计划]
 ### 后台与退出
 
 macOS 可在设置中选择关闭窗口后保留菜单栏。独立程序支持 `--status`、`--show`、`--settings`、`--stop`。调用方必须和正在运行的工作区使用同一用户目录。成功回执由界面线程确认。正在收尾的录制可能延迟退出，未保存的复核稿会阻止退出。检查进程是否退出后再替换应用。
+
+在独立版可执行文件后加 `--settings` 可直接进入设置。已有实例会切到设置页。`--status` 的 JSON 回执包含进程号、扩展监听端口和已连接扩展数量，端口为 `null` 表示未监听。
+
+旧命令中的 `start`、`status`、`stop` 及其 `daemon` 前缀形式也可用于独立版。`start` 在当前桌面会话前台启动，已有实例时只查询状态。`stop` 等待工作区释放目录锁，最长 20 秒，超时不会强制结束进程。`settings`、`settings-ui` 会打开原生设置。旧命令遇到指定的 `CMSPARK_DATA_DIR` 会停止，避免误控其他工作区。独立版不接管原系统服务，不支持 `--daemonize` 和命令行导出配对码。
 
 ### 从旧版迁入
 
@@ -79,7 +85,7 @@ macOS 可在设置中选择关闭窗口后保留菜单栏。独立程序支持 `
 | MCP → HTTP 服务 | 在「工作资源 → 程序与工具」选择 MCP 目录、工具、资源或提示词，再选 HTTP 服务。填写完整端点并核对地址与参数。支持[单次 Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) 的 JSON 和 SSE 回复 | 公网 HTTPS 或显式端口的 `127.0.0.1`、`[::1]` HTTP。仅匿名请求，不带浏览器 Cookie、模型密钥或代理，不跟随跳转。服务返回的会话 ID 仅用于本次操作，结束时尝试关闭。连接中断不自动重发。工具操作即使取消也可能已在服务端生效 |
 | 设置 → 登录时启动 | 仅支持 macOS 13 以上的已安装独立应用。手动切换系统登录项，必要时在系统设置中批准。下次登录打开独立应用主窗口 | 由 macOS 返回当前状态。系统找不到应用或拒绝注册时显示原因。登录不会自动开始录制或重放任务。此开关不改变集成版后台服务 |
 | 系统应用 | 用户明确选择访达、预览、文本编辑或计算器，核对目标和动作后批准一次 | 仅支持无参数启动、激活和窗口显隐等固定动作。超时、进程替换或前台变化需重新核对 |
-| 设置 → 检查更新 | 手动检查 GitHub 正式版本。macOS 只允许保存匹配本机架构、更新版本且带 SHA-256 的独立 ZIP | 复核远端元数据并校验文件，禁止覆盖、自动解压和执行。未发布对应资产时只显示版本信息 |
+| 设置 → 检查更新 | 手动检查 GitHub 正式版本。仅允许保存匹配本机架构、更新版本且带 SHA-256 的独立 ZIP | 复核远端元数据并校验文件，禁止覆盖、自动解压和执行。未发布对应资产时只显示版本信息 |
 
 原集成版仍负责旧账号与全量配置的写入、已有会话并发同步、完整浏览器扩展协议、常驻服务及旧自动化流程。独立版不会接管这些后台服务。两个安装包的数据目录各自独立。
 
@@ -99,7 +105,7 @@ macOS 可在设置中选择关闭窗口后保留菜单栏。独立程序支持 `
 
 ## 其他平台
 
-Linux 和 Windows 使用同一个 Rust 独立后台。快捷键中的 ⌘ 换成 Ctrl。两端支持对话与历史、模型连接、手动版本查询、Chrome 单页授权、后台任务、旧档预检与导入、本机目录选择、外部程序和 MCP/ACP。旧版 Chrome 的单轨 Opus WebM 由 Rust 解码，和 WAV 一样可用本机 Whisper 离线转写。配对扩展可以在逐项授权后提供会议音频、转写和录屏。独立临时浏览器、菜单栏、Mini 和交互式终端的完整路径仍限 macOS。
+Linux 和 Windows 使用同一个 Rust 独立后台。快捷键中的 ⌘ 换成 Ctrl。两端支持对话与历史、模型连接、手动版本查询、Chrome 单页授权、后台任务、旧档预检与导入、本机目录选择、外部程序和 MCP/ACP。旧版 Chrome 的单轨 Opus WebM 由 Rust 解码，和 WAV 一样可用本机 Whisper 离线转写。配对扩展可以在逐项授权后提供会议音频、转写和录屏。Linux 和 Windows 已接入麦克风录音和选段回听，使用前需确认设备与权限。Linux 支持在新资料中启动受管 Chromium。独立临时浏览器的 Windows 路径、菜单栏、Mini 和交互式终端的跨平台能力仍需验收。
 
 ### 安装、升级与卸载
 
@@ -110,6 +116,8 @@ Linux 和 Windows 使用同一个 Rust 独立后台。快捷键中的 ⌘ 换成
 | --- | --- | --- |
 | Linux 终端 | `chmod +x ./cmspark-native && ./cmspark-native --install-user` | 数据目录旁的 `cmspark-native-app`，同时添加应用菜单入口 |
 | Windows PowerShell | `(Start-Process -Wait -PassThru -FilePath '.\CMsparkNative.exe' -ArgumentList '--install-user').ExitCode` | `%LOCALAPPDATA%\Programs\CMspark Native`，同时添加开始菜单快捷方式 |
+
+手动保存更新包时，Linux 需要支持用户扩展属性的目录。Windows 使用系统附件服务验证下载并检查来源标记。如未能标记来源，系统不会发布下载文件。
 
 退出码为 0 表示成功。升级会保留上一份程序。需要回退时，在解压包中将 `--install-user` 换成 `--rollback-user`。回退只替换程序，数据库仍保留当前状态。换成 `--uninstall-user` 可清除应用、程序备份、安装记录和菜单入口，保留数据、无关文件和用于防止并发安装的空锁文件。安装器不会强停应用或接管旧版服务。遇到菜单冲突、文件已改动或占用，请先确认原因。
 
@@ -126,6 +134,8 @@ bin=target/release/cmspark-native
 if [[ "$(node -p process.platform)" == win32 ]]; then bin="$bin.exe"; fi
 cargo build --locked --release --features standalone --bin cmspark-native
 archive=$(cargo run --quiet --release --locked --features standalone --example package-native -- "$bin")
+archive="${archive%$'\r'}"
+CMSPARK_TEST_NATIVE_ARCHIVE="$archive" cargo test --locked --features standalone --bin cmspark-native -- --ignored --exact updates::download::tests::verify_locally_packaged_release_layout
 node tests/package-native.mjs "$bin" "$archive"
 ```
 

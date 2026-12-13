@@ -14,6 +14,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::{image, peer};
+
+#[cfg(target_os = "macos")]
 const CHROME: &str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const START: &[u8; 8] = b"CMS-BR01";
 #[cfg(not(test))]
@@ -63,6 +69,7 @@ fn connect(command: &mut Command, input: OwnedFd, output: OwnedFd) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn image(pid: libc::pid_t) -> io::Result<Vec<u8>> {
     let mut path = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: the writable buffer is exactly the size supplied to proc_pidpath.
@@ -74,6 +81,7 @@ fn image(pid: libc::pid_t) -> io::Result<Vec<u8>> {
     Ok(path)
 }
 
+#[cfg(target_os = "macos")]
 fn peer(fd: RawFd, parent: libc::pid_t) -> io::Result<OwnedFd> {
     let fd = duplicate(fd)?;
     let mut pid: libc::pid_t = 0;
@@ -93,6 +101,16 @@ fn peer(fd: RawFd, parent: libc::pid_t) -> io::Result<OwnedFd> {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(fd)
+}
+
+fn chrome() -> io::Result<&'static str> {
+    #[cfg(target_os = "macos")]
+    return std::path::Path::new(CHROME)
+        .is_file()
+        .then_some(CHROME)
+        .ok_or_else(|| io::ErrorKind::NotFound.into());
+    #[cfg(target_os = "linux")]
+    return linux::chrome();
 }
 
 fn run() -> io::Result<()> {
@@ -118,7 +136,7 @@ fn run() -> io::Result<()> {
         .tempdir()?;
     let mut directory = std::ffi::OsString::from("--user-data-dir=");
     directory.push(profile.path());
-    let mut command = Command::new(CHROME);
+    let mut command = Command::new(chrome()?);
     command
         .arg(directory)
         .args([
@@ -146,6 +164,8 @@ fn run() -> io::Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(target_os = "linux")]
+    linux::configure(&mut command, profile.path())?;
     #[cfg(test)]
     command.args([
         "--headless=new",
@@ -203,9 +223,7 @@ pub(super) struct Guard {
 
 impl Guard {
     pub(super) fn launch(input: UnixStream, output: UnixStream) -> io::Result<Self> {
-        if !std::path::Path::new(CHROME).is_file() {
-            return Err(io::ErrorKind::NotFound.into());
-        }
+        chrome()?;
         let (channel, control) = UnixStream::pair()?;
         let mut command = Command::new(std::env::current_exe()?);
         #[cfg(not(test))]
@@ -217,6 +235,8 @@ impl Guard {
             .stdin(Stdio::from(OwnedFd::from(control)))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(target_os = "linux")]
+        linux::display(&mut command)?;
         connect(
             &mut command,
             duplicate(input.as_raw_fd())?,

@@ -187,6 +187,24 @@ impl Drop for Staged {
 /// Create one private file under a pinned, validated directory. No other
 /// opener may modify or remove the archive while its owner holds this handle.
 pub(crate) fn create_private(path: &Path) -> Result<File> {
+    open_file(path, false)
+}
+
+/// Scratch playback audio must not be readable by a second handle. Delete
+/// on close also covers a crashed player; never record its name in SQLite.
+pub(crate) fn playback_cache(dir: &Path) -> Result<File> {
+    let parent = Output::private(dir.to_path_buf())?;
+    let path = dir.join(format!(".{}.play", Uuid::new_v4()));
+    let file = open_file(&path, true)?;
+    parent.check()?;
+    permissions::private(&file)?;
+    if directory::path(&file).map_err(|_| CHANGED)? != path {
+        return Err(CHANGED.into());
+    }
+    Ok(file)
+}
+
+fn open_file(path: &Path, temporary: bool) -> Result<File> {
     let name = directory::wide(path).map_err(|_| WRITE)?;
     // SAFETY: CREATE_NEW prevents replacement. Successful ownership is
     // transferred immediately to an RAII guard before running the copy.
@@ -194,10 +212,15 @@ pub(crate) fn create_private(path: &Path) -> Result<File> {
         CreateFileW(
             name.as_ptr(),
             GENERIC_READ | GENERIC_WRITE | DELETE,
-            FILE_SHARE_READ,
+            if temporary { 0 } else { FILE_SHARE_READ },
             security,
             CREATE_NEW,
-            FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_FLAG_OPEN_REPARSE_POINT
+                | if temporary {
+                    FILE_FLAG_DELETE_ON_CLOSE | FILE_ATTRIBUTE_TEMPORARY
+                } else {
+                    0
+                },
             null_mut(),
         )
     })?;

@@ -1,7 +1,9 @@
 //! GPUI bindings for the local workspace. All blocking calls run in Runtime.
 use super::*;
 #[cfg(target_os = "macos")]
-use crate::{browser::Action, meeting::Source, store::jobs::Service};
+use crate::meeting::Source;
+#[cfg(unix)]
+use crate::{browser::Action, store::jobs::Service};
 use crate::{
     runtime::{Model, Request, Runtime, Update},
     store::jobs::Job,
@@ -14,10 +16,6 @@ pub struct MacWorkspace {
     pub desktop: crate::desktop::State,
     pub review: Option<crate::ui::speakers::Review>,
     pub source: Source,
-    pub address: Entity<InputState>,
-    pub value: Entity<InputState>,
-    pub goal: Entity<InputState>,
-    pub field: Option<u64>,
     pub model: Option<PathBuf>,
     pub query: Entity<InputState>,
     pub results: Vec<usize>,
@@ -33,12 +31,26 @@ pub struct MacWorkspace {
     pub captions: Option<crate::meeting::Preview>,
     pub caption_prompt: Option<uuid::Uuid>,
     pub caption_languages: bool,
+}
+
+#[cfg(unix)]
+pub struct WebWorkspace {
+    pub address: Entity<InputState>,
+    pub value: Entity<InputState>,
+    pub goal: Entity<InputState>,
+    pub field: Option<u64>,
     model_review: Option<uuid::Uuid>,
 }
 
 pub struct Studio {
+    #[cfg(unix)]
+    pub web: WebWorkspace,
     #[cfg(not(target_os = "macos"))]
     speech_model: Option<PathBuf>,
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) mic_prompt: Option<uuid::Uuid>,
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) playback: Option<crate::ui::speakers::replay::Playback>,
     pub tools: crate::ui::tools::Tools,
     pub migration: crate::ui::migrate::Migration,
     pub plans: crate::ui::goals::Goals,
@@ -80,6 +92,17 @@ impl Studio {
 
     pub(crate) fn cancel_approvals(&mut self) {
         self.tools.cancel();
+        #[cfg(unix)]
+        {
+            self.web.model_review = None;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.mic_prompt = None;
+            if let Some(p) = &self.playback {
+                p.stop();
+            }
+        }
         #[cfg(target_os = "macos")]
         {
             if let Some(review) = &mut self.mac.review {
@@ -91,7 +114,6 @@ impl Studio {
             if let Some(captions) = &self.mac.captions {
                 captions.disable();
             }
-            self.mac.model_review = None;
             self.mac.desktop.clear();
         }
     }
@@ -105,13 +127,17 @@ impl Studio {
         #[cfg(not(target_os = "macos"))]
         let _ = tx;
         #[cfg(target_os = "macos")]
-        let (query, address, value, goal) = {
+        let query = {
             let query = cx.new(|cx| InputState::new(w, cx).placeholder("搜索文件名和正文"));
             subs.push(cx.subscribe_in(&query, w, |s, _, e, _, cx| {
                 if matches!(e, InputEvent::Change) {
                     s.search_files(cx)
                 }
             }));
+            query
+        };
+        #[cfg(unix)]
+        let web = {
             let address = cx.new(|cx| InputState::new(w, cx).placeholder("https://example.com"));
             let goal = cx.new(|cx| InputState::new(w, cx).placeholder("想从这个页面了解什么？"));
             let value = cx.new(|cx| InputState::new(w, cx).placeholder("仅填写普通文本"));
@@ -120,7 +146,13 @@ impl Studio {
                     s.navigate(cx)
                 }
             }));
-            (query, address, value, goal)
+            WebWorkspace {
+                address,
+                value,
+                goal,
+                field: None,
+                model_review: None,
+            }
         };
         let weak = cx.weak_entity();
         w.on_window_should_close(cx, move |_, cx| {
@@ -145,13 +177,14 @@ impl Studio {
         subs.push(cx.on_app_quit(|s, _| {
             s.studio.migration.cancel();
             s.studio.cancel_approvals();
-            #[cfg(target_os = "macos")]
             s.cancel_review();
             s.host.meetings.reset();
             s.studio.runtime.stop_all();
             std::future::ready(())
         }));
         let mut state = Self {
+            #[cfg(unix)]
+            web,
             tools: crate::ui::tools::Tools::new(w, cx),
             plans: crate::ui::goals::Goals::new(db, w, cx),
             schedules: crate::ui::schedules::Schedules::new(w, cx),
@@ -159,6 +192,10 @@ impl Studio {
             migration: Default::default(),
             #[cfg(not(target_os = "macos"))]
             speech_model: None,
+            #[cfg(not(target_os = "macos"))]
+            mic_prompt: None,
+            #[cfg(not(target_os = "macos"))]
+            playback: None,
             meetings: vec![],
             history: vec![],
             limit: COUNT,
@@ -175,10 +212,6 @@ impl Studio {
                 file_limit: COUNT,
                 searching: None,
                 source: Source::Microphone,
-                address,
-                value,
-                goal,
-                field: None,
                 model: if db.is_some() && !cfg!(any(test, feature = "snapshot")) {
                     transcription::default_model()
                 } else {
@@ -191,7 +224,6 @@ impl Studio {
                 captions: None,
                 caption_prompt: None,
                 caption_languages: false,
-                model_review: None,
                 menu: db.and_then(|_| menu::Menu::new(tx.clone())),
                 termination: None,
             },
@@ -300,9 +332,9 @@ impl Workspace {
         if self.host.meetings.busy() {
             return false;
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
         let _ = cx;
-        #[cfg(target_os = "macos")]
+        #[cfg(unix)]
         if self.studio.runtime.connected() && !self.studio.runtime.busy(Service::Web) {
             self.run_task(Request::Close, cx);
             // The journal may be unwritable or spawning a worker may fail.
@@ -327,10 +359,9 @@ impl Workspace {
             cx.notify();
             return false;
         }
-        #[cfg(target_os = "macos")]
         if self.review_busy() {
             self.cancel_review();
-            self.notice = "正在取消会议校阅，请稍候再退出。".into();
+            self.notice = "正在停止回听或会议校阅，请稍候再退出。".into();
             cx.notify();
             return false;
         }
@@ -431,9 +462,8 @@ impl Workspace {
             cx.notify();
             return;
         }
-        #[cfg(target_os = "macos")]
         if self.review_busy() {
-            self.notice = "正在校阅会议，请稍候。".into();
+            self.notice = "正在回听或校阅会议，请先停止。".into();
             cx.notify();
             return;
         }
@@ -450,12 +480,10 @@ impl Workspace {
             #[cfg(not(target_os = "macos"))]
             return;
         }
-        #[cfg(target_os = "macos")]
         let recording = matches!(req, Request::Record(..));
         self.notice.clear();
         match self.studio.runtime.submit(db, &self.tx, req) {
             Err(e) => self.notice = e,
-            #[cfg(target_os = "macos")]
             Ok(()) if recording => {
                 let id = self.studio.runtime.recording().map(|r| r.id);
                 cx.spawn(async move |this, cx| {
@@ -466,6 +494,7 @@ impl Workspace {
                                 if s.studio.runtime.recording().map(|r| r.id) != id {
                                     return false;
                                 }
+                                #[cfg(target_os = "macos")]
                                 s.update_captions();
                                 cx.notify();
                                 true
@@ -520,22 +549,22 @@ impl Workspace {
                     .update(cx, |v, cx| v.set_value("", w, cx));
                 self.search_files(cx)
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             Ok(Some(job)) if job.kind.service() == Service::Web => {
-                self.studio.mac.field = None;
+                self.studio.web.field = None;
                 self.studio
-                    .mac
+                    .web
                     .value
                     .update(cx, |v, cx| v.set_value("", w, cx));
                 // A snapshot omits query strings and fragments intentionally.
                 // Keep user input separate and clear it only on explicit close.
                 if job.kind == crate::store::jobs::Kind::Close && job.saved() {
                     self.studio
-                        .mac
+                        .web
                         .address
                         .update(cx, |v, cx| v.set_value("", w, cx));
                     self.studio
-                        .mac
+                        .web
                         .goal
                         .update(cx, |v, cx| v.set_value("", w, cx));
                 }
@@ -559,12 +588,12 @@ impl Workspace {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     pub fn navigate(&mut self, cx: &mut Context<Self>) {
         if self.studio.runtime.busy(Service::Web) {
             return;
         }
-        let url = self.studio.mac.address.read(cx).value().trim().to_owned();
+        let url = self.studio.web.address.read(cx).value().trim().to_owned();
         self.run_task(
             if self.studio.runtime.connected() {
                 Request::Operate(Action::Navigate(url))
@@ -649,26 +678,43 @@ impl Workspace {
             }
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     pub fn ask_model(&mut self, transcript: Option<u64>, w: &mut Window, cx: &mut Context<Self>) {
-        self.request_model(transcript, None, w, cx)
+        self.request_model(
+            transcript,
+            #[cfg(target_os = "macos")]
+            None,
+            w,
+            cx,
+        )
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     pub(crate) fn request_model(
         &mut self,
         transcript: Option<u64>,
-        review: Option<crate::runtime::ReviewTask>,
+        #[cfg(target_os = "macos")] review: Option<crate::runtime::ReviewTask>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(target_os = "macos")]
         use crate::runtime::{MinutesSource, ReviewTask};
-        enum Material<T> {
-            Transcript(u64, T),
+        enum Material {
+            #[cfg(target_os = "macos")]
+            Transcript(u64, MinutesSource),
+            #[cfg(target_os = "macos")]
             Review(ReviewTask),
             Web(String, crate::browser::Snapshot),
         }
+        enum Input {
+            #[cfg(target_os = "macos")]
+            Transcript(u64, PathBuf),
+            Ready(Material),
+        }
+        #[cfg(target_os = "macos")]
         let meeting = transcript.is_some() || review.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let meeting = transcript.is_some();
         let target = if meeting { Page::Meetings } else { Page::Web };
         let service = if meeting {
             Service::Meeting
@@ -676,7 +722,7 @@ impl Workspace {
             Service::Web
         };
         if self.page != target
-            || self.studio.mac.model_review.is_some()
+            || self.studio.web.model_review.is_some()
             || self.studio.runtime.busy(service)
             || self.studio.quitting
         {
@@ -685,13 +731,14 @@ impl Workspace {
         let Some(model) = self.configured_model(w, cx) else {
             return;
         };
-        let input = if let Some(task) = review {
+        #[cfg(target_os = "macos")]
+        let selected = if let Some(task) = review {
             if !self.matches_review(&task, cx) || transcript.is_some() {
                 self.notice = "请先保存复核稿，再选择要翻译或提问的转写。".into();
                 cx.notify();
                 return;
             }
-            Material::Review(task)
+            Some(Input::Ready(Material::Review(task)))
         } else if let Some(id) = transcript {
             let Some(db) = &self.local else { return };
             let path = db.job(id).and_then(|job| {
@@ -701,7 +748,7 @@ impl Workspace {
                 job.existing(&db.meeting_dir()?)
             });
             match path {
-                Ok(p) => Material::Transcript(id, p),
+                Ok(p) => Some(Input::Transcript(id, p)),
                 Err(e) => {
                     self.notice = e;
                     cx.notify();
@@ -709,7 +756,18 @@ impl Workspace {
                 }
             }
         } else {
-            let goal = self.studio.mac.goal.read(cx).value().to_string();
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let selected = if meeting {
+            return;
+        } else {
+            None
+        };
+        let input = if let Some(selected) = selected {
+            selected
+        } else {
+            let goal = self.studio.web.goal.read(cx).value().to_string();
             let Some(snapshot) = self
                 .studio
                 .runtime
@@ -721,44 +779,46 @@ impl Workspace {
                 cx.notify();
                 return;
             };
-            Material::Web(goal, snapshot)
+            Input::Ready(Material::Web(goal, snapshot))
         };
         let ticket = uuid::Uuid::new_v4();
-        self.studio.mac.model_review = Some(ticket);
+        self.studio.web.model_review = Some(ticket);
         cx.spawn_in(w, async move |this, cx| {
-            let read = match input {
-                Material::Transcript(id, path) => cx
+            let read: Result<Material> = match input {
+                #[cfg(target_os="macos")]
+                Input::Transcript(id, path) => cx
                     .background_executor()
                     .spawn(async move {
                         MinutesSource::read(&path).map(|source| Material::Transcript(id, source))
                     })
                     .await,
-                Material::Review(task) => Ok(Material::Review(task)),
-                Material::Web(goal, page) => Ok(Material::Web(goal, page)),
+                Input::Ready(value)=>Ok(value),
             };
             let prompt = this
                 .update_in(cx, |s, w, cx| {
-                    if s.studio.mac.model_review != Some(ticket) {
+                    if s.studio.web.model_review != Some(ticket) {
                         return None;
                     }
                     let material = match read {
                         Ok(data) => data,
                         Err(e) => {
-                            s.studio.mac.model_review = None;
+                            s.studio.web.model_review = None;
                             s.notice = e;
                             cx.notify();
                             return None;
                         }
                     };
                     let (title, description) = match &material {
+                        #[cfg(target_os="macos")]
                         Material::Transcript(id, source) => (
                             "将这份会议转写交给模型生成纪要？",
                             format!("转写 #{id} 将分 {} 段发送，包含署名和原文。", source.count),
                         ),
+                        #[cfg(target_os="macos")]
                         Material::Review(task) => match task.description() {
                             Ok(details) if s.matches_review(task,cx) => details,
                             other => {
-                                s.studio.mac.model_review=None;
+                                s.studio.web.model_review=None;
                                 s.notice=other.err().unwrap_or_else(||"校阅内容已变化，请重新核对。".into());
                                 cx.notify();
                                 return None;
@@ -796,10 +856,10 @@ impl Workspace {
             // Always retire this ticket, even if its window went away while
             // reading. A later prompt must never be cancelled by an old one.
             let _ = this.update(cx, |s, cx| {
-                if s.studio.mac.model_review != Some(ticket) {
+                if s.studio.web.model_review != Some(ticket) {
                     return;
                 }
-                s.studio.mac.model_review = None;
+                s.studio.web.model_review = None;
                 let Some((material, confirmed, when)) = decision else {
                     return;
                 };
@@ -820,7 +880,9 @@ impl Workspace {
                     return;
                 }
                 let req = match material {
+                    #[cfg(target_os="macos")]
                     Material::Transcript(id, source) => Request::Minutes(id, model, source),
+                    #[cfg(target_os="macos")]
                     Material::Review(task) => {
                         if !s.matches_review(&task,cx) {
                             s.notice="转写版本、段落或问题已变化，未发送。".into();
@@ -831,7 +893,7 @@ impl Workspace {
                     }
                     Material::Web(goal, page) => {
                         if s.studio.runtime.snapshot.as_ref() != Some(&page)
-                            || s.studio.mac.goal.read(cx).value().as_ref() != goal.as_str()
+                            || s.studio.web.goal.read(cx).value().as_ref() != goal.as_str()
                         {
                             s.notice = "页面或问题发生变化，请重新核对。".into();
                             cx.notify();

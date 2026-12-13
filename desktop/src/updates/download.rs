@@ -1,6 +1,8 @@
-//! Manual macOS Native ZIP export. Revalidate the release before downloading,
+//! Manual Native ZIP export. Revalidate the release before downloading,
 //! write only to an exclusive staging file and publish without replacement.
 mod archive;
+#[cfg(not(target_os = "macos"))]
+mod portable;
 use super::{Native, Release, installed, platform};
 use crate::transport::{self, TlsTarget};
 use http_body_util::{BodyExt, Full, Limited};
@@ -9,11 +11,16 @@ use hyper::{
     body::{Bytes, Incoming},
     header::{ACCEPT, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, HOST, LOCATION, USER_AGENT},
 };
+#[cfg(not(target_os = "macos"))]
+use portable::quarantine;
+#[cfg(windows)]
+use portable::same_file;
 use ring::digest::{Context, SHA256};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     fs::{self, File},
     io::{Read, Seek, Write},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -177,9 +184,11 @@ impl Package {
         }
         job.check()?;
         let target = new_path(target)?;
+        #[cfg(not(target_os = "macos"))]
+        let parent = portable::parent(&target)?;
         let pending = tempfile::Builder::new()
             .prefix(".cmspark-")
-            .suffix(".part")
+            .suffix(if cfg!(windows) { ".part.zip" } else { ".part" })
             .tempfile_in(target.parent().ok_or(TARGET)?)
             .map_err(|_| STORAGE)?;
         let (mut file, path) = pending.into_parts();
@@ -225,6 +234,10 @@ impl Package {
             .take()
             .ok_or(CANCELLED)?;
         job.check()?;
+        #[cfg(not(target_os = "macos"))]
+        if !parent.same_directory(target.parent().ok_or(TARGET)?) {
+            return Err(TARGET.into());
+        }
         stage.persist_noclobber(target).map_err(|_| TARGET)?;
         Ok(())
     }
@@ -292,6 +305,7 @@ impl Package {
     }
 }
 
+#[cfg(unix)]
 fn same_file(file: &File, path: &Path, size: u64) -> Result<(), String> {
     let opened = file.metadata().map_err(|_| STORAGE)?;
     let current = fs::symlink_metadata(path).map_err(|_| STORAGE)?;
@@ -307,21 +321,28 @@ fn same_file(file: &File, path: &Path, size: u64) -> Result<(), String> {
 }
 
 fn new_path(path: &Path) -> Result<PathBuf, String> {
+    #[cfg(not(target_os = "macos"))]
+    let _parent = portable::parent(path)?;
     if !path.is_absolute()
         || path.extension().and_then(|s| s.to_str()) != Some("zip")
         || !matches!(fs::symlink_metadata(path),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
     {
         return Err(TARGET.into());
     }
-    let parent = path
-        .parent()
-        .ok_or(TARGET)?
-        .canonicalize()
-        .map_err(|_| TARGET)?;
-    if !parent.is_dir() {
-        return Err(TARGET.into());
+    #[cfg(windows)]
+    return Ok(path.to_owned());
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .ok_or(TARGET)?
+            .canonicalize()
+            .map_err(|_| TARGET)?;
+        if !parent.is_dir() {
+            return Err(TARGET.into());
+        }
+        Ok(parent.join(path.file_name().ok_or(TARGET)?))
     }
-    Ok(parent.join(path.file_name().ok_or(TARGET)?))
 }
 
 fn redirect(raw: &str) -> Result<Uri, String> {
@@ -391,6 +412,7 @@ fn verify_file(file: &mut File, package: &Package, job: &Job) -> Result<(), Stri
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn quarantine(file: &File, path: &Path, source: &str) -> Result<(), String> {
     use objc2::rc::autoreleasepool;
     use objc2_core_services::{

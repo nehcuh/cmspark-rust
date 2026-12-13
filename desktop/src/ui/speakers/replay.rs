@@ -1,14 +1,24 @@
 //! Playback lives on one worker. GPUI only publishes pause/seek requests and
 //! reads the acknowledged sample count. No audio device is opened by tests.
 use super::*;
-use crate::store::speakers::Track;
+use crate::transcription::track::Track;
+#[cfg(not(target_os = "macos"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_os = "macos"))]
+mod desktop;
+#[cfg(not(target_os = "macos"))]
+pub(crate) use desktop::Playback;
 use std::{
     sync::atomic::AtomicUsize,
     time::{Duration, Instant},
 };
 
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "macos"))]
 mod output;
+#[cfg(not(target_os = "macos"))]
+mod portable;
+#[cfg(all(not(test), not(target_os = "macos")))]
+use portable::device as output;
 #[cfg(test)]
 mod tests;
 
@@ -29,7 +39,7 @@ trait Output: Sized {
 }
 
 #[derive(Default)]
-pub(super) struct Control {
+pub(crate) struct Control {
     paused: AtomicBool,
     position: AtomicUsize,
     total: AtomicUsize,
@@ -39,7 +49,7 @@ pub(super) struct Control {
 }
 
 impl Control {
-    pub(super) fn play(&self, track: Track, stop: &AtomicBool) -> Result<()> {
+    pub(crate) fn play(&self, track: Track, stop: &AtomicBool) -> Result<()> {
         #[cfg(not(test))]
         return self.run::<output::Device>(track, stop);
         #[cfg(test)]
@@ -124,6 +134,84 @@ fn clock(frames: usize) -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
 }
 
+impl Control {
+    pub(crate) fn render(self: &Arc<Self>, cx: &Context<Workspace>) -> Div {
+        let state = self;
+        let controls = h_flex().gap_2().flex_wrap().items_center();
+        let total = state.total.load(Ordering::Acquire);
+        if total == 0 {
+            return controls.child(muted("正在本机校验完整音轨…", cx));
+        }
+        let played = state.position.load(Ordering::Acquire);
+        let paused = state.paused.load(Ordering::Acquire);
+        let toggle = state.clone();
+        let back = state.clone();
+        let next = state.clone();
+        let waveform = h_flex().w_full().h(px(34.)).items_center().children(
+            state
+                .peaks
+                .get()
+                .into_iter()
+                .flatten()
+                .copied()
+                .enumerate()
+                .map(|(i, peak)| {
+                    let at = i * total / 64;
+                    let control = state.clone();
+                    let height = 3. + (peak as f32 / 32768.).sqrt() * 27.;
+                    let ink = if at <= played {
+                        rgb(0x7564d6)
+                    } else {
+                        rgb(0xa7adbf)
+                    };
+                    h_flex()
+                        .id(("review-position", i))
+                        .test_support()
+                        .flex_1()
+                        .h_full()
+                        .px(px(1.))
+                        .cursor_pointer()
+                        .items_center()
+                        .child(div().rounded(px(3.)).w_full().h(px(height)).bg(ink))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            control.target.store(at + 1, Ordering::Release);
+                            cx.notify();
+                        }))
+                }),
+        );
+        controls
+            .child(waveform)
+            .child(
+                Button::new("review-pause")
+                    .small()
+                    .icon(icon(if paused { "play" } else { "pause" }).size(px(13.)))
+                    .label(if paused { "继续" } else { "暂停" })
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        toggle.paused.fetch_xor(true, Ordering::AcqRel);
+                        cx.notify();
+                    })),
+            )
+            .child(muted(format!("{} / {}", clock(played), clock(total)), cx))
+            .when(total > 10 * RATE, |row| {
+                row.child(
+                    Button::new("review-back")
+                        .small()
+                        .ghost()
+                        .label("后退 10 秒")
+                        .on_click(cx.listener(move |_, _, _, _| back.seek(-10))),
+                )
+                .child(
+                    Button::new("review-skip")
+                        .small()
+                        .ghost()
+                        .label("前进 10 秒")
+                        .on_click(cx.listener(move |_, _, _, _| next.seek(10))),
+                )
+            })
+    }
+}
+
+#[cfg(target_os = "macos")]
 impl Review {
     pub(crate) fn cancel_playback(&self) {
         if self.playback.is_some()
@@ -134,81 +222,13 @@ impl Review {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Workspace {
     pub(super) fn playback_controls(&self, r: &Review, cx: &Context<Self>) -> Div {
         let Some(doc) = &r.doc else { return div() };
         let mut controls = h_flex().gap_2().flex_wrap().items_center();
         if let Some(state) = &r.playback {
-            let total = state.total.load(Ordering::Acquire);
-            if total == 0 {
-                return controls.child(muted("正在本机校验完整音轨…", cx));
-            }
-            let played = state.position.load(Ordering::Acquire);
-            let paused = state.paused.load(Ordering::Acquire);
-            let toggle = state.clone();
-            let back = state.clone();
-            let next = state.clone();
-            let waveform = h_flex().w_full().h(px(34.)).items_center().children(
-                state
-                    .peaks
-                    .get()
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .enumerate()
-                    .map(|(i, peak)| {
-                        let at = i * total / 64;
-                        let control = state.clone();
-                        let height = 3. + (peak as f32 / 32768.).sqrt() * 27.;
-                        let ink = if at <= played {
-                            rgb(0x7564d6)
-                        } else {
-                            rgb(0xa7adbf)
-                        };
-                        h_flex()
-                            .id(("review-position", i))
-                            .test_support()
-                            .flex_1()
-                            .h_full()
-                            .px(px(1.))
-                            .cursor_pointer()
-                            .items_center()
-                            .child(div().rounded(px(3.)).w_full().h(px(height)).bg(ink))
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                control.target.store(at + 1, Ordering::Release);
-                                cx.notify();
-                            }))
-                    }),
-            );
-            return controls
-                .child(waveform)
-                .child(
-                    Button::new("review-pause")
-                        .small()
-                        .icon(icon(if paused { "play" } else { "pause" }).size(px(13.)))
-                        .label(if paused { "继续" } else { "暂停" })
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            toggle.paused.fetch_xor(true, Ordering::AcqRel);
-                            cx.notify();
-                        })),
-                )
-                .child(muted(format!("{} / {}", clock(played), clock(total)), cx))
-                .when(total > 10 * RATE, |row| {
-                    row.child(
-                        Button::new("review-back")
-                            .small()
-                            .ghost()
-                            .label("后退 10 秒")
-                            .on_click(cx.listener(move |_, _, _, _| back.seek(-10))),
-                    )
-                    .child(
-                        Button::new("review-skip")
-                            .small()
-                            .ghost()
-                            .label("前进 10 秒")
-                            .on_click(cx.listener(move |_, _, _, _| next.seek(10))),
-                    )
-                });
+            return state.render(cx);
         }
         let row = r.index;
         if doc.can_play(row) {

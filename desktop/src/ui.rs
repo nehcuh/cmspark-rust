@@ -13,6 +13,11 @@ pub(crate) mod migrate;
 pub(crate) mod schedules;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub(crate) mod speakers;
+#[cfg(all(not(target_os = "macos"), feature = "native-runtime"))]
+pub(crate) mod speakers {
+    use super::*;
+    pub(crate) mod replay;
+}
 #[cfg(feature = "native-runtime")]
 mod studio;
 #[cfg(feature = "native-runtime")]

@@ -61,7 +61,6 @@ fn summary(counts: &Counts) -> String {
 
 impl Workspace {
     fn migration_idle(&self) -> bool {
-        #[cfg(target_os = "macos")]
         if self.review_busy() {
             return false;
         }

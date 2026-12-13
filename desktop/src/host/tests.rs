@@ -17,6 +17,54 @@ fn host_controls_are_off_and_not_exposed_to_the_linked_client(cx: &mut TestAppCo
     .unwrap();
 }
 
+#[cfg(not(feature = "snapshot"))]
+#[gpui_kit::test]
+fn failed_restore_can_be_disabled_and_disconnect_clears_success(cx: &mut TestAppContext) {
+    let (win, app) = crate::tests::fixture(cx, false);
+    let dir = crate::store::private_test_dir();
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            let db = s.local.as_ref().unwrap();
+            db.set("restore_paired_extension", "stale").unwrap();
+            s.restore_host(cx);
+            assert!(s.host.resume && s.host.server.is_none());
+            s.page(Page::Settings, w, cx);
+        });
+        w.render_frame(cx);
+        assert!(w.find("host-resume").bounds().size.width > px(0.));
+        app.update(cx, |s, _| {
+            s.set_host_resume(false).unwrap();
+            assert!(!s.host.resume);
+            assert_eq!(
+                s.local
+                    .as_ref()
+                    .unwrap()
+                    .get("restore_paired_extension")
+                    .unwrap()
+                    .as_deref(),
+                Some("")
+            );
+            let server = super::wire::Server::start(
+                dir.path(),
+                0,
+                "abcdefghijklmnopabcdefghijklmnop",
+                s.tx.clone(),
+            )
+            .unwrap();
+            s.host.server = Some(server);
+            s.host.peers.insert(10);
+            s.host.peers.insert(11);
+            s.host.status = "connected".into();
+            s.host_disconnected(10);
+            assert_eq!(s.host.status, "connected");
+            s.host_disconnected(11);
+            assert!(s.host.status.contains("断开"));
+            s.close_host(false).unwrap();
+        })
+    })
+    .unwrap();
+}
+
 fn publish(frame: Value) {
     println!("NATIVE {frame}");
     std::io::stdout().flush().unwrap();
@@ -97,6 +145,20 @@ fn paired_workspace(cx: &mut TestAppContext) {
                     app.update(cx, |s, cx| {
                         let mut status = json!({"action":line});
                         match line.as_str() {
+                            "age-upload" | "age-upload-on-finish" => {
+                                let (peer, upload) = s.host.uploads.age_for_test("limit");
+                                assert!(!s.host.parsing_for("limit"));
+                                if line == "age-upload-on-finish" {
+                                    // Deliver a finish in the same GPUI update, before the next tick.
+                                    s.handle_host(
+                                        peer,
+                                        json!({"type":"file.upload","id":"late-finish",
+                                        "thread_id":"limit","upload_id":upload,"part_count":1}),
+                                        w,
+                                        cx,
+                                    );
+                                }
+                            }
                             "rotate" => {
                                 s.close_host(true).unwrap();
                                 status["key"] =

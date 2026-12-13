@@ -3,14 +3,28 @@ use crate::transport::fixture;
 use crate::updates::Version;
 use std::{
     io::{BufRead, BufReader},
-    os::unix::fs::symlink,
     thread::JoinHandle,
 };
 
+#[cfg(target_os = "macos")]
 const APP: &str = "CMspark Native.app/Contents/MacOS/CMsparkNative";
+#[cfg(windows)]
+const APP: &str = "CMsparkNative.exe";
+#[cfg(target_os = "linux")]
+const APP: &str = "cmspark-native";
+#[cfg(not(target_os = "macos"))]
+const PLIST: &str = "README.txt";
+#[cfg(target_os = "macos")]
 const PLIST: &str = "CMspark Native.app/Contents/Info.plist";
 const CDN: &str = "release-assets.githubusercontent.com";
 const RESOURCE: &str = "/github-production-release-asset/987/abc?sig=temp";
+
+fn valid() -> Vec<u8> {
+    #[cfg(target_os = "macos")]
+    return zip(&[APP, PLIST]);
+    #[cfg(not(target_os = "macos"))]
+    return zip(&[APP, PLIST, "audio-licenses.txt"]);
+}
 
 // A tiny stored ZIP, with only "abc" as each entry's non-executable payload.
 fn zip(entries: &[&str]) -> Vec<u8> {
@@ -32,6 +46,8 @@ fn zip(entries: &[&str]) -> Vec<u8> {
         central[..4].copy_from_slice(b"PK\x01\x02");
         central[4] = 20;
         central[6..32].copy_from_slice(&header[4..30]);
+        let mode: u16 = if *name == APP { 0o100755 } else { 0o100644 };
+        central[40..42].copy_from_slice(&mode.to_le_bytes());
         central[42..].copy_from_slice(&offset.to_le_bytes());
         index.extend(central);
         index.extend_from_slice(name.as_bytes());
@@ -104,7 +120,7 @@ fn moved() -> Vec<u8> {
 
 #[test]
 fn only_a_current_verified_newer_zip_is_offered_and_changed_assets_cannot_be_saved() {
-    let (mut release, package) = offer(&zip(&[APP, PLIST]));
+    let (mut release, package) = offer(&valid());
     let current = installed().unwrap();
     let arch = platform().unwrap();
     assert!(release.package_for(release.version, arch).is_none());
@@ -137,7 +153,7 @@ fn only_a_current_verified_newer_zip_is_offered_and_changed_assets_cannot_be_sav
 
     let mut state = crate::updates::State::default();
     let check = state.start().unwrap();
-    state.finish(&check, Ok(offer(&zip(&[APP, PLIST])).0));
+    state.finish(&check, Ok(offer(&valid()).0));
     assert_eq!(state.package().unwrap(), package);
     let job = Arc::new(Job::default());
     state.download.active = Some(job.clone());
@@ -169,7 +185,7 @@ fn only_the_official_cdn_path_is_followed_once_and_public_origin_is_retained() {
     ] {
         assert_eq!(redirect(&bad).unwrap_err(), REDIRECT);
     }
-    let data = zip(&[APP, PLIST]);
+    let data = valid();
     let (release, package) = offer(&data);
     for again in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -211,6 +227,7 @@ fn only_the_official_cdn_path_is_followed_once_and_public_origin_is_retained() {
             assert!(marked);
             assert_eq!(progress.last(), Some(&package.size));
             assert_eq!(fs::read(&path).unwrap(), data);
+            #[cfg(unix)]
             assert_eq!(fs::metadata(&path).unwrap().mode() & 0o177, 0);
             assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         }
@@ -219,7 +236,7 @@ fn only_the_official_cdn_path_is_followed_once_and_public_origin_is_retained() {
 
 #[test]
 fn changed_digest_invalid_layout_bad_redirect_and_transfer_failure_leave_no_stage() {
-    let valid = zip(&[APP, PLIST]);
+    let valid = valid();
     let mut mismatch = valid.clone();
     mismatch[30 + APP.len()] = b'!';
     let mut local_name = valid.clone();
@@ -272,14 +289,17 @@ fn changed_digest_invalid_layout_bad_redirect_and_transfer_failure_leave_no_stag
 
 #[test]
 fn cancellation_mark_failure_and_racing_creation_do_not_publish_or_clobber() {
-    let data = zip(&[APP, PLIST]);
+    let data = valid();
     let (release, package) = offer(&data);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("target.zip");
     assert_eq!(new_path(Path::new("relative.zip")).unwrap_err(), TARGET);
     assert_eq!(new_path(&path.with_extension("app")).unwrap_err(), TARGET);
     let link = dir.path().join("link.zip");
-    symlink(&path, &link).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    #[cfg(windows)]
+    fs::write(&link, b"owned").unwrap();
     assert_eq!(new_path(&link).unwrap_err(), TARGET);
     for action in ["cancel", "cancel_mark", "error", "changed", "race"] {
         let (target, worker) = server("github.com", package.path(), ok(&data));
@@ -301,6 +321,7 @@ fn cancellation_mark_failure_and_racing_creation_do_not_publish_or_clobber() {
                 match action {
                     "cancel_mark" => {
                         job.cancel();
+                        #[cfg(unix)]
                         assert!(!stage.exists());
                     }
                     "error" => return Err(STORAGE.into()),
@@ -342,7 +363,7 @@ fn cancellation_mark_failure_and_racing_creation_do_not_publish_or_clobber() {
 fn quitting_while_waiting_for_headers_unlinks_the_staging_path_and_closes_tls() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("saved.zip");
-    let (release, package) = offer(&zip(&[APP, PLIST]));
+    let (release, package) = offer(&valid());
     let (tx, rx) = std::sync::mpsc::channel();
     let (peer, server) = fixture::tls("github.com", move |mut socket| {
         let mut reader = BufReader::new(&mut socket);
@@ -379,13 +400,16 @@ fn quitting_while_waiting_for_headers_unlinks_the_staging_path_and_closes_tls() 
     rx.recv_timeout(Duration::from_secs(3)).unwrap();
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     state.cancel();
+    #[cfg(unix)]
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     assert_eq!(client.join().unwrap().unwrap_err(), CANCELLED);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     server.join().unwrap();
 }
 
 // Launch Services can keep a record of quarantine events. Only run this
 // acceptance test explicitly, using a synthetic origin and a disposable archive.
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "macOS Launch Services acceptance test, no network or executable content"]
 fn macos_quarantine_web_download_survives_publish() {
@@ -398,7 +422,7 @@ fn macos_quarantine_web_download_survives_publish() {
     const SOURCE: &str = "https://downloads.example.invalid/synthetic-cmspark.zip";
     let directory = tempfile::tempdir().unwrap();
     let destination = directory.path().join("合成验收.zip");
-    let bytes = zip(&[APP, PLIST]);
+    let bytes = valid();
     let (_, package) = offer(&bytes);
     let mut pending = tempfile::Builder::new()
         .prefix(".cmspark-")
@@ -479,4 +503,98 @@ fn macos_quarantine_web_download_survives_publish() {
             }
         }
     });
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn reject_foreign_platform_missing_notice_duplicate_entry_or_extra_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bad.zip");
+    let mut changed_mode = valid();
+    let entry = changed_mode
+        .windows(4)
+        .position(|x| x == b"PK\x01\x02")
+        .unwrap();
+    changed_mode[entry + 40] ^= 0o111;
+    let mut hidden = valid();
+    hidden[28] = 1;
+    for bytes in [
+        zip(&["other.exe", PLIST, "audio-licenses.txt"]),
+        zip(&[APP, PLIST]),
+        zip(&[APP, PLIST, PLIST]),
+        zip(&[APP, PLIST, "audio-licenses.txt", "extra"]),
+        changed_mode,
+        hidden,
+    ] {
+        fs::write(&file, &bytes).unwrap();
+        let mut source = File::open(&file).unwrap();
+        assert!(archive::verify_layout(&mut source, bytes.len() as u64).is_err());
+    }
+    #[cfg(windows)]
+    for name in ["x.zip:a.zip", "CON.zip"] {
+        assert_eq!(new_path(&dir.path().join(name)).unwrap_err(), TARGET);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+#[ignore = "Explicitly supply the locally built release ZIP"]
+fn verify_locally_packaged_release_layout() {
+    let mut file = File::open(std::env::var_os("CMSPARK_TEST_NATIVE_ARCHIVE").unwrap()).unwrap();
+    let size = file.metadata().unwrap().len();
+    archive::verify_layout(&mut file, size).unwrap();
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+#[ignore = "Tests the platform download marker on a disposable file"]
+fn native_marker_survives_publication_without_changing_the_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("test.zip");
+    let body = valid();
+    let (release, package) = offer(&body);
+    let (origin, server) = server("github.com", package.path(), ok(&body));
+    package
+        .save_checked(
+            &release,
+            &dest,
+            &Job::default(),
+            |_| {},
+            |_| origin.clone(),
+            quarantine,
+        )
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(fs::read(&dest).unwrap(), body);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let file = File::open(dest).unwrap();
+        let mut bytes = [0u8; 512];
+        // SAFETY: the output buffer and borrowed descriptor are live for this call.
+        let n = unsafe {
+            libc::fgetxattr(
+                file.as_raw_fd(),
+                c"user.xdg.origin.url".as_ptr(),
+                bytes.as_mut_ptr().cast(),
+                bytes.len(),
+            )
+        };
+        assert!(n > 0);
+        assert_eq!(
+            &bytes[..n as usize],
+            format!("https://github.com{}", package.path()).as_bytes()
+        );
+    }
+    #[cfg(windows)]
+    {
+        let mut zone = dest.into_os_string();
+        zone.push(":Zone.Identifier");
+        assert!(
+            fs::read_to_string(zone)
+                .unwrap()
+                .lines()
+                .any(|s| matches!(s, "ZoneId=3" | "ZoneId=4"))
+        );
+    }
 }

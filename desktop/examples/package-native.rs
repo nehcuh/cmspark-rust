@@ -92,7 +92,7 @@ $p.ExitCode
         r#"在解压目录打开终端
 chmod +x ./cmspark-native
 ./cmspark-native --install-user
-安装后可从应用菜单打开。图形桌面需要可用的 Vulkan 驱动和系统字体。保存凭据需要 Secret Service 密钥环。"#
+安装后可从应用菜单打开。图形桌面需要可用的 Vulkan 驱动、系统字体和 ALSA。保存凭据需要 Secret Service 密钥环。"#
     };
     let guide = format!(
         "{label}{system}\n\n请通过可信发布页核对 ZIP 的 SHA-256，解压后再操作。未签名的预览包仅供受控测试。\n\

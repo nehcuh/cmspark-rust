@@ -73,7 +73,7 @@ pub(super) fn find_model(root: &Path) -> Option<PathBuf> {
     })
 }
 
-fn check(stop: &AtomicBool) -> Result<()> {
+pub(super) fn check(stop: &AtomicBool) -> Result<()> {
     if stop.load(Ordering::Acquire) {
         Err(STOPPED.into())
     } else {

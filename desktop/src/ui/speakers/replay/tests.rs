@@ -1,6 +1,11 @@
-use super::{AtomicBool, BUFFERS, Duration, Output, RATE, Result, Review};
+use super::{AtomicBool, BUFFERS, Duration, Output, Result};
+#[cfg(target_os = "macos")]
+use super::{RATE, Review};
+#[cfg(target_os = "macos")]
 use crate::{Page, Store, store::jobs::Kind, tests::fixture};
+#[cfg(target_os = "macos")]
 use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
+#[cfg(target_os = "macos")]
 use std::sync::{Arc, atomic::Ordering};
 #[derive(Default)]
 pub(super) struct Silent(std::collections::VecDeque<usize>);
@@ -29,6 +34,7 @@ impl Output for Silent {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[gpui_kit::test]
 fn playback_requires_a_click_and_stops_on_page_change(cx: &mut TestAppContext) {
     let dir = crate::store::private_test_dir();

@@ -1,6 +1,7 @@
 //! Parent/worker identity uses the non-reusable SQLite row ids. No privileged
 //! relation is accepted from thread.update, aliases or imported metadata.
 use super::*;
+mod completion;
 mod cooperation;
 mod plan;
 use chrono::Utc;
@@ -9,6 +10,12 @@ const WRONG: &str = "WORKER_NOT_OWNED";
 
 pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch("
+        -- Limit every projection and collection to the same set of reports.
+        -- SQLite trim() alone only removes ASCII spaces. Use Unicode White_Space.
+        CREATE TEMP VIEW IF NOT EXISTS native_reports AS SELECT id,thread,body,state,
+          length(trim(body,char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,
+          8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)))=0 AS blank
+          FROM lines WHERE user=0;
         CREATE TABLE IF NOT EXISTS native_cooperation(
           owner INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE, data TEXT NOT NULL
         );
@@ -76,7 +83,7 @@ impl Store {
         self.db
             .query_row(
                 "SELECT p.public_id FROM native_workers w JOIN host_threads c ON c.thread=w.child
-            JOIN host_threads p ON p.thread=w.parent WHERE c.public_id=? AND w.released IS NULL",
+            JOIN host_threads p ON p.thread=w.parent WHERE c.public_id=?",
                 [child],
                 |r| r.get(0),
             )
@@ -137,13 +144,7 @@ impl Store {
             "provenance":{"actor_type":"user","thread_id":self.public_id(owner)?,"worker_id":null,
               "orchestrator_run_id":null,"message_id":null,"tool_name":null,"at":now},"created_at":now}));
         board["updated_at"] = json!(now);
-        let projected = board["intents"].take();
-        let encoded = board.to_string();
-        board["intents"] = projected;
-        if encoded.len() > 512000 {
-            return Err("BOARD_LIMIT".into());
-        }
-        tx.execute("INSERT INTO native_board(owner,board) VALUES(?,?) ON CONFLICT(owner) DO UPDATE SET board=excluded.board",params![owner,encoded]).map_err(db_error)?;
+        self.store_board(owner, &board)?;
         tx.commit().map_err(db_error)?;
         Ok(board)
     }
@@ -166,6 +167,7 @@ impl Store {
         brief: &str,
         args: Option<&Value>,
     ) -> Result<Dispatch> {
+        self.check_board_open(parent)?;
         let root = self.host_row(parent)?;
         if self.worker_parent(parent)?.is_some()
             || !root["trashed_at"].is_null()
@@ -233,7 +235,7 @@ impl Store {
 
     pub(crate) fn workers(&self, parent: Option<i64>) -> Result<Vec<Value>> {
         let mut q=self.db.prepare("SELECT w.child,c.public_id,p.public_id,t.title,w.label,w.run,w.paused,w.released,
-            (SELECT CASE WHEN state='' AND trim(body)='' THEN 'empty' ELSE state END FROM lines WHERE thread=w.child AND user=0 ORDER BY id DESC LIMIT 1) AS terminal,
+            (SELECT CASE WHEN state='' AND blank THEN 'empty' ELSE state END FROM native_reports WHERE thread=w.child ORDER BY id DESC LIMIT 1) AS terminal,
             (SELECT substr(body,1,160) FROM lines WHERE thread=w.child AND user=1 ORDER BY id LIMIT 1)
             FROM native_workers w JOIN host_threads c ON c.thread=w.child JOIN host_threads p ON p.thread=w.parent
             JOIN threads t ON t.id=w.child JOIN threads owner ON owner.id=w.parent
@@ -281,8 +283,8 @@ impl Store {
         let (line, message, body): (i64, String, String) = self
             .db
             .query_row(
-                "SELECT l.id,m.public_id,l.body FROM lines l JOIN host_messages m ON m.line=l.id
-            WHERE l.thread=? AND l.user=0 AND state='' ORDER BY l.id DESC LIMIT 1",
+                "SELECT l.id,m.public_id,l.body FROM native_reports l JOIN host_messages m ON m.line=l.id
+            WHERE l.thread=? AND state='' AND NOT l.blank ORDER BY l.id DESC LIMIT 1",
                 [row],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -331,7 +333,7 @@ impl Store {
             return Err("WORKER_STILL_RUNNING".into());
         }
         changed_thread(self.db.execute("UPDATE native_workers SET released=?,paused=0 WHERE child=? AND parent=? AND released IS NULL
-            AND NOT EXISTS(SELECT 1 FROM lines WHERE thread=? AND user=0 AND state='' AND trim(body)<>'' AND id IS NOT collected)",params![Utc::now().timestamp_millis(),row,parent,row]))
+            AND NOT EXISTS(SELECT 1 FROM native_reports WHERE thread=? AND state='' AND NOT blank AND id IS NOT collected)",params![Utc::now().timestamp_millis(),row,parent,row]))
     }
 }
 
@@ -374,6 +376,7 @@ mod tests {
         db.release_worker(a, &spawn.id).unwrap();
         assert!(db.workers(None).unwrap().is_empty());
         assert!(db.worker_report(a, &spawn.id, 0, 10).is_err());
+        assert_eq!(db.batch_owner(&spawn.id).unwrap().as_deref(), Some("owner"));
         db.host_remove("owner", "hard", false).unwrap();
         assert!(db.host_id(&spawn.id, true).is_err());
         assert!(db.host_row(child).is_err());
@@ -397,7 +400,20 @@ mod tests {
                 db.stop_thread(row).unwrap();
                 db.pause_worker(row, true).unwrap();
             } else {
+                if i > 1 {
+                    db.delta(w.request.ticket, "\t\u{3000}\n\u{a0} ");
+                }
                 db.finish(w.request.ticket, Ok(())).unwrap();
+                assert_eq!(
+                    db.worker_report(a, &w.id, 0, 200).unwrap_err(),
+                    "NO_COMPLETED_REPORT"
+                );
+                assert!(
+                    db.workers(Some(a))
+                        .unwrap()
+                        .iter()
+                        .any(|r| r["id"] == w.id && r["task_status"] == "interrupted")
+                );
             }
             assert!(db.host_remove(&w.id, "hard", false).is_err());
             assert!(db.worker_report(a, &w.id, 0, 200).is_err());
@@ -473,6 +489,38 @@ mod tests {
         assert_eq!(db.review_cooperation(a, &review).unwrap()["accepted"], true);
         assert!(db.review_cooperation(a, &review).is_err());
         assert_eq!(db.board(a).unwrap()["intents"][0]["status"], "done");
+        for invalid in [
+            json!({"supporting_fact_ids":["fake"]}),
+            json!({"empty_complete":true}),
+            json!({"empty_complete":true,"supporting_fact_ids":["fake"],"empty_complete_reason":"x"}),
+        ] {
+            assert!(db.board_proposal(a, &invalid, true).is_err());
+        }
+        let mut approval = json!({"record_fact":true,"question":"核过原稿"});
+        approval["reviewed_board"] = db.board_proposal(a, &approval, false).unwrap();
+        let mut exception =
+            json!({"empty_complete":true,"empty_complete_reason":"用户确认无需更多材料"});
+        exception["reviewed_board"] = db.board_proposal(a, &exception, true).unwrap();
+        db.add_hint(a, "请补充日期").unwrap();
+        assert_eq!(db.confirm_fact(a, &approval).unwrap_err(), "BOARD_CHANGED");
+        assert_eq!(
+            db.complete_board(a, &exception).unwrap_err(),
+            "BOARD_CHANGED"
+        );
+        assert_eq!(db.board(a).unwrap()["facts"], json!([]));
+        assert_eq!(db.board(a).unwrap()["status"], "open");
+        approval["reviewed_board"] = db.board_proposal(a, &approval, false).unwrap();
+        let fact = db.confirm_fact(a, &approval).unwrap();
+        assert!(
+            db.board_proposal(a, &json!({"supporting_fact_ids":[fact,fact]}), true)
+                .is_err()
+        );
+        exception["reviewed_board"] = db.board_proposal(a, &exception, true).unwrap();
+        assert_eq!(
+            db.complete_board(a, &exception).unwrap()["status"],
+            "completed"
+        );
+        assert!(db.complete_board(a, &exception).is_err());
     }
     #[test]
     fn restart_preserves_hints_and_does_not_resubmit_outstanding_workers() {

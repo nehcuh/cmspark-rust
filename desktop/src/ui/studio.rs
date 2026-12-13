@@ -1,11 +1,15 @@
 use super::*;
+#[cfg(unix)]
+use crate::browser::Action;
+#[cfg(target_os = "macos")]
+use crate::meeting::Source;
 use crate::runtime::Request;
 use crate::store::jobs::{Job, Kind, Service};
-#[cfg(target_os = "macos")]
-use crate::{browser::Action, meeting::Source};
 
 #[cfg(target_os = "macos")]
 mod captions;
+#[cfg(not(target_os = "macos"))]
+mod microphone;
 
 pub(super) fn box_view(cx: &App) -> Div {
     v_flex()
@@ -50,12 +54,8 @@ impl Workspace {
                     .on_click(cx.listener(|s, _, _, cx| s.revoke_meeting(cx))),
             );
         }
-        #[cfg(target_os = "macos")]
-        return self.device_indicator(cx);
-        #[cfg(not(target_os = "macos"))]
-        div()
+        self.device_indicator(cx)
     }
-    #[cfg(target_os = "macos")]
     fn device_indicator(&self, cx: &Context<Self>) -> Div {
         let Some(r) = self.studio.runtime.recording() else {
             return div();
@@ -114,9 +114,9 @@ impl Workspace {
                     v.child(self.extension_meeting(cx))
                 })
                 .child(self.job_list(true, narrow, cx)),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
             Page::Web => area.child(self.tabs_card(cx)),
-            #[cfg(target_os = "macos")]
+            #[cfg(unix)]
             Page::Web => area
                 .child(self.tabs_card(cx))
                 .child(self.web_card(cx))
@@ -486,8 +486,8 @@ impl Workspace {
             .child(heading(
                 "audio-lines",
                 0x6559ce,
-                "录音转文字",
-                "导入 WAV 或带 Opus 音轨的 WebM，从下方记录选择本机转写。录音和文字保存在本机，无需联网。",
+                "会议录音与转写",
+                "录制系统默认输入，或导入 WAV 和带 Opus 音轨的 WebM。停止后可从下方记录选择本机转写。",
                 cx,
             ))
             .child(
@@ -495,11 +495,18 @@ impl Workspace {
                     .gap_2()
                     .flex_wrap()
                     .child(
-                        Button::new("import")
+                        Button::new("record-mic")
                             .primary()
+                            .icon(icon("circle").size(px(13.)))
+                            .label("麦克风录音")
+                            .disabled(!self.can_use_local_audio())
+                            .on_click(cx.listener(|s,_,w,cx|s.ask_default_mic(w,cx))),
+                    )
+                    .child(
+                        Button::new("import")
                             .icon(icon("folder-open"))
                             .label("导入录音")
-                            .disabled(busy || self.host.meetings.busy() || self.studio.migration.busy())
+                            .disabled(!self.can_use_local_audio())
                             .on_click(cx.listener(|s, _, _, cx| s.pick_file(false, cx))),
                     )
                     .child(
@@ -509,11 +516,12 @@ impl Workspace {
                             } else {
                                 "选择转写模型"
                             })
-                            .disabled(busy || self.host.meetings.busy() || self.studio.migration.busy())
+                            .disabled(!self.can_use_local_audio())
                             .on_click(cx.listener(|s, _, _, cx| s.pick_file(true, cx))),
                     ),
             )
             .child(muted(model, cx).min_w_0().truncate())
+            .when(self.review_busy(), |v|v.child(self.listen_card(cx)))
             .when(busy, |v| v.child(self.progress(Service::Meeting, cx)))
             .when(!rt.media_status.is_empty(), |v| {
                 v.child(muted(rt.media_status.clone(), cx))
@@ -672,6 +680,18 @@ impl Workspace {
             .when(job.active() && !meetings, |d| {
                 d.child(self.progress(job.kind.service(), cx))
             });
+        #[cfg(not(target_os = "macos"))]
+        let buttons = buttons.when(meetings && job.can_transcribe(), |d| {
+            d.child(
+                Button::new(("listen", key))
+                    .small()
+                    .ghost()
+                    .icon(icon("volume-2").size(px(14.)))
+                    .label("回听")
+                    .disabled(!self.can_use_local_audio())
+                    .on_click(cx.listener(move |s, _, _, cx| s.play_job(id, cx))),
+            )
+        });
         let buttons = buttons.when(
             meetings
                 && job.saved()
@@ -816,7 +836,7 @@ impl Workspace {
                 },
             )
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     fn web_card(&self, cx: &Context<Self>) -> Div {
         let rt = &self.studio.runtime;
         let busy = rt.busy(Service::Web);
@@ -841,7 +861,7 @@ impl Workspace {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(Input::new(&self.studio.mac.address).disabled(busy)),
+                            .child(Input::new(&self.studio.web.address).disabled(busy)),
                     )
                     .child(
                         Button::new("visit")
@@ -920,7 +940,7 @@ impl Workspace {
                 )
             })
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     fn page_card(&self, cx: &Context<Self>) -> Div {
         let rt = &self.studio.runtime;
         let Some(page) = &rt.snapshot else {
@@ -966,7 +986,7 @@ impl Workspace {
                                 div()
                                     .min_w_0()
                                     .flex_1()
-                                    .child(Input::new(&self.studio.mac.goal).disabled(busy)),
+                                    .child(Input::new(&self.studio.web.goal).disabled(busy)),
                             )
                             .child(
                                 Button::new("advise")
@@ -992,7 +1012,7 @@ impl Workspace {
                 let id = el.id;
                 let key = id as usize;
                 let edit = el.editable;
-                let selected = self.studio.mac.field == Some(id);
+                let selected = self.studio.web.field == Some(id);
                 v_flex()
                     .gap_2()
                     .py_2()
@@ -1010,8 +1030,8 @@ impl Workspace {
                                     .disabled(busy)
                                     .on_click(cx.listener(move |s, _, w, cx| {
                                         if edit {
-                                            s.studio.mac.field = Some(id);
-                                            s.studio.mac.value.update(cx, |v, cx| {
+                                            s.studio.web.field = Some(id);
+                                            s.studio.web.value.update(cx, |v, cx| {
                                                 v.set_value("", w, cx);
                                                 v.focus(w, cx)
                                             });
@@ -1030,7 +1050,7 @@ impl Workspace {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .child(Input::new(&self.studio.mac.value).disabled(busy)),
+                                        .child(Input::new(&self.studio.web.value).disabled(busy)),
                                 )
                                 .child(
                                     Button::new(("fill", key))
@@ -1038,9 +1058,9 @@ impl Workspace {
                                         .disabled(busy)
                                         .on_click(cx.listener(move |s, _, w, cx| {
                                             let text =
-                                                s.studio.mac.value.read(cx).value().to_string();
+                                                s.studio.web.value.read(cx).value().to_string();
                                             s.studio
-                                                .mac
+                                                .web
                                                 .value
                                                 .update(cx, |v, cx| v.set_value("", w, cx));
                                             s.run_task(Request::Operate(Action::Fill(id, text)), cx)

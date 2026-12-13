@@ -78,12 +78,15 @@ fn staged_ownership_and_model_revocation_cannot_unlock_an_unrelated_worker() {
     assert!(u.abort_stage(14, "first"));
     assert!(!u.staging_for("first") && u.prepare(14, &mut part(1, "]")).is_err());
     u.prepare(14, &mut part(0, "[")).unwrap();
-    assert_eq!(u.cancel_stage(), Some((14, "first".to_owned())));
-    assert!(u.cancel_stage().is_none());
+    let cancelled = u.cancel_stage(None);
+    assert_eq!(cancelled.len(), 1);
+    assert_eq!(cancelled[0].peer, 14);
+    assert_eq!(cancelled[0].thread, "first");
+    assert!(u.cancel_stage(None).is_empty());
     assert!(u.prepare(14, &mut finish()).is_err());
     let mut message = json!({"type":"file.upload","thread_id":"first","files":[file("one.csv","text/csv",b"a,b")]});
     let work = u.prepare(14, &mut message).unwrap().unwrap();
-    assert!(u.cancel_stage().is_none());
+    assert!(u.cancel_stage(None).is_empty());
     u.disconnect(14);
     assert!(u.prepare(15, &mut part(0, "[")).is_err());
     assert_eq!(work.parse(&AtomicBool::new(true)).err().unwrap(), CANCELLED);
@@ -95,10 +98,11 @@ fn incomplete_ambiguous_expired_cancelled_and_disconnected_batches_are_discarded
     let mut u = Uploads::default();
     assert!(u.prepare(1, &mut part(1, "[]")).is_err());
     for action in 0..7 {
+        let mut u = Uploads::default();
         u.prepare(1, &mut part(0, "[")).unwrap();
         match action {
             0 => u.disconnect(1),
-            1 => u.stage.as_mut().unwrap().began -= TTL,
+            1 => u.stages.get_mut("first").unwrap().began -= TTL,
             2 => assert!(u.prepare(1, &mut part(0, "again")).is_err()),
             3 => assert!(u.prepare(1, &mut part(3, "gap")).is_err()),
             4 => {
@@ -107,7 +111,7 @@ fn incomplete_ambiguous_expired_cancelled_and_disconnected_batches_are_discarded
                 assert!(u.prepare(1, &mut m).is_err());
             }
             5 => {
-                u.stage.as_mut().unwrap().bytes = MAX_WIRE;
+                u.stages.get_mut("first").unwrap().bytes = MAX_WIRE;
                 assert!(u.prepare(1, &mut part(1, "]")).is_err());
             }
             _ => assert!(u.prepare(1, &mut finish()).is_err()),
@@ -272,15 +276,107 @@ fn staging_timeout_returns_only_original_correlation_once() {
     let mut u = Uploads::default();
     let mut first = part(0, "[");
     u.prepare(37, &mut first).unwrap();
-    assert!(u.expire().is_none());
-    u.stage.as_mut().unwrap().began -= TTL;
+    assert!(u.expire().is_empty());
+    u.stages.get_mut("first").unwrap().began -= TTL;
+    let expired = u.expire();
+    assert_eq!(expired.len(), 1);
+    assert!(expired[0].matches(37, &first));
+    assert!(u.expire().is_empty() && !u.has_stage());
+    assert!(u.expired_for(37, &first));
+    assert!(!u.expired_for(38, &first));
+    u.disconnect(37);
+    assert!(!u.expired_for(37, &first));
+}
+
+fn named_part(thread: &str, data: &str) -> Value {
+    let mut m = part(0, data);
+    m["thread_id"] = json!(thread);
+    m
+}
+
+fn inline(thread: &str) -> Value {
+    json!({"type":"file.upload","thread_id":thread,"files":[file("one.csv","text/csv",b"a,b")]})
+}
+
+#[test]
+fn peer_slots_leave_room_for_another_peer_and_disconnect_is_scoped() {
+    let mut u = Uploads::default();
+    for n in 0..MAX_PEER_STAGES {
+        u.prepare(1, &mut named_part(&format!("a-{n}"), "["))
+            .unwrap();
+    }
     assert_eq!(
-        u.expire(),
-        Some((
-            37,
-            "first".to_owned(),
-            first["upload_id"].as_str().unwrap().to_owned()
-        ))
+        u.prepare(1, &mut named_part("extra", "[")).err().unwrap(),
+        BUSY
     );
-    assert!(u.expire().is_none() && !u.has_stage());
+    u.prepare(2, &mut named_part("other", "[")).unwrap();
+    assert_eq!(u.cancel_stage(Some("a-2")).len(), 1);
+    assert!(u.staging_for("a-0") && u.staging_for("other"));
+    u.disconnect(1);
+    assert!(u.staging_for("other") && !u.staging_for("a-0"));
+    assert!(!u.abort_stage(1, "other"));
+    assert!(u.abort_stage(2, "other"));
+    assert!(!u.has_stage());
+}
+
+#[test]
+fn parser_leases_and_uploads_share_the_wire_limit_across_threads() {
+    let mut u = Uploads::default();
+    let work = u.prepare(1, &mut inline("worker")).unwrap().unwrap();
+    u.prepare(2, &mut named_part("slow", "[")).unwrap();
+    // Account a full worker and synthetic staged bytes without allocating 100 MiB.
+    u.stages.get_mut("slow").unwrap().bytes = MAX_WIRE - super::super::wire::MAX_MSG - 1;
+    assert_eq!(u.prepare(3, &mut inline("third")).err().unwrap(), BUSY);
+    assert_eq!(
+        u.prepare(3, &mut named_part("third", "[]")).err().unwrap(),
+        BUSY
+    );
+    u.prepare(3, &mut named_part("third", "[")).unwrap();
+    assert!(u.staging_for("slow"));
+    u.disconnect(1);
+    assert_eq!(u.prepare(4, &mut inline("fourth")).err().unwrap(), BUSY);
+    drop(work);
+    let next = u.prepare(4, &mut inline("fourth")).unwrap().unwrap();
+    assert!(next.parse(&AtomicBool::new(false)).is_ok());
+}
+
+#[test]
+fn independent_parsers_are_bounded_and_detached_workers_keep_their_slots() {
+    let mut u = Uploads::default();
+    let first = u.prepare(1, &mut inline("a")).unwrap().unwrap();
+    let second = u.prepare(2, &mut inline("b")).unwrap().unwrap();
+    u.disconnect(1);
+    assert_eq!(u.prepare(2, &mut inline("c")).err().unwrap(), BUSY);
+    u.prepare(2, &mut named_part("d", "[")).unwrap();
+    assert_eq!(
+        first.parse(&AtomicBool::new(true)).err().unwrap(),
+        CANCELLED
+    );
+    assert_eq!(u.prepare(3, &mut inline("b")).err().unwrap(), BUSY);
+    assert!(u.prepare(2, &mut inline("c")).unwrap().is_some());
+    assert!(second.parse(&AtomicBool::new(false)).is_ok());
+    assert!(u.staging_for("d"));
+}
+
+#[test]
+fn expiry_is_not_lost_to_an_unrelated_request_or_the_next_batch() {
+    let mut u = Uploads::default();
+    u.prepare(1, &mut named_part("first", "[")).unwrap();
+    u.prepare(2, &mut named_part("second", "[")).unwrap();
+    u.age_for_test("first");
+    assert!(!u.staging_for("first") && u.staging_for("second"));
+    assert!(u.prepare(3, &mut inline("third")).unwrap().is_some());
+    assert!(u.expire()[0].matches(1, &finish()));
+    u.age_for_test("second");
+    assert!(!u.has_stage());
+    let mut final_frame = finish();
+    final_frame["thread_id"] = json!("second");
+    assert_eq!(u.prepare(2, &mut final_frame).err().unwrap(), TIMEOUT);
+    assert!(u.expire().is_empty());
+    assert!(u.expired_for(2, &final_frame));
+    let mut next = named_part("second", "[");
+    next["upload_id"] = json!("11112233-4455-4677-8899-aabbccddeeff");
+    u.prepare(2, &mut next).unwrap();
+    assert!(u.expired_for(2, &final_frame) && !u.expired_for(2, &next));
+    assert!(u.staging_for("second"));
 }

@@ -8,7 +8,9 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Microphone,
+    #[cfg(target_os = "macos")]
     Screen,
+    #[cfg(target_os = "macos")]
     ScreenAndMic,
 }
 
@@ -16,13 +18,16 @@ impl Source {
     pub fn extension(self) -> &'static str {
         match self {
             Self::Microphone => "wav",
+            #[cfg(target_os = "macos")]
             Self::Screen | Self::ScreenAndMic => "mp4",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             Self::Microphone => "仅麦克风",
+            #[cfg(target_os = "macos")]
             Self::Screen => "屏幕或窗口 + 系统声音",
+            #[cfg(target_os = "macos")]
             Self::ScreenAndMic => "屏幕或窗口 + 系统声音 + 麦克风",
         }
     }
@@ -37,27 +42,39 @@ mod microphone;
 #[cfg(target_os = "macos")]
 mod screen;
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "macos"))]
+mod portable;
 use std::{sync::atomic::Ordering, time::Duration};
+
+static BUSY: AtomicBool = AtomicBool::new(false);
+struct Permit;
+impl Permit {
+    fn acquire(stop: &AtomicBool) -> Result<Self, String> {
+        if stop.load(Ordering::Acquire) {
+            return Err(CANCELLED.into());
+        }
+        BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| "另一场会议正在录制或保存。")?;
+        Ok(Self)
+    }
+}
+impl Drop for Permit {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::Release);
+    }
+}
 
 // Correspond to meeting-pcm-contract.ts: 30s startup, 3h hard stop.
 // A limit, a lost source and a user stop must not be conflated.
-#[cfg(target_os = "macos")]
 const STARTUP: Duration = Duration::from_secs(30);
-#[cfg(target_os = "macos")]
 const MAX_CAPTURE: Duration = Duration::from_secs(10800);
-#[cfg(target_os = "macos")]
 const LIMIT: &str = "已达 3 小时录制上限。";
-#[cfg(target_os = "macos")]
 pub(crate) const CANCELLED: &str = "已取消录制。";
-#[cfg(target_os = "macos")]
 const POLL: Duration = Duration::from_millis(40);
-#[cfg(target_os = "macos")]
 const SAVE_ERROR: &str = "录制文件写入失败，请检查磁盘空间和目录权限。";
 
 // A user stop racing the hard deadline must not reclassify a partial file
 // as a complete recording.
-#[cfg(target_os = "macos")]
 fn user_stop(elapsed: Duration, stop: &AtomicBool) -> Result<bool, String> {
     if elapsed >= MAX_CAPTURE {
         return Err(LIMIT.into());
@@ -176,27 +193,10 @@ pub(crate) fn record_live(
     captions: Option<Live>,
 ) -> Result<(), String> {
     use objc2::{MainThreadMarker, rc::autoreleasepool};
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    struct Permit;
-    impl Drop for Permit {
-        fn drop(&mut self) {
-            BUSY.store(false, Ordering::Release);
-        }
-    }
-
-    if stop.load(Ordering::Acquire) {
-        return Err(CANCELLED.into());
-    }
+    let _permit = Permit::acquire(&stop)?;
     if MainThreadMarker::new().is_some() {
         return Err("请在后台线程启动录制。".into());
     }
-    if BUSY
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Err("另一场会议正在录制或保存。".into());
-    }
-    let _permit = Permit;
     validate_target(source, path)?;
 
     autoreleasepool(|_| {
@@ -222,8 +222,13 @@ pub(crate) fn record_live(
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn record(_: Source, _: &Path, _: Arc<AtomicBool>, _: impl FnOnce()) -> Result<(), String> {
-    Err("当前平台尚未接入原生录制。".into())
+pub(crate) fn record(
+    _: Source,
+    path: &Path,
+    stop: Arc<AtomicBool>,
+    ready: impl FnOnce(),
+) -> Result<(), String> {
+    portable::record(path, stop, ready)
 }
 
 #[cfg(all(test, target_os = "macos"))]

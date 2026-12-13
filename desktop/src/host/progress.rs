@@ -266,9 +266,7 @@ impl Workspace {
         let db = self.local.as_ref().ok_or("offline")?;
         let id = db.host_id(public, false)?;
         self.host.queued.remove(public);
-        if self.host.parsing_for(public) {
-            self.host.cancel_upload();
-        }
+        self.host.cancel_upload_for(public);
         self.host.plugins.stop_thread(public);
         self.host.digests.stop_thread(public);
         if let Some(ticket) = db.ticket_for(id)

@@ -106,7 +106,7 @@ impl Workspace {
                 );
             }
         }
-        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        #[cfg(feature = "native-runtime")]
         {
             card = self.show_package(card, cx);
         }
@@ -114,7 +114,7 @@ impl Workspace {
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 impl Workspace {
     fn show_package(&self, mut card: Div, cx: &Context<Self>) -> Div {
         let Some(package) = self.updates.package() else {

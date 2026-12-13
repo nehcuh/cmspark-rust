@@ -1,4 +1,4 @@
-//! One bounded, peer-owned upload at a time. GPUI only transfers ownership
+//! Bounded, peer-owned uploads per conversation. GPUI only transfers ownership
 //! of frame strings. Decoding, concatenation and parsing run on a worker.
 use crate::Result;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -6,6 +6,7 @@ use ring::digest::{Context, SHA256};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
@@ -31,19 +32,52 @@ const BUSY: &str = "已有其他附件正在传输或解析，请稍后再试。
 const TOO_LONG: &str = "附件文本合计超过 128 KiB，请拆分后再发送。";
 const CANCELLED: &str = "已取消附件解析。";
 
+const MAX_STAGES: usize = 8;
+const MAX_PEER_STAGES: usize = 4;
+pub(super) const MAX_PARSERS: usize = 2;
+const MAX_RETIRED: usize = MAX_STAGES * 2;
+pub(super) const TIMEOUT: &str = "附件传输超时，请重新上传。";
+
 #[derive(Default)]
 pub(crate) struct Uploads {
-    stage: Option<Stage>,
-    running: Weak<()>,
+    stages: HashMap<String, Stage>,
+    running: Vec<Lease>,
+    // Bounded tombstones suppress late continuations after a timer notification.
+    // No payload or filename is retained.
+    retired: VecDeque<(Instant, Transfer)>,
+}
+
+struct Lease {
+    thread: String,
+    bytes: usize,
+    token: Weak<()>,
+}
+
+#[derive(Clone)]
+pub(super) struct Transfer {
+    pub peer: u64,
+    pub thread: String,
+    pub upload: String,
+    pub request: Option<String>,
+}
+
+impl Transfer {
+    pub(super) fn matches(&self, peer: u64, m: &Value) -> bool {
+        self.peer == peer && m["thread_id"] == self.thread && m["upload_id"] == self.upload
+    }
 }
 
 struct Stage {
-    peer: u64,
-    thread: String,
-    id: String,
+    owner: Transfer,
     began: Instant,
     bytes: usize,
     parts: Vec<String>,
+}
+
+impl Stage {
+    fn active(&self) -> bool {
+        self.began.elapsed() < TTL
+    }
 }
 
 pub(crate) struct Work {
@@ -69,41 +103,81 @@ pub(crate) struct Image {
 }
 
 impl Uploads {
-    pub(super) fn cancel_stage(&mut self) -> Option<(u64, String)> {
-        self.stage.take().map(|s| (s.peer, s.thread))
+    #[cfg(test)]
+    pub(super) fn age_for_test(&mut self, thread: &str) -> (u64, String) {
+        let stage = self.stages.get_mut(thread).unwrap();
+        stage.began -= TTL;
+        (stage.owner.peer, stage.owner.upload.clone())
+    }
+
+    pub(super) fn cancel_stage(&mut self, thread: Option<&str>) -> Vec<Transfer> {
+        self.stages
+            .extract_if(|key, _| thread.is_none_or(|t| t == key))
+            .map(|(_, stage)| stage.owner)
+            .collect()
     }
     pub(super) fn has_stage(&self) -> bool {
-        self.stage.is_some()
+        self.stages.values().any(Stage::active)
     }
     pub(super) fn staging_for(&self, id: &str) -> bool {
-        self.stage.as_ref().is_some_and(|s| s.thread == id)
+        self.stages.get(id).is_some_and(Stage::active)
     }
     pub(super) fn abort_stage(&mut self, peer: u64, id: &str) -> bool {
-        self.stage
-            .take_if(|s| s.peer == peer && s.thread == id)
-            .is_some()
+        if self
+            .stages
+            .get(id)
+            .is_some_and(|s| s.owner.peer == peer && s.active())
+        {
+            self.stages.remove(id);
+            true
+        } else {
+            false
+        }
     }
-    pub(super) fn expire(&mut self) -> Option<(u64, String, String)> {
-        self.stage
-            .take_if(|s| s.began.elapsed() >= TTL)
-            .map(|s| (s.peer, s.thread, s.id))
+
+    fn retire(&mut self, transfer: Transfer) {
+        if self.retired.len() >= MAX_RETIRED {
+            self.retired.pop_front();
+        }
+        self.retired.push_back((Instant::now(), transfer));
+    }
+
+    pub(super) fn expired_for(&self, peer: u64, m: &Value) -> bool {
+        self.retired
+            .iter()
+            .any(|(at, t)| at.elapsed() < TTL && t.matches(peer, m))
+    }
+
+    pub(super) fn expire(&mut self) -> Vec<Transfer> {
+        while self
+            .retired
+            .front()
+            .is_some_and(|(at, _)| at.elapsed() >= TTL)
+        {
+            self.retired.pop_front();
+        }
+        let expired: Vec<_> = self
+            .stages
+            .extract_if(|_, s| !s.active())
+            .map(|(_, s)| s.owner)
+            .collect();
+        for transfer in &expired {
+            self.retire(transfer.clone());
+        }
+        expired
     }
 
     pub(crate) fn disconnect(&mut self, peer: u64) {
-        self.stage.take_if(|s| s.peer == peer);
+        self.stages.retain(|_, s| s.owner.peer != peer);
+        self.retired.retain(|(_, t)| t.peer != peer);
     }
 
     pub(crate) fn prepare(&mut self, peer: u64, m: &mut Value) -> Result<Option<Work>> {
-        if self.expire().is_some() {
-            return Err(PARTS.into());
-        }
-        if self.running.upgrade().is_some() {
-            return Err(BUSY.into());
-        }
         let thread = m["thread_id"]
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
-            .ok_or(INVALID)?;
+            .ok_or(INVALID)?
+            .to_owned();
         let kind = m["type"].as_str().ok_or(INVALID)?;
         if !matches!(kind, "file.upload.part" | "file.upload")
             || ["path", "dir_path", "file_path"]
@@ -112,6 +186,21 @@ impl Uploads {
         {
             return Err(INVALID.into());
         }
+
+        // A cancelled worker owns its budget until it really drops the bytes.
+        // Inline JSON is already bounded by the socket; reserve one full frame
+        // without copying or serializing it on the UI thread.
+        self.running.retain(|w| w.token.strong_count() > 0);
+        if self.running.iter().any(|w| w.thread == thread) {
+            return Err(BUSY.into());
+        }
+        let used = self
+            .stages
+            .values()
+            .map(|s| s.bytes)
+            .chain(self.running.iter().map(|w| w.bytes))
+            .sum::<usize>();
+        let remaining = MAX_WIRE.saturating_sub(used);
         let source = if kind == "file.upload.part" || m.get("upload_id").is_some() {
             let id = m["upload_id"]
                 .as_str()
@@ -121,27 +210,53 @@ impl Uploads {
                         && uuid::Uuid::parse_str(s).is_ok()
                 })
                 .ok_or(PARTS)?;
+            if self.expired_for(peer, m) {
+                return Err(TIMEOUT.into());
+            }
             let index = m["index"].as_u64();
-            if self.stage.is_none() && kind == "file.upload.part" && index == Some(0) {
-                self.stage = Some(Stage {
-                    peer,
-                    thread: thread.into(),
-                    id: id.into(),
+            let request = m["id"]
+                .as_str()
+                .filter(|s| s.len() <= 256)
+                .map(str::to_owned);
+            let mut stage = if let Some(s) = self.stages.get(&thread) {
+                if !s.owner.matches(peer, m) {
+                    return Err(if index == Some(0) { BUSY } else { PARTS }.into());
+                }
+                // Take first. Ambiguous or oversized batches cannot subsequently
+                // be completed with different or missing parts.
+                let stage = self.stages.remove(&thread).ok_or(PARTS)?;
+                if !stage.active() {
+                    // The deadline can cross between dispatch and this frame.
+                    // Report to this caller and suppress a later timer duplicate.
+                    self.retire(stage.owner);
+                    return Err(TIMEOUT.into());
+                }
+                stage
+            } else if kind == "file.upload.part" && index == Some(0) {
+                if self.stages.len() >= MAX_STAGES
+                    || self
+                        .stages
+                        .values()
+                        .filter(|s| s.owner.peer == peer)
+                        .count()
+                        >= MAX_PEER_STAGES
+                {
+                    return Err(BUSY.into());
+                }
+                Stage {
+                    owner: Transfer {
+                        peer,
+                        thread: thread.clone(),
+                        upload: id.into(),
+                        request: None,
+                    },
                     began: Instant::now(),
                     bytes: 0,
                     parts: vec![],
-                });
-            }
-            let matches = self
-                .stage
-                .as_ref()
-                .is_some_and(|s| s.peer == peer && s.thread == thread && s.id == id);
-            if !matches {
+                }
+            } else {
                 return Err(PARTS.into());
-            }
-            // Take first. Out-of-order, ambiguous or oversized batches cannot
-            // be subsequently completed with different or missing parts.
-            let mut stage = self.stage.take().ok_or(PARTS)?;
+            };
             if m.get("files").is_some() {
                 return Err(PARTS.into());
             }
@@ -158,11 +273,17 @@ impl Uploads {
                 {
                     return Err(PARTS.into());
                 }
+                if data.len() > remaining {
+                    return Err(BUSY.into());
+                }
                 // JS slices at UTF-16 boundaries. Check the rare non-ASCII
                 // overrun on the worker, without scanning a MiB per UI event.
                 stage.bytes += data.len();
                 stage.parts.push(data);
-                self.stage = Some(stage);
+                if request.is_some() {
+                    stage.owner.request = request;
+                }
+                self.stages.insert(thread, stage);
                 return Ok(None);
             }
             if m["part_count"].as_u64() != Some(stage.parts.len() as u64)
@@ -171,12 +292,18 @@ impl Uploads {
             {
                 return Err(PARTS.into());
             }
+            if self.running.len() >= MAX_PARSERS {
+                return Err(BUSY.into());
+            }
             let map = m.as_object_mut().ok_or(PARTS)?;
             map.remove("upload_id");
             map.remove("part_count");
             Source::Chunked(stage)
         } else {
-            if self.stage.is_some() {
+            if self.stages.contains_key(&thread)
+                || self.running.len() >= MAX_PARSERS
+                || super::wire::MAX_MSG > remaining
+            {
                 return Err(BUSY.into());
             }
             if ["part_count", "index", "data"]
@@ -198,7 +325,15 @@ impl Uploads {
             Source::Inline(files)
         };
         let lease = Arc::new(());
-        self.running = Arc::downgrade(&lease);
+        let bytes = match &source {
+            Source::Inline(_) => super::wire::MAX_MSG,
+            Source::Chunked(s) => s.bytes,
+        };
+        self.running.push(Lease {
+            thread,
+            bytes,
+            token: Arc::downgrade(&lease),
+        });
         Ok(Some(Work {
             source,
             _lease: lease,

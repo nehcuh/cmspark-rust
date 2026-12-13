@@ -308,7 +308,7 @@ impl Calls {
         }
     }
 
-    fn fleet(&self, peer: u64) -> Value {
+    pub(super) fn fleet(&self, peer: u64) -> Value {
         let ts = Utc::now();
         let now = Instant::now();
         let locks: Vec<_> = self

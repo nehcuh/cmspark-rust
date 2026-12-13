@@ -272,13 +272,39 @@ try{
   const staged={thread_id:"limit",upload_id:"72159086-7095-47f4-8baf-3180d6e1311f"}
   a.send({...staged,type:"file.upload.part",data:"[",index:0})
   assert.equal((await a.rpc("chat.create",{thread_id:"limit",message:"must-wait"},"chat.error")).error,"thread_busy")
+  await b.rpc("thread.create",{id:"parallel-file"},"thread.created")
+  b.send({...upload,thread_id:"parallel-file",clientMessageId:"parallel-inline"})
+  await b.next("file.uploaded","parallel-file")
+  await b.next("chat.done","parallel-file")
+  const parallel={...staged,thread_id:"parallel-file"}
+  b.send({...parallel,type:"file.upload.part",index:0,data:JSON.stringify([file("B-only")])})
+  assert.equal((await b.rpc("chat.create",{thread_id:"parallel-file",message:"must-wait"},"chat.error")).error,"thread_busy")
   assert.equal((await b.rpc("chat.abort",{thread_id:"limit"},"chat.error")).error,"thread_busy")
   for(const type of ["thread.delete","overlay.shell.open"]){
     assert.equal((await b.rpc(type,{thread_id:"limit"},"error")).error,"thread_busy")
   }
   const cancelled=await a.rpc("chat.abort",{thread_id:"limit"},"chat.aborted")
   assert(cancelled.cancelled && !cancelled.stopped)
+  b.send({...parallel,type:"file.upload",part_count:1,clientMessageId:"parallel-chunked",message:"总结"})
+  await b.next("file.uploaded","parallel-file")
+  await b.next("chat.done","parallel-file")
+  assert.match(calls.at(-1).messages.at(-1).content,/B-only/)
   await a.rpc("file.upload",{...staged,part_count:1},"file.upload_error")
+  for (const mode of ["age-upload", "age-upload-on-finish"]) {
+    const slow={thread_id:"limit",upload_id:crypto.randomUUID()}
+    a.send({...slow,type:"file.upload.part",data:"[",index:0,id:"initial-stage"})
+    assert.equal((await a.rpc("chat.create",{thread_id:"limit",message:"must-wait"},"chat.error")).error,"thread_busy")
+    await command(mode)
+    const timeout=await a.next("file.upload_error","limit",m=>m.upload_id===slow.upload_id)
+    assert.equal(timeout.id,mode==="age-upload"?"initial-stage":"late-finish")
+    assert.match(timeout.error,/超时/)
+    a.send({...slow,type:"file.upload.part",data:"]",index:1,id:"late-part"})
+    a.send({...slow,type:"file.upload",part_count:2,id:"late-retry"})
+    await a.rpc("thread.select",{thread_id:"limit"},"thread.messages")
+    assert(!a.queue.some(m=>m.type==="file.upload_error" && m.thread_id==="limit"))
+    assert(!b.queue.some(m=>m.upload_id===slow.upload_id))
+  }
+  console.log("PASS concurrent inline and staged uploads; per-owner abort, timer and arriving-frame expiry report exactly once")
   const retry={...upload,thread_id:"limit",clientMessageId:"hold-file-id",message:"hold-upload"}
   a.send(retry)
   await a.next("chat.token","limit")

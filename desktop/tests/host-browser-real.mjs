@@ -75,7 +75,7 @@ const issued = []
 const allowed = ["list_tabs","create_tab","close_tab","get_page_text","get_interactive_snapshot",
   "get_element_info","click","type","scroll","scroll_to","press_key","wait_for","hover","dblclick","select_option","navigate","fill_form","drag_and_drop"]
 const desktopReads = ["search_threads","thread_recall","use_skill","search_knowledge","browser_sources",
-  "spawn_worker","list_workers","wait_workers","get_worker_status","worker_cancel","worker_release","collect_handback","board_read","cooperation_plan","cooperation_review","cooperation_status"]
+  "spawn_worker","list_workers","wait_workers","get_worker_status","worker_cancel","worker_release","collect_handback","board_read","cooperation_plan","cooperation_review","cooperation_status","ask_user","list_tab_locks","board_complete"]
 const excluded = [
   // These can include hidden content, other sites, files or unrelated downloads.
   "screenshot","analyze_image","analyze_image_fetch","get_page_html","upload_file",

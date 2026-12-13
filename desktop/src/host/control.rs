@@ -309,20 +309,48 @@ fn send(dir: &Path, action: Action) -> Result<Value> {
     Ok(receipt)
 }
 
-/// Support the former Companion's status/stop spellings without interpreting
+#[derive(Debug, PartialEq, Eq)]
+enum Invocation {
+    Start,
+    StopAndWait,
+    Control(Action),
+    Help,
+    Version,
+}
+
+const HELP: &str = "CMspark Native
+  start          前台启动，已有实例时查询状态
+  --status       查询工作区和扩展连接
+  --show         显示正在运行的工作区
+  --settings     打开设置和配对入口
+  --stop         请求正常退出，未保存的内容可能阻止退出
+  --version      查看版本
+  --licenses     查看第三方许可";
+
+/// Support the former Companion's foreground commands without interpreting
 /// its process files or redirecting an explicitly selected legacy profile.
 fn command(
     mut args: impl Iterator<Item = std::ffi::OsString>,
     legacy_directory: bool,
-) -> Result<Option<Action>> {
+) -> Result<Option<Invocation>> {
     let first = args.next();
-    let usage = "独立版支持 --status、--show、--settings、--stop。请直接打开应用启动后台。";
+    let usage = "独立版支持 start、--status、--show、--settings、--stop。常驻选项在本机设置中。";
     let action = match first.as_ref().and_then(|s| s.to_str()) {
+        Some(flag @ ("--help" | "-h" | "--version" | "-V" | "version")) => {
+            if args.next().is_some() {
+                return Err(usage.into());
+            }
+            return Ok(Some(if matches!(flag, "--help" | "-h") {
+                Invocation::Help
+            } else {
+                Invocation::Version
+            }));
+        }
         Some("--status") => Action::Status,
         Some("--show") => Action::Show,
         Some("--settings") => Action::Settings,
         Some("--stop") => Action::Stop,
-        Some(legacy @ ("status" | "stop" | "daemon" | "settings" | "settings-ui")) => {
+        Some(legacy @ ("start" | "status" | "stop" | "daemon" | "settings" | "settings-ui")) => {
             if legacy_directory {
                 return Err("指定了旧版数据目录。独立版不会控制这个实例。".into());
             }
@@ -332,8 +360,9 @@ fn command(
                 None
             };
             match sub.as_ref().and_then(|s| s.to_str()).unwrap_or(legacy) {
+                "start" if args.next().is_none() => return Ok(Some(Invocation::Start)),
                 "status" => Action::Status,
-                "stop" => Action::Stop,
+                "stop" if args.next().is_none() => return Ok(Some(Invocation::StopAndWait)),
                 "settings" | "settings-ui" if sub.is_none() => {
                     if args.next().is_some() {
                         return Err("独立版不通过命令行读写配置和配对码。请打开应用设置。".into());
@@ -343,25 +372,76 @@ fn command(
                 _ => return Err(usage.into()),
             }
         }
-        Some("settings-web" | "settings-cli") => {
+        Some("settings-web" | "settings-cli" | "--ws-secret") => {
             return Err("请使用 --settings 打开本机设置。".into());
         }
+        Some("--daemonize") => return Err(usage.into()),
         _ => return Ok(None),
     };
     if args.next().is_some() {
         return Err(usage.into());
     }
-    Ok(Some(action))
+    Ok(Some(Invocation::Control(action)))
+}
+
+/// Crash recovery must not treat an old control record as proof of ownership.
+/// Only the Store's regular private lock can distinguish a stale record from
+/// a live notebook. Store::open still takes the authoritative lock on launch.
+fn cold(dir: &Path) -> bool {
+    let missing = |path: &Path| matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    if missing(dir) {
+        return true;
+    }
+    match key::private_file(dir, "native.lock") {
+        Ok(Some(file)) => file.try_lock().is_ok(),
+        Ok(None) => missing(&dir.join(FILE)),
+        Err(_) => false,
+    }
+}
+
+/// The legacy installer assumes stop has released the workspace before it
+/// replaces files. The native --stop API remains an asynchronous request.
+fn stop_and_wait(dir: &Path, limit: Duration) -> Result<Value> {
+    if cold(dir) {
+        return Ok(json!({"method":"stop","accepted":false,"stopped":true}));
+    }
+    let mut receipt = send(dir, Action::Stop)?;
+    let start = std::time::Instant::now();
+    loop {
+        if matches!(dir.join(FILE).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            && cold(dir)
+        {
+            receipt["stopped"] = json!(true);
+            return Ok(receipt);
+        }
+        let remaining = limit.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err("尚未确认工作区退出，请检查桌面提示后再替换应用。".into());
+        }
+        thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
 }
 
 pub(crate) fn cli() {
     if cfg!(feature = "snapshot") {
         return;
     }
-    let action = match command(
+    let invocation = match command(
         std::env::args_os().skip(1),
         std::env::var_os("CMSPARK_DATA_DIR").is_some_and(|dir| !dir.is_empty()),
     ) {
+        Ok(Some(Invocation::Help)) => {
+            println!("{HELP}");
+            #[cfg(all(feature = "standalone", any(target_os = "linux", windows)))]
+            println!(
+                "  --install-user   安装到当前用户目录\n  --rollback-user  回退到上一版本\n  --uninstall-user 卸载当前用户的程序"
+            );
+            std::process::exit(0);
+        }
+        Ok(Some(Invocation::Version)) => {
+            println!("{}", crate::updates::build_label());
+            std::process::exit(0);
+        }
         Ok(Some(action)) => action,
         Ok(None) => return,
         Err(error) => {
@@ -369,17 +449,18 @@ pub(crate) fn cli() {
             std::process::exit(2);
         }
     };
-    let dir = data_path(|name| std::env::var_os(name).map(PathBuf::from));
-    // Cold settings opens the native window. An existing endpoint must prove
-    // itself first. A rejected request must never start a second UI.
-    if action == Action::Settings && dir.as_ref().is_some_and(|p| {
-        matches!(p.join(FILE).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-    }) {
-        return;
-    }
-    let result = dir
-        .ok_or_else(|| FAILED.to_owned())
-        .and_then(|dir| send(&dir, action));
+    let Some(dir) = data_path(|name| std::env::var_os(name).map(PathBuf::from)) else {
+        eprintln!("{FAILED}");
+        std::process::exit(1);
+    };
+    let result = match invocation {
+        Invocation::Start | Invocation::Control(Action::Settings) if cold(&dir) => return,
+        // Existing workspace: verify health. Never spawn a second owner.
+        Invocation::Start => send(&dir, Action::Status),
+        Invocation::StopAndWait => stop_and_wait(&dir, Duration::from_secs(20)),
+        Invocation::Control(action) => send(&dir, action),
+        Invocation::Help | Invocation::Version => return,
+    };
     match result {
         Ok(receipt) => println!("{receipt}"),
         Err(e) => {
@@ -423,27 +504,47 @@ mod tests {
     use super::{Action, Event, FILE, Ipv4Addr, Server, TcpStream, json, read, send, write};
     #[test]
     fn aliases_are_exact_and_never_target_a_legacy_profile() {
+        use super::Invocation::{Control, Help, Start, StopAndWait, Version};
         let parse =
             |s: &str, overridden| super::command(s.split_whitespace().map(Into::into), overridden);
         for (name, action) in [("status", Action::Status), ("stop", Action::Stop)] {
             for legacy in [name.to_owned(), format!("daemon {name}")] {
-                assert_eq!(parse(&legacy, false), Ok(Some(action)));
+                let expected = if action == Action::Stop {
+                    StopAndWait
+                } else {
+                    Control(action)
+                };
+                assert_eq!(parse(&legacy, false), Ok(Some(expected)));
                 assert!(parse(&legacy, true).is_err());
                 assert!(parse(&format!("{legacy} --force"), false).is_err());
             }
-            assert_eq!(parse(&format!("--{name}"), true), Ok(Some(action)));
+            assert_eq!(parse(&format!("--{name}"), true), Ok(Some(Control(action))));
         }
-        assert_eq!(parse("--show", false), Ok(Some(Action::Show)));
+        assert_eq!(parse("--show", false), Ok(Some(Control(Action::Show))));
+        for flag in ["--version", "-V", "version"] {
+            assert_eq!(parse(flag, true), Ok(Some(Version)));
+        }
+        for flag in ["--help", "-h"] {
+            assert_eq!(parse(flag, false), Ok(Some(Help)));
+        }
+        for spelling in ["start", "daemon start"] {
+            assert_eq!(parse(spelling, false), Ok(Some(Start)));
+            assert!(parse(spelling, true).is_err());
+        }
         for spelling in ["--settings", "settings", "settings-ui"] {
-            assert_eq!(parse(spelling, false), Ok(Some(Action::Settings)));
+            assert_eq!(parse(spelling, false), Ok(Some(Control(Action::Settings))));
         }
         assert!(parse("settings", true).is_err());
         for invalid in [
             "daemon",
-            "daemon start",
+            "daemon start --daemonize",
+            "start --companion",
             "daemon --stop",
             "daemon settings",
             "settings-web",
+            "--daemonize",
+            "--ws-secret",
+            "--version --status",
             "settings --ws-secret",
             "--stop --force",
         ] {
@@ -451,6 +552,59 @@ mod tests {
         }
         for unrelated in ["", "--jobs", "--meeting", "--companion"] {
             assert_eq!(parse(unrelated, false), Ok(None));
+        }
+    }
+
+    #[test]
+    fn legacy_stop_waits_for_release_and_does_not_retry_the_command() {
+        use std::time::Duration;
+        let dir = crate::store::private_test_dir();
+        let db = crate::store::Store::open(dir.path()).unwrap();
+        let (tx, rx) = async_channel::bounded(2);
+        let server = Server::start(dir.path(), tx).unwrap();
+        let approve = || {
+            let Event::Control(request) = rx.recv_blocking().unwrap() else {
+                panic!()
+            };
+            assert_eq!(request.action(), Some(Action::Stop));
+            request.answer(true);
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| super::stop_and_wait(dir.path(), Duration::ZERO));
+            approve();
+            assert!(first.join().unwrap().is_err());
+            assert!(rx.is_empty());
+            let second = scope.spawn(|| super::stop_and_wait(dir.path(), Duration::from_secs(3)));
+            approve();
+            drop(server);
+            assert!(!second.is_finished(), "the notebook lock is still held");
+            drop(db);
+            assert_eq!(second.join().unwrap().unwrap()["stopped"], true);
+        });
+        let idle = super::stop_and_wait(dir.path(), Duration::ZERO).unwrap();
+        assert_eq!(idle["accepted"], false);
+        assert_eq!(idle["stopped"], true);
+    }
+
+    #[test]
+    fn stale_control_record_never_blocks_foreground_launch_or_replaces_a_live_owner() {
+        let dir = crate::store::private_test_dir();
+        assert!(super::cold(dir.path()));
+        assert!(super::cold(&dir.path().join("new")));
+        let db = crate::store::Store::open(dir.path()).unwrap();
+        let file = dir.path().join(FILE);
+        assert!(!super::cold(dir.path()));
+        std::fs::write(&file, b"stale").unwrap();
+        assert!(!super::cold(dir.path()));
+        drop(db);
+        assert!(super::cold(dir.path()));
+        assert_eq!(std::fs::read(file).unwrap(), b"stale");
+        #[cfg(unix)]
+        {
+            let lock = dir.path().join("native.lock");
+            std::fs::remove_file(&lock).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("outside"), &lock).unwrap();
+            assert!(!super::cold(dir.path()));
         }
     }
 

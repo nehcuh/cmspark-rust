@@ -21,7 +21,6 @@ mod knowledge;
 mod replay;
 mod response;
 pub(crate) use knowledge::KnowledgePreview;
-pub(crate) use replay::Track;
 pub use response::PendingResponse;
 #[cfg(test)]
 mod tests;

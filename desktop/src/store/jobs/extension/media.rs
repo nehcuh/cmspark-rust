@@ -69,7 +69,7 @@ impl Recording {
         start: usize,
         samples: &[f32],
     ) -> Result<Self> {
-        let end = start
+        start
             .checked_add(samples.len())
             .filter(|n| *n <= 16_000 * 10_800 && !samples.is_empty())
             .ok_or(INVALID)?;
@@ -95,18 +95,7 @@ impl Recording {
             .iter()
             .flat_map(|s| ((*s * 32768.) as i16).to_le_bytes())
             .collect();
-        let size = (end * 2) as u32;
-        writer
-            .file
-            .write_all_at(&bytes, 44 + start as u64 * 2)
-            .and_then(|_| {
-                writer
-                    .file
-                    .write_all_at(&crate::transcription::pcm_header(size), 0)
-            })
-            .and_then(|_| writer.file.sync_all())
-            .map_err(|_| INVALID)?;
-        writer.size = 44 + size as u64;
+        write_pcm(&mut writer, 16_000, &bytes)?;
         Ok(Self {
             hash: ring::digest::Context::new(&ring::digest::SHA256),
             stamp: stamp(&writer)?,
@@ -242,6 +231,70 @@ impl Recording {
             )
             .map_err(db_error)?;
         text.linked.store(parent, Ordering::Release);
+        Ok(())
+    }
+}
+
+fn write_pcm(writer: &mut Writer, rate: u32, bytes: &[u8]) -> Result<()> {
+    let start = writer.size.max(44);
+    let end = start.checked_add(bytes.len() as u64).ok_or(INVALID)?;
+    if bytes.is_empty()
+        || !bytes.len().is_multiple_of(2)
+        || !(8_000..=96_000).contains(&rate)
+        || end > 44 + u64::from(rate) * 2 * 10_800
+    {
+        return Err(INVALID.into());
+    }
+    let header = crate::transcription::pcm_header_at((end - 44) as u32, rate);
+    writer
+        .file
+        .write_all_at(bytes, start)
+        .and_then(|_| writer.file.write_all_at(&header, 0))
+        .and_then(|_| writer.file.sync_all())
+        .map_err(|_| INVALID)?;
+    writer.size = end;
+    Ok(())
+}
+
+/// A desktop recording has a job ID and a unique filename before capture.
+/// It shares private handles and RIFF checkpoints with panel recordings but
+/// never enters a panel playback lease or creates a second job.
+#[cfg(not(target_os = "macos"))]
+pub(crate) struct Microphone {
+    writer: Writer,
+    stamp: Stamp,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Microphone {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let stem = path.file_stem().and_then(|s| s.to_str()).ok_or(INVALID)?;
+        let id = Uuid::parse_str(stem).map_err(|_| INVALID)?;
+        if !path.is_absolute()
+            || id.to_string() != stem
+            || path.extension().is_none_or(|e| e != "wav")
+        {
+            return Err(INVALID.into());
+        }
+        let writer = Writer::create(path.parent().ok_or(INVALID)?, id, "wav")?;
+        Ok(Self {
+            stamp: stamp(&writer)?,
+            writer,
+        })
+    }
+
+    pub(crate) fn checkpoint(&mut self, rate: u32, bytes: &[u8]) -> Result<()> {
+        self.check()?;
+        write_pcm(&mut self.writer, rate, bytes)?;
+        self.stamp = stamp(&self.writer)?;
+        self.writer.archive.published.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        if stamp(&self.writer)? != self.stamp {
+            return Err(INVALID.into());
+        }
         Ok(())
     }
 }
