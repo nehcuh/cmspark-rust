@@ -115,10 +115,25 @@ pub(crate) fn stamp(file: &impl AsRawHandle) -> io::Result<Stamp> {
 }
 
 fn open(path: &Path) -> io::Result<(File, Stamp)> {
+    open_shared(path, FILE_SHARE_READ)
+}
+
+// NT reopens the destination directory with FILE_ADD_FILE for child
+// renames. Allow that second open while still denying DELETE on each
+// pinned component. Keep leaf reads exclusive against writes and deletes.
+fn pin_directory(path: &Path) -> io::Result<(File, Stamp)> {
+    let (file, info) = open_shared(path, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
+    if info.attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok((file, info))
+}
+
+fn open_shared(path: &Path, share: FILE_SHARE_MODE) -> io::Result<(File, Stamp)> {
     let file = File::options()
         .read(true)
         .custom_flags(OPEN)
-        .share_mode(FILE_SHARE_READ)
+        .share_mode(share)
         .open(path)?;
     let s = stamp(&file)?;
     Ok((file, s))
@@ -180,7 +195,7 @@ impl Root {
         if unsafe { GetDriveTypeW(drive.as_ptr()) } != FIXED {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let (mut directory, mut selected) = open(&current)?;
+        let (mut directory, mut selected) = pin_directory(&current)?;
         let mut parents = vec![];
         for part in it {
             let Component::Normal(name) = part else {
@@ -190,8 +205,8 @@ impl Root {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
             current.push(name);
-            let (next, after) = open(&current)?;
-            if after.id.0 != selected.id.0 || after.attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            let (next, after) = pin_directory(&current)?;
+            if after.id.0 != selected.id.0 {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             parents.push((directory, selected.id));
@@ -350,4 +365,56 @@ fn select_file(input: &Path, private: bool, access: Access) -> io::Result<File> 
         return Err(invalid.into());
     }
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_chain_allows_publish_but_blocks_directory_and_leaf_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("parent");
+        let dir = parent.join("project");
+        fs::create_dir_all(&dir).unwrap();
+        let root = Root::open(&dir).unwrap();
+
+        let stage = dir.join("draft");
+        let output = dir.join("saved");
+        fs::write(&stage, b"first").unwrap();
+        fs::rename(&stage, &output).unwrap();
+        fs::write(&stage, b"replacement").unwrap();
+        fs::rename(&stage, &output).unwrap();
+        fs::hard_link(&output, &stage).unwrap();
+        assert!(selected(&output, false).is_err());
+        fs::remove_file(&stage).unwrap();
+        assert!(root.same_directory(&dir));
+        let moved = parent.join("moved");
+        let relocated = temp.path().join("relocated");
+        assert!(fs::rename(&dir, &moved).is_err());
+        assert!(fs::rename(&parent, &relocated).is_err());
+
+        let leaf = selected(&output, false).unwrap();
+        assert!(File::options().write(true).open(&output).is_err());
+        assert!(fs::rename(&output, &stage).is_err());
+        drop(leaf);
+        let entry = Listing::new(&root.directory)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let child = entry.inspect(&root.directory).unwrap();
+        assert!(!child.is_directory());
+        assert!(File::options().write(true).open(&output).is_err());
+        assert!(fs::rename(&output, &stage).is_err());
+        drop(child);
+        assert_eq!(fs::read(&output).unwrap(), b"replacement");
+        fs::write(&output, b"second").unwrap();
+        fs::rename(&output, &stage).unwrap();
+
+        drop(root);
+        fs::rename(&dir, &moved).unwrap();
+        fs::rename(&parent, &relocated).unwrap();
+        assert_eq!(fs::read(relocated.join("moved/draft")).unwrap(), b"second");
+    }
 }

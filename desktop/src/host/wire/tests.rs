@@ -5,6 +5,33 @@ use std::fs;
 const ID: &str = "abcdefghijklmnopabcdefghijklmnop";
 const OTHER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+// These tests must release and immediately reclaim the very same port.
+// On Darwin a concurrent fork can retain a listener between bind and
+// F_SETFD, or until exec on kernels without FD_CLOFORK. Give the original
+// assertions a process with no sibling tests. Never retry a failed bind.
+#[cfg(target_os = "macos")]
+fn in_dedicated_process() -> bool {
+    const CHILD: &str = "CMSPARK_PORT_REBIND_TEST";
+    let thread = std::thread::current();
+    let name = thread.name().expect("libtest test name");
+    assert!(name.starts_with("host::wire::tests::"));
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return true;
+    }
+    let run = std::process::Command::new(std::env::current_exe().unwrap())
+        .env(CHILD, name)
+        .args(["--exact", name, "--format=pretty", "--color=never"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && log.contains("test result: ok. 1 passed; 0 failed;"),
+        "{name}: {log} {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    false
+}
+
 fn isolated() -> tempfile::TempDir {
     let mut dir = tempfile::Builder::new();
     dir.prefix("cmspark-wire-");
@@ -18,6 +45,10 @@ fn isolated() -> tempfile::TempDir {
 
 #[test]
 fn automatic_resume_never_issues_or_replaces_a_key() {
+    #[cfg(target_os = "macos")]
+    if !in_dedicated_process() {
+        return;
+    }
     let dir = isolated();
     let path = dir.path();
     let file = path.join("extension-pairing-v1");
@@ -380,6 +411,10 @@ fn wait_for_enrollment(rx: &async_channel::Receiver<Event>) {
 
 #[test]
 fn confirmed_pairing_can_retry_the_original_code_when_the_final_reply_is_lost() {
+    #[cfg(target_os = "macos")]
+    if !in_dedicated_process() {
+        return;
+    }
     let dir = isolated();
     let (tx, rx) = async_channel::bounded(16);
     let server = Server::pair(dir.path(), None, tx.clone()).unwrap();
@@ -414,6 +449,10 @@ fn confirmed_pairing_can_retry_the_original_code_when_the_final_reply_is_lost() 
 
 #[test]
 fn first_pairing_pins_only_after_proof_and_rechecks_concurrent_origins() {
+    #[cfg(target_os = "macos")]
+    if !in_dedicated_process() {
+        return;
+    }
     let dir = isolated();
     let (tx, rx) = async_channel::bounded(16);
     let server = Server::pair(dir.path(), None, tx.clone()).unwrap();
@@ -501,6 +540,10 @@ fn automatic_port_fallback_preserves_origin_constraints() {
 
 #[test]
 fn occupied_remembered_port_cannot_silently_change_the_pairing() {
+    #[cfg(target_os = "macos")]
+    if !in_dedicated_process() {
+        return;
+    }
     let dir = isolated();
     let (tx, _rx) = async_channel::bounded(2);
     let blocked = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
