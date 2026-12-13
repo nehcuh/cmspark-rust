@@ -2,6 +2,7 @@
 //! Use the actual audio aligned to each transcript interval. Never create
 //! alternating labels from text, retain a voiceprint or infer real names.
 use super::*;
+mod embedding;
 use crate::transcription::acoustic::{Features, RATE, Vector, cluster};
 use ring::digest::{Context, SHA256};
 use std::{
@@ -221,6 +222,24 @@ pub(super) fn suggest(
     {
         return Err(CHANGED.into());
     }
+    let proposals = assign(doc, &data.indices, labels, stop)?;
+    Ok(Suggestions {
+        cache,
+        proposals,
+        reused,
+    })
+}
+
+fn assign(
+    doc: &Document,
+    indices: &[usize],
+    labels: Vec<usize>,
+    stop: &AtomicBool,
+) -> Result<BTreeMap<usize, usize>> {
+    if indices.len() != labels.len() || labels.iter().any(|v| !(1..=6).contains(v)) {
+        return Err(INVALID.into());
+    }
+    let session = &doc.grouping;
     let ids = crate::transcription::acoustic::available_ids(
         doc.rows
             .iter()
@@ -229,7 +248,7 @@ pub(super) fn suggest(
             .map(|(_, row)| row.speaker.as_str()),
     );
     let mut proposals = BTreeMap::new();
-    for (&i, label) in data.indices.iter().zip(labels) {
+    for (&i, label) in indices.iter().zip(labels) {
         check(stop)?;
         let row = &doc.rows[i];
         if !row.verified
@@ -242,11 +261,17 @@ pub(super) fn suggest(
     if proposals.is_empty() {
         return Err("没有可供建议的未署名片段".into());
     }
-    Ok(Suggestions {
-        cache,
-        proposals,
-        reused,
-    })
+    Ok(proposals)
+}
+
+pub(super) fn suggest_with_model(
+    source: &Source,
+    doc: &Document,
+    k: usize,
+    model: &Path,
+    stop: &AtomicBool,
+) -> Result<Suggestions> {
+    embedding::suggest(source, doc, k, model, stop)
 }
 
 impl Suggestions {

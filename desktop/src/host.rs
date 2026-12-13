@@ -76,6 +76,7 @@ struct Live {
     board_closed: bool,
     worker: Option<fleet::Owner>,
     overlay: bool,
+    tools_offered: bool,
     #[cfg(target_os = "macos")]
     launch: Option<(uuid::Uuid, apps::Scope)>,
     pending: String,
@@ -91,6 +92,8 @@ impl Live {
 
 pub struct Host {
     pub extension: Entity<InputState>,
+    pub pair_advanced: bool,
+    pub pair_settings: bool,
     pub server: Option<wire::Server>,
     pub status: String,
     pub tools: bool,
@@ -160,6 +163,8 @@ impl Host {
                     .placeholder("Chrome 扩展 ID · 32 位")
                     .default_value(extension)
             }),
+            pair_advanced: false,
+            pair_settings: false,
             server: None,
             status: String::new(),
             tools: false,
@@ -393,6 +398,7 @@ impl Host {
                     board_closed: false,
                     worker: None,
                     overlay: false,
+                    tools_offered: false,
                     #[cfg(target_os = "macos")]
                     launch: None,
                     pending: String::new(),
@@ -647,22 +653,49 @@ impl Workspace {
         let service = if restoring {
             wire::Server::resume(db.directory()?, port, extension, self.tx.clone())?
         } else {
-            let service = wire::Server::start(db.directory()?, port, extension, self.tx.clone())?;
-            if let Some(saved) = db.get("restore_paired_extension")?
-                && !saved.is_empty()
-                && saved != format!("{}:{}", extension, service.port())
-            {
-                db.set("restore_paired_extension", "")?;
-                self.host.resume = false;
-            }
-            db.set("paired_extension", extension)?;
-            service
+            wire::Server::start(db.directory()?, port, extension, self.tx.clone())?
         };
+        self.start_host(service, cx)
+    }
+
+    pub fn pair_extension(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        if self.studio.quitting {
+            return Err("工作区正在关闭".into());
+        }
+        if self.host.server.as_ref().is_some_and(wire::Server::expired) {
+            self.close_host(false)?;
+        }
+        if self.host.server.is_some() {
+            return Ok(());
+        }
+        let db = self.local.as_ref().ok_or("请使用独立版本")?;
+        let service = wire::Server::pair(
+            db.directory()?,
+            db.get("paired_extension")?.as_deref(),
+            self.tx.clone(),
+        )?;
+        self.start_host(service, cx)
+    }
+
+    fn start_host(&mut self, service: wire::Server, cx: &mut Context<Self>) -> Result<()> {
+        let db = self.local.as_ref().ok_or("请使用独立版本")?;
+        let extension = service.extension_id();
+        if let Some(saved) = db.get("restore_paired_extension")?
+            && !saved.is_empty()
+            && extension.is_none_or(|id| saved != format!("{}:{}", id, service.port()))
+        {
+            db.set("restore_paired_extension", "")?;
+            self.host.resume = false;
+        }
+        if let Some(id) = extension {
+            db.set("paired_extension", id)?;
+        }
+        self.host.pair_advanced = false;
         self.host.server = Some(service);
         for ticket in db.live_tickets() {
             self.host.track(db, ticket, None, true);
         }
-        self.host.status = "已开启。请将配对码粘贴到新版扩展的连接设置中。".into();
+        self.host.status = "请将配对码粘贴到 Chrome 扩展侧栏。".into();
         self.host.ticker = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -670,6 +703,13 @@ impl Workspace {
                     .await;
                 if this
                     .update(cx, |s, cx| {
+                        if s.host.server.as_ref().is_some_and(wire::Server::expired) {
+                            let _ = s.close_host(false);
+                            s.host.status = "配对码已过期，点击「配对」重新生成。".into();
+                            s.notice = s.host.status.clone();
+                            cx.notify();
+                            return;
+                        }
                         for t in s.host.live.keys().copied().collect::<Vec<_>>() {
                             s.host.flush(t);
                         }
@@ -743,6 +783,11 @@ impl Workspace {
         if self.host.peers.is_empty() {
             if self.host.server.is_some() {
                 self.host.status = "扩展已断开，等待重新连接。".into();
+                if self.notice == "Chrome 扩展已连接。"
+                    || self.notice == "已连接。暂时无法保存自动连接设置。"
+                {
+                    self.notice.clear();
+                }
             }
             // The paired overlay belongs to this session. Independent desktop
             // turns own neither an extension peer nor the overlay lease.
@@ -820,14 +865,39 @@ impl Workspace {
                     .browser
                     .connect(peer, surface, &client_instance_id);
                 #[cfg(target_os = "macos")]
-                self.tick_window_scan(cx);
+                {
+                    self.revoke_conflicting_preview();
+                    self.tick_window_scan(cx);
+                }
                 self.host.expire_reconnect();
                 self.host.send(peer, json!({"type":"connected"}));
                 self.host.send(
                     peer,
                     json!({"type":"computer.state","coordinateEnabled":false}),
                 );
-                self.host.status = "已验证扩展身份。请在扩展中核对连接状态。".into();
+                self.host.status = "Chrome 扩展已连接。".into();
+                if let Some(id) = self
+                    .host
+                    .server
+                    .as_ref()
+                    .and_then(wire::Server::extension_id)
+                    && let Some(db) = &self.local
+                {
+                    if self.host.extension.read(cx).value().as_str() != id {
+                        self.host
+                            .extension
+                            .update(cx, |i, cx| i.set_value(id.to_owned(), w, cx));
+                    }
+                    if db.get("paired_extension").ok().flatten().as_deref() != Some(id)
+                        && db.set("paired_extension", id).is_err()
+                    {
+                        self.host.status = "已连接。暂时无法保存自动连接设置。".into();
+                    }
+                }
+                if self.notice.starts_with("配对码已复制") {
+                    self.notice = self.host.status.clone();
+                }
+                cx.notify();
             }
             wire::Update::Disconnect(p) => {
                 self.host_disconnected(p);
@@ -866,11 +936,32 @@ impl Workspace {
     pub fn toggle_host_tools(&mut self) {
         self.host.tools = !self.host.tools;
         if !self.host.tools {
-            self.stop_extension_turns();
+            #[cfg(target_os = "macos")]
+            self.revoke_launch_grant();
+            if let Some(db) = &self.local {
+                self.host.stop_loops(db, None);
+            }
+            // Tool revocation owns only turns that received tool definitions and
+            // workers launched by those turns. Independent user actions survive.
+            let linked = self
+                .host
+                .live
+                .iter()
+                .filter(|(_, run)| run.tools_offered || run.worker.is_some())
+                .map(|(&ticket, run)| (ticket, run.turn.row))
+                .collect::<Vec<_>>();
+            for (ticket, row) in linked {
+                if let Err(error) = self.abort_host(ticket, row, None) {
+                    self.notice = error;
+                }
+            }
         }
     }
     fn stop_extension_turns(&mut self) {
-        self.host.mini.cancel();
+        for (peer, id) in self.host.mini.cancel() {
+            self.host
+                .mini_result(peer, &id, Err("快速操作已停止。".into()));
+        }
         #[cfg(target_os = "macos")]
         self.revoke_launch_grant();
         self.host.probes.values().for_each(|p| p.cancel());
@@ -901,6 +992,9 @@ impl Workspace {
         model: String,
     ) {
         let ticket = request.ticket;
+        if let Some(run) = self.host.live.get_mut(&ticket) {
+            run.tools_offered = true;
+        }
         let chat_limit = self.chat_limit();
         if model == self.chosen && endpoint.base() == self.endpoint {
             self.cache.pending.insert(ticket);
@@ -920,7 +1014,18 @@ impl Workspace {
                 request.messages,
                 cancel.clone(),
                 tools,
-                |name, args| {
+                |name, mut args| {
+                    if matches!(name, "screenshot" | "analyze_image") {
+                        // Pin the preview to this exact model invocation. A tool cannot
+                        // supply its own receiver or route a picture to a remote endpoint.
+                        if endpoint.provider() != inference::Provider::Local
+                            || !args.is_object()
+                            || args.get("__receiver").is_some()
+                        {
+                            return Err("仅可向当前本机模型提交已查看的截图。".into());
+                        }
+                        args["__receiver"] = json!([model, endpoint.base()]);
+                    }
                     let (reply, rx) = async_channel::bounded(1);
                     tx.send_blocking(Event::Tool(ToolRequest {
                         ticket,

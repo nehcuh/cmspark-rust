@@ -344,6 +344,19 @@ impl Workspace {
                 self.handle_activity(peer, m, w, cx);
                 return Ok(None);
             }
+            // Older extensions offer the optional Windows tagging helper on
+            // every approval. Decline privately, without initiating a native
+            // bridge challenge or turning a capability probe into a chat error.
+            "cockpit.bridge.hello" | "cockpit.bridge.retire" | "cockpit.bridge.bound" => {
+                let Some(owner) = m["ownerNonce"].as_str().filter(|s| {
+                    m["v"] == 1
+                        && s.len() == 32
+                        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                }) else {
+                    return Ok(None);
+                };
+                json!({"type":"cockpit.bridge.state","v":1,"ownerNonce":owner,"state":"unavailable"})
+            }
             "cockpit.idle.get" => {
                 if !m["id"].as_str().is_some_and(|s| {
                     !s.is_empty()

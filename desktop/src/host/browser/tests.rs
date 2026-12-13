@@ -1,5 +1,6 @@
 #[path = "site/tests.rs"]
 mod counter;
+mod picture;
 use super::*;
 use async_channel::Receiver;
 use uuid::Uuid;
@@ -176,6 +177,7 @@ fn no_browser_authority_from_raw_frames_unverified_surfaces_or_unlisted_tabs() {
     assert_eq!(
         names,
         [
+            "analyze_image",
             "click",
             "close_tab",
             "create_tab",
@@ -190,6 +192,7 @@ fn no_browser_authority_from_raw_frames_unverified_surfaces_or_unlisted_tabs() {
             "list_tabs",
             "navigate",
             "press_key",
+            "screenshot",
             "scroll",
             "scroll_to",
             "select_option",
@@ -1829,3 +1832,4 @@ fn only_current_reconnect_can_settle_even_if_a_window_was_closed(cx: &mut TestAp
     assert_eq!(frame["id"], "approved");
     assert_eq!(frame["type"], "worker.updated");
 }
+mod comparison;

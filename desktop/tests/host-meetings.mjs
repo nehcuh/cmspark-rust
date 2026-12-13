@@ -155,6 +155,7 @@ await once(server,"listening")
 const child = spawn(resolve(process.argv[2]), ["--exact","host::tests::paired_workspace","--ignored","--nocapture"], {
   env: { PATH: process.env.PATH, HOME: dir, TMPDIR: dir, CMSPARK_HOST_FIXTURE: "isolated",
     CMSPARK_TEST_EXTERNAL_ASR: ["1","live"].includes(process.env.CMSPARK_TEST_EXTERNAL_ASR) ? process.env.CMSPARK_TEST_EXTERNAL_ASR : "0",
+    CMSPARK_TEST_SPEAKER_ONNX: process.env.CMSPARK_TEST_SPEAKER_ONNX,
     CMSPARK_HOST_EXTENSION: id, CMSPARK_HOST_MODEL: "http://127.0.0.1:"+server.address().port+"/v1", CMSPARK_TEST_WHISPER_GGML },
   cwd: dir, stdio: ["pipe","pipe","inherit"],
 })
@@ -275,6 +276,11 @@ try {
     subscribe(f){listeners.add(f);return ()=>listeners.delete(f)},
   })
   async function testFileImport() {
+    const neural = process.env.CMSPARK_TEST_GROUP_FILE === "1"
+    if(neural){
+      await command("register-speaker")
+      await take(queue,"speaker",m=>m.type==="voice.model.state"&&m.diarizeModel?.status==="ready")
+    }
     const prevCalls=calls.length,before=opened
     await wait("new desktop file approval",async ()=>(await command("meeting-status")).available)
     assert.equal((await rpc("meeting.asr.get")).state.desktop_file_nonce,null)
@@ -285,8 +291,9 @@ try {
     const fileRead=()=>persist.request(fileOwner,"meeting.get","meeting.get_result")
     assert(target.desktop_file && target.ready && target.model===fileReady.localModelId)
     assert.equal((await fileRead()).desktop_file_nonce,target.desktop_file_nonce)
-    assert.equal((await command("approve-meeting-grouping")).allowed,true)
+    assert.equal((await command(neural?"approve-embedding":"approve-meeting-grouping")).allowed,true)
     const combined=new Float32Array(45*16000+samples.length)
+    if(neural) combined.set(samples,0)
     combined.set(samples,45*16000)
     const fileData=await fileToWavSegments(new Blob([combined]),{
       encodeOnDemand:true,
@@ -308,7 +315,7 @@ try {
         onMessage(f){listeners.add(f);return ()=>listeners.delete(f)},
       })
       assert.equal(result.ok,true,result.code)
-      if(segment.index===0){
+      if(segment.index===0 && !neural){
         assert.equal(result.text,"")
         assert.equal(files().length,fileCount)
         assert.equal(sendCount,6)
@@ -319,6 +326,36 @@ try {
     const imported=await fileRead()
     assert(imported.ended_at && !imported.privacy.audio_retained)
     assert.deepEqual(imported.transcript,imported.original_transcript)
+    if(neural){
+      const {diarizeViaEmbeddingUpload,wavToRawPcm}=load("chrome-extension/src/sidepanel/voice/meeting-diarize-upload.ts")
+      assert.equal(imported.transcript.length,2)
+      assert.equal(imported.desktop_acoustic.method,"embedding")
+      assert.equal(imported.desktop_acoustic.failed,false)
+      assert.equal(imported.desktop_acoustic.usable,2)
+      let request
+      const pcms=fileData.segments.map(s=>wavToRawPcm(s.wav))
+      const group=pcmSegments=>diarizeViaEmbeddingUpload({meetingId:fileOwner,pcmSegments,k:2,mode:"embedding",
+        send(m){if(m.type==="meeting.auto_diarize")request=m;assert(client.send(m))},
+        onMessage(f){listeners.add(f);return ()=>listeners.delete(f)}})
+      const tampered=pcms.map(p=>new Uint8Array(p))
+      tampered[0][0]^=1
+      const rejected=await group(tampered)
+      assert(!rejected.ok && rejected.code==="pcm_mismatch",JSON.stringify(rejected))
+      await fileRead()
+      const result=await group(pcms)
+      assert(result.ok,JSON.stringify(result))
+      const after=await fileRead()
+      assert(!after.desktop_acoustic)
+      assert.deepEqual(after.transcript.map(v=>v.speaker),["发言人1","发言人2"])
+      assert.deepEqual(after.original_transcript,imported.original_transcript)
+      assert(request && client.send(request))
+      await take(queue,"spent pcm session",m=>m.type==="meeting.error")
+      assert.equal(calls.length,prevCalls)
+      assert(!files().some(n=>n.endsWith(".wav")))
+      await command("revoke-meeting")
+      console.log("PASS 3D-Speaker original TS upload, tampered PCM denial, verified local embeddings, anonymous grouping and one-use receipt")
+      return
+    }
     assert.equal(imported.transcript.length,1)
     assert.equal(imported.transcript[0].t0,45)
     assert.equal(imported.transcript[0].t1,combined.length/16000)
@@ -356,6 +393,32 @@ try {
     assert.equal(candidate.desktopVoice.operation.status,"install")
     assert(!readdirSync(dir,{recursive:true}).some(n=>n.includes("SpeechModels")))
     assert.equal((await propose("cancel","small")).desktopVoice.operation,undefined)
+    const speaker = initial.diarizeModel.modelId
+    assert.equal(speaker,"3dspeaker_speech_eres2net_sv_en_voxceleb_16k")
+    assert.equal(initial.diarizeModel.status,"absent")
+    const request={source:"settings",user_gesture:true}
+    for (const extra of [{user_gesture:false},{source:"meeting"},{modelId:"small"},{url:"https://fixture.invalid"},{path:"speaker.onnx"}]) {
+      assert.equal((await rpc("voice.model.diarize_download",{...request,...extra})).type,"voice.model.error")
+    }
+    assert.equal((await propose("download",speaker)).type,"voice.model.error")
+    assert.equal((await rpc("voice.model.diarize_delete",request)).type,"voice.model.error")
+    const pending = await rpc("voice.model.diarize_download",request)
+    assert.equal(pending.desktopVoice.operation.status,"install")
+    assert.equal(pending.desktopVoice.operation.modelId,speaker)
+    assert.equal(pending.diarizeModel.status,"absent")
+    assert.equal((await propose("cancel",speaker)).type,"voice.model.error")
+    assert.equal((await rpc("voice.model.diarize_cancel",request)).desktopVoice.operation,undefined)
+    assert.equal((await rpc("voice.model.diarize_cancel",request)).type,"voice.model.error")
+    assert(!readdirSync(dir,{recursive:true}).some(n=>n.includes("SpeechModels")))
+    if(process.env.CMSPARK_TEST_SPEAKER_ONNX){
+      await command("register-speaker")
+      const registered=await take(queue,"verified speaker model",m=>m.type==="voice.model.state"&&m.diarizeModel?.status==="ready")
+      assert.equal(registered.diarizeModel.bytesOnDisk,26485264)
+      assert.deepEqual(registered.desktopVoice.registered,[])
+      assert(!JSON.stringify(registered).includes("speaker.onnx"))
+      assert.equal((await rpc("voice.model.diarize_delete",request)).desktopVoice.operation.status,"remove")
+      assert.equal((await rpc("voice.model.diarize_cancel",request)).diarizeModel.status,"ready")
+    }
     await command("register-weight")
     const enrolled = await state(d=>d.registered.includes("medium"))
     assert.equal(enrolled.desktopVoice.active,"medium")
@@ -599,7 +662,7 @@ try {
   }else if(process.env.CMSPARK_TEST_FILES==="only"){
     assert.equal(files().length,0)
     await testFileImport()
-    assert.equal(files().length,1)
+    assert.equal(files().length,process.env.CMSPARK_TEST_GROUP_FILE === "1"?2:1)
     assert.equal(opened,0)
   }else{
   const { meeting, model } = await approve()
@@ -956,11 +1019,16 @@ try {
   const analyze=process.env.CMSPARK_GROUP_SMOKE==="1"
   if(analyze){
     // Non-alternating groups from the synthetic spoken fixture only.
+    const neural=process.env.CMSPARK_GROUP_NEURAL==="1"
+    if(neural){
+      await command("register-speaker")
+      await take(queue,"speaker",m=>m.type==="voice.model.state"&&m.diarizeModel?.status==="ready")
+    }
     const task=await approve()
-    const groupFields={mode:"audio_cluster",preserve_manual:true,privacy_ack_v1:true,k:2}
+    const groupFields={mode:neural?"embedding":"audio_cluster",preserve_manual:true,privacy_ack_v1:true,k:2}
     const group=(fields={})=>rpc("meeting.auto_diarize",{meeting_id:task.meeting,...groupFields,...fields})
     assert.equal((await group()).code,"acoustic_not_approved")
-    assert.equal((await command("approve-meeting-grouping")).allowed,true)
+    assert.equal((await command(neural?"approve-embedding":"approve-meeting-grouping")).allowed,true)
     const session=await capture(task.meeting,task.model,false,null)
     assert(session.state.started)
     const source=new Float32Array(128000*4)
@@ -980,7 +1048,7 @@ try {
     const grouped=await persist.request(task.meeting,"meeting.auto_diarize","meeting.diarized",args)
     assert(grouped.diarize.experimental && grouped.diarize.k===2)
     const {desktopGroupCount}=load("chrome-extension/src/sidepanel/voice/meeting-diarize-upload.ts")
-    assert.equal(desktopGroupCount(grouped.diarize,args.k,prior.desktop_acoustic.usable),2)
+    assert.equal(desktopGroupCount(grouped.diarize,args.k,prior.desktop_acoustic.usable,groupFields.mode),2)
     assert.equal(grouped.diarize.auto,chosenAutomatically)
     const values=grouped.transcript.map(row=>row.speaker)
     assert.deepEqual(values,["发言人1","发言人1","发言人2","发言人2"])

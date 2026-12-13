@@ -16,11 +16,6 @@ pub struct MacWorkspace {
     pub source: Source,
     pub model: Option<PathBuf>,
     termination: Option<menu::termination::Gate>,
-    pub auto_transcribe: bool,
-    pub live_captions: bool,
-    pub captions: Option<crate::meeting::Preview>,
-    pub caption_prompt: Option<uuid::Uuid>,
-    pub caption_languages: bool,
 }
 
 pub struct FileWorkspace {
@@ -63,6 +58,11 @@ pub struct Studio {
     pub(crate) voice: crate::transcription::catalog::Catalog,
     pub archived_meetings: bool,
     pub meeting_context: uuid::Uuid,
+    pub auto_transcribe: bool,
+    pub live_captions: bool,
+    pub captions: Option<crate::meeting::Preview>,
+    pub caption_prompt: Option<uuid::Uuid>,
+    pub caption_languages: bool,
     pub history: Vec<Job>,
     pub limit: usize,
     pub(crate) quitting: bool,
@@ -118,15 +118,13 @@ impl Studio {
             review.leave_review_context();
             review.cancel_playback();
         }
-        #[cfg(target_os = "macos")]
-        {
-            self.mac.caption_prompt = None;
-            self.mac.caption_languages = false;
-            if let Some(captions) = &self.mac.captions {
-                captions.disable();
-            }
-            self.mac.desktop.clear();
+        self.caption_prompt = None;
+        self.caption_languages = false;
+        if let Some(captions) = &self.captions {
+            captions.disable();
         }
+        #[cfg(target_os = "macos")]
+        self.mac.desktop.clear();
     }
     pub fn new(
         db: Option<&Store>,
@@ -233,6 +231,11 @@ impl Studio {
             voice: Default::default(),
             archived_meetings: false,
             meeting_context: uuid::Uuid::new_v4(),
+            auto_transcribe: false,
+            live_captions: false,
+            captions: None,
+            caption_prompt: None,
+            caption_languages: false,
             history: vec![],
             limit: COUNT,
             quitting: false,
@@ -247,11 +250,6 @@ impl Studio {
                 } else {
                     None
                 },
-                auto_transcribe: false,
-                live_captions: false,
-                captions: None,
-                caption_prompt: None,
-                caption_languages: false,
                 termination: None,
             },
         };
@@ -390,8 +388,7 @@ impl Workspace {
                 return;
             }
             Command::StopRecording => {
-                #[cfg(target_os = "macos")]
-                if let Some(captions) = &self.studio.mac.captions {
+                if let Some(captions) = &self.studio.captions {
                     captions.disable();
                 }
                 if let Some(r) = self.studio.runtime.recording() {
@@ -600,7 +597,6 @@ impl Workspace {
                                 if s.studio.runtime.recording().map(|r| r.id) != id {
                                     return false;
                                 }
-                                #[cfg(target_os = "macos")]
                                 s.update_captions();
                                 cx.notify();
                                 true
@@ -623,17 +619,25 @@ impl Workspace {
         let draft = matches!(&update, Update::Step { .. });
         match self.studio.runtime.apply(db, update) {
             Err(e) => self.notice = e,
-            #[cfg(target_os = "macos")]
             Ok(Some(job))
                 if job.kind.media()
                     && job.saved()
-                    && (self.studio.mac.auto_transcribe
+                    && (self.studio.auto_transcribe
                         || (job.kind != crate::store::jobs::Kind::Import
-                            && self.studio.mac.captions.is_some()))
+                            && self.studio.captions.is_some()))
                     && !self.studio.quitting =>
             {
-                if let Some(model) = self.studio.mac.model.clone() {
-                    self.run_task(Request::Transcribe(job.id, model), cx)
+                if let Some(model) = self.studio.speech_model().cloned() {
+                    if self
+                        .studio
+                        .captions
+                        .as_ref()
+                        .is_none_or(|p| p.uses_model(&model))
+                    {
+                        self.run_task(Request::Transcribe(job.id, model), cx)
+                    } else {
+                        self.notice = "录音已保存。字幕模型已变化，请确认后手动转写。".into();
+                    }
                 }
             }
             Ok(Some(job)) if job.kind == crate::store::jobs::Kind::Plan && job.saved() => {
@@ -674,9 +678,8 @@ impl Workspace {
             }
             _ => {}
         }
-        #[cfg(target_os = "macos")]
         if self.studio.runtime.recording().is_none()
-            && let Some(captions) = self.studio.mac.captions.take()
+            && let Some(captions) = self.studio.captions.take()
             && captions.display().incomplete
             && self.notice.is_empty()
         {
@@ -1178,18 +1181,18 @@ mod tests {
             w.render_frame(cx);
             w.click("meetings", cx);
             assert!(w.find("live-captions").visible());
-            assert!(!app.read(cx).studio.mac.live_captions);
+            assert!(!app.read(cx).studio.live_captions);
             w.click("live-captions", cx);
-            assert!(app.read(cx).studio.mac.live_captions);
+            assert!(app.read(cx).studio.live_captions);
             w.click(("capture-mode", 2_usize), cx);
             w.click("web", cx);
             w.click("meetings", cx);
-            assert!(app.read(cx).studio.mac.live_captions);
-            assert!(!app.read(cx).studio.mac.auto_transcribe);
-            assert!(app.read(cx).studio.mac.captions.is_none());
+            assert!(app.read(cx).studio.live_captions);
+            assert!(!app.read(cx).studio.auto_transcribe);
+            assert!(app.read(cx).studio.captions.is_none());
             assert!(app.read(cx).studio.runtime.running().is_empty());
             w.click("live-captions", cx);
-            assert!(!app.read(cx).studio.mac.live_captions);
+            assert!(!app.read(cx).studio.live_captions);
         })
         .unwrap();
     }

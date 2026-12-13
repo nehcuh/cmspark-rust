@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod recovery;
 use crate::store::jobs::Kind;
 use serde_json::{Value, json};
 #[cfg(unix)]
@@ -1192,3 +1193,5 @@ fn unsafe_or_malformed_archive_settings_never_become_defaults() {
     );
     assert!(!f.plan().unwrap().counts.preferences.available());
 }
+
+mod dialog;

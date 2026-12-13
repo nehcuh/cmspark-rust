@@ -28,7 +28,7 @@ impl Drop for Job {
 pub(super) struct State {
     jobs: HashMap<u64, Job>,
     workers: Vec<std::sync::Weak<()>>,
-    searches: HashSet<u64>,
+    searches: HashMap<u64, (uuid::Uuid, String)>,
     #[cfg(target_os = "macos")]
     pub(super) transfer: capture::Transfer,
 }
@@ -39,12 +39,14 @@ impl State {
         #[cfg(target_os = "macos")]
         self.transfer.disconnect(peer);
     }
-    pub(super) fn cancel(&mut self) {
+    pub(super) fn cancel(&mut self) -> Vec<(u64, String)> {
         #[cfg(target_os = "macos")]
         self.transfer.clear();
-        for j in self.jobs.values() {
-            j.stopped.store(true, Ordering::Release);
-        }
+        self.jobs
+            .drain()
+            .map(|(peer, j)| (peer, j.id.clone()))
+            .chain(self.searches.drain().map(|(peer, (_, id))| (peer, id)))
+            .collect()
     }
     fn cancel_request(&mut self, peer: u64, m: &Value) -> bool {
         if let Some(j) = self.jobs.get(&peer)
@@ -93,7 +95,7 @@ fn mode(m: &Value) -> Result<&'static str> {
 }
 
 impl Host {
-    fn mini_result(&self, peer: u64, id: &str, result: Result<Value>) {
+    pub(super) fn mini_result(&self, peer: u64, id: &str, result: Result<Value>) {
         if !self.active(peer) || !self.peers.contains(&peer) || !self.browser.panel_surface(peer) {
             return;
         }
@@ -152,14 +154,22 @@ impl Workspace {
             return;
         }
         if matches!(m["op"].as_str(), Some("search" | "read")) {
-            if !self.host.mini.searches.insert(peer) {
+            if self.host.mini.searches.contains_key(&peer) {
                 self.host.mini_result(peer, &id, Err(BUSY.into()));
                 return;
             }
+            let nonce = uuid::Uuid::new_v4();
+            self.host.mini.searches.insert(peer, (nonce, id.clone()));
             cx.spawn(async move |this, cx| {
                 let result = search::request(this.clone(), cx, peer, m).await;
                 let _ = this.update(cx, |s, _| {
-                    if s.host.mini.searches.remove(&peer) {
+                    if s.host
+                        .mini
+                        .searches
+                        .get(&peer)
+                        .is_some_and(|(n, _)| *n == nonce)
+                    {
+                        s.host.mini.searches.remove(&peer);
                         s.host.mini_result(peer, &id, result);
                     }
                 });

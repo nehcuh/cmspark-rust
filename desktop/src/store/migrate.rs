@@ -26,7 +26,10 @@ use std::{
 pub(crate) use windows::permissions::private as verify_private;
 
 mod archive;
+mod dialog;
+pub(super) use dialog::protect_legacy_imports;
 mod groups;
+pub(super) mod recovery;
 pub(super) mod save;
 mod source;
 #[cfg(unix)]
@@ -65,6 +68,9 @@ fn key(ty: &str, id: &str) -> String {
 #[derive(Default, PartialEq, Eq)]
 pub struct Counts {
     pub threads: usize,
+    pub repaired_threads: usize,
+    pub limited_threads: usize,
+    pub missing_files: usize,
     pub projects: usize,
     pub memberships: usize,
     pub messages: usize,
@@ -101,6 +107,9 @@ struct Turn {
     user: String,
     answer: String,
     state: &'static str,
+    // Preserve the original projection for verifying pre-upgrade receipts.
+    #[serde(skip)]
+    stamp: dialog::Stamp,
 }
 
 #[derive(Serialize)]
@@ -109,6 +118,10 @@ struct Dialog {
     updated: i64,
     archived: bool,
     turns: Vec<Turn>,
+    #[serde(skip)]
+    access: dialog::Access,
+    #[serde(skip)]
+    previous: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -155,7 +168,7 @@ struct Recording {
     partial: bool,
     // Staged only on the confirmation pass. No file path enters the journal.
     #[serde(skip)]
-    staged: Option<stage::Staged>,
+    staged: Option<recovery::Pending>,
 }
 
 struct Item<T> {
@@ -368,7 +381,11 @@ impl Target {
         self.verify(&plan.path, &plan.root)?;
         // Do not create a media directory before verifying both roots.
         let output = if self.media && (plan.counts.meetings > 0 || plan.include_recovered) {
-            Some(Output::open(&self.worker)?)
+            Some(recovery::Journal::start(
+                &self.worker,
+                &self.destination,
+                stop,
+            )?)
         } else {
             None
         };

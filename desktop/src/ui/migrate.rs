@@ -53,7 +53,7 @@ fn work(target: Target, action: Action, stop: &AtomicBool) -> Result<Outcome> {
 }
 
 fn summary(counts: &Counts) -> String {
-    format!(
+    let mut summary = format!(
         "{} 个项目 · {} 条分组关系\n{} 个对话 · {} 条消息 · {} 场会议\n{} 份转写（含 {} 份独立原稿）· {} 份纪要 · {} 帧画面文字 · {} 个录制文件（{:.1} MiB）",
         counts.projects,
         counts.memberships,
@@ -66,7 +66,26 @@ fn summary(counts: &Counts) -> String {
         counts.visual_frames,
         counts.recordings,
         counts.media_bytes as f64 / 1_048_576.
-    )
+    );
+    if counts.repaired_threads > 0 {
+        summary.push_str(&format!(
+            "\n{} 个已导入的对话将补核时间与附件状态，保留本机限制。",
+            counts.repaired_threads
+        ));
+    }
+    if counts.limited_threads > 0 {
+        summary.push_str(&format!(
+            "\n{} 个对话保留只读或工具限制。仅保留可核实的同名工具，空列表禁止全部工具。",
+            counts.limited_threads
+        ));
+    }
+    if counts.missing_files > 0 {
+        summary.push_str(&format!(
+            "\n{} 轮对话的附件未复制，重发需重新附上文件。",
+            counts.missing_files
+        ));
+    }
+    summary
 }
 
 impl Workspace {
@@ -270,6 +289,7 @@ impl Workspace {
         let empty = c.projects == 0
             && c.memberships == 0
             && c.threads == 0
+            && c.repaired_threads == 0
             && c.meetings == 0
             && !recover
             && !model

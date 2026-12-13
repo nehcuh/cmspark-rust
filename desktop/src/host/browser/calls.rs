@@ -131,6 +131,19 @@ impl Calls {
         if timeout == 0 {
             return Err("确认已超时，请重新观察页面。".into());
         }
+        let (tx, rx) = bounded(1);
+        Ok((self.confirm(peer, thread, req, tx, now, timeout), rx))
+    }
+
+    fn confirm(
+        &mut self,
+        peer: u64,
+        thread: &str,
+        req: Request,
+        tx: Sender<Reply>,
+        now: Instant,
+        timeout: u128,
+    ) -> Events {
         // MinimalConfirm only shows the tool name. Require the existing Cockpit
         // review with the unabridged preview and a per-request manual code.
         let nonce = Uuid::new_v4().simple().to_string()[..6].to_ascii_uppercase();
@@ -161,7 +174,14 @@ impl Calls {
         if let Some(tab) = req.tab {
             msg["tab_id"] = json!(tab);
         }
-        let (tx, rx) = bounded(1);
+        if let Some(proof) = req
+            .capture
+            .as_ref()
+            .and_then(|review| review.proof.as_ref())
+        {
+            msg["require_image_review"] = json!(true);
+            msg["native_preview"] = proof["ticket"].clone();
+        }
         self.pending.insert(
             id,
             Pending {
@@ -175,7 +195,7 @@ impl Calls {
                 work: Some((req, tx)),
             },
         );
-        Ok((vec![(peer, msg)], rx))
+        vec![(peer, msg)]
     }
 
     pub fn stop_target(&self, peer: u64, msg: &Value) -> Option<&str> {
@@ -225,7 +245,7 @@ impl Calls {
                 }
                 // Do not consume legitimate calls on wrong-peer or wrong-kind frames.
                 let mut p = self.pending.remove(id).unwrap();
-                let Some((req, tx)) = p.work.take() else {
+                let Some((mut req, tx)) = p.work.take() else {
                     return vec![];
                 }; // drain completed
                 let now = Instant::now();
@@ -235,6 +255,8 @@ impl Calls {
                         && !tx.is_closed();
                     let approved = current
                         && msg["approved"] == true
+                        && (!req.capture.as_ref().is_some_and(|r| r.proof.is_some())
+                            || msg["image_reviewed"] == true)
                         && msg["nonce_response"] == nonce.as_str();
                     let mut out = vec![(
                         peer,
@@ -333,6 +355,25 @@ impl Calls {
                             }
                             self.revoke(id, None, None);
                         }
+                        if let Some(review) = &mut req.capture
+                            && review.proof.is_none()
+                            && let Ok(data) = result
+                        {
+                            // No picture in a WS confirmation or broadcast. The
+                            // Cockpit reads its own preview privately from Chrome.
+                            let catalog = &self.catalogs[&p.thread];
+                            let tab = data["tabId"].as_u64().expect("validated picture tab");
+                            let origin = &catalog.tabs[&tab].origin;
+                            req.params = json!({"tabId":tab,"native_preview":data["ticket"]});
+                            req.preview = review.review(data, tab, origin);
+                            req.deadline = catalog.deadline.min(now + Duration::from_secs(45));
+                            let timeout = req.deadline.saturating_duration_since(now).as_millis();
+                            if timeout == 0 {
+                                let _ = tx.try_send(Err("页面授权已到期。".into()));
+                                return vec![];
+                            }
+                            return self.confirm(peer, &p.thread, req, tx, now, timeout);
+                        }
                         if matches!(req.name, "create_tab" | "close_tab" | "get_page_text")
                             && let (Ok(value), Some(db), Some(execution)) =
                                 (&mut result, db, req.execution.as_deref())
@@ -348,6 +389,12 @@ impl Calls {
                             )
                         {
                             result = Err(e);
+                        }
+                        if result
+                            .as_ref()
+                            .is_ok_and(|value| value["data"].get("approved_comparison").is_some())
+                        {
+                            result = Err("比较记录未获本机确认。".into());
                         }
                         if tx.try_send(result).is_err() {
                             self.catalogs.remove(&p.thread);

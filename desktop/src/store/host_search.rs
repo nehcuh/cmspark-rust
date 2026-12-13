@@ -404,8 +404,26 @@ fn replace_all(text: &str, hits: &mut usize, matched: fn(&[u8], usize) -> Option
 pub(crate) fn redact(text: &str) -> (String, usize) {
     let mut hits = 0;
     let body = replace_all(text, &mut hits, pem_end);
-    let out = replace_all(&body, &mut hits, token_end);
-    (out, hits)
+    // Shield product credentials before the generic alternatives. A
+    // preceding sk- token can consume "cmspark-rust-v1" up to its first
+    // period, otherwise exposing all 64 hex digits as plain text.
+    let mut masked = String::new();
+    let mut last = 0;
+    for span in crate::library::policy::product_codes(&body) {
+        if span.start >= last {
+            masked.push_str(&body[last..span.start]);
+            masked.push_str(REDACTED);
+            hits += 1;
+        }
+        last = span.end;
+    }
+    let input = if last == 0 {
+        &body
+    } else {
+        masked.push_str(&body[last..]);
+        &masked
+    };
+    (replace_all(input, &mut hits, token_end), hits)
 }
 
 const DOCUMENT_OPEN: &str = "<document filename=\"";
@@ -800,6 +818,42 @@ mod tests {
             .iter()
             .map(|row| row["id"].as_str().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn product_credentials_are_hidden_without_english_word_boundaries() {
+        let key = "a3".repeat(32);
+        let ws = format!("cmspark-rust-v1.{key}");
+        let grant = format!("cmg_{key}");
+        for raw in [
+            ws.clone(),
+            format!("{ws}.23401"),
+            format!("{ws}.65535"),
+            grant.clone(),
+            grant.to_uppercase(),
+        ] {
+            assert_eq!(
+                redact(&format!("配对「{raw}」后。")),
+                ("配对「[REDACTED]」后。".into(), 1)
+            );
+            assert!(crate::library::policy::sensitive(&raw));
+        }
+        assert_eq!(
+            redact(&format!("{ws}.1024{grant}")),
+            ("[REDACTED][REDACTED]".into(), 2)
+        );
+        for prefix in ["sk-0123456789", "password=", "Bearer "] {
+            let clean = redact(&format!("{prefix}{ws}.12345")).0;
+            assert!(!clean.contains(&key) && !clean.contains("12345"));
+        }
+        for public in [
+            format!("cmspark-rust-v1.{}", &key[..63]),
+            format!("cmg_{}z", &key[..63]),
+            key,
+        ] {
+            assert_eq!(redact(&public), (public.clone(), 0));
+            assert!(!crate::library::policy::sensitive(&public));
+        }
     }
 
     #[test]

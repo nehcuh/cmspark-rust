@@ -57,6 +57,59 @@ impl Workspace {
         let Some(path) = self.studio.speech_model().cloned() else {
             return;
         };
+        self.validate_weight(path, false, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_speaker_for_test(
+        &mut self,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.validate_weight(path, true, cx)
+    }
+
+    fn pick_speaker(&mut self, cx: &mut Context<Self>) {
+        if self.page != Page::Meetings || !self.can_switch_voice() {
+            return;
+        }
+        let view = self.studio.meeting_context;
+        let registration = self.studio.voice.speaker_path();
+        let selection = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择并登记 3D-Speaker 权重".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = selection.await;
+            let _ = this.update(cx, |s, cx| {
+                if s.page != Page::Meetings
+                    || !s.can_switch_voice()
+                    || s.studio.meeting_context != view
+                    || s.studio.voice.speaker_path() != registration
+                {
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(mut files))) if files.len() == 1 => {
+                        s.validate_weight(files.remove(0), true, cx)
+                    }
+                    Ok(Ok(_)) => {}
+                    _ => {
+                        s.notice = "无法打开文件选择器。".into();
+                        cx.notify()
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn validate_weight(&mut self, path: std::path::PathBuf, speaker: bool, cx: &mut Context<Self>) {
+        if self.page != Page::Meetings || !self.can_switch_voice() {
+            return;
+        }
         let view = self.studio.meeting_context;
         let stop = Arc::<AtomicBool>::default();
         self.studio.voice.checking = Some(stop.clone());
@@ -67,7 +120,13 @@ impl Workspace {
             let selected = path.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { catalog::verify(&selected, &signal) })
+                .spawn(async move {
+                    if speaker {
+                        catalog::speaker::verify(&selected, &signal)
+                    } else {
+                        catalog::verify(&selected, &signal)
+                    }
+                })
                 .await;
             let _ = this.update(cx, |s, cx| {
                 if !s
@@ -84,7 +143,7 @@ impl Workspace {
                     || s.page != Page::Meetings
                     || s.studio.meeting_context != view
                     || !s.can_switch_voice()
-                    || s.studio.speech_model() != Some(&path)
+                    || (!speaker && s.studio.speech_model() != Some(&path))
                 {
                     cx.notify();
                     return;
@@ -95,6 +154,17 @@ impl Workspace {
                         .enroll(s.local.as_ref().ok_or("本机资料库不可用")?, verified)
                 });
                 s.notice = match saved {
+                    Ok(()) if speaker => {
+                        if s.host
+                            .meetings
+                            .failed_install
+                            .is_some_and(|(_, id)| id == catalog::speaker::ID)
+                        {
+                            s.host.meetings.failed_install = None;
+                        }
+                        "3D-Speaker 已通过 SHA-256 校验。仅登记本机路径，使用会议音频仍需确认。"
+                            .into()
+                    }
                     Ok(()) => "已通过 SHA-256 校验，后续启动将使用本机登记的权重。".into(),
                     Err(e) => e,
                 };
@@ -103,6 +173,30 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    fn speaker_catalog(&self, cx: &Context<Self>) -> Div {
+        let registered = self.studio.voice.speaker_path().is_some();
+        let enabled = self.can_switch_voice();
+        v_flex().gap_2()
+            .child(h_flex().gap_2().flex_wrap()
+                .child(div().font_weight(FontWeight::MEDIUM).child("3D-Speaker · 实验"))
+                .child(muted(if registered {"已登记"} else {"约 25 MiB"},cx))
+                .when(!registered,|v|v.child(
+                    Button::new("speaker-choose").small().ghost().label("选择本机文件并登记")
+                        .disabled(!enabled)
+                        .on_click(cx.listener(|s,_,_,cx|s.pick_speaker(cx)))
+                ))
+                .child(Button::new("speaker-install").small()
+                    .label(if registered {"移除登记"} else {"下载模型"})
+                    .disabled(!enabled)
+                    .on_click(cx.listener(move |s,_,_,cx| {
+                        if let Err(e) = s.propose_weight(None,catalog::speaker::ID,registered,cx){
+                            s.notice=e;
+                            cx.notify()
+                        }
+                    }))))
+            .child(muted("可选择原版 speaker.onnx。仅供本机区分会议发言人，不能确认身份。使用前重新校验，移除登记会保留原文件。",cx))
     }
 
     pub(super) fn voice_catalog(&self, cx: &Context<Self>) -> Div {
@@ -191,5 +285,6 @@ impl Workspace {
                             })),
                     )
             }))
+            .child(self.speaker_catalog(cx))
     }
 }

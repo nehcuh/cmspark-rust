@@ -18,7 +18,7 @@ const TOOLS: [(Operation, &str, &str); 8] = [
     (
         Create,
         "code_review_create",
-        "登记当前对话的评审范围。请填写仓库网址与两个不同的完整小写提交 SHA。可绑定已存在的材料草稿与版本。不会读取仓库、启动程序或验证身份。",
+        "登记当前对话的评审范围。请填写仓库网址与两个不同的完整小写提交 SHA。可引用当前对话 get_page_text 的完整 unified diff 和同页范围外身份元数据，NFC/LF Unicode 码点半开区间。或指定经单独同意的 GitHub comparison_observation_id，两者互斥。可绑定已有材料草稿和业务引用。不会读取仓库、启动程序或验证身份。",
     ),
     (
         Read,
@@ -74,20 +74,32 @@ fn schema(operation: Operation) -> Value {
         json!({"observation_id":id,"excerpt":{"type":"string"},
         "start":{"type":"integer","minimum":0},"end":positive}),
     );
+    let mut reference = object(
+        "kind external_id citation",
+        json!({"kind":{"type":"string","enum":["requirement","development_task","test"]},
+        "external_id":text,"citation":citation,"commit_id":sha}),
+    );
+    let context = list(64, reference.clone());
+    reference["properties"]["assessment"] = text.clone();
+    reference["required"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("assessment"));
     let nullable = json!({"type":["string","null"]});
     match operation {
         Create => object(
             "request_id repository base head",
             json!({"request_id":request,"repository":repository,"base":sha,"head":sha,
+            "comparison_observation_id":id,"diff":citation,"identity_citations":list(8,citation.clone()),"business_context":context,
             "materials":list(2,object("draft_id revision",json!({"draft_id":id,"revision":positive})))}),
         ),
         Read => object("review_id", json!({"review_id":id})),
         Assess => object(
             "review_id repository base head diff_hash status summary reviewed_files findings mappings",
             json!({
-                "review_id":id,"repository":repository,"base":sha,"head":sha,"diff_hash":{"type":"null"},
+                "review_id":id,"repository":repository,"base":sha,"head":sha,"diff_hash":{"type":["string","null"],"pattern":"^[0-9a-f]{64}$"},
                 "status":{"type":"string","enum":["completed","partial"]},"summary":{"type":"string","minLength":1,"maxLength":16384},
-                "reviewed_files":list(128,text.clone()),"mappings":list(0,json!({"type":"object"})),
+                "reviewed_files":list(128,text.clone()),"mappings":list(64,reference),
                 "findings":list(128,object("severity summary path side line",json!({
                     "severity":{"type":"string","enum":["critical","major","minor","info"]},
                     "summary":text,"path":text,"side":{"type":"string","enum":["old","new"]},"line":positive})))

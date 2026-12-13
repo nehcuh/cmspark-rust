@@ -63,9 +63,11 @@ if [[ "$(codesign -d --entitlements - --xml "$app" | plutil -extract 'com\.apple
   exit 1
 fi
 archive="$out/CMspark-Native-v$version-$arch.zip"
-ditto -c -k --keepParent "$app" "$archive"
+# The bundle has no resource forks. Exclude per-machine AppleDouble entries
+# so the desktop updater can require a closed set of signed bundle paths.
+ditto -c -k --norsrc --keepParent "$app" "$archive"
 unzip -tq "$archive"
-shasum -a 256 "$archive"
+(cd "$out" && shasum -a 256 "${archive##*/}" | tee "${archive##*/}.sha256")
 if [[ $# == 1 ]]; then
   stage="$out/disk"
   image="$out/CMspark-Native-v$version-$arch.dmg"

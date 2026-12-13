@@ -81,7 +81,12 @@ struct Run {
 // A terminal fork in another thread may inherit an open file description
 // until exec. Release the lock explicitly only after the last real database
 // owner (including a migration or recording worker) has closed SQLite.
-struct DirectoryLock(File);
+struct DirectoryLock(
+    File,
+    // Workers share the same locked file description. Only one archive
+    // transfer may use its recovery log at a time.
+    #[cfg(feature = "native-runtime")] std::sync::Mutex<()>,
+);
 impl std::ops::Deref for DirectoryLock {
     type Target = File;
     fn deref(&self) -> &File {
@@ -191,7 +196,15 @@ impl Store {
             OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(db_error)?;
-        Self::init(db, Some(Arc::new(DirectoryLock(lock))))
+        let lock = DirectoryLock(
+            lock,
+            #[cfg(feature = "native-runtime")]
+            std::sync::Mutex::new(()),
+        );
+        let store = Self::init(db, Some(Arc::new(lock)))?;
+        #[cfg(feature = "native-runtime")]
+        migrate::recovery::recover(&store)?;
+        Ok(store)
     }
 
     #[cfg(any(test, feature = "snapshot"))]

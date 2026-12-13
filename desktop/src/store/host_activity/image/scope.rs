@@ -37,7 +37,7 @@ impl Scope {
             p.window_class=="selected-window" && p.width<=1920 && p.height<=1920
                 && layouts.insert((p.width,p.height)) && a>=x && b>=y && a+c<=x+w && b+d<=y+h
                 && (1..=20).contains(&p.allowed_titles.len()) && p.allowed_titles.iter().all(|s|
-                    s.trim()==s && !s.is_empty() && s.encode_utf16().count()<=200 && !s.chars().any(|c|
+                    s.trim()==s && !s.is_empty() && !s.contains('…') && !s.contains("...") && s.encode_utf16().count()<=200 && !s.chars().any(|c|
                         c.is_control() || matches!(c,'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')))
         })
     }
@@ -93,6 +93,18 @@ impl Scope {
             .join(" ");
         if !p.allowed_titles.contains(&title) {
             return None;
+        }
+        // An overly narrow calibration can turn one conversation's name
+        // into another permitted prefix. Re-read the entire row inside
+        // the approved content area before processing any of its body.
+        let (x, _, width, _) = region(&p.content, p.width, p.height)?;
+        let (left, y, w, height) = region(&p.title, p.width, p.height)?;
+        if left != x || w != width {
+            let row = crop(&image, &json!({"x":x,"y":y,"width":width,"height":height}))?;
+            let full = recognize(&row, language)?;
+            if !full.split_whitespace().eq(title.split_whitespace()) {
+                return None;
+            }
         }
         let bytes = crop(&image, &p.content)?;
         let text = recognize(&bytes, language)
@@ -186,7 +198,7 @@ mod tests {
                 let img = ::image::load_from_memory(data).unwrap().to_rgb8();
                 assert!(img.pixels().all(|v| v[0] == 0));
                 Some(
-                    if img.dimensions() == (10, 3) {
+                    if matches!(img.dimensions(), (10 | 15, 3)) {
                         "目标群"
                     } else {
                         "消息内容"
@@ -203,6 +215,32 @@ mod tests {
             (15, 18)
         );
         assert_eq!(&*result.text, "消息内容");
+    }
+    #[test]
+    fn truncated_header_is_not_a_match_for_a_shorter_conversation() {
+        let p = Scope::parse(&scope()).unwrap().remove(0);
+        let mut reads = 0;
+        assert!(
+            p.process(shot(), "zh-Hans", |data, _| {
+                reads += 1;
+                match ::image::load_from_memory(data)
+                    .unwrap()
+                    .to_rgb8()
+                    .dimensions()
+                {
+                    (10, 3) => Some("目标群".into()),
+                    (15, 3) => Some("目标群二".into()),
+                    _ => panic!("must not process the body"),
+                }
+            })
+            .is_none()
+        );
+        assert_eq!(reads, 2);
+        for clipped in ["目标群…", "目标群..."] {
+            let mut profile = scope();
+            profile[0]["profiles"][0]["allowed_titles"] = json!([clipped]);
+            assert!(Scope::parse(&profile).is_err());
+        }
     }
     #[test]
     fn no_fallback_on_overlapping_layouts_or_title_outside_the_crop() {

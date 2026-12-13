@@ -12,11 +12,13 @@ pub(crate) enum Destination {
     Search,
     Confirm,
     Browser,
+    #[cfg(not(target_os = "macos"))]
+    Window(&'static str, &'static str),
     #[cfg(target_os = "macos")]
     Image(&'static str, &'static str, &'static str),
 }
 impl Destination {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: &[Self] = &[
         Self::Panel,
         Self::Capture,
         Self::Meeting,
@@ -24,6 +26,14 @@ impl Destination {
         Self::Search,
         Self::Confirm,
         Self::Browser,
+        #[cfg(not(target_os = "macos"))]
+        Self::Window("mini_capture", "窗口截图"),
+        #[cfg(not(target_os = "macos"))]
+        Self::Window("mini_ask", "截图问答"),
+        #[cfg(not(target_os = "macos"))]
+        Self::Window("mini_ocr", "模型识字"),
+        #[cfg(not(target_os = "macos"))]
+        Self::Window("mini_translate_image", "截图翻译"),
     ];
     #[cfg(target_os = "macos")]
     pub(crate) const IMAGES: [Self; 5] = [
@@ -45,6 +55,8 @@ impl Destination {
         match self {
             #[cfg(target_os = "macos")]
             Self::Image(_, _, label) => label,
+            #[cfg(not(target_os = "macos"))]
+            Self::Window(_, label) => label,
             Self::Panel => "对话侧栏",
             Self::Capture => "截图待办",
             Self::Meeting => "会议记录",
@@ -58,6 +70,8 @@ impl Destination {
         match self {
             #[cfg(target_os = "macos")]
             Self::Image(_, target, _) => target,
+            #[cfg(not(target_os = "macos"))]
+            Self::Window(target, _) => target,
             Self::Panel => "panel",
             Self::Capture => "screenshot_todo",
             Self::Meeting => "mini_meeting",
@@ -65,6 +79,16 @@ impl Destination {
             Self::Search => "mini_search",
             Self::Confirm => "open_confirm_center",
             Self::Browser => "open_browser",
+        }
+    }
+    fn window_picker(self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            false
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            matches!(self, Self::Window(..))
         }
     }
     fn command(self) -> bool {
@@ -84,7 +108,11 @@ impl Pending {
             json!({"type":"ui.command","id":self.id,"native_handoff":true,"action":self.view.target()})
         } else {
             let mut frame = json!({"type":"ui.open_sidepanel","id":self.id,"native_handoff":true,"destination":self.view.target()});
-            if let Some(ticket) = &self.ticket {
+            if self.view.window_picker() {
+                // The panel opens an empty picker. Its user must still choose
+                // a window, inspect the frame and authorize each model call.
+                frame["window_picker"] = json!(true);
+            } else if let Some(ticket) = &self.ticket {
                 frame["ticket"] = json!(ticket);
             }
             frame
@@ -100,6 +128,9 @@ impl Pending {
             } else {
                 m["type"] == "ui.open_sidepanel.result"
                     && m["destination"] == self.view.target()
+                    && (!self.view.window_picker()
+                        || m["ok"] == false
+                        || m["window_picker"] == true)
                     && (self.view != Destination::Meeting
                         || m["ok"] == false
                         || m["meeting_opened"] == true)
@@ -186,7 +217,7 @@ mod tests {
     #[test]
     fn acknowledgments_are_scoped_to_one_peer_one_destination_and_one_deadline() {
         let now = Instant::now();
-        for view in Destination::ALL {
+        for &view in Destination::ALL {
             let req = Pending {
                 peer: 3,
                 ticket: None,
@@ -197,6 +228,13 @@ mod tests {
             let mut reply = req.frame();
             reply["type"] = json!(format!("{}.result", reply["type"].as_str().unwrap()));
             reply["ok"] = json!(true);
+            if view.window_picker() {
+                assert_eq!(reply["window_picker"], true);
+                assert!(reply.get("ticket").is_none());
+                reply["window_picker"] = json!(false);
+                assert!(!req.accepts(3, &reply, now));
+                reply["window_picker"] = json!(true);
+            }
             if view == Destination::Meeting {
                 assert!(!req.accepts(3, &reply, now));
                 reply["meeting_opened"] = json!(true);

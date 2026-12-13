@@ -73,7 +73,14 @@ impl Scope {
         }
         if development {
             gaps.push(json!("MATERIAL_REPOSITORY_UNVERIFIED"));
-            gaps.push(json!("MATERIAL_REQUIREMENT_MISMATCH"));
+            if !review["business_context"].as_array().is_some_and(|refs| {
+                refs.iter().any(|r| {
+                    r["kind"] == "requirement"
+                        && r["external_id"] == doc["fields"]["requirement.id"]["value"]
+                })
+            }) {
+                gaps.push(json!("MATERIAL_REQUIREMENT_MISMATCH"));
+            }
         } else {
             gaps.push(json!("RELEASE_RELATION_UNVERIFIED"));
         }
@@ -123,7 +130,7 @@ impl Scope {
         if let Some(raw) = raw {
             let entry: Value = serde_json::from_str(&raw).map_err(|_| INVALID)?;
             contract::shape(&entry, &["report", "digest"])?;
-            contract::report(&entry["report"], &self.id, &self.identity)?;
+            self.check_report(&entry["report"])?;
             if digest(&entry["report"]) != entry["digest"] {
                 return Err(INVALID.into());
             }
@@ -138,7 +145,7 @@ impl Store {
         let id = evidence::uuid(report, "review_id")?;
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
         let scope = self.review_scope(thread, &id)?;
-        contract::report(report, &id, &scope.identity)?;
+        scope.check_report(report)?;
         if let Some(existing) = scope.assessment {
             if existing["report"] != *report {
                 return Err(CONFLICT.into());

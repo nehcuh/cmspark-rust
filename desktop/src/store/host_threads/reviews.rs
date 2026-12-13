@@ -3,7 +3,10 @@
 use super::*;
 use uuid::Uuid;
 pub(crate) mod catalog;
+pub(crate) mod comparison;
+mod context;
 mod contract;
+mod diff;
 mod draft;
 mod evidence;
 mod material;
@@ -25,6 +28,9 @@ pub(super) fn init(db: &Connection) -> Result<()> {
           review TEXT PRIMARY KEY REFERENCES external_reviews(review) ON DELETE CASCADE, assessment TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS browser_unchanged(
           observation TEXT PRIMARY KEY REFERENCES browser_observations(observation) ON DELETE CASCADE);
+        CREATE TABLE IF NOT EXISTS browser_comparisons(
+          observation TEXT PRIMARY KEY REFERENCES browser_unchanged(observation) ON DELETE CASCADE,
+          comparison TEXT NOT NULL,digest TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS evidence_drafts(
           id TEXT PRIMARY KEY, thread INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
           revision INTEGER NOT NULL, draft TEXT NOT NULL, digest TEXT NOT NULL);
@@ -50,51 +56,40 @@ pub(crate) struct Scope {
     created: String,
     receipt: Option<Value>,
     assessment: Option<Value>,
+    snapshot: context::Snapshot,
 }
 impl Scope {
     fn view(&self, include_report: bool) -> Value {
-        let mut gaps = vec![
-            "HOST_COMPARISON_UNVERIFIED",
-            "WEB_DIFF_COVERAGE_UNKNOWN",
-            "CODE_DIFF_MISSING",
-            "CODE_IDENTITY_UNVERIFIED",
-        ];
-        if let Some(a) = &self.assessment {
-            gaps.push("CMSPARK_ASSESSMENT_NOT_INDEPENDENTLY_VERIFIED");
-            if a["report"]["status"] != "completed" {
-                gaps.push("CODE_REPORT_PARTIAL");
-            }
-        }
-        if let Some(r) = &self.receipt {
-            gaps.extend([
-                "EXTERNAL_ASSESSMENT_NOT_INDEPENDENTLY_VERIFIED",
-                "CODE_REPORT_REFERENCES_UNVERIFIED",
-                "CODE_REPORT_REQUIREMENT_MISSING",
-                "CODE_REPORT_DEVELOPMENT_TASK_MISSING",
-                "CODE_REPORT_TEST_MISSING",
-            ]);
-            if r["report"]["status"] != "completed" {
-                gaps.push("CODE_REPORT_PARTIAL");
-            }
-        }
+        let gaps = self.gaps();
+        let comparison = self.snapshot.comparison_digest.is_some();
+        let files = if comparison && !include_report {
+            &[][..]
+        } else {
+            self.snapshot.files.as_slice()
+        };
         json!({"review_id":self.id,"created_at":self.created,"repository":self.identity["repository"],
-            "base":self.identity["base"],"head":self.identity["head"],"diff_hash":null,"files":[],"sources":[],
-            "identity_state":"requested_only","coverage":"unknown","review_ready":false,"untrusted":true,
+            "base":self.identity["base"],"head":self.identity["head"],"diff_hash":self.snapshot.hash,"files":files,"sources":self.snapshot.sources,
+            "business_context":self.identity.get("business_context").cloned().unwrap_or_else(||json!([])),
+            "identity_state":if comparison{"host_comparison_verified"}else if self.snapshot.metadata{"page_text_present"}else{"requested_only"},
+            "coverage":if comparison{"complete"}else if self.snapshot.partial{"partial"}else{"unknown"},
+            "adapter":if comparison{"github_compare_two_dot.v1"}else{"unified_diff_text.v1"},
+            "comparison_digest":self.snapshot.comparison_digest,
+            "comparison_semantics":comparison.then_some("two_dot_trees"),"review_ready":false,"untrusted":true,
             "assessment":if include_report {self.assessment.as_ref()} else {None},
             "material_bindings":self.materials().collect::<Vec<_>>(),
             "gaps":gaps,"has_receipt":self.receipt.is_some(),"receipt":if include_report {self.receipt.as_ref()} else {None}})
     }
     pub(crate) fn template(&self) -> String {
         let example = json!({"review_id":self.id,"repository":self.identity["repository"],"base":self.identity["base"],
-            "head":self.identity["head"],"diff_hash":null,"status":"partial","summary":"填写实际评审结论和未核实事项",
+            "head":self.identity["head"],"diff_hash":self.snapshot.hash,"status":"partial","summary":"填写实际评审结论和未核实事项",
             "reviewed_files":[],"findings":[],"mappings":[]});
         format!(
-            "请仅复核以下范围，不修改文件。仓库、提交身份、文件差异与测试均未经本应用验证。无法核实请保留 partial。请按下列 JSON 结构填写，路径仅使用仓库相对路径。findings 中每项包含 severity、summary、path、side 和 line。请保留空 mappings 和空值 diff_hash。\n{}",
+            "请仅复核以下范围，不修改文件。仓库、提交身份、文件差异与测试均未经本应用验证。无法核实请保留 partial。请按下列 JSON 结构填写，路径仅使用仓库相对路径。findings 中每项包含 severity、summary、path、side 和 line。请保留原始 diff_hash。仅可引用原对话已登记的业务关联，未知时保留 mappings=[]。\n{}",
             serde_json::to_string_pretty(&example).expect("JSON")
         )
     }
     pub(crate) fn validate(&self, report: &Value) -> Result<()> {
-        contract::report(report, &self.id, &self.identity)?;
+        self.check_report(report)?;
         if self
             .receipt
             .as_ref()
@@ -170,6 +165,7 @@ impl Store {
         let mut scope = Scope {
             row,
             id: id.into(),
+            snapshot: context::Snapshot::new(self, row, &input)?,
             identity: input,
             created,
             receipt: None,

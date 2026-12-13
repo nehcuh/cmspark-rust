@@ -6,6 +6,7 @@ use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 pub(crate) mod download;
 mod prefs;
+pub(crate) mod speaker;
 pub(crate) use prefs::Prefs;
 use std::{
     fs::File,
@@ -87,6 +88,7 @@ pub(crate) struct Catalog {
     pub(crate) transfer: Option<download::Transfer>,
     prefs: Prefs,
     registry: Registry,
+    speaker: Option<PathBuf>,
     pub(crate) checking: Option<Arc<AtomicBool>>,
 }
 impl Drop for Catalog {
@@ -116,6 +118,7 @@ impl Catalog {
         self.registry.entries.get(self.active()?).cloned()
     }
     pub(crate) fn restore(&mut self, db: &Store) -> Result<bool> {
+        self.restore_speaker(db)?;
         self.prefs = db
             .get(prefs::KEY)?
             .map(|raw| serde_json::from_str(&raw).map_err(|_| "无法读取听写偏好。"))
@@ -156,6 +159,9 @@ impl Catalog {
     }
     fn register(&mut self, db: &Store, verified: Verified, activate: bool) -> Result<()> {
         let path = verified.0;
+        if speaker::valid_path(&path) {
+            return self.change_speaker(db, Some(path));
+        }
         let key = id(&path).ok_or(BAD)?;
         if !path.is_absolute() {
             return Err(BAD.into());
@@ -171,6 +177,9 @@ impl Catalog {
         self.save(db, next)
     }
     pub(crate) fn select(&mut self, db: &Store, key: &str, remove: bool) -> Result<()> {
+        if key == speaker::ID && remove && self.speaker.is_some() {
+            return self.change_speaker(db, None);
+        }
         if !self.registry.entries.contains_key(key) {
             return Err(BAD.into());
         }

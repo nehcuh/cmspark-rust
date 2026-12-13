@@ -17,7 +17,7 @@ pub(super) fn shape(o: &Value, keys: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn sha(value: &Value) -> Result<&str> {
+pub(super) fn sha(value: &Value) -> Result<&str> {
     value
         .as_str()
         .filter(|s| {
@@ -36,9 +36,15 @@ pub(crate) fn review_id(args: &Value) -> Result<&str> {
 }
 pub(crate) fn identity(m: &Value) -> Result<Value> {
     let mut required = vec!["request_id", "repository", "base", "head"];
-    if m.get("materials").is_some() {
-        required.push("materials");
-    }
+    let optional = [
+        "materials",
+        "business_context",
+        "diff",
+        "identity_citations",
+        "comparison_observation_id",
+    ];
+    required.extend(optional.into_iter().filter(|k| m.get(k).is_some()));
+    super::context::parameters(m)?;
     shape(m, &required)?;
     super::material::bindings(m)?;
     let key = text(&m["request_id"], 128, false)?.trim();
@@ -72,12 +78,14 @@ pub(crate) fn identity(m: &Value) -> Result<Value> {
     }
     let repository = format!("{}{path}", url.origin().ascii_serialization());
     let mut id = json!({"request_id":key,"repository":repository,"base":base,"head":head});
-    if let Some(bindings) = m.get("materials") {
-        id["materials"] = bindings.clone();
+    for k in optional {
+        if let Some(v) = m.get(k) {
+            id[k] = v.clone();
+        }
     }
     Ok(id)
 }
-fn path(s: &Value) -> Result<&str> {
+pub(super) fn path(s: &Value) -> Result<&str> {
     let s = text(s, 8192, false)?;
     if s.contains(['\\', '"', ':']) || s.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
         return Err(INVALID.into());
@@ -108,15 +116,14 @@ pub(super) fn report(m: &Value, id: &str, input: &Value) -> Result<()> {
     )?;
     if m.to_string().len() > 64 * 1024
         || m["review_id"] != id
-        || m["diff_hash"] != Value::Null
         || ["repository", "base", "head"]
             .iter()
             .any(|k| m[*k] != input[*k])
         || !matches!(m["status"].as_str(), Some("partial" | "completed"))
-        || m["mappings"] != json!([])
     {
         return Err(INVALID.into());
     }
+    super::context::mapping_shape(m)?;
     text(&m["summary"], 16384, true)?;
     let mut seen = HashSet::new();
     for file in items(&m["reviewed_files"])? {

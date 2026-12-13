@@ -58,6 +58,12 @@ fn only(m: &Value, names: &[&str]) -> bool {
 fn sanitized(m: &Value) -> Result<(Value, Option<Vec<Scope>>)> {
     let patch = &m["patch"];
     if patch.get("chat_scopes").is_none() {
+        if let Some(apps) = patch.get("allowed_apps") {
+            if apps != &json!([]) {
+                return Err(INVALID.into());
+            }
+            return Ok((m.clone(), Some(Vec::new())));
+        }
         return Ok((m.clone(), None));
     }
     let scopes = Scope::parse(&patch["chat_scopes"])?;
@@ -218,7 +224,7 @@ impl Workspace {
             && self.host.browser.panel_surface(peer)
             && host_activity::picker_available()
     }
-    fn window_busy(&self) -> bool {
+    pub(in crate::host) fn window_busy(&self) -> bool {
         self.host.activity.importing
             || self.host.activity.preview.is_some()
             || self.host.activity.windows.job.is_some()
@@ -601,6 +607,14 @@ mod tests {
     }
     #[test]
     fn caller_cannot_supply_an_unscoped_app_or_lower_a_permission_requirement() {
+        assert!(sanitized(&json!({"patch":{"allowed_apps":["com.fake"]}})).is_err());
+        assert!(
+            sanitized(&json!({"patch":{"allowed_apps":[]}}))
+                .unwrap()
+                .1
+                .unwrap()
+                .is_empty()
+        );
         let mut m = json!({"type":"activity.configure","patch":{"chat_scopes":[],"allowed_apps":["com.fake"]}});
         assert!(sanitized(&m).is_err());
         m["patch"]["allowed_apps"] = json!([]);

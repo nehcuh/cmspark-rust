@@ -835,6 +835,7 @@ impl Workspace {
         #[cfg(feature = "native-runtime")]
         if self.page != p {
             self.studio.cancel_approvals();
+            self.host.pair_settings = false;
         }
         if self.page == Page::Resources {
             self.client.close_reader();

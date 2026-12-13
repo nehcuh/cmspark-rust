@@ -16,12 +16,20 @@ const APP: &str = "cmspark-native";
 const PLIST: &str = "README.txt";
 #[cfg(target_os = "macos")]
 const PLIST: &str = "CMspark Native.app/Contents/Info.plist";
+#[cfg(target_os = "macos")]
+const MAC_FILES: [&str; 5] = [
+    APP,
+    PLIST,
+    "CMspark Native.app/Contents/_CodeSignature/CodeResources",
+    "CMspark Native.app/Contents/Resources/CMspark.icns",
+    "CMspark Native.app/Contents/Resources/whisper-licenses.txt",
+];
 const CDN: &str = "release-assets.githubusercontent.com";
 const RESOURCE: &str = "/github-production-release-asset/987/abc?sig=temp";
 
 fn valid() -> Vec<u8> {
     #[cfg(target_os = "macos")]
-    return zip(&[APP, PLIST]);
+    return zip(&MAC_FILES);
     #[cfg(not(target_os = "macos"))]
     return zip(&[APP, PLIST, "audio-licenses.txt"]);
 }
@@ -536,13 +544,70 @@ fn reject_foreign_platform_missing_notice_duplicate_entry_or_extra_field() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_bundle_requires_signature_resources_unambiguous_names_and_sole_executable() {
+    let dir = tempfile::tempdir().unwrap();
+    let check = |bytes: Vec<u8>| {
+        let file = dir.path().join("structure.zip");
+        fs::write(&file, &bytes).unwrap();
+        archive::verify_layout(&mut File::open(file).unwrap(), bytes.len() as u64).is_ok()
+    };
+    assert!(check(valid()));
+    for missing in MAC_FILES {
+        assert!(!check(zip(&MAC_FILES
+            .into_iter()
+            .filter(|n| *n != missing)
+            .collect::<Vec<_>>())));
+    }
+    for extra in [
+        PLIST,
+        "CMspark Native.app/Contents/MacOS/child",
+        "CMspark Native.app/Contents/info.plist",
+        "__MACOSX/payload",
+    ] {
+        let mut entries = MAC_FILES.to_vec();
+        entries.push(extra);
+        assert!(!check(zip(&entries)));
+    }
+    let mut bad = valid();
+    bad[14] ^= 1; // central and local CRC no longer agree
+    assert!(!check(bad));
+    let mut bad = valid();
+    let n = bad.windows(4).position(|x| x == b"PK\x01\x02").unwrap();
+    bad[n + 40..n + 42].copy_from_slice(&0o100644u16.to_le_bytes());
+    assert!(!check(bad));
+}
+
 #[test]
 #[ignore = "Explicitly supply the locally built release ZIP"]
 fn verify_locally_packaged_release_layout() {
-    let mut file = File::open(std::env::var_os("CMSPARK_TEST_NATIVE_ARCHIVE").unwrap()).unwrap();
+    use crate::updates::{API_RELEASES, RELEASES};
+    let path = PathBuf::from(std::env::var_os("CMSPARK_TEST_NATIVE_ARCHIVE").unwrap());
+    let name = path.file_name().unwrap().to_str().unwrap();
+    assert!(path.symlink_metadata().unwrap().is_file());
+    let mut file = File::open(&path).unwrap();
     let size = file.metadata().unwrap().len();
-    archive::verify_layout(&mut file, size).unwrap();
+    let version = installed().unwrap();
+    let platform = platform().unwrap();
+    let checksum = fs::read_to_string(path.with_file_name(format!("{name}.sha256"))).unwrap();
+    let sha = checksum.strip_suffix(&format!("  {name}\n")).unwrap();
+    // Exercise the same metadata, platform, version, digest and ZIP gates
+    // as a desktop upgrading from an earlier version. No network or launch.
+    let release = serde_json::json!({
+        "id":32,"url":format!("{API_RELEASES}/32"),
+        "html_url":format!("{RELEASES}/tag/v{version}"),"tag_name":format!("v{version}"),
+        "draft":false,"prerelease":false,"published_at":"2025-01-01T00:00:00Z",
+        "assets":[{"name":name,"id":123,"state":"uploaded","size":size,
+            "url":format!("{API_RELEASES}/assets/123"),
+            "browser_download_url":format!("{RELEASES}/download/v{version}/{name}"),
+            "digest":format!("sha256:{sha}")}]
+    });
+    let remote = Release::parse(&serde_json::to_vec(&release).unwrap(), Some(platform)).unwrap();
+    let package = remote.package_for(Version(0, 0, 0), platform).unwrap();
+    assert_eq!(checksum, format!("{}\n", remote.checksum().unwrap()));
+    verify_file(&mut file, &package, &Job::default()).unwrap();
+    archive::verify_layout(&mut file, package.size).unwrap();
 }
 
 #[cfg(not(target_os = "macos"))]

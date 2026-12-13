@@ -64,6 +64,12 @@ fn host_controls_are_off_and_not_exposed_to_the_linked_client(cx: &mut TestAppCo
         let state = app.read(cx);
         assert!(state.host.server.is_none() && !state.host.tools);
         assert!(state.local.as_ref().unwrap().directory().is_err());
+        assert!(!state.host.pair_advanced);
+        w.click("pair-settings", cx);
+        w.render_frame(cx);
+        assert!(w.find("host-pair").visible());
+        w.click("host-advanced", cx);
+        w.render_frame(cx);
         assert!(w.find("host-start").bounds().size.width > px(0.));
     })
     .unwrap();
@@ -107,10 +113,12 @@ fn failed_restore_can_be_disabled_and_disconnect_clears_success(cx: &mut TestApp
             s.host.peers.insert(10);
             s.host.peers.insert(11);
             s.host.status = "connected".into();
+            s.notice = "Chrome 扩展已连接。".into();
             s.host_disconnected(10);
             assert_eq!(s.host.status, "connected");
             s.host_disconnected(11);
             assert!(s.host.status.contains("断开"));
+            assert!(s.notice.is_empty());
             s.close_host(false).unwrap();
         })
     })
@@ -173,9 +181,13 @@ fn paired_workspace(cx: &mut TestAppContext) {
                 s.model.update(cx, |i, cx| i.set_value("fixture", w, cx));
                 s.settings(true, w, cx);
                 assert_eq!(s.chosen, "fixture");
-                let id = std::env::var("CMSPARK_HOST_EXTENSION").unwrap();
-                s.host.extension.update(cx, |i, cx| i.set_value(id, w, cx));
-                s.enable_host(0, cx).unwrap();
+                if let Ok(id) = std::env::var("CMSPARK_HOST_EXTENSION") {
+                    s.host.extension.update(cx, |i, cx| i.set_value(id, w, cx));
+                    s.enable_host(0, cx).unwrap();
+                } else {
+                    s.pair_extension(cx).unwrap();
+                    assert!(s.host.server.as_ref().unwrap().extension_id().is_none());
+                }
                 publish(json!({"key":s.host.server.as_ref().unwrap().pairing_key()}));
                 ui
             })
@@ -235,7 +247,12 @@ fn paired_workspace(cx: &mut TestAppContext) {
                 }
                 publish(json!({"action":line,"pending":pending,"path":path}));
             }
-            Ok(line) if matches!(line.as_str(), "mcp-fixture-yes" | "mcp-fixture-no") => {
+            Ok(line)
+                if matches!(
+                    line.as_str(),
+                    "mcp-fixture-yes" | "mcp-fixture-no" | "report-fixture-yes"
+                ) =>
+            {
                 use gpui_kit::test::TestWindowExt;
                 let clicked = cx
                     .update_window(win, |_, w, cx| {
@@ -243,10 +260,18 @@ fn paired_workspace(cx: &mut TestAppContext) {
                             let Some((_, summary, ready, run)) = s.plugin_review() else {
                                 return false;
                             };
-                            assert!(
-                                !run && summary.starts_with("新增 MCP  fixture-demo ")
-                                    && summary.contains("https://fixture.invalid/mcp")
-                            );
+                            assert!(!run);
+                            if line == "report-fixture-yes" {
+                                assert!(s.report_review().is_some());
+                                assert!(summary.starts_with("原对话 report-fixture · 只读导入"));
+                                assert!(summary.contains("https://fixture.invalid/example/demo"));
+                                assert!(
+                                    summary.contains("Synthetic report approved only in this test")
+                                );
+                            } else {
+                                assert!(summary.starts_with("新增 MCP  fixture-demo "));
+                                assert!(summary.contains("https://fixture.invalid/mcp"));
+                            }
                             w.activate_window();
                             s.page(Page::Resources, w, cx);
                             s.studio.tools.show = true;
@@ -255,7 +280,7 @@ fn paired_workspace(cx: &mut TestAppContext) {
                         if ready {
                             w.render_frame(cx);
                             w.click(
-                                if line == "mcp-fixture-yes" {
+                                if line == "mcp-fixture-yes" || line == "report-fixture-yes" {
                                     "plugin-approve"
                                 } else {
                                     "plugin-reject"
@@ -466,6 +491,10 @@ fn paired_workspace(cx: &mut TestAppContext) {
                                 status["allowed"] = json!(s.can_approve_meeting_edits());
                                 s.approve_meeting_edits(cx);
                             }
+                            "approve-embedding" => {
+                                s.approve_embedding(cx);
+                                status["allowed"] = json!(s.host.meetings.grouping_enabled());
+                            }
                             "approve-meeting-grouping" => {
                                 s.page(Page::Meetings, w, cx);
                                 s.approve_meeting_grouping(cx);
@@ -496,6 +525,15 @@ fn paired_workspace(cx: &mut TestAppContext) {
                                     s.approve_meeting(cx)
                                 }
                                 status["granted"] = json!(s.host.meetings.granted());
+                            }
+                            "register-speaker" => {
+                                s.page(Page::Meetings, w, cx);
+                                s.register_speaker_for_test(
+                                    std::env::var_os("CMSPARK_TEST_SPEAKER_ONNX")
+                                        .unwrap()
+                                        .into(),
+                                    cx,
+                                );
                             }
                             "meeting-status" => {
                                 status["sharing"] = json!(s.host.meetings.sharing());
@@ -644,4 +682,33 @@ fn calibrated_scope_is_local_to_one_panel_and_cannot_enable_without_a_binding(
             assert!(!result.to_string().contains("单窗测试"));
         })
     }).unwrap();
+}
+
+mod migrated;
+
+#[gpui_kit::test]
+fn chat_pair_button_copies_without_manual_id_and_keeps_permissions_off(cx: &mut TestAppContext) {
+    let (win, app) = crate::tests::fixture(cx, true);
+    let dir = crate::store::private_test_dir();
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, _| {
+            s.local = Some(Store::open(dir.path()).unwrap());
+            assert!(s.host.server.is_none());
+        });
+        w.render_frame(cx);
+        assert!(w.find("quick-pair").visible());
+        w.click("quick-pair", cx);
+        let code = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+        let s = app.read(cx);
+        assert!(s.host.server.as_ref().unwrap().pairing_key() == code);
+        assert!(s.notice.starts_with("配对码已复制"));
+        assert!(s.host.extension.read(cx).value().is_empty());
+        assert!(!s.host.tools && !s.host.resume && !s.host_remote());
+        assert!(!dir.path().join("extension-pairing-v1").exists());
+        app.update(cx, |s, _| {
+            assert!(s.set_host_resume(true).is_err());
+            s.close_host(false).unwrap();
+        });
+    })
+    .unwrap();
 }

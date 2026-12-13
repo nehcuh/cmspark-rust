@@ -62,7 +62,10 @@ impl Live {
     }
 
     pub(crate) fn new(model: PathBuf) -> (Self, Preview) {
-        let preview = Preview::default();
+        let preview = Preview(Arc::new(Shared {
+            model: Some(model.clone()),
+            ..Shared::default()
+        }));
         (
             Self {
                 model,
@@ -78,6 +81,7 @@ pub(crate) struct Preview(Arc<Shared>);
 
 #[derive(Default)]
 struct Shared {
+    model: Option<PathBuf>,
     origin: OnceLock<Instant>,
     last_packet: AtomicU64,
     last_voice: AtomicU64,
@@ -102,6 +106,10 @@ pub(crate) struct Display {
 }
 
 impl Preview {
+    pub(crate) fn uses_model(&self, path: &std::path::Path) -> bool {
+        self.0.model.as_deref() == Some(path)
+    }
+
     fn update(&self, change: impl FnOnce(&mut View)) {
         if let Ok(mut v) = self.0.view.lock() {
             change(&mut v);
@@ -166,10 +174,45 @@ struct Frame {
     pcm: Vec<f32>,
 }
 
+// Digital silence may continue while a CPU recognizer is busy. Store its
+// exact clock and length, not thousands of zero floats. One marker still
+// occupies one bounded queue slot; no nonzero sample is gated or retimed.
+enum Queued {
+    Audio(Frame),
+    Silence { at: usize, count: usize },
+}
+impl Queued {
+    fn encode(frame: Frame) -> Self {
+        if frame.pcm.iter().all(|v| v.to_bits() == 0) {
+            Self::Silence {
+                at: frame.at,
+                count: frame.pcm.len(),
+            }
+        } else {
+            Self::Audio(frame)
+        }
+    }
+    fn samples(&self) -> usize {
+        match self {
+            Self::Audio(f) => f.pcm.len(),
+            Self::Silence { .. } => 0,
+        }
+    }
+    fn decode(self) -> Frame {
+        match self {
+            Self::Audio(f) => f,
+            Self::Silence { at, count } => Frame {
+                at,
+                pcm: vec![0.; count],
+            },
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Sink {
     preview: Preview,
-    tx: SyncSender<Frame>,
+    tx: SyncSender<Queued>,
     #[cfg(target_os = "macos")]
     epoch: Arc<OnceLock<f64>>,
     cancelled: Arc<AtomicBool>,
@@ -236,6 +279,8 @@ impl Sink {
             shared.last_voice.store(elapsed, Ordering::Relaxed);
         }
         // Bound both the number of tiny callbacks and the total audio payload.
+        let frame = Queued::encode(frame);
+        let n = frame.samples();
         let previous = shared.pending.fetch_add(n, Ordering::Relaxed);
         if previous + n > MAX_QUEUED || self.tx.try_send(frame).is_err() {
             shared.pending.fetch_sub(n, Ordering::Relaxed);
@@ -295,7 +340,7 @@ impl Drop for Session {
     }
 }
 
-fn run(live: Live, rx: Receiver<Frame>, dual: bool, stop: &AtomicBool) -> Result<(), String> {
+fn run(live: Live, rx: Receiver<Queued>, dual: bool, stop: &AtomicBool) -> Result<(), String> {
     let mut model = None;
     let mut mixer = Mixer::new(dual);
     let view = &live.preview;
@@ -309,7 +354,8 @@ fn run(live: Live, rx: Receiver<Frame>, dual: bool, stop: &AtomicBool) -> Result
     while !stop.load(Ordering::Acquire) {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(frame) => {
-                view.0.pending.fetch_sub(frame.pcm.len(), Ordering::Relaxed);
+                view.0.pending.fetch_sub(frame.samples(), Ordering::Relaxed);
+                let frame = frame.decode();
                 if mixer.push(frame, &mut translate)? {
                     view.0.skipped.store(true, Ordering::Relaxed);
                 }

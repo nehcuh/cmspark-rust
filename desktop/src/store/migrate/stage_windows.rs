@@ -118,12 +118,22 @@ impl Output {
         suffix: &str,
         write: impl FnOnce(&mut File) -> Result<()>,
     ) -> Result<Staged> {
+        self.stage_named(stop, Uuid::new_v4(), suffix, write)
+    }
+
+    pub(super) fn stage_named(
+        self: &Arc<Self>,
+        stop: &AtomicBool,
+        ticket: Uuid,
+        suffix: &str,
+        write: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<Staged> {
         check(stop)?;
         self.check()?;
         if !matches!(suffix, "" | ".webm" | ".wav" | ".txt" | ".md") {
             return Err(WRITE.into());
         }
-        let path = self.path.join(format!(".{}.part{suffix}", Uuid::new_v4()));
+        let path = self.path.join(format!(".{ticket}.part{suffix}"));
         let file = create_private(&path)?;
         let mut staged = Staged {
             file,
@@ -147,6 +157,33 @@ impl Output {
         staged.verify()?;
         check(stop)?;
         Ok(staged)
+    }
+
+    pub(super) fn id(&self) -> Result<Identity> {
+        Ok(self.root.id())
+    }
+
+    pub(super) fn reclaim(&self, name: &str, _: &str, valid: impl FnOnce(&File) -> bool) {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Deny writers and renames while validating the private disk handle.
+        let path = self.path.join(name);
+        let Ok(file) = File::options()
+            .access_mode(GENERIC_READ | DELETE)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)
+        else {
+            return;
+        };
+        if directory::stamp(&file).is_ok_and(|meta| meta.id.0 == self.root.id().0)
+            && file.metadata().is_ok_and(|meta| meta.is_file())
+            && directory::path(&file).is_ok_and(|current| current == path)
+            && permissions::private(&file).is_ok()
+            && valid(&file)
+            && self.check().is_ok()
+        {
+            discard_private(&file);
+        }
     }
 
     pub(in crate::store) fn text(

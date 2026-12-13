@@ -7,6 +7,116 @@ use crate::{
 use std::time::Instant;
 
 impl Workspace {
+    pub(super) fn start_recording(&mut self, source: Source, cx: &mut Context<Self>) {
+        if self.page != Page::Meetings
+            || self.studio.runtime.busy(Service::Meeting)
+            || self.studio.quitting
+            || self.host.meetings.busy()
+        {
+            return;
+        }
+        self.studio.caption_prompt = None;
+        self.studio.caption_languages = false;
+        let live = self
+            .studio
+            .speech_model()
+            .cloned()
+            .filter(|_| self.studio.live_captions)
+            .map(crate::meeting::Live::new);
+        let (request, preview) = live.unzip();
+        self.studio.captions = preview;
+        self.run_task(Request::Record(source, request), cx);
+        if self.studio.runtime.recording().is_none() {
+            self.studio.captions = None;
+        }
+    }
+
+    pub(super) fn caption_panel(&self, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let rt = &self.studio.runtime;
+        let busy = rt.busy(Service::Meeting);
+        #[cfg(not(target_os = "macos"))]
+        let busy = busy || self.studio.mic_prompt.is_some() || self.review_busy();
+        v_flex().gap_2()
+            .when(self.studio.speech_model().is_some(), |v| {
+                v.child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("auto-transcribe")
+                                .small()
+                                .ghost()
+                                .icon(icon(if self.studio.auto_transcribe {
+                                    "square-check"
+                                } else {
+                                    "square"
+                                }))
+                                .label("录制或导入后自动转写")
+                                .disabled(busy)
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.studio.auto_transcribe = !s.studio.auto_transcribe;
+                                    cx.notify()
+                                })),
+                        )
+                        .flex_wrap()
+                        .child(
+                            Button::new("live-captions")
+                                .small()
+                                .ghost()
+                                .icon(icon(if self.studio.live_captions {
+                                    "square-check"
+                                } else {
+                                    "square"
+                                }))
+                                .label("录制时显示字幕")
+                                .tooltip("每隔几秒在本机识别。停止后会从录制文件重新转写，保存完整记录。")
+                                .disabled(busy)
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.studio.live_captions = !s.studio.live_captions;
+                                    cx.notify()
+                                })),
+                        )
+                        .child(muted("仅本次运行", cx)),
+                )
+            })
+            .when(self.studio.live_captions && !busy, |v| {
+                #[cfg(target_os = "macos")]
+                let detail = "字幕仅在录制时预览。结束后会重新转写保存。麦克风不足一秒的短时断流会补入静音。";
+                #[cfg(not(target_os = "macos"))]
+                let detail = "字幕仅在录制时预览，正常结束后使用本机模型重新转写。录音设备断开时会停止录音。";
+                v.child(muted(detail, cx))
+            })
+            .when_some(
+                self.studio.captions.as_ref().filter(|_| {
+                    rt.recording().is_some_and(|r| r.ready.is_some() && !r.stopping())
+                }),
+                |v, captions| {
+                    let display = captions.display();
+                    v.child(
+                        v_flex()
+                            .bg(t.muted)
+                            .rounded(px(12.))
+                            .p_3()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(icon("audio-lines").size(px(15.)).text_color(t.primary))
+                                    .child(div().font_weight(FontWeight::SEMIBOLD).child("本机字幕"))
+                                    .child(muted(display.status, cx).flex_1()),
+                            )
+                            .when(display.incomplete, |v| {
+                                v.child(muted("曾出现音频间断或字幕延迟，请在录制后核对原始文件和完整转写。", cx))
+                            })
+                            .children(display.lines.into_iter().map(|line| {
+                                v_flex().gap_1().child(div().text_size(px(14.)).child(line))
+                            }))
+                            .child(self.caption_controls(captions,cx)),
+                    )
+                },
+            )
+    }
+
     fn live_recording(&self) -> Option<u64> {
         if self.studio.quitting || self.page != Page::Meetings {
             return None;
@@ -19,7 +129,7 @@ impl Workspace {
     }
 
     pub(crate) fn update_captions(&self) {
-        let Some(captions) = &self.studio.mac.captions else {
+        let Some(captions) = &self.studio.captions else {
             return;
         };
         let receiver = self
@@ -36,10 +146,10 @@ impl Workspace {
         let Some(id) = self.live_recording() else {
             return;
         };
-        let Some(source) = self.studio.mac.captions.clone() else {
+        let Some(source) = self.studio.captions.clone() else {
             return;
         };
-        if self.studio.mac.caption_prompt.is_some() || source.assistance().active {
+        if self.studio.caption_prompt.is_some() || source.assistance().active {
             return;
         }
         let Some(title) = purpose.title() else { return };
@@ -60,8 +170,8 @@ impl Workspace {
             model.endpoint.base()
         );
         let ticket = uuid::Uuid::new_v4();
-        self.studio.mac.caption_prompt = Some(ticket);
-        self.studio.mac.caption_languages = false;
+        self.studio.caption_prompt = Some(ticket);
+        self.studio.caption_languages = false;
         let start = Instant::now();
         let answer = w.prompt(
             PromptLevel::Warning,
@@ -77,20 +187,15 @@ impl Workspace {
         cx.spawn_in(w, async move |this, cx| {
             let confirmed = answer.await == Ok(1);
             let _ = this.update(cx, |s, cx| {
-                if s.studio.mac.caption_prompt != Some(ticket) {
+                if s.studio.caption_prompt != Some(ticket) {
                     return;
                 }
-                s.studio.mac.caption_prompt = None;
+                s.studio.caption_prompt = None;
                 if !confirmed {
                     s.notice = "已取消，没有发送字幕。".into();
                 } else if start.elapsed().as_secs() >= 90
                     || s.live_recording() != Some(id)
-                    || !s
-                        .studio
-                        .mac
-                        .captions
-                        .as_ref()
-                        .is_some_and(|c| c.same(&source))
+                    || !s.studio.captions.as_ref().is_some_and(|c| c.same(&source))
                     || !s.unchanged_text_target(&model, translate)
                     || !source.enable(purpose, model)
                 {
@@ -106,7 +211,7 @@ impl Workspace {
 
     pub(super) fn caption_controls(&self, captions: &Preview, cx: &Context<Self>) -> Div {
         let output = captions.assistance();
-        let pending = self.studio.mac.caption_prompt.is_some();
+        let pending = self.studio.caption_prompt.is_some();
         let local = !self.chosen.is_empty()
             && self
                 .active_endpoint()
@@ -137,7 +242,7 @@ impl Workspace {
                                 .small()
                                 .label("停止并清除助手")
                                 .on_click(cx.listener(|s, _, _, cx| {
-                                    if let Some(c) = &s.studio.mac.captions {
+                                    if let Some(c) = &s.studio.captions {
                                         c.disable();
                                     }
                                     cx.notify();
@@ -162,7 +267,7 @@ impl Workspace {
                         .label("实时翻译")
                         .disabled(pending)
                         .on_click(cx.listener(|s, _, _, cx| {
-                            s.studio.mac.caption_languages = !s.studio.mac.caption_languages;
+                            s.studio.caption_languages = !s.studio.caption_languages;
                             cx.notify();
                         })),
                 )
@@ -176,7 +281,7 @@ impl Workspace {
                         })),
                 ),
         )
-        .when(self.studio.mac.caption_languages, |v| {
+        .when(self.studio.caption_languages, |v| {
             v.child(
                 h_flex()
                     .gap_1()

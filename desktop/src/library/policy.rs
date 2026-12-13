@@ -217,4 +217,4 @@ pub(super) fn document(name: &str) -> bool {
 }
 
 mod sensitive;
-pub(crate) use sensitive::sensitive;
+pub(crate) use sensitive::{product_codes, sensitive};

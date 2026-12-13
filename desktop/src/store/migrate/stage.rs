@@ -53,6 +53,7 @@ impl Stamp {
         if meta.st_mode & libc::S_IFMT != libc::S_IFREG
             || meta.st_nlink != 1
             || meta.st_mode & 0o077 != 0
+            || meta.st_uid != unsafe { libc::geteuid() }
         {
             return Err(CHANGED.into());
         }
@@ -163,9 +164,19 @@ impl Output {
         suffix: &str,
         write: impl FnOnce(&mut File) -> Result<()>,
     ) -> Result<Staged> {
+        self.stage_named(stop, Uuid::new_v4(), suffix, write)
+    }
+
+    pub(super) fn stage_named(
+        self: &Arc<Self>,
+        stop: &AtomicBool,
+        ticket: Uuid,
+        suffix: &str,
+        write: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<Staged> {
         check(stop)?;
         self.check()?;
-        let name = CString::new(format!(".{}.part{suffix}", Uuid::new_v4())).map_err(|_| WRITE)?;
+        let name = CString::new(format!(".{ticket}.part{suffix}")).map_err(|_| WRITE)?;
         let flags =
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW;
         // SAFETY: path is one fresh local UUID component. O_EXCL forbids
@@ -188,12 +199,60 @@ impl Output {
             stamp: Stamp::read(&file, None)?,
             keep: false,
         };
-        write(&mut file)?;
+        let result = write(&mut file);
+        staged.stamp = Stamp::read(&file, None)?;
+        result?;
         check(stop)?;
         file.sync_all().map_err(|_| WRITE)?;
         staged.stamp = Stamp::read(&file, None)?;
         check(stop)?;
         Ok(staged)
+    }
+
+    pub(super) fn id(&self) -> Result<Identity> {
+        self.dir
+            .metadata()
+            .map(|m| identity(&m))
+            .map_err(|_| CHANGED.into())
+    }
+
+    pub(super) fn reclaim(&self, name: &str, quarantine: &str, valid: impl FnOnce(&File) -> bool) {
+        let Ok(file) = crate::library::directory::selected(&self.path.join(name), true) else {
+            return;
+        };
+        let Ok(before) = Stamp::read(&file, None) else {
+            return;
+        };
+        let (Ok(name), Ok(pending)) = (CString::new(name), CString::new(quarantine)) else {
+            return;
+        };
+        if !valid(&file)
+            || self.check().is_err()
+            || Stamp::read(&self.dir, Some(&name)) != Ok(before)
+        {
+            return;
+        }
+        // Move the candidate aside without clobbering a concurrent replacement.
+        // The quarantine name is also covered by the durable ticket.
+        let moved = name != pending;
+        if moved && !exclusive(&self.dir, &name, &pending) {
+            return;
+        }
+        if !Stamp::read(&file, None).is_ok_and(|after| {
+            after.same_content(&before)
+                && self.check().is_ok()
+                && Stamp::read(&self.dir, Some(&pending)) == Ok(after)
+        }) {
+            if moved {
+                exclusive(&self.dir, &pending, &name);
+            }
+            return;
+        }
+        // SAFETY: this is the rechecked, single-component private quarantine
+        // under the pinned directory, never an external or user-chosen name.
+        unsafe {
+            libc::unlinkat(self.dir.as_raw_fd(), pending.as_ptr(), 0);
+        }
     }
 
     pub(in crate::store) fn text(
@@ -238,32 +297,12 @@ impl Staged {
         let dest = CString::new(name).map_err(|_| WRITE)?;
         let dir = &self.output.dir;
         self.verify()?;
-        let fd = dir.as_raw_fd();
-        // SAFETY: both components are local, NUL-terminated, and relative to
-        // the same live descriptor. Both variants atomically refuse collisions.
-        if unsafe {
-            #[cfg(target_os = "linux")]
-            {
-                libc::renameat2(
-                    fd,
-                    self.name.as_ptr(),
-                    fd,
-                    dest.as_ptr(),
-                    libc::RENAME_NOREPLACE,
-                )
-            }
-            #[cfg(target_os = "macos")]
-            libc::renameatx_np(fd, self.name.as_ptr(), fd, dest.as_ptr(), libc::RENAME_EXCL)
-        } != 0
-        {
+        if !exclusive(dir, &self.name, &dest) {
             return Err(WRITE.into());
         }
         self.name = dest;
         let after = Stamp::read(dir, Some(&self.name))?;
-        if after.id != self.stamp.id
-            || after.length != self.stamp.length
-            || after.modified != self.stamp.modified
-        {
+        if !after.same_content(&self.stamp) {
             return Err(CHANGED.into());
         }
         self.stamp = after;
@@ -275,10 +314,37 @@ impl Staged {
     }
 }
 
+impl Stamp {
+    fn same_content(&self, other: &Self) -> bool {
+        self.id == other.id && self.length == other.length && self.modified == other.modified
+    }
+}
+
+fn exclusive(dir: &File, source: &CStr, dest: &CStr) -> bool {
+    let fd = dir.as_raw_fd();
+    // SAFETY: both components are local, NUL-terminated, and relative to
+    // the same live descriptor. Both variants atomically refuse collisions.
+    let rc = unsafe {
+        #[cfg(target_os = "linux")]
+        {
+            libc::renameat2(
+                fd,
+                source.as_ptr(),
+                fd,
+                dest.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        }
+        #[cfg(target_os = "macos")]
+        libc::renameatx_np(fd, source.as_ptr(), fd, dest.as_ptr(), libc::RENAME_EXCL)
+    };
+    rc == 0
+}
+
 impl Drop for Staged {
     fn drop(&mut self) {
         let dir = &self.output.dir;
-        if !self.keep && Stamp::read(dir, Some(&self.name)).is_ok_and(|m| m.id == self.stamp.id) {
+        if !self.keep && self.verify().is_ok() {
             // SAFETY: only clean the same inode under our pinned descriptor.
             unsafe {
                 libc::unlinkat(dir.as_raw_fd(), self.name.as_ptr(), 0);

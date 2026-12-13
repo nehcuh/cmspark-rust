@@ -1,4 +1,4 @@
-//! Installer for the three manifest-pinned GGML artifacts. Never accepts
+//! Installer for manifest-pinned GGML and ONNX artifacts. Never accepts
 //! an endpoint, bearer, destination or expected digest from the network peer.
 use super::*;
 use crate::{
@@ -30,6 +30,33 @@ pub(crate) struct Artifact {
     fixture: Option<transport::fixture::Peer>,
 }
 pub(crate) fn manifest(id: &str) -> Option<Artifact> {
+    if id == speaker::ID {
+        let manifest: Value = serde_json::from_str(speaker::MANIFEST).ok()?;
+        let files = manifest["models"][id]["files"].as_array()?;
+        let [file] = files.as_slice() else {
+            return None;
+        };
+        let url = format!(
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/{id}.onnx"
+        );
+        if manifest["schemaVersion"] != 1
+            || file["name"] != speaker::NAME
+            || file["sha256"] != speaker::SHA256
+            || file["size"] != speaker::SIZE
+            || file["url"] != url
+        {
+            return None;
+        }
+        return Some(Artifact {
+            id: speaker::ID,
+            name: speaker::NAME.into(),
+            url,
+            digest: speaker::SHA256.into(),
+            size: speaker::SIZE,
+            #[cfg(test)]
+            fixture: None,
+        });
+    }
     let id = MODEL_IDS.into_iter().find(|v| *v == id)?;
     let manifest: Value = serde_json::from_str(super::super::recognizer::MANIFEST).ok()?;
     let file = &manifest["models"][id]["files"][0];
@@ -55,22 +82,26 @@ pub(crate) fn manifest(id: &str) -> Option<Artifact> {
         fixture: None,
     })
 }
-fn destination(url: &str) -> Result<(String, String)> {
+fn destination(url: &str, speaker: bool) -> Result<(String, String)> {
     if url.len() > 12288 || url.contains(['\\', '#']) || !url.is_ascii() {
         return Err(UNEXPECTED.into());
     }
     let uri: Uri = url.parse().map_err(|_| UNEXPECTED)?;
     let host = uri.authority().ok_or(UNEXPECTED)?.as_str();
     if uri.scheme_str() != Some("https")
-        || !matches!(
-            host,
-            "huggingface.co"
-                | "cas-bridge.xethub.hf.co"
-                | "cdn-lfs.hf.co"
-                | "cdn-lfs-us-1.hf.co"
-                | "cdn-lfs-eu-1.hf.co"
-                | "cdn-lfs.huggingface.co"
-        )
+        || if speaker {
+            !matches!(host, "github.com" | "release-assets.githubusercontent.com")
+        } else {
+            !matches!(
+                host,
+                "huggingface.co"
+                    | "cas-bridge.xethub.hf.co"
+                    | "cdn-lfs.hf.co"
+                    | "cdn-lfs-us-1.hf.co"
+                    | "cdn-lfs-eu-1.hf.co"
+                    | "cdn-lfs.huggingface.co"
+            )
+        }
     {
         return Err(UNEXPECTED.into());
     }
@@ -106,7 +137,11 @@ impl Artifact {
         match path.symlink_metadata() {
             Ok(_) => {
                 return Ok(Downloaded {
-                    weight: verify(&path, stop)?,
+                    weight: if self.id == speaker::ID {
+                        speaker::verify(&path, stop)?
+                    } else {
+                        verify(&path, stop)?
+                    },
                     staged: None,
                 });
             }
@@ -146,7 +181,14 @@ impl Artifact {
             let mut url = self.url.clone();
             for _ in 0..=4 {
                 active()?;
-                let (host, path) = destination(&url)?;
+                let (host, path) = destination(&url, self.id == speaker::ID)?;
+                if self.id == speaker::ID
+                    && ((host == "github.com" && url != self.url)
+                        || (host == "release-assets.githubusercontent.com"
+                            && !path.starts_with("/github-production-release-asset/")))
+                {
+                    return Err(UNEXPECTED.into());
+                }
                 let tls = TlsTarget::new(host.clone(), 443);
                 #[cfg(test)]
                 let tls = {
@@ -291,10 +333,10 @@ mod tests {
     fn redirect_policy_never_accepts_unknown_hosts_or_plain_http() {
         for id in MODEL_IDS {
             let a = manifest(id).unwrap();
-            assert!(destination(&a.url).is_ok())
+            assert!(destination(&a.url, false).is_ok())
         }
         assert!(manifest("private").is_none());
-        assert!(destination("https://cas-bridge.xethub.hf.co/weights?foo=bar").is_ok());
+        assert!(destination("https://cas-bridge.xethub.hf.co/weights?foo=bar", false).is_ok());
         for value in [
             "http://huggingface.co/a",
             "https://huggingface.co@evil.invalid/path",
@@ -305,9 +347,76 @@ mod tests {
             "https://huggingface.co/file#forged",
             "//huggingface.co/file",
         ] {
-            assert!(destination(value).is_err())
+            assert!(destination(value, false).is_err())
         }
     }
+    #[test]
+    fn onnx_can_use_only_its_pinned_manifest_and_separate_github_transport() {
+        let model = manifest(speaker::ID).unwrap();
+        assert_eq!(model.size, speaker::SIZE);
+        assert_eq!(model.digest, speaker::SHA256);
+        assert!(destination(&model.url, true).is_ok());
+        assert!(destination(&model.url, false).is_err());
+        let release =
+            "https://release-assets.githubusercontent.com/github-production-release-asset/abc";
+        assert!(destination(release, true).is_ok());
+        assert!(destination(release, false).is_err());
+        for url in [
+            "https://github.com@evil.invalid/onnx",
+            "https://github.com.invalid/mirror",
+            "https://huggingface.co/fixture",
+            "https://github.com:443/fixture",
+            "https://release-assets.githubusercontent.com.invalid/fixture",
+            "http://github.com/data",
+        ] {
+            assert!(destination(url, true).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the explicitly supplied official 3D-Speaker model"]
+    fn loopback_install_authenticates_real_onnx_and_never_overwrites_an_existing_file() {
+        let path = std::env::var_os("CMSPARK_TEST_SPEAKER_ONNX").unwrap();
+        let body = std::fs::read(path).unwrap();
+        assert_eq!(body.len(), speaker::SIZE);
+        let tmp = crate::store::private_test_dir();
+        let db = Store::open(tmp.path()).unwrap();
+        let stop = AtomicBool::default();
+        let (endpoint, server) = fixture::tls_sequence("github.com", 1, move |_, mut stream| {
+            let mut buf = Vec::new();
+            while !buf.ends_with(b"\r\n\r\n") {
+                let mut part = [0; 512];
+                let size = stream.read(&mut part).unwrap();
+                assert!(size > 0 && buf.len() < 4096);
+                buf.extend_from_slice(&part[..size]);
+            }
+            let request = String::from_utf8(buf).unwrap().to_lowercase();
+            assert!(request.starts_with(
+                "get /k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/"
+            ));
+            assert!(request.contains("host: github.com"));
+            assert!(!request.contains("authorization:") && !request.contains("cookie:"));
+            reply(&mut stream, &body);
+        });
+        let mut model = manifest(speaker::ID).unwrap();
+        model.fixture = Some(endpoint);
+        let bytes = AtomicU64::default();
+        let downloaded = model.fetch(&db, &stop, &bytes).unwrap();
+        server.join().unwrap();
+        assert_eq!(bytes.load(Ordering::Relaxed), speaker::SIZE as u64);
+        let mut state = Catalog::default();
+        downloaded.save(&db, &mut state).unwrap();
+        let path = state.speaker_path().unwrap();
+        assert!(state.selected().is_none() && state.entries().next().is_none());
+        state.select(&db, speaker::ID, true).unwrap();
+        let copy = model.fetch(&db, &stop, &AtomicU64::default()).unwrap();
+        drop(copy);
+        assert!(speaker::read(&path, &stop).is_ok());
+        std::fs::write(&path, b"changed").unwrap();
+        assert!(model.fetch(&db, &stop, &AtomicU64::default()).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"changed");
+    }
+
     #[test]
     fn synthetic_tls_install_verifies_before_publication_and_preserves_existing_files() {
         let tmp = crate::store::private_test_dir();

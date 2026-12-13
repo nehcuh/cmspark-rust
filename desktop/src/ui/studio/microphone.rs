@@ -17,12 +17,22 @@ impl Workspace {
         if !self.can_use_local_audio() {
             return;
         }
+        let settings = (
+            self.studio.live_captions,
+            self.studio.auto_transcribe,
+            self.studio.speech_model().cloned(),
+        );
+        let local = match &settings {
+            (true, _, Some(_)) => "本次将在本机显示实时字幕，停止后转写并保存。",
+            (_, true, Some(_)) => "停止后将在本机转写并保存。",
+            _ => "本次仅录音。",
+        };
         let ticket = uuid::Uuid::new_v4();
         self.studio.mic_prompt = Some(ticket);
         let at = std::time::Instant::now();
         let answer=w.prompt(PromptLevel::Warning,
             "开始本次麦克风录音？",
-            Some("请先取得所有参会者同意。将使用系统默认录音设备，最长 3 小时。录音以 WAV 保存在本机，切换页面仍会录制，可随时从顶部停止。不会采集屏幕或自动发送录音。"),
+            Some(&format!("请先取得所有参会者同意。将使用系统默认录音设备，最长 3 小时。录音以 WAV 保存在本机，切换页面仍会录制，可随时从顶部停止。{local}不会采集屏幕或自动发送录音。")),
             &[PromptButton::cancel("取消"),PromptButton::new("开始录音")],cx);
         cx.notify();
         cx.spawn_in(w, async move |this, cx| {
@@ -35,8 +45,14 @@ impl Workspace {
                 if approved
                     && at.elapsed() < std::time::Duration::from_secs(90)
                     && s.can_use_local_audio()
+                    && settings
+                        == (
+                            s.studio.live_captions,
+                            s.studio.auto_transcribe,
+                            s.studio.speech_model().cloned(),
+                        )
                 {
-                    s.run_task(Request::Record(crate::meeting::Source::Microphone), cx);
+                    s.start_recording(Source::Microphone, cx);
                 } else if approved {
                     s.notice = "会议状态已变化或授权过期，请重新确认录音。".into();
                 }
@@ -80,16 +96,34 @@ mod tests {
                 })
             })
             .unwrap();
-        for mode in ["cancel", "leave", "approve"] {
+        for mode in ["cancel", "leave", "model-change", "approve"] {
             cx.update_window(win, |_, w, cx| {
                 assert!(app.read(cx).studio.meetings.is_empty());
                 assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+                if mode == "model-change" {
+                    app.update(cx, |s, _| {
+                        s.studio.choose_speech_model("synthetic-selection".into())
+                    });
+                    w.render_frame(cx);
+                    assert!(w.find("live-captions").visible());
+                    w.click("live-captions", cx);
+                    assert!(app.read(cx).studio.live_captions);
+                    assert!(!app.read(cx).studio.auto_transcribe);
+                }
                 w.render_frame(cx);
                 w.click("record-mic", cx);
             })
             .unwrap();
             cx.run_until_parked();
             assert!(cx.pending_prompt().unwrap().1.contains("默认录音设备"));
+            if mode == "model-change" {
+                assert!(cx.pending_prompt().unwrap().1.contains("实时字幕"));
+                cx.update(|cx| {
+                    app.update(cx, |s, _| {
+                        s.studio.choose_speech_model("another-selection".into())
+                    })
+                });
+            }
             if mode == "leave" {
                 cx.update_window(win, |_, w, cx| {
                     app.update(cx, |s, cx| {
@@ -105,6 +139,15 @@ mod tests {
                 "开始录音"
             });
             cx.run_until_parked();
+            if mode == "model-change" {
+                cx.update_window(win, |_, w, cx| {
+                    assert!(app.read(cx).studio.captions.is_none());
+                    w.render_frame(cx);
+                    w.click("live-captions", cx);
+                    assert!(!app.read(cx).studio.live_captions);
+                })
+                .unwrap();
+            }
             assert_eq!(
                 cx.update(|cx| app.read(cx).studio.runtime.mic_retry),
                 mode != "approve"

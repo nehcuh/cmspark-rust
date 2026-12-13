@@ -14,6 +14,8 @@ import { join, resolve } from "node:path"
 import { createInterface } from "node:readline"
 import { setTimeout as sleep } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
+import { answerMini, exerciseMiniWindows, miniPaths } from "./host-mini-window.mjs"
+import { reviewThread, reviewPath, reviewModel, exerciseReview } from "./host-browser-review.mjs"
 
 const extension = realpathSync(process.env.CMSPARK_TEST_EXTENSION ||
   fileURLToPath(new URL("../../../chrome-extension/build/chrome-mv3-prod", import.meta.url)))
@@ -77,14 +79,14 @@ let flow = "deny"
 const issued = []
 // Keep an explicit decision for every legacy BrowserBridge operation. Newly
 // added names must be reviewed before the integration fixture accepts them.
-const allowed = ["list_tabs","create_tab","close_tab","get_page_text","get_visible_page_structure","get_interactive_snapshot",
+const allowed = ["list_tabs","screenshot","analyze_image","create_tab","close_tab","get_page_text","get_visible_page_structure","get_interactive_snapshot",
   "get_element_info","click","type","scroll","scroll_to","press_key","wait_for","hover","dblclick","select_option","navigate","fill_form","drag_and_drop"]
 const desktopTools = ["code_review_create","code_review_read","code_review_assess","code_review_render",
   "draft_create","draft_update","draft_read","draft_render","search_threads","thread_recall","use_skill","search_knowledge","browser_sources",
   "fleet_suggest_propose","spawn_worker","propose_expert_team","spawn_expert_team","list_workers","wait_workers","get_worker_status","worker_cancel","worker_release","collect_handback","board_read","cooperation_plan","cooperation_review","cooperation_status","ask_user","list_tab_locks","board_complete"]
 const excluded = [
   // These can include hidden content, other sites, files or unrelated downloads.
-  "screenshot","analyze_image","analyze_image_fetch","get_page_html","upload_file",
+  "analyze_image_fetch","get_page_html","upload_file",
   "browser_download","download","downloads_find","downloads.find",
   // No arbitrary scripts or credential APIs.
   "evaluate","get_cookies","set_cookie","delete_cookie","list_all_cookies",
@@ -103,16 +105,42 @@ function decide(request) {
     round++
     return []
   }
+  if(flow.startsWith("picture-") && round===2){
+    assert.equal("tools" in request,false)
+    if(flow==="picture-denied"){
+      assert.equal(request.messages.at(-1).role,"tool")
+      assert.deepEqual(JSON.parse(request.messages.at(-1).content),{success:false,error_code:"user_denied"})
+      assert(!JSON.stringify(request.messages).includes("base64,"))
+    }else{
+      const content=request.messages.at(-1).content
+      assert.equal(content[1].type,"image_url")
+      assert(content[1].image_url.url===picture,"only the exact reviewed bytes may reach the fixture")
+      assert.equal(request.messages.at(-2).role,"tool")
+      assert.equal(JSON.parse(request.messages.at(-2).content).data.reviewed,true)
+      assert(!JSON.stringify(request.messages.slice(0,-1)).includes("base64,"))
+    }
+    round++
+    return []
+  }
   assert.deepEqual(request.tools.map(t => t.function.name).sort(), [...allowed,...desktopTools].sort())
   assert(!JSON.stringify(request.messages).includes("HIDDEN_"))
   const results = request.messages.filter(m => m.role === "tool").map(m => JSON.parse(m.content))
   assert(results.every(x => x.success))
   const data = results.at(-1)?.data
+  if (flow === reviewThread) return reviewModel(round++, data, issued)
   const tool = (name, extra = {}) => {
     assert(request.tools.some(t => t.function.name === name))
     const args = name === "list_tabs" || name === "create_tab" ? extra : { tabId, ...extra }
     issued.push(name)
     return { id: "call-" + issued.length, type: "function", function: { name, arguments: JSON.stringify(args) } }
+  }
+  if(flow.startsWith("picture-")){
+    if(round++ === 0) return [tool("list_tabs")]
+    assert.equal(data.find(t=>t.id===tabId)?.active,true)
+    const image=flow==="picture-area"
+    const call=tool(image?"analyze_image":"screenshot",image?{selector:"img.chart",prompt:"图表数据"}:{prompt:"可见标题"})
+    if(flow!=="picture-blocked") issued.push(call.function.name)
+    return [call]
   }
   const locate = label => {
     assert.equal(data.complete, true)
@@ -294,7 +322,7 @@ function pipe(child) {
   })
 }
 async function attach(path) {
-  assert(["sidepanel.html", "tabs/cockpit.html", "tabs/workspace.html"].includes(path))
+  assert(["sidepanel.html", "tabs/cockpit.html", "tabs/workspace.html", ...miniPaths].includes(path) || (!!path && path === reviewPath()))
   const page = await wait(path, async () => (await send("Target.getTargets")).targetInfos.find(t => t.url === base + path))
   const { sessionId } = await send("Target.attachToTarget", { targetId: page.targetId, flatten: true })
   const call = (method, params) => send(method, params, sessionId)
@@ -305,17 +333,31 @@ async function attach(path) {
   }
   return { read, call, id: page.targetId }
 }
-let cockpit
-async function confirm(name, action = "allow") {
+let cockpit, picture
+async function confirm(name, action = "allow", stage) {
   await wait("model tool " + name, () => issued.length)
   assert.equal(issued.shift(), name)
   if (!cockpit || !(await send("Target.getTargets")).targetInfos.some(t => t.targetId === cockpit.id)) {
     cockpit = await attach("tabs/cockpit.html")
   }
   const { read, call } = cockpit
+  if(stage===2) await wait("second review",()=>read('document.querySelector("section pre")?.innerText.includes("第 2 步")'))
   const code = await wait("review " + name, () => read('(()=>{const s=document.querySelector("input[maxlength=\\"6\\"]")?.closest("section");return s?.innerText.includes("确认抬升 · ' + name + '") && s.innerText.match(/不可粘贴）：([A-F0-9]{6})/)?.[1]})()'))
   const preview = await read('document.querySelector("input[maxlength=\\"6\\"]").closest("section").querySelector("pre").innerText')
-  if (name !== "list_tabs") assert(preview.includes(flow==="guest"?other:origin) && preview.includes("#" + tabId))
+  if (name === "code_review_create") assert(preview.includes("https://fixture.invalid/example/demo") && preview.includes("不会读取仓库"))
+  else if (name !== "list_tabs") assert(preview.includes(flow==="guest"?other:origin) && preview.includes("#" + tabId))
+  if(stage===1) assert(preview.includes("第 1 步") && preview.includes("不会把图片交给模型"))
+  if(stage===2){
+    assert(preview.includes("第 2 步") && preview.includes("http://127.0.0.1:"))
+    picture=await wait("private reviewed PNG",()=>read('(()=>{const image=document.querySelector(\'img[alt="标注截图"]\');return image?.complete&&image.naturalWidth?image.src:null})()'))
+    assert(picture.startsWith("data:image/png;base64,"))
+    const bytes=Buffer.from(picture.split(",")[1],"base64")
+    assert(bytes.length<=200*1024)
+    if(flow==="picture-area"){
+      assert.equal(bytes.readUInt32BE(16),140)
+      assert.equal(bytes.readUInt32BE(20),80)
+    }else assert(bytes.readUInt32BE(16)>140)
+  }
   if (action==="reload" || action==="switch") {
     // Deliberately leave the old prompt open while our test tab changes.
     await panel.read(action==="reload" ? "chrome.tabs.reload("+tabId+")" :
@@ -353,8 +395,13 @@ async function confirm(name, action = "allow") {
 let panel
 try {
   const servePage = (req, res) => {
+    if(req.url==="/chart.svg"){
+      res.writeHead(200,{"Content-Type":"image/svg+xml"})
+      return res.end('<svg xmlns="http://www.w3.org/2000/svg" width="140" height="80"><rect width="120" height="40" fill="teal"/></svg>')
+    }
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" })
     if (req.url === "/") return res.end(fixture)
+    if(req.url==="/picture") return res.end('<!doctype html><title>Review</title><h1>Fixture pictures</h1><img style="position:absolute;left:12px;top:105px" class="chart" src="/chart.svg">')
     if (req.url === "/session") {
       sessionViews.push(req.headers.host)
       // A synthetic display flag only. Neither the extension nor the test
@@ -373,7 +420,9 @@ try {
       assert.equal(req.url, "/v1/chat/completions")
       let body = ""
       for await (const chunk of req) body += chunk
-      const tool_calls = decide(JSON.parse(body))
+      const request = JSON.parse(body)
+      if (request.stream === true) return answerMini(request,res)
+      const tool_calls = decide(request)
       const message = tool_calls.length ? { role: "assistant", content: null, tool_calls } : { role: "assistant", content: "Fixture complete" }
       res.writeHead(200, { "Content-Type": "application/json" })
       res.end(JSON.stringify({ choices: [{ index: 0, finish_reason: tool_calls.length ? "tool_calls" : "stop", message }] }))
@@ -383,12 +432,18 @@ try {
     }
   })
   const block = await listen((_, res) => res.writeHead(403).end())
+  // Background probes can abandon a rejected tunnel before our 403 flushes.
+  // Only the deny-all proxy may absorb a peer reset. Fixture and model
+  // sockets must continue to fail the test on transport errors.
+  hosts.at(-1).on("connection", socket => socket.on("error", e => {
+    if (e.code !== "ECONNRESET") failure=e
+  }))
   for (const event of ["connect", "upgrade"]) {
     hosts.at(-1).on(event, (_, socket) => socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"))
   }
   const records = []
   rust = spawn(bin, ["--exact", "host::tests::paired_workspace", "--ignored", "--nocapture"], {
-    env: { ...env, CMSPARK_HOST_EXTENSION: extensionId, CMSPARK_HOST_FIXTURE: "isolated",
+    env: { ...env, CMSPARK_HOST_FIXTURE: "isolated",
       CMSPARK_HOST_MODEL: "http://127.0.0.1:" + model + "/v1" },
     cwd: profile, stdio: ["pipe", "pipe", "inherit"],
   })
@@ -427,7 +482,21 @@ try {
     const answer = await panel.read("chrome.runtime.sendMessage(" + JSON.stringify(m) + ")")
     assert.equal(answer?.ok, true)
   }
-  await message({ type: "ws.setSecret", secret: key })
+  // No extension ID is sent to Rust. Exercise the same password field, paste
+  // handler and service-worker probe as a user, with a throwaway clipboard event.
+  const pairingField = "input[data-testid=pairing-code-banner]"
+  await wait("visible pairing input", () => panel.read(`document.querySelector("${pairingField}")?.getBoundingClientRect().width > 0`))
+  assert.equal(await panel.read(`(()=>{
+    const input=document.querySelector("${pairingField}")
+    if (input.type!=="password") return false
+    const clipboardData=new DataTransfer()
+    clipboardData.setData("text/plain",${JSON.stringify(" "+key+" ")})
+    input.focus()
+    const accepted=!input.dispatchEvent(new ClipboardEvent("paste",{clipboardData,bubbles:true,cancelable:true}))
+    return accepted && !input.value
+  })()`),true)
+  await wait("automatic pairing via sidepanel paste", () => panel.read(`!document.querySelector("${pairingField}")`))
+  console.log("PASS first pairing via sidepanel paste, no ID, no second click")
   await sleep(1200)
   rust.stdin.write("toggle\n")
   const enabled = await wait("enable tools", () => records.find(v => v.action === "toggle"))
@@ -443,6 +512,10 @@ try {
     await received("thread.created")
     await message({ type: "chat.send", threadId: flow, message: "Synthetic " + flow, chat_context: { include_page: false } })
   }
+  flow = reviewThread
+  await exerciseReview({panel,send,attach,start,received,confirm,wait,records,rust})
+  await send("Target.activateTarget", { targetId: page.targetId })
+  flow = "deny"
   await start()
   await confirm("list_tabs")
   await confirm("get_interactive_snapshot")
@@ -535,6 +608,31 @@ try {
   assert.equal(round, 8)
   assert.equal(issued.length, 0)
   console.log("PASS real Rust tool loop, MV3 cockpit and synthetic page input, click, scroll and key events")
+
+  await panel.read('(()=>{window.pictureLeaks=0;chrome.runtime.onMessage.addListener(m=>{if(JSON.stringify(m).includes("iVBORw0KGgo"))window.pictureLeaks++})})()')
+  flow="picture-blocked"
+  await sleep(850)
+  await start()
+  await confirm("list_tabs")
+  await confirm("screenshot","allow",1)
+  await received("chat.error")
+  assert.equal(round,2)
+  await panel.read("chrome.tabs.update("+tabId+",{url:"+JSON.stringify(origin+"/picture")+"})")
+  await wait("isolated chart",async()=>await panel.read("chrome.tabs.get("+tabId+").then(t=>t.status==='complete'&&t.url.endsWith('/picture'))"))
+  for(const kind of ["picture-denied","picture-area","picture-full"]){
+    flow=kind
+    const name=kind==="picture-area"?"analyze_image":"screenshot"
+    await sleep(850)
+    await start()
+    await confirm("list_tabs")
+    await confirm(name,"allow",1)
+    await confirm(name,kind==="picture-denied"?"deny":"allow",2)
+    await received("chat.done")
+    assert.equal(round,3)
+    assert.equal(await panel.read("window.pictureLeaks"),0)
+    assert.equal(issued.length,0)
+  }
+  console.log("PASS sensitive controls blocked, private previews, denial and only reviewed viewport/chart pixels to local final answer")
 
   const readyPage = async (base,count) => wait("session view "+count, async () => {
     const page = await panel.read("chrome.tabs.get("+tabId+").then(t=>[t.url,t.status])")
@@ -713,6 +811,7 @@ try {
   assert.equal((await moduleCall({...select,active_mcp_server_ids:[]})).type,"mcp.selection_updated")
   assert.equal((await moduleCall({...select,active_mcp_server_ids:[]})).type,"error")
   console.log("PASS manual selection receipt, no HTTP exposure or stale cross-window override")
+  await exerciseMiniWindows({send,attach,base,wait})
 } catch (e) {
   console.error("FAIL", e.message, "model rounds", round, "page events", pageEvents)
   if (panel) console.error("Frame types", await panel.read("events.slice(-12).map(x=>x[2]||x[0])").catch(() => []))

@@ -7,6 +7,7 @@ use std::{
 
 pub(crate) mod acoustic;
 pub(crate) mod catalog;
+pub(crate) mod embedding;
 mod recognizer;
 pub(crate) mod track;
 #[cfg(windows)]

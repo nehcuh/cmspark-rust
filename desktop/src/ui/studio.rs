@@ -1,11 +1,9 @@
 use super::*;
 use crate::browser::Action;
-#[cfg(target_os = "macos")]
 use crate::meeting::Source;
 use crate::runtime::Request;
 use crate::store::jobs::{Job, Kind, Service};
 
-#[cfg(target_os = "macos")]
 mod captions;
 #[cfg(not(target_os = "macos"))]
 mod microphone;
@@ -342,7 +340,11 @@ impl Workspace {
         card.when(state.can_approve_grouping(),|card|card
                 .child(muted("可选实验功能。仅在本次转写时临时计算每段音高和频谱，分组由你另行触发。特征不会写入文件。",cx))
                 .child(h_flex().child(Button::new("approve-panel-grouping").small().label("允许本次声学分组")
-                    .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_grouping(cx))))))
+                    .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_grouping(cx)))))
+                .when(self.studio.voice.speaker_path().is_some(),|card|card
+                   .child(muted("也可选择 3D-Speaker，逐段在本机计算匿名声音特征。仅本场可用，分组结果需要复核。",cx))
+                   .child(h_flex().child(Button::new("approve-panel-embedding").small().label("本次使用 3D-Speaker")
+                     .on_click(cx.listener(|s,_,_,cx|s.approve_embedding(cx)))))))
             .when(state.grouping_enabled(),|card|card.child(muted("已允许临时声学分析。转写结束后 5 分钟内可在侧栏按声音分组一次，结束授权后清除特征。",cx)))
             .when(self.can_approve_meeting_edits(),|card|card
                 .child(muted("允许侧栏为刚结束的转写另存校订稿。原稿保留，不会发送给模型。",cx))
@@ -476,17 +478,7 @@ impl Workspace {
                                         "选择画面并录制"
                                     })
                                     .on_click(cx.listener(move |s, _, _, cx| {
-                                        let mac = &mut s.studio.mac;
-                                        mac.caption_prompt = None;
-                                        mac.caption_languages = false;
-                                        let live = mac.model.clone().filter(|_| mac.live_captions)
-                                            .map(crate::meeting::Live::new);
-                                        let (request, preview) = live.unzip();
-                                        mac.captions = preview;
-                                        s.run_task(Request::Record(source, request), cx);
-                                        if s.studio.runtime.recording().is_none() {
-                                            s.studio.mac.captions = None;
-                                        }
+                                        s.start_recording(source, cx);
                                     })),
                             )
                         },
@@ -497,7 +489,9 @@ impl Workspace {
                             .icon(icon("folder-open"))
                             .label("导入文件")
                             .tooltip("WAV、MP3（最多 512 MiB）、MP4、M4A 或 WebM（Opus 音轨）")
-                            .disabled(busy || self.host.meetings.busy() || self.studio.migration.busy())
+                            .disabled(
+                                busy || self.host.meetings.busy() || self.studio.migration.busy(),
+                            )
                             .on_click(cx.listener(|s, _, _, cx| s.pick_file(false, cx))),
                     )
                     .when(!narrow && !busy, |d| {
@@ -517,82 +511,15 @@ impl Workspace {
                             .small()
                             .ghost()
                             .label("选择权重")
-                            .disabled(busy || self.host.meetings.busy() || self.studio.migration.busy())
+                            .disabled(
+                                busy || self.host.meetings.busy() || self.studio.migration.busy(),
+                            )
                             .on_click(cx.listener(|s, _, _, cx| s.pick_file(true, cx))),
                     ),
             )
-            .when(self.studio.mac.model.is_some(), |v| {
-                v.child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("auto-transcribe")
-                                .small()
-                                .ghost()
-                                .icon(icon(if self.studio.mac.auto_transcribe {
-                                    "square-check"
-                                } else {
-                                    "square"
-                                }))
-                                .label("录制或导入后自动转写")
-                                .disabled(busy)
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.studio.mac.auto_transcribe = !s.studio.mac.auto_transcribe;
-                                    cx.notify()
-                                })),
-                        )
-                        .flex_wrap()
-                        .child(
-                            Button::new("live-captions")
-                                .small()
-                                .ghost()
-                                .icon(icon(if self.studio.mac.live_captions {
-                                    "square-check"
-                                } else {
-                                    "square"
-                                }))
-                                .label("录制时显示字幕")
-                                .tooltip("每隔几秒在本机识别。停止后会从录制文件重新转写，保存完整记录。")
-                                .disabled(busy)
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.studio.mac.live_captions = !s.studio.mac.live_captions;
-                                    cx.notify()
-                                })),
-                        )
-                        .child(muted("仅本次运行", cx)),
-                )
-            })
-            .when(self.studio.mac.live_captions && !busy, |v| {
-                v.child(muted("字幕仅在录制时预览。结束后会重新转写保存。麦克风不足一秒的短时断流会补入静音。", cx))
-            })
-            .when_some(
-                self.studio.mac.captions.as_ref().filter(|_| {
-                    rt.recording().is_some_and(|r| r.ready.is_some() && !r.stopping())
-                }),
-                |v, captions| {
-                    let display = captions.display();
-                    v.child(
-                        v_flex()
-                            .bg(t.muted)
-                            .rounded(px(12.))
-                            .p_3()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(icon("audio-lines").size(px(15.)).text_color(t.primary))
-                                    .child(div().font_weight(FontWeight::SEMIBOLD).child("本机字幕"))
-                                    .child(muted(display.status, cx).flex_1()),
-                            )
-                            .when(display.incomplete, |v| {
-                                v.child(muted("曾出现音频间断或字幕延迟，请在录制后核对原始文件和完整转写。", cx))
-                            })
-                            .children(display.lines.into_iter().map(|line| {
-                                v_flex().gap_1().child(div().text_size(px(14.)).child(line))
-                            }))
-                            .child(self.caption_controls(captions,cx)),
-                    )
-                },
+            .when(
+                self.studio.speech_model().is_some() || self.studio.captions.is_some(),
+                |v| v.child(self.caption_panel(cx)),
             )
             .when(!rt.media_status.is_empty(), |v| {
                 v.child(muted(rt.media_status.clone(), cx).text_color(t.secondary_foreground))
@@ -649,6 +576,8 @@ impl Workspace {
                     ),
             )
             .child(muted(model, cx).min_w_0().truncate())
+            .when(self.studio.speech_model().is_some() || self.studio.captions.is_some(),
+                 |v| v.child(self.caption_panel(cx)))
             .when(self.review_busy(), |v|v.child(self.listen_card(cx)))
             .when(busy, |v| v.child(self.progress(Service::Meeting, cx)))
             .when(!rt.media_status.is_empty(), |v| {
@@ -682,9 +611,8 @@ impl Workspace {
                     .label(stop)
                     .disabled(j.stopping())
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        #[cfg(target_os = "macos")]
                         if service == Service::Meeting
-                            && let Some(captions) = &s.studio.mac.captions
+                            && let Some(captions) = &s.studio.captions
                         {
                             captions.disable();
                         }

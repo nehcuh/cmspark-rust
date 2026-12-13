@@ -32,6 +32,25 @@ pub(super) fn clean(text: String, counts: &mut Counts) -> String {
     }
 }
 
+#[test]
+fn import_hides_whole_product_credentials_and_counts_the_affected_fields() {
+    let mut stats = Counts::default();
+    let hex = "de".repeat(32);
+    for code in [
+        format!("cmspark-rust-v1.{hex}"),
+        format!("cmspark-rust-v1.{hex}.31249"),
+        format!("cmg_{hex}"),
+    ] {
+        assert_eq!(
+            clean(format!("记录：{code}。"), &mut stats),
+            "〔原文含敏感信息，已隐藏〕"
+        );
+    }
+    assert_eq!(stats.masked, 3);
+    assert_eq!(clean(hex.clone(), &mut stats), hex);
+    assert_eq!(stats.masked, 3);
+}
+
 fn title(raw: String, counts: &mut Counts) -> String {
     let text = clean(raw, counts);
     let title: String = text
@@ -121,6 +140,8 @@ struct Header {
     archived_at: Option<String>,
     trashed_at: Option<String>,
     agent_role: Option<String>,
+    execution_policy: Option<String>,
+    tool_whitelist: Option<Vec<String>>,
 }
 #[derive(Deserialize)]
 struct Messages {
@@ -135,6 +156,8 @@ struct Message {
     created_at: String,
     truncated: Option<bool>,
     incomplete_tools: Option<bool>,
+    attachments: Option<Vec<serde::de::IgnoredAny>>,
+    files: Option<Vec<serde::de::IgnoredAny>>,
 }
 
 fn turns(messages: Messages, thread: &str, counts: &mut Counts) -> Result<(Vec<Turn>, usize)> {
@@ -148,7 +171,7 @@ fn turns(messages: Messages, thread: &str, counts: &mut Counts) -> Result<(Vec<T
         if !valid_id(&message.id, 128) || !ids.insert(message.id) || message.thread_id != thread {
             return Err(INVALID.into());
         }
-        date(&message.created_at)?;
+        let at = date(&message.created_at)?;
         if matches!(message.role.as_str(), "tool" | "system") {
             counts.skipped += 1;
             continue;
@@ -156,15 +179,22 @@ fn turns(messages: Messages, thread: &str, counts: &mut Counts) -> Result<(Vec<T
         if !matches!(message.role.as_str(), "user" | "assistant") {
             return Err(INVALID.into());
         }
-        if message.content.trim().is_empty() {
+        let missing = message.attachments.is_some_and(|v| !v.is_empty())
+            || message.files.is_some_and(|v| !v.is_empty());
+        if message.content.trim().is_empty() && !missing {
             counts.skipped += 1;
             continue;
         }
         let masked = counts.masked;
-        let text = clean(message.content, counts);
+        let text = if message.content.trim().is_empty() {
+            "〔旧版附件未迁移〕".to_owned()
+        } else {
+            clean(message.content, counts)
+        };
         visible += 1;
         if message.role == "user" {
             turns.push(Turn {
+                stamp: dialog::Stamp::new(at, missing),
                 user: text,
                 answer: String::new(),
                 state: if counts.masked > masked {
@@ -178,12 +208,15 @@ fn turns(messages: Messages, thread: &str, counts: &mut Counts) -> Result<(Vec<T
             // around tool calls stay in their original order in one answer.
             if turns.is_empty() {
                 turns.push(Turn {
+                    stamp: dialog::Stamp::new(at, missing),
                     user: "〔原版缺少对应提问〕".into(),
                     answer: String::new(),
                     state: "旧版记录不完整",
                 });
             }
             let turn = turns.last_mut().ok_or(INVALID)?;
+            turn.stamp.answered = at;
+            turn.stamp.missing |= missing;
             if !turn.answer.is_empty() {
                 turn.answer.push_str("\n\n");
             }
@@ -201,7 +234,7 @@ fn turns(messages: Messages, thread: &str, counts: &mut Counts) -> Result<(Vec<T
     Ok((turns, visible))
 }
 
-pub(super) fn dialogs(scan: &mut Scan<'_>, dir: &Folder<'_>) -> Result<()> {
+pub(super) fn dialogs(scan: &mut Scan<'_>, dir: &Folder<'_>, db: &Connection) -> Result<()> {
     // Finder can leave this metadata file in an otherwise empty backup.
     // Do not follow/open it. An unindexed chat still fails closed.
     if !dir.has("index.json") && dir.names().all(|name| name == ".DS_Store") {
@@ -218,7 +251,12 @@ pub(super) fn dialogs(scan: &mut Scan<'_>, dir: &Folder<'_>) -> Result<()> {
         if !valid_id(&thread.id, 64) || !seen.insert(thread.id.clone()) {
             return Err(INVALID.into());
         }
-        date(&thread.created_at)?;
+        let access = dialog::Access::new(
+            date(&thread.created_at)?,
+            date(&thread.updated_at)?,
+            thread.execution_policy.as_deref(),
+            thread.tool_whitelist,
+        )?;
         let updated = date(
             thread
                 .last_message_at
@@ -242,13 +280,11 @@ pub(super) fn dialogs(scan: &mut Scan<'_>, dir: &Folder<'_>) -> Result<()> {
             updated,
             archived,
             turns,
+            access,
+            previous: None,
         };
         let conflicts = scan.batch.counts.conflicts;
-        if let Some(item) = scan.item(key("thread", &thread.id), data)? {
-            scan.batch.counts.threads += 1;
-            scan.batch.counts.messages += visible;
-            scan.batch.dialogs.push(item);
-        }
+        dialog::queue(scan, db, key("thread", &thread.id), data, visible)?;
         if scan.batch.counts.conflicts == conflicts {
             scan.batch.incarnations.insert(thread.id, thread.created_at);
         }

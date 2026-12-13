@@ -27,6 +27,7 @@ pub(crate) struct Review {
     active: Option<Arc<AtomicBool>>,
     playback: Option<Arc<replay::Control>>,
     knowledge_prompt: Option<uuid::Uuid>,
+    grouping_prompt: Option<uuid::Uuid>,
     status: String,
 }
 
@@ -40,6 +41,7 @@ impl Drop for Review {
 
 impl Review {
     pub(crate) fn leave_review_context(&mut self) {
+        self.grouping_prompt = None;
         if let Some(doc) = &mut self.doc
             && doc.cached_analysis()
         {
@@ -72,6 +74,7 @@ impl Review {
             active: None,
             playback: None,
             knowledge_prompt: None,
+            grouping_prompt: None,
             status: String::new(),
         }
     }
@@ -103,7 +106,7 @@ impl Review {
 
 enum Work {
     Load(u64),
-    Group(Arc<Document>, usize),
+    Group(Arc<Document>, usize, Option<PathBuf>),
     Save(Arc<Document>),
     Export(Arc<Document>, PathBuf),
     Play(Arc<Document>, usize, Arc<replay::Control>),
@@ -113,7 +116,7 @@ enum Work {
 
 enum Done {
     Opened(Arc<Document>),
-    Grouped(Arc<Document>, usize),
+    Grouped(Arc<Document>, usize, Option<PathBuf>),
     Saved(u64, Option<Arc<Document>>),
     Exported,
     Played,
@@ -124,9 +127,12 @@ enum Done {
 fn perform(db: Archive, work: Work, stop: &AtomicBool) -> Result<Done> {
     match work {
         Work::Load(id) => db.load(id, stop).map(Arc::new).map(Done::Opened),
-        Work::Group(mut doc, k) => {
-            let n = db.group(Arc::make_mut(&mut doc), k, stop)?;
-            Ok(Done::Grouped(doc, n))
+        Work::Group(mut doc, k, model) => {
+            let n = match &model {
+                Some(path) => db.group_using(Arc::make_mut(&mut doc), k, Some(path), stop)?,
+                None => db.group(Arc::make_mut(&mut doc), k, stop)?,
+            };
+            Ok(Done::Grouped(doc, n, model))
         }
         Work::Save(doc) => {
             let id = db.save(&doc, stop)?;
@@ -245,11 +251,13 @@ impl Workspace {
         let context = self.studio.meeting_context;
         let stop = Arc::new(AtomicBool::new(false));
         r.knowledge_prompt = None;
+        r.grouping_prompt = None;
         r.active = Some(stop.clone());
         r.playback = playback.clone();
         r.confirming_close = false;
         r.status = match work {
             Work::Load(_) => "正在打开会议档案…",
+            Work::Group(_, _, Some(_)) => "正在本机运行 3D-Speaker，关闭后不保留模型特征…",
             Work::Group(..) => "正在本机分析原录音，原稿保持不变…",
             Work::Save(_) => "正在保存新复核稿…",
             Work::Export(..) => "正在导出会议副本…",
@@ -331,8 +339,15 @@ impl Workspace {
                     {
                         r.status = "分组已取消，未替换现有署名。".into();
                     }
-                    Ok(Done::Grouped(doc, n)) => {
-                        let cache = if doc.reused_analysis() {
+                    Ok(Done::Grouped(_, _, Some(path)))
+                        if s.studio.voice.speaker_path().as_ref() != Some(&path) =>
+                    {
+                        r.status = "模型已变化，未替换现有署名。".into();
+                    }
+                    Ok(Done::Grouped(doc, n, model)) => {
+                        let cache = if model.is_some() {
+                            "3D-Speaker 实验分组完成，临时特征已释放。"
+                        } else if doc.reused_analysis() {
                             "已复用本次校阅的声学特征。"
                         } else {
                             ""
@@ -429,6 +444,84 @@ impl Workspace {
                     r.status = "当前版本已变化，没有添加到知识库。".into();
                 } else {
                     s.review_task(Work::AddKnowledge(ticket), w, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn ask_speaker_model(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.page != Page::Meetings || self.review_busy() || !self.can_switch_voice() {
+            return;
+        }
+        let Some(model) = self.studio.voice.speaker_path() else {
+            return;
+        };
+        let Some(r) = &mut self.studio.review else {
+            return;
+        };
+        let Some(doc) = r.doc.clone() else { return };
+        if r.pending(cx)
+            || r.grouping_prompt.is_some()
+            || r.knowledge_prompt.is_some()
+            || doc.audio.is_none()
+            || doc.job.kind != Kind::Transcribe
+        {
+            return;
+        }
+        let groups = r.groups;
+        let prompt = uuid::Uuid::new_v4();
+        r.grouping_prompt = Some(prompt);
+        let context = self.studio.meeting_context;
+        let start = std::time::Instant::now();
+        let count = if groups == 0 {
+            "自动".to_owned()
+        } else {
+            groups.to_string()
+        };
+        let detail = format!(
+            "转写 #{} · {count} 分组\n本机会读取这份转写对应的录音，使用 3D-Speaker 分析待署名片段。分组可能有误，无法确认真实身份。只更新临时建议，保留手动修改。不会上传录音或保存模型特征。",
+            doc.job.id
+        );
+        let answer = w.prompt(
+            PromptLevel::Warning,
+            "允许本次使用模型区分发言人？",
+            Some(&detail),
+            &[
+                PromptButton::cancel("取消"),
+                PromptButton::new("仅本次分组"),
+            ],
+            cx,
+        );
+        cx.notify();
+        cx.spawn_in(w, async move |this, cx| {
+            let approved = answer.await == Ok(1);
+            let _ = this.update_in(cx, |s, w, cx| {
+                let Some(r) = &mut s.studio.review else {
+                    return;
+                };
+                if r.grouping_prompt != Some(prompt) {
+                    return;
+                }
+                r.grouping_prompt = None;
+                let valid = r.doc.as_ref().is_some_and(|d| Arc::ptr_eq(d, &doc))
+                    && r.groups == groups
+                    && !r.pending(cx)
+                    && r.knowledge_prompt.is_none();
+                if !approved {
+                    r.status = "已取消，未运行模型。".into();
+                } else if valid
+                    && s.page == Page::Meetings
+                    && s.studio.meeting_context == context
+                    && start.elapsed() < std::time::Duration::from_secs(90)
+                    && s.studio.voice.speaker_path().as_ref() == Some(&model)
+                    && !s.review_busy()
+                    && s.can_switch_voice()
+                {
+                    s.review_task(Work::Group(doc, groups, Some(model)), w, cx);
+                } else if let Some(r) = &mut s.studio.review {
+                    r.status = "录音、模型或分组设置已变化，请重新确认。".into();
                 }
                 cx.notify();
             });
@@ -888,15 +981,20 @@ impl Workspace {
                         .label(if doc.has_suggestions() { "重新分组" } else { "按音色分组 · 实验" })
                         .on_click(cx.listener(|s,_,w,cx|{
                             if let Some(r)=&s.studio.review && let Some(doc)=r.doc.clone(){
-                                s.review_task(Work::Group(doc,r.groups),w,cx)
+                                s.review_task(Work::Group(doc,r.groups,None),w,cx)
                             }
                         })))
+                    .when(self.studio.voice.speaker_path().is_some(), |d| d.child(
+                        Button::new("review-speaker-model").small().label("3D-Speaker · 实验")
+                            .disabled(!self.can_switch_voice() || r.grouping_prompt.is_some() || r.pending(cx))
+                            .on_click(cx.listener(|s,_,w,cx|s.ask_speaker_model(w,cx)))
+                    ))
                     .when(doc.has_suggestions() || doc.cached_analysis(), |d| d.child(
                         Button::new("review-clear-groups").small().ghost()
                             .label(if doc.has_suggestions() { "撤销分组建议" } else { "清除临时特征" })
                             .on_click(cx.listener(|s,_,w,cx| s.discard_groups(w,cx)))
                     )))
-                    .child(muted("仅在本机按音高和频谱分组，无法判断真实身份。重新分组会保留手动修改，离开会议页会清除临时声学特征。",cx));
+                    .child(muted("音色分组使用音高和频谱。模型分组需单独确认。两者都无法判断真实身份，重新分组会保留手动修改。离开会议页会清除临时特征。",cx));
             } else {
                 area = area.child(muted("没有唯一匹配且可解码的录音，可手动署名。", cx));
             }
@@ -1094,6 +1192,122 @@ mod tests {
         click("review-clear-groups", cx);
         check(false, false, false, cx);
         assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    }
+
+    #[gpui_kit::test]
+    #[ignore = "explicit local 3D-Speaker model and synthetic meeting only"]
+    fn real_onnx_requires_fresh_confirmation_never_overwrites_manual_names_or_the_recording(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::store::speakers::{synthetic_file, waveform};
+        use crate::transcription::catalog::speaker;
+        let tmp = crate::store::private_test_dir();
+        let root = tmp.path().canonicalize().unwrap();
+        let source = std::env::var_os("CMSPARK_TEST_SPEAKER_ONNX").unwrap();
+        let model = root.join(speaker::NAME);
+        std::fs::write(&model, std::fs::read(&source).unwrap()).unwrap();
+        let db = Store::open(&root).unwrap();
+        let folder = db.meeting_dir().unwrap();
+        let audio = db.start_job(Kind::Import, None, "wav").unwrap();
+        let wav = waveform(&[145., 265., 145., 265., 145.]);
+        let media = audio.path(&folder).unwrap();
+        synthetic_file(&media, &wav);
+        db.finish_job(audio.id, "done", "合成测试").unwrap();
+        let job = db
+            .start_job(Kind::Transcribe, Some(audio.id), "txt")
+            .unwrap();
+        let raw = (0..5)
+            .map(|i| format!("[00:00:0{i}.000–00:00:0{}.000] 测试{i}\n", i + 1))
+            .collect::<String>();
+        let path = job.path(&folder).unwrap();
+        synthetic_file(&path, &raw);
+        db.finish_job(job.id, "done", "合成测试").unwrap();
+        let (window, app) = fixture(cx, false);
+        cx.update_window(window, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.local = Some(db);
+                s.page(Page::Meetings, w, cx);
+                s.register_speaker_for_test(model.clone(), cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                assert_eq!(
+                    s.studio.voice.speaker_path(),
+                    Some(model.clone()),
+                    "{}",
+                    s.notice
+                );
+                s.open_review(job.id, w, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                let r = s.studio.review.as_mut().unwrap();
+                r.speaker
+                    .update(cx, |v, cx| v.set_value("主持人".to_owned(), w, cx));
+                s.review_edit(false, w, cx);
+            });
+        })
+        .unwrap();
+        for mode in ["deny", "leave", "change", "approve"] {
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                w.click("review-speaker-model", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert!(cx.pending_prompt().unwrap().1.contains("3D-Speaker"));
+            cx.update_window(window, |_, w, cx| {
+                app.update(cx, |s, cx| {
+                    assert!(!s.review_busy());
+                    if mode == "leave" {
+                        s.page(Page::Chat, w, cx);
+                        s.page(Page::Meetings, w, cx);
+                    }
+                    if mode == "change" {
+                        s.studio.review.as_mut().unwrap().groups = 2;
+                    }
+                });
+            })
+            .unwrap();
+            cx.simulate_prompt_answer(if mode == "deny" {
+                "取消"
+            } else {
+                "仅本次分组"
+            });
+            cx.run_until_parked();
+            app.read_with(cx, |s, _| {
+                let r = s.studio.review.as_ref().unwrap();
+                let doc = r.doc.as_ref().unwrap();
+                assert!(!s.review_busy() && !doc.cached_analysis());
+                assert_eq!(doc.rows[0].speaker, "主持人");
+                assert!(doc.rows[0].verified);
+                assert_eq!(doc.has_suggestions(), mode == "approve", "{}", r.status);
+                if mode == "approve" {
+                    assert!(r.status.contains("3D-Speaker"));
+                    assert_ne!(doc.rows[1].speaker, doc.rows[2].speaker);
+                    assert_eq!(doc.rows[1].speaker, doc.rows[3].speaker);
+                    assert_eq!(doc.rows[2].speaker, doc.rows[4].speaker);
+                    assert!(doc.rows[1..].iter().all(|r| !r.verified));
+                }
+            });
+        }
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("review-clear-groups", cx);
+            let r = app.read(cx).studio.review.as_ref().unwrap();
+            assert!(r.changed && !r.doc.as_ref().unwrap().has_suggestions());
+            assert_eq!(r.doc.as_ref().unwrap().rows[0].speaker, "主持人");
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&media).unwrap(), wav);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), raw);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
     }
 
     #[gpui_kit::test]

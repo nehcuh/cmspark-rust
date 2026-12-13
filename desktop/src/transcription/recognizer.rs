@@ -81,7 +81,12 @@ pub(super) fn check(stop: &AtomicBool) -> Result<()> {
     }
 }
 
-fn verified_bytes(mut file: File, size: usize, hash: &str, stop: &AtomicBool) -> Result<Vec<u8>> {
+pub(super) fn verified_bytes(
+    mut file: File,
+    size: usize,
+    hash: &str,
+    stop: &AtomicBool,
+) -> Result<Vec<u8>> {
     // Feed exactly the authenticated bytes to GGML. Reopening a pathname after
     // validation would allow a replacement between the digest and the load.
     let mut data = Vec::new();

@@ -314,3 +314,112 @@ fn full_app_queue_and_blocked_writer_preserve_legal_punctuation_and_single_deliv
     }
     server.stop();
 }
+
+#[test]
+fn first_pairing_pins_only_after_proof_and_rechecks_concurrent_origins() {
+    use ring::hmac;
+    use tungstenite::{Message, client::IntoClientRequest};
+    let dir = isolated();
+    let (tx, _rx) = async_channel::bounded(16);
+    let server = Server::pair(dir.path(), None, tx.clone()).unwrap();
+    let port = server.port();
+    let connect = |origin: &str| {
+        let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut req = format!("ws://127.0.0.1:{port}/")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert("origin", origin.parse().unwrap());
+        tungstenite::client(req, tcp).ok().map(|p| p.0)
+    };
+    assert!(connect("https://example.invalid").is_none());
+    assert!(connect("chrome-extension://short").is_none());
+    let file = dir.path().join("extension-pairing-v1");
+    assert!(!file.exists());
+    let stage = |id: &str, secret: &str| {
+        let mut socket = connect(&format!("chrome-extension://{id}")).unwrap();
+        let challenge = fixture::read(&mut socket);
+        let nonce = challenge["nonce"].as_str().unwrap();
+        let client_nonce = "1234567890abcdef".repeat(2);
+        let body = format!("CMspark/ws/v1|extension|{port}|{id}|{nonce}|{client_nonce}");
+        let mac = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+        let frame = json!({"type":"auth.handshake","native_auth":1,"protocol_version":1,"client_nonce":client_nonce,
+            "proof":hex::encode(hmac::sign(&mac,body.as_bytes()))});
+        (socket, Message::text(frame.to_string()))
+    };
+    let (mut failed, invalid) = stage(OTHER, "not the code");
+    failed.send(invalid).unwrap();
+    assert!(failed.read().is_err());
+    assert!(!file.exists() && server.extension_id().is_none());
+    let (mut first, proof) = stage(ID, server.pairing_key());
+    let (mut second, other) = stage(OTHER, server.pairing_key());
+    assert!(!file.exists());
+    first.send(proof).unwrap();
+    assert_eq!(fixture::read(&mut first)["type"], "auth.ok");
+    assert_eq!(server.extension_id(), Some(ID));
+    second.send(other).unwrap();
+    assert!(second.read().is_err());
+    assert!(connect(&format!("chrome-extension://{OTHER}")).is_none());
+    assert!(key::resume(dir.path(), OTHER, port).is_err());
+    assert!(key::resume(dir.path(), ID, port).unwrap().as_str() == server.pairing_key());
+    drop(first);
+    drop(server);
+    let resumed = Server::pair_on(dir.path(), Some(OTHER), tx, [0, port]).unwrap();
+    assert_eq!(resumed.extension_id(), Some(ID));
+    assert_eq!(resumed.port(), port);
+    assert!(key::resume(dir.path(), ID, port).unwrap().as_str() == resumed.pairing_key());
+}
+
+#[test]
+fn expired_or_cancelled_first_pairing_leaves_no_durable_secret() {
+    let dir = isolated();
+    let (tx, _rx) = async_channel::bounded(16);
+    let mut server = Server::open(
+        dir.path(),
+        0,
+        Access::First(Duration::ZERO),
+        tx.clone(),
+        None,
+    )
+    .unwrap();
+    assert!(server.expired());
+    assert!(server.rotate().is_err());
+    drop(server);
+    assert!(key::remembered(dir.path()).unwrap().is_none());
+    let first = Server::pair(dir.path(), None, tx.clone()).unwrap();
+    let previous = first.key.clone();
+    drop(first);
+    let next = Server::pair(dir.path(), None, tx).unwrap();
+    assert!(previous.as_str() != next.pairing_key());
+    assert!(key::remembered(dir.path()).unwrap().is_none());
+}
+
+#[test]
+fn automatic_port_fallback_preserves_origin_constraints() {
+    let dir = isolated();
+    let (tx, _rx) = async_channel::bounded(2);
+    let blocked = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = blocked.local_addr().unwrap().port();
+    let s = Server::pair_on(dir.path(), Some(ID), tx, [port, 0]).unwrap();
+    assert_ne!(s.port(), port);
+    assert_eq!(s.extension_id(), Some(ID));
+    assert!(key::resume(dir.path(), ID, s.port()).is_ok());
+    assert!(key::resume(dir.path(), ID, port).is_err());
+}
+
+#[test]
+fn occupied_remembered_port_cannot_silently_change_the_pairing() {
+    let dir = isolated();
+    let (tx, _rx) = async_channel::bounded(2);
+    let blocked = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = blocked.local_addr().unwrap().port();
+    let original = key::load(dir.path(), ID, port).unwrap();
+    for ports in [[0, port], [port, 0]] {
+        assert!(Server::pair_on(dir.path(), None, tx.clone(), ports).is_err());
+        assert!(key::resume(dir.path(), ID, port).unwrap() == original);
+    }
+    drop(blocked);
+    let service = Server::pair_on(dir.path(), None, tx, [0, port]).unwrap();
+    assert_eq!(service.extension_id(), Some(ID));
+    assert!(service.pairing_key() == original.as_str());
+}

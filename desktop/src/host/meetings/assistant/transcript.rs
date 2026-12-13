@@ -314,7 +314,7 @@ pub(super) struct Edit {
     original: Option<Value>,
     kind: String,
     revision: Revision,
-    groups: Option<(usize, bool)>,
+    groups: Option<(usize, bool, &'static str)>,
 }
 fn receipt(s: &Meeting, kind: &str) -> Value {
     let mut reply = s.updated();
@@ -329,14 +329,20 @@ fn receipt(s: &Meeting, kind: &str) -> Value {
 }
 
 impl Edit {
-    pub(super) fn grouped(dir: &Path, lines: Vec<Value>, k: usize, auto: bool) -> Api<Outcome> {
+    pub(super) fn grouped(
+        dir: &Path,
+        lines: Vec<Value>,
+        k: usize,
+        auto: bool,
+        method: &'static str,
+    ) -> Api<Outcome> {
         let revision = Revision::stage(dir, &lines).map_err(|_| SAVE)?;
         Ok(Outcome::Transcript(Edit {
             lines,
             original: None,
             kind: grouping::ACTION.into(),
             revision,
-            groups: Some((k, auto)),
+            groups: Some((k, auto, method)),
         }))
     }
     pub(super) fn save(self, s: &mut Meeting, db: &Store) -> Api<Value> {
@@ -352,9 +358,9 @@ impl Edit {
         s.notes.changed();
         s.notes.translated.clear();
         let mut reply = receipt(s, &self.kind);
-        if let Some((k, auto)) = self.groups {
+        if let Some((k, auto, method)) = self.groups {
             reply["type"] = json!("meeting.diarized");
-            reply["diarize"] = json!({"method":"audio_cluster","k":k,"auto":auto,"experimental":true,"at":chrono::Utc::now().to_rfc3339()});
+            reply["diarize"] = json!({"method":method,"k":k,"auto":auto,"experimental":true,"at":chrono::Utc::now().to_rfc3339()});
             reply["meeting"]["diarize"] = reply["diarize"].clone();
             reply["cut"] = json!(true);
         }

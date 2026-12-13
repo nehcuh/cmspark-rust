@@ -234,6 +234,16 @@ async function probe(bin) {
     assert(a.c.supportsChatContext() && b.c.supportsChatContext())
     const old = a.c.desktopBrowserConnectionCurrent()
     assert(old())
+    const previousInbox = a.inbox.length
+    assert(await a.pair(key))
+    assert(old() && a.connected() && a.inbox.length === previousInbox)
+    const storageGet = chrome.storage.local.get
+    try {
+      chrome.storage.local.get = (_keys, callback) => callback(undefined)
+      assert.equal(await a.pair(key), false)
+      assert(old() && a.connected() && a.inbox.length === previousInbox)
+    } finally { chrome.storage.local.get = storageGet }
+    console.log("PASS repeated pairing code retains the authenticated socket even when storage is unavailable")
     const [peerA, peerB] = [a.inbox[0].peer, b.inbox[0].peer]
     assert(peerA !== peerB && a.inbox[0].instance !== b.inbox[0].instance)
     for (const [p, id] of [[a, "a"], [b, "b"]]) {

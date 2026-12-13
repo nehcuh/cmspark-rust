@@ -70,7 +70,12 @@ fn a_release_is_not_an_upgrade_for_every_platform() {
         decode(&metadata(vec![no_digest])).unwrap().native,
         Native::NoDigest
     );
-    let valid = metadata(vec![asset("CMspark-Native-v2.10.0-arm64.zip"), native()]);
+    let mut disk = native();
+    let zip = asset("CMspark-Native-v2.10.0-arm64.zip");
+    assert!(decode(&metadata(vec![zip.clone(), disk.clone()])).is_err());
+    disk["id"] = json!(82);
+    disk["url"] = json!(format!("{API_RELEASES}/assets/82"));
+    let valid = metadata(vec![zip, disk]);
     assert_eq!(
         decode(&valid).unwrap().checksum(),
         Some(format!(

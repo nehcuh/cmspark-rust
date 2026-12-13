@@ -57,7 +57,7 @@ fn dual_sck_timestamps_mix_once_and_discontinuities_never_join_or_retime_words()
     );
 }
 
-fn sink() -> (Sink, Receiver<Frame>) {
+fn sink() -> (Sink, Receiver<Queued>) {
     let (tx, rx) = mpsc::sync_channel(4096);
     (
         Sink {
@@ -90,13 +90,39 @@ fn bounded_ingress_fails_visibly_without_waiting_or_reusing_late_audio() {
     assert!(rx.try_recv().is_err());
     assert!(s.preview.display().incomplete);
     for n in 0..1000 {
-        s.send(packet(n * 640, 0.));
+        // Even the smallest nonzero amplitude must consume the full budget.
+        s.send(packet(n * 640, f32::MIN_POSITIVE));
     }
     assert_eq!(s.preview.0.pending.load(Ordering::Relaxed), MAX_QUEUED);
     assert_eq!(rx.try_iter().count(), MAX_QUEUED / 640);
     s.cancelled.store(true, Ordering::Release);
     s.send(packet(0, 0.5));
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn queued_digital_silence_keeps_exact_intervals_and_cannot_bypass_slot_limits() {
+    let (s, rx) = sink();
+    s.begin();
+    for i in 0..1250 {
+        s.send(packet(i * 640, 0.));
+    }
+    s.send(packet(1250 * 640, 0.125));
+    assert!(!s.preview.display().incomplete);
+    assert_eq!(s.preview.0.pending.load(Ordering::Relaxed), 640);
+    for i in 0..=1250 {
+        let f = rx.try_recv().unwrap().decode();
+        assert_eq!(f.at, i * 640);
+        assert_eq!(f.pcm, vec![if i == 1250 { 0.125 } else { 0. }; 640]);
+    }
+    let (s, _held) = sink();
+    s.begin();
+    for i in 0..4096 {
+        s.send(packet(i * 640, 0.));
+    }
+    assert!(!s.preview.display().incomplete);
+    s.send(packet(4096 * 640, 0.));
+    assert!(s.preview.display().incomplete);
 }
 
 #[test]
@@ -252,7 +278,7 @@ fn screen_receives_real_48khz_core_media_buffers_without_opening_shared_content(
         assert_eq!(reader.status(), AVAssetReaderStatus::Completed);
         frames
     };
-    let chunks: Vec<_> = rx.try_iter().collect();
+    let chunks: Vec<_> = rx.try_iter().map(Queued::decode).collect();
     assert!(!s.preview.display().incomplete);
     assert!(chunks.iter().any(|c| mixer::audible(&c.pcm)));
     let end = chunks.last().map(|c| c.at + c.pcm.len()).unwrap();

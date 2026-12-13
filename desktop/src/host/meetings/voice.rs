@@ -37,6 +37,12 @@ impl Workspace {
             result["models"][id] = json!({"status":"absent"});
         }
         self.studio.voice.prefs().status(&mut result);
+        let speaker = catalog::speaker::ID;
+        result["diarizeModel"] = if self.studio.voice.speaker_path().is_some() {
+            json!({"modelId":speaker, "status":"ready", "bytesOnDisk":catalog::speaker::SIZE})
+        } else {
+            json!({"modelId":speaker, "status":"absent"})
+        };
         result["lastDownloadError"] = Value::Null;
         if let Some((owner, id)) = self.host.meetings.failed_install
             && owner == peer
@@ -45,6 +51,9 @@ impl Workspace {
                 "{id} 未安装。请在桌面会议页核对原因和可用空间后重试。"
             ));
             result["lastDownloadModelId"] = json!(id);
+            if id == speaker {
+                result["diarizeModel"]["error"] = json!("未安装。请在桌面会议页核对文件后重试。");
+            }
         }
         let (preload, hits) = self.warm_state(peer);
         result["desktopVoice"] = json!({"active":active,"preload":preload,"preloadHits":hits,
@@ -69,6 +78,9 @@ impl Workspace {
         {
             result["desktopVoice"]["operation"] =
                 json!({"modelId":t.model.id,"status":"downloading","percent":t.percent()});
+            if t.model.id == speaker {
+                result["diarizeModel"]["status"] = json!("downloading");
+            }
         }
         if let Some(v) = permit
             .filter(|p| p.ready)
@@ -87,24 +99,49 @@ impl Workspace {
         }
         match m["type"].as_str() {
             Some("voice.model.get_state") => self.voice_state(peer),
-            Some(kind @ ("voice.model.download" | "voice.model.delete" | "voice.model.cancel"))
-                if m["source"] == "settings"
-                    && m["user_gesture"] == true
-                    && self.voice_owner(Some(peer))
-                    && m.as_object().is_some_and(|o| {
-                        o.keys().all(|k| {
-                            matches!(
-                                k.as_str(),
-                                "type" | "v" | "id" | "source" | "user_gesture" | "modelId"
-                            )
-                        })
-                    }) =>
+            Some(
+                kind @ ("voice.model.download"
+                | "voice.model.delete"
+                | "voice.model.cancel"
+                | "voice.model.diarize_download"
+                | "voice.model.diarize_cancel"
+                | "voice.model.diarize_delete"),
+            ) if m["source"] == "settings"
+                && m["user_gesture"] == true
+                && self.voice_owner(Some(peer))
+                && m.as_object().is_some_and(|o| {
+                    o.keys().all(|k| {
+                        matches!(
+                            k.as_str(),
+                            "type" | "v" | "id" | "source" | "user_gesture" | "modelId"
+                        )
+                    })
+                }) =>
             {
-                let id = m["modelId"].as_str().unwrap_or_default();
-                let result = if kind == "voice.model.cancel" {
+                let id = if kind.starts_with("voice.model.diarize_") {
+                    if m.get("modelId").is_some_and(|v| v != catalog::speaker::ID) {
+                        return issue("请重新选择说话人模型。");
+                    }
+                    catalog::speaker::ID
+                } else {
+                    let Some(id) = m["modelId"]
+                        .as_str()
+                        .filter(|id| *id != catalog::speaker::ID)
+                    else {
+                        return issue("请重新选择 Whisper 模型。");
+                    };
+                    id
+                };
+                let result = if matches!(kind, "voice.model.cancel" | "voice.model.diarize_cancel")
+                {
                     self.stop_weight(Some(peer), id, cx)
                 } else {
-                    self.propose_weight(Some(peer), id, kind == "voice.model.delete", cx)
+                    self.propose_weight(
+                        Some(peer),
+                        id,
+                        matches!(kind, "voice.model.delete" | "voice.model.diarize_delete"),
+                        cx,
+                    )
                 };
                 match result {
                     Ok(()) => self.voice_state(peer),

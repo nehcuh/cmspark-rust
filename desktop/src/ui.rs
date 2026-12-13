@@ -568,8 +568,53 @@ impl Workspace {
             .map(|row| {
                 #[cfg(feature = "native-runtime")]
                 let row = row.when(self.page == Page::Chat, |r| {
-                    r.child(self.template_badge(narrow, cx))
+                    r.when(self.local.is_some(), |r| {
+                        r.child(
+                            Button::new("quick-pair")
+                                .small()
+                                .ghost()
+                                .label(if self.host.peers.is_empty() {
+                                    "配对"
+                                } else {
+                                    "扩展已连接"
+                                })
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    if s.host.peers.is_empty() {
+                                        s.quick_pair(cx)
+                                    } else {
+                                        s.page(Page::Settings, w, cx);
+                                        s.host.pair_settings = true;
+                                    }
+                                })),
+                        )
+                    })
+                    .child(self.template_badge(narrow, cx))
                 });
+                #[cfg(feature = "native-runtime")]
+                let row = row.when(
+                    self.page == Page::Settings && self.local.is_some() && !self.linked(),
+                    |r| {
+                        r.child(
+                            Button::new("pair-settings")
+                                .small()
+                                .ghost()
+                                .icon(icon(if self.host.pair_settings {
+                                    "arrow-left"
+                                } else {
+                                    "link"
+                                }))
+                                .label(if self.host.pair_settings {
+                                    "所有设置"
+                                } else {
+                                    "浏览器扩展"
+                                })
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.host.pair_settings = !s.host.pair_settings;
+                                    cx.notify();
+                                })),
+                        )
+                    },
+                );
                 row
             })
             .child(self.recording_indicator(cx))
@@ -1169,26 +1214,30 @@ impl Workspace {
             .mx_auto()
             .px_6()
             .py_7()
-            .text_size(px(14.))
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(badge(
-                        if self.linked() { "link" } else { "cpu" },
-                        0x6756df,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(21.))
-                            .child(if self.linked() {
-                                "Companion 连接"
-                            } else {
-                                "模型连接"
-                            }),
-                    ),
-            );
+            .text_size(px(14.));
+        #[cfg(feature = "native-runtime")]
+        if self.local.is_some() && !self.linked() && self.host.pair_settings {
+            return form.child(self.host_view(cx));
+        }
+        form = form.child(
+            h_flex()
+                .gap_3()
+                .child(badge(
+                    if self.linked() { "link" } else { "cpu" },
+                    0x6756df,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(21.))
+                        .child(if self.linked() {
+                            "Companion 连接"
+                        } else {
+                            "模型连接"
+                        }),
+                ),
+        );
         if self.linked() {
             form = form
                 .child(muted(
@@ -1334,7 +1383,9 @@ impl Workspace {
                 );
             #[cfg(feature = "native-runtime")]
             {
-                form = form.child(self.migration_view(cx));
+                form = form
+                    .child(self.host_view(cx))
+                    .child(self.migration_view(cx));
             }
             #[cfg(all(
                 any(target_os = "macos", feature = "standalone"),
@@ -1342,10 +1393,6 @@ impl Workspace {
             ))]
             {
                 form = form.child(login::Login);
-            }
-            #[cfg(feature = "native-runtime")]
-            {
-                form = form.child(self.host_view(cx));
             }
             form = form.child(self.updates_view(cx));
         }

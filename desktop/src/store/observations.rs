@@ -63,6 +63,9 @@ impl Store {
                     [key],
                 )
                 .map_err(db_error)?;
+                super::host_threads::reviews::comparison::record(&tx, key, data)?;
+            } else if data.get("approved_comparison").is_some() {
+                return Err(UNAVAILABLE.into());
             }
             data["text"] = json!(body);
         }

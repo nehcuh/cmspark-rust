@@ -1,3 +1,44 @@
+/// Credentials used by the desktop pairing handshake and outbound MCP.
+/// Match the whole key wherever it occurs, including beside CJK text. Never
+/// depend on nearby labels such as "token", punctuation or word boundaries.
+pub(crate) fn product_codes(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    const PAIR: &[u8] = b"cmspark-rust-v1.";
+    const MCP: &[u8] = b"cmg_";
+    text.match_indices(['c', 'C'])
+        .filter_map(move |(start, _)| {
+            let bytes = &text.as_bytes()[start..];
+            let pairing = bytes
+                .get(..PAIR.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(PAIR));
+            let prefix = if pairing {
+                PAIR.len()
+            } else if bytes
+                .get(..MCP.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(MCP))
+            {
+                MCP.len()
+            } else {
+                return None;
+            };
+            let mut end = prefix + 64;
+            if !bytes.get(prefix..end)?.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            // Mask a numeric port even if a copied code has an invalid port.
+            // A malformed suffix does not make the preceding key public.
+            if pairing && bytes.get(end) == Some(&b'.') {
+                let digits = bytes[end + 1..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
+                if digits > 0 {
+                    end += 1 + digits;
+                }
+            }
+            Some(start..start + end)
+        })
+}
+
 // Allow numeric limits and standard tokenizer IDs only. Generic *_token
 // settings (including numeric session/access tokens) remain private.
 fn numeric_limit(prefix: &str, rest: &str) -> bool {
@@ -54,7 +95,8 @@ fn bearer_value(prefix: &str, rest: &str) -> bool {
 // The caller already holds a lowercase search copy. Compare literal markers
 // without executing regular expressions from user input.
 pub(crate) fn sensitive(text: &str) -> bool {
-    if text.contains("-----begin ") && text.contains("private key-----")
+    if product_codes(text).next().is_some()
+        || text.contains("-----begin ") && text.contains("private key-----")
         || text
             .match_indices("bearer")
             .any(|(i, _)| bearer_value(&text[..i], &text[i + 6..]))

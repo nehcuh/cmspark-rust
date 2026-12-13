@@ -6,7 +6,7 @@ use crate::{
     transcription::{
         Captioner,
         acoustic::{Features, Vector},
-        audible,
+        audible, embedding,
     },
 };
 use std::{
@@ -33,17 +33,67 @@ pub(super) struct Commit {
     pub text: String,
     pub archive: Option<Arc<Archive>>,
 }
+// Stored only for the lifetime of the single, explicit grouping grant.
+pub(super) struct Analysis {
+    pub(super) acoustic: Option<Vector>,
+    pub(super) neural: Option<zeroize::Zeroizing<embedding::Vector>>,
+    pub(super) digest: [u8; 32],
+    pub(super) bytes: usize,
+}
+impl Drop for Analysis {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.acoustic.zeroize();
+        self.digest.zeroize();
+    }
+}
+impl Analysis {
+    pub(super) fn measure(
+        samples: &[f32],
+        engine: Option<&embedding::Engine>,
+        acoustic: bool,
+        stop: &AtomicBool,
+    ) -> Self {
+        use ring::digest::{Context, SHA256};
+        let mut ctx = Context::new(&SHA256);
+        let mut bytes = zeroize::Zeroizing::new([0u8; 2048]);
+        for frames in samples.chunks(1024) {
+            for (x, slot) in frames.iter().zip(bytes.as_chunks_mut::<2>().0) {
+                slot.copy_from_slice(&((x * 32768.).round() as i16).to_le_bytes());
+            }
+            ctx.update(&bytes[..frames.len() * 2]);
+        }
+        let mut digest = [0; 32];
+        digest.copy_from_slice(ctx.finish().as_ref());
+        let acoustic = if acoustic {
+            let mut f = Features::default();
+            f.observe(samples);
+            f.finish(samples.len())
+        } else {
+            None
+        };
+        let neural = engine
+            .and_then(|e| e.vector(samples, stop).ok())
+            .map(zeroize::Zeroizing::new);
+        Self {
+            acoustic,
+            neural,
+            digest,
+            bytes: samples.len() * 2,
+        }
+    }
+}
 pub(super) enum Event {
     Dictated(super::voice::Sample, String),
     Ready,
-    Saved(Commit, mpsc::Sender<()>, Option<Vector>),
+    Saved(Commit, mpsc::Sender<()>, Option<Box<Analysis>>),
     Error(&'static str),
 }
 pub(super) struct Worker {
     pub tx: SyncSender<Segment>,
     pub rx: Receiver<Event>,
     stop: Arc<AtomicBool>,
-    pub(super) analyze: Arc<AtomicBool>,
+    pub(super) analyze: Arc<std::sync::OnceLock<Option<PathBuf>>>,
     handle: Option<JoinHandle<()>>,
 }
 enum Engine {
@@ -66,7 +116,7 @@ impl Worker {
         let (out, rx) = mpsc::sync_channel(CAPACITY.div_ceil(SEGMENT) + 2);
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
-        let analyze = Arc::new(AtomicBool::new(false));
+        let analyze = Arc::new(std::sync::OnceLock::new());
         let allowed = analyze.clone();
         let handle = std::thread::Builder::new()
             .name("panel-meeting".into())
@@ -127,7 +177,7 @@ fn run(
     input: Receiver<Segment>,
     out: &SyncSender<Event>,
     stop: &AtomicBool,
-    allowed: &AtomicBool,
+    allowed: &std::sync::OnceLock<Option<PathBuf>>,
 ) -> Result<(), &'static str> {
     let (path, warm, external) = match engine {
         Engine::Local(path, warm) => (path, warm, None),
@@ -150,6 +200,7 @@ fn run(
     } else {
         None
     };
+    let mut speaker = None;
     let mut writer = None;
     let mut wave = None;
     out.try_send(Event::Ready).map_err(|_| "aborted")?;
@@ -218,13 +269,15 @@ fn run(
                 .map_err(|_| "aborted")?;
             continue;
         }
-        let feature = if !text.is_empty() && allowed.load(Ordering::Acquire) {
-            let mut f = Features::default();
-            f.observe(&samples);
-            f.finish(samples.len())
-        } else {
-            None
-        };
+        // Optional grouping failures must never discard the transcript.
+        let feature = allowed.get().filter(|_| !text.is_empty()).map(|path| {
+            let engine = path.as_ref().and_then(|p| {
+                speaker
+                    .get_or_insert_with(|| embedding::Engine::open(p, stop).ok())
+                    .as_ref()
+            });
+            Box::new(Analysis::measure(&samples, engine, path.is_none(), stop))
+        });
         let archive = if !text.is_empty() {
             if writer.is_none() {
                 writer = Some(Writer::new(&dir).map_err(|_| "save_failed")?);

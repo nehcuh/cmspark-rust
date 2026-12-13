@@ -75,6 +75,8 @@ pub(super) fn init(db: &Connection) -> Result<()> {
       WHERE json_extract(metadata,'$.loop_state.status')='active';
     COMMIT;").map_err(db_error)?;
     #[cfg(feature = "native-runtime")]
+    super::migrate::protect_legacy_imports(db).map_err(db_error)?;
+    #[cfg(feature = "native-runtime")]
     reviews::init(db)?;
     Ok(())
 }

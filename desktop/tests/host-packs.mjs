@@ -26,7 +26,7 @@ export async function exercisePacks({a,b,calls,pending}){
   const initial=await ask("wait")
   assert.equal(initial.messages[0].role,"system")
   assert.match(initial.messages[0].content,/architect-deliverable.md/)
-  assert.deepEqual(initial.tools.map(t=>t.function.name).sort(),["get_page_text","list_tabs","use_skill"])
+  assert.deepEqual(initial.tools.map(t=>t.function.name).sort(),["get_page_text","list_tabs","screenshot","use_skill"])
   await a.rpc("pack.unapply",{thread_id,user_gesture:true},"pack.unapplied")
   const plain=await ask("plain")
   assert(!plain.messages.some(m=>String(m.content).includes("architect-deliverable.md")))

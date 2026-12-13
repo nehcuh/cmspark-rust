@@ -93,7 +93,7 @@ impl Workspace {
         };
         self.host.expire_handoff();
         if self.host.opening_view()
-            || self.host.mini.transfer.busy()
+            || self.window_busy()
             || !crate::meeting::snapshot::supported()
             || self.studio.quitting
             || self.studio.migration.busy()

@@ -173,3 +173,111 @@ fn revoked_input_checkpoints_only_queued_samples_and_requires_a_new_capture() {
     assert_eq!(std::fs::read(path).unwrap(), retained);
     assert_eq!(std::fs::metadata(next).unwrap().len(), 96_044);
 }
+
+// Exercise the device callback conversion, private writer and the actual live
+// recognition thread together. Neither test opens a device. The second one
+// requires explicit synthetic speech and a catalogued, locally supplied GGML.
+fn drive_live(model: std::path::PathBuf, mono: &[f32], expect_text: bool) {
+    let tmp = private_test_dir();
+    let path = tmp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(format!("{}.wav", uuid::Uuid::new_v4()));
+    let (live, preview) = crate::meeting::Live::new(model.clone());
+    assert!(preview.uses_model(&model));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (input, sender) = pipe(48_000, stop.clone()).unwrap();
+    let end = stop.clone();
+    let target = path.clone();
+    let worker = std::thread::spawn(move || {
+        save(
+            Microphone::open(&target).unwrap(),
+            &end,
+            || {},
+            Some(live),
+            input,
+            (),
+        )
+    });
+    // Feed stereo signed PCM at 48 kHz. Keep a quiet channel alive while
+    // inference runs. Once the caption or a visible failure arrives, stop.
+    let mut queued = 0u32;
+    for chunk in mono.chunks(640) {
+        let stereo = chunk
+            .iter()
+            .flat_map(|s| [(*s * 32767.) as i16; 6])
+            .collect::<Vec<_>>();
+        sender.push(&stereo, 2);
+        queued += stereo.len() as u32;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let started = Instant::now();
+    let limit = Duration::from_secs(if expect_text { 80 } else { 5 });
+    while started.elapsed() < limit && !worker.is_finished() {
+        let display = preview.display();
+        if !display.lines.is_empty() || display.status.contains("不可用") {
+            break;
+        }
+        sender.push(&[0i16; 3840], 2);
+        queued += 3840;
+        std::thread::sleep(Duration::from_millis(if expect_text { 80 } else { 10 }));
+    }
+    stop.store(true, Ordering::Release);
+    worker.join().unwrap().unwrap();
+    assert!(sender.failed.get().is_none());
+    let saved = std::fs::read(path).unwrap();
+    assert_eq!(
+        &saved[..44],
+        &crate::transcription::pcm_header_at(queued, 48_000)
+    );
+    assert_eq!(saved.len(), 44 + queued as usize);
+    let display = preview.display();
+    if expect_text {
+        assert!(
+            !display.incomplete
+                && display
+                    .lines
+                    .first()
+                    .is_some_and(|line| line.starts_with("[00:00:") && line.contains("] ")),
+            "{}",
+            display.status
+        );
+    } else {
+        assert!(
+            display.lines.is_empty() && display.status.contains("不可用"),
+            "{}",
+            display.status
+        );
+    }
+}
+
+#[test]
+fn missing_live_model_keeps_the_entire_recording_and_shows_a_caption_error() {
+    let tmp = private_test_dir();
+    drive_live(tmp.path().join("absent"), &[0.25; 16000], false);
+}
+
+#[test]
+#[ignore = "requires explicit synthetic speech and a local Whisper model"]
+fn synthetic_stereo_input_to_saved_wav_and_real_live_whisper_without_device_access() {
+    let model = std::path::PathBuf::from(std::env::var_os("CMSPARK_TEST_WHISPER_GGML").unwrap());
+    let wav = std::path::PathBuf::from(std::env::var_os("CMSPARK_SYNTHETIC_WAV").unwrap());
+    assert!(std::fs::metadata(&wav).unwrap().len() <= 5 * 1024 * 1024);
+    let tmp = private_test_dir();
+    let input = tmp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join(format!("{}.wav", uuid::Uuid::new_v4()));
+    crate::store::speakers::synthetic_file(&input, std::fs::read(wav).unwrap());
+    let mut speech = Vec::new();
+    crate::transcription::decode(&input, &AtomicBool::default(), |at, pcm| {
+        assert_eq!(at, speech.len());
+        speech.extend_from_slice(pcm);
+        Ok(())
+    })
+    .unwrap();
+    assert!(!speech.is_empty() && speech.len() <= 16 * 16_000);
+    drive_live(model, &speech, true);
+}

@@ -22,13 +22,15 @@ impl State {
             job.stop();
         }
     }
-    fn cancel_preview(&mut self, peer: u64, request: &Value) {
+    fn cancel_preview(&mut self, peer: u64, request: &Value) -> bool {
         if let Some(job) = self
             .preview
             .take_if(|j| j.peer == peer && request["request_id"] == j.id)
         {
             job.stop();
+            return true;
         }
+        false
     }
 }
 fn error(id: &str, detail: &str) -> Value {
@@ -43,6 +45,20 @@ fn manual_request(m: &Value) -> bool {
 }
 
 impl Workspace {
+    #[cfg(target_os = "macos")]
+    pub(in crate::host) fn revoke_conflicting_preview(&mut self) {
+        let owner = self.host.single_panel();
+        if let Some(job) = self
+            .host
+            .activity
+            .preview
+            .take_if(|p| Some(p.peer) != owner)
+        {
+            job.stop();
+            self.host
+                .send(job.peer, error(&job.id, "配对连接变化，窗口截图已停止。"));
+        }
+    }
     pub(super) fn activity_preview(
         &mut self,
         peer: u64,
@@ -51,7 +67,16 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if m["type"] == "activity.preview.cancel" {
-            self.host.activity.cancel_preview(peer, m);
+            let cancelled = self.host.activity.cancel_preview(peer, m);
+            if cancelled && let Some(old) = m["request_id"].as_str() {
+                self.host.send(peer, error(old, "窗口截图已停止。"));
+            }
+            if let Some(id) = host_activity::preview_id(m) {
+                self.host.send(
+                    peer,
+                    json!({"type":"activity.result","id":id,"ok":true,"cancelled":cancelled}),
+                );
+            }
             return;
         }
         let Some(id) = host_activity::preview_id(m) else {
@@ -61,7 +86,9 @@ impl Workspace {
         if !self.host.browser.panel_surface(peer)
             || self.studio.migration.busy()
             || (!pick && m["type"] != "activity.preview_ocr")
-            || (pick && !host_activity::picker_available())
+            || self.studio.quitting
+            || (pick
+                && (!host_activity::picker_available() || self.host.single_panel() != Some(peer)))
         {
             self.host.send(
                 peer,
@@ -81,6 +108,10 @@ impl Workspace {
         }
         #[cfg(target_os = "macos")]
         {
+            if pick && self.window_busy() {
+                self.host.send(peer, host_activity::busy(m));
+                return;
+            }
             use gpui_kit::{PromptButton, PromptLevel};
             use std::time::Instant;
             let started = Instant::now();
@@ -102,7 +133,7 @@ impl Workspace {
                     true
                 };
                 let current = this
-                    .update(cx, |s, _| s.preview_active(peer))
+                    .update(cx, |s, _| s.preview_active(peer, pick))
                     .unwrap_or(false);
                 let reply = if answer && current && !stopped.load(Ordering::Acquire) {
                     let flag = stopped.clone();
@@ -124,7 +155,7 @@ impl Workspace {
                     {
                         return;
                     }
-                    if s.preview_active(peer) && !stopped.load(Ordering::Acquire) {
+                    if s.preview_active(peer, pick) && !stopped.load(Ordering::Acquire) {
                         s.host.send(peer, reply);
                     }
                 });
@@ -133,8 +164,9 @@ impl Workspace {
         }
     }
     #[cfg(target_os = "macos")]
-    fn preview_active(&self, peer: u64) -> bool {
+    fn preview_active(&self, peer: u64, pick: bool) -> bool {
         self.host.active(peer)
+            && (!pick || self.host.single_panel() == Some(peer))
             && self.host.peers.contains(&peer)
             && self.host.browser.panel_surface(peer)
             && !self.studio.quitting

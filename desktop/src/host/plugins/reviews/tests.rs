@@ -128,6 +128,27 @@ fn only_a_live_desktop_approval_can_write_and_a_separate_read_can_return_the_rep
                 s.page(Page::Resources, w, cx);
                 s.studio.tools.show = true;
                 cx.notify();
+                // An old extension may probe for a Windows identity helper.
+                // No style of probe creates a capability or emits a chat error.
+                for kind in [
+                    "cockpit.bridge.hello",
+                    "cockpit.bridge.bound",
+                    "cockpit.bridge.retire",
+                ] {
+                    let owner = "a".repeat(32);
+                    s.handle_host(
+                        peer,
+                        json!({"type":kind,"v":1,"ownerNonce":owner,
+                        "documentId":"document","windowId":1}),
+                        w,
+                        cx,
+                    );
+                    assert_eq!(
+                        read(&mut socket),
+                        json!({"type":"cockpit.bridge.state",
+                        "ownerNonce":owner,"v":1,"state":"unavailable"})
+                    );
+                }
                 let mut bad = input();
                 bad["argv"] = json!([]);
                 assert!(

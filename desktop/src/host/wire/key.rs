@@ -106,16 +106,30 @@ fn issue(
     port: u16,
     replace: bool,
 ) -> Result<Zeroizing<String>, String> {
+    let secret = fresh(port)?;
+    persist(dir, extension, &secret, replace)?;
+    Ok(secret)
+}
+
+pub(super) fn fresh(port: u16) -> Result<Zeroizing<String>, String> {
     let mut secret = Zeroizing::new(random::<32>()?);
     secret.insert_str(0, PREFIX);
     if port != super::PORT {
         secret.push('.');
         secret.push_str(&port.to_string());
     }
+    Ok(secret)
+}
+
+pub(super) fn persist(
+    dir: &Path,
+    extension: &str,
+    secret: &str,
+    replace: bool,
+) -> Result<(), String> {
     let mut buf = Zeroizing::new(extension.as_bytes().to_vec());
     buf.extend_from_slice(secret.as_bytes());
-    save_named(dir, FILE, buf, replace)?;
-    Ok(secret)
+    save_named(dir, FILE, buf, replace)
 }
 
 pub(in crate::host) fn save_named(
@@ -170,11 +184,27 @@ fn load_pairing(
     existing_only: bool,
 ) -> Result<Zeroizing<String>, String> {
     const REPAIR: &str = "没有匹配此扩展和端口的配对码。已暂停自动连接，请手动配对。";
-    let Some(buf) = read(dir).map_err(|_| UNSAFE)? else {
+    let Some((id, saved, key)) = remembered(dir)? else {
         if existing_only {
             return Err(REPAIR.into());
         }
         return issue(dir, extension, port, false);
+    };
+    if id != extension || saved != port {
+        if existing_only {
+            return Err(REPAIR.into());
+        }
+        // The previous endpoint cannot regain a valid key by being selected later.
+        return issue(dir, extension, port, true);
+    }
+    Ok(key)
+}
+
+type Pairing = (String, u16, Zeroizing<String>);
+
+pub(super) fn remembered(dir: &Path) -> Result<Option<Pairing>, String> {
+    let Some(buf) = read(dir).map_err(|_| UNSAFE)? else {
+        return Ok(None);
     };
     let text = std::str::from_utf8(&buf).map_err(|_| UNSAFE)?;
     let (id, key) = text.split_at_checked(32).ok_or(UNSAFE)?;
@@ -195,14 +225,7 @@ fn load_pairing(
     {
         return Err(UNSAFE.into());
     }
-    if id != extension || saved != port {
-        if existing_only {
-            return Err(REPAIR.into());
-        }
-        // The previous endpoint cannot regain a valid key by being selected later.
-        return issue(dir, extension, port, true);
-    }
-    Ok(Zeroizing::new(key.to_owned()))
+    Ok(Some((id.to_owned(), saved, Zeroizing::new(key.to_owned()))))
 }
 
 pub(super) fn replace(

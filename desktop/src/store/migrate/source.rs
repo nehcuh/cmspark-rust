@@ -4,11 +4,7 @@
 use super::*;
 use crate::library::directory::{Entry, Listing};
 use serde::de::DeserializeOwned;
-use std::{
-    collections::BTreeMap,
-    io::{Read, Write},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, io::Read};
 use zeroize::Zeroizing;
 
 const MAX_JSON: usize = 32 * 1024 * 1024;
@@ -51,7 +47,7 @@ pub(super) struct Scan<'a> {
     pub batch: Batch,
     pub stop: &'a AtomicBool,
     pub(super) known: HashMap<String, String>,
-    output: Option<&'a Arc<Output>>,
+    output: Option<&'a recovery::Journal<'a>>,
     remaining: usize,
     json: usize,
     media: u64,
@@ -180,16 +176,15 @@ impl Scan<'_> {
             if let Some(output) = self.output
                 && !self.known.contains_key(key)
             {
-                let suffix = if ext == "webm" { ".webm" } else { "" };
-                staged = Some(output.stage_with_suffix(self.stop, suffix, |tmp| {
-                    tmp.write_all(&head).map_err(|_| WRITE)?;
+                staged = Some(output.stage(self.stop, ext, |tmp| {
+                    tmp.append(&head)?;
                     let mut remaining = size - head.len();
                     let mut block = vec![0u8; 256 * 1024];
                     while remaining > 0 {
                         check(self.stop)?;
                         let n = remaining.min(block.len());
                         file.read_exact(&mut block[..n]).map_err(|_| CHANGED)?;
-                        tmp.write_all(&block[..n]).map_err(|_| WRITE)?;
+                        tmp.append(&block[..n])?;
                         remaining -= n;
                     }
                     Ok(())
@@ -214,7 +209,7 @@ impl Scan<'_> {
 pub(super) fn load(
     root: &Root,
     db: &Connection,
-    output: Option<&Arc<Output>>,
+    output: Option<&recovery::Journal<'_>>,
     stop: &AtomicBool,
 ) -> Result<Batch> {
     let known = save::read(db, stop, || save::known(db))?;
@@ -235,7 +230,9 @@ pub(super) fn load(
         return Err("未找到旧版 threads 或 meetings 目录，请选择其上级数据目录".into());
     }
     if threads {
-        scan.sub(&files, "threads", archive::dialogs)?;
+        scan.sub(&files, "threads", |scan, dir| {
+            archive::dialogs(scan, dir, db)
+        })?;
     }
     if files.has("projects.json") {
         groups::read(&mut scan, &files, db)?;

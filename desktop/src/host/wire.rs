@@ -15,7 +15,7 @@ use std::{
     net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{SyncSender, sync_channel},
     },
@@ -50,8 +50,19 @@ pub struct Server {
     worker: Option<JoinHandle<()>>,
 }
 
+enum Access<'a> {
+    Fixed(&'a str),
+    Resume(&'a str, Zeroizing<String>),
+    First(Duration),
+}
+
+fn valid_extension(extension: &str) -> bool {
+    extension.len() == 32 && extension.bytes().all(|b| matches!(b, b'a'..=b'p'))
+}
+
 struct Shared {
-    extension: String,
+    extension: OnceLock<String>,
+    enrollment: Option<(PathBuf, Instant)>,
     tx: Sender<Event>,
     closing: AtomicBool,
     peers: Mutex<HashMap<u64, Peer>>,
@@ -108,7 +119,7 @@ impl Server {
         extension: &str,
         tx: Sender<Event>,
     ) -> Result<Self, String> {
-        Self::open(dir, port, extension, tx, None)
+        Self::open(dir, port, Access::Fixed(extension), tx, None)
     }
 
     /// Check the stored identity before binding any socket. The native Store
@@ -120,17 +131,55 @@ impl Server {
         tx: Sender<Event>,
     ) -> Result<Self, String> {
         let key = key::resume(dir, extension, port)?;
-        Self::open(dir, port, extension, tx, Some(key))
+        Self::open(dir, port, Access::Resume(extension, key), tx, None)
+    }
+
+    /// Only a local user gesture can begin enrollment. A previous binding on
+    /// disk takes precedence even if the UI was closed before the first RPC.
+    pub(super) fn pair(
+        dir: &Path,
+        previous: Option<&str>,
+        tx: Sender<Event>,
+    ) -> Result<Self, String> {
+        // Test windows must never bind a user's Companion or desktop port.
+        let ports = if cfg!(test) { [0, 0] } else { [PORT, PORT + 1] };
+        Self::pair_on(dir, previous, tx, ports)
+    }
+
+    fn pair_on(
+        dir: &Path,
+        previous: Option<&str>,
+        tx: Sender<Event>,
+        ports: [u16; 2],
+    ) -> Result<Self, String> {
+        if let Some((id, port, key)) = key::remembered(dir)? {
+            // Auto-select a free port only for a fresh pairing. A conflict
+            // must not rotate the saved credential before a verified switch.
+            if !ports.contains(&port) {
+                return Err("配对端口已变化，请在高级设置中重新配对。".into());
+            }
+            return Self::open(dir, port, Access::Resume(&id, key), tx, None);
+        }
+        let [port, other] = ports;
+        let access = previous
+            .filter(|v| !v.is_empty())
+            .map(Access::Fixed)
+            .unwrap_or(Access::First(Duration::from_secs(300)));
+        Self::open(dir, port, access, tx, Some(other))
     }
 
     fn open(
         dir: &Path,
         port: u16,
-        extension: &str,
+        access: Access<'_>,
         tx: Sender<Event>,
-        existing: Option<Zeroizing<String>>,
+        fallback: Option<u16>,
     ) -> Result<Self, String> {
-        if extension.len() != 32 || !extension.bytes().all(|b| matches!(b, b'a'..=b'p')) {
+        let pinned = match &access {
+            Access::Fixed(id) | Access::Resume(id, _) => Some(*id),
+            Access::First(_) => None,
+        };
+        if pinned.is_some_and(|id| !valid_extension(id)) {
             return Err("请从 Chrome 扩展程序详情复制 32 位扩展 ID。".into());
         }
         if port != 0 && port < 1024 {
@@ -139,17 +188,39 @@ impl Server {
         // Bind first. A port conflict with the existing companion must never
         // invalidate the user's previously paired native extension.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-            .map_err(|_| format!("本机端口 {port} 不可用，请退出旧版或关闭占用此端口的程序。"))?;
+            .or_else(|err| match fallback {
+                Some(backup) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                    TcpListener::bind((Ipv4Addr::LOCALHOST, backup))
+                }
+                _ => Err(err),
+            })
+            .map_err(|_| {
+                if let Some(backup) = fallback {
+                    format!("本机端口 {port} 和 {backup} 不可用，请退出旧版后重试。")
+                } else {
+                    format!("本机端口 {port} 已占用。请关闭占用程序，或在「浏览器扩展」的高级设置中更换端口和配对码。")
+                }
+            })?;
         #[cfg(target_os = "macos")]
         crate::host::listener::isolate(&listener).map_err(|_| "无法独占扩展连接。")?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        let key = Arc::new(match existing {
-            Some(key) => key,
-            None => key::load(dir, extension, port)?,
+        let extension = OnceLock::new();
+        if let Some(id) = pinned {
+            let _ = extension.set(id.to_owned());
+        }
+        let mut enrollment = None;
+        let key = Arc::new(match access {
+            Access::Resume(_, key) => key,
+            Access::Fixed(id) => key::load(dir, id, port)?,
+            Access::First(ttl) => {
+                enrollment = Some((dir.to_owned(), Instant::now() + ttl));
+                key::fresh(port)?
+            }
         });
         let shared = Arc::new(Shared {
-            extension: extension.to_owned(),
+            extension,
+            enrollment,
             tx,
             closing: AtomicBool::new(false),
             peers: Mutex::default(),
@@ -173,6 +244,29 @@ impl Server {
         self.port
     }
 
+    pub fn extension_id(&self) -> Option<&str> {
+        self.shared.extension.get().map(String::as_str)
+    }
+
+    pub fn expires_in(&self) -> Option<Duration> {
+        if self.extension_id().is_some() {
+            return None;
+        }
+        self.shared
+            .enrollment
+            .as_ref()
+            .map(|(_, end)| end.saturating_duration_since(Instant::now()))
+    }
+
+    pub fn expired(&self) -> bool {
+        if self.extension_id().is_some() || !self.shared.expired() {
+            return false;
+        }
+        // Serialize expiration against persistence of the first successful proof.
+        let _guard = self.shared.peers.lock().unwrap();
+        self.extension_id().is_none()
+    }
+
     pub fn pairing_key(&self) -> &str {
         &self.key
     }
@@ -183,7 +277,10 @@ impl Server {
         if self.worker.is_none() {
             return Err("扩展服务已关闭。".into());
         }
-        let next = match key::replace(&self.dir, &self.shared.extension, self.port, &self.key) {
+        let id = self
+            .extension_id()
+            .ok_or("尚未完成配对，请取消后重新配对。")?;
+        let next = match key::replace(&self.dir, id, self.port, &self.key) {
             Ok(next) => next,
             Err(e) => {
                 self.stop();
@@ -253,6 +350,13 @@ impl Drop for Server {
 }
 
 impl Shared {
+    fn expired(&self) -> bool {
+        self.extension.get().is_none()
+            && self
+                .enrollment
+                .as_ref()
+                .is_some_and(|(_, deadline)| Instant::now() >= *deadline)
+    }
     fn closed(&self) -> bool {
         self.closing.load(Ordering::Acquire) || self.tx.is_closed()
     }

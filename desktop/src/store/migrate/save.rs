@@ -3,11 +3,7 @@
 use super::*;
 use crate::store::review_labels::ReviewLabels;
 use rusqlite::{ErrorCode, Transaction, TransactionBehavior};
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
-use uuid::Uuid;
+use std::time::{Duration, Instant};
 
 pub(super) fn known(db: &Connection) -> rusqlite::Result<HashMap<String, String>> {
     let present: bool = db.query_row(
@@ -121,11 +117,10 @@ pub(in crate::store) fn transaction<T>(
 struct Asset {
     kind: &'static str,
     label: String,
-    ext: String,
     archive_only: bool,
     link_parent: bool,
     labels: Option<ReviewLabels>,
-    stage: stage::Staged,
+    stage: recovery::Pending,
 }
 
 struct Prepared {
@@ -140,7 +135,11 @@ struct Prepared {
 }
 
 impl Prepared {
-    fn visual(item: Item<Visual>, output: &Arc<Output>, stop: &AtomicBool) -> Result<Self> {
+    fn visual(
+        item: Item<Visual>,
+        output: &recovery::Journal<'_>,
+        stop: &AtomicBool,
+    ) -> Result<Self> {
         let data = item.data;
         let digest = hash(data.attachment.as_bytes());
         let asset = Asset {
@@ -152,10 +151,9 @@ impl Prepared {
             }
             .into(),
             archive_only: false,
-            ext: "txt".into(),
             link_parent: true,
             labels: None,
-            stage: output.text(&data.attachment, stop)?,
+            stage: output.text("txt", &data.attachment, stop)?,
         };
         Ok(Self {
             key: item.key,
@@ -170,7 +168,7 @@ impl Prepared {
             visual_digest: Some(digest),
         })
     }
-    fn new(item: Item<Meeting>, output: &Arc<Output>, stop: &AtomicBool) -> Result<Self> {
+    fn new(item: Item<Meeting>, output: &recovery::Journal<'_>, stop: &AtomicBool) -> Result<Self> {
         check(stop)?;
         let data = item.data;
         let mut assets = Vec::new();
@@ -178,8 +176,8 @@ impl Prepared {
         for (index, recording) in data.recordings.into_iter().enumerate() {
             check(stop)?;
             let stage = recording.staged.ok_or(WRITE)?;
-            let archive_only =
-                recording.partial || (recording.ext == "webm" && !stage.playable_webm(stop)?);
+            let archive_only = recording.partial
+                || (recording.ext == "webm" && !stage.file.playable_webm(stop)?);
             let label = if recording.partial {
                 "旧版未完整录制"
             } else if archive_only {
@@ -191,7 +189,6 @@ impl Prepared {
                 kind: "Import",
                 label: format!("{label} {}", index + 1),
                 archive_only,
-                ext: recording.ext,
                 link_parent: false,
                 labels: None,
                 stage,
@@ -202,10 +199,9 @@ impl Prepared {
                 kind: "Transcribe",
                 label: "旧版识别原稿".into(),
                 archive_only: false,
-                ext: "txt".into(),
                 link_parent: count == 1 || data.supplement.as_ref().is_some_and(|s| s.2),
                 labels: Some(ReviewLabels::new(&raw.text, &raw.labels)?),
-                stage: output.text(&raw.text, stop)?,
+                stage: output.text("txt", &raw.text, stop)?,
             });
         }
         let has_transcript = data.transcript.is_some();
@@ -214,11 +210,10 @@ impl Prepared {
                 kind: "Transcribe",
                 label: "旧版转写".into(),
                 archive_only: false,
-                ext: "txt".into(),
                 // No single recording can claim a whole multi-file transcript.
                 link_parent: count == 1,
                 labels: Some(ReviewLabels::new(&text, &data.labels)?),
-                stage: output.text(&text, stop)?,
+                stage: output.text("txt", &text, stop)?,
             });
         }
         if let Some(notes) = data.minutes {
@@ -231,10 +226,9 @@ impl Prepared {
                 kind: "Minutes",
                 label: label.into(),
                 archive_only: false,
-                ext: "md".into(),
                 link_parent: has_transcript,
                 labels: None,
-                stage: output.text(&notes, stop)?,
+                stage: output.text("md", &notes, stop)?,
             });
         }
         Ok(Self {
@@ -287,8 +281,10 @@ impl Prepared {
         let mut transcript = None;
         for asset in &mut self.assets {
             check(stop)?;
-            let name = format!("{}.{}", Uuid::new_v4(), asset.ext);
-            asset.stage.publish(&name)?;
+            let name = &asset.stage.name;
+            asset.stage.file.publish(name)?;
+            #[cfg(test)]
+            tests::recovery::interrupt("published");
             let detail = format!("{} · {}", self.title, asset.label);
             let parent = match (asset.link_parent, asset.kind) {
                 (true, "Visual") => tx
@@ -343,35 +339,10 @@ impl Prepared {
     }
 }
 
-fn dialog(tx: &Transaction<'_>, item: Item<Dialog>, stop: &AtomicBool) -> Result<()> {
-    let dialog = item.data;
-    tx.execute(
-        "INSERT INTO threads(title,updated,archived) VALUES (?,?,?)",
-        params![dialog.title, dialog.updated, dialog.archived],
-    )
-    .map_err(|_| WRITE)?;
-    let id = tx.last_insert_rowid();
-    tx.execute(
-        "INSERT INTO archive_imports(origin,revision,thread) VALUES (?,?,?)",
-        params![item.key, item.revision, id],
-    )
-    .map_err(|_| WRITE)?;
-    let mut insert = tx
-        .prepare_cached("INSERT INTO lines(thread,user,body,state) VALUES (?,1,?,''),(?,0,?,?)")
-        .map_err(|_| WRITE)?;
-    for turn in dialog.turns {
-        check(stop)?;
-        insert
-            .execute(params![id, turn.user, id, turn.answer, turn.state])
-            .map_err(|_| WRITE)?;
-    }
-    Ok(())
-}
-
 pub(super) fn commit(
     db: &Connection,
     batch: Batch,
-    output: Option<&Arc<Output>>,
+    output: Option<&recovery::Journal<'_>>,
     stop: &AtomicBool,
     verify: impl Fn() -> Result<()>,
 ) -> Result<Counts> {
@@ -387,11 +358,13 @@ pub(super) fn commit(
         check(stop)?;
         verify()?;
         if let Some(output) = output {
-            output.check()?;
+            output.output.check()?;
         }
         Ok::<(), String>(())
     };
     validate()?;
+    #[cfg(test)]
+    tests::recovery::interrupt("staged");
     let mut meetings = transaction(
         db,
         stop,
@@ -430,12 +403,14 @@ pub(super) fn commit(
             }
             for item in batch.dialogs {
                 check(stop)?;
-                dialog(tx, item, stop)?;
+                dialog::save(tx, item, stop)?;
             }
             batch.groups.commit(tx, stop)?;
             for meeting in &mut meetings {
                 meeting.save(tx, stop)?;
             }
+            #[cfg(test)]
+            tests::recovery::interrupt("before_commit");
             batch.counts.preferences.insert(tx).map_err(|_| WRITE)?;
             if let Some((base, model)) = &batch.counts.connection {
                 if !can_import_connection(tx).map_err(|_| WRITE)? {
@@ -454,15 +429,17 @@ pub(super) fn commit(
             for meeting in meetings {
                 for asset in &meeting.assets {
                     check(stop)?;
-                    asset.stage.verify()?;
+                    asset.stage.file.verify()?;
                 }
             }
             Ok(())
         },
     )?;
+    #[cfg(test)]
+    tests::recovery::interrupt("committed");
     for meeting in &mut meetings {
         for asset in &mut meeting.assets {
-            asset.stage.finish();
+            asset.stage.file.finish();
         }
     }
     Ok(batch.counts)

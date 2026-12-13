@@ -17,6 +17,30 @@ const FILES: [(&str, u16); 3] = [
     ("audio-licenses.txt", 0o100644),
 ];
 
+#[cfg(target_os = "macos")]
+const FILES: [&str; 5] = [
+    "CMspark Native.app/Contents/MacOS/CMsparkNative",
+    "CMspark Native.app/Contents/Info.plist",
+    "CMspark Native.app/Contents/_CodeSignature/CodeResources",
+    "CMspark Native.app/Contents/Resources/CMspark.icns",
+    "CMspark Native.app/Contents/Resources/whisper-licenses.txt",
+];
+
+// ditto records UNIX timestamps (and UID/GID on local headers). Do not
+// accept alternate names, links, ZIP64 extensions or resource forks.
+#[cfg(target_os = "macos")]
+fn unix_extra(file: &mut File, length: u16, expected: u16) -> std::io::Result<()> {
+    if length == 0 {
+        return Ok(());
+    }
+    let mut field = [0u8; 4];
+    file.read_exact(&mut field)?;
+    if length != expected || field != [b'U', b'X', (expected - 4) as u8, 0] {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
 // Native archives are single-disk, non-ZIP64. Outside macOS require the
 // exact flat format produced by examples/package-native.rs. No gaps, extra
 // fields, data descriptors, alternate names, links or hidden payloads.
@@ -41,7 +65,7 @@ pub(super) fn verify_layout(file: &mut File, size: u64) -> std::io::Result<()> {
         return Err(invalid());
     }
     #[cfg(target_os = "macos")]
-    let (mut launcher, mut plist) = (false, false);
+    let mut names = std::collections::HashSet::new();
     let mut last_end = 0u64;
     let mut expanded = 0u64;
     for _index in 0..count {
@@ -84,26 +108,35 @@ pub(super) fn verify_layout(file: &mut File, size: u64) -> std::io::Result<()> {
         {
             return Err(invalid());
         }
-        #[cfg(target_os = "macos")]
-        match path {
-            "CMspark Native.app/Contents/MacOS/CMsparkNative" => {
-                if launcher || field(24) == 0 {
-                    return Err(invalid());
-                }
-                launcher = true;
-            }
-            "CMspark Native.app/Contents/Info.plist" => {
-                if plist || field(24) == 0 {
-                    return Err(invalid());
-                }
-                plist = true;
-            }
-            _ if path.starts_with("CMspark Native.app/") || path.starts_with("__MACOSX/") => {}
-            _ => return Err(invalid()),
-        }
         let next = file.stream_position()? + u64::from(len(30)) + u64::from(len(32));
+        #[cfg(target_os = "macos")]
+        {
+            if !names.insert(path.to_owned()) || len(32) != 0 || !matches!(len(8), 0 | 8) {
+                return Err(invalid());
+            }
+            if path.ends_with('/') {
+                if !FILES.iter().any(|entry| entry.starts_with(path))
+                    || !matches!(len(40), 0o40755 | 0o40700)
+                    || field(24) != 0
+                    || field(20) != 0
+                {
+                    return Err(invalid());
+                }
+            } else if !FILES.contains(&path)
+                || field(20) == 0
+                || field(24) == 0
+                || if path == FILES[0] {
+                    len(40) != 0o100755
+                } else {
+                    !matches!(len(40), 0o100644 | 0o100600)
+                }
+            {
+                return Err(invalid());
+            }
+            unix_extra(file, len(30), 12)?;
+        }
         let local_at = field(42);
-        if local_at < last_end || local_at >= offset || (last_end == 0 && local_at != 0) {
+        if local_at != last_end || local_at >= offset {
             return Err(invalid());
         }
         file.seek(SeekFrom::Start(local_at))?;
@@ -121,19 +154,35 @@ pub(super) fn verify_layout(file: &mut File, size: u64) -> std::io::Result<()> {
         }
         let mut local_name = vec![0u8; name.len()];
         file.read_exact(&mut local_name)?;
-        last_end = file.stream_position()?
-            + u64::from(u16::from_le_bytes([local[28], local[29]]))
-            + field(20);
+        let extra = u16::from_le_bytes([local[28], local[29]]);
+        last_end = file.stream_position()? + u64::from(extra) + field(20);
+        #[cfg(target_os = "macos")]
+        {
+            unix_extra(file, extra, 16)?;
+            if len(8) == 8 {
+                if local[14..26] != [0; 12] {
+                    return Err(invalid());
+                }
+                file.seek(SeekFrom::Start(last_end))?;
+                let mut descriptor = [0u8; 16];
+                file.read_exact(&mut descriptor)?;
+                if &descriptor[..4] != b"PK\x07\x08" || descriptor[4..] != header[16..28] {
+                    return Err(invalid());
+                }
+                last_end += 16;
+            } else if local[14..26] != header[16..28] {
+                return Err(invalid());
+            }
+        }
         if local_name != name || last_end > offset {
             return Err(invalid());
         }
         file.seek(SeekFrom::Start(next))?;
     }
     #[cfg(target_os = "macos")]
-    if !launcher || !plist {
+    if FILES.iter().any(|name| !names.contains(*name)) {
         return Err(invalid());
     }
-    #[cfg(not(target_os = "macos"))]
     if last_end != offset {
         return Err(invalid());
     }

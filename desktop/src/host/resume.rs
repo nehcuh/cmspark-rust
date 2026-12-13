@@ -8,6 +8,9 @@ impl Workspace {
         let value = if enabled {
             let service = self.host.server.as_ref().ok_or("请先开启连接")?;
             let extension = db.get("paired_extension")?.ok_or("请重新配对")?;
+            if service.extension_id() != Some(extension.as_str()) {
+                return Err("请先完成配对".into());
+            }
             if !matches!(service.port(),p if p==wire::PORT || p==wire::PORT+1) {
                 return Err("请选择常规连接端口".into());
             }

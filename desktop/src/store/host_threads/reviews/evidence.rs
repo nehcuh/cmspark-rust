@@ -27,6 +27,9 @@ pub(super) fn check(c: &Value, member: Option<usize>) -> Result<()> {
         || start >= end
         || end > 32768
         || excerpt.len() > 32768
+        || crate::store::host_search::redact(excerpt).1>0
+        || excerpt.chars().any(|c|(c.is_control()&&!matches!(c,'\n'|'\r'|'\t'))||
+            matches!(c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{feff}'))
         || normalize(excerpt).chars().count() as u64 != end - start
         || c.as_object()
             .is_none_or(|o| o.len() != 4 + usize::from(member.is_some()))

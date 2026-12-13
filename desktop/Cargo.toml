@@ -5,6 +5,7 @@ publish = false
 edition = "2024"
 
 [dependencies]
+tract-onnx = { version = "=0.23.11", optional = true }
 serde_yaml_ng = { version = "0.10", optional = true }
 raw-window-handle = { version = "0.6.2", optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png","jpeg","gif","webp"] }
@@ -90,6 +91,7 @@ gpui-kit = { version = "=0.13.0", features = ["test-support"] }
 [features]
 default = ["native-runtime"]
 native-runtime = [
+    "dep:tract-onnx",
     "dep:regex",
     "dep:serde_yaml_ng",
     "dep:oo7", "dep:async-io", "dep:ksni", "dep:x11rb",

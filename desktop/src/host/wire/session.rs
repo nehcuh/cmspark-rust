@@ -82,14 +82,24 @@ impl Write for Stream {
     }
 }
 
-fn permitted(req: &Request, port: u16, extension: &str) -> bool {
+fn permitted(req: &Request, port: u16, shared: &Shared) -> Option<String> {
+    let extension = req
+        .headers()
+        .get("origin")?
+        .to_str()
+        .ok()?
+        .strip_prefix("chrome-extension://")?;
     let one = |name: &str, want: &str| {
         let mut values = req.headers().get_all(name).iter();
         values.next().is_some_and(|v| v == want) && values.next().is_none()
     };
-    req.uri() == "/"
+    (valid_extension(extension)
+        && !shared.expired()
+        && shared.extension.get().is_none_or(|pin| pin == extension)
+        && req.uri() == "/"
         && one("host", &format!("127.0.0.1:{port}"))
-        && one("origin", &format!("chrome-extension://{extension}"))
+        && one("origin", &format!("chrome-extension://{extension}")))
+    .then(|| extension.to_owned())
 }
 
 #[derive(Deserialize)]
@@ -121,10 +131,12 @@ fn authenticate(raw: TcpStream, shared: &Shared, id: u64) -> Option<WebSocket<St
         .read_buffer_size(16 * 1024)
         .max_frame_size(Some(HANDSHAKE_LIMIT))
         .max_message_size(Some(HANDSHAKE_LIMIT));
+    let mut origin = None;
     let mut socket = accept_hdr_with_config(
         stream,
         |req: &Request, response: Response| {
-            if permitted(req, port, &shared.extension) {
+            origin = permitted(req, port, shared);
+            if origin.is_some() {
                 Ok(response)
             } else {
                 Err(tungstenite::http::Response::builder()
@@ -136,6 +148,7 @@ fn authenticate(raw: TcpStream, shared: &Shared, id: u64) -> Option<WebSocket<St
         Some(config),
     )
     .ok()?;
+    let extension = origin?;
     let nonce = key::random::<16>().ok()?;
     send(
         &mut socket,
@@ -170,7 +183,7 @@ fn authenticate(raw: TcpStream, shared: &Shared, id: u64) -> Option<WebSocket<St
     let transcript = |role: &str| {
         format!(
             "CMspark/ws/v1|{role}|{port}|{}|{nonce}|{}",
-            shared.extension, auth.client_nonce
+            extension, auth.client_nonce
         )
     };
     let proof = {
@@ -186,7 +199,25 @@ fn authenticate(raw: TcpStream, shared: &Shared, id: u64) -> Option<WebSocket<St
         if peers.values().filter(|p| p.authenticated).count() >= MAX_CLIENTS {
             return None;
         }
-        peers.get_mut(&id)?.authenticated = true;
+        let peer = peers.get_mut(&id)?;
+        if shared.closed() || Instant::now() >= deadline {
+            return None;
+        }
+        // A second extension may have completed a handshake after the HTTP
+        // upgrade. Only a verified proof can pin an identity, exactly once.
+        match shared.extension.get() {
+            Some(pin) if *pin != extension => return None,
+            Some(_) => {}
+            None => {
+                let (dir, expires) = shared.enrollment.as_ref()?;
+                if Instant::now() >= *expires {
+                    return None;
+                }
+                key::persist(dir, &extension, &key, false).ok()?;
+                shared.extension.set(extension.clone()).ok()?;
+            }
+        }
+        peer.authenticated = true;
         hex::encode(hmac::sign(&mac, transcript("desktop").as_bytes()))
     };
     send(

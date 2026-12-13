@@ -57,6 +57,9 @@ pub(super) fn handles(m: &Value) -> bool {
             m["type"].as_str(),
             Some(
                 grouping::ACTION
+                    | "meeting.diarize.upload_start"
+                    | "meeting.diarize.upload_chunk"
+                    | "meeting.diarize.upload_end"
                     | LIVE
                     | EDIT
                     | MINUTES
@@ -83,6 +86,7 @@ pub(super) fn handles(m: &Value) -> bool {
 
 fn fault(kind: &str, code: &str) -> Value {
     let message = match code {
+        "pcm_mismatch" => "音频片段与本次授权的原始转写不匹配。",
         grouping::MISSING => "可区分的有声片段不足，请减少分组数量或手动标记。",
         grouping::UNAVAILABLE => "请先在桌面授权分组，再开始转写。仅支持未修改的完整原稿。",
         DENY if transcript::handles(kind) => {
@@ -495,6 +499,11 @@ impl Workspace {
                 .filter(|p| p.peer == peer && p.ready && !p.expired())
                 .ok_or(DENY)?;
             let db = self.local.as_ref().ok_or(DENY)?;
+            if kind.starts_with("meeting.diarize.upload_")
+                || (kind == grouping::ACTION && m.get("pcm_session").is_some())
+            {
+                return s.assistant.pcm_frame(p, m, db);
+            }
             if kind == grouping::ACTION {
                 return s.assistant.auto_group(p, m, db);
             }

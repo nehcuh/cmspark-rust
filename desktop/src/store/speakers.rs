@@ -382,6 +382,16 @@ impl Archive {
     }
 
     pub fn group(&self, doc: &mut Document, k: usize, stop: &AtomicBool) -> Result<usize> {
+        self.group_using(doc, k, None, stop)
+    }
+
+    pub(crate) fn group_using(
+        &self,
+        doc: &mut Document,
+        k: usize,
+        model: Option<&Path>,
+        stop: &AtomicBool,
+    ) -> Result<usize> {
         check(stop)?;
         self.check_revision(doc)?;
         let audio = doc.audio.ok_or("此转写没有唯一可读取的原始录音")?;
@@ -390,7 +400,15 @@ impl Archive {
         if doc.audio_version != Some(source.before) {
             return Err(CHANGED.into());
         }
-        let suggestions = acoustic::suggest(&source, doc, k, stop)?;
+        let suggestions = if let Some(model) = model {
+            use crate::transcription::catalog::speaker;
+            speaker::require_registration(&self.0, model)?;
+            let suggestions = acoustic::suggest_with_model(&source, doc, k, model, stop)?;
+            speaker::require_registration(&self.0, model)?;
+            suggestions
+        } else {
+            acoustic::suggest(&source, doc, k, stop)?
+        };
         source.check()?;
         self.check_revision(doc)?;
         check(stop)?;

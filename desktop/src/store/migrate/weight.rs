@@ -12,7 +12,10 @@ impl Store {
     pub(crate) fn weight_path(&self, name: &str) -> Result<PathBuf> {
         if !matches!(
             name,
-            "ggml-small.bin" | "ggml-medium.bin" | "ggml-large-v3-turbo.bin"
+            "ggml-small.bin"
+                | "ggml-medium.bin"
+                | "ggml-large-v3-turbo.bin"
+                | crate::transcription::catalog::speaker::NAME
         ) {
             return Err(WRITE.into());
         }

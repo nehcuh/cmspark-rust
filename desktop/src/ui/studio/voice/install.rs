@@ -18,7 +18,12 @@ impl Workspace {
             return Err("请先结束当前转写、授权或模型操作。".into());
         }
         let model = download::manifest(id).ok_or("未找到支持的本机模型。")?;
-        if self.studio.voice.entries().any(|key| key == id) != remove {
+        let registered = if id == catalog::speaker::ID {
+            self.studio.voice.speaker_path().is_some()
+        } else {
+            self.studio.voice.entries().any(|key| key == id)
+        };
+        if registered != remove {
             return Err("模型登记已改变，请刷新后重试。".into());
         }
         self.studio.voice.proposal = Some(Proposal {
@@ -180,6 +185,9 @@ impl Workspace {
                             &mut s.studio.voice,
                         )
                     }) {
+                        Ok(()) if id == catalog::speaker::ID => {
+                            "3D-Speaker 已校验并登记。使用会议音频仍需另行确认。".into()
+                        }
                         Ok(()) => {
                             format!("{id} 已校验并登记。当前模型保持不变，可在列表中切换。")
                         }
@@ -201,11 +209,21 @@ impl Workspace {
             let token = p.token;
             let model = &p.model;
             let id = model.id;
-            let detail = if p.remove {
-                format!("移除 {id} 登记？原始文件保留，不会删除本机数据。")
+            let name = if id == catalog::speaker::ID {
+                "3D-Speaker · 实验"
             } else {
+                id
+            };
+            let detail = if p.remove {
+                format!("移除 {name} 登记？原始文件保留，不会删除本机数据。")
+            } else {
+                let host = if id == catalog::speaker::ID {
+                    "GitHub"
+                } else {
+                    "Hugging Face"
+                };
                 format!(
-                    "下载并登记 {id}（{:.0} MiB）？当前模型保持不变。仅联系 Hugging Face 及其文件分发服务，不发送会议内容或凭据。文件保存在本机 SpeechModels 目录。已有同名文件仅校验，不覆盖。\nSHA-256 {}",
+                    "下载并登记 {name}（{:.0} MiB）？当前模型保持不变。仅联系 {host} 及其文件分发服务，不发送会议内容或凭据。文件保存在本机 SpeechModels 目录。已有同名文件仅校验，不覆盖。\nSHA-256 {}",
                     model.size as f64 / 1048576.,
                     model.digest
                 )

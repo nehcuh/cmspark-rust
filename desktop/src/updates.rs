@@ -169,6 +169,7 @@ impl Release {
                 };
                 if matches.next().is_some()
                     || asset.id == 0
+                    || meta.assets.iter().filter(|a| a.id == asset.id).count() != 1
                     || asset.size == 0
                     || asset.state != "uploaded"
                     || asset.url != format!("{API_RELEASES}/assets/{}", asset.id)

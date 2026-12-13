@@ -295,6 +295,40 @@ fn cancelled_invalid_or_stale_regroup_never_replaces_previous_suggestions() {
 }
 
 #[test]
+fn model_grouping_never_falls_back_to_an_existing_acoustic_cache() {
+    let f = Fixture::new();
+    let mut doc = f.open();
+    let path = f.temp.path().canonicalize().unwrap().join("speaker.onnx");
+    fs::write(&path, b"wrong model").unwrap();
+    f.worker.group(&mut doc, 2, &f.stop).unwrap();
+    let before = doc.rows.clone();
+    let run = |doc: &mut Document| f.worker.group_using(doc, 2, Some(&path), &f.stop);
+    assert!(run(&mut doc).unwrap_err().contains("登记"));
+    f.db.set(
+        "native.speaker.catalog.1",
+        &serde_json::to_string(&path).unwrap(),
+    )
+    .unwrap();
+    assert!(run(&mut doc).unwrap_err().contains("无法校验"));
+    assert!(doc.cached_analysis() && doc.rows == before);
+    assert!(
+        f.worker
+            .group_using(&mut doc, 2, Some(&path), &AtomicBool::new(true))
+            .is_err()
+    );
+    assert!(doc.rows == before);
+    doc.rows[3].stamp = "[00:00:03.000–00:01:03.001]".into();
+    assert!(run(&mut doc).unwrap_err().contains("最长"));
+    doc.rows[3].stamp = "[00:00:02.999–00:00:04.000]".into();
+    assert!(run(&mut doc).unwrap_err().contains("重叠"));
+    doc.rows[3].stamp.clone_from(&before[3].stamp);
+    doc.rows[2].verified = true;
+    doc.rows[3].verified = true;
+    doc.rows[1].verified = true;
+    assert!(run(&mut doc).unwrap_err().contains("未署名"));
+}
+
+#[test]
 fn no_acoustic_labels_for_silence_identical_sound_or_missing_timestamps() {
     let f = Fixture::new();
     for freq in [0., 145.] {
