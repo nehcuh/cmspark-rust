@@ -33,9 +33,7 @@ impl Source {
     }
 }
 
-#[cfg(target_os = "macos")]
 mod live;
-#[cfg(target_os = "macos")]
 pub(crate) use live::{Live, Preview, Purpose};
 #[cfg(target_os = "macos")]
 mod microphone;
@@ -224,13 +222,14 @@ pub(crate) fn record_live(
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn record(
+pub(crate) fn record_live(
     _: Source,
     path: &Path,
     stop: Arc<AtomicBool>,
     ready: impl FnOnce(),
+    captions: Option<Live>,
 ) -> Result<(), String> {
-    portable::record(path, stop, ready)
+    portable::record(path, stop, ready, captions)
 }
 
 #[cfg(all(test, target_os = "macos"))]

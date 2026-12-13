@@ -18,6 +18,7 @@ use uuid::Uuid;
 mod directories;
 mod handoff;
 mod mcp;
+mod reviews;
 #[cfg(test)]
 mod tests;
 mod turns;
@@ -36,6 +37,7 @@ pub(super) struct State {
     previous: Option<turns::Previous>,
     workspaces: workspace::Selections,
     documents: directories::State,
+    reviews: HashMap<u64, reviews::Link>,
 }
 struct Pending {
     ticket: Uuid,
@@ -51,6 +53,7 @@ enum Action {
     Agent(Session, Box<Prepared>),
     Mcp(Box<mcp::Prompt>),
     Handoff(Box<handoff::Handoff>),
+    Report(Box<reviews::Report>),
 }
 struct Session {
     id: Uuid,
@@ -85,6 +88,7 @@ impl State {
                 matches!(&p.action,Action::Agent(session,_) if session.thread==thread)
                     || matches!(&p.action,Action::Mcp(q) if q.thread==thread)
                     || matches!(&p.action,Action::Handoff(q) if q.thread==thread)
+                    || matches!(&p.action,Action::Report(q) if q.thread()==thread)
             })
             || self
                 .running
@@ -93,6 +97,7 @@ impl State {
     }
     pub(super) fn disconnect(&mut self, peer: u64) {
         self.documents.disconnect(peer);
+        self.reviews.remove(&peer);
         self.workspaces.disconnect(peer);
         self.pending.take_if(|p| p.peer == peer);
         self.running.take_if(|p| p.session.peer == peer);
@@ -100,6 +105,12 @@ impl State {
     }
     pub(super) fn stop_thread(&mut self, thread: &str) {
         self.documents.revoke(thread);
+        self.reviews.retain(|_, link| link.thread != thread);
+        if let Some(p) = self.pending.as_mut()
+            && matches!(&p.action,Action::Report(q) if q.thread()==thread)
+        {
+            p.revoked = true;
+        }
         self.workspaces.revoke(thread);
         self.revoke_previous(None, thread);
         if let Some(p) = self.pending.as_mut()
@@ -204,6 +215,7 @@ impl Pending {
     fn reject(&self, host: &Host, reason: &str) {
         match &self.action {
             Action::Handoff(q)=>q.deny(host,reason),
+            Action::Report(q)=>q.deny(host,reason),
             Action::Mcp(q)=>q.deny(),
             Action::Agent(session,_)=>session.deny(host,&self.request,reason),
             Action::Manage(_)=>host.response(self.peer,&self.request,json!({
@@ -259,6 +271,11 @@ impl Workspace {
             "workspace.pick" => return self.pick_plugin_workspace(peer, m, cx),
             "workspace.set" | "workspace.clear" => {
                 return self.change_plugin_workspace(peer, m, cx);
+            }
+            k if k.starts_with("terminal.review.") => return Ok(self.handle_review(peer, m, cx)),
+            "terminal.open" if self.host.plugins.reviews.contains_key(&peer) => {
+                return Ok(Some(json!({"type":"terminal.error","code":"native_only",
+                    "error":"请先关闭当前连接中的只读评审页面。"})));
             }
             // An extension may request local review, never type or launch.
             #[cfg(target_os = "macos")]
@@ -396,6 +413,7 @@ impl Workspace {
         // views. Do not close an unrelated, desktop-only terminal.
         let state = &mut self.host.plugins;
         state.workspaces = Default::default();
+        state.reviews.clear();
         if let Some(p) = state.pending.as_mut()
             && let Action::Handoff(q) = &p.action
         {
@@ -410,6 +428,7 @@ impl Workspace {
                 || p.request["type"] == "modules.set_enabled"
                 || p.request["type"] == "acp.toggle_enabled"
                 || matches!(&p.action, Action::Handoff(q) if !q.working())
+                || matches!(&p.action, Action::Report(_))
         });
         if let Some(p) = reject {
             p.reject(&self.host, EXPIRED);
@@ -425,6 +444,7 @@ impl Workspace {
 
     pub(super) fn plugin_tick(&mut self, cx: &mut Context<Self>) {
         self.expire_agent(cx);
+        self.expire_reviews();
         self.poll_mcp(cx);
         self.poll_handoff(cx);
         let state = &mut self.host.plugins;
@@ -481,6 +501,7 @@ impl Workspace {
             Action::Agent(_, prep) => (prep.preview.as_str(), true),
             Action::Mcp(q) => (q.preview.as_str(), true),
             Action::Handoff(q) => (q.preview.as_str(), false),
+            Action::Report(q) => (q.preview.as_str(), false),
         };
         Some((p.ticket, summary, p.allow(p.ticket, 1), run))
     }
@@ -530,6 +551,13 @@ impl Workspace {
             return;
         };
         match p.action {
+            Action::Report(q) => match q.confirm(self) {
+                Ok(()) => self.notice = "外部报告已保存，代码和测试仍未核验。".into(),
+                Err(e) => {
+                    q.deny(&self.host, EXPIRED);
+                    self.notice = e;
+                }
+            },
             Action::Handoff(q) => {
                 if let Err(e) = q.confirm(self) {
                     self.notice = e;

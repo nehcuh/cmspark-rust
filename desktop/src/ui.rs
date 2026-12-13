@@ -1586,7 +1586,23 @@ impl Render for Workspace {
             .h_full()
             .min_w_0()
             .flex_1()
-            .child(self.header(side, narrow, cx))
+            .child(self.header(side, narrow, cx));
+        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        let main = main.when(self.window_capture_active(), |v| {
+            v.child(
+                h_flex()
+                    .px_5()
+                    .gap_2()
+                    .child(muted("固定窗口采集或授权中 · 最长 30 分钟", cx))
+                    .child(
+                        Button::new("stop-window-capture")
+                            .small()
+                            .label("停止采集")
+                            .on_click(cx.listener(|this, _, _, cx| this.stop_window_capture(cx))),
+                    ),
+            )
+        });
+        let main = main
             .when(self.panel != Panel::None, |v| v.child(self.manage(w, cx)))
             .when(self.busy() && !self.sending(), |v| {
                 v.child(

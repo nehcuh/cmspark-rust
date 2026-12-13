@@ -78,10 +78,20 @@ export async function exerciseMiniTranslation(a,b,calls,pending){
   assert.equal(reply.translation.source_blocks[0].text,"Hello")
   const ask=(await mini(a,"target",{})).target
   assert.equal((await mini(a,"ask",{image_base64:bitmap(),question:"图上写了什么",expected_target:ask.id})).text,"图中为 HELLO")
+  const beforeOcr=calls.length
   if(process.platform==="darwin"){
     const ocr=await mini(a,"ocr",{image_base64:bitmap()})
     assert(ocr.ok && ocr.text.toUpperCase().replaceAll(" ","").includes("HELLO"))
+    console.log("PASS Mini reads synthetic text with local Vision OCR")
+  }else{
+    for(const image_base64 of ["not_an_image",bitmap()]){
+      const denied=await mini(a,"ocr",{image_base64})
+      assert.equal(denied.ok,false)
+      assert.match(denied.error,/暂不支持本机截图 OCR/)
+    }
+    console.log("PASS Mini declines unavailable OCR before decoding an image")
   }
+  assert.equal(calls.length,beforeOcr)
   const id="mini-"+crypto.randomUUID()
   const wait=mini(a,"translation_run",{...run,text:"mini-hold",id})
   for(let i=0;i<200&&!pending.has("mini-hold");i++)await new Promise(r=>setTimeout(r,10))
@@ -89,7 +99,8 @@ export async function exerciseMiniTranslation(a,b,calls,pending){
   assert.equal((await mini(a,"translation_cancel",{request_id:id,document_id:"wrong"})).cancelled,false)
   assert.equal((await mini(b,"translation_cancel",{request_id:id})).cancelled,false)
   assert.equal((await mini(a,"translation_cancel",{request_id:id})).cancelled,true)
+  assert.equal((await mini(a,"translation_run",run)).translation.blocks[0].text,"你好")
   pending.get("mini-hold")()
   assert(!(await wait).ok)
-  console.log("PASS Mini text, layout, one-image question and private OCR, model and document binding, cancellation discards late delivery")
+  console.log("PASS Mini text, layout, one-image question, model and document binding, immediate retry after cancellation and no late delivery")
 }

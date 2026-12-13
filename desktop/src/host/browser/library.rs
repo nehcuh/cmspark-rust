@@ -1,7 +1,7 @@
-//! Reads run on the desktop only after a specific Cockpit confirmation.
+//! Local actions run on the desktop only after a specific Cockpit confirmation.
 //! A request without its issuing database must fail before tool.execute.
 use super::tools::safe_text;
-use crate::store::{Store, recall};
+use crate::store::{Store, host_threads::reviews::catalog, recall};
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy)]
@@ -12,6 +12,7 @@ pub(super) enum Read {
     Knowledge,
     Skill,
     Sources,
+    Evidence(catalog::Operation),
 }
 const INVALID: &str = "本机查询参数不正确。";
 const ALL: [(Read, &str, &str); 5] = [
@@ -54,13 +55,13 @@ impl Read {
             }
             json!({"type":"function","function":{"name":name,"description":desc,
               "parameters":{"type":"object","properties":properties,"required":if required.is_empty(){json!([])}else{json!([required])},"additionalProperties":false}}})
-        }).collect()
+        }).chain(catalog::definitions()).collect()
     }
     fn limit(self) -> Option<(&'static str, u64)> {
         match self {
             Self::Current => Some(("max_hits", 12)),
             Self::Threads | Self::Knowledge => Some(("limit", 10)),
-            Self::Skill | Self::Sources | Self::Fleet => None,
+            Self::Skill | Self::Sources | Self::Fleet | Self::Evidence(_) => None,
         }
     }
     pub(super) fn parse(
@@ -69,6 +70,9 @@ impl Read {
     ) -> crate::Result<Option<(Self, &'static str, String)>> {
         if let Some((name, preview)) = super::super::fleet::preview(tool, args)? {
             return Ok(Some((Self::Fleet, name, preview)));
+        }
+        if let Some((op, name, preview)) = catalog::parse(tool, args)? {
+            return Ok(Some((Self::Evidence(op), name, preview)));
         }
         let Some((kind, name, desc)) = ALL.into_iter().find(|(_, name, _)| *name == tool) else {
             return Ok(None);
@@ -121,6 +125,7 @@ impl Read {
         let id = db.host_id(thread, false)?;
         let data = match self {
             Self::Fleet => return Err("invalid_command".into()),
+            Self::Evidence(op) => op.run(db, thread, args)?,
             Self::Current => {
                 let history = db.host_history(id)?;
                 recall::recall(history["messages"].as_array().ok_or(INVALID)?, args)?
@@ -138,7 +143,12 @@ impl Read {
             Self::Sources => db.browser_sources(thread, args["observation_id"].as_str())?,
             Self::Skill => db.approved_skill(args["name"].as_str().ok_or(INVALID)?)?,
         };
-        if data.to_string().len() > 64 * 1024 {
+        let limit = if matches!(self, Self::Evidence(_)) {
+            512 * 1024
+        } else {
+            64 * 1024
+        };
+        if data.to_string().len() > limit {
             return Err("查询结果过长，请缩小范围。".into());
         }
         Ok(json!({"success":true,"data":data}))

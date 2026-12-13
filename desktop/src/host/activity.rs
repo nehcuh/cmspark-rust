@@ -6,6 +6,8 @@ use store::host_activity::{self, Delivery};
 
 #[derive(Default)]
 pub(super) struct State {
+    #[cfg(target_os = "macos")]
+    pub(in crate::host) windows: windows::Session,
     importing: bool,
     preview: Option<preview::Pending>,
     pub(super) approval_nonce: HashMap<u64, uuid::Uuid>,
@@ -16,6 +18,10 @@ pub(super) struct State {
 impl State {
     pub(super) fn stop(&mut self) {
         // Keep the one-slot limit until an outstanding Vision call exits.
+        #[cfg(target_os = "macos")]
+        {
+            self.windows = Default::default();
+        }
         self.revoked = true;
         if let Some(job) = &self.preview {
             job.stop();
@@ -26,6 +32,8 @@ impl State {
 
 mod extract;
 mod preview;
+#[cfg(target_os = "macos")]
+mod windows;
 impl Workspace {
     pub(super) fn handle_activity(
         &mut self,
@@ -34,12 +42,16 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(db) = self.local.as_ref() else {
-            return;
-        };
         if !self.host.active(peer) || !self.host.peers.contains(&peer) || self.studio.quitting {
             return;
         }
+        #[cfg(target_os = "macos")]
+        if self.window_action(peer, m, w, cx) {
+            return;
+        }
+        let Some(db) = self.local.as_ref() else {
+            return;
+        };
         if matches!(
             m["type"].as_str(),
             Some("activity.preview" | "activity.preview.cancel" | "activity.preview_ocr")

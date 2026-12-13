@@ -184,5 +184,11 @@ mod tests {
         item.activate(0, 0);
         assert!(matches!(rx.try_recv(), Ok(Event::Menu(Command::Chat))));
         assert_eq!(item.menu().len(), COMMANDS.len());
+        item.send(Command::CaptureTodo);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::Menu(Command::CaptureTodo))
+        ));
+        assert!(rx.is_empty());
     }
 }

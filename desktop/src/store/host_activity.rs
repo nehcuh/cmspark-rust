@@ -9,7 +9,7 @@ pub(crate) mod extract;
 mod image;
 pub(crate) use image::checked_png;
 #[cfg(target_os = "macos")]
-pub(crate) use image::{preview_ocr, read_png};
+pub(crate) use image::{preview_ocr, read_png, scope};
 mod reminders;
 mod tasks;
 
@@ -51,6 +51,9 @@ pub(super) fn init(db: &Connection) -> super::Result<()> {
         CREATE TABLE IF NOT EXISTS panel_activity_images(
             id TEXT PRIMARY KEY, captured TEXT NOT NULL, hash TEXT UNIQUE NOT NULL,
             image BLOB NOT NULL, transcript TEXT NOT NULL, recognition TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS panel_activity_window_source(
+            source TEXT PRIMARY KEY REFERENCES panel_activity_images(id) ON DELETE CASCADE, details TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS panel_todo_drafts(
             id TEXT PRIMARY KEY,source TEXT NOT NULL REFERENCES panel_activity_images(id) ON DELETE CASCADE,
@@ -133,6 +136,10 @@ pub(crate) fn busy(m: &Value) -> Value {
 }
 
 impl Store {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn window_settings(&self) -> Option<(u64, u64, String)> {
+        self.db.query_row("SELECT revision,interval_ms,language FROM panel_activity WHERE interval_ms BETWEEN 3000 AND 600000 AND language IN ('zh-Hans','zh-Hant','en-US')",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).ok()
+    }
     pub(crate) fn host_activity(&self, m: &Value, current: impl Fn() -> bool) -> Value {
         let id = request_id(m).unwrap_or("");
         self.personal_request(m, &current)

@@ -7,6 +7,8 @@ use ring::digest::{SHA256, digest};
 use std::io::Cursor;
 use zeroize::Zeroizing;
 #[cfg(target_os = "macos")]
+pub(crate) mod scope;
+#[cfg(target_os = "macos")]
 mod vision;
 
 const BAD: Error = Error(
@@ -33,6 +35,7 @@ pub(crate) struct Prepared {
     id: String,
     revision: u64,
     picture: Result<Picture>,
+    origin: Option<Value>,
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -91,6 +94,7 @@ impl Import {
             id: self.id,
             revision: self.revision,
             picture,
+            origin: None,
         }
     }
 
@@ -198,6 +202,12 @@ impl Store {
                 if n != 1 {
                     return Err(STORAGE);
                 }
+                if let Some(details) = pending.origin {
+                    tx.execute(
+                        "INSERT INTO panel_activity_window_source(source,details) VALUES (?,?)",
+                        params![source, details.to_string()],
+                    )?;
+                }
                 self.prune_sources()?;
                 self.bump_activity()?;
                 (source, read)
@@ -219,7 +229,7 @@ impl Store {
     }
 
     pub(super) fn activity_sources(&self) -> Result<Vec<Value>> {
-        let mut stmt=self.db.prepare("SELECT id,captured,hash,length(image),recognition FROM panel_activity_images ORDER BY captured DESC,rowid DESC")?;
+        let mut stmt=self.db.prepare("SELECT id,captured,hash,length(image),recognition,details FROM panel_activity_images LEFT JOIN panel_activity_window_source ON source=id ORDER BY captured DESC,panel_activity_images.rowid DESC")?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -227,13 +237,19 @@ impl Store {
                 r.get::<_, String>(2)?,
                 r.get::<_, usize>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
             ))
         })?;
         rows.map(|item|{
-            let (id,time,hash,bytes,raw)=item?;
+            let (id,time,hash,bytes,raw,details)=item?;
             let result:Value=serde_json::from_str(&raw).map_err(|_|STORAGE)?;
-            Ok(json!({"id":id,"captured_at":time,"app_id":"manual.screenshot","app_name":"用户导入截图（应用未核实）",
-                "window_title":"","origin":"manual_import","sha256":hash,"bytes":bytes,"recognition":result}))
+            let mut source=json!({"id":id,"captured_at":time,"app_id":"manual.screenshot","app_name":"用户导入截图（应用未核实）",
+                "window_title":"","origin":"manual_import","sha256":hash,"bytes":bytes,"recognition":result});
+            if let Some(raw)=details {
+                let meta:Value=serde_json::from_str(&raw).map_err(|_|STORAGE)?;
+                for key in ["app_id","app_name","binding_id","conversation_title","origin"] {source[key]=meta[key].clone();}
+            }
+            Ok(source)
         }).collect()
     }
 

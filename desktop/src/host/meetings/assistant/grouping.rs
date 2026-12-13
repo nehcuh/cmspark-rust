@@ -70,8 +70,9 @@ impl Grouping {
         }
         let labels = acoustic::cluster(&mut vectors, k, stop).map_err(|_| MISSING)?;
         let chosen = labels.iter().copied().max().ok_or(MISSING)?;
+        let ids = acoustic::available_ids(lines.iter().filter_map(|row| row["speaker"].as_str()));
         for (index, label) in indices.into_iter().zip(labels) {
-            lines[index]["speaker"] = json!(format!("发言人{label}"));
+            lines[index]["speaker"] = json!(format!("发言人{}", ids[label - 1]));
         }
         Ok(chosen)
     }
@@ -248,6 +249,14 @@ mod tests {
         assert_ne!(copy[1]["speaker"], copy[2]["speaker"]);
         assert_eq!(copy[2]["speaker"], copy[3]["speaker"]);
         assert_eq!(copy[4]["speaker"], "人工署名");
+        let mut reserved = meeting.lines().to_owned();
+        reserved[4]["speaker"] = json!("发言人 1");
+        grouping
+            .group(&mut reserved, 2, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(reserved[4]["speaker"], "发言人 1");
+        assert_eq!(reserved[0]["speaker"], "发言人2");
+        assert_eq!(reserved[3]["speaker"], "发言人3");
         let current = meeting.lines().to_vec();
         assert!(current[0]["speaker"].is_null());
         let mut changed = current;

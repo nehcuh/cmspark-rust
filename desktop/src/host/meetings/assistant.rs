@@ -4,6 +4,7 @@
 mod content;
 mod generation;
 mod grouping;
+mod live;
 pub(super) use grouping::Grouping;
 mod refine;
 mod resources;
@@ -160,9 +161,11 @@ struct Token {
     scope: String,
     until: Instant,
     cursor: usize,
+    runs: std::collections::HashSet<Uuid>,
 }
 
 struct Pending {
+    preview: Option<live::Preview>,
     generation: Option<u64>,
     lane: &'static str,
     owner: String,
@@ -232,6 +235,7 @@ impl Assistant {
                 scope,
                 until: Instant::now() + Duration::from_secs(seconds),
                 cursor: 0,
+                runs: Default::default(),
             },
         );
         Ok(id)
@@ -320,6 +324,7 @@ impl Assistant {
             })
             .map_err(|_| BUSY)?;
         self.pending.push(Pending {
+            preview: None,
             generation: if lane == refine::LANE {
                 m["refineGen"].as_u64()
             } else {
@@ -449,7 +454,19 @@ impl Workspace {
         }
         let peer = s.grant.as_ref().map(|p| p.peer);
         let meeting = s.grant.as_mut().and_then(|p| p.meeting.as_mut());
-        if let Some((id, response)) = s.assistant.poll(meeting, self.local.as_ref())
+        let preview = meeting
+            .as_deref()
+            .and_then(|meeting| s.assistant.live_preview(meeting));
+        let completed = s.assistant.poll(meeting, self.local.as_ref());
+        if s.assistant
+            .pending
+            .iter()
+            .any(|p| p.lane == LIVE && !p.stop.load(Ordering::Acquire))
+            && let (Some(peer), Some(delta)) = (peer, preview)
+        {
+            self.host.send(peer, delta);
+        }
+        if let Some((id, response)) = completed
             && let Some(peer) = peer
         {
             self.host.response(peer, &json!({"id":id}), response);

@@ -102,6 +102,7 @@ impl Workspace {
         match self.host_route(peer, &m, w, cx) {
             Ok(Some(mut reply)) => {
                 self.project_document_paths(peer, &mut reply);
+                self.review_thread_changed(peer, &m, &reply, cx);
                 #[cfg(target_os = "macos")]
                 match m["type"].as_str() {
                     Some("thread.select") => self.terminal_thread_changed(
@@ -763,7 +764,7 @@ impl Workspace {
                 }
                 let stop = self.host.stop_progress(db, public)?;
                 let children = self.reap_workers(Some(public));
-                let cancelled = self.host.queued.remove(public).is_some()
+                let cancelled = self.host.cancel_queue(public, "cancelled")
                     || parsing
                     || stage
                     || stop

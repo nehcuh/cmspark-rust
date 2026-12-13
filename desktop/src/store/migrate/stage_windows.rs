@@ -120,7 +120,7 @@ impl Output {
     ) -> Result<Staged> {
         check(stop)?;
         self.check()?;
-        if !matches!(suffix, "" | ".webm" | ".wav" | ".txt") {
+        if !matches!(suffix, "" | ".webm" | ".wav" | ".txt" | ".md") {
             return Err(WRITE.into());
         }
         let path = self.path.join(format!(".{}.part{suffix}", Uuid::new_v4()));
@@ -308,7 +308,7 @@ pub(crate) fn publish_private(
 ) -> Result<()> {
     let name = out.file_name().and_then(|n| n.to_str()).ok_or(WRITE)?;
     let (id, ext) = name.split_once('.').ok_or(WRITE)?;
-    if !matches!(ext, "wav" | "txt" | "webm")
+    if !matches!(ext, "wav" | "txt" | "webm" | "md")
         || !Uuid::parse_str(id).is_ok_and(|v| v.to_string() == id)
     {
         return Err(WRITE.into());
@@ -375,11 +375,11 @@ mod tests {
     #[test]
     fn picked_export_rejects_nonlocal_destinations_and_removes_cancelled_writes() {
         for name in [
-            r"\localhostshare",
-            r"\.C:Users",
-            r"\?UNChostshare",
+            r"\\localhost\share",
+            r"\\.\C:\Users",
+            r"\\?\UNC\localhost\share",
             "relative",
-            r"C:",
+            r"C:\",
         ] {
             assert!(Output::for_export(Path::new(name)).is_err());
         }

@@ -18,7 +18,7 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperState};
 mod macos;
 #[cfg(not(target_os = "macos"))]
 #[path = "wave.rs"]
-mod wave;
+pub(super) mod wave;
 #[path = "webm/mod.rs"]
 mod webm;
 #[cfg(windows)]

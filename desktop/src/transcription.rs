@@ -11,6 +11,8 @@ mod recognizer;
 pub(crate) mod track;
 #[cfg(windows)]
 pub(crate) use recognizer::validate_pinned;
+#[cfg(not(target_os = "macos"))]
+pub(crate) use recognizer::wave::PcmClock;
 pub(crate) use recognizer::{Captioner, Prepared, decode, timestamp};
 
 pub(crate) fn audible(pcm: &[f32]) -> bool {

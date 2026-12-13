@@ -91,6 +91,7 @@ impl Workspace {
             cx.notify();
             return;
         };
+        self.host.expire_handoff();
         if self.host.opening_view()
             || self.host.mini.transfer.busy()
             || !crate::meeting::snapshot::supported()
@@ -108,8 +109,7 @@ impl Workspace {
             &[PromptButton::cancel("取消"),PromptButton::new("选择一个窗口")],cx);
         let start = Instant::now();
         cx.spawn(async move |this, cx| {
-            let picked = if prompt.await == Ok(1)
-                && start.elapsed() < Duration::from_secs(60)
+            let picked = if desktop_approval!(prompt, cx, flag, start + Duration::from_secs(60))
                 && !flag.load(Ordering::Acquire)
                 && this
                     .update(cx, |s, _| s.host.single_panel() == Some(peer))
@@ -133,6 +133,12 @@ impl Workspace {
                     return;
                 }
                 s.host.handoff_status = match picked {
+                    Ok(shot)
+                        if matches!(action, "ask" | "translate_image")
+                            && shot.png.len() > MODEL_LIMIT =>
+                    {
+                        "请缩小窗口后重试，问答和翻译只接受 4 MiB 以内的图片。".into()
+                    }
                     Ok(shot)
                         if !flag.load(Ordering::Acquire)
                             && s.host.single_panel() == Some(peer)

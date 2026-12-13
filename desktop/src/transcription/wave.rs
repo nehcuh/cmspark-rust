@@ -148,6 +148,90 @@ fn filter(rate: usize, phase: usize) -> [f32; TAPS] {
     taps.map(|w| w / scale)
 }
 
+// Use identical filter phases and absolute sample positions for captions
+// and the full, saved WAV. Only the recording worker touches this state.
+struct Sampler {
+    rate: usize,
+    kernels: Vec<Option<Box<[f32; TAPS]>>>,
+}
+impl Sampler {
+    fn new(rate: usize) -> Self {
+        Self {
+            rate,
+            kernels: vec![None; RATE],
+        }
+    }
+    fn render(&mut self, mono: &[f32], first: usize, at: usize, end: usize) -> Vec<f32> {
+        let mut pcm = Vec::with_capacity(end - at);
+        for frame in at..end {
+            let tick = frame * self.rate;
+            let index = tick / RATE;
+            if self.rate == RATE {
+                pcm.push(mono[index - first]);
+                continue;
+            }
+            let phase = tick % RATE;
+            let kernel =
+                self.kernels[phase].get_or_insert_with(|| Box::new(filter(self.rate, phase)));
+            let sample = kernel
+                .iter()
+                .enumerate()
+                .map(|(i, weight)| {
+                    let pos = (index + i + 1)
+                        .saturating_sub(RADIUS)
+                        .min(first + mono.len() - 1);
+                    mono[pos - first] * weight
+                })
+                .sum::<f32>();
+            pcm.push(sample.clamp(-1., 1.));
+        }
+        pcm
+    }
+}
+
+pub(crate) struct PcmClock {
+    sampler: Sampler,
+    at: usize,
+    first: usize,
+    history: Vec<f32>,
+}
+impl PcmClock {
+    pub(crate) fn new(rate: u32) -> Self {
+        Self {
+            sampler: Sampler::new(rate as usize),
+            at: 0,
+            first: 0,
+            history: Vec::new(),
+        }
+    }
+
+    // Never pad a callback boundary. Wait for the right filter margin and
+    // discard all but the left margin. A partial final window is recovered
+    // by the full WAV pass, never published as completed live transcription.
+    pub(crate) fn push(&mut self, bytes: &[u8], mut emit: impl FnMut(usize, Vec<f32>)) {
+        self.history.extend(
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|v| i16::from_le_bytes(*v) as f32 / 32768.),
+        );
+        let rate = self.sampler.rate;
+        let margin = if rate == RATE { 0 } else { RADIUS };
+        let after = self.first + self.history.len();
+        let available = (after.saturating_sub(margin) * RATE).div_ceil(rate);
+        while self.at < available {
+            let end = available.min(self.at + RATE / 4);
+            let pcm = self.sampler.render(&self.history, self.first, self.at, end);
+            emit(self.at, pcm);
+            self.at = end;
+        }
+        let first = (self.at * rate / RATE).saturating_sub(margin).min(after);
+        self.history.drain(..first - self.first);
+        self.first = first;
+    }
+}
+
 pub(crate) fn decode(
     media: &Path,
     stop: &AtomicBool,
@@ -177,7 +261,7 @@ fn decode_file(
     let duration = (frames * RATE).div_ceil(f.rate);
     let stride = f.channels * f.bytes;
     let mut windows = Windows::default();
-    let mut kernels = vec![None; RATE];
+    let mut sampler = Sampler::new(f.rate);
     for at in (0..duration).step_by(RATE) {
         check(stop)?;
         let end = duration.min(at + RATE);
@@ -191,26 +275,7 @@ fn decode_file(
             .chunks_exact(stride)
             .map(|frame| f.mono(frame))
             .collect::<Result<_>>()?;
-        let mut pcm = Vec::with_capacity(end - at);
-        for frame in at..end {
-            let tick = frame * f.rate;
-            let index = tick / RATE;
-            if f.rate == RATE {
-                pcm.push(mono[index - first]);
-                continue;
-            }
-            let phase = tick % RATE;
-            let kernel = kernels[phase].get_or_insert_with(|| filter(f.rate, phase));
-            let sample = kernel
-                .iter()
-                .enumerate()
-                .map(|(i, weight)| {
-                    let pos = (index + i + 1).saturating_sub(RADIUS).min(frames - 1);
-                    mono[pos - first] * weight
-                })
-                .sum::<f32>();
-            pcm.push(sample.clamp(-1., 1.));
-        }
+        let pcm = sampler.render(&mono, first, at, end);
         windows.append(at, &pcm, &mut emit)?;
     }
     check(stop)?;
@@ -260,6 +325,43 @@ mod tests {
         file.write_all(bytes).unwrap();
         file.rewind().unwrap();
         file
+    }
+
+    #[test]
+    fn live_and_saved_pcm_match_exactly_across_irregular_device_callbacks() {
+        for rate in [8000u32, 16000, 22050, 44100, 48000, 96000] {
+            let raw = (0..rate + 157)
+                .flat_map(|i| ((i * 157) as i16).to_le_bytes())
+                .collect::<Vec<_>>();
+            let mut wav = crate::transcription::pcm_header_at(raw.len() as u32, rate).to_vec();
+            wav.extend_from_slice(&raw);
+            let mut saved = Vec::new();
+            decode_file(input(&wav), &AtomicBool::default(), |at, pcm| {
+                assert_eq!(at, saved.len());
+                saved.extend_from_slice(pcm);
+                Ok(())
+            })
+            .unwrap();
+            let mut clock = PcmClock::new(rate);
+            let mut streamed = Vec::new();
+            let mut data = raw.as_slice();
+            for n in [2, 38, 4096, 116, 1630, 8].into_iter().cycle() {
+                let (head, tail) = data.split_at(n.min(data.len()));
+                clock.push(head, |at, pcm| {
+                    assert_eq!(at, streamed.len());
+                    assert!(pcm.len() <= RATE / 4);
+                    streamed.extend(pcm);
+                });
+                assert!(clock.history.len() <= RADIUS * 2);
+                data = tail;
+                if data.is_empty() {
+                    break;
+                }
+            }
+            assert!(streamed.len() >= RATE);
+            assert!(saved.len() - streamed.len() <= RADIUS * 2);
+            assert_eq!(streamed, saved[..streamed.len()]);
+        }
     }
 
     #[test]

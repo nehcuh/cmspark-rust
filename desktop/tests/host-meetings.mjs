@@ -85,6 +85,7 @@ const dir = mkdtempSync(join(tmpdir(), "cm-meeting-"))
 const calls = []
 const probes = []
 let held, cancelled = false
+let finishDraft
 const server = createServer(async (req,res) => {
   try {
     if (req.url==="/v1/models") {
@@ -135,6 +136,15 @@ const server = createServer(async (req,res) => {
     if (data.mode === "ask") return send({claims:[{text:"Synthetic answer",quote:data.prompt==="bad quote"?"fabricated hidden quote":source,source:"transcript"}]})
     if (data.mode === "edit") return send({edits:[{before:"Synthetic decision",after:"Reviewed decision"}]})
     assert.equal(data.selected[0].text,"SYNTHETIC GLOSSARY")
+    if (calls.length===1 && !data.template && !data.visual) {
+      const frame=text=>"data: "+JSON.stringify({choices:[{delta:{content:text}}]})+"\n\n"
+      const first=JSON.stringify({items:[{line:1,point:"Synthetic decision",quote:source}]}).slice(0,-1)
+      res.write(frame(first.slice(0,15)))
+      res.write(frame(first.slice(15)))
+      // Finish only after a verified interim line reached the original peer.
+      finishDraft=()=>res.end(frame(',"corrections":[]}')+"data: [DONE]\n\n")
+      return
+    }
     return send({items:[{line:1,point:"Synthetic decision",quote:source}]})
   } catch (e) {
     failure=e;res.destroy()
@@ -691,7 +701,17 @@ try {
   const original = join(dir,files()[0])
   const first = readFileSync(original, "utf8")
   assert(first.length > 20)
-  const draft=await inMeeting("live",{action:"run",token:live.token,run:randomUUID()})
+  const liveRun=randomUUID()
+  const onDraft=inMeeting("live",{action:"run",token:live.token,run:liveRun})
+  const preview=await take(queue,"verified pending live item",m=>m.type==="meeting.live.delta")
+  assert.equal(preview.meeting_id,meeting)
+  assert.equal(preview.run,liveRun)
+  assert(preview.text.includes("Synthetic decision") && !preview.text.includes("SYNTHETIC GLOSSARY"))
+  assert(!preview.text.includes('{"items":'))
+  assert.equal(readFileSync(original,"utf8"),first)
+  finishDraft()
+  const draft=await onDraft
+  assert.equal(preview.text,draft.draft)
   assert.equal(draft.type,"meeting.live.result",draft.message)
   assert(draft.draft.includes("Synthetic decision") && draft.corrected)
   assert.equal((await inMeeting("live",{action:"run",token:live.token,run:randomUUID()})).code,"stale")

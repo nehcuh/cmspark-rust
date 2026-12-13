@@ -9,6 +9,7 @@ mod capture;
 mod search;
 mod translation;
 
+const MODEL_LIMIT: usize = 4 * 1024 * 1024;
 const BAD: &str = "请求内容已变化，请重新打开快速操作。";
 const BUSY: &str = "上一项快速操作仍在进行，请先完成或停止。";
 const UNAVAILABLE: &str = "请在桌面端选择可用的本机模型。";
@@ -26,6 +27,7 @@ impl Drop for Job {
 #[derive(Default)]
 pub(super) struct State {
     jobs: HashMap<u64, Job>,
+    workers: Vec<std::sync::Weak<()>>,
     searches: HashSet<u64>,
     #[cfg(target_os = "macos")]
     pub(super) transfer: capture::Transfer,
@@ -44,12 +46,12 @@ impl State {
             j.stopped.store(true, Ordering::Release);
         }
     }
-    fn cancel_request(&self, peer: u64, m: &Value) -> bool {
+    fn cancel_request(&mut self, peer: u64, m: &Value) -> bool {
         if let Some(j) = self.jobs.get(&peer)
             && m["request_id"] == j.id
             && m["document_id"] == j.document
         {
-            j.stopped.store(true, Ordering::Release);
+            self.jobs.remove(&peer);
             return true;
         }
         false
@@ -113,7 +115,7 @@ impl Host {
 
 impl Workspace {
     fn mini_target(&self, peer: u64, document: &str, mode: &str) -> Result<(Model, Value)> {
-        let model = self.text_target(mode != "ask").map_err(|_| UNAVAILABLE)?;
+        let model = self.text_target(mode == "text").map_err(|_| UNAVAILABLE)?;
         if model.endpoint.provider() != inference::Provider::Local
             || !store::host_config::valid_model(&model.name)
             || model.endpoint.mentions_credential(&model.name)
@@ -142,7 +144,10 @@ impl Workspace {
         else {
             return;
         };
-        if self.studio.quitting || self.studio.migration.busy() {
+        if !self.host.browser.panel_surface(peer)
+            || self.studio.quitting
+            || self.studio.migration.busy()
+        {
             self.host.mini_result(peer, &id, Err(BUSY.into()));
             return;
         }
@@ -178,15 +183,25 @@ impl Workspace {
     ) -> Result<Option<Value>> {
         let document = safe_id(&m["document_id"]).ok_or(BAD)?.to_owned();
         if m["op"] == "translation_cancel" && shape(&m, &["request_id"]) {
-            return Ok(Some(
-                json!({"cancelled":self.host.mini.cancel_request(peer,&m)}),
-            ));
+            let cancelled = self.host.mini.cancel_request(peer, &m);
+            if cancelled {
+                self.host.mini_result(
+                    peer,
+                    m["request_id"].as_str().unwrap_or_default(),
+                    Err("快速操作已停止。".into()),
+                );
+            }
+            return Ok(Some(json!({"cancelled":cancelled})));
         }
         #[cfg(target_os = "macos")]
         if m["op"] == "claim" {
             return self.claim_image(peer, &document, &m).map(Some);
         }
         let mode = mode(&m)?;
+        #[cfg(not(target_os = "macos"))]
+        if mode == "ocr" {
+            return Err("此平台暂不支持本机截图 OCR。".into());
+        }
         let model = if mode == "ocr" {
             if !shape(&m, &["image_base64"]) {
                 return Err(BAD.into());
@@ -250,7 +265,10 @@ impl Workspace {
             }
             Some(model)
         };
-        if self.host.mini.jobs.contains_key(&peer) {
+        // Cancel releases the logical slot synchronously. A stalled native
+        // call can finish in the background, but cannot spawn unlimited workers.
+        self.host.mini.workers.retain(|w| w.strong_count() != 0);
+        if self.host.mini.workers.len() >= 4 || self.host.mini.jobs.contains_key(&peer) {
             return Err(BUSY.into());
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -270,9 +288,12 @@ impl Workspace {
         let receiver = m["expected_target"].clone();
         let (tx, rx) = async_channel::bounded(1);
         let flag = stop.clone();
+        let token = Arc::new(());
+        self.host.mini.workers.push(Arc::downgrade(&token));
         if std::thread::Builder::new()
             .name("mini-local".into())
             .spawn(move || {
+                let _worker = token;
                 let _ = tx.try_send(execute(m, mode, model, language, flag));
             })
             .is_err()
@@ -353,7 +374,7 @@ fn execute(
             let _ = language;
             return Err("此截图未取得可用的本机识别文字。".into());
         }
-        if png.len() > 4 * 1024 * 1024 {
+        if png.len() > MODEL_LIMIT {
             return Err("请缩小截图，图片模型单次输入限 4 MiB。".into());
         }
         pictures.push(inference::Picture {

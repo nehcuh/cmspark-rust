@@ -8,7 +8,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     time::{Duration, Instant},
@@ -19,12 +19,78 @@ mod device;
 #[cfg(test)]
 mod tests;
 
-const INPUT: &str = "默认录音设备不可用，请检查设备和系统麦克风权限。";
-const GAP: &str = "输入设备变化、录音断流或处理超时。";
+#[cfg(windows)]
+const PERMISSION: &str =
+    "麦克风访问被拒绝。请在 Windows 设置的「麦克风」隐私页允许桌面应用访问，再重新确认录音。";
+#[cfg(not(windows))]
+const PERMISSION: &str = "麦克风访问被拒绝。请检查桌面隐私权限和音频输入权限，再重新确认录音。";
+const INPUT: &str = "默认录音设备不可用。请检查默认输入、音频服务和系统麦克风权限，再重试。";
+const BUSY: &str = "麦克风正被占用。请先结束其他应用的独占录音，再重试。";
+const DISCONNECTED: &str = "录音设备已断开或切换。请确认默认输入后重新开始录音。";
+const GAP: &str = "录音断流或处理超时。请检查输入设备后重试。";
 const FORMAT: &str = "请选择单声道或双声道、8–96 kHz 的默认录音设备。";
 const STALL: Duration = Duration::from_secs(3);
 const BLOCK: usize = 2048;
 const DEPTH: usize = 128;
+
+// Preserve the first device failure across the callback boundary, without
+// retaining backend messages (which may contain device names or paths).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Failure(u8);
+impl Failure {
+    const GAP: Self = Self(1);
+    const DENIED: Self = Self(2);
+    const BUSY: Self = Self(3);
+    const LOST: Self = Self(4);
+    const FORMAT: Self = Self(5);
+    const HOST: Self = Self(6);
+    fn classify(error: &cpal::Error) -> Self {
+        use cpal::ErrorKind::*;
+        match error.kind() {
+            PermissionDenied => Self::DENIED,
+            DeviceBusy => Self::BUSY,
+            DeviceNotAvailable | DeviceChanged | StreamInvalidated => Self::LOST,
+            UnsupportedConfig => Self::FORMAT,
+            HostUnavailable => Self::HOST,
+            // CPAL 0.18.2 WASAPI preserves E_ACCESSDENIED as the signed
+            // HRESULT in io::Error's numeric suffix on BackendError.
+            #[cfg(windows)]
+            BackendError
+                if error
+                    .message()
+                    .is_some_and(|m| m.ends_with("(os error -2147024891)")) =>
+            {
+                Self::DENIED
+            }
+            _ => Self::GAP,
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::DENIED => PERMISSION,
+            Self::BUSY => BUSY,
+            Self::LOST => DISCONNECTED,
+            Self::FORMAT => FORMAT,
+            Self::HOST => INPUT,
+            _ => GAP,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Fault(AtomicU8);
+impl Fault {
+    fn set(&self, cause: Failure) {
+        let _ = self
+            .0
+            .compare_exchange(0, cause.0, Ordering::Release, Ordering::Relaxed);
+    }
+    fn get(&self) -> Option<Failure> {
+        let n = self.0.load(Ordering::Acquire);
+        (n != 0).then_some(Failure(n))
+    }
+}
 
 struct Packet {
     bytes: [u8; BLOCK * 2],
@@ -32,12 +98,12 @@ struct Packet {
 }
 struct Sender {
     tx: SyncSender<Packet>,
-    failed: Arc<AtomicBool>,
+    failed: Arc<Fault>,
     stop: Arc<AtomicBool>,
 }
 struct Input {
     rx: Receiver<Packet>,
-    failed: Arc<AtomicBool>,
+    failed: Arc<Fault>,
     rate: u32,
 }
 
@@ -46,7 +112,7 @@ fn pipe(rate: u32, stop: Arc<AtomicBool>) -> Result<(Input, Sender), String> {
         return Err(FORMAT.into());
     }
     let (tx, rx) = mpsc::sync_channel(DEPTH);
-    let failed = Arc::new(AtomicBool::new(false));
+    let failed = Arc::new(Fault::default());
     Ok((
         Input {
             rx,
@@ -63,11 +129,11 @@ impl Sender {
         f32: FromSample<T>,
     {
         if !matches!(channels, 1 | 2) || !samples.len().is_multiple_of(channels) {
-            self.failed.store(true, Ordering::Release);
+            self.failed.set(Failure::GAP);
             return;
         }
         for input in samples.chunks(BLOCK * channels) {
-            if self.stop.load(Ordering::Acquire) || self.failed.load(Ordering::Acquire) {
+            if self.stop.load(Ordering::Acquire) || self.failed.get().is_some() {
                 return;
             }
             let mut packet = Packet {
@@ -78,7 +144,7 @@ impl Sender {
                 let sample =
                     frame.iter().map(|s| f32::from_sample(*s)).sum::<f32>() / channels as f32;
                 if !sample.is_finite() {
-                    self.failed.store(true, Ordering::Release);
+                    self.failed.set(Failure::GAP);
                     return;
                 }
                 let pcm = (sample * 32768.).round() as i16;
@@ -86,7 +152,7 @@ impl Sender {
                 packet.len += 2;
             }
             if self.tx.try_send(packet).is_err() {
-                self.failed.store(true, Ordering::Release);
+                self.failed.set(Failure::GAP);
                 return;
             }
         }
@@ -100,7 +166,7 @@ struct Capture {
     pending: Vec<u8>,
 }
 impl Capture {
-    fn push(&mut self, packet: Packet) -> Result<(), String> {
+    fn push(&mut self, packet: &Packet) -> Result<(), String> {
         let total = self.frames + packet.len as u64 / 2;
         if total > MAX_CAPTURE.as_secs() * u64::from(self.rate) {
             return Err(LIMIT.into());
@@ -127,6 +193,7 @@ fn save(
     file: Microphone,
     stop: &AtomicBool,
     ready: impl FnOnce(),
+    captions: Option<super::Live>,
     input: Input,
     stream: impl Sized,
 ) -> Result<(), String> {
@@ -136,11 +203,14 @@ fn save(
         frames: 0,
         pending: Vec::with_capacity(input.rate as usize * 2 + BLOCK * 2),
     };
+    let mut subtitles = captions
+        .and_then(|c| super::live::Session::start(c, false))
+        .map(|session| (session, crate::transcription::PcmClock::new(input.rate)));
     let mut ready = Some(ready);
     let mut started = Instant::now();
     let mut last = started;
     let result = loop {
-        if input.failed.load(Ordering::Acquire) {
+        if input.failed.get().is_some() {
             break Err(GAP.to_owned());
         }
         match user_stop(started.elapsed(), stop) {
@@ -161,8 +231,13 @@ fn save(
                     break Err(CANCELLED.into());
                 }
                 last = Instant::now();
-                if let Err(e) = capture.push(packet) {
+                if let Err(e) = capture.push(&packet) {
                     break Err(e);
+                }
+                if let Some((session, clock)) = &mut subtitles {
+                    session
+                        .sink
+                        .push_portable(clock, &packet.bytes[..packet.len]);
                 }
                 if let Some(signal) = ready.take() {
                     started = last;
@@ -176,13 +251,18 @@ fn save(
     // Drop the input before finishing the file. No device or callback outlives
     // a normal receipt. Keep a valid prefix on device loss, marked as error.
     drop(stream);
+    drop(subtitles);
+    let failed = input.failed.get().map(Failure::message);
     if ready.is_some() {
+        if let Some(reason) = failed {
+            return Err(reason.into());
+        }
         return result;
     }
     let mut result = result;
     if result.is_ok() || result.as_ref().err().map(String::as_str) == Some(GAP) {
         for packet in input.rx.try_iter() {
-            if let Err(e) = capture.push(packet) {
+            if let Err(e) = capture.push(&packet) {
                 result = Err(e);
                 break;
             }
@@ -192,8 +272,10 @@ fn save(
         capture.flush()?;
     }
     capture.file.check().map_err(|_| SAVE_ERROR)?;
-    if result.is_ok() && input.failed.load(Ordering::Acquire) {
-        result = Err(GAP.into());
+    if (result.is_ok() || result.as_ref().err().map(String::as_str) == Some(GAP))
+        && let Some(reason) = failed
+    {
+        result = Err(reason.into());
     }
     result.map_err(|e| format!("{e}已保留之前的片段，请在文件夹中核对。"))
 }
@@ -202,6 +284,7 @@ pub(super) fn record(
     path: &Path,
     stop: Arc<AtomicBool>,
     ready: impl FnOnce(),
+    captions: Option<super::Live>,
 ) -> Result<(), String> {
     let _permit = super::Permit::acquire(&stop)?;
     let file = Microphone::open(path).map_err(|_| SAVE_ERROR)?;
@@ -212,5 +295,5 @@ pub(super) fn record(
     let (input, stream) = device::open(stop.clone())?;
     #[cfg(test)]
     let (input, stream) = tests::synthetic(stop.clone())?;
-    save(file, &stop, ready, input, stream)
+    save(file, &stop, ready, captions, input, stream)
 }

@@ -24,6 +24,8 @@ pub(crate) use knowledge::KnowledgePreview;
 pub use response::PendingResponse;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::waveform;
 
 const MAX_TEXT: usize = 2 * 1024 * 1024;
 const MAX_ROWS: usize = 20_000;
@@ -62,6 +64,7 @@ pub struct Document {
     hash: String,
     version: Version,
     audio_version: Option<Version>,
+    grouping: acoustic::Session,
 }
 
 impl Document {
@@ -100,11 +103,13 @@ impl Document {
         let old = std::mem::replace(&mut segment.speaker, speaker.to_owned());
         segment.content = body.into();
         segment.verified = true;
+        self.grouping.protect(index);
         if same_name && old != speaker {
             for (i, row) in self.rows.iter_mut().enumerate() {
                 if i != index && row.speaker == old {
                     row.speaker = speaker.to_owned();
                     row.verified = false;
+                    self.grouping.protect(i);
                 }
             }
         }
@@ -212,6 +217,7 @@ struct Source {
     path: PathBuf,
     file: File,
     before: Version,
+    text_hash: Option<String>,
 }
 
 impl Source {
@@ -229,19 +235,30 @@ impl Source {
             path,
             file,
             before: Version { identity, length },
+            text_hash: None,
         };
         source.check()?;
         Ok(source)
     }
 
     fn check(&self) -> Result<()> {
-        if version(&self.file).is_ok_and(|v| v == self.before.identity)
-            && private_file(&self.path).is_ok_and(|(_, v)| v == self.before.identity)
-        {
-            Ok(())
-        } else {
-            Err(CHANGED.into())
+        let (current, identity) = private_file(&self.path).map_err(|_| CHANGED)?;
+        if identity != self.before.identity || !version(&self.file).is_ok_and(|v| v == identity) {
+            return Err(CHANGED.into());
         }
+        // A lock wait or model response can cross a same-length rewrite
+        // within one filesystem tick. Compare approved text, not just times.
+        if let Some(expected) = &self.text_hash {
+            let mut text = zeroize::Zeroizing::new(String::new());
+            current
+                .take(MAX_TEXT as u64 + 1)
+                .read_to_string(&mut text)
+                .map_err(|_| CHANGED)?;
+            if text.len() as u64 != self.before.length || signature(&text) != *expected {
+                return Err(CHANGED.into());
+            }
+        }
+        Ok(())
     }
 
     fn read_text(&mut self) -> Result<String> {
@@ -254,7 +271,9 @@ impl Source {
         if bytes.contains(&0) {
             return Err(INVALID.into());
         }
-        String::from_utf8(bytes).map_err(|_| INVALID.into())
+        let text = String::from_utf8(bytes).map_err(|_| INVALID)?;
+        self.text_hash = Some(signature(&text));
+        Ok(text)
     }
 }
 
@@ -293,6 +312,7 @@ impl Archive {
             hash: String::new(),
             version: source.before,
             audio_version: None,
+            grouping: acoustic::Session::default(),
         };
         if !doc.job.kind.media() {
             let text = source.read_text()?;
@@ -370,24 +390,11 @@ impl Archive {
         if doc.audio_version != Some(source.before) {
             return Err(CHANGED.into());
         }
-        let suggestions = acoustic::suggest(&source.path, &doc.rows, k, stop)?;
+        let suggestions = acoustic::suggest(&source, doc, k, stop)?;
         source.check()?;
         self.check_revision(doc)?;
         check(stop)?;
-        let mut n = 0;
-        for (row, label) in doc.rows.iter_mut().zip(suggestions) {
-            if let Some(label) = label
-                && row.speaker.is_empty()
-                && !row.verified
-            {
-                row.speaker = format!("发言人 {label}");
-                n += 1;
-            }
-        }
-        if n == 0 {
-            return Err("没有可供建议的未署名片段".into());
-        }
-        Ok(n)
+        Ok(suggestions.apply(doc))
     }
 
     pub fn save(&self, doc: &Document, stop: &AtomicBool) -> Result<u64> {

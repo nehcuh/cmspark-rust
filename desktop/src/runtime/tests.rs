@@ -4,13 +4,9 @@ use serde_json::{Value, json};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
-#[cfg(not(target_os = "macos"))]
-use std::time::Duration;
-#[cfg(target_os = "macos")]
 use std::{sync::mpsc, time::Duration};
 use tempfile::TempDir;
 
-#[cfg(target_os = "macos")]
 const TRANSCRIPT: &str =
     "[00:00:00.000–00:00:01.200] 周一检查\n[00:00:01.200–00:00:02.300] 周五交付\n";
 
@@ -108,7 +104,6 @@ impl Fixture {
         path
     }
 
-    #[cfg(target_os = "macos")]
     fn transcript(&mut self) -> Job {
         self.start(Request::Import(self.wav()));
         let media = self.finish();
@@ -124,7 +119,6 @@ impl Fixture {
         self.db.job(job.id).unwrap()
     }
 
-    #[cfg(target_os = "macos")]
     fn minutes(&mut self, parent: u64, line: usize, quote: &str) -> Job {
         let quote = quote.to_owned();
         let text = fs::read_to_string(self.path(&self.db.job(parent).unwrap())).unwrap();
@@ -209,39 +203,46 @@ fn import_is_exclusive_and_late_stop_or_old_events_cannot_lose_a_saved_file() {
     assert!(path.is_file() && f.db.job(id).unwrap().saved());
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn early_stop_does_not_hide_a_recording_that_needs_review() {
-    for (message, expected) in [
-        (crate::meeting::CANCELLED, "stopped"),
-        ("可能有录制残片", "error"),
+    for (kind, ext) in [
+        (Kind::Microphone, "wav"),
+        #[cfg(target_os = "macos")]
+        (Kind::Screen, "mp4"),
     ] {
-        let mut f = Fixture::new();
-        let id = f.db.start_job(Kind::Screen, None, "mp4").unwrap().id;
-        f.runtime.runs.push(Running {
-            id,
-            kind: Kind::Screen,
-            ready: None,
-            stop: Arc::new(AtomicBool::new(true)),
-            uses_model: false,
-            worker: None,
-        });
-        let job = f
-            .runtime
-            .apply(
-                &f.db,
-                Update::Finished {
-                    id,
-                    browser: None,
-                    result: Err(message.into()),
-                },
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(job.state, expected);
-        if expected == "error" {
-            assert_eq!(f.runtime.media_status, message);
-            assert!(!job.detail.contains(message));
+        for (message, expected) in [
+            (crate::meeting::CANCELLED, "stopped"),
+            ("可能有录制残片", "error"),
+        ] {
+            let mut f = Fixture::new();
+            let id = f.db.start_job(kind, None, ext).unwrap().id;
+            f.runtime.runs.push(Running {
+                id,
+                kind,
+                ready: None,
+                stop: Arc::new(AtomicBool::new(true)),
+                uses_model: false,
+                worker: None,
+            });
+            let job = f
+                .runtime
+                .apply(
+                    &f.db,
+                    Update::Finished {
+                        id,
+                        browser: None,
+                        result: Err(message.into()),
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(job.state, expected);
+            #[cfg(not(target_os = "macos"))]
+            assert_eq!(f.runtime.mic_retry, expected == "error");
+            if expected == "error" {
+                assert_eq!(f.runtime.media_status, message);
+                assert!(!job.detail.contains(message));
+            }
         }
     }
 }
@@ -289,7 +290,6 @@ fn invalid_imports_never_publish_a_copy_or_leave_a_temporary_file() {
     assert!(input.is_file());
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn minutes_publish_only_when_the_selected_row_supports_the_quote() {
     let mut f = Fixture::new();
@@ -305,7 +305,6 @@ fn minutes_publish_only_when_the_selected_row_supports_the_quote() {
     assert_eq!(fs::read_to_string(f.path(&transcript)).unwrap(), TRANSCRIPT);
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn cancelling_a_waiting_minutes_worker_disconnects_without_partial_output() {
     let mut f = Fixture::new();
@@ -428,7 +427,6 @@ fn speech_pipeline(key: &str, ext: &str) {
     let (stamp, first) = text.lines().next().unwrap().split_once("] ").unwrap();
     assert!(stamp.starts_with("[00:") && stamp.contains('–'));
     assert!(!first.trim().is_empty());
-    #[cfg(target_os = "macos")]
     {
         let quote: String = first.chars().take(25).collect();
         let notes = f.minutes(transcript.id, 1, &quote);
@@ -740,7 +738,6 @@ fn worker_diagnostics_are_not_journaled() {
     }
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn changed_transcript_never_starts_the_model_request() {
     let mut f = Fixture::new();
@@ -791,5 +788,4 @@ fn private_publication_rejects_an_open_directory_or_parent_replacement() {
     assert_eq!(fs::read_dir(&stale).unwrap().count(), 0);
 }
 
-#[cfg(target_os = "macos")]
 mod review;

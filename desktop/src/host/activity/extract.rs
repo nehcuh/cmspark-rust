@@ -55,6 +55,10 @@ impl Workspace {
                 "手动导入截图。本机识别文字后，只有你单独确认本次提取，才会把文字交给选定的本机模型。候选需核对后才能加入待办。"
             );
         }
+        #[cfg(target_os = "macos")]
+        if self.host.single_panel() == Some(peer) && host_activity::picker_available() {
+            self.host.activity.windows.describe(&mut reply["state"]);
+        }
     }
     pub(super) fn analyze_screenshot(&mut self, peer: u64, m: &Value, cx: &mut Context<Self>) {
         let Some(db) = &self.local else {

@@ -133,7 +133,7 @@ fn numbered(s: &Meeting) -> Vec<Value> {
         })
         .collect()
 }
-fn scope(s: &Meeting) -> String {
+pub(super) fn scope(s: &Meeting) -> String {
     hash(&json!([s.id, s.notes.selected, s.notes.reference, s.notes.name]).to_string())
 }
 
@@ -225,6 +225,12 @@ impl Assistant {
         if count <= cursor {
             return Err("stale");
         }
+        let run = m["run"].as_str().ok_or(BAD)?;
+        let ticket = self.tickets.get_mut(LIVE).ok_or(STALE)?;
+        if ticket.runs.len() >= 2048 || !ticket.runs.insert(Uuid::parse_str(run).map_err(|_| BAD)?)
+        {
+            return Err(STALE);
+        }
         let mut rows = numbered(s);
         // The existing panel replaces its draft and appends only new
         // corrected lines. Keep a bounded set of previous verified points.
@@ -235,12 +241,15 @@ impl Assistant {
         let request =
             json!({"transcript":rows,"reference":s.notes.reference,"selected":s.notes.selected});
         let prior = s.notes.draft.clone();
+        let (preview, writer) = live::channel(run, cursor, &prior);
         self.launch(LIVE,&s.id,m,db,move|model,_,stop|{
-            let (body,corrected)=generation::summarize(model,request,stop)?;
+            let (body,corrected)=generation::summarize(model,request,stop,Some(writer))?;
             let draft=format!("{prior}{body}");
             if draft.len()>128*1024{return Err("too_long")}
             Ok(Outcome::Live(json!({"type":"meeting.live.result","v":1,"draft":draft,"corrected":corrected,"cursor":count})))
-        })
+        })?;
+        self.pending.last_mut().ok_or(FAILED)?.preview = Some(preview);
+        Ok(None)
     }
 
     fn minutes(&mut self, s: &Meeting, m: &Value, db: &Store) -> Api<Option<Value>> {

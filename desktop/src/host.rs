@@ -5,6 +5,30 @@ use serde_json::json;
 use std::collections::{HashSet, VecDeque};
 use store::host_threads::Turn;
 
+// The OS sheet may outlive its originating panel. A late response never
+// authorizes a new request or holds an application job open indefinitely.
+#[cfg(target_os = "macos")]
+macro_rules! desktop_approval {
+    ($prompt:expr,$cx:expr,$stop:expr,$deadline:expr) => {{
+        let mut prompt = $prompt;
+        loop {
+            if $stop.load(std::sync::atomic::Ordering::Acquire)
+                || std::time::Instant::now() >= $deadline
+            {
+                break false;
+            }
+            match prompt.try_recv() {
+                Ok(Some(i)) => break i == 1,
+                Err(_) => break false,
+                Ok(None) => {
+                    $cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await
+                }
+            }
+        }
+    }};
+}
 mod activity;
 #[cfg(target_os = "macos")]
 pub(crate) mod apps;
@@ -108,6 +132,24 @@ pub struct Host {
 }
 
 impl Host {
+    fn cancel_queue(&mut self, id: &str, reason: &str) -> bool {
+        let Some(queue) = self.queued.remove(id) else {
+            return false;
+        };
+        for (peer, m) in queue {
+            self.response(
+                peer,
+                &m,
+                json!({"type":"chat.error","thread_id":id,"error":reason}),
+            );
+        }
+        true
+    }
+    fn cancel_queues(&mut self) {
+        for id in self.queued.keys().cloned().collect::<Vec<_>>() {
+            self.cancel_queue(&id, "cancelled");
+        }
+    }
     pub fn new(local: Option<&Store>, w: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let extension = local
             .and_then(|s| s.get("paired_extension").ok().flatten())
@@ -288,7 +330,7 @@ impl Host {
         self.plugins.stop_thread(id);
         let frames = self.browser.stop(id);
         self.send_all(frames);
-        self.queued.remove(id);
+        self.cancel_queue(id, "queued_predecessor_failed");
         if self
             .overlay
             .as_ref()
@@ -412,7 +454,7 @@ impl Host {
         ) {
             self.status = e;
             self.loops.remove(id);
-            self.queued.remove(id);
+            self.cancel_queue(id, "queued_predecessor_failed");
         }
         self.broadcast(
             reply.unwrap_or_else(|e| json!({"type":"chat.error","thread_id":id,"error":e})),
@@ -427,7 +469,7 @@ impl Host {
         }
         self.updated(db, run.turn.row);
         if !terminal_ok {
-            self.queued.remove(id);
+            self.cancel_queue(id, "queued_predecessor_failed");
             return None;
         }
         Some(run.turn.thread)
@@ -449,7 +491,7 @@ impl Host {
                     json!({"type":"file.uploaded","thread_id":id,"files":run.files}),
                 );
             }
-            self.queued.remove(id);
+            self.cancel_queue(id, "queued_predecessor_failed");
             let frames = self.browser.stop(id);
             self.send_all(frames);
             let msg = json!({"type":"chat.aborted","thread_id":id,"stopped":true,"cancelled":true});
@@ -467,7 +509,7 @@ impl Host {
         self.probes.clear();
         self.digests.stop(None);
         self.cancel_upload();
-        self.queued.clear();
+        self.cancel_queues();
         for ticket in self.live.keys().copied().collect::<Vec<_>>() {
             self.retire(ticket);
         }
@@ -496,13 +538,13 @@ impl Host {
             server.stop();
         }
         self.board_editors.clear();
+        self.cancel_queues();
         self.peers.clear();
         self.overlay = None;
         self.browser = browser::Browser::new();
         self.live.clear();
         self.history = Default::default();
         self.loops.clear();
-        self.queued.clear();
         self.ticker = None;
         self.tools = false;
     }
@@ -641,6 +683,8 @@ impl Workspace {
                             cx.notify();
                         }
                         s.host.expire_upload();
+                        #[cfg(target_os = "macos")]
+                        s.tick_window_scan(cx);
                         s.host.expire_history();
                         s.host.suggestions.retain(|_, proposal| proposal.active());
                         s.reap_loops();
@@ -775,6 +819,8 @@ impl Workspace {
                 self.host
                     .browser
                     .connect(peer, surface, &client_instance_id);
+                #[cfg(target_os = "macos")]
+                self.tick_window_scan(cx);
                 self.host.expire_reconnect();
                 self.host.send(peer, json!({"type":"connected"}));
                 self.host.send(
@@ -812,15 +858,7 @@ impl Workspace {
                 let _ = self.host.stop_progress(db, id);
             }
         }
-        if let Some(q) = self.host.queued.remove(id) {
-            for (peer, m) in q {
-                self.host.response(
-                    peer,
-                    &m,
-                    json!({"type":"chat.error","thread_id":id,"error":"queued_predecessor_failed"}),
-                );
-            }
-        }
+        self.host.cancel_queue(id, "queued_predecessor_failed");
     }
 }
 
@@ -841,7 +879,7 @@ impl Workspace {
         if let Some(db) = self.local.as_ref() {
             self.host.stop_loops(db, None);
         }
-        self.host.queued.clear();
+        self.host.cancel_queues();
         let tickets = self
             .host
             .live

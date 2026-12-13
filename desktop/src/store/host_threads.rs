@@ -73,7 +73,10 @@ pub(super) fn init(db: &Connection) -> Result<()> {
       JOIN threads t ON l.thread=t.id WHERE NOT EXISTS(SELECT 1 FROM host_messages m WHERE m.line=l.id);
     UPDATE host_threads SET metadata=json_set(metadata,'$.loop_state.status','stopped_user')
       WHERE json_extract(metadata,'$.loop_state.status')='active';
-    COMMIT;").map_err(db_error)
+    COMMIT;").map_err(db_error)?;
+    #[cfg(feature = "native-runtime")]
+    reviews::init(db)?;
+    Ok(())
 }
 
 pub(super) fn identify(db: &Connection, row: i64, client: &str) -> Result<()> {
@@ -110,6 +113,8 @@ fn title(alias: &Value) -> Result<String> {
 pub(crate) mod manage;
 #[cfg(feature = "native-runtime")]
 mod protocol;
+#[cfg(feature = "native-runtime")]
+pub(crate) mod reviews;
 #[cfg(feature = "native-runtime")]
 pub use protocol::*;
 

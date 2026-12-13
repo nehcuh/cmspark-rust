@@ -115,7 +115,7 @@ impl Studio {
             }
         }
         if let Some(review) = &mut self.review {
-            review.cancel_knowledge_prompt();
+            review.leave_review_context();
             review.cancel_playback();
         }
         #[cfg(target_os = "macos")]

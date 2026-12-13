@@ -3,7 +3,7 @@ use super::*;
 use std::os::unix::fs::symlink;
 use std::{f32::consts::TAU, fs};
 
-fn waveform(freqs: &[f32]) -> Vec<u8> {
+pub(crate) fn waveform(freqs: &[f32]) -> Vec<u8> {
     let size = (freqs.len() * 16_000 * 2) as u32;
     let mut head=*b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\0\0\0\0";
     head[4..8].copy_from_slice(&(size + 36).to_le_bytes());
@@ -32,6 +32,9 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_audio(&[145., 265., 145., 265.])
+    }
+    fn with_audio(freqs: &[f32]) -> Self {
         let temp = crate::store::private_test_dir();
         let db = Store::open(temp.path()).unwrap();
         let directory = db.meeting_dir().unwrap();
@@ -41,13 +44,8 @@ impl Fixture {
             assert!(db.finish_job(job.id, "done", "文件已保存").unwrap());
             db.job(job.id).unwrap()
         };
-        let media = add(
-            Kind::Import,
-            None,
-            "wav",
-            &waveform(&[145., 265., 145., 265.]),
-        );
-        let original = (0..4)
+        let media = add(Kind::Import, None, "wav", &waveform(freqs));
+        let original = (0..freqs.len())
             .map(|i| format!("[00:00:0{i}.000–00:00:0{}.000] 原文：第{i}段\n", i + 1))
             .collect::<String>();
         let transcript = add(Kind::Transcribe, Some(media.id), "txt", original.as_bytes());
@@ -91,7 +89,14 @@ fn replay_preserves_the_exact_parent_interval_with_no_visible_cache_or_source_mu
     assert_eq!(track.frames, 4 * 16_000);
     assert_eq!(segment.frames, 16_000);
     assert!(segment.peaks.iter().all(|peak| *peak > 2000));
+    #[cfg(unix)]
     assert_eq!(count(), before);
+    #[cfg(windows)]
+    for entry in fs::read_dir(&dir).unwrap().flatten() {
+        if entry.path().extension().is_some_and(|e| e == "play") {
+            assert!(File::open(entry.path()).is_err());
+        }
+    }
     let mut selected = vec![0; 32000];
     segment.read(0, &mut selected).unwrap();
     let mut expected = vec![0; 32000];
@@ -102,6 +107,8 @@ fn replay_preserves_the_exact_parent_interval_with_no_visible_cache_or_source_mu
     assert!(selected != expected);
     assert!(segment.read(1, &mut selected).is_err());
     assert!(segment.read(0, &mut [0]).is_err());
+    drop((segment, track));
+    assert_eq!(count(), before);
     assert_eq!(fs::read(f.path(&f.media)).unwrap(), original);
 }
 
@@ -217,6 +224,77 @@ fn local_grouping_measures_timed_pcm_instead_of_guessing_from_lines() {
 }
 
 #[test]
+fn cached_grouping_can_change_k_without_serializing_features_or_overwriting_confirmations() {
+    let f = Fixture::with_audio(&[145., 220., 315., 145., 220., 315.]);
+    let media = fs::read(f.path(&f.media)).unwrap();
+    let untouched = || fs::read_dir(f.db.meeting_dir().unwrap()).unwrap().count();
+    let initial_files = untouched();
+    let mut doc = f.open();
+    let distinct = |doc: &Document| {
+        doc.rows
+            .iter()
+            .map(|row| &row.speaker)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+    assert!(!doc.cached_analysis());
+    assert_eq!(f.worker.group(&mut doc, 3, &f.stop).unwrap(), 6);
+    assert!(doc.cached_analysis() && !doc.reused_analysis());
+    assert_eq!(distinct(&doc), 3);
+    let first = doc.rows.clone();
+    assert_eq!(f.worker.group(&mut doc, 2, &f.stop).unwrap(), 6);
+    assert!(doc.reused_analysis());
+    assert_eq!(distinct(&doc), 2);
+    assert_eq!(f.worker.group(&mut doc, 3, &f.stop).unwrap(), 6);
+    assert!(doc.reused_analysis() && doc.rows == first);
+    // A manual verification and a manual bulk clear both take precedence.
+    doc.edit(0, "发言人1", "手动核对", false).unwrap();
+    doc.edit(1, "", "标记不清", true).unwrap();
+    assert_eq!(f.worker.group(&mut doc, 3, &f.stop).unwrap(), 3);
+    assert!(doc.reused_analysis());
+    assert_eq!(doc.rows[0].speaker, "发言人1");
+    assert!(doc.rows[1].speaker.is_empty() && doc.rows[4].speaker.is_empty());
+    assert!(doc.rows[0].verified && doc.rows[1].verified && !doc.rows[4].verified);
+    assert!(doc.rows.iter().all(|row| row.speaker != "发言人 1"));
+    assert!(doc.discard_suggestions());
+    assert!(!doc.cached_analysis() && !doc.has_suggestions());
+    assert_eq!(doc.rows[0].content, "手动核对");
+    assert!(doc.rows[1..].iter().all(|row| row.speaker.is_empty()));
+    assert_eq!(untouched(), initial_files);
+    assert_eq!(fs::read(f.path(&f.media)).unwrap(), media);
+    assert_eq!(
+        fs::read_to_string(f.path(&f.transcript)).unwrap(),
+        f.original
+    );
+    let new = f.open();
+    assert!(!new.cached_analysis() && !new.has_suggestions());
+    assert!(new.rows.iter().all(|row| row.speaker.is_empty()));
+}
+
+#[test]
+fn cancelled_invalid_or_stale_regroup_never_replaces_previous_suggestions() {
+    let f = Fixture::new();
+    let mut doc = f.open();
+    let original = doc.rows.clone();
+    f.worker.group(&mut doc, 0, &f.stop).unwrap();
+    let suggestions = doc.rows.clone();
+    assert!(doc.has_suggestions() && suggestions != original);
+    assert!(f.worker.group(&mut doc, 2, &AtomicBool::new(true)).is_err());
+    assert!(f.worker.group(&mut doc, 6, &f.stop).is_err());
+    assert!(doc.rows == suggestions);
+    doc.rows[0].stamp = "[00:00:00.100–00:00:01.000]".into();
+    assert_eq!(f.worker.group(&mut doc, 2, &f.stop).unwrap_err(), CHANGED);
+    doc.rows[0].stamp.clone_from(&suggestions[0].stamp);
+    fs::write(f.path(&f.media), waveform(&[145., 145., 265., 265.])).unwrap();
+    // Simulate filesystems reusing a timestamp for a same-size rewrite.
+    doc.audio_version = f.open().audio_version;
+    assert_eq!(f.worker.group(&mut doc, 2, &f.stop).unwrap_err(), CHANGED);
+    assert!(doc.rows == suggestions);
+    assert!(!doc.discard_suggestions());
+    assert!(!doc.cached_analysis() && doc.rows == original);
+}
+
+#[test]
 fn no_acoustic_labels_for_silence_identical_sound_or_missing_timestamps() {
     let f = Fixture::new();
     for freq in [0., 145.] {
@@ -280,6 +358,22 @@ fn replacing_a_version_invalidates_labels_and_linked_files_are_rejected() {
 }
 
 #[test]
+#[cfg(unix)]
+fn text_changed_in_the_same_timestamp_is_rejected_while_work_is_pending() {
+    let f = Fixture::new();
+    let mut source = Source::open(&f.db, &f.transcript).unwrap();
+    let original = source.read_text().unwrap();
+    let altered = original.replace("原文", "篡改");
+    assert_ne!(altered, original);
+    assert_eq!(altered.len(), original.len());
+    fs::write(f.path(&f.transcript), altered).unwrap();
+    // Explicitly model the identical timestamp that coarse filesystems
+    // return on two updates within the same tick.
+    source.before.identity = version(&source.file).unwrap();
+    assert_eq!(source.check().err().as_deref(), Some(CHANGED));
+}
+
+#[test]
 fn source_changed_while_waiting_for_a_write_lock_never_gets_a_new_review() {
     use std::time::{Duration, Instant};
     for classify_only in [false, true] {
@@ -301,7 +395,11 @@ fn source_changed_while_waiting_for_a_write_lock_never_gets_a_new_review() {
                 assert!(start.elapsed() < Duration::from_secs(3));
                 std::thread::sleep(Duration::from_millis(5));
             }
-            if classify_only {
+            #[cfg(windows)]
+            if !classify_only {
+                assert!(fs::write(&path, "must be denied while source is held").is_err());
+            }
+            if classify_only || cfg!(windows) {
                 f.db.db
                     .execute(
                         "UPDATE native_jobs SET archive_only=1 WHERE id=?",
@@ -317,7 +415,7 @@ fn source_changed_while_waiting_for_a_write_lock_never_gets_a_new_review() {
         });
         assert_eq!(
             fs::read_to_string(path).unwrap(),
-            if classify_only {
+            if classify_only || cfg!(windows) {
                 f.original.as_str()
             } else {
                 "changed by a different operation"
@@ -438,8 +536,9 @@ fn resampled_aac_reaches_the_acoustic_analyzer_in_contiguous_windows() {
     eprintln!("Decoded intervals in 16 kHz samples: {windows:?}");
     assert_eq!(windows.len(), 1);
     assert!(windows[0].1 >= 63_900);
-    let labels = acoustic::suggest(&path, &doc.rows, 2, &f.stop).unwrap();
-    assert_eq!(labels, [Some(1), Some(2), Some(1), Some(2)]);
+    let spans = acoustic::spans(&doc.rows, 2).unwrap();
+    let data = acoustic::measure(&path, &spans, &f.stop).unwrap();
+    assert_eq!(data.labels(2, &f.stop).unwrap(), [1, 2, 1, 2]);
 }
 
 #[test]

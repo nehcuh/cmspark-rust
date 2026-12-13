@@ -376,6 +376,182 @@ fn snapshot_uses_the_original_scope_and_labels_exactly_once() {
 }
 
 #[test]
+fn exact_label_resolves_only_one_current_confirmed_control_and_never_leaves_rust() {
+    let mut b = fixture();
+    list(&mut b, "a");
+    let args = json!({"tabId":4,"text":"确定","exact":true});
+    assert!(b.dispatch(1, "a", "click", args.clone()).is_err());
+    // A pre-upgrade producer cannot prove whether the displayed label was clipped.
+    snapshot(&mut b, true, false);
+    assert!(b.dispatch(1, "a", "click", args.clone()).is_err());
+
+    let observe = |b: &mut Browser, complete: bool, ambiguous: bool, label: &str, ttl: u32| {
+        let (prompt, rx) = prepare(b, "a", "get_interactive_snapshot", json!({"tabId":4}));
+        let call = execute(b, &prompt);
+        let id = Uuid::new_v4().to_string();
+        let rows = json!([
+            {"id":1,"role":"button","label":"确定","state":"ready","can_click":true,"can_type":false,"ambiguous":ambiguous,"exact_label":true},
+            {"id":2,"role":"textbox","label":label,"state":"empty","can_click":true,"can_type":true,"ambiguous":false,"exact_label":true},
+            {"id":3,"role":"link","label":"下一页","state":"ready","can_click":true,"can_type":false,"ambiguous":false,"exact_label":true},
+            {"id":4,"role":"button","label":"Clipped","state":"ready","can_click":true,"can_type":false,"ambiguous":false,"exact_label":false}
+        ]);
+        b.handle(
+            1,
+            &receipt(
+                &call,
+                json!({"snapshot_id":id,"expires_in_ms":ttl,"complete":complete,"rows":rows}),
+            ),
+        );
+        assert_eq!(rx.try_recv().unwrap().unwrap()["data"]["rows"], rows);
+        (id, call["locator_scope"].clone())
+    };
+    for (complete, ambiguous, other) in [
+        (false, false, "搜索"),
+        (true, true, "搜索"),
+        (true, false, "确定"),
+    ] {
+        observe(&mut b, complete, ambiguous, other, 30_000);
+        assert!(b.dispatch(1, "a", "click", args.clone()).is_err());
+    }
+    let (id, scope) = observe(&mut b, true, false, "搜索", 30_000);
+    assert!(b.dispatch(2, "a", "click", args.clone()).is_err());
+    assert!(b.dispatch(1, "b", "click", args.clone()).is_err());
+    for text in [
+        "",
+        "确",
+        " 确定",
+        "确定 ",
+        "确定\u{202e}",
+        "Clipped",
+        "下一页",
+    ] {
+        assert!(
+            b.dispatch(1, "a", "click", json!({"tabId":4,"text":text}))
+                .is_err()
+        );
+    }
+    for (key, bad) in [
+        ("tabId", json!(3)),
+        ("snapshot_id", json!(id)),
+        ("element_id", json!(1)),
+        ("exact", json!(false)),
+        ("exact", Value::Null),
+        ("selector", json!("button")),
+        ("other", json!(true)),
+    ] {
+        let mut mixed = args.clone();
+        mixed[key] = bad;
+        assert!(b.dispatch(1, "a", "click", mixed).is_err(), "{key}");
+    }
+    let (prompt, rx) = prepare(&mut b, "a", "click", args.clone());
+    assert!(
+        prompt["full_preview"]
+            .as_str()
+            .unwrap()
+            .contains("#1 (button)")
+    );
+    let call = execute(&mut b, &prompt);
+    assert_eq!(
+        call["params"],
+        json!({"tabId":4,"element_id":1,"snapshot_id":id})
+    );
+    assert_eq!(call["locator_scope"], scope);
+    b.handle(
+        1,
+        &receipt(&call, json!({"clicked":true,"locator_kind":"snapshot"})),
+    );
+    assert_eq!(rx.try_recv().unwrap().unwrap()["data"]["clicked"], true);
+    assert!(b.dispatch(1, "a", "click", args.clone()).is_err());
+    observe(&mut b, true, false, "搜索", 1);
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    assert!(b.dispatch(1, "a", "click", args).is_err());
+}
+
+#[test]
+fn form_and_drag_labels_must_resolve_together_in_one_complete_snapshot() {
+    let mut b = fixture();
+    list(&mut b, "a");
+    let observe = |b: &mut Browser| {
+        let (prompt, rx) = prepare(b, "a", "get_interactive_snapshot", json!({"tabId":4}));
+        let call = execute(b, &prompt);
+        let id = Uuid::new_v4().to_string();
+        let rows:Vec<_>=["作者","城市","甲","乙"].into_iter().enumerate()
+            .map(|(n,label)|json!({"id":n+1,"label":label,"exact_label":true,"role":if n<2{"textbox"}else{"button"},
+                "state":if n<2{"empty"}else{"ready"},"can_click":true,"can_type":n<2,"ambiguous":false})).collect();
+        b.handle(
+            1,
+            &receipt(
+                &call,
+                json!({"snapshot_id":id,"expires_in_ms":30_000,"complete":true,"rows":rows}),
+            ),
+        );
+        assert!(rx.try_recv().unwrap().is_ok());
+        id
+    };
+    let id = observe(&mut b);
+    let first = json!({"text":"作者","value":"草稿","clear_first":true});
+    for other in [
+        first.clone(),
+        json!({"text":"城市","value":"杭州","clear_first":false}),
+        json!({"text":"城市","value":"杭州","selector":"input"}),
+        json!({"text":"乙","value":"杭州"}),
+        json!({"element_id":2,"value":"杭州"}),
+        json!({"text":"城市","element_id":2,"value":"杭州"}),
+    ] {
+        assert!(
+            b.dispatch(
+                1,
+                "a",
+                "fill_form",
+                json!({"tabId":4,"fields":[first,other]})
+            )
+            .is_err()
+        );
+    }
+    let args = json!({"tabId":4,"fields":[first,{"text":"城市","value":"杭州"}]});
+    let mut mixed = args.clone();
+    mixed["snapshot_id"] = json!(id);
+    assert!(b.dispatch(1, "a", "fill_form", mixed).is_err());
+    let (prompt, rx) = prepare(&mut b, "a", "fill_form", args);
+    assert!(prompt["full_preview"].as_str().unwrap().contains("杭州"));
+    let call = execute(&mut b, &prompt);
+    assert_eq!(
+        call["params"],
+        json!({"tabId":4,"snapshot_id":id,
+        "fields":[{"element_id":1,"value":"草稿"},{"element_id":2,"value":"杭州"}]})
+    );
+    b.handle(
+        1,
+        &receipt(
+            &call,
+            json!({"filled":2,"locator_kind":"snapshot","effect_verified":false}),
+        ),
+    );
+    assert!(rx.try_recv().unwrap().is_ok());
+
+    let drag = json!({"tabId":4,"from_text":"甲","to_text":"乙","exact":true});
+    assert!(b.dispatch(1, "a", "drag_and_drop", drag.clone()).is_err());
+    let id = observe(&mut b);
+    for (key, extra) in [
+        ("to_text", json!("甲")),
+        ("exact", json!(false)),
+        ("to_selector", json!("button")),
+        ("to_element_id", json!(4)),
+        ("element_id", json!(3)),
+        ("snapshot_id", json!(id)),
+    ] {
+        let mut mixed = drag.clone();
+        mixed[key] = extra;
+        assert!(b.dispatch(1, "a", "drag_and_drop", mixed).is_err());
+    }
+    let (prompt, _rx) = prepare(&mut b, "a", "drag_and_drop", drag);
+    assert_eq!(
+        execute(&mut b, &prompt)["params"],
+        json!({"tabId":4,"snapshot_id":id,"element_id":3,"to_element_id":4})
+    );
+}
+
+#[test]
 fn tab_reservation_force_release_drain_and_late_reply_are_isolated() {
     let mut b = fixture();
     list(&mut b, "a");

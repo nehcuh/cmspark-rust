@@ -626,7 +626,7 @@ impl Workspace {
                         Button::new("record-mic")
                             .primary()
                             .icon(icon("circle").size(px(13.)))
-                            .label("麦克风录音")
+                            .label(if rt.mic_retry { "重试麦克风录音" } else { "麦克风录音" })
                             .disabled(!self.can_use_local_audio())
                             .on_click(cx.listener(|s,_,w,cx|s.ask_default_mic(w,cx))),
                     )

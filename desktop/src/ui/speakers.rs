@@ -39,7 +39,13 @@ impl Drop for Review {
 }
 
 impl Review {
-    pub(crate) fn cancel_knowledge_prompt(&mut self) {
+    pub(crate) fn leave_review_context(&mut self) {
+        if let Some(doc) = &mut self.doc
+            && doc.cached_analysis()
+        {
+            Arc::make_mut(doc).forget_analysis();
+            self.status = "已清除临时声学特征，保留此处的文字修改。".into();
+        }
         if self.knowledge_prompt.take().is_some() {
             self.status = "已取消，没有添加到知识库。".into();
         }
@@ -236,6 +242,7 @@ impl Workspace {
                 return;
             }
         };
+        let context = self.studio.meeting_context;
         let stop = Arc::new(AtomicBool::new(false));
         r.knowledge_prompt = None;
         r.active = Some(stop.clone());
@@ -316,11 +323,25 @@ impl Workspace {
                         r.doc = Some(doc);
                         r.show(0, w, cx);
                     }
+                    Ok(Done::Grouped(..))
+                        if stop.load(Ordering::Acquire)
+                            || context != s.studio.meeting_context
+                            || s.page != Page::Meetings
+                            || s.studio.quitting =>
+                    {
+                        r.status = "分组已取消，未替换现有署名。".into();
+                    }
                     Ok(Done::Grouped(doc, n)) => {
+                        let cache = if doc.reused_analysis() {
+                            "已复用本次校阅的声学特征。"
+                        } else {
+                            ""
+                        };
                         r.doc = Some(doc);
                         r.changed = true;
                         r.show(r.index, w, cx);
-                        r.status = format!("已为 {n} 段添加匿名分组建议。请逐段核对后保存。");
+                        r.status =
+                            format!("{cache}已为 {n} 段添加匿名分组建议。请逐段核对后保存。");
                     }
                     Ok(Done::Saved(id, doc)) => {
                         r.status = format!("已另存复核稿 #{id}。原稿和旧纪要保持不变。");
@@ -413,6 +434,27 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    fn discard_groups(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.page != Page::Meetings || self.review_busy() {
+            return;
+        }
+        let Some(r) = &mut self.studio.review else {
+            return;
+        };
+        if r.pending(cx) {
+            r.status = "请先确认此段修改或还原输入。".into();
+            cx.notify();
+            return;
+        }
+        let Some(doc) = &mut r.doc else { return };
+        if !doc.has_suggestions() && !doc.cached_analysis() {
+            return;
+        }
+        r.changed = Arc::make_mut(doc).discard_suggestions();
+        r.status = "已清除临时声学特征和剩余建议，保留手动修改。".into();
+        r.show(r.index, w, cx);
     }
 
     fn review_edit(&mut self, same_name: bool, w: &mut Window, cx: &mut Context<Self>) {
@@ -835,20 +877,26 @@ impl Workspace {
                 );
             if doc.audio.is_some() {
                 let groups = r.groups;
-                area=area.child(h_flex().flex_wrap().gap_2()
-                    .child(muted("声音组数",cx))
+                area = area.child(h_flex().flex_wrap().gap_2()
+                    .child(muted("声音组数", cx))
                     .child(Button::new("review-less").small().ghost().label("−").disabled(groups==0)
                        .on_click(cx.listener(|s,_,_,cx|{if let Some(r)=&mut s.studio.review{r.groups=if r.groups<=2{0}else{r.groups-1};cx.notify()}})))
                     .child(if groups==0{"自动".to_string()}else{groups.to_string()})
                     .child(Button::new("review-more").small().ghost().label("+").disabled(groups>=6)
                        .on_click(cx.listener(|s,_,_,cx|{if let Some(r)=&mut s.studio.review{r.groups=(r.groups+1).clamp(2,6);cx.notify()}})))
-                    .child(Button::new("review-group").small().label("按音色分组 · 实验")
+                    .child(Button::new("review-group").small()
+                        .label(if doc.has_suggestions() { "重新分组" } else { "按音色分组 · 实验" })
                         .on_click(cx.listener(|s,_,w,cx|{
                             if let Some(r)=&s.studio.review && let Some(doc)=r.doc.clone(){
                                 s.review_task(Work::Group(doc,r.groups),w,cx)
                             }
-                        }))))
-                    .child(muted("本机按原录音中的音高与频谱分组，仅建议未核对且未署名的段落。无法确认真实身份，保存前请复核。",cx));
+                        })))
+                    .when(doc.has_suggestions() || doc.cached_analysis(), |d| d.child(
+                        Button::new("review-clear-groups").small().ghost()
+                            .label(if doc.has_suggestions() { "撤销分组建议" } else { "清除临时特征" })
+                            .on_click(cx.listener(|s,_,w,cx| s.discard_groups(w,cx)))
+                    )))
+                    .child(muted("仅在本机按音高和频谱分组，无法判断真实身份。重新分组会保留手动修改，离开会议页会清除临时声学特征。",cx));
             } else {
                 area = area.child(muted("没有唯一匹配且可解码的录音，可手动署名。", cx));
             }
@@ -912,6 +960,141 @@ mod tests {
     use crate::{Page, Store, store::jobs::Kind, tests::fixture};
     use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
     use std::sync::{Arc, atomic::AtomicBool};
+
+    #[gpui_kit::test]
+    fn meeting_row_opens_saved_transcript_and_commits_a_distinct_signed_revision(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = crate::store::private_test_dir();
+        let db = Store::open(dir.path()).unwrap();
+        let audio = db.start_job(Kind::Import, None, "wav").unwrap();
+        db.finish_job(audio.id, "done", "合成测试").unwrap();
+        let original = db
+            .start_job(Kind::Transcribe, Some(audio.id), "txt")
+            .unwrap();
+        let text = "[00:00:00.000–00:00:01.000] 计划见面\n";
+        let path = original.path(&db.meeting_dir().unwrap()).unwrap();
+        crate::store::speakers::synthetic_file(&path, text);
+        db.finish_job(original.id, "done", "合成测试").unwrap();
+        let (window, app) = fixture(cx, false);
+        cx.update_window(window, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.local = Some(db);
+                s.page(Page::Meetings, w, cx);
+                s.reload_jobs(cx);
+            });
+            w.render_frame(cx);
+            w.click(("review", original.id as usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                let r = s.studio.review.as_ref().unwrap();
+                assert_eq!(r.doc.as_ref().unwrap().job.id, original.id);
+                r.speaker
+                    .update(cx, |v, cx| v.set_value("主持人".to_string(), w, cx));
+                r.text
+                    .update(cx, |v, cx| v.set_value("计划周一见面".to_string(), w, cx));
+                assert!(s.review_unsaved(cx));
+            });
+            w.render_frame(cx);
+            w.click("review-confirm", cx);
+            w.render_frame(cx);
+            assert!(app.read(cx).review_unsaved(cx));
+            w.click("review-save", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        app.read_with(cx, |s, cx| {
+            let r = s.studio.review.as_ref().unwrap();
+            assert!(!s.review_unsaved(cx), "{}", r.status);
+            let doc = r.doc.as_ref().unwrap();
+            assert_ne!(doc.job.id, original.id);
+            assert_eq!(doc.previous, Some(original.id));
+            assert_eq!(doc.job.parent, Some(audio.id));
+            assert_eq!(doc.rows[0].speaker, "主持人");
+            assert_eq!(doc.rows[0].content, "计划周一见面");
+            assert!(doc.rows[0].verified);
+        });
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    }
+
+    #[gpui_kit::test]
+    fn regrouping_requires_a_click_and_releases_features_on_clear_or_page_change(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::store::speakers::{synthetic_file, waveform};
+        let dir = crate::store::private_test_dir();
+        let db = Store::open(dir.path()).unwrap();
+        let root = db.meeting_dir().unwrap();
+        let audio = db.start_job(Kind::Import, None, "wav").unwrap();
+        synthetic_file(
+            audio.path(&root).unwrap(),
+            waveform(&[145., 265., 145., 265.]),
+        );
+        db.finish_job(audio.id, "done", "合成录音").unwrap();
+        let job = db
+            .start_job(Kind::Transcribe, Some(audio.id), "txt")
+            .unwrap();
+        let text = (0..4)
+            .map(|i| format!("[00:00:0{i}.000–00:00:0{}.000] 测试{i}\n", i + 1))
+            .collect::<String>();
+        let path = job.path(&root).unwrap();
+        synthetic_file(&path, &text);
+        db.finish_job(job.id, "done", "合成转写").unwrap();
+        let (win, app) = fixture(cx, false);
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.local = Some(db);
+                s.page(Page::Meetings, w, cx);
+                s.open_review(job.id, w, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let check = |cached, reused, changed, cx: &mut TestAppContext| {
+            app.read_with(cx, |s, cx| {
+                let r = s.studio.review.as_ref().unwrap();
+                let doc = r.doc.as_ref().unwrap();
+                assert_eq!(doc.cached_analysis(), cached, "{}", r.status);
+                assert_eq!(doc.reused_analysis(), reused);
+                assert_eq!(s.review_unsaved(cx), changed);
+                assert_eq!(doc.has_suggestions(), changed);
+            });
+        };
+        check(false, false, false, cx);
+        let click = |id: &'static str, cx: &mut TestAppContext| {
+            cx.update_window(win, |_, w, cx| {
+                w.render_frame(cx);
+                w.click(id, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        click("review-group", cx);
+        check(true, false, true, cx);
+        click("review-more", cx);
+        click("review-group", cx);
+        check(true, true, true, cx);
+        click("review-clear-groups", cx);
+        check(false, false, false, cx);
+        click("review-group", cx);
+        check(true, false, true, cx);
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.page(Page::Chat, w, cx);
+                s.page(Page::Meetings, w, cx);
+            });
+        })
+        .unwrap();
+        check(false, false, true, cx);
+        click("review-group", cx);
+        check(true, false, true, cx);
+        click("review-clear-groups", cx);
+        check(false, false, false, cx);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    }
 
     #[gpui_kit::test]
     fn only_an_uninterrupted_knowledge_prompt_can_add_the_saved_review(cx: &mut TestAppContext) {

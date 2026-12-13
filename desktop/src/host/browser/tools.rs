@@ -37,6 +37,8 @@ const STRUCTURE_TAGS: &[&str] = &[
     "blockquote",
 ];
 
+mod locator;
+
 pub(super) fn definitions() -> Vec<Value> {
     [
         ("list_tabs", "逐次征得同意后列出最多 64 个普通网页的 Chrome 标签编号、来源站和标题。必须先调用此工具，禁止猜测编号。"),
@@ -54,14 +56,17 @@ pub(super) fn definitions() -> Vec<Value> {
         ("hover", "确认后向最新快照中的唯一可点击控件派发 mouseover 事件。不能模拟物理鼠标或验证悬停样式。"),
         ("dblclick", "确认后向最新快照中的唯一可点击控件派发一次 dblclick 事件，不附带两次单击。"),
         ("navigate","打开当前快照中同站点的普通链接。须给出该链接的编号和完整同源 URL，不含查询、片段或凭证。打开后重新列出标签页。"),
-        ("fill_form","填写同一页面 1 至 8 个非敏感文本框。不点击提交。仅使用当前快照的唯一编号。"),
-        ("drag_and_drop","向同一页面的可拖动控件和目标控件依次派发拖放事件。两个编号必须来自同一份完整快照。"),
+        ("fill_form","填写同一页面 1 至 8 个非敏感文本框。不点击提交。所有控件须来自同一份完整快照，统一用编号或唯一的完整名称。"),
+        ("drag_and_drop","向同一页面的可拖动控件和目标控件依次派发拖放事件。两个控件须来自同一份完整快照，统一用编号或唯一的完整名称。"),
         ("select_option", "确认后从最新快照中的原生单选下拉框按选项完整显示文字 value 选择一项，禁止选择敏感信息。"),
         ("type", "用户确认后将非敏感文本填写到最新快照中的唯一输入控件。禁止输入凭据。"),
     ].into_iter().map(|(name, description)| {
         let mut fields = json!({});
         if name != "list_tabs" && name != "create_tab" {
             fields["tabId"] = json!({"type":"integer","minimum":1,"maximum":i32::MAX});
+        }
+        if let Some(schema)=locator::schema(name,&mut fields) {
+            return json!({"type":"function","function":{"name":name,"description":description,"parameters":schema}});
         }
         match name {
             "press_key"=>fields["key"]=json!({"type":"string","enum":["PageUp","PageDown"]}),
@@ -79,26 +84,13 @@ pub(super) fn definitions() -> Vec<Value> {
                 fields["settle_ms"]=json!({"type":"integer","minimum":0,"maximum":1000});
                 fields["timeout"]=json!({"type":"integer","minimum":1,"maximum":5000});
             }
-            "fill_form"=>{
+            "navigate"=>{
+                fields["url"]=json!({"type":"string","maxLength":2048});
                 fields["snapshot_id"]=json!({"type":"string","format":"uuid"});
-                fields["fields"]=json!({"type":"array","minItems":1,"maxItems":8,"items":{"type":"object",
-                "properties":{"element_id":{"type":"integer","minimum":1,"maximum":64},"value":{"type":"string","minLength":1,"maxLength":MAX_INPUT}},
-                "required":["element_id","value"],"additionalProperties":false}});
+                fields["element_id"]=json!({"type":"integer","minimum":1,"maximum":64});
             }
-            "drag_and_drop"=>fields["to_element_id"]=json!({"type":"integer","minimum":1,"maximum":64}),
-            "navigate"=>fields["url"]=json!({"type":"string","maxLength":2048}),
             "create_tab"=>fields["url"]=json!({"type":"string","maxLength":301}),
             _=>{}
-        }
-        if matches!(name,"click"|"type"|"get_element_info"|"hover"|"dblclick"|"select_option"|"navigate"|"drag_and_drop") {
-            fields["snapshot_id"] = json!({"type":"string","format":"uuid"});
-            fields["element_id"] = json!({"type":"integer","minimum":1,"maximum":64});
-        }
-        if name == "select_option" {
-            fields["value"] = json!({"type":"string","minLength":1,"maxLength":128});
-        }
-        if name == "type" {
-            fields["value"] = json!({"type":"string","minLength":1,"maxLength":MAX_INPUT});
         }
         let required: Vec<_> = fields.as_object().unwrap().keys().filter(|f| {
             !matches!(name,"wait_for"|"scroll"|"scroll_to") || *f=="tabId"
@@ -159,6 +151,8 @@ struct Row {
     id: usize,
     role: String,
     label: String,
+    #[serde(default)]
+    exact_label: bool,
     state: String,
     can_click: bool,
     can_type: bool,
@@ -181,6 +175,7 @@ pub(super) struct Request {
 
 impl Request {
     pub fn new(catalog: Option<&Catalog>, tool: &str, mut params: Value) -> Result<Self, String> {
+        locator::normalize(catalog, tool, &mut params)?;
         let count = params.as_object().ok_or(INVALID)?.len();
         let mut deadline = Instant::now() + Duration::from_secs(45);
         if let Some((read, name, preview)) = super::library::Read::parse(tool, &params)? {

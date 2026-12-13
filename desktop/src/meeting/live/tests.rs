@@ -63,6 +63,7 @@ fn sink() -> (Sink, Receiver<Frame>) {
         Sink {
             preview: Preview::default(),
             tx,
+            #[cfg(target_os = "macos")]
             epoch: Arc::default(),
             cancelled: Arc::default(),
         },
@@ -193,6 +194,7 @@ fn synthetic_microphone_to_live_whisper_without_device_or_tcc() {
     assert!(!preview.display().lines.is_empty());
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "requires explicitly specified synthetic video with an audio track"]
 fn screen_receives_real_48khz_core_media_buffers_without_opening_shared_content() {

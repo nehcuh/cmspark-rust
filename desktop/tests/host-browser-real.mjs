@@ -54,6 +54,7 @@ const fixture = '<!doctype html><meta charset=utf-8><title>Isolated fixture</tit
   '<main><h1>Local fixture</h1><section hidden>HIDDEN_SECTION</section><aside style="opacity:0">suppressed</aside><input aria-label="Search"><button>Another</button><button draggable=true>Apply</button>' +
   '<input aria-label="Author"><input aria-label="City"><details><summary>Bucket</summary></details><a href="/next">More</a>' +
   '<select aria-label="View"><option>Basic</option><option value="HIDDEN_OPTION">Details</option></select>' +
+  '<button aria-label="Clip' + " ".repeat(280) + 'tail">Clipped</button><button aria-label="' + "界".repeat(50) + '">Long</button>' +
   '<input type=password value=HIDDEN_SECRET><p hidden>HIDDEN_TEXT</p>' +
   '<div id=lane style="overflow-x:auto;width:320px;height:80px"><div style="width:1500px;height:48px"></div></div>' +
   '<p style="height:6000px">VISIBLE_TEXT</p></main>' +
@@ -78,7 +79,8 @@ const issued = []
 // added names must be reviewed before the integration fixture accepts them.
 const allowed = ["list_tabs","create_tab","close_tab","get_page_text","get_visible_page_structure","get_interactive_snapshot",
   "get_element_info","click","type","scroll","scroll_to","press_key","wait_for","hover","dblclick","select_option","navigate","fill_form","drag_and_drop"]
-const desktopReads = ["search_threads","thread_recall","use_skill","search_knowledge","browser_sources",
+const desktopTools = ["code_review_create","code_review_read","code_review_assess","code_review_render",
+  "draft_create","draft_update","draft_read","draft_render","search_threads","thread_recall","use_skill","search_knowledge","browser_sources",
   "fleet_suggest_propose","spawn_worker","propose_expert_team","spawn_expert_team","list_workers","wait_workers","get_worker_status","worker_cancel","worker_release","collect_handback","board_read","cooperation_plan","cooperation_review","cooperation_status","ask_user","list_tab_locks","board_complete"]
 const excluded = [
   // These can include hidden content, other sites, files or unrelated downloads.
@@ -101,7 +103,7 @@ function decide(request) {
     round++
     return []
   }
-  assert.deepEqual(request.tools.map(t => t.function.name).sort(), [...allowed,...desktopReads].sort())
+  assert.deepEqual(request.tools.map(t => t.function.name).sort(), [...allowed,...desktopTools].sort())
   assert(!JSON.stringify(request.messages).includes("HIDDEN_"))
   const results = request.messages.filter(m => m.role === "tool").map(m => JSON.parse(m.content))
   assert(results.every(x => x.success))
@@ -114,9 +116,11 @@ function decide(request) {
   }
   const locate = label => {
     assert.equal(data.complete, true)
-    assert.equal(data.rows.length, 8)
+    assert.equal(data.rows.length, 10)
+    assert.equal(data.rows.find(r => r.label === "Clip")?.exact_label,false)
+    assert.equal(data.rows.find(r => r.label === "界".repeat(42))?.exact_label,false)
     const row = data.rows.find(r => r.label === label)
-    assert(row && !row.ambiguous)
+    assert(row && !row.ambiguous && row.exact_label)
     return { snapshot_id: data.snapshot_id, element_id: row.id }
   }
   if (["member","guest","returning","reload","cross","switch"].includes(flow)) {
@@ -132,7 +136,7 @@ function decide(request) {
           assert.equal(data.complete,true)
           const label=flow==="switch"?"Apply":"Elsewhere"
           const row=data.rows.find(r=>r.label===label)
-          assert(row && !row.ambiguous)
+          assert(row && !row.ambiguous && row.exact_label)
           const number={snapshot_id:data.snapshot_id,element_id:row.id}
           return flow==="switch" ? [tool("click",number)] : [tool("navigate",{...number,url:other+"/session"})]
         }
@@ -209,10 +213,10 @@ function decide(request) {
     switch(round++) {
       case 0: return [tool("list_tabs")]
       case 1: tabId=data[0].id; return [tool("get_interactive_snapshot")]
-      case 2: return [tool("fill_form",{snapshot_id:data.snapshot_id,fields:[
-        {element_id:locate("Author").element_id,value:"名字甲"}, {element_id:locate("City").element_id,value:"城市乙"}]})]
+      case 2: return [tool("fill_form",{fields:[
+        {text:"Author",value:"名字甲",clear_first:true}, {text:"City",value:"城市乙"}]})]
       case 3: assert.equal(data.filled,2); return [tool("get_interactive_snapshot")]
-      case 4: return [tool("drag_and_drop",{...locate("Apply"),to_element_id:locate("Bucket").element_id})]
+      case 4: return [tool("drag_and_drop",{from_text:"Apply",to_text:"Bucket",exact:true})]
       case 5: assert.equal(data.dispatched,"drag_and_drop");return [tool("get_interactive_snapshot")]
       case 6: return [tool("navigate",{...locate("More"),url:origin+"/next"})]
       case 7: assert(data.refresh_required && !data.effect_verified);return []
@@ -223,11 +227,11 @@ function decide(request) {
     switch (round++) {
       case 0: return [tool("list_tabs")]
       case 1: tabId=data[0].id; return [tool("get_interactive_snapshot")]
-      case 2: return [tool("hover", locate("Apply"))]
+      case 2: return [tool("hover", {text:"Apply", exact:true})]
       case 3: assert.equal(data.dispatched,"hover"); return [tool("get_interactive_snapshot")]
-      case 4: return [tool("dblclick",locate("Apply"))]
+      case 4: return [tool("dblclick",{text:"Apply"})]
       case 5: assert.equal(data.dispatched,"dblclick"); return [tool("get_interactive_snapshot")]
-      case 6: return [tool("select_option",{...locate("View"),value:"Details"})]
+      case 6: return [tool("select_option",{text:"View",value:"Details"})]
       case 7: assert.equal(data.selected,true); return []
       default: throw Error("Unexpected model call")
     }
@@ -246,18 +250,18 @@ function decide(request) {
         assert.match(results[2].data.text, /VISIBLE_TEXT/)
         assert.match(results[2].data.observation_id,/^[a-f0-9-]{36}$/)
       }
-      return [tool("type", { ...locate("Search"), value: phrase })]
+      return [tool("type", { ...(flow === "allow" ? {text:"Search", exact:true} : locate("Search")), value: phrase })]
     case 3:
       assert.equal(flow, "allow")
       assert.deepEqual(data, { typed: true, chars: 3, locator_kind: "snapshot" })
       return [tool("get_interactive_snapshot")]
-    case 4: return [tool("get_element_info", locate("Apply"))]
+    case 4: return [tool("get_element_info", {text:"Apply"})]
     case 5:
       assert.equal(data.tag, "button")
       assert(data.width > 0 && data.height > 0)
       assert(!("text" in data))
       return [tool("get_interactive_snapshot")]
-    case 6: return [tool("click", locate("Apply")), tool("scroll_to", { amount: 420 }), tool("press_key", { key: "PageDown" })]
+    case 6: return [tool("click", {text:"Apply",exact:true}), tool("scroll_to", { amount: 420 }), tool("press_key", { key: "PageDown" })]
     case 7:
       assert.equal(results.at(-3).data.clicked, true)
       assert.equal(results.at(-2).data.deltaRequested, 420)

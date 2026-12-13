@@ -37,6 +37,13 @@ struct Pending {
 }
 
 impl Pending {
+    fn local(&self) -> bool {
+        // Drain has no work left, but still holds a real browser tab.
+        self.work
+            .as_ref()
+            .is_some_and(|(req, _)| req.local.is_some())
+    }
+
     fn expired(&self, now: Instant) -> bool {
         self.deadline <= now || self.work.as_ref().is_some_and(|(_, tx)| tx.is_closed())
     }
@@ -76,16 +83,20 @@ impl Calls {
         tool: &str,
         args: Value,
     ) -> Result<Dispatch, String> {
-        if self.pending.len() >= MAX_ACTIVE
-            || self
-                .pending
-                .values()
-                .any(|p| p.thread == thread && p.work.is_some())
-        {
-            return Err("已有浏览器操作等待处理，请先完成或停止。".into());
+        if self.pending.values().any(|p| p.thread == thread) {
+            return Err("本对话已有操作等待处理，请先完成或停止。".into());
         }
         let catalog = self.catalogs.get(thread).filter(|c| c.peer == peer);
         let req = Request::new(catalog, tool, args)?;
+        let local = req.local.is_some();
+        if self.pending.values().filter(|p| p.local() == local).count() >= MAX_ACTIVE {
+            return Err(if local {
+                "等待本机确认的任务过多，请先完成或停止。"
+            } else {
+                "已有浏览器操作等待处理，请先完成或停止。"
+            }
+            .into());
+        }
         if let Some(tab) = req.tab {
             // Sockets have no trustworthy profile identifier. A reconnect or
             // another authenticated socket may refer to the same Chrome tab.
@@ -109,9 +120,7 @@ impl Calls {
             let acquiring = self
                 .pending
                 .values()
-                .filter(|p| {
-                    p.tab.is_none() && p.work.as_ref().is_some_and(|(req, _)| req.local.is_none())
-                })
+                .filter(|p| p.tab.is_none() && !p.local())
                 .count();
             if self.catalogs.len() + acquiring >= MAX_ACTIVE {
                 return Err("当前打开的浏览器列表过多，请先结束其他任务。".into());
@@ -140,6 +149,10 @@ impl Calls {
         if req.local.is_some() {
             msg["worker_role_label"] = json!("本机资料");
             msg["risk_category"] = json!("local_read");
+        }
+        if matches!(req.local, Some(super::library::Read::Evidence(op)) if op.writes()) {
+            msg["worker_role_label"] = json!("记录材料或评语");
+            msg["risk_category"] = json!("local_write");
         }
         if matches!(req.local, Some(super::library::Read::Fleet)) {
             msg["worker_role_label"] = json!("并行任务");
@@ -253,6 +266,22 @@ impl Calls {
                         let reply = db
                             .ok_or_else(|| "本机资料不可用。".to_string())
                             .and_then(|db| read.run(db, &p.thread, &req.params));
+                        // The panel needs a handle to launch the dedicated report tab.
+                        // Never broadcast a report or re-send the original arguments.
+                        if matches!(read,super::library::Read::Evidence(op) if op.shows_handle())
+                            && let Ok(result) = &reply
+                        {
+                            let call = Uuid::new_v4().to_string();
+                            out.push((
+                                peer,
+                                json!({"type":"tool.start", "thread_id":p.thread,
+                               "tool_call_id":call, "tool_name":req.name,"params":{}}),
+                            ));
+                            out.push((peer, json!({"type":"tool.result", "thread_id":p.thread,
+                               "tool_call_id":call,"tool_name":req.name, "result":{"success":true,"data":{
+                               "review_id":result["data"]["review_id"],"identity_state":"requested_only",
+                               "coverage":"unknown","review_ready":false,"native_review":true}}})));
+                        }
                         let _ = tx.try_send(reply);
                         return out;
                     }
@@ -307,8 +336,16 @@ impl Calls {
                         if matches!(req.name, "create_tab" | "close_tab" | "get_page_text")
                             && let (Ok(value), Some(db), Some(execution)) =
                                 (&mut result, db, req.execution.as_deref())
-                            && let Err(e) =
-                                db.note_page(&p.thread, execution, id, req.name, &mut value["data"])
+                            && let Err(e) = db.note_page(
+                                &p.thread,
+                                execution,
+                                id,
+                                req.name,
+                                &mut value["data"],
+                                msg["result"]["data"]["threats_removed"]
+                                    .as_array()
+                                    .is_some_and(Vec::is_empty),
+                            )
                         {
                             result = Err(e);
                         }
@@ -422,9 +459,10 @@ impl Calls {
     }
 
     pub(super) fn site_busy(&self, peer: u64, thread: &str) -> bool {
-        self.pending
-            .values()
-            .any(|p| p.thread == thread || (p.peer == peer && matches!(p.phase, Phase::Confirm(_))))
+        self.pending.values().any(|p| {
+            p.thread == thread
+                || (p.peer == peer && !p.local() && matches!(p.phase, Phase::Confirm(_)))
+        })
     }
 
     pub(super) fn busy_for(&self, thread: &str) -> bool {
@@ -479,6 +517,78 @@ impl Calls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_approval_and_browser_limits_are_independent_but_thread_exclusion_is_shared() {
+        for local_first in [true, false] {
+            let mut c = Calls::default();
+            let mut receivers = Vec::new();
+            let mut dispatch = |c: &mut Calls, local: bool, thread: &str| {
+                let (name, args) = if local {
+                    ("search_threads", json!({"query":"fixture"}))
+                } else {
+                    ("list_tabs", json!({}))
+                };
+                let (prompts, rx) = c.dispatch(1, thread, name, args)?;
+                assert_eq!(prompts[0].1["auto_confirm_eligible"], false);
+                receivers.push(rx);
+                Ok::<_, String>(())
+            };
+            for local in [local_first, !local_first] {
+                for n in 0..MAX_ACTIVE {
+                    let id = format!("{local}-{n}");
+                    dispatch(&mut c, local, &id).unwrap();
+                    assert!(c.site_busy(1, &id));
+                    assert!(dispatch(&mut c, !local, &id).is_err());
+                }
+                let error = dispatch(&mut c, local, "overflow").unwrap_err();
+                assert_eq!(error.contains("本机"), local);
+                assert_eq!(c.site_busy(1, "other"), !local || !local_first);
+                assert!(!c.site_busy(2, "other"));
+            }
+            assert_eq!(c.pending.len(), 2 * MAX_ACTIVE);
+            c.disconnect(1);
+            assert!(!c.busy());
+            assert!(receivers.iter().all(|r| r.try_recv().unwrap().is_err()));
+        }
+    }
+
+    #[test]
+    fn drained_tab_holds_only_a_browser_slot_and_never_blocks_an_unrelated_local_approval() {
+        let mut c = Calls::default();
+        let execute = |c: &mut Calls, prompt: &Value| {
+            c.handle(1,"security.confirmation.response",&json!({"approved":true,
+                "confirmation_id":prompt["confirmation_id"],"nonce_response":prompt["nonce_challenge"]}))
+                .pop().unwrap().1
+        };
+        for n in 1..=MAX_ACTIVE {
+            let id = format!("page-{n}");
+            let (prompt, rx) = c.dispatch(1, &id, "list_tabs", json!({})).unwrap();
+            let call = execute(&mut c, &prompt[0].1);
+            c.handle(1,"tool.result",&json!({"tool_call_id":call["tool_call_id"],
+                "result":{"success":true,"data":[{"id":n,"url":"https://ex.test","navigation_key":"a".repeat(64)}]}}));
+            assert!(rx.try_recv().unwrap().is_ok());
+            let (prompt, rx) = c
+                .dispatch(1, &id, "get_page_text", json!({"tabId":n}))
+                .unwrap();
+            assert_eq!(execute(&mut c, &prompt[0].1)["type"], "tool.execute");
+            c.stop(&id);
+            assert!(rx.try_recv().unwrap().is_err());
+        }
+        assert!(c.pending.values().all(|p| matches!(p.phase, Phase::Drain)));
+        assert!(c.dispatch(1, "other", "list_tabs", json!({})).is_err());
+        assert!(c.dispatch(1, "page-1", "list_workers", json!({})).is_err());
+        let (_, fleet) = c.dispatch(1, "fleet", "list_workers", json!({})).unwrap();
+        let (_, read) = c
+            .dispatch(1, "docs", "search_knowledge", json!({"query":"topic"}))
+            .unwrap();
+        assert!(c.site_busy(1, "docs") && c.site_busy(1, "fleet"));
+        assert!(!c.site_busy(1, "other"));
+        assert_eq!(c.fleet(1)["lock_count"], MAX_ACTIVE);
+        c.stop("fleet");
+        assert!(fleet.try_recv().unwrap().is_err());
+        assert!(read.try_recv().is_err());
+    }
 
     #[test]
     fn monotonic_deadlines_block_late_approval_and_expire_drain_without_a_reply() {

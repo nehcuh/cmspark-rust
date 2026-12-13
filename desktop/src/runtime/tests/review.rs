@@ -96,10 +96,13 @@ fn saved_revision_is_the_only_material_and_each_result_is_private_and_exportable
         assert_eq!(job.parent, Some(doc.job.id));
         assert!(!job.detail.contains("周六") && !job.detail.contains("交付"));
         let path = f.path(&job);
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        #[cfg(windows)]
+        crate::store::migrate::verify_private(&File::open(&path).unwrap()).unwrap();
         let result = archive.load(id, &stop).unwrap();
         let notes = result.notes.as_str();
         assert!(notes.contains(expected));
@@ -239,8 +242,24 @@ fn cancellation_and_source_change_after_response_roll_back_staged_results() {
         match action {
             "stop" => f.runtime.stop(id),
             "change-model" => f.runtime.stop_model_jobs(),
+            #[cfg(unix)]
             "replace-source" => fs::write(f.path(&doc.job), "changed").unwrap(),
+            #[cfg(unix)]
             "delete-source" => fs::remove_file(f.path(&doc.job)).unwrap(),
+            #[cfg(windows)]
+            "replace-source" | "delete-source" => {
+                // The pending response holds the source without write or delete sharing.
+                let path = f.path(&doc.job);
+                let before = fs::read(&path).unwrap();
+                let result = if action == "replace-source" {
+                    fs::write(&path, "changed")
+                } else {
+                    fs::remove_file(&path)
+                };
+                assert!(result.is_err());
+                assert_eq!(fs::read(&path).unwrap(), before);
+                f.runtime.stop(id);
+            }
             _ => assert!(f.db.finish_job(id, "stopped", "fixture").unwrap()),
         }
         let outcome = f.runtime.apply(&f.db, queued);
@@ -250,7 +269,7 @@ fn cancellation_and_source_change_after_response_roll_back_staged_results() {
         let job = f.db.job(id).unwrap();
         assert_eq!(
             job.state,
-            if action.ends_with("source") {
+            if cfg!(unix) && action.ends_with("source") {
                 "error"
             } else {
                 "stopped"

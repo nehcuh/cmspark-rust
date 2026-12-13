@@ -61,7 +61,7 @@ pub enum Request {
     ScheduledDraft(u64, u64, Model, crate::store::schedules::Batch),
     Folder(PathBuf, Option<(u64, u64)>),
     LegacyFolder(PathBuf),
-    Record(Source, #[cfg(target_os = "macos")] Option<meeting::Live>),
+    Record(Source, Option<meeting::Live>),
     Import(PathBuf),
     Transcribe(u64, PathBuf),
     Minutes(u64, Model, MinutesSource),
@@ -225,6 +225,8 @@ pub struct Runtime {
     pub advice: Option<Proposal>,
     pub web_status: String,
     pub media_status: String,
+    #[cfg(not(target_os = "macos"))]
+    pub mic_retry: bool,
     pub library: Option<Arc<Library>>,
     pub file_status: String,
     pub plan_status: String,
@@ -322,6 +324,10 @@ impl Runtime {
         }
         if kind.meeting() {
             self.media_status.clear();
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.mic_retry = false;
+            }
         }
         let (directory, source) = {
             let directory = if kind.meeting() {
@@ -649,7 +655,6 @@ impl Runtime {
             Err(_) if cancelled && run.kind.review_result() => {
                 ("stopped", "已停止，未保存结果。已发送的文字无法撤回。")
             }
-            #[cfg(target_os = "macos")]
             Err(_) if cancelled && run.kind == Kind::Minutes => {
                 ("stopped", "纪要已停止，发送过的转写无法撤回。")
             }
@@ -695,6 +700,10 @@ impl Runtime {
             self.plan_status = status;
         } else if media {
             self.media_status = status;
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.mic_retry = run.kind == Kind::Microphone && state == "error";
+            }
         } else if run.kind.service() == Service::Tools {
             self.tool_status = status;
             if !cancelled && let Ok(Output::Text(text)) = result {
@@ -762,10 +771,7 @@ fn save(
 ) -> Result<()> {
     let source = || source.as_deref().ok_or("未找到原始文件".to_owned());
     match task {
-        #[cfg(target_os = "macos")]
         Request::Record(s, live) => meeting::record_live(s, out, stop, _ready, live)?,
-        #[cfg(not(target_os = "macos"))]
-        Request::Record(s) => meeting::record(s, out, stop, _ready)?,
         Request::Import(input) => crate::store::migrate::publish_private(
             out,
             &stop,

@@ -86,6 +86,24 @@ mod tests {
             mini: true,
         };
         assert_eq!(state.label(Command::Tasks), "后台任务（3）");
+        let capture = Command::CaptureTodo;
+        assert_eq!(state.label(capture), "截图待办…");
+        assert_eq!(
+            super::super::COMMANDS
+                .iter()
+                .filter(|cmd| **cmd == capture)
+                .count(),
+            1
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                Command::from_item(capture as isize, true, false),
+                Some(capture)
+            );
+            assert_eq!(Command::from_item(capture as isize, false, false), None);
+            assert_eq!(Command::from_item(capture as isize, true, true), None);
+        }
         assert_eq!(state.label(Command::ToggleMini), "隐藏 Mini 小猫");
         assert_eq!(state.title(), "CMspark · 录制中");
     }

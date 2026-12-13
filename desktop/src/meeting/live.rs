@@ -4,6 +4,7 @@
 mod assist;
 pub(crate) use assist::Purpose;
 mod mixer;
+#[cfg(target_os = "macos")]
 mod sample;
 #[cfg(test)]
 mod tests;
@@ -169,6 +170,7 @@ struct Frame {
 pub(super) struct Sink {
     preview: Preview,
     tx: SyncSender<Frame>,
+    #[cfg(target_os = "macos")]
     epoch: Arc<OnceLock<f64>>,
     cancelled: Arc<AtomicBool>,
 }
@@ -182,6 +184,16 @@ impl Sink {
         self.preview.0.skipped.store(true, Ordering::Relaxed);
     }
 
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn push_portable(&self, clock: &mut crate::transcription::PcmClock, bytes: &[u8]) {
+        if self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        self.begin();
+        clock.push(bytes, |at, pcm| self.send(Frame { at, pcm }));
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
     pub(super) fn push_mic(&self, at: usize, bytes: &[u8]) {
         if bytes.len() > MAX_FRAME * 2 || !bytes.len().is_multiple_of(2) {
             self.skipped();
@@ -245,6 +257,7 @@ impl Session {
         let sink = Sink {
             tx,
             preview: preview.clone(),
+            #[cfg(target_os = "macos")]
             epoch: Arc::default(),
             cancelled: stop.clone(),
         };

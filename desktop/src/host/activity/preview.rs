@@ -16,15 +16,16 @@ impl Pending {
 impl State {
     pub(in crate::host) fn disconnect(&mut self, peer: u64) {
         self.approval_nonce.remove(&peer);
-        if let Some(job) = self.preview.as_ref().filter(|j| j.peer == peer) {
+        #[cfg(target_os = "macos")]
+        self.windows.dropped(peer);
+        if let Some(job) = self.preview.take_if(|j| j.peer == peer) {
             job.stop();
         }
     }
-    fn cancel_preview(&self, peer: u64, request: &Value) {
+    fn cancel_preview(&mut self, peer: u64, request: &Value) {
         if let Some(job) = self
             .preview
-            .as_ref()
-            .filter(|j| j.peer == peer && request["request_id"] == j.id)
+            .take_if(|j| j.peer == peer && request["request_id"] == j.id)
         {
             job.stop();
         }
@@ -96,7 +97,7 @@ impl Workspace {
             let request = m.clone();
             cx.spawn(async move |this, cx| {
                 let answer = if let Some(prompt) = approval {
-                    prompt.await == Ok(1) && started.elapsed() < Duration::from_secs(45)
+                    desktop_approval!(prompt, cx, stopped, started + Duration::from_secs(45))
                 } else {
                     true
                 };
@@ -115,7 +116,14 @@ impl Workspace {
                     )
                 };
                 let _ = this.update(cx, |s, _| {
-                    s.host.activity.preview.take();
+                    if s.host
+                        .activity
+                        .preview
+                        .take_if(|p| Arc::ptr_eq(&p.stopped, &stopped))
+                        .is_none()
+                    {
+                        return;
+                    }
                     if s.preview_active(peer) && !stopped.load(Ordering::Acquire) {
                         s.host.send(peer, reply);
                     }
@@ -197,6 +205,14 @@ mod tests {
         assert!(!flag.load(Ordering::Acquire));
         state.cancel_preview(7, &cancel);
         assert!(flag.swap(false, Ordering::AcqRel));
+        assert!(state.preview.is_none());
+        state.preview = Some(Pending {
+            peer: 7,
+            id: "mini-next".into(),
+            stopped: flag.clone(),
+        });
+        state.cancel_preview(7, &cancel);
+        assert!(!flag.load(Ordering::Acquire));
         state.disconnect(7);
         assert!(flag.load(Ordering::Acquire));
     }

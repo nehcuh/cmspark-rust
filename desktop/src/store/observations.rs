@@ -18,6 +18,7 @@ impl Store {
         call: &str,
         tool: &str,
         data: &mut Value,
+        unchanged: bool,
     ) -> Result<()> {
         let id = self.host_id(thread, false)?;
         let now = Utc::now().to_rfc3339();
@@ -53,6 +54,18 @@ impl Store {
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
         tx.execute("INSERT INTO browser_observations(thread,execution,tab,origin,observed,call_id,observation,digest,body,truncated)
             VALUES(?,?,?,?,?,?,?,?,?,?)",params![id,execution,tab,origin,now,call,observation,digest,body,data["truncated"]!=false]).map_err(db_error)?;
+        if let Some(key) = observation.as_deref() {
+            // Legacy rows have no transform proof. A redaction on either side
+            // makes a code diff ineligible even if a substring appears intact.
+            if unchanged && body.as_deref() == data["text"].as_str() {
+                tx.execute(
+                    "INSERT INTO browser_unchanged(observation) VALUES(?)",
+                    [key],
+                )
+                .map_err(db_error)?;
+            }
+            data["text"] = json!(body);
+        }
         tx.execute("DELETE FROM browser_observations WHERE seq IN
             (SELECT seq FROM browser_observations WHERE thread=? ORDER BY seq DESC LIMIT -1 OFFSET 48)",[id]).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
@@ -130,18 +143,18 @@ mod tests {
             db.host_create(&json!({"id":id})).unwrap();
         }
         let mut page = json!({"origin":"https://example.test","tab_id":3,"text":"甲".repeat(250),"token":"unknown-marker"});
-        db.note_page("a", "exec1", "call1", "get_page_text", &mut page)
+        db.note_page("a", "exec1", "call1", "get_page_text", &mut page, false)
             .unwrap();
         let observation = page["observation_id"].as_str().unwrap();
         assert!(db.browser_sources("b", Some(observation)).is_err());
         let mut close = json!({"closed":true,"tabId":3});
-        db.note_page("a", "exec2", "close", "close_tab", &mut close)
+        db.note_page("a", "exec2", "close", "close_tab", &mut close, false)
             .unwrap();
         let list = db.browser_sources("a", None).unwrap();
         assert_eq!(list["sources"][0]["state"], "retained");
         assert!(!list.to_string().contains(&"甲".repeat(120)));
         assert!(!list.to_string().contains("unknown-marker"));
-        db.note_page("a", "exec1", "close", "close_tab", &mut close)
+        db.note_page("a", "exec1", "close", "close_tab", &mut close, false)
             .unwrap();
         drop(db);
         let db = Store::open(dir.path()).unwrap();

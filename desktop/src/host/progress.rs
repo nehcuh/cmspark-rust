@@ -87,7 +87,7 @@ impl Host {
         };
         if !self.valid_permit(public, permit.peer) {
             self.stop_progress(db, public)?;
-            self.queued.remove(public);
+            self.cancel_queue(public, "loop_owner_changed");
             return Err("loop_owner_changed".into());
         }
         if permit.peer != peer {
@@ -177,7 +177,7 @@ impl Host {
         live.feedback.calls += 1;
         if !success {
             let public = live.turn.thread.clone();
-            self.queued.remove(&public);
+            self.cancel_queue(&public, "queued_predecessor_failed");
             self.stop_progress(db, &public)?;
             return Ok(());
         }
@@ -265,7 +265,7 @@ impl Workspace {
         self.reap_workers(Some(public));
         let db = self.local.as_ref().ok_or("offline")?;
         let id = db.host_id(public, false)?;
-        self.host.queued.remove(public);
+        self.host.cancel_queue(public, "cancelled");
         self.host.cancel_upload_for(public);
         self.host.plugins.stop_thread(public);
         self.host.digests.stop_thread(public);

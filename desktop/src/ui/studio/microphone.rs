@@ -75,6 +75,7 @@ mod tests {
                 app.update(cx, |s, cx| {
                     s.local = Some(db);
                     s.page(Page::Meetings, w, cx);
+                    s.studio.runtime.mic_retry = true;
                     std::mem::replace(&mut s.tx, tx)
                 })
             })
@@ -104,6 +105,10 @@ mod tests {
                 "开始录音"
             });
             cx.run_until_parked();
+            assert_eq!(
+                cx.update(|cx| app.read(cx).studio.runtime.mic_retry),
+                mode != "approve"
+            );
             assert_eq!(
                 cx.update(|cx| app.read(cx).studio.runtime.busy(Service::Meeting)),
                 mode == "approve"

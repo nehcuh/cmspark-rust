@@ -114,7 +114,7 @@ impl Workspace {
     pub(super) fn plugin_card(&self, cx: &Context<Self>) -> Option<Div> {
         let (id, summary, ready, run) = self.plugin_review()?;
         let diff = self.shows_diff();
-        let (title, approve, deny, description) = self.handoff_review().or_else(||self.mcp_review()).unwrap_or(if run {
+        let (title, approve, deny, description) = self.handoff_review().or_else(||self.report_review()).or_else(||self.mcp_review()).unwrap_or(if run {
             ("Chrome 请求运行 ACP","仅运行这次","拒绝","本次只批准一轮。程序拥有当前账户权限，可能访问其他目录或联网。反向文件和终端请求会被拒绝，输出只在桌面显示。")
         } else {
             ("Chrome 请求更改工具设置","批准更改","拒绝","请核对连接和启动参数。本次只更新设置，不授予自动执行权限。")

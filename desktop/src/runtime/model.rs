@@ -52,6 +52,18 @@ impl Model {
         data: serde_json::Value,
         stop: Arc<AtomicBool>,
     ) -> Result<String> {
+        self.complete_observed(system, data, stop, |_, _| {})
+    }
+
+    /// A caller can inspect bounded text while it arrives. The return
+    /// value still requires the endpoint's successful terminal frame.
+    pub(crate) fn complete_observed(
+        &self,
+        system: &str,
+        data: serde_json::Value,
+        stop: Arc<AtomicBool>,
+        mut observe: impl FnMut(&str, &str),
+    ) -> Result<String> {
         let mut text = String::new();
         self.endpoint.stream_with_text_limit(
             &self.name,
@@ -62,7 +74,10 @@ impl Model {
             stop,
             self.usage,
             Some((128 * 1024, "模型单次输出超过 128 KiB，未保存结果。")),
-            |chunk| text.push_str(&chunk),
+            |chunk| {
+                text.push_str(&chunk);
+                observe(&text, &chunk)
+            },
         )?;
         Ok(text)
     }

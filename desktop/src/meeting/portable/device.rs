@@ -5,10 +5,10 @@ use cpal::{
 };
 
 fn reason(error: cpal::Error) -> String {
-    match error.kind() {
-        ErrorKind::PermissionDenied => "系统未允许麦克风访问，请检查系统隐私设置。".into(),
-        ErrorKind::DeviceBusy => "当前录音设备正被占用。".into(),
-        _ => INPUT.into(),
+    let failure = Failure::classify(&error);
+    match failure {
+        Failure::GAP => INPUT.into(),
+        _ => failure.message().into(),
     }
 }
 
@@ -29,7 +29,7 @@ where
             move |e| {
                 // Never silently continue on a changed endpoint or known overrun.
                 if e.kind() != ErrorKind::RealtimeDenied {
-                    failed.store(true, Ordering::Release);
+                    failed.set(Failure::classify(&e));
                 }
             },
             Some(STALL),
@@ -38,10 +38,7 @@ where
 }
 
 pub(super) fn open(stop: Arc<AtomicBool>) -> Result<(Input, cpal::Stream), String> {
-    let device = cpal::default_host()
-        .default_input_device()
-        .filter(|d| d.supports_input())
-        .ok_or(INPUT)?;
+    let device = cpal::default_host().default_input_device().ok_or(INPUT)?;
     let cfg = device.default_input_config().map_err(reason)?;
     if !matches!(cfg.channels(), 1 | 2) {
         return Err(FORMAT.into());

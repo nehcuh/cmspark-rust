@@ -26,7 +26,8 @@ impl Destination {
         Self::Browser,
     ];
     #[cfg(target_os = "macos")]
-    pub(crate) const IMAGES: [Self; 4] = [
+    pub(crate) const IMAGES: [Self; 5] = [
+        Self::Image("todo", "mini_todo", "选窗建待办"),
         Self::Image("capture", "mini_capture", "窗口截图"),
         Self::Image("ocr", "mini_ocr", "图片转文字"),
         Self::Image("ask", "mini_ask", "截图问答"),

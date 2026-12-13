@@ -28,6 +28,8 @@ fn internal_tray_and_overlay_never_enter_the_authenticated_panel_router(cx: &mut
                     "chat.receipt",
                     "board.get",
                     "file.upload",
+                    "mini.request",
+                    "activity.preview",
                 ] {
                     s.handle_host(
                         peer,
@@ -565,4 +567,81 @@ fn paired_workspace(cx: &mut TestAppContext) {
         app.update(cx, |s, _| s.close_host(false).unwrap())
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn queued_cancellations_ack_each_request_and_do_not_cross_threads(cx: &mut TestAppContext) {
+    use crate::host::wire::fixture::{paired, read};
+    let dir = crate::store::private_test_dir();
+    let (server, mut socket, peer, _rx) = paired(dir.path(), false);
+    let (_, app) = crate::tests::fixture(cx, false);
+    app.update(cx, |s, _| {
+        s.host.server = Some(server);
+        s.host.peers.insert(peer);
+        for (id, thread) in [("one", "a"), ("two", "b"), ("three", "a")] {
+            s.host
+                .queued
+                .entry(thread.to_owned())
+                .or_default()
+                .push_back((peer, json!({"type":"chat.create","id":id})));
+        }
+        assert!(s.host.cancel_queue("a", "cancelled"));
+        assert!(!s.host.cancel_queue("a", "cancelled"));
+        assert_eq!(s.host.queued["b"].len(), 1);
+        s.host.cancel_queues();
+        assert!(s.host.queued.is_empty());
+        for (id, thread) in [("one", "a"), ("three", "a"), ("two", "b")] {
+            assert_eq!(
+                read(&mut socket),
+                json!({"id":id,"type":"chat.error","thread_id":thread,"error":"cancelled"})
+            );
+        }
+    });
+}
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn calibrated_scope_is_local_to_one_panel_and_cannot_enable_without_a_binding(
+    cx: &mut TestAppContext,
+) {
+    use crate::host::wire::fixture::{paired, read};
+    if !crate::store::host_activity::picker_available() {
+        return;
+    }
+    let dir = crate::store::private_test_dir();
+    let (server, mut socket, peer, _rx) = paired(dir.path(), false);
+    let (win, app) = crate::tests::fixture(cx, false);
+    cx.update_window(win,|_,w,cx|{
+        app.update(cx,|s,cx|{
+            s.host.server=Some(server);
+            s.host.peers.insert(peer);
+            s.host.browser.connect(peer,"panel","one");
+            let scopes=json!([{"app_id":"org.example.Chat","profiles":[{"window_class":"selected-window","width":1200,"height":600,
+                "content":{"x":160,"y":5,"width":850,"height":550},"title":{"x":216,"y":7,"width":385,"height":22},"allowed_titles":["单窗测试"]}]}]);
+            let patch=json!({"chat_scopes":scopes,"allowed_apps":["org.example.Chat"],"interval_ms":3000});
+            s.handle_host(peer,json!({"id":"setup","type":"activity.configure","patch":patch,"expected_revision":0}),w,cx);
+            let result=read(&mut socket);
+            assert_eq!(result["state"]["config"]["chat_scopes"],scopes,"{result}");
+            assert_eq!(result["state"]["runtime"]["fixed_window_supported"],true);
+            for request in [
+                json!({"id":"enable","type":"activity.configure","patch":{"enabled":true},"expected_revision":1,"user_gesture":true}),
+                json!({"id":"bind","type":"activity.bind_window","app_id":"org.example.Chat","expected_revision":1}),
+                json!({"id":"bind","type":"activity.bind_window","app_id":"org.example.Chat","expected_revision":1,"user_gesture":true,"window_id":22}),
+                json!({"id":"scan","type":"activity.scan"}),
+                json!({"id":"stale","type":"activity.configure","patch":{"allowed_apps":[],"chat_scopes":[]},"expected_revision":0})
+            ]{
+                s.handle_host(peer,request,w,cx);
+                assert_eq!(read(&mut socket)["ok"],false);
+                assert!(!s.window_capture_active());
+            }
+            s.host.browser.connect(peer+1,"panel","unrelated");
+            s.tick_window_scan(cx);
+            s.host.browser.disconnect(peer+1);
+            s.handle_host(peer,json!({"type":"activity.state","id":"after"}),w,cx);
+            let result=read(&mut socket);
+            assert_eq!(result["state"]["config"]["chat_scopes"],json!([]));
+            assert_eq!(result["state"]["config"]["enabled"],false);
+            assert_eq!(result["state"]["revision"],1);
+            assert!(!result.to_string().contains("单窗测试"));
+        })
+    }).unwrap();
 }

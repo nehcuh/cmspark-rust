@@ -96,7 +96,14 @@ fn encode(image: &CGImage) -> Option<Pixels> {
     Some((w, h, Zeroizing::new(png.to_vec())))
 }
 
-pub(crate) fn pick(stop: &AtomicBool) -> Result<Shot, String> {
+pub(crate) struct Bound {
+    selected: Selection,
+    pub app_id: String,
+    pub name: String,
+    pub identity: (i32, u32),
+}
+
+fn selected_window(stop: &AtomicBool) -> Result<Selection, String> {
     let _permit = super::super::Permit::acquire(stop)?;
     if !supported() {
         return Err(FAILED.into());
@@ -109,7 +116,69 @@ pub(crate) fn pick(stop: &AtomicBool) -> Result<Shot, String> {
     if stop.load(Ordering::Acquire) {
         return Err(CANCELLED.into());
     }
-    let filter = selected.0;
+    Ok(selected)
+}
+
+pub(crate) fn bind(stop: &AtomicBool) -> Result<Bound, String> {
+    let selected = selected_window(stop)?;
+    // SAFETY: the availability check and the window-only picker run above.
+    let (app_id, name, identity) = unsafe {
+        if selected.0.style() != SCShareableContentStyle::Window {
+            return Err(PROTECTED.into());
+        }
+        let windows = selected.0.includedWindows();
+        if windows.count() != 1 {
+            return Err(PROTECTED.into());
+        }
+        let w = windows.objectAtIndex(0);
+        let app = w.owningApplication().ok_or(PROTECTED)?;
+        let id = app.bundleIdentifier().to_string();
+        let name = app.applicationName().to_string();
+        if !permitted(&id, &name)
+            || !w.isOnScreen()
+            || w.windowLayer() != 0
+            || app.processID() <= 0
+            || w.windowID() == 0
+        {
+            return Err(PROTECTED.into());
+        }
+        (id, name, (app.processID(), w.windowID()))
+    };
+    Ok(Bound {
+        selected,
+        app_id,
+        name,
+        identity,
+    })
+}
+impl Bound {
+    fn foreground(&self) -> bool {
+        objc2_app_kit::NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .is_some_and(|app| {
+                app.processIdentifier() == self.identity.0
+                    && app
+                        .bundleIdentifier()
+                        .is_some_and(|id| id.to_string() == self.app_id)
+            })
+    }
+    pub(crate) fn sample(&self, stop: &AtomicBool) -> Result<Shot, String> {
+        if !self.foreground() {
+            return Err("所选应用不在前台。".into());
+        }
+        let shot = frame(self, stop)?;
+        if !self.foreground() || stop.load(Ordering::Acquire) {
+            return Err(CANCELLED.into());
+        }
+        Ok(shot)
+    }
+}
+pub(crate) fn pick(stop: &AtomicBool) -> Result<Shot, String> {
+    frame(&bind(stop)?, stop)
+}
+fn frame(bound: &Bound, stop: &AtomicBool) -> Result<Shot, String> {
+    let _permit = super::super::Permit::acquire(stop)?;
+    let filter = &bound.selected.0;
     let (tx, rx) = mpsc::sync_channel(1);
     // Keep all Core Graphics access inside the completion callback, on its
     // own autorelease pool. Only the encoded bytes cross the channel.
@@ -138,7 +207,10 @@ pub(crate) fn pick(stop: &AtomicBool) -> Result<Shot, String> {
         let app = window.owningApplication().ok_or(PROTECTED)?;
         let id = app.bundleIdentifier().to_string();
         let name = app.applicationName().to_string();
-        if !permitted(&id, &name) {
+        if !permitted(&id, &name)
+            || (app.processID(), window.windowID()) != bound.identity
+            || id != bound.app_id
+        {
             return Err(PROTECTED.into());
         }
         let size = filter.contentRect().size;
@@ -152,7 +224,7 @@ pub(crate) fn pick(stop: &AtomicBool) -> Result<Shot, String> {
             return Err(CANCELLED.into());
         }
         SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
-            &filter,
+            filter,
             &config,
             Some(&callback),
         );

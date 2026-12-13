@@ -3,7 +3,7 @@
 //! values or serialize any per-voice feature data.
 use std::f32::consts::TAU;
 use std::sync::atomic::{AtomicBool, Ordering};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) const RATE: usize = 16_000;
 const FRAME: usize = 512;
@@ -20,6 +20,12 @@ pub(crate) struct Features {
     voiced: usize,
     frames: usize,
     covered: usize,
+}
+
+impl Drop for Features {
+    fn drop(&mut self) {
+        self.sum.zeroize();
+    }
 }
 
 impl Features {
@@ -105,6 +111,24 @@ impl Features {
         }
         self.sum.iter().all(|x| x.is_finite()).then_some(self.sum)
     }
+}
+
+// Cluster labels are numbered 1..=6 in encounter order. Avoid collisions
+// with existing names across both desktop and extension spelling variants,
+// or a later bulk rename could unexpectedly change a verified attribution.
+pub(crate) fn available_ids<'a>(existing: impl Iterator<Item = &'a str>) -> [usize; 6] {
+    let reserved: std::collections::BTreeSet<String> = existing
+        .map(|name| name.split_whitespace().collect())
+        .collect();
+    let mut ordinal = 0;
+    std::array::from_fn(|_| {
+        loop {
+            ordinal += 1;
+            if !reserved.contains(&format!("发言人{ordinal}")) {
+                return ordinal;
+            }
+        }
+    })
 }
 
 fn distance(a: &Vector, b: &Vector) -> f32 {

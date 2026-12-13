@@ -13,7 +13,7 @@ use tokio::time::timeout;
 const MAX_ROUNDS: usize = 8;
 // Up to 18 browser actions, 5 library tools, 14 collaboration
 // commands, desktop launch and selected MCP operations.
-pub(crate) const MAX_TOOLS: usize = 48;
+pub(crate) const MAX_TOOLS: usize = 56;
 const MAX_TOOL_CALLS: usize = 16;
 const MAX_TOOL_NAME: usize = 64;
 const MAX_TOOL_ID: usize = 256;
@@ -362,6 +362,20 @@ mod tests {
     };
 
     const MODEL: &str = "tool-test";
+
+    #[test]
+    fn registered_count_is_bounded_before_any_request() {
+        let mut tools: Vec<_> = (0..MAX_TOOLS)
+            .map(|n| {
+                let mut tool = tools().remove(0);
+                tool["function"]["name"] = json!(format!("fixture_{n}"));
+                tool
+            })
+            .collect();
+        assert_eq!(validate_tools(&tools).unwrap().len(), MAX_TOOLS);
+        tools.push(json!({"type":"function","function":{"name":"extra"}}));
+        assert_eq!(validate_tools(&tools).unwrap_err(), BAD_TOOLS);
+    }
 
     fn tools() -> Vec<Value> {
         vec![json!({

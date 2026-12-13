@@ -3,6 +3,31 @@ use crate::execution::Mode;
 use serde_json::json;
 
 #[test]
+fn complete_local_catalog_reserves_launch_and_fits_the_request_budget() {
+    use crate::host::{browser, fleet};
+    let names: Vec<_> = (0..32)
+        .map(|i| format!("public-{i:02}-{}", "a".repeat(96)))
+        .collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let mut merged = browser::tools();
+    merged.extend(browser::local_tools());
+    merged.extend(fleet::definitions());
+    merged.extend(catalog::definitions(&names));
+    let unique: std::collections::HashSet<_> = merged
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(unique.len(), merged.len());
+    assert!(
+        merged.len() < crate::inference::MAX_TOOLS,
+        "macOS needs one additional application slot"
+    );
+    // Includes 32 selected names, with > 3 MiB left for application names,
+    // the prompt, conversation, and tool results under the 4 MiB request cap.
+    assert!(serde_json::to_vec(&merged).unwrap().len() < 1024 * 1024);
+}
+
+#[test]
 fn only_bounded_non_sensitive_text_or_visible_catalog_is_releasable() {
     let row = json!({"_meta":{"internal":"private"},"content":[{"type":"text","text":"ok","extra":"private"}]});
     let text = catalog::filtered(Mode::Call, row.to_string()).unwrap();
