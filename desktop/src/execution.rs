@@ -14,6 +14,7 @@ mod platform;
 #[path = "execution/windows.rs"]
 mod platform;
 use platform::{ChildStderr, ChildStdout, identity};
+pub(crate) mod patch;
 pub(crate) mod profile;
 pub(crate) use conversation::Conversation;
 use std::{

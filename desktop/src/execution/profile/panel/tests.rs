@@ -153,6 +153,20 @@ fn panel_program_saves_never_launch_and_acp_only_uses_exact_enrolled_workspace()
     let share = review(&db, json!({"type":"acp.adopt_discovered"}));
     assert!(agent(&db, &ask).is_err());
     assert_eq!(share.approve(&db).unwrap()["adopted"], 1);
+    let disable = review(&db, json!({"type":"acp.toggle_enabled","enabled":false}));
+    assert!(agent(&db, &ask).is_ok());
+    let reply = disable.approve(&db).unwrap();
+    assert_eq!(reply["native_review"], true);
+    assert_eq!(reply["enabled"], false);
+    assert_eq!(reply["agents"][0]["command"], "");
+    assert!(agent(&db, &ask).is_err());
+    let Reply::Ready(answer) = prepare(&db, &json!({"type":"acp.rediscover"})).unwrap() else {
+        panic!()
+    };
+    assert_eq!(answer["enabled"], false);
+    let enable = review(&db, json!({"type":"acp.toggle_enabled","enabled":true}));
+    assert!(agent(&db, &ask).is_err());
+    assert_eq!(enable.approve(&db).unwrap()["enabled"], true);
     let (_, preview) = agent(&db, &ask).unwrap();
     assert!(
         preview.preview.contains(tmp.path().to_str().unwrap())
@@ -162,7 +176,7 @@ fn panel_program_saves_never_launch_and_acp_only_uses_exact_enrolled_workspace()
     for (k, v) in [
         ("workspace_root", json!("/tmp")),
         ("cloud_disclosure_accepted", json!(false)),
-        ("mode", json!("propose_diff")),
+        ("mode", json!("auto_apply")),
         ("command", json!("/other")),
         ("session_id", json!("foreign")),
         ("agent_id", json!("local")),

@@ -41,7 +41,7 @@ fn error(code: &str, voice: bool) -> Value {
         "model_missing" => "请在桌面版选择并校验本机 Whisper 模型。",
         "save_failed" => "原稿保存失败，未确认保存的部分请另行保留。",
         "recording_not_approved" => "请先在桌面会议页单独允许保存本次麦克风录音。",
-        "contract_unavailable" => "当前仅支持本机连续转写，不保留音频。",
+        "contract_unavailable" => "当前仅支持本机连续转写，保留录制需要另行授权。",
         _ => "本次连续转写未完成，请核对桌面会议页。",
     };
     json!({"type":if voice{"voice.stt.error"}else{"meeting.error"},"v":1,"code":code,"message":message})
@@ -419,6 +419,7 @@ impl Meetings {
         let mut result = p.request(m, kind, db);
         if let Ok(reply) = &mut result {
             if kind == "meeting.get" {
+                reply["meeting"]["desktop_video_supported"] = json!(true);
                 reply["meeting"]["desktop_video_allowed"] =
                     json!(self.media.allowed && p.active().is_none());
                 reply["meeting"]["desktop_wave_allowed"] =
@@ -445,6 +446,10 @@ impl Workspace {
     }
     fn arm_meeting(&mut self, system: bool, cx: &mut Context<Self>) {
         let result = (|| -> Result<(), String> {
+            #[cfg(target_os = "macos")]
+            if self.review_busy() {
+                return Err("请先停止回听或等待会议校阅完成。".into());
+            }
             if self.host.peers.len() != 1
                 || self.host.meetings.exiting
                 || self.studio.quitting

@@ -26,6 +26,7 @@ const messages = []
 const calls = []
 const pending = new Map()
 let key
+const delegation=new Map()
 const usage = {prompt_tokens:100,prompt_tokens_details:{cached_tokens:80}}
 const model = createServer(async(req,res)=>{
   let body = ""
@@ -45,7 +46,11 @@ const model = createServer(async(req,res)=>{
       }else send(Array.isArray(input.content)?"收到图片":input.content.split("\n\n本轮用户请求\n").at(-1).slice(0,4000),"stop")
       res.end("data: "+JSON.stringify({choices:[],usage})+"\n\ndata: [DONE]\n\n")
     }
-    if(typeof input.content==="string"&&input.content.includes("hold-upload"))pending.set("hold-upload",done)
+    if(typeof input.content==="string"&&input.content.includes("parallel-hold")){
+      assert(!r.tools && r.messages.length===1 && !input.content.includes("not-for-children"))
+      pending.set("parallel-hold",done)
+    }
+    else if(typeof input.content==="string"&&input.content.includes("hold-upload"))pending.set("hold-upload",done)
     else if(typeof input.content==="string"&&input.content.startsWith("hold"))pending.set(input.content,done)
     else done()
   }else{
@@ -58,7 +63,7 @@ const model = createServer(async(req,res)=>{
     const propose=input.content==="loop-check"
     if(propose)assert(r.tools.some(t=>t.function.name==="run_progress_propose"))
     const items=["观察原页","复核结果"].map(text=>({text,tool:"list_tabs",done:true}))
-    const read={
+    const read=delegation.get(input.content)??{
       "look-up-thread":["thread_recall",{query:"queued"}],
       "look-up-other":["search_threads",{query:"only-metadata"}],
       "look-up-note":["search_knowledge",{query:"lookup-note"}],
@@ -268,6 +273,9 @@ try{
   a.send({...staged,type:"file.upload.part",data:"[",index:0})
   assert.equal((await a.rpc("chat.create",{thread_id:"limit",message:"must-wait"},"chat.error")).error,"thread_busy")
   assert.equal((await b.rpc("chat.abort",{thread_id:"limit"},"chat.error")).error,"thread_busy")
+  for(const type of ["thread.delete","overlay.shell.open"]){
+    assert.equal((await b.rpc(type,{thread_id:"limit"},"error")).error,"thread_busy")
+  }
   const cancelled=await a.rpc("chat.abort",{thread_id:"limit"},"chat.aborted")
   assert(cancelled.cancelled && !cancelled.stopped)
   await a.rpc("file.upload",{...staged,part_count:1},"file.upload_error")
@@ -275,6 +283,7 @@ try{
   a.send(retry)
   await a.next("chat.token","limit")
   const probe={thread_id:"limit",clientMessageId:"hold-file-id"}
+  assert.equal((await b.rpc("file.upload.part",{...staged,data:"[",index:0},"file.upload_error")).error,"thread_busy")
   assert.equal((await b.rpc("chat.receipt",probe,"chat.receipt")).replay_state,"running")
   a.send(retry)
   assert.equal((await a.next("file.uploaded","limit",m=>m.duplicate)).replay_state,"running")
@@ -382,6 +391,8 @@ try{
     assert(!b.queue.some(v=>v.type==="tool.execute"))
   }
   console.log("PASS approved local reads use the host database, exclude note bodies and never run in Chrome")
+  const {exerciseFleet}=await import("./host-fleet.mjs")
+  await exerciseFleet({a,b,calls,pending,delegation})
   a.send({type:"chat.create",thread_id:"second",message:"restrict tool"})
   const revoked=await a.next("security.confirmation.request","second")
   await a.rpc("chat.create",{thread_id:"second",message:"do-not-run",enqueue:true},"chat.enqueued")

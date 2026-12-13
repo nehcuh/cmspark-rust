@@ -30,10 +30,10 @@ const MAX_METADATA: usize = 1024 * 1024;
 const BUILD: Option<&str> = option_env!("CMSPARK_NATIVE_VERSION");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Version(u32, u32, u32);
+pub(crate) struct Version(u32, u32, u32);
 
 impl Version {
-    fn parse(raw: &str) -> Option<Self> {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
         let mut parts = raw.split('.');
         let mut component = || {
             let s = parts.next()?;
@@ -57,7 +57,7 @@ impl fmt::Display for Version {
     }
 }
 
-fn installed() -> Option<Version> {
+pub(crate) fn installed() -> Option<Version> {
     // package-macos.sh exports the lockstep version. Unpackaged builds get the
     // same source-of-truth at compile time without invoking Node at startup.
     static VERSION: OnceLock<Option<Version>> = OnceLock::new();
@@ -87,6 +87,9 @@ fn platform() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => Some("arm64"),
         ("macos", "x86_64") => Some("x86_64"),
+        ("linux", "x86_64") => Some("linux-x64"),
+        ("linux", "aarch64") => Some("linux-arm64"),
+        ("windows", "x86_64") => Some("windows-x64"),
         _ => None,
     }
 }
@@ -151,9 +154,14 @@ impl Release {
         }
         let mut native = Native::Absent;
         if let Some(arch) = arch {
-            // Only exact filenames produced by rust/desktop/package-macos.sh.
-            // A checksum for an integrated zip or another architecture is unrelated.
-            for extension in ["zip", "dmg"] {
+            // Require the exact standalone platform and architecture. Only
+            // the macOS packages have a disk-image fallback.
+            let extensions: &[&str] = match arch {
+                "windows-x64" | "linux-x64" | "linux-arm64" => &["zip"],
+                "arm64" | "x86_64" => &["zip", "dmg"],
+                _ => &[],
+            };
+            for extension in extensions {
                 let name = format!("CMspark-Native-v{version}-{arch}.{extension}");
                 let mut matches = meta.assets.iter().filter(|item| item.name == name);
                 let Some(asset) = matches.next() else {

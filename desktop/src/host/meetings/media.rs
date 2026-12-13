@@ -1,10 +1,9 @@
 //! A single extra desktop grant admits a single WAV or WebM from the active
 //! capture. Both playback identifiers are opaque. No directory enumeration.
 mod recovery;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests;
 use super::*;
-#[cfg(target_os = "macos")]
 use crate::store::jobs::extension::media::{CHUNK, seal::Validated};
 use crate::store::jobs::extension::media::{RANGE, Recording};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -24,11 +23,8 @@ pub(super) fn handles(m: &Value) -> bool {
 }
 
 enum ResultData {
-    #[cfg(target_os = "macos")]
     Open(Recording),
-    #[cfg(target_os = "macos")]
     Append(Recording),
-    #[cfg(target_os = "macos")]
     Seal(Recording, Option<Validated>),
     Bytes(Value),
 }
@@ -69,7 +65,6 @@ pub(super) struct Media {
     recovery: Option<recovery::Recovery>,
     pub(super) allowed: bool,
     pub(super) wave_allowed: bool,
-    #[cfg(target_os = "macos")]
     opened: bool,
     writing: Option<Recording>,
     last_chunk: Option<Instant>,
@@ -126,10 +121,7 @@ impl Media {
         self.wave_allowed = false;
         self.writing = None;
         self.saved = None;
-        #[cfg(target_os = "macos")]
-        {
-            self.opened = false;
-        }
+        self.opened = false;
         self.linked = false;
         self.last_chunk = None;
     }
@@ -151,13 +143,6 @@ impl Media {
         self.last_chunk = None;
     }
     fn request(&mut self, p: &Permit, m: &Value, db: &Store, exiting: bool) -> Api<Option<Value>> {
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = db;
-            if m["type"] != "meeting.recordings.read" {
-                return Err(DENIED);
-            }
-        }
         let s = p.meeting.as_ref().ok_or(STALE)?;
         let c = p.active().ok_or(STALE)?;
         let kind = m["type"].as_str().ok_or(BAD)?;
@@ -173,7 +158,6 @@ impl Media {
         let fields = match kind {
             "meeting.video.open" | "meeting.video.discard" => &[][..],
             "meeting.video.append" => &["offset", "data"][..],
-            #[cfg(target_os = "macos")]
             "meeting.video.finish" => {
                 &["offset", "elapsed_ms", "partial", "verification_contract"][..]
             }
@@ -215,7 +199,6 @@ impl Media {
             return Err(BUSY);
         }
         let work: Work = match kind {
-            #[cfg(target_os = "macos")]
             "meeting.video.open" => {
                 if self.opened || exiting || c.done() {
                     return Err(BUSY);
@@ -228,7 +211,6 @@ impl Media {
                         .map_err(|_| FAILED)
                 })
             }
-            #[cfg(target_os = "macos")]
             "meeting.video.discard" => {
                 // A later packet must never erase already acknowledged bytes.
                 if self.writing.as_ref().is_none_or(|w| w.bytes() != 0) {
@@ -240,7 +222,6 @@ impl Media {
                     json!({"type":"meeting.video.discarded","v":1,"capture_id":c.id}),
                 ));
             }
-            #[cfg(target_os = "macos")]
             "meeting.video.append" => {
                 let offset = m["offset"].as_u64().ok_or(BAD)?;
                 let data = m["data"]
@@ -258,7 +239,6 @@ impl Media {
                     Ok(ResultData::Append(writer))
                 })
             }
-            #[cfg(target_os = "macos")]
             "meeting.video.finish" => {
                 let offset = m["offset"].as_u64().filter(|v| *v > 44).ok_or(BAD)?;
                 let partial = m["partial"].as_bool().ok_or(BAD)?;
@@ -351,12 +331,6 @@ impl Media {
         Ok(None)
     }
 
-    #[cfg(not(target_os = "macos"))]
-    fn apply(&mut self, result: ResultData, _capture: &str, _db: &Store) -> Api<Value> {
-        let ResultData::Bytes(reply) = result;
-        Ok(reply)
-    }
-    #[cfg(target_os = "macos")]
     fn apply(&mut self, result: ResultData, capture: &str, db: &Store) -> Api<Value> {
         let mut ack = json!({"v":1,"capture_id":capture});
         match result {
@@ -448,8 +422,7 @@ impl Meetings {
         self.media.wave_allowed
     }
     pub(crate) fn can_approve_vision(&self) -> bool {
-        cfg!(target_os = "macos")
-            && self.assistant_enabled()
+        self.assistant_enabled()
             && self.video_allowed()
             && !self.assistant.visual_allowed
             && !self.exiting
@@ -471,8 +444,7 @@ impl Workspace {
         self.approve_recording(true, cx)
     }
     fn approve_recording(&mut self, wave: bool, cx: &mut Context<Self>) {
-        if (wave || cfg!(target_os = "macos"))
-            && self.host.meetings.can_approve_recording()
+        if self.host.meetings.can_approve_recording()
             && self.host.peers.len() == 1
             && self
                 .host

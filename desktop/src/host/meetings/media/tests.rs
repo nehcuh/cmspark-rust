@@ -55,7 +55,7 @@ fn start(media: &mut Media, p: &Permit, db: &Store) {
 #[test]
 fn finish_is_idempotent_but_cannot_relabel_partial_or_corrupt_bytes() {
     for partial in [false, true] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::store::private_test_dir();
         let db = Store::open(tmp.path()).unwrap();
         let p = owner();
         let mut media = Media::default();
@@ -105,7 +105,7 @@ fn finish_is_idempotent_but_cannot_relabel_partial_or_corrupt_bytes() {
 
 #[test]
 fn revoking_between_submission_and_poll_never_promotes_late_results() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::store::private_test_dir();
     let db = Store::open(tmp.path()).unwrap();
     let p = owner();
     let mut media = Media::default();

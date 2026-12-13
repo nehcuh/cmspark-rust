@@ -72,6 +72,34 @@ fn one_grant_one_peer_one_capture_and_never_existing_data() {
     assert_eq!(replacement.request(1, &create, &db), Err(DENIED));
 }
 
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn desktop_requires_a_selected_model_and_never_falls_back_to_system_speech() {
+    let dir = crate::store::private_test_dir();
+    let db = Store::open(dir.path()).unwrap();
+    let mut state = Meetings::default();
+    assert!(state.arm(1, None, &db).is_err());
+    assert!(
+        state
+            .arm(1, Some(Path::new("ggml-unknown.bin")), &db)
+            .is_err()
+    );
+    assert!(!state.busy() && !state.granted());
+    let status = state
+        .request(1, &json!({"type":"voice.system.state"}), &db)
+        .unwrap();
+    assert_eq!(status["systemSpeech"]["available"], false);
+    assert_eq!(status["meetingOnDevice"], false);
+    assert_eq!(
+        state.request(1, &json!({"type":"meeting.create","v":1}), &db),
+        Err(DENIED)
+    );
+    let status = state
+        .request(1, &json!({"type":"voice.model.get_state"}), &db)
+        .unwrap();
+    assert_eq!(status["models"]["medium"]["status"], "absent");
+}
+
 fn voice(kind: &str) -> Value {
     let mut data = json!({"type":format!("voice.stt.{kind}"),"sessionId":"fixture","capture_epoch":1,"queue_contract":1,"v":1});
     if kind == "start" {
@@ -250,4 +278,25 @@ fn saved_prefix_survives_disconnect_and_cannot_follow_a_replaced_path() {
         std::fs::read_to_string(recovered.existing(&dir).unwrap()).unwrap(),
         text
     );
+}
+
+#[gpui_kit::test]
+fn approved_connection_can_be_revoked_from_the_main_window(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::{AppContext, test::TestWindowExt};
+    let (win, app) = crate::tests::fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.host.meetings = armed();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find("revoke-panel-indicator").visible());
+        w.click("revoke-panel-indicator", cx);
+        assert!(!app.read(cx).host.meetings.granted());
+        w.click("meetings", cx);
+        assert!(w.find("import").visible());
+        #[cfg(not(target_os = "macos"))]
+        assert!(w.find("select-whisper").visible());
+    })
+    .unwrap();
 }

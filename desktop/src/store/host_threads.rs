@@ -12,6 +12,13 @@ pub(super) fn init(db: &Connection) -> Result<()> {
       metadata TEXT NOT NULL DEFAULT '{}',
       fork_key TEXT UNIQUE, fork_origin TEXT
     );
+        CREATE TABLE IF NOT EXISTS native_workers(
+          child INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+          parent INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+          run TEXT NOT NULL, label TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0,
+          collected INTEGER, released INTEGER, CHECK(parent<>child)
+        );
+        CREATE INDEX IF NOT EXISTS by_parent ON native_workers(parent, child);
     CREATE TABLE IF NOT EXISTS host_messages(
       line INTEGER PRIMARY KEY REFERENCES lines(id) ON DELETE CASCADE,
       thread INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,

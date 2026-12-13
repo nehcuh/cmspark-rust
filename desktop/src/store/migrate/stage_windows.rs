@@ -30,18 +30,23 @@ impl Store {
         let dir = directory::path(&parent.directory)
             .map_err(|_| WRITE)?
             .join("Meetings");
-        let name = directory::wide(&dir).map_err(|_| WRITE)?;
-        // SAFETY: path and protected security attributes are borrowed only
-        // during this call. An existing directory must pass the same ACL check.
-        if !permissions::create(true, |security| unsafe {
-            CreateDirectoryW(name.as_ptr(), security) != 0 || GetLastError() == ERROR_ALREADY_EXISTS
-        })? {
-            return Err(WRITE.into());
-        }
-        let root = Root::open(&dir).map_err(|_| WRITE)?;
-        permissions::private(&root.directory)?;
+        private_directory(&dir)?;
         Ok(dir)
     }
+}
+
+pub(crate) fn private_directory(dir: &Path) -> Result<()> {
+    let name = directory::wide(dir).map_err(|_| WRITE)?;
+    // SAFETY: path and protected security attributes are borrowed only
+    // during this call. An existing directory must pass the same ACL check.
+    if !permissions::create(true, |security| unsafe {
+        CreateDirectoryW(name.as_ptr(), security) != 0 || GetLastError() == ERROR_ALREADY_EXISTS
+    })? {
+        return Err(WRITE.into());
+    }
+    let root = Root::open(dir).map_err(|_| WRITE)?;
+    permissions::private(&root.directory)?;
+    Ok(())
 }
 
 impl Output {
@@ -110,6 +115,16 @@ pub(super) struct Staged {
 }
 
 impl Staged {
+    pub(super) fn playable_webm(&self, stop: &AtomicBool) -> Result<bool> {
+        self.output.check()?;
+        self.verify()?;
+        let playable = crate::transcription::validate_webm(&self.path, stop).is_ok();
+        check(stop)?;
+        self.output.check()?;
+        self.verify()?;
+        Ok(playable)
+    }
+
     pub(super) fn verify(&self) -> Result<()> {
         let now = directory::stamp(&self.file).map_err(|_| CHANGED)?;
         if self.id != Some((now.id, now.size))
@@ -171,7 +186,7 @@ impl Drop for Staged {
 
 /// Create one private file under a pinned, validated directory. No other
 /// opener may modify or remove the archive while its owner holds this handle.
-pub(in crate::store) fn create_private(path: &Path) -> Result<File> {
+pub(crate) fn create_private(path: &Path) -> Result<File> {
     let name = directory::wide(path).map_err(|_| WRITE)?;
     // SAFETY: CREATE_NEW prevents replacement. Successful ownership is
     // transferred immediately to an RAII guard before running the copy.
@@ -215,7 +230,9 @@ pub(crate) fn publish_private(
 ) -> Result<()> {
     let name = out.file_name().and_then(|n| n.to_str()).ok_or(WRITE)?;
     let (id, ext) = name.split_once('.').ok_or(WRITE)?;
-    if !matches!(ext, "wav" | "txt") || !Uuid::parse_str(id).is_ok_and(|v| v.to_string() == id) {
+    if !matches!(ext, "wav" | "txt" | "webm")
+        || !Uuid::parse_str(id).is_ok_and(|v| v.to_string() == id)
+    {
         return Err(WRITE.into());
     }
     let dir = Output::private(out.parent().ok_or(WRITE)?.to_path_buf())?;

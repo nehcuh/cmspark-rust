@@ -134,13 +134,10 @@ impl Request {
                     .as_str()
                 {
                     "wav" => "wav",
-                    #[cfg(not(target_os = "macos"))]
-                    _ => return Err("请选择 WAV 会议录音。".into()),
                     #[cfg(target_os = "macos")]
                     "m4a" => "m4a",
                     #[cfg(target_os = "macos")]
                     "mp4" => "mp4",
-                    #[cfg(target_os = "macos")]
                     "webm"
                         if path
                             .file_name()
@@ -152,8 +149,9 @@ impl Request {
                     {
                         return Err("未完整录制的 WebM 仅可从旧版归档，不可自动转写。".into());
                     }
-                    #[cfg(target_os = "macos")]
                     "webm" => "webm",
+                    #[cfg(not(target_os = "macos"))]
+                    _ => return Err("请选择 WAV 录音或带 Opus 音轨的 WebM 文件。".into()),
                     #[cfg(target_os = "macos")]
                     _ => return Err("请选择 WAV、M4A、MP4 或 WebM 文件".into()),
                 },
@@ -267,6 +265,7 @@ pub struct Runtime {
     pub plan_status: String,
     pub tool_status: String,
     pub tool_output: Option<String>,
+    pub tool_output_job: Option<u64>,
 }
 
 impl Runtime {
@@ -389,6 +388,7 @@ impl Runtime {
         let id = job.id;
         if kind.service() == Service::Tools {
             self.tool_output = None;
+            self.tool_output_job = None;
             self.tool_status.clear();
         }
         #[cfg(target_os = "macos")]
@@ -769,6 +769,7 @@ impl Runtime {
             self.tool_status = status;
             if !cancelled && let Ok(Output::Text(text)) = result {
                 self.tool_output = Some(text);
+                self.tool_output_job = Some(run.id);
             }
         } else {
             #[cfg(target_os = "macos")]

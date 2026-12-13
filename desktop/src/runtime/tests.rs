@@ -14,15 +14,17 @@ use tempfile::TempDir;
 const TRANSCRIPT: &str =
     "[00:00:00.000–00:00:01.200] 周一检查\n[00:00:01.200–00:00:02.300] 周五交付\n";
 
-#[cfg(target_os = "macos")]
 #[test]
 fn reject_unfinished_webm_before_import_renames_the_file() {
-    use std::os::unix::ffi::OsStrExt;
     for name in ["partial.webm", "meeting.PARTIAL.WEBM", "PARTIAL.WebM"] {
         assert!(Request::Import(name.into()).spec().is_err());
     }
-    let unreadable = std::ffi::OsStr::from_bytes(b"\xff.partial.webm");
-    assert!(Request::Import(unreadable.into()).spec().is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let unreadable = std::ffi::OsStr::from_bytes(b"\xff.partial.webm");
+        assert!(Request::Import(unreadable.into()).spec().is_err());
+    }
     assert_eq!(
         Request::Import("complete.webm".into()).spec().unwrap().2,
         "webm"
@@ -263,6 +265,8 @@ fn invalid_imports_never_publish_a_copy_or_leave_a_temporary_file() {
     fs::hard_link(&input, &link).unwrap();
     let bad = input.with_extension("mp4");
     fs::copy(&input, &bad).unwrap();
+    let webm = input.with_file_name("broken.webm");
+    fs::write(&webm, [0x1a, 0x45, 0xdf, 0xa3, 0, 1, 2, 3, 0, 0, 0, 0]).unwrap();
     let truncated = input.with_file_name("broken.wav");
     fs::write(&truncated, b"RIFF").unwrap();
     #[cfg(not(target_os = "macos"))]
@@ -272,6 +276,7 @@ fn invalid_imports_never_publish_a_copy_or_leave_a_temporary_file() {
         #[cfg(target_os = "macos")]
         bad,
         truncated,
+        webm,
     ] {
         f.start(Request::Import(invalid));
         let job = f.finish();
@@ -343,6 +348,13 @@ fn synthetic_webm_import_to_whisper_and_cited_minutes() {
 #[ignore = "Requires an explicit synthetic speech WAV and a catalogued local GGML weight"]
 fn synthetic_speech_import_to_whisper() {
     speech_pipeline("CMSPARK_SYNTHETIC_WAV", "wav");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+#[ignore = "Requires a synthetic WebM+Opus fixture and catalogued local GGML weight"]
+fn synthetic_webm_import_to_whisper() {
+    speech_pipeline("CMSPARK_SYNTHETIC_WEBM", "webm");
 }
 
 fn speech_pipeline(key: &str, ext: &str) {

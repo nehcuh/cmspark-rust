@@ -50,11 +50,15 @@ const base = "chrome-extension://" + extensionId + "/"
 const pageEvents = []
 const phrase = "测试🌱"
 const fixture = '<!doctype html><meta charset=utf-8><title>Isolated fixture</title>' +
-  '<main><h1>Local fixture</h1><input aria-label="Search"><button>Apply</button>' +
+  '<main><h1>Local fixture</h1><input aria-label="Search"><button draggable=true>Apply</button>' +
+  '<input aria-label="Author"><input aria-label="City"><details><summary>Bucket</summary></details><a href="/next">More</a>' +
   '<select aria-label="View"><option>Basic</option><option value="HIDDEN_OPTION">Details</option></select>' +
   '<input type=password value=HIDDEN_SECRET><p hidden>HIDDEN_TEXT</p>' +
   '<p style="height:6000px">VISIBLE_TEXT</p></main>' +
   '<script>const field = document.querySelector("input");' +
+  'const author=document.querySelector("[aria-label=Author]"),city=document.querySelector("[aria-label=City]");' +
+  'city.oninput=()=>fetch(author.value==="名字甲"&&city.value==="城市乙"?"/filled":"/unexpected");' +
+  'const bucket=document.querySelector("summary");bucket.ondragover=e=>e.preventDefault();bucket.ondrop=e=>{e.preventDefault();fetch("/dropped")};' +
   'field.oninput=()=>fetch(field.value==="测试🌱"?"/typed":"/unexpected");' +
   'document.querySelector("button").onclick=()=>fetch(field.value==="测试🌱"?"/clicked":"/unexpected");' +
   'document.querySelector("button").onmouseover=e=>{if(!e.isTrusted)fetch("/over")};' +
@@ -69,11 +73,10 @@ const issued = []
 // Keep an explicit decision for every legacy BrowserBridge operation. Newly
 // added names must be reviewed before the integration fixture accepts them.
 const allowed = ["list_tabs","create_tab","close_tab","get_page_text","get_interactive_snapshot",
-  "get_element_info","click","type","scroll","scroll_to","press_key","wait_for","hover","dblclick","select_option"]
-const desktopReads = ["search_threads","thread_recall","use_skill","search_knowledge","browser_sources"]
+  "get_element_info","click","type","scroll","scroll_to","press_key","wait_for","hover","dblclick","select_option","navigate","fill_form","drag_and_drop"]
+const desktopReads = ["search_threads","thread_recall","use_skill","search_knowledge","browser_sources",
+  "spawn_worker","list_workers","wait_workers","get_worker_status","worker_cancel","worker_release","collect_handback","board_read","cooperation_plan","cooperation_review","cooperation_status"]
 const excluded = [
-  // These legacy actions lack a document-bound single-use control or verified task ownership.
-  "navigate","fill_form","drag_and_drop",
   // These can include hidden content, other sites, files or unrelated downloads.
   "screenshot","analyze_image","analyze_image_fetch","get_page_html","upload_file",
   "browser_download","download","downloads_find","downloads.find",
@@ -107,10 +110,24 @@ function decide(request) {
   }
   const locate = label => {
     assert.equal(data.complete, true)
-    assert.equal(data.rows.length, 3)
+    assert.equal(data.rows.length, 7)
     const row = data.rows.find(r => r.label === label)
     assert(row && !row.ambiguous)
     return { snapshot_id: data.snapshot_id, element_id: row.id }
+  }
+  if(flow==="form") {
+    switch(round++) {
+      case 0: return [tool("list_tabs")]
+      case 1: tabId=data[0].id; return [tool("get_interactive_snapshot")]
+      case 2: return [tool("fill_form",{snapshot_id:data.snapshot_id,fields:[
+        {element_id:locate("Author").element_id,value:"名字甲"}, {element_id:locate("City").element_id,value:"城市乙"}]})]
+      case 3: assert.equal(data.filled,2); return [tool("get_interactive_snapshot")]
+      case 4: return [tool("drag_and_drop",{...locate("Apply"),to_element_id:locate("Bucket").element_id})]
+      case 5: assert.equal(data.dispatched,"drag_and_drop");return [tool("get_interactive_snapshot")]
+      case 6: return [tool("navigate",{...locate("More"),url:origin+"/next"})]
+      case 7: assert(data.refresh_required && !data.effect_verified);return []
+      default: throw Error("Unexpected model call")
+    }
   }
   if (flow === "options") {
     switch (round++) {
@@ -205,6 +222,9 @@ async function confirm(name, action = "allow") {
   const code = await wait("review " + name, () => read('(()=>{const s=document.querySelector("input[maxlength=\\"6\\"]")?.closest("section");return s?.innerText.includes("确认抬升 · ' + name + '") && s.innerText.match(/不可粘贴）：([A-F0-9]{6})/)?.[1]})()'))
   const preview = await read('document.querySelector("input[maxlength=\\"6\\"]").closest("section").querySelector("pre").innerText')
   if (name !== "list_tabs") assert(preview.includes(origin) && preview.includes("#" + tabId))
+  if(name==="fill_form") for(const text of ["Author","City","名字甲","城市乙"]) assert(preview.includes(text))
+  if(name==="drag_and_drop") assert(preview.includes("Apply") && preview.includes("Bucket"))
+  if(name==="navigate") assert(preview.includes("More") && preview.includes(origin+"/next"))
   if (name === "select_option") assert(preview.includes("View") && preview.includes("Details"))
   if (name === "type") assert(preview.includes(phrase) && preview.includes("Search"))
   if (name === "click" || name === "get_element_info") assert(preview.includes("Apply"))
@@ -233,6 +253,7 @@ try {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" })
     if (req.url === "/") return res.end(fixture)
     if (req.url !== "/favicon.ico") pageEvents.push(req.url)
+    if (req.url === "/next") return res.end(fixture)
     res.end()
   })
   origin = "http://127.0.0.1:" + site
@@ -328,6 +349,16 @@ try {
   assert.deepEqual(pageEvents.splice(0), ["/over","/double","/choice"])
   assert.equal(round, 8)
   console.log("PASS one-use snapshot events, native selection by visible label and no hidden option value sent to model")
+  await sleep(850)
+  flow = "form"
+  await start()
+  for(const name of ["list_tabs","get_interactive_snapshot","fill_form","get_interactive_snapshot",
+    "drag_and_drop","get_interactive_snapshot","navigate"])await confirm(name)
+  await received("chat.done")
+  await wait("site path",()=>pageEvents.includes("/next"))
+  assert.deepEqual(pageEvents.splice(0),["/filled","/dropped","/next"])
+  assert.equal(round,8)
+  console.log("PASS fully approved multi-field edit, drag events and document-bound same-origin navigation")
   await sleep(850)
   flow = "allow"
   await start()

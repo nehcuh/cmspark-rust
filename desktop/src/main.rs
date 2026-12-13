@@ -4,6 +4,8 @@
     windows_subsystem = "windows"
 )]
 
+#[cfg(feature = "native-runtime")]
+mod audio_licenses;
 pub mod bridge;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub mod browser;
@@ -16,6 +18,8 @@ mod execution;
 #[cfg(feature = "native-runtime")]
 mod host;
 pub mod inference;
+#[cfg(all(feature = "standalone", any(target_os = "linux", windows)))]
+mod installer;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod library;
 #[cfg(all(not(target_os = "macos"), feature = "native-runtime"))]
@@ -382,7 +386,7 @@ impl Workspace {
                 Page::Resources
             } else if standalone && flag("--jobs") {
                 Page::Tasks
-            } else if flag("--settings") {
+            } else if flag("--settings") || flag("settings") || flag("settings-ui") {
                 Page::Settings
             } else if flag("--library") {
                 Page::Library
@@ -570,12 +574,15 @@ impl Workspace {
                             cx.notify();
                         }
                     }
-                    Some(Action::Status) => request.answer(!self.studio.quitting),
-                    Some(Action::Show) if !self.studio.quitting => {
+                    Some(Action::Status) if !self.studio.quitting => request.report(&self.host),
+                    Some(action @ (Action::Show | Action::Settings)) if !self.studio.quitting => {
                         cx.activate(true);
                         w.activate_window();
+                        if action == Action::Settings {
+                            self.page(Page::Settings, w, cx);
+                        }
                         cx.notify();
-                        request.answer(true);
+                        request.answer(action == Action::Show || self.page == Page::Settings);
                     }
                     _ => request.answer(false),
                 }
@@ -950,6 +957,14 @@ impl Workspace {
     }
 
     fn stop_selected(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "native-runtime")]
+        if let Some(public) = self
+            .local
+            .as_ref()
+            .and_then(|db| db.public_id(db.selected).ok())
+        {
+            self.reap_workers(Some(&public));
+        }
         if let Some(db) = &mut self.local {
             #[cfg(feature = "native-runtime")]
             let active = db.ticket_for(db.selected);
@@ -1019,9 +1034,11 @@ impl Workspace {
         self.panel = Panel::None;
         if let Some(db) = &mut self.local {
             #[cfg(feature = "native-runtime")]
-            let prior = match db.public_id(db.selected).and_then(|id| {
+            let (prior, children) = match db.public_id(db.selected).and_then(|id| {
                 self.host.ensure_removable(&id)?;
-                Ok(id)
+                db.ensure_parent_removable(db.selected)
+                    .map_err(|_| "请先在父对话中停止子任务。".to_owned())?;
+                Ok((id, db.child_ids(db.selected)?))
             }) {
                 Ok(id) => id,
                 Err(e) => {
@@ -1042,7 +1059,15 @@ impl Workspace {
             #[cfg(feature = "native-runtime")]
             {
                 self.host.forget_thread(&prior);
-                self.host.list_changed(db, delete.then_some(prior));
+                let mode = if delete {
+                    "hard"
+                } else if self.archived {
+                    "restore"
+                } else {
+                    "archive"
+                };
+                self.host.workers_changed(db, children, mode);
+                self.host.list_changed(db, prior, mode);
             }
             self.load_draft(w, cx);
             self.refresh(cx);
@@ -1058,10 +1083,14 @@ impl Workspace {
         cx.notify()
     }
 }
-// Only two inert navigation targets are public in packaged builds. Neither
-// starts a recording or a job. Keep fixture flags out of the real workspace.
+// Packaged navigation may select a page without starting any work.
 fn accepts_flag(name: &str, snapshot: bool, standalone: bool) -> bool {
-    snapshot || (standalone && matches!(name, "--meeting" | "--jobs"))
+    snapshot
+        || (standalone
+            && matches!(
+                name,
+                "--meeting" | "--jobs" | "--settings" | "settings" | "settings-ui"
+            ))
 }
 
 fn flag(name: &str) -> bool {
@@ -1149,8 +1178,20 @@ actions!(
     [Quit, NewChat, FindChat, Preferences, ToggleSidebar]
 );
 fn main() {
+    #[cfg(all(feature = "standalone", any(target_os = "linux", windows)))]
+    installer::command();
     #[cfg(feature = "native-runtime")]
     {
+        if std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "--licenses")
+        {
+            print!("{}", audio_licenses::NOTICES);
+            if !cfg!(target_os = "macos") {
+                print!("{}", audio_licenses::PORTABLE);
+            }
+            return;
+        }
         host::uploads::worker_entry();
         host::control::cli();
     }

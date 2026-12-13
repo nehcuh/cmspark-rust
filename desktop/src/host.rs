@@ -13,6 +13,7 @@ pub(crate) mod book;
 mod browser;
 pub(crate) mod control;
 pub(crate) mod env;
+mod fleet;
 #[cfg(target_os = "macos")]
 pub(crate) mod listener;
 mod manage;
@@ -39,6 +40,8 @@ struct Live {
     turn: Turn,
     peer: Option<u64>,
     mcp: Option<plugins::McpGrant>,
+    fleet_revision: Option<u64>,
+    worker: Option<fleet::Owner>,
     overlay: bool,
     #[cfg(target_os = "macos")]
     launch: Option<(uuid::Uuid, apps::Scope)>,
@@ -177,6 +180,9 @@ impl Host {
         Ok(())
     }
     pub(crate) fn forget_thread(&mut self, id: &str) {
+        if self.parsing_for(id) {
+            self.cancel_upload();
+        }
         self.digests.stop_thread(id);
         self.loops.remove(id);
         self.plugins.stop_thread(id);
@@ -193,9 +199,24 @@ impl Host {
             self.send_all(frames);
         }
     }
-    pub fn list_changed(&self, db: &Store, deleted: Option<String>) {
-        if let Some(id) = deleted {
-            self.broadcast(json!({"type":"thread.deleted","thread_id":id,"mode":"hard"}));
+    pub(crate) fn workers_changed(&mut self, db: &Store, children: Vec<String>, mode: &str) {
+        for key in children {
+            if mode == "restore" {
+                if let Ok(id) = db.host_id(&key, false)
+                    && let Ok(row) = db.host_row(id)
+                    && row["worker_released_at"].is_null()
+                {
+                    self.updated(db, id);
+                }
+            } else {
+                self.forget_thread(&key);
+                self.broadcast(json!({"type":"thread.deleted","thread_id":key,"mode":mode}));
+            }
+        }
+    }
+    pub fn list_changed(&self, db: &Store, prior: String, mode: &str) {
+        if mode != "restore" {
+            self.broadcast(json!({"type":"thread.deleted","thread_id":prior,"mode":mode}));
         }
         if !self.peers.is_empty()
             && let Ok(rows) = db.host_list(&Value::Null)
@@ -223,6 +244,8 @@ impl Host {
                     turn,
                     peer,
                     mcp: None,
+                    fleet_revision: None,
+                    worker: None,
                     overlay: false,
                     #[cfg(target_os = "macos")]
                     launch: None,
@@ -404,6 +427,7 @@ impl Host {
                     .apps
                     .dispatch(call.ticket, peer, *grant, scope, &call.args);
             }
+            fleet::prepare(db, run.turn.row, &mut call)?;
             let (frames, rx) =
                 self.browser
                     .dispatch(peer, &run.turn.thread, &call.name, call.args.take())?;
@@ -416,21 +440,29 @@ impl Host {
 
 impl Workspace {
     pub fn enable_host(&mut self, port: u16, cx: &mut Context<Self>) -> Result<()> {
+        self.open_host(port, false, cx)
+    }
+    fn open_host(&mut self, port: u16, restoring: bool, cx: &mut Context<Self>) -> Result<()> {
         if self.host.server.is_some() || self.studio.quitting {
             return Err("请先关闭当前配对".into());
         }
         let db = self.local.as_ref().ok_or("请使用独立版本")?;
         let extension = self.host.extension.read(cx).value();
         let extension = extension.trim();
-        let service = wire::Server::start(db.directory()?, port, extension, self.tx.clone())?;
-        if let Some(saved) = db.get("restore_paired_extension")?
-            && !saved.is_empty()
-            && saved != format!("{}:{}", extension, service.port())
-        {
-            db.set("restore_paired_extension", "")?;
-            self.host.resume = false;
-        }
-        db.set("paired_extension", extension)?;
+        let service = if restoring {
+            wire::Server::resume(db.directory()?, port, extension, self.tx.clone())?
+        } else {
+            let service = wire::Server::start(db.directory()?, port, extension, self.tx.clone())?;
+            if let Some(saved) = db.get("restore_paired_extension")?
+                && !saved.is_empty()
+                && saved != format!("{}:{}", extension, service.port())
+            {
+                db.set("restore_paired_extension", "")?;
+                self.host.resume = false;
+            }
+            db.set("paired_extension", extension)?;
+            service
+        };
         self.host.server = Some(service);
         for ticket in db.live_tickets() {
             self.host.track(db, ticket, None, true);
@@ -450,8 +482,9 @@ impl Workspace {
                         #[cfg(target_os = "macos")]
                         s.app_tick(cx);
                         s.plugin_tick(cx);
-                        s.host.uploads.expire();
+                        s.host.expire_upload();
                         s.reap_loops();
+                        s.reap_workers(None);
                         let frames = s.host.browser.tick();
                         s.host.send_all(frames);
                         let gone = s

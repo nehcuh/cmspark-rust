@@ -25,14 +25,18 @@ fn frame(stamp: &str) -> Option<usize> {
     Some((h * 3600 + m * 60 + s) * RATE + ms * 16)
 }
 
-fn range(row: &Row) -> Option<(usize, usize)> {
+pub(super) fn interval(row: &Row) -> Option<(usize, usize)> {
     let (from, to) = row
         .stamp
         .strip_prefix('[')?
         .strip_suffix(']')?
         .split_once('–')?;
     let (from, to) = (frame(from)?, frame(to)?);
-    (to >= from + RATE / 3).then_some((from, to))
+    (to > from).then_some((from, to))
+}
+
+fn range(row: &Row) -> Option<(usize, usize)> {
+    interval(row).filter(|&(from, to)| to - from >= RATE / 3)
 }
 
 #[derive(Default)]

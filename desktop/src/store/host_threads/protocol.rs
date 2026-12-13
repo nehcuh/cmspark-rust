@@ -23,7 +23,10 @@ const THREAD_SELECT: &str =
     "SELECT t.id,h.public_id,t.title,h.created,t.updated,h.trashed,h.metadata,t.pinned,
 (SELECT count(*) FROM lines WHERE thread=t.id),
 (SELECT substr(body,1,120) FROM lines WHERE thread=t.id AND body<>'' ORDER BY id DESC LIMIT 1)
-FROM threads t JOIN host_threads h ON t.id=h.thread WHERE t.archived=0";
+,p.public_id,w.run,w.label,w.paused,w.released
+FROM threads t JOIN host_threads h ON t.id=h.thread
+LEFT JOIN native_workers w ON w.child=t.id LEFT JOIN host_threads p ON p.thread=w.parent
+WHERE t.archived=0 AND (w.child IS NULL OR (p.trashed IS NULL AND EXISTS(SELECT 1 FROM threads a WHERE a.id=p.thread AND a.archived=0)))";
 
 fn row_value(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let data: String = r.get(6)?;
@@ -42,13 +45,22 @@ fn row_value(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     if let Some(stamp) = r.get::<_, Option<i64>>(5)? {
         row["trashed_at"] = json!(iso(stamp));
     }
+    if let Some(parent) = r.get::<_, Option<String>>(10)? {
+        row["agent_role"] = json!("worker");
+        row["parent_thread_id"] = json!(parent);
+        row["orchestrator_run_id"] = json!(r.get::<_, String>(11)?);
+        row["worker_role_label"] = json!(r.get::<_, String>(12)?);
+        row["paused"] = json!(r.get::<_, bool>(13)?);
+        row["worker_released_at"] = json!(r.get::<_, Option<i64>>(14)?.map(iso));
+    }
     Ok(row)
 }
 
 impl Store {
     pub fn host_id(&self, id: &str, trash: bool) -> Result<i64> {
         check_id(id)?;
-        self.db.query_row("SELECT h.thread FROM host_threads h JOIN threads t ON t.id=h.thread WHERE h.public_id=? AND archived=0 AND (? OR trashed IS NULL)",params![id,trash],|r|r.get(0)).optional().map_err(db_error)?.ok_or_else(||"thread_not_found".into())
+        self.db.query_row("SELECT h.thread FROM host_threads h JOIN threads t ON t.id=h.thread WHERE h.public_id=? AND archived=0 AND (? OR h.trashed IS NULL)
+              AND NOT EXISTS(SELECT 1 FROM native_workers w JOIN threads a ON a.id=w.parent JOIN host_threads p ON p.thread=w.parent WHERE w.child=h.thread AND (p.trashed IS NOT NULL OR a.archived<>0))",params![id,trash],|r|r.get(0)).optional().map_err(db_error)?.ok_or_else(||"thread_not_found".into())
     }
     pub fn public_id(&self, id: i64) -> Result<String> {
         self.db
@@ -67,7 +79,7 @@ impl Store {
     pub fn host_list(&self, m: &Value) -> Result<Value> {
         let trash = m["only_trashed"] == true;
         let all = trash || m["include_trashed"] == true;
-        let mut stmt=self.db.prepare(&format!("{THREAD_SELECT} AND (?1 OR h.trashed IS NULL) AND (NOT ?2 OR h.trashed IS NOT NULL) ORDER BY t.pinned DESC,t.updated DESC,t.id DESC")).map_err(db_error)?;
+        let mut stmt=self.db.prepare(&format!("{THREAD_SELECT} AND w.released IS NULL AND (?1 OR h.trashed IS NULL) AND (NOT ?2 OR h.trashed IS NOT NULL) ORDER BY t.pinned DESC,t.updated DESC,t.id DESC")).map_err(db_error)?;
         let rows = stmt
             .query_map([all, trash], row_value)
             .map_err(db_error)?
@@ -76,7 +88,7 @@ impl Store {
         let count: i64 = self
             .db
             .query_row(
-                "SELECT count(*) FROM host_threads h JOIN threads t ON t.id=h.thread WHERE trashed IS NOT NULL AND t.archived=0",
+                &format!("SELECT count(*) FROM ({THREAD_SELECT} AND w.released IS NULL AND h.trashed IS NOT NULL)"),
                 [],
                 |r| r.get(0),
             )
@@ -92,7 +104,7 @@ impl Store {
             .prepare(
                 "SELECT h.public_id,t.title,t.updated,json_extract(h.metadata,'$.digest')
              FROM threads t JOIN host_threads h ON h.thread=t.id
-             WHERE t.archived=0 AND h.trashed IS NULL ORDER BY t.updated DESC,t.id DESC",
+             WHERE t.archived=0 AND h.trashed IS NULL AND NOT EXISTS(SELECT 1 FROM native_workers w WHERE w.child=t.id) ORDER BY t.updated DESC,t.id DESC",
             )
             .map_err(db_error)?;
         stmt.query_map([], |r| {
@@ -301,6 +313,9 @@ impl Store {
         ))
     }
     pub fn host_update(&self, id: i64, m: &Value) -> Result<Value> {
+        if self.worker_parent(id)?.is_some() {
+            return Err("WORKER_READ_ONLY".into());
+        }
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
         let reply = self.write_host_update(id, m)?;
         tx.commit().map_err(db_error)?;
@@ -394,6 +409,7 @@ impl Store {
             return Err("transaction_required".into());
         }
         let id = self.host_id(public, true)?;
+        self.ensure_parent_removable(id)?;
         if self.ticket_for(id).is_some() {
             return Err("thread_busy".into());
         }
@@ -426,6 +442,9 @@ impl Store {
     }
 
     pub fn host_fork(&self, source: i64, m: &Value) -> Result<Value> {
+        if self.worker_parent(source)?.is_some() {
+            return Err("WORKER_READ_ONLY".into());
+        }
         let through = m["message_id"].as_str().ok_or("missing_message")?;
         if self.ticket_for(source).is_some() {
             return Err("thread_busy".into());
@@ -459,7 +478,7 @@ impl Store {
             tx.execute("INSERT INTO threads(title,updated) SELECT COALESCE(NULLIF(?,''),title),? FROM threads WHERE id=?",params![alias,Local::now().timestamp_millis(),source]).map_err(db_error)?;
             let id = tx.last_insert_rowid();
             tx.execute(
-                "UPDATE host_threads SET fork_key=?,fork_origin=?,metadata=(SELECT json_remove(metadata,'$.loop_state','$.run_progress','$.digest') FROM host_threads WHERE thread=?) WHERE thread=?",
+                "UPDATE host_threads SET fork_key=?,fork_origin=?,metadata=(SELECT json_remove(metadata,'$.loop_state','$.run_progress','$.digest','$.orchestrator_run_id','$.agent_role','$.board_mode') FROM host_threads WHERE thread=?) WHERE thread=?",
                 params![op, origin, source,id],
             )
             .map_err(db_error)?;

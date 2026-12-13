@@ -266,3 +266,21 @@ fn pdf_is_read_from_memory_in_worker_and_corruption_fails_closed() {
         assert!(parse(json!([file("bad.pdf", "application/pdf", bad)])).is_err());
     }
 }
+
+#[test]
+fn staging_timeout_returns_only_original_correlation_once() {
+    let mut u = Uploads::default();
+    let mut first = part(0, "[");
+    u.prepare(37, &mut first).unwrap();
+    assert!(u.expire().is_none());
+    u.stage.as_mut().unwrap().began -= TTL;
+    assert_eq!(
+        u.expire(),
+        Some((
+            37,
+            "first".to_owned(),
+            first["upload_id"].as_str().unwrap().to_owned()
+        ))
+    );
+    assert!(u.expire().is_none() && !u.has_stage());
+}

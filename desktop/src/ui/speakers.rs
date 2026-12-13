@@ -10,6 +10,9 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+mod notes;
+mod replay;
+
 pub(crate) struct Review {
     doc: Option<Arc<Document>>,
     speaker: Entity<InputState>,
@@ -17,10 +20,12 @@ pub(crate) struct Review {
     question: Entity<InputState>,
     languages: bool,
     index: usize,
+    note_page: usize,
     groups: usize,
     changed: bool,
     confirming_close: bool,
     active: Option<Arc<AtomicBool>>,
+    playback: Option<Arc<replay::Control>>,
     knowledge_prompt: Option<uuid::Uuid>,
     status: String,
 }
@@ -54,10 +59,12 @@ impl Review {
             }),
             languages: false,
             index: 0,
+            note_page: 0,
             groups: 2,
             changed: false,
             confirming_close: false,
             active: None,
+            playback: None,
             knowledge_prompt: None,
             status: String::new(),
         }
@@ -93,6 +100,7 @@ enum Work {
     Group(Arc<Document>, usize),
     Save(Arc<Document>),
     Export(Arc<Document>, PathBuf),
+    Play(Arc<Document>, usize, Arc<replay::Control>),
     PreviewKnowledge(Arc<Document>),
     AddKnowledge(KnowledgePreview),
 }
@@ -102,6 +110,7 @@ enum Done {
     Grouped(Arc<Document>, usize),
     Saved(u64, Option<Arc<Document>>),
     Exported,
+    Played,
     AskKnowledge(KnowledgePreview),
     AddedKnowledge,
 }
@@ -120,6 +129,12 @@ fn perform(db: Archive, work: Work, stop: &AtomicBool) -> Result<Done> {
         Work::Export(doc, path) => {
             db.export(&doc, &path, stop)?;
             Ok(Done::Exported)
+        }
+        Work::Play(doc, row, control) => {
+            let track = db.replay(&doc, row, stop)?;
+            drop(db);
+            control.play(track, stop)?;
+            Ok(Done::Played)
         }
         Work::PreviewKnowledge(doc) => db.preview_knowledge(doc, stop).map(Done::AskKnowledge),
         Work::AddKnowledge(ticket) => {
@@ -182,7 +197,25 @@ impl Workspace {
         let Some(r) = self.studio.mac.review.as_mut() else {
             return;
         };
-        if busy || r.pending(cx) {
+        let playback = if let Work::Play(doc, row, control) = &work {
+            if self.page != Page::Meetings
+                || self.studio.quitting
+                || self.host.meetings.busy()
+                || r.index != *row
+                || !r
+                    .doc
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, doc))
+            {
+                r.status = "请先结束扩展会议或撤销转写授权，再从当前档案回听。".into();
+                cx.notify();
+                return;
+            }
+            Some(control.clone())
+        } else {
+            None
+        };
+        if busy || (playback.is_none() && r.pending(cx)) {
             r.status = if busy {
                 "请先等待当前对话、会议或导入完成。"
             } else {
@@ -206,12 +239,14 @@ impl Workspace {
         let stop = Arc::new(AtomicBool::new(false));
         r.knowledge_prompt = None;
         r.active = Some(stop.clone());
+        r.playback = playback.clone();
         r.confirming_close = false;
         r.status = match work {
             Work::Load(_) => "正在打开会议档案…",
             Work::Group(..) => "正在本机分析原录音，原稿保持不变…",
             Work::Save(_) => "正在保存新复核稿…",
             Work::Export(..) => "正在导出会议副本…",
+            Work::Play(..) => "",
             Work::PreviewKnowledge(_) => "正在核对本版文字及知识库中的重复内容…",
             Work::AddKnowledge(_) => "正在写入本机知识库…",
         }
@@ -219,15 +254,50 @@ impl Workspace {
         cx.notify();
         cx.spawn_in(w, async move |this, cx| {
             let signal = stop.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        perform(db, work, &signal)
-                    }))
-                    .unwrap_or_else(|_| Err("本机会议处理异常中断，请核对文件。".into()))
-                })
-                .await;
+            let run = move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    perform(db, work, &signal)
+                }))
+                .unwrap_or_else(|_| Err("本机会议处理异常中断，请核对文件。".into()))
+            };
+            let result = if let Some(control) = playback {
+                let worker = std::thread::Builder::new()
+                    .name("meeting-replay".into())
+                    .spawn(run);
+                if let Ok(worker) = worker {
+                    while !worker.is_finished() {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(125))
+                            .await;
+                        if !this
+                            .update_in(cx, |s, _, cx| {
+                                let same = s
+                                    .studio
+                                    .mac
+                                    .review
+                                    .as_ref()
+                                    .and_then(|r| r.playback.as_ref())
+                                    .is_some_and(|current| Arc::ptr_eq(&control, current));
+                                if !same || s.page != Page::Meetings || s.studio.quitting {
+                                    return false;
+                                }
+                                cx.notify();
+                                true
+                            })
+                            .unwrap_or(false)
+                        {
+                            stop.store(true, Ordering::Release);
+                        }
+                    }
+                    worker
+                        .join()
+                        .unwrap_or_else(|_| Err("本机回听异常中断。".into()))
+                } else {
+                    Err("未能启动本机回听。".into())
+                }
+            } else {
+                cx.background_executor().spawn(async move { run() }).await
+            };
             let _ = this.update_in(cx, |s, w, cx| {
                 let Some(r) = s.studio.mac.review.as_mut() else {
                     return;
@@ -240,6 +310,7 @@ impl Workspace {
                     return;
                 }
                 r.active = None;
+                r.playback = None;
                 match result {
                     Ok(Done::Opened(doc)) => {
                         r.status.clear();
@@ -260,6 +331,14 @@ impl Workspace {
                         s.reload_jobs(cx);
                     }
                     Ok(Done::Exported) => r.status = "已导出副本。".into(),
+                    Ok(Done::Played) => {
+                        r.status = if stop.load(Ordering::Acquire) {
+                            "已停止回听。"
+                        } else {
+                            "回听结束。"
+                        }
+                        .into()
+                    }
                     Ok(Done::AskKnowledge(ticket)) => s.confirm_knowledge(ticket, w, cx),
                     Ok(Done::AddedKnowledge) => {
                         r.status = "已添加到本机知识库。请在配对侧栏刷新资料列表后查看。".into()
@@ -590,7 +669,11 @@ impl Workspace {
                             Button::new("review-stop")
                                 .ghost()
                                 .small()
-                                .label("取消")
+                                .label(if r.playback.is_some() {
+                                    "停止回听"
+                                } else {
+                                    "取消"
+                                })
                                 .on_click(cx.listener(|s, _, _, cx| {
                                     s.cancel_review();
                                     cx.notify();
@@ -627,7 +710,7 @@ impl Workspace {
         if !r.status.is_empty() {
             area = area.child(muted(r.status.clone(), cx));
         }
-        if r.active.is_some() {
+        if r.active.is_some() && r.playback.is_none() {
             return area;
         }
         let Some(doc) = r.doc.as_ref() else {
@@ -645,6 +728,17 @@ impl Workspace {
                 job.date
             )))
             .child(muted(job.detail.clone(), cx));
+        if doc.can_play(r.index) {
+            area = area.child(self.playback_controls(r, cx));
+        }
+        if r.playback.is_some() {
+            if let Some(row) = doc.rows.get(r.index) {
+                area = area
+                    .child(muted(row.stamp.clone(), cx))
+                    .child(div().child(row.content.clone()));
+            }
+            return area;
+        }
         if !doc.related.is_empty() {
             area = area.child(
                 h_flex()
@@ -665,11 +759,7 @@ impl Workspace {
             }
         }
         if job.kind.notes() {
-            let part = doc.notes.chars().take(3000).collect::<String>();
-            if part.len() < doc.notes.len() {
-                area = area.child(muted("这里预览前 3000 字，导出可查看全文。", cx));
-            }
-            area = area.child(div().child(part));
+            area = area.child(self.notes_view(doc, r.note_page, cx));
         }
         if let Some(row) = doc.rows.get(r.index) {
             let index = r.index;

@@ -262,6 +262,7 @@ impl Workspace {
     }
 
     pub(super) fn cancel_thread_scope(&mut self, public: &str) -> Result<()> {
+        self.reap_workers(Some(public));
         let db = self.local.as_ref().ok_or("offline")?;
         let id = db.host_id(public, false)?;
         self.host.queued.remove(public);

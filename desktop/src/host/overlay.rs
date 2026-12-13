@@ -129,6 +129,7 @@ impl Workspace {
         let frames = self.host.browser.take_overlay(thread)?;
         self.host.send_all(frames);
         self.reap_loops();
+        self.reap_workers(None);
         let token = Uuid::new_v4();
         let thread = thread.to_owned();
         self.host.overlay = Some((token, thread.clone()));

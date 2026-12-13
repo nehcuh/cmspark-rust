@@ -92,10 +92,10 @@ impl Writer {
                     | libc::O_CLOEXEC
                     | libc::O_NONBLOCK
                     | libc::O_NOFOLLOW
-                    | if ext == "wav" {
-                        libc::O_RDWR
-                    } else {
-                        libc::O_WRONLY | libc::O_APPEND
+                    | match ext {
+                        "wav" => libc::O_RDWR,
+                        "webm" => libc::O_RDWR | libc::O_APPEND,
+                        _ => libc::O_WRONLY | libc::O_APPEND,
                     };
                 // SAFETY: the directory is pinned and the UUID is one fresh
                 // component. Acquire ownership only of a successful descriptor.
@@ -242,7 +242,7 @@ impl Archive {
             let parent = self.root.directory.metadata().ok()?;
             if parent.mode() & 0o077 != 0
                 || parent.uid() != unsafe { libc::geteuid() }
-                || !self.root.unchanged(self.path.parent()?)
+                || !self.root.same_directory(self.path.parent()?)
             {
                 return None;
             }
@@ -265,7 +265,7 @@ impl Archive {
         verify_private(&self.keeper).ok()?;
         let stamp = directory::stamp(&self.keeper).ok()?;
         (stamp.id == self.identity
-            && self.root.unchanged(self.path.parent()?)
+            && self.root.same_directory(self.path.parent()?)
             && directory::path(&self.keeper).ok()? == self.path)
             .then_some(stamp.size)
     }
@@ -316,4 +316,21 @@ impl Drop for Archive {
             let _ = std::fs::remove_file(&self.path);
         }
     }
+}
+
+#[test]
+fn a_second_output_keeps_the_first_writable_and_dropped_drafts_disappear() {
+    let tmp = crate::store::private_test_dir();
+    let db = Store::open(tmp.path()).unwrap();
+    let dir = db.meeting_dir().unwrap();
+    {
+        let mut transcript = Writer::new(&dir).unwrap();
+        let first = transcript.append("alpha").unwrap();
+        let second = Writer::new(&dir).unwrap().append("beta").unwrap();
+        assert_ne!(first.path, second.path);
+        transcript.append("gamma").unwrap();
+        assert_eq!(std::fs::read_to_string(&first.path).unwrap(), "alphagamma");
+        assert_eq!(std::fs::read_to_string(&second.path).unwrap(), "beta");
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 }

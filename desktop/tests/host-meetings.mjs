@@ -2,6 +2,8 @@
 // mono S16) and CMSPARK_TEST_WHISPER_GGML (public local weights). No media
 // devices or personal profile. The TS controller gets a synthetic AudioContext.
 // Optionally pass CMSPARK_SYNTHETIC_WEBM to exercise video and frame review.
+// CMSPARK_TEST_CONTINUOUS_PCM=1 models a real microphone that continues to
+// deliver silence while a CPU-only decoder processes the first segment.
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
@@ -10,7 +12,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { join, resolve, sep } from "node:path"
 import { createInterface } from "node:readline"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
@@ -241,7 +243,10 @@ try {
   }
   const { meeting, model } = await approve()
   const inMeeting=(type,fields={})=>rpc("meeting."+type,{meeting_id:meeting,...fields})
-  assert.equal((await inMeeting("get")).meeting.desktop_video_allowed,false)
+  const initialMeeting = (await inMeeting("get")).meeting
+  assert.equal(initialMeeting.desktop_video_supported, true)
+  assert.equal(initialMeeting.desktop_video_allowed, false)
+  assert.equal(initialMeeting.desktop_wave_allowed, false)
   if (movie) {
     await command("approve-video")
     assert.equal((await inMeeting("get")).meeting.desktop_video_allowed,true)
@@ -298,7 +303,7 @@ try {
       } else {
         const tail=await replay(file.name,"bytes=-8192")
         assert.deepEqual(Buffer.from(await tail.arrayBuffer()),movie.subarray(-8192))
-        const archive=readdirSync(dir,{recursive:true}).find(name=>name.includes("Meetings/") && name.endsWith(".webm"))
+        const archive=readdirSync(dir,{recursive:true}).find(name=>name.includes("Meetings"+sep) && name.endsWith(".webm"))
         assert(movie.equals(readFileSync(join(dir,archive))))
       }
       assert(polls>0)
@@ -312,8 +317,25 @@ try {
   for (let i = 0; i < samples.length; i += 640) {
     await accept(i, Math.min(i+640, samples.length))
   }
+  let received = samples.length
+  if (process.env.CMSPARK_TEST_CONTINUOUS_PCM === "1") {
+    // Preserve the same final partial block. Every 40 ms
+    // supply a real PCM block and require an acknowledgment of its full
+    // credits. Never exceed the live protocol's 60-second queue capacity.
+    const silence = new Float32Array(640)
+    while (state.status.saved_text_segments < 1 && received + silence.length <= 16000 * 60) {
+      await delay(40)
+      assert(!state.end && !state.error, state.error ?? state.end?.completion?.outcome)
+      processor.onaudioprocess({ currentFrame: received, inputBuffer: { getChannelData: () => silence } })
+      received += silence.length
+      const credited = received - received % silence.length
+      await wait("continuous PCM credit", () => state.status.server_received_end >= credited)
+    }
+    assert(state.status.saved_text_segments >= 1, "CPU decoder exceeded capture queue")
+    console.log("PASS continuous microphone input during decoding,", received, "samples")
+  }
   await wait("durable segment", () => state.status.saved_text_segments >= 1)
-  const files = () => readdirSync(dir, { recursive: true }).filter(name => name.includes("Meetings/") && !name.endsWith(".webm"))
+  const files = () => readdirSync(dir, { recursive: true }).filter(name => name.includes("Meetings"+sep) && !name.endsWith(".webm"))
   assert.equal(files().length, 1)
   assert(files()[0].endsWith(".txt"))
   const original = join(dir,files()[0])
@@ -330,8 +352,8 @@ try {
   if (finishMovie) await finishMovie()
   const status = await wait("drained", () => state.end)
   assert.equal(status.completion.outcome, "complete")
-  assert.equal(status.server_received_end, samples.length)
-  assert.equal(status.committed_end, samples.length)
+  assert.equal(status.server_received_end, received)
+  assert.equal(status.committed_end, received)
   const saved = (await rpc("meeting.get", { meeting_id: meeting })).meeting
   assert(saved.original_transcript[0].text && first.includes(saved.original_transcript[0].text.slice(0, 4)))
   assert.equal(saved.privacy.audio_retained, !!movie)

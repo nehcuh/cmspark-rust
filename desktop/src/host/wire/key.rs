@@ -144,14 +144,38 @@ pub(in crate::host) fn save_named(
 }
 
 pub(super) fn load(dir: &Path, extension: &str, port: u16) -> Result<Zeroizing<String>, String> {
+    load_pairing(dir, extension, port, false)
+}
+
+/// Startup cannot enroll an extension or replace the last manually issued key.
+pub(super) fn resume(dir: &Path, extension: &str, port: u16) -> Result<Zeroizing<String>, String> {
+    load_pairing(dir, extension, port, true)
+}
+
+fn load_pairing(
+    dir: &Path,
+    extension: &str,
+    port: u16,
+    existing_only: bool,
+) -> Result<Zeroizing<String>, String> {
+    const REPAIR: &str = "没有匹配此扩展和端口的配对码。已暂停自动连接，请手动配对。";
     let Some(buf) = read(dir).map_err(|_| UNSAFE)? else {
+        if existing_only {
+            return Err(REPAIR.into());
+        }
         return issue(dir, extension, port, false);
     };
     let text = std::str::from_utf8(&buf).map_err(|_| UNSAFE)?;
     let (id, key) = text.split_at_checked(32).ok_or(UNSAFE)?;
     let secret = key.strip_prefix(PREFIX).ok_or(UNSAFE)?;
     let (hex, saved) = match secret.split_once('.') {
-        Some((hex, suffix)) => (hex, suffix.parse::<u16>().map_err(|_| UNSAFE)?),
+        Some((hex, suffix)) => {
+            let port = suffix.parse::<u16>().map_err(|_| UNSAFE)?;
+            if port < 1024 || port.to_string() != suffix {
+                return Err(UNSAFE.into());
+            }
+            (hex, port)
+        }
         None => (secret, super::PORT),
     };
     if !id.bytes().all(|b| matches!(b, b'a'..=b'p'))
@@ -161,6 +185,9 @@ pub(super) fn load(dir: &Path, extension: &str, port: u16) -> Result<Zeroizing<S
         return Err(UNSAFE.into());
     }
     if id != extension || saved != port {
+        if existing_only {
+            return Err(REPAIR.into());
+        }
         // The previous endpoint cannot regain a valid key by being selected later.
         return issue(dir, extension, port, true);
     }

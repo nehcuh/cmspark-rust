@@ -83,8 +83,10 @@ impl Uploads {
             .take_if(|s| s.peer == peer && s.thread == id)
             .is_some()
     }
-    pub(crate) fn expire(&mut self) {
-        self.stage.take_if(|s| s.began.elapsed() >= TTL);
+    pub(super) fn expire(&mut self) -> Option<(u64, String, String)> {
+        self.stage
+            .take_if(|s| s.began.elapsed() >= TTL)
+            .map(|s| (s.peer, s.thread, s.id))
     }
 
     pub(crate) fn disconnect(&mut self, peer: u64) {
@@ -92,7 +94,9 @@ impl Uploads {
     }
 
     pub(crate) fn prepare(&mut self, peer: u64, m: &mut Value) -> Result<Option<Work>> {
-        self.expire();
+        if self.expire().is_some() {
+            return Err(PARTS.into());
+        }
         if self.running.upgrade().is_some() {
             return Err(BUSY.into());
         }

@@ -281,6 +281,9 @@ impl Browser {
         events
     }
 
+    pub(super) fn take_approved(&mut self) -> Option<super::fleet::Command> {
+        self.calls.approved.take()
+    }
     pub(super) fn stop_target(&self, peer: u64, msg: &Value) -> Option<&str> {
         self.calls.stop_target(peer, msg)
     }

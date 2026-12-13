@@ -87,10 +87,34 @@ impl Tools {
     }
 }
 
+fn diff_preview(summary: &str, dark: bool) -> gpui_kit::StyledText {
+    use gpui_kit::{HighlightStyle, StyledText, rgb};
+    let mut offset = 0;
+    let colors = summary.split_inclusive('\n').filter_map(|line| {
+        let start = offset;
+        offset += line.len();
+        let (day, night) = match line.as_bytes().first()? {
+            b'+' => (0x08705d, 0x76dfb0),
+            b'-' => (0x9c3344, 0xff9baf),
+            b'@' => (0x395cad, 0x9db6ff),
+            _ => return None,
+        };
+        Some((
+            start..offset,
+            HighlightStyle {
+                color: Some(rgb(if dark { night } else { day }).into()),
+                ..Default::default()
+            },
+        ))
+    });
+    StyledText::new(summary.to_owned()).with_highlights(colors)
+}
+
 impl Workspace {
     pub(super) fn plugin_card(&self, cx: &Context<Self>) -> Option<Div> {
         let (id, summary, ready, run) = self.plugin_review()?;
-        let (title, approve, deny, description) = self.mcp_review().unwrap_or(if run {
+        let diff = self.shows_diff();
+        let (title, approve, deny, description) = self.handoff_review().or_else(||self.mcp_review()).unwrap_or(if run {
             ("Chrome 请求运行 ACP","仅运行这次","拒绝","本次只批准一轮。程序拥有当前账户权限，可能访问其他目录或联网。反向文件和终端请求会被拒绝，输出只在桌面显示。")
         } else {
             ("Chrome 请求更改工具设置","批准更改","拒绝","请核对连接和启动参数。本次只更新设置，不授予自动执行权限。")
@@ -102,12 +126,24 @@ impl Workspace {
                 .child(
                     div()
                         .id("plugin-review")
-                        .max_h(px(180.))
+                        .max_h(px(if diff { 300. } else { 180. }))
                         .overflow_y_scroll()
                         .bg(cx.theme().muted)
                         .p_3()
                         .rounded(px(9.))
-                        .child(summary.to_owned()),
+                        .when(diff, |v| {
+                            v.font_family(if cfg!(target_os = "macos") {
+                                "Menlo"
+                            } else if cfg!(windows) {
+                                "Consolas"
+                            } else {
+                                "monospace"
+                            })
+                            .text_size(px(12.5))
+                            .line_height(px(18.))
+                            .child(diff_preview(summary, cx.theme().is_dark()))
+                        })
+                        .when(!diff, |v| v.child(summary.to_owned())),
                 )
                 .child(muted(description, cx))
                 .when(self.can_hold_agent(id), |v| {

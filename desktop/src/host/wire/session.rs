@@ -329,7 +329,6 @@ fn dispatch(outbox: &mut Outbox, inbox: &mut Inbox, id: u64, data: &str) -> Opti
                     return None;
                 }
                 // Capability discovery only, never recording permission.
-                #[cfg(target_os = "macos")]
                 if correlation
                     .as_str()
                     .is_some_and(|id| id.len() <= 200 && id.starts_with("meeting-pcm-"))
@@ -475,6 +474,26 @@ mod tests {
         let send_error = |code| Err(tungstenite::Error::Io(io::Error::from_raw_os_error(code)));
         assert_eq!(written(send_error(10035)), Some(false)); // WSAEWOULDBLOCK
         assert_eq!(written(send_error(10060)), None); // WSAETIMEDOUT
+    }
+
+    #[test]
+    fn only_the_pcm_capability_probe_advertises_the_queue_contract() {
+        let mut outbox = Outbox::new();
+        for (id, supports) in [
+            ("meeting-pcm-fixture".to_owned(), true),
+            ("other-meeting-pcm-fixture".to_owned(), false),
+            (format!("meeting-pcm-{}", "a".repeat(200)), false),
+        ] {
+            let probe = json!({"type":"system.ping", "id":id});
+            dispatch(&mut outbox, &mut Inbox::default(), 7, &probe.to_string()).unwrap();
+            let pong = outbox.pong.take().unwrap();
+            let reply: Value = serde_json::from_str(pong.to_text().unwrap()).unwrap();
+            let mut expected = json!({"type":"system.pong", "id":id});
+            if supports {
+                expected["meeting_pcm_contract"] = json!(1);
+            }
+            assert_eq!(reply, expected);
+        }
     }
 
     #[test]

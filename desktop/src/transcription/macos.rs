@@ -10,9 +10,6 @@ use objc2_avf_audio::{
 use objc2_core_audio_types::kAudioFormatLinearPCM;
 use objc2_foundation::{NSDictionary, NSNumber, NSString};
 use std::ptr::NonNull;
-#[path = "webm/mod.rs"]
-mod webm;
-
 pub(crate) fn decode(
     media: &Path,
     stop: &AtomicBool,
@@ -24,9 +21,6 @@ pub(crate) fn decode(
         .and_then(|x| x.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if ext == "webm" {
-        return webm::decode(media, stop, emit);
-    }
     if !matches!(ext.as_str(), "wav" | "mp4" | "m4a") {
         return Err(BAD_AUDIO.into());
     }

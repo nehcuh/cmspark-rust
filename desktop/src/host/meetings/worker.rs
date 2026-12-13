@@ -70,6 +70,32 @@ impl Drop for Worker {
     }
 }
 
+fn has_signal(samples: &[f32]) -> bool {
+    // An isolated click can exceed the RMS threshold in a 20 ms block.
+    // Do not ask a generative decoder to invent text for less than one
+    // millisecond of non-zero PCM over the entire window. This decision
+    // never drops samples from a user-approved recording or credit stream.
+    const MIN_ACTIVE: usize = super::capture::RATE / 1000;
+    samples.chunks(320).any(audible)
+        && samples
+            .iter()
+            .filter(|&&v| v != 0.)
+            .nth(MIN_ACTIVE - 1)
+            .is_some()
+}
+
+#[test]
+fn isolated_impulses_never_generate_transcripts() {
+    let mut window = vec![0.; 737];
+    window[155] = -0.25;
+    window[736] = 0.125;
+    assert!(!has_signal(&window));
+    window[180..380].fill(0.25);
+    assert!(has_signal(&window));
+    window.fill(0.0001);
+    assert!(!has_signal(&window));
+}
+
 fn run(
     path: Option<PathBuf>,
     dir: PathBuf,
@@ -110,7 +136,7 @@ fn run(
                     .map_err(|_| "save_failed")?,
             ));
         }
-        let stamped = if samples.chunks(320).any(audible) {
+        let stamped = if has_signal(&samples) {
             if let Some(engine) = &mut whisper {
                 engine
                     .window(start, &samples, stop)

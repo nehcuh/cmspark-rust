@@ -108,6 +108,28 @@ impl Server {
         extension: &str,
         tx: Sender<Event>,
     ) -> Result<Self, String> {
+        Self::open(dir, port, extension, tx, None)
+    }
+
+    /// Check the stored identity before binding any socket. The native Store
+    /// lock protects the key across both steps. No new pairing on startup.
+    pub(super) fn resume(
+        dir: &Path,
+        port: u16,
+        extension: &str,
+        tx: Sender<Event>,
+    ) -> Result<Self, String> {
+        let key = key::resume(dir, extension, port)?;
+        Self::open(dir, port, extension, tx, Some(key))
+    }
+
+    fn open(
+        dir: &Path,
+        port: u16,
+        extension: &str,
+        tx: Sender<Event>,
+        existing: Option<Zeroizing<String>>,
+    ) -> Result<Self, String> {
         if extension.len() != 32 || !extension.bytes().all(|b| matches!(b, b'a'..=b'p')) {
             return Err("请从 Chrome 扩展程序详情复制 32 位扩展 ID。".into());
         }
@@ -122,7 +144,10 @@ impl Server {
         crate::host::listener::isolate(&listener).map_err(|_| "无法独占扩展连接。")?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        let key = Arc::new(key::load(dir, extension, port)?);
+        let key = Arc::new(match existing {
+            Some(key) => key,
+            None => key::load(dir, extension, port)?,
+        });
         let shared = Arc::new(Shared {
             extension: extension.to_owned(),
             tx,

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 #[derive(Clone, Copy)]
 pub(super) enum Read {
+    Fleet,
     Current,
     Threads,
     Knowledge,
@@ -59,13 +60,16 @@ impl Read {
         match self {
             Self::Current => Some(("max_hits", 12)),
             Self::Threads | Self::Knowledge => Some(("limit", 10)),
-            Self::Skill | Self::Sources => None,
+            Self::Skill | Self::Sources | Self::Fleet => None,
         }
     }
     pub(super) fn parse(
         tool: &str,
         args: &Value,
     ) -> crate::Result<Option<(Self, &'static str, String)>> {
+        if let Some((name, preview)) = super::super::fleet::preview(tool, args)? {
+            return Ok(Some((Self::Fleet, name, preview)));
+        }
         let Some((kind, name, desc)) = ALL.into_iter().find(|(_, name, _)| *name == tool) else {
             return Ok(None);
         };
@@ -116,6 +120,7 @@ impl Read {
     pub(super) fn run(self, db: &Store, thread: &str, args: &Value) -> crate::Result<Value> {
         let id = db.host_id(thread, false)?;
         let data = match self {
+            Self::Fleet => return Err("invalid_command".into()),
             Self::Current => {
                 let history = db.host_history(id)?;
                 recall::recall(history["messages"].as_array().ok_or(INVALID)?, args)?

@@ -60,6 +60,7 @@ async function probe(bin) {
   assert.equal(process.env.HOME, process.cwd())
   const { WebSocket, WebSocketServer } = req("ws")
   const { require: tsx } = req("tsx/cjs/api")
+  const { issueChallenge, verifyProof } = tsx(resolve(chromeRoot, "../companion/src/ws-auth.ts"), here)
   const { WSClient } = tsx(join(chromeRoot, "src/background/ws-client.ts"), here)
   const { shouldRefuseWsFrame } = tsx(join(chromeRoot, "src/background/ws-frame-budget.ts"), here)
   const { sendComposerUpload } = tsx(join(chromeRoot, "src/sidepanel/utils/upload-send.ts"), here)
@@ -71,6 +72,7 @@ async function probe(bin) {
   const handler = file.statements.find(n => ts.isFunctionDeclaration(n) && n.name.text === "handleRuntimeMessage")
   const js = ts.transpileModule(handler.getText(file), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
   const endpoints = new Set()
+  let unauthorized = false
   const sockets = new Set()
   const track = s => { sockets.add(s); s.on("error", () => {}); return s }
   let stored = {}
@@ -84,6 +86,7 @@ async function probe(bin) {
   }
   globalThis.WebSocket = class extends WebSocket {
     constructor(url) {
+      if (!endpoints.has(url)) unauthorized = true
       assert(endpoints.has(url), "client tried an unexpected endpoint")
       super(url, { origin })
       track(this)
@@ -167,11 +170,63 @@ async function probe(bin) {
     }
     console.log("PASS pinned extension origin, Host, path, pre-auth gate, version, nonce replay and forged surface")
 
-    const a = client("ws://127.0.0.1:23401"), b = client("ws://127.0.0.1:23401")
-    assert.equal(await a.pair(key, "https://example.invalid"), false)
-    assert.equal(await a.pair(key + ".1"), false)
-    assert.equal(Object.keys(stored).length, 0)
-    assert.equal(await a.pair(key), true)
+    // Keep an authenticated legacy connection live during a first switch.
+    // Never use a real Companion port, secret or config directory.
+    const legacy = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+    await once(legacy, "listening")
+    const previous = randomBytes(32).toString("hex")
+    const legacyUrl = "ws://127.0.0.1:" + legacy.address().port
+    endpoints.add(legacyUrl)
+    const a = client(legacyUrl), b = client(legacyUrl)
+    try {
+      legacy.on("connection", socket => {
+        track(socket)
+        const nonce = issueChallenge()
+        socket.send(JSON.stringify({ type: "auth.challenge", nonce }))
+        socket.on("message", data => {
+          const msg = JSON.parse(data)
+          assert(msg.type === "auth.handshake" && verifyProof(previous, nonce, msg.proof))
+          socket.send(JSON.stringify({ type: "auth.ok", negotiated_protocol_version: 1 }))
+        })
+      })
+      assert.equal(await a.pair(key, "https://example.invalid"), false)
+      assert.equal(await a.pair(key + ".1"), false)
+      assert.equal(Object.keys(stored).length, 0)
+      assert(await a.pair(previous))
+      const prior = a.c.desktopBrowserConnectionCurrent()
+      assert(prior())
+      assert.equal(JSON.stringify(await a.upload({ type: "ws.getPairingStatus" })), '{"paired":true,"desktop":"legacy"}')
+      const wrong = key.replace(/[a-f0-9]{64}/, randomBytes(32).toString("hex"))
+      assert.equal(await a.pair(wrong), false)
+      assert(prior() && stored.wsSharedSecret === previous)
+      const save = chrome.storage.local.set
+      let fail
+      chrome.storage.local.set = (_data, callback) => {
+        fail = () => {
+          chrome.runtime.lastError = { message: "offline test" }
+          callback()
+          delete chrome.runtime.lastError
+        }
+      }
+      const first = a.pair(key)
+      await wait(() => fail, "proof before storage")
+      assert.equal(await a.pair(previous), false)
+      assert(prior() && stored.wsSharedSecret === previous && a.inbox.length === 0)
+      fail()
+      assert.equal(await first, false)
+      assert(prior() && stored.wsSharedSecret === previous && a.inbox.length === 0)
+      chrome.storage.local.set = save
+      await wait(() => [...sockets].every(s => ![url, url + "/"].includes(s.url) || s.readyState === WebSocket.CLOSED), "staged socket closed")
+      assert(await a.pair(key))
+      assert(!prior() && a.connected())
+      await wait(() => !legacy.clients.size, "legacy peer closed")
+      assert.equal(JSON.stringify(await a.upload({ type: "ws.getPairingStatus" })),
+        JSON.stringify({ paired: true, desktop: "rust", port }))
+      console.log("PASS verified first switch, actual Companion proof, storage rollback, concurrent writer guard and safe status")
+    } finally {
+      for (const peer of legacy.clients) peer.terminate()
+      legacy.close()
+    }
     await b.c.connectStored()
     await wait(() => a.inbox.length && b.inbox.length, "both authenticated")
     assert(a.connected() && b.connected() && stored.wsSharedSecret === key)
@@ -253,7 +308,9 @@ async function probe(bin) {
           ws.send(JSON.stringify(mode === "unsolicited" ? { type: "auth.ok" }
             : { type: "auth.challenge", nonce, ...(mode === "reflected" && { native_auth: 1 }) }))
         })
-        assert(await p.pair(mode === "legacy" ? code : native))
+        const original = stored.wsSharedSecret
+        assert.equal(await p.pair(mode === "legacy" ? code : native), mode === "legacy")
+        if (mode !== "legacy") assert(stored.wsSharedSecret === original)
         if (mode === "legacy") await wait(p.connected, "old companion compatibility")
         else await wait(() => p.c.getState() === "disconnected", "fake server rejected")
         assert.equal(proofSeen, ["legacy", "reflected"].includes(mode))
@@ -263,6 +320,7 @@ async function probe(bin) {
         mock.close()
       }
     }
+    assert(!unauthorized)
     console.log("PASS server identity, anti-downgrade, role separation and old Companion compatibility")
   } finally {
     for (const ws of sockets) ws.terminate()

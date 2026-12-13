@@ -79,31 +79,46 @@ use std::{
 #[gpui_kit::test]
 fn acp_review_requires_scope_and_only_returns_native_lifecycle(cx: &mut TestAppContext) {
     for keep in [false, true] {
-        exercise_agent(cx, keep)
+        exercise_agent(cx, keep, false)
     }
 }
 #[cfg(unix)]
-fn exercise_agent(cx: &mut TestAppContext, keep: bool) {
+#[gpui_kit::test]
+fn proposal_and_manual_entry_require_distinct_native_approvals(cx: &mut TestAppContext) {
+    exercise_agent(cx, false, true)
+}
+#[cfg(unix)]
+fn exercise_agent(cx: &mut TestAppContext, keep: bool, draft: bool) {
     let dir = private_test_dir();
     let root = dir.path().canonicalize().unwrap();
-    let exe = root.join("test-agent");
-    fs::write(&exe,r#"#!/bin/sh
+    let name = if draft { "kimi" } else { "audit" };
+    let exe = root.join(name);
+    let proposal = "DESKTOP_ONLY\n```diff\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-before\n+after\n```";
+    let notes = root.join("notes.txt");
+    fs::write(&notes, "before\n").unwrap();
+    let script = r#"#!/bin/sh
 set -eu
 read -r request
 echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
 read -r request
 echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"test"}}'
 read -r request
-echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"DESKTOP_ONLY"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"DESKTOP_ONLY"}}}}'
 echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
 read -r request || exit 0
 echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"DESKTOP_ONLY_2"}}}}'
 echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
 read -r request || exit 0
-"#).unwrap();
+"#;
+    let output = if draft { proposal } else { "DESKTOP_ONLY" };
+    fs::write(
+        &exe,
+        script.replacen("\"DESKTOP_ONLY\"", &json!(output).to_string(), 1),
+    )
+    .unwrap();
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
     let p = Profile::new(
-        "audit",
+        name,
         Target::Program {
             agent: true,
             program: exe,
@@ -119,8 +134,8 @@ read -r request || exit 0
     let (win, app) = fixture(cx, false);
     let (events, work) = async_channel::bounded(16);
     let ui = cx.update(|cx| app.update(cx, |s, _| std::mem::replace(&mut s.tx, events)));
-    let start = json!({"type":"acp.ui_start","thread_id":"thread","agent_id":"audit",
-        "workspace_root":root,"goal":"Review this","mode":"review_readonly","cloud_disclosure_accepted":true});
+    let start = json!({"type":"acp.ui_start","thread_id":"thread","agent_id":name,
+        "workspace_root":root,"goal":"Review this","mode":if draft {"propose_diff"}else{"review_readonly"},"cloud_disclosure_accepted":true});
     cx.update_window(win, |_, w, cx| {
         w.activate_window();
         app.update(cx, |s, cx| {
@@ -278,11 +293,7 @@ read -r request || exit 0
         cx.update(|cx| {
             assert_eq!(
                 app.read(cx).studio.runtime.tool_output.as_deref(),
-                Some(if turn == 1 {
-                    "DESKTOP_ONLY"
-                } else {
-                    "DESKTOP_ONLY_2"
-                })
+                Some(if turn == 1 { output } else { "DESKTOP_ONLY_2" })
             )
         });
         for (i, state) in [
@@ -294,6 +305,11 @@ read -r request || exit 0
         .enumerate()
         {
             let msg = read(&mut socket);
+            if draft && i == 2 {
+                assert_eq!(msg["pending_diffs"][0]["applyable"], true);
+                assert_eq!(msg["manual_entry_supported"], true);
+                assert_eq!(msg["transport"], "acp");
+            }
             if i == 0 && turn == 2 {
                 assert_eq!(msg["type"], "acp.session.prompt.accepted");
             }
@@ -302,6 +318,94 @@ read -r request || exit 0
             assert!(!msg.to_string().contains("DESKTOP_ONLY"));
             assert!(!msg.to_string().contains(root.to_str().unwrap()));
         }
+    }
+    if draft {
+        let entry = json!({"type":"acp.session.prepare_manual_entry","thread_id":"thread","session_id":offered["session_id"],"request_id":"r1","user_gesture":true});
+        let apply = json!({"type":"acp.apply_diff","thread_id":"thread","session_id":offered["session_id"]});
+        for (request, approve) in [
+            (&entry, false),
+            (&entry, true),
+            (&apply, false),
+            (&apply, true),
+        ] {
+            let manual = request == &entry;
+            cx.update_window(win, |_, w, cx| {
+                app.update(cx, |s, cx| {
+                    for field in [
+                        "thread_id",
+                        "session_id",
+                        "command_line",
+                        "paths",
+                        "patch",
+                        "allow_delete",
+                    ] {
+                        let mut bad = request.clone();
+                        bad[field] = json!("other");
+                        assert!(s.handle_plugin(peer, &bad, w, cx).is_err());
+                    }
+                    s.handle_plugin(peer, request, w, cx).unwrap();
+                    let until = Instant::now() + Duration::from_secs(4);
+                    loop {
+                        s.plugin_tick(cx);
+                        let p = s.host.plugins.pending.as_mut().unwrap();
+                        if !matches!(&p.action,super::Action::Handoff(q) if q.working()) {
+                            p.received -= WAIT;
+                            break;
+                        }
+                        assert!(Instant::now() < until);
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    s.plugin_tick(cx);
+                    let (id, summary, allowed, _) = s.plugin_review().unwrap();
+                    assert!(allowed);
+                    assert!(summary.contains(if manual { "kimi" } else { "-before\n+after" }));
+                    s.answer_plugin(id, true, 2, w, cx);
+                    assert!(s.plugin_review().is_some());
+                });
+                w.render_frame(cx);
+                assert_eq!(fs::read_to_string(&notes).unwrap(), "before\n");
+                w.click(
+                    if approve {
+                        "plugin-approve"
+                    } else {
+                        "plugin-reject"
+                    },
+                    cx,
+                );
+                let until = Instant::now() + Duration::from_secs(4);
+                app.update(cx, |s, cx| {
+                    while s.plugin_review().is_some() {
+                        s.plugin_tick(cx);
+                        assert!(Instant::now() < until);
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                });
+            })
+            .unwrap();
+            let receipt = read(&mut socket);
+            assert_eq!(receipt["session_id"], offered["session_id"]);
+            assert!(!receipt.to_string().contains("DESKTOP_ONLY"));
+            if !approve {
+                assert_eq!(receipt["error"], "user_denied");
+                assert!(receipt.get("command_line").is_none());
+            } else if manual {
+                assert_eq!(receipt["type"], "acp.session.manual_entry");
+                assert_eq!(receipt["request_id"], "r1");
+                assert!(receipt["command_line"].as_str().unwrap().contains("kimi"));
+                assert!(!receipt.to_string().contains("Review this"));
+            } else {
+                assert_eq!(receipt["type"], "acp.apply_diff.result");
+                assert_eq!(receipt["ok"], true);
+                assert_eq!(read(&mut socket)["pending_diffs"], json!([]));
+                assert_eq!(fs::read_to_string(&notes).unwrap(), "after\n");
+            }
+        }
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                assert!(s.handle_plugin(peer, &apply, w, cx).is_err());
+            })
+        })
+        .unwrap();
     }
     cx.update_window(win, |_, w, cx| {
         app.update(cx, |s, cx| {

@@ -3,11 +3,13 @@
 //! for an interrupted upload or for a partial recorder result.
 use super::*;
 use ring::digest::{Context, SHA256};
+#[cfg(target_os = "macos")]
 use std::os::macos::fs::MetadataExt as _;
 
 pub(crate) const WAITING: &str = "Chrome 扩展 · 录屏已收齐，待校验音轨";
 const SUCCESS: &str = "Chrome 扩展 · 已保存 WebM，音轨通过校验";
 const CHECK_FAILED: &str = "无法校验这份录屏，已保留原文件。";
+#[cfg(target_os = "macos")]
 const DATALESS: u32 = 0x4000_0000;
 
 pub(crate) struct Check {
@@ -16,9 +18,14 @@ pub(crate) struct Check {
     bytes: u64,
     digest: String,
     identity: String,
+    // While a panel is connected its exclusive archive writer must remain
+    // pinned even if the socket closes midway through verification.
+    #[cfg(windows)]
+    pinned: Option<File>,
 }
 pub(crate) struct Validated(Check);
 
+#[cfg(unix)]
 fn identity(m: &std::fs::Metadata) -> String {
     format!(
         "{}:{}:{}:{}:{}:{}",
@@ -28,6 +35,14 @@ fn identity(m: &std::fs::Metadata) -> String {
         m.ctime_nsec(),
         m.mtime(),
         m.mtime_nsec()
+    )
+}
+
+#[cfg(windows)]
+fn identity(stamp: Stamp) -> String {
+    format!(
+        "{}:{}:{}:{}:{}",
+        stamp.id.0, stamp.id.1, stamp.born, stamp.changed, stamp.modified
     )
 }
 
@@ -52,7 +67,12 @@ impl Recording {
         let id=tx.query_row(
             "UPDATE native_jobs SET detail=? WHERE file=? AND kind='Import' AND state='done' AND archive_only=1 RETURNING id",
             [WAITING,name],|r|r.get(0)).map_err(db_error)?;
+        #[cfg(unix)]
         let identity = identity(&self.writer.file.metadata().map_err(|_| INVALID)?);
+        #[cfg(windows)]
+        let identity = identity(self.stamp);
+        #[cfg(windows)]
+        let pinned = Some(self.writer.file.try_clone().map_err(|_| INVALID)?);
         self.check()?;
         let digest = hex::encode(self.hash.clone().finish().as_ref());
         let bytes = self.bytes();
@@ -68,6 +88,8 @@ impl Recording {
             bytes,
             digest,
             identity,
+            #[cfg(windows)]
+            pinned,
         })
     }
 }
@@ -101,23 +123,53 @@ impl Check {
             bytes,
             digest,
             identity,
+            #[cfg(windows)]
+            pinned: None,
         })
     }
 
+    #[cfg(windows)]
+    fn open(&self) -> Result<File> {
+        let file = if let Some(writer) = &self.pinned {
+            let reader = directory::read_own_archive(&self.path).map_err(|_| INVALID)?;
+            if directory::stamp(writer).map_err(|_| INVALID)?
+                != directory::stamp(&reader).map_err(|_| INVALID)?
+            {
+                return Err(INVALID.into());
+            }
+            reader
+        } else {
+            directory::selected(&self.path, true).map_err(|_| INVALID)?
+        };
+        verify_private(&file)?;
+        let value = directory::stamp(&file).map_err(|_| INVALID)?;
+        if value.size != self.bytes || identity(value) != self.identity {
+            return Err(INVALID.into());
+        }
+        Ok(file)
+    }
+
+    #[cfg(unix)]
     fn open(&self) -> Result<File> {
         let m = self.path.symlink_metadata().map_err(|_| INVALID)?;
         let valid = |m: &std::fs::Metadata| {
+            #[cfg(target_os = "macos")]
+            if m.st_flags() & DATALESS != 0 {
+                return false;
+            }
             m.is_file()
                 && m.len() == self.bytes
                 && m.nlink() == 1
                 && m.uid() == unsafe { libc::geteuid() }
                 && m.mode() & 0o077 == 0
-                && m.st_flags() & DATALESS == 0
                 && identity(m) == self.identity
         };
         if !valid(&m) {
             return Err(INVALID.into());
         }
+        #[cfg(target_os = "linux")]
+        let file = directory::selected(&self.path, true).map_err(|_| INVALID)?;
+        #[cfg(target_os = "macos")]
         let file = File::options()
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW_ANY)
@@ -151,6 +203,9 @@ impl Check {
             return Err(INVALID.into());
         }
         self.open()?;
+        #[cfg(windows)]
+        crate::transcription::validate_pinned(&self.path, file, stop).map_err(|_| CHECK_FAILED)?;
+        #[cfg(unix)]
         crate::transcription::validate_webm(&self.path, stop).map_err(|_| CHECK_FAILED)?;
         self.open()?;
         Ok(Validated(self))
@@ -185,7 +240,7 @@ mod tests {
     #[test]
     fn retry_requires_original_sealed_identity_and_never_promotes_missing_or_bad_media() {
         for change in 0..4 {
-            let tmp = tempfile::tempdir().unwrap();
+            let tmp = crate::store::private_test_dir();
             let db = Store::open(tmp.path()).unwrap();
             let dir = db.meeting_dir().unwrap();
             let mut file = Recording::new(&dir).unwrap();
@@ -203,6 +258,7 @@ mod tests {
                 1 => {
                     std::fs::rename(&path, dir.join("old")).unwrap();
                     std::fs::write(&path, bytes).unwrap();
+                    #[cfg(unix)]
                     std::fs::set_permissions(
                         path,
                         std::os::unix::fs::PermissionsExt::from_mode(0o600),
@@ -221,7 +277,7 @@ mod tests {
     #[ignore = "requires CMSPARK_SYNTHETIC_LONG_WEBM pointing to generated WebM"]
     fn long_webm_reopens_after_cancel_and_requires_a_fresh_full_pass() {
         use std::io::Read;
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::store::private_test_dir();
         let db = Store::open(tmp.path()).unwrap();
         let dir = db.meeting_dir().unwrap();
         let mut file = Recording::new(&dir).unwrap();

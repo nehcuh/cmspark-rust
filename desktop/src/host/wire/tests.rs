@@ -17,6 +17,27 @@ fn isolated() -> tempfile::TempDir {
 }
 
 #[test]
+fn automatic_resume_never_issues_or_replaces_a_key() {
+    let dir = isolated();
+    let path = dir.path();
+    let file = path.join("extension-pairing-v1");
+    let (tx, _rx) = async_channel::bounded(1);
+    assert!(Server::resume(path, 0, ID, tx.clone()).is_err());
+    assert!(!file.exists());
+    let server = Server::start(path, 0, ID, tx.clone()).unwrap();
+    let port = server.port();
+    let original = fs::read(&file).unwrap();
+    assert!(Server::resume(path, port, ID, tx.clone()).is_err());
+    drop(server);
+    assert!(Server::resume(path, port, OTHER, tx.clone()).is_err());
+    assert!(Server::resume(path, 0, ID, tx.clone()).is_err());
+    let resumed = Server::resume(path, port, ID, tx).unwrap();
+    assert_eq!(resumed.port(), port);
+    assert!(resumed.pairing_key() == key::resume(path, ID, port).unwrap().as_str());
+    assert!(fs::read(file).unwrap() == original);
+}
+
+#[test]
 fn native_pairing_is_independent_private_and_bound_to_endpoint() {
     let dir = isolated();
     let path = dir.path();

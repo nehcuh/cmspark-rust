@@ -166,9 +166,6 @@ impl Assistant {
                 json!({"v":1,"type":"meeting.visual.listed","meeting_id":s.id,"progress":progress,"evidence":self.review.evidence}),
             ));
         }
-        if !cfg!(target_os = "macos") {
-            return Err("unsupported");
-        }
         if !self.visual_allowed || self.model.is_none() || !s.retained || s.recording() {
             return Err("vision_not_approved");
         }

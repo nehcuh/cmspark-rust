@@ -208,7 +208,6 @@ impl Output {
 impl Staged {
     // Run on the private staged copy before BEGIN IMMEDIATE. The original
     // archive may change or disappear before confirmation.
-    #[cfg(target_os = "macos")]
     pub(super) fn playable_webm(&self, stop: &AtomicBool) -> Result<bool> {
         self.output.check()?;
         self.verify()?;

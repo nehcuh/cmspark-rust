@@ -328,8 +328,10 @@ pub(crate) fn public_list(db: &Store, kind: &str) -> Result<Value> {
                     "profile":"review_readonly","command":"","source":"config"})
                 })
                 .collect::<Vec<_>>();
-            let enabled = agents.iter().any(|a| a["enabled"] == true);
-            Ok(json!({"type":kind,"enabled":enabled,"agents":agents,"auto_suggest":false}))
+            let enabled = panel::acp_enabled(db)? && agents.iter().any(|a| a["enabled"] == true);
+            Ok(
+                json!({"type":kind,"enabled":enabled,"agents":agents,"native_review":true,"auto_suggest":false}),
+            )
         }
         _ => Err("unsupported_operation".into()),
     }

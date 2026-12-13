@@ -12,7 +12,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 const STORAGE: &str = "CONFIG_STORAGE_ERROR";
 const INVALID: &str = "INVALID_CONFIG";
 const RESTRICTED: &str = "独立版不支持从扩展修改此设置。请在桌面端检查可用功能。";
-const SECRET: &str = "凭证仅可在桌面端输入，本次运行有效。";
+const SECRET: &str = "请在桌面设置中输入凭证。默认仅本次有效，也可以选择加密保存在本机。";
 const REVISION: &str = "INVALID_CONFIG_REVISION";
 
 pub(crate) struct Reply {

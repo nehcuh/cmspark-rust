@@ -126,7 +126,7 @@ fn selected(path: &Path, legacy: bool) -> Option<&str> {
     path.file_name()?.to_str()
 }
 
-pub(super) fn visible(name: &str) -> bool {
+pub(crate) fn visible(name: &str) -> bool {
     if name.is_empty() || name.starts_with('.') || name.trim() != name
         || name.contains(['/', '\\', ':'])
         || name.chars().any(|ch| ch.is_control() || matches!(ch, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')) {

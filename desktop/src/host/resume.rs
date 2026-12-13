@@ -32,14 +32,16 @@ impl Workspace {
         if value.is_empty() {
             return;
         }
+        // Keep the opt-out visible even if startup is blocked (for example
+        // because the previous Companion is already listening on that port).
+        self.host.resume = true;
         let port = resume_port(&value, &self.host.extension.read(cx).value());
         let Some(port) = port else {
             self.host.status = "连接设置已变化，请手动配对。".into();
             return;
         };
-        match self.enable_host(port, cx) {
+        match self.open_host(port, true, cx) {
             Ok(()) => {
-                self.host.resume = true;
                 self.host.status = "已恢复本机连接，等待配对的扩展。".into();
             }
             Err(e) => {
@@ -51,9 +53,10 @@ impl Workspace {
 }
 #[cfg(any(not(feature = "snapshot"), test))]
 fn resume_port(value: &str, extension: &str) -> Option<u16> {
-    let (stored, port) = value.split_once(':')?;
-    let port = port.parse::<u16>().ok()?;
+    let (stored, digits) = value.split_once(':')?;
+    let port = digits.parse::<u16>().ok()?;
     (stored == extension
+        && port.to_string() == digits
         && stored.len() == 32
         && stored.bytes().all(|b| matches!(b, b'a'..=b'p'))
         && (port == wire::PORT || port == wire::PORT + 1))
@@ -72,6 +75,8 @@ mod tests {
             "",
             &id,
             &format!("{id}:0"),
+            &format!("{id}:+{}", wire::PORT),
+            &format!("{id}:0{}", wire::PORT),
             &format!("{id}:5555"),
             &format!("{}:{}", "z".repeat(32), wire::PORT),
         ] {

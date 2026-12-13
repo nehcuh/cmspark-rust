@@ -222,6 +222,13 @@ impl Root {
         })
     }
 
+    /// The live output directory gains a sibling for each saved archive.
+    /// Match every path component, without treating a new entry as a move.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn same_directory(&self, path: &Path) -> bool {
+        Self::open(path).is_ok_and(|other| self.chain == other.chain)
+    }
+
     pub fn unchanged(&self, path: &Path) -> bool {
         Self::open(path)
             .is_ok_and(|other| self.chain == other.chain && self.selected == other.selected)

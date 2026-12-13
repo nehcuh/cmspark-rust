@@ -178,11 +178,14 @@ fn no_browser_authority_from_raw_frames_unverified_surfaces_or_unlisted_tabs() {
             "close_tab",
             "create_tab",
             "dblclick",
+            "drag_and_drop",
+            "fill_form",
             "get_element_info",
             "get_interactive_snapshot",
             "get_page_text",
             "hover",
             "list_tabs",
+            "navigate",
             "press_key",
             "scroll",
             "scroll_to",
@@ -1049,4 +1052,97 @@ fn colliding_tab_numbers_lock_and_revoke_across_sockets_without_sharing_private_
     b.handle(2, &receipt(&call, json!({})));
     assert!(rx.try_recv().unwrap().is_err());
     assert!(b.dispatch(1, "a", "click", args).is_err());
+}
+
+#[test]
+fn multi_control_operations_reject_duplicates_ambiguous_targets_and_partial_receipts() {
+    let mut b = fixture();
+    list(&mut b, "a");
+    let (mut input, scope) = snapshot(&mut b, true, false);
+    let id = input["snapshot_id"].take();
+    let text = json!({"element_id":2,"value":"草稿甲"});
+    for fields in [
+        json!([]),
+        json!([text, text]),
+        json!([text,{"element_id":1,"value":"x"}]),
+        json!([{"element_id":2,"value":"x","selector":"input"}]),
+        json!([{"element_id":2,"value":"\u{202e}secret"}]),
+    ] {
+        assert!(
+            b.dispatch(
+                1,
+                "a",
+                "fill_form",
+                json!({"tabId":4,"snapshot_id":id,"fields":fields})
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        b.dispatch(
+            1,
+            "a",
+            "drag_and_drop",
+            json!({"tabId":4,"snapshot_id":id,"element_id":1,"to_element_id":1})
+        )
+        .is_err()
+    );
+    let args = json!({"tabId":4,"snapshot_id":id,"fields":[text]});
+    let (req, rx) = prepare(&mut b, "a", "fill_form", args.clone());
+    assert!(req["full_preview"].as_str().unwrap().contains("草稿甲"));
+    let call = execute(&mut b, &req);
+    assert_eq!(call["locator_scope"], scope);
+    b.handle(
+        1,
+        &receipt(
+            &call,
+            json!({"filled":0,"locator_kind":"snapshot","effect_verified":false}),
+        ),
+    );
+    assert!(rx.try_recv().unwrap().is_err());
+    assert!(b.dispatch(1, "a", "fill_form", args).is_err());
+}
+
+#[test]
+fn same_site_navigation_consumes_the_grant_in_both_browser_event_orders() {
+    for event_first in [true, false] {
+        let mut b = fixture();
+        list(&mut b, "a");
+        let (req, rx) = prepare(&mut b, "a", "get_interactive_snapshot", json!({"tabId":4}));
+        let observed = execute(&mut b, &req);
+        let id = Uuid::new_v4().to_string();
+        b.handle(1,&receipt(&observed,json!({"snapshot_id":id,"expires_in_ms":30000,"complete":true,
+            "rows":[{"id":1,"role":"link","label":"下一页","state":"ready","can_click":true,"can_type":false,"ambiguous":false}]})));
+        rx.try_recv().unwrap().unwrap();
+        let args = |url: &str| json!({"tabId":4,"snapshot_id":id,"element_id":1,"url":url});
+        for url in [
+            "https://evil.test/",
+            "https://ex.test.evil.test/",
+            "https://ex.test/?private",
+            "https://ex.test/#id",
+            "https://user@ex.test/",
+            "https://ex.test:123/",
+            "https://ex.test/../x",
+            "file:///tmp/",
+        ] {
+            assert!(b.dispatch(1, "a", "navigate", args(url)).is_err());
+        }
+        let url = "https://ex.test/next";
+        let (req, rx) = prepare(&mut b, "a", "navigate", args(url));
+        let call = execute(&mut b, &req);
+        assert!(call["params"].get("url").is_none());
+        assert_eq!(call["params"]["target_url"], url);
+        if event_first {
+            b.handle(1, &json!({"type":"tab.navigated","tabId":4,"url":url}));
+        }
+        b.handle(1,&receipt(&call,json!({"dispatched":"navigate","target_url":url,"locator_kind":"snapshot","effect_verified":false})));
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap()["data"]["refresh_required"],
+            true
+        );
+        assert!(
+            b.dispatch(1, "a", "get_page_text", json!({"tabId":4}))
+                .is_err()
+        );
+    }
 }

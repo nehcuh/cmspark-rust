@@ -235,11 +235,11 @@ impl Workspace {
                     .disabled(self.host.peers.len()!=1 || self.studio.runtime.busy(Service::Meeting)||state.busy())
                     .on_click(cx.listener(|s,_,_,cx|s.approve_system_speech(cx))))));
         card.when(state.can_approve_recording(), |card|card
-                .child(muted(if cfg!(target_os="macos"){"可额外允许 Chrome 保存本次录音，或录屏和声音。请先取得参会者同意，开始前仍需在扩展中主动选择共享范围。"}else{"可额外允许 Chrome 保存本次麦克风录音。请先取得参会者同意。"},cx))
+                .child(muted("可额外允许 Chrome 保存本次录音，或录屏和声音。请先取得参会者同意，开始前仍需在扩展中主动选择共享范围。",cx))
                 .child(h_flex().gap_2().flex_wrap().child(Button::new("approve-panel-wave").small().label("仅本次允许保存录音")
                     .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_wave(cx))))
-                    .when(cfg!(target_os="macos"),|row|row.child(Button::new("approve-panel-video").small().label("仅本次允许保存录屏")
-                    .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_video(cx)))))))
+                    .child(Button::new("approve-panel-video").small().label("仅本次允许保存录屏")
+                    .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_video(cx))))))
             .when(state.wave_allowed(),|card|card.child(muted("已允许保留本次麦克风录音，含中断片段。此连接结束或转写完成 5 分钟后，录音仅可在本机访问。",cx)))
             .when(state.video_allowed(),|card|card.child(muted("已允许保留本次录屏和声音，含中断片段。此连接结束或转写完成 5 分钟后，录屏仅可在本机访问。",cx)))
             .when(state.verifying_recording(),|card|card.child(muted("录屏已收齐，正在校验完整音轨。中断后可在下方档案中重新校验。",cx)))
@@ -369,7 +369,7 @@ impl Workspace {
                             .icon(icon("folder-open"))
                             .label("导入文件")
                             .tooltip("WAV、MP4、M4A 或 WebM（Opus 音轨）")
-                            .disabled(busy)
+                            .disabled(busy || self.host.meetings.busy() || self.studio.migration.busy())
                             .on_click(cx.listener(|s, _, _, cx| s.pick_file(false, cx))),
                     )
                     .when(!narrow && !busy, |d| {
@@ -389,7 +389,7 @@ impl Workspace {
                             .small()
                             .ghost()
                             .label("选择权重")
-                            .disabled(busy)
+                            .disabled(busy || self.host.meetings.busy() || self.studio.migration.busy())
                             .on_click(cx.listener(|s, _, _, cx| s.pick_file(true, cx))),
                     ),
             )
@@ -487,7 +487,7 @@ impl Workspace {
                 "audio-lines",
                 0x6559ce,
                 "录音转文字",
-                "导入本机 WAV 录音，再从下方记录选择本机转写。音频和文字保存在本机，无需联网。",
+                "导入 WAV 或带 Opus 音轨的 WebM，从下方记录选择本机转写。录音和文字保存在本机，无需联网。",
                 cx,
             ))
             .child(
@@ -498,8 +498,8 @@ impl Workspace {
                         Button::new("import")
                             .primary()
                             .icon(icon("folder-open"))
-                            .label("导入 WAV")
-                            .disabled(busy || self.studio.migration.busy())
+                            .label("导入录音")
+                            .disabled(busy || self.host.meetings.busy() || self.studio.migration.busy())
                             .on_click(cx.listener(|s, _, _, cx| s.pick_file(false, cx))),
                     )
                     .child(
@@ -509,7 +509,7 @@ impl Workspace {
                             } else {
                                 "选择转写模型"
                             })
-                            .disabled(busy)
+                            .disabled(busy || self.host.meetings.busy() || self.studio.migration.busy())
                             .on_click(cx.listener(|s, _, _, cx| s.pick_file(true, cx))),
                     ),
             )
@@ -602,7 +602,7 @@ impl Workspace {
                         ))
                         .child(muted(
                             if meetings && !cfg!(target_os = "macos") {
-                                "支持单声道或双声道 WAV，最长 3 小时。"
+                                "支持单声道或双声道 WAV 及 WebM（Opus），最长 3 小时。"
                             } else if meetings {
                                 "录制或导入后，在这里转写并整理纪要。"
                             } else {
@@ -627,7 +627,8 @@ impl Workspace {
         let key = id as usize;
         let media = job.kind.meeting();
         let t = cx.theme();
-        let busy = self.studio.runtime.busy(job.kind.service());
+        let busy =
+            self.studio.runtime.busy(job.kind.service()) || (meetings && self.host.meetings.busy());
         let related = job
             .parent
             .map(|p| format!("  ·  来自 #{p}"))
@@ -671,7 +672,6 @@ impl Workspace {
             .when(job.active() && !meetings, |d| {
                 d.child(self.progress(job.kind.service(), cx))
             });
-        #[cfg(target_os = "macos")]
         let buttons = buttons.when(
             meetings
                 && job.saved()
@@ -743,10 +743,10 @@ impl Workspace {
                     && (job.archive_only() || (job.kind.media() && !job.can_transcribe())),
                 |d| {
                     d.child(muted(
-                        if !cfg!(target_os = "macos") {
-                            "仅归档 · 本机转写支持 WAV"
-                        } else if job.kind == Kind::Transcribe {
+                        if job.kind == Kind::Transcribe {
                             "实时转写片段 · 仅归档"
+                        } else if !cfg!(target_os = "macos") && !job.archive_only() {
+                            "仅归档 · 支持 WAV 和 WebM（Opus）转写"
                         } else {
                             "未完成校验的录制仅归档"
                         },

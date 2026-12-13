@@ -1,4 +1,4 @@
-//! Validate Opus framing before passing a packet to AudioToolbox. Reject
+//! Validate Opus framing before passing a packet to the decoder. Reject
 //! truncated and empty frames, including in code-3 CBR/VBR packets.
 use super::{BAD, Result};
 

@@ -63,6 +63,16 @@ try {
     if ($app.HasExited -or $app.MainWindowHandle -ne $hwnd -or $app.MainWindowTitle -cne 'CMspark' -or -not $app.Responding) {
         throw 'Release window disappeared or stopped responding'
     }
+    $start.Arguments = '--install-user'
+    $install = [Diagnostics.Process]::Start($start)
+    try {
+        if (-not $install.WaitForExit(8000) -or $install.ExitCode -ne 1) {
+            throw 'An active workspace must block replacement'
+        }
+    } finally {
+        if (-not $install.HasExited) { $install.Kill($true) }
+        $install.Dispose()
+    }
     if (-not $app.CloseMainWindow() -or -not $app.WaitForExit(5000) -or $app.ExitCode -ne 0) {
         throw 'Closing the release window did not exit cleanly'
     }

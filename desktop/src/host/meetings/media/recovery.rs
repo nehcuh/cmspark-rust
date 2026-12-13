@@ -1,19 +1,15 @@
 //! Local recovery is available even with the extension server off. A
 //! disconnected panel cannot ask to resume, read or publish this job.
 use super::*;
-#[cfg(target_os = "macos")]
 use crate::store::jobs::extension::media::seal::Check;
-#[cfg(target_os = "macos")]
 use gpui_kit::AppContext;
 
 pub(super) struct Recovery {
-    #[cfg(target_os = "macos")]
     pub(super) id: u64,
     pub(super) stop: Arc<AtomicBool>,
 }
 
 impl Meetings {
-    #[cfg(target_os = "macos")]
     pub(crate) fn checking_recording(&self, id: u64) -> bool {
         self.media.recovery.as_ref().is_some_and(|r| r.id == id)
     }
@@ -25,7 +21,6 @@ impl Meetings {
     }
 }
 
-#[cfg(target_os = "macos")]
 impl Workspace {
     pub(crate) fn recheck_recording(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(db) = self.local.as_ref() else {

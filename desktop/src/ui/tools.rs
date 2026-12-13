@@ -390,6 +390,7 @@ impl Workspace {
                             .label("清除")
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.studio.runtime.tool_output = None;
+                                s.studio.runtime.tool_output_job = None;
                                 cx.notify()
                             })),
                     ),

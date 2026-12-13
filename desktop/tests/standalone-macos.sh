@@ -46,7 +46,7 @@ run_workspace() {
   [[ "$(sqlite3 -readonly "$db" 'PRAGMA integrity_check')" == ok ]]
   [[ "$(sqlite3 -readonly "$db" 'SELECT count(*) FROM threads')" == 0 ]]
   local action response
-  for action in status show stop; do
+  for action in status show settings stop; do
     response="$(control "$action")"
     [[ "$(plutil -extract pid raw -o - - <<< "$response")" == "$owned" ]]
     [[ "$(plutil -extract method raw -o - - <<< "$response")" == "$action" ]]

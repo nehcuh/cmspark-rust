@@ -159,7 +159,9 @@ impl Job {
         self.saved()
             && self.kind.media()
             && !self.archive_only()
-            && (cfg!(target_os = "macos") || self.file.ends_with(".wav"))
+            && (cfg!(target_os = "macos")
+                || self.file.ends_with(".wav")
+                || self.file.ends_with(".webm"))
     }
     pub fn saved(&self) -> bool {
         self.state == "done"

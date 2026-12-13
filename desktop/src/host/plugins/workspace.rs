@@ -13,11 +13,14 @@ struct Selection {
     row: i64,
     revision: u64,
     path: PathBuf,
+    identity: (u64, u64),
 }
 
 pub(super) fn allowed(db: &Store, row: i64) -> bool {
-    db.host_row(row)
-        .is_ok_and(|r| r["agent_role"] != "worker" && r["execution_policy"] != "plan_readonly")
+    panel::acp_enabled(db).unwrap_or(false)
+        && db
+            .host_row(row)
+            .is_ok_and(|r| r["agent_role"] != "worker" && r["execution_policy"] != "plan_readonly")
 }
 
 impl Selections {
@@ -46,6 +49,7 @@ impl Selections {
                 && s.revision == revision
                 && path.is_some()
                 && s.path.to_str() == path
+                && crate::execution::patch::workspace_id(&s.path) == Some(s.identity)
         })
     }
 }
@@ -85,6 +89,14 @@ impl Workspace {
                 && p.peer == peer
                 && matches!(&p.action,Action::Agent(s,_) if s.thread == thread)
             {
+                p.revoked = true;
+            }
+            if let Some(p) = state.pending.as_mut()
+                && p.peer == peer
+                && let Action::Handoff(q) = &p.action
+                && q.thread == thread
+            {
+                q.cancel();
                 p.revoked = true;
             }
             if let Some(r) = &state.running
@@ -165,6 +177,7 @@ impl Workspace {
         let ticket = Uuid::new_v4();
         let when = Instant::now();
         state.workspaces.bound.remove(&peer);
+        state.previous.take_if(|p| p.session.peer == peer);
         state.workspaces.prompt = Some((ticket, peer, thread.clone()));
         let choice = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -204,6 +217,12 @@ impl Workspace {
                             }) =>
                     {
                         let path = paths.remove(0);
+                        let Some(identity) = crate::execution::patch::workspace_id(&path) else {
+                            reply["error"] =
+                                json!("请重新选择本机工作目录，不支持链接或网络路径。");
+                            s.host.send(peer, reply);
+                            return;
+                        };
                         let Some(mut receipt) =
                             s.local.as_ref().and_then(|db| db.host_row(row).ok())
                         else {
@@ -222,6 +241,7 @@ impl Workspace {
                                 row,
                                 revision,
                                 path,
+                                identity,
                             },
                         );
                     }

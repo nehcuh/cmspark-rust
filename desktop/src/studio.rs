@@ -84,6 +84,7 @@ impl Studio {
         {
             if let Some(review) = &mut self.mac.review {
                 review.cancel_knowledge_prompt();
+                review.cancel_playback();
             }
             self.mac.caption_prompt = None;
             self.mac.caption_languages = false;
@@ -594,7 +595,10 @@ impl Workspace {
                 match result {
                     Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
                         let file = paths.remove(0);
-                        if model {
+                        if s.host.meetings.busy() || s.studio.migration.busy() || s.studio.quitting
+                        {
+                            s.notice = "会议操作已变化，请在结束后重新选择文件。".into();
+                        } else if model {
                             s.studio.choose_speech_model(file);
                             s.studio.runtime.media_status.clear()
                         } else {

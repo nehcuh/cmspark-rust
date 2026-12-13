@@ -6,6 +6,7 @@ mod tests;
 use crate::execution::{unsafe_body, unsafe_text};
 
 const ENABLED: &str = "native-shared-mcp-enabled-v1";
+const ACP_ENABLED: &str = "native-shared-acp-enabled-v1";
 const BAD: &str = "不支持该连接设置，请在桌面的「程序与工具」中管理。";
 const SECRET: &str = "请在桌面管理带凭据的连接。扩展不能保存密钥或授予永久信任。";
 const CHANGED: &str = "工具连接已变化，请刷新后重新操作。";
@@ -17,6 +18,13 @@ pub(crate) fn enabled(db: &Store) -> Result<bool> {
         Some("0") => false,
         _ => return Err(INVALID.into()),
     })
+}
+pub(crate) fn acp_enabled(db: &Store) -> Result<bool> {
+    match db.get(ACP_ENABLED)?.as_deref() {
+        None | Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        _ => Err(INVALID.into()),
+    }
 }
 pub(crate) fn available(db: &Store, entry: &Profile) -> bool {
     !entry.disabled && (!entry.shared || !entry.mode().mcp() || enabled(db).unwrap_or(false))
@@ -44,6 +52,7 @@ pub(crate) enum Reply {
 pub(crate) struct Change {
     before: Vec<Profile>,
     global: bool,
+    acp: bool,
     op: Operation,
     pub summary: String,
 }
@@ -57,6 +66,7 @@ enum Operation {
     Toggle(usize, bool),
     Delete(usize),
     Global(bool),
+    Acp(bool),
     Share(Vec<usize>),
 }
 
@@ -151,6 +161,7 @@ pub(crate) fn prepare(db: &Store, m: &Value) -> Result<Reply> {
     let kind = m["type"].as_str().ok_or(BAD)?;
     let before = list(db)?;
     let global = enabled(db)?;
+    let acp = acp_enabled(db)?;
     let name = m["name"].as_str().filter(|s| valid_name(s));
     let server = |name: &str| {
         before
@@ -237,6 +248,17 @@ pub(crate) fn prepare(db: &Store, m: &Value) -> Result<Reply> {
                 ),
             )
         }
+        "acp.toggle_enabled" => {
+            only(m, &["type", "id", "enabled"])?;
+            let on = m["enabled"].as_bool().ok_or(BAD)?;
+            (
+                Operation::Acp(on),
+                format!(
+                    "{}扩展的编程接力请求\n只影响已分享的 ACP 连接。每次运行和应用改动仍需分别批准。",
+                    flag(on)
+                ),
+            )
+        }
         "acp.rediscover" => {
             only(m, &["type", "id"])?;
             // Only recheck explicitly shared profiles. Never expose shell
@@ -247,7 +269,7 @@ pub(crate) fn prepare(db: &Store, m: &Value) -> Result<Reply> {
                 let entry = before.iter().find(|p| p.name == agent["id"]).ok_or(BAD)?;
                 agent["enabled"] = json!(entry.prepare(Mode::Agent, "检查可用性", "").is_ok());
             }
-            reply["enabled"] = json!(agents.iter().any(|a| a["enabled"] == true));
+            reply["enabled"] = json!(acp && agents.iter().any(|a| a["enabled"] == true));
             reply["scope"] = json!("shared_profiles");
             return Ok(Reply::Ready(reply));
         }
@@ -282,6 +304,7 @@ pub(crate) fn prepare(db: &Store, m: &Value) -> Result<Reply> {
     Ok(Reply::Review(Box::new(Change {
         before,
         global,
+        acp,
         op,
         summary,
     })))
@@ -290,7 +313,7 @@ pub(crate) fn prepare(db: &Store, m: &Value) -> Result<Reply> {
 impl Change {
     pub(crate) fn approve(self, db: &Store) -> Result<Value> {
         let mut rows = list(db)?;
-        if rows != self.before || enabled(db)? != self.global {
+        if rows != self.before || enabled(db)? != self.global || acp_enabled(db)? != self.acp {
             return Err(CHANGED.into());
         }
         match self.op {
@@ -319,6 +342,10 @@ impl Change {
             Operation::Global(on) => {
                 db.set(ENABLED, if on { "1" } else { "0" })?;
                 return public_list(db, "mcp.list");
+            }
+            Operation::Acp(on) => {
+                db.set(ACP_ENABLED, if on { "1" } else { "0" })?;
+                return public_list(db, "acp.list");
             }
             Operation::Share(indices) => {
                 for &i in &indices {
@@ -357,10 +384,12 @@ pub(crate) fn agent(db: &Store, m: &Value) -> Result<(Profile, Prepared)> {
         ],
     )?;
     if m["type"] != "acp.ui_start"
+        || !acp_enabled(db)?
         || m["cloud_disclosure_accepted"] != true
-        || m.get("mode").is_some_and(|mode| mode != "review_readonly")
+        || m.get("mode")
+            .is_some_and(|mode| mode != "review_readonly" && mode != "propose_diff")
     {
-        return Err("仅支持明确同意云端披露的单次 ACP 审查。".into());
+        return Err("请确认披露范围并选择 ACP 审查或起草模式。".into());
     }
     let requested = input(&m["agent_id"])?;
     let profile = list(db)?
@@ -378,6 +407,81 @@ pub(crate) fn agent(db: &Store, m: &Value) -> Result<(Profile, Prepared)> {
         .filter(|s| !s.trim().is_empty())
         .ok_or(BAD)?;
     // No implicit page context is forwarded to the child.
-    let prepared = profile.prepare(Mode::Agent, goal, "").map_err(|_| BAD)?;
+    let prepared = agent_turn(&profile, goal, m["mode"] == "propose_diff").map_err(|_| BAD)?;
     Ok((profile, prepared))
+}
+
+pub(crate) fn agent_turn(entry: &Profile, goal: &str, draft: bool) -> Result<Prepared> {
+    if !draft {
+        return entry.prepare(Mode::Agent, goal, "");
+    }
+    let prompt = format!(
+        "仅起草改动，不要修改文件、执行命令或安装依赖。简要说明后，在唯一的 ```diff 代码块中返回统一差异。路径相对工作区，仅支持 UTF-8 普通文本新增和精确修改。不要删除、移动或改变权限。\n\n{goal}"
+    );
+    let mut action = entry.prepare(Mode::Agent, &prompt, "")?;
+    action
+        .preview
+        .push_str("\n本次只请求起草，应用差异会另行要求桌面确认。");
+    Ok(action)
+}
+
+/// A copyable launcher, never executed by the host. No task text, inherited
+/// arguments, secret, or user-controlled flags are included. Only known
+/// launchers with the original executable and workspace qualify.
+pub(crate) fn manual(entry: &Profile, binding: &str) -> Option<(&'static str, String)> {
+    let Target::Program {
+        agent: true,
+        program,
+        root,
+        args,
+    } = &entry.target
+    else {
+        return None;
+    };
+    let name = entry.name.as_str();
+    if !matches!(
+        name,
+        "claude" | "gemini" | "codex" | "pi" | "grok" | "kimi" | "opencode"
+    ) || !entry.shared
+        || entry.disabled
+    {
+        return None;
+    }
+    let executable = program.file_name()?.to_str()?.to_ascii_lowercase();
+    #[cfg(windows)]
+    let executable = executable.strip_suffix(".exe")?;
+    let args: Vec<String> = if args.trim().is_empty() {
+        vec![]
+    } else {
+        serde_json::from_str(args).ok()?
+    };
+    if executable != name
+        || !(args.is_empty() || (matches!(name, "kimi" | "opencode") && args == ["acp"]))
+    {
+        return None;
+    }
+    let check = entry.prepare(Mode::Agent, "核对交互启动路径", "").ok()?;
+    if identity(&check).ok()? != binding {
+        return None;
+    }
+    let (cwd, exe) = (root.to_str()?, program.to_str()?);
+    if [cwd, exe].iter().any(|path| {
+        unsafe_text(path) || path.contains('\'') || policy::sensitive(&path.to_lowercase())
+    }) {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        if [cwd, exe]
+            .iter()
+            .any(|s| s.contains(['"', '&', '|', '<', '>', '^', '%', '!', '(', ')']))
+        {
+            return None;
+        }
+        let cwd = cwd.strip_prefix(r"\\?\").unwrap_or(cwd);
+        let exe = exe.strip_prefix(r"\\?\").unwrap_or(exe);
+        Some(("cmd.exe", format!(r#"cd /d "{cwd}" && "{exe}""#)))
+    }
+    #[cfg(unix)]
+    Some(("POSIX sh", format!("cd '{cwd}' && '{exe}'")))
 }

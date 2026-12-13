@@ -21,6 +21,7 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) enum Action {
     Status,
     Show,
+    Settings,
     Stop,
 }
 impl Action {
@@ -28,24 +29,55 @@ impl Action {
         match self {
             Self::Status => "status",
             Self::Show => "show",
+            Self::Settings => "settings",
             Self::Stop => "stop",
         }
     }
 }
+/// The CLI never receives extension IDs, credentials, paths or user content.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Status {
+    extension_port: Option<u16>,
+    connected_extensions: usize,
+}
+
+impl Status {
+    fn transcript(&self) -> String {
+        format!(
+            "status:{}:{}",
+            self.extension_port.unwrap_or(0),
+            self.connected_extensions
+        )
+    }
+}
+
 pub(crate) struct Request {
     action: Action,
     deadline: std::time::Instant,
-    reply: std::sync::mpsc::SyncSender<bool>,
+    reply: std::sync::mpsc::SyncSender<Option<Status>>,
 }
 impl Request {
     pub(crate) fn action(&self) -> Option<Action> {
         (std::time::Instant::now() < self.deadline).then_some(self.action)
     }
     pub(crate) fn answer(self, ok: bool) {
-        let _ = self.reply.try_send(ok);
+        if ok {
+            let _ = self.reply.try_send(None);
+        }
+    }
+    pub(crate) fn report(self, host: &Host) {
+        let _ = self.reply.try_send(Some(Status {
+            extension_port: host.server.as_ref().map(wire::Server::port),
+            connected_extensions: host.peers.iter().filter(|p| host.active(**p)).count(),
+        }));
     }
 }
-fn dispatch(tx: &async_channel::Sender<Event>, action: Action, limit: Duration) -> Result<()> {
+fn dispatch(
+    tx: &async_channel::Sender<Event>,
+    action: Action,
+    limit: Duration,
+) -> Result<Option<Status>> {
     let (reply, rx) = std::sync::mpsc::sync_channel(1);
     let deadline = std::time::Instant::now() + limit;
     let mut frame = Event::Control(Request {
@@ -67,11 +99,7 @@ fn dispatch(tx: &async_channel::Sender<Event>, action: Action, limit: Duration) 
         }
     }
     let wait = deadline.saturating_duration_since(std::time::Instant::now());
-    if rx.recv_timeout(wait) == Ok(true) {
-        Ok(())
-    } else {
-        Err(FAILED.into())
-    }
+    rx.recv_timeout(wait).map_err(|_| FAILED.into())
 }
 pub(crate) struct Server {
     done: Arc<AtomicBool>,
@@ -148,15 +176,18 @@ fn serve(socket: TcpStream, secret: &hmac::Key, tx: &async_channel::Sender<Event
     let action = match m["method"].as_str() {
         Some("stop") => Action::Stop,
         Some("show") => Action::Show,
+        Some("settings") => Action::Settings,
         Some("status") => Action::Status,
         _ => return Err(FAILED.into()),
     };
     verify(&m["proof"], secret, action.method(), pid, &nonce)?;
-    dispatch(tx, action, Duration::from_millis(1500))?;
-    write(
-        &socket,
-        json!({"accepted":true,"proof":signed(secret,"accepted",pid,&nonce)}),
-    )
+    let status = dispatch(tx, action, Duration::from_millis(1500))?;
+    let mut ack = json!({"accepted":true,"proof":signed(secret,"accepted",pid,&nonce)});
+    if let Some(status) = status {
+        ack["status_proof"] = json!(signed(secret, &status.transcript(), pid, &nonce));
+        ack["status"] = json!(status);
+    }
+    write(&socket, ack)
 }
 impl Server {
     fn start(dir: &Path, tx: async_channel::Sender<Event>) -> Result<Self> {
@@ -214,7 +245,7 @@ impl Server {
     }
 }
 
-fn send(dir: &Path, action: Action) -> Result<u32> {
+fn send(dir: &Path, action: Action) -> Result<Value> {
     let record = key::read_named(dir, FILE)
         .map_err(|_| FAILED)?
         .ok_or(FAILED)?;
@@ -258,33 +289,99 @@ fn send(dir: &Path, action: Action) -> Result<u32> {
         return Err(FAILED.into());
     }
     verify(&ack["proof"], &secret, "accepted", pid, nonce)?;
-    Ok(pid)
+    let mut receipt = json!({"pid":pid,"accepted":true,"method":method});
+    if action == Action::Status
+        && let Some(status) = ack.get("status")
+    {
+        let status: Status = serde_json::from_value(status.clone()).map_err(|_| FAILED)?;
+        if status.extension_port.is_some_and(|p| p < 1024) {
+            return Err(FAILED.into());
+        }
+        verify(
+            &ack["status_proof"],
+            &secret,
+            &status.transcript(),
+            pid,
+            nonce,
+        )?;
+        receipt["status"] = json!(status);
+    }
+    Ok(receipt)
+}
+
+/// Support the former Companion's status/stop spellings without interpreting
+/// its process files or redirecting an explicitly selected legacy profile.
+fn command(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+    legacy_directory: bool,
+) -> Result<Option<Action>> {
+    let first = args.next();
+    let usage = "独立版支持 --status、--show、--settings、--stop。请直接打开应用启动后台。";
+    let action = match first.as_ref().and_then(|s| s.to_str()) {
+        Some("--status") => Action::Status,
+        Some("--show") => Action::Show,
+        Some("--settings") => Action::Settings,
+        Some("--stop") => Action::Stop,
+        Some(legacy @ ("status" | "stop" | "daemon" | "settings" | "settings-ui")) => {
+            if legacy_directory {
+                return Err("指定了旧版数据目录。独立版不会控制这个实例。".into());
+            }
+            let sub = if legacy == "daemon" {
+                Some(args.next().ok_or(usage)?)
+            } else {
+                None
+            };
+            match sub.as_ref().and_then(|s| s.to_str()).unwrap_or(legacy) {
+                "status" => Action::Status,
+                "stop" => Action::Stop,
+                "settings" | "settings-ui" if sub.is_none() => {
+                    if args.next().is_some() {
+                        return Err("独立版不通过命令行读写配置和配对码。请打开应用设置。".into());
+                    }
+                    Action::Settings
+                }
+                _ => return Err(usage.into()),
+            }
+        }
+        Some("settings-web" | "settings-cli") => {
+            return Err("请使用 --settings 打开本机设置。".into());
+        }
+        _ => return Ok(None),
+    };
+    if args.next().is_some() {
+        return Err(usage.into());
+    }
+    Ok(Some(action))
 }
 
 pub(crate) fn cli() {
     if cfg!(feature = "snapshot") {
         return;
     }
-    let mut args = std::env::args_os().skip(1);
-    let Some(action) = args.next().and_then(|s| match s.to_str() {
-        Some("--status") => Some(Action::Status),
-        Some("--show") => Some(Action::Show),
-        Some("--stop") => Some(Action::Stop),
-        _ => None,
-    }) else {
-        return;
+    let action = match command(
+        std::env::args_os().skip(1),
+        std::env::var_os("CMSPARK_DATA_DIR").is_some_and(|dir| !dir.is_empty()),
+    ) {
+        Ok(Some(action)) => action,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
     };
-    if args.next().is_some() {
-        std::process::exit(2);
+    let dir = data_path(|name| std::env::var_os(name).map(PathBuf::from));
+    // Cold settings opens the native window. An existing endpoint must prove
+    // itself first. A rejected request must never start a second UI.
+    if action == Action::Settings && dir.as_ref().is_some_and(|p| {
+        matches!(p.join(FILE).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    }) {
+        return;
     }
-    let result = data_path(|name| std::env::var_os(name).map(PathBuf::from))
+    let result = dir
         .ok_or_else(|| FAILED.to_owned())
         .and_then(|dir| send(&dir, action));
     match result {
-        Ok(pid) => println!(
-            "{}",
-            json!({"pid":pid,"accepted":true,"method":action.method()})
-        ),
+        Ok(receipt) => println!("{receipt}"),
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);
@@ -325,6 +422,81 @@ impl Workspace {
 mod tests {
     use super::{Action, Event, FILE, Ipv4Addr, Server, TcpStream, json, read, send, write};
     #[test]
+    fn aliases_are_exact_and_never_target_a_legacy_profile() {
+        let parse =
+            |s: &str, overridden| super::command(s.split_whitespace().map(Into::into), overridden);
+        for (name, action) in [("status", Action::Status), ("stop", Action::Stop)] {
+            for legacy in [name.to_owned(), format!("daemon {name}")] {
+                assert_eq!(parse(&legacy, false), Ok(Some(action)));
+                assert!(parse(&legacy, true).is_err());
+                assert!(parse(&format!("{legacy} --force"), false).is_err());
+            }
+            assert_eq!(parse(&format!("--{name}"), true), Ok(Some(action)));
+        }
+        assert_eq!(parse("--show", false), Ok(Some(Action::Show)));
+        for spelling in ["--settings", "settings", "settings-ui"] {
+            assert_eq!(parse(spelling, false), Ok(Some(Action::Settings)));
+        }
+        assert!(parse("settings", true).is_err());
+        for invalid in [
+            "daemon",
+            "daemon start",
+            "daemon --stop",
+            "daemon settings",
+            "settings-web",
+            "settings --ws-secret",
+            "--stop --force",
+        ] {
+            assert!(parse(invalid, false).is_err());
+        }
+        for unrelated in ["", "--jobs", "--meeting", "--companion"] {
+            assert_eq!(parse(unrelated, false), Ok(None));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn settings_control_reaches_the_existing_window_and_refuses_during_shutdown(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::AppContext;
+        let (window, app) = crate::tests::fixture(cx, false);
+        cx.update_window(window, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                let invoke =
+                    |s: &mut crate::Workspace,
+                     action,
+                     w: &mut gpui_kit::Window,
+                     cx: &mut gpui_kit::Context<crate::Workspace>| {
+                        let (reply, rx) = std::sync::mpsc::sync_channel(1);
+                        s.receive(
+                            Event::Control(super::Request {
+                                action,
+                                deadline: std::time::Instant::now() + super::TIMEOUT,
+                                reply,
+                            }),
+                            w,
+                            cx,
+                        );
+                        rx.try_recv()
+                    };
+                let status = invoke(s, Action::Status, w, cx).unwrap().unwrap();
+                assert_eq!(status.extension_port, None);
+                assert_eq!(status.connected_extensions, 0);
+                assert!(s.page == crate::Page::Chat);
+                assert!(invoke(s, Action::Settings, w, cx).is_ok());
+                assert!(s.page == crate::Page::Settings);
+                s.page(crate::Page::Chat, w, cx);
+                s.studio.quitting = true;
+                assert!(invoke(s, Action::Settings, w, cx).is_err());
+                assert!(invoke(s, Action::Status, w, cx).is_err());
+                assert!(s.page == crate::Page::Chat);
+                s.studio.quitting = false;
+            })
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn control_authentication_targets_the_live_instance_and_never_signals_pid() {
         let dir = crate::store::private_test_dir();
         let (tx, rx) = async_channel::bounded(1);
@@ -364,6 +536,7 @@ mod tests {
                 for (op, result) in [
                     (Action::Status, true),
                     (Action::Show, true),
+                    (Action::Settings, true),
                     (Action::Stop, false),
                     (Action::Stop, true),
                 ] {
@@ -371,14 +544,28 @@ mod tests {
                         panic!()
                     };
                     assert_eq!(req.action(), Some(op));
-                    req.answer(result);
+                    if op == Action::Status {
+                        req.reply
+                            .try_send(Some(super::Status {
+                                extension_port: Some(35864),
+                                connected_extensions: 1,
+                            }))
+                            .unwrap();
+                    } else {
+                        req.answer(result);
+                    }
                 }
             });
             assert_eq!(
                 send(dir.path(), Action::Status).unwrap(),
-                std::process::id()
+                json!({"pid":std::process::id(),"method":"status","accepted":true,
+                    "status":{"extension_port":35864,"connected_extensions":1}})
             );
             assert!(send(dir.path(), Action::Show).is_ok());
+            assert_eq!(
+                send(dir.path(), Action::Settings).unwrap()["method"],
+                "settings"
+            );
             assert!(send(dir.path(), Action::Stop).is_err());
             assert!(send(dir.path(), Action::Stop).is_ok());
             server_loop.join().unwrap();

@@ -17,13 +17,30 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperState};
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod macos;
-#[cfg(target_os = "macos")]
-pub(crate) use macos::decode;
 #[cfg(not(target_os = "macos"))]
 #[path = "wave.rs"]
 mod wave;
-#[cfg(not(target_os = "macos"))]
-pub(crate) use wave::decode;
+#[path = "webm/mod.rs"]
+mod webm;
+#[cfg(windows)]
+pub(crate) use webm::validate_pinned;
+
+pub(crate) fn decode(
+    media: &Path,
+    stop: &AtomicBool,
+    emit: impl FnMut(usize, &[f32]) -> Result<()>,
+) -> Result<()> {
+    if media
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("webm"))
+    {
+        return webm::decode(media, stop, emit);
+    }
+    #[cfg(target_os = "macos")]
+    return macos::decode(media, stop, emit);
+    #[cfg(not(target_os = "macos"))]
+    wave::decode(media, stop, emit)
+}
 
 const MANIFEST: &str = include_str!("../../../../companion/assets/whisper-models.manifest.json");
 const MODEL_IDS: [&str; 3] = ["medium", "small", "large-v3-turbo"];

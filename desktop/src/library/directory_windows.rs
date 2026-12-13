@@ -196,15 +196,24 @@ impl Root {
     pub fn contains(&self, id: Id) -> bool {
         self.id() == id || self.parents.iter().any(|(_, parent)| *parent == id)
     }
+    fn same_chain(&self, other: &Self) -> bool {
+        self.id() == other.id()
+            && self
+                .parents
+                .iter()
+                .map(|(_, id)| id)
+                .eq(other.parents.iter().map(|(_, id)| id))
+    }
+
+    /// Output writers add sibling files, so only compare the pinned chain.
+    /// Read-only previews still require the entire stamp to remain unchanged.
+    pub(crate) fn same_directory(&self, path: &Path) -> bool {
+        Self::open(path).is_ok_and(|other| self.same_chain(&other))
+    }
+
     pub fn unchanged(&self, path: &Path) -> bool {
-        Self::open(path).is_ok_and(|new| {
-            new.selected == self.selected
-                && new
-                    .parents
-                    .iter()
-                    .map(|(_, id)| id)
-                    .eq(self.parents.iter().map(|(_, id)| id))
-        })
+        Self::open(path)
+            .is_ok_and(|other| self.same_chain(&other) && self.selected == other.selected)
     }
 }
 
@@ -269,16 +278,28 @@ impl Child {
 }
 
 pub(crate) fn selected(input: &Path, private: bool) -> io::Result<File> {
-    select_file(input, private, false)
+    select_file(input, private, Access::Read)
 }
 
 /// An active, private extension recording can still be pinned for append.
 /// Query identity and ACLs without acquiring a read or write data handle.
 pub(crate) fn inspect_private(input: &Path) -> io::Result<File> {
-    select_file(input, true, true)
+    select_file(input, true, Access::Metadata)
 }
 
-fn select_file(input: &Path, private: bool, metadata: bool) -> io::Result<File> {
+/// Read a recording whose writer still denies all concurrent changes.
+/// The caller must validate ACL, identity and bytes against the held writer.
+pub(crate) fn read_own_archive(input: &Path) -> io::Result<File> {
+    select_file(input, true, Access::Archive)
+}
+
+enum Access {
+    Metadata,
+    Archive,
+    Read,
+}
+
+fn select_file(input: &Path, private: bool, access: Access) -> io::Result<File> {
     let invalid = io::ErrorKind::InvalidInput;
     let root = Root::open(input.parent().ok_or(invalid)?)?;
     let name = input
@@ -289,13 +310,15 @@ fn select_file(input: &Path, private: bool, metadata: bool) -> io::Result<File> 
     let resolved = path(&root.directory)?.join(name);
     // A private validation read can coincide with the original exclusive
     // staging handle. It still cannot write or replace that pinned file.
-    let share = if metadata || (private && name.ends_with(".part.wav")) {
+    let share = if !matches!(access, Access::Read)
+        || (private && (name.ends_with(".part.wav") || name.ends_with(".part.webm")))
+    {
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
     } else {
         FILE_SHARE_READ
     };
     let mut options = File::options();
-    if metadata {
+    if matches!(access, Access::Metadata) {
         options.access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL);
     } else {
         options.read(true);

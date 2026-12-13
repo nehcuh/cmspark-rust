@@ -1,6 +1,5 @@
 //! A single private recording backs the archived job and the range reader.
 //! A caller never supplies a filesystem path or a file name.
-#[cfg(target_os = "macos")]
 pub(crate) mod seal;
 use super::*;
 #[cfg(unix)]
@@ -12,9 +11,7 @@ use crate::library::directory::Stamp;
 #[cfg(windows)]
 use windows::Positional;
 
-#[cfg(target_os = "macos")]
 const MAX_BYTES: u64 = 1024 * 1024 * 1024;
-#[cfg(target_os = "macos")]
 pub(crate) const CHUNK: usize = 2 * 1024 * 1024;
 pub(crate) const RANGE: usize = 256 * 1024;
 const INVALID: &str = "录制归档无效或已更改";
@@ -25,7 +22,6 @@ struct Stamp(i64, i64, i64, i64);
 
 pub(crate) struct Recording {
     writer: Writer,
-    #[cfg(target_os = "macos")]
     hash: ring::digest::Context,
     stamp: Stamp,
     pub(crate) started: i64,
@@ -54,11 +50,9 @@ fn stamp(writer: &Writer) -> Result<Stamp> {
 }
 
 impl Recording {
-    #[cfg(target_os = "macos")]
     pub(crate) fn new(dir: &Path) -> Result<Self> {
         let writer = Writer::open(dir, "webm")?;
         Ok(Self {
-            #[cfg(target_os = "macos")]
             hash: ring::digest::Context::new(&ring::digest::SHA256),
             stamp: stamp(&writer)?,
             writer,
@@ -114,7 +108,6 @@ impl Recording {
             .map_err(|_| INVALID)?;
         writer.size = 44 + size as u64;
         Ok(Self {
-            #[cfg(target_os = "macos")]
             hash: ring::digest::Context::new(&ring::digest::SHA256),
             stamp: stamp(&writer)?,
             writer,
@@ -141,7 +134,6 @@ impl Recording {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn append(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
         if self.is_wave()
             || bytes.is_empty()
@@ -154,8 +146,11 @@ impl Recording {
         }
         self.check()?;
         let w = &mut self.writer;
-        w.file
-            .write_all(bytes)
+        #[cfg(unix)]
+        let written = w.file.write_all(bytes);
+        #[cfg(windows)]
+        let written = w.file.write_all_at(bytes, offset);
+        written
             .and_then(|_| w.file.sync_all())
             .map_err(|_| INVALID)?;
         w.size += bytes.len() as u64;
@@ -254,7 +249,6 @@ impl Recording {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_os = "macos")]
     #[test]
     fn invalid_webm_never_seals_and_a_saved_prefix_survives_reopening() {
         let tmp = crate::store::private_test_dir();

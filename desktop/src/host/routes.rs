@@ -84,6 +84,19 @@ impl Workspace {
                     &reason
                 };
                 let mut error = json!({"type":if kind.starts_with("chat."){"chat.error"}else{"error"},"request_type":kind,"error":safe,"data":{"error_code":safe}});
+                if kind.starts_with("acp.") {
+                    error["family"] = json!("acp");
+                    if kind == "acp.ui_start" {
+                        error["session_id"] = json!("");
+                    }
+                    for field in ["session_id", "request_id"] {
+                        if let Some(v) = m[field].as_str().filter(|s| {
+                            !s.is_empty() && s.len() <= 128 && !s.contains(char::is_control)
+                        }) {
+                            error[field] = json!(v);
+                        }
+                    }
+                }
                 for field in ["thread_id", "operation_id"] {
                     if let Some(value) = m[field].as_str().filter(|s| s.len() <= 256) {
                         error[field] = json!(value);
@@ -122,6 +135,21 @@ impl Workspace {
         ) && let Err(denied) = self.host.browser.gate(peer, public)
         {
             return Ok(Some(denied));
+        }
+        if !public.is_empty()
+            && !matches!(
+                kind,
+                "chat.abort"
+                    | "thread.select"
+                    | "thread.peek"
+                    | "board.get"
+                    | "log.event"
+                    | "composer.lease.get"
+            )
+            && let Ok(id) = db.host_id(public, true)
+            && db.worker_parent(id)?.is_some()
+        {
+            return Err("WORKER_READ_ONLY".into());
         }
         let result = match kind {
             "thread.execution_policy.set"
@@ -236,6 +264,8 @@ impl Workspace {
             {
                 return self.handle_plugin(peer, m, w, cx);
             }
+            "board.get" | "board.add_hint" | "fleet.stop_all" | "worker.pause"
+            | "worker.resume" => return self.fleet_request(peer, m, cx).map(Some),
             "overlay.shell.open" => {
                 let row = db.host_id(public, false)?;
                 if db.ticket_for(row).is_some() {
@@ -332,10 +362,25 @@ impl Workspace {
                 {
                     return Err("invalid_only_empty".into());
                 }
+                // A child can only be removed by its parent. Resolve the
+                // relation before mutating either id, independent of wire order.
+                let mut pending = Vec::new();
+                let mut cascaded = Vec::new();
+                for key in &ids {
+                    if pending.contains(key) || cascaded.iter().any(|(_, child)| child == key) {
+                        continue;
+                    }
+                    let owner = db.batch_owner(key)?;
+                    if let Some(owner) = owner.filter(|id| ids.contains(id)) {
+                        cascaded.push((owner, key.clone()));
+                    } else {
+                        pending.push(key.clone());
+                    }
+                }
                 let mut deselect = false;
                 let mut ok = vec![];
                 let mut failed = vec![];
-                for id in ids {
+                for id in pending {
                     // Don't discard a draft that has not yet reached SQLite.
                     let selected =
                         mode != "restore" && db.host_id(&id, true).ok() == Some(db.selected);
@@ -352,10 +397,17 @@ impl Workspace {
                         failed.push(json!({"id":id,"reason":"thread_busy"}));
                         continue;
                     }
+                    let children = db
+                        .host_id(&id, true)
+                        .ok()
+                        .map(|row| db.child_ids(row))
+                        .transpose()?
+                        .unwrap_or_default();
                     match db.host_remove(&id,mode,m["only_empty"]==true){
                         Ok(frame)=>{
                             deselect|=selected;
                             self.host.forget_thread(&id);
+                            self.host.workers_changed(db, children,mode);
                             if single{
                                 for &p in &self.host.peers{if p!=peer{self.host.send(p,frame.clone());}}
                                 if deselect {self.clear_removed_thread(w,cx)?;}
@@ -366,6 +418,13 @@ impl Workspace {
                         }
                         Err(e) if single=>return Err(e),
                         Err(e)=>failed.push(json!({"id":id,"reason":if e.starts_with("无法读写"){"storage_error"}else{&e}})),
+                    }
+                }
+                for (parent, child) in cascaded {
+                    if ok.contains(&parent) {
+                        ok.push(child);
+                    } else {
+                        failed.push(json!({"id":child,"reason":"parent_unchanged"}));
                     }
                 }
                 if deselect {
@@ -383,8 +442,22 @@ impl Workspace {
             }
             "chat.abort" => {
                 let id = db.host_id(public, false)?;
+                if db.worker_parent(id)?.is_some() && db.ticket_for(id).is_none() {
+                    return Err("WORKER_READ_ONLY".into());
+                }
                 self.host.digests.stop_thread(public);
                 if let Some(ticket) = db.ticket_for(id) {
+                    if db.worker_parent(id)?.is_some()
+                        && self.host.live.get(&ticket).is_none_or(|run| {
+                            run.peer != Some(peer)
+                                || run
+                                    .worker
+                                    .as_ref()
+                                    .is_none_or(|owner| !owner.authorized(&self.host, peer))
+                        })
+                    {
+                        return Err("WORKER_NOT_OWNED".into());
+                    }
                     if self
                         .host
                         .live
@@ -406,8 +479,12 @@ impl Workspace {
                     self.host.cancel_upload();
                 }
                 let stop = self.host.stop_progress(db, public)?;
-                let cancelled =
-                    self.host.queued.remove(public).is_some() || parsing || stage || stop;
+                let children = self.reap_workers(Some(public));
+                let cancelled = self.host.queued.remove(public).is_some()
+                    || parsing
+                    || stage
+                    || stop
+                    || children > 0;
                 json!({"type":"chat.aborted","thread_id":public,"stopped":false,"cancelled":cancelled})
             }
             "tool.result"
@@ -434,7 +511,15 @@ impl Workspace {
                     self.refresh(cx);
                     return Ok(None);
                 }
-                let events = self.host.browser.handle_with_store(peer, m, Some(db));
+                let mut events = self.host.browser.handle_with_store(peer, m, Some(db));
+                for (_, v) in &mut events {
+                    if v["type"] == "fleet.status" {
+                        fleet::enrich(db, v)?;
+                    }
+                    if v["type"] == "tab.force_release_result" {
+                        fleet::enrich(db, &mut v["fleet"])?;
+                    }
+                }
                 if let Some((_, thread)) = &self.host.overlay
                     && !self.host.browser.in_overlay(thread)
                 {
@@ -442,9 +527,13 @@ impl Workspace {
                     cx.notify();
                 }
                 self.host.send_all(events);
+                if let Some(command) = self.host.browser.take_approved() {
+                    self.run_fleet_command(command, cx);
+                }
                 if kind.starts_with("composer.lease.") {
                     self.reap_loops();
                 }
+                self.reap_workers(None);
                 return Ok(None);
             }
             _ => return Err("unsupported_request".into()),
@@ -478,6 +567,16 @@ impl Workspace {
         self.host
             .retire_request(ticket, request.filter(|_| matches!(stopped, Ok(true))));
         self.host.updated(db, id);
+        if let Ok(public) = db.public_id(id)
+            && self
+                .host
+                .live
+                .values()
+                .any(|r| r.worker.is_some() && r.turn.row != id)
+            && db.worker_parent(id)?.is_none()
+        {
+            self.reap_workers(Some(&public));
+        }
         stopped.map(|_| ())
     }
     pub(super) fn host_scope(&self, id: i64, m: &Value) -> Result<Scope> {
@@ -557,6 +656,9 @@ impl Workspace {
         let public = required(m, "thread_id")?;
         let db = self.local.as_ref().ok_or("offline")?;
         let id = db.host_id(&public, false)?;
+        if db.worker_parent(id)?.is_some() {
+            return Err("WORKER_READ_ONLY".into());
+        }
         if let Err(denied) = self.host.browser.gate(peer, &public) {
             return Ok(Some(denied));
         }
@@ -706,6 +808,20 @@ impl Workspace {
         } else {
             None
         };
+        let fleet_revision = if !tools.is_empty()
+            && local
+            && model == self.chosen
+            && endpoint.base() == self.endpoint
+            && !regen
+            && !self.host.loops.contains_key(&public)
+            && m.get("native_expected_context").is_none()
+            && db.worker_parent(id)?.is_none()
+        {
+            tools.extend(fleet::definitions());
+            self.host.browser.revision(&public)
+        } else {
+            None
+        };
         let mcp = if !tools.is_empty()
             && local
             && model == self.chosen
@@ -775,6 +891,7 @@ impl Workspace {
         if let Some(run) = self.host.live.get_mut(&request.ticket) {
             run.files = names;
             run.mcp = mcp;
+            run.fleet_revision = fleet_revision;
             run.feedback.next = next;
             #[cfg(target_os = "macos")]
             {

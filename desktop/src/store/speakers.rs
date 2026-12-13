@@ -18,8 +18,10 @@ use uuid::Uuid;
 
 mod acoustic;
 mod knowledge;
+mod replay;
 mod response;
 pub(crate) use knowledge::KnowledgePreview;
+pub(crate) use replay::Track;
 pub use response::PendingResponse;
 #[cfg(test)]
 mod tests;
@@ -54,6 +56,7 @@ pub struct Document {
     pub related: Vec<Job>,
     pub rows: Vec<Row>,
     pub notes: String,
+    note_offsets: Vec<usize>,
     pub audio: Option<u64>,
     pub previous: Option<u64>,
     pub extension: String,
@@ -63,6 +66,16 @@ pub struct Document {
 }
 
 impl Document {
+    pub(crate) fn page_count(&self) -> usize {
+        self.note_offsets.len().saturating_sub(1)
+    }
+
+    pub(crate) fn page(&self, index: usize) -> Option<&str> {
+        let first = *self.note_offsets.get(index)?;
+        let last = *self.note_offsets.get(index.checked_add(1)?)?;
+        self.notes.get(first..last)
+    }
+
     pub fn edit(
         &mut self,
         index: usize,
@@ -122,6 +135,25 @@ impl Document {
         }
         Ok(body)
     }
+}
+
+// Compute offsets once on the archive worker. Prefer line breaks and never
+// split a grapheme, a multibyte character or a CRLF sequence between pages.
+fn paginate(text: &str) -> Vec<usize> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut offsets = vec![0];
+    let mut count = 0;
+    for (at, symbol) in text.grapheme_indices(true) {
+        count += 1;
+        if count == 1600 || (count >= 1000 && symbol.ends_with('\n')) {
+            offsets.push(at + symbol.len());
+            count = 0;
+        }
+    }
+    if count > 0 {
+        offsets.push(text.len());
+    }
+    offsets
 }
 
 fn exists(db: &Connection, name: &str) -> Result<bool> {
@@ -201,7 +233,7 @@ struct Source {
 
 impl Source {
     fn open(db: &Store, job: &Job) -> Result<Self> {
-        if !job.kind.meeting() || !job.saved() {
+        if !job.kind.meeting() || !job.saved() || job.archive_only() {
             return Err(MISSING.into());
         }
         let path = job.existing(&db.meeting_dir()?)?;
@@ -268,7 +300,8 @@ impl Archive {
             "WITH RECURSIVE edges AS ({edges}), family(id) AS (
             SELECT ?1 UNION SELECT b FROM edges JOIN family ON family.id=a
             UNION SELECT a FROM edges JOIN family ON family.id=b)
-            SELECT id FROM family WHERE id<>?1 ORDER BY id DESC LIMIT 201"
+            SELECT j.id FROM family f JOIN native_jobs j ON j.id=f.id
+            WHERE j.id<>?1 AND j.state='done' AND j.archive_only=0 ORDER BY j.id DESC LIMIT 201"
         );
         let mut stmt = db.prepare(&query).map_err(|_| MISSING)?;
         let ids = stmt
@@ -293,6 +326,7 @@ impl Archive {
             related,
             rows: vec![],
             notes: String::new(),
+            note_offsets: Vec::new(),
             audio: None,
             previous: None,
             extension,
@@ -345,6 +379,7 @@ impl Archive {
                     doc.audio_version = Some(version);
                 }
             } else {
+                doc.note_offsets = paginate(&text);
                 doc.notes = text;
             }
         }
@@ -356,7 +391,8 @@ impl Archive {
     fn check_revision(&self, doc: &Document) -> Result<Source> {
         let job = self.0.job(doc.job.id)?;
         let mut source = Source::open(&self.0, &job)?;
-        if job.kind != doc.job.kind
+        if doc.job.archive_only()
+            || job.kind != doc.job.kind
             || job.parent != doc.job.parent
             || source.before != doc.version
             || (!job.kind.media() && signature(&source.read_text()?) != doc.hash)
@@ -425,6 +461,17 @@ impl Archive {
             |tx| {
                 output.check()?;
                 source.check()?;
+                // The row can change while waiting for the SQLite write lock,
+                // even when the original file has not changed at all.
+                let current = self.0.job(doc.job.id)?;
+                if !current.saved()
+                    || current.archive_only()
+                    || current.kind != Kind::Transcribe
+                    || current.parent != doc.job.parent
+                    || current.path(source.path.parent().ok_or(MISSING)?)? != source.path
+                {
+                    return Err(CHANGED.into());
+                }
                 tx.execute(
                     "INSERT INTO native_jobs(kind,parent,started,state,file,detail)
             VALUES ('Transcribe',?,?,'done',?,?)",

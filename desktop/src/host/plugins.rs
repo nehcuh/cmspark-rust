@@ -15,6 +15,7 @@ use std::{
     time::Instant,
 };
 use uuid::Uuid;
+mod handoff;
 mod mcp;
 #[cfg(test)]
 mod tests;
@@ -47,6 +48,7 @@ enum Action {
     Manage(Box<panel::Change>),
     Agent(Session, Box<Prepared>),
     Mcp(Box<mcp::Prompt>),
+    Handoff(Box<handoff::Handoff>),
 }
 struct Session {
     id: Uuid,
@@ -55,6 +57,8 @@ struct Session {
     thread: String,
     revision: u64,
     row: i64,
+    binding: String,
+    propose: bool,
     entry: Box<Profile>,
     link: Option<crate::execution::Conversation>,
     parent: Option<Uuid>,
@@ -77,6 +81,7 @@ impl State {
             || self.pending.as_ref().is_some_and(|p| {
                 matches!(&p.action,Action::Agent(session,_) if session.thread==thread)
                     || matches!(&p.action,Action::Mcp(q) if q.thread==thread)
+                    || matches!(&p.action,Action::Handoff(q) if q.thread==thread)
             })
             || self
                 .running
@@ -92,6 +97,13 @@ impl State {
     pub(super) fn stop_thread(&mut self, thread: &str) {
         self.workspaces.revoke(thread);
         self.revoke_previous(None, thread);
+        if let Some(p) = self.pending.as_mut()
+            && let Action::Handoff(q) = &p.action
+            && q.thread == thread
+        {
+            p.revoked = true;
+            q.cancel();
+        }
         if let Some(p) = self.pending.as_mut()
             && let Action::Mcp(q) = &p.action
             && q.thread == thread
@@ -141,7 +153,13 @@ impl Session {
     }
     fn frame(&self, kind: &str, state: &str) -> Value {
         let mut frame = json!({"type":kind,"session_id":self.id.to_string(),"thread_id":self.thread,
-               "agent_id":self.entry.name,"mode":"review_readonly","state":state,"transport":"acp"});
+               "agent_id":self.entry.name,"mode":self.mode(),"state":state,"transport":"acp"});
+        if state == "running" {
+            frame["progress_tail"] = json!("本轮已批准，等待本机程序返回。");
+        }
+        if state == "closed" {
+            frame["progress_tail"] = json!("");
+        }
         if let Some(parent) = self.parent {
             frame["parent_session_id"] = json!(parent.to_string());
         }
@@ -172,6 +190,7 @@ impl Pending {
     fn allow(&self, ticket: Uuid, clicks: usize) -> bool {
         self.ticket == ticket
             && !matches!(&self.action,Action::Mcp(q) if q.working())
+            && !matches!(&self.action,Action::Handoff(q) if q.working())
             && self.ready
             && !self.revoked
             && clicks <= 1
@@ -179,10 +198,11 @@ impl Pending {
     }
     fn reject(&self, host: &Host, reason: &str) {
         match &self.action {
+            Action::Handoff(q)=>q.deny(host,reason),
             Action::Mcp(q)=>q.deny(),
             Action::Agent(session,_)=>session.deny(host,&self.request,reason),
             Action::Manage(_)=>host.response(self.peer,&self.request,json!({
-                "type":"error","family":if self.request["type"]=="acp.adopt_discovered"{"acp"}else{"mcp"},
+                "type":"error","family":if self.request["type"].as_str().is_some_and(|k|k.starts_with("acp.")){"acp"}else{"mcp"},
                 "request_type":self.request["type"],"error":reason
             })),
         }
@@ -238,10 +258,10 @@ impl Workspace {
             }
             "acp.session.cancel" => {
                 let state = &mut self.host.plugins;
-                if let Some(p) = state
-                    .pending
-                    .take_if(|p| matches!(&p.action,Action::Agent(s,_) if s.owned(peer,m)))
-                {
+                if let Some(p) = state.pending.take_if(|p| {
+                    matches!(&p.action,Action::Agent(s,_) if s.owned(peer,m))
+                        || matches!(&p.action,Action::Handoff(q) if q.owned(peer,m))
+                }) {
                     p.reject(&self.host, "user_denied");
                     cx.notify();
                 } else if let Some(run) = &state.running
@@ -259,6 +279,9 @@ impl Workspace {
                 ));
             }
             "acp.session.prompt" | "acp.session.followup" => self.next_agent_turn(peer, m)?,
+            "acp.apply_diff" | "acp.session.prepare_manual_entry" => {
+                self.prepare_handoff(peer, m)?
+            }
             "acp.ui_start" => {
                 let row = db.host_id(thread, false)?;
                 if !workspace::allowed(db, row) {
@@ -287,6 +310,8 @@ impl Workspace {
                         thread: thread.into(),
                         row,
                         revision,
+                        propose: m["mode"] == "propose_diff",
+                        binding: profile::identity(&prepared)?,
                         entry: Box::new(entry),
                         link: None,
                         parent: None,
@@ -333,6 +358,7 @@ impl Workspace {
     pub(super) fn plugin_tick(&mut self, cx: &mut Context<Self>) {
         self.expire_agent(cx);
         self.poll_mcp(cx);
+        self.poll_handoff(cx);
         let state = &mut self.host.plugins;
         if let Some(p) = state
             .pending
@@ -371,7 +397,7 @@ impl Workspace {
             .and_then(|db| db.job(run.job).ok())
             .is_some_and(|j| j.saved());
         if done && !busy && !run.cancel.0.load(Ordering::Acquire) && run.session.valid(self) {
-            self.completed_agent(run.session, cx);
+            self.completed_agent(run.session, run.job, cx);
         } else {
             let mut event = run.session.frame("acp.session.event", "closed");
             event["error"] = json!("已停止或执行失败，请在桌面核对。");
@@ -386,6 +412,7 @@ impl Workspace {
             Action::Manage(change) => (change.summary.as_str(), false),
             Action::Agent(_, prep) => (prep.preview.as_str(), true),
             Action::Mcp(q) => (q.preview.as_str(), true),
+            Action::Handoff(q) => (q.preview.as_str(), false),
         };
         Some((p.ticket, summary, p.allow(p.ticket, 1), run))
     }
@@ -435,6 +462,11 @@ impl Workspace {
             return;
         };
         match p.action {
+            Action::Handoff(q) => {
+                if let Err(e) = q.confirm(self) {
+                    self.notice = e;
+                }
+            }
             Action::Mcp(q) => {
                 if let Err(e) = q.approve(p.peer, self) {
                     self.notice = e;
@@ -442,6 +474,15 @@ impl Workspace {
             }
             Action::Manage(change) => match change.approve(db) {
                 Ok(reply) => {
+                    if p.request["type"] == "acp.toggle_enabled" && reply["enabled"] == false {
+                        self.host.plugins.workspaces = Default::default();
+                        if let Some(last) = self.host.plugins.previous.take() {
+                            let mut event = last.session.frame("acp.session.event", "closed");
+                            event["manual_entry_supported"] = json!(false);
+                            event["pending_diffs"] = json!([]);
+                            self.host.send(last.session.peer, event);
+                        }
+                    }
                     self.host.response(p.peer, &p.request, reply.clone());
                     for &other in &self.host.peers {
                         if other != p.peer {

@@ -1,0 +1,440 @@
+//! Explicit per-user replacement of the independent desktop. No elevation,
+//! services, network requests or writes to the workspace database.
+use crate::{
+    Result,
+    library::directory::{self, Root},
+    updates::Version,
+};
+use ring::digest::{SHA256, digest};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{ErrorKind, Read, Write},
+    path::{Path, PathBuf},
+};
+use tempfile::NamedTempFile;
+
+mod platform;
+use platform::{EXE, ICON, IMAGE};
+
+const INVALID: &str = "安装路径或文件已变化，请核对本机目录。未识别的文件不会被替换。";
+const LOCKED: &str = "请先完全退出 CMspark Native，确认没有其他安装或升级正在执行。";
+const FAILED: &str = "无法保存原生应用，请检查可用空间和当前用户目录权限。";
+const FORMAT: &str = "io.cmspark.Native/user/1";
+const LIMIT: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    Install,
+    Rollback,
+    Uninstall,
+}
+
+// Keep the release label contiguous so the cross-platform packager can
+// reject a different or unstamped binary without executing foreign code.
+fn version() {
+    const LABEL: [u8; 64] = {
+        let mut buf = [0; 64];
+        let prefix = b"CMspark Native ";
+        if !cfg!(any(debug_assertions, feature = "snapshot"))
+            && let Some(v) = option_env!("CMSPARK_NATIVE_VERSION")
+        {
+            let mut i = 0;
+            while i < prefix.len() {
+                buf[i] = prefix[i];
+                i += 1;
+            }
+            let mut j = 0;
+            while j < v.len() && i < buf.len() - 1 {
+                buf[i] = v.as_bytes()[j];
+                j += 1;
+                i += 1;
+            }
+            buf[i] = b'\n';
+        }
+        buf
+    };
+    if let Some(n) = LABEL.iter().position(|&n| n == b'\n') {
+        let _ = std::io::stdout().write_all(&LABEL[..=n]);
+    } else {
+        println!("{}", crate::updates::build_label());
+    }
+}
+
+pub(crate) fn command() {
+    let mut args = std::env::args_os().skip(1);
+    let action = match args.next().and_then(|s| s.into_string().ok()).as_deref() {
+        Some("--version") => {
+            if args.next().is_some() {
+                std::process::exit(2);
+            }
+            version();
+            std::process::exit(0);
+        }
+        Some("--install-user") => Action::Install,
+        Some("--rollback-user") => Action::Rollback,
+        Some("--uninstall-user") => Action::Uninstall,
+        _ => return,
+    };
+    if args.next().is_some() || cfg!(feature = "snapshot") {
+        std::process::exit(2);
+    }
+    let result = Paths::new(|k| std::env::var_os(k).map(PathBuf::from)).and_then(|p| {
+        if action != Action::Install
+            && let Ok(target) = p.program().canonicalize()
+            && std::env::current_exe()
+                .and_then(|file| file.canonicalize())
+                .ok()
+                .as_ref()
+                == Some(&target)
+        {
+            return Err("请从解压后的安装包中执行回退或卸载。".into());
+        }
+        let source = if action == Action::Install {
+            let version = crate::updates::installed().ok_or(INVALID)?;
+            Some((version, platform::image()?))
+        } else {
+            None
+        };
+        apply(action, &p, source)?;
+        println!(
+            "{}",
+            serde_json::json!({"ok":true,"program":p.program(),"menu":p.link,"data":p.data})
+        );
+        Ok(())
+    });
+    match result {
+        Ok(()) => std::process::exit(0),
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(1)
+        }
+    }
+}
+
+struct Paths {
+    root: PathBuf,
+    link: PathBuf,
+    data: PathBuf,
+}
+
+impl Paths {
+    fn new(get: impl Fn(&str) -> Option<PathBuf>) -> Result<Self> {
+        let data = crate::data_path(&get).ok_or(INVALID)?;
+        let base = data.parent().ok_or(INVALID)?;
+        #[cfg(target_os = "linux")]
+        let (root, link) = (
+            base.join("cmspark-native-app"),
+            base.join("applications/io.cmspark.Native.desktop"),
+        );
+        #[cfg(windows)]
+        let (root, link) = (
+            base.join("Programs").join("CMspark Native"),
+            get("APPDATA")
+                .ok_or(INVALID)?
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("CMspark Native.lnk"),
+        );
+        for path in [&data, &root, &link] {
+            if !path.is_absolute()
+                || path
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::ParentDir))
+            {
+                return Err(INVALID.into());
+            }
+        }
+        Ok(Self { root, link, data })
+    }
+    fn program(&self) -> PathBuf {
+        self.root.join(EXE)
+    }
+    fn icon(&self) -> PathBuf {
+        self.root.join(ICON)
+    }
+    fn receipt(&self) -> PathBuf {
+        self.root.join("installed.json")
+    }
+    fn backup(&self, revision: &Revision) -> PathBuf {
+        self.root.join(format!("previous-{}.bin", revision.sha))
+    }
+}
+
+fn sha(bytes: &[u8]) -> String {
+    hex::encode(digest(&SHA256, bytes).as_ref())
+}
+
+fn exists(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(INVALID.into()),
+    }
+}
+
+fn read(mut file: File, limit: u64) -> Result<Vec<u8>> {
+    let size = file.metadata().map_err(|_| INVALID)?.len();
+    if !(1..=limit).contains(&size) {
+        return Err(INVALID.into());
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    (&mut file)
+        .take(size + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| INVALID)?;
+    if bytes.len() as u64 != size {
+        return Err(INVALID.into());
+    }
+    Ok(bytes)
+}
+
+fn bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    read(
+        directory::selected(path, false).map_err(|_| INVALID)?,
+        limit,
+    )
+}
+
+fn verified(path: &Path, expected: &str) -> Result<Vec<u8>> {
+    let value = bytes(path, LIMIT)?;
+    if sha(&value) != expected {
+        return Err(INVALID.into());
+    }
+    Ok(value)
+}
+
+fn remove(path: &Path, expected: &str) -> Result<()> {
+    verified(path, expected)?;
+    fs::remove_file(path).map_err(|_| FAILED.into())
+}
+
+/// All writes use same-directory atomic publication. Never overwrite an
+/// unexpected menu entry, a user file, a symlink or another application.
+fn publish(path: &Path, body: &[u8], expected: Option<&str>, executable: bool) -> Result<()> {
+    let parent = path.parent().ok_or(INVALID)?;
+    let root = Root::open(parent).map_err(|_| INVALID)?;
+    let mut file = NamedTempFile::new_in(parent).map_err(|_| FAILED)?;
+    file.write_all(body).map_err(|_| FAILED)?;
+    platform::permissions(file.as_file(), executable)?;
+    file.as_file().sync_all().map_err(|_| FAILED)?;
+    if !root.same_directory(parent) {
+        return Err(INVALID.into());
+    }
+    if let Some(old) = expected {
+        verified(path, old)?;
+        file.persist(path).map_err(|_| FAILED)?;
+    } else {
+        file.persist_noclobber(path).map_err(|_| INVALID)?;
+    }
+    #[cfg(target_os = "linux")]
+    root.directory.sync_all().map_err(|_| FAILED)?;
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Revision {
+    version: String,
+    sha: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    format: String,
+    current: Revision,
+    prior: Option<Revision>,
+    next: Option<Revision>,
+    icon: String,
+    link: String,
+}
+
+impl Receipt {
+    fn load(p: &Paths) -> Result<(Self, String)> {
+        let data = bytes(&p.receipt(), 8192)?;
+        let item: Self = serde_json::from_slice(&data).map_err(|_| INVALID)?;
+        if item.format != FORMAT
+            || [&item.prior, &item.next]
+                .into_iter()
+                .flatten()
+                .any(|r| r.sha == item.current.sha)
+        {
+            return Err(INVALID.into());
+        }
+        for revision in [Some(&item.current), item.prior.as_ref(), item.next.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if Version::parse(&revision.version).is_none()
+                || hex::decode_to_slice(&revision.sha, &mut [0u8; 32]).is_err()
+            {
+                return Err(INVALID.into());
+            }
+        }
+        verified(&p.icon(), &item.icon)?;
+        verified(&p.link, &item.link)?;
+        if let Some(prior) = &item.prior {
+            verified(&p.backup(prior), &prior.sha)?;
+        }
+        Ok((item, sha(&data)))
+    }
+
+    fn save(&self, p: &Paths, old: Option<&str>) -> Result<String> {
+        let data = serde_json::to_vec(self).map_err(|_| FAILED)?;
+        publish(&p.receipt(), &data, old, false)?;
+        Ok(sha(&data))
+    }
+
+    // A crash between the receipt update and binary replacement leaves
+    // exactly two admissible hashes. Never trust a third file as a revision.
+    fn reconcile(&mut self, p: &Paths, receipt: &mut String) -> Result<()> {
+        let Some(next) = self.next.take() else {
+            return Ok(());
+        };
+        let actual = sha(&bytes(&p.program(), LIMIT)?);
+        let backup = p.backup(&self.current);
+        verified(&backup, &self.current.sha)?;
+        let obsolete = if actual == next.sha {
+            self.prior
+                .replace(std::mem::replace(&mut self.current, next))
+        } else if actual == self.current.sha {
+            Some(self.current.clone())
+        } else {
+            return Err(INVALID.into());
+        };
+        *receipt = self.save(p, Some(receipt))?;
+        if let Some(old) = obsolete {
+            remove(&p.backup(&old), &old.sha)?;
+        }
+        Ok(())
+    }
+}
+
+fn initial(p: &Paths, rev: Revision, body: &[u8]) -> Result<()> {
+    if [&p.program(), &p.icon(), &p.link]
+        .iter()
+        .any(|path| exists(path) != Ok(false))
+    {
+        return Err(INVALID.into());
+    }
+    let mut owned = Vec::new();
+    let result = (|| {
+        let mut create = |path: PathBuf, data: &[u8], exe: bool| -> Result<String> {
+            publish(&path, data, None, exe)?;
+            let hash = sha(data);
+            owned.push((path, hash.clone()));
+            Ok(hash)
+        };
+        create(p.program(), body, true)?;
+        let icon = create(p.icon(), IMAGE, false)?;
+        let link = create(p.link.clone(), &platform::launcher(p)?, false)?;
+        Receipt {
+            format: FORMAT.into(),
+            current: rev,
+            prior: None,
+            next: None,
+            icon,
+            link,
+        }
+        .save(p, None)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        for (path, expected) in owned.into_iter().rev() {
+            let _ = remove(&path, &expected);
+        }
+    }
+    result
+}
+
+fn apply(action: Action, p: &Paths, source: Option<(Version, Vec<u8>)>) -> Result<()> {
+    let install = action == Action::Install;
+    if !install && !exists(&p.receipt())? {
+        return Err("尚未安装 CMspark Native。".into());
+    }
+    // An installed or portable window may own the same workspace. Do not
+    // attempt to stop it or create/open the user's database.
+    let lock = p.data.join("native.lock");
+    let _idle = if exists(&lock)? {
+        let file = directory::selected(&lock, false).map_err(|_| LOCKED)?;
+        file.try_lock().map_err(|_| LOCKED)?;
+        Some(file)
+    } else {
+        None
+    };
+    let root = platform::prepare(&p.root, install, true)?;
+    let menu = p.link.parent().ok_or(INVALID)?;
+    let launcher = platform::prepare(menu, install, false)?;
+    let _exclusive = platform::lock(&p.root)?;
+    if !root.same_directory(&p.root) || !launcher.same_directory(menu) {
+        return Err(INVALID.into());
+    }
+    let target = source.map(|(v, body)| {
+        (
+            Revision {
+                version: v.to_string(),
+                sha: sha(&body),
+            },
+            body,
+        )
+    });
+    if !exists(&p.receipt())? {
+        let (rev, body) = target.ok_or("未找到由独立版安装的程序。")?;
+        return initial(p, rev, &body);
+    }
+    let (mut item, mut receipt) = Receipt::load(p)?;
+    item.reconcile(p, &mut receipt)?;
+    let current = verified(&p.program(), &item.current.sha)?;
+    let (rev, body) = match action {
+        Action::Install => {
+            let (rev, body) = target.ok_or(INVALID)?;
+            if Version::parse(&rev.version) < Version::parse(&item.current.version) {
+                return Err("安装包版本较低。请使用 --rollback-user 回退到上一次安装。".into());
+            }
+            (rev, body)
+        }
+        Action::Rollback => {
+            let rev = item.prior.clone().ok_or("没有可回退的上一个版本。")?;
+            let body = verified(&p.backup(&rev), &rev.sha)?;
+            (rev, body)
+        }
+        Action::Uninstall => {
+            let mut files = vec![
+                (p.program(), &item.current.sha),
+                (p.link.clone(), &item.link),
+                (p.icon(), &item.icon),
+            ];
+            if let Some(old) = &item.prior {
+                files.push((p.backup(old), &old.sha));
+            }
+            files.push((p.receipt(), &receipt));
+            #[cfg(windows)]
+            for (path, _) in &files {
+                platform::can_remove(path)?;
+            }
+            for (path, expected) in files {
+                remove(&path, expected)?;
+            }
+            return Ok(());
+        }
+    };
+    if rev.sha == item.current.sha {
+        return Ok(());
+    }
+    let backup = p.backup(&item.current);
+    if exists(&backup)? {
+        verified(&backup, &item.current.sha)?;
+    } else {
+        publish(&backup, &current, None, false)?;
+    }
+    item.next = Some(rev);
+    receipt = item.save(p, Some(&receipt))?;
+    publish(&p.program(), &body, Some(&item.current.sha), true)?;
+    item.reconcile(p, &mut receipt)
+}
+
+#[cfg(test)]
+mod tests;

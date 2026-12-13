@@ -1,0 +1,504 @@
+//! Parent/worker identity uses the non-reusable SQLite row ids. No privileged
+//! relation is accepted from thread.update, aliases or imported metadata.
+use super::*;
+mod cooperation;
+mod plan;
+use chrono::Utc;
+use uuid::Uuid;
+const WRONG: &str = "WORKER_NOT_OWNED";
+
+pub(super) fn init(db: &Connection) -> Result<()> {
+    db.execute_batch("
+        CREATE TABLE IF NOT EXISTS native_cooperation(
+          owner INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE, data TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS native_receipts(
+          child INTEGER PRIMARY KEY REFERENCES native_workers(child) ON DELETE CASCADE,
+          offset INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS native_board(
+          owner INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+          board TEXT NOT NULL, created INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TRIGGER IF NOT EXISTS remove_owned_workers BEFORE DELETE ON threads WHEN
+          EXISTS(SELECT 1 FROM native_workers WHERE parent=old.id)
+          BEGIN
+            SELECT CASE WHEN EXISTS(SELECT 1 FROM native_workers w JOIN lines l ON w.child=l.thread WHERE w.parent=old.id AND l.state='live')
+              THEN RAISE(ABORT,'Stop active workers first') END;
+            DELETE FROM drafts WHERE thread IN (SELECT child FROM native_workers WHERE parent=old.id);
+            DELETE FROM threads WHERE id IN (SELECT child FROM native_workers WHERE parent=old.id);
+          END;
+        CREATE TRIGGER IF NOT EXISTS protect_parent_delete BEFORE DELETE ON threads WHEN
+          EXISTS(SELECT 1 FROM native_workers w JOIN lines l ON w.child=l.thread WHERE w.parent=old.id AND l.state='live')
+          BEGIN SELECT RAISE(ABORT,'Stop active workers first'); END;
+        CREATE TRIGGER IF NOT EXISTS protect_parent_archive BEFORE UPDATE OF archived ON threads WHEN
+          new.archived=1 AND EXISTS(SELECT 1 FROM native_workers w JOIN lines l ON w.child=l.thread WHERE w.parent=old.id AND l.state='live')
+          BEGIN SELECT RAISE(ABORT,'Stop active workers first'); END;
+        CREATE TRIGGER IF NOT EXISTS protect_parent_trash BEFORE UPDATE OF trashed ON host_threads WHEN
+          new.trashed IS NOT NULL AND EXISTS(SELECT 1 FROM native_workers w JOIN lines l ON w.child=l.thread WHERE w.parent=old.thread AND l.state='live')
+          BEGIN SELECT RAISE(ABORT,'Stop active workers first'); END;
+    ").map_err(db_error)
+}
+
+pub(crate) struct Dispatch {
+    pub id: String,
+    pub run: String,
+    pub request: Request,
+}
+
+fn new_board() -> Value {
+    json!({"schema_version":1,"origin":null,"goal":null,"status":"open","facts":[],"intents":[],"hints":[],
+      "updated_at":Utc::now().to_rfc3339(),"completed_at":null,"completed_by":null,"empty_goal_ok":false})
+}
+impl Store {
+    pub(crate) fn worker_parent(&self, id: i64) -> Result<Option<i64>> {
+        self.db
+            .query_row(
+                "SELECT parent FROM native_workers WHERE child=?",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)
+    }
+    pub(crate) fn ensure_parent_removable(&self, id: i64) -> Result<()> {
+        if self.worker_parent(id)?.is_some() {
+            return Err("WORKER_READ_ONLY".into());
+        }
+        if self.db.query_row("SELECT EXISTS(SELECT 1 FROM native_workers w JOIN lines l ON l.thread=w.child WHERE w.parent=? AND l.state='live')",[id],|r|r.get::<_,bool>(0)).map_err(db_error)?{
+            return Err("WORKERS_ACTIVE".into());
+        }
+        Ok(())
+    }
+    // Unlike a normal lookup, a batch restore must resolve a child held
+    // behind a trashed parent. This method never grants access to its body.
+    pub(crate) fn batch_owner(&self, child: &str) -> Result<Option<String>> {
+        self.db
+            .query_row(
+                "SELECT p.public_id FROM native_workers w JOIN host_threads c ON c.thread=w.child
+            JOIN host_threads p ON p.thread=w.parent WHERE c.public_id=? AND w.released IS NULL",
+                [child],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)
+    }
+    pub(crate) fn child_ids(&self, parent: i64) -> Result<Vec<String>> {
+        let mut q=self.db.prepare("SELECT h.public_id FROM native_workers w JOIN host_threads h ON w.child=h.thread WHERE w.parent=?").map_err(db_error)?;
+        q.query_map([parent], |r| r.get(0))
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db_error)
+    }
+    pub(crate) fn board_owner(&self, public: &str) -> Result<(i64, String)> {
+        let id = self.host_id(public, false)?;
+        let owner = self.worker_parent(id)?.unwrap_or(id);
+        let key = self.public_id(owner)?;
+        self.host_id(&key, false)?;
+        Ok((owner, key))
+    }
+    pub(crate) fn board(&self, owner: i64) -> Result<Value> {
+        let mut board = self
+            .db
+            .query_row(
+                "SELECT board FROM native_board WHERE owner=?",
+                [owner],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db_error)?
+            .map(|s| serde_json::from_str(&s).map_err(|_| "BOARD_UNAVAILABLE".to_owned()))
+            .transpose()
+            .map(|o| o.unwrap_or(Value::Null))?;
+        if !board.is_null() {
+            self.project_intents(owner, &mut board)?;
+        }
+        Ok(board)
+    }
+    pub(crate) fn add_hint(&self, owner: i64, text: &str) -> Result<Value> {
+        let text = text.trim();
+        if text.is_empty() || text.encode_utf16().count() > 2000 || text.contains('\0') {
+            return Err("INVALID_HINT".into());
+        }
+        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let mut board = self.board(owner)?;
+        if board.is_null() {
+            board = new_board();
+        }
+        if board["status"] != "open" {
+            return Err("BOARD_CLOSED".into());
+        }
+        let hints = board["hints"].as_array_mut().ok_or("BOARD_UNAVAILABLE")?;
+        if hints.len() >= 50 {
+            return Err("BOARD_HINT_LIMIT".into());
+        }
+        let now = Utc::now().to_rfc3339();
+        hints.push(json!({"id":Uuid::new_v4().to_string(),"text":text,"visibility":"orchestrator_only",
+            "provenance":{"actor_type":"user","thread_id":self.public_id(owner)?,"worker_id":null,
+              "orchestrator_run_id":null,"message_id":null,"tool_name":null,"at":now},"created_at":now}));
+        board["updated_at"] = json!(now);
+        let projected = board["intents"].take();
+        let encoded = board.to_string();
+        board["intents"] = projected;
+        if encoded.len() > 512000 {
+            return Err("BOARD_LIMIT".into());
+        }
+        tx.execute("INSERT INTO native_board(owner,board) VALUES(?,?) ON CONFLICT(owner) DO UPDATE SET board=excluded.board",params![owner,encoded]).map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        Ok(board)
+    }
+
+    #[cfg(test)]
+    fn start_worker(
+        &mut self,
+        parent: i64,
+        alias: &str,
+        label: &str,
+        brief: &str,
+    ) -> Result<Dispatch> {
+        self.dispatch_worker(parent, alias, label, brief, None)
+    }
+    pub(crate) fn dispatch_worker(
+        &mut self,
+        parent: i64,
+        alias: &str,
+        label: &str,
+        brief: &str,
+        args: Option<&Value>,
+    ) -> Result<Dispatch> {
+        let root = self.host_row(parent)?;
+        if self.worker_parent(parent)?.is_some()
+            || !root["trashed_at"].is_null()
+            || root["execution_policy"] == "plan_readonly"
+            || self.ticket_for(parent).is_none()
+            || self.runs.len() >= 8
+        {
+            return Err("WORKER_SCOPE_CHANGED".into());
+        }
+        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let used:usize=tx.query_row("SELECT COUNT(*) FROM native_workers w WHERE w.released IS NULL AND EXISTS(SELECT 1 FROM lines l WHERE l.thread=w.child AND l.state='live')",[],|r|r.get(0)).map_err(db_error)?;
+        if used >= 5 {
+            return Err("WORKER_CAP".into());
+        }
+        let run = root["orchestrator_run_id"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let now = Utc::now().timestamp_millis();
+        tx.execute(
+            "INSERT INTO threads(title,updated) VALUES(?,?)",
+            params![alias, now],
+        )
+        .map_err(db_error)?;
+        let child = tx.last_insert_rowid();
+        let id = self.public_id(child)?;
+        tx.execute(
+            "INSERT INTO native_workers(child,parent,run,label) VALUES(?,?,?,?)",
+            params![child, parent, run, label],
+        )
+        .map_err(db_error)?;
+        tx.execute("UPDATE host_threads SET metadata=json_set(metadata,'$.execution_policy','plan_readonly','$.tool_whitelist',json('[]')) WHERE thread=?",[child]).map_err(db_error)?;
+        let ticket = self.seq.checked_add(1).ok_or("请重启后继续")?;
+        if brief.trim().is_empty() || brief.len() > 128 * 1024 {
+            return Err("WORKER_BRIEF_LIMIT".into());
+        }
+        if let Some(args) = args {
+            self.start_planned(parent, args, &id)?;
+        }
+        // Planned attempts have their own immutable per-task limit. Ad-hoc
+        // workers cannot consume or borrow that budget.
+        let charge = usize::from(args.is_none());
+        let changed = tx
+            .execute(
+                "INSERT INTO native_board(owner,board,created) VALUES(?,?,?) ON CONFLICT(owner)
+            DO UPDATE SET created=created+excluded.created WHERE created+excluded.created<=20",
+                params![parent, new_board().to_string(), charge],
+            )
+            .map_err(db_error)?;
+        if changed != 1 {
+            return Err("WORKER_CREATION_BUDGET".into());
+        }
+        tx.execute("UPDATE host_threads SET metadata=json_set(metadata,'$.orchestrator_run_id',?,'$.agent_role','orchestrator','$.board_mode',json('true')) WHERE thread=?",params![run,parent]).map_err(db_error)?;
+        Self::append_prompt(&tx, child, brief, None, None)?;
+        let row = Self::append_pending(&tx, child)?;
+        tx.commit().map_err(db_error)?;
+        let request = self.activate(
+            child,
+            row,
+            ticket,
+            vec![json!({"role":"user","content":brief})],
+        );
+        Ok(Dispatch { id, run, request })
+    }
+
+    pub(crate) fn workers(&self, parent: Option<i64>) -> Result<Vec<Value>> {
+        let mut q=self.db.prepare("SELECT w.child,c.public_id,p.public_id,t.title,w.label,w.run,w.paused,w.released,
+            (SELECT CASE WHEN state='' AND trim(body)='' THEN 'empty' ELSE state END FROM lines WHERE thread=w.child AND user=0 ORDER BY id DESC LIMIT 1) AS terminal,
+            (SELECT substr(body,1,160) FROM lines WHERE thread=w.child AND user=1 ORDER BY id LIMIT 1)
+            FROM native_workers w JOIN host_threads c ON c.thread=w.child JOIN host_threads p ON p.thread=w.parent
+            JOIN threads t ON t.id=w.child JOIN threads owner ON owner.id=w.parent
+            WHERE (?1 IS NULL OR w.parent=?1) AND c.trashed IS NULL AND p.trashed IS NULL AND t.archived=0 AND owner.archived=0
+              AND w.released IS NULL ORDER BY terminal='live' DESC,w.child DESC LIMIT 256").map_err(db_error)?;
+        q.query_map([parent], |r|{
+            let paused:bool=r.get(6)?;
+            let terminal:Option<String>=r.get(8)?;
+            let running=self.ticket_for(r.get(0)?).is_some();
+            let state=if running{"running"}else if terminal.as_deref()==Some(""){"completed"}else{"interrupted"};
+            Ok(json!({"id":r.get::<_,String>(1)?,"parent_thread_id":r.get::<_,String>(2)?,
+                "alias":r.get::<_,String>(3)?,"worker_role_label":r.get::<_,String>(4)?,
+                "orchestrator_run_id":r.get::<_,String>(5)?,"agent_role":"worker","paused":paused,
+                "status":if paused{"paused"}else{"idle"},"task_status":state,
+                "single_shot":true,"llm_active":running,"occupied":running,"brief":r.get::<_,Option<String>>(9)?,
+                "tab_locks":[],"last_run_terminal":if running{Value::Null}else{json!(state)}}))
+        }).map_err(db_error)?.collect::<rusqlite::Result<Vec<Value>>>().map_err(db_error)
+    }
+    pub(crate) fn owned_worker(&self, parent: i64, key: &str) -> Result<i64> {
+        let row = self.host_id(key, false)?;
+        if self.worker_parent(row)? != Some(parent)
+            || !self.workers(Some(parent))?.iter().any(|v| v["id"] == key)
+        {
+            return Err(WRONG.into());
+        }
+        Ok(row)
+    }
+    pub(crate) fn pause_worker(&self, id: i64, pause: bool) -> Result<()> {
+        changed_thread(self.db.execute(
+            "UPDATE native_workers SET paused=? WHERE child=? AND released IS NULL",
+            params![pause, id],
+        ))
+    }
+    pub(crate) fn worker_report(
+        &self,
+        parent: i64,
+        key: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Value> {
+        let row = self.owned_worker(parent, key)?;
+        if self.ticket_for(row).is_some() {
+            return Err("WORKER_STILL_RUNNING".into());
+        }
+        let (line, message, body): (i64, String, String) = self
+            .db
+            .query_row(
+                "SELECT l.id,m.public_id,l.body FROM lines l JOIN host_messages m ON m.line=l.id
+            WHERE l.thread=? AND l.user=0 AND state='' ORDER BY l.id DESC LIMIT 1",
+                [row],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(db_error)?
+            .ok_or("NO_COMPLETED_REPORT")?;
+        let redacted = host_search::redact(&body).0;
+        let begin = host_search::utf16_prefix(&redacted, offset);
+        if begin.encode_utf16().count() != offset
+            || begin.len() >= redacted.len()
+            || !(1..=4000).contains(&limit)
+        {
+            return Err("INVALID_REPORT_RANGE".into());
+        }
+        let excerpt = host_search::utf16_prefix(&redacted[begin.len()..], limit);
+        if excerpt.is_empty() {
+            return Err("INVALID_REPORT_RANGE".into());
+        }
+        let next = offset + excerpt.encode_utf16().count();
+        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let cursor: usize = tx
+            .query_row(
+                "SELECT offset FROM native_receipts WHERE child=?",
+                [row],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?
+            .unwrap_or_default();
+        if offset > cursor {
+            return Err("REPORT_GAP".into());
+        }
+        tx.execute("INSERT INTO native_receipts(child,offset) VALUES(?,?) ON CONFLICT(child) DO UPDATE SET offset=MAX(offset,excluded.offset)",params![row,next]).map_err(db_error)?;
+        if begin.len() + excerpt.len() == redacted.len() {
+            changed_thread(tx.execute("UPDATE native_workers SET collected=? WHERE child=? AND parent=? AND released IS NULL",params![line,row,parent]))?;
+        }
+        tx.commit().map_err(db_error)?;
+        Ok(
+            json!({"worker_id":key,"message_id":message,"report":excerpt,"trust":"llm_asserted",
+            "next_offset":next,"has_more":begin.len()+excerpt.len()<redacted.len()}),
+        )
+    }
+    pub(crate) fn release_worker(&self, parent: i64, key: &str) -> Result<()> {
+        let row = self.owned_worker(parent, key)?;
+        if self.ticket_for(row).is_some() {
+            return Err("WORKER_STILL_RUNNING".into());
+        }
+        changed_thread(self.db.execute("UPDATE native_workers SET released=?,paused=0 WHERE child=? AND parent=? AND released IS NULL
+            AND NOT EXISTS(SELECT 1 FROM lines WHERE thread=? AND user=0 AND state='' AND trim(body)<>'' AND id IS NOT collected)",params![Utc::now().timestamp_millis(),row,parent,row]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn parent(db: &mut Store, public: &str) -> i64 {
+        db.host_create(&json!({"id":public})).unwrap();
+        let row = db.host_id(public, false).unwrap();
+        db.host_begin(row, "核对当前文稿", None, None).unwrap();
+        row
+    }
+    #[test]
+    fn worker_relation_is_durable_reports_are_not_forgeable_and_ids_are_not_reusable() {
+        let dir = private_test_dir();
+        let mut db = Store::open(dir.path()).unwrap();
+        let a = parent(&mut db, "owner");
+        let b = parent(&mut db, "other");
+        let spawn = db.start_worker(a, "检查", "核对", "核对第三段").unwrap();
+        let child = db.host_id(&spawn.id, false).unwrap();
+        assert!(db.start_worker(child, "x", "x", "x").is_err());
+        assert!(db.owned_worker(b, &spawn.id).is_err());
+        assert!(db.worker_report(a, &spawn.id, 0, 200).is_err());
+        db.stop_thread(a).unwrap();
+        assert!(db.host_remove("owner", "trash", false).is_err());
+        assert!(db.host_remove("owner", "hard", false).is_err());
+        db.select(a).unwrap();
+        assert!(db.archive(true).is_err());
+        db.delta(spawn.request.ticket, "🌱 report password=secret");
+        db.finish(spawn.request.ticket, Ok(())).unwrap();
+        assert!(db.release_worker(a, &spawn.id).is_err());
+        assert!(db.host_begin(child, "forged", None, None).is_err());
+        assert!(db.worker_report(a, &spawn.id, 1, 12).is_err());
+        let report = db.worker_report(a, &spawn.id, 0, 200).unwrap();
+        assert_eq!(report["trust"], "llm_asserted");
+        assert!(!report.to_string().contains("secret"));
+        drop(db);
+        let db = Store::open(dir.path()).unwrap();
+        assert_eq!(db.host_row(child).unwrap()["agent_role"], "worker");
+        db.release_worker(a, &spawn.id).unwrap();
+        assert!(db.workers(None).unwrap().is_empty());
+        assert!(db.worker_report(a, &spawn.id, 0, 10).is_err());
+        db.host_remove("owner", "hard", false).unwrap();
+        assert!(db.host_id(&spawn.id, true).is_err());
+        assert!(db.host_row(child).is_err());
+        db.host_create(&json!({"id":"owner"})).unwrap();
+        assert_ne!(a, db.host_id("owner", false).unwrap());
+        assert!(
+            db.owned_worker(db.host_id("owner", false).unwrap(), &spawn.id)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn failed_paused_and_empty_workers_never_consume_compute_capacity_or_require_a_forged_report() {
+        let dir = private_test_dir();
+        let mut db = Store::open(dir.path()).unwrap();
+        let a = parent(&mut db, "owner");
+        for i in 0..8 {
+            let w = db.start_worker(a, "x", "x", "x").unwrap();
+            let row = db.host_id(&w.id, false).unwrap();
+            if i % 2 == 0 {
+                db.stop_thread(row).unwrap();
+                db.pause_worker(row, true).unwrap();
+            } else {
+                db.finish(w.request.ticket, Ok(())).unwrap();
+            }
+            assert!(db.host_remove(&w.id, "hard", false).is_err());
+            assert!(db.worker_report(a, &w.id, 0, 200).is_err());
+        }
+        assert_eq!(db.list("", false).unwrap().len(), 1);
+        db.stop_thread(a).unwrap();
+        db.host_remove("owner", "trash", false).unwrap();
+        for key in db.child_ids(a).unwrap() {
+            assert!(db.host_id(&key, false).is_err());
+        }
+        let other = parent(&mut db, "other");
+        db.start_worker(other, "check", "test", "continue").unwrap();
+        db.host_remove("owner", "restore", false).unwrap();
+        for key in db.child_ids(a).unwrap() {
+            db.release_worker(a, &key).unwrap();
+        }
+        assert!(db.workers(Some(a)).unwrap().is_empty());
+        db.select(a).unwrap();
+        db.delete().unwrap();
+        assert!(db.child_ids(a).unwrap().is_empty());
+        assert_eq!(db.workers(None).unwrap().len(), 1);
+    }
+    #[test]
+    fn failed_commit_leaves_neither_orphan_nor_paid_attempt_and_review_requires_contiguous_receipts()
+     {
+        let dir = private_test_dir();
+        let mut db = Store::open(dir.path()).unwrap();
+        let a = parent(&mut db, "owner");
+        let state=db.create_cooperation(a,&json!({"tasks":[{"id":"one","goal":"check",
+            "criteria":[{"id":"c","description":"test"},{"id":"d","description":"check citation"}]}]})).unwrap();
+        let mut args = json!({"plan_id":state["id"],"plan_task_id":"one","plan_task_attempt":1});
+        let brief = db.plan_brief(a, &args).unwrap();
+        args["approved_brief"] = json!(brief);
+        db.db.execute_batch("CREATE TEMP TRIGGER test_reject BEFORE INSERT ON lines WHEN new.user=0 BEGIN SELECT RAISE(ABORT,'simulated disk failure'); END;").unwrap();
+        assert!(
+            db.dispatch_worker(a, "audit", "x", &brief, Some(&args))
+                .is_err()
+        );
+        assert_eq!(db.cooperation_status(a).unwrap(), state);
+        assert!(db.child_ids(a).unwrap().is_empty());
+        assert_eq!(db.runs.len(), 1);
+        db.db
+            .execute_batch("DROP TRIGGER temp.test_reject;")
+            .unwrap();
+        let w = db
+            .dispatch_worker(a, "audit", "x", &brief, Some(&args))
+            .unwrap();
+        db.delta(w.request.ticket, "甲乙丙丁🌱");
+        db.finish(w.request.ticket, Ok(())).unwrap();
+        assert!(db.worker_report(a, &w.id, 1, 9).is_err());
+        db.worker_report(a, &w.id, 0, 2).unwrap();
+        assert!(db.release_worker(a, &w.id).is_err());
+        drop(db);
+        let db = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            db.cooperation_status(a).unwrap()["tasks"][0]["runtime_status"],
+            "awaiting_collection"
+        );
+        assert!(db.worker_report(a, &w.id, 3, 9).is_err());
+        let last = db.worker_report(a, &w.id, 2, 9).unwrap();
+        db.release_worker(a, &w.id).unwrap();
+        let status = db.cooperation_status(a).unwrap();
+        assert!(!status.to_string().contains("甲乙"));
+        let mut review = json!({"plan_id":status["id"],"task_id":"one","source_version":status["tasks"][0]["source_version"],"conflicts":[],
+            "criteria":[{"id":"c","passed":true,"reason":"逐字检查","refs":["甲乙丙"]}]});
+        assert!(db.review_cooperation(a, &review).is_err());
+        review["criteria"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"d","passed":true,"reason":"复核","refs":["forged"]}));
+        assert!(db.review_cooperation(a, &review).is_err());
+        review["criteria"][1]["refs"] = json!([last["message_id"]]);
+        assert_eq!(db.review_cooperation(a, &review).unwrap()["accepted"], true);
+        assert!(db.review_cooperation(a, &review).is_err());
+        assert_eq!(db.board(a).unwrap()["intents"][0]["status"], "done");
+    }
+    #[test]
+    fn restart_preserves_hints_and_does_not_resubmit_outstanding_workers() {
+        let dir = private_test_dir();
+        let mut db = Store::open(dir.path()).unwrap();
+        let a = parent(&mut db, "owner");
+        assert!(db.add_hint(a, " ").is_err());
+        assert!(db.add_hint(a, &"🌱".repeat(1001)).is_err());
+        db.add_hint(a, "按日期核对").unwrap();
+        let mut ids = vec![];
+        for _ in 0..5 {
+            ids.push(db.start_worker(a, "x", "x", "x").unwrap().id);
+        }
+        assert!(db.start_worker(a, "six", "six", "six").is_err());
+        drop(db);
+        let db = Store::open(dir.path()).unwrap();
+        assert!(!db.busy());
+        assert_eq!(db.board(a).unwrap()["hints"][0]["text"], "按日期核对");
+        for id in ids {
+            assert!(db.worker_report(a, &id, 0, 200).is_err());
+        }
+        assert!(
+            db.workers(Some(a))
+                .unwrap()
+                .iter()
+                .all(|w| w["task_status"] == "interrupted" && w["occupied"] == false)
+        );
+    }
+}

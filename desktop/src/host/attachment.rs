@@ -14,6 +14,11 @@ impl Drop for Pending {
     }
 }
 impl Host {
+    pub(super) fn expire_upload(&mut self) {
+        if let Some((peer, thread, id)) = self.uploads.expire() {
+            self.send(peer,json!({"type":"file.upload_error","thread_id":thread,"upload_id":id,"error":"附件传输超时，请重新上传。"}));
+        }
+    }
     pub(crate) fn parsing_for(&self, public: &str) -> bool {
         self.uploads.staging_for(public)
             || self.parsing.as_ref().is_some_and(|p| p.thread == public)
@@ -66,7 +71,13 @@ impl Workspace {
             .gate(peer, &thread)
             .map_err(|_| "请先切换回侧栏对话。")?;
         let id = db.host_id(&thread, false)?;
-        if self.host.parsing.is_some() {
+        if db.worker_parent(id)?.is_some() {
+            return Err("WORKER_READ_ONLY".into());
+        }
+        self.host.expire_upload();
+        if self.host.parsing.is_some()
+            || (m["type"] == "file.upload.part" && db.ticket_for(id).is_some())
+        {
             return Err("thread_busy".into());
         }
         let Some(work) = self.host.uploads.prepare(peer, m)? else {

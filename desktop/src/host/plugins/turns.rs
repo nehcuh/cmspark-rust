@@ -1,11 +1,12 @@
 //! The extension sees a receipt, never the agent's session ID or response.
 //! An idle, retained client is accessible only to its original peer and lease.
 use super::*;
-use crate::execution::{Conversation, Mode};
+use crate::execution::Conversation;
 
 pub(super) struct Previous {
     pub session: Session,
-    completed: Instant,
+    pub(super) completed: Instant,
+    pub(super) patch: Option<crate::execution::patch::Draft>,
 }
 impl State {
     pub(super) fn revoke_previous(&mut self, peer: Option<u64>, thread: &str) {
@@ -66,7 +67,7 @@ impl Workspace {
         [pending,running,last].into_iter().flatten()
             .filter(|(s,_)|s.peer==peer && s.thread==thread && s.valid(self))
             .map(|(s,status)|json!({
-                "thread_id":thread,"session_id":s.id.to_string(),"agent_id":s.entry.name,"mode":"review_readonly",
+                "thread_id":thread,"session_id":s.id.to_string(),"agent_id":s.entry.name,"mode":s.mode(),
                 "created_at":s.created.to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
                 "updated_at":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
                 "observed_state":status,"history_status":status,"source":"live"
@@ -90,7 +91,7 @@ impl Workspace {
             || (!prompt && live)
             || old.completed.elapsed() >= Duration::from_secs(300)
             || !session.valid(self)
-            || m.get("mode").is_some_and(|v| v != "review_readonly")
+            || m.get("mode").is_some_and(|v| v != session.mode())
             || m.as_object().ok_or(EXPIRED)?.keys().any(|k| {
                 !matches!(
                     k.as_str(),
@@ -108,7 +109,10 @@ impl Workspace {
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .ok_or(EXPIRED)?;
-        let mut prepared = session.entry.prepare(Mode::Agent, text, "")?;
+        let mut prepared = panel::agent_turn(&session.entry, text, session.propose)?;
+        if profile::identity(&prepared)? != session.binding {
+            return Err(EXPIRED.into());
+        }
         if let Some(context) = &session.link {
             context.attach(&mut prepared)?
         } else {
@@ -124,7 +128,7 @@ impl Workspace {
         }
         Ok(Action::Agent(session, Box::new(prepared)))
     }
-    pub(super) fn completed_agent(&mut self, session: Session, cx: &mut Context<Self>) {
+    pub(super) fn completed_agent(&mut self, session: Session, job: u64, cx: &mut Context<Self>) {
         let live = session.link.is_some();
         let mut event = session.frame("acp.session.event", if live { "running" } else { "closed" });
         if live {
@@ -133,9 +137,31 @@ impl Workspace {
         } else {
             event["handback"] = json!("已完成，结果仅在桌面的「程序与工具」中显示。");
         }
+        let runtime = &self.studio.runtime;
+        let patch = if session.propose && runtime.tool_output_job == Some(job) {
+            runtime
+                .tool_output
+                .as_deref()
+                .and_then(crate::execution::patch::Draft::parse)
+        } else {
+            None
+        };
+        if !live {
+            event["manual_entry_supported"] =
+                json!(panel::manual(&session.entry, &session.binding).is_some());
+        }
+        if session.propose {
+            event["pending_diffs"] = json!([{"applyable":patch.is_some()}]);
+            event["handback"] = json!(if patch.is_some() {
+                "已收到差异草稿，申请应用后需在桌面核对。"
+            } else {
+                "未收到可用的统一差异，请在桌面查看原始回复。"
+            });
+        }
         self.host.send(session.peer, event);
         self.host.plugins.previous = Some(Previous {
             session,
+            patch,
             completed: Instant::now(),
         });
         cx.notify();
@@ -165,18 +191,22 @@ impl Workspace {
             .plugins
             .previous
             .take_if(|p| p.session.id == ticket)
-            && last.session.link.is_some()
         {
-            self.host.send(
-                last.session.peer,
-                last.session.frame("acp.session.event", "closed"),
-            );
+            if last.session.link.is_some()
+                || last.patch.is_some()
+                || panel::manual(&last.session.entry, &last.session.binding).is_some()
+            {
+                let mut event = last.session.frame("acp.session.event", "closed");
+                event["manual_entry_supported"] = json!(false);
+                event["pending_diffs"] = json!([]);
+                self.host.send(last.session.peer, event);
+            }
             cx.notify();
         }
     }
     pub(crate) fn can_hold_agent(&self, id: Uuid) -> bool {
         self.host.plugins.pending.as_ref().is_some_and(|p| {
-            p.ticket == id && matches!(&p.action,Action::Agent(session,_) if session.link.is_none())
+            p.ticket == id && matches!(&p.action,Action::Agent(session,_) if session.link.is_none() && !session.propose)
         })
     }
     pub(crate) fn hold_agent(
@@ -201,7 +231,7 @@ impl Workspace {
         let Action::Agent(session, prepared) = &mut p.action else {
             return;
         };
-        if session.link.is_some() {
+        if session.link.is_some() || session.propose {
             return;
         }
         let context = Conversation::new(&session.entry).and_then(|link| {

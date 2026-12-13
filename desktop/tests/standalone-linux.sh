@@ -49,12 +49,17 @@ if pgrep -P "$owned"; then echo "Unexpected child process" >&2; exit 1; else [[ 
     AND NOT EXISTS(SELECT 1 FROM panel_personal_todos)
     AND NOT EXISTS(SELECT 1 FROM native_schedules);') == 1 ]]
 kill -0 "$owned"
+if timeout 8 "$binary" --install-user >"$sandbox/install.log" 2>&1; then
+  echo "Replaced an active workspace" >&2; exit 1
+else
+  [[ $? == 1 && ! -e "$XDG_DATA_HOME/cmspark-native-app/cmspark-native" ]]
+fi
 
 # Exercise the same authenticated lifecycle channel as a second invocation.
 # Require proof of the process we just started, then use the normal quit path.
 control="$(dirname "$db")/native-control-v1"
 [[ -f "$control" && ! -L "$control" ]]
-for action in status show stop; do
+for action in status show settings stop; do
   reply=$(timeout 8 "$binary" "--$action")
   [[ "$reply" == *'"accepted":true'* && "$reply" == *"\"method\":\"$action\""* ]]
   [[ "$reply" =~ \"pid\":$owned([,}]) ]]

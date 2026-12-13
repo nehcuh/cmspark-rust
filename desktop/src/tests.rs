@@ -6,7 +6,13 @@ use gpui_kit::{base::Root, test::TestWindowExt};
 
 #[test]
 fn packaged_navigation_excludes_snapshot_controls_and_linked_mode() {
-    for flag in ["--meeting", "--jobs"] {
+    for flag in [
+        "--meeting",
+        "--jobs",
+        "--settings",
+        "settings",
+        "settings-ui",
+    ] {
         assert!(super::accepts_flag(flag, false, true));
         assert!(!super::accepts_flag(flag, false, false));
     }

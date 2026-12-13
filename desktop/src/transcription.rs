@@ -6,6 +6,8 @@ use std::{
 };
 
 mod recognizer;
+#[cfg(windows)]
+pub(crate) use recognizer::validate_pinned;
 pub(crate) use recognizer::{Captioner, decode};
 
 pub(crate) fn audible(pcm: &[f32]) -> bool {
@@ -28,15 +30,13 @@ pub(crate) fn pcm_header(size: u32) -> [u8; 44] {
 /// A magic number cannot distinguish a playable Opus track from a video-only
 /// or truncated WebM. Run this to completion on the import worker.
 pub fn validate_webm(media: &Path, stop: &AtomicBool) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
     if media
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("webm"))
     {
         return decode(media, stop, |_, _| Ok(()));
     }
-    let _ = (media, stop);
-    Err("无法在当前平台校验 WebM 音轨".into())
+    Err("请使用完整的 WebM 录制文件".into())
 }
 
 /// Discover only the local model files described by the existing catalog.

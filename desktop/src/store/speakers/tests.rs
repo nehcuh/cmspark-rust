@@ -76,6 +76,86 @@ impl Fixture {
 }
 
 #[test]
+fn replay_preserves_the_exact_parent_interval_with_no_visible_cache_or_source_mutation() {
+    let f = Fixture::new();
+    let doc = f.open();
+    let raw = f.worker.load(f.media.id, &f.stop).unwrap();
+    let dir = f.db.meeting_dir().unwrap();
+    let original = fs::read(f.path(&f.media)).unwrap();
+    let count = || fs::read_dir(&dir).unwrap().count();
+    let before = count();
+    let track = f.worker.replay(&raw, 0, &f.stop).unwrap();
+    let segment = f.worker.replay(&doc, 1, &f.stop).unwrap();
+    assert_eq!(track.frames, 4 * 16_000);
+    assert_eq!(segment.frames, 16_000);
+    assert!(segment.peaks.iter().all(|peak| *peak > 2000));
+    assert_eq!(count(), before);
+    let mut selected = vec![0; 32000];
+    segment.read(0, &mut selected).unwrap();
+    let mut expected = vec![0; 32000];
+    track.read(16_000, &mut expected).unwrap();
+    assert_eq!(selected, expected);
+    assert!(selected.iter().any(|n| *n != 0));
+    track.read(0, &mut expected).unwrap();
+    assert!(selected != expected);
+    assert!(segment.read(1, &mut selected).is_err());
+    assert!(segment.read(0, &mut [0]).is_err());
+    assert_eq!(fs::read(f.path(&f.media)).unwrap(), original);
+}
+
+#[test]
+fn replay_refuses_an_unlinked_range_new_revision_partial_file_or_stop() {
+    let f = Fixture::new();
+    let mut doc = f.open();
+    assert!(f.worker.replay(&doc, 99, &f.stop).is_err());
+    assert!(f.worker.replay(&doc, 0, &AtomicBool::new(true)).is_err());
+    doc.rows[0].stamp = "[00:00:03.000–00:00:05.000]".into();
+    assert!(f.worker.replay(&doc, 0, &f.stop).is_err());
+    doc.rows[0].stamp = "[无时标]".into();
+    assert!(!doc.can_play(0));
+    let notes = f.worker.load(f.notes.id, &f.stop).unwrap();
+    assert!(f.worker.replay(&notes, 0, &f.stop).is_err());
+    let media = f.worker.load(f.media.id, &f.stop).unwrap();
+    f.db.db
+        .execute(
+            "UPDATE native_jobs SET archive_only=1 WHERE id=?",
+            [f.media.id],
+        )
+        .unwrap();
+    assert!(f.worker.replay(&media, 0, &f.stop).is_err());
+    assert!(f.worker.replay(&doc, 1, &f.stop).is_err());
+    f.db.db
+        .execute(
+            "UPDATE native_jobs SET archive_only=0 WHERE id=?",
+            [f.media.id],
+        )
+        .unwrap();
+    let path = f.path(&f.media);
+    fs::rename(&path, path.with_extension("original")).unwrap();
+    fs::write(path, waveform(&[145., 265., 145., 265.])).unwrap();
+    assert!(f.worker.replay(&doc, 1, &f.stop).is_err());
+    assert!(f.worker.replay(&media, 0, &f.stop).is_err());
+}
+
+#[test]
+fn related_files_cannot_promote_an_archive_only_transcript_to_a_new_review() {
+    let f = Fixture::new();
+    let current = f.open();
+    f.db.db
+        .execute(
+            "UPDATE native_jobs SET archive_only=1 WHERE id=?",
+            [f.transcript.id],
+        )
+        .unwrap();
+    let media = f.worker.load(f.media.id, &f.stop).unwrap();
+    assert!(!media.related.iter().any(|j| j.id == f.transcript.id));
+    assert!(f.worker.load(f.transcript.id, &f.stop).is_err());
+    assert!(f.worker.save(&current, &f.stop).is_err());
+    assert!(f.worker.replay(&current, 0, &f.stop).is_err());
+    assert_eq!(f.db.jobs(true, 10).unwrap().len(), 3);
+}
+
+#[test]
 fn reviewed_transcript_is_a_new_version_and_old_notes_keep_their_source() {
     let f = Fixture::new();
     let mut doc = f.open();
@@ -189,34 +269,50 @@ fn replacing_a_version_invalidates_labels_and_linked_files_are_rejected() {
 #[test]
 fn source_changed_while_waiting_for_a_write_lock_never_gets_a_new_review() {
     use std::time::{Duration, Instant};
-    let f = Fixture::new();
-    let dir = f.db.meeting_dir().unwrap();
-    let path = f.transcript.existing(&dir).unwrap();
-    let doc = f.worker.load(f.transcript.id, &f.stop).unwrap();
-    let stop = &f.stop;
-    let archive = f.worker;
-    f.db.db.execute_batch("BEGIN IMMEDIATE").unwrap();
-    std::thread::scope(|scope| {
-        let worker = scope.spawn(move || archive.save(&doc, stop));
-        let start = Instant::now();
-        while !fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .any(|e| e.path().extension().is_some_and(|ext| ext == "part"))
-        {
-            assert!(start.elapsed() < Duration::from_secs(3));
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        fs::write(&path, "changed by a different operation").unwrap();
-        f.db.db.execute_batch("ROLLBACK").unwrap();
-        assert_eq!(worker.join().unwrap().err().as_deref(), Some(CHANGED));
-    });
-    assert_eq!(
-        fs::read_to_string(path).unwrap(),
-        "changed by a different operation"
-    );
-    assert_eq!(f.db.jobs(true, 10).unwrap().len(), 3);
-    assert_eq!(fs::read_dir(dir).unwrap().count(), 3);
+    for classify_only in [false, true] {
+        let f = Fixture::new();
+        let dir = f.db.meeting_dir().unwrap();
+        let path = f.transcript.existing(&dir).unwrap();
+        let doc = f.worker.load(f.transcript.id, &f.stop).unwrap();
+        let stop = &f.stop;
+        let archive = f.worker;
+        f.db.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || archive.save(&doc, stop));
+            let start = Instant::now();
+            while !fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|ext| ext == "part"))
+            {
+                assert!(start.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if classify_only {
+                f.db.db
+                    .execute(
+                        "UPDATE native_jobs SET archive_only=1 WHERE id=?",
+                        [f.transcript.id],
+                    )
+                    .unwrap();
+                f.db.db.execute_batch("COMMIT").unwrap();
+            } else {
+                fs::write(&path, "changed by a different operation").unwrap();
+                f.db.db.execute_batch("ROLLBACK").unwrap();
+            }
+            assert_eq!(worker.join().unwrap().err().as_deref(), Some(CHANGED));
+        });
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            if classify_only {
+                f.original.as_str()
+            } else {
+                "changed by a different operation"
+            }
+        );
+        assert_eq!(f.db.jobs(true, 10).unwrap().len(), 3);
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 3);
+    }
 }
 
 #[test]
@@ -337,6 +433,7 @@ fn real_truncation_is_not_treated_as_submillisecond_decoder_rounding() {
     let f = Fixture::new();
     let mut doc = f.open();
     doc.rows[3].stamp = "[00:00:03.000–00:00:04.001]".into();
+    assert!(f.worker.replay(&doc, 3, &f.stop).is_err());
     assert!(f.worker.group(&mut doc, 2, &f.stop).is_err());
     assert!(doc.rows.iter().all(|row| row.speaker.is_empty()));
 }

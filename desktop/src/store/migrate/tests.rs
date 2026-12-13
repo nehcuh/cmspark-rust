@@ -657,7 +657,6 @@ fn header_only_webm_stays_in_archive_even_if_named_complete() {
     archive_webm(&payload, false);
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "Requires a synthetic WebM+Opus fixture"]
 fn synthetic_webm_archive_checks_audio_and_preserves_partial_provenance() {

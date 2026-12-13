@@ -1,7 +1,32 @@
 use super::*;
+use crate::store::private_test_dir;
 use crate::transcription::validate_webm;
-use std::{fs, os::unix::fs::symlink, sync::atomic::Ordering};
-use tempfile::tempdir;
+use std::{
+    fs,
+    io::{self, Write},
+    sync::atomic::Ordering,
+};
+
+fn write(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?
+    };
+    #[cfg(windows)]
+    let mut file = {
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        crate::store::migrate::create_private(path).map_err(io::Error::other)?
+    };
+    file.write_all(bytes.as_ref())
+}
 
 // Small, real mono 20 ms Opus silence packets. Generated in memory, no
 // fixture download, external encoder, user recording or audio output.
@@ -80,12 +105,52 @@ fn with_info(tracks: Vec<u8>, media: Vec<u8>, live: bool, info: Vec<u8>) -> Vec<
 }
 
 #[test]
+fn sealed_webm_requires_every_byte_and_survives_an_interrupted_verification() {
+    use crate::store::{
+        Store,
+        jobs::extension::media::{Recording, seal::Check},
+    };
+    let bytes = movie(audio(), cluster(0, 30), true);
+    for recover in [false, true] {
+        let dir = private_test_dir();
+        let db = Store::open(dir.path()).unwrap();
+        let mut archive = Recording::new(&db.meeting_dir().unwrap()).unwrap();
+        for block in bytes.chunks(64) {
+            archive.append(archive.bytes(), block).unwrap();
+            archive.journal(&db, false).unwrap();
+        }
+        let row = db.jobs(true, 1).unwrap().remove(0);
+        assert!(row.archive_only() && Check::load(&db, row.id).is_err());
+        let checkpoint = archive.checkpoint(&db).unwrap();
+        let verify = |check: Check, db: &Store| {
+            let ready = check.verify(&AtomicBool::new(false)).unwrap();
+            assert!(db.job(row.id).unwrap().archive_only());
+            ready.publish(db).unwrap();
+            assert!(db.job(row.id).unwrap().can_transcribe());
+            assert!(Check::load(db, row.id).is_err());
+            assert_eq!(db.jobs(true, 2).unwrap().len(), 1);
+        };
+        if recover {
+            assert!(checkpoint.verify(&AtomicBool::new(true)).is_err());
+            drop(archive);
+            drop(db);
+            let db = Store::open(dir.path()).unwrap();
+            verify(Check::load(&db, row.id).unwrap(), &db);
+        } else {
+            // A live extension holds a write-denying handle on Windows.
+            verify(checkpoint, &db);
+            assert_eq!(archive.read(0, bytes.len()).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
 fn unknown_clusters_preserve_absolute_time_and_pre_skip() {
-    let dir = tempdir().unwrap();
+    let dir = private_test_dir();
     let path = dir.path().canonicalize().unwrap().join("capture.part.webm");
     let stop = AtomicBool::new(false);
     let data = movie(audio(), [cluster(100, 20), cluster(500, 30)].concat(), true);
-    fs::write(&path, data).unwrap();
+    write(&path, data).unwrap();
     let mut called = false;
     decode(&path, &stop, |at, pcm| {
         assert!(!called);
@@ -117,7 +182,7 @@ fn unknown_clusters_preserve_absolute_time_and_pre_skip() {
 
 #[test]
 fn chrome_zero_preskip_render_quanta_and_video_tail_are_checked() {
-    let dir = tempdir().unwrap();
+    let dir = private_test_dir();
     let path = dir.path().canonicalize().unwrap().join("legacy.webm");
     let stop = AtomicBool::new(false);
     let tracks = [chrome_audio(), video(b"V_VP8", None)].concat();
@@ -137,7 +202,7 @@ fn chrome_zero_preskip_render_quanta_and_video_tail_are_checked() {
         ));
         movie(tracks.clone(), unknown(CLUSTER, body), true)
     };
-    fs::write(&path, data(175, 0)).unwrap();
+    write(&path, data(175, 0)).unwrap();
     let mut received = 0;
     decode(&path, &stop, |at, pcm| {
         assert_eq!(at, 58 * 16 + 40);
@@ -147,7 +212,7 @@ fn chrome_zero_preskip_render_quanta_and_video_tail_are_checked() {
     .unwrap();
     assert_eq!(received, 300 * 16 - 40);
     for bad in [data(170, 0), data(175, 4)] {
-        fs::write(&path, bad).unwrap();
+        write(&path, bad).unwrap();
         assert!(validate_webm(&path, &stop).is_err());
     }
 }
@@ -179,25 +244,29 @@ fn video(codec: &[u8], default_ns: Option<u64>) -> Vec<u8> {
 
 #[test]
 fn rejects_partial_links_mutation_and_non_webm_paths() {
-    let dir = tempdir().unwrap();
+    let dir = private_test_dir();
     let root = dir.path().canonicalize().unwrap();
-    let path = root.join("ok.webm");
+    let path = root.join("ok.part.webm");
     let stop = AtomicBool::new(false);
     let check = |p: &Path| validate_webm(p, &stop);
     let data = movie(audio(), cluster(0, 24), false);
-    fs::write(&path, &data).unwrap();
+    write(&path, &data).unwrap();
     check(&path).unwrap();
     for name in ["source.PARTIAL.webm", "partial.webm", "source.mp4"] {
         let p = root.join(name);
-        fs::write(&p, &data).unwrap();
+        write(&p, &data).unwrap();
         assert!(check(&p).is_err());
     }
-    let link = root.join("link.webm");
-    symlink(&path, &link).unwrap();
-    assert!(check(&link).is_err());
-    let alias = root.join("linked-folder");
-    symlink(&root, &alias).unwrap();
-    assert!(check(&alias.join("ok.webm")).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let link = root.join("link.webm");
+        symlink(&path, &link).unwrap();
+        assert!(check(&link).is_err());
+        let alias = root.join("linked-folder");
+        symlink(&root, &alias).unwrap();
+        assert!(check(&alias.join("ok.part.webm")).is_err());
+    }
     let hard = root.join("hard.webm");
     fs::hard_link(&path, &hard).unwrap();
     assert!(check(&path).is_err());
@@ -205,7 +274,7 @@ fn rejects_partial_links_mutation_and_non_webm_paths() {
     assert!(
         decode(&path, &stop, |_, _| {
             fs::rename(&path, root.join("old.webm")).unwrap();
-            fs::write(&path, &data).unwrap();
+            write(&path, &data).unwrap();
             Ok(())
         })
         .is_err()
@@ -214,11 +283,11 @@ fn rejects_partial_links_mutation_and_non_webm_paths() {
 
 #[test]
 fn ebml_rejects_truncation_overlap_unsupported_tracks_and_bad_blocks() {
-    let dir = tempdir().unwrap();
+    let dir = private_test_dir();
     let path = dir.path().canonicalize().unwrap().join("bad.webm");
     let stop = AtomicBool::new(false);
     let reject = |bytes: &[u8]| {
-        fs::write(&path, bytes).unwrap();
+        write(&path, bytes).unwrap();
         assert!(decode(&path, &stop, |_, _| panic!("unexpected samples")).is_err());
     };
     let closed = movie(audio(), cluster(0, 3), false);
@@ -289,14 +358,14 @@ fn opus_packet_lengths_and_frame_counts_are_bounded() {
 
 #[test]
 fn long_stream_fails_if_late_data_is_broken_and_can_cancel_between_windows() {
-    let dir = tempdir().unwrap();
+    let dir = private_test_dir();
     let path = dir.path().canonicalize().unwrap().join("long.webm");
     let stop = AtomicBool::new(false);
     let mut media = (0..7)
         .flat_map(|i| cluster(i * 20_000, 1000))
         .collect::<Vec<_>>();
     media.extend([0xa3, 0x89, 0x81]);
-    fs::write(&path, movie(audio(), media, true)).unwrap();
+    write(&path, movie(audio(), media, true)).unwrap();
     let mut windows = 0;
     let result = decode(&path, &stop, |_, _| {
         windows += 1;
@@ -327,7 +396,10 @@ fn synthetic_webm_opus_mono_stereo_with_and_without_video() {
         ("chrome-legacy", 58 * 16 + 40, 12_238 * 16),
         ("chrome-vp9", 58 * 16 + 40, 12_238 * 16),
     ] {
-        let path = root.join(format!("{name}.webm"));
+        let dir = private_test_dir();
+        let path = dir.path().canonicalize().unwrap().join("fixture.part.webm");
+        let bytes = fs::read(root.join(format!("{name}.webm"))).unwrap();
+        write(&path, bytes).unwrap();
         let mut total = 0;
         decode(&path, &stop, |at, samples| {
             assert_eq!(at, start + total, "{name}");
@@ -342,7 +414,7 @@ fn synthetic_webm_opus_mono_stereo_with_and_without_video() {
 
 #[test]
 fn zero_length_numeric_elements_respect_defaults_and_signed_bounds() {
-    let dir = tempdir().unwrap();
+    let dir = private_test_dir();
     let path = dir.path().canonicalize().unwrap().join("empty.webm");
     let stop = AtomicBool::new(false);
     let check = |track: &[u8], scale: &[u8], channels: &[u8], padding: &[u8]| {
@@ -374,7 +446,7 @@ fn zero_length_numeric_elements_respect_defaults_and_signed_bounds() {
             .concat(),
         );
         let media = unknown(CLUSTER, [element(0xe7, []), group].concat());
-        fs::write(
+        write(
             &path,
             with_info(audio, media, true, element(0x2ad7b1, scale)),
         )
@@ -391,7 +463,7 @@ fn zero_length_numeric_elements_respect_defaults_and_signed_bounds() {
 
 #[test]
 fn video_extent_and_declared_duration_cannot_hide_truncated_audio() {
-    let dir = tempdir().unwrap();
+    let dir = private_test_dir();
     let path = dir.path().canonicalize().unwrap().join("video.webm");
     let stop = AtomicBool::new(false);
     let check =
@@ -417,7 +489,7 @@ fn video_extent_and_declared_duration_cannot_hide_truncated_audio() {
             let info = duration
                 .map(|ms| element(0x4489, ms.to_be_bytes()))
                 .unwrap_or_default();
-            fs::write(&path, with_info(tracks, unknown(CLUSTER, body), true, info)).unwrap();
+            write(&path, with_info(tracks, unknown(CLUSTER, body), true, info)).unwrap();
             validate_webm(&path, &stop)
         };
     check(b"V_VP9", None, Some(15), Some(105.)).unwrap();
@@ -434,7 +506,7 @@ fn video_extent_and_declared_duration_cannot_hide_truncated_audio() {
 }
 
 fn decode_drift(packets: i32, sign: i32) -> usize {
-    let dir = tempdir().unwrap();
+    let dir = private_test_dir();
     let path = dir.path().canonicalize().unwrap().join("drift.webm");
     let stop = AtomicBool::new(false);
     // +/- 500 ppm plus render-quantum jitter. Each 20 s cluster continues
@@ -449,7 +521,7 @@ fn decode_drift(packets: i32, sign: i32) -> usize {
         }
         media.extend(unknown(CLUSTER, body));
     }
-    fs::write(&path, movie(chrome_audio(), media, true)).unwrap();
+    write(&path, movie(chrome_audio(), media, true)).unwrap();
     let mut end = 40;
     let mut windows = 0;
     decode(&path, &stop, |at, samples| {
@@ -467,7 +539,7 @@ fn decode_drift(packets: i32, sign: i32) -> usize {
 }
 
 #[test]
-#[ignore = "Decodes a full three-hour synthetic recording through AudioToolbox"]
+#[ignore = "Decodes a full three-hour synthetic recording with the platform decoder"]
 fn three_hour_opus_clock_is_bounded_by_real_pts() {
     assert!(decode_drift(540_000, -1) >= 90);
 }
@@ -476,7 +548,7 @@ fn three_hour_opus_clock_is_bounded_by_real_pts() {
 fn sustained_drift_and_twenty_ms_jitter_retime_contiguous_windows() {
     assert_eq!(decode_drift(6500, -1), 2);
     assert_eq!(decode_drift(6500, 1), 2);
-    let dir = tempdir().unwrap();
+    let dir = private_test_dir();
     let path = dir.path().canonicalize().unwrap().join("bad-clock.webm");
     let stop = AtomicBool::new(false);
     for pattern in [
@@ -489,10 +561,10 @@ fn sustained_drift_and_twenty_ms_jitter_retime_contiguous_windows() {
         for ms in pattern {
             body.extend(block(ms, SILENCE));
         }
-        fs::write(&path, movie(chrome_audio(), unknown(CLUSTER, body), true)).unwrap();
+        write(&path, movie(chrome_audio(), unknown(CLUSTER, body), true)).unwrap();
         assert!(validate_webm(&path, &stop).is_err());
     }
-    fs::write(
+    write(
         &path,
         movie(chrome_audio(), cluster(MAX_MS as u32 - 10, 1), true),
     )

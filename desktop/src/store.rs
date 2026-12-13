@@ -11,6 +11,8 @@ use std::sync::{
 type Result<T> = std::result::Result<T, String>;
 
 #[cfg(feature = "native-runtime")]
+mod fleet;
+#[cfg(feature = "native-runtime")]
 pub(crate) mod host_activity;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod host_config;
@@ -217,6 +219,8 @@ impl Store {
         #[cfg(feature = "native-runtime")]
         host_config::init(&db)?;
         #[cfg(feature = "native-runtime")]
+        fleet::init(&db)?;
+        #[cfg(feature = "native-runtime")]
         host_resources::init(&db)?;
         #[cfg(feature = "native-runtime")]
         host_activity::init(&db)?;
@@ -283,7 +287,7 @@ impl Store {
         let mut stmt = self
             .db
             .prepare(
-                "SELECT id,title,updated,pinned FROM threads t WHERE archived=?1 AND NOT EXISTS (SELECT 1 FROM host_threads h WHERE h.thread=t.id AND h.trashed IS NOT NULL) AND
+                "SELECT id,title,updated,pinned FROM threads t WHERE archived=?1 AND NOT EXISTS(SELECT 1 FROM native_workers w WHERE w.child=t.id) AND NOT EXISTS (SELECT 1 FROM host_threads h WHERE h.thread=t.id AND h.trashed IS NOT NULL) AND
           (?2='' OR instr(lower(title),lower(?2))>0 OR EXISTS
             (SELECT 1 FROM lines WHERE thread=t.id AND instr(lower(body),lower(?2))>0))
           ORDER BY pinned DESC, updated DESC, id DESC",
@@ -396,6 +400,8 @@ impl Store {
         if self.sending() {
             return Err("请先停止当前回复".into());
         }
+        #[cfg(feature = "native-runtime")]
+        self.ensure_parent_removable(self.selected)?;
         changed_thread(self.db.execute(
             "UPDATE threads SET archived=? WHERE id=?",
             params![archived, self.selected],
@@ -406,6 +412,8 @@ impl Store {
         if self.sending() || self.selected == 0 {
             return Err("当前对话不能删除".into());
         }
+        #[cfg(feature = "native-runtime")]
+        self.ensure_parent_removable(self.selected)?;
         let tx = self.db.transaction().map_err(db_error)?;
         tx.execute("DELETE FROM drafts WHERE thread=?", [self.selected])
             .map_err(db_error)?;
@@ -434,6 +442,10 @@ impl Store {
     ) -> Result<Request> {
         if self.runs.len() >= 8 || self.runs.iter().any(|r| r.thread == thread) {
             return Err("已有回复正在生成，请稍后重试".into());
+        }
+        #[cfg(feature = "native-runtime")]
+        if thread != 0 && self.worker_parent(thread)?.is_some() {
+            return Err("子任务记录仅供复核，请在父对话发起新任务。".into());
         }
         // At most ten validated 512-byte filenames plus the display marker.
         // The wire request has a separate 128 KiB bound on the original text.
@@ -577,31 +589,10 @@ impl Store {
                 tx.execute("DELETE FROM drafts WHERE thread=?", [thread])
                     .map_err(db_error)?;
             }
-            tx.execute(
-                "INSERT INTO lines(thread,user,body,state) VALUES (?,1,?,'')",
-                params![id, body],
-            )
-            .map_err(db_error)?;
-            let line = tx.last_insert_rowid();
-            if let Some(digest) = attachment {
-                tx.execute(
-                    "INSERT INTO host_files(line,digest) VALUES (?,?)",
-                    params![line, digest],
-                )
-                .map_err(db_error)?;
-            }
-            if let Some(client) = submission {
-                host_threads::identify(&tx, line, client)?;
-            }
+            Self::append_prompt(&tx, id, body, submission, attachment)?;
         }
-        tx.execute(
-            "INSERT INTO lines(thread,user,body,state) VALUES (?,0,'','live')",
-            [id],
-        )
-        .map_err(db_error)?;
-        let row = tx.last_insert_rowid();
+        let row = Self::append_pending(&tx, id)?;
         tx.commit().map_err(db_error)?;
-        self.seq = ticket;
         if foreground {
             self.selected = id;
         }
@@ -622,6 +613,46 @@ impl Store {
                 state: "live".into(),
             });
         }
+        Ok(self.activate(id, row, ticket, messages))
+    }
+    fn append_prompt(
+        tx: &Connection,
+        id: i64,
+        body: &str,
+        submission: Option<&str>,
+        attachment: Option<&str>,
+    ) -> Result<()> {
+        tx.execute(
+            "INSERT INTO lines(thread,user,body,state) VALUES (?,1,?,'')",
+            params![id, body],
+        )
+        .map_err(db_error)?;
+        let line = tx.last_insert_rowid();
+        if let Some(digest) = attachment {
+            tx.execute(
+                "INSERT INTO host_files(line,digest) VALUES (?,?)",
+                params![line, digest],
+            )
+            .map_err(db_error)?;
+        }
+        if let Some(client) = submission {
+            host_threads::identify(tx, line, client)?;
+        }
+
+        Ok(())
+    }
+    fn append_pending(tx: &Connection, id: i64) -> Result<i64> {
+        tx.execute(
+            "INSERT INTO lines(thread,user,body,state) VALUES (?,0,'','live')",
+            [id],
+        )
+        .map_err(db_error)?;
+        let row = tx.last_insert_rowid();
+
+        Ok(row)
+    }
+    fn activate(&mut self, id: i64, row: i64, ticket: u64, messages: Vec<Value>) -> Request {
+        self.seq = ticket;
         let cancel = Arc::new(AtomicBool::new(false));
         self.runs.push(Run {
             ticket,
@@ -630,11 +661,11 @@ impl Store {
             thread: id,
             body: String::new(),
         });
-        Ok(Request {
+        Request {
             ticket,
             cancel,
             messages,
-        })
+        }
     }
     pub fn delta(&mut self, ticket: u64, chunk: &str) -> bool {
         let Some(run) = self

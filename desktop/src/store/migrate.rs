@@ -7,9 +7,13 @@ use crate::library::directory::Root;
 use ring::digest::{Context, SHA256, digest};
 use serde::Serialize;
 use stage::Output;
-pub(crate) use stage::publish_private;
 #[cfg(windows)]
-pub(super) use stage::{create_private, discard_private};
+pub(crate) use stage::create_private;
+#[cfg(windows)]
+pub(super) use stage::discard_private;
+#[cfg(all(windows, feature = "standalone"))]
+pub(crate) use stage::private_directory;
+pub(crate) use stage::publish_private;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{

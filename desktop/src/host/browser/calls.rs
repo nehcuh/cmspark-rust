@@ -62,6 +62,7 @@ impl Pending {
 
 #[derive(Default)]
 pub(super) struct Calls {
+    pub(super) approved: Option<super::super::fleet::Command>,
     pending: BTreeMap<String, Pending>,
     catalogs: BTreeMap<String, Catalog>,
 }
@@ -130,6 +131,10 @@ impl Calls {
         if req.local.is_some() {
             msg["worker_role_label"] = json!("本机资料");
             msg["risk_category"] = json!("local_read");
+        }
+        if matches!(req.local, Some(super::library::Read::Fleet)) {
+            msg["worker_role_label"] = json!("并行任务");
+            msg["risk_category"] = json!("fleet");
         }
         if let Some(tab) = req.tab {
             msg["tab_id"] = json!(tab);
@@ -217,6 +222,16 @@ impl Calls {
                         let _ = tx.try_send(reply);
                         return out;
                     }
+                    if matches!(req.local, Some(super::library::Read::Fleet)) {
+                        self.approved = Some(super::super::fleet::Command {
+                            thread: p.thread,
+                            peer,
+                            tool: req.name,
+                            args: req.params,
+                            reply: tx,
+                        });
+                        return out;
+                    }
                     if let Some(read) = req.local {
                         let reply = db
                             .ok_or_else(|| "本机资料不可用。".to_string())
@@ -252,8 +267,7 @@ impl Calls {
                             &mut self.catalogs,
                             &p.invalidated,
                         );
-                        if req.name == "close_tab"
-                            && result.is_ok()
+                        if (req.name == "navigate" || (req.name == "close_tab" && result.is_ok()))
                             && let Some(id) = req.tab
                         {
                             self.revoke(id, None, None);
@@ -342,6 +356,18 @@ impl Calls {
                 return false;
             }
             if p.tab == Some(tab) {
+                // Grants and snapshots have already been revoked above. Retain
+                // only the pending receipt for the exact approved navigation.
+                if matches!(p.phase, Phase::Execute)
+                    && opening.is_some_and(|(peer, url)| {
+                        peer == p.peer
+                            && p.work.as_ref().is_some_and(|(req, _)| {
+                                req.name == "navigate" && req.params["target_url"] == url
+                            })
+                    })
+                {
+                    return false;
+                }
                 count += usize::from(p.work.is_some());
                 draining = !matches!(p.phase, Phase::Confirm(_));
                 true

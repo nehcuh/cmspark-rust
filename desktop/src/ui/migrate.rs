@@ -199,9 +199,9 @@ impl Workspace {
         let hint = if cfg!(target_os = "macos") {
             "可按 ⌘⇧. 显示隐藏目录。"
         } else if cfg!(target_os = "linux") {
-            "可按 Ctrl+H 显示隐藏目录。WebM 录制仅归档。"
+            "可按 Ctrl+H 显示隐藏目录。未通过音轨校验的 WebM 仅归档。"
         } else {
-            "请选择本地磁盘上的完整目录。WebM 录制仅归档。"
+            "请选择本地磁盘上的完整目录。未通过音轨校验的 WebM 仅归档。"
         };
         let mut area=v_flex().gap_3().p_4().rounded(px(12.)).border_1().border_color(cx.theme().border)
             .child(h_flex().gap_3().child(badge("folder-open",0x6559ce,cx))

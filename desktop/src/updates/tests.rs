@@ -195,3 +195,29 @@ fn real_tls_request_is_manual_anonymous_bounded_and_never_follows_redirects() {
         }
     }
 }
+
+#[test]
+fn native_zip_metadata_matches_the_platform_and_architecture_exactly() {
+    for platform in ["windows-x64", "linux-x64", "linux-arm64"] {
+        let parse = |extensions: &[&str]| {
+            let names = extensions
+                .iter()
+                .map(|ext| asset(&format!("CMspark-Native-v2.10.0-{ext}")))
+                .collect();
+            Release::parse(
+                &serde_json::to_vec(&metadata(names)).unwrap(),
+                Some(platform),
+            )
+        };
+        let name = format!("{platform}.zip");
+        let hit = parse(&[&name]).unwrap().checksum().unwrap();
+        assert!(hit.ends_with(&name));
+        assert!(parse(&[&name, &name]).is_err());
+        assert!(
+            parse(&[&format!("{platform}.dmg"), "arm64.zip", "windows-arm64.zip"])
+                .unwrap()
+                .checksum()
+                .is_none()
+        );
+    }
+}

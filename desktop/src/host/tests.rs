@@ -31,7 +31,22 @@ fn paired_workspace(cx: &mut TestAppContext) {
         std::env::var("CMSPARK_HOST_FIXTURE").as_deref(),
         Ok("isolated")
     );
+    #[cfg(not(windows))]
     let dir = crate::store::private_test_dir();
+    // GetTempPath2 may ignore TMPDIR on Windows. Use the fixture's own
+    // directory so the controller verifies exactly the isolated archive.
+    #[cfg(windows)]
+    let dir = match std::env::var_os("TMPDIR") {
+        Some(root) => {
+            let root = std::path::PathBuf::from(root);
+            assert!(root.is_absolute());
+            tempfile::Builder::new()
+                .prefix("cmspark-private-")
+                .tempdir_in(root)
+                .unwrap()
+        }
+        None => crate::store::private_test_dir(),
+    };
     let (win, app) = crate::tests::fixture(cx, false);
     let (tx, rx) = async_channel::bounded(256);
     let (commands, input) = mpsc::channel();
@@ -153,10 +168,8 @@ fn paired_workspace(cx: &mut TestAppContext) {
                                 status["accepted"] = json!(s.try_close(cx));
                             }
                             "approve-assistant" => s.approve_meeting_assistant(cx),
-                            #[cfg(target_os = "macos")]
                             "approve-video" => s.approve_meeting_video(cx),
                             "approve-wave" => s.approve_meeting_wave(cx),
-                            #[cfg(target_os = "macos")]
                             "approve-vision" => s.approve_meeting_vision(cx),
                             "revoke-assistant" => s.revoke_meeting_assistant(cx),
                             "status" => {}

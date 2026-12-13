@@ -7,7 +7,6 @@ use super::{
     input::{Element, Input},
     packet,
 };
-use std::{path::Path, sync::atomic::AtomicBool};
 
 pub(super) struct Stream<'a> {
     input: Input<'a>,
@@ -36,8 +35,7 @@ struct Block {
 }
 
 impl<'a> Stream<'a> {
-    pub fn open(path: &'a Path, stop: &'a AtomicBool) -> Result<Self> {
-        let mut input = Input::new(path, stop)?;
+    pub fn open(mut input: Input<'a>) -> Result<Self> {
         let header = header::parse(&mut input)?;
         Ok(Self {
             input,
