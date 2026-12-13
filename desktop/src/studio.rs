@@ -67,7 +67,7 @@ pub struct Studio {
     pub(crate) quick: crate::mini::chat::State,
     pub mini_meeting: Option<AnyWindowHandle>,
     pub mini_tasks: Option<AnyWindowHandle>,
-    #[cfg(not(target_os = "macos"))]
+    pub(crate) text_review: Option<uuid::Uuid>,
     pub(crate) main_handle: AnyWindowHandle,
     pub opening_mini: bool,
     #[cfg(target_os = "linux")]
@@ -131,6 +131,7 @@ impl Studio {
     }
 
     pub(crate) fn cancel_approvals(&mut self) {
+        self.text_review = None;
         self.tools.cancel();
         self.voice.cancel();
         self.migration.close_visual();
@@ -228,7 +229,7 @@ impl Studio {
                     let _ = owner.update(cx, |s, cx| {
                         if s.local.is_some() {
                             s.menu_command(menu::Command::Quit, w, cx);
-                        } else {
+                        } else if s.try_close(cx) {
                             cx.quit();
                         }
                     });
@@ -249,7 +250,7 @@ impl Studio {
             quick: Default::default(),
             mini_meeting: None,
             mini_tasks: None,
-            #[cfg(not(target_os = "macos"))]
+            text_review: None,
             main_handle: w.window_handle(),
             opening_mini: false,
             #[cfg(target_os = "linux")]

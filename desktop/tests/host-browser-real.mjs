@@ -79,6 +79,17 @@ let origin, other, tabId, round = 0
 const sessionViews=[]
 const fileBody="Synthetic document fixture"
 const fileRequests=[]
+const directFiles={
+  "file-redirect":{path:"/redirect.txt",label:"Redirect",reject:true},
+  "file-formula":{path:"/reports/invalid.csv",label:"Formula",mime:"text/csv",body:"name,value\nsample,=1+1",reject:true},
+  "file-approved":{path:"/report.txt",label:"Report",mime:"text/plain",body:fileBody},
+  "file-doc":{path:"/docs/guide.txt",label:"Guide",mime:"text/plain",body:"合成说明 SECRET_DOC"},
+  "file-table":{path:"/reports/table.csv",label:"Table",mime:"text/csv",body:"列名,值\r\nSECRET_TABLE,123\r\n"},
+  "file-data":{path:"/files/data.json",label:"Data",mime:"application/json",body:'{"synthetic":"SECRET_DATA"}'},
+  "file-markdown":{path:"/downloads/readme.md",label:"Manual",mime:"text/markdown",body:"# SECRET_MANUAL\n\n- First item\n"},
+}
+const downloadCases=["file-redirect","file-formula","file-denied","file-approved","file-repeat","file-doc","file-table","file-data","file-markdown"]
+const downloadCase=kind=>directFiles[kind==="file-denied" || kind==="file-repeat"?"file-approved":kind]
 // These names are only exercised by tunnelling through our deny-by-default
 // proxy to the same loopback TLS listener. No external DNS or target sockets.
 const articleSource="https://developer.mozilla.org/en-US/docs/Web/API/Window"
@@ -110,6 +121,19 @@ const legacy = Array.from(bridge.matchAll(/case\s+"([^"]+)":/g), m => m[1])
 assert.deepEqual([...legacy,"get_interactive_snapshot"].sort(), [...allowed,...excluded].sort())
 function decide(request) {
   assert.equal(request.stream, false)
+  if(flow==="turn-context") {
+    const text=JSON.stringify(request.messages)
+    assert(!text.includes("PRIVATE_SKIP") && !text.includes("context_review"))
+    if(round===0) {
+      assert(text.includes("核对行程") && text.includes("ONE_SHOT_NOTE") && text.includes("ONE_SHOT_SKILL"))
+    } else {
+      assert.equal(round,1)
+      assert(!text.includes("ONE_SHOT_NOTE") && !text.includes("ONE_SHOT_SKILL"))
+      assert(text.includes("不引用继续"))
+    }
+    round++
+    return []
+  }
   if (flow === "stop") assert.equal(round, 0, "Stopping must not trigger another model call")
   if (flow === "deny" && round === 3) {
     assert.equal("tools" in request, false)
@@ -201,16 +225,19 @@ function decide(request) {
     }
   }
   if(flow.startsWith("file-")){
-    const filenameHint=flow==="file-redirect"?"redirect.txt":"report.txt"
-    const bytes=Buffer.byteLength(fileBody)
+    const file=downloadCase(flow)
+    const filenameHint=file.path.split("/").at(-1)
+    const bytes=Buffer.byteLength(file.body||"")
     const filename=flow==="file-repeat"?"report (1).txt":filenameHint
-    if (JSON.stringify(request.messages).includes(fileBody))throw Error("File disclosure")
+    const messages=JSON.stringify(request.messages)
+    if (messages.includes(fileBody) || /SECRET_(?:DOC|TABLE|DATA|MANUAL)|=1\+1/.test(messages))throw Error("File disclosure")
     switch(round++){
       case 0:return [tool("list_tabs")]
       case 1:{
         tabId=data[0].id
-        const call=tool("browser_download",{text:flow==="file-redirect"?"Redirect":"Report",filenameHint})
-        if(flow!=="file-redirect") issued.push("browser_download")
+        const directory=file.path.split("/").at(-2)
+        const call=tool("browser_download",{text:file.label,filenameHint,...(directory?{sourceDirectory:directory}:{})})
+        if(!file.reject) issued.push("browser_download")
         return [call]
       }
       case 2:
@@ -470,8 +497,10 @@ async function confirm(name, action = "allow", stage) {
       }
     }
   } else if (name !== "list_tabs") assert(preview.includes(flow==="guest"?other:origin) && preview.includes("#" + tabId))
-  if(stage==="save"){
-    assert(preview.includes("纯文本") && preview.includes(origin+"/report.txt") && preview.includes(Buffer.byteLength(fileBody)+" 字节"))
+  if(name==="browser_download"){
+    const file=downloadCase(flow)
+    assert(preview.includes("纯文本") && preview.includes(origin+file.path))
+    if(stage==="save")assert(preview.includes(Buffer.byteLength(file.body)+" 字节"))
   }
   if(stage===1) assert(preview.includes("第 1 步") && preview.includes("不会把图片交给模型"))
   if(stage===2){
@@ -545,15 +574,16 @@ try {
       }
       return res.writeHead(404).end()
     }
-    if(req.url==="/report.txt" || req.url==="/redirect.txt"){
+    const direct=Object.values(directFiles).find(file=>file.path===req.url)
+    if(direct){
       fileRequests.push(req.url)
       if(req.headers.cookie || req.headers.authorization || req.headers.referer)failure=Error("Non-anonymous file request")
       if(req.url==="/redirect.txt"){
         res.writeHead(302,{"Location":other+"/report.txt"})
         return res.end()
       }
-      res.writeHead(200,{"Content-Type":"text/plain; charset=utf-8","Content-Length":Buffer.byteLength(fileBody)})
-      return res.end(fileBody)
+      res.writeHead(200,{"Content-Type":direct.mime+"; charset=utf-8","Content-Length":Buffer.byteLength(direct.body)})
+      return res.end(direct.body)
     }
     if(req.url==="/chart.svg"){
       res.writeHead(200,{"Content-Type":"image/svg+xml"})
@@ -561,7 +591,8 @@ try {
     }
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" })
     if (req.url === "/") return res.end(fixture)
-    if(req.url==="/files")return res.end('<!doctype html><title>Text links</title><a href="/report.txt" download>Report</a><br><a href="/redirect.txt" download>Redirect</a>')
+    if(req.url==="/files")return res.end('<!doctype html><title>Text links</title>'+Object.values(directFiles)
+      .map(file=>'<a href="'+file.path+'" download>'+file.label+'</a>').join("<br>"))
     if(req.url==="/picture") return res.end('<!doctype html><title>Review</title><h1>Fixture pictures</h1><img style="position:absolute;left:12px;top:105px" class="chart" src="/chart.svg">')
     if (req.url === "/session") {
       sessionViews.push(req.headers.host)
@@ -654,7 +685,21 @@ try {
   await send("Target.createTarget", { url: base + "sidepanel.html" })
   panel = await attach("sidepanel.html")
   await wait("extension UI", () => panel.read("document.body?.innerText.length>5"))
-  await panel.read('(()=>{window.events=[];chrome.runtime.onMessage.addListener(m=>{events.push([m.type,m.thread_id||m.thread?.id,m.request_type,m.stop_thread,m.stop_thread_id])})})()')
+  // Project only fixed stage/error labels. Never retain prompts, nonces, file data or raw errors.
+  await panel.read(`(()=>{
+    window.events=[]
+    chrome.runtime.onMessage.addListener(m=>{
+      let stage
+      if(m.type==="security.confirmation.request" && m.tool_name==="browser_download" && typeof m.code_preview==="string")
+        stage=m.code_preview.includes("第 2 步")?"save_review":m.code_preview.includes("第 1 步")?"fetch_review":"unknown_review"
+      if(m.type==="chat.error"){
+        const error=typeof m.error==="string"?m.error:""
+        stage=error.includes("Chrome 未确认成功")?"chrome_refused":error.includes("浏览器回执无效")?"bad_receipt":
+          error.includes("请重新确认标签页")?"stale_tab":error.includes("到期")?"expired":"other_error"
+      }
+      events.push([m.type,m.thread_id||m.thread?.id,m.request_type,m.stop_thread,m.stop_thread_id,stage])
+    })
+  })()`)
   const message = async m => {
     const answer = await panel.read("chrome.runtime.sendMessage(" + JSON.stringify(m) + ")")
     assert.equal(answer?.ok, true)
@@ -691,6 +736,41 @@ try {
   }
   flow = reviewThread
   await exerciseReview({panel,send,attach,start,received,confirm,wait,records,rust})
+  // The report remains the panel's active conversation. Use its real input
+  // instead of opening a second thread that would not own this composer.
+  flow="turn-context"
+  round=0
+  const contextDone=n=>wait("context reply "+n,()=>panel.read('events.filter(([k,t])=>k==="chat.done"&&t==='+
+    JSON.stringify(reviewThread)+').length==='+n))
+  await message({type:"skill.import",content:"---\nname: route-check\ndescription: 核对行程\ntags: [行程]\n---\nONE_SHOT_SKILL"})
+  await message({type:"knowledge.import",user_gesture:true,title:"核对行程",content:"ONE_SHOT_NOTE"})
+  await message({type:"knowledge.import",user_gesture:true,title:"核对行程备份",content:"PRIVATE_SKIP"})
+  const writeQuestion=async text=>{
+    const input='document.querySelector(\'textarea[aria-label="消息内容"]\')'
+    await wait("editable question",()=>panel.read('!!'+input+'&&!'+input+'.disabled'))
+    await panel.read('(()=>{const el='+input+';Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value").set.call(el,'+
+      JSON.stringify(text)+');el.dispatchEvent(new Event("input",{bubbles:true}))})()')
+    await wait("new input",()=>panel.read(input+'.value==='+JSON.stringify(text)))
+  }
+  const clickUI=async selector=>wait("context control "+selector,()=>panel.read(
+    '(()=>{const el=document.querySelector('+JSON.stringify(selector)+');if(!el||el.disabled||!el.getBoundingClientRect().width)return false;el.click();return true})()'))
+  await writeQuestion("核对行程")
+  await clickUI('button[aria-label="对话上下文"]')
+  await clickUI('[data-testid="context-match"]')
+  await wait("three passive metadata matches",()=>panel.read('document.querySelectorAll("[data-testid^=context-choice-]").length===3'))
+  assert.equal(round,0)
+  const reviewed=await panel.read('document.querySelector("[data-testid=context-submit]").closest("fieldset").innerText')
+  assert(reviewed.includes("本机") && reviewed.includes("route-check") && !reviewed.includes("ONE_SHOT"))
+  await panel.read('[...document.querySelectorAll("[data-testid^=context-choice-]")].filter(c=>!c.closest("label").innerText.includes("备份")).forEach(c=>c.click())')
+  await clickUI('[data-testid="context-submit"]')
+  await contextDone(2)
+  assert.equal(round,1)
+  await sleep(850)
+  await message({type:"chat.send",threadId:reviewThread,message:"不引用继续"})
+  await contextDone(3)
+  assert.equal(round,2)
+  console.log("PASS real context chooser sends only reviewed local sources once and no unselected metadata or bodies")
+  await sleep(850)
   await send("Target.activateTarget", { targetId: page.targetId })
   tabId=await panel.read("chrome.tabs.query({active:true,lastFocusedWindow:true}).then(t=>t[0].id)")
   const visit=async path=>{
@@ -728,29 +808,31 @@ try {
   }
   console.log("PASS document link reviewed once, denial, changed href and redirected receipt refused, background tab read only after fresh approvals")
   await visit("/files")
-  for(const kind of ["file-redirect","file-denied","file-approved","file-repeat"]){
+  for(const kind of downloadCases){
     flow=kind
-    const save=kind==="file-approved"||kind==="file-repeat"
+    const file=downloadCase(kind)
+    const save=!file.reject && kind!=="file-denied"
     await start()
     await confirm("list_tabs")
     await confirm("browser_download")
-    if(flow==="file-redirect"){
+    if(file.reject){
       await received("chat.error")
       assert.equal(round,2)
     } else {
       await confirm("browser_download",save?"allow":"deny","save")
       if(save){
         await confirm("downloads_find")
-        assert.equal(readFileSync(join(out,"report.txt"),"utf8"),fileBody)
-        if(flow==="file-repeat")assert.equal(readFileSync(join(out,"report (1).txt"),"utf8"),fileBody)
+        const name=flow==="file-repeat"?"report (1).txt":file.path.split("/").at(-1)
+        assert.equal(readFileSync(join(out,name),"utf8"),file.body)
       }
       await received("chat.done")
     }
     if(!save)assert.deepEqual(readdirSync(out),[])
     await sleep(850)
   }
-  assert.deepEqual(fileRequests,["/redirect.txt","/report.txt","/report.txt","/report.txt"])
-  console.log("PASS anonymous direct text to isolated Downloads, redirect and denial refused, lookup by task receipt only")
+  assert.deepEqual(fileRequests,downloadCases.map(kind=>downloadCase(kind).path))
+  assert.deepEqual(readdirSync(out).sort(),["data.json","guide.txt","readme.md","report (1).txt","report.txt","table.csv"])
+  console.log("PASS anonymous TXT, CSV, JSON and Markdown to isolated Downloads, redirect, formulas and denial refused, lookup by task receipt only")
   await visit("/")
   flow = "deny"
   await start()
@@ -1080,6 +1162,11 @@ try {
   await exerciseMiniWindows({send,attach,base,wait})
 } catch (e) {
   console.error("FAIL", e.message, "model rounds", round, "page events", pageEvents)
+  if(panel && downloadCases.includes(flow)){
+    const stages=await panel.read(`events.filter(row=>row[1]===${JSON.stringify(flow)}&&row[5]).slice(-4).map(row=>row[5])`).catch(()=>["panel_unavailable"])
+    console.error("Download checkpoints", {flow, stages, redirects:fileRequests.filter(x=>x==="/redirect.txt").length,
+      reports:fileRequests.filter(x=>x==="/report.txt").length})
+  }
   if (panel) console.error("Frame types", await panel.read("events.slice(-12).map(x=>x[2]||x[0])").catch(() => []))
   process.exitCode = 1
 } finally {

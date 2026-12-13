@@ -36,6 +36,7 @@ mod attachment;
 pub(crate) mod book;
 mod browser;
 pub(crate) mod control;
+mod desktop_input;
 pub(crate) mod env;
 mod fleet;
 pub(crate) mod handoff;
@@ -103,6 +104,7 @@ pub struct Host {
     pub(crate) digests: manage::Digests,
     probes: HashMap<u64, probe::Running>,
     suggestions: HashMap<u64, probe::semantic::Proposal>,
+    context_reviews: HashMap<u64, routes::ContextReview>,
     remote: Option<(inference::Endpoint, String)>,
     remote_epoch: u64,
     pub peers: HashSet<u64>,
@@ -175,6 +177,7 @@ impl Host {
             digests: Default::default(),
             probes: Default::default(),
             suggestions: Default::default(),
+            context_reviews: Default::default(),
             remote: None,
             remote_epoch: 0,
             peers: HashSet::new(),
@@ -585,7 +588,10 @@ impl Host {
                 .ok_or("浏览器连接或授权已失效")?;
             let row = db.host_row(run.turn.row)?;
             if let Some(owner) = &run.worker {
-                if !owner.permits_read(self, db, peer, &run.turn.thread, &call.name)? {
+                if call.args.get("review_comparison").is_some()
+                    || !owner.permits_read(self, db, peer, &run.turn.thread, &call.name)?
+                    || !owner.begin_read(&call.name)
+                {
                     return Err("WORKER_READ_ONLY".into());
                 }
             } else if row["execution_policy"] == "plan_readonly" {
@@ -629,7 +635,12 @@ impl Host {
                         )
                         .0;
                         frame["parent_thread_id"] = json!(parent);
-                        frame["worker_role_label"] = json!(format!("本机资料 · {role}"));
+                        let scope = if matches!(call.name.as_str(), "get_page_text" | "list_tabs") {
+                            "网页阅读"
+                        } else {
+                            "本机资料"
+                        };
+                        frame["worker_role_label"] = json!(format!("{scope} · {role}"));
                         let preview = format!(
                             "主对话 {parent} · 子任务 {role}（{}）\n{}",
                             run.turn.thread,
@@ -808,6 +819,7 @@ impl Workspace {
             self.host.stop_loops(db, Some(peer));
         }
         self.host.parsing.retain(|_, p| p.peer != peer);
+        self.host.context_reviews.remove(&peer);
         if self.host.peers.is_empty() {
             if self.host.server.is_some() {
                 self.host.status = "扩展已断开，等待重新连接。".into();

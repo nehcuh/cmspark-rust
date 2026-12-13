@@ -20,6 +20,59 @@ mod linux;
 #[cfg(windows)]
 mod windows;
 
+use crate::Event;
+use async_channel::Sender;
+
+// A full workspace channel must not block a native callback or drop a
+// command. Always go through the same FIFO, even when there is room now,
+// so that a later click cannot overtake a pending stop.
+struct Actions {
+    #[cfg(target_os = "macos")]
+    tx: Sender<Event>,
+    #[cfg(target_os = "macos")]
+    queue: dispatch2::DispatchRetained<dispatch2::DispatchQueue>,
+    #[cfg(not(target_os = "macos"))]
+    queue: std::sync::mpsc::Sender<Command>,
+}
+
+impl Actions {
+    #[cfg(target_os = "macos")]
+    fn new(tx: Sender<Event>) -> Self {
+        Self {
+            tx,
+            queue: dispatch2::DispatchQueue::new("io.cmspark.native.status-actions", None),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn try_new(tx: Sender<Event>) -> Option<Self> {
+        let (queue, commands) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("cmspark-status-actions".into())
+            .spawn(move || {
+                for command in commands {
+                    if tx.send_blocking(Event::Menu(command)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { queue })
+    }
+
+    fn send(&self, command: Command) {
+        #[cfg(target_os = "macos")]
+        {
+            let tx = self.tx.clone();
+            self.queue.exec_async(move || {
+                let _ = tx.send_blocking(Event::Menu(command));
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = self.queue.send(command);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(isize)]
 pub enum Command {
@@ -132,3 +185,61 @@ pub(crate) fn panel_visible(w: &Window, show: bool) -> bool {
 pub(crate) use linux::dismiss_countdown;
 #[cfg(windows)]
 pub(crate) use windows::{dismiss_countdown, panel_visible};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+
+    // Keep the workspace full until the callback has returned and its menu
+    // has been dropped. Then require the exact click sequence, once each.
+    pub(super) fn full_channel(
+        callback: impl FnOnce(Sender<Event>) + Send + 'static,
+        expected: &[Command],
+    ) {
+        let (tx, rx) = async_channel::bounded(1);
+        assert!(tx.try_send(Event::Menu(Command::Chat)).is_ok());
+        let (sent, called) = mpsc::channel();
+        std::thread::spawn(move || {
+            callback(tx);
+            let _ = sent.send(());
+        });
+        let timeout = Duration::from_secs(2);
+        called.recv_timeout(timeout).unwrap();
+        let (observed, received) = mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(Event::Menu(cmd)) = rx.recv_blocking() {
+                let _ = observed.send(cmd);
+            }
+        });
+        for command in std::iter::once(Command::Chat).chain(expected.iter().copied()) {
+            assert_eq!(received.recv_timeout(timeout).unwrap(), command);
+        }
+        assert_eq!(
+            received.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn full_event_channel_preserves_stop_before_quit_and_never_blocks_the_caller() {
+        full_channel(
+            |tx| {
+                #[cfg(target_os = "macos")]
+                let actions = Actions::new(tx);
+                #[cfg(not(target_os = "macos"))]
+                let actions = Actions::try_new(tx).unwrap();
+                actions.send(Command::Show);
+                actions.send(Command::StopRecording);
+                actions.send(Command::Show);
+                actions.send(Command::Quit);
+            },
+            &[
+                Command::Show,
+                Command::StopRecording,
+                Command::Show,
+                Command::Quit,
+            ],
+        );
+    }
+}

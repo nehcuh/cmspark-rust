@@ -372,15 +372,7 @@ impl Calls {
                                 req.params = json!({"tabId":tab,"native_preview":data["ticket"]});
                                 req.preview = review.review(data, tab, origin);
                             } else {
-                                let url = format!(
-                                    "{origin}/{}",
-                                    data["filename"].as_str().expect("validated filename")
-                                );
-                                req.preview = format!(
-                                    "第 2 步 · Chrome 标签页 #{tab}\n将 {url} 保存到 Chrome 下载目录。\n纯文本 · {} 字节 · 重名时自动改名。只将文件名和大小交给本机模型。",
-                                    data["bytes"]
-                                );
-                                req.params = json!({"tabId":tab,"native_download":data["ticket"],"filenameHint":data["filename"],"bytes":data["bytes"]});
+                                req.request_save(&data, tab, origin);
                             }
                             req.deadline = catalog.deadline.min(now + Duration::from_secs(45));
                             let timeout = req.deadline.saturating_duration_since(now).as_millis();

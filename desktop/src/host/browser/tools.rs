@@ -47,7 +47,7 @@ mod wait;
 pub(super) fn definitions() -> Vec<Value> {
     [
         ("list_tabs", "逐次征得同意后列出最多 64 个普通网页的 Chrome 标签编号、来源站和标题。必须先调用此工具，禁止猜测编号。"),
-        ("browser_download","仅在用户明确要保存文件时申请。text 须与可见下载链接完全相同，filenameHint 须是已知的简单 .txt 文件名。仅支持已确认 HTTPS 站点根目录的同名直链。先授权匿名获取，核对文件名和字节数后再次确认保存。"),
+        ("browser_download","仅在用户明确要保存时申请。text 须与可见下载链接完全相同，filenameHint 只填已知文件名（.txt、.json、简单 .csv 或无嵌入 .md）。仅限当前 HTTPS 站点的公开直链，位于根目录时省略 sourceDirectory，其他目录只能填写列出的单级目录名。不得猜测路径。先批准匿名获取，核对地址和大小后再确认保存。"),
         ("downloads_find","确认后仅查看本次标签列表有效期内，通过 browser_download 从该标签保存的最近一份文本文件是否存在。filenameHint 为原始完整文件名。不会搜索下载历史。"),
         ("screenshot","仅在用户明确要求看图时，申请截取刚列出的当前可见 HTTPS 网页。用户还要在确认台核对图片和接收方。只送当前本机模型，随后直接回答，不能继续调用工具。禁止截取登录、凭据或其他敏感资料。"),
         ("analyze_image","仅在用户要求时分析当前可见 HTTPS 页中一张完整、未遮挡的同源图片，selector 限 img、img#标识 或 img.类名。仅截取可见像素，禁止验证码及敏感资料，不下载文件。用户查看图片再次确认后由当前本机模型直接回答。"),
@@ -79,9 +79,10 @@ pub(super) fn definitions() -> Vec<Value> {
         }
         match name {
             "browser_download"|"downloads_find"=>{
-                fields["filenameHint"]=json!({"type":"string","maxLength":68});
+                fields["filenameHint"]=json!({"type":"string","maxLength":if name=="browser_download"{69}else{78}});
                 if name=="browser_download"{
                     fields["text"]=json!({"type":"string","maxLength":80});
+                    fields["sourceDirectory"]=json!({"type":"string","enum":download::DIRECTORIES});
                 }
             }
             "screenshot"|"analyze_image"=>{
@@ -120,7 +121,7 @@ pub(super) fn definitions() -> Vec<Value> {
             _=>{}
         }
         let required: Vec<_> = fields.as_object().unwrap().keys().filter(|f| {
-            *f!="prompt" && !matches!(name,"wait_for"|"scroll"|"scroll_to"|"get_page_text") || *f=="tabId"
+            *f!="prompt" && *f!="sourceDirectory" && !matches!(name,"wait_for"|"scroll"|"scroll_to"|"get_page_text") || *f=="tabId"
         }).collect();
         let mut schema=json!({"type":"object","properties":fields,"required":required,"additionalProperties":false});
         if matches!(name, "scroll"|"scroll_to") {
@@ -231,7 +232,10 @@ impl Request {
         }
         let (name, keys) = match tool {
             "list_tabs" => ("list_tabs", 0),
-            "browser_download" => ("browser_download", 3),
+            "browser_download" => (
+                "browser_download",
+                3 + usize::from(params.get("sourceDirectory").is_some()),
+            ),
             "downloads_find" => ("downloads_find", 2),
             "screenshot" => (
                 "screenshot",

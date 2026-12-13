@@ -320,7 +320,7 @@ impl Render for Review {
                                 .label("查看待办")
                                 .on_click(cx.listener(|s, _, w, cx| {
                                     if s.live(cx)
-                                        && s.workspace.update(cx, super::tasks::open).is_ok()
+                                        && s.workspace.update(cx, super::tasks::show_saved).is_ok()
                                     {
                                         w.remove_window();
                                     }

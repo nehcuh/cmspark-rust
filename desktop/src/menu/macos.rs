@@ -1,7 +1,7 @@
+pub(super) use super::Actions;
 use super::{COMMANDS, Command, tasks_title};
 use crate::Event;
 use async_channel::Sender;
-use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
@@ -26,29 +26,6 @@ pub(super) fn hide_workspace(window: &gpui_kit::Window) -> Option<()> {
     let owner = view.window()?;
     owner.orderOut(None);
     Some(())
-}
-
-pub(super) struct Actions {
-    pub(super) tx: Sender<Event>,
-    queue: DispatchRetained<DispatchQueue>,
-}
-
-impl Actions {
-    pub(super) fn new(tx: Sender<Event>) -> Self {
-        Self {
-            tx,
-            queue: DispatchQueue::new("io.cmspark.native.status-actions", None),
-        }
-    }
-
-    pub(super) fn send(&self, command: Command) {
-        // The workspace channel may be full of streamed tokens. Never block
-        // AppKit, drop a stop/quit action or reorder two clicks on that account.
-        let tx = self.tx.clone();
-        self.queue.exec_async(move || {
-            let _ = tx.send_blocking(Event::Menu(command));
-        });
-    }
 }
 
 define_class!(
@@ -204,7 +181,6 @@ impl Drop for Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::mpsc, time::Duration};
 
     #[test]
     fn only_known_visible_enabled_rows_dispatch() {
@@ -219,30 +195,6 @@ mod tests {
         assert_eq!(Command::from_item(stop, true, true), None);
         assert_eq!(tasks_title(0), "后台任务");
         assert_eq!(tasks_title(3), "后台任务（3）");
-    }
-
-    #[test]
-    fn full_event_channel_preserves_stop_before_quit_and_never_blocks_the_caller() {
-        let (tx, rx) = async_channel::bounded(1);
-        assert!(tx.try_send(Event::Menu(Command::Chat)).is_ok());
-        let (sent, called) = mpsc::channel();
-        let actions = Actions::new(tx);
-        std::thread::spawn(move || {
-            actions.send(Command::StopRecording);
-            actions.send(Command::Quit);
-            let _ = sent.send(());
-        });
-        let timeout = Duration::from_secs(2);
-        called.recv_timeout(timeout).unwrap();
-        let (observed, received) = mpsc::channel();
-        std::thread::spawn(move || {
-            while let Ok(Event::Menu(cmd)) = rx.recv_blocking() {
-                let _ = observed.send(cmd);
-            }
-        });
-        for cmd in [Command::Chat, Command::StopRecording, Command::Quit] {
-            assert_eq!(received.recv_timeout(timeout).unwrap(), cmd);
-        }
     }
 
     #[test]

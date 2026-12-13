@@ -38,7 +38,18 @@ site.listen(0,'127.0.0.1');await once(site,'listening')
 const origin='http://127.0.0.1:'+site.address().port
 let denied=0
 const block=http.createServer((req,res)=>{denied++;res.writeHead(403);res.end()})
-for(const kind of ['connect','upgrade'])block.on(kind,(_req,socket)=>{denied++;socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')})
+// A background probe can abandon the rejected tunnel before the proxy
+// flushes its 403. Never suppress errors on site, model or extension sockets.
+let abandoned=0
+for(const kind of ['connect','upgrade'])block.on(kind,(_req,socket)=>{
+ denied++
+ socket.on('error',e=>{
+   if(e.code==='ECONNRESET'){abandoned++;return}
+   console.error('Unexpected refusal socket error',e)
+   process.exitCode=1
+ })
+ socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+})
 block.listen(0,'127.0.0.1');await once(block,'listening')
 const localEnv={HOME:profile,TMPDIR:profile,PATH:'/usr/bin:/bin:/usr/sbin:/sbin'}
 
@@ -175,7 +186,7 @@ try{
  }
  process.exitCode=1
 }finally{
- console.log('Denied outside fixture allowlist:',denied)
+ console.log('Denied outside fixture allowlist:',denied,'abandoned tunnels:',abandoned)
  if(chrome.exitCode===null){await send('Browser.close').catch(()=>null);await Promise.race([once(chrome,'exit'),delay(950)]);if(chrome.exitCode===null)chrome.kill()}
  const exited=rust.exitCode==null ? once(rust,"exit") : Promise.resolve()
  rust.stdin.end("quit\n");await exited

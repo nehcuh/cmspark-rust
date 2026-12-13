@@ -1,4 +1,4 @@
-use super::{COMMANDS, Command, portable::State};
+use super::{Actions, COMMANDS, Command, portable::State};
 use crate::Event;
 use async_channel::Sender;
 use gpui_kit::{Pixels, Point, Window};
@@ -77,12 +77,12 @@ pub(crate) fn move_panel(w: &Window, anchor: Point<Pixels>) -> bool {
 }
 
 struct Item {
-    tx: Sender<Event>,
+    actions: Actions,
     state: State,
     icon: Icon,
 }
 impl Item {
-    fn new(tx: Sender<Event>) -> Option<Self> {
+    fn new(actions: Actions) -> Option<Self> {
         let mut image = image::load_from_memory_with_format(
             include_bytes!("../../../../companion/assets/cmspark.png"),
             image::ImageFormat::Png,
@@ -99,7 +99,7 @@ impl Item {
             data: image.into_raw(),
         };
         Some(Self {
-            tx,
+            actions,
             state: State::default(),
             icon,
         })
@@ -111,7 +111,7 @@ impl Item {
         if cmd == Command::StopRecording && !self.state.recording {
             return;
         }
-        let _ = self.tx.try_send(Event::Menu(cmd));
+        self.actions.send(cmd);
     }
 }
 
@@ -149,11 +149,12 @@ impl ksni::Tray for Item {
 pub(super) struct Tray(Sender<State>);
 impl Tray {
     pub(super) fn new(tx: Sender<Event>) -> Option<Self> {
+        let actions = Actions::try_new(tx)?;
         let (updates, rx) = async_channel::bounded(1);
         std::thread::Builder::new()
             .name("cmspark-status".into())
             .spawn(move || {
-                let Some(item) = Item::new(tx) else {
+                let Some(item) = Item::new(actions) else {
                     return;
                 };
                 // A login session can start before its tray watcher is available.
@@ -183,19 +184,18 @@ mod tests {
     use ksni::Tray;
     #[test]
     fn notifier_has_a_real_icon_and_cannot_stop_an_idle_capture() {
-        let (tx, rx) = async_channel::bounded(2);
-        let mut item = Item::new(tx).unwrap();
-        assert_eq!(item.icon_pixmap()[0].data.len(), 32 * 32 * 4);
-        item.send(Command::StopRecording);
-        assert!(rx.is_empty());
-        item.activate(0, 0);
-        assert!(matches!(rx.try_recv(), Ok(Event::Menu(Command::Show))));
-        assert_eq!(item.menu().len(), COMMANDS.len());
-        item.send(Command::CaptureTodo);
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(Event::Menu(Command::CaptureTodo))
-        ));
-        assert!(rx.is_empty());
+        super::super::tests::full_channel(
+            |tx| {
+                let mut item = Item::new(Actions::try_new(tx).unwrap()).unwrap();
+                assert_eq!(item.icon_pixmap()[0].data.len(), 32 * 32 * 4);
+                assert_eq!(item.menu().len(), COMMANDS.len());
+                item.send(Command::StopRecording);
+                item.activate(0, 0);
+                item.state.recording = true;
+                item.send(Command::StopRecording);
+                item.send(Command::CaptureTodo);
+            },
+            &[Command::Show, Command::StopRecording, Command::CaptureTodo],
+        );
     }
 }

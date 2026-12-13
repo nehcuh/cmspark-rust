@@ -37,6 +37,72 @@ fn thread(s: &Store) -> (String, i64) {
 }
 
 #[test]
+fn review_distinguishes_pinned_documents_with_identical_titles_without_showing_bodies() {
+    let db = Store::memory();
+    let add = |text: &str| {
+        answer(
+            &db,
+            json!({"type":"knowledge.import","user_gesture":true,
+        "title":"产品报价","content":text}),
+        )["imported"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let a = add("PRIVATE-FIRST");
+    let b = add("PRIVATE-SECOND");
+    assert_ne!(a, b);
+    let (public, t) = thread(&db);
+    db.host_update(
+        t,
+        &json!({"updates":{"active_knowledge_ids":[a,b],"knowledge_selection_mode":"manual"}}),
+    )
+    .unwrap();
+    let row = db.host_row(t).unwrap();
+    let request = json!({"thread_id":public});
+    let (context, names) = db.context_for_review(&row, &request).unwrap();
+    assert_eq!(names.len(), 2);
+    assert_ne!(names[0], names[1]);
+    assert!(names[0].contains(&a) && names[1].contains(&b));
+    assert!(
+        names
+            .iter()
+            .all(|s| s.contains("产品报价") && !s.contains("PRIVATE"))
+    );
+    assert_eq!(db.host_context(&row, &request).unwrap(), context);
+    let single = |id: &str| {
+        let only = json!({"thread_id":public,"chat_context":{"automatic_knowledge":false,"knowledge_ids":[id]}});
+        let (context, names) = db.context_for_review(&row, &only).unwrap();
+        assert_eq!(names.len(), 1);
+        assert!(!names[0].contains("PRIVATE"));
+        (context.unwrap().to_string(), names[0].clone())
+    };
+    let (text, name) = single(&a);
+    assert!(name.contains(&a) && !name.contains(&b));
+    assert!(!text.contains(&b) && !text.contains("PRIVATE-SECOND"));
+    let unique = answer(
+        &db,
+        json!({"type":"knowledge.import","user_gesture":true,
+        "title":"Scope A","content":"PRIVATE-THIRD"}),
+    )["imported"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(single(&unique).1, "知识 · Scope A");
+    let other = answer(
+        &db,
+        json!({"type":"knowledge.import","user_gesture":true,
+        "title":"ＳＣＯＰＥ   a","content":"PRIVATE-FOURTH"}),
+    )["imported"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (text, name) = single(&unique);
+    assert!(name.contains(&unique) && !name.contains(&other));
+    assert!(!text.contains(&other) && !text.contains("PRIVATE-FOURTH"));
+}
+
+#[test]
 fn preview_file_is_read_only_and_deduplicated_and_export_round_trips() {
     let directory = crate::store::private_test_dir();
     let store = Store::open(directory.path()).unwrap();

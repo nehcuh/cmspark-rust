@@ -817,12 +817,11 @@ impl Workspace {
             self.dispatch(out);
         }
         self.panel = Panel::None;
-        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        #[cfg(feature = "native-runtime")]
         {
             self.studio.cancel_approvals();
+            self.studio.plans.cancel_deletion();
         }
-        #[cfg(feature = "native-runtime")]
-        self.studio.plans.cancel_deletion();
         self.page = Page::Chat;
         self.drawer = false;
         self.load_draft(w, cx);
@@ -887,8 +886,18 @@ impl Workspace {
         cx.notify()
     }
     fn submit(&mut self, retry: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.submit_reviewed(retry, w, cx, None);
+    }
+
+    fn submit_reviewed(
+        &mut self,
+        retry: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        _approval: Option<&str>,
+    ) {
         #[cfg(feature = "native-runtime")]
-        if self.studio.quitting {
+        if self.studio.quitting || self.studio.text_review.is_some() {
             return;
         }
         #[cfg(feature = "native-runtime")]
@@ -925,6 +934,22 @@ impl Workspace {
         self.notice.clear();
         let value = self.input.read(cx).value();
         if value.trim().is_empty() && !retry {
+            return;
+        }
+        #[cfg(feature = "native-runtime")]
+        let reference = match self
+            .check_desktop_input()
+            .and_then(|materials| self.review_text(materials, retry, _approval, w, cx))
+        {
+            Ok(text) => text,
+            Err(reason) => {
+                self.notice = reason;
+                cx.notify();
+                return;
+            }
+        };
+        #[cfg(feature = "native-runtime")]
+        if self.studio.text_review.is_some() {
             return;
         }
         if self.linked() {
@@ -965,6 +990,8 @@ impl Workspace {
                     return;
                 }
             };
+            #[cfg(feature = "native-runtime")]
+            let req = req.with_reference(reference.as_deref());
             #[cfg(feature = "native-runtime")]
             self.host.track(db, req.ticket, None, retry);
             self.run_text(req, destination);
@@ -1362,6 +1389,30 @@ fn main() {
                                 && s.chars().all(|c| c.is_ascii_alphabetic() || c == '-'))
                             .collect::<String>()
                     ));
+                    #[cfg(feature = "native-runtime")]
+                    if flag("--recent") {
+                        cx.update(|cx| _view.update(cx, mini::chat::open));
+                        for _ in 0..100 {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(20))
+                                .await;
+                            if let Some(h) = cx.update(|cx| _view.read(cx).studio.quick.window) {
+                                h.update(cx, |_, w, cx| {
+                                    w.render_frame(cx);
+                                    w.click("quick-recent", cx);
+                                    w.render_frame(cx);
+                                    assert!(w.find("quick-recent-list").visible());
+                                    w.render_to_image().unwrap().save(&file).unwrap();
+                                    w.remove_window();
+                                })
+                                .unwrap();
+                                cx.update(|cx| cx.quit());
+                                println!("{}", file.display());
+                                return;
+                            }
+                        }
+                        panic!("quick chat failed to open");
+                    }
                     #[cfg(feature = "native-runtime")]
                     if flag("--mini") {
                         let (tx, _rx) = async_channel::bounded(2);

@@ -313,8 +313,12 @@ impl Workspace {
                                 muted(
                                     if !self.host.keep_running {
                                         "关窗将退出。要保留任务，请先转入后台。"
+                                    } else if cfg!(target_os = "macos")
+                                        && self.studio.menu.is_some()
+                                    {
+                                        "关窗后继续运行。从菜单栏返回，按 ⌘Q 退出。"
                                     } else if cfg!(target_os = "macos") {
-                                        "关窗后继续运行。从菜单栏或小猫返回，按 ⌘Q 退出。"
+                                        "关窗后继续运行。重新打开应用返回，按 ⌘Q 退出。"
                                     } else {
                                         "关窗后继续运行。重新打开应用返回，按 Ctrl+Q 退出。"
                                     },

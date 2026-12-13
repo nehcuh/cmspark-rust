@@ -114,15 +114,21 @@ const model = createServer(async(req,res)=>{
     }
     const denied=receipt?.error_code==="user_denied" || receipt?.data?.status==="completed" && !r.tools
     const index = r.messages[0].content?.match?.(/^你是独立的文字分析助手。.*任务：(?:Plan: [^\n]+\nTask: verify\nAttempt: 1\nGoal:\n)?index-check-(search_knowledge|search_threads)-(allow|deny|revoke|revoked-denial|global-off)(?:\nDepends on:.*)?$/s)
+    const pageRead=r.messages[0].content?.startsWith?.("你是独立的文字分析助手。")&&r.messages[0].content.includes("\nGoal:\napproved-article-read\n")
+    if(pageRead&&!denied) {
+      assert.deepEqual(r.tools.map(t=>t.function.name).sort(),["get_page_text","list_tabs"])
+      assert.equal(r.tools.find(t=>t.function.name==="get_page_text").function.parameters.properties.review_comparison,undefined)
+    }
     if(denied)assert(!r.tools)
     else if(index)assert.deepEqual(r.tools.map(t=>t.function.name),[index[1]])
     else assert(r.tools.some(t=>t.function.name==="list_tabs"))
     const proposed=receipt?.data?.items
-    const finish=!!receipt && !proposed
+    const askPage=pageRead&&Array.isArray(receipt?.data)
+    const finish=!!receipt && !proposed && !askPage
     const propose=input.content==="loop-check"
     if(propose)assert(r.tools.some(t=>t.function.name==="run_progress_propose"))
     const items=["观察原页","复核结果"].map(text=>({text,tool:"list_tabs",done:true}))
-    const read=index && !receipt ? [index[1],{query:index[1]==="search_knowledge"?"lookup-note":"only-metadata"}] : delegation.get(input.content)??{
+    const read=askPage ? ["get_page_text",{tabId:receipt.data[0].id}] : index && !receipt ? [index[1],{query:index[1]==="search_knowledge"?"lookup-note":"only-metadata"}] : delegation.get(input.content)??{
       "look-up-thread":["thread_recall",{query:"queued"}],
       "look-up-other":["search_threads",{query:"only-metadata"}],
       "look-up-note":["search_knowledge",{query:"lookup-note"}],

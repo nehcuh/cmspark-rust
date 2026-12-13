@@ -1,6 +1,6 @@
 //! A real notification area icon, owned by its own message pump. The
 //! workspace never interprets WM_COMMAND, window handles or external IDs.
-use super::{COMMANDS, Command, portable::State};
+use super::{Actions, COMMANDS, Command, portable::State};
 use crate::Event;
 use async_channel::Sender;
 use gpui_kit::{Pixels, Point, Window};
@@ -183,13 +183,14 @@ pub(super) struct Tray {
 
 impl Tray {
     pub(super) fn new(tx: Sender<Event>) -> Option<Self> {
+        let actions = Actions::try_new(tx)?;
         let slot = Arc::new(Mutex::new(Shared::default()));
         let (finish, done) = mpsc::channel();
         let copy = slot.clone();
         std::thread::Builder::new()
             .name("cmspark-status".into())
             .spawn(move || {
-                run(tx, copy);
+                run(actions, copy);
                 let _ = finish.send(());
             })
             .ok()?;
@@ -320,7 +321,7 @@ fn popup(hwnd: HWND, state: State) -> Option<Command> {
     }
 }
 
-fn run(tx: Sender<Event>, slot: Arc<Mutex<Shared>>) {
+fn run(actions: Actions, slot: Arc<Mutex<Shared>>) {
     let Some(png) = icon_png() else {
         return;
     };
@@ -391,7 +392,7 @@ fn run(tx: Sender<Event>, slot: Arc<Mutex<Shared>>) {
                                 _ => None,
                             };
                             if let Some(cmd) = selected {
-                                let _ = tx.try_send(Event::Menu(cmd));
+                                actions.send(cmd);
                             }
                         }
                         _ => {

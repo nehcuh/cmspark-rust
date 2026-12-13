@@ -1,6 +1,18 @@
 use super::*;
 use crate::store::private_test_dir;
 
+fn wave_path(tmp: &tempfile::TempDir) -> std::path::PathBuf {
+    // Windows needs the same private ACL used for real recordings.
+    #[cfg(windows)]
+    let dir = crate::Store::open(tmp.path())
+        .unwrap()
+        .meeting_dir()
+        .unwrap();
+    #[cfg(unix)]
+    let dir = tmp.path().canonicalize().unwrap();
+    dir.join(format!("{}.wav", uuid::Uuid::new_v4()))
+}
+
 // The production CPAL driver is excluded from the test binary. Simulate a
 // default stereo input and keep its channel open until the user stops.
 pub(super) fn synthetic(stop: Arc<AtomicBool>) -> Result<(Input, Sender), String> {
@@ -36,11 +48,7 @@ fn only_valid_default_formats_enter_the_bounded_queue() {
 #[test]
 fn cancellation_during_start_does_not_publish_and_device_failure_preserves_only_the_prefix() {
     let tmp = private_test_dir();
-    let path = tmp
-        .path()
-        .canonicalize()
-        .unwrap()
-        .join(format!("{}.wav", uuid::Uuid::new_v4()));
+    let path = wave_path(&tmp);
     let stop = Arc::new(AtomicBool::new(false));
     let (input, sender) = pipe(16_000, stop.clone()).unwrap();
     stop.store(true, Ordering::Release);
@@ -93,11 +101,7 @@ fn backend_failures_never_reveal_device_names_or_publish_an_empty_recording() {
         (UnsupportedConfig, FORMAT),
         (Xrun, GAP),
     ] {
-        let path = tmp
-            .path()
-            .canonicalize()
-            .unwrap()
-            .join(format!("{}.wav", uuid::Uuid::new_v4()));
+        let path = wave_path(&tmp);
         let (input, tx) = pipe(16_000, stop.clone()).unwrap();
         let error = cpal::Error::with_message(kind, "PRIVATE_DEVICE_PATH");
         tx.failed.set(Failure::classify(&error));
@@ -133,11 +137,7 @@ fn wasapi_access_denied_uses_the_numeric_hresult_not_localized_text() {
 #[test]
 fn revoked_input_checkpoints_only_queued_samples_and_requires_a_new_capture() {
     let tmp = private_test_dir();
-    let path = tmp
-        .path()
-        .canonicalize()
-        .unwrap()
-        .join(format!("{}.wav", uuid::Uuid::new_v4()));
+    let path = wave_path(&tmp);
     let stop = Arc::new(AtomicBool::new(false));
     let (input, sender) = pipe(16_000, stop.clone()).unwrap();
     sender.push(&[0.125f32; 2049], 1);
@@ -179,11 +179,7 @@ fn revoked_input_checkpoints_only_queued_samples_and_requires_a_new_capture() {
 // requires explicit synthetic speech and a catalogued, locally supplied GGML.
 fn drive_live(model: std::path::PathBuf, mono: &[f32], expect_text: bool) {
     let tmp = private_test_dir();
-    let path = tmp
-        .path()
-        .canonicalize()
-        .unwrap()
-        .join(format!("{}.wav", uuid::Uuid::new_v4()));
+    let path = wave_path(&tmp);
     let (live, preview) = crate::meeting::Live::new(model.clone());
     assert!(preview.uses_model(&model));
     let stop = Arc::new(AtomicBool::new(false));
@@ -265,11 +261,7 @@ fn synthetic_stereo_input_to_saved_wav_and_real_live_whisper_without_device_acce
     let wav = std::path::PathBuf::from(std::env::var_os("CMSPARK_SYNTHETIC_WAV").unwrap());
     assert!(std::fs::metadata(&wav).unwrap().len() <= 5 * 1024 * 1024);
     let tmp = private_test_dir();
-    let input = tmp
-        .path()
-        .canonicalize()
-        .unwrap()
-        .join(format!("{}.wav", uuid::Uuid::new_v4()));
+    let input = wave_path(&tmp);
     crate::store::speakers::synthetic_file(&input, std::fs::read(wav).unwrap());
     let mut speech = Vec::new();
     crate::transcription::decode(&input, &AtomicBool::default(), |at, pcm| {

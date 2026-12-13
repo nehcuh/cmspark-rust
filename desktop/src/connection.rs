@@ -53,7 +53,10 @@ impl Drop for State {
 impl Workspace {
     fn stop_model_requests(&mut self, cx: &mut Context<Self>) {
         #[cfg(feature = "native-runtime")]
-        self.reset_host_remote();
+        {
+            self.studio.text_review = None;
+            self.reset_host_remote();
+        }
         #[cfg(feature = "native-runtime")]
         self.studio.runtime.stop_model_jobs();
         if self.local.as_ref().is_some_and(Store::busy) {

@@ -43,6 +43,28 @@ fn builtin_uses_canonical_materials_and_cannot_expand_scope() {
     assert!(db.pack_prefix(t).unwrap().is_none());
 }
 #[test]
+fn an_existing_prompt_requires_an_enabled_source_and_live_references() {
+    let db = Store::memory();
+    db.host_create(&json!({"id":"t"})).unwrap();
+    let t = db.host_id("t", false).unwrap();
+    let p = action(
+        &db,
+        json!({"type":"pack.save_user","user_gesture":true,
+        "name":"摘要","system_prompt_append":"先列决策","apply_thread_id":"t"}),
+    );
+    let id = p["pack_id"].as_str().unwrap();
+    assert!(db.pack_prefix(t).unwrap().is_some());
+    db.db.execute("UPDATE user_packs SET manifest=json_set(manifest,'$.disabled',json('true')) WHERE id=?",[id]).unwrap();
+    assert!(db.pack_prefix(t).is_err());
+    db.db.execute("UPDATE user_packs SET manifest=json_set(manifest,'$.disabled',json('false')) WHERE id=?",[id]).unwrap();
+    db.db.execute("UPDATE active_packs SET snapshot=json_set(snapshot,'$.skill_refs',json_array('gone')) WHERE thread=?",[t]).unwrap();
+    assert!(db.pack_prefix(t).is_err());
+    db.db.execute("UPDATE active_packs SET snapshot=json_set(snapshot,'$.skill_refs',json_array(),'$.id','other') WHERE thread=?",[t]).unwrap();
+    assert!(db.pack_prefix(t).is_err());
+    assert!(db.panel_tool_binding(-1).is_err());
+}
+
+#[test]
 fn save_is_atomic_and_new_version_does_not_mutate_active_prompt() {
     let db = Store::memory();
     db.host_create(&json!({"id":"t"})).unwrap();

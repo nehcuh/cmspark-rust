@@ -1,6 +1,8 @@
 use super::*;
 
 mod enterprise;
+mod matched;
+pub(super) use matched::ContextReview;
 
 pub(super) struct Scope {
     pub(super) row: Value,
@@ -200,6 +202,7 @@ impl Workspace {
             return Ok(None);
         }
         if matches!(kind, "thread.select" | "thread.create" | "thread.fork") {
+            self.host.context_reviews.remove(&peer);
             let events = self.host.browser.select_site(peer, "", None);
             self.host.send_all(events);
         }
@@ -434,6 +437,7 @@ impl Workspace {
                 self.handle_pack(peer, m)?;
                 return Ok(None);
             }
+            "knowledge.match_context" => self.match_context(peer, m)?,
             "knowledge.preview"
             | "knowledge.preview_cancel"
             | "knowledge.suggest"
@@ -1069,6 +1073,17 @@ impl Workspace {
             }
             return Ok(None);
         }
+        let selected;
+        let m = if m.get("context_review").is_some() {
+            if files.is_some() || steer || regen || m.get("enqueue").is_some() {
+                return Err("本次资料核对仅适用于直接发送的文字消息。".into());
+            }
+            selected = self.consume_context(peer, m)?;
+            &selected
+        } else {
+            m
+        };
+        let db = self.local.as_ref().ok_or("offline")?;
         let Scope {
             row,
             context,
@@ -1214,7 +1229,7 @@ impl Workspace {
             tools.push(progress::definition());
         }
         let db = self.local.as_mut().ok_or("offline")?;
-        let mut request = if regen {
+        let request = if regen {
             db.host_regenerate(id, &required(m, "message_id")?, m.get("message"))?
         } else {
             db.host_begin(id, body, client, digest)?
@@ -1243,15 +1258,7 @@ impl Workspace {
                 json!({"type":"file.upload_status","phase":"chat","thread_id":public}),
             );
         }
-        if !background.is_empty()
-            && let Some(last) = request.messages.last_mut()
-        {
-            last["content"] = json!(format!(
-                "{}\n\n本轮用户请求\n{}",
-                background,
-                last["content"].as_str().unwrap_or_default()
-            ));
-        }
+        let request = request.with_reference(Some(&background));
         self.host.track(db, request.ticket, Some(peer), regen);
         if let Some(run) = self.host.live.get_mut(&request.ticket) {
             run.files = names;

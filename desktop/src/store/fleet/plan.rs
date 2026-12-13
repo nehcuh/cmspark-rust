@@ -178,7 +178,8 @@ fn checked_index(tools: &[String]) -> Result<Option<&'static str>, String> {
         [] => Ok(None),
         [one] if one == "search_knowledge" => Ok(Some("search_knowledge")),
         [one] if one == "search_threads" => Ok(Some("search_threads")),
-        _ => Err("required_tools accepts only one approved local index".into()),
+        [one] if one == "get_page_text" => Ok(Some("get_page_text")),
+        _ => Err("required_tools accepts only one reviewed read scope".into()),
     }
 }
 
@@ -726,7 +727,7 @@ mod tests {
             Plan::new(&tools)
                 .err()
                 .unwrap()
-                .contains("one approved local index")
+                .contains("one reviewed read scope")
         );
         let mut duplicate = input();
         duplicate["tasks"][1]["id"] = json!("a");

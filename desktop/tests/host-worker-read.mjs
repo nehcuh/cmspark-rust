@@ -117,6 +117,55 @@ export async function testWorkerRead({a,b,parent,calls,delegation,status,run}){
     assert.equal((await a.rpc("board.stop",{thread_id,user_gesture:true,expected_revision:board.stop_revision},"board.stopped")).raw_board.status,"abandoned")
   }
   console.log("PASS planned index reads enforce immutable scope, per-query consent, denial and revocation")
+  for (const decision of ["allow","deny","revoke"]){
+    const thread_id="page-worker-"+decision
+    await a.rpc("thread.create",{id:thread_id},"thread.created")
+    const plan=await run("cooperation_plan",{tasks:[{id:"read",goal:"approved-article-read",
+      required_tools:["get_page_text"],criteria:[{id:"source",description:"核实公开页面"}]}]},true,null,thread_id)
+    const selector={plan_id:plan.plan_id,plan_task_id:"read",plan_task_attempt:1}
+    const started=await run("spawn_worker",selector,true,"查看 Chrome 的标签列表",thread_id)
+    const child=started.worker_id
+    assert.deepEqual(started.tool_whitelist,["list_tabs","get_page_text"])
+    const nav="e".repeat(64)
+    const before=calls.length
+    for(const tool of ["list_tabs","get_page_text"]){
+      const p=await a.next("security.confirmation.request",child)
+      assert.equal(p.tool_name,tool)
+      assert.equal(p.parent_thread_id,thread_id)
+      assert(p.worker_role_label.includes("网页阅读"))
+      const accept={type:"security.confirmation.response",confirmation_id:p.confirmation_id,nonce_response:p.nonce_challenge,
+        approved:tool==="list_tabs"||decision!=="deny"}
+      b.send(accept)
+      await b.rpc("thread.list",{},"thread.list")
+      assert(!a.queue.some(v=>v.type==="tool.execute"))
+      if(tool==="get_page_text"&&decision==="revoke"){
+        await a.rpc("thread.update",{thread_id,updates:{tool_whitelist:[]}},"thread.updated")
+      }
+      a.send(accept)
+      if(tool==="get_page_text"&&decision!=="allow")break
+      const exec=await a.next("tool.execute")
+      assert.equal(exec.tool_name,tool)
+      const data=tool==="list_tabs"?[{id:9,url:"https://example.test/page",navigation_key:nav,title:"验证文档"}]:
+        {text:"approved-worker-fixture",provenance:{capture_status:"eligible",frame:"top",scope:{kind:"document"},
+          target:{tab_id:9,origin:"https://example.test",path:"/page",navigation_key:nav},truncated:false}}
+      a.send({type:"tool.result",tool_call_id:exec.tool_call_id,result:{success:true,data}})
+    }
+    await a.next(decision==="revoke"?"chat.aborted":"chat.done",child)
+    assert(!a.queue.some(v=>v.type==="tool.execute"))
+    const output=calls.slice(before).filter(v=>v.messages[0].content?.includes?.("approved-article-read"))
+    assert.equal(JSON.stringify(output).includes("approved-worker-fixture"),decision==="allow")
+    if(decision==="revoke"){
+      await a.rpc("thread.update",{thread_id,updates:{tool_whitelist:null}},"thread.updated")
+    }else{
+      const received=await run("collect_handback",{worker_id:child},true,null,thread_id)
+      assert.equal(received.task_result.plan_id,plan.plan_id)
+      assert(received.task_result.source.version)
+    }
+    await run("worker_release",{worker_id:child},true,null,thread_id)
+    const board=await a.rpc("board.get",{thread_id},"board.get")
+    await a.rpc("board.stop",{thread_id,user_gesture:true,expected_revision:board.stop_revision},"board.stopped")
+  }
+  console.log("PASS named plan worker requests its own list and separate page read, no extra tools, foreign approval blocked, denial and revocation")
   const restricted="restricted-index"
   await a.rpc("thread.create",{id:restricted},"thread.created")
   await a.rpc("thread.update",{thread_id:restricted,updates:{tool_whitelist:["list_tabs","spawn_worker"]}},"thread.updated")

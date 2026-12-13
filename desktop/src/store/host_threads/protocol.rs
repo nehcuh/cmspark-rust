@@ -19,10 +19,34 @@ pub struct Turn {
     pub reply: String,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Recent {
+    pub row: i64,
     pub thread: String,
     pub title: String,
     pub updated: i64,
+    pub project: Option<String>,
+    pub folder: Option<String>,
+    pub tag: Option<String>,
+    last_line: i64,
+    // A binding can change without touching the title or activity time.
+    // Keep only a digest, never pass the settings themselves to the view.
+    metadata_digest: Vec<u8>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) enum QuickTarget {
+    Chat(String),
+    Workspace(&'static str),
+}
+
+impl QuickTarget {
+    pub(crate) fn reply(self) -> Result<String> {
+        match self {
+            Self::Chat(id) => Ok(id),
+            Self::Workspace(reason) => Err(reason.into()),
+        }
+    }
 }
 
 const THREAD_SELECT: &str =
@@ -70,41 +94,85 @@ fn row_value(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 }
 
 impl Store {
-    /// Compact chat needs five titles in activity order, independent of the
-    /// main window's pin order and search. No message bodies or summaries.
-    pub(crate) fn quick_recent(&self) -> Result<Vec<Recent>> {
-        let mut stmt = self.db.prepare(
-            "SELECT h.public_id,t.title,t.updated FROM threads t JOIN host_threads h ON t.id=h.thread
+    /// Activity order is independent of the main window's pins and search.
+    /// One extra row tells us if there is another page. Never search bodies.
+    pub(crate) fn quick_recent(&self, query: &str, page: usize) -> Result<(Vec<Recent>, bool)> {
+        const PAGE: usize = 5;
+        let offset = page
+            .checked_mul(PAGE)
+            .and_then(|n| i64::try_from(n).ok())
+            .ok_or("无效页码")?;
+        let query = query.trim();
+        if query.len() > 512 || query.contains('\0') {
+            return Err("请缩短搜索词".into());
+        }
+        let mut stmt = self
+            .db
+            .prepare(
+                "WITH recent AS (
+             SELECT h.public_id,t.title,t.updated,t.id,p.name AS project,
+               json_extract(h.metadata,'$.topic_folder') AS folder,
+               (SELECT value FROM json_each(h.metadata,'$.user_tags')
+                WHERE type='text' AND (?1='' OR instr(lower(value),lower(?1))>0) LIMIT 1) AS tag,
+               (SELECT max(id) FROM lines WHERE thread=t.id) AS last_line
+             FROM threads t JOIN host_threads h ON t.id=h.thread
+             LEFT JOIN project_bindings b ON b.thread=t.id
+             LEFT JOIN projects p ON p.id=b.project_id AND p.archived_at IS NULL
              WHERE t.archived=0 AND h.trashed IS NULL
                AND NOT EXISTS(SELECT 1 FROM native_workers w WHERE w.child=t.id)
-               AND EXISTS(SELECT 1 FROM lines l WHERE l.thread=t.id)
-             ORDER BY t.updated DESC,t.id DESC LIMIT 5"
-        ).map_err(db_error)?;
-        stmt.query_map([], |r| {
-            Ok(Recent {
-                thread: r.get(0)?,
-                title: r.get(1)?,
-                updated: r.get(2)?,
+            )
+            SELECT recent.*, (SELECT metadata FROM host_threads WHERE thread=recent.id)
+            FROM recent WHERE last_line IS NOT NULL AND (
+                ?1='' OR instr(lower(title),lower(?1))>0 OR instr(lower(project),lower(?1))>0
+                OR instr(lower(folder),lower(?1))>0 OR tag IS NOT NULL)
+            ORDER BY updated DESC,id DESC LIMIT ?2 OFFSET ?3",
+            )
+            .map_err(db_error)?;
+        let mut rows: Vec<Recent> = stmt
+            .query_map(params![query, PAGE + 1, offset], |r| {
+                Ok(Recent {
+                    thread: r.get(0)?,
+                    title: r.get(1)?,
+                    updated: r.get(2)?,
+                    row: r.get(3)?,
+                    project: r.get(4)?,
+                    folder: r.get(5)?,
+                    tag: r.get(6)?,
+                    last_line: r.get(7)?,
+                    metadata_digest: ring::digest::digest(
+                        &ring::digest::SHA256,
+                        r.get::<_, String>(8)?.as_bytes(),
+                    )
+                    .as_ref()
+                    .to_vec(),
+                })
             })
-        })
-        .map_err(db_error)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(db_error)
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(db_error)?;
+        let more = rows.len() > PAGE;
+        rows.truncate(PAGE);
+        Ok((rows, more))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn quick_tail(&self, thread: &str) -> Result<String> {
+        self.quick_target(thread)?.reply()
     }
 
     /// Only plain text turns may move to the independent desktop composer.
     /// Active bindings are checked without loading documents or launching tools.
-    pub(crate) fn quick_tail(&self, thread: &str) -> Result<String> {
+    pub(crate) fn quick_target(&self, thread: &str) -> Result<QuickTarget> {
         let id = self.host_id(thread, false).map_err(|_| "对话已移除")?;
         if self.ticket_for(id).is_some() || self.ensure_parent_removable(id).is_err() {
             return Err("任务进行中".into());
         }
         let row = self.host_row(id)?;
         if row["config_override"] != json!({}) {
-            return Err("已绑定模型".into());
+            return Ok(QuickTarget::Workspace("已绑定模型"));
         }
         if !row["mission_pack_id"].is_null() || self.pack_prefix(id)?.is_some() {
-            return Err("已用模板".into());
+            return Ok(QuickTarget::Workspace("已用模板"));
         }
         if row["execution_policy"] != "default"
             || row["board_mode"] == true
@@ -113,16 +181,10 @@ impl Store {
             || !row["tool_whitelist"].is_null()
             || !self.board(id)?.is_null()
         {
-            return Err("任务会话".into());
+            return Ok(QuickTarget::Workspace("任务会话"));
         }
-        if !row["project_id"].is_null()
-            || ["active_skill_ids","active_knowledge_ids","active_mcp_server_ids","pinned_tabs"]
-                .iter().any(|k|row[*k].as_array().is_none_or(|a| !a.is_empty()))
-            || ["knowledge_selection_mode","skill_selection_mode","mcp_selection_mode"]
-                .iter().any(|k|row[*k]=="all")
-            || self.db.query_row("SELECT EXISTS(SELECT 1 FROM host_files f JOIN host_messages m ON f.line=m.line WHERE m.thread=?)",
-                                 [id], |r|r.get::<_,bool>(0)).map_err(db_error)? {
-            return Err("已关联资料".into());
+        if Self::has_pinned_text(&row) || self.needs_panel(id, &row)? {
+            return Ok(QuickTarget::Workspace("已关联资料"));
         }
         if self
             .db
@@ -133,9 +195,25 @@ impl Store {
             )
             .map_err(db_error)?
         {
-            return Err("主窗口有草稿".into());
+            return Ok(QuickTarget::Workspace("主窗口有草稿"));
         }
-        self.last_message_id(id)?.ok_or_else(|| "暂无消息".into())
+        self.last_message_id(id)?
+            .map(QuickTarget::Chat)
+            .ok_or_else(|| "暂无消息".into())
+    }
+
+    pub(crate) fn has_pinned_text(row: &Value) -> bool {
+        ["active_skill_ids","active_knowledge_ids"].iter()
+            .any(|k|row[*k].as_array().is_none_or(|a| !a.is_empty()))
+    }
+    pub(crate) fn needs_panel(&self, id: i64, row: &Value) -> Result<bool> {
+        Ok(!row["project_id"].is_null()
+            || ["active_mcp_server_ids","pinned_tabs"]
+                .iter().any(|k|row[*k].as_array().is_none_or(|a| !a.is_empty()))
+            || ["knowledge_selection_mode","skill_selection_mode","mcp_selection_mode"]
+                .iter().any(|k|row[*k]=="all")
+            || self.db.query_row("SELECT EXISTS(SELECT 1 FROM host_files f JOIN host_messages m ON f.line=m.line WHERE m.thread=?)",
+                                 [id], |r|r.get::<_,bool>(0)).map_err(db_error)?)
     }
 
     pub fn host_id(&self, id: &str, trash: bool) -> Result<i64> {
@@ -559,6 +637,7 @@ impl Store {
             id
         } else {
             let last:i64=tx.query_row("SELECT l.id FROM lines l JOIN host_messages h ON l.id=h.line WHERE l.thread=? AND h.public_id=? AND l.user=0 AND l.state=''",params![source,through],|r|r.get(0)).optional().map_err(db_error)?.ok_or("invalid_fork_point")?;
+            let excluded = reviews::fork_exclusions(&tx, source, last)?;
             tx.execute("INSERT INTO threads(title,updated) SELECT COALESCE(NULLIF(?,''),title),? FROM threads WHERE id=?",params![alias,Local::now().timestamp_millis(),source]).map_err(db_error)?;
             let id = tx.last_insert_rowid();
             tx.execute(
@@ -566,13 +645,13 @@ impl Store {
                 params![op, origin, source,id],
             )
             .map_err(db_error)?;
-            tx.execute("INSERT INTO lines(thread,user,body,state) SELECT ?,user,body,state FROM lines WHERE thread=? AND id<=? ORDER BY id",params![id,source,last]).map_err(db_error)?;
+            tx.execute("INSERT INTO lines(thread,user,body,state) SELECT ?,user,body,state FROM lines WHERE thread=? AND id<=? AND id NOT IN (SELECT value FROM json_each(?)) ORDER BY id",params![id,source,last,excluded]).map_err(db_error)?;
             tx.execute("INSERT INTO active_packs(thread,pack,snapshot) SELECT ?,pack,snapshot FROM active_packs WHERE thread=?",
                 params![id,source]).map_err(db_error)?;
-            tx.execute("WITH old AS (SELECT id,row_number() OVER(ORDER BY id) n FROM lines WHERE thread=?1 AND id<=?2),
+            tx.execute("WITH old AS (SELECT id,row_number() OVER(ORDER BY id) n FROM lines WHERE thread=?1 AND id<=?2 AND id NOT IN (SELECT value FROM json_each(?4))),
                  copy AS (SELECT id,row_number() OVER(ORDER BY id) n FROM lines WHERE thread=?3)
                  INSERT INTO host_files(line,digest) SELECT copy.id,f.digest FROM old JOIN host_files f ON f.line=old.id JOIN copy USING(n)",
-                params![source,last,id]).map_err(db_error)?;
+                params![source,last,id,excluded]).map_err(db_error)?;
             id
         };
         let mut reply = json!({"type":"thread.forked","thread":self.host_row(id)?,"messages":self.host_history(id)?["messages"]});

@@ -202,6 +202,7 @@ pub(super) struct Palette {
     message: Option<String>,
     chosen: bool,
     activated: bool,
+    interacted: bool,
     presence: PresenceCell,
 }
 impl Palette {
@@ -232,18 +233,30 @@ impl Palette {
             focus.focus(w, cx);
             // A WM can refuse keyboard focus to an otherwise visible popup.
             // In that case no blur event is guaranteed to come.
-            if !cfg!(any(test, feature = "snapshot")) {
+            if !cfg!(feature = "snapshot") {
                 cx.spawn_in(w, async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_secs(12))
-                        .await;
-                    let _ = cx.update(|w, cx| {
-                        this.update(cx, |s, _| {
-                            if !s.activated && !w.is_window_active() {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_secs(12))
+                            .await;
+                        let again = cx.update(|w, cx| {
+                            this.update(cx, |s, _| {
+                                if s.activated || w.is_window_active() || s.chosen {
+                                    return false;
+                                }
+                                // An inactive popup still receives pointer events. Never
+                                // interrupt a choice the user is currently making.
+                                if std::mem::take(&mut s.interacted) {
+                                    return true;
+                                }
                                 s.dismiss(w);
-                            }
-                        })
-                    });
+                                false
+                            })
+                        });
+                        if !matches!(again, Ok(Ok(true))) {
+                            break;
+                        }
+                    }
                 })
                 .detach();
             }
@@ -280,6 +293,7 @@ impl Palette {
             chosen: false,
             presence,
             activated: w.is_window_active(),
+            interacted: false,
         }
     }
 
@@ -366,7 +380,14 @@ impl Render for Palette {
             .text_size(px(13.))
             .font_family("system-ui")
             .track_focus(&self.focus)
+            .on_mouse_down_out(cx.listener(|s, _, w, _| s.blur(w)))
+            .on_mouse_move(cx.listener(|s, _, _, _| s.interacted = true))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _, _, _| s.interacted = true),
+            )
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                s.interacted = true;
                 if e.keystroke.key == "escape" {
                     if s.screen {
                         s.screen = false;
@@ -558,6 +579,7 @@ impl Render for Palette {
                                 format!("{n} 秒")
                             })
                             .on_click(cx.listener(move |s, _, _, cx| {
+                                s.interacted = true;
                                 s.seconds = n;
                                 cx.notify()
                             }))
@@ -579,6 +601,7 @@ impl Render for Palette {
                         .child("截图工具")
                         .child(icon("chevron-right").size(px(14.)))
                         .on_click(cx.listener(|s, _, _, cx| {
+                            s.interacted = true;
                             s.screen = true;
                             cx.notify();
                         })),
@@ -636,6 +659,54 @@ pub fn preview(mini: AnyWindowHandle, screen: bool, cx: &mut App) -> Task<AnyWin
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[gpui_kit::test]
+    fn unactivated_popup_expires_without_leaving_a_blocking_handle(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt;
+        let (tx, rx) = async_channel::bounded(2);
+        cx.update(gpui_kit::init);
+        let mini = cx.open_window(size(px(EDGE), px(EDGE)), |w, cx| {
+            Mini::new(crate::ui::mascot(cx), tx, w, cx)
+        });
+        let id: AnyWindowHandle = mini.into();
+        id.update(cx, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("mini", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let h = mini
+            .read_with(cx, |s, _| s.palette.handle.unwrap())
+            .unwrap();
+        let palette = h.downcast::<Palette>().unwrap();
+        palette.update(cx, |s, _, _| s.activated = false).unwrap();
+        let mut visual = gpui_kit::VisualTestContext::from_window(h, cx);
+        visual.deactivate_window();
+        cx.run_until_parked();
+        assert!(cx.windows().contains(&h));
+        cx.executor().advance_clock(Duration::from_secs(10));
+        h.update(cx, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("mini-screen", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        assert!(
+            palette.read_with(cx, |s, _| s.screen).unwrap(),
+            "recent activity keeps capture options visible"
+        );
+        cx.executor().advance_clock(Duration::from_secs(13));
+        cx.run_until_parked();
+        assert_eq!(cx.windows(), vec![id]);
+        assert!(
+            mini.read_with(cx, |s, _| s.palette.handle.is_none())
+                .unwrap()
+        );
+        assert!(rx.is_empty());
+    }
     #[test]
     fn palette_flips_and_stays_inside_work_area() {
         let screen = Bounds::new(point(px(18.), px(31.)), size(px(760.), px(530.)));

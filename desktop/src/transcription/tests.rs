@@ -188,10 +188,18 @@ fn synthetic_wav(path: &Path) {
         let sample: i16 = if n % 100 < 50 { 8192 } else { -8192 };
         data.extend(sample.to_le_bytes());
     }
-    fs::write(path, data).unwrap();
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        crate::store::migrate::create_private(path)
+            .unwrap()
+            .write_all(&data)
+            .unwrap();
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        fs::write(path, data).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 }

@@ -1,6 +1,8 @@
-//! User-confirmed direct text downloads. Model-supplied paths, URLs, history
+//! User-confirmed direct text downloads. Arbitrary paths, URLs, history
 //! queries and host-wide filename lookups cannot be represented here.
 use super::{BAD_RECEIPT, INVALID, Request, STALE, Tab, Uuid, Value, json, safe_text};
+
+pub(super) const DIRECTORIES: [&str; 4] = ["docs", "files", "downloads", "reports"];
 
 pub(super) struct Saved {
     ticket: String,
@@ -10,7 +12,7 @@ pub(super) struct Saved {
 }
 
 fn allowed(name: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".txt") else {
+    let Some((stem, "txt" | "csv" | "json" | "md")) = name.rsplit_once('.') else {
         return false;
     };
     (1..=64).contains(&stem.len())
@@ -31,16 +33,44 @@ fn matches_filename(requested: &str, actual: &str) -> bool {
     if requested == actual {
         return true;
     }
-    requested
-        .strip_suffix(".txt")
-        .and_then(|stem| actual.strip_prefix(stem))
+    let Some((stem, ext)) = requested.rsplit_once('.') else {
+        return false;
+    };
+    actual
+        .strip_prefix(stem)
         .and_then(|suffix| suffix.strip_prefix(" ("))
-        .and_then(|suffix| suffix.strip_suffix(").txt"))
+        .and_then(|suffix| suffix.strip_suffix(ext))
+        .and_then(|suffix| suffix.strip_suffix(")."))
         .is_some_and(|n| {
             (1..=6).contains(&n.len())
                 && !n.starts_with('0')
                 && n.bytes().all(|b| b.is_ascii_digit())
         })
+}
+
+impl Request {
+    // The second approval keeps the reviewed source, never a URL from the reply.
+    pub(in crate::host::browser) fn request_save(&mut self, data: &Value, tab: u64, origin: &str) {
+        let filename = data["filename"].as_str().expect("validated filename");
+        let directory = self.params.get("sourceDirectory");
+        let url = address(origin, directory, filename);
+        self.preview = format!(
+            "第 2 步 · Chrome 标签页 #{tab}\n将 {url} 保存到 Chrome 下载目录。\nUTF-8 纯文本 · {} 字节 · 重名时自动改名。只将文件名和大小交给本机模型。不会自动打开文件。",
+            data["bytes"]
+        );
+        let mut save = json!({"tabId":tab,"native_download":data["ticket"],"filenameHint":filename,"bytes":data["bytes"]});
+        if let Some(dir) = directory {
+            save["sourceDirectory"] = dir.clone();
+        }
+        self.params = save;
+    }
+}
+
+fn address(origin: &str, directory: Option<&Value>, filename: &str) -> String {
+    match directory.and_then(Value::as_str) {
+        Some(dir) => format!("{origin}/{dir}/{filename}"),
+        None => format!("{origin}/{filename}"),
+    }
 }
 
 pub(super) fn preview(name: &str, tab: &Tab, params: &mut Value) -> Result<String, String> {
@@ -64,14 +94,21 @@ pub(super) fn preview(name: &str, tab: &Tab, params: &mut Value) -> Result<Strin
         return Ok(prompt);
     }
     if !allowed(filename) {
-        return Err("请提供普通 .txt 文件名，限英文、数字、下划线和短横线。".into());
+        return Err(
+            "请提供普通 .txt、.csv、.json 或 .md 文件名，限英文、数字、下划线和短横线。".into(),
+        );
     }
+    let directory = params.get("sourceDirectory");
+    if directory.is_some_and(|v| !v.as_str().is_some_and(|s| DIRECTORIES.contains(&s))) {
+        return Err(INVALID.into());
+    }
+    let url = address(origin, directory, filename);
     let text = params["text"]
         .as_str()
         .filter(|s| !s.is_empty() && s.trim() == *s && s.chars().count() <= 80 && safe_text(s))
         .ok_or(INVALID)?;
     Ok(format!(
-        "第 1 步 · 检查当前页唯一可见的下载链接 {}，匿名请求 {origin}/{filename}。\n限 256 KiB 的纯文本，不发送登录凭据，不跟随重定向。此步不会保存文件。",
+        "第 1 步 · 检查当前页唯一可见的下载链接 {}，匿名请求 {url}。\n限 256 KiB 的 UTF-8 纯文本，不发送登录凭据，不跟随重定向。此步不会保存文件。",
         json!(text)
     ))
 }
@@ -116,6 +153,10 @@ pub(super) fn receipt(
         .as_u64()
         .filter(|n| (1..=262_144).contains(n))
         .ok_or(BAD_RECEIPT)?;
+    if data.get("sourceDirectory") != req.params.get("sourceDirectory") {
+        return Err(BAD_RECEIPT.into());
+    }
+    let count = count - usize::from(data.get("sourceDirectory").is_some());
     if let Some(token) = req.params.get("native_download") {
         let basename = data["filename"]
             .as_str()

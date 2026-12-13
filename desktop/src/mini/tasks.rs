@@ -23,6 +23,12 @@ struct List {
 }
 
 pub(crate) fn open(app: &mut Workspace, cx: &mut Context<Workspace>) {
+    show(app, cx, false)
+}
+pub(super) fn show_saved(app: &mut Workspace, cx: &mut Context<Workspace>) {
+    show(app, cx, true)
+}
+fn show(app: &mut Workspace, cx: &mut Context<Workspace>, saved: bool) {
     // A saved screenshot may have been added while the list was already
     // showing another page. Read after the current Workspace update ends.
     if let Some(existing) = app.studio.mini_tasks {
@@ -34,8 +40,10 @@ pub(crate) fn open(app: &mut Workspace, cx: &mut Context<Workspace>) {
                     .downcast::<List>()
                 {
                     list.update(cx, |s, cx| {
-                        s.done = false;
-                        s.page = 0;
+                        if saved {
+                            s.done = false;
+                            s.page = 0;
+                        }
                         s.read(None, cx);
                     });
                 }
@@ -329,6 +337,16 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         cx.update(|cx| app.update(cx, open));
+        cx.run_until_parked();
+        h.update(cx, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(
+                w.try_find(("task-toggle", 0usize)).is_none(),
+                "reopening kept the completed tab"
+            );
+        })
+        .unwrap();
+        cx.update(|cx| app.update(cx, super::show_saved));
         cx.run_until_parked();
         assert_eq!(app.read_with(cx, |s, _| s.studio.mini_tasks), Some(h));
         h.update(cx, |_, w, cx| {

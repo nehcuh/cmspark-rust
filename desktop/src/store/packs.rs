@@ -195,18 +195,51 @@ impl Store {
             self.check_refs(p)?;
             return Ok(Some(prefix(p)?));
         }
-        let saved: Option<String> = self
+        let saved: Option<(String, String)> = self
             .db
             .query_row(
-                "SELECT snapshot FROM active_packs WHERE thread=?",
+                "SELECT pack,snapshot FROM active_packs WHERE thread=?",
                 [thread],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(db_error)?;
-        saved
-            .map(|s| decode(&s).and_then(|p| prefix(&p)))
-            .transpose()
+        let Some((id, raw)) = saved else {
+            return Ok(None);
+        };
+        let snapshot = decode(&raw)?;
+        if snapshot["id"] != id {
+            return Err(BAD.into());
+        }
+        // Edits never replace an active prompt. Its source must still be
+        // enabled, and each reference in the pinned version must remain valid.
+        selected(&self.pack(&id)?)?;
+        self.check_refs(&snapshot)?;
+        Ok(Some(prefix(&snapshot)?))
+    }
+
+    // Only the raw per-thread binding belongs to the panel. A template's
+    // projected allowlist restricts tools; it never requires their use.
+    pub(crate) fn panel_tool_binding(&self, id: i64) -> Result<bool> {
+        self.db.query_row(
+            "SELECT json_extract(metadata,'$.tool_whitelist') IS NOT NULL FROM host_threads WHERE thread=?",
+            [id], |r|r.get(0)
+        ).optional().map_err(db_error)?.ok_or_else(|| "对话记录已变化，请重新选择。".into())
+    }
+    // Mirror the projection used for a persisted conversation before the
+    // first turn. The empty draft identifier never becomes a public ID.
+    pub(crate) fn draft_materials(&self) -> Result<Option<Value>> {
+        let Some(pack) = self.draft_pack.as_deref() else {
+            return Ok(None);
+        };
+        let mut row = json!({"id":"","active_skill_ids":[],"active_knowledge_ids":[],"active_mcp_server_ids":[],"pinned_tabs":[]});
+        project(
+            &mut row,
+            pack["id"].as_str().ok_or(BAD)?.to_owned(),
+            pack.to_string(),
+        )
+        .map_err(db_error)?;
+        Ok(Some(row))
     }
 
     pub(crate) fn current_pack(&self) -> Result<Option<(String, String)>> {

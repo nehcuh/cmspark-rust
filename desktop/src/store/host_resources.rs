@@ -8,6 +8,7 @@ mod document;
 mod folders;
 pub(crate) mod graph;
 pub(crate) mod import;
+pub(crate) mod matched;
 pub(crate) mod passages;
 pub(crate) mod suggestions;
 use document::Document;

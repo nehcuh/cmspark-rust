@@ -88,9 +88,10 @@ pub(super) fn prepare(path: &Path, install: bool, owned: bool) -> Result<Root> {
 pub(super) fn lock(dir: &Path) -> Result<File> {
     let path = dir.join("install.lock");
     let mut opts = OpenOptions::new();
-    opts.create(true).write(true).read(true).truncate(false);
+    opts.write(true).read(true).truncate(false);
     #[cfg(target_os = "linux")]
-    opts.mode(0o600)
+    opts.create(true)
+        .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     #[cfg(windows)]
     {
@@ -101,6 +102,15 @@ pub(super) fn lock(dir: &Path) -> Result<File> {
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .share_mode(FILE_SHARE_READ);
     }
+    // Never rely on inherited permissions for a new lock. If another
+    // installer wins the race, CREATE_NEW must fail without touching it.
+    #[cfg(windows)]
+    let file = if exists(&path)? {
+        opts.open(&path).map_err(|_| LOCKED)?
+    } else {
+        crate::store::migrate::create_private(&path).map_err(|_| LOCKED)?
+    };
+    #[cfg(target_os = "linux")]
     let file = opts.open(&path).map_err(|_| LOCKED)?;
     let stat = file.metadata().map_err(|_| INVALID)?;
     if !stat.is_file() || stat.len() != 0 {
@@ -198,4 +208,20 @@ pub(super) fn can_remove(path: &Path) -> Result<()> {
         return Err(INVALID.into());
     }
     Ok(())
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn private_install_lock_is_exclusive_and_never_truncates_existing_content() {
+    let tmp = crate::store::private_test_dir();
+    let dir = tmp.path();
+    let held = lock(dir).unwrap();
+    crate::store::migrate::verify_private(&held).unwrap();
+    assert!(lock(dir).is_err());
+    drop(held);
+    drop(lock(dir).unwrap());
+    let path = dir.join("install.lock");
+    fs::write(&path, b"foreign content").unwrap();
+    assert!(lock(dir).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"foreign content");
 }

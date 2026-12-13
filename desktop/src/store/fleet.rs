@@ -7,6 +7,17 @@ mod followup;
 mod plan;
 use chrono::Utc;
 use uuid::Uuid;
+// A planned page read must start with its own approved tab list. No
+// parent catalog, general browsing, write tool, or implicit follow-up.
+pub(crate) fn read_tools(read: Option<&str>) -> Result<&'static [&'static str]> {
+    match read {
+        None => Ok(&[]),
+        Some("search_threads") => Ok(&["search_threads"]),
+        Some("search_knowledge") => Ok(&["search_knowledge"]),
+        Some("get_page_text") => Ok(&["list_tabs", "get_page_text"]),
+        _ => Err("WORKER_SCOPE_CHANGED".into()),
+    }
+}
 const WRONG: &str = "WORKER_NOT_OWNED";
 
 pub(super) fn init(db: &Connection) -> Result<()> {
@@ -266,11 +277,12 @@ impl Store {
             {
                 return Err("WORKER_SCOPE_CHANGED".into());
             }
-            if let Some(read) = index
+            let read_tools = read_tools(index)?;
+            if index.is_some()
                 && (members.len() != 1
                     || expert.is_some()
-                    || !matches!(read, "search_knowledge" | "search_threads")
-                    || !packs::permits(&root, read))
+                    || (index == Some("get_page_text") && args.is_none())
+                    || read_tools.iter().any(|tool| !packs::permits(&root, tool)))
             {
                 return Err("WORKER_SCOPE_CHANGED".into());
             }
@@ -289,7 +301,6 @@ impl Store {
                 params![child, parent, run, label],
             )
             .map_err(db_error)?;
-            let read_tools = index.into_iter().collect::<Vec<_>>();
             tx.execute("UPDATE host_threads SET metadata=json_set(metadata,'$.execution_policy','plan_readonly','$.tool_whitelist',json(?)) WHERE thread=?",params![json!(read_tools).to_string(),child]).map_err(db_error)?;
             let ticket = self
                 .seq

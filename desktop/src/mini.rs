@@ -242,14 +242,14 @@ impl Mini {
     fn cancel_press(&mut self) {
         self.press.0 = None;
         self.hold = None;
-    }
-
-    fn down(&mut self, event: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
-        self.cancel_press();
         #[cfg(not(target_os = "macos"))]
         {
             self.drag = None;
         }
+    }
+
+    fn down(&mut self, event: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_press();
         if self.closing {
             return;
         }
@@ -258,10 +258,11 @@ impl Mini {
             self.dismiss_on_release = self.palette.dismiss_on_press(cx);
             self.hold = Some(cx.spawn_in(w, async move |this, cx| {
                 cx.background_executor().timer(HOLD).await;
-                let _ = this.update_in(cx, |s, w, cx| {
-                    if let Some((MouseButton::Left, down)) = s.press.0.take()
+                let _ = this.update_in(cx, |s, _, cx| {
+                    // Captured move/up events own the gesture. An inactive panel's
+                    // cached cursor position can predate this mouse-down.
+                    if let Some((MouseButton::Left, _)) = s.press.0.take()
                         && !s.closing
-                        && (w.mouse_position() - down).magnitude() < DRAG_THRESHOLD
                     {
                         s.palette.close(cx);
                         s.send(Action::Workspace, cx);
@@ -275,8 +276,12 @@ impl Mini {
             return;
         }
         #[cfg(not(target_os = "macos"))]
-        if let (Some(position), Some(MouseButton::Left)) = (self.drag, e.pressed_button) {
-            crate::menu::move_panel(w, position);
+        if let Some(position) = self.drag {
+            if e.pressed_button == Some(MouseButton::Left) {
+                crate::menu::move_panel(w, position);
+            } else {
+                self.cancel_press();
+            }
             return;
         }
         #[cfg(not(target_os = "macos"))]
@@ -633,6 +638,35 @@ mod tests {
             assert!(rx.is_empty());
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    #[gpui_kit::test]
+    fn releasing_outside_the_cat_also_retires_the_drag_anchor(cx: &mut TestAppContext) {
+        let (tx, rx) = async_channel::bounded(1);
+        cx.update(gpui_kit::init);
+        let mini = cx.open_window(size(px(EDGE), px(EDGE)), |w, cx| {
+            Mini::new(crate::ui::mascot(cx), tx, w, cx)
+        });
+        let id: AnyWindowHandle = mini.into();
+        let mut v = gpui_kit::VisualTestContext::from_window(id, cx);
+        v.update(|w, cx| w.render_frame(cx));
+        let p = point(px(20.), px(20.));
+        v.simulate_mouse_down(p, MouseButton::Left, Default::default());
+        mini.update(cx, |s, _, _| s.drag = Some(p)).unwrap();
+        v.simulate_mouse_up(
+            point(px(80.), px(35.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        cx.run_until_parked();
+        assert!(
+            mini.read_with(cx, |s, _| s.drag.is_none()
+                && s.press.0.is_none()
+                && s.hold.is_none())
+                .unwrap()
+        );
+        assert!(rx.is_empty());
+    }
+
     #[gpui_kit::test]
     fn hold_is_one_shot_and_motion_cancels_it(cx: &mut TestAppContext) {
         let (tx, rx) = async_channel::bounded(4);

@@ -18,6 +18,78 @@ const INVALID: &str = "评审范围或报告格式不正确。请核对仓库、
 const UNAVAILABLE: &str = "评审任务已失效，或当前对话不允许导入。";
 const CONFLICT: &str = "该编号已登记不同内容。请新建评审任务。";
 
+fn notice(id: &str, rid: &str) -> String {
+    format!(
+        "已确认导入外部评审报告。评审编号 {id}，回执 {rid}。仓库、差异和测试未经核验。可在原对话单独批准 code_review_read 核对。"
+    )
+}
+
+// A handback is an out-of-band notification. Keep it in the UI journal but
+// exclude it from model history only at a turn boundary with its own receipt.
+pub(in crate::store) fn dialogue<'a>(
+    db: &Connection,
+    thread: i64,
+    lines: &'a [Line],
+) -> Result<Vec<&'a Line>> {
+    let mut turns = Vec::with_capacity(lines.len());
+    for (index, line) in lines.iter().enumerate() {
+        if turns.len().is_multiple_of(2) && is_notice(db, thread, index, line)? {
+            continue;
+        }
+        turns.push(line);
+    }
+    Ok(turns)
+}
+
+fn is_notice(db: &Connection, thread: i64, index: usize, line: &Line) -> Result<bool> {
+    if line.user || !line.state.is_empty() || !line.body.starts_with("已确认导入外部评审报告。")
+    {
+        return Ok(false);
+    }
+    let found: Option<(String, String)> = db.query_row(
+                "SELECT e.review, json_extract(e.receipt,'$.id') FROM host_messages m
+                 JOIN external_reviews e ON e.thread=m.thread
+                 WHERE m.thread=?1 AND m.line=(SELECT id FROM lines WHERE thread=?1 ORDER BY id LIMIT 1 OFFSET ?2)
+                 AND m.public_id='code-review-'||json_extract(e.receipt,'$.id')
+                 AND json_extract(e.receipt,'$.origin')='user_confirmed_external_assessment'",
+                params![thread, index],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional().map_err(db_error)?;
+    Ok(found.is_some_and(|(id, rid)| {
+        Uuid::parse_str(&id).is_ok()
+            && Uuid::parse_str(&rid).is_ok()
+            && line.body == notice(&id, &rid)
+    }))
+}
+
+// Forked lines receive fresh IDs. Do not copy a receipt or its notification
+// into an unrelated thread, and never treat the notification as an answer.
+pub(super) fn fork_exclusions(db: &Connection, thread: i64, last: i64) -> Result<String> {
+    let mut stmt = db
+        .prepare("SELECT id,user,body,state FROM lines WHERE thread=? AND id<=? ORDER BY id")
+        .map_err(db_error)?;
+    let mut rows = stmt.query(params![thread, last]).map_err(db_error)?;
+    let mut skipped = Vec::new();
+    let mut index = 0usize;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let user: bool = row.get(1).map_err(db_error)?;
+        if user != (index - skipped.len()).is_multiple_of(2) {
+            let id: i64 = row.get(0).map_err(db_error)?;
+            let line = Line {
+                user,
+                body: row.get(2).map_err(db_error)?,
+                state: row.get(3).map_err(db_error)?,
+            };
+            if id == last || !is_notice(db, thread, index, &line)? {
+                return Err("invalid_fork_point".into());
+            }
+            skipped.push(id);
+        }
+        index += 1;
+    }
+    Ok(json!(skipped).to_string())
+}
+
 pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS external_reviews(
@@ -220,9 +292,7 @@ impl Store {
         ))?;
         material::budget(self, scope.row)?;
         let message_id = format!("code-review-{rid}");
-        let body = format!(
-            "已确认导入外部评审报告。评审编号 {id}，回执 {rid}。仓库、差异和测试未经核验。可在原对话单独批准 code_review_read 核对。"
-        );
+        let body = notice(id, &rid);
         changed_thread(tx.execute(
             "INSERT INTO lines(thread,user,body,state) VALUES(?,0,?,'')",
             params![scope.row, body],

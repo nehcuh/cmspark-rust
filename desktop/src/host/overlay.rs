@@ -65,6 +65,8 @@ struct Overlay {
     quick: bool,
     recent: bool,
     recent_focus: FocusHandle,
+    recent_filter: Entity<InputState>,
+    recent_page: usize,
     waiting: bool,
     workspace: WeakEntity<Workspace>,
     token: Uuid,
@@ -227,6 +229,7 @@ impl Workspace {
         let draft = quick.then(|| self.studio.quick.draft.clone());
         let weak = cx.weak_entity();
         let opts = WindowOptions {
+            show: !cfg!(feature = "snapshot"),
             titlebar: Some(TitlebarOptions {
                 title: Some("CMspark · 快速对话".into()),
                 ..Default::default()
@@ -241,6 +244,8 @@ impl Workspace {
         };
         let plain_enter = self.plain_enter;
         let opened = gpui_kit::open_window(opts, cx, move |w, cx| {
+            let recent_filter =
+                cx.new(|cx| InputState::new(w, cx).placeholder("搜索标题、项目、分组或标签"));
             let input = cx.new(|cx| {
                 TextareaState::new(w, cx)
                     .auto_grow(2, 5)
@@ -276,6 +281,17 @@ impl Workspace {
                         }
                     }
                 })];
+                if quick {
+                    subs.push(
+                        cx.subscribe_in(&recent_filter, w, |overlay, _, event, _, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                overlay.recent_page = 0;
+                                overlay.error.clear();
+                                cx.notify();
+                            }
+                        }),
+                    );
+                }
                 if let Some(owner) = weak.upgrade() {
                     subs.push(cx.observe_in(&owner, w, |overlay, owner, w, cx| {
                         let plain = owner.read(cx).plain_enter;
@@ -309,6 +325,8 @@ impl Workspace {
                     quick,
                     recent: false,
                     recent_focus: cx.focus_handle(),
+                    recent_filter,
+                    recent_page: 0,
                     workspace: weak,
                     waiting: false,
                     token,
@@ -341,7 +359,9 @@ impl Workspace {
                         let _ = view.read(cx).workspace.clone().update(cx, |s, _| {
                             s.studio.quick.window = Some(handle);
                         });
-                        menu::raise(w, cx);
+                        if !cfg!(feature = "snapshot") {
+                            menu::raise(w, cx);
+                        }
                     }
                 });
             }

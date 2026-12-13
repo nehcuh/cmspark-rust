@@ -72,6 +72,23 @@ pub struct Request {
     pub messages: Vec<Value>,
 }
 
+#[cfg(feature = "native-runtime")]
+impl Request {
+    // References are per request. Never persist the expanded text in the dialogue.
+    pub(crate) fn with_reference(mut self, text: Option<&str>) -> Self {
+        if let Some(background) = text.filter(|v| !v.is_empty())
+            && let Some(last) = self.messages.last_mut()
+        {
+            last["content"] = json!(format!(
+                "{}\n\n本轮用户请求\n{}",
+                background,
+                last["content"].as_str().unwrap_or_default()
+            ));
+        }
+        self
+    }
+}
+
 struct Run {
     ticket: u64,
     cancel: Arc<AtomicBool>,
@@ -620,7 +637,11 @@ impl Store {
         // Keep completed turns intact and avoid sending failed or unfinished answers.
         let mut pairs = Vec::new();
         let mut total = body.len();
-        let (turns, remainder) = lines.as_chunks::<2>();
+        #[cfg(feature = "native-runtime")]
+        let history = host_threads::reviews::dialogue(&tx, id, lines)?;
+        #[cfg(not(feature = "native-runtime"))]
+        let history = lines;
+        let (turns, remainder) = history.as_chunks::<2>();
         if !remainder.is_empty() {
             return Err("对话记录不完整，请重新核对历史".into());
         }

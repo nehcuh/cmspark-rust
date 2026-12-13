@@ -8,6 +8,94 @@ fn report(v: &Value) -> Value {
         "summary":"建议补充单元测试","side":"new","line":1}],"reviewed_files":["src/demo.rs"],"mappings":[]})
 }
 #[test]
+fn fork_after_handback_keeps_paired_turns_and_attachment_order_only() {
+    let mut db = Store::memory();
+    db.host_create(&json!({"id":"a"})).unwrap();
+    let row = db.host_id("a", false).unwrap();
+    let first = db.host_begin(row, "first", None, None).unwrap();
+    db.delta(first.ticket, "answer");
+    db.finish(first.ticket, Ok(())).unwrap();
+    let created = db.create_review("a", &job()).unwrap();
+    let id = created["review_id"].as_str().unwrap();
+    let (rid, _) = db.receive_review("a", id, &report(&created)).unwrap();
+    assert!(
+        db.host_fork(row, &json!({"message_id":format!("code-review-{rid}")}))
+            .is_err()
+    );
+    let second = db
+        .host_begin(row, "attached", Some("upload"), Some("digest"))
+        .unwrap();
+    let reply = db.host_turn(second.ticket).unwrap().reply;
+    db.delta(second.ticket, "after");
+    db.finish(second.ticket, Ok(())).unwrap();
+    let fork = db.host_fork(row, &json!({"message_id":reply})).unwrap();
+    assert_eq!(fork["messages"].as_array().unwrap().len(), 4);
+    assert!(!fork.to_string().contains(&rid));
+    let copy = db
+        .host_id(fork["thread"]["id"].as_str().unwrap(), false)
+        .unwrap();
+    assert!(
+        db.host_regenerate(copy, fork["messages"][3]["id"].as_str().unwrap(), None)
+            .is_err()
+    );
+    let next = db.host_begin(copy, "next", None, None).unwrap();
+    assert_eq!(next.messages.len(), 5);
+    assert_eq!(next.messages[2]["content"], "attached");
+    assert!(db.host_history(row).unwrap().to_string().contains(&rid));
+    db.db
+        .execute(
+            "UPDATE lines SET body=body||' altered' WHERE body LIKE '已确认导入外部评审报告。%'",
+            [],
+        )
+        .unwrap();
+    assert!(db.host_fork(row, &json!({"message_id":reply})).is_err());
+}
+#[test]
+fn review_notice_never_enters_model_history_or_hides_an_unpaired_message() {
+    let tmp = crate::store::private_test_dir();
+    let mut db = Store::open(tmp.path()).unwrap();
+    db.host_create(&json!({"id":"a"})).unwrap();
+    let created = db.create_review("a", &job()).unwrap();
+    let id = created["review_id"].as_str().unwrap();
+    let (rid, _) = db.receive_review("a", id, &report(&created)).unwrap();
+    let row = db.host_id("a", false).unwrap();
+    db.select(row).unwrap();
+    db.db
+        .execute(
+            "UPDATE host_messages SET public_id='not-a-receipt' WHERE thread=?",
+            [row],
+        )
+        .unwrap();
+    assert!(db.begin("继续", false).is_err());
+    db.db
+        .execute(
+            "UPDATE host_messages SET public_id=? WHERE thread=?",
+            rusqlite::params![format!("code-review-{rid}"), row],
+        )
+        .unwrap();
+    db.db
+        .execute(
+            "UPDATE lines SET body=body||' altered' WHERE thread=?",
+            [row],
+        )
+        .unwrap();
+    db.select(row).unwrap();
+    assert!(db.begin("继续", false).is_err());
+    db.db
+        .execute(
+            "UPDATE lines SET body=? WHERE thread=?",
+            rusqlite::params![super::notice(id, &rid), row],
+        )
+        .unwrap();
+    db.select(row).unwrap();
+    let request = db.begin("继续", false).unwrap();
+    assert_eq!(
+        request.messages,
+        vec![json!({"role":"user","content":"继续"})]
+    );
+    assert!(db.lines[0].body.contains(&rid));
+}
+#[test]
 fn immutable_scope_import_and_receipt_live_only_in_the_original_chat() {
     let tmp = crate::store::private_test_dir();
     let db = Store::open(tmp.path()).unwrap();
