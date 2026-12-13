@@ -1,5 +1,5 @@
-//! Compact GPUI window for the paired extension's overlay.shell.open.
-//! A lease is minted by the desktop. Chrome cannot impersonate the window.
+//! Compact GPUI window for desktop quick chat and the paired overlay.
+//! Only the paired route owns an extension composer lease.
 use super::*;
 use component::{
     Disableable,
@@ -10,22 +10,65 @@ use component::{
 };
 use uuid::Uuid;
 
-use gpui_kit::{PromptButton, PromptLevel};
+use gpui_kit::{
+    PromptButton, PromptLevel, ScrollHandle, base::TestSupportExt, prelude::FluentBuilder,
+};
+#[derive(PartialEq)]
+enum Source {
+    Desktop(String),
+    Panel { fingerprint: String, epoch: u64 },
+}
+
 pub(super) struct Consent {
     endpoint: inference::Endpoint,
-    fingerprint: String,
+    source: Source,
     model: String,
     draft: String,
     last: Option<String>,
-    epoch: u64,
     started: std::time::Instant,
 }
+
+impl Consent {
+    fn check(
+        approved: Option<Self>,
+        source: Source,
+        endpoint: &inference::Endpoint,
+        model: &str,
+        body: &str,
+        last: impl FnOnce() -> Result<Option<String>>,
+    ) -> Result<Option<Self>> {
+        if let Some(a) = approved {
+            if a.started.elapsed() > Duration::from_secs(60)
+                || a.source != source
+                || a.draft != body
+                || a.last != last()?
+                || a.model != model
+                || !a.endpoint.same_connection(endpoint)
+            {
+                return Err("模型、授权或内容已变化，请重新核对。".into());
+            }
+        } else if endpoint.provider() != inference::Provider::Local {
+            return Ok(Some(Self {
+                endpoint: endpoint.clone(),
+                source,
+                model: model.into(),
+                draft: body.into(),
+                last: last()?,
+                started: std::time::Instant::now(),
+            }));
+        }
+        Ok(None)
+    }
+}
 struct Overlay {
+    quick: bool,
     waiting: bool,
     workspace: WeakEntity<Workspace>,
     token: Uuid,
     thread: String,
     input: Entity<TextareaState>,
+    scroll: ScrollHandle,
+    last_size: usize,
     plain_enter: bool,
     error: String,
     _subscriptions: Vec<Subscription>,
@@ -78,27 +121,18 @@ impl Workspace {
         if db.ticket_for(id).is_some() {
             return Err("本轮仍在生成，请先停止。".into());
         }
-        if let Some(a) = approved {
-            if a.started.elapsed() > Duration::from_secs(60)
-                || a.epoch != self.host.remote_epoch
-                || a.draft != body
-                || a.last != db.last_message_id(id)?
-                || a.model != scope.model
-                || a.fingerprint != scope.fingerprint
-                || !a.endpoint.same_connection(&scope.endpoint)
-            {
-                return Err("模型、授权或内容已变化，请重新核对。".into());
-            }
-        } else if scope.endpoint.provider() != inference::Provider::Local {
-            return Ok(Some(Consent {
-                endpoint: scope.endpoint,
-                model: scope.model,
+        if let Some(prompt) = Consent::check(
+            approved,
+            Source::Panel {
                 fingerprint: scope.fingerprint,
-                draft: body.to_string(),
-                last: db.last_message_id(id)?,
                 epoch: self.host.remote_epoch,
-                started: std::time::Instant::now(),
-            }));
+            },
+            &scope.endpoint,
+            &scope.model,
+            body,
+            || db.last_message_id(id),
+        )? {
+            return Ok(Some(prompt));
         }
         let db = self.local.as_mut().ok_or("对话不可用")?;
         let mut req = db.host_begin(id, body, None, None)?;
@@ -121,6 +155,48 @@ impl Workspace {
         Ok(None)
     }
 
+    fn submit_quick(
+        &mut self,
+        token: Uuid,
+        thread: &str,
+        body: &str,
+        stop: bool,
+        approved: Option<Consent>,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<Consent>> {
+        let quick = &self.studio.quick;
+        if self.studio.quitting || quick.token != Some(token) || quick.thread != thread {
+            return Err("快速对话已切换。".into());
+        }
+        if stop {
+            let db = self.local.as_ref().ok_or("对话不可用")?;
+            if quick.running(db) {
+                let id = db.host_id(thread, false)?;
+                let ticket = db.ticket_for(id).ok_or("本轮已结束")?;
+                self.abort_host_turn(ticket, id, None, false)?;
+                self.update_menu();
+                cx.notify();
+            }
+            return Ok(None);
+        }
+        if body.trim().is_empty() || body.len() > 128 * 1024 {
+            return Err("单条消息须在 128 KB 以内且不能为空".into());
+        }
+        let last = self.quick_scope()?;
+        let endpoint = self.active_endpoint()?;
+        if let Some(prompt) = Consent::check(
+            approved,
+            Source::Desktop(thread.into()),
+            &endpoint,
+            &self.chosen,
+            body,
+            || Ok(last),
+        )? {
+            return Ok(Some(prompt));
+        }
+        self.send_quick(body, endpoint, cx)?;
+        Ok(None)
+    }
     pub(super) fn open_overlay(&mut self, thread: &str, cx: &mut Context<Self>) -> Result<()> {
         if let Some((_, current)) = &self.host.overlay
             && self.host.browser.in_overlay(current)
@@ -134,6 +210,18 @@ impl Workspace {
         let token = Uuid::new_v4();
         let thread = thread.to_owned();
         self.host.overlay = Some((token, thread.clone()));
+        self.open_compact_chat(token, thread, false, cx);
+        Ok(())
+    }
+
+    pub(crate) fn open_compact_chat(
+        &mut self,
+        token: Uuid,
+        thread: String,
+        quick: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let draft = quick.then(|| self.studio.quick.draft.clone());
         let weak = cx.weak_entity();
         let opts = WindowOptions {
             titlebar: Some(TitlebarOptions {
@@ -154,10 +242,24 @@ impl Workspace {
                 TextareaState::new(w, cx)
                     .auto_grow(2, 5)
                     .submit_on_enter(plain_enter)
-                    .placeholder("继续对话…")
+                    .placeholder(if quick {
+                        "问点什么…"
+                    } else {
+                        "继续对话…"
+                    })
             });
+            if let Some(draft) = draft.filter(|s| !s.is_empty()) {
+                input.update(cx, |i, cx| i.set_value(draft, w, cx));
+            }
             cx.new(|cx: &mut Context<Overlay>| {
                 let mut subs = vec![cx.subscribe_in(&input, w, |overlay, _, e, w, cx| {
+                    if overlay.quick && matches!(e, InputEvent::Change) {
+                        let _ = overlay.workspace.update(cx, |s, cx| {
+                            if s.studio.quick.token == Some(overlay.token) {
+                                s.studio.quick.draft = overlay.input.read(cx).value().to_string();
+                            }
+                        });
+                    }
                     if matches!(
                         e,
                         InputEvent::PressEnter {
@@ -165,7 +267,10 @@ impl Workspace {
                             secondary
                         } if *secondary!=overlay.plain_enter
                     ) {
-                        overlay.submit(overlay.running(cx), None, w, cx);
+                        let running = overlay.running(cx);
+                        if !overlay.quick || !running {
+                            overlay.submit(running, None, w, cx);
+                        }
                     }
                 })];
                 if let Some(owner) = weak.upgrade() {
@@ -187,17 +292,26 @@ impl Workspace {
                 let owner = weak.clone();
                 subs.push(cx.on_release(move |_, cx| {
                     cx.defer(move |cx| {
-                        let _ = owner.update(cx, |app, cx| app.release_overlay(token, cx));
+                        let _ = owner.update(cx, |app, cx| {
+                            if quick {
+                                app.studio.quick.release(token);
+                            } else {
+                                app.release_overlay(token, cx);
+                            }
+                        });
                     });
                 }));
                 input.update(cx, |i, cx| i.focus(w, cx));
                 Overlay {
+                    quick,
                     workspace: weak,
                     waiting: false,
                     token,
                     thread,
                     input,
                     plain_enter,
+                    scroll: ScrollHandle::new(),
+                    last_size: 0,
                     error: String::new(),
                     _subscriptions: subs,
                 }
@@ -206,7 +320,11 @@ impl Workspace {
         cx.spawn(async move |this, cx| match opened.await {
             Err(_) => {
                 let _ = this.update(cx, |s, cx| {
-                    s.release_overlay(token, cx);
+                    if quick {
+                        s.studio.quick.release(token);
+                    } else {
+                        s.release_overlay(token, cx);
+                    }
                     s.notice = "无法打开对话浮窗".into();
                 });
             }
@@ -214,13 +332,17 @@ impl Workspace {
                 let _ = handle.update(cx, |_, w, cx| {
                     if !view.read(cx).owns(cx) {
                         w.remove_window();
+                    } else if quick {
+                        let _ = view.read(cx).workspace.clone().update(cx, |s, _| {
+                            s.studio.quick.window = Some(handle);
+                        });
+                        menu::raise(w, cx);
                     }
                 });
             }
         })
         .detach();
         cx.notify();
-        Ok(())
     }
     pub(super) fn drop_overlay(&mut self) {
         self.host.overlay = None;
@@ -252,6 +374,9 @@ impl Overlay {
     fn owns(&self, cx: &App) -> bool {
         self.workspace.upgrade().is_some_and(|owner| {
             let app = owner.read(cx);
+            if self.quick {
+                return !app.studio.quitting && app.studio.quick.token == Some(self.token);
+            }
             !app.studio.quitting
                 && app
                     .host
@@ -268,6 +393,9 @@ impl Overlay {
     fn running(&self, cx: &App) -> bool {
         self.workspace.upgrade().is_some_and(|owner| {
             owner.read(cx).local.as_ref().is_some_and(|db| {
+                if self.quick {
+                    return owner.read(cx).studio.quick.running(db);
+                }
                 db.host_id(&self.thread, false)
                     .ok()
                     .and_then(|id| db.ticket_for(id))
@@ -290,7 +418,14 @@ impl Overlay {
             return;
         };
         let result = owner.update(cx, |app, cx| {
-            app.submit_overlay(self.token, &self.thread, body.as_str(), stop, approved, cx)
+            if self.quick {
+                let result =
+                    app.submit_quick(self.token, &self.thread, body.as_str(), stop, approved, cx);
+                self.thread.clone_from(&app.studio.quick.thread);
+                result
+            } else {
+                app.submit_overlay(self.token, &self.thread, body.as_str(), stop, approved, cx)
+            }
         });
         match result {
             Err(e) => self.error = e,
@@ -300,7 +435,12 @@ impl Overlay {
                     PromptLevel::Warning,
                     "发送给远程模型？",
                     Some(&format!(
-                        "本条消息、对话历史和所选资料将发送至 {} · {}。",
+                        "{}将发送至 {} · {}。",
+                        if self.quick {
+                            "本条消息和此对话的历史记录"
+                        } else {
+                            "本条消息、对话历史和所选资料"
+                        },
                         grant.endpoint.base(),
                         grant.model
                     )),
@@ -335,9 +475,43 @@ impl Overlay {
 impl Render for Overlay {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut title = "快速对话".to_owned();
-        let mut body = String::new();
-        let mut running = false;
-        let mut destination = "模型未就绪".to_owned();
+        let mut body = Vec::new();
+        let mut running = self.running(cx);
+        let mut destination = "请先在主窗口选择模型".to_owned();
+        let t = cx.theme();
+        let mut length = 0;
+        if self.quick
+            && let Some(owner) = self.workspace.upgrade()
+        {
+            let app = owner.read(cx);
+            if !app.chosen.is_empty() {
+                destination = app.destination();
+            }
+            if self.thread.is_empty() {
+                body.push(
+                    v_flex()
+                        .id("quick-welcome")
+                        .test_support()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .child(img(app.cat.clone()).size(px(55.)))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("想问点什么？"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(t.muted_foreground)
+                                .child("新对话会保存在主窗口的历史记录里。"),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
         if self.owns(cx)
             && let Some(owner) = self.workspace.upgrade()
             && let Some(db) = &owner.read(cx).local
@@ -352,31 +526,72 @@ impl Render for Overlay {
                     None => alias.into(),
                 };
             }
-            running = db.ticket_for(id).is_some();
-            destination = match owner
-                .read(cx)
-                .host_scope(id, &json!({"thread_id":self.thread}))
-            {
-                Ok(scope) if scope.endpoint.provider() == inference::Provider::Local => {
-                    format!("本机 · {}", scope.model)
-                }
-                Ok(scope) => format!("远程 · {} · {}", scope.model, scope.endpoint.base()),
-                Err(e) => e,
-            };
+            if !self.quick {
+                running = db.ticket_for(id).is_some();
+                destination = match owner
+                    .read(cx)
+                    .host_scope(id, &json!({"thread_id":self.thread}))
+                {
+                    Ok(scope) if scope.endpoint.provider() == inference::Provider::Local => {
+                        format!("本机 · {}", scope.model)
+                    }
+                    Ok(scope) => format!("远程 · {} · {}", scope.model, scope.endpoint.base()),
+                    Err(e) => e,
+                };
+            }
             if let Some(list) = history["messages"].as_array() {
                 for entry in list.iter().rev().take(12).rev() {
-                    let name = if entry["role"] == "user" {
-                        "你"
-                    } else {
-                        "CMspark"
-                    };
+                    let user = entry["role"] == "user";
                     let text = entry["content"].as_str().unwrap_or("");
-                    body.push_str(&format!("{name}\n{text}\n\n"));
+                    length += text.len() + 1;
+                    let error = entry["error"].as_str();
+                    body.push(
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .when(user, |v| v.items_end())
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(t.muted_foreground)
+                                    .child(if user { "你" } else { "CMspark" }),
+                            )
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .line_height(px(21.))
+                                    .when(user, |v| v.rounded_lg().px_3().py_2().bg(t.accent))
+                                    .child(
+                                        if !user && running && text.is_empty() && error.is_none() {
+                                            "正在思考…".to_owned()
+                                        } else {
+                                            text.to_owned()
+                                        },
+                                    ),
+                            )
+                            .when_some(error, |v, e| {
+                                v.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(t.muted_foreground)
+                                        .child(e.to_owned()),
+                                )
+                            })
+                            .into_any_element(),
+                    );
                 }
             }
         }
+        if length != self.last_size {
+            self.last_size = length;
+            self.scroll.scroll_to_bottom();
+        }
         let theme = cx.theme();
-        v_flex()
+        let frame = v_flex();
+        #[cfg(target_os = "macos")]
+        let frame = frame.on_action(cx.listener(|_, _: &CloseWorkspace, w, _| w.remove_window()));
+        frame
             .size_full()
             .p_4()
             .gap_3()
@@ -392,23 +607,50 @@ impl Render for Overlay {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title),
                     )
+                    .when(self.quick && !self.thread.is_empty(), |v| {
+                        v.child(
+                            Button::new("quick-new")
+                                .ghost()
+                                .label("新对话")
+                                .disabled(self.waiting || running)
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    if s.waiting || s.running(cx) || !s.owns(cx) {
+                                        return;
+                                    }
+                                    let _ =
+                                        s.workspace.update(cx, |app, _| app.studio.quick.reset());
+                                    s.thread.clear();
+                                    s.error.clear();
+                                    s.input.update(cx, |i, cx| i.focus(w, cx));
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("overlay-return")
                             .ghost()
-                            .label("交还侧栏")
+                            .label(if self.quick { "收起" } else { "交还侧栏" })
                             .on_click(cx.listener(|_, _, w, _| w.remove_window())),
                     ),
             )
             .child(
-                div()
+                v_flex()
                     .id("overlay-body")
+                    .test_support()
                     .flex_1()
+                    .gap_3()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
                     .text_size(px(14.))
-                    .child(body),
+                    .children(body),
             )
-            .child(Textarea::new(&self.input))
+            .child(
+                div()
+                    .id("overlay-input")
+                    .test_support()
+                    .child(Textarea::new(&self.input)),
+            )
             .child(
                 h_flex()
                     .gap_2()
@@ -428,10 +670,71 @@ impl Render for Overlay {
                             .primary()
                             .disabled(self.waiting || !self.owns(cx))
                             .label(if running { "停止" } else { "发送" })
-                            .on_click(
-                                cx.listener(move |s, _, w, cx| s.submit(running, None, w, cx)),
-                            ),
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                if s.quick && running {
+                                    // Process any Enter already emitted by the text
+                                    // area while this ticket is still running.
+                                    cx.defer_in(w, |s, w, cx| s.submit(true, None, w, cx));
+                                } else {
+                                    s.submit(running, None, w, cx);
+                                }
+                            })),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Consent, Source, inference};
+    use std::time::Duration;
+
+    #[test]
+    fn quick_consent_is_bound_to_the_exact_editor_revision_and_endpoint() {
+        let provider = inference::Provider::OpenAi;
+        let remote =
+            inference::Endpoint::confirm_remote(provider, provider.default_base(), "synthetic")
+                .unwrap();
+        let quick = || Source::Desktop("thread".into());
+        let check = |approval, source, body: &str, last: &str| {
+            Consent::check(approval, source, &remote, "example", body, || {
+                Ok(Some(last.to_owned()))
+            })
+        };
+        let prompt = || check(None, quick(), "prompt", "reply").unwrap().unwrap();
+        assert!(
+            check(Some(prompt()), quick(), "prompt", "reply")
+                .unwrap()
+                .is_none()
+        );
+        assert!(check(Some(prompt()), quick(), "edited", "reply").is_err());
+        assert!(check(Some(prompt()), quick(), "prompt", "new").is_err());
+        assert!(
+            check(
+                Some(prompt()),
+                Source::Desktop("other".into()),
+                "prompt",
+                "reply"
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                Some(prompt()),
+                Source::Panel {
+                    fingerprint: "thread".into(),
+                    epoch: 0
+                },
+                "prompt",
+                "reply"
+            )
+            .is_err()
+        );
+        let mut stale = prompt();
+        stale.started -= Duration::from_secs(61);
+        assert!(check(Some(stale), quick(), "prompt", "reply").is_err());
+        let revoked = prompt();
+        remote.revoke();
+        assert!(check(Some(revoked), quick(), "prompt", "reply").is_err());
     }
 }

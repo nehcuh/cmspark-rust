@@ -96,6 +96,7 @@ pub struct Counts {
 pub struct Preview {
     pub counts: Counts,
     pub include_preferences: bool,
+    pub include_mini: bool,
     pub include_recovered: bool,
     path: PathBuf,
     root: Root,
@@ -370,6 +371,7 @@ impl Target {
         Ok(Preview {
             counts: batch.counts,
             include_preferences: false,
+            include_mini: false,
             include_recovered: false,
             path,
             root,
@@ -400,9 +402,10 @@ impl Target {
         if !root.unchanged(&plan.path) || plan.seal != batch.seal || plan.counts != batch.counts {
             return Err(CHANGED.into());
         }
-        if !plan.include_preferences {
-            batch.counts.preferences = Default::default();
-        }
+        batch
+            .counts
+            .preferences
+            .select(plan.include_preferences, plan.include_mini);
         if plan.include_recovered {
             batch.counts.visual_frames += batch.counts.recoverable_frames;
             batch.counts.meetings += batch.counts.recoverable_meetings;

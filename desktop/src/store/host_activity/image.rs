@@ -38,6 +38,77 @@ pub(crate) struct Prepared {
     origin: Option<Value>,
 }
 
+/// A local review has no database effect until the user accepts the title.
+#[cfg(target_os = "macos")]
+pub(crate) struct MiniTodo {
+    picture: Picture,
+    revision: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl MiniTodo {
+    pub(crate) fn prepare(
+        bytes: Zeroizing<Vec<u8>>,
+        revision: u64,
+        language: &str,
+    ) -> crate::Result<Self> {
+        Self::read(bytes, revision, language, vision::recognize)
+    }
+
+    pub(super) fn read(
+        bytes: Zeroizing<Vec<u8>>,
+        revision: u64,
+        language: &str,
+        ocr: impl FnOnce(&[u8], &str) -> Option<String>,
+    ) -> crate::Result<Self> {
+        let picture = decode_png(bytes, language, ocr).map_err(|e| e.1)?;
+        Ok(Self { picture, revision })
+    }
+
+    pub(crate) fn png(&self) -> &[u8] {
+        &self.picture.bytes
+    }
+    pub(crate) fn text(&self) -> &str {
+        &self.picture.text
+    }
+
+    pub(crate) fn save(&self, store: &Store, title: &str) -> crate::Result<()> {
+        self.commit(store, title).map_err(|e| e.1.into())
+    }
+
+    fn commit(&self, store: &Store, title: &str) -> Result<()> {
+        let tx = store.db.unchecked_transaction()?;
+        store.ensure_activity_revision(self.revision)?;
+        store.expire_sources()?;
+        let (source, _) = store.save_activity_picture(&tx, &self.picture, None)?;
+        // Reusing a hash may find an older scan in another language. Never
+        // attach unreviewed text (or different bytes) to a new personal task.
+        let same: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM panel_activity_images
+             WHERE id=? AND transcript=? AND image=?)",
+            params![source, self.text(), self.png()],
+            |r| r.get(0),
+        )?;
+        if !same {
+            return Err(Error(
+                "SOURCE_CHANGED",
+                "此截图已有其他识别结果，请重新框选或在个人待办中核对来源。",
+            ));
+        }
+        let revision: u64 =
+            tx.query_row("SELECT revision FROM panel_activity", [], |r| r.get(0))?;
+        let request = json!({
+            "source_id": source, "expected_revision": revision,
+            "task": {"title": title, "owner": "我"}
+        });
+        store.change_todo("todo.create", &request)?;
+        store.bump_activity()?;
+        store.activity_state()?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
 fn hash(bytes: &[u8]) -> String {
     hex::encode(digest(&SHA256, bytes).as_ref())
 }
@@ -76,19 +147,27 @@ fn validate_image(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn decode_png(
+    bytes: Zeroizing<Vec<u8>>,
+    language: &str,
+    ocr: impl FnOnce(&[u8], &str) -> Option<String>,
+) -> Result<Picture> {
+    validate_image(&bytes)?;
+    let text = ocr(&bytes, language)
+        .filter(|v| !v.trim().is_empty() && v.encode_utf16().count() <= 24000)
+        .unwrap_or_default();
+    Ok(Picture {
+        hash: hash(&bytes),
+        bytes,
+        text: Zeroizing::new(text),
+    })
+}
+
 impl Import {
     pub(super) fn decode(self, ocr: impl FnOnce(&[u8], &str) -> Option<String>) -> Prepared {
         let picture = (|| {
             let bytes = Zeroizing::new(STANDARD.decode(self.encoded.as_bytes()).map_err(|_| BAD)?);
-            validate_image(&bytes)?;
-            let text = ocr(&bytes, &self.language)
-                .filter(|v| !v.trim().is_empty() && v.encode_utf16().count() <= 24000)
-                .unwrap_or_default();
-            Ok(Picture {
-                hash: hash(&bytes),
-                bytes,
-                text: Zeroizing::new(text),
-            })
+            decode_png(bytes, &self.language, ocr)
         })();
         Prepared {
             id: self.id,
@@ -170,48 +249,8 @@ impl Store {
             let tx = self.db.unchecked_transaction()?;
             self.ensure_activity_revision(pending.revision)?;
             self.expire_sources()?;
-            let existing: Option<(String, bool)> = tx
-                .query_row(
-                    "SELECT id,transcript<>'' FROM panel_activity_images WHERE hash=?",
-                    [&picture.hash],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let (source, read) = if let Some(pair) = existing {
-                pair
-            } else {
-                let source = Uuid::new_v4().to_string();
-                let read = !picture.text.is_empty();
-                let captured = utc_now();
-                let recognition = if read {
-                    json!({"status":"saved","reason":"本机文字已识别，请核对后录入待办。"})
-                } else {
-                    json!({"status":"failed","code":NO_TEXT.0,"reason":NO_TEXT.1,"completed_at":captured})
-                };
-                let n = tx.execute(
-                    "INSERT INTO panel_activity_images VALUES (?,?,?,?,?,?)",
-                    params![
-                        source,
-                        captured,
-                        picture.hash,
-                        picture.bytes.as_slice(),
-                        picture.text.as_str(),
-                        recognition.to_string()
-                    ],
-                )?;
-                if n != 1 {
-                    return Err(STORAGE);
-                }
-                if let Some(details) = pending.origin {
-                    tx.execute(
-                        "INSERT INTO panel_activity_window_source(source,details) VALUES (?,?)",
-                        params![source, details.to_string()],
-                    )?;
-                }
-                self.prune_sources()?;
-                self.bump_activity()?;
-                (source, read)
-            };
+            let (source, read) =
+                self.save_activity_picture(&tx, &picture, pending.origin.as_ref())?;
             let mut response = if read {
                 json!({"type":"activity.result","id":id,"ok":true})
             } else {
@@ -226,6 +265,56 @@ impl Store {
             Ok(response)
         };
         accept().unwrap_or_else(|error| failure(&id, error))
+    }
+
+    fn save_activity_picture(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        picture: &Picture,
+        origin: Option<&Value>,
+    ) -> Result<(String, bool)> {
+        let existing: Option<(String, bool)> = tx
+            .query_row(
+                "SELECT id,transcript<>'' FROM panel_activity_images WHERE hash=?",
+                [&picture.hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(if let Some(pair) = existing {
+            pair
+        } else {
+            let source = Uuid::new_v4().to_string();
+            let read = !picture.text.is_empty();
+            let captured = utc_now();
+            let recognition = if read {
+                json!({"status":"saved","reason":"本机文字已识别，请核对后录入待办。"})
+            } else {
+                json!({"status":"failed","code":NO_TEXT.0,"reason":NO_TEXT.1,"completed_at":captured})
+            };
+            let n = tx.execute(
+                "INSERT INTO panel_activity_images VALUES (?,?,?,?,?,?)",
+                params![
+                    source,
+                    captured,
+                    picture.hash,
+                    picture.bytes.as_slice(),
+                    picture.text.as_str(),
+                    recognition.to_string()
+                ],
+            )?;
+            if n != 1 {
+                return Err(STORAGE);
+            }
+            if let Some(details) = origin {
+                tx.execute(
+                    "INSERT INTO panel_activity_window_source(source,details) VALUES (?,?)",
+                    params![source, details.to_string()],
+                )?;
+            }
+            self.prune_sources()?;
+            self.bump_activity()?;
+            (source, read)
+        })
     }
 
     pub(super) fn activity_sources(&self) -> Result<Vec<Value>> {

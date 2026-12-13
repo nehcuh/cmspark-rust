@@ -490,14 +490,20 @@ impl Workspace {
             return;
         }
         let Some(db) = &self.local else { return };
+        // Only an explicit choice should change the default. In particular,
+        // loading a fresh notebook must not persist a preference on its own.
+        self.host.keep_running = match db.get("background_on_close") {
+            Ok(None) => true,
+            Ok(Some(value)) => value == "1",
+            Err(e) => {
+                self.notice = e;
+                false
+            }
+        };
         let Ok(dir) = db.directory() else { return };
         match Server::start(dir, self.tx.clone()) {
             Ok(service) => self.host.controller = Some(service),
             Err(e) => self.notice = e,
-        }
-        {
-            self.host.keep_running =
-                db.get("background_on_close").ok().flatten().as_deref() == Some("1");
         }
     }
     pub(crate) fn toggle_background(&mut self, cx: &mut Context<Self>) {
@@ -514,6 +520,110 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{Action, Event, FILE, Ipv4Addr, Server, TcpStream, json, read, send, write};
+    #[cfg(not(feature = "snapshot"))]
+    #[gpui_kit::test]
+    fn close_preserves_active_turn_and_respects_an_explicit_exit_preference(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::VisualTestContext;
+        use std::sync::atomic::Ordering;
+
+        let dir = crate::store::private_test_dir();
+        let (window, app) = crate::tests::fixture(cx, false);
+        let mut visual = VisualTestContext::from_window(window, cx);
+        let run = visual.update(|w, cx| {
+            app.update(cx, |s, cx| {
+                s.local = Some(crate::store::Store::open(dir.path()).unwrap());
+                s.start_control();
+                assert!(s.host.controller.is_some());
+                let task = s.local.as_mut().unwrap().begin("合成对话", false).unwrap();
+                s.set_input("保留草稿".to_owned(), w, cx);
+                s.studio.caption_prompt = Some(uuid::Uuid::new_v4());
+                task
+            })
+        });
+        assert!(!visual.simulate_close());
+        assert!(!run.cancel.load(Ordering::Acquire));
+        visual.update(|_, cx| {
+            app.update(cx, |s, cx| {
+                assert!(!s.studio.quitting && s.studio.caption_prompt.is_none());
+                assert_eq!(s.input.read(cx).value().as_ref(), "保留草稿");
+                assert!(s.local.as_mut().unwrap().delta(run.ticket, "继续生成"));
+                s.toggle_background(cx);
+                assert!(!s.host.keep_running);
+                s.host.controller = None;
+                s.start_control();
+                assert!(!s.host.keep_running);
+                s.toggle_background(cx);
+                s.host.controller = None;
+                s.start_control();
+                assert!(s.host.keep_running);
+                s.toggle_background(cx);
+            });
+        });
+        assert!(visual.simulate_close());
+        assert!(run.cancel.load(Ordering::Acquire));
+        assert!(app.read_with(cx, |s, _| s.studio.quitting));
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "snapshot")))]
+    #[gpui_kit::test]
+    fn close_shortcut_and_dock_reopen_keep_the_original_workspace(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{VisualTestContext, test::TestWindowExt};
+
+        let dir = crate::store::private_test_dir();
+        let (window, app) = crate::tests::fixture(cx, false);
+        let mut visual = VisualTestContext::from_window(window, cx);
+        visual.update(|w, cx| {
+            app.update(cx, |s, cx| {
+                s.local = Some(crate::store::Store::open(dir.path()).unwrap());
+                s.start_control();
+                s.set_input("保留输入".to_owned(), w, cx);
+                s.studio.caption_prompt = Some(uuid::Uuid::new_v4());
+            });
+            w.render_frame(cx);
+            w.click("composer", cx);
+        });
+        visual.simulate_keystrokes("cmd-w");
+        visual.update(|w, cx| {
+            app.update(cx, |s, cx| {
+                assert!(!s.studio.quitting && s.studio.caption_prompt.is_none());
+                assert_eq!(s.input.read(cx).value().as_ref(), "保留输入");
+                s.page(crate::Page::Tasks, w, cx);
+            });
+            w.render_frame(cx);
+            assert!(w.find("stay-in-menu").visible());
+            w.click("hide-workspace", cx);
+        });
+        let other = cx.add_empty_window().update(|w, _| {
+            w.activate_window();
+            w.window_handle()
+        });
+        assert_eq!(cx.read(|cx| cx.active_window()), Some(other));
+        cx.update(crate::studio::reopen);
+        assert_eq!(cx.read(|cx| cx.active_window()), Some(window));
+        assert!(app.read_with(cx, |s, _| s.page == crate::Page::Tasks
+            && !s.studio.quitting));
+        assert!(cx.windows().contains(&other));
+    }
+
+    #[gpui_kit::test]
+    fn close_without_a_restore_path_never_strands_a_hidden_application(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (window, app) = crate::tests::fixture(cx, false);
+        cx.update(|cx| {
+            app.update(cx, |s, _| {
+                s.host.keep_running = true;
+                assert!(!s.can_background());
+            })
+        });
+        assert!(gpui_kit::VisualTestContext::from_window(window, cx).simulate_close());
+        assert!(app.read_with(cx, |s, _| s.studio.quitting));
+    }
+
     #[test]
     fn aliases_are_exact_and_never_target_a_legacy_profile() {
         use super::Invocation::{Control, Help, Start, StopAndWait, Version};

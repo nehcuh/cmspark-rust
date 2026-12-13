@@ -12,6 +12,22 @@ use objc2_app_kit::{
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString, ns_string};
 use std::cell::Cell;
 
+pub(super) fn hide_workspace(window: &gpui_kit::Window) -> Option<()> {
+    use objc2_app_kit::NSView;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(native) = handle.as_raw() else {
+        return None;
+    };
+    // SAFETY: GPUI lends the view for this main-thread operation. Hide only
+    // its owning NSWindow. An app-wide hide also removes floating panels.
+    let view = unsafe { native.ns_view.cast::<NSView>().as_ref() };
+    let owner = view.window()?;
+    owner.orderOut(None);
+    Some(())
+}
+
 pub(super) struct Actions {
     pub(super) tx: Sender<Event>,
     queue: DispatchRetained<DispatchQueue>,

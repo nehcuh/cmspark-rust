@@ -3,17 +3,42 @@
 use super::{Connection, Store, Value, data::Data, json, valid_font, valid_shortcut};
 use rusqlite::params;
 #[derive(Default, PartialEq, Eq)]
-pub(crate) struct Preferences(Vec<(&'static str, String, String)>);
+pub(crate) struct Preferences {
+    rows: Vec<(&'static str, String, String)>,
+    // The tray has a separate choice because restoring its default can
+    // put a new window on the desktop at next launch.
+    pub(crate) mini_visible: Option<bool>,
+}
+
+fn missing(db: &Connection, key: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT NOT EXISTS (SELECT 1 FROM preferences WHERE k=?)",
+        [key],
+        |row| row.get(0),
+    )
+}
 impl Preferences {
     pub fn summary(&self) -> String {
-        self.0
+        self.rows
             .iter()
             .map(|(_, _, desc)| desc.as_str())
             .collect::<Vec<_>>()
             .join(" · ")
     }
     pub fn available(&self) -> bool {
-        !self.0.is_empty()
+        !self.rows.is_empty()
+    }
+    pub(crate) fn offer_mini(&mut self, db: &Connection, visible: bool) -> rusqlite::Result<()> {
+        self.mini_visible = missing(db, "mini_visible")?.then_some(visible);
+        Ok(())
+    }
+    pub(crate) fn select(&mut self, preferences: bool, mini: bool) {
+        if !preferences {
+            self.rows.clear();
+        }
+        if !mini {
+            self.mini_visible = None;
+        }
     }
     pub fn read(
         db: &Connection,
@@ -23,13 +48,7 @@ impl Preferences {
         output: &Value,
     ) -> rusqlite::Result<Self> {
         let mut rows = vec![];
-        let empty = |key: &str| {
-            db.query_row(
-                "SELECT NOT EXISTS (SELECT 1 FROM preferences WHERE k=?)",
-                [key],
-                |row| row.get::<_, bool>(0),
-            )
-        };
+        let empty = |key: &str| missing(db, key);
         if let Some(font) = summoner["conversation_font_size"]
             .as_str()
             .filter(|v| valid_font(v))
@@ -90,10 +109,19 @@ impl Preferences {
                 rows.push(("host_data", json!(data).to_string(), details.join(" · ")));
             }
         }
-        Ok(Self(rows))
+        Ok(Self {
+            rows,
+            mini_visible: None,
+        })
     }
     pub fn insert(&self, tx: &Connection) -> rusqlite::Result<()> {
-        for (key, value, _) in &self.0 {
+        if let Some(visible) = self.mini_visible {
+            tx.execute(
+                "INSERT INTO preferences(k,v) VALUES ('mini_visible',?)",
+                [if visible { "1" } else { "0" }],
+            )?;
+        }
+        for (key, value, _) in &self.rows {
             tx.execute(
                 "INSERT INTO preferences(k,v) VALUES (?,?)",
                 params![key, value],

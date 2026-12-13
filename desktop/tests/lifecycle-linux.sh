@@ -76,7 +76,7 @@ click() {
   xdotool mouseup "$4"
 }
 hide() {
-  click "$main" 520 195 1
+  click "$main" 480 195 1
   for ((n=0;n<50;n++)); do
     visible CMspark >/dev/null || break
     sleep .1
@@ -102,7 +102,17 @@ timeout 6 "$binary"
 [[ $(await_window CMspark) == "$main" ]]
 hide
 click "$mini" 24 24 1
+actions=$(await_window 'CMspark Actions')
+! visible CMspark >/dev/null
+# Only an explicit entry or a hold should raise the workspace.
+click "$actions" 83 244 1
 [[ $(await_window CMspark) == "$main" ]]
+hide
+xdotool mousemove --window "$mini" 24 24 mousedown 1
+sleep .6
+xdotool mouseup 1
+[[ $(await_window CMspark) == "$main" ]]
+! visible 'CMspark Actions' >/dev/null
 click "$mini" 24 24 3
 for ((i=0;i<50;i++)); do
   visible 'CMspark Mini' >/dev/null || break

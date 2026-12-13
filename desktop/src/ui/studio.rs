@@ -205,7 +205,10 @@ impl Workspace {
                                     s.menu_command(menu::Command::ToggleMini, w, cx)
                                 })),
                         )
-                        .child(muted("点按小猫打开快速对话，拖动移位，右键隐藏。", cx).flex_1()),
+                        .child(
+                            muted("点按小猫选操作，长按打开主窗口，拖动移位，右键隐藏。", cx)
+                                .flex_1(),
+                        ),
                 );
                 let area = area.when(self.can_background(), |v| {
                     v.child(
@@ -216,30 +219,32 @@ impl Workspace {
                                 Button::new("stay-in-menu")
                                     .small()
                                     .label(if self.host.keep_running {
-                                        "关闭窗口时退出"
+                                        "改为关窗退出"
                                     } else {
-                                        "关闭窗口后保留后台"
+                                        "改为关窗驻留"
                                     })
                                     .on_click(cx.listener(|s, _, _, cx| s.toggle_background(cx))),
                             )
                             .child(
                                 Button::new("hide-workspace")
                                     .small()
-                                    .label(if cfg!(target_os = "macos") {
-                                        "隐藏到菜单栏"
-                                    } else {
-                                        "转入后台"
-                                    })
+                                    .label(
+                                        if cfg!(target_os = "macos") && self.studio.menu.is_some() {
+                                            "隐藏到菜单栏"
+                                        } else {
+                                            "转入后台"
+                                        },
+                                    )
                                     .on_click(cx.listener(|s, _, w, cx| s.background(w, cx))),
                             )
                             .child(
                                 muted(
-                                    if !cfg!(target_os = "macos") {
-                                        "重新打开应用即可返回。按 Ctrl+Q 完全退出。"
-                                    } else if self.host.keep_running {
-                                        "关窗后继续运行。请从菜单栏退出或按 ⌘Q。"
+                                    if !self.host.keep_running {
+                                        "关窗将退出。要保留任务，请先转入后台。"
+                                    } else if cfg!(target_os = "macos") {
+                                        "关窗后继续运行。从菜单栏或小猫返回，按 ⌘Q 退出。"
                                     } else {
-                                        "隐藏后任务继续运行。关窗将退出。"
+                                        "关窗后继续运行。重新打开应用返回，按 Ctrl+Q 退出。"
                                     },
                                     cx,
                                 )
@@ -395,10 +400,11 @@ impl Workspace {
             .when(state.vision_allowed(),|card|card.child(muted("已允许本次画面复核，撤销助手授权可停止。",cx)))
     }
     #[cfg(target_os = "macos")]
-    fn capture_card(&self, narrow: bool, cx: &Context<Self>) -> Div {
+    pub(crate) fn capture_card(&self, narrow: bool, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let rt = &self.studio.runtime;
         let busy = rt.busy(Service::Meeting);
+        let blocker = self.recording_blocker();
         let source = self.studio.mac.source;
         let choices = [
             (Source::Microphone, "mic", "录音"),
@@ -419,6 +425,7 @@ impl Workspace {
         };
         box_view(cx)
             .gap_4()
+            .when(narrow, |v| v.gap_2().p_3())
             .child(heading("audio-lines", 0x6658d7, source.label(), sub, cx))
             .child(
                 h_flex()
@@ -449,8 +456,10 @@ impl Workspace {
                                     .when(!busy, |d| {
                                         d.hover(|d| d.bg(t.background)).on_click(cx.listener(
                                             move |s, _, _, cx| {
-                                                s.studio.mac.source = mode;
-                                                cx.notify()
+                                                if !s.studio.runtime.busy(Service::Meeting) {
+                                                    s.studio.mac.source = mode;
+                                                    cx.notify()
+                                                }
                                             },
                                         ))
                                     })
@@ -470,15 +479,15 @@ impl Workspace {
                             d.child(
                                 Button::new("record")
                                     .primary()
-                                    .disabled(self.host.meetings.busy())
+                                    .disabled(blocker.is_some())
                                     .icon(icon("circle").size(px(13.)))
                                     .label(if source == Source::Microphone {
                                         "开始录音"
                                     } else {
                                         "选择画面并录制"
                                     })
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        s.start_recording(source, cx);
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        s.start_recording(source, w, cx);
                                     })),
                             )
                         },
@@ -489,15 +498,24 @@ impl Workspace {
                             .icon(icon("folder-open"))
                             .label("导入文件")
                             .tooltip("WAV、MP3（最多 512 MiB）、MP4、M4A 或 WebM（Opus 音轨）")
-                            .disabled(
-                                busy || self.host.meetings.busy() || self.studio.migration.busy(),
-                            )
+                            .disabled(busy || blocker.is_some())
                             .on_click(cx.listener(|s, _, _, cx| s.pick_file(false, cx))),
                     )
                     .when(!narrow && !busy, |d| {
                         d.child(muted("WAV / MP3 / MP4 / M4A / WebM", cx))
                     }),
             )
+            .when_some(blocker, |d, message| {
+                d.child(muted(message, cx).id("record-unavailable").test_support())
+            })
+            .when(blocker.is_none() && !rt.media_status.is_empty(), |v| {
+                v.child(
+                    muted(rt.media_status.clone(), cx)
+                        .id("record-feedback")
+                        .test_support()
+                        .text_color(t.secondary_foreground),
+                )
+            })
             .child(
                 h_flex()
                     .gap_2()
@@ -511,9 +529,7 @@ impl Workspace {
                             .small()
                             .ghost()
                             .label("选择权重")
-                            .disabled(
-                                busy || self.host.meetings.busy() || self.studio.migration.busy(),
-                            )
+                            .disabled(busy || blocker.is_some())
                             .on_click(cx.listener(|s, _, _, cx| s.pick_file(true, cx))),
                     ),
             )
@@ -521,12 +537,18 @@ impl Workspace {
                 self.studio.speech_model().is_some() || self.studio.captions.is_some(),
                 |v| v.child(self.caption_panel(cx)),
             )
-            .when(!rt.media_status.is_empty(), |v| {
-                v.child(muted(rt.media_status.clone(), cx).text_color(t.secondary_foreground))
-            })
     }
     #[cfg(not(target_os = "macos"))]
     fn offline_meeting_card(&self, cx: &Context<Self>) -> Div {
+        self.audio_card(false, cx)
+    }
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn audio_card(&self, mini: bool, cx: &Context<Self>) -> Div {
+        let available = if mini {
+            self.studio.mini_meeting.is_some() && self.audio_available()
+        } else {
+            self.can_use_local_audio()
+        };
         let rt = &self.studio.runtime;
         let busy = rt.busy(Service::Meeting);
         let model = self
@@ -554,14 +576,14 @@ impl Workspace {
                             .primary()
                             .icon(icon("circle").size(px(13.)))
                             .label(if rt.mic_retry { "重试麦克风录音" } else { "麦克风录音" })
-                            .disabled(!self.can_use_local_audio())
+                            .disabled(!available)
                             .on_click(cx.listener(|s,_,w,cx|s.ask_default_mic(w,cx))),
                     )
                     .child(
                         Button::new("import")
                             .icon(icon("folder-open"))
                             .label("导入录音")
-                            .disabled(!self.can_use_local_audio())
+                            .disabled(!available)
                             .on_click(cx.listener(|s, _, _, cx| s.pick_file(false, cx))),
                     )
                     .child(
@@ -571,14 +593,15 @@ impl Workspace {
                             } else {
                                 "选择转写模型"
                             })
-                            .disabled(!self.can_use_local_audio())
+                            .disabled(!available)
                             .on_click(cx.listener(|s, _, _, cx| s.pick_file(true, cx))),
                     ),
             )
             .child(muted(model, cx).min_w_0().truncate())
             .when(self.studio.speech_model().is_some() || self.studio.captions.is_some(),
                  |v| v.child(self.caption_panel(cx)))
-            .when(self.review_busy(), |v|v.child(self.listen_card(cx)))
+            .when(!mini&&self.review_busy(), |v|v.child(self.listen_card(cx)))
+            .when(mini&&self.review_busy(),|v|v.child(muted("请先在主窗口结束回听或校阅。",cx)))
             .when(busy, |v| v.child(self.progress(Service::Meeting, cx)))
             .when(!rt.media_status.is_empty(), |v| {
                 v.child(muted(rt.media_status.clone(), cx))

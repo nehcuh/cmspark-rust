@@ -7,13 +7,45 @@ use crate::{
 use std::time::Instant;
 
 impl Workspace {
-    pub(super) fn start_recording(&mut self, source: Source, cx: &mut Context<Self>) {
-        if self.page != Page::Meetings
-            || self.studio.runtime.busy(Service::Meeting)
-            || self.studio.quitting
-            || self.host.meetings.busy()
-        {
+    #[cfg(target_os = "macos")]
+    pub(super) fn recording_blocker(&self) -> Option<&'static str> {
+        if self.local.is_none() || self.studio.quitting {
+            Some("工作区已关闭。")
+        } else if self.host.meetings.busy() {
+            Some("请先结束扩展会议转写，或在主窗口撤销本次授权。")
+        } else if self.review_busy() {
+            Some("正在回听或校阅会议，请先停止或等待完成。")
+        } else if self.studio.migration.busy() {
+            Some("正在导入旧数据，请等待导入完成。")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn start_recording(&mut self, source: Source, w: &Window, cx: &mut Context<Self>) {
+        if self.studio.runtime.busy(Service::Meeting) {
             return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let recorder = self.studio.mini_meeting == Some(w.window_handle());
+            let main = self.page == Page::Meetings && crate::studio::is_main_window(w, cx);
+            if !w.is_visible() || !(main || recorder) || self.recording_blocker().is_some() {
+                return;
+            }
+            // Both windows share the selected device. A button rendered in the
+            // previous frame must never start the wrong microphone or screen.
+            if source != self.studio.mac.source {
+                self.studio.runtime.media_status = "录制方式已变化，请核对后再开始。".into();
+                cx.notify();
+                return;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if !self.recording_surface(w) || !self.audio_available() {
+                return;
+            }
         }
         self.studio.caption_prompt = None;
         self.studio.caption_languages = false;
@@ -28,6 +60,13 @@ impl Workspace {
         self.run_task(Request::Record(source, request), cx);
         if self.studio.runtime.recording().is_none() {
             self.studio.captions = None;
+            #[cfg(target_os = "macos")]
+            {
+                // Never mirror unrelated workspace notices into a floating panel.
+                self.studio.runtime.media_status =
+                    "无法开始录制，请在主窗口核对会议设置和本机存储。".into();
+                cx.notify();
+            }
         }
     }
 
@@ -111,7 +150,7 @@ impl Workspace {
                             .children(display.lines.into_iter().map(|line| {
                                 v_flex().gap_1().child(div().text_size(px(14.)).child(line))
                             }))
-                            .child(self.caption_controls(captions,cx)),
+                            .when(self.page == Page::Meetings, |d| d.child(self.caption_controls(captions,cx))),
                     )
                 },
             )
@@ -297,5 +336,72 @@ impl Workspace {
                     })),
             )
         })
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod recording_windows {
+    use crate::{Page, meeting::Source, store::jobs::Service};
+    use gpui_kit::{AppContext, TestAppContext, WindowVisibility, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn stale_source_foreign_panel_and_hidden_main_cannot_start_recording(cx: &mut TestAppContext) {
+        let (main, app) = crate::tests::fixture(cx, false);
+        let panel = cx.add_empty_window().update(|w, _| w.window_handle());
+        let token = uuid::Uuid::new_v4();
+        cx.update_window(main, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                // With no file-backed store, even an accidental attempt must
+                // fail before a worker can open the microphone or screen picker.
+                assert!(s.local.as_ref().unwrap().meeting_dir().is_err());
+                s.page(Page::Meetings, w, cx);
+                s.studio.caption_prompt = Some(token);
+                s.studio.mac.source = Source::Screen;
+                s.start_recording(Source::Microphone, w, cx);
+                assert_eq!(s.studio.caption_prompt, Some(token), "stale main mode");
+                s.studio.mini_meeting = Some(panel);
+            })
+        })
+        .unwrap();
+        cx.update_window(panel, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.start_recording(Source::ScreenAndMic, w, cx);
+                assert_eq!(s.studio.caption_prompt, Some(token), "stale Mini mode");
+                s.studio.mini_meeting = None;
+                s.start_recording(Source::Screen, w, cx);
+                assert_eq!(s.studio.caption_prompt, Some(token), "unregistered panel");
+            })
+        })
+        .unwrap();
+        cx.simulate_window_visibility_change(main, WindowVisibility::Hidden);
+        cx.run_until_parked();
+        cx.update_window(main, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                assert!(!w.is_visible());
+                s.start_recording(Source::Screen, w, cx);
+                assert_eq!(s.studio.caption_prompt, Some(token), "hidden workspace");
+                assert!(!s.studio.runtime.busy(Service::Meeting));
+            })
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn review_blocks_recording_in_the_visible_card(cx: &mut TestAppContext) {
+        let (main, app) = crate::tests::fixture(cx, false);
+        let dir = crate::store::private_test_dir();
+        cx.update_window(main, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.local = Some(crate::Store::open(dir.path()).unwrap());
+                s.page(Page::Meetings, w, cx);
+                s.open_review(999, w, cx);
+                assert!(s.review_busy());
+            });
+            w.render_frame(cx);
+            assert_eq!(w.find("record").disabled(), Some(true));
+            assert!(w.try_find("record-unavailable").is_some());
+        })
+        .unwrap();
+        cx.run_until_parked();
     }
 }

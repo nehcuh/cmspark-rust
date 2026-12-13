@@ -1,5 +1,46 @@
-//! A user-opened, nonactivating GPUI panel. Only an explicit click can raise chat.
-use crate::{Event, menu::Command};
+//! Mini owns only its gesture and transient palette. Workspace owns user actions.
+use crate::Event;
+use std::time::Duration;
+mod actions;
+#[cfg(feature = "snapshot")]
+pub use actions::preview;
+#[cfg(target_os = "macos")]
+mod capture;
+pub(crate) mod chat;
+mod meeting;
+#[cfg(target_os = "macos")]
+mod todo;
+mod tools;
+
+const HOLD: Duration = Duration::from_millis(450);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Shot {
+    Copy,
+    Todo,
+    Ask,
+    Translate,
+    Ocr,
+}
+
+pub(crate) enum Action {
+    Workspace,
+    Chat,
+    Meetings,
+    Search,
+    Translate,
+    Hide,
+    #[cfg(target_os = "macos")]
+    Image(Shot, zeroize::Zeroizing<Vec<u8>>),
+    #[cfg(not(target_os = "macos"))]
+    Capture(Shot),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum Gesture {
+    Menu,
+    Hide,
+}
 use async_channel::Sender;
 use gpui_kit::base::TestSupportExt;
 use gpui_kit::{
@@ -37,7 +78,7 @@ fn options(visible: Bounds<Pixels>, display: DisplayId) -> WindowOptions {
         kind: WindowKind::PopUp,
         window_background: WindowBackgroundAppearance::Transparent,
         focus: false,
-        show: !cfg!(target_os = "macos"), // AppKit needs manual NSPanel setup.
+        show: !cfg!(any(feature = "snapshot", target_os = "macos")), // AppKit needs manual NSPanel setup.
         is_movable: true,
         app_owns_titlebar_drag: true,
         is_resizable: false,
@@ -47,7 +88,7 @@ fn options(visible: Bounds<Pixels>, display: DisplayId) -> WindowOptions {
 }
 
 #[cfg(target_os = "macos")]
-fn present(window: &Window) -> Option<()> {
+fn native_panel(window: &Window) -> Option<objc2::rc::Retained<NSPanel>> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::AppKit(native) = handle.as_raw() else {
         return None;
@@ -55,17 +96,24 @@ fn present(window: &Window) -> Option<()> {
     // SAFETY: GPUI lends this window's NSView through the AppKit handle. Only
     // borrow it on the main thread and never store the view or panel.
     let view = unsafe { native.ns_view.cast::<NSView>().as_ref() };
-    let owner = view.window()?;
-    let panel = owner.downcast_ref::<NSPanel>()?;
+    view.window()?.downcast::<NSPanel>().ok()
+}
+#[cfg(target_os = "macos")]
+fn present(window: &Window) -> Option<()> {
+    let panel = native_panel(window)?;
+    let view = panel.contentView()?;
     // NSPanel otherwise disappears when switching to another app. Keep Mini
     // above document windows but below menus, and leave keyboard focus alone.
     panel.setHidesOnDeactivate(false);
+    panel.setCanHide(false);
     panel.setBecomesKeyOnlyIfNeeded(true);
     panel.setExcludedFromWindowsMenu(true);
     panel.setLevel(NSFloatingWindowLevel);
     panel.setHasShadow(false);
-    view.setAccessibilityLabel(Some(ns_string!("CMspark Mini，打开快速对话")));
-    view.setToolTip(Some(ns_string!("点按打开快速对话 · 拖动移位 · 右键隐藏")));
+    view.setAccessibilityLabel(Some(ns_string!("CMspark Mini，快捷操作")));
+    view.setToolTip(Some(ns_string!(
+        "点按选择操作 · 长按打开主窗口 · 拖动移位 · 右键隐藏"
+    )));
     panel.orderFront(None);
     Some(())
 }
@@ -90,22 +138,13 @@ pub fn open(
     };
     let opened = cx.open_window(
         options(display.visible_bounds(), display.id()),
-        move |_, cx| {
-            cx.new(|_| Mini {
-                cat,
-                tx,
-                press: Press::default(),
-                #[cfg(not(target_os = "macos"))]
-                drag: None,
-                closing: false,
-            })
-        },
+        move |w, cx| cx.new(|cx| Mini::new(cat, tx, w, cx)),
     );
     cx.spawn(async move |cx| {
         let handle: AnyWindowHandle = opened.await.map_err(|_| OPEN_ERROR)?.into();
         let shown = handle
             .update(cx, |_, window, _| {
-                if present(window).is_none() {
+                if !cfg!(feature = "snapshot") && present(window).is_none() {
                     window.remove_window();
                     return false;
                 }
@@ -147,14 +186,14 @@ impl Press {
         original == MouseButton::Left
     }
 
-    fn release(&mut self, button: MouseButton, at: Point<Pixels>) -> Option<Command> {
+    fn release(&mut self, button: MouseButton, at: Point<Pixels>) -> Option<Gesture> {
         let (original, down) = self.0.take()?;
         if button != original || (at - down).magnitude() >= DRAG_THRESHOLD {
             return None;
         }
         match button {
-            MouseButton::Left => Some(Command::Chat),
-            MouseButton::Right => Some(Command::ToggleMini),
+            MouseButton::Left => Some(Gesture::Menu),
+            MouseButton::Right => Some(Gesture::Hide),
             _ => None,
         }
     }
@@ -167,32 +206,129 @@ struct Mini {
     #[cfg(not(target_os = "macos"))]
     drag: Option<Point<Pixels>>,
     closing: bool,
+    window: AnyWindowHandle,
+    palette: actions::State,
+    hold: Option<Task<()>>,
 }
 
 impl Mini {
-    fn down(&mut self, event: &MouseDownEvent, _: &mut Window, _: &mut Context<Self>) {
-        #[cfg(not(target_os = "macos"))]
-        {
-            self.drag = None;
+    fn new(
+        cat: Arc<RenderImage>,
+        tx: Sender<Event>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.on_release(|s, cx| {
+            s.palette.close(cx);
+        })
+        .detach();
+        Self {
+            cat,
+            tx,
+            press: Press::default(),
+            window: Window::window_handle(w),
+            #[cfg(not(target_os = "macos"))]
+            drag: None,
+            closing: false,
+            palette: Default::default(),
+            hold: None,
         }
-        self.press.0 = Some((event.button, event.position));
     }
 
-    fn up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn cancel_press(&mut self) {
+        self.press.0 = None;
+        self.hold = None;
+    }
+
+    fn down(&mut self, event: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_press();
         #[cfg(not(target_os = "macos"))]
         {
             self.drag = None;
         }
-        if !self.closing
-            && let Some(command) = self.press.release(event.button, event.position)
-        {
-            self.closing = command == Command::ToggleMini;
-            let tx = self.tx.clone();
-            cx.spawn(async move |_, _| {
-                let _ = tx.send(Event::Menu(command)).await;
-            })
-            .detach();
+        if self.closing {
+            return;
         }
+        self.press.0 = Some((event.button, event.position));
+        if event.button == MouseButton::Left {
+            self.hold = Some(cx.spawn_in(w, async move |this, cx| {
+                cx.background_executor().timer(HOLD).await;
+                let _ = this.update_in(cx, |s, w, cx| {
+                    if let Some((MouseButton::Left, down)) = s.press.0.take()
+                        && !s.closing
+                        && (w.mouse_position() - down).magnitude() < DRAG_THRESHOLD
+                    {
+                        s.palette.close(cx);
+                        s.send(Action::Workspace, cx);
+                    }
+                });
+            }));
+        }
+    }
+    fn motion(&mut self, e: &MouseMoveEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        #[cfg(not(target_os = "macos"))]
+        if let (Some(position), Some(MouseButton::Left)) = (self.drag, e.pressed_button) {
+            crate::menu::move_panel(w, position);
+            return;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let start = self.press.0.map(|(_, at)| at);
+        if self.press.moved(e.pressed_button, e.position) {
+            self.hold = None;
+            self.palette.close(cx);
+            // X11 override-redirect windows bypass the window manager;
+            // Win32 GPUI has no native start_window_move callback.
+            #[cfg(not(target_os = "macos"))]
+            if let Some(at) = start
+                && crate::menu::move_panel(w, at)
+            {
+                self.drag = Some(at);
+                return;
+            }
+            // The GPUI test platform has no OS window manager.
+            if !cfg!(test) {
+                w.start_window_move();
+            }
+        }
+    }
+    fn up(&mut self, event: &MouseUpEvent, w: &mut Window, cx: &mut Context<Self>) {
+        self.hold = None;
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.drag = None;
+        }
+        if self.closing {
+            return;
+        }
+        match self.press.release(event.button, event.position) {
+            Some(Gesture::Menu) => self.toggle_palette(w, cx),
+            Some(Gesture::Hide) => {
+                self.palette.close(cx);
+                self.send(Action::Hide, cx);
+            }
+            None => (),
+        }
+    }
+
+    fn send(&mut self, action: Action, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        self.closing = matches!(action, Action::Hide);
+        let tx = self.tx.clone();
+        let window = self.window;
+        cx.spawn(async move |_, _| {
+            let _ = tx.send(Event::Mini(window, action)).await;
+        })
+        .detach();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn captured(&mut self, purpose: Shot, png: Vec<u8>, cx: &mut Context<Self>) {
+        self.send(Action::Image(purpose, zeroize::Zeroizing::new(png)), cx);
     }
 }
 
@@ -207,41 +343,103 @@ impl Render for Mini {
             .hover(|s| s.opacity(1.))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::down))
-            .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, w, _| {
-                if s.closing {
-                    return;
-                }
-                #[cfg(not(target_os = "macos"))]
-                if let (Some(position), Some(MouseButton::Left)) = (s.drag, e.pressed_button) {
-                    crate::menu::move_panel(w, position);
-                    return;
-                }
-                #[cfg(not(target_os = "macos"))]
-                let start = s.press.0.map(|(_, at)| at);
-                if s.press.moved(e.pressed_button, e.position) {
-                    // X11 override-redirect windows bypass the window manager;
-                    // Win32 GPUI has no native start_window_move callback.
-                    #[cfg(not(target_os = "macos"))]
-                    if let Some(at) = start
-                        && crate::menu::move_panel(w, at)
-                    {
-                        s.drag = Some(at);
-                        return;
+            // Drag events outside the 58 px panel do not hit the cat. Listen
+            // to this window's captured moves, without a global input monitor.
+            .child(
+                gpui_kit::canvas(|_, _, _| (), {
+                    let owner = cx.weak_entity();
+                    move |_, _, w, _| {
+                        w.on_mouse_event::<MouseMoveEvent>(move |e, phase, w, cx| {
+                            if phase == gpui_kit::DispatchPhase::Capture {
+                                let _ = owner.update(cx, |s, cx| s.motion(e, w, cx));
+                            }
+                        });
                     }
-                    w.start_window_move();
-                }
-            }))
+                })
+                .absolute()
+                .size_full(),
+            )
             .on_mouse_up(MouseButton::Left, cx.listener(Self::up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::up))
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|s, _, _, _| s.press.0 = None),
+                cx.listener(|s, _, _, _| s.cancel_press()),
             )
             .on_mouse_up_out(
                 MouseButton::Right,
-                cx.listener(|s, _, _, _| s.press.0 = None),
+                cx.listener(|s, _, _, _| s.cancel_press()),
             )
             .child(img(self.cat.clone()).size_full())
+    }
+}
+
+impl crate::Workspace {
+    pub(crate) fn remember_mini(&mut self, visible: bool) {
+        let value = if visible { "1" } else { "0" };
+        if let Some(db) = &self.local
+            && db.get("mini_visible").ok().flatten().as_deref() != Some(value)
+            && db.set("mini_visible", value).is_err()
+        {
+            self.notice = "小猫的显示偏好未保存，下次启动请重新选择。".into();
+        }
+    }
+    #[cfg(not(feature = "snapshot"))]
+    pub(crate) fn restore_mini(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.studio.mini.is_none()
+            && self
+                .local
+                .as_ref()
+                .and_then(|db| db.get("mini_visible").ok().flatten())
+                .as_deref()
+                == Some("1")
+        {
+            self.menu_command(crate::menu::Command::ToggleMini, w, cx);
+        }
+    }
+    pub(crate) fn mini_action(
+        &mut self,
+        owner: AnyWindowHandle,
+        action: Action,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.studio.mini != Some(owner) || self.studio.quitting || self.local.is_none() {
+            return;
+        }
+        use crate::menu::Command;
+        match action {
+            Action::Workspace => self.menu_command(Command::Show, w, cx),
+            Action::Hide => self.menu_command(Command::ToggleMini, w, cx),
+            Action::Chat => self.menu_command(Command::Chat, w, cx),
+            Action::Meetings => meeting::open(self, cx),
+            Action::Translate => tools::open(tools::Kind::Translate, None, cx),
+            Action::Search => tools::open(tools::Kind::Search, None, cx),
+            #[cfg(target_os = "macos")]
+            Action::Image(shot, png) => match shot {
+                Shot::Ocr => tools::open(tools::Kind::Ocr, Some(png), cx),
+                Shot::Ask => tools::open(tools::Kind::Ask, Some(png), cx),
+                Shot::Translate => tools::open(tools::Kind::ImageTranslation, Some(png), cx),
+                Shot::Todo => todo::open(self, png, cx),
+                Shot::Copy => (),
+            },
+            #[cfg(not(target_os = "macos"))]
+            Action::Capture(shot) => {
+                use crate::host::handoff::Destination;
+                let view = match shot {
+                    Shot::Todo => Destination::Capture,
+                    Shot::Copy => Destination::Window("mini_capture", "窗口截图"),
+                    Shot::Ocr => Destination::Window("mini_ocr", "模型识字"),
+                    Shot::Ask => Destination::Window("mini_ask", "截图问答"),
+                    Shot::Translate => Destination::Window("mini_translate_image", "截图翻译"),
+                };
+                self.host.request_view(view);
+                if !self.host.opening_view() {
+                    self.menu_command(Command::Web, w, cx);
+                    self.notice = self.host.handoff_status.clone();
+                }
+            }
+        }
+        cx.notify();
     }
 }
 
@@ -291,11 +489,11 @@ mod tests {
         assert_eq!(Press(Some((Right, down))).release(Left, down), None);
         assert_eq!(
             Press(Some((Left, down))).release(Left, jitter),
-            Some(Command::Chat)
+            Some(Gesture::Menu)
         );
         assert_eq!(
             Press(Some((Right, down))).release(Right, jitter),
-            Some(Command::ToggleMini)
+            Some(Gesture::Hide)
         );
     }
 
@@ -305,14 +503,7 @@ mod tests {
         let tx = app.read_with(cx, |s, _| s.tx.clone());
         let cat = app.read_with(cx, |s, _| s.cat.clone());
         let handle: AnyWindowHandle = cx
-            .open_window(size(px(EDGE), px(EDGE)), |_, _| Mini {
-                cat,
-                tx,
-                press: Press::default(),
-                #[cfg(not(target_os = "macos"))]
-                drag: None,
-                closing: false,
-            })
+            .open_window(size(px(EDGE), px(EDGE)), |w, cx| Mini::new(cat, tx, w, cx))
             .into();
         cx.run_until_parked();
         cx.update_window(workspace, |_, _, cx| {
@@ -328,29 +519,180 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn real_mascot_receives_clicks_only_and_closes_independently(cx: &mut TestAppContext) {
+    fn closed_or_replaced_cat_cannot_post_a_late_action(cx: &mut TestAppContext) {
+        let (window, app) = crate::tests::fixture(cx, false);
+        let (tx, _rx) = async_channel::bounded(2);
+        let h = cx.open_window(size(px(EDGE), px(EDGE)), |w, cx| {
+            Mini::new(crate::ui::mascot(cx), tx, w, cx)
+        });
+        let cat: AnyWindowHandle = h.into();
+        window
+            .update(cx, |_, w, cx| {
+                app.update(cx, |s, cx| {
+                    s.studio.mini = Some(cat);
+                    s.remember_mini(true);
+                    assert_eq!(
+                        s.local
+                            .as_ref()
+                            .unwrap()
+                            .get("mini_visible")
+                            .unwrap()
+                            .as_deref(),
+                        Some("1")
+                    );
+                    s.mini_action(window, Action::Hide, w, cx);
+                    assert_eq!(s.studio.mini, Some(cat));
+                    s.mini_action(cat, Action::Hide, w, cx);
+                    assert_eq!(
+                        s.local
+                            .as_ref()
+                            .unwrap()
+                            .get("mini_visible")
+                            .unwrap()
+                            .as_deref(),
+                        Some("0")
+                    );
+                    s.mini_action(cat, Action::Chat, w, cx);
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.windows(), vec![window]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui_kit::test]
+    fn toast_never_swallows_first_click(cx: &mut TestAppContext) {
         let (tx, rx) = async_channel::bounded(2);
         cx.update(gpui_kit::init);
-        let handle = cx.open_window(size(px(EDGE), px(EDGE)), |_, cx| Mini {
-            cat: crate::ui::mascot(cx),
-            tx,
-            press: Press::default(),
-            #[cfg(not(target_os = "macos"))]
-            drag: None,
-            closing: false,
+        let mini = cx.open_window(size(px(EDGE), px(EDGE)), |w, cx| {
+            Mini::new(crate::ui::mascot(cx), tx, w, cx)
         });
-        let handle: AnyWindowHandle = handle.into();
+        cx.run_until_parked();
+        mini.update(cx, |s, _, cx| s.note("截图已复制", cx))
+            .unwrap();
+        cx.run_until_parked();
+        let first = mini
+            .read_with(cx, |s, _| s.palette.handle.unwrap())
+            .unwrap();
+        mini.update(cx, |s, _, cx| s.note("屏幕已变化", cx))
+            .unwrap();
+        cx.run_until_parked();
+        let toast = mini
+            .read_with(cx, |s, _| s.palette.handle.unwrap())
+            .unwrap();
+        assert_ne!(first, toast);
+        assert!(!cx.windows().contains(&first));
+        let h: AnyWindowHandle = mini.into();
+        h.update(cx, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("mini", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let menu = mini
+            .read_with(cx, |s, _| s.palette.handle.unwrap())
+            .unwrap();
+        assert_ne!(toast, menu);
+        assert!(!cx.windows().contains(&toast));
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        menu.update(cx, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("mini-chat").visible());
+            w.press("escape", cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!cx.windows().contains(&menu));
+        assert!(rx.is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn hold_is_one_shot_and_motion_cancels_it(cx: &mut TestAppContext) {
+        let (tx, rx) = async_channel::bounded(4);
+        cx.update(gpui_kit::init);
+        let mini = cx.open_window(size(px(EDGE), px(EDGE)), |w, cx| {
+            Mini::new(crate::ui::mascot(cx), tx, w, cx)
+        });
+        let id: AnyWindowHandle = mini.into();
+        let mut v = gpui_kit::VisualTestContext::from_window(id, cx);
+        v.update(|w, cx| w.render_frame(cx));
+        let p = point(px(20.), px(20.));
+        v.simulate_mouse_down(p, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        cx.executor().advance_clock(HOLD - Duration::from_millis(1));
         cx.run_until_parked();
         assert!(rx.is_empty());
-        handle
+        cx.executor().advance_clock(Duration::from_millis(2));
+        cx.run_until_parked();
+        assert!(matches!(rx.try_recv(),Ok(Event::Mini(owner,Action::Workspace)) if owner==id));
+        v.simulate_mouse_up(p, MouseButton::Left, Default::default());
+        v.simulate_mouse_down(p, MouseButton::Left, Default::default());
+        v.simulate_mouse_move(
+            p + point(px(78.), px(2.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        cx.executor().advance_clock(HOLD * 2);
+        v.simulate_mouse_up(p, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert!(
+            rx.is_empty()
+                && mini
+                    .read_with(cx, |s, _| s.palette.handle.is_none())
+                    .unwrap()
+        );
+    }
+    #[gpui_kit::test]
+    fn real_mascot_receives_clicks_only_and_closes_independently(cx: &mut TestAppContext) {
+        let (tx, rx) = async_channel::bounded(3);
+        cx.update(gpui_kit::init);
+        let mini = cx.open_window(size(px(EDGE), px(EDGE)), |w, cx| {
+            Mini::new(crate::ui::mascot(cx), tx, w, cx)
+        });
+        let handle: AnyWindowHandle = mini.into();
+        cx.run_until_parked();
+        let click = |cx: &mut TestAppContext| {
+            handle
+                .update(cx, |_, w, cx| {
+                    w.render_frame(cx);
+                    w.click("mini", cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+        click(cx);
+        assert!(rx.is_empty(), "single click must not raise the workspace");
+        let popup = mini
+            .read_with(cx, |s, _| s.palette.handle.unwrap())
+            .unwrap();
+        popup
             .update(cx, |_, w, cx| {
                 w.render_frame(cx);
-                assert!(w.find("mini").visible());
-                w.click("mini", cx);
+                w.click("mini-screen", cx);
+                w.render_frame(cx);
+                assert!(w.find("mini-ocr").visible());
+                w.click("mini-back", cx);
+                w.render_frame(cx);
+                w.click("mini-meetings", cx);
             })
             .unwrap();
         cx.run_until_parked();
-        assert!(matches!(rx.try_recv(), Ok(Event::Menu(Command::Chat))));
+        assert!(matches!(rx.try_recv(),Ok(Event::Mini(id,Action::Meetings)) if id==handle));
+        assert!(!cx.windows().contains(&popup));
+        click(cx);
+        let popup = mini
+            .read_with(cx, |s, _| s.palette.handle.unwrap())
+            .unwrap();
+        popup
+            .update(cx, |_, w, cx| {
+                w.render_frame(cx);
+                w.click("mini-workspace", cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(matches!(rx.try_recv(),Ok(Event::Mini(id,Action::Workspace)) if id==handle));
         handle
             .update(cx, |_, w, cx| {
                 w.right_click("mini", cx);
@@ -358,10 +700,7 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(Event::Menu(Command::ToggleMini))
-        ));
+        assert!(matches!(rx.try_recv(),Ok(Event::Mini(id,Action::Hide)) if id==handle));
         assert!(rx.is_empty());
         cx.update(|cx| close(handle, cx));
         cx.run_until_parked();

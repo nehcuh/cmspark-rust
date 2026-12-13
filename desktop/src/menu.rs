@@ -31,9 +31,11 @@ pub enum Command {
     StopRecording,
     Quit,
     CaptureTodo,
+    Show,
 }
 
-const COMMANDS: [Command; 10] = [
+const COMMANDS: [Command; 11] = [
+    Command::Show,
     Command::Chat,
     Command::Meetings,
     Command::StopRecording,
@@ -49,6 +51,7 @@ const COMMANDS: [Command; 10] = [
 impl Command {
     fn row(self) -> (&'static str, &'static str) {
         match self {
+            Self::Show => ("打开主窗口", "macwindow"),
             Self::Chat => ("快速对话", "bubble.left.and.bubble.right"),
             Self::Meetings => ("会议记录", "waveform"),
             Self::StopRecording => ("停止录制", "stop.circle"),
@@ -93,11 +96,14 @@ pub(crate) fn raise(w: &mut Window, cx: &mut App) {
     w.activate_window();
 }
 
-pub(crate) fn hide(w: &mut Window, _cx: &mut App) {
+pub(crate) fn hide(w: &mut Window) {
+    if cfg!(test) {
+        // GPUI's headless windows do not expose native handles or minimize.
+        return;
+    }
     #[cfg(target_os = "macos")]
-    {
-        let _ = w;
-        _cx.hide();
+    if macos::hide_workspace(w).is_none() {
+        w.minimize_window();
     }
     #[cfg(target_os = "linux")]
     if !linux::map(w, false) {

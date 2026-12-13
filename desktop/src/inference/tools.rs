@@ -145,7 +145,16 @@ impl Endpoint {
                     } else {
                         None
                     };
+                    // A failed condition must never unlock the next operation
+                    // in the same proposal, or let the model retry on its own.
+                    let failed_wait = tool_call.name == "wait_for"
+                        && result["success"] == false
+                        && matches!(
+                            result["error_code"].as_str(),
+                            Some("WAIT_TIMEOUT" | "WAIT_PROBE_FAILED")
+                        );
                     final_only = completed
+                        || failed_wait
                         || image.is_some()
                         || (result["error_code"] == "user_denied" && result["success"] == false);
                     let content =
@@ -173,8 +182,15 @@ impl Endpoint {
                             .skip(done)
                             .map(|v| v["id"].clone())
                             .collect::<Vec<_>>();
+                        let skipped = if completed {
+                            "board_complete"
+                        } else if failed_wait {
+                            "skipped_after_failed_wait"
+                        } else {
+                            "skipped_after_denial"
+                        };
                         for id in remaining {
-                            messages.push(json!({"role":"tool","tool_call_id":id,"content":json!({"success":false, "error_code":if completed {"board_complete"}else{"skipped_after_denial"}}).to_string()}));
+                            messages.push(json!({"role":"tool","tool_call_id":id,"content":json!({"success":false, "error_code":skipped}).to_string()}));
                         }
                         if let Some(frame) = image {
                             messages.push(frame);
@@ -561,6 +577,58 @@ mod tests {
                 cached: 90
             })
         );
+    }
+
+    #[test]
+    fn failed_wait_skips_the_rest_of_the_batch_and_only_allows_a_final_answer() {
+        for code in ["WAIT_TIMEOUT", "WAIT_PROBE_FAILED"] {
+            let mut definitions = tools();
+            definitions[0]["function"]["name"] = json!("wait_for");
+            let (base, server) = serve(2, move |round, request| {
+                if round == 1 {
+                    return response(
+                        None,
+                        vec![
+                            call("wait", "wait_for", json!({"x":1})),
+                            call("next", "wait_for", json!({"x":2})),
+                        ],
+                        5,
+                        1,
+                    );
+                }
+                assert!(request.get("tools").is_none());
+                let rows = request["messages"].as_array().unwrap();
+                for (index, id, expected) in
+                    [(2, "wait", code), (3, "next", "skipped_after_failed_wait")]
+                {
+                    assert_eq!(rows[index]["tool_call_id"], id);
+                    assert_eq!(
+                        serde_json::from_str::<Value>(rows[index]["content"].as_str().unwrap())
+                            .unwrap(),
+                        json!({"success":false,"error_code":expected})
+                    );
+                }
+                response(Some("无法确认目标状态"), vec![], 6, 1)
+            });
+            let endpoint = Endpoint::local(&base, "").unwrap();
+            let mut count = 0;
+            endpoint
+                .with_tools(
+                    MODEL,
+                    messages(),
+                    Arc::default(),
+                    definitions,
+                    |_, _| {
+                        count += 1;
+                        assert_eq!(count, 1);
+                        Ok(json!({"success":false,"error_code":code}))
+                    },
+                    |_| {},
+                )
+                .unwrap();
+            server.join().unwrap();
+            assert_eq!(count, 1);
+        }
     }
 
     #[test]

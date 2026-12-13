@@ -226,8 +226,10 @@ pub(super) fn load(
     let files = scan.list(&root.directory)?;
     let threads = files.has("threads");
     let meetings = files.has("meetings");
-    if !threads && !meetings && !files.has("config.json") {
-        return Err("未找到旧版 threads 或 meetings 目录，请选择其上级数据目录".into());
+    let config = files.has("config.json");
+    let hidden = files.has("mini-hidden");
+    if !threads && !meetings && !config && !hidden {
+        return Err("未找到旧版档案，请选择旧版数据目录或完整备份。".into());
     }
     if threads {
         scan.sub(&files, "threads", |scan, dir| {
@@ -240,8 +242,24 @@ pub(super) fn load(
     if meetings {
         scan.sub(&files, "meetings", archive::meetings)?;
     }
-    if files.has("config.json") {
+    if config {
         archive::settings(&mut scan, &files, db)?;
+    }
+    // DesktopMini and WindowsMini both create an empty marker when hiding
+    // Mini. Seal it on both passes without reading unrelated desktop files.
+    if hidden {
+        files.checked("mini-hidden", false, |file, size| {
+            if size != 0 {
+                return Err(INVALID.into());
+            }
+            scan.identify("mini-hidden", file)
+        })?;
+    }
+    // Partial dialog/meeting exports alone cannot establish the tray default.
+    if config || hidden {
+        save::read(db, stop, || {
+            scan.batch.counts.preferences.offer_mini(db, !hidden)
+        })?;
     }
     check(stop)?;
     scan.batch.seal = hex::encode(scan.seal.finish());

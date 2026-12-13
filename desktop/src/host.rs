@@ -48,7 +48,7 @@ mod import;
 pub(crate) mod listener;
 mod manage;
 mod meetings;
-mod mini;
+pub(crate) mod mini;
 mod overlay;
 mod plugins;
 mod probe;
@@ -536,7 +536,8 @@ impl Host {
         self.cancel_upload();
 
         self.activity.stop();
-        self.mini = Default::default();
+        // A desktop tool can still be running with the browser disconnected.
+        self.mini.reset_panel();
         self.handoff = None;
         self.handoff_status.clear();
         #[cfg(target_os = "macos")]

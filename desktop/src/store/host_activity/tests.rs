@@ -55,6 +55,80 @@ fn png() -> Vec<u8> {
 fn frame() -> Value {
     json!({"type":"activity.import","id":"mini-test","image_base64":STANDARD.encode(png())})
 }
+
+#[cfg(target_os = "macos")]
+impl MiniTodo {
+    pub(crate) fn fixture(revision: u64, text: &str) -> Self {
+        Self::read(
+            zeroize::Zeroizing::new(png()),
+            revision,
+            "zh-Hans",
+            |_, _| Some(text.into()),
+        )
+        .unwrap()
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mini_todo_commits_only_reviewed_text_and_rolls_back_the_source_on_any_error() {
+    let db = Store::memory();
+    let original = state(&db);
+    let first = MiniTodo::fixture(0, "首行\n请核对原文");
+    assert_eq!(state(&db), original);
+    assert!(first.save(&db, " ").is_err());
+    assert_eq!(state(&db), original);
+    db.db.execute_batch("CREATE TRIGGER block_todo BEFORE INSERT ON panel_personal_todos BEGIN SELECT RAISE(ABORT,'test refusal'); END;").unwrap();
+    assert!(first.save(&db, "整理资料").is_err());
+    assert_eq!(state(&db), original);
+    db.db.execute_batch("DROP TRIGGER block_todo").unwrap();
+    first.save(&db, "整理资料").unwrap();
+    let saved = state(&db);
+    let todo = &saved["todos"][0];
+    assert_eq!(todo["title"], "整理资料");
+    assert_eq!(todo["owner"], "我");
+    assert_eq!(todo["evidence"]["source_id"], saved["sources"][0]["id"]);
+    assert_eq!(todo["evidence"]["quote"], first.text());
+    assert_eq!(todo["reminder"]["status"], "none");
+    assert!(todo["remind_at"].is_null());
+    assert!(first.save(&db, "重复提交").is_err());
+    let revision = saved["revision"].as_u64().unwrap();
+    let changed = MiniTodo::fixture(revision, "没有核对过的文字");
+    assert!(changed.save(&db, "另一个任务").is_err());
+    assert_eq!(state(&db), saved);
+    let repeated = MiniTodo::fixture(revision, first.text());
+    repeated.save(&db, "核实资料").unwrap();
+    let linked = state(&db);
+    assert_eq!(linked["todos"].as_array().unwrap().len(), 2);
+    assert_eq!(linked["sources"].as_array().unwrap().len(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mini_invalid_picture_and_revision_conflict_never_create_data() {
+    assert!(
+        MiniTodo::read(
+            zeroize::Zeroizing::new(vec![0; 12]),
+            0,
+            "zh-Hans",
+            |_, _| panic!("invalid image reached OCR")
+        )
+        .is_err()
+    );
+    let db = Store::memory();
+    let stale = MiniTodo::fixture(0, "");
+    let result = send(
+        &db,
+        json!({"type":"activity.configure","patch":{"retention_days":2},"expected_revision":0}),
+    );
+    assert_eq!(result["ok"], true);
+    assert!(stale.save(&db, "手动输入").is_err());
+    assert_eq!(state(&db), result["state"]);
+    MiniTodo::fixture(1, "").save(&db, "手动输入").unwrap();
+    let now = state(&db);
+    assert_eq!(now["todos"][0]["title"], "手动输入");
+    assert_eq!(now["sources"][0]["recognition"]["status"], "failed");
+}
 fn synthetic(s: &Store) -> image::Prepared {
     s.activity_import(&frame())
         .unwrap()

@@ -119,7 +119,7 @@ impl ksni::Tray for Item {
         vec![self.icon.clone()]
     }
     fn activate(&mut self, _x: i32, _y: i32) {
-        self.send(Command::Chat);
+        self.send(Command::Show);
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         COMMANDS
@@ -182,7 +182,7 @@ mod tests {
         item.send(Command::StopRecording);
         assert!(rx.is_empty());
         item.activate(0, 0);
-        assert!(matches!(rx.try_recv(), Ok(Event::Menu(Command::Chat))));
+        assert!(matches!(rx.try_recv(), Ok(Event::Menu(Command::Show))));
         assert_eq!(item.menu().len(), COMMANDS.len());
         item.send(Command::CaptureTodo);
         assert!(matches!(

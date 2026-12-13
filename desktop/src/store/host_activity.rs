@@ -9,7 +9,7 @@ pub(crate) mod extract;
 mod image;
 pub(crate) use image::checked_png;
 #[cfg(target_os = "macos")]
-pub(crate) use image::{preview_ocr, read_png, scope};
+pub(crate) use image::{MiniTodo, preview_ocr, read_png, scope};
 mod reminders;
 mod tasks;
 

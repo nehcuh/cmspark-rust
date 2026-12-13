@@ -1727,7 +1727,7 @@ impl Render for Workspace {
                     )
                 },
             );
-        h_flex()
+        let frame = h_flex()
             .relative()
             .size_full()
             .bg(t.background)
@@ -1735,7 +1735,14 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &NewChat, w, cx| s.fresh(w, cx)))
             .on_action(cx.listener(|s, _: &FindChat, w, cx| s.find(w, cx)))
             .on_action(cx.listener(|s, _: &Preferences, w, cx| s.page(Page::Settings, w, cx)))
-            .on_action(cx.listener(|s, _: &ToggleSidebar, w, cx| s.toggle(w, cx)))
+            .on_action(cx.listener(|s, _: &ToggleSidebar, w, cx| s.toggle(w, cx)));
+        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        let frame = frame.on_action(cx.listener(|s, _: &CloseWorkspace, w, cx| {
+            if s.request_window_close(w, cx) {
+                w.remove_window();
+            }
+        }));
+        frame
             .when(side, |r| r.child(self.sidebar(false, cx)))
             .child(main)
             .when(self.drawer && !side, |r| {

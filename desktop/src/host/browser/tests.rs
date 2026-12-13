@@ -2,6 +2,7 @@
 mod counter;
 mod download;
 mod picture;
+mod wait;
 use super::*;
 use async_channel::Receiver;
 use uuid::Uuid;

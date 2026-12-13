@@ -47,14 +47,17 @@ mod portable;
 use std::{sync::atomic::Ordering, time::Duration};
 
 static BUSY: AtomicBool = AtomicBool::new(false);
-struct Permit;
+pub(crate) struct Permit;
 impl Permit {
-    fn acquire(stop: &AtomicBool) -> Result<Self, String> {
+    pub(crate) fn acquire(stop: &AtomicBool) -> Result<Self, String> {
         if stop.load(Ordering::Acquire) {
             return Err(CANCELLED.into());
         }
+        Self::reserve()
+    }
+    pub(crate) fn reserve() -> Result<Self, String> {
         BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| "另一场会议正在录制或保存。")?;
+            .map_err(|_| "已有录制或截图正在进行，请稍后重试。")?;
         Ok(Self)
     }
 }
@@ -288,5 +291,16 @@ mod tests {
         );
         assert!(record(Source::Screen, &fresh, Arc::default(), || panic!()).is_err());
         assert!(!fresh.exists());
+    }
+
+    #[test]
+    fn mini_reservation_and_recording_are_mutually_exclusive() {
+        let cancel = AtomicBool::new(false);
+        let shot = Permit::reserve().unwrap();
+        assert!(Permit::acquire(&cancel).is_err());
+        drop(shot);
+        let meeting = Permit::acquire(&cancel).unwrap();
+        assert!(Permit::reserve().is_err());
+        drop(meeting);
     }
 }

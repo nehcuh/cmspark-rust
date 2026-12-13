@@ -1182,6 +1182,92 @@ fn passive_settings_require_a_separate_choice_and_do_not_replace_saved_values() 
     assert!(!f.plan().unwrap().counts.preferences.available());
 }
 #[test]
+fn mini_visibility_is_opt_in_independent_of_general_preferences_and_respects_local_changes() {
+    let f = Fixture::new();
+    let marker = f.source.join("mini-hidden");
+    write(
+        f.source.join("config.json"),
+        json!({
+            "summoner": { "conversation_font_size":"large" },
+            "mini_visible": false, "enable_tools": true, "background_on_close": "0"
+        }),
+    );
+    let mut plan = f.plan().unwrap();
+    assert_eq!(plan.counts.preferences.mini_visible, Some(true));
+    assert!(!plan.include_mini);
+    plan.include_preferences = true;
+    let imported = f.confirm(plan, false).unwrap();
+    assert_eq!(imported.preferences.mini_visible, None);
+    assert!(f.db.get("mini_visible").unwrap().is_none());
+    assert!(f.db.get("background_on_close").unwrap().is_none());
+    assert_eq!(
+        f.db.get("conversation_font_size").unwrap().as_deref(),
+        Some("large")
+    );
+
+    let mut stale = f.plan().unwrap();
+    stale.include_mini = true;
+    fs::write(&marker, []).unwrap();
+    assert!(f.confirm(stale, false).is_err());
+    let mut hidden = f.plan().unwrap();
+    assert_eq!(hidden.counts.preferences.mini_visible, Some(false));
+    hidden.include_mini = true;
+    f.db.set("mini_visible", "1").unwrap();
+    assert!(f.confirm(hidden, false).is_err());
+    assert_eq!(f.db.get("mini_visible").unwrap().as_deref(), Some("1"));
+    assert_eq!(f.plan().unwrap().counts.preferences.mini_visible, None);
+}
+
+#[test]
+fn mini_marker_is_sealed_and_can_restore_without_the_configuration_file() {
+    let f = Fixture::new();
+    fs::remove_file(f.source.join("config.json")).unwrap();
+    assert_eq!(f.plan().unwrap().counts.preferences.mini_visible, None);
+    let marker = f.source.join("mini-hidden");
+    fs::write(&marker, []).unwrap();
+    let mut plan = f.plan().unwrap();
+    assert_eq!(plan.counts.preferences.mini_visible, Some(false));
+    plan.include_mini = true;
+    fs::rename(&marker, f.source.join("retired")).unwrap();
+    fs::write(&marker, []).unwrap();
+    assert!(f.confirm(plan, false).is_err());
+    f.empty();
+    assert!(f.db.get("mini_visible").unwrap().is_none());
+
+    let mut plan = f.plan().unwrap();
+    plan.include_mini = true;
+    let imported = f.confirm(plan, false).unwrap();
+    assert_eq!(imported.preferences.mini_visible, Some(false));
+    assert_eq!(f.db.get("mini_visible").unwrap().as_deref(), Some("0"));
+    assert_eq!(f.plan().unwrap().counts.preferences.mini_visible, None);
+    assert_eq!(fs::metadata(&marker).unwrap().len(), 0);
+}
+
+#[test]
+fn mini_marker_rejects_links_non_files_and_nonempty_content() {
+    let f = Fixture::new();
+    let marker = f.source.join("mini-hidden");
+    fs::create_dir(&marker).unwrap();
+    assert!(f.plan().is_err());
+    fs::remove_dir(&marker).unwrap();
+    let other = f._temp.path().join("other");
+    fs::write(&other, []).unwrap();
+    #[cfg(unix)]
+    {
+        symlink(&other, &marker).unwrap();
+        assert!(f.plan().is_err());
+        fs::remove_file(&marker).unwrap();
+    }
+    fs::hard_link(&other, &marker).unwrap();
+    assert!(f.plan().is_err());
+    fs::remove_file(&marker).unwrap();
+    fs::write(&marker, b"unexpected content").unwrap();
+    assert!(f.plan().is_err());
+    assert!(f.db.get("mini_visible").unwrap().is_none());
+    f.empty();
+}
+
+#[test]
 fn unsafe_or_malformed_archive_settings_never_become_defaults() {
     let f = Fixture::new();
     write(

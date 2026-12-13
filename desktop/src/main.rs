@@ -100,6 +100,8 @@ enum Event {
     Work(Box<runtime::Update>),
     #[cfg(feature = "native-runtime")]
     Menu(menu::Command),
+    #[cfg(feature = "native-runtime")]
+    Mini(AnyWindowHandle, mini::Action),
     Models(Arc<std::sync::atomic::AtomicBool>, Result<Vec<String>>),
     Chunk(u64, String),
     Done(u64, Result<Option<inference::CacheRead>>),
@@ -443,7 +445,10 @@ impl Workspace {
             app.start_control();
         }
         #[cfg(all(feature = "native-runtime", not(feature = "snapshot")))]
-        app.restore_host(cx);
+        {
+            app.restore_host(cx);
+            app.restore_mini(w, cx);
+        }
         app.load_draft(w, cx);
         app.sync_list(true, cx);
         app
@@ -631,6 +636,8 @@ impl Workspace {
             }
             #[cfg(feature = "native-runtime")]
             Event::Work(e) => self.work_event(*e, w, cx),
+            #[cfg(feature = "native-runtime")]
+            Event::Mini(owner, action) => self.mini_action(owner, action, w, cx),
             #[cfg(feature = "native-runtime")]
             Event::Menu(command) => {
                 #[cfg(target_os = "linux")]
@@ -1229,6 +1236,9 @@ actions!(
     native,
     [Quit, NewChat, FindChat, Preferences, ToggleSidebar]
 );
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+actions!(native, [CloseWorkspace]);
+
 fn main() {
     #[cfg(all(feature = "standalone", any(target_os = "linux", windows)))]
     installer::command();
@@ -1254,7 +1264,10 @@ fn main() {
     if matches!(&mode, Mode::Local(_)) {
         menu::termination::install();
     }
-    gpui_kit::application()
+    let application = gpui_kit::application();
+    #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+    application.on_reopen(studio::reopen);
+    application
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
@@ -1340,9 +1353,18 @@ fn main() {
                             .update(|cx| mini::open(ui::mascot(cx), tx, cx))
                             .await
                             .expect("Mini panel");
-                        cx.update_window(mini, |_, w, cx| {
+                        let target = if flag("--actions") || flag("--shot") {
+                            cx.update(|cx| mini::preview(mini, flag("--shot"), cx))
+                                .await
+                        } else {
+                            mini
+                        };
+                        cx.update_window(target, |_, w, cx| {
                             w.render_frame(cx);
                             w.render_to_image().unwrap().save(&file).unwrap();
+                            if target != mini {
+                                w.remove_window();
+                            }
                         })
                         .unwrap();
                         cx.update(|cx| mini::close(mini, cx));

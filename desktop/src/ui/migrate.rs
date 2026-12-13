@@ -206,6 +206,13 @@ impl Workspace {
                         };
                         m.status =
                             format!("导入完成。原文件未修改。{restart}\n{}", summary(&counts));
+                        if let Some(visible) = counts.preferences.mini_visible {
+                            m.status.push_str(if visible {
+                                "\n下次启动时将显示 Mini 小猫。"
+                            } else {
+                                "\n下次启动时将隐藏 Mini 小猫。"
+                            });
+                        }
                         if (counts.preferences.available() || counts.connection.is_some())
                             && let Some(db) = &s.local
                         {
@@ -248,7 +255,7 @@ impl Workspace {
         let mut area=v_flex().gap_3().p_4().rounded(px(12.)).border_1().border_color(cx.theme().border)
             .child(h_flex().gap_3().child(badge("folder-open",0x6559ce,cx))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("从旧版导入")))
-            .child(muted(format!("先退出旧版，选择 .cmspark-agent 或它的完整备份。{hint}预检只读取对话、会议档案和本机模型配置，不连接旧服务。"),cx));
+            .child(muted(format!("先退出旧版，选择 .cmspark-agent 或它的完整备份。{hint}预检读取对话、会议档案、偏好和本机模型配置，不连接旧服务。"),cx));
         if !m.status.is_empty() {
             area = area.child(muted(m.status.clone(), cx));
         }
@@ -285,6 +292,7 @@ impl Workspace {
         let can_model = c.connection.is_some() && self.model_slot_empty(cx);
         let model = can_model && m.include_model;
         let preferences = c.preferences.available() && plan.include_preferences;
+        let mini = c.preferences.mini_visible.is_some() && plan.include_mini;
         let recover = c.recoverable_frames > 0 && plan.include_recovered;
         let empty = c.projects == 0
             && c.memberships == 0
@@ -293,6 +301,7 @@ impl Workspace {
             && c.meetings == 0
             && !recover
             && !model
+            && !mini
             && !preferences;
         area=area.child(div().font_weight(FontWeight::MEDIUM).child(summary(c)))
             .child(muted(format!("已存在 {} 项，同标识冲突 {} 项，均不覆盖。跳过 {} 项，隐藏 {} 处疑似敏感原文。",c.duplicates,c.conflicts,c.skipped,c.masked),cx))
@@ -326,6 +335,32 @@ impl Workspace {
                         .on_click(cx.listener(|s, _, _, cx| {
                             if let Some(plan) = s.studio.migration.preview.as_mut() {
                                 plan.include_preferences = !plan.include_preferences;
+                                cx.notify();
+                            }
+                        })),
+                );
+        }
+        if let Some(visible) = c.preferences.mini_visible {
+            area = area
+                .child(muted(
+                    if visible {
+                        "旧目录没有隐藏标记，旧版默认显示 Mini 小猫。选中后下次启动时显示。"
+                    } else {
+                        "旧版已隐藏 Mini 小猫。选中后下次启动时隐藏。"
+                    },
+                    cx,
+                ))
+                .child(
+                    Button::new("migration-mini")
+                        .ghost()
+                        .label(if mini {
+                            "已选 Mini 偏好 · 点击取消"
+                        } else {
+                            "恢复 Mini 显示偏好"
+                        })
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if let Some(plan) = s.studio.migration.preview.as_mut() {
+                                plan.include_mini = !plan.include_mini;
                                 cx.notify();
                             }
                         })),
@@ -531,7 +566,20 @@ mod tests {
                         .is_empty()
                 );
                 assert!(!m.preview.as_ref().unwrap().include_preferences);
+                let plan = m.preview.as_ref().unwrap();
+                assert_eq!(plan.counts.preferences.mini_visible, Some(true));
+                assert!(!plan.include_mini);
                 click(w, cx, "migration-preferences");
+                assert!(
+                    !app.read(cx)
+                        .studio
+                        .migration
+                        .preview
+                        .as_ref()
+                        .unwrap()
+                        .include_mini
+                );
+                click(w, cx, "migration-mini");
                 click(w, cx, action);
             })
             .unwrap();
@@ -540,6 +588,16 @@ mod tests {
                 let m = &s.studio.migration;
                 assert!(!m.busy() && m.preview.is_none(), "{}", m.status);
                 assert_eq!(s.plain_enter, action != "migration-confirm");
+                assert_eq!(
+                    s.local
+                        .as_ref()
+                        .unwrap()
+                        .get("mini_visible")
+                        .unwrap()
+                        .as_deref(),
+                    (action == "migration-confirm").then_some("1")
+                );
+                assert!(s.studio.mini.is_none() && !s.studio.opening_mini);
                 assert_eq!(
                     s.client.conversation_font_size == "large",
                     action == "migration-confirm"

@@ -10,6 +10,31 @@ use crate::{
 use std::path::PathBuf;
 
 const COUNT: usize = 20;
+
+#[cfg(target_os = "macos")]
+struct MainWindow(AnyWindowHandle, WeakEntity<Workspace>);
+
+#[cfg(target_os = "macos")]
+impl Global for MainWindow {}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn is_main_window(w: &Window, cx: &Context<Workspace>) -> bool {
+    cx.try_global::<MainWindow>()
+        .is_some_and(|main| main.0 == w.window_handle() && main.1.entity_id() == cx.entity_id())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn reopen(cx: &mut App) {
+    // The most recent window can be a panel. A Dock reopen must bring back
+    // the original workspace without changing its page, selection or draft.
+    if let Some(main) = cx.try_global::<MainWindow>()
+        && let Some(owner) = main.1.upgrade()
+        && !owner.read(cx).studio.quitting
+    {
+        let _ = main.0.update(cx, |_, window, cx| menu::raise(window, cx));
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub struct MacWorkspace {
     pub desktop: crate::desktop::State,
@@ -38,6 +63,10 @@ pub struct Studio {
     pub review: Option<crate::ui::speakers::Review>,
     pub menu: Option<menu::Menu>,
     pub mini: Option<AnyWindowHandle>,
+    pub(crate) quick: crate::mini::chat::State,
+    pub mini_meeting: Option<AnyWindowHandle>,
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) main_handle: AnyWindowHandle,
     pub opening_mini: bool,
     #[cfg(target_os = "linux")]
     tray_prompt: bool,
@@ -177,15 +206,14 @@ impl Studio {
             });
         }));
         let weak = cx.weak_entity();
+        #[cfg(target_os = "macos")]
+        if db.is_some() {
+            cx.set_global(MainWindow(w.window_handle(), weak.clone()));
+            cx.bind_keys([KeyBinding::new("cmd-w", CloseWorkspace, None)]);
+        }
         w.on_window_should_close(cx, move |w, cx| {
-            weak.update(cx, |s, cx| {
-                if s.host.keep_running && !s.studio.quitting && s.can_background() {
-                    s.background(w, cx);
-                    return false;
-                }
-                s.try_close(cx)
-            })
-            .unwrap_or(true)
+            weak.update(cx, |s, cx| s.request_window_close(w, cx))
+                .unwrap_or(true)
         });
         let weak = cx.weak_entity();
         App::on_action(cx, move |_: &Quit, cx| {
@@ -204,6 +232,10 @@ impl Studio {
         let mut state = Self {
             web,
             mini: None,
+            quick: Default::default(),
+            mini_meeting: None,
+            #[cfg(not(target_os = "macos"))]
+            main_handle: w.window_handle(),
             opening_mini: false,
             #[cfg(target_os = "linux")]
             tray_prompt: false,
@@ -285,10 +317,19 @@ impl Studio {
 
 impl Workspace {
     pub fn can_background(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        return self.studio.menu.is_some();
-        #[cfg(not(target_os = "macos"))]
-        self.host.controller.is_some()
+        // An authenticated second launch can restore the workspace even if
+        // the OS cannot provide a status item. Never strand a hidden window.
+        self.local.is_some()
+            && (self.host.controller.is_some()
+                || (cfg!(target_os = "macos") && self.studio.menu.is_some()))
+    }
+    pub(crate) fn request_window_close(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.host.keep_running && !self.studio.quitting && self.can_background() {
+            self.background(w, cx);
+            false
+        } else {
+            self.try_close(cx)
+        }
     }
     pub fn background(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if !self.can_background() || self.studio.quitting {
@@ -298,7 +339,7 @@ impl Workspace {
         self.host.cancel_reconnect();
         #[cfg(windows)]
         self.host.cancel_identity();
-        menu::hide(w, cx);
+        menu::hide(w);
         cx.notify();
     }
     #[cfg(target_os = "linux")]
@@ -356,6 +397,7 @@ impl Workspace {
                 }
                 if let Some(h) = self.studio.mini.take() {
                     mini::close(h, cx);
+                    self.remember_mini(false);
                     if let Some(menu) = &self.studio.menu {
                         menu.update_mini(false)
                     }
@@ -370,6 +412,7 @@ impl Workspace {
                                 Ok(h) if s.studio.quitting => mini::close(h, cx),
                                 Ok(h) => {
                                     s.studio.mini = Some(h);
+                                    s.remember_mini(true);
                                     if let Some(menu) = &s.studio.menu {
                                         menu.update_mini(true)
                                     }
@@ -406,7 +449,14 @@ impl Workspace {
                 }
                 return;
             }
-            Command::Chat => Page::Chat,
+            Command::Show => {
+                menu::raise(w, cx);
+                return;
+            }
+            Command::Chat => {
+                mini::chat::open(self, cx);
+                return;
+            }
             Command::Meetings => Page::Meetings,
             Command::CaptureTodo => {
                 self.host

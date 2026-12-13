@@ -314,7 +314,7 @@ fn run(tx: Sender<Event>, slot: Arc<Mutex<Shared>>) {
                         REFRESH => publish(&mut icon, state),
                         SHELL_EVENT => {
                             let selected = match msg.lParam as u32 {
-                                WM_LBUTTONUP => Some(Command::Chat),
+                                WM_LBUTTONUP => Some(Command::Show),
                                 WM_RBUTTONUP | WM_CONTEXTMENU => popup(hwnd, state),
                                 _ => None,
                             };

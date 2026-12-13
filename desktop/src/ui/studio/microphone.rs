@@ -4,8 +4,15 @@ use super::*;
 
 impl Workspace {
     pub(crate) fn can_use_local_audio(&self) -> bool {
+        self.page == Page::Meetings && self.audio_available()
+    }
+    pub(super) fn recording_surface(&self, w: &Window) -> bool {
+        w.is_visible()
+            && ((self.page == Page::Meetings && w.window_handle() == self.studio.main_handle)
+                || self.studio.mini_meeting == Some(w.window_handle()))
+    }
+    pub(super) fn audio_available(&self) -> bool {
         self.local.is_some()
-            && self.page == Page::Meetings
             && !self.studio.quitting
             && !self.review_busy()
             && !self.studio.runtime.busy(Service::Meeting)
@@ -14,7 +21,7 @@ impl Workspace {
             && self.studio.mic_prompt.is_none()
     }
     pub(super) fn ask_default_mic(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_use_local_audio() {
+        if !self.audio_available() || !self.recording_surface(w) {
             return;
         }
         let settings = (
@@ -37,14 +44,15 @@ impl Workspace {
         cx.notify();
         cx.spawn_in(w, async move |this, cx| {
             let approved = answer.await == Ok(1);
-            let _ = this.update_in(cx, |s, _, cx| {
+            let applied = this.update_in(cx, |s, w, cx| {
                 if s.studio.mic_prompt != Some(ticket) {
                     return;
                 }
                 s.studio.mic_prompt = None;
                 if approved
                     && at.elapsed() < std::time::Duration::from_secs(90)
-                    && s.can_use_local_audio()
+                    && s.recording_surface(w)
+                    && s.audio_available()
                     && settings
                         == (
                             s.studio.live_captions,
@@ -52,12 +60,21 @@ impl Workspace {
                             s.studio.speech_model().cloned(),
                         )
                 {
-                    s.start_recording(Source::Microphone, cx);
+                    s.start_recording(Source::Microphone, w, cx);
                 } else if approved {
                     s.notice = "会议状态已变化或授权过期，请重新确认录音。".into();
                 }
                 cx.notify();
             });
+            // A closed sheet cannot authorize the next recording.
+            if applied.is_err() {
+                let _ = this.update(cx, |s, cx| {
+                    if s.studio.mic_prompt == Some(ticket) {
+                        s.studio.mic_prompt = None;
+                        cx.notify();
+                    }
+                });
+            }
         })
         .detach();
     }

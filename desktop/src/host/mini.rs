@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_os = "macos")]
 mod capture;
-mod search;
+pub(crate) mod search;
 mod translation;
 
 const MODEL_LIMIT: usize = 4 * 1024 * 1024;
@@ -33,6 +33,13 @@ pub(super) struct State {
     pub(super) transfer: capture::Transfer,
 }
 impl State {
+    pub(super) fn reset_panel(&mut self) {
+        let workers = std::mem::take(&mut self.workers);
+        *self = Self {
+            workers,
+            ..Self::default()
+        };
+    }
     pub(super) fn disconnect(&mut self, peer: u64) {
         self.jobs.remove(&peer);
         self.searches.remove(&peer);
@@ -116,7 +123,7 @@ impl Host {
 }
 
 impl Workspace {
-    fn mini_target(&self, peer: u64, document: &str, mode: &str) -> Result<(Model, Value)> {
+    pub(crate) fn local_mini_model(&self, mode: &str) -> Result<Model> {
         let model = self.text_target(mode == "text").map_err(|_| UNAVAILABLE)?;
         if model.endpoint.provider() != inference::Provider::Local
             || !store::host_config::valid_model(&model.name)
@@ -125,6 +132,11 @@ impl Workspace {
         {
             return Err(UNAVAILABLE.into());
         }
+        Ok(model)
+    }
+
+    fn mini_target(&self, peer: u64, document: &str, mode: &str) -> Result<(Model, Value)> {
+        let model = self.local_mini_model(mode)?;
         let scope = json!([
             "mini",
             mode,
@@ -184,6 +196,16 @@ impl Workspace {
             Err(e) => self.host.mini_result(peer, &id, Err(e)),
         }
     }
+    pub(crate) fn mini_worker(&mut self) -> Result<Arc<()>> {
+        self.host.mini.workers.retain(|w| w.strong_count() != 0);
+        if self.host.mini.workers.len() >= 4 {
+            return Err(BUSY.into());
+        }
+        let token = Arc::new(());
+        self.host.mini.workers.push(Arc::downgrade(&token));
+        Ok(token)
+    }
+
     fn request_mini(
         &mut self,
         peer: u64,
@@ -277,8 +299,8 @@ impl Workspace {
         };
         // Cancel releases the logical slot synchronously. A stalled native
         // call can finish in the background, but cannot spawn unlimited workers.
-        self.host.mini.workers.retain(|w| w.strong_count() != 0);
-        if self.host.mini.workers.len() >= 4 || self.host.mini.jobs.contains_key(&peer) {
+        let token = self.mini_worker()?;
+        if self.host.mini.jobs.contains_key(&peer) {
             return Err(BUSY.into());
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -298,8 +320,6 @@ impl Workspace {
         let receiver = m["expected_target"].clone();
         let (tx, rx) = async_channel::bounded(1);
         let flag = stop.clone();
-        let token = Arc::new(());
-        self.host.mini.workers.push(Arc::downgrade(&token));
         if std::thread::Builder::new()
             .name("mini-local".into())
             .spawn(move || {
@@ -361,7 +381,7 @@ impl Workspace {
     }
 }
 
-fn execute(
+pub(crate) fn execute(
     m: Value,
     mode: &str,
     model: Option<Model>,

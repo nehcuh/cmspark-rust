@@ -58,6 +58,7 @@ const fixture = '<!doctype html><meta charset=utf-8><title>Isolated fixture</tit
   '<select aria-label="View"><option>Basic</option><option value="HIDDEN_OPTION">Details</option></select>' +
   '<button aria-label="Clip' + " ".repeat(280) + 'tail">Clipped</button><button aria-label="' + "界".repeat(50) + '">Long</button>' +
   '<input type=password value=HIDDEN_SECRET><p hidden>HIDDEN_TEXT</p>' +
+  '<div hidden role="status">HIDDEN_STATUS</div><table hidden><tbody><tr><td>HIDDEN_ROW</td></tr></tbody></table>' +
   '<div id=lane style="overflow-x:auto;width:320px;height:80px"><div style="width:1500px;height:48px"></div></div>' +
   '<p style="height:6000px">VISIBLE_TEXT</p></main>' +
   '<script>const field = document.querySelector("input");' +
@@ -110,6 +111,16 @@ function decide(request) {
   if(flow==="file-denied" && round===2){
     assert.equal("tools" in request,false)
     assert.deepEqual(JSON.parse(request.messages.at(-1).content),{success:false,error_code:"user_denied"})
+    round++
+    return []
+  }
+  if (flow === "wait-timeout" && round === 2) {
+    assert.equal("tools" in request, false)
+    assert.deepEqual(request.messages.slice(-2).map(m => JSON.parse(m.content)), [
+      { success:false, error_code:"WAIT_TIMEOUT" },
+      { success:false, error_code:"skipped_after_failed_wait" },
+    ])
+    assert.equal(issued.shift(), "scroll")
     round++
     return []
   }
@@ -229,6 +240,27 @@ function decide(request) {
         assert.deepEqual(data,{axis:"x",deltaRequested:-275,moved:true,content_verified:false})
         return []
       default: throw Error("Unexpected model call")
+    }
+  }
+  if (flow === "wait-timeout" || flow === "wait-states") {
+    switch (round++) {
+      case 0: return [tool("list_tabs")]
+      case 1:
+        tabId = data[0].id
+        if (flow === "wait-timeout") {
+          return [tool("wait_for", { selector:"dialog[open]", timeout:250, interval:100 }), tool("scroll",{deltaY:200})]
+        }
+        return [tool("wait_for",{ selector:'[role="status"]' }),
+          tool("wait_for",{ selector:"table tbody tr" }),
+          tool("wait_for",{ selector:'[aria-busy="true"]', state:"hidden" })]
+      case 2:
+        assert.deepEqual(results.slice(1).map(x => x.data), [
+          { selector:'[role="status"]', present:true, visibility_verified:false },
+          { selector:"table tbody tr", present:true, visibility_verified:false },
+          { selector:'[aria-busy="true"]', present:false, visibility_verified:false },
+        ])
+        return []
+      default: throw Error("Unexpected wait continuation")
     }
   }
   if (flow === "structure") {
@@ -398,6 +430,9 @@ async function confirm(name, action = "allow", stage) {
     return
   }
   if(flow==="horizontal" && name!=="list_tabs") assert(preview.includes(name==="scroll"?"向右滚动 275 像素":"向左滚动 275 像素"))
+  if (name === "wait_for" && flow.startsWith("wait-")) {
+    assert(preview.includes(stage) && preview.includes("不保证元素可见"))
+  }
   if(name==="fill_form") for(const text of ["Author","City","名字甲","城市乙"]) assert(preview.includes(text))
   if(name==="drag_and_drop") assert(preview.includes("Apply") && preview.includes("Bucket"))
   if(name==="navigate") assert(preview.includes("More") && preview.includes(origin+"/next"))
@@ -623,6 +658,26 @@ try {
   assert.equal(round,3)
   assert.deepEqual(pageEvents, [])
   console.log("PASS isolated visible structure only, absent tag and zero settle loading probe")
+  await sleep(850)
+  flow = "wait-states"
+  await start()
+  await confirm("list_tabs")
+  for (const condition of ['[role="status"]', "table tbody tr", '[aria-busy="true"]']) {
+    await confirm("wait_for", "allow", condition)
+  }
+  await received("chat.done")
+  assert.equal(round,3)
+  assert.deepEqual(pageEvents, [])
+  console.log("PASS approved loading conditions return only presence without hidden content or claimed visibility")
+  await sleep(850)
+  flow = "wait-timeout"
+  await start()
+  await confirm("list_tabs")
+  await confirm("wait_for","allow","dialog[open]")
+  await received("chat.done")
+  assert.equal(round,3)
+  assert.deepEqual(pageEvents, [])
+  console.log("PASS real wait timeout blocks later operations and only permits a tool-free explanation")
   await sleep(850)
   flow = "tasktab"
   await start()

@@ -470,6 +470,31 @@ impl Store {
     pub fn begin(&mut self, body: &str, retry: bool) -> Result<Request> {
         self.begin_for(self.selected, body, retry, (None, None), true, None)
     }
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn begin_quick(
+        &mut self,
+        thread: &str,
+        body: &str,
+    ) -> Result<(Request, host_threads::Turn)> {
+        let request = if thread.is_empty() {
+            self.begin_for(0, body, false, (None, None), false, None)?
+        } else {
+            self.host_begin(self.host_id(thread, false)?, body, None, None)?
+        };
+        // Host identifiers are minted by the same SQLite triggers as a
+        // normal desktop turn. If they cannot be read, do not start a model
+        // or leave a live ticket that no window can address.
+        match self.host_turn(request.ticket) {
+            Ok(turn) => Ok((request, turn)),
+            Err(error) => {
+                request.cancel.store(true, Ordering::Release);
+                if self.finish(request.ticket, Err(error.clone())).is_err() {
+                    self.discard_cancelled_ticket(request.ticket);
+                }
+                Err(error)
+            }
+        }
+    }
     fn begin_for(
         &mut self,
         thread: i64,
@@ -507,10 +532,16 @@ impl Store {
             .collect();
         let now = Local::now().timestamp_millis();
         #[cfg(feature = "native-runtime")]
-        let prefix = self.pack_prefix(thread)?;
+        let prefix = if thread == 0 && !foreground {
+            None
+        } else {
+            self.pack_prefix(thread)?
+        };
         let mut id = thread;
         let other;
-        let lines = if thread == self.selected {
+        let lines: &[Line] = if thread == 0 && !foreground {
+            &[]
+        } else if thread == self.selected {
             &self.lines
         } else {
             other = self.read_lines(thread)?;
@@ -524,10 +555,12 @@ impl Store {
             )
             .map_err(db_error)?;
             id = tx.last_insert_rowid();
-            #[cfg(feature="native-runtime")]
-            if let Some(pack)=&self.draft_pack{
-                tx.execute("INSERT INTO active_packs(thread,pack,snapshot) VALUES(?,?,?)",
-                    params![id,pack["id"].as_str(),pack.to_string()]).map_err(db_error)?;
+            #[cfg(feature = "native-runtime")]
+            if foreground && let Some(pack) = &self.draft_pack {
+                tx.execute(
+                    "INSERT INTO active_packs(thread,pack,snapshot) VALUES(?,?,?)",
+                    params![id,pack["id"].as_str(),pack.to_string()],
+                ).map_err(db_error)?;
             }
         } else if tx
             .execute(

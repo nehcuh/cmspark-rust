@@ -81,8 +81,13 @@ fn permitted(id: &str, name: &str) -> bool {
 
 type Pixels = (usize, usize, Zeroizing<Vec<u8>>);
 fn encode(image: &CGImage) -> Option<Pixels> {
+    encode_limited(image, 1920, 1920 * 1920)
+}
+
+pub(crate) fn encode_limited(image: &CGImage, max_edge: usize, max_area: usize) -> Option<Pixels> {
     let (w, h) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
-    if !(2..=1920).contains(&w) || !(2..=1920).contains(&h) {
+    if !(2..=max_edge).contains(&w) || !(2..=max_edge).contains(&h) || w.checked_mul(h)? > max_area
+    {
         return None;
     }
     let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), image);

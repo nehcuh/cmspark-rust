@@ -20,7 +20,7 @@ mod tests;
 type Result<T> = std::result::Result<T, String>;
 const INVALID: &str = "请重新搜索后打开结果。";
 const DISCONNECTED: &str = "连接已切换，请重新搜索。";
-const PAGE: usize = 25;
+pub(crate) const PAGE: usize = 25;
 
 enum Request {
     Read {
@@ -199,18 +199,29 @@ impl Search {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Owner<'a> {
+    Panel(u64),
+    Desktop(&'a std::sync::atomic::AtomicBool),
+}
+
 fn connected<T>(
     this: &WeakEntity<Workspace>,
     cx: &mut AsyncApp,
-    peer: u64,
+    owner: Owner<'_>,
     f: impl FnOnce(&Store) -> Result<T>,
 ) -> Result<T> {
     this.update(cx, |w, _| {
         if w.studio.quitting
             || w.studio.migration.busy()
-            || !w.host.active(peer)
-            || !w.host.peers.contains(&peer)
-            || !w.host.browser.panel_surface(peer)
+            || match owner {
+                Owner::Panel(peer) => {
+                    !w.host.active(peer)
+                        || !w.host.peers.contains(&peer)
+                        || !w.host.browser.panel_surface(peer)
+                }
+                Owner::Desktop(cancel) => cancel.load(std::sync::atomic::Ordering::Acquire),
+            }
         {
             return Err(DISCONNECTED.into());
         }
@@ -225,15 +236,32 @@ pub(super) async fn request(
     peer: u64,
     m: Value,
 ) -> Result<Value> {
+    run(this, cx, Owner::Panel(peer), m).await
+}
+
+pub(crate) async fn desktop(
+    this: WeakEntity<Workspace>,
+    cx: &mut AsyncApp,
+    cancel: &std::sync::atomic::AtomicBool,
+    m: Value,
+) -> Result<Value> {
+    run(this, cx, Owner::Desktop(cancel), m).await
+}
+async fn run(
+    this: WeakEntity<Workspace>,
+    cx: &mut AsyncApp,
+    owner: Owner<'_>,
+    m: Value,
+) -> Result<Value> {
     let start = Instant::now();
-    let version = connected(&this, cx, peer, Version::at)?;
+    let version = connected(&this, cx, owner, Version::at)?;
     let response = match Request::parse(&m)? {
         Request::Read {
             matcher,
             thread,
             id,
         } => {
-            let item = connected(&this, cx, peer, |db| {
+            let item = connected(&this, cx, owner, |db| {
                 passages::read(db, thread.as_deref(), &id)
             })?;
             cx.background_executor()
@@ -241,12 +269,12 @@ pub(super) async fn request(
                 .await?
         }
         Request::List(mut scan) => {
-            let mut cursor = connected(&this, cx, peer, |db| Cursor::new(db, scan.matcher.full))?;
+            let mut cursor = connected(&this, cx, owner, |db| Cursor::new(db, scan.matcher.full))?;
             loop {
                 if start.elapsed() >= Duration::from_secs(30) {
                     return Err(passages::LIMIT_REACHED.into());
                 }
-                let batch = connected(&this, cx, peer, |db| {
+                let batch = connected(&this, cx, owner, |db| {
                     version.check(db)?;
                     cursor.next(db)
                 })?;
@@ -270,6 +298,6 @@ pub(super) async fn request(
                 .await
         }
     };
-    connected(&this, cx, peer, |db| version.check(db))?;
+    connected(&this, cx, owner, |db| version.check(db))?;
     Ok(response)
 }
