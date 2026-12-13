@@ -320,3 +320,51 @@ fn template_installation_cannot_replace_a_pack_or_reuse_a_removal_after_reinstal
     .unwrap();
     assert!(parse(Source::Selection(old), Kind::PackFolder).is_err());
 }
+
+#[test]
+fn installed_template_copies_and_forks_do_not_restore_the_parent_tool_set() {
+    let fixture = fixture_project();
+    let file = fixture.path().canonicalize().unwrap().join("pack.yaml");
+    fs::write(&file, TEMPLATE).unwrap();
+    let mut db = Store::memory();
+    db.import_reviewed(parse(Source::Selection(file), Kind::PackFile).unwrap())
+        .unwrap();
+    let request = |m: serde_json::Value| db.pack_request(&m, |_| false).map(|r| r.response);
+    let source = request(json!({"type":"pack.get","pack_id":"review-test"})).unwrap();
+    let mut copy = json!({"type":"pack.save_user","name":"Review Copy","system_prompt_append":"Review",
+        "copy_source":{"pack_id":"review-test","pack_revision":source["pack"]["pack_revision"]},"user_gesture":true});
+    for tools in [
+        json!({"mode":"unchanged"}),
+        json!({"mode":"allowlist","allow":["click"]}),
+    ] {
+        let mut wide = copy.clone();
+        wide["tools"] = tools;
+        assert!(request(wide.clone()).is_err());
+        wide["copy_source"]["scope_confirmed"] = false.into();
+        assert!(request(wide).is_err());
+    }
+    let mut stale = copy.clone();
+    stale["copy_source"]["pack_revision"] = "wrong".into();
+    assert!(request(stale).is_err());
+    let saved = request(copy.clone()).unwrap();
+    let result = request(json!({"type":"pack.get","pack_id":saved["pack_id"]})).unwrap();
+    assert_eq!(
+        result["pack"]["tools"],
+        json!({"mode":"allowlist","allow":[],"deny":[]})
+    );
+    copy["copy_source"]["scope_confirmed"] = true.into();
+    copy["tools"] = json!({"mode":"allowlist","allow":["click"]});
+    let explicit = request(copy).unwrap();
+    let selected = request(json!({"type":"pack.get","pack_id":explicit["pack_id"]})).unwrap();
+    assert_eq!(selected["pack"]["tools"]["allow"], json!(["click"]));
+    db.host_create(&json!({"id":"origin"})).unwrap();
+    request(json!({"type":"pack.apply","pack_id":"review-test","thread_id":"origin","user_gesture":true})).unwrap();
+    let row = db.host_id("origin", false).unwrap();
+    let ticket = db.host_begin(row, "first", None, None).unwrap().ticket;
+    let reply = db.host_turn(ticket).unwrap().reply;
+    db.delta(ticket, "done");
+    assert!(db.finish(ticket, Ok(())).unwrap());
+    let fork = db.host_fork(row, &json!({"message_id":reply})).unwrap();
+    assert_eq!(fork["thread"]["tool_whitelist"], json!([]));
+    assert_eq!(fork["thread"]["mission_pack_id"], "review-test");
+}

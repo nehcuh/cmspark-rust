@@ -1,56 +1,79 @@
 //! Expert extraction uses the existing, revocable local digest permission.
 //! A count never calls a model. Viewed results stay only in the owning editor.
 use super::*;
-use crate::store::packs::distill::{CHANGED, RESTART, Source, seal};
+use crate::store::packs::distill::{CHANGED, Epoch, RESTART, Scan, Source, fingerprint};
+mod generate;
 mod output;
-use output::Plan;
+mod review;
+mod tree;
+pub(super) use review::Review;
 
-struct Work {
-    plan: Plan,
-    approval: Approval,
-    leases: Vec<u64>,
+#[derive(Clone)]
+struct Request {
+    peer: u64,
+    frame: Value,
+    stop: Arc<AtomicBool>,
 }
-impl Work {
-    fn valid(&self, w: &Workspace) -> bool {
-        let grant = &self.approval;
-        grant.authorized(w)
-            && w.host
-                .digests
-                .running
-                .as_ref()
-                .is_some_and(|b| Arc::ptr_eq(&grant.stop, &b.stop))
-            && self.plan.sources.iter().zip(&self.leases).all(|(s, rev)| {
-                w.host.browser.revision(&s.public) == Some(*rev)
-                    && w.host.manageable(grant.peer, &s.public)
-            })
+
+fn running(w: &Workspace, stop: &Arc<AtomicBool>) -> bool {
+    w.host
+        .digests
+        .running
+        .as_ref()
+        .is_some_and(|b| Arc::ptr_eq(stop, &b.stop))
+}
+
+impl Request {
+    fn reply(&self, w: &mut Workspace, data: Value) {
+        if w.host
+            .digests
+            .running
+            .take_if(|b| Arc::ptr_eq(&self.stop, &b.stop))
+            .is_some()
+            && !w.studio.quitting
+            && w.host.active(self.peer)
+            && w.host.peers.contains(&self.peer)
+        {
+            w.host.response(self.peer, &self.frame, data);
+        }
     }
-    fn check(&self, w: &Workspace) -> Result<()> {
-        if !self.valid(w) {
-            return Err(CHANGED.into());
-        }
-        let db = w.local.as_ref().ok_or(CHANGED)?;
-        for s in &self.plan.sources {
-            if self
-                .plan
-                .craft
-                .map_or_else(
-                    || db.draft_source(&s.public),
-                    |count| db.craft_source(&s.public, count),
-                )
-                .as_ref()
-                != Ok(s)
-            {
-                return Err(CHANGED.into());
-            }
-        }
-        if self.plan.drain && db.queued_source().as_ref() != Ok(&self.plan.sources[0]) {
-            return Err(CHANGED.into());
-        }
-        Ok(())
-    }
-    fn start(&self, w: &Workspace) -> Result<async_channel::Receiver<Result<String>>> {
-        self.check(w)?;
-        self.approval.generate(self.plan.messages())
+    fn scan(self, mut scan: Scan, cx: &mut Context<Workspace>) {
+        cx.spawn(async move |this, cx| {
+            let start = Instant::now();
+            let result = loop {
+                let step = this.update(cx, |w, _| {
+                    if self.stop.load(Ordering::Acquire)
+                        || !running(w, &self.stop)
+                        || !w.host.active(self.peer)
+                        || w.studio.quitting
+                        || w.studio.migration.busy()
+                    {
+                        return Err("已停止归纳。".to_owned());
+                    }
+                    if start.elapsed() >= Duration::from_secs(60) {
+                        return Err("统计超时，请缩小时间范围。".to_owned());
+                    }
+                    scan.advance(w.local.as_ref().ok_or(CHANGED)?)
+                });
+                match step {
+                    Err(_) => return,
+                    Ok(Err(e)) => break Err(e),
+                    Ok(Ok(true)) => break Ok(scan.finish()),
+                    Ok(Ok(false)) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1))
+                            .await
+                    }
+                }
+            };
+            let _ = this.update(cx, |w, cx| {
+                if let Err(e) = result.and_then(|parts| self.launch(w, cx, parts)) {
+                    self.reply(w, failure(&self.frame, &e));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 fn failure(m: &Value, reason: &str) -> Value {
@@ -91,8 +114,16 @@ impl Workspace {
             return Err("请在侧栏手动选择要归纳的对话。".into());
         }
         let keys: &[&str] = match kind {
-            "skill.craft" => &["thread_id", "message_count"],
-            "pack.distill_all_scan" => &["count_only", "exclude"],
+            "skill.craft" => &[
+                "thread_id",
+                "message_count",
+                "count_only",
+                "count_id",
+                "repeat",
+            ],
+            "pack.distill_page" => &["page", "omit", "count_id"],
+            "pack.distill_cancel" => &["target_id"],
+            "pack.distill_all_scan" => &["count_only", "exclude", "count_id", "repeat"],
             "pack.distill_arm" | "pack.distill_expert" => &["thread_id"],
             "pack.distill_drain" | "pack.distill_disarm" => &[],
             _ => return Err(CHANGED.into()),
@@ -102,6 +133,9 @@ impl Workspace {
                 !matches!(k.as_str(), "type" | "id" | "user_gesture") && !keys.contains(&k.as_str())
             })
         }) || m.get("count_only").is_some_and(|c| !c.is_boolean())
+            || m.get("repeat").is_some_and(|r| !r.is_boolean())
+            || (m["count_only"] == true
+                && (m.get("repeat").is_some() || m.get("count_id").is_some()))
         {
             return Err(CHANGED.into());
         }
@@ -120,145 +154,73 @@ impl Workspace {
             status["type"] = json!("pack.distill_armed");
             return Ok(Some(status));
         }
-        let all = kind == "pack.distill_all_scan";
-        let drain = kind == "pack.distill_drain";
-        let craft = if kind == "skill.craft" {
-            Some(
-                m["message_count"]
-                    .as_u64()
-                    .and_then(|v| usize::try_from(v).ok())
-                    .ok_or(CHANGED)?,
-            )
-        } else {
-            None
-        };
-        let sources = if let Some(count) = craft {
-            vec![db.craft_source(thread()?, count)?]
-        } else if all {
-            let (list, capped) = db.candidates(&m["exclude"])?;
-            let snapshot = seal(&list);
-            if m["count_only"] == true {
-                self.host.digests.draft_counts.insert(peer, snapshot);
-                return Ok(Some(
-                    json!({"type":"pack.distill_all_count","eligible":list.len(),"capped":capped,
-                    "with_digest":list.iter().filter(|s|s.indexed).count()}),
-                ));
-            }
-            if list.is_empty()
-                || self.host.digests.draft_counts.remove(&peer).as_ref() != Some(&snapshot)
-            {
-                return Err(CHANGED.into());
-            }
-            list
-        } else if drain {
-            vec![db.queued_source()?]
-        } else {
-            vec![db.draft_source(thread()?)?]
-        };
-        let permission = "请先在桌面设置中允许本机摘要、技能和专家归纳。";
-        let state = &self.host.digests;
-        if state.running.is_some() {
+        if kind == "pack.distill_cancel" {
+            let target = m["target_id"].as_str().ok_or(CHANGED)?;
+            let run = self
+                .host
+                .digests
+                .running
+                .as_ref()
+                .filter(|b| b.peer == peer && b.draft_id.as_deref() == Some(target))
+                .ok_or(CHANGED)?;
+            run.stop.store(true, Ordering::Release);
+            return Ok(Some(
+                json!({"type":"pack.distill_cancelled","target_id":target}),
+            ));
+        }
+        if self.host.digests.running.is_some() {
             return Err("本机正在处理另一项摘要或归纳任务。".into());
         }
-        let (endpoint, model) = state.permit.as_ref().ok_or(permission)?;
-        let approval = Approval {
+        if kind == "pack.distill_page" {
+            let review = self
+                .host
+                .digests
+                .draft_counts
+                .get_mut(&peer)
+                .ok_or(CHANGED)?;
+            return review.update(db, m).map(Some);
+        }
+        let id = m["id"]
+            .as_str()
+            .filter(|v| !v.is_empty() && v.len() <= 128)
+            .ok_or(CHANGED)?;
+        let (scan, sources) = match kind {
+            "skill.craft" => {
+                let count = m["message_count"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or(CHANGED)?;
+                let key = thread()?;
+                if !self.host.manageable(peer, key) {
+                    return Err(CHANGED.into());
+                }
+                (Some(Scan::skill(db, key, count)?), vec![])
+            }
+            "pack.distill_all_scan" => (Some(Scan::history(db, &m["exclude"])?), vec![]),
+            "pack.distill_drain" => (None, vec![db.queued_source()?]),
+            _ => (None, vec![db.draft_source(thread()?)?]),
+        };
+        if m["count_only"] == true {
+            self.host.digests.draft_counts.remove(&peer);
+        }
+        let request = Request {
             peer,
-            model: model.clone(),
-            endpoint: endpoint.clone(),
+            frame: m.clone(),
             stop: Arc::default(),
         };
-        if !approval.authorized(self) {
-            return Err(permission.into());
-        }
-        let leases = sources
-            .iter()
-            .map(|s| self.host.browser.revision(&s.public).ok_or(CHANGED))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
         self.host.digests.running = Some(Batch {
             peer,
-            stop: approval.stop.clone(),
-            ids: sources.iter().map(|s| s.public.clone()).collect(),
+            draft_id: Some(id.to_owned()),
+            ids: vec![],
+            stop: request.stop.clone(),
         });
-        let mut work = Work {
-            plan: Plan::new(sources, all, drain),
-            approval,
-            leases,
-        };
-        work.plan.craft = craft;
-        let request = m.clone();
-        cx.spawn(async move |this, cx| {
-            let result = loop {
-                let Ok(Ok(rx)) = this.update(cx, |w, _| work.start(w)) else {
-                    break Err(CHANGED);
-                };
-                let start = Instant::now();
-                let raw = loop {
-                    if start.elapsed() >= Duration::from_secs(45)
-                        || !this.update(cx, |s, _| work.valid(s)).unwrap_or(false)
-                    {
-                        break None;
-                    }
-                    match rx.try_recv() {
-                        Ok(out) => break out.ok(),
-                        Err(async_channel::TryRecvError::Closed) => break None,
-                        Err(async_channel::TryRecvError::Empty) => {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(80))
-                                .await
-                        }
-                    }
-                };
-                let Some(raw) = raw else {
-                    break Err("已停止归纳或本机模型暂不可用。");
-                };
-                match work.plan.consume(&raw) {
-                    Ok(Some(draft)) => break Ok(draft),
-                    Ok(None) => {
-                        let _ = this.update(cx, |w, _| {
-                            if work.valid(w) {
-                                w.host.response(
-                                    peer,
-                                    &request,
-                                    json!({"type":"pack.distill_all_progress",
-                                "done_batches":work.plan.done(),"total_batches":work.plan.total()}),
-                                );
-                            }
-                        });
-                    }
-                    Err(_) => {
-                        break Err(if craft.is_some() {
-                            "没有得到可核对的技能草稿。"
-                        } else {
-                            output::INVALID
-                        });
-                    }
-                }
-            };
-            let _ = this.update(cx, |w, cx| {
-                let response = (|| -> Result<Value> {
-                    let mut reply = result?;
-                    work.check(w)?;
-                    if work.plan.drain {
-                        let db = w.local.as_ref().ok_or(CHANGED)?;
-                        reply["remaining"] = json!(db.finish_queued(&work.plan.sources[0])?);
-                    }
-                    Ok(reply)
-                })()
-                .unwrap_or_else(|e| failure(&request, &e));
-                if w.host
-                    .digests
-                    .running
-                    .take_if(|r| Arc::ptr_eq(&r.stop, &work.approval.stop))
-                    .is_some()
-                    && !w.studio.quitting
-                    && w.host.active(peer)
-                {
-                    w.host.response(peer, &request, response);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        if let Some(scan) = scan {
+            request.scan(scan, cx);
+        } else if let Err(e) = request.launch(self, cx, sources) {
+            request.reply(self, failure(m, &e));
+        }
         Ok(None)
     }
 }
+#[cfg(test)]
+mod tests;

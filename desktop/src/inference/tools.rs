@@ -61,7 +61,7 @@ impl Endpoint {
                 cached: 0,
             });
 
-            let mut denied = false;
+            let mut final_only = false;
             for round in 1..=MAX_ROUNDS {
                 cancel.check()?;
                 let mut payload = json!({
@@ -71,7 +71,7 @@ impl Endpoint {
                     "stream": false,
                 });
                 self.apply_chat_limit(&mut payload);
-                if denied {
+                if final_only {
                     payload.as_object_mut().ok_or(BAD_RESPONSE)?.remove("tools");
                 }
                 let bytes = serde_json::to_vec(&payload).map_err(|_| "无法编码对话")?;
@@ -92,7 +92,7 @@ impl Endpoint {
                 let value = parse(&bytes)?;
                 accumulate_usage(&mut cache, &value["usage"]);
                 let reply = parse_reply(&value, &allowed)?;
-                if denied && !reply.calls.is_empty() {
+                if final_only && !reply.calls.is_empty() {
                     return Err("本次操作未获许可，已停止继续调用工具。".into());
                 }
                 let mut visible = |text: String| {
@@ -121,7 +121,9 @@ impl Endpoint {
                     let result = call(&tool_call.name, tool_call.parsed)
                         .map_err(|_| TOOL_FAILED.to_owned())?;
                     cancel.check()?;
-                    denied = result["error_code"] == "user_denied" && result["success"] == false;
+                    let completed = tool_call.name == "board_complete" && result["success"] == true;
+                    final_only = completed
+                        || (result["error_code"] == "user_denied" && result["success"] == false);
                     let content =
                         serde_json::to_string(&result).map_err(|_| TOOL_FAILED.to_owned())?;
                     if content.len() > MAX_REPLY {
@@ -132,7 +134,7 @@ impl Endpoint {
                         "tool_call_id": tool_call.id,
                         "content": content,
                     }));
-                    if denied {
+                    if final_only {
                         // End this batch. Every other proposed operation is
                         // explicitly skipped to keep the protocol well-formed.
                         let proposal = messages
@@ -148,7 +150,7 @@ impl Endpoint {
                             .map(|v| v["id"].clone())
                             .collect::<Vec<_>>();
                         for id in remaining {
-                            messages.push(json!({"role":"tool","tool_call_id":id,"content":"{\"success\":false,\"error_code\":\"skipped_after_denial\"}"}));
+                            messages.push(json!({"role":"tool","tool_call_id":id,"content":json!({"success":false, "error_code":if completed {"board_complete"}else{"skipped_after_denial"}}).to_string()}));
                         }
                         break;
                     }

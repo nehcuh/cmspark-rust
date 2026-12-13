@@ -1,4 +1,6 @@
 use super::*;
+#[path = "mp3.rs"]
+mod mp3;
 use objc2::{rc::autoreleasepool, runtime::AnyObject};
 use objc2_av_foundation::{
     AVAssetReader, AVAssetReaderAudioMixOutput, AVAssetReaderStatus, AVMediaTypeAudio,
@@ -21,9 +23,14 @@ pub(crate) fn decode(
         .and_then(|x| x.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if !matches!(ext.as_str(), "wav" | "mp4" | "m4a") {
+    if !matches!(ext.as_str(), "wav" | "mp4" | "m4a" | "mp3") {
         return Err(BAD_AUDIO.into());
     }
+    let mp3 = if ext == "mp3" {
+        Some(mp3::Stream::inspect(media, stop)?)
+    } else {
+        None
+    };
     // SAFETY: run all AVFoundation methods on this worker. The asset uses a
     // local, non-mutable URL and forbids resolving references to other files or
     // network resources. Settings dictionaries contain only NSNumber values.
@@ -134,6 +141,9 @@ pub(crate) fn decode(
     }
     if total == 0 {
         return Err(BAD_AUDIO.into());
+    }
+    if let Some(stream) = mp3 {
+        stream.decoded(media, total)?;
     }
     if !windows.pcm.is_empty() {
         check(stop)?;

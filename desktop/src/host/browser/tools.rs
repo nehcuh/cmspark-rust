@@ -45,8 +45,8 @@ pub(super) fn definitions() -> Vec<Value> {
         ("get_interactive_snapshot", "经确认后观察页面可交互控件。仅完整快照中明确可用的编号可操作一次，过期需重新观察。"),
         ("get_element_info", "核对最新完整快照中唯一且可见的原生控件尺寸，包括按钮、链接、摘要、非敏感输入框、单选下拉框和勾选控件。不返回文本、表单值或坐标。编号会失效，需要重新观察后才能交互。"),
         ("wait_for", "确认后等候页面加载或指定标签出现、消失。selector 只可为 get_visible_page_structure 支持的固定结构标签，interval 为探测间隔（100 至 1000 毫秒）。state 的 visible/hidden 仅表示标签存在/不存在，不代表视觉可见性。无 selector 则等待页面加载，可指定 network_idle=true 和 settle_ms，不保证加载完整。"),
-        ("scroll", "确认后上下滚动已列页面。deltaY 或兼容参数 amount 为非零整数，正数向下，绝对值不超过 1200。需重新观察实际结果。"),
-        ("scroll_to", "原版扩展 scroll 的兼容名称。同样按有符号整数 deltaY 相对滚动，绝对值 1 至 1200。"),
+        ("scroll", "确认后沿单个方向滚动已列页面。deltaY 或 amount 为上下滚动，deltaX 为水平滚动页面或可见容器。正数向右或向下，绝对值 1 至 1200 像素。需重新观察实际结果。"),
+        ("scroll_to", "原版扩展 scroll 的兼容名称。同样按单个有符号整数 deltaX 或 deltaY 相对滚动，绝对值 1 至 1200。"),
         ("press_key", "确认后在已列页面按一次 PageUp 或 PageDown。不能传入其他键或组合键。"),
         ("create_tab", "在后台打开已列出的 HTTPS 站点首页。url 只能是 list_tabs 返回的 origin 加 /，不能附加其他路径或参数。"),
         ("close_tab", "确认后尝试关闭由本次任务创建、从未被接管且未编辑的后台标签页，失败时请交由用户处理。"),
@@ -67,6 +67,7 @@ pub(super) fn definitions() -> Vec<Value> {
             "press_key"=>fields["key"]=json!({"type":"string","enum":["PageUp","PageDown"]}),
             "scroll"|"scroll_to"=>{
                 let delta = json!({"type":"integer","minimum":-1200,"maximum":1200,"not":{"const":0}});
+                fields["deltaX"]=delta.clone();
                 fields["deltaY"]=delta.clone();
                 fields["amount"]=delta;
             }
@@ -104,7 +105,7 @@ pub(super) fn definitions() -> Vec<Value> {
         }).collect();
         let mut schema=json!({"type":"object","properties":fields,"required":required,"additionalProperties":false});
         if matches!(name, "scroll"|"scroll_to") {
-            schema["oneOf"]=json!([{"required":["deltaY"]},{"required":["amount"]}]);
+            schema["oneOf"]=json!([{"required":["deltaX"]},{"required":["deltaY"]},{"required":["amount"]}]);
         }
         json!({"type":"function","function":{"name":name,"description":description,"parameters":schema}})
     }).collect()
@@ -135,6 +136,7 @@ pub(super) struct Tab {
     path: String,
     // HMAC from the extension, never the route fragment, query or its plain hash.
     navigation_key: Option<String>,
+    horizontal_scroll: bool,
     pub snapshot: Option<Snapshot>,
     claim: Option<Claim>,
 }
@@ -313,6 +315,20 @@ impl Request {
                     preview.push_str(&format!("等待页面加载，时限 {timeout} 毫秒，再等候 {settle} 毫秒。不会读取正文。"));
                 }
             }
+            "scroll" | "scroll_to" if params.get("deltaX").is_some() => {
+                // Older extensions silently default to a 500px vertical
+                // scroll (and possibly PageDown) when given only deltaX.
+                if !tab.horizontal_scroll {
+                    return Err("请更新扩展并重新列出标签页后再尝试横向滚动。".into());
+                }
+                let dx = params["deltaX"].as_i64()
+                    .filter(|v| *v != 0 && (-1200..=1200).contains(v))
+                    .ok_or(INVALID)?;
+                preview.push_str(&format!(
+                    "请求将页面或最大的可见横向滚动区向{}滚动 {} 像素。仅尝试一次，不发送翻页按键。",
+                    if dx > 0 { "右" } else { "左" }, dx.abs()
+                ));
+            }
             "scroll" | "scroll_to" => {
                 let dy = params.get("deltaY").or_else(|| params.get("amount"))
                     .and_then(Value::as_i64)
@@ -460,7 +476,8 @@ impl Request {
             scope,
             execution: Some(catalog.execution.clone()),
             expected_tag,
-            navigation_key: (name != "create_tab").then(|| key.clone()),
+            // Creation must also prove that the reviewed source has not navigated.
+            navigation_key: Some(key.clone()),
             preview,
             deadline,
         })
@@ -524,8 +541,18 @@ impl Request {
                 "press_key" if data.is_null() => {
                     json!({"key_sent":self.params["key"],"effect_verified":false})
                 }
+                "scroll" | "scroll_to" if self.params.get("deltaX").is_some() => {
+                    if data["axis"] != "x"
+                        || data["deltaRequested"] != self.params["deltaX"]
+                        || !data["moved"].is_boolean()
+                    {
+                        return Err(BAD_RECEIPT.into());
+                    }
+                    json!({"axis":"x","deltaRequested":self.params["deltaX"],"moved":data["moved"],"content_verified":false})
+                }
                 "scroll" | "scroll_to"
-                    if data["deltaRequested"] == self.params["deltaY"]
+                    if data.get("axis").is_none()
+                        && data["deltaRequested"] == self.params["deltaY"]
                         && data
                             .get("moved")
                             .is_some_and(|v| v.is_boolean() || v.is_null()) =>
@@ -631,6 +658,7 @@ fn list(
                         .as_str()
                         .filter(|s| valid_key(s))
                         .map(str::to_owned),
+                    horizontal_scroll: item["horizontal_scroll"] == true,
                     snapshot: None,
                     claim: None,
                 },
@@ -692,6 +720,7 @@ fn created_tab(
             origin: origin.into(),
             path: "/".into(),
             navigation_key: Some(navigation.into()),
+            horizontal_scroll: false,
             snapshot: None,
             claim: Some(Claim {
                 token: token.into(),

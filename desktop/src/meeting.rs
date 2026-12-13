@@ -41,6 +41,8 @@ pub(crate) use live::{Live, Preview, Purpose};
 mod microphone;
 #[cfg(target_os = "macos")]
 mod screen;
+#[cfg(target_os = "macos")]
+pub(crate) use screen::snapshot;
 
 #[cfg(not(target_os = "macos"))]
 mod portable;

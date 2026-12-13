@@ -41,7 +41,7 @@ pub(crate) mod recall;
 mod review_labels;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod schedules;
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 pub mod speakers;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod task_loop;

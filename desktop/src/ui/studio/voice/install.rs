@@ -28,6 +28,9 @@ impl Workspace {
             model,
             remove,
         });
+        if !remove {
+            self.host.meetings.failed_install = None;
+        }
         self.notice = "请在桌面会议页核对本次模型操作，5 分钟内有效。".into();
         if owner.is_none() {
             self.refresh_voice_state()
@@ -113,6 +116,7 @@ impl Workspace {
             return;
         }
         let model = proposal.model;
+        let id = model.id;
         if proposal.remove {
             if let Err(e) = self.select_voice(model.id, true, cx) {
                 self.notice = e;
@@ -177,10 +181,12 @@ impl Workspace {
                         )
                     }) {
                         Ok(()) => {
-                            s.studio.replace_speech_model(s.studio.voice.selected());
-                            "校验完成，已在本机启用所选 Whisper 模型。".into()
+                            format!("{id} 已校验并登记。当前模型保持不变，可在列表中切换。")
                         }
-                        Err(e) => e,
+                        Err(e) => {
+                            s.host.meetings.failed_install = proposal.owner.map(|peer| (peer, id));
+                            e
+                        }
                     }
                 };
                 s.refresh_voice_state();
@@ -199,7 +205,7 @@ impl Workspace {
                 format!("移除 {id} 登记？原始文件保留，不会删除本机数据。")
             } else {
                 format!(
-                    "下载并启用 {id}（{:.0} MiB）？仅联系 Hugging Face 及其文件分发服务，不发送会议内容或凭据。文件保存在本机 SpeechModels 目录。已有同名文件仅校验，不覆盖。\nSHA-256 {}",
+                    "下载并登记 {id}（{:.0} MiB）？当前模型保持不变。仅联系 Hugging Face 及其文件分发服务，不发送会议内容或凭据。文件保存在本机 SpeechModels 目录。已有同名文件仅校验，不覆盖。\nSHA-256 {}",
                     model.size as f64 / 1048576.,
                     model.digest
                 )
@@ -221,7 +227,7 @@ impl Workspace {
                             .label(if p.remove {
                                 "确认移除登记"
                             } else {
-                                "确认下载并启用"
+                                "确认下载并登记"
                             })
                             .on_click(cx.listener(move |s, _, _, cx| s.confirm_weight(token, cx))),
                     ),

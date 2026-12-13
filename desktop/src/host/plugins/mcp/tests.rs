@@ -115,8 +115,20 @@ done
             let mut tools=vec![];
             let auto=db.host_row(row).unwrap();
             assert!(mcp_tools(db,&auto,0,&mut tools).is_none());
+            let request=json!({"type":"mcp.set_selection","thread_id":"thread",
+                "config_revision":db.host_config_revision().unwrap(),
+                "expected_mcp_scope":{"mode":auto["mcp_selection_mode"],"selected":auto["active_mcp_server_ids"]},
+                "mcp_selection_mode":"manual","active_mcp_server_ids":["public"]});
+            let check=|m:&Value| profile::panel::check_selection(db,row,m);
+            assert!(check(&request).is_ok());
+            for ids in [json!(["public","public"]),json!(["private"]),json!(["net"]),json!(["missing"])] {
+                let mut bad=request.clone();
+                bad["active_mcp_server_ids"]=ids;
+                assert!(check(&bad).is_err());
+            }
             let selection=json!({"mcp_selection_mode":"manual","active_mcp_server_ids":["public","private","net"]});
             db.host_update(row,&json!({"updates":selection})).unwrap();
+            assert!(check(&request).is_err());
             let mut state=db.host_row(row).unwrap();
             assert!(mcp_tools(db,&state,0,&mut vec![Value::Null;crate::inference::MAX_TOOLS-3]).is_none());
             state["tool_whitelist"]=json!(["mcp_call_tool"]);

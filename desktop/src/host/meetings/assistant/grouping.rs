@@ -57,7 +57,7 @@ impl Grouping {
             .filter(|(p, row)| p.vector.is_some() && row["speaker"].is_null())
             .count()
     }
-    fn group(&self, lines: &mut [Value], k: usize, stop: &AtomicBool) -> Api<()> {
+    fn group(&self, lines: &mut [Value], k: usize, stop: &AtomicBool) -> Api<usize> {
         let mut indices = Vec::new();
         let mut vectors = zeroize::Zeroizing::new(Vec::new());
         for (i, (point, line)) in self.points.iter().zip(lines.iter()).enumerate() {
@@ -69,10 +69,11 @@ impl Grouping {
             }
         }
         let labels = acoustic::cluster(&mut vectors, k, stop).map_err(|_| MISSING)?;
+        let chosen = labels.iter().copied().max().ok_or(MISSING)?;
         for (index, label) in indices.into_iter().zip(labels) {
             lines[index]["speaker"] = json!(format!("发言人{label}"));
         }
-        Ok(())
+        Ok(chosen)
     }
 }
 
@@ -165,7 +166,10 @@ impl Assistant {
         {
             return Err(BAD);
         }
-        let k = m["k"].as_u64().filter(|k| (2..=6).contains(k)).ok_or(BAD)? as usize;
+        let k = m["k"]
+            .as_u64()
+            .filter(|k| matches!(*k, 0 | 2..=6))
+            .ok_or(BAD)? as usize;
         let (g, s) = p.offered().ok_or(UNAVAILABLE)?;
         if m["desktop_acoustic_token"] != g.token || m["meeting_id"] != s.id {
             return Err(STALE);
@@ -174,18 +178,18 @@ impl Assistant {
         if id == s.id || s.notes.edits.contains(id) || id.contains(char::is_control) {
             return Err(STALE);
         }
-        if g.usable(s) < k * 2 {
+        if g.usable(s) < k.max(2) * 2 {
             return Err(MISSING);
         }
         let owner = s.id.clone();
         let mut lines = s.lines().to_owned();
         let grouping = p.grouping.take().ok_or(UNAVAILABLE)?;
         self.launch_local(transcript::LANE, &owner, m, db, move |dir, stop| {
-            grouping.group(&mut lines, k, &stop)?;
+            let chosen = grouping.group(&mut lines, k, &stop)?;
             if stop.load(Ordering::Acquire) {
                 return Err("aborted");
             }
-            transcript::Edit::grouped(dir, lines, k)
+            transcript::Edit::grouped(dir, lines, chosen, k == 0)
         })
     }
 }

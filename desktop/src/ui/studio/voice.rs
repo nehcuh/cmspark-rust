@@ -27,13 +27,19 @@ impl Workspace {
         if !self.can_switch_voice() {
             return Err("请先结束语音授权和正在运行的会议操作。".into());
         }
+        let remove_selected = remove
+            && self.studio.speech_model().is_some_and(|path| {
+                catalog::id(path) == Some(id) && self.studio.voice.registered(path)
+            });
         self.studio.voice.select(
             self.local.as_ref().ok_or("请先打开本机数据目录。")?,
             id,
             remove,
         )?;
-        self.studio
-            .replace_speech_model(self.studio.voice.selected());
+        if !remove || remove_selected {
+            self.studio
+                .replace_speech_model(self.studio.voice.selected());
+        }
         self.notice = if remove {
             "已移除本机登记。原权重文件未更改。".into()
         } else {

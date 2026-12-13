@@ -12,12 +12,17 @@ impl Advice {
         self.until.remove(id);
     }
     fn update(&mut self, id: &str, now: Instant, dismiss: bool) -> Option<&'static str> {
-        self.until.retain(|_, (deadline, _)| *deadline > now);
+        // The 60 s limit governs a second proposal. A visible suggestion can
+        // still be dismissed later, regardless of activity in other threads.
+        self.until
+            .retain(|_, (deadline, silent)| *deadline > now || !*silent);
         if !dismiss {
-            if let Some((_, silent)) = self.until.get(id) {
+            if let Some((deadline, silent)) = self.until.get(id)
+                && *deadline > now
+            {
                 return Some(if *silent { "suppressed" } else { "throttled" });
             }
-            if self.until.len() >= 512 {
+            if self.until.len() >= 512 && !self.until.contains_key(id) {
                 return Some("throttled");
             }
         }
@@ -115,6 +120,36 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::{Advice, Duration, Instant, clean, json};
+    #[test]
+    fn dismissing_an_old_card_works_after_activity_elsewhere() {
+        let mut advice = Advice::default();
+        let t = Instant::now();
+        advice.update("a", t, false);
+        advice.update("b", t + Duration::from_secs(90), false);
+        assert!(advice.until.contains_key("a"));
+        advice.update("a", t + Duration::from_secs(91), true);
+        assert_eq!(
+            advice.update("a", t + Duration::from_secs(630), false),
+            Some("suppressed")
+        );
+    }
+    #[test]
+    fn at_capacity_an_existing_card_is_still_dismissible() {
+        let mut advice = Advice::default();
+        let now = Instant::now();
+        for n in 0..512 {
+            assert_eq!(advice.update(&n.to_string(), now, false), None);
+        }
+        let later = now + Duration::from_secs(61);
+        assert_eq!(advice.update("new", later, false), Some("throttled"));
+        assert!(advice.until.contains_key("0"));
+        assert_eq!(advice.update("0", later, true), None);
+        assert_eq!(advice.update("0", later, false), Some("suppressed"));
+        assert_eq!(
+            advice.update("new", later + Duration::from_secs(601), false),
+            None
+        );
+    }
     #[test]
     fn repeated_proposals_do_not_extend_a_silence_window() {
         let mut advice = Advice::default();

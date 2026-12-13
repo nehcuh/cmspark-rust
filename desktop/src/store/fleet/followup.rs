@@ -66,10 +66,22 @@ impl Review {
             .unwrap_or_default();
         let members = rows.iter().map(|r| r.row).collect::<Vec<_>>();
         if members != decision.members {
-            decision = Choice {
-                members,
-                ..Default::default()
-            };
+            // Removing an existing member must not opt the user back in.
+            // A new worker, however, is a different review.
+            if decision.mode == "stop" && members.iter().all(|id| decision.members.contains(id)) {
+                decision.members = members;
+                decision
+                    .selected
+                    .retain(|line| rows.iter().any(|r| r.line == *line));
+                decision
+                    .seen
+                    .retain(|line| rows.iter().any(|r| r.line == *line));
+            } else {
+                decision = Choice {
+                    members,
+                    ..Default::default()
+                };
+            }
         }
         Ok(Self {
             owner,
@@ -251,6 +263,32 @@ mod tests {
         db.delta(first.request.ticket, "草稿 password=confidential");
         db.finish(first.request.ticket, Ok(())).unwrap();
         (parent, first, second)
+    }
+    #[test]
+    fn releasing_an_interrupted_worker_preserves_the_stopped_report() {
+        let mut db = Store::memory();
+        let (owner, _, b) = start(&mut db);
+        let offer = view(&db);
+        let partial = choose(&db, "summarize", offer["offer_id"].as_str().unwrap()).unwrap();
+        choose(&db, "stop", partial["control_id"].as_str().unwrap()).unwrap();
+        let row = db.host_id(&b.id, false).unwrap();
+        db.stop_thread(row).unwrap();
+        db.release_worker(owner, &b.id).unwrap();
+        let stopped = view(&db);
+        assert_eq!(stopped["phase"], "stopped");
+        assert_eq!(stopped["receipts"], partial["receipts"]);
+        assert_eq!(stopped["receipts"].as_array().unwrap().len(), 1);
+    }
+    #[test]
+    fn stopping_survives_release_of_a_completed_worker() {
+        let mut db = Store::memory();
+        let (owner, a, _) = start(&mut db);
+        let offer = view(&db);
+        let waiting = choose(&db, "wait", offer["offer_id"].as_str().unwrap()).unwrap();
+        choose(&db, "stop", waiting["control_id"].as_str().unwrap()).unwrap();
+        db.worker_report(owner, &a.id, 0, 200).unwrap();
+        db.release_worker(owner, &a.id).unwrap();
+        assert_eq!(view(&db)["phase"], "stopped");
     }
     #[test]
     fn partial_summary_needs_new_consent_for_late_work_and_never_marks_reports_collected() {

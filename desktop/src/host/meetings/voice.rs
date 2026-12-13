@@ -2,6 +2,7 @@
 //! connection. File paths, disk layout and microphone identities stay local.
 use super::*;
 mod dictation;
+pub(super) mod prewarm;
 use crate::transcription::catalog;
 pub(super) use dictation::{Dictation, Sample};
 
@@ -36,7 +37,17 @@ impl Workspace {
             result["models"][id] = json!({"status":"absent"});
         }
         self.studio.voice.prefs().status(&mut result);
-        result["desktopVoice"] = json!({"active":active,
+        result["lastDownloadError"] = Value::Null;
+        if let Some((owner, id)) = self.host.meetings.failed_install
+            && owner == peer
+        {
+            result["lastDownloadError"] = json!(format!(
+                "{id} 未安装。请在桌面会议页核对原因和可用空间后重试。"
+            ));
+            result["lastDownloadModelId"] = json!(id);
+        }
+        let (preload, hits) = self.warm_state(peer);
+        result["desktopVoice"] = json!({"active":active,"preload":preload,"preloadHits":hits,
             "registered":self.studio.voice.entries().collect::<Vec<_>>(),
             "dictation":false,"refine":false});
         if let Some(p) = self
@@ -111,8 +122,19 @@ impl Workspace {
                 let Some(db) = self.local.as_ref() else {
                     return error("本机资料库不可用");
                 };
+                if m["modelPrewarm"] == true
+                    && (m["user_gesture"] != true
+                        || self.studio.voice.active().is_none()
+                        || m["expected_active"] != json!(self.studio.voice.active())
+                        || self.studio.voice.selected().as_ref() != self.studio.speech_model())
+                {
+                    return error("请先在桌面登记并启用本机权重，再确认预载。");
+                }
                 match self.studio.voice.save_prefs(db, m) {
-                    Ok(()) => self.voice_state(peer),
+                    Ok(()) => {
+                        self.poll_prewarm();
+                        self.voice_state(peer)
+                    }
                     Err(e) => error(&e),
                 }
             }

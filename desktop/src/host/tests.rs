@@ -215,8 +215,12 @@ fn paired_workspace(cx: &mut TestAppContext) {
                 let name = &line["docs-pick-".len()..];
                 assert!(matches!(
                     name,
-                    "source" | "target" | "thread" | "source/note.md" | "vault"
-                    | ".cmspark-agent/packs/installed/user-review"
+                    "source"
+                        | "target"
+                        | "thread"
+                        | "source/note.md"
+                        | "vault"
+                        | ".cmspark-agent/packs/installed/user-review"
                 ));
                 let path = fixture.join(name);
                 let pending = cx.did_prompt_for_paths();
@@ -229,8 +233,43 @@ fn paired_workspace(cx: &mut TestAppContext) {
                 }
                 publish(json!({"action":line,"pending":pending,"path":path}));
             }
+            Ok(line) if matches!(line.as_str(), "mcp-fixture-yes" | "mcp-fixture-no") => {
+                use gpui_kit::test::TestWindowExt;
+                let clicked = cx
+                    .update_window(win, |_, w, cx| {
+                        let ready = app.update(cx, |s, cx| {
+                            let Some((_, summary, ready, run)) = s.plugin_review() else {
+                                return false;
+                            };
+                            assert!(
+                                !run && summary.starts_with("新增 MCP  fixture-demo ")
+                                    && summary.contains("https://fixture.invalid/mcp")
+                            );
+                            w.activate_window();
+                            s.page(Page::Resources, w, cx);
+                            s.studio.tools.show = true;
+                            ready
+                        });
+                        if ready {
+                            w.render_frame(cx);
+                            w.click(
+                                if line == "mcp-fixture-yes" {
+                                    "plugin-approve"
+                                } else {
+                                    "plugin-reject"
+                                },
+                                cx,
+                            );
+                        }
+                        ready
+                    })
+                    .unwrap();
+                publish(json!({"action":line,"clicked":clicked}));
+            }
             Ok(line) if line == "pack-confirm-remove" => {
-                let pending = cx.pending_prompt().is_some_and(|(_, detail)| detail.contains("移除本机副本") && detail.contains("user-review"));
+                let pending = cx.pending_prompt().is_some_and(|(_, detail)| {
+                    detail.contains("移除本机副本") && detail.contains("user-review")
+                });
                 if pending {
                     cx.simulate_prompt_answer("卸载副本");
                 }
@@ -372,6 +411,17 @@ fn paired_workspace(cx: &mut TestAppContext) {
                             }
                             "enable-vars" => s.toggle_variable_edits(),
                             "toggle" => s.toggle_host_tools(),
+                            "loopback-certificate" => {
+                                // One synthetic keypair for the isolated HTTPS fixture.
+                                // Only the test driver reads this child's private pipe.
+                                let pair = rcgen::generate_simple_self_signed(vec![
+                                    "127.0.0.1".to_owned(),
+                                    "localhost".to_owned(),
+                                ])
+                                .unwrap();
+                                status["cert"] = json!(pair.cert.der().as_ref());
+                                status["pkcs8"] = json!(pair.signing_key.serialize_der());
+                            }
                             "toggle-digests" => s.enable_local_digests(),
                             "choose-overlay" => {
                                 let thread = s.host.overlay.as_ref().unwrap().1.clone();
@@ -479,6 +529,12 @@ fn paired_workspace(cx: &mut TestAppContext) {
                             "approve-wave" => s.approve_meeting_wave(cx),
                             "approve-vision" => s.approve_meeting_vision(cx),
                             "revoke-assistant" => s.revoke_meeting_assistant(cx),
+                            "open-todos" => {
+                                s.host.request_view(super::handoff::Destination::Capture)
+                            }
+                            "open-confirm" => {
+                                s.host.request_view(super::handoff::Destination::Confirm)
+                            }
                             "status" => {}
                             "stop" => s.stop_selected(cx),
                             _ => panic!("unexpected test command"),
@@ -489,6 +545,8 @@ fn paired_workspace(cx: &mut TestAppContext) {
                         status["digests"] = json!(s.host.digests.enabled());
                         status["model"] = json!(s.chosen);
                         status["overlay"] = json!(s.host.overlay.is_some());
+                        status["opening_view"] = json!(s.host.opening_view());
+                        status["handoff"] = json!(s.host.handoff_status);
                         status["peers"] = json!(s.host.peers.len());
                         status["threads"] = json!(db.list("", false).unwrap().len());
                         status["cache_known"] = json!(s.cache.known);

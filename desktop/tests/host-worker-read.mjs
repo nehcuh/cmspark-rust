@@ -43,6 +43,8 @@ export async function testWorkerRead({a,b,parent,calls,delegation,status,run}){
     assert.equal(parentBoard.release_key,null)
     const blocked=await a.rpc("board.stop",{thread_id,user_gesture:true,expected_revision:parentBoard.stop_revision || "stale"},"error")
     assert.equal(blocked.error,"BOARD_PENDING")
+    const unrelated = await a.rpc("board.get",{thread_id:"personal-board"},"board.get")
+    assert.equal(unrelated.writable,true)
     assert.equal((await b.rpc("chat.abort",{thread_id:child},"chat.error")).error,"WORKER_NOT_OWNED")
     const confirm={type:"security.confirmation.response",confirmation_id:prompt.confirmation_id,
       nonce_response:prompt.nonce_challenge,approved:decision!=="deny"&&decision!=="revoked-denial"}

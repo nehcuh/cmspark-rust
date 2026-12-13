@@ -30,13 +30,15 @@ pub enum Command {
     Settings,
     StopRecording,
     Quit,
+    CaptureTodo,
 }
 
-const COMMANDS: [Command; 9] = [
+const COMMANDS: [Command; 10] = [
     Command::Chat,
     Command::Meetings,
     Command::StopRecording,
     Command::Web,
+    Command::CaptureTodo,
     Command::Tasks,
     Command::Files,
     Command::ToggleMini,
@@ -50,6 +52,7 @@ impl Command {
             Self::Chat => ("快速对话", "bubble.left.and.bubble.right"),
             Self::Meetings => ("会议记录", "waveform"),
             Self::StopRecording => ("停止录制", "stop.circle"),
+            Self::CaptureTodo => ("截图待办…", "rectangle.dashed"),
             Self::Web => ("浏览器", "globe"),
             Self::ToggleMini => ("显示 Mini 小猫", "pawprint"),
             Self::Files => ("工作资源", "folder"),

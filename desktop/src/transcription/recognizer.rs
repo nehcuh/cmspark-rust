@@ -10,7 +10,6 @@ use std::{
 
 use ring::digest::{Context, SHA256};
 use serde_json::Value;
-#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperState};
 
@@ -152,16 +151,44 @@ pub(super) fn checked_model(path: &Path, stop: &AtomicBool) -> Result<(File, usi
     Ok((file, meta.len() as usize, hash.to_owned()))
 }
 fn load_model(path: &Path, stop: &AtomicBool) -> Result<WhisperState> {
-    let (file, size, hash) = checked_model(path, stop)?;
-    let verified = verified_bytes(file, size, &hash, stop)?;
-    whisper_rs::install_logging_hooks();
-    let model = WhisperContext::new_from_buffer_with_params(&verified, Default::default())
-        .map_err(|_| "无法加载本机 Whisper 模型，请检查可用内存")?;
-    drop(verified);
-    check(stop)?;
-    model
-        .create_state()
-        .map_err(|_| "无法启动本机 Whisper 转写".into())
+    Prepared::load(path, stop)?.state()
+}
+
+/// Only the authenticated immutable model can be retained. Audio,
+/// decoder state, tokens and user-specific prompts never enter this type.
+pub(crate) struct Prepared {
+    path: PathBuf,
+    model: WhisperContext,
+}
+impl Prepared {
+    pub(crate) fn load(path: &Path, stop: &AtomicBool) -> Result<Self> {
+        let (file, size, hash) = checked_model(path, stop)?;
+        let verified = verified_bytes(file, size, &hash, stop)?;
+        whisper_rs::install_logging_hooks();
+        let model = WhisperContext::new_from_buffer_with_params(&verified, Default::default())
+            .map_err(|_| "无法加载本机 Whisper 模型，请检查可用内存")?;
+        drop(verified);
+        check(stop)?;
+        Ok(Self {
+            path: path.to_owned(),
+            model,
+        })
+    }
+    fn state(&self) -> Result<WhisperState> {
+        self.model
+            .create_state()
+            .map_err(|_| "无法启动本机 Whisper 转写".into())
+    }
+    pub(crate) fn fresh(&self, path: &Path, stop: &AtomicBool) -> Result<Captioner> {
+        if self.path != path {
+            return Err(BAD_MODEL.into());
+        }
+        // A warm hit never bypasses the full digest, ownership, link and
+        // replacement checks, even on filesystems with coarse timestamps.
+        super::catalog::verify(path, stop)?;
+        check(stop)?;
+        self.state().map(Captioner)
+    }
 }
 
 pub(crate) fn timestamp(ms: usize) -> String {

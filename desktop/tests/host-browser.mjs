@@ -16,6 +16,7 @@ const url = "ws://127.0.0.1:" + port
 const tab = { id: 4, url: "https://ex.test/doc?private=yes", title: "合成测试文档", active: true, status: "complete" }
 let opened, edited = false, large = false
 const keyEvents = []
+const activationListeners = new Set()
 const sockets = []
 globalThis.WebSocket = class extends WebSocket {
   constructor(addr) {
@@ -37,6 +38,10 @@ globalThis.chrome = {
   } },
   tabs: {
     onUpdated: { addListener() {}, removeListener() {} },
+    onActivated: {
+      addListener(fn) { activationListeners.add(fn) },
+      removeListener(fn) { activationListeners.delete(fn) },
+    },
     async get(n) { if (n === tab.id) return tab; assert.equal(n, opened?.id); return opened },
     async query() { return [tab] },
     async create(options) {
@@ -168,7 +173,13 @@ try {
     const call = await authorize(await begin(name))
     assert.equal(call.task_context.thread_id, "a")
     const result = await receipt(call)
-    if (name === "create") a.send({ type: "tab.navigated", tabId: opened.id, url: opened.url })
+    if (name === "create") {
+      assert.equal(call.navigation_key, listed.result.data[0].navigation_key)
+      assert.equal(result.result.success, true)
+      assert.equal(activationListeners.size, 1)
+      assert(!JSON.stringify(result).includes(opened.title))
+      a.send({ type: "tab.navigated", tabId: opened.id, url: opened.url })
+    }
     a.send(result)
     return (await a.next("fixture.answer")).value
   }

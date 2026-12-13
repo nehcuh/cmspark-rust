@@ -321,6 +321,10 @@ impl Permit {
 
 #[derive(Default)]
 pub(crate) struct Meetings {
+    /// Connection-scoped, bounded marker. Never send paths or URLs.
+    pub(crate) failed_install: Option<(u64, &'static str)>,
+    warm: Option<voice::prewarm::Prewarm>,
+    retiring_warm: Option<JoinHandle<()>>,
     probe: Option<translation_models::Probe>,
     external: external::External,
     sharing: share::Sharing,
@@ -425,7 +429,8 @@ impl Meetings {
         } else {
             return Err("请选择受支持的本机 Whisper 模型。".into());
         };
-        let worker = Worker::start(path.map(Path::to_owned), db.meeting_dir()?)
+        let warm = path.and_then(|p| self.warm.as_ref()?.ticket(peer, p));
+        let worker = Worker::start(path.map(Path::to_owned), db.meeting_dir()?, warm)
             .map_err(|_| "无法启动转写线程。")?;
         self.grant = Some(Permit {
             peer,
@@ -455,6 +460,12 @@ impl Meetings {
         }
     }
     pub(super) fn disconnect(&mut self, peer: u64) {
+        if self.failed_install.is_some_and(|(owner, _)| owner == peer) {
+            self.failed_install = None;
+        }
+        if self.warm.as_ref().is_some_and(|w| w.peer == peer) {
+            self.release_warm();
+        }
         if let Some(probe) = &self.probe {
             probe.disconnect(peer);
         }
@@ -764,6 +775,7 @@ impl Workspace {
     pub(super) fn poll_meetings(&mut self, cx: &mut Context<Self>) {
         self.poll_translation_models();
         self.poll_weight(cx);
+        self.poll_prewarm();
         self.poll_share(cx);
         // Revoke before polling staged edits or media. Late workers cannot
         // publish or send data on an expired or replaced connection.

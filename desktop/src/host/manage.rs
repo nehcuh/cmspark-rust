@@ -8,11 +8,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 impl Host {
+    fn browser_busy_for(&self, id: &str) -> bool {
+        self.browser.busy_for(id)
+            || self.live.values().any(|run| {
+                run.worker.as_ref().is_some_and(|owner| owner.parent == id)
+                    && self.browser.busy_for(&run.turn.thread)
+            })
+    }
     pub(crate) fn template_idle(&self, id: &str) -> bool {
         self.ensure_removable(id).is_ok()
             && !self.loops.contains_key(id)
             && !self.queued.contains_key(id)
-            && !self.browser.busy()
+            && !self.browser_busy_for(id)
             && !self.digests.busy_for(id)
     }
     fn manageable(&self, peer: u64, id: &str) -> bool {
@@ -21,7 +28,7 @@ impl Host {
         }
         !self.loops.contains_key(id)
             && !self.queued.contains_key(id)
-            && !self.browser.busy()
+            && !self.browser_busy_for(id)
             && self.browser.gate(peer, id).is_ok()
     }
 }
@@ -143,6 +150,7 @@ impl Workspace {
 }
 
 struct Batch {
+    draft_id: Option<String>,
     peer: u64,
     ids: Vec<String>,
     stop: Arc<AtomicBool>,
@@ -158,7 +166,7 @@ pub(crate) struct Digests {
     permit: Option<(inference::Endpoint, String)>,
     peers: HashSet<u64>,
     running: Option<Batch>,
-    draft_counts: HashMap<u64, String>,
+    draft_counts: HashMap<u64, drafts::Review>,
 }
 impl Digests {
     fn busy_for(&self, id: &str) -> bool {
@@ -421,6 +429,7 @@ impl Workspace {
             return Ok(Some(result.response(m)));
         }
         self.host.digests.running = Some(Batch {
+            draft_id: None,
             peer,
             ids: jobs.iter().map(|j| j.source.public.clone()).collect(),
             stop: approval.stop.clone(),

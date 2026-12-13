@@ -14,6 +14,7 @@ mod browser;
 pub(crate) mod control;
 pub(crate) mod env;
 mod fleet;
+pub(crate) mod handoff;
 mod history;
 #[cfg(windows)]
 #[path = "host/apps/windows/mod.rs"]
@@ -23,6 +24,7 @@ mod import;
 pub(crate) mod listener;
 mod manage;
 mod meetings;
+mod mini;
 mod overlay;
 mod plugins;
 mod probe;
@@ -47,6 +49,7 @@ struct Live {
     peer: Option<u64>,
     mcp: Option<plugins::McpGrant>,
     fleet_revision: Option<u64>,
+    board_closed: bool,
     worker: Option<fleet::Owner>,
     overlay: bool,
     #[cfg(target_os = "macos")]
@@ -73,6 +76,8 @@ pub struct Host {
     remote: Option<(inference::Endpoint, String)>,
     remote_epoch: u64,
     pub peers: HashSet<u64>,
+    handoff: Option<handoff::Pending>,
+    pub(crate) handoff_status: String,
     board_editors: HashMap<String, (u64, u64, uuid::Uuid)>,
     followup_key: ring::hmac::Key,
     advice: fleet::Advice,
@@ -82,6 +87,7 @@ pub struct Host {
     browser: browser::Browser,
     history: history::Exports,
     activity: activity::State,
+    mini: mini::State,
     pub(crate) env: env::Queue,
     pub(crate) book: book::Book,
     #[cfg(target_os = "macos")]
@@ -121,6 +127,8 @@ impl Host {
             remote: None,
             remote_epoch: 0,
             peers: HashSet::new(),
+            handoff: None,
+            handoff_status: String::new(),
             board_editors: Default::default(),
             advice: Default::default(),
             followup_key: ring::hmac::Key::new(
@@ -133,6 +141,7 @@ impl Host {
             browser: browser::Browser::new(),
             history: Default::default(),
             activity: Default::default(),
+            mini: Default::default(),
             env: Default::default(),
             book: Default::default(),
             #[cfg(target_os = "macos")]
@@ -242,7 +251,12 @@ impl Host {
         }
     }
     fn release_editor(&mut self, id: &str) {
-        self.board_editors.remove(id);
+        if let Some((peer, _, _)) = self.board_editors.remove(id) {
+            self.send(
+                peer,
+                json!({"type":"fleet.followup.invalidated","thread_id":id}),
+            );
+        }
         self.browser.forget_parent_grants(id);
         if self
             .browser
@@ -251,6 +265,17 @@ impl Host {
             .is_some_and(|r| r.parent == id)
         {
             self.cancel_reconnect();
+        }
+    }
+    fn expire_editors(&mut self) {
+        let stale: Vec<_> = self
+            .board_editors
+            .iter()
+            .filter(|(id, (_, rev, _))| self.browser.revision(id) != Some(*rev))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale {
+            self.release_editor(&id);
         }
     }
     pub(crate) fn forget_thread(&mut self, id: &str) {
@@ -323,6 +348,7 @@ impl Host {
                     peer,
                     mcp: None,
                     fleet_revision: None,
+                    board_closed: false,
                     worker: None,
                     overlay: false,
                     #[cfg(target_os = "macos")]
@@ -455,6 +481,9 @@ impl Host {
         self.cancel_upload();
 
         self.activity.stop();
+        self.mini = Default::default();
+        self.handoff = None;
+        self.handoff_status.clear();
         #[cfg(target_os = "macos")]
         {
             self.apps = Default::default();
@@ -491,6 +520,9 @@ impl Host {
     fn dispatch(&mut self, db: &Store, mut call: ToolRequest) {
         let answer = (|| {
             let run = self.live.get(&call.ticket).ok_or("任务已结束")?;
+            if run.board_closed {
+                return Err("任务板已结项，本轮不再执行工具。".into());
+            }
             let peer = run
                 .peer
                 .filter(|p| self.active(*p) && self.tools)
@@ -605,6 +637,9 @@ impl Workspace {
                         #[cfg(windows)]
                         s.host.expire_identity();
                         s.plugin_tick(cx);
+                        if s.host.expire_handoff() {
+                            cx.notify();
+                        }
                         s.host.expire_upload();
                         s.host.expire_history();
                         s.host.suggestions.retain(|_, proposal| proposal.active());
@@ -641,7 +676,9 @@ impl Workspace {
             .board_editors
             .retain(|_, (owner, _, _)| *owner != peer);
         self.host.probes.remove(&peer);
-        self.host.activity.approval_nonce.remove(&peer);
+        self.host.expire_handoff();
+        self.host.activity.disconnect(peer);
+        self.host.mini.disconnect(peer);
         self.host.suggestions.remove(&peer);
         self.host.history.disconnect(peer);
         self.host.meetings.disconnect(peer);
@@ -795,6 +832,7 @@ impl Workspace {
         }
     }
     fn stop_extension_turns(&mut self) {
+        self.host.mini.cancel();
         #[cfg(target_os = "macos")]
         self.revoke_launch_grant();
         self.host.probes.values().for_each(|p| p.cancel());

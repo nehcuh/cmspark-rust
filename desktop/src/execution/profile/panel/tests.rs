@@ -235,3 +235,26 @@ fn workspace_module_profile_receipt_never_creates_grants_or_accepts_legacy_polic
     assert_eq!(reply["config_revision"], before["config_revision"]);
     assert_eq!(reply["capability_profile"], "community");
 }
+
+#[test]
+fn mcp_global_revision_and_conflicts_preserve_the_actual_config_and_reject_aba() {
+    let db = Store::memory();
+    review(&db, add()).approve(&db).unwrap();
+    let before = db.host_config_revision().unwrap();
+    let request = json!({"type":"mcp.delete","name":"schedule","config_revision":before});
+    let pending = review(&db, request.clone());
+    for enabled in [false, true] {
+        let change = review(&db, json!({"type":"mcp.toggle_enabled","enabled":enabled}));
+        change.approve(&db).unwrap();
+        assert_ne!(db.host_config_revision().unwrap(), before);
+        let conflict = db
+            .host_config(&json!({"type":"config.set","config_revision":before,"config":{}}))
+            .response;
+        assert_eq!(conflict["type"], "config.conflict");
+        assert_eq!(conflict["config"]["mcp"]["enabled"], enabled);
+        assert_eq!(conflict["config"]["mcp"], json!({"enabled":enabled}));
+        assert!(prepare(&db, &request).is_err());
+    }
+    assert!(pending.approve(&db).is_err());
+    assert_eq!(list(&db).unwrap().len(), 1);
+}

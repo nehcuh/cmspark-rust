@@ -1,5 +1,7 @@
 use super::*;
-use std::{f32::consts::TAU, os::unix::fs::symlink};
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::{f32::consts::TAU, fs};
 
 fn waveform(freqs: &[f32]) -> Vec<u8> {
     let size = (freqs.len() * 16_000 * 2) as u32;
@@ -30,12 +32,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::store::private_test_dir();
         let db = Store::open(temp.path()).unwrap();
         let directory = db.meeting_dir().unwrap();
         let add = |kind, parent, ext, bytes: &[u8]| {
             let job = db.start_job(kind, parent, ext).unwrap();
-            fs::write(job.path(&directory).unwrap(), bytes).unwrap();
+            synthetic_file(job.path(&directory).unwrap(), bytes);
             assert!(db.finish_job(job.id, "done", "文件已保存").unwrap());
             db.job(job.id).unwrap()
         };
@@ -132,7 +134,7 @@ fn replay_refuses_an_unlinked_range_new_revision_partial_file_or_stop() {
         .unwrap();
     let path = f.path(&f.media);
     fs::rename(&path, path.with_extension("original")).unwrap();
-    fs::write(path, waveform(&[145., 265., 145., 265.])).unwrap();
+    synthetic_file(path, waveform(&[145., 265., 145., 265.]));
     assert!(f.worker.replay(&doc, 1, &f.stop).is_err());
     assert!(f.worker.replay(&media, 0, &f.stop).is_err());
 }
@@ -192,7 +194,15 @@ fn reviewed_transcript_is_a_new_version_and_old_notes_keep_their_source() {
 fn local_grouping_measures_timed_pcm_instead_of_guessing_from_lines() {
     let f = Fixture::new();
     let mut doc = f.open();
+    let mut automatic = f.open();
+    assert_eq!(f.worker.group(&mut automatic, 0, &f.stop).unwrap(), 4);
     assert_eq!(f.worker.group(&mut doc, 2, &f.stop).unwrap(), 4);
+    assert!(
+        doc.rows
+            .iter()
+            .zip(&automatic.rows)
+            .all(|(a, b)| a.speaker == b.speaker)
+    );
     assert_eq!(doc.rows[0].speaker, doc.rows[2].speaker);
     assert_ne!(doc.rows[0].speaker, doc.rows[1].speaker);
     assert!(doc.rows.iter().all(|r| !r.verified));
@@ -259,9 +269,12 @@ fn replacing_a_version_invalidates_labels_and_linked_files_are_rejected() {
     fs::write(&path, f.original.as_bytes()).unwrap();
     assert!(f.worker.load(reviewed, &f.stop).is_err());
     fs::remove_file(&path).unwrap();
-    symlink(f.path(&f.transcript), &path).unwrap();
-    assert!(f.worker.load(reviewed, &f.stop).is_err());
-    fs::remove_file(&path).unwrap();
+    #[cfg(unix)]
+    {
+        symlink(f.path(&f.transcript), &path).unwrap();
+        assert!(f.worker.load(reviewed, &f.stop).is_err());
+        fs::remove_file(&path).unwrap();
+    }
     fs::hard_link(f.path(&f.transcript), &path).unwrap();
     assert!(f.worker.load(reviewed, &f.stop).is_err());
 }
@@ -322,7 +335,7 @@ fn media_substituted_after_open_cannot_be_exported_or_used_for_speaker_grouping(
     let recording = f.worker.load(f.media.id, &f.stop).unwrap();
     let original = f.path(&f.media);
     fs::rename(&original, original.with_extension("old")).unwrap();
-    fs::write(&original, waveform(&[125., 285., 125., 285.])).unwrap();
+    synthetic_file(&original, waveform(&[125., 285., 125., 285.]));
     let out = f.temp.path().join("export.wav");
     assert_eq!(
         f.worker.export(&recording, &out, &f.stop).err().as_deref(),
@@ -336,6 +349,7 @@ fn media_substituted_after_open_cannot_be_exported_or_used_for_speaker_grouping(
     assert!(transcript.rows.iter().all(|row| row.speaker.is_empty()));
 }
 
+#[cfg(unix)]
 #[test]
 fn export_refuses_a_redirected_ancestor_and_never_creates_a_file_there() {
     let f = Fixture::new();
@@ -373,11 +387,10 @@ fn earlier_review_schema_preserves_existing_edits_during_foreign_key_upgrade() {
     let previous =
         f.db.start_job(Kind::Transcribe, Some(f.media.id), "txt")
             .unwrap();
-    fs::write(
+    synthetic_file(
         previous.path(&f.db.meeting_dir().unwrap()).unwrap(),
         &f.original,
-    )
-    .unwrap();
+    );
     f.db.finish_job(previous.id, "done", "旧版复核稿").unwrap();
     f.db.db
         .execute_batch(
@@ -409,6 +422,7 @@ fn earlier_review_schema_preserves_existing_edits_during_foreign_key_upgrade() {
     assert!(updated.rows[0].verified);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "CMSPARK_SYNTHETIC_48K_AAC is a four-second synthetic AAC at 48 kHz, alternating 145/265 Hz every second"]
 fn resampled_aac_reaches_the_acoustic_analyzer_in_contiguous_windows() {

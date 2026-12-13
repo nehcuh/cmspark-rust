@@ -330,6 +330,46 @@ fn cancelling_a_waiting_minutes_worker_disconnects_without_partial_output() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn incomplete_or_disguised_mp3_is_never_published() {
+    let mut f = Fixture::new();
+    let source = f._root.path().join("speech.MP3");
+    let mut frame = vec![0u8; 417];
+    frame[..4].copy_from_slice(&[0xff, 0xfb, 0x90, 0]);
+    let mut truncated = frame.repeat(4);
+    truncated.pop();
+    let mut mismatch = frame.repeat(4);
+    mismatch[36..40].copy_from_slice(b"Xing");
+    mismatch[43] = 1;
+    mismatch[47] = 9;
+    for bytes in [
+        fs::read(f.wav()).unwrap(),
+        b"ID3\x04\0\0\x7f\x7f\x7f\x7f\0\0".to_vec(),
+        b"ID3\x04\0\0\0\0\0\0https://localhost/".to_vec(),
+        truncated,
+        mismatch,
+    ] {
+        fs::write(&source, &bytes).unwrap();
+        f.start(Request::Import(source.clone()));
+        let job = f.finish();
+        assert_eq!(job.state, "error");
+        assert!(!f.path(&job).exists());
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+    }
+    assert_eq!(
+        fs::read_dir(f.db.meeting_dir().unwrap()).unwrap().count(),
+        0
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "Requires explicitly supplied synthetic MP3 speech and a catalogued local GGML weight"]
+fn synthetic_mp3_import_to_whisper_replay_cache_and_cited_minutes() {
+    speech_pipeline("CMSPARK_SYNTHETIC_MP3", "mp3");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 #[ignore = "Requires an explicit synthetic speech WAV and a catalogued local GGML weight"]
 fn synthetic_speech_import_to_whisper_and_cited_minutes() {
     speech_pipeline("CMSPARK_SYNTHETIC_WAV", "wav");
@@ -370,6 +410,16 @@ fn speech_pipeline(key: &str, ext: &str) {
     f.start(Request::Import(speech));
     let media = f.finish();
     assert!(media.saved(), "{}", f.runtime.media_status);
+    #[cfg(target_os = "macos")]
+    if ext == "mp3" {
+        let track = crate::transcription::track::Track::prepare(
+            &f.path(&media),
+            None,
+            &AtomicBool::default(),
+        )
+        .unwrap();
+        assert!(track.frames > 16000 && track.peaks.iter().any(|&p| p > 100));
+    }
     f.start(Request::Transcribe(media.id, model));
     let transcript = f.finish();
     assert!(transcript.saved(), "{}", f.runtime.media_status);

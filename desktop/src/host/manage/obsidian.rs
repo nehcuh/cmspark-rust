@@ -285,6 +285,7 @@ impl Workspace {
             && d.model.is_some()
         {
             self.host.digests.running = Some(Batch {
+                draft_id: None,
                 peer,
                 ids: vec![d.doc.thread.clone()],
                 stop: stop.clone(),

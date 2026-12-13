@@ -10,7 +10,7 @@ enum Action {
 
 impl Workspace {
     fn notes_action(&mut self, doc: &Arc<Document>, action: Action, cx: &mut Context<Self>) {
-        let Some(r) = self.studio.mac.review.as_mut() else {
+        let Some(r) = self.studio.review.as_mut() else {
             return;
         };
         if self.page != Page::Meetings
@@ -116,7 +116,7 @@ mod tests {
             "乙".repeat(1800)
         );
         let path = job.path(&db.meeting_dir().unwrap()).unwrap();
-        std::fs::write(path, &text).unwrap();
+        crate::store::speakers::synthetic_file(path, &text);
         db.finish_job(job.id, "done", "已保存").unwrap();
         let doc = Arc::new(
             db.archive_handle()
@@ -140,15 +140,12 @@ mod tests {
                 s.page(Page::Meetings, w, cx);
                 let mut review = Review::new(w, cx);
                 review.doc = Some(doc);
-                s.studio.mac.review = Some(review);
+                s.studio.review = Some(review);
                 s.notes_action(&stale, Action::Copy, cx);
             });
             w.render_frame(cx);
             w.click("notes-next", cx);
-            assert_eq!(
-                app.read(cx).studio.mac.review.as_ref().unwrap().note_page,
-                1
-            );
+            assert_eq!(app.read(cx).studio.review.as_ref().unwrap().note_page, 1);
             assert_eq!(
                 cx.read_from_clipboard().unwrap().text().unwrap(),
                 "unchanged"

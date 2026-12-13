@@ -1030,6 +1030,107 @@ fn corrupt_and_foreign_visual_evidence_stays_in_place_and_cannot_be_swapped_afte
 }
 
 #[test]
+fn truncated_visuals_are_opt_in_and_cannot_block_a_later_complete_import() {
+    let f = Fixture::new();
+    let source = f.source.join(MEETING).join("visual-evidence.json");
+    let partial = format!("[{}, {{\"frameId\":\"incomplete", visual_row());
+    fs::write(&source, &partial).unwrap();
+    let preview = f.plan().unwrap();
+    assert_eq!(preview.counts.recoverable_frames, 1);
+    assert!(!preview.include_recovered);
+    f.confirm(preview, false).unwrap();
+    assert_eq!(f.db.jobs(true, 20).unwrap().len(), 3);
+    let mut preview = f.plan().unwrap();
+    assert_eq!(preview.counts.meetings, 0);
+    assert_eq!(preview.counts.recoverable_meetings, 1);
+    preview.include_recovered = true;
+    fs::write(&source, format!("{partial}X")).unwrap();
+    assert!(f.confirm(preview, false).is_err());
+    fs::write(&source, &partial).unwrap();
+    let mut preview = f.plan().unwrap();
+    preview.include_recovered = true;
+    f.confirm(preview, false).unwrap();
+    assert_eq!(fs::read_to_string(&source).unwrap(), partial);
+    let restored = f.db.jobs(true, 20).unwrap()[0].clone();
+    let text = f.db.visual_text(restored.id, &f.stop).unwrap();
+    assert!(restored.detail.contains("部分恢复"));
+    assert!(text.contains("发布排期") && text.contains(&hash(partial.as_bytes())));
+    assert!(!text.contains("incomplete") && !text.contains("private-value"));
+    assert_eq!(f.plan().unwrap().counts.recoverable_frames, 0);
+    let mut second = visual_row();
+    second["frameId"] = json!("repaired");
+    write(&source, json!([visual_row(), second]));
+    let complete = f.plan().unwrap();
+    assert_eq!(complete.counts.visual_frames, 2);
+    f.confirm(complete, false).unwrap();
+    let jobs = f.db.jobs(true, 20).unwrap();
+    assert_eq!(jobs.len(), 5);
+    assert_eq!(f.db.plan_archive(restored.id, false).unwrap().len(), 5);
+    assert_eq!(f.db.visual_text(restored.id, &f.stop).unwrap(), text);
+    assert!(
+        !f.db
+            .visual_text(jobs[0].id, &f.stop)
+            .unwrap()
+            .contains("部分恢复")
+    );
+}
+
+#[test]
+fn malformed_or_foreign_rows_never_become_recovery_candidates() {
+    let f = Fixture::new();
+    let file = f.source.join(MEETING).join("visual-evidence.json");
+    let mut foreign = visual_row();
+    foreign["meetingId"] = json!("foreign1");
+    for tail in [
+        format!(",{foreign}"),
+        format!(",{}", visual_row()),
+        String::from(",]"),
+        String::from("]garbage"),
+        String::from(", ["),
+        String::from(", {\"frameId\":false}"),
+    ] {
+        fs::write(&file, format!("[{}{tail}", visual_row())).unwrap();
+        let counts = f.plan().unwrap().counts;
+        assert_eq!(counts.damaged_visuals, 1);
+        assert_eq!((counts.visual_frames, counts.recoverable_frames), (0, 0));
+    }
+}
+
+#[test]
+fn purge_of_archived_copies_removes_only_their_receipts_and_allows_explicit_reimport() {
+    let f = Fixture::new();
+    let source = f.source.join(MEETING);
+    let recording = fs::read(source.join(RECORDING)).unwrap();
+    f.confirm(f.plan().unwrap(), false).unwrap();
+    write(source.join("visual-evidence.json"), json!([visual_row()]));
+    f.confirm(f.plan().unwrap(), false).unwrap();
+    let db = f.db.meeting_worker().unwrap();
+    let id = db.jobs(true, 1).unwrap()[0].id;
+    let dir = db.meeting_dir().unwrap();
+    let unrelated = dir.join(format!("{}.txt", uuid::Uuid::new_v4()));
+    fs::write(&unrelated, "unrelated").unwrap();
+    assert!(db.plan_purge(id, &f.stop).is_err());
+    db.move_archive(&db.plan_archive(id, false).unwrap(), &f.stop)
+        .unwrap();
+    let plan = db.plan_purge(id, &f.stop).unwrap();
+    assert!(plan.detail().contains("共 4 项"));
+    assert!(db.purge_meeting(&plan, &AtomicBool::new(true)).is_err());
+    assert_eq!(db.jobs_view(true, 10, true).unwrap().len(), 4);
+    assert_eq!(db.purge_meeting(&plan, &f.stop).unwrap(), 4);
+    assert!(db.purge_meeting(&plan, &f.stop).is_err());
+    assert!(db.jobs_view(true, 10, true).unwrap().is_empty());
+    assert!(db.jobs(true, 10).unwrap().is_empty());
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    assert_eq!(fs::read_to_string(unrelated).unwrap(), "unrelated");
+    assert_eq!(fs::read(source.join(RECORDING)).unwrap(), recording);
+    let plan = f.plan().unwrap();
+    assert_eq!(plan.counts.threads, 0);
+    assert_eq!((plan.counts.recordings, plan.counts.visual_frames), (1, 1));
+    f.confirm(plan, false).unwrap();
+    assert_eq!(f.db.jobs(true, 10).unwrap().len(), 4);
+}
+
+#[test]
 fn passive_settings_require_a_separate_choice_and_do_not_replace_saved_values() {
     let f = Fixture::new();
     let cfg = f.source.join("config.json");

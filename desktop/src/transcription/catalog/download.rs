@@ -86,7 +86,8 @@ pub(crate) struct Downloaded {
 }
 impl Downloaded {
     pub(crate) fn save(self, db: &Store, catalog: &mut Catalog) -> Result<()> {
-        catalog.enroll(db, self.weight)?;
+        // #884. A download must not replace the current recognition engine.
+        catalog.register(db, self.weight, false)?;
         if let Some(s) = self.staged {
             s.retain()
         }
@@ -330,6 +331,8 @@ mod tests {
         assert_eq!(received.load(Ordering::Relaxed) as usize, PAYLOAD.len());
         let mut catalog = Catalog::default();
         downloaded.save(&store, &mut catalog).unwrap();
+        assert!(catalog.selected().is_none());
+        catalog.select(&store, "small", false).unwrap();
         let path = catalog.selected().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), PAYLOAD);
         assert!(artifact.fetch(&store, &stop, &received).is_err());

@@ -73,6 +73,18 @@ impl Workspace {
             );
             return;
         }
+        if m["type"] == "mini.request" {
+            self.handle_mini(peer, m, cx);
+            return;
+        }
+        if matches!(
+            m["type"].as_str(),
+            Some("ui.open_sidepanel.result" | "ui.command.result")
+        ) {
+            self.host.view_reply(peer, &m);
+            cx.notify();
+            return;
+        }
         if matches!(
             m["type"].as_str(),
             Some("user_env.list" | "user_env.set" | "user_env.delete")
@@ -189,6 +201,23 @@ impl Workspace {
         if matches!(kind, "thread.select" | "thread.create" | "thread.fork") {
             let events = self.host.browser.select_site(peer, "", None);
             self.host.send_all(events);
+        }
+        if !public.is_empty()
+            && matches!(
+                kind,
+                "thread.update"
+                    | "thread.execution_policy.set"
+                    | "skill.activate"
+                    | "skill.deactivate"
+                    | "mcp.set_selection"
+            )
+            && self
+                .host
+                .live
+                .values()
+                .any(|run| run.turn.thread == public && !run.extension_managed())
+        {
+            return Err("desktop_turn".into());
         }
         if !public.is_empty()
             && !self.host.board_editor(public, peer)
@@ -311,7 +340,7 @@ impl Workspace {
                 return Ok(self.meeting_request(peer, m, cx));
             }
             kind if kind.starts_with("activity.") || kind.starts_with("todo.") => {
-                self.handle_activity(peer, m, cx);
+                self.handle_activity(peer, m, w, cx);
                 return Ok(None);
             }
             "cockpit.idle.get" => {
@@ -447,6 +476,7 @@ impl Workspace {
             "computer.maximum.get" => json!({"type":"computer.maximum.status","expiresAt":null}),
             "mcp.set_selection" => {
                 let id = db.host_id(public, false)?;
+                crate::execution::profile::panel::check_selection(db, id, m)?;
                 let mut updates = json!({});
                 for key in ["mcp_selection_mode", "active_mcp_server_ids"] {
                     if let Some(value) = m.get(key) {
@@ -680,7 +710,6 @@ impl Workspace {
                 if db.worker_parent(id)?.is_some() && db.ticket_for(id).is_none() {
                     return Err("WORKER_READ_ONLY".into());
                 }
-                self.host.digests.stop_thread(public);
                 if let Some(ticket) = db.ticket_for(id) {
                     if db.worker_parent(id)?.is_none()
                         && self
@@ -711,6 +740,7 @@ impl Workspace {
                     {
                         return Err("desktop_turn".into());
                     }
+                    self.host.digests.stop_thread(public);
                     self.abort_host(ticket, id, Some((peer, m)))?;
                     self.refresh(cx);
                     return Ok(None);
@@ -725,6 +755,7 @@ impl Workspace {
                 {
                     return Err("thread_busy".into());
                 }
+                self.host.digests.stop_thread(public);
                 let parsing = parser.is_some();
                 let stage = self.host.uploads.abort_stage(peer, public);
                 if parsing {
@@ -783,6 +814,7 @@ impl Workspace {
                     self.run_fleet_command(command, cx);
                 }
                 if kind.starts_with("composer.lease.") {
+                    self.host.expire_editors();
                     self.reap_loops();
                 }
                 self.reap_workers(None);
@@ -1005,6 +1037,9 @@ impl Workspace {
                 .is_some_and(Live::extension_managed)
             {
                 return Err("desktop_turn".into());
+            }
+            if self.host.live[&ticket].board_closed {
+                return Err("board_complete".into());
             }
             let q = self.host.queued.entry(public.clone()).or_default();
             if let Some(key) = client

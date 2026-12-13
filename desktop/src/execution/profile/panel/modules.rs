@@ -130,7 +130,7 @@ pub(crate) fn request(db: &Store, m: &Value) -> Result<Reply> {
                 return snapshot(db, "modules.updated").map(Reply::Ready);
             }
             Ok(Reply::Review(Box::new(Change {
-                before:list(db)?, global:enabled(db)?, acp:acp_enabled(db)?,
+                before:list(db)?, global:enabled(db)?, acp:acp_enabled(db)?, mcp_revision:None,
                 op:Operation::Workspace(revision),
                 summary:"恢复 Chrome 对已分享 ACP 连接的工作区请求？\n影响所有已配对对话。不会重新开启旧会话或恢复目录选择，每次运行和应用改动仍需在桌面单独确认。".into(),
             })))

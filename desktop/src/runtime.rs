@@ -25,28 +25,21 @@ use std::{
 mod model;
 pub use model::Proposal;
 pub use model::{LANGUAGES, Model};
-#[cfg(target_os = "macos")]
 pub use model::{ReviewAction, ReviewTask};
 pub(crate) use model::{json_body, verified_notes};
 
 /// A private, immutable copy of exactly the transcript reviewed for release.
 /// A changed file or a new approval session must never substitute its content.
-#[cfg(target_os = "macos")]
 pub struct MinutesSource {
     text: zeroize::Zeroizing<String>,
     pub count: usize,
 }
 
-#[cfg(target_os = "macos")]
 impl MinutesSource {
     pub fn read(path: &Path) -> Result<Self> {
-        use std::os::unix::fs::MetadataExt;
-        let file = read_private(path)?;
+        let (file, _) = crate::store::jobs::extension::shared::private_file(path)
+            .map_err(|_| "转写文件权限异常，请先检查。")?;
         let info = file.metadata().map_err(|_| "无法读取转写属性")?;
-        if info.nlink() != 1 || info.uid() != unsafe { libc::geteuid() } || info.mode() & 0o077 != 0
-        {
-            return Err("转写文件权限异常，请先检查。".into());
-        }
         const LIMIT: u64 = 2 * 1024 * 1024;
         let mut text = zeroize::Zeroizing::new(String::new());
         file.take(LIMIT + 1)
@@ -71,9 +64,7 @@ pub enum Request {
     Record(Source, #[cfg(target_os = "macos")] Option<meeting::Live>),
     Import(PathBuf),
     Transcribe(u64, PathBuf),
-    #[cfg(target_os = "macos")]
     Minutes(u64, Model, MinutesSource),
-    #[cfg(target_os = "macos")]
     Review(Model, ReviewTask),
     Open(String),
     Operate(Action),
@@ -128,6 +119,8 @@ impl Request {
                     #[cfg(target_os = "macos")]
                     "m4a" => "m4a",
                     #[cfg(target_os = "macos")]
+                    "mp3" => "mp3",
+                    #[cfg(target_os = "macos")]
                     "mp4" => "mp4",
                     "webm"
                         if path
@@ -144,13 +137,11 @@ impl Request {
                     #[cfg(not(target_os = "macos"))]
                     _ => return Err("请选择 WAV 录音或带 Opus 音轨的 WebM 文件。".into()),
                     #[cfg(target_os = "macos")]
-                    _ => return Err("请选择 WAV、M4A、MP4 或 WebM 文件".into()),
+                    _ => return Err("请选择 WAV、MP3、M4A、MP4 或 WebM 文件".into()),
                 },
             ),
             Self::Transcribe(id, _) => (Kind::Transcribe, Some(*id), "txt"),
-            #[cfg(target_os = "macos")]
             Self::Minutes(id, ..) => (Kind::Minutes, Some(*id), "md"),
-            #[cfg(target_os = "macos")]
             Self::Review(_, task) => {
                 task.description()?;
                 (task.kind(), Some(task.doc.job.id), "md")
@@ -219,7 +210,6 @@ pub enum Output {
     Plan(Plan),
     Files(Arc<Library>),
     Stored,
-    #[cfg(target_os = "macos")]
     Review(Box<crate::store::speakers::PendingResponse>),
     Page(Snapshot),
     Advice(Proposal),
@@ -287,7 +277,6 @@ impl Runtime {
         let uses_model = match &request {
             Request::Plan(_, model) => model.is_some(),
             Request::Draft(..) | Request::ScheduledDraft(..) => true,
-            #[cfg(target_os = "macos")]
             Request::Minutes(..) | Request::Review(..) => true,
             Request::Suggest(..) => true,
             _ => false,
@@ -351,7 +340,6 @@ impl Runtime {
             };
             (directory, source)
         };
-        #[cfg(target_os = "macos")]
         let review_archive = kind
             .review_result()
             .then(|| db.archive_handle())
@@ -497,7 +485,6 @@ impl Runtime {
                                 drop(browser.take());
                                 Ok(Output::Closed)
                             }
-                            #[cfg(target_os = "macos")]
                             Request::Review(model, task) => {
                                 let archive = review_archive.ok_or("未找到会议档案")?;
                                 let result = archive.respond(&task.doc, job, &signal, || {
@@ -617,7 +604,6 @@ impl Runtime {
         }
         let media = run.kind.meeting();
         let cancelled = run.stopping();
-        #[cfg(target_os = "macos")]
         let result = match result {
             Ok(Output::Review(staged)) if !cancelled => {
                 match staged.publish(db, id, run.kind, &run.stop) {
@@ -642,7 +628,6 @@ impl Runtime {
             }
             Ok(Output::Text(_)) => ("done", "程序或服务已返回，请核对实际结果"),
             Ok(Output::Stored) => ("done", "文件已保存"),
-            #[cfg(target_os = "macos")]
             Ok(Output::Review(_)) => ("error", "未经核对的答复未保存。"),
             _ if cancelled && run.kind == Kind::Draft => {
                 ("stopped", "已停止，已保存的草稿可继续核对")
@@ -661,7 +646,6 @@ impl Runtime {
             Ok(Output::Advice(_)) => ("done", "建议已生成，未执行操作"),
             Ok(Output::Page(_)) => ("done", "网页已更新，请核对页面结果"),
             Ok(Output::Closed) => ("done", "临时浏览器已关闭"),
-            #[cfg(target_os = "macos")]
             Err(_) if cancelled && run.kind.review_result() => {
                 ("stopped", "已停止，未保存结果。已发送的文字无法撤回。")
             }
@@ -805,7 +789,6 @@ fn save(
             let text = transcription::transcribe(source()?, &model, stop.clone())?;
             write_text(out, &text, &stop)?;
         }
-        #[cfg(target_os = "macos")]
         Request::Minutes(_, model, approved) => {
             if MinutesSource::read(source()?)?.text != approved.text {
                 return Err("转写内容已变化，请重新核对。".into());
@@ -839,25 +822,20 @@ fn write_text(out: &Path, text: &str, stop: &AtomicBool) -> Result<()> {
     )
 }
 
-#[cfg(target_os = "macos")]
-fn read_private(path: &Path) -> Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let f = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|_| "无法读取所选文件")?;
-    if !f.metadata().is_ok_and(|m| m.is_file()) {
-        return Err("请选择本机普通文件".into());
-    }
-    Ok(f)
-}
-
 fn copy_media(path: &Path, out: &mut File, stop: &AtomicBool) -> Result<()> {
     use std::io::Seek;
     #[cfg(target_os = "macos")]
-    let mut file = read_private(path)?;
-    #[cfg(not(target_os = "macos"))]
+    let normalized = path
+        .strip_prefix("/var/folders")
+        .ok()
+        .map(|tail| Path::new("/private/var/folders").join(tail))
+        .or_else(|| {
+            path.strip_prefix("/tmp")
+                .ok()
+                .map(|tail| Path::new("/private/tmp").join(tail))
+        });
+    #[cfg(target_os = "macos")]
+    let path = normalized.as_deref().unwrap_or(path);
     let mut file = crate::library::directory::selected(path, false)
         .map_err(|_| "请选择本机磁盘上的普通文件，不支持链接或网络位置")?;
     let info = file.metadata().map_err(|_| "无法读取文件信息")?;
@@ -870,7 +848,14 @@ fn copy_media(path: &Path, out: &mut File, stop: &AtomicBool) -> Result<()> {
     let wav = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
-    if !(if wav {
+    let mp3 = cfg!(target_os = "macos")
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("mp3"));
+    if !(if mp3 {
+        info.len() <= 512 * 1024 * 1024
+            && (&header[..3] == b"ID3" || header[0] == 0xff && header[1] & 0xe6 == 0xe2)
+    } else if wav {
         &header[..4] == b"RIFF" && &header[8..] == b"WAVE"
     } else if path
         .extension()

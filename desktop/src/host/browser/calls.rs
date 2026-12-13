@@ -106,7 +106,13 @@ impl Calls {
             }
         } else if req.local.is_none() {
             self.catalogs.remove(thread);
-            let acquiring = self.pending.values().filter(|p| p.tab.is_none()).count();
+            let acquiring = self
+                .pending
+                .values()
+                .filter(|p| {
+                    p.tab.is_none() && p.work.as_ref().is_some_and(|(req, _)| req.local.is_none())
+                })
+                .count();
             if self.catalogs.len() + acquiring >= MAX_ACTIVE {
                 return Err("当前打开的浏览器列表过多，请先结束其他任务。".into());
             }
@@ -120,13 +126,12 @@ impl Calls {
         // review with the unabridged preview and a per-request manual code.
         let nonce = Uuid::new_v4().simple().to_string()[..6].to_ascii_uppercase();
         let id = Uuid::new_v4().to_string();
-        // Both existing confirmation UIs use worker_id (not thread_id) for
-        // "deny and stop" and send a separate chat.abort. Stamp the server's
-        // actual executing thread; the foreground thread can change or be null.
+        // Stopping by confirmation ID is atomic. The UI must not send a second
+        // abort that could race a new run on the same thread.
         let mut msg = json!({
             "type":"security.confirmation.request", "confirmation_id":id,
             "nonce_challenge":nonce, "tool_name":req.name, "thread_id":thread,
-            "worker_id":thread, "worker_role_label":"浏览器任务",
+            "atomic_stop":true, "worker_id":thread, "worker_role_label":"浏览器任务",
             "requested_at":Utc::now().to_rfc3339(), "timeout_ms":timeout,
             "dangerous_apis":[req.name], "risk_score":90, "risk_level":"high",
             "risk_category":"browser", "auto_confirm_eligible":false,
@@ -164,7 +169,11 @@ impl Calls {
         if msg["type"] != "security.confirmation.response" || msg["stop_thread"] != true {
             return None;
         }
-        self.confirm_target(peer, msg).map(|(thread, _)| thread)
+        // A stop can still retire the exact pending turn at its deadline.
+        // Never turn a stale confirmation into a stop of a successor.
+        let p = self.pending.get(msg["confirmation_id"].as_str()?)?;
+        let (_, tx) = p.work.as_ref()?;
+        (p.matches(peer, true) && !tx.is_closed()).then_some(p.thread.as_str())
     }
     pub fn confirm_target(&self, peer: u64, msg: &Value) -> Option<(&str, &'static str)> {
         let p = self.pending.get(msg["confirmation_id"].as_str()?)?;
@@ -418,6 +427,9 @@ impl Calls {
             .any(|p| p.thread == thread || (p.peer == peer && matches!(p.phase, Phase::Confirm(_))))
     }
 
+    pub(super) fn busy_for(&self, thread: &str) -> bool {
+        self.pending.values().any(|p| p.thread == thread)
+    }
     pub(super) fn busy(&self) -> bool {
         !self.pending.is_empty()
     }
@@ -480,7 +492,13 @@ mod tests {
             c.pending.values_mut().next().unwrap().deadline = Instant::now();
             c.tick()
         };
+        c.pending.values_mut().next().unwrap().deadline = Instant::now();
+        let stop = json!({"type":"security.confirmation.response","confirmation_id":prompt[0].1["confirmation_id"],"approved":false,"stop_thread":true});
+        assert!(c.confirm_target(1, &stop).is_none());
+        assert_eq!(c.stop_target(1, &stop), Some("a"));
+        assert!(c.stop_target(2, &stop).is_none());
         assert_eq!(expire(&mut c)[0].1["type"], "security.confirmation.expired");
+        assert!(c.stop_target(1, &stop).is_none());
         let late = approve(&prompt[0].1);
         assert!(
             c.handle(1, late["type"].as_str().unwrap(), &late)

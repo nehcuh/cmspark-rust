@@ -3,13 +3,10 @@ use crate::browser::Snapshot;
 use crate::{Result, inference};
 use serde::Deserialize;
 use serde_json::json;
-#[cfg(target_os = "macos")]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, atomic::AtomicBool};
 
-#[cfg(target_os = "macos")]
 mod review;
-#[cfg(target_os = "macos")]
 pub use review::{ReviewAction, ReviewTask};
 
 // companion/src/mini/translation-contract.ts, also used by meeting-translation.
@@ -106,7 +103,6 @@ impl Model {
         Ok(parsed)
     }
 
-    #[cfg(target_os = "macos")]
     pub fn minutes(&self, text: &str, stop: Arc<AtomicBool>) -> Result<String> {
         let sections = sections(text)?;
         let mut out = String::from(
@@ -149,7 +145,6 @@ impl Model {
 }
 
 // Preserve whole timestamps at chunk boundaries. No partial-success fallback.
-#[cfg(target_os = "macos")]
 pub(super) fn sections(text: &str) -> Result<Vec<Vec<&str>>> {
     const LIMIT: usize = 24 * 1024;
     let mut out = Vec::new();
@@ -392,7 +387,7 @@ mod stream_tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

@@ -269,13 +269,7 @@ impl Workspace {
         self.host.cancel_upload_for(public);
         self.host.plugins.stop_thread(public);
         self.host.digests.stop_thread(public);
-        if let Some(ticket) = db.ticket_for(id)
-            && self
-                .host
-                .live
-                .get(&ticket)
-                .is_some_and(Live::extension_managed)
-        {
+        if let Some(ticket) = db.ticket_for(id) {
             return self.abort_host(ticket, id, None);
         }
         let events = self.host.browser.stop(public);

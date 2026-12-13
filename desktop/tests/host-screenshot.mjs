@@ -23,6 +23,16 @@ export async function exerciseScreenshots(a,b,calls) {
   assert.match(expected_model_target,/^[a-f0-9]{64}$/)
   const consent={image_base64:bitmap(),once:true,expected_model_target}
   const n=calls.length
+  for(const args of [{app_id:"native.window.picker"},{app_id:"com.apple.Safari",user_gesture:true},{app_id:"native.window.picker",user_gesture:true,window_id:4}]){
+    assert.equal((await rpc(a,"activity.preview",args)).ok,false)
+  }
+  const readRect=rect=>rpc(a,"activity.preview_ocr",{image_base64:consent.image_base64,rect,ocr_language:"en-US"})
+  assert.equal((await readRect({x:1,y:0,width:480,height:150})).ok,false)
+  const title=await readRect({x:12,y:4,width:458,height:140})
+  assert(title.ok && title.recognized_title.replaceAll(" ","").toUpperCase().includes("HELLO"))
+  assert.equal((await rpc(a,"activity.state")).state.revision,snapshot.revision)
+  assert.equal(calls.length,n)
+  console.log("PASS native preview refuses preset windows and missing gesture, bounded crop OCR writes nothing and sends nothing")
   assert.equal((await rpc(b,"activity.import",consent)).ok,false)
   assert.equal((await rpc(a,"activity.configure",{expected_revision:snapshot.revision,patch:{ocr_language:"en-US"}})).ok,true)
   const manual=await rpc(a,"activity.import",{image_base64:consent.image_base64})
@@ -46,4 +56,40 @@ export async function exerciseScreenshots(a,b,calls) {
   assert.equal(removed.state.todos[0].evidence.quote,"")
   assert.equal(removed.state.candidates.length,0)
   console.log("PASS real Vision OCR bitmap to paired local model once, no image, replay rejected, candidate review and source deletion")
+}
+
+export async function exerciseMiniTranslation(a,b,calls,pending){
+  const document_id=crypto.randomUUID()
+  const mini=(client,op,data)=>client.rpc("mini.request",{id:"mini-"+crypto.randomUUID(),document_id,op,...data},"mini.result")
+  const text={mode:"text",language:"简体中文",source_language:"auto",text:"Hello"}
+  const target=(await mini(a,"translation_target",{mode:"text"})).target
+  const run={...text,expected_target:target.id}
+  const n=calls.length
+  assert.equal((await mini(b,"translation_run",run)).ok,false)
+  assert.equal((await mini(a,"translation_run",{...run,document_id:"another"})).ok,false)
+  assert.equal((await mini(a,"translation_run",{...run,mode:"layout",image_base64:bitmap()})).ok,false)
+  assert.equal((await mini(a,"translation_run",{...run,tools:[]})).ok,false)
+  assert.equal((await mini(a,"translation_run",{...run,text:"x".repeat(16001)})).ok,false)
+  assert.equal(calls.length,n)
+  assert.equal((await mini(a,"translation_run",run)).translation.blocks[0].text,"你好")
+  assert.equal((await mini(a,"translation_run",{...run,text:"changed"})).ok,false)
+  const layout=(await mini(a,"translation_target",{mode:"layout"})).target
+  const reply=await mini(a,"translation_run",{mode:"layout",source_language:"English",language:text.language,image_base64:bitmap(),expected_target:layout.id})
+  assert.equal(reply.translation.source_blocks[0].text,"Hello")
+  const ask=(await mini(a,"target",{})).target
+  assert.equal((await mini(a,"ask",{image_base64:bitmap(),question:"图上写了什么",expected_target:ask.id})).text,"图中为 HELLO")
+  if(process.platform==="darwin"){
+    const ocr=await mini(a,"ocr",{image_base64:bitmap()})
+    assert(ocr.ok && ocr.text.toUpperCase().replaceAll(" ","").includes("HELLO"))
+  }
+  const id="mini-"+crypto.randomUUID()
+  const wait=mini(a,"translation_run",{...run,text:"mini-hold",id})
+  for(let i=0;i<200&&!pending.has("mini-hold");i++)await new Promise(r=>setTimeout(r,10))
+  assert(pending.has("mini-hold"))
+  assert.equal((await mini(a,"translation_cancel",{request_id:id,document_id:"wrong"})).cancelled,false)
+  assert.equal((await mini(b,"translation_cancel",{request_id:id})).cancelled,false)
+  assert.equal((await mini(a,"translation_cancel",{request_id:id})).cancelled,true)
+  pending.get("mini-hold")()
+  assert(!(await wait).ok)
+  console.log("PASS Mini text, layout, one-image question and private OCR, model and document binding, cancellation discards late delivery")
 }

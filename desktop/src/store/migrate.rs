@@ -33,7 +33,7 @@ mod source;
 pub(super) mod stage;
 #[cfg(windows)]
 #[path = "migrate/stage_windows.rs"]
-mod stage;
+pub(super) mod stage;
 #[cfg(test)]
 mod tests;
 pub(crate) mod weight;
@@ -74,6 +74,8 @@ pub struct Counts {
     pub minutes: usize,
     pub visual_frames: usize,
     pub damaged_visuals: usize,
+    pub recoverable_frames: usize,
+    pub recoverable_meetings: usize,
     pub recordings: usize,
     pub media_bytes: u64,
     pub masked: usize,
@@ -87,6 +89,7 @@ pub struct Counts {
 pub struct Preview {
     pub counts: Counts,
     pub include_preferences: bool,
+    pub include_recovered: bool,
     path: PathBuf,
     root: Root,
     seal: String,
@@ -139,6 +142,8 @@ struct Visual {
     attachment: String,
     // Exact receipt of the source meeting, including its recording list.
     family: Option<(String, String)>,
+    #[serde(skip)]
+    recovered: bool,
 }
 
 #[derive(Serialize)]
@@ -347,6 +352,7 @@ impl Target {
         Ok(Preview {
             counts: batch.counts,
             include_preferences: false,
+            include_recovered: false,
             path,
             root,
             seal: batch.seal,
@@ -361,7 +367,7 @@ impl Target {
         }
         self.verify(&plan.path, &plan.root)?;
         // Do not create a media directory before verifying both roots.
-        let output = if self.media && plan.counts.meetings > 0 {
+        let output = if self.media && (plan.counts.meetings > 0 || plan.include_recovered) {
             Some(Output::open(&self.worker)?)
         } else {
             None
@@ -374,6 +380,14 @@ impl Target {
         }
         if !plan.include_preferences {
             batch.counts.preferences = Default::default();
+        }
+        if plan.include_recovered {
+            batch.counts.visual_frames += batch.counts.recoverable_frames;
+            batch.counts.meetings += batch.counts.recoverable_meetings;
+        } else {
+            batch.visuals.retain(|v| !v.data.recovered);
+            batch.counts.recoverable_frames = 0;
+            batch.counts.recoverable_meetings = 0;
         }
         if !model {
             batch.counts.connection = None;

@@ -808,6 +808,7 @@ fn cleanup_token_is_private_consumed_once_and_bound_to_the_creating_task() {
         call["params"],
         json!({"url":"https://ex.test/","active":false,"wait_for_load":true})
     );
+    assert_eq!(call["navigation_key"], "d".repeat(64));
     let owner = &call["task_context"];
     assert_eq!(owner["thread_id"], "a");
     assert!(Uuid::parse_str(owner["execution_id"].as_str().unwrap()).is_ok());
@@ -1022,6 +1023,72 @@ fn loading_and_absence_have_unambiguous_parameters_and_receipts() {
             rx.try_recv().unwrap().unwrap()["data"]["deltaRequested"],
             -350
         );
+    }
+}
+
+#[test]
+fn horizontal_scroll_requires_a_capable_tab_and_a_matching_single_axis_receipt() {
+    let mut b = fixture();
+    list(&mut b, "a");
+    let args = json!({"tabId":4,"deltaX":-1200});
+    assert!(b.dispatch(1, "a", "scroll", args.clone()).is_err());
+    let (req, rx) = prepare(&mut b, "a", "list_tabs", json!({}));
+    let call = execute(&mut b, &req);
+    let msg = receipt(
+        &call,
+        json!([{"id":4,"navigation_key":"d".repeat(64),
+        "url":"https://ex.test/", "horizontal_scroll":true}]),
+    );
+    b.handle(1, &msg);
+    assert!(rx.try_recv().unwrap().is_ok());
+    for tool in ["scroll", "scroll_to"] {
+        for bad in [
+            json!({"tabId":4,"deltaX":0}),
+            json!({"tabId":4,"deltaX":1201}),
+            json!({"tabId":4,"deltaX":-1201}),
+            json!({"tabId":4,"deltaX":0.5}),
+            json!({"tabId":4,"deltaX":5,"deltaY":0}),
+            json!({"tabId":4,"deltaX":5,"amount":2}),
+        ] {
+            assert!(b.dispatch(1, "a", tool, bad).is_err());
+        }
+        for (data, expected) in [
+            (
+                json!({"axis":"y","deltaRequested":-1200,"moved":true}),
+                false,
+            ),
+            (
+                json!({"axis":"x","deltaRequested":1200,"moved":true}),
+                false,
+            ),
+            (
+                json!({"axis":"x","deltaRequested":-1200,"moved":null}),
+                false,
+            ),
+            (
+                json!({"axis":"x","deltaRequested":-1200,"moved":false,"junk":"secret"}),
+                true,
+            ),
+        ] {
+            let (prompt, rx) = prepare(&mut b, "a", tool, args.clone());
+            assert!(
+                prompt["full_preview"]
+                    .as_str()
+                    .unwrap()
+                    .contains("向左滚动 1200 像素")
+            );
+            let call = execute(&mut b, &prompt);
+            assert_eq!(call["params"], args);
+            b.handle(1, &receipt(&call, data));
+            let result = rx.try_recv().unwrap();
+            assert_eq!(result.is_ok(), expected);
+            if expected {
+                assert_eq!(
+                    result.unwrap()["data"],
+                    json!({"axis":"x","deltaRequested":-1200,"moved":false,"content_verified":false})
+                );
+            }
+        }
     }
 }
 

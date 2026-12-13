@@ -1,5 +1,6 @@
 //! ScreenCaptureKit owns source selection, encoding and audio/video synchronization.
 //! Only the user's explicit selection can become a stream. Never enumerate displays.
+pub(crate) mod snapshot;
 use super::{CANCELLED, POLL, SAVE_ERROR, STARTUP};
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
@@ -186,7 +187,7 @@ struct Picker {
 }
 
 impl Picker {
-    fn present(observer: Retained<Observer>) -> Self {
+    fn present(observer: Retained<Observer>, window_only: bool) -> Self {
         let picker = Self {
             observer: observer.clone(),
             closed: Arc::default(),
@@ -199,10 +200,11 @@ impl Picker {
             }
             let ui = SCContentSharingPicker::sharedPicker();
             let settings = SCContentSharingPickerConfiguration::new();
-            settings.setAllowedPickerModes(
-                SCContentSharingPickerMode::SingleWindow
-                    | SCContentSharingPickerMode::SingleDisplay,
-            );
+            let mut modes = SCContentSharingPickerMode::SingleWindow;
+            if !window_only {
+                modes |= SCContentSharingPickerMode::SingleDisplay;
+            }
+            settings.setAllowedPickerModes(modes);
             settings.setAllowsChangingSelectedContent(false);
             ui.setDefaultConfiguration(&settings);
             ui.addObserver(ProtocolObject::from_ref(&*observer));
@@ -665,7 +667,7 @@ pub(super) fn capture(
     // Drop the registration as soon as we own the retained content filter.
     let selected = {
         let (tx, rx) = mpsc::channel();
-        let _picker = Picker::present(Observer::new(tx));
+        let _picker = Picker::present(Observer::new(tx), false);
         selection(&rx, stop)?
     };
     if stop.load(Ordering::Acquire) {

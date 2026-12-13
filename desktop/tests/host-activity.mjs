@@ -23,16 +23,17 @@ function event() {
   }
 }
 
-let imports = 0
+let imports = 0, reads = 0
 chrome.runtime.connect = ({ name }) => {
   assert.equal(name, "cmspark-mini-private-request")
   const fromPage = event()
   const fromWorker = event()
   const onDisconnect = event()
   relay.attach({ sender, onMessage: fromPage, onDisconnect, postMessage: fromWorker.send }, message => {
-    assert.equal(message.type, "activity.import")
+    assert(["activity.import", "activity.source"].includes(message.type))
     assert.match(message.id, /^mini-/)
-    imports++
+    if (message.type === "activity.import") imports++
+    else reads++
     void exchange(message).then(({ response }) => assert.equal(relay.receive(response), true))
     return true
   })
@@ -89,6 +90,7 @@ try {
   assert.equal(deleted.todos[0].evidence.quote, "")
   assert.equal(deleted.todos[0].title, task.title)
   await assert.rejects(requestActivity("activity.source", { source_id }), /不存在/)
+  assert.equal(reads, 2)
   console.log("Rust activity OK: manual PNG, private relay, source, tasks, revisions, cleanup and denied access")
 } finally {
   relay.disconnect()

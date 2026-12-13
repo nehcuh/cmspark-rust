@@ -7,13 +7,14 @@ use serde_json::{Value, json};
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct Prefs {
+    pub(crate) prewarm: bool,
     fillers: bool,
     lowercase: bool,
     strip: bool,
 }
 impl Prefs {
     pub(crate) fn apply(self, text: String) -> (String, bool) {
-        if self == Self::default() || text.trim().is_empty() {
+        if !(self.fillers || self.lowercase || self.strip) || text.trim().is_empty() {
             return (text, false);
         }
         let mut result = text.clone();
@@ -62,7 +63,7 @@ impl Prefs {
         result["postprocessLowercase"] = json!(self.lowercase);
         result["postprocessStripPunct"] = json!(self.strip);
         result["autoFallbackToBrowser"] = json!(false);
-        result["modelPrewarm"] = json!(false);
+        result["modelPrewarm"] = json!(self.prewarm);
         result["modelDownloadEndpoint"] = json!("");
     }
 }
@@ -77,10 +78,12 @@ impl Catalog {
         for (k, v) in m.as_object().ok_or(err)? {
             match k.as_str() {
                 "source" | "type" | "id" | "v" => continue,
+                "expected_active" | "user_gesture" if m.get("modelPrewarm").is_some() => continue,
                 "postprocessFillers" => next.fillers = v.as_bool().ok_or(err)?,
                 "postprocessLowercase" => next.lowercase = v.as_bool().ok_or(err)?,
                 "postprocessStripPunct" => next.strip = v.as_bool().ok_or(err)?,
-                "autoFallbackToBrowser" | "modelPrewarm" if v == false => {}
+                "modelPrewarm" => next.prewarm = v.as_bool().ok_or(err)?,
+                "autoFallbackToBrowser" if v == false => {}
                 "modelDownloadEndpoint" if v == "" => {}
                 _ => return Err(err.into()),
             }
@@ -111,6 +114,11 @@ fn final_only_switches_roundtrip_and_reject_partial_or_outbound_changes() {
         assert!(catalog.save_prefs(&db, &patch).is_err())
     }
     let mut fresh = Catalog::default();
+    assert!(!catalog.prefs().prewarm);
+    catalog
+        .save_prefs(&db, &json!({"modelPrewarm":true}))
+        .unwrap();
     assert!(!fresh.restore(&db).unwrap());
+    assert!(fresh.prefs().prewarm);
     assert_eq!(fresh.prefs().apply(raw), ("summer, test".into(), true));
 }

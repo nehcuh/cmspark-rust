@@ -7,6 +7,9 @@ use uuid::Uuid;
 
 pub(crate) mod extract;
 mod image;
+pub(crate) use image::checked_png;
+#[cfg(target_os = "macos")]
+pub(crate) use image::{preview_ocr, read_png};
 mod reminders;
 mod tasks;
 
@@ -102,6 +105,20 @@ fn request_id(m: &Value) -> Result<&str> {
                     .all(|b| b.is_ascii_alphanumeric() || b"_-:".contains(&b))
         })
         .ok_or(INVALID)
+}
+
+pub(crate) fn preview_id(m: &Value) -> Option<&str> {
+    request_id(m).ok()
+}
+pub(crate) fn picker_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::meeting::snapshot::supported()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
 }
 
 fn failure(id: &str, error: Error) -> Value {
@@ -252,6 +269,12 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn activity_language(&self) -> Option<String> {
+        self.db
+            .query_row("SELECT language FROM panel_activity", [], |r| r.get(0))
+            .ok()
+    }
     fn activity_state(&self) -> Result<Value> {
         let (revision, interval, language, days, mb): (u64, u64, String, u64, u64) =
             self.db.query_row(
@@ -279,7 +302,7 @@ impl Store {
                 "image_ai_enabled":false,"title_ai_enabled":false
             },
             "sources":sources,"candidates":self.activity_candidates()?,"todos":todos,
-            "runtime":{"platform":platform,"capture_mode":"manual-only","supported":false,
+            "runtime":{"platform":platform,"native_window_picker":picker_available(),"capture_mode":"manual-only","supported":false,
                 "running":false,"scanning":false,"fixed_window_supported":false,"chat_scope_supported":false,
                 "last_scan_at":null,"last_success_at":null,"status":"manual","error":null,
                 "model_unavailable":"独立版未启用自动提取，请打开来源后手动录入待办。",

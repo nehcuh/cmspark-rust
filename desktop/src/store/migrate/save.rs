@@ -145,7 +145,12 @@ impl Prepared {
         let digest = hash(data.attachment.as_bytes());
         let asset = Asset {
             kind: "Visual",
-            label: "旧版画面文字 · 只读".into(),
+            label: if data.recovered {
+                "画面文字 · 部分恢复 · 只读"
+            } else {
+                "旧版画面文字 · 只读"
+            }
+            .into(),
             archive_only: false,
             ext: "txt".into(),
             link_parent: true,
@@ -263,7 +268,7 @@ impl Prepared {
             let hidden: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM archive_assets a
-                JOIN native_jobs j ON j.id=a.job WHERE a.origin=? AND j.state='archived')",
+                JOIN native_jobs j ON j.id=a.job WHERE a.origin=? AND j.state IN ('archived','purging'))",
                     [origin],
                     |r| r.get(0),
                 )
@@ -321,8 +326,8 @@ impl Prepared {
                 .map_err(|_| WRITE)?;
             }
             tx.execute(
-                "INSERT INTO archive_assets(origin,job) VALUES (?,?)",
-                params![family, id],
+                "INSERT INTO archive_assets(origin,job,receipt) VALUES (?,?,?)",
+                params![family, id, self.key],
             )
             .map_err(|_| WRITE)?;
             if let Some(labels) = &asset.labels {
@@ -403,10 +408,14 @@ pub(super) fn commit(
             );
             CREATE TABLE IF NOT EXISTS archive_assets (
               origin TEXT NOT NULL REFERENCES archive_imports(origin),
-              job INTEGER PRIMARY KEY REFERENCES native_jobs(id) ON DELETE CASCADE
+              job INTEGER PRIMARY KEY REFERENCES native_jobs(id) ON DELETE CASCADE,
+              receipt TEXT REFERENCES archive_imports(origin)
             );",
             )
             .map_err(|_| WRITE)?;
+            if !tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('archive_assets') WHERE name='receipt')", [], |r| r.get::<_, bool>(0)).map_err(|_|WRITE)? {
+                tx.execute_batch("ALTER TABLE archive_assets ADD COLUMN receipt TEXT REFERENCES archive_imports(origin)").map_err(|_|WRITE)?;
+            }
             if batch.counts.transcripts > 0 {
                 ReviewLabels::prepare(tx)?;
             }

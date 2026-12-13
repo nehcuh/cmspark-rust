@@ -1,11 +1,7 @@
 use super::{AtomicBool, BUFFERS, Duration, Output, Result};
-#[cfg(target_os = "macos")]
 use super::{RATE, Review};
-#[cfg(target_os = "macos")]
 use crate::{Page, Store, store::jobs::Kind, tests::fixture};
-#[cfg(target_os = "macos")]
 use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
-#[cfg(target_os = "macos")]
 use std::sync::{Arc, atomic::Ordering};
 #[derive(Default)]
 pub(super) struct Silent(std::collections::VecDeque<usize>);
@@ -34,7 +30,6 @@ impl Output for Silent {
     }
 }
 
-#[cfg(target_os = "macos")]
 #[gpui_kit::test]
 fn playback_requires_a_click_and_stops_on_page_change(cx: &mut TestAppContext) {
     let dir = crate::store::private_test_dir();
@@ -44,7 +39,7 @@ fn playback_requires_a_click_and_stops_on_page_change(cx: &mut TestAppContext) {
     let size = RATE * 2 * 32;
     let mut data = crate::transcription::pcm_header(size as u32).to_vec();
     data.resize(44 + size, 0);
-    std::fs::write(&path, data).unwrap();
+    crate::store::speakers::synthetic_file(&path, data);
     db.finish_job(job.id, "done", "synthetic").unwrap();
     let doc = Arc::new(
         db.archive_handle()
@@ -60,12 +55,12 @@ fn playback_requires_a_click_and_stops_on_page_change(cx: &mut TestAppContext) {
                 s.page(Page::Meetings, w, cx);
                 let mut review = Review::new(w, cx);
                 review.doc = Some(doc);
-                s.studio.mac.review = Some(review);
+                s.studio.review = Some(review);
             });
             w.render_frame(cx);
             assert!(!app.read(cx).review_busy());
             w.click("review-play", cx);
-            let review = app.read(cx).studio.mac.review.as_ref().unwrap();
+            let review = app.read(cx).studio.review.as_ref().unwrap();
             (
                 review.playback.clone().unwrap(),
                 review.active.clone().unwrap(),

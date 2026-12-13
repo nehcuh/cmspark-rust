@@ -16,9 +16,10 @@ use windows_sys::Win32::{
     Storage::FileSystem::*,
 };
 
-pub(super) struct Output {
+pub(in crate::store) struct Output {
     root: Root,
     path: PathBuf,
+    private: bool,
 }
 
 impl Store {
@@ -59,22 +60,56 @@ fn make_private_directory(dir: &Path, reuse: bool) -> Result<()> {
 }
 
 impl Output {
-    pub(super) fn open(db: &Store) -> Result<Arc<Self>> {
+    pub(in crate::store) fn open(db: &Store) -> Result<Arc<Self>> {
         Self::private(db.meeting_dir()?)
     }
 
     pub(super) fn private(path: PathBuf) -> Result<Arc<Self>> {
         let root = Root::open(&path).map_err(|_| WRITE)?;
-        let out = Arc::new(Self { root, path });
+        let out = Arc::new(Self {
+            root,
+            path,
+            private: true,
+        });
         out.check()?;
         Ok(out)
     }
 
-    pub(super) fn check(&self) -> Result<()> {
-        if Root::open(&self.path).map_err(|_| CHANGED)?.id() != self.root.id() {
+    // Only an explicit user export may use an ordinary directory. Pin the
+    // original local drive and every ancestor before resolving its final
+    // name, including the verbatim prefix returned by Windows. Never create
+    // or change the ACL of the user's chosen directory.
+    pub(in crate::store) fn for_export(parent: &Path) -> Result<Arc<Self>> {
+        let root = Root::open(parent).map_err(|_| WRITE)?;
+        let path = directory::path(&root.directory).map_err(|_| WRITE)?;
+        if !root.same_directory(parent) {
             return Err(CHANGED.into());
         }
-        permissions::private(&self.root.directory)
+        let out = Arc::new(Self {
+            root,
+            path,
+            private: false,
+        });
+        out.check()?;
+        Ok(out)
+    }
+
+    pub(in crate::store) fn check(&self) -> Result<()> {
+        if !self.root.same_directory(&self.path) {
+            return Err(CHANGED.into());
+        }
+        if self.private {
+            permissions::private(&self.root.directory)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::store) fn stage(
+        self: &Arc<Self>,
+        stop: &AtomicBool,
+        write: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<Staged> {
+        self.stage_with_suffix(stop, "", write)
     }
 
     pub(super) fn stage_with_suffix(
@@ -98,6 +133,12 @@ impl Output {
             keep: false,
         };
         permissions::private(&staged.file)?;
+        self.check()?;
+        if directory::stamp(&staged.file).map_err(|_| CHANGED)?.id.0 != self.root.id().0
+            || directory::path(&staged.file).map_err(|_| CHANGED)? != staged.path
+        {
+            return Err(CHANGED.into());
+        }
         write(&mut staged.file)?;
         check(stop)?;
         staged.file.sync_all().map_err(|_| WRITE)?;
@@ -108,14 +149,18 @@ impl Output {
         Ok(staged)
     }
 
-    pub(super) fn text(self: &Arc<Self>, body: &str, stop: &AtomicBool) -> Result<Staged> {
-        self.stage_with_suffix(stop, "", |file| {
+    pub(in crate::store) fn text(
+        self: &Arc<Self>,
+        body: &str,
+        stop: &AtomicBool,
+    ) -> Result<Staged> {
+        self.stage(stop, |file| {
             file.write_all(body.as_bytes()).map_err(|_| WRITE.into())
         })
     }
 }
 
-pub(super) struct Staged {
+pub(in crate::store) struct Staged {
     file: File,
     output: Arc<Output>,
     path: PathBuf,
@@ -134,7 +179,8 @@ impl Staged {
         Ok(playable)
     }
 
-    pub(super) fn verify(&self) -> Result<()> {
+    pub(in crate::store) fn verify(&self) -> Result<()> {
+        self.output.check()?;
         let now = directory::stamp(&self.file).map_err(|_| CHANGED)?;
         if self.id != Some((now.id, now.size))
             || now.id.0 != self.output.root.id().0
@@ -145,7 +191,7 @@ impl Staged {
         permissions::private(&self.file)
     }
 
-    pub(super) fn publish(&mut self, name: &str) -> Result<()> {
+    pub(in crate::store) fn publish(&mut self, name: &str) -> Result<()> {
         if name.starts_with('.') || !directory::component(name) {
             return Err(WRITE.into());
         }
@@ -180,7 +226,7 @@ impl Staged {
         self.verify()
     }
 
-    pub(super) fn finish(&mut self) {
+    pub(in crate::store) fn finish(&mut self) {
         self.keep = true;
     }
 }
@@ -277,4 +323,84 @@ pub(crate) fn publish_private(
     item.verify()?;
     item.finish();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn picked_export_only_creates_private_files_and_cannot_replace_an_existing_name() {
+        let sandbox = crate::store::private_test_dir();
+        let dir = sandbox.path().join("用户导出");
+        fs::create_dir(&dir).unwrap();
+        let out = Output::for_export(&dir).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut file = out.text("合成会议", &stop).unwrap();
+        permissions::private(&file.file).unwrap();
+        let existing = dir.join("existing.txt");
+        fs::write(&existing, "prior").unwrap();
+        fs::hard_link(&existing, dir.join("alias.txt")).unwrap();
+        for name in [
+            "",
+            ".hidden.txt",
+            "..",
+            "child/other.txt",
+            r"..\other.txt",
+            "existing.txt",
+            "alias.txt",
+            "nul.txt",
+            "COM1.txt",
+            "report.txt:stream",
+            "report.txt.",
+            "report.txt ",
+        ] {
+            assert!(file.publish(name).is_err(), "{name:?}");
+        }
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "prior");
+        file.publish("会议记录.txt").unwrap();
+        assert!(fs::write(dir.join("会议记录.txt"), "replace").is_err());
+        assert!(fs::rename(&dir, sandbox.path().join("moved")).is_err());
+        file.verify().unwrap();
+        file.finish();
+        drop(file);
+        let path = dir.join("会议记录.txt");
+        let opened = File::open(&path).unwrap();
+        permissions::private(&opened).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "合成会议");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn picked_export_rejects_nonlocal_destinations_and_removes_cancelled_writes() {
+        for name in [
+            r"\localhostshare",
+            r"\.C:Users",
+            r"\?UNChostshare",
+            "relative",
+            r"C:",
+        ] {
+            assert!(Output::for_export(Path::new(name)).is_err());
+        }
+        let sandbox = crate::store::private_test_dir();
+        let dir = sandbox.path().join("out");
+        fs::create_dir(&dir).unwrap();
+        assert!(Output::for_export(&dir.join("..")).is_err());
+        let out = Output::for_export(&dir).unwrap();
+        let stop = AtomicBool::new(false);
+        assert!(
+            out.stage(&stop, |file| {
+                file.write_all(b"cancel").unwrap();
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(fs::read_dir(&dir).unwrap().next().is_none());
+        let mut staged = out.text("temporary", &AtomicBool::new(false)).unwrap();
+        staged.publish("cancelled.txt").unwrap();
+        drop(staged);
+        assert!(fs::read_dir(&dir).unwrap().next().is_none());
+    }
 }

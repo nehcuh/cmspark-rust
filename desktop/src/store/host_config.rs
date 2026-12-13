@@ -45,7 +45,7 @@ pub(super) fn init(db: &Connection) -> super::Result<()> {
          );
          INSERT INTO host_revision VALUES (lower(hex(randomblob(16))),0);
          CREATE TEMP TRIGGER host_insert AFTER INSERT ON main.preferences
-         WHEN NEW.k IN ('base','model','conversation_font_size','send_shortcut','local_profiles','chat_profile','host_data','chat_output_limit','native_translation','native-shared-workspace-enabled-v1','native-shared-acp-enabled-v1','native-tool-profiles-v1')
+         WHEN NEW.k IN ('base','model','conversation_font_size','send_shortcut','local_profiles','chat_profile','host_data','chat_output_limit','native_translation','native-shared-workspace-enabled-v1','native-shared-acp-enabled-v1','native-shared-mcp-enabled-v1','native-tool-profiles-v1')
          BEGIN
            UPDATE host_revision SET seq=seq+1;
            DELETE FROM preferences WHERE NEW.k IN ('base','model') AND k='chat_profile';
@@ -57,7 +57,7 @@ pub(super) fn init(db: &Connection) -> super::Result<()> {
            DELETE FROM preferences WHERE k='chat_profile';
          END;
          CREATE TEMP TRIGGER host_delete AFTER DELETE ON main.preferences
-         WHEN OLD.k IN ('base','model','conversation_font_size','send_shortcut','local_profiles','chat_profile','host_data','chat_output_limit','native_translation','native-shared-workspace-enabled-v1','native-shared-acp-enabled-v1','native-tool-profiles-v1')
+         WHEN OLD.k IN ('base','model','conversation_font_size','send_shortcut','local_profiles','chat_profile','host_data','chat_output_limit','native_translation','native-shared-workspace-enabled-v1','native-shared-acp-enabled-v1','native-shared-mcp-enabled-v1','native-tool-profiles-v1')
          BEGIN
            UPDATE host_revision SET seq=seq+1;
            DELETE FROM preferences WHERE OLD.k IN ('base','model') AND k='chat_profile';
@@ -117,7 +117,7 @@ impl Store {
             .config_transaction(request)
             .unwrap_or_else(|error| Reply::only(json!({"type":"error","error":error})));
         for frame in std::iter::once(&mut reply.response).chain(reply.broadcast.iter_mut()) {
-            if frame["type"] == "config.updated" {
+            if frame["type"] == "config.updated" || frame["type"] == "config.conflict" {
                 frame["config"]["mcp"]["enabled"] =
                     json!(crate::execution::profile::panel::enabled(self).unwrap_or(false));
                 frame["config"]["acp"]["enabled"] = json!(

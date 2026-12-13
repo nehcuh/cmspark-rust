@@ -95,28 +95,73 @@ impl Workspace {
             .gap_4()
             .text_size(px(14.));
         match self.page {
-            #[cfg(target_os = "macos")]
             Page::Meetings => {
-                let reviewing = self.studio.mac.review.is_some();
+                let reviewing = self.studio.review.is_some();
                 let first = reviewing && self.studio.runtime.recording().is_none();
-                area.when(first, |v| v.child(self.speaker_review(cx)))
-                    .child(self.capture_card(narrow, cx))
-                    .child(self.voice_catalog(cx))
+                let area = area.when(first, |v| v.child(self.speaker_review(cx)));
+                #[cfg(target_os = "macos")]
+                let area = area.child(self.capture_card(narrow, cx));
+                #[cfg(not(target_os = "macos"))]
+                let area = area.child(self.offline_meeting_card(cx));
+                area.child(self.voice_catalog(cx))
                     .when(self.host.server.is_some(), |v| {
                         v.child(self.extension_meeting(cx))
                     })
                     .when(reviewing && !first, |v| v.child(self.speaker_review(cx)))
                     .child(self.job_list(true, narrow, cx))
             }
-            #[cfg(not(target_os = "macos"))]
-            Page::Meetings => area
-                .child(self.offline_meeting_card(cx))
-                .child(self.voice_catalog(cx))
-                .when(self.host.server.is_some(), |v| {
-                    v.child(self.extension_meeting(cx))
-                })
-                .child(self.job_list(true, narrow, cx)),
             Page::Web => area
+                .when(
+                    self.host.server.is_some() || !self.host.handoff_status.is_empty(),
+                    |area| {
+                        let mut row = h_flex().gap_2().flex_wrap();
+                        for (n, destination) in crate::host::handoff::Destination::ALL
+                            .iter()
+                            .copied()
+                            .enumerate()
+                        {
+                            row = row.child(
+                                Button::new(("chrome-view", n))
+                                    .label(destination.label())
+                                    .disabled(self.host.opening_view())
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.host.request_view(destination);
+                                        cx.notify();
+                                    })),
+                            );
+                        }
+                        #[cfg(target_os = "macos")]
+                        if crate::meeting::snapshot::supported() {
+                            for (n, view) in crate::host::handoff::Destination::IMAGES
+                                .iter()
+                                .copied()
+                                .enumerate()
+                            {
+                                row = row.child(
+                                    Button::new(("chrome-image", n))
+                                        .label(view.label())
+                                        .disabled(self.host.opening_view())
+                                        .on_click(cx.listener(move |s, _, w, cx| {
+                                            s.pick_for_mini(view, w, cx)
+                                        })),
+                                );
+                            }
+                        }
+                        area.child(
+                            v_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("在 Chrome 中打开"),
+                                )
+                                .child(row)
+                                .when(!self.host.handoff_status.is_empty(), |box_| {
+                                    box_.child(muted(self.host.handoff_status.clone(), cx))
+                                }),
+                        )
+                    },
+                )
                 .child(self.tabs_card(cx))
                 .child(self.web_card(cx))
                 .when(self.studio.runtime.snapshot.is_some(), |v| {
@@ -451,12 +496,12 @@ impl Workspace {
                             .ghost()
                             .icon(icon("folder-open"))
                             .label("导入文件")
-                            .tooltip("WAV、MP4、M4A 或 WebM（Opus 音轨）")
+                            .tooltip("WAV、MP3（最多 512 MiB）、MP4、M4A 或 WebM（Opus 音轨）")
                             .disabled(busy || self.host.meetings.busy() || self.studio.migration.busy())
                             .on_click(cx.listener(|s, _, _, cx| s.pick_file(false, cx))),
                     )
                     .when(!narrow && !busy, |d| {
-                        d.child(muted("WAV / MP4 / M4A / WebM", cx))
+                        d.child(muted("WAV / MP3 / MP4 / M4A / WebM", cx))
                     }),
             )
             .child(
@@ -766,28 +811,45 @@ impl Workspace {
                         cx,
                     )),
             );
-        let buttons =
-            h_flex()
-                .gap_1()
-                .flex_wrap()
-                .when(job.saved() && job.kind == Kind::Plan, |d| {
-                    d.child(
-                        Button::new(("open-plan", key))
-                            .small()
-                            .label("查看清单")
-                            .on_click(cx.listener(move |s, _, w, cx| s.open_plan(id, w, cx))),
-                    )
-                })
-                .when(job.active() && !meetings, |d| {
-                    d.child(self.progress(job.kind.service(), cx))
-                })
-                .when(meetings && media && (job.saved() || job.archived()), |d| {
+        let buttons = h_flex()
+            .gap_1()
+            .flex_wrap()
+            .when(job.saved() && job.kind == Kind::Plan, |d| {
+                d.child(
+                    Button::new(("open-plan", key))
+                        .small()
+                        .label("查看清单")
+                        .on_click(cx.listener(move |s, _, w, cx| s.open_plan(id, w, cx))),
+                )
+            })
+            .when(job.active() && !meetings, |d| {
+                d.child(self.progress(job.kind.service(), cx))
+            })
+            .when(
+                meetings && media && (job.saved() || job.archived()) && !job.purging(),
+                |d| {
                     d.child(Button::new(("meeting-archive",key)).small().ghost()
                     .label(if job.archived(){"恢复会议"}else{"归档"})
                     .tooltip("一并处理本场关联档案，文件仍保留在本机。请先结束扩展授权并关闭校阅。")
                     .disabled(!self.archive_available())
                     .on_click(cx.listener(move|s,_,w,cx|s.move_meeting(id,w,cx))))
-                });
+                },
+            )
+            .when(meetings && media && job.archived(), |d| {
+                d.child(
+                    Button::new(("meeting-purge", key))
+                        .small()
+                        .ghost()
+                        .label(if job.purging() {
+                            "继续清理"
+                        } else {
+                            "永久清理"
+                        })
+                        .tooltip("仅清理这场会议已归档的本机副本，需在桌面再次确认。")
+                        .disabled(!self.archive_available())
+                        .on_click(cx.listener(move |s, _, w, cx| s.purge_meeting(id, w, cx))),
+                )
+            });
         #[cfg(not(target_os = "macos"))]
         let buttons = buttons.when_some(
             meetings.then(|| self.playable_recording(job)).flatten(),
@@ -843,7 +905,6 @@ impl Workspace {
                 )
             },
         );
-        #[cfg(target_os = "macos")]
         let buttons = buttons.when(
             meetings && job.saved() && !job.archive_only() && job.kind != Kind::Visual,
             |d| {
@@ -930,7 +991,6 @@ impl Workspace {
                         })),
                 )
             });
-        #[cfg(target_os = "macos")]
         let buttons = buttons.when(
             meetings && job.saved() && job.kind == Kind::Transcribe,
             |d| {

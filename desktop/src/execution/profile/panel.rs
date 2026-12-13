@@ -49,6 +49,7 @@ pub(crate) enum Reply {
 pub(crate) struct Change {
     before: Vec<Profile>,
     global: bool,
+    mcp_revision: Option<String>,
     acp: bool,
     op: Operation,
     pub summary: String,
@@ -155,6 +156,59 @@ fn destination(server: &Value) -> Result<(Target, String)> {
     }
 }
 
+pub(crate) fn selectable(p: &Profile) -> bool {
+    p.shared && !p.disabled && !p.http() && p.mode().mcp()
+}
+
+/// A native selection applies to exactly the visible, shared programs and
+/// thread snapshot the user reviewed. Legacy metadata alone grants nothing.
+pub(crate) fn check_selection(db: &Store, row: i64, m: &Value) -> Result<()> {
+    if m.get("config_revision").is_none() && m.get("expected_mcp_scope").is_none() {
+        return Ok(());
+    }
+    only(
+        m,
+        &[
+            "type",
+            "id",
+            "thread_id",
+            "config_revision",
+            "expected_mcp_scope",
+            "mcp_selection_mode",
+            "active_mcp_server_ids",
+        ],
+    )?;
+    let current = db.host_row(row)?;
+    let scope = &m["expected_mcp_scope"];
+    if m["config_revision"] != db.host_config_revision()?
+        || scope["mode"] != current["mcp_selection_mode"]
+        || scope["selected"] != current["active_mcp_server_ids"]
+        || db.ticket_for(row).is_some()
+    {
+        return Err(CHANGED.into());
+    }
+    let ids = m["active_mcp_server_ids"]
+        .as_array()
+        .filter(|ids| ids.len() <= MAX)
+        .ok_or(BAD)?;
+    if m["mcp_selection_mode"] != "manual" {
+        return Err(BAD.into());
+    }
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let profiles = list(db)?;
+    if current["execution_policy"] == "plan_readonly"
+        || !enabled(db)?
+        || ids.iter().enumerate().any(|(i, id)| {
+            ids[..i].contains(id) || !profiles.iter().any(|p| selectable(p) && id == &p.name)
+        })
+    {
+        return Err(BAD.into());
+    }
+    Ok(())
+}
+
 pub(crate) fn prepare(db: &Store, m: &Value) -> Result<Reply> {
     let kind = m["type"].as_str().ok_or(BAD)?;
     let before = list(db)?;
@@ -166,6 +220,18 @@ pub(crate) fn prepare(db: &Store, m: &Value) -> Result<Reply> {
             .iter()
             .position(|p| p.mode().mcp() && p.shared && p.name == name)
             .ok_or(BAD)
+    };
+    let mcp_revision = if matches!(
+        kind,
+        "mcp.add" | "mcp.update" | "mcp.delete" | "mcp.toggle_enabled" | "mcp.toggle_server"
+    ) {
+        let current = db.host_config_revision()?;
+        if m.get("config_revision").is_some_and(|v| v != &current) {
+            return Err(CHANGED.into());
+        }
+        Some(current)
+    } else {
+        None
     };
     let flag = |value: bool| if value { "启用" } else { "停用" };
     let (op, summary) = match kind {
@@ -187,7 +253,7 @@ pub(crate) fn prepare(db: &Store, m: &Value) -> Result<Reply> {
         "mcp.add" | "mcp.update" => {
             let add = kind == "mcp.add";
             let key = if add { "server" } else { "patch" };
-            only(m, &["type", "id", "name", key])?;
+            only(m, &["type", "id", "name", key, "config_revision"])?;
             let name = name.ok_or(BAD)?;
             let index = if add { None } else { Some(server(name)?) };
             if index.is_some_and(|i| before[i].authenticated()) {
@@ -215,7 +281,7 @@ pub(crate) fn prepare(db: &Store, m: &Value) -> Result<Reply> {
             )
         }
         "mcp.toggle_server" => {
-            only(m, &["type", "id", "name", "enabled"])?;
+            only(m, &["type", "id", "name", "enabled", "config_revision"])?;
             let name = name.ok_or(BAD)?;
             let on = m["enabled"].as_bool().ok_or(BAD)?;
             (
@@ -224,7 +290,7 @@ pub(crate) fn prepare(db: &Store, m: &Value) -> Result<Reply> {
             )
         }
         "mcp.delete" => {
-            only(m, &["type", "id", "name"])?;
+            only(m, &["type", "id", "name", "config_revision"])?;
             let name = name.ok_or(BAD)?;
             let index = server(name)?;
             if before[index].authenticated() {
@@ -236,7 +302,7 @@ pub(crate) fn prepare(db: &Store, m: &Value) -> Result<Reply> {
             )
         }
         "mcp.toggle_enabled" => {
-            only(m, &["type", "id", "enabled"])?;
+            only(m, &["type", "id", "enabled", "config_revision"])?;
             let on = m["enabled"].as_bool().ok_or(BAD)?;
             (
                 Operation::Global(on),
@@ -302,6 +368,7 @@ pub(crate) fn prepare(db: &Store, m: &Value) -> Result<Reply> {
     Ok(Reply::Review(Box::new(Change {
         before,
         global,
+        mcp_revision,
         acp,
         op,
         summary,
@@ -311,7 +378,14 @@ pub(crate) fn prepare(db: &Store, m: &Value) -> Result<Reply> {
 impl Change {
     pub(crate) fn approve(self, db: &Store) -> Result<Value> {
         let mut rows = list(db)?;
-        if rows != self.before || enabled(db)? != self.global || acp_enabled(db)? != self.acp {
+        if rows != self.before
+            || enabled(db)? != self.global
+            || acp_enabled(db)? != self.acp
+            || self
+                .mcp_revision
+                .as_ref()
+                .is_some_and(|r| db.host_config_revision().as_ref() != Ok(r))
+        {
             return Err(CHANGED.into());
         }
         match self.op {

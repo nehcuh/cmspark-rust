@@ -7,6 +7,7 @@ use store::host_activity::{self, Delivery};
 #[derive(Default)]
 pub(super) struct State {
     importing: bool,
+    preview: Option<preview::Pending>,
     pub(super) approval_nonce: HashMap<u64, uuid::Uuid>,
     revoked: bool,
     watch: Option<Task<()>>,
@@ -16,17 +17,34 @@ impl State {
     pub(super) fn stop(&mut self) {
         // Keep the one-slot limit until an outstanding Vision call exits.
         self.revoked = true;
+        if let Some(job) = &self.preview {
+            job.stop();
+        }
         self.approval_nonce.clear();
     }
 }
 
 mod extract;
+mod preview;
 impl Workspace {
-    pub(super) fn handle_activity(&mut self, peer: u64, m: &Value, cx: &mut Context<Self>) {
+    pub(super) fn handle_activity(
+        &mut self,
+        peer: u64,
+        m: &Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(db) = self.local.as_ref() else {
             return;
         };
         if !self.host.active(peer) || !self.host.peers.contains(&peer) || self.studio.quitting {
+            return;
+        }
+        if matches!(
+            m["type"].as_str(),
+            Some("activity.preview" | "activity.preview.cancel" | "activity.preview_ocr")
+        ) {
+            self.activity_preview(peer, m, w, cx);
             return;
         }
         if m["type"] == "activity.analyze" {
@@ -41,7 +59,7 @@ impl Workspace {
             }
             return;
         }
-        if self.host.activity.importing {
+        if self.host.activity.importing || self.host.activity.preview.is_some() {
             self.host.send(peer, host_activity::busy(m));
             return;
         }

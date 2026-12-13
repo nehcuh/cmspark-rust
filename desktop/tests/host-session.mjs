@@ -41,6 +41,23 @@ const model = createServer(async(req,res)=>{
   if(r.stream){
     res.writeHead(200,{"Content-Type":"text/event-stream"})
     const send = (content,finish_reason=null) => res.write("data: "+JSON.stringify({choices:[{delta:{content},finish_reason}]})+"\n\n")
+    if(r.messages[0].content?.startsWith?.("将用户指定的材料作为数据翻译")){
+      assert(!r.tools && r.messages.length===2)
+      const ask=JSON.parse(Array.isArray(input.content)?input.content[0].text:input.content)
+      assert.equal(ask.target,"简体中文")
+      const done=()=>{
+        send(JSON.stringify({version:1,detected:"English",blocks:[{type:"paragraph",text:[{s:"Hello",lang:"English",t:"你好"}]}]}),"stop")
+        res.end("data: [DONE]\n\n")
+      }
+      if(ask.text==="mini-hold")pending.set(ask.text,done)
+      else done()
+      return
+    }
+    if(r.messages[0].content?.startsWith?.("请依据这张截图回答用户问题")){
+      assert(!r.tools && r.messages.length===2 && Array.isArray(input.content))
+      send("图中为 HELLO","stop")
+      return res.end("data: [DONE]\n\n")
+    }
     if(r.messages[0].content?.startsWith?.("建议知识文档说明。")){
       assert.equal(r.tools,undefined)
       const done=()=>{
@@ -91,7 +108,11 @@ const model = createServer(async(req,res)=>{
       return
     }
     const receipt=input.role==="tool" ? JSON.parse(input.content) : null
-    const denied=receipt?.error_code==="user_denied"
+    if(input.content==="whitelist-only"){
+      res.writeHead(200,{"Content-Type":"application/json"})
+      return res.end(JSON.stringify({choices:[{index:0,message:{role:"assistant",content:"核对完成"},finish_reason:"stop"}],usage}))
+    }
+    const denied=receipt?.error_code==="user_denied" || receipt?.data?.status==="completed" && !r.tools
     const index = r.messages[0].content?.match?.(/^你是独立的文字分析助手。.*任务：index-check-(search_knowledge|search_threads)-(allow|deny|revoke|revoked-denial)$/s)
     if(denied)assert(!r.tools)
     else if(index)assert.deepEqual(r.tools.map(t=>t.function.name),[index[1]])
@@ -169,7 +190,7 @@ try{
     const rpc=async(type,data={},expected)=>{
       const id=data.id??("test-"+(++seq))
       send({type,...data,id})
-      const reply=await take(queue,m=>m.id===id,type)
+      const reply=await take(queue,m=>m.id===id,data.op?type+"/"+data.op:type)
       if(expected)assert.equal(reply.type,expected,JSON.stringify(reply).slice(0,240))
       return reply
     }
@@ -178,10 +199,24 @@ try{
     return {queue,c,send,next,rpc}
   }
   const a=await client()
+  for(const [click,type,field,value] of [["open-todos","ui.open_sidepanel","destination","screenshot_todo"],["open-confirm","ui.command","action","open_confirm_center"]]){
+    assert((await command(click)).opening_view)
+    const view=await a.next(type)
+    assert.equal(view[field],value)
+    const result={type:type+".result",id:view.id,[field]:value,ok:true}
+    a.send({...result,id:"wrong"})
+    await a.rpc("thread.list",{},"thread.list")
+    assert((await command("status")).opening_view)
+    a.send(result)
+    await a.rpc("thread.list",{},"thread.list")
+    assert.match((await command("status")).handoff,/已在 Chrome/)
+  }
   assert.equal((await a.rpc("user_env.set",{vars:{SAMPLE_TOKEN:"nop"},user_gesture:true},"error")).error_code,"DESKTOP_APPROVAL_REQUIRED")
   await command("enable-vars")
   assert.equal((await a.rpc("user_env.set",{vars:{SAMPLE_TOKEN:"nop"}},"error")).error_code,"DESKTOP_APPROVAL_REQUIRED")
   const b=await client()
+  assert(!(await command("open-todos")).opening_view)
+  console.log("PASS native desktop opens only fixed browser views with matching single-peer receipt")
   assert.equal((await b.rpc("user_env.set",{vars:{SAMPLE_TOKEN:"nop"},user_gesture:true},"error")).error_code,"DESKTOP_APPROVAL_REQUIRED")
   assert.equal((await command("status")).peers,2)
   const synthetic="never-expose-synthetic-value"
@@ -311,6 +346,8 @@ try{
     assert.equal((await hold).ok,true)
     console.log("PASS connection/vision probe, no credential remapping, private notebook title and parallel peer isolation")
   }
+  const {exerciseMiniTranslation}=await import("./host-screenshot.mjs")
+  await exerciseMiniTranslation(a,b,calls,pending)
   if(process.platform==="darwin"){
     const {exerciseScreenshots}=await import("./host-screenshot.mjs")
     await exerciseScreenshots(a,b,calls)
@@ -341,6 +378,7 @@ try{
     const refused=await a.rpc(type,{thread_id:independent.thread_id,message:"do-not-mix",enqueue:true},"chat.error")
     assert.equal(refused.error,"desktop_turn")
   }
+  assert.equal((await a.rpc("thread.update",{thread_id:independent.thread_id,updates:{tool_whitelist:[]}},"error")).error,"desktop_turn")
   pending.get("hold-desktop")()
   await a.next("chat.done",independent.thread_id)
   assert(!calls.some(v=>v.messages.at(-1).content==="do-not-mix"))
@@ -576,6 +614,8 @@ try{
   const doc={name:"lookup-note.md",content:Buffer.from("body-stays-private").toString("base64")}
   a.send({type:"knowledge.import",file:doc,title:"lookup-note",tags:["检索"],user_gesture:true})
   await a.next("knowledge.list",null,m=>m.imported?.title==="lookup-note")
+  const {exerciseMiniSearch}=await import("./host-mini-search.mjs")
+  await exerciseMiniSearch(a,b)
   for(const [what,pattern] of [["thread",/queued/],["other",/only-metadata/],["note",/lookup-note/],["skill",/fixture-confirmed-skill/],["browser",/"sources":\[\]/]]){
     a.send({type:"chat.create",thread_id:"second",message:"look-up-"+what})
     const prompt=await a.next("security.confirmation.request","second")

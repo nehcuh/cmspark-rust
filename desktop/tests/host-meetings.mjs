@@ -332,6 +332,8 @@ try {
     assert.equal(client.send(noAuth),false)
     send({type:"voice.model.get_state"})
     const initial = await state(d=>!d.dictation)
+    assert.equal(initial.lastDownloadError,null)
+    assert.equal(initial.modelPrewarm,false)
     assert.deepEqual(initial.desktopVoice.registered,[])
     const denied=await rpc("voice.model.download",{modelId:"small",source:"settings"})
     assert.equal(denied.type,"voice.model.error")
@@ -356,8 +358,35 @@ try {
     send({...change,expected_active:"medium"})
     await state(d=>d.active==="medium")
     assert.equal(client.send(noAuth),false)
+    const preload=process.env.CMSPARK_TEST_PRELOAD==="1"
+    const warm=(enabled,other={})=>rpc("voice.model.set_prefs",{
+      source:"settings",expected_active:"medium",user_gesture:true,modelPrewarm:enabled,...other,
+    })
+    if(preload) {
+      assert.equal((await warm(true,{user_gesture:false})).type,"error")
+      assert.equal((await warm(true,{expected_active:"small"})).type,"error")
+      const start=Date.now()
+      assert.equal((await command("approve-dictation")).granted,true)
+      const cold=await state(d=>d.dictation)
+      assert.equal(cold.desktopVoice.preloadHits,0)
+      const loaded=Date.now()-start
+      assert.equal((await warm(true)).type,"error")
+      await command("revoke-meeting")
+      await wait("cold engine retirement",async()=>(await command("meeting-status")).available)
+      const before=Date.now()
+      const enabled=await warm(true)
+      assert.equal(enabled.modelPrewarm,true)
+      const prepared=enabled.desktopVoice.preload==="ready"?enabled:await state(d=>d.preload==="ready")
+      assert.equal(prepared.desktopVoice.preloadHits,0)
+      assert.equal(prepared.desktopVoice.dictation,false)
+      assert.equal(client.send(noAuth),false)
+      console.log("PASS cold authorization "+loaded+"ms, background preload "+(Date.now()-before)+"ms, no audio permission")
+    }
+    const started=Date.now()
     assert.equal((await command("approve-dictation")).granted,true)
     const granted=await state(d=>d.dictation)
+    assert.equal(granted.desktopVoice.preloadHits,preload?1:0)
+    if(preload) console.log("PASS warm authorization "+(Date.now()-started)+"ms, independent state")
     assert(!("desktop_voice_nonce" in granted))
     assert.equal(granted.models.medium.status,"ready")
     assert.equal(granted.desktopVoice.refine,false)
@@ -420,6 +449,21 @@ try {
     await command("revoke-meeting")
     await state(d=>!d.session && !d.dictation)
     assert.equal(client.send(refine),false)
+    if(preload) {
+      await wait("first decoder retirement",async()=>(await command("meeting-status")).available)
+      const start=Date.now()
+      assert.equal((await command("approve-dictation")).granted,true)
+      const second=await state(d=>d.dictation && d.session!==sessionId)
+      assert.equal(second.desktopVoice.preloadHits,2)
+      assert.equal(client.send(refine),false)
+      console.log("PASS second warm authorization "+(Date.now()-start)+"ms, no replay")
+      await command("revoke-meeting")
+      await wait("second decoder retirement",async()=>(await command("meeting-status")).available)
+      const disabled=await warm(false)
+      assert.equal(disabled.modelPrewarm,false)
+      assert.equal(disabled.desktopVoice.preload,"idle")
+      assert.equal(disabled.desktopVoice.preloadHits,0)
+    }
     assert.equal(files().length,0)
     assert.equal(opened,0)
     console.log("PASS "+(classic?"classic WAV":"press/release PCM")+", TS adapter to real Whisper, single bound local refinement, revoke, no archive")
@@ -798,6 +842,10 @@ try {
   assert.equal((await rpc("meeting.get",{meeting_id:meeting})).type,"meeting.error")
   assert.equal((await rpc("meeting.recordings.list",{meeting_id:alias})).type,"meeting.error")
   assert.equal((await rpc("meeting.delete",{meeting_id:alias})).type,"meeting.error")
+  // Legacy deleteWorkbenchMeeting places the meeting ID in the actual
+  // request ID field. The read-only alias cannot authorize removal either.
+  assert(client.send({type:"meeting.delete",v:1,id:alias}))
+  assert.equal((await take(queue,"legacy delete refused",m=>m.id===alias)).type,"meeting.error")
   assert.equal((await rpc("meeting.set_transcript",{meeting_id:alias,text:"forbidden",source:"user_edit"})).type,"meeting.error")
   let viewed
   const dismiss=readDesktopMeeting(alias,body=>{viewed=body})
@@ -907,9 +955,13 @@ try {
     const prior=await read()
     assert.equal(prior.desktop_acoustic.usable,4)
     assert.equal((await group({desktop_acoustic_token:"wrong"})).type,"meeting.error")
-    const args={...groupFields,desktop_acoustic_token:prior.desktop_acoustic.token}
+    const chosenAutomatically=process.env.CMSPARK_GROUP_AUTO==="1"
+    const args={...groupFields,k:chosenAutomatically?0:2,desktop_acoustic_token:prior.desktop_acoustic.token}
     const grouped=await persist.request(task.meeting,"meeting.auto_diarize","meeting.diarized",args)
     assert(grouped.diarize.experimental && grouped.diarize.k===2)
+    const {desktopGroupCount}=load("chrome-extension/src/sidepanel/voice/meeting-diarize-upload.ts")
+    assert.equal(desktopGroupCount(grouped.diarize,args.k,prior.desktop_acoustic.usable),2)
+    assert.equal(grouped.diarize.auto,chosenAutomatically)
     const values=grouped.transcript.map(row=>row.speaker)
     assert.deepEqual(values,["发言人1","发言人1","发言人2","发言人2"])
     assert.deepEqual(grouped.original_transcript,prior.original_transcript)

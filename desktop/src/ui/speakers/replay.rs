@@ -3,8 +3,6 @@
 use super::*;
 use crate::transcription::track::Track;
 #[cfg(not(target_os = "macos"))]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(not(target_os = "macos"))]
 mod desktop;
 #[cfg(not(target_os = "macos"))]
 pub(crate) use desktop::Playback;
@@ -211,7 +209,6 @@ impl Control {
     }
 }
 
-#[cfg(target_os = "macos")]
 impl Review {
     pub(crate) fn cancel_playback(&self) {
         if self.playback.is_some()
@@ -222,7 +219,6 @@ impl Review {
     }
 }
 
-#[cfg(target_os = "macos")]
 impl Workspace {
     pub(super) fn playback_controls(&self, r: &Review, cx: &Context<Self>) -> Div {
         let Some(doc) = &r.doc else { return div() };

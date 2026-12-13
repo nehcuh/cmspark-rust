@@ -3,6 +3,7 @@
 //! values or serialize any per-voice feature data.
 use std::f32::consts::TAU;
 use std::sync::atomic::{AtomicBool, Ordering};
+use zeroize::Zeroizing;
 
 pub(crate) const RATE: usize = 16_000;
 const FRAME: usize = 512;
@@ -11,6 +12,7 @@ const BANDS: [f32; 12] = [
 ];
 pub(crate) type Vector = [f32; 15];
 const INSUFFICIENT: &str = "录音中可区分的有效语音不足，请手动署名或减少分组数";
+const STOPPED: &str = "已停止分组";
 
 #[derive(Default)]
 pub(crate) struct Features {
@@ -114,7 +116,13 @@ pub(crate) fn cluster(
     k: usize,
     stop: &AtomicBool,
 ) -> Result<Vec<usize>, String> {
-    if !(2..=6).contains(&k) || points.len() < k * 2 {
+    if stop.load(Ordering::Acquire) {
+        return Err(STOPPED.into());
+    }
+    if !matches!(k, 0 | 2..=6)
+        || points.len() < k.max(2) * 2
+        || points.iter().flatten().any(|v| !v.is_finite())
+    {
         return Err(INSUFFICIENT.into());
     }
     for d in 0..points[0].len() {
@@ -132,8 +140,73 @@ pub(crate) fn cluster(
             p[d] = (p[d] - mean) / scale.max(floor) * if d == 0 { 2.5 } else { 1. };
         }
     }
-    let mut centers = vec![points[0]];
+    if k != 0 {
+        return assign(points, k, stop);
+    }
+    // Same selection criterion as Companion's audio_cluster. A silent or
+    // ambiguous recording never gets a fabricated two-person fallback.
+    let mut best = None;
+    let mut score = 0_f32;
+    for n in 2..=6.min(points.len() / 2) {
+        if stop.load(Ordering::Acquire) {
+            return Err(STOPPED.into());
+        }
+        if let Ok(labels) = assign(points, n, stop) {
+            let separation = silhouette(points, &labels, n, stop)?;
+            if separation > score {
+                score = separation;
+                best = Some(labels);
+            }
+        }
+    }
+    if stop.load(Ordering::Acquire) {
+        return Err(STOPPED.into());
+    }
+    best.ok_or_else(|| INSUFFICIENT.into())
+}
+
+// All turns participate in the clustering. For long meetings use at most
+// 128 evenly spaced anchors for scoring; no n-by-n allocation or upload.
+fn silhouette(
+    points: &[Vector],
+    labels: &[usize],
+    k: usize,
+    stop: &AtomicBool,
+) -> Result<f32, String> {
+    let mut counts = [0usize; 6];
+    for label in labels {
+        counts[*label - 1] += 1;
+    }
+    let samples = points.len().min(128);
+    let mut total = 0.;
+    for i in 0..samples {
+        if stop.load(Ordering::Acquire) {
+            return Err(STOPPED.into());
+        }
+        let at = i * (points.len() - 1) / (samples - 1);
+        let own = labels[at] - 1;
+        let mut sums = [0.; 6];
+        for (point, label) in points.iter().zip(labels) {
+            sums[*label - 1] += distance(&points[at], point).sqrt();
+        }
+        let within = sums[own] / (counts[own] - 1) as f32;
+        let next = (0..k)
+            .filter(|&j| j != own)
+            .map(|j| sums[j] / counts[j] as f32)
+            .fold(f32::INFINITY, f32::min);
+        if next.max(within) > 0. {
+            total += (next - within) / next.max(within);
+        }
+    }
+    Ok(total / samples as f32)
+}
+
+fn assign(points: &[Vector], k: usize, stop: &AtomicBool) -> Result<Vec<usize>, String> {
+    let mut centers = Zeroizing::new(vec![points[0]]);
     while centers.len() < k {
+        if stop.load(Ordering::Acquire) {
+            return Err(STOPPED.into());
+        }
         let nearest = |p: &Vector| {
             centers
                 .iter()
@@ -152,10 +225,10 @@ pub(crate) fn cluster(
     let mut labels = vec![usize::MAX; points.len()];
     for _ in 0..24 {
         if stop.load(Ordering::Acquire) {
-            return Err("已停止分组".into());
+            return Err(STOPPED.into());
         }
         let mut counts = vec![0usize; k];
-        let mut sums = vec![[0.; 15]; k];
+        let mut sums = Zeroizing::new(vec![[0.; 15]; k]);
         let mut changed = false;
         for (p, label) in points.iter().zip(&mut labels) {
             let nearest = centers
@@ -182,6 +255,7 @@ pub(crate) fn cluster(
         }
     }
     let mut ids = vec![0; k];
+    let mut final_counts = [0usize; 6];
     let mut next = 1;
     for label in &mut labels {
         if ids[*label] == 0 {
@@ -189,6 +263,52 @@ pub(crate) fn cluster(
             next += 1;
         }
         *label = ids[*label];
+        final_counts[*label - 1] += 1;
+    }
+    if final_counts[..k].iter().any(|&n| n < 2) {
+        return Err(INSUFFICIENT.into());
     }
     Ok(labels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn auto_requires_repeatable_acoustic_groups_and_is_bounded_on_long_input() {
+        let point = |x: f32| {
+            let mut p = [0.; 15];
+            p[0] = x;
+            p
+        };
+        let stop = AtomicBool::default();
+        for n in [2, 3, 6] {
+            let expected = (0..132).map(|i| 1 + i % n).collect::<Vec<_>>();
+            let mut points = expected
+                .iter()
+                .map(|&i| point(i as f32))
+                .collect::<Vec<_>>();
+            assert_eq!(cluster(&mut points, 0, &stop).unwrap(), expected);
+        }
+        for k in [0, 1, 2, 7, usize::MAX] {
+            assert!(cluster(&mut [point(1.), point(2.), point(2.), point(2.)], k, &stop).is_err());
+            assert!(cluster(&mut [point(1.); 8], k, &stop).is_err());
+        }
+        assert!(
+            cluster(
+                &mut [point(1.), point(1.), point(2.), point(f32::NAN)],
+                0,
+                &stop
+            )
+            .is_err()
+        );
+        assert!(
+            cluster(
+                &mut [point(1.), point(1.), point(2.), point(2.)],
+                0,
+                &AtomicBool::new(true)
+            )
+            .is_err()
+        );
+    }
 }

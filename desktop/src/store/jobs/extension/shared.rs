@@ -8,12 +8,12 @@ use std::io::Read;
 
 const GONE: &str = "会议档案已变化或无法打开，请重新选择。";
 #[cfg(unix)]
-type Version = (u64, u64, i64, i64, u64);
+pub(crate) type Version = (u64, u64, i64, i64, u64);
 #[cfg(windows)]
-type Version = directory::Stamp;
+pub(crate) type Version = directory::Stamp;
 
 #[cfg(unix)]
-fn version(file: &File) -> Result<Version> {
+pub(in crate::store) fn version(file: &File) -> Result<Version> {
     let m = file.metadata().map_err(|_| GONE)?;
     if !m.is_file()
         || m.nlink() != 1
@@ -33,9 +33,15 @@ fn version(file: &File) -> Result<Version> {
 }
 
 #[cfg(windows)]
-fn version(file: &File) -> Result<Version> {
+pub(in crate::store) fn version(file: &File) -> Result<Version> {
     verify_private(file)?;
     directory::stamp(file).map_err(|_| GONE.into())
+}
+
+pub(crate) fn private_file(path: &Path) -> Result<(File, Version)> {
+    let file = crate::library::directory::selected(path, true).map_err(|_| GONE)?;
+    let version = version(&file)?;
+    Ok((file, version))
 }
 
 #[derive(PartialEq, Eq)]
@@ -55,15 +61,7 @@ impl Source {
             return Err(GONE.into());
         }
         let path = job.existing(&db.meeting_dir()?)?;
-        #[cfg(target_os = "macos")]
-        let file = File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
-            .open(&path)
-            .map_err(|_| GONE)?;
-        #[cfg(not(target_os = "macos"))]
-        let file = directory::selected(&path, true).map_err(|_| GONE)?;
-        let version = version(&file)?;
+        let (file, version) = private_file(&path)?;
         let started = db
             .db
             .query_row("SELECT started FROM native_jobs WHERE id=?", [id], |r| {

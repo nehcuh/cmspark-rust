@@ -407,17 +407,24 @@ fn meeting(scan: &mut Scan<'_>, dir: &Folder<'_>, id: &str) -> Result<()> {
     }
     let visual = visual::read(scan, dir, id)?;
     if recordings.is_empty() && latest.is_none() && original.is_none() && minutes.is_none() {
-        if let Some((attachment, count)) = visual {
+        if let Some(evidence) = visual {
+            let key = evidence.key(id);
             let data = Visual {
-                attachment,
+                attachment: evidence.body,
                 title: title(meta.title, &mut scan.batch.counts),
                 started,
                 family: None,
+                recovered: evidence.recovered,
             };
-            if let Some(item) = scan.item(key("meeting-visual", id), data)? {
+            if let Some(item) = scan.item(key, data)? {
                 scan.batch.visuals.push(item);
-                scan.batch.counts.meetings += 1;
-                scan.batch.counts.visual_frames += count;
+                if evidence.recovered {
+                    scan.batch.counts.recoverable_meetings += 1;
+                    scan.batch.counts.recoverable_frames += evidence.count;
+                } else {
+                    scan.batch.counts.meetings += 1;
+                    scan.batch.counts.visual_frames += evidence.count;
+                }
             }
             return Ok(());
         }
@@ -454,8 +461,8 @@ fn meeting(scan: &mut Scan<'_>, dir: &Folder<'_>, id: &str) -> Result<()> {
         data.stale = false;
     }
     data.original = original;
-    let mut visual_added = false;
-    if let Some((attachment, count)) = visual {
+    let mut visual_added = None;
+    if let Some(visual) = visual {
         let revision = hash(&serde_json::to_vec(&data).map_err(|_| INVALID)?);
         if scan
             .known
@@ -466,16 +473,22 @@ fn meeting(scan: &mut Scan<'_>, dir: &Folder<'_>, id: &str) -> Result<()> {
                 Some((source, receipt, _)) => (source.clone(), receipt.clone()),
                 None => (origin.clone(), revision),
             };
+            let key = visual.key(id);
             let evidence = Visual {
-                attachment,
+                attachment: visual.body,
                 title: data.title.clone(),
                 started,
                 family: Some(family),
+                recovered: visual.recovered,
             };
-            if let Some(item) = scan.item(key("meeting-visual", id), evidence)? {
+            if let Some(item) = scan.item(key, evidence)? {
                 scan.batch.visuals.push(item);
-                scan.batch.counts.visual_frames += count;
-                visual_added = true;
+                if visual.recovered {
+                    scan.batch.counts.recoverable_frames += visual.count;
+                } else {
+                    scan.batch.counts.visual_frames += visual.count;
+                }
+                visual_added = Some(visual.recovered);
             }
         }
     }
@@ -494,8 +507,12 @@ fn meeting(scan: &mut Scan<'_>, dir: &Folder<'_>, id: &str) -> Result<()> {
             .map(|r| r.size as u64)
             .sum::<u64>();
         scan.batch.meetings.push(item);
-    } else if visual_added {
-        scan.batch.counts.meetings += 1;
+    } else if let Some(recovered) = visual_added {
+        if recovered {
+            scan.batch.counts.recoverable_meetings += 1;
+        } else {
+            scan.batch.counts.meetings += 1;
+        }
     }
     Ok(())
 }

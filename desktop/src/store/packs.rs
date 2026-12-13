@@ -30,7 +30,8 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         child INTEGER PRIMARY KEY REFERENCES native_workers(child) ON DELETE CASCADE,
         pack TEXT NOT NULL, at TEXT NOT NULL);",
     )
-    .map_err(db_error)
+    .map_err(db_error)?;
+    distill::scan::init(db)
 }
 
 fn builtin() -> &'static [Value] {

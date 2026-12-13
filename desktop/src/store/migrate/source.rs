@@ -108,16 +108,12 @@ impl Scan<'_> {
     }
 
     pub fn json<T: DeserializeOwned>(&mut self, dir: &Folder<'_>, name: &str) -> Result<T> {
-        self.checked_json(dir, name)?.ok_or_else(|| INVALID.into())
+        serde_json::from_slice(&self.json_bytes(dir, name)?).map_err(|_| INVALID.into())
     }
 
     // Invalid optional sidecar contents are distinct from a missing,
     // over-limit, moved or linked source. The latter abort the whole import.
-    pub fn checked_json<T: DeserializeOwned>(
-        &mut self,
-        dir: &Folder<'_>,
-        name: &str,
-    ) -> Result<Option<T>> {
+    pub fn json_bytes(&mut self, dir: &Folder<'_>, name: &str) -> Result<Zeroizing<Vec<u8>>> {
         check(self.stop)?;
         dir.checked(name, false, |file, size| {
             if size > MAX_JSON || size > MAX_JSON_TOTAL - self.json {
@@ -128,7 +124,7 @@ impl Scan<'_> {
             let mut bytes = Zeroizing::new(vec![0; size]);
             file.read_exact(&mut bytes).map_err(|_| INVALID)?;
             self.seal.update(&bytes);
-            Ok(serde_json::from_slice(&bytes).ok())
+            Ok(bytes)
         })
     }
 

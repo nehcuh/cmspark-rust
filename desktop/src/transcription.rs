@@ -11,7 +11,7 @@ mod recognizer;
 pub(crate) mod track;
 #[cfg(windows)]
 pub(crate) use recognizer::validate_pinned;
-pub(crate) use recognizer::{Captioner, decode, timestamp};
+pub(crate) use recognizer::{Captioner, Prepared, decode, timestamp};
 
 pub(crate) fn audible(pcm: &[f32]) -> bool {
     // A conservative energy gate, not a claim of speech detection. No

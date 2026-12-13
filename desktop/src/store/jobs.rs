@@ -135,7 +135,10 @@ impl Kind {
         match self {
             Self::Microphone => ext == "wav",
             Self::Screen | Self::ScreenAndMic => ext == "mp4",
-            Self::Import => matches!(ext, "mp4" | "wav" | "m4a" | "webm"),
+            Self::Import => {
+                matches!(ext, "mp4" | "wav" | "m4a" | "webm")
+                    || cfg!(target_os = "macos") && ext == "mp3"
+            }
             Self::Transcribe | Self::Visual => ext == "txt",
             k if k.notes() => ext == "md",
             _ => ext.is_empty(),
@@ -157,7 +160,10 @@ pub struct Job {
 
 impl Job {
     pub(crate) fn archived(&self) -> bool {
-        self.state == "archived"
+        self.state == "archived" || self.purging()
+    }
+    pub(crate) fn purging(&self) -> bool {
+        self.state == "purging"
     }
     pub fn archive_only(&self) -> bool {
         self.archive_only
@@ -180,6 +186,7 @@ impl Job {
         match self.state.as_str() {
             "running" => "进行中",
             "archived" => "已归档",
+            "purging" => "待继续清理",
             "done" if self.kind.meeting() => "已保存",
             "done" => "已返回",
             "stopped" => "已停止",
@@ -326,7 +333,7 @@ impl Store {
             .db
             .prepare(
                 "SELECT id,kind,parent,started,state,file,detail,archive_only FROM native_jobs
-            WHERE (?1=0 OR file<>'') AND (state='archived')=?3 ORDER BY (state='running') DESC,id DESC LIMIT ?2",
+            WHERE (?1=0 OR file<>'') AND (state IN ('archived','purging'))=?3 ORDER BY (state='running') DESC,id DESC LIMIT ?2",
             )
             .map_err(db_error)?;
         stmt.query_map(params![meetings, limit, archived], decode)

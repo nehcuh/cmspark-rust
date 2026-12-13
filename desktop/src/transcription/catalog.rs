@@ -106,6 +106,9 @@ impl Catalog {
     pub(crate) fn entries(&self) -> impl Iterator<Item = &str> {
         self.registry.entries.keys().map(String::as_str)
     }
+    pub(crate) fn registered(&self, path: &Path) -> bool {
+        id(path).is_some_and(|id| self.registry.entries.get(id).is_some_and(|p| p == path))
+    }
     pub(crate) fn active(&self) -> Option<&str> {
         self.registry.active.as_deref()
     }
@@ -149,6 +152,9 @@ impl Catalog {
         Ok(())
     }
     pub(crate) fn enroll(&mut self, db: &Store, verified: Verified) -> Result<()> {
+        self.register(db, verified, true)
+    }
+    fn register(&mut self, db: &Store, verified: Verified, activate: bool) -> Result<()> {
         let path = verified.0;
         let key = id(&path).ok_or(BAD)?;
         if !path.is_absolute() {
@@ -159,7 +165,9 @@ impl Catalog {
             return Err("已登记同名权重。如需换路径，请先移除原登记。".into());
         }
         next.entries.insert(key.into(), path);
-        next.active = Some(key.into());
+        if activate {
+            next.active = Some(key.into());
+        }
         self.save(db, next)
     }
     pub(crate) fn select(&mut self, db: &Store, key: &str, remove: bool) -> Result<()> {
@@ -182,6 +190,25 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installation_and_activation_are_separate_choices_even_after_restart() {
+        let root = crate::store::private_test_dir();
+        let db = Store::memory();
+        let mut catalog = Catalog::default();
+        let medium = root.path().join("ggml-medium.bin");
+        let small = root.path().join("ggml-small.bin");
+        catalog.enroll(&db, Verified(medium.clone())).unwrap();
+        catalog
+            .register(&db, Verified(small.clone()), false)
+            .unwrap();
+        assert_eq!(catalog.selected(), Some(medium.clone()));
+        let mut restored = Catalog::default();
+        assert!(restored.restore(&db).unwrap());
+        assert_eq!(restored.selected(), Some(medium));
+        restored.select(&db, "small", false).unwrap();
+        assert_eq!(restored.selected(), Some(small));
+    }
 
     #[test]
     fn registration_tracks_only_validated_local_paths_and_never_deletes_weights() {

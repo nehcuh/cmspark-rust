@@ -419,6 +419,16 @@ impl Workspace {
         }
         let result = self.perform_fleet(&command).map(|data| {
             if command.tool == "board_complete" {
+                // Finish the textual reply, but never resume tools or a queued
+                // successor under a scope the user just closed.
+                for run in self.host.live.values_mut().filter(|r| r.turn.thread == command.thread) {
+                    run.board_closed = true;
+                }
+                if let Some(queue) = self.host.queued.remove(&command.thread) {
+                    for (peer, m) in queue {
+                        self.host.response(peer, &m, json!({"type":"chat.error","thread_id":command.thread,"error":"board_complete"}));
+                    }
+                }
                 self.host.release_editor(&command.thread);
             } else if matches!(
                 command.tool,
@@ -738,6 +748,10 @@ impl Workspace {
                 }
                 let raw = db.add_hint(parent, label(m, "text", 2000)?)?;
                 self.host.claim_board(&host, peer);
+                self.host.send(
+                    peer,
+                    json!({"type":"fleet.followup.invalidated","thread_id":host}),
+                );
                 Ok(
                     json!({"type":"board.add_hint_result","family":"board","request_type":kind,
                     "host_thread_id":host,"thread_id":public,"raw_board":raw}),

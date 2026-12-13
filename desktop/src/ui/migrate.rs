@@ -131,7 +131,7 @@ impl Workspace {
             return;
         };
         let copying = matches!(action, Action::Confirm(..));
-        let media = matches!(&action,Action::Confirm(plan,_) if plan.counts.meetings>0);
+        let media = matches!(&action,Action::Confirm(plan,_) if plan.counts.meetings>0 || plan.include_recovered);
         let target = match db.migration_target(media) {
             Ok(target) => target,
             Err(e) => {
@@ -266,15 +266,25 @@ impl Workspace {
         let can_model = c.connection.is_some() && self.model_slot_empty(cx);
         let model = can_model && m.include_model;
         let preferences = c.preferences.available() && plan.include_preferences;
+        let recover = c.recoverable_frames > 0 && plan.include_recovered;
         let empty = c.projects == 0
             && c.memberships == 0
             && c.threads == 0
             && c.meetings == 0
+            && !recover
             && !model
             && !preferences;
         area=area.child(div().font_weight(FontWeight::MEDIUM).child(summary(c)))
             .child(muted(format!("已存在 {} 项，同标识冲突 {} 项，均不覆盖。跳过 {} 项，隐藏 {} 处疑似敏感原文。",c.duplicates,c.conflicts,c.skipped,c.masked),cx))
-            .when(c.damaged_visuals>0,|d|d.child(muted(format!("{} 份画面文字损坏或归属不符，原件保留在旧目录。请先备份，再在旧版画面复核中保留损坏文件并重新提取，完成后可再次导入。",c.damaged_visuals),cx)))
+            .when(c.damaged_visuals>0,|d|d.child(muted(format!("{} 份画面记录损坏或归属不符。原件保留在旧目录，修复后可重新导入完整版本。",c.damaged_visuals),cx)))
+            .when(c.recoverable_frames>0,|d|d.child(muted(format!("可从截断文件的开头恢复 {} 帧完整文字。另存只读副本，附原文件大小和 SHA-256 供核对。",c.recoverable_frames),cx))
+                .child(Button::new("migration-recover").ghost().label(if recover{"已选恢复副本 · 点击取消"}else{"同时恢复完整帧文字"})
+                    .on_click(cx.listener(|s,_,_,cx| {
+                        if let Some(plan) = s.studio.migration.preview.as_mut() {
+                            plan.include_recovered = !plan.include_recovered;
+                            cx.notify();
+                        }
+                    }))))
             .child(muted("只复制用户与助手正文、转写原稿与校订稿、纪要、画面识别文字与说明和正式录制文件。排除截图、回收站、工具记录、附件、临时音频、参考笔记及密钥配置。文本和媒体可能含私人信息，将以明文保存在本机。继续对话时历史内容可能发送给你选择的模型。",cx));
         if c.preferences.available() {
             area = area
@@ -398,6 +408,62 @@ mod tests {
         }
         assert!(w.find(id).visible(), "{id}");
         w.click(id, cx);
+    }
+
+    #[gpui_kit::test]
+    fn opt_in_recovery_is_available_without_a_recording_or_a_transcript(cx: &mut TestAppContext) {
+        use std::fs;
+        let root = crate::store::private_test_dir();
+        let archive = root.path().canonicalize().unwrap().join("fixture");
+        let source = archive.join("meetings/meeting01");
+        fs::create_dir_all(&source).unwrap();
+        let at = "2026-12-12T12:00:00Z";
+        let meta =
+            serde_json::json!({"id":"meeting01","title":"Fixture","started_at":at,"status":"done"});
+        let frame = serde_json::json!({"meetingId":"meeting01","recordingId":"r","frameId":"f","timeMs":1000,
+            "width":16,"height":12,"mime":"image/png","sha256":"b".repeat(64),"status":"completed",
+            "model":"fixture","profileId":"internal","endpoint":"https://fixture.invalid","analyzedAt":at,
+            "recognizedText":"画面文字","description":"","uncertainties":[]});
+        fs::write(source.join("meta.json"), meta.to_string()).unwrap();
+        let original = format!("[{frame},");
+        let file = source.join("visual-evidence.json");
+        fs::write(&file, &original).unwrap();
+        let (window, app) = crate::tests::fixture(cx, false);
+        cx.update_window(window, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.local = Some(Store::open(&root.path().join("native")).unwrap());
+                s.page(Page::Settings, w, cx);
+            });
+            click(w, cx, "migration-pick");
+        })
+        .unwrap();
+        cx.simulate_path_prompt_response(|_| Some(vec![archive.clone()]));
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            let m = &app.read(cx).studio.migration;
+            let plan = m.preview.as_ref().unwrap();
+            assert_eq!(plan.counts.meetings, 0);
+            assert_eq!(plan.counts.recoverable_frames, 1);
+            assert!(!plan.include_recovered);
+            click(w, cx, "migration-recover");
+            assert!(
+                app.read(cx)
+                    .studio
+                    .migration
+                    .preview
+                    .as_ref()
+                    .unwrap()
+                    .include_recovered
+            );
+            click(w, cx, "migration-confirm");
+        })
+        .unwrap();
+        cx.run_until_parked();
+        app.read_with(cx, |s, _| {
+            assert_eq!(s.studio.meetings.len(), 1, "{}", s.studio.migration.status);
+            assert!(s.studio.meetings[0].detail.contains("部分恢复"));
+            assert_eq!(fs::read_to_string(file).unwrap(), original);
+        });
     }
 
     #[gpui_kit::test]

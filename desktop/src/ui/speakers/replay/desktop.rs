@@ -142,14 +142,6 @@ fn prepare(
 }
 
 impl Workspace {
-    pub(crate) fn review_busy(&self) -> bool {
-        self.studio.playback.is_some()
-    }
-    pub(crate) fn cancel_review(&self) {
-        if let Some(p) = &self.studio.playback {
-            p.stop();
-        }
-    }
     pub(crate) fn playable_recording(&self, job: &Job) -> Option<u64> {
         source(job, |id| {
             self.studio.meetings.iter().find(|j| j.id == id).cloned()

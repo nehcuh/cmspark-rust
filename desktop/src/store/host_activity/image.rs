@@ -321,3 +321,66 @@ impl Store {
         Ok(())
     }
 }
+
+#[cfg(any(test, target_os = "macos"))]
+fn region(rect: &Value, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+    fields(rect, &["x", "y", "width", "height"]).ok()?;
+    let part = |k: &str| u32::try_from(rect[k].as_u64()?).ok();
+    let (x, y, w, h) = (part("x")?, part("y")?, part("width")?, part("height")?);
+    (w > 0 && h > 0 && x.checked_add(w)? <= width && y.checked_add(h)? <= height)
+        .then_some((x, y, w, h))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn preview_ocr(m: &Value) -> Option<String> {
+    fields(m, &["type", "id", "image_base64", "rect", "ocr_language"]).ok()?;
+    let lang = m["ocr_language"]
+        .as_str()
+        .filter(|l| matches!(*l, "zh-Hans" | "zh-Hant" | "en-US"))?;
+    let encoded = m["image_base64"]
+        .as_str()
+        .filter(|s| (4..=8388608).contains(&s.len()))?;
+    let png = Zeroizing::new(STANDARD.decode(encoded).ok()?);
+    validate_image(&png).ok()?;
+    let pixels = ::image::load_from_memory_with_format(&png, ::image::ImageFormat::Png).ok()?;
+    let (x, y, w, h) = region(&m["rect"], pixels.width(), pixels.height())?;
+    let mut crop = Zeroizing::new(Vec::new());
+    pixels
+        .crop_imm(x, y, w, h)
+        .write_to(&mut Cursor::new(&mut *crop), ::image::ImageFormat::Png)
+        .ok()?;
+    let text = vision::recognize(&crop, lang)?;
+    let title = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!title.is_empty() && title.encode_utf16().count() <= 200).then_some(title)
+}
+
+#[cfg(test)]
+#[test]
+fn preview_rejects_overflow_out_of_frame_and_empty_crops() {
+    let rect = |x: i64, w: u64| json!({"x":x,"y":2,"width":w,"height":8});
+    assert_eq!(region(&rect(3, 7), 10, 10), Some((3, 2, 7, 8)));
+    for r in [
+        rect(-1, 1),
+        rect(3, 8),
+        rect(3, 0),
+        rect(3, u32::MAX.into()),
+        rect(0, u64::MAX),
+    ] {
+        assert!(region(&r, 10, 10).is_none());
+    }
+    assert!(region(&rect(3, 7), 10, 9).is_none());
+}
+
+pub(crate) fn checked_png(encoded: &str) -> Option<Zeroizing<Vec<u8>>> {
+    if !(4..=8_388_608).contains(&encoded.len()) {
+        return None;
+    }
+    let png = Zeroizing::new(STANDARD.decode(encoded).ok()?);
+    validate_image(&png).ok()?;
+    Some(png)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn read_png(png: &[u8], language: &str) -> Option<String> {
+    vision::recognize(png, language).filter(|s| !s.trim().is_empty() && s.len() <= 128 * 1024)
+}

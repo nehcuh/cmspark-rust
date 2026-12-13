@@ -80,6 +80,7 @@ impl Store {
             "id",
             "pack_revision",
             "request_id",
+            "copy_source",
             "user_gesture",
             "kind",
             "disabled",
@@ -159,6 +160,36 @@ impl Store {
                 return Err(BAD.into());
             }
             p["tools"] = json!({"mode":t["mode"],"allow":allow,"deny":deny});
+        }
+        if let Some(copy) = m.get("copy_source") {
+            if m.get("id").is_some()
+                || m.get("pack_revision").is_some()
+                || copy.as_object().is_none_or(|obj| {
+                    obj.keys().any(|k| {
+                        !matches!(k.as_str(), "pack_id" | "pack_revision" | "scope_confirmed")
+                    })
+                })
+                || copy.get("scope_confirmed").is_some_and(|v| !v.is_boolean())
+            {
+                return Err(BAD.into());
+            }
+            let source = self.pack(copy["pack_id"].as_str().ok_or(BAD)?)?;
+            if source["origin"] != "installed" || !copy["pack_revision"].is_string() {
+                return Err(BAD.into());
+            }
+            unchanged(copy, &source)?;
+            if m.get("tools").is_none() {
+                p["tools"] = json!({"mode":"allowlist","allow":[],"deny":[]});
+            }
+            if copy["scope_confirmed"] != true
+                && (p["tools"]["mode"] != "allowlist"
+                    || p["tools"]["allow"] != json!([])
+                    || ["skill_refs", "knowledge_refs", "mcp_servers"]
+                        .iter()
+                        .any(|k| p[*k] != json!([])))
+            {
+                return Err("文本模板副本默认没有工具或关联资料。请单独核对新增范围。".into());
+            }
         }
         self.check_refs(&p)?;
         let id = p["id"].as_str().ok_or(BAD)?;

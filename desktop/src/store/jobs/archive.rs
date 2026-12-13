@@ -1,7 +1,10 @@
 //! Reversible, local-only meeting archive. Change journal visibility for
 //! the entire recording family without moving, opening or deleting files.
+//! A separate, explicitly confirmed operation can purge archived copies.
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
+mod purge;
+pub(crate) use purge::Purge;
 
 const CHANGED: &str = "本次会议或关联档案已变化，请重新核对。";
 const WRITE: &str = "暂时无法更改会议归档状态，请稍后重试。";
@@ -36,7 +39,7 @@ impl Store {
             .map_err(db_error)
         };
         let mut edges = String::from(
-            "SELECT id AS a,parent AS b FROM native_jobs WHERE parent IS NOT NULL AND state IN ('done','archived','running')",
+            "SELECT id AS a,parent AS b FROM native_jobs WHERE parent IS NOT NULL AND state IN ('done','archived','purging','running')",
         );
         if exists("speaker_reviews")? {
             edges.push_str(
@@ -69,6 +72,7 @@ impl Store {
             || assets.iter().any(|j| {
                 !j.kind.meeting()
                     || j.file.is_empty()
+                    || j.purging()
                     || if restore { !j.archived() } else { !j.saved() }
             })
         {

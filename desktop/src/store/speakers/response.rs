@@ -38,10 +38,6 @@ impl Archive {
             return Err(CHANGED.into());
         }
         let source = self.check_revision(doc)?;
-        let info = source.file.metadata().map_err(|_| CHANGED)?;
-        if info.uid() != unsafe { libc::geteuid() } || info.mode() & 0o077 != 0 {
-            return Err("转写文件权限异常，请先检查。".into());
-        }
         let destination = job.path(&self.0.meeting_dir()?)?;
         let output = Output::open(&self.0)?;
         let current = self.0.job(job.id)?;

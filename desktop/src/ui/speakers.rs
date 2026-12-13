@@ -11,7 +11,7 @@ use std::{
 };
 
 mod notes;
-mod replay;
+pub(crate) mod replay;
 
 pub(crate) struct Review {
     doc: Option<Arc<Document>>,
@@ -60,7 +60,7 @@ impl Review {
             languages: false,
             index: 0,
             note_page: 0,
-            groups: 2,
+            groups: 0,
             changed: false,
             confirming_close: false,
             active: None,
@@ -147,27 +147,27 @@ fn perform(db: Archive, work: Work, stop: &AtomicBool) -> Result<Done> {
 impl Workspace {
     pub(crate) fn review_unsaved(&self, cx: &App) -> bool {
         self.studio
-            .mac
             .review
             .as_ref()
             .is_some_and(|r| r.changed || r.pending(cx))
     }
 
     pub(crate) fn review_busy(&self) -> bool {
+        #[cfg(not(target_os = "macos"))]
+        if self.studio.playback.is_some() {
+            return true;
+        }
         self.studio
-            .mac
             .review
             .as_ref()
             .is_some_and(|r| r.active.is_some())
     }
     pub(crate) fn cancel_review(&self) {
-        if let Some(stop) = self
-            .studio
-            .mac
-            .review
-            .as_ref()
-            .and_then(|r| r.active.as_ref())
-        {
+        #[cfg(not(target_os = "macos"))]
+        if let Some(p) = &self.studio.playback {
+            p.stop();
+        }
+        if let Some(stop) = self.studio.review.as_ref().and_then(|r| r.active.as_ref()) {
             stop.store(true, Ordering::Release);
         }
     }
@@ -183,7 +183,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        self.studio.mac.review = Some(Review::new(w, cx));
+        self.studio.review = Some(Review::new(w, cx));
         self.review_task(Work::Load(id), w, cx);
     }
 
@@ -194,7 +194,7 @@ impl Workspace {
         let busy = self.studio.migration.busy()
             || self.busy()
             || self.studio.runtime.busy(Service::Meeting);
-        let Some(r) = self.studio.mac.review.as_mut() else {
+        let Some(r) = self.studio.review.as_mut() else {
             return;
         };
         let playback = if let Work::Play(doc, row, control) = &work {
@@ -273,7 +273,6 @@ impl Workspace {
                             .update_in(cx, |s, _, cx| {
                                 let same = s
                                     .studio
-                                    .mac
                                     .review
                                     .as_ref()
                                     .and_then(|r| r.playback.as_ref())
@@ -299,7 +298,7 @@ impl Workspace {
                 cx.background_executor().spawn(async move { run() }).await
             };
             let _ = this.update_in(cx, |s, w, cx| {
-                let Some(r) = s.studio.mac.review.as_mut() else {
+                let Some(r) = s.studio.review.as_mut() else {
                     return;
                 };
                 if !r
@@ -357,7 +356,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(r) = &mut self.studio.mac.review else {
+        let Some(r) = &mut self.studio.review else {
             return;
         };
         if self.page != Page::Meetings
@@ -388,7 +387,7 @@ impl Workspace {
         cx.spawn_in(w, async move |this, cx| {
             let confirmed = answer.await == Ok(1);
             let _ = this.update_in(cx, |s, w, cx| {
-                let Some(r) = &mut s.studio.mac.review else {
+                let Some(r) = &mut s.studio.review else {
                     return;
                 };
                 if r.knowledge_prompt != Some(id) {
@@ -420,7 +419,7 @@ impl Workspace {
         if self.review_busy() {
             return;
         }
-        let Some(r) = self.studio.mac.review.as_mut() else {
+        let Some(r) = self.studio.review.as_mut() else {
             return;
         };
         let Some(doc) = r.doc.as_mut() else { return };
@@ -440,7 +439,7 @@ impl Workspace {
     }
 
     fn move_review(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(r) = self.studio.mac.review.as_mut() else {
+        let Some(r) = self.studio.review.as_mut() else {
             return;
         };
         if r.active.is_some() || !r.doc.as_ref().is_some_and(|d| index < d.rows.len()) {
@@ -456,7 +455,7 @@ impl Workspace {
     }
 
     fn export_review(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(r) = self.studio.mac.review.as_mut() else {
+        let Some(r) = self.studio.review.as_mut() else {
             return;
         };
         if r.pending(cx) {
@@ -480,7 +479,7 @@ impl Workspace {
         cx.spawn_in(w, async move |this, cx| {
             let result = path.await;
             let _ = this.update_in(cx, |s, w, cx| {
-                let Some(r) = &mut s.studio.mac.review else {
+                let Some(r) = &mut s.studio.review else {
                     return;
                 };
                 if !r
@@ -504,7 +503,7 @@ impl Workspace {
     }
 
     pub(crate) fn matches_review(&self, task: &ReviewTask, cx: &App) -> bool {
-        self.studio.mac.review.as_ref().is_some_and(|r| {
+        self.studio.review.as_ref().is_some_and(|r| {
             !r.changed
                 && !r.pending(cx)
                 && r.active.is_none()
@@ -519,7 +518,7 @@ impl Workspace {
     }
 
     pub(crate) fn attach_review_result(&mut self, job: crate::store::jobs::Job) {
-        if let Some(r) = &mut self.studio.mac.review
+        if let Some(r) = &mut self.studio.review
             && let Some(doc) = r.doc.as_mut()
             && Some(doc.job.id) == job.parent
         {
@@ -533,7 +532,7 @@ impl Workspace {
     }
 
     fn review_request(&mut self, language: Option<usize>, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(r) = self.studio.mac.review.as_ref() else {
+        let Some(r) = self.studio.review.as_ref() else {
             return;
         };
         let Some(doc) = r.doc.clone() else { return };
@@ -597,7 +596,7 @@ impl Workspace {
                             })
                             .disabled(locked)
                             .on_click(cx.listener(|s, _, _, cx| {
-                                if let Some(r) = &mut s.studio.mac.review {
+                                if let Some(r) = &mut s.studio.review {
                                     r.languages = !r.languages;
                                     cx.notify()
                                 }
@@ -648,7 +647,7 @@ impl Workspace {
     }
 
     pub(super) fn speaker_review(&self, cx: &Context<Self>) -> Div {
-        let Some(r) = self.studio.mac.review.as_ref() else {
+        let Some(r) = self.studio.review.as_ref() else {
             return div();
         };
         let mut area = box_view(cx).child(
@@ -691,7 +690,7 @@ impl Workspace {
                                     "关闭"
                                 })
                                 .on_click(cx.listener(|s, _, _, cx| {
-                                    if let Some(r) = &mut s.studio.mac.review
+                                    if let Some(r) = &mut s.studio.review
                                         && !r.confirming_close
                                         && (r.changed || r.pending(cx))
                                     {
@@ -699,7 +698,7 @@ impl Workspace {
                                         r.status =
                                             "尚有未保存的校阅内容，再次确认将丢弃修改。".into();
                                     } else {
-                                        s.studio.mac.review = None;
+                                        s.studio.review = None;
                                     }
                                     cx.notify();
                                 })),
@@ -837,15 +836,15 @@ impl Workspace {
             if doc.audio.is_some() {
                 let groups = r.groups;
                 area=area.child(h_flex().flex_wrap().gap_2()
-                    .child(muted("预计人数",cx))
-                    .child(Button::new("review-less").small().ghost().label("−").disabled(groups<=2)
-                       .on_click(cx.listener(|s,_,_,cx|{if let Some(r)=&mut s.studio.mac.review{r.groups=(r.groups-1).max(2);cx.notify()}})))
-                    .child(groups.to_string())
+                    .child(muted("声音组数",cx))
+                    .child(Button::new("review-less").small().ghost().label("−").disabled(groups==0)
+                       .on_click(cx.listener(|s,_,_,cx|{if let Some(r)=&mut s.studio.review{r.groups=if r.groups<=2{0}else{r.groups-1};cx.notify()}})))
+                    .child(if groups==0{"自动".to_string()}else{groups.to_string()})
                     .child(Button::new("review-more").small().ghost().label("+").disabled(groups>=6)
-                       .on_click(cx.listener(|s,_,_,cx|{if let Some(r)=&mut s.studio.mac.review{r.groups=(r.groups+1).min(6);cx.notify()}})))
+                       .on_click(cx.listener(|s,_,_,cx|{if let Some(r)=&mut s.studio.review{r.groups=(r.groups+1).clamp(2,6);cx.notify()}})))
                     .child(Button::new("review-group").small().label("按音色分组 · 实验")
                         .on_click(cx.listener(|s,_,w,cx|{
-                            if let Some(r)=&s.studio.mac.review && let Some(doc)=r.doc.clone(){
+                            if let Some(r)=&s.studio.review && let Some(doc)=r.doc.clone(){
                                 s.review_task(Work::Group(doc,r.groups),w,cx)
                             }
                         }))))
@@ -870,7 +869,7 @@ impl Workspace {
                             .tooltip("仅添加已保存的本版文字，不包含关联录制或其他版本")
                             .disabled(r.changed || r.pending(cx) || r.knowledge_prompt.is_some())
                             .on_click(cx.listener(|s, _, w, cx| {
-                                if let Some(r) = &s.studio.mac.review
+                                if let Some(r) = &s.studio.review
                                     && !r.changed
                                     && !r.pending(cx)
                                     && r.knowledge_prompt.is_none()
@@ -896,7 +895,7 @@ impl Workspace {
                             .disabled(!r.changed)
                             .on_click(cx.listener(|s, _, w, cx| {
                                 if let Some(doc) =
-                                    s.studio.mac.review.as_ref().and_then(|r| r.doc.clone())
+                                    s.studio.review.as_ref().and_then(|r| r.doc.clone())
                                 {
                                     s.review_task(Work::Save(doc), w, cx);
                                 }
@@ -912,16 +911,12 @@ mod tests {
     use super::Review;
     use crate::{Page, Store, store::jobs::Kind, tests::fixture};
     use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
-    use std::{
-        fs,
-        sync::{Arc, atomic::AtomicBool},
-    };
+    use std::sync::{Arc, atomic::AtomicBool};
 
     #[gpui_kit::test]
     fn only_an_uninterrupted_knowledge_prompt_can_add_the_saved_review(cx: &mut TestAppContext) {
         use serde_json::json;
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::store::private_test_dir();
         let db = Store::open(dir.path()).unwrap();
         let recording = db.start_job(Kind::Import, None, "wav").unwrap();
         db.finish_job(recording.id, "done", "已保存").unwrap();
@@ -933,8 +928,7 @@ mod tests {
             .start_job(Kind::Minutes, Some(transcript.id), "md")
             .unwrap();
         let path = job.path(&db.meeting_dir().unwrap()).unwrap();
-        fs::write(&path, "合成知识库导出测试").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        crate::store::speakers::synthetic_file(&path, "合成知识库导出测试");
         db.finish_job(job.id, "done", "已保存").unwrap();
         let doc = Arc::new(
             db.archive_handle()
@@ -950,7 +944,7 @@ mod tests {
                 let mut r = Review::new(w, cx);
                 r.doc = Some(doc.clone());
                 r.show(0, w, cx);
-                s.studio.mac.review = Some(r);
+                s.studio.review = Some(r);
             })
         })
         .unwrap();
@@ -1007,8 +1001,7 @@ mod tests {
     fn review_prompt_requires_the_same_saved_version_row_question_and_model(
         cx: &mut TestAppContext,
     ) {
-        use std::os::unix::fs::PermissionsExt;
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::store::private_test_dir();
         let db = Store::open(temp.path()).unwrap();
         let media = db.start_job(Kind::Import, None, "wav").unwrap();
         db.finish_job(media.id, "done", "已保存").unwrap();
@@ -1016,12 +1009,10 @@ mod tests {
             .start_job(Kind::Transcribe, Some(media.id), "txt")
             .unwrap();
         let path = job.path(&db.meeting_dir().unwrap()).unwrap();
-        fs::write(
+        crate::store::speakers::synthetic_file(
             &path,
             "[00:00:00.000–00:00:01.000] 样例原声\n[00:00:01.000–00:00:02.000] 下一个片段\n",
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        );
         db.finish_job(job.id, "done", "已保存").unwrap();
         let doc = Arc::new(
             db.archive_handle()
@@ -1055,7 +1046,7 @@ mod tests {
                     r.show(0, w, cx);
                     r.question
                         .update(cx, |v, cx| v.set_value("样例问题", w, cx));
-                    s.studio.mac.review = Some(r);
+                    s.studio.review = Some(r);
                 });
                 w.render_frame(cx);
                 assert!(w.find("review-languages").visible());
@@ -1082,7 +1073,7 @@ mod tests {
             assert!(!details.contains("样例原声") && !details.contains("样例问题"));
             cx.update_window(win, |_, w, cx| {
                 app.update(cx, |s, cx| {
-                    let review = s.studio.mac.review.as_mut().unwrap();
+                    let review = s.studio.review.as_mut().unwrap();
                     match change {
                         "row" => review.show(1, w, cx),
                         "question" => review
@@ -1120,18 +1111,17 @@ mod tests {
     fn pending_and_confirmed_review_edits_block_replacement_even_while_closing(
         cx: &mut TestAppContext,
     ) {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::store::private_test_dir();
         let db = Store::open(temp.path()).unwrap();
         let media = db.start_job(Kind::Import, None, "wav").unwrap();
         db.finish_job(media.id, "done", "已保存").unwrap();
         let job = db
             .start_job(Kind::Transcribe, Some(media.id), "txt")
             .unwrap();
-        fs::write(
+        crate::store::speakers::synthetic_file(
             job.path(&db.meeting_dir().unwrap()).unwrap(),
             "[00:00:00.000–00:00:01.000] 原始段落\n",
-        )
-        .unwrap();
+        );
         db.finish_job(job.id, "done", "已保存").unwrap();
         let doc = db
             .archive_handle()
@@ -1145,10 +1135,9 @@ mod tests {
                 let mut r = Review::new(w, cx);
                 r.doc = Some(Arc::new(doc));
                 r.show(0, w, cx);
-                s.studio.mac.review = Some(r);
+                s.studio.review = Some(r);
                 assert!(!s.review_unsaved(cx));
                 s.studio
-                    .mac
                     .review
                     .as_ref()
                     .unwrap()
@@ -1162,12 +1151,12 @@ mod tests {
             w.render_frame(cx);
             w.click("review-close", cx);
             app.update(cx, |s, cx| {
-                assert!(s.studio.mac.review.as_ref().unwrap().confirming_close);
+                assert!(s.studio.review.as_ref().unwrap().confirming_close);
                 assert!(s.review_unsaved(cx));
                 s.open_review(job.id + 1, w, cx);
                 assert!(s.review_unsaved(cx));
                 s.review_edit(false, w, cx);
-                assert!(!s.studio.mac.review.as_ref().unwrap().pending(cx));
+                assert!(!s.studio.review.as_ref().unwrap().pending(cx));
                 assert!(s.review_unsaved(cx));
             });
             w.render_frame(cx);

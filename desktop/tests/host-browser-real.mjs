@@ -4,10 +4,11 @@
 // to its own extension UI and never to the tab owned by chrome.debugger.
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
-import { createHash } from "node:crypto"
+import { createHash, createPrivateKey, X509Certificate } from "node:crypto"
 import { once } from "node:events"
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs"
 import { createServer } from "node:http"
+import { createServer as createSecureServer } from "node:https"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { createInterface } from "node:readline"
@@ -26,8 +27,8 @@ const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
   ...Object.fromEntries(["HOME", "TMPDIR", "TEMP", "TMP", "USERPROFILE",
     "LOCALAPPDATA", "APPDATA", "XDG_DATA_HOME", "CMSPARK_DATA_DIR"].map(k => [k, profile])) }
 const hosts = []
-async function listen(fn) {
-  const server = createServer(fn)
+async function listen(fn, tls) {
+  const server = tls ? createSecureServer(tls, fn) : createServer(fn)
   hosts.push(server)
   server.listen(0, "127.0.0.1")
   await once(server, "listening")
@@ -54,20 +55,23 @@ const fixture = '<!doctype html><meta charset=utf-8><title>Isolated fixture</tit
   '<input aria-label="Author"><input aria-label="City"><details><summary>Bucket</summary></details><a href="/next">More</a>' +
   '<select aria-label="View"><option>Basic</option><option value="HIDDEN_OPTION">Details</option></select>' +
   '<input type=password value=HIDDEN_SECRET><p hidden>HIDDEN_TEXT</p>' +
+  '<div id=lane style="overflow-x:auto;width:320px;height:80px"><div style="width:1500px;height:48px"></div></div>' +
   '<p style="height:6000px">VISIBLE_TEXT</p></main>' +
   '<script>const field = document.querySelector("input");' +
   'const author=document.querySelector("[aria-label=Author]"),city=document.querySelector("[aria-label=City]");' +
   'city.oninput=()=>fetch(author.value==="名字甲"&&city.value==="城市乙"?"/filled":"/unexpected");' +
   'const bucket=document.querySelector("summary");bucket.ondragover=e=>e.preventDefault();bucket.ondrop=e=>{e.preventDefault();fetch("/dropped")};' +
   'field.oninput=()=>fetch(field.value==="测试🌱"?"/typed":"/unexpected");' +
-  'document.querySelector("button[draggable]").onclick=()=>fetch(field.value==="测试🌱"?"/clicked":"/unexpected");' +
+  'document.querySelector("button[draggable]").onclick=()=>{sessionStorage.setItem("demo","active");fetch(field.value==="测试🌱"?"/clicked":"/unexpected")};' +
   'document.querySelector("button[draggable]").onmouseover=e=>{if(!e.isTrusted)fetch("/over")};' +
   'document.querySelector("button[draggable]").ondblclick=()=>fetch("/double");' +
   'document.querySelector("select").onchange=e=>fetch(e.target.value==="HIDDEN_OPTION"?"/choice":"/unexpected");' +
+  'const lane=document.getElementById("lane");lane.onscroll=()=>fetch(lane.scrollLeft===275&&scrollY===0?"/right":lane.scrollLeft===0&&scrollY===0?"/left":"/unexpected");' +
   'addEventListener("keydown", e=>{if(e.key==="PageDown")fetch("/paged")});' +
   'addEventListener("scroll",()=>{if(scrollY>0)fetch("/scrolled")},{once:true})</script>'
 
-let origin, tabId, round = 0
+let origin, other, tabId, round = 0
+const sessionViews=[]
 let flow = "deny"
 const issued = []
 // Keep an explicit decision for every legacy BrowserBridge operation. Newly
@@ -104,7 +108,7 @@ function decide(request) {
   const data = results.at(-1)?.data
   const tool = (name, extra = {}) => {
     assert(request.tools.some(t => t.function.name === name))
-    const args = name === "list_tabs" ? {} : { tabId, ...extra }
+    const args = name === "list_tabs" || name === "create_tab" ? extra : { tabId, ...extra }
     issued.push(name)
     return { id: "call-" + issued.length, type: "function", function: { name, arguments: JSON.stringify(args) } }
   }
@@ -114,6 +118,57 @@ function decide(request) {
     const row = data.rows.find(r => r.label === label)
     assert(row && !row.ambiguous)
     return { snapshot_id: data.snapshot_id, element_id: row.id }
+  }
+  if (["member","guest","returning","reload","cross","switch"].includes(flow)) {
+    switch (round++) {
+      case 0: return [tool("list_tabs")]
+      case 1:
+        assert.equal(data.length,1)
+        assert.equal(data[0].origin,flow==="guest"?other:origin)
+        assert.equal(data[0].id,tabId)
+        return [tool(flow==="cross" || flow==="switch" ? "get_interactive_snapshot" : "get_page_text")]
+      case 2: {
+        if (flow==="cross" || flow==="switch") {
+          assert.equal(data.complete,true)
+          const label=flow==="switch"?"Apply":"Elsewhere"
+          const row=data.rows.find(r=>r.label===label)
+          assert(row && !row.ambiguous)
+          const number={snapshot_id:data.snapshot_id,element_id:row.id}
+          return flow==="switch" ? [tool("click",number)] : [tool("navigate",{...number,url:other+"/session"})]
+        }
+        assert.notEqual(flow,"reload","stale read was not cancelled")
+        assert(data.text.includes(flow==="guest"?"DEMO_GUEST":"DEMO_ACTIVE"))
+        assert(!data.text.includes(flow==="guest"?"DEMO_ACTIVE":"DEMO_GUEST"))
+        return []
+      }
+      default: throw Error("Unexpected turn after a stale page request")
+    }
+  }
+  if (flow === "tasktab") {
+    switch (round++) {
+      case 0: return [tool("list_tabs")]
+      case 1: tabId=data[0].id; return [tool("create_tab",{url:origin+"/"})]
+      case 2:
+        assert.equal(data.origin,origin)
+        assert.notEqual(data.id,tabId)
+        tabId=data.id
+        return [tool("close_tab")]
+      case 3: assert.deepEqual(data,{closed:true,tabId});return []
+      default: throw Error("Unexpected tab lifecycle call")
+    }
+  }
+  if (flow === "horizontal") {
+    switch (round++) {
+      case 0: return [tool("list_tabs")]
+      case 1: tabId=data[0].id; return [tool("scroll",{deltaX:275})]
+      case 2:
+        assert.deepEqual(data,{axis:"x",deltaRequested:275,moved:true,content_verified:false})
+        return [tool("scroll_to",{deltaX:-275})]
+      case 3:
+        assert.deepEqual(data,{axis:"x",deltaRequested:-275,moved:true,content_verified:false})
+        return []
+      default: throw Error("Unexpected model call")
+    }
   }
   if (flow === "structure") {
     switch (round++) {
@@ -256,7 +311,14 @@ async function confirm(name, action = "allow") {
   const { read, call } = cockpit
   const code = await wait("review " + name, () => read('(()=>{const s=document.querySelector("input[maxlength=\\"6\\"]")?.closest("section");return s?.innerText.includes("确认抬升 · ' + name + '") && s.innerText.match(/不可粘贴）：([A-F0-9]{6})/)?.[1]})()'))
   const preview = await read('document.querySelector("input[maxlength=\\"6\\"]").closest("section").querySelector("pre").innerText')
-  if (name !== "list_tabs") assert(preview.includes(origin) && preview.includes("#" + tabId))
+  if (name !== "list_tabs") assert(preview.includes(flow==="guest"?other:origin) && preview.includes("#" + tabId))
+  if (action==="reload" || action==="switch") {
+    // Deliberately leave the old prompt open while our test tab changes.
+    await panel.read(action==="reload" ? "chrome.tabs.reload("+tabId+")" :
+      "chrome.tabs.update("+tabId+",{url:"+JSON.stringify(other+"/session")+"})")
+    return
+  }
+  if(flow==="horizontal" && name!=="list_tabs") assert(preview.includes(name==="scroll"?"向右滚动 275 像素":"向左滚动 275 像素"))
   if(name==="fill_form") for(const text of ["Author","City","名字甲","城市乙"]) assert(preview.includes(text))
   if(name==="drag_and_drop") assert(preview.includes("Apply") && preview.includes("Bucket"))
   if(name==="navigate") assert(preview.includes("More") && preview.includes(origin+"/next"))
@@ -286,14 +348,22 @@ async function confirm(name, action = "allow") {
 
 let panel
 try {
-  const site = await listen((req, res) => {
+  const servePage = (req, res) => {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" })
     if (req.url === "/") return res.end(fixture)
+    if (req.url === "/session") {
+      sessionViews.push(req.headers.host)
+      // A synthetic display flag only. Neither the extension nor the test
+      // driver receives any storage object, credential or session token.
+      return res.end('<!doctype html><meta charset=utf-8><title>Session view</title><main><p></p>' +
+        '<button type="button">Apply</button><a href="'+other+'/session">Elsewhere</a></main>' +
+        '<script>document.querySelector("p").textContent=sessionStorage.getItem("demo")==="active"?"DEMO_ACTIVE":"DEMO_GUEST";'+
+        'document.querySelector("button").onclick=()=>fetch("/unexpected")</script>')
+    }
     if (req.url !== "/favicon.ico") pageEvents.push(req.url)
     if (req.url === "/next") return res.end(fixture)
     res.end()
-  })
-  origin = "http://127.0.0.1:" + site
+  }
   const model = await listen(async (req, res) => {
     try {
       assert.equal(req.url, "/v1/chat/completions")
@@ -322,14 +392,24 @@ try {
     if (line.startsWith("NATIVE ")) records.push(JSON.parse(line.slice(7)))
   })
   const key = await wait("pairing", () => records.find(r => r.key)?.key)
+  // Native creation deliberately accepts only an already reviewed HTTPS
+  // origin. Trust just this ephemeral test key in this isolated browser.
+  rust.stdin.write("loopback-certificate\n")
+  const material = await wait("loopback certificate", () => records.find(v => v.action === "loopback-certificate"))
+  const cert = new X509Certificate(Buffer.from(material.cert))
+  const localKey = createPrivateKey({key:Buffer.from(material.pkcs8),format:"der",type:"pkcs8"})
+  const pin = createHash("sha256").update(cert.publicKey.export({type:"spki",format:"der"})).digest("base64")
+  const site = await listen(servePage,{cert:cert.toString(),key:localKey.export({format:"pem",type:"pkcs8"})})
+  origin = "https://127.0.0.1:" + site
+  other = "https://localhost:" + site
   const ws = Number(key.split(".").at(-1))
   assert(Number.isSafeInteger(ws) && ws > 0)
   chrome = spawn(browser, [
-    "--headless=new", "--user-data-dir=" + profile, "--remote-debugging-pipe", "--load-extension=" + extension,
+    "--headless=new", "--ignore-certificate-errors-spki-list=" + pin, "--user-data-dir=" + profile, "--remote-debugging-pipe", "--load-extension=" + extension,
     "--disable-background-networking", "--disable-component-update", "--no-default-browser-check", "--no-first-run",
     "--disable-sync", "--disable-default-apps", "--password-store=basic", "--use-mock-keychain", "--mute-audio",
-    "--proxy-server=http://127.0.0.1:" + block, "--proxy-bypass-list=<-loopback>;127.0.0.1:" + site + ";127.0.0.1:" + ws,
-    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", origin + "/",
+    "--proxy-server=http://127.0.0.1:" + block, "--proxy-bypass-list=<-loopback>;localhost:" + site + ";127.0.0.1:" + site + ";127.0.0.1:" + ws,
+    "--host-resolver-rules=MAP localhost 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", origin + "/",
   ], { cwd: profile, env, stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] })
   send = pipe(chrome)
   console.log("Testing with", (await send("Browser.getVersion")).product)
@@ -385,6 +465,31 @@ try {
   assert.deepEqual(pageEvents, [])
   console.log("PASS isolated visible structure only, absent tag and zero settle loading probe")
   await sleep(850)
+  flow = "tasktab"
+  await start()
+  await confirm("list_tabs")
+  await confirm("create_tab")
+  const homepageTabs = async () => (await send("Target.getTargets")).targetInfos.filter(t => t.url === origin + "/")
+  await wait("second homepage",async () => (await homepageTabs()).length === 2)
+  await confirm("close_tab")
+  await received("chat.done")
+  assert.equal(round,4)
+  assert.deepEqual((await homepageTabs()).map(t => t.targetId),[page.targetId])
+  assert.deepEqual(pageEvents,[])
+  console.log("PASS HTTPS task tab created in background and closed, original retained")
+  await sleep(850)
+  flow = "horizontal"
+  await start()
+  await confirm("list_tabs")
+  await confirm("scroll")
+  await wait("real horizontal right", () => pageEvents.includes("/right"))
+  await confirm("scroll_to")
+  await wait("real horizontal left", () => pageEvents.includes("/left"))
+  await received("chat.done")
+  assert.equal(round,4)
+  assert.deepEqual(pageEvents.splice(0),["/right","/left"])
+  console.log("PASS isolated horizontal scroll in both directions, no vertical motion or key fallback")
+  await sleep(850)
   flow = "fields"
   await start()
   for (const name of ["list_tabs","get_interactive_snapshot","get_element_info","get_interactive_snapshot","get_element_info"]) await confirm(name)
@@ -427,6 +532,57 @@ try {
   assert.equal(issued.length, 0)
   console.log("PASS real Rust tool loop, MV3 cockpit and synthetic page input, click, scroll and key events")
 
+  const readyPage = async (base,count) => wait("session view "+count, async () => {
+    const page = await panel.read("chrome.tabs.get("+tabId+").then(t=>[t.url,t.status])")
+    return sessionViews.length===count && page[0]===base+"/session" && page[1]==="complete"
+  })
+  const readSession = async kind => {
+    flow=kind
+    await sleep(850)
+    await start()
+    await confirm("list_tabs")
+    await confirm("get_page_text")
+    await received("chat.done")
+    assert.equal(round,3)
+  }
+  const visitsBefore=pageEvents.slice()
+  await panel.read("chrome.tabs.update("+tabId+",{url:"+JSON.stringify(origin+"/session")+"})")
+  await readyPage(origin,1)
+  await readSession("member")
+  flow="reload"
+  await sleep(850)
+  await start()
+  await confirm("list_tabs")
+  await confirm("get_page_text","reload")
+  await received("chat.error")
+  await readyPage(origin,2)
+  assert.equal(round,2)
+  console.log("PASS same-address reload cancels an unapproved read without a second model call")
+  flow="cross"
+  await sleep(850)
+  await start()
+  await confirm("list_tabs")
+  await confirm("get_interactive_snapshot")
+  await received("chat.error")
+  assert.deepEqual(issued.splice(0),["navigate"])
+  assert.equal(round,3)
+  assert.equal(sessionViews.length,2)
+  flow="switch"
+  await sleep(850)
+  await start()
+  await confirm("list_tabs")
+  await confirm("get_interactive_snapshot")
+  await confirm("click","switch")
+  await received("chat.error")
+  assert.equal(round,3)
+  await readyPage(other,3)
+  await readSession("guest")
+  await panel.read("chrome.tabs.update("+tabId+",{url:"+JSON.stringify(origin+"/session")+"})")
+  await readyPage(origin,4)
+  await readSession("returning")
+  assert.deepEqual(pageEvents,visitsBefore)
+  console.log("PASS cross-site link rejected, pending action retired on user navigation, synthetic state isolated and retained after return")
+
   // The settings sender checks the actual extension document. A panel
   // emulated in a normal tab is ineligible, a workspace page is eligible.
   // Keep the isolated window containing the fixture as Chrome's selected
@@ -445,8 +601,9 @@ try {
   await wait("workspace initial selection",()=>panel.read('events.some(([kind])=>kind==="thread.messages")'))
   await workspace.read('(()=>{window.counter=[];chrome.runtime.onMessage.addListener(m=>{if(["site.counter.state","site.counter.error","thread.messages"].includes(m.type))counter.push(m)})})()')
   const counterSend = (sender, msg) => sender.read("chrome.runtime.sendMessage(" + JSON.stringify(msg) + ")")
-  assert.equal((await counterSend(workspace,{ type:"thread.select", threadId:flow, id:"thread-select:"+flow+":site" })).ok,true)
-  await wait("selected thread",()=>workspace.read('counter.some(m=>m.type==="thread.messages"&&m.id==="thread-select:allow:site")'))
+  const selectionId="thread-select:"+flow+":site"
+  assert.equal((await counterSend(workspace,{ type:"thread.select", threadId:flow, id:selectionId })).ok,true)
+  await wait("selected thread",()=>workspace.read('counter.some(m=>m.type==="thread.messages"&&m.id==='+JSON.stringify(selectionId)+')'))
   const trust = {type:"enterprise.session_trust.status", thread_id:flow}
   const manual = {ok:true, type:trust.type, trust_key:"thread:"+flow, grant:null, available:false}
   assert.deepEqual(await counterSend(workspace,trust), manual)
@@ -506,6 +663,52 @@ try {
   assert.equal(invalid.code,"SITE_COUNTER_STALE")
   assert.deepEqual(await requestCounter(reset),{...state,id:reset.id,reset:true})
   console.log("PASS actual settings sender, active tab, bound status, stale key refusal and two-probe reset")
+  // Use the actual sidepanel form, SW sender fence, Rust proposal,
+  // desktop buttons and live receipts. The fixture URL is never called.
+  await panel.read('window.dispatchEvent(new CustomEvent("cmspark:open-context-panel",{detail:{panel:"mcp"}}))')
+  const clickMcp = text => wait("MCP button " + text, () => panel.read(
+    '(()=>{const b=[...document.querySelectorAll("button")].find(b=>b.innerText.trim()==='+JSON.stringify(text)+'&&!b.disabled);if(!b)return false;b.click();return true})()'))
+  await clickMcp("+ 添加 MCP Server")
+  const dialog = 'document.querySelector(\'[aria-label="添加 MCP Server"]\')'
+  await wait("native form", () => panel.read(dialog+'?.innerText.includes("申请在桌面保存")'))
+  const visible = await panel.read(dialog+'.innerText')
+  for (const text of ["环境变量","首次确认","完全不确认","安全能力声明"]) assert(!visible.includes(text))
+  await panel.read(dialog+'.querySelectorAll(\'input[name="transport"]\')[1].click()')
+  await wait("anonymous HTTP",()=>panel.read(dialog+'.querySelector(\'input[placeholder="https://example.com/mcp"]\')!=null'))
+  assert(!(await panel.read(dialog+'.innerText')).includes("Headers"))
+  const field = (placeholder, value) => panel.read(
+    '(()=>{const el='+dialog+'.querySelector('+JSON.stringify('input[placeholder="'+placeholder+'"]')+');'+
+    'Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(el,'+JSON.stringify(value)+');'+
+    'el.dispatchEvent(new Event("input",{bubbles:true}));return el.value})()')
+  await field("filesystem","fixture-demo")
+  await field("https://example.com/mcp","https://fixture.invalid/mcp?token=fixture")
+  await clickMcp("申请在桌面保存")
+  await wait("credential rejection",()=>panel.read(dialog+'.innerText.includes("请填写不含凭据")'))
+  await panel.read('chrome.runtime.sendMessage({type:"mcp.list"})')
+  await field("https://example.com/mcp","https://fixture.invalid/mcp")
+  const decideMcp = async action => {
+    await clickMcp("申请在桌面保存")
+    await wait("pending on desktop",()=>panel.read(dialog+'.innerText.includes("程序与工具")'))
+    await wait("desktop "+action,async()=>{
+      const i=records.length
+      rust.stdin.write(action+"\n")
+      const row=await wait("desktop click",()=>records.slice(i).find(v=>v.action===action))
+      return row.clicked
+    })
+  }
+  await decideMcp("mcp-fixture-no")
+  await wait("real refusal",()=>panel.read(dialog+'.innerText.includes("桌面已拒绝")'))
+  await decideMcp("mcp-fixture-yes")
+  await wait("approved server",()=>panel.read('!'+dialog+' && document.body.innerText.includes("fixture-demo") && document.body.innerText.includes("仅桌面可运行")'))
+  console.log("PASS actual MCP form rejects credentials, waits for GPUI confirmation, preserves denied draft and never starts HTTP")
+  const refreshed = await moduleCall({type:"modules.list"})
+  const scope={mode:"auto",selected:[]}
+  const select = {type:"mcp.set_selection", thread_id:flow, require_connected:true,
+    config_revision:refreshed.config_revision, expected_mcp_scope:scope, mcp_selection_mode:"manual"}
+  assert.equal((await moduleCall({...select,active_mcp_server_ids:["fixture-demo"]})).type,"error")
+  assert.equal((await moduleCall({...select,active_mcp_server_ids:[]})).type,"mcp.selection_updated")
+  assert.equal((await moduleCall({...select,active_mcp_server_ids:[]})).type,"error")
+  console.log("PASS manual selection receipt, no HTTP exposure or stale cross-window override")
 } catch (e) {
   console.error("FAIL", e.message, "model rounds", round, "page events", pageEvents)
   if (panel) console.error("Frame types", await panel.read("events.slice(-12).map(x=>x[2]||x[0])").catch(() => []))

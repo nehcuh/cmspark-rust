@@ -107,11 +107,11 @@ impl Output {
     // Picker-authorized exports may go to a normal user directory. The new
     // file is always 0600. Reuse descriptor-relative local-only traversal,
     // accepting only Darwin's own temporary-directory aliases.
-    #[cfg(target_os = "macos")]
     pub(in crate::store) fn for_export(parent: &Path) -> Result<Arc<Self>> {
         if !parent.is_absolute() || parent.is_symlink() {
             return Err(WRITE.into());
         }
+        #[cfg(target_os = "macos")]
         let path = if let Ok(tail) = parent.strip_prefix("/var/folders") {
             Path::new("/private/var/folders").join(tail)
         } else if let Ok(tail) = parent.strip_prefix("/tmp") {
@@ -119,6 +119,8 @@ impl Output {
         } else {
             parent.to_path_buf()
         };
+        #[cfg(target_os = "linux")]
+        let path = parent.to_path_buf();
         let root = Root::open(&path).map_err(|_| WRITE)?;
         if parent.canonicalize().map_err(|_| WRITE)? != path || !root.unchanged(&path) {
             return Err(CHANGED.into());
@@ -297,7 +299,8 @@ pub(crate) fn publish_private(
     let parent = out.parent().ok_or(WRITE)?;
     let name = out.file_name().and_then(|n| n.to_str()).ok_or(WRITE)?;
     let (id, ext) = name.split_once('.').ok_or(WRITE)?;
-    if !matches!(ext, "wav" | "webm" | "m4a" | "mp4" | "txt" | "md")
+    if !(matches!(ext, "wav" | "webm" | "m4a" | "mp4" | "txt" | "md")
+        || cfg!(target_os = "macos") && ext == "mp3")
         || !Uuid::parse_str(id).is_ok_and(|v| v.to_string() == id)
     {
         return Err(WRITE.into());

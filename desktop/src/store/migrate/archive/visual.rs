@@ -68,21 +68,75 @@ fn readable(value: String, counts: &mut Counts) -> String {
     text
 }
 
-pub(super) fn read(
-    scan: &mut Scan<'_>,
-    dir: &Folder<'_>,
-    id: &str,
-) -> Result<Option<(String, usize)>> {
+pub(super) struct Evidence {
+    pub body: String,
+    pub count: usize,
+    pub recovered: bool,
+}
+
+impl Evidence {
+    pub fn key(&self, id: &str) -> String {
+        key(
+            if self.recovered {
+                "meeting-visual-partial"
+            } else {
+                "meeting-visual"
+            },
+            id,
+        )
+    }
+}
+
+// Require one array and a contiguous prefix. Only an unexpected EOF at
+// the next value/delimiter is recoverable. Never scan forward for an
+// object inside a string, nested field or malformed/foreign record.
+fn parse(bytes: &[u8], id: &str) -> Option<(Vec<Frame>, bool)> {
+    let space = |c: char| matches!(c, ' ' | '\t' | '\r' | '\n');
+    let mut tail = std::str::from_utf8(bytes)
+        .ok()?
+        .trim_start_matches(space)
+        .strip_prefix('[')?;
+    let mut frames = vec![];
+    let mut seen = HashSet::new();
+    loop {
+        tail = tail.trim_start_matches(space);
+        if tail.is_empty() {
+            return (!frames.is_empty()).then_some((frames, true));
+        }
+        if let Some(end) = tail.strip_prefix(']') {
+            return end
+                .trim_start_matches(space)
+                .is_empty()
+                .then_some((frames, false));
+        }
+        if frames.len() == 240 {
+            return None;
+        }
+        if !frames.is_empty() {
+            tail = tail.strip_prefix(',')?.trim_start_matches(space);
+            if tail.is_empty() {
+                return Some((frames, true));
+            }
+        }
+        if !tail.starts_with('{') {
+            return None;
+        }
+        let mut stream = serde_json::Deserializer::from_str(tail).into_iter::<Frame>();
+        match stream.next()? {
+            Ok(f) if valid(&f, id) && seen.insert(f.frame_id.clone()) => frames.push(f),
+            Err(e) if e.is_eof() && !frames.is_empty() => return Some((frames, true)),
+            _ => return None,
+        }
+        tail = &tail[stream.byte_offset()..];
+    }
+}
+
+pub(super) fn read(scan: &mut Scan<'_>, dir: &Folder<'_>, id: &str) -> Result<Option<Evidence>> {
     if !dir.has(FILE) {
         return Ok(None);
     }
-    let mut seen = HashSet::new();
-    let Some(frames) = scan.checked_json::<Vec<Frame>>(dir, FILE)?.filter(|items| {
-        items.len() <= 240
-            && items
-                .iter()
-                .all(|f| valid(f, id) && seen.insert(f.frame_id.clone()))
-    }) else {
+    let bytes = scan.json_bytes(dir, FILE)?;
+    let Some((frames, recovered)) = parse(&bytes, id) else {
         scan.batch.counts.damaged_visuals += 1;
         scan.batch.counts.skipped += 1;
         return Ok(None);
@@ -90,7 +144,12 @@ pub(super) fn read(
     if frames.is_empty() {
         return Ok(None);
     }
-    let mut body = String::from(
+    let mut body = String::new();
+    if recovered {
+        scan.batch.counts.damaged_visuals += 1;
+        writeln!(body, "截断文件的部分恢复副本 · 仅含前 {} 帧完整记录\n原件 visual-evidence.json · {} 字节\n原件 SHA-256 {}\n其余内容未经恢复，请与旧目录原件和录屏核对。修复后可重新导入完整版本。\n",frames.len(),bytes.len(),hash(&bytes)).map_err(|_| INVALID)?;
+    }
+    body.push_str(
         "旧版画面文字 · 只读副本\n时间与图像摘要来自旧版，未复制或重新分析图片。请结合原录屏核对。\n",
     );
     let count = frames.len();
@@ -124,5 +183,9 @@ pub(super) fn read(
             return Err(LIMIT.into());
         }
     }
-    Ok(Some((body, count)))
+    Ok(Some(Evidence {
+        body,
+        count,
+        recovered,
+    }))
 }

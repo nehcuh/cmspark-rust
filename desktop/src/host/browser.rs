@@ -415,6 +415,9 @@ impl Browser {
     pub(super) fn confirm_target(&self, peer: u64, msg: &Value) -> Option<(&str, &'static str)> {
         self.calls.confirm_target(peer, msg)
     }
+    pub(super) fn busy_for(&self, thread: &str) -> bool {
+        self.calls.busy_for(thread)
+    }
     pub(super) fn stop_target(&self, peer: u64, msg: &Value) -> Option<&str> {
         self.calls.stop_target(peer, msg)
     }

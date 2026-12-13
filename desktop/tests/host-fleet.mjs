@@ -1,5 +1,14 @@
 import assert from "node:assert/strict"
 export async function exerciseFleet({a,b,calls,pending,delegation}){
+  const limited={thread_id:"limited-fleet"}
+  await a.rpc("thread.create",{id:limited.thread_id},"thread.created")
+  for(const tool_whitelist of [["list_tabs"],["spawn_worker"],["spawn_worker","fleet_suggest_propose"]]){
+    await a.rpc("thread.update",{...limited,updates:{tool_whitelist}},"thread.updated")
+    a.send({type:"chat.create",...limited,message:"whitelist-only"})
+    await a.next("chat.done",limited.thread_id)
+    assert.deepEqual(calls.at(-1).tools.map(t=>t.function.name).sort(),[...tool_whitelist].sort())
+  }
+  console.log("PASS actual model payload honors both browser-only and fleet-only whitelists")
   const personal={thread_id:"personal-board"}
   await a.rpc("thread.create",{id:personal.thread_id},"thread.created")
   await a.rpc("board.add_hint",{...personal,text:"私有任务提示"},"board.add_hint_result")
@@ -48,7 +57,11 @@ export async function exerciseFleet({a,b,calls,pending,delegation}){
     delegation.set(message,[tool,args])
     a.send({type:"chat.create",thread_id,message})
     const prompt=await a.next("security.confirmation.request",thread_id)
+    assert.equal(prompt.atomic_stop,true)
     assert.equal(prompt.tool_name,tool)
+    if(tool==="board_complete" && allow) {
+      await a.rpc("chat.create",{thread_id,message:"must-not-run-after-completion",enqueue:true},"chat.enqueued")
+    }
     assert.equal(prompt.worker_role_label,"并行任务")
     if(preview)assert(prompt.full_preview.includes(preview))
     if(tool==="board_complete")assert.doesNotMatch(prompt.full_preview,/reviewed_board|supporting_fact_ids|version"/)
@@ -62,6 +75,11 @@ export async function exerciseFleet({a,b,calls,pending,delegation}){
     assert(input)
     const reply=JSON.parse(input.messages.at(-1).content)
     assert.equal(reply.success,allow)
+    if(tool==="board_complete" && allow) {
+      assert.equal(input.tools,undefined)
+      await a.next("chat.error",thread_id,m=>m.error==="board_complete")
+      assert(!calls.some(c=>c.messages.at(-1).content==="must-not-run-after-completion"))
+    }
     return reply.data
   }
   async function expiredApproval(tool,args){
@@ -174,6 +192,7 @@ export async function exerciseFleet({a,b,calls,pending,delegation}){
   assert.equal((await a.rpc("fleet.stop_all",{parent_thread_id:"fleet"},"fleet.stop_all_result")).results.length,0)
   const giveUp=async()=>a.rpc("board.release",{...parent,user_gesture:true,release_key:(await a.rpc("board.get",parent,"board.get")).release_key},"board.released")
   await giveUp()
+  await a.next("fleet.followup.invalidated",parent.thread_id)
   const claimA=await followupView(a), claimB=await followupView(b)
   assert.equal(claimA.phase,"claim")
   assert(claimB.offer_id && !claimB.receipts && !claimA.receipts)

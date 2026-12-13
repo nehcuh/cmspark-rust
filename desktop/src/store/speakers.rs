@@ -1,6 +1,7 @@
 //! Job-backed meeting archive. A review never changes its source file. A
 //! separate transcript job is created for each save, so older minutes stay
 //! bound to exactly the transcript that produced them.
+use super::jobs::extension::shared::{private_file, version};
 use super::review_labels::{ReviewLabels, signature};
 use super::{
     Connection, OptionalExtension, Result, Store,
@@ -8,9 +9,8 @@ use super::{
     params,
 };
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::File,
     io::{Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -202,24 +202,8 @@ fn parse_rows(text: &str, labels: &[(String, bool)]) -> Result<Vec<Row>> {
 // Keep a small revision token in the UI, never an open media handle.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Version {
-    device: u64,
-    inode: u64,
-    changed: (i64, i64),
+    identity: super::jobs::extension::shared::Version,
     length: u64,
-}
-
-impl Version {
-    fn read(m: &fs::Metadata) -> Result<Self> {
-        if !m.is_file() || m.nlink() != 1 || m.len() == 0 {
-            return Err(MISSING.into());
-        }
-        Ok(Self {
-            device: m.dev(),
-            inode: m.ino(),
-            changed: (m.ctime(), m.ctime_nsec()),
-            length: m.len(),
-        })
-    }
 }
 
 // Verify both names and open handles, and reject a replaced file after reading.
@@ -236,22 +220,23 @@ impl Source {
             return Err(MISSING.into());
         }
         let path = job.existing(&db.meeting_dir()?)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW_ANY)
-            .open(&path)
-            .map_err(|_| MISSING)?;
-        let before = Version::read(&file.metadata().map_err(|_| MISSING)?)?;
-        let source = Self { path, file, before };
+        let (file, identity) = private_file(&path).map_err(|_| MISSING)?;
+        let length = file.metadata().map_err(|_| MISSING)?.len();
+        if length == 0 {
+            return Err(MISSING.into());
+        }
+        let source = Self {
+            path,
+            file,
+            before: Version { identity, length },
+        };
         source.check()?;
         Ok(source)
     }
 
     fn check(&self) -> Result<()> {
-        let same = |m: &fs::Metadata| Version::read(m).is_ok_and(|v| v == self.before);
-        if self.file.metadata().is_ok_and(|m| same(&m))
-            && self.path.symlink_metadata().is_ok_and(|m| same(&m))
-            && self.path.parent().is_some_and(|p| !p.is_symlink())
+        if version(&self.file).is_ok_and(|v| v == self.before.identity)
+            && private_file(&self.path).is_ok_and(|(_, v)| v == self.before.identity)
         {
             Ok(())
         } else {
@@ -346,15 +331,11 @@ impl Archive {
                 // this lookup to the direct parent, even in a large archive.
                 if let Some(id) = doc.job.parent
                     && let Ok(job) = self.0.job(id)
-                    && job.kind.media()
-                    && job.saved()
-                    && !job.archive_only()
-                    && let Ok(path) = job.existing(&self.0.meeting_dir()?)
-                    && let Ok(meta) = path.symlink_metadata()
-                    && let Ok(version) = Version::read(&meta)
+                    && job.can_transcribe()
+                    && let Ok(audio) = Source::open(&self.0, &job)
                 {
                     doc.audio = Some(id);
-                    doc.audio_version = Some(version);
+                    doc.audio_version = Some(audio.before);
                 }
             } else {
                 doc.note_offsets = paginate(&text);
@@ -521,4 +502,15 @@ impl Archive {
         staged.finish();
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(crate) fn synthetic_file(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) {
+    crate::store::migrate::publish_private(
+        path.as_ref(),
+        &AtomicBool::default(),
+        |f| f.write_all(bytes.as_ref()).map_err(|_| WRITE.into()),
+        |_| Ok(()),
+    )
+    .unwrap();
 }

@@ -1,0 +1,214 @@
+//! Open an existing extension view from a local desktop click. No executable
+//! string or URL is accepted from the model, the RPC channel or a project.
+use super::*;
+use std::time::Instant;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Destination {
+    Panel,
+    Capture,
+    Meeting,
+    Translation,
+    Search,
+    Confirm,
+    Browser,
+    #[cfg(target_os = "macos")]
+    Image(&'static str, &'static str, &'static str),
+}
+impl Destination {
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Panel,
+        Self::Capture,
+        Self::Meeting,
+        Self::Translation,
+        Self::Search,
+        Self::Confirm,
+        Self::Browser,
+    ];
+    #[cfg(target_os = "macos")]
+    pub(crate) const IMAGES: [Self; 4] = [
+        Self::Image("capture", "mini_capture", "窗口截图"),
+        Self::Image("ocr", "mini_ocr", "图片转文字"),
+        Self::Image("ask", "mini_ask", "截图问答"),
+        Self::Image("translate_image", "mini_translate_image", "截图翻译"),
+    ];
+    #[cfg(target_os = "macos")]
+    pub(crate) fn image_action(self) -> Option<&'static str> {
+        if let Self::Image(action, _, _) = self {
+            Some(action)
+        } else {
+            None
+        }
+    }
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Image(_, _, label) => label,
+            Self::Panel => "对话侧栏",
+            Self::Capture => "截图待办",
+            Self::Meeting => "会议记录",
+            Self::Translation => "翻译",
+            Self::Search => "资料搜索",
+            Self::Confirm => "确认中心",
+            Self::Browser => "切换到 Chrome",
+        }
+    }
+    fn target(self) -> &'static str {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Image(_, target, _) => target,
+            Self::Panel => "panel",
+            Self::Capture => "screenshot_todo",
+            Self::Meeting => "mini_meeting",
+            Self::Translation => "mini_translate",
+            Self::Search => "mini_search",
+            Self::Confirm => "open_confirm_center",
+            Self::Browser => "open_browser",
+        }
+    }
+    fn command(self) -> bool {
+        matches!(self, Self::Confirm | Self::Browser)
+    }
+}
+pub(super) struct Pending {
+    peer: u64,
+    id: String,
+    until: Instant,
+    view: Destination,
+    ticket: Option<String>,
+}
+impl Pending {
+    fn frame(&self) -> Value {
+        if self.view.command() {
+            json!({"type":"ui.command","id":self.id,"native_handoff":true,"action":self.view.target()})
+        } else {
+            let mut frame = json!({"type":"ui.open_sidepanel","id":self.id,"native_handoff":true,"destination":self.view.target()});
+            if let Some(ticket) = &self.ticket {
+                frame["ticket"] = json!(ticket);
+            }
+            frame
+        }
+    }
+    fn accepts(&self, peer: u64, m: &Value, now: Instant) -> bool {
+        self.peer == peer
+            && self.id == m["id"]
+            && now < self.until
+            && m["ok"].is_boolean()
+            && if self.view.command() {
+                m["type"] == "ui.command.result" && m["action"] == self.view.target()
+            } else {
+                m["type"] == "ui.open_sidepanel.result"
+                    && m["destination"] == self.view.target()
+                    && (self.view != Destination::Meeting
+                        || m["ok"] == false
+                        || m["meeting_opened"] == true)
+            }
+    }
+}
+impl Host {
+    pub(super) fn single_panel(&self) -> Option<u64> {
+        self.peers
+            .iter()
+            .copied()
+            .find(|&p| self.browser.unique_panel(p) && self.active(p))
+    }
+    pub(crate) fn request_view(&mut self, view: Destination) {
+        #[cfg(target_os = "macos")]
+        if view.image_action().is_some() || self.mini.transfer.busy() {
+            return;
+        }
+        self.expire_handoff();
+        if self.handoff.is_some() {
+            return;
+        }
+        let Some(peer) = self.single_panel() else {
+            self.handoff_status =
+                "请在设置中连接一个 Chrome 扩展。若同时连接多个浏览器，请先断开其他连接。".into();
+            return;
+        };
+        self.post_view(peer, view, None)
+    }
+    pub(super) fn post_view(&mut self, peer: u64, view: Destination, ticket: Option<String>) {
+        let pending = Pending {
+            peer,
+            ticket,
+            id: uuid::Uuid::new_v4().to_string(),
+            until: Instant::now() + Duration::from_secs(8),
+            view,
+        };
+        self.send(peer, pending.frame());
+        self.handoff = Some(pending);
+        self.handoff_status = format!("正在打开「{}」…", view.label());
+    }
+    pub(crate) fn opening_view(&self) -> bool {
+        self.handoff.is_some()
+    }
+    pub(super) fn view_reply(&mut self, peer: u64, m: &Value) {
+        if let Some(request) = self.handoff.take_if(|p| p.accepts(peer, m, Instant::now())) {
+            #[cfg(target_os = "macos")]
+            if request.ticket.is_some() && m["ok"] != true {
+                self.mini.transfer.clear();
+            }
+            self.handoff_status = if m["ok"] == true {
+                format!("已在 Chrome 打开「{}」。", request.view.label())
+            } else if request.view == Destination::Panel {
+                "Chrome 没有打开侧栏。请点浏览器工具栏中的 CMspark 图标。".into()
+            } else {
+                format!(
+                    "未打开「{}」。请检查扩展连接或从浏览器进入。",
+                    request.view.label()
+                )
+            };
+        }
+    }
+    pub(super) fn expire_handoff(&mut self) -> bool {
+        #[cfg(target_os = "macos")]
+        self.mini.transfer.expire();
+        if self.handoff.as_ref().is_some_and(|p| {
+            Instant::now() >= p.until || !self.active(p.peer) || !self.peers.contains(&p.peer)
+        }) {
+            #[cfg(target_os = "macos")]
+            if self.handoff.as_ref().is_some_and(|p| p.ticket.is_some()) {
+                self.mini.transfer.clear();
+            }
+            self.handoff = None;
+            self.handoff_status = "未收到 Chrome 确认，请核对浏览器。不会自动重试。".into();
+            true
+        } else {
+            false
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::{Destination, Duration, Instant, Pending, json};
+    #[test]
+    fn acknowledgments_are_scoped_to_one_peer_one_destination_and_one_deadline() {
+        let now = Instant::now();
+        for view in Destination::ALL {
+            let req = Pending {
+                peer: 3,
+                ticket: None,
+                id: "local".into(),
+                view,
+                until: now + Duration::from_secs(5),
+            };
+            let mut reply = req.frame();
+            reply["type"] = json!(format!("{}.result", reply["type"].as_str().unwrap()));
+            reply["ok"] = json!(true);
+            if view == Destination::Meeting {
+                assert!(!req.accepts(3, &reply, now));
+                reply["meeting_opened"] = json!(true);
+            }
+            assert!(req.accepts(3, &reply, now));
+            assert!(!req.accepts(4, &reply, now));
+            assert!(!req.accepts(3, &reply, req.until));
+            reply[if view.command() {
+                "action"
+            } else {
+                "destination"
+            }] = json!("other");
+            assert!(!req.accepts(3, &reply, now));
+        }
+    }
+}

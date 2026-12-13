@@ -28,7 +28,7 @@ pub(super) fn suggest(
             spans.push((i, a, b));
         }
     }
-    if spans.len() < k * 2 {
+    if !matches!(k, 0 | 2..=6) || spans.len() < k.max(2) * 2 {
         return Err("每组至少需要两段带起止时间的语音".into());
     }
     let mut features: Vec<_> = spans.iter().map(|_| Features::default()).collect();
@@ -52,7 +52,7 @@ pub(super) fn suggest(
         Ok(())
     })?;
     let mut indices = Vec::new();
-    let mut vectors = Vec::new();
+    let mut vectors = zeroize::Zeroizing::new(Vec::new());
     for ((i, a, b), feature) in spans.into_iter().zip(features) {
         // Timestamps are in milliseconds. A 48 kHz AAC ending at exactly
         // 4.000 s can decode to 63,994 samples at 16 kHz. Clip only a

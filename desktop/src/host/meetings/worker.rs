@@ -47,12 +47,16 @@ pub(super) struct Worker {
     handle: Option<JoinHandle<()>>,
 }
 enum Engine {
-    Local(Option<PathBuf>),
+    Local(Option<PathBuf>, Option<super::voice::prewarm::Ticket>),
     Remote(Arc<super::external::Live>),
 }
 impl Worker {
-    pub fn start(path: Option<PathBuf>, dir: PathBuf) -> Result<Self, &'static str> {
-        Self::spawn(Engine::Local(path), dir)
+    pub fn start(
+        path: Option<PathBuf>,
+        dir: PathBuf,
+        warm: Option<super::voice::prewarm::Ticket>,
+    ) -> Result<Self, &'static str> {
+        Self::spawn(Engine::Local(path, warm), dir)
     }
     pub fn external(live: Arc<super::external::Live>, dir: PathBuf) -> Result<Self, &'static str> {
         Self::spawn(Engine::Remote(live), dir)
@@ -125,13 +129,16 @@ fn run(
     stop: &AtomicBool,
     allowed: &AtomicBool,
 ) -> Result<(), &'static str> {
-    let (path, external) = match engine {
-        Engine::Local(path) => (path, None),
-        Engine::Remote(live) => (None, Some(live)),
+    let (path, warm, external) = match engine {
+        Engine::Local(path, warm) => (path, warm, None),
+        Engine::Remote(live) => (None, None, Some(live)),
     };
     let mut whisper = path
         .as_deref()
-        .map(|path| Captioner::open(path, stop).map_err(|_| "model_missing"))
+        .map(|path| match warm {
+            Some(ticket) => ticket.open(path, stop),
+            None => Captioner::open(path, stop).map_err(|_| "model_missing"),
+        })
         .transpose()?;
     #[cfg(not(target_os = "macos"))]
     if whisper.is_none() && external.is_none() {

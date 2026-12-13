@@ -22,13 +22,7 @@ fn selected(db: &Store, row: &Value) -> Option<Vec<Profile>> {
     let entries: Vec<_> = profile::list(db)
         .ok()?
         .into_iter()
-        .filter(|p| {
-            p.shared
-                && !p.disabled
-                && !p.http()
-                && p.mode().mcp()
-                && ids.iter().any(|id| id == &p.name)
-        })
+        .filter(|p| panel::selectable(p) && ids.iter().any(|id| id == &p.name))
         .collect();
     (!entries.is_empty()).then_some(entries)
 }

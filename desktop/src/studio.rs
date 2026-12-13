@@ -13,7 +13,6 @@ const COUNT: usize = 20;
 #[cfg(target_os = "macos")]
 pub struct MacWorkspace {
     pub desktop: crate::desktop::State,
-    pub review: Option<crate::ui::speakers::Review>,
     pub source: Source,
     pub model: Option<PathBuf>,
     termination: Option<menu::termination::Gate>,
@@ -41,6 +40,7 @@ pub struct WebWorkspace {
 }
 
 pub struct Studio {
+    pub review: Option<crate::ui::speakers::Review>,
     pub menu: Option<menu::Menu>,
     pub mini: Option<AnyWindowHandle>,
     pub opening_mini: bool,
@@ -114,12 +114,12 @@ impl Studio {
                 p.stop();
             }
         }
+        if let Some(review) = &mut self.review {
+            review.cancel_knowledge_prompt();
+            review.cancel_playback();
+        }
         #[cfg(target_os = "macos")]
         {
-            if let Some(review) = &mut self.mac.review {
-                review.cancel_knowledge_prompt();
-                review.cancel_playback();
-            }
             self.mac.caption_prompt = None;
             self.mac.caption_languages = false;
             if let Some(captions) = &self.mac.captions {
@@ -229,6 +229,7 @@ impl Studio {
             #[cfg(not(target_os = "macos"))]
             playback: None,
             meetings: vec![],
+            review: None,
             voice: Default::default(),
             archived_meetings: false,
             meeting_context: uuid::Uuid::new_v4(),
@@ -240,7 +241,6 @@ impl Studio {
             #[cfg(target_os = "macos")]
             mac: MacWorkspace {
                 desktop: Default::default(),
-                review: None,
                 source: Source::Microphone,
                 model: if db.is_some() && !cfg!(any(test, feature = "snapshot")) {
                     transcription::default_model()
@@ -411,6 +411,16 @@ impl Workspace {
             }
             Command::Chat => Page::Chat,
             Command::Meetings => Page::Meetings,
+            Command::CaptureTodo => {
+                self.host
+                    .request_view(crate::host::handoff::Destination::Capture);
+                if self.host.opening_view() {
+                    cx.notify();
+                    return;
+                }
+                self.notice = self.host.handoff_status.clone();
+                Page::Web
+            }
             Command::Web => Page::Web,
             Command::Files => Page::Resources,
             Command::Tasks => Page::Tasks,
@@ -465,7 +475,6 @@ impl Workspace {
             cx.notify();
             return false;
         }
-        #[cfg(target_os = "macos")]
         if self.review_unsaved(cx) {
             self.page = Page::Meetings;
             self.notice = "会议复核稿尚未保存，请先保存或明确放弃修改。".into();
@@ -634,7 +643,6 @@ impl Workspace {
                     .goal
                     .update(cx, |v, cx| v.set_value("", w, cx));
             }
-            #[cfg(target_os = "macos")]
             Ok(Some(job)) if job.kind.review_result() && job.saved() => {
                 self.attach_review_result(job)
             }
@@ -777,40 +785,27 @@ impl Workspace {
         }
     }
     pub fn ask_model(&mut self, transcript: Option<u64>, w: &mut Window, cx: &mut Context<Self>) {
-        self.request_model(
-            transcript,
-            #[cfg(target_os = "macos")]
-            None,
-            w,
-            cx,
-        )
+        self.request_model(transcript, None, w, cx)
     }
 
     pub(crate) fn request_model(
         &mut self,
         transcript: Option<u64>,
-        #[cfg(target_os = "macos")] review: Option<crate::runtime::ReviewTask>,
+        review: Option<crate::runtime::ReviewTask>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(target_os = "macos")]
         use crate::runtime::{MinutesSource, ReviewTask};
         enum Material {
-            #[cfg(target_os = "macos")]
             Transcript(u64, MinutesSource),
-            #[cfg(target_os = "macos")]
             Review(ReviewTask),
             Web(String, crate::browser::Snapshot),
         }
         enum Input {
-            #[cfg(target_os = "macos")]
             Transcript(u64, PathBuf),
             Ready(Material),
         }
-        #[cfg(target_os = "macos")]
         let meeting = transcript.is_some() || review.is_some();
-        #[cfg(not(target_os = "macos"))]
-        let meeting = transcript.is_some();
         let target = if meeting { Page::Meetings } else { Page::Web };
         let service = if meeting {
             Service::Meeting
@@ -824,12 +819,9 @@ impl Workspace {
         {
             return;
         }
-        #[cfg(target_os = "macos")]
         let translation = review
             .as_ref()
             .is_some_and(|task| task.kind() == crate::store::jobs::Kind::Translation);
-        #[cfg(not(target_os = "macos"))]
-        let translation = false;
         let model = if translation {
             match self.text_target(true) {
                 Ok(m) => m,
@@ -844,7 +836,6 @@ impl Workspace {
         } else {
             return;
         };
-        #[cfg(target_os = "macos")]
         let selected = if let Some(task) = review {
             if !self.matches_review(&task, cx) || transcript.is_some() {
                 self.notice = "请先保存复核稿，再选择要翻译或提问的转写。".into();
@@ -871,12 +862,6 @@ impl Workspace {
         } else {
             None
         };
-        #[cfg(not(target_os = "macos"))]
-        let selected = if meeting {
-            return;
-        } else {
-            None
-        };
         let input = if let Some(selected) = selected {
             selected
         } else {
@@ -898,7 +883,6 @@ impl Workspace {
         self.studio.web.model_review = Some(ticket);
         cx.spawn_in(w, async move |this, cx| {
             let read: Result<Material> = match input {
-                #[cfg(target_os="macos")]
                 Input::Transcript(id, path) => cx
                     .background_executor()
                     .spawn(async move {
@@ -922,12 +906,10 @@ impl Workspace {
                         }
                     };
                     let (title, description) = match &material {
-                        #[cfg(target_os="macos")]
                         Material::Transcript(id, source) => (
                             "将这份会议转写交给模型生成纪要？",
                             format!("转写 #{id} 将分 {} 段发送，包含署名和原文。", source.count),
                         ),
-                        #[cfg(target_os="macos")]
                         Material::Review(task) => match task.description() {
                             Ok(details) if s.matches_review(task,cx) => details,
                             other => {
@@ -991,9 +973,7 @@ impl Workspace {
                     return;
                 }
                 let req = match material {
-                    #[cfg(target_os="macos")]
                     Material::Transcript(id, source) => Request::Minutes(id, model, source),
-                    #[cfg(target_os="macos")]
                     Material::Review(task) => {
                         if !s.matches_review(&task,cx) {
                             s.notice="转写版本、段落或问题已变化，未发送。".into();
