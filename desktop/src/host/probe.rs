@@ -304,3 +304,4 @@ impl Workspace {
 }
 
 mod catalog;
+pub(super) mod semantic;

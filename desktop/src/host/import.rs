@@ -25,6 +25,9 @@ enum Kind {
     KnowledgeDir,
     SkillDir,
     SkillZip,
+    PackFile,
+    PackFolder,
+    RemovePack,
 }
 impl Kind {
     fn title(self) -> &'static str {
@@ -33,6 +36,9 @@ impl Kind {
             Self::KnowledgeDir => "在本机扫描知识文档并核对导入",
             Self::SkillDir => "只读取此文件夹中的 SKILL.md",
             Self::SkillZip => "从 ZIP 中只读取 SKILL.md",
+            Self::PackFile => "选择 pack.yaml 或纯文本模板 ZIP",
+            Self::PackFolder => "选择含 pack.yaml 的文件夹",
+            Self::RemovePack => "卸载已安装模板",
         }
     }
     fn error(self, message: &str) -> Value {
@@ -42,6 +48,11 @@ impl Kind {
             message
         };
         match self {
+            Self::PackFile | Self::PackFolder | Self::RemovePack => {
+                json!({"type":"error","family":"pack",
+                "request_type":if self==Self::RemovePack{"pack.uninstall"}else{"pack.install"},
+                "error":if error==CANCELLED{"已取消模板操作。"}else{error}})
+            }
             Self::KnowledgeDir => json!({"type":"knowledge.import_directory_result","error":error}),
             Self::KnowledgeFile if error == CANCELLED => {
                 json!({"type":"knowledge.import_local_file_result","error":error})
@@ -58,7 +69,12 @@ impl Kind {
         if m["user_gesture"] != true
             || m.as_object().ok_or(REJECT)?.keys().any(|k| {
                 !matches!(k.as_str(), "type" | "user_gesture" | "id")
-                    && !(self == Self::SkillZip && k == "zip_data")
+                    && !matches!(
+                        (self, k.as_str()),
+                        (Self::SkillZip, "zip_data")
+                            | (Self::PackFolder | Self::PackFile, "selection")
+                            | (Self::RemovePack, "pack_id" | "pack_revision")
+                    )
             })
         {
             return Err(REJECT.into());
@@ -83,6 +99,7 @@ impl Kind {
 enum Source {
     Selection(PathBuf),
     Zip(String),
+    Removal(store::packs::install::Change),
 }
 pub(super) struct Pending {
     peer: u64,
@@ -129,6 +146,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<Option<Value>> {
         let kind = match m["type"].as_str() {
+            Some("pack.install") if m["selection"] == "folder" => Kind::PackFolder,
+            Some("pack.install") if m["selection"] == "file" => Kind::PackFile,
+            Some("pack.uninstall") => Kind::RemovePack,
             Some("knowledge.import_directory") => Kind::KnowledgeDir,
             Some("knowledge.import_local_file") => Kind::KnowledgeFile,
             Some("skill.import-folder") => Kind::SkillZip,
@@ -145,6 +165,12 @@ impl Workspace {
         }
         let selected = match kind.verify(m) {
             Err(e) => return Ok(Some(kind.error(&e))),
+            Ok(_) if kind == Kind::RemovePack => {
+                match self.local.as_ref().ok_or(EXPIRED)?.review_uninstall(m) {
+                    Ok(change) => Some(Source::Removal(change)),
+                    Err(e) => return Ok(Some(kind.error(&e))),
+                }
+            }
             Ok(source) => source,
         };
         self.host.import.take_if(|p| p.started.elapsed() >= TTL);
@@ -169,7 +195,7 @@ impl Workspace {
             stop: stop.clone(),
         });
         let choice = selected.is_none().then(|| {
-            let folders = matches!(kind, Kind::KnowledgeDir | Kind::SkillDir);
+            let folders = matches!(kind, Kind::KnowledgeDir | Kind::SkillDir | Kind::PackFolder);
             cx.prompt_for_paths(PathPromptOptions {
                 files: !folders,
                 directories: folders,
@@ -181,14 +207,22 @@ impl Workspace {
         cx.spawn_in(w, async move |this, cx| {
             let prepared: Result<Prepared> = async {
                 let (source, display) = if let Some(data) = selected {
-                    (data, "已配对的扩展提交的 ZIP 文件".to_owned())
+                    (
+                        data,
+                        if kind == Kind::RemovePack {
+                            "本机已安装模板"
+                        } else {
+                            "已配对的扩展提交的 ZIP 文件"
+                        }
+                        .to_owned(),
+                    )
                 } else {
                     let path = match choice.ok_or(REJECT)?.await {
                         Ok(Ok(Some(mut paths))) if paths.len() == 1 => paths.remove(0),
                         Ok(Ok(None)) => return Err(CANCELLED.into()),
                         _ => return Err("未能选择本机资料。".into()),
                     };
-                    if !local::allowed(&path, &db) {
+                    if !local::allowed(&path, &db, kind) {
                         return Err(REJECT.into());
                     }
                     let display = path.display().to_string();

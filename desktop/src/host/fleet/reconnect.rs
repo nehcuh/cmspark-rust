@@ -38,9 +38,16 @@ impl Workspace {
         }
         let db = self.local.as_ref()?;
         let id = db.host_id(public, false).ok()?;
-        let parent = db.public_id(db.worker_parent(id).ok()??).ok()?;
+        let owner = db.worker_parent(id).ok()??;
+        if db.board(owner).ok()?["status"] != "open" || db.ticket_for(owner).is_some() {
+            return None;
+        }
+        let parent = db.public_id(owner).ok()?;
         browser.gate(peer, &parent).ok()?;
-        if !self.host.board_editor(&parent, peer) {
+        if !self.host.board_editor(&parent, peer)
+            || !self.host.turn_writer(&parent, peer)
+            || self.host.parsing_for(&parent)
+        {
             return None;
         }
         let row = db.host_row(id).ok()?;

@@ -12,6 +12,12 @@ fn validate(raw: &str, corrected: &str) -> Api<()> {
     let clean = clean(corrected, 18_000)?.trim();
     let lower = clean.to_lowercase();
     let input = raw.to_lowercase();
+    let urls = ["https://", "http://", "www."];
+    let known = urls
+        .into_iter()
+        .flat_map(|prefix| input.match_indices(prefix))
+        .filter_map(|(i, _)| input[i..].split_whitespace().next())
+        .collect::<std::collections::BTreeSet<_>>();
     if clean.is_empty()
         || len(clean) > (len(raw) * 145).div_ceil(100) + 32
         || [
@@ -26,10 +32,10 @@ fn validate(raw: &str, corrected: &str) -> Api<()> {
         ]
         .iter()
         .any(|token| lower.contains(token))
-        || ["https://", "http://", "www."].iter().any(|prefix| {
+        || urls.iter().any(|prefix| {
             lower.match_indices(prefix).any(|(i, _)| {
                 let url = lower[i..].split_whitespace().next().unwrap_or("");
-                !input.contains(url)
+                !known.contains(url)
             })
         })
     {
@@ -119,5 +125,35 @@ impl Workspace {
             })
         })();
         result.unwrap_or_else(|code| Some(fail(id, generation, code)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_correction_cannot_change_url_paths_or_introduce_commands_and_credentials() {
+        let raw = "核对 https://sample.invalid/review";
+        assert!(validate(raw, raw).is_ok());
+        for changed in [
+            "核对 https://sample.invalid/",
+            "核对 https://sample.invalid/review/extra",
+            "www.example.invalid",
+            "tool_call",
+            "shell_exec",
+            "sk-synthetic123456789example",
+        ] {
+            assert!(validate(raw, changed).is_err())
+        }
+        assert!(validate("简短", &"扩".repeat(60)).is_err());
+        let reply = response(
+            true,
+            "s",
+            7,
+            &AtomicBool::new(true),
+            Ok(Outcome::Reply(json!({"text":"late"}))),
+        );
+        assert_eq!(reply["type"], "voice.refine.aborted");
+        assert!(reply.get("text").is_none());
     }
 }

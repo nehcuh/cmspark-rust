@@ -3,6 +3,7 @@
 use super::*;
 mod completion;
 mod cooperation;
+mod followup;
 mod plan;
 use chrono::Utc;
 use uuid::Uuid;
@@ -18,6 +19,10 @@ pub(super) fn init(db: &Connection) -> Result<()> {
           FROM lines WHERE user=0;
         CREATE TABLE IF NOT EXISTS native_cooperation(
           owner INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE, data TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS native_followup(
+          owner INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+          choice TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS native_receipts(
           child INTEGER PRIMARY KEY REFERENCES native_workers(child) ON DELETE CASCADE,
@@ -54,6 +59,7 @@ pub(crate) struct WorkerSpec<'a> {
     pub goal: &'a str,
     pub plan: Option<&'a Value>,
     pub expert: Option<&'a Value>,
+    pub index: Option<&'static str>,
 }
 pub(crate) struct Dispatch {
     pub id: String,
@@ -205,6 +211,7 @@ impl Store {
             goal,
             plan: args,
             expert: None,
+            index: None,
         };
         self.dispatch_batch(parent, &[member])?
             .pop()
@@ -251,8 +258,18 @@ impl Store {
             goal,
             plan: args,
             expert,
+            index,
         } in members
         {
+            if let Some(read) = index
+                && (members.len() != 1
+                    || expert.is_some()
+                    || args.is_some()
+                    || !matches!(read, "search_knowledge" | "search_threads")
+                    || !packs::permits(&root, read))
+            {
+                return Err("WORKER_SCOPE_CHANGED".into());
+            }
             if members.len() > 1 && expert.is_none() {
                 return Err("INVALID_TEAM".into());
             }
@@ -268,7 +285,8 @@ impl Store {
                 params![child, parent, run, label],
             )
             .map_err(db_error)?;
-            tx.execute("UPDATE host_threads SET metadata=json_set(metadata,'$.execution_policy','plan_readonly','$.tool_whitelist',json('[]')) WHERE thread=?",[child]).map_err(db_error)?;
+            let read_tools = index.into_iter().collect::<Vec<_>>();
+            tx.execute("UPDATE host_threads SET metadata=json_set(metadata,'$.execution_policy','plan_readonly','$.tool_whitelist',json(?)) WHERE thread=?",params![json!(read_tools).to_string(),child]).map_err(db_error)?;
             let ticket = self
                 .seq
                 .checked_add(staged.len() as u64 + 1)
@@ -507,6 +525,7 @@ mod tests {
         };
         let mut members = [
             WorkerSpec {
+                index: None,
                 alias: "a",
                 label: "a",
                 brief: "首位",
@@ -515,6 +534,7 @@ mod tests {
                 plan: None,
             },
             WorkerSpec {
+                index: None,
                 alias: "b",
                 label: "b",
                 brief: "次位",

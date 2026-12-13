@@ -69,7 +69,7 @@ impl Snapshot {
                 "profiles":profiles, "main_model":main, "chat_profile_id":self.selected,
                 "meeting_minutes_profile_id":null,"meeting_visual_profile_id":null,
                 "configured_vision":null,
-                "translation":{"mode":"inherit","inherit_target":"chat","profile_id":null,"local":null,"custom":null}
+                "translation":self.translation.view()
             }
         })
     }
@@ -83,7 +83,11 @@ impl Snapshot {
             "rename" => &["profile_id", "name"],
             "remove" => &["profile_id"],
             "bind" if data["scope"] == "chat" => &["scope", "profile_id"],
-            "bind" | "set_translation" => return Err(RESTRICTED),
+            "set_translation" => {
+                self.translation = super::translation::Binding::parse(data, &self.profiles)?;
+                return Ok(());
+            }
+            "bind" => return Err(RESTRICTED),
             _ => return Err(INVALID),
         };
         if allowed.len() + 1 != fields.len() || allowed.iter().any(|k| !fields.contains_key(*k)) {
@@ -110,7 +114,9 @@ impl Snapshot {
         }
         if kind == "remove" {
             let index = position(id)?;
-            if self.selected.as_ref() == Some(&self.profiles[index].id) {
+            if self.selected.as_ref() == Some(&self.profiles[index].id)
+                || self.translation.references(&self.profiles[index].id)
+            {
                 return Err("MODEL_PROFILE_IN_USE");
             }
             self.profiles.remove(index);

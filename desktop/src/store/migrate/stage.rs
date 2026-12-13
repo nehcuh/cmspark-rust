@@ -84,7 +84,7 @@ impl Output {
     pub(in crate::store) fn open(db: &Store) -> Result<Arc<Self>> {
         Self::private(db.meeting_dir()?)
     }
-    fn private(path: PathBuf) -> Result<Arc<Self>> {
+    pub(super) fn private(path: PathBuf) -> Result<Arc<Self>> {
         #[cfg(target_os = "linux")]
         let dir = Root::open(&path).map_err(|_| WRITE)?.directory;
         #[cfg(target_os = "macos")]

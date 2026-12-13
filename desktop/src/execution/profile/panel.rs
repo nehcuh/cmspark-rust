@@ -1,6 +1,7 @@
 //! Chrome requests are proposals, never permission to start a server.
 //! All mutations are bound to the list the user saw before clicking approve.
 use super::*;
+pub(crate) mod modules;
 #[cfg(test)]
 mod tests;
 use crate::execution::{unsafe_body, unsafe_text};
@@ -20,11 +21,7 @@ pub(crate) fn enabled(db: &Store) -> Result<bool> {
     })
 }
 pub(crate) fn acp_enabled(db: &Store) -> Result<bool> {
-    match db.get(ACP_ENABLED)?.as_deref() {
-        None | Some("1") => Ok(true),
-        Some("0") => Ok(false),
-        _ => Err(INVALID.into()),
-    }
+    Ok(modules::workspace_allowed(db)? && modules::switch(db, ACP_ENABLED)?)
 }
 pub(crate) fn available(db: &Store, entry: &Profile) -> bool {
     !entry.disabled && (!entry.shared || !entry.mode().mcp() || enabled(db).unwrap_or(false))
@@ -67,6 +64,7 @@ enum Operation {
     Delete(usize),
     Global(bool),
     Acp(bool),
+    Workspace(String),
     Share(Vec<usize>),
 }
 
@@ -343,6 +341,7 @@ impl Change {
                 db.set(ENABLED, if on { "1" } else { "0" })?;
                 return public_list(db, "mcp.list");
             }
+            Operation::Workspace(revision) => return modules::restore(db, &revision),
             Operation::Acp(on) => {
                 db.set(ACP_ENABLED, if on { "1" } else { "0" })?;
                 return public_list(db, "acp.list");

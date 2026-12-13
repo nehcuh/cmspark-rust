@@ -249,12 +249,33 @@ impl Workspace {
                     .label("允许一次 Whisper 转写")
                     .disabled(
                         self.host.peers.len() != 1
+                            || state.external_proposal().is_some()
                             || self.studio.runtime.busy(Service::Meeting)
                             || state.busy(),
                     )
                     .on_click(cx.listener(|s, _, _, cx| s.approve_meeting(cx)))
             }))
-            .when(!state.granted(), |card| card
+            .when_some(state.external_proposal(),|card,(identity,target,approved)|{
+                let live=identity.clone();
+                let text=if state.external_live(){
+                    "已允许一次实时外部转写。Chrome 将在开始前核对音频来源。不保存音频，结束授权可停止后续发送，已发送的音频无法撤回。"
+                }else if approved {
+                    "已允许仅一份文件。Chrome 将在发送前确认文件、接收方与时长。结束授权可停止后续发送，已发送的音频无法撤回。"
+                }else{
+                    "请核对下方服务，仅授权一种用途。文件或实时音频将逐段发送。密钥仅在本次连接临时使用，音频不保存在桌面，转写文字可存入本机。"
+                };
+                card.child(muted(text,cx)).child(div().text_sm().child(target))
+                    .when(!approved,|card|card.child(h_flex().gap_2().flex_wrap()
+                        .child(Button::new("allow-external-audio").small().label("允许一次外部文件转写")
+                        .disabled(!self.can_share_meeting())
+                        .on_click(cx.listener(move|s,_,_,cx|s.approve_external(&identity,cx))))
+                        .child(Button::new("allow-external-live").small().label("允许一次实时外部转写")
+                            .disabled(!self.can_share_meeting())
+                            .on_click(cx.listener(move|s,_,_,cx|s.approve_external_live(&live,cx))))
+                        .child(Button::new("refuse-external-audio").small().ghost().label("拒绝并清除")
+                        .on_click(cx.listener(|s,_,_,cx|s.revoke_meeting(cx))))))
+            })
+            .when(!state.granted() && state.external_proposal().is_none(), |card| card
                 .child(muted("侧栏上传音频时，仅保存识别文字。一次一个文件，最长 3 小时。",cx))
                 .child(h_flex().child(Button::new("approve-panel-file").small().label("允许转写一份音频文件")
                     .disabled(!self.can_share_meeting())
@@ -268,7 +289,7 @@ impl Workspace {
                     .disabled(!self.can_share_meeting())
                     .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_text(cx))))));
         #[cfg(target_os = "macos")]
-        let card = card.when(!state.granted(),|card|card
+        let card = card.when(!state.granted() && state.external_proposal().is_none(),|card|card
                 .child(muted("也可使用 macOS 当前系统语言进行设备端识别。需系统语音权限，不支持时停止，不会切换到云端。",cx))
                 .child(h_flex().child(Button::new("approve-panel-speech").small().label("允许一次 macOS 系统转写")
                     .disabled(self.host.peers.len()!=1 || self.studio.runtime.busy(Service::Meeting)||state.busy())
@@ -301,10 +322,11 @@ impl Workspace {
                         .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_assistant(cx)))
                 }))
             })
-            .when(state.granted() && !state.sharing() && !state.importing_file() && !state.dictating(), |card| {
+            .when(state.granted() && !state.sharing() && !state.importing_file() && !state.dictating() && state.external_proposal().is_none(), |card| {
                 let enabled = state.assistant_enabled();
+                let translation=self.translation_destination();
                 let detail = model.as_ref().map(|m|format!(
-                    "{} · {}\n允许本次扩展会议使用转写、笔记、选定的技能和知识、输入的文字生成译文、纪要与答复。仅发送给此地址，本机网关仍可能转发。结果保存在本机，不会自动加入知识库。",
+                    "{} · {}\n{translation}\n允许本次扩展会议使用转写、笔记、选定的技能和知识、输入的文字生成译文、纪要与答复。仅发送给以上接收方，本机网关仍可能转发。结果保存在本机，不会自动加入知识库。",
                     self.chosen,m.base()
                 )).unwrap_or_else(||"翻译与会议助手需单独授权，请先选择本机对话模型。".into());
                 card.child(muted(detail,cx)).child(h_flex().child(if enabled {
@@ -313,7 +335,10 @@ impl Workspace {
                 } else {
                     Button::new("approve-panel-assistant").small().label("仅本次允许翻译与会议助手")
                     .disabled(model.is_none())
-                    .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_assistant(cx)))
+                    .on_click(cx.listener(move|s,_,_,cx|{
+                        if s.translation_destination()==translation{s.approve_meeting_assistant(cx)}
+                        else{s.notice="翻译接收方已变化，请重新核对。".into();cx.notify()}
+                    }))
                 }))
             })
             .when(state.can_approve_vision(),|card|card
@@ -819,18 +844,21 @@ impl Workspace {
             },
         );
         #[cfg(target_os = "macos")]
-        let buttons = buttons.when(meetings && job.saved() && !job.archive_only(), |d| {
-            d.child(
-                Button::new(("review", key))
-                    .small()
-                    .label(if job.kind == Kind::Transcribe {
-                        "校阅与问答"
-                    } else {
-                        "查看档案"
-                    })
-                    .on_click(cx.listener(move |s, _, w, cx| s.open_review(id, w, cx))),
-            )
-        });
+        let buttons = buttons.when(
+            meetings && job.saved() && !job.archive_only() && job.kind != Kind::Visual,
+            |d| {
+                d.child(
+                    Button::new(("review", key))
+                        .small()
+                        .label(if job.kind == Kind::Transcribe {
+                            "校阅与问答"
+                        } else {
+                            "查看档案"
+                        })
+                        .on_click(cx.listener(move |s, _, w, cx| s.open_review(id, w, cx))),
+                )
+            },
+        );
         let buttons = buttons
             .when(
                 media
@@ -852,7 +880,16 @@ impl Workspace {
                     )
                 },
             )
-            .when(media && job.saved(), |d| {
+            .when(meetings && job.saved() && job.kind == Kind::Visual, |d| {
+                d.child(
+                    Button::new(("view-visual", key))
+                        .small()
+                        .label("查看画面文字")
+                        .disabled(self.studio.migration.busy())
+                        .on_click(cx.listener(move |s, _, _, cx| s.read_visual(id, cx))),
+                )
+            })
+            .when(media && job.saved() && job.kind != Kind::Visual, |d| {
                 d.child(
                     Button::new(("play", key))
                         .small()
@@ -924,6 +961,10 @@ impl Workspace {
                 .child(summary)
                 .child(buttons),
             )
+            .when(meetings && job.kind == Kind::Visual && job.saved(), |d| {
+                d.child(muted(job.detail.clone(), cx))
+                    .children(self.visual_body(id, cx))
+            })
             .when(!job.active() && (!job.saved() || !media), |d| {
                 d.child(muted(job.detail.clone(), cx))
             })

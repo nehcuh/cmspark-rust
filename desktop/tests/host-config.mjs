@@ -31,6 +31,9 @@ try {
   assert.equal(state.companionConfig.base_url, initial.config.llm.base_url)
   assert.equal(state.companionConfig.api_key_set, false)
   assert.equal(state.companionConfig.auto_approve_dangerous, false)
+  assert.equal(state.companionConfig.auto_approve_enterprise_tools, false)
+  assert.ok(["manual", "manual_with_app_launch"].includes(state.config.native_approval_policy))
+  assert.equal(state.config.native_approval_policy, initial.config.native_approval_policy)
   const first = state.configRevision
   const saved = await exchange(submit({ base_url: "http://127.0.0.1:8999/v1", model_name: "local" }, "one"))
   assert.equal(saved.model_changed, true)
@@ -82,6 +85,23 @@ try {
   assert.equal(state.companionConfig.model_name, create.provider.model_name)
   assert.equal(state.configRevision, bound.config_revision)
   console.log("Rust config / Side Panel receipt, conflict, refusal, font and model binding passed")
+  assert.equal(state.companionConfig.thread_digest_enabled,false)
+  assert.equal(state.companionConfig.file_upload_vision,false)
+  const preferences={thread_digest_enabled:true,thread_digest_on_idle_hours:12,
+    thread_digest_max_per_day:3,file_upload_max_size:3*1024*1024,file_upload_max_tokens:7500}
+  const updates=await exchange(submit(preferences,"preferences"))
+  assert.equal(updates.model_changed,false)
+  emit(updates.response)
+  assert.equal(state.settingsSave.status,"saved")
+  for (const [key,value] of Object.entries(preferences)) {
+    assert.equal(state.companionConfig[key],value)
+    assert.equal(state.config[key],value)
+  }
+  const rejected=await exchange(submit({file_upload_max_size:100*1024*1024},"oversized"))
+  assert.equal(rejected.response.type,"error")
+  assert.equal(rejected.broadcast,null)
+  assert.equal((await exchange({type:"config.get"})).response.config_revision,state.configRevision)
+  console.log("Rust bounded document settings and lazy digest round-trip passed")
 } finally {
   await close()
 }

@@ -12,6 +12,9 @@ import { createInterface } from "node:readline"
 import { setTimeout as delay } from "node:timers/promises"
 import { exerciseManagement, digestFixture } from "./host-manage.mjs"
 import { exerciseDirectories } from "./host-directories.mjs"
+import { exerciseObsidian } from "./host-obsidian.mjs"
+import { exercisePackInstall } from "./host-pack-install.mjs"
+import { exerciseSettings, settingsFixture } from "./host-settings.mjs"
 
 const here = fileURLToPath(import.meta.url), desktop = resolve(here, "../..")
 const repo = resolve(desktop, "../..")
@@ -55,7 +58,15 @@ const model = createServer(async(req,res)=>{
       send(JSON.stringify({groups:[{name:"资料复核",ids:[a,b]}],relations:[{a,b,reason:"共同检索",confidence:0.9}]}),"stop")
       return res.end("data: [DONE]\n\n")
     }
-    if (digestFixture(r, send, res, pending)) return
+    if (r.messages[0].content?.startsWith?.("从截图识别文字整理待核实事项。")){
+      assert.equal(r.messages.length,2)
+      assert.equal(typeof input.content,"string")
+      assert(input.content.replaceAll(" ","").toUpperCase().includes("HELLO"))
+      assert(!r.tools)
+      send(JSON.stringify({items:[{title:"核对候选",owner:"待确认",quote:input.content.trim()}]}),"stop")
+      return res.end("data: [DONE]\n\n")
+    }
+    if (settingsFixture(r, send, res) || digestFixture(r, send, res, pending)) return
     send("来自")
     function done(){
       if(input.content==="long-output"){
@@ -81,14 +92,16 @@ const model = createServer(async(req,res)=>{
     }
     const receipt=input.role==="tool" ? JSON.parse(input.content) : null
     const denied=receipt?.error_code==="user_denied"
+    const index = r.messages[0].content?.match?.(/^你是独立的文字分析助手。.*任务：index-check-(search_knowledge|search_threads)-(allow|deny|revoke|revoked-denial)$/s)
     if(denied)assert(!r.tools)
+    else if(index)assert.deepEqual(r.tools.map(t=>t.function.name),[index[1]])
     else assert(r.tools.some(t=>t.function.name==="list_tabs"))
     const proposed=receipt?.data?.items
     const finish=!!receipt && !proposed
     const propose=input.content==="loop-check"
     if(propose)assert(r.tools.some(t=>t.function.name==="run_progress_propose"))
     const items=["观察原页","复核结果"].map(text=>({text,tool:"list_tabs",done:true}))
-    const read=delegation.get(input.content)??{
+    const read=index && !receipt ? [index[1],{query:index[1]==="search_knowledge"?"lookup-note":"only-metadata"}] : delegation.get(input.content)??{
       "look-up-thread":["thread_recall",{query:"queued"}],
       "look-up-other":["search_threads",{query:"only-metadata"}],
       "look-up-note":["search_knowledge",{query:"lookup-note"}],
@@ -108,6 +121,14 @@ await once(model,"listening")
 const env = {PATH:process.env.PATH, SystemRoot:process.env.SystemRoot,HOME:dir,TMPDIR:dir,TEMP:dir,TMP:dir,
   USERPROFILE:dir,LOCALAPPDATA:dir,APPDATA:dir,XDG_DATA_HOME:dir,CMSPARK_DATA_DIR:dir,
   CMSPARK_HOST_FIXTURE:"isolated",CMSPARK_HOST_EXTENSION:ID,CMSPARK_HOST_MODEL:"http://127.0.0.1:"+model.address().port+"/v1"}
+// Vision compiles its recognition graph on first use in a clean macOS
+// home. Verify that cold path separately, in this same disposable home,
+// before measuring the ordinary paired RPC with the unchanged deadline.
+if(process.platform==="darwin"){
+  const cold=execFileSync(bin,["--exact","store::host_activity::tests::synthetic_vision","--ignored","--nocapture"],{env,cwd:dir,encoding:"utf8"})
+  assert.match(cold,/1 passed; 0 failed/)
+  console.log("PASS cold Vision recognition in fresh home",cold.match(/finished in [0-9.]+s/)?.[0])
+}
 const child=spawn(bin,["--exact","host::tests::paired_workspace","--ignored","--nocapture"],{env,cwd:dir,stdio:["pipe","pipe","inherit"]})
 const exit=once(child,"exit")
 createInterface({input:child.stdout}).on("line",line=>{
@@ -290,6 +311,10 @@ try{
     assert.equal((await hold).ok,true)
     console.log("PASS connection/vision probe, no credential remapping, private notebook title and parallel peer isolation")
   }
+  if(process.platform==="darwin"){
+    const {exerciseScreenshots}=await import("./host-screenshot.mjs")
+    await exerciseScreenshots(a,b,calls)
+  }
   assert.equal((await b.c.requestCockpitIdle()).state,"IDLE")
   await a.rpc("overlay.shell.open",{thread_id:"first"},"overlay.shell.accepted")
   await b.next("composer.lease","first",m=>m.holder==="overlay")
@@ -331,8 +356,20 @@ try{
   console.log("PASS native overlay lease, panel revocation, restricted fork and interrupted replay")
   await a.rpc("mcp.set_selection",{thread_id:"second",mcp_selection_mode:"manual",active_mcp_server_ids:[]},"mcp.selection_updated")
   await a.rpc("thread.create",{id:"docs"},"thread.created")
+  await exerciseSettings(a,b,calls,path=>req("tsx/cjs/api").require(join(repo,"chrome-extension/src",path),here))
   const file=content=>({type:"text/plain",name:"memo.txt",content:Buffer.from(content).toString("base64")})
   const upload={type:"file.upload",thread_id:"docs",message:"总结",files:[file("唯一附件正文")],clientMessageId:"att"}
+  {
+    const before=calls.length
+    const settings=await a.rpc("config.get",{},"config.updated")
+    const limits=await a.rpc("config.set",{config_revision:settings.config_revision,config:{file_upload_max_tokens:1000}},"config.updated")
+    const denied=await a.rpc("file.upload",{thread_id:"docs",message:"未发给模型",files:[file("字".repeat(667))]},"file.upload_error")
+    assert.match(denied.error,/Token/)
+    assert.equal(calls.length,before)
+    assert.equal((await b.rpc("config.get",{},"config.updated")).config.file_upload.max_file_tokens,1000)
+    await a.rpc("config.set",{config_revision:limits.config_revision,config:{file_upload_max_tokens:settings.config.file_upload.max_file_tokens}},"config.updated")
+    console.log("PASS lower per-document budget enforced before submission across authenticated panels")
+  }
   a.send(upload)
   assert.equal((await a.next("chat.user","docs")).content,"总结\n📎 memo.txt")
   assert.equal((await a.next("chat.done","docs")).content,"来自总结\n📎 memo.txt")
@@ -426,6 +463,7 @@ try{
   const probe={thread_id:"limit",clientMessageId:"hold-file-id"}
   assert.equal((await b.rpc("file.upload.part",{...staged,data:"[",index:0},"file.upload_error")).error,"thread_busy")
   assert.equal((await b.rpc("chat.receipt",probe,"chat.receipt")).replay_state,"running")
+  assert.equal((await b.rpc("file.upload",retry,"file.upload_error")).error,"thread_busy")
   a.send(retry)
   assert.equal((await a.next("file.uploaded","limit",m=>m.duplicate)).replay_state,"running")
   a.send({...retry,files:[file("substitution")]})
@@ -741,7 +779,12 @@ try{
   assert.equal(saved.messages.at(-1).content,"来自")
   console.log("PASS credential rotation, late data rejection, reconnect and history")
   rejoined.send({type:"fleet.status"})
-  const detached=(await rejoined.next("fleet.status")).workers.find(w=>w.parent_thread_id==="fleet")
+  const returningWorkers=(await rejoined.next("fleet.status")).workers
+  const sealedWorker=returningWorkers.find(w=>w.parent_thread_id==="fleet")
+  assert(sealedWorker)
+  await rejoined.rpc("worker.pause",{worker_id:sealedWorker.id},"error")
+  assert.equal((await command("worker-check")).pending,false)
+  const detached=returningWorkers.find(w=>w.parent_thread_id==="reconnect-eligible")
   assert(detached && !detached.occupied)
   const orphan={worker_id:detached.id}
   for(const yes of [false,true]) {
@@ -759,6 +802,8 @@ try{
   }
   assert.equal((await rejoined.rpc("worker.resume",orphan,"worker.updated")).worker.paused,false)
   console.log("PASS rejoining cannot inherit control, confirmation required for one detached worker")
+  await exerciseObsidian(rejoined,command,calls)
+  await exercisePackInstall(rejoined,command,calls)
   await exerciseManagement({client:rejoined, command, calls, pending, connect:client})
   await rejoined.rpc("thread.create",{id:"last-overlay"},"thread.created")
   await rejoined.rpc("overlay.shell.open",{thread_id:"last-overlay"},"overlay.shell.accepted")

@@ -36,7 +36,7 @@ pub(super) fn translate(
             json!({"type":"meeting.translation.result","v":1,"text":translated}),
         ));
     };
-    let entry = json!({"language":language,"text":translated,"model":model.name,"id":row["id"],"version":row["version"]});
+    let entry = json!({"language":language,"text":translated,"model":model.name,"endpoint":model.endpoint.base(),"id":row["id"],"version":row["version"]});
     let inert = |s: &str| {
         s.replace('&', "&amp;")
             .replace('<', "&lt;")

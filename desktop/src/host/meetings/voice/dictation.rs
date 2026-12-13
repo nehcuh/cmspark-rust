@@ -34,6 +34,7 @@ struct Part {
     finalizing: bool,
 }
 pub(in crate::host::meetings) struct Dictation {
+    prefs: crate::transcription::catalog::Prefs,
     pub(in crate::host::meetings) nonce: Uuid,
     pub(in crate::host::meetings) session: String,
     turn: usize,
@@ -91,8 +92,15 @@ fn parse(id: &str) -> Api<Span> {
 }
 
 impl Dictation {
-    pub(in crate::host::meetings) fn new() -> Self {
+    #[cfg(test)]
+    fn new() -> Self {
+        Self::with_prefs(Default::default())
+    }
+    pub(in crate::host::meetings) fn with_prefs(
+        prefs: crate::transcription::catalog::Prefs,
+    ) -> Self {
         Self {
+            prefs,
             nonce: Uuid::new_v4(),
             session: format!("v-{}-{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
             turn: 0,
@@ -321,6 +329,7 @@ impl Dictation {
                     .map(|x| f32::from(i16::from_le_bytes(*x)) / 32768.)
                     .collect();
                 tx.try_send(Segment {
+                    language: None,
                     start: 0,
                     samples,
                     record: false,
@@ -366,6 +375,7 @@ impl Dictation {
             return None;
         }
         let done = self.current.take()?;
+        let (text, postprocessed) = self.prefs.apply(text);
         if !self.refined && self.raw.len() + text.len() <= 64 * 1024 {
             self.raw.push_str(&text);
         } else {
@@ -374,7 +384,7 @@ impl Dictation {
         }
         self.finished = self.released || self.session == done.id || self.frames == MAX;
         Some(
-            json!({"type":"voice.stt.result","v":1,"sessionId":done.id,"text":text,"ms":token.sent.elapsed().as_millis(),"modelId":model}),
+            json!({"type":"voice.stt.result","v":1,"sessionId":done.id,"text":text,"postprocessed":postprocessed,"ms":token.sent.elapsed().as_millis(),"modelId":model}),
         )
     }
     pub(in crate::host::meetings) fn allow_refine(&mut self, id: &str, body: &str) -> bool {

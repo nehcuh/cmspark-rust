@@ -129,6 +129,7 @@ struct Asset {
 }
 
 struct Prepared {
+    visual_digest: Option<String>,
     key: String,
     revision: String,
     thread: Option<String>,
@@ -139,6 +140,31 @@ struct Prepared {
 }
 
 impl Prepared {
+    fn visual(item: Item<Visual>, output: &Arc<Output>, stop: &AtomicBool) -> Result<Self> {
+        let data = item.data;
+        let digest = hash(data.attachment.as_bytes());
+        let asset = Asset {
+            kind: "Visual",
+            label: "旧版画面文字 · 只读".into(),
+            archive_only: false,
+            ext: "txt".into(),
+            link_parent: true,
+            labels: None,
+            stage: output.text(&data.attachment, stop)?,
+        };
+        Ok(Self {
+            key: item.key,
+            revision: item.revision,
+            thread: None,
+            started: data.started,
+            title: data.title,
+            assets: vec![asset],
+            supplement: data
+                .family
+                .map(|(origin, receipt)| (origin, receipt, false)),
+            visual_digest: Some(digest),
+        })
+    }
     fn new(item: Item<Meeting>, output: &Arc<Output>, stop: &AtomicBool) -> Result<Self> {
         check(stop)?;
         let data = item.data;
@@ -207,6 +233,7 @@ impl Prepared {
             });
         }
         Ok(Self {
+            visual_digest: None,
             key: item.key,
             revision: item.revision,
             thread: data.thread,
@@ -242,7 +269,7 @@ impl Prepared {
                 )
                 .map_err(|_| WRITE)?;
             if hidden {
-                return Err("请先恢复已归档的旧会议，再补入识别原稿。".into());
+                return Err("请先恢复已归档的旧会议，再补入原稿或画面文字。".into());
             }
             let single:Option<i64>=tx.query_row(
                 "SELECT CASE WHEN count(*)=1 THEN min(j.id) END FROM archive_assets a
@@ -259,6 +286,15 @@ impl Prepared {
             asset.stage.publish(&name)?;
             let detail = format!("{} · {}", self.title, asset.label);
             let parent = match (asset.link_parent, asset.kind) {
+                (true, "Visual") => tx
+                    .query_row(
+                        "SELECT max(j.id) FROM archive_assets a JOIN native_jobs j ON a.job=j.id
+                        WHERE a.origin=? AND j.kind='Transcribe' AND j.state='done'",
+                        [family],
+                        |r| r.get::<_, Option<i64>>(0),
+                    )
+                    .map_err(|_| WRITE)?
+                    .or(recording),
                 (true, "Transcribe") => recording,
                 (true, "Minutes") => transcript,
                 _ => None,
@@ -277,6 +313,13 @@ impl Prepared {
             )
             .map_err(|_| WRITE)?;
             let id = tx.last_insert_rowid();
+            if let Some(digest) = &self.visual_digest {
+                tx.execute(
+                    "INSERT INTO archive_visual_text(job,digest) VALUES(?,?)",
+                    params![id, digest],
+                )
+                .map_err(|_| WRITE)?;
+            }
             tx.execute(
                 "INSERT INTO archive_assets(origin,job) VALUES (?,?)",
                 params![family, id],
@@ -332,6 +375,9 @@ pub(super) fn commit(
     for item in batch.meetings {
         meetings.push(Prepared::new(item, output.ok_or(WRITE)?, stop)?);
     }
+    for item in batch.visuals {
+        meetings.push(Prepared::visual(item, output.ok_or(WRITE)?, stop)?);
+    }
     let validate = || {
         check(stop)?;
         verify()?;
@@ -364,6 +410,15 @@ pub(super) fn commit(
             if batch.counts.transcripts > 0 {
                 ReviewLabels::prepare(tx)?;
             }
+            if batch.counts.visual_frames > 0 {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS archive_visual_text (
+                    job INTEGER PRIMARY KEY REFERENCES native_jobs(id) ON DELETE CASCADE,
+                    digest TEXT NOT NULL
+                );",
+                )
+                .map_err(|_| WRITE)?;
+            }
             for item in batch.dialogs {
                 check(stop)?;
                 dialog(tx, item, stop)?;
@@ -372,6 +427,7 @@ pub(super) fn commit(
             for meeting in &mut meetings {
                 meeting.save(tx, stop)?;
             }
+            batch.counts.preferences.insert(tx).map_err(|_| WRITE)?;
             if let Some((base, model)) = &batch.counts.connection {
                 if !can_import_connection(tx).map_err(|_| WRITE)? {
                     return Err(CHANGED.into());

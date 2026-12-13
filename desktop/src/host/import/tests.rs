@@ -180,3 +180,143 @@ fn picker_rejects_untrusted_fields_and_cancellation_retains_no_approval() {
         .is_err()
     );
 }
+
+const TEMPLATE: &str = "schema_version: 1\nname: Local Review\nid: review-test\nversion: 0.1.0\nmin_capability: L0\nchannel: community\nsystem_prompt_append: |\n  **Review** the decisions.\n";
+
+#[test]
+fn template_worker_rejects_unsafe_yaml_extra_assets_and_paths_without_unpacking() {
+    let fixture = fixture_project();
+    let base = fixture.path().canonicalize().unwrap();
+    let path = base.join("review.zip");
+    let from_zip = |entries: &[(&str, &str)]| {
+        fs::write(&path, zip(entries)).unwrap();
+        parse(Source::Selection(path.clone()), Kind::PackFile)
+    };
+    assert!(from_zip(&[("review/pack.yaml", TEMPLATE)]).is_ok());
+    for entries in [
+        vec![("../pack.yaml", TEMPLATE)],
+        vec![("nested/review/pack.yaml", TEMPLATE)],
+        vec![("pack.yaml", TEMPLATE), ("copy/pack.yaml", TEMPLATE)],
+        vec![("pack.yaml", TEMPLATE), ("run.sh", "not-executed")],
+        vec![(".private/pack.yaml", TEMPLATE)],
+    ] {
+        assert!(from_zip(&entries).is_err())
+    }
+    assert!(from_zip(&[("pack.yaml", &"a".repeat(63000))]).is_err());
+    assert_eq!(fs::read_dir(&base).unwrap().count(), 1);
+    let manifest = base.join("pack.yaml");
+    for extra in [
+        "tags: [&a name, *a]",
+        "tags: [!tagged a]",
+        "tags: [[[[[[x]]]]]]",
+        "tags: *a",
+        "tools: {<<: {mode: unchanged}}",
+        "trust: {}",
+        "skills: [./file.md]",
+        "mcp_servers: [local]",
+        "workspace: {type: local}",
+        "requires_modules: [shell]",
+        "id: duplicated",
+        "post_install: run",
+        "description: 'Password=private'",
+        "---\nname: other",
+    ] {
+        fs::write(&manifest, format!("{TEMPLATE}{extra}\n")).unwrap();
+        assert!(
+            parse(Source::Selection(manifest.clone()), Kind::PackFile).is_err(),
+            "{extra}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let linked = base.join("linked");
+        fs::create_dir(&linked).unwrap();
+        fs::write(&manifest, TEMPLATE).unwrap();
+        std::os::unix::fs::symlink(&manifest, linked.join("pack.yaml")).unwrap();
+        assert!(parse(Source::Selection(linked), Kind::PackFolder).is_err());
+        let other = base.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::hard_link(&manifest, other.join("pack.yaml")).unwrap();
+        assert!(parse(Source::Selection(other), Kind::PackFolder).is_err());
+    }
+}
+
+#[test]
+fn template_installation_cannot_replace_a_pack_or_reuse_a_removal_after_reinstall() {
+    let fixture = fixture_project();
+    let base = fixture.path().canonicalize().unwrap();
+    let file = base.join("pack.yaml");
+    fs::write(&file, TEMPLATE).unwrap();
+    let db = Store::memory();
+    let prepare = || parse(Source::Selection(file.clone()), Kind::PackFile).unwrap();
+    let install = || db.import_reviewed(prepare());
+    let installed = install().unwrap().response;
+    assert_eq!(installed["pack_id"], "review-test");
+    assert!(install().is_err());
+    let get = || {
+        db.pack_request(&json!({"type":"pack.get","pack_id":"review-test"}), |_| {
+            false
+        })
+        .unwrap()
+        .response["pack"]
+            .clone()
+    };
+    let before = get();
+    assert_eq!(before["origin"], "installed");
+    assert_eq!(before["tools"]["allow"], json!([]));
+    assert!(db.pack_request(&json!({"type":"pack.save_user","id":"review-test","name":"replace","user_gesture":true,"system_prompt_append":"overwrite"}),|_|false).is_err());
+    let remove = || {
+        Prepared::Template(
+            db.review_uninstall(
+                &json!({"pack_id":"review-test","pack_revision":before["pack_revision"]}),
+            )
+            .unwrap(),
+        )
+    };
+    let stale = remove();
+    db.import_reviewed(remove()).unwrap();
+    install().unwrap();
+    assert_ne!(before["pack_revision"], get()["pack_revision"]);
+    assert!(db.import_reviewed(stale).is_err());
+    assert_eq!(get()["name"], "Local Review");
+    let old = base.join(".cmspark-agent/packs/installed/review-test");
+    fs::create_dir_all(&old).unwrap();
+    let original = old.join("pack.yaml");
+    for kind in [
+        Kind::SkillDir,
+        Kind::KnowledgeDir,
+        Kind::SkillZip,
+        Kind::KnowledgeFile,
+    ] {
+        assert!(!local::allowed(&old, &base.join("db"), kind));
+    }
+    assert!(local::allowed(&old, &base.join("db"), Kind::PackFolder));
+    assert!(local::allowed(&original, &base.join("db"), Kind::PackFile));
+    assert!(!local::allowed(&original, &old, Kind::PackFile));
+    assert!(!local::allowed(
+        &old.join("other.yaml"),
+        &base.join("db"),
+        Kind::PackFile
+    ));
+    assert!(!local::allowed(
+        &base.join(".cmspark-agent/other/installed/review-test"),
+        &base.join("db"),
+        Kind::PackFolder
+    ));
+    fs::write(
+        &original,
+        format!("{TEMPLATE}origin: user\ntrust: {{skip_l2: true}}\n"),
+    )
+    .unwrap();
+    let change = parse(Source::Selection(old.clone()), Kind::PackFolder).unwrap();
+    assert!(change.review().1.contains("旧版个人模板"));
+    fs::write(
+        original,
+        format!(
+            "{}origin: user\n",
+            TEMPLATE.replace("review-test", "foreign")
+        ),
+    )
+    .unwrap();
+    assert!(parse(Source::Selection(old), Kind::PackFolder).is_err());
+}

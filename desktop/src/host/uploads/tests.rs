@@ -415,3 +415,52 @@ fn expiry_is_not_lost_to_an_unrelated_request_or_the_next_batch() {
     assert!(u.expired_for(2, &final_frame) && !u.expired_for(2, &next));
     assert!(u.staging_for("second"));
 }
+
+#[test]
+fn worker_enforces_document_preferences_for_inline_and_chunked_text() {
+    assert_eq!(token_estimate("abc1"), 1);
+    assert_eq!(token_estimate("abc1😀"), 2);
+    assert_eq!(token_estimate("资料"), 3);
+    let mut limits = UploadLimits::default();
+    limits.max_file_size = MIB;
+    limits.max_file_tokens = 1_000;
+    let parse_with = |body: &[u8], chunked: bool| {
+        let files = json!([file("review.txt", "text/plain", body)]);
+        let mut uploads = Uploads::default();
+        let mut message = if chunked {
+            let bytes = files.to_string();
+            let (first, second) = bytes.split_at(bytes.len() / 2);
+            uploads.prepare(1, &mut part(0, first))?;
+            uploads.prepare(1, &mut part(1, second))?;
+            finish()
+        } else {
+            json!({"type":"file.upload","thread_id":"first","files":files})
+        };
+        uploads
+            .prepare(1, &mut message)?
+            .unwrap()
+            .parse_with_limits(&AtomicBool::new(false), limits)
+    };
+    for chunked in [false, true] {
+        assert!(parse_with(&[b'a'; 4000], chunked).is_ok());
+        assert!(
+            parse_with(&[b'a'; 4001], chunked)
+                .err()
+                .unwrap()
+                .contains("Token")
+        );
+        assert!(parse_with("字".repeat(666).as_bytes(), chunked).is_ok());
+        assert!(
+            parse_with("字".repeat(667).as_bytes(), chunked)
+                .err()
+                .unwrap()
+                .contains("Token")
+        );
+        assert!(
+            parse_with(&vec![b'a'; MIB + 1], chunked)
+                .err()
+                .unwrap()
+                .contains("单文件")
+        );
+    }
+}

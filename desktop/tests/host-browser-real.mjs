@@ -75,7 +75,7 @@ const issued = []
 const allowed = ["list_tabs","create_tab","close_tab","get_page_text","get_visible_page_structure","get_interactive_snapshot",
   "get_element_info","click","type","scroll","scroll_to","press_key","wait_for","hover","dblclick","select_option","navigate","fill_form","drag_and_drop"]
 const desktopReads = ["search_threads","thread_recall","use_skill","search_knowledge","browser_sources",
-  "spawn_worker","propose_expert_team","spawn_expert_team","list_workers","wait_workers","get_worker_status","worker_cancel","worker_release","collect_handback","board_read","cooperation_plan","cooperation_review","cooperation_status","ask_user","list_tab_locks","board_complete"]
+  "fleet_suggest_propose","spawn_worker","propose_expert_team","spawn_expert_team","list_workers","wait_workers","get_worker_status","worker_cancel","worker_release","collect_handback","board_read","cooperation_plan","cooperation_review","cooperation_status","ask_user","list_tab_locks","board_complete"]
 const excluded = [
   // These can include hidden content, other sites, files or unrelated downloads.
   "screenshot","analyze_image","analyze_image_fetch","get_page_html","upload_file",
@@ -119,14 +119,35 @@ function decide(request) {
     switch (round++) {
       case 0: return [tool("list_tabs")]
       case 1: tabId = data[0].id; return [tool("get_visible_page_structure"),
-        tool("wait_for", { selector:"article", state:"hidden", timeout:900 }),
+        tool("wait_for", { selector:"article", state:"hidden", timeout:900, interval:120 }),
+        tool("wait_for", { selector:"p", interval:100 }),
         tool("wait_for", { network_idle:true, timeout:500, settle_ms:0 })]
       case 2:
         assert.deepEqual(results[1].data, { tags:["main","h1","p"], scope:"viewport", truncated:false, complete_for_page:false })
         assert.deepEqual(results[2].data, { present:false, tag:"article", visibility_verified:false })
-        assert.deepEqual(results[3].data, { waited:true, load_verified:false })
+        assert.deepEqual(results[3].data, { present:true, tag:"p", visibility_verified:false })
+        assert.deepEqual(results[4].data, { waited:true, load_verified:false })
         return []
       default: throw Error("Unexpected model call")
+    }
+  }
+  if (flow === "fields") {
+    switch (round++) {
+      case 0: return [tool("list_tabs")]
+      case 1: tabId=data[0].id; return [tool("get_interactive_snapshot")]
+      case 2: return [tool("get_element_info", locate("Search"))]
+      case 3:
+        assert.equal(data.tag,"input")
+        assert(data.width>0 && data.height>0)
+        assert.deepEqual(Object.keys(data).sort(),["height","tag","width"])
+        return [tool("get_interactive_snapshot")]
+      case 4: return [tool("get_element_info", locate("View"))]
+      case 5:
+        assert.equal(data.tag,"select")
+        assert(data.width>0 && data.height>0)
+        assert.deepEqual(Object.keys(data).sort(),["height","tag","width"])
+        return []
+      default: throw Error("Unexpected field inspection call")
     }
   }
   if(flow==="form") {
@@ -214,7 +235,7 @@ function pipe(child) {
   })
 }
 async function attach(path) {
-  assert(["sidepanel.html", "tabs/cockpit.html"].includes(path))
+  assert(["sidepanel.html", "tabs/cockpit.html", "tabs/workspace.html"].includes(path))
   const page = await wait(path, async () => (await send("Target.getTargets")).targetInfos.find(t => t.url === base + path))
   const { sessionId } = await send("Target.attachToTarget", { targetId: page.targetId, flatten: true })
   const call = (method, params) => send(method, params, sessionId)
@@ -241,7 +262,9 @@ async function confirm(name, action = "allow") {
   if(name==="navigate") assert(preview.includes("More") && preview.includes(origin+"/next"))
   if (name === "select_option") assert(preview.includes("View") && preview.includes("Details"))
   if (name === "type") assert(preview.includes(phrase) && preview.includes("Search"))
-  if (name === "click" || name === "get_element_info") assert(preview.includes("Apply"))
+  if (name === "click" || name === "get_element_info") {
+    assert(preview.includes(flow === "fields" ? (round === 3 ? "Search" : "View") : "Apply"))
+  }
   const click = async target => {
     const point = await wait("enabled " + target, () => read('(()=>{const input=document.querySelector("input[maxlength=\\"6\\"]");const el=' +
       (target === "input" ? 'input' : '[...input.closest("section").querySelectorAll("button")].find(b=>b.textContent.trim()==="' + target + '")') +
@@ -356,11 +379,19 @@ try {
   await sleep(850)
   flow = "structure"
   await start()
-  for (const name of ["list_tabs","get_visible_page_structure","wait_for","wait_for"]) await confirm(name)
+  for (const name of ["list_tabs","get_visible_page_structure","wait_for","wait_for","wait_for"]) await confirm(name)
   await received("chat.done")
   assert.equal(round,3)
   assert.deepEqual(pageEvents, [])
   console.log("PASS isolated visible structure only, absent tag and zero settle loading probe")
+  await sleep(850)
+  flow = "fields"
+  await start()
+  for (const name of ["list_tabs","get_interactive_snapshot","get_element_info","get_interactive_snapshot","get_element_info"]) await confirm(name)
+  await received("chat.done")
+  assert.equal(round,6)
+  assert.deepEqual(pageEvents, [])
+  console.log("PASS one-use input and dropdown dimensions with no text, value or coordinate disclosure")
   await sleep(850)
   flow = "options"
   await start()
@@ -395,6 +426,86 @@ try {
   assert.equal(round, 8)
   assert.equal(issued.length, 0)
   console.log("PASS real Rust tool loop, MV3 cockpit and synthetic page input, click, scroll and key events")
+
+  // The settings sender checks the actual extension document. A panel
+  // emulated in a normal tab is ineligible, a workspace page is eligible.
+  // Keep the isolated window containing the fixture as Chrome's selected
+  // window. Headless Chrome can leave the approval popup as last focused.
+  for (const target of (await send("Target.getTargets")).targetInfos) {
+    if (target.type === "page" && target.url === base + "tabs/cockpit.html") {
+      await send("Target.closeTarget", { targetId: target.targetId })
+    }
+  }
+  await panel.read('window.events=[]')
+  await panel.read('chrome.tabs.get('+tabId+').then(t=>chrome.tabs.create({windowId:t.windowId,active:true,url:chrome.runtime.getURL("tabs/workspace.html")}))')
+  const workspace=await attach("tabs/workspace.html")
+  await wait("workspace UI", () => workspace.read("document.body?.innerText.length>5"))
+  // Hydration selects the first thread. Wait for its real response before
+  // intentionally changing selection. The owner may change on every select.
+  await wait("workspace initial selection",()=>panel.read('events.some(([kind])=>kind==="thread.messages")'))
+  await workspace.read('(()=>{window.counter=[];chrome.runtime.onMessage.addListener(m=>{if(["site.counter.state","site.counter.error","thread.messages"].includes(m.type))counter.push(m)})})()')
+  const counterSend = (sender, msg) => sender.read("chrome.runtime.sendMessage(" + JSON.stringify(msg) + ")")
+  assert.equal((await counterSend(workspace,{ type:"thread.select", threadId:flow, id:"thread-select:"+flow+":site" })).ok,true)
+  await wait("selected thread",()=>workspace.read('counter.some(m=>m.type==="thread.messages"&&m.id==="thread-select:allow:site")'))
+  const trust = {type:"enterprise.session_trust.status", thread_id:flow}
+  const manual = {ok:true, type:trust.type, trust_key:"thread:"+flow, grant:null, available:false}
+  assert.deepEqual(await counterSend(workspace,trust), manual)
+  assert.equal((await counterSend(workspace,{...trust,thread_id:"deleted-or-unknown"})).ok,false)
+  assert.equal((await counterSend(workspace,{...trust,grant:true})).ok,false)
+  assert.deepEqual(await counterSend(workspace,{...trust,type:"enterprise.session_trust.revoke"}), {
+    ...manual, type:"enterprise.session_trust.revoked", revoked:false, family:"all"
+  })
+  assert.deepEqual(await counterSend(workspace,trust), manual)
+  console.log("PASS native session trust unavailable, checked thread and no-op receipt, no false grant")
+  await workspace.read('(()=>{window.modulesLog=[];chrome.runtime.onMessage.addListener(m=>{if(m.id?.startsWith?.("native-module-"))modulesLog.push(m)})})()')
+  const moduleCall = async payload => {
+    const id="native-module-"+crypto.randomUUID()
+    assert.equal((await counterSend(workspace,{...payload,id})).ok,true)
+    return await wait(payload.type,()=>workspace.read('modulesLog.find(m=>m.id==='+JSON.stringify(id)+')'))
+  }
+  const modules = await moduleCall({type:"modules.list"})
+  assert.equal(modules.capability_profile,"community")
+  assert.equal(modules.shell_provision,"unavailable")
+  assert.equal(modules.modules["devsec-workspace"].enabled,false)
+  const profileReceipt = await moduleCall({type:"modules.list",profile_receipt_protocol:1})
+  assert.equal(profileReceipt.type,"modules.profile.snapshot")
+  assert.equal(profileReceipt.config_revision,modules.config_revision)
+  for(const request of [
+    {type:"modules.set_profile",profile:"enterprise"},
+    {type:"modules.set_enabled",module:"shell",enabled:true},
+    {type:"modules.set_enabled",module:"devsec-workspace",enabled:true},
+    {type:"modules.update",module:"devsec-workspace",patch:{enabled:true}},
+  ]) assert.equal((await moduleCall(request)).type,"error")
+  const off = await moduleCall({type:"modules.set_enabled",module:"devsec-workspace",enabled:false,config_revision:profileReceipt.config_revision})
+  assert.equal(off.type,"modules.updated")
+  assert.equal(off.modules["devsec-workspace"].enabled,false)
+  assert.notEqual(off.config_revision,profileReceipt.config_revision)
+  assert.equal((await moduleCall({type:"modules.set_enabled",module:"devsec-workspace",enabled:true,config_revision:profileReceipt.config_revision})).type,"error")
+  console.log("PASS native modules profile, explicit unavailability, unsafe changes rejected and stale revision refused")
+  const query={type:"site.counter.status",id:"test-site-status",thread_id:flow,source:"settings"}
+  assert.equal((await counterSend(workspace,query)).ok,false)
+  await workspace.read('chrome.tabs.update('+tabId+',{active:true}).then(t=>chrome.windows.update(t.windowId,{focused:true}))')
+  await wait("selected ordinary page",()=>workspace.read('chrome.tabs.query({active:true,lastFocusedWindow:true}).then(rows=>rows[0]?.id==='+tabId+')'))
+  assert.equal((await counterSend(panel,query)).ok,false)
+  const requestCounter=async m=>{
+    const response=await counterSend(workspace,m)
+    assert.deepEqual(response,{ok:true,id:m.id,context_tab_id:tabId})
+    return await wait(m.id,()=>workspace.read('counter.find(m=>m.id==='+JSON.stringify(m.id)+')'))
+  }
+  assert.equal((await counterSend(workspace,{...query,context_tab_id:tabId})).ok,false)
+  const state=await requestCounter(query)
+  assert.equal(state.type,"site.counter.state")
+  assert.equal(state.origin,origin)
+  assert.equal(state.context_tab_id,tabId)
+  assert.equal(state.health,"unknown")
+  assert.equal(state.busy,false)
+  assert.match(state.target_key,/^[a-f0-9]{64}$/)
+  assert(!JSON.stringify(state).includes("/next"))
+  const reset={...query,type:"site.counter.reset",id:"test-site-reset",target_key:state.target_key,user_gesture:true}
+  const invalid=await requestCounter({...reset,id:"test-site-invalid",target_key:"0".repeat(64)})
+  assert.equal(invalid.code,"SITE_COUNTER_STALE")
+  assert.deepEqual(await requestCounter(reset),{...state,id:reset.id,reset:true})
+  console.log("PASS actual settings sender, active tab, bound status, stale key refusal and two-probe reset")
 } catch (e) {
   console.error("FAIL", e.message, "model rounds", round, "page events", pageEvents)
   if (panel) console.error("Frame types", await panel.read("events.slice(-12).map(x=>x[2]||x[0])").catch(() => []))

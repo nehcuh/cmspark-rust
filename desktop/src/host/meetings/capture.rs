@@ -54,6 +54,7 @@ enum Phase {
 }
 
 pub(super) struct Capture {
+    language: Option<String>,
     pub record: bool,
     wave: Option<Arc<Recording>>,
     pub id: String,
@@ -78,6 +79,7 @@ impl Capture {
     pub fn new(id: String, speaker: Option<String>) -> Self {
         let now = Instant::now();
         Self {
+            language: None,
             wave: None,
             record: false,
             id,
@@ -273,6 +275,7 @@ impl Capture {
         if !self.partial.is_empty() {
             let samples = std::mem::take(&mut self.partial);
             tx.try_send(Segment {
+                language: self.language.clone(),
                 voice: None,
                 record: self.record,
                 start: self.received - samples.len(),
@@ -358,10 +361,16 @@ impl Capture {
         }
         match m["type"].as_str() {
             Some("voice.stt.start") if self.phase == Phase::Starting => {
-                if m["privacy_ack_v2"] != true {
+                let external = model == super::external::ID;
+                if !external && m["privacy_ack_v2"] != true {
                     return Err("need_privacy_ack");
                 }
-                if if model == super::speech::ID {
+                if if external {
+                    m["engine"] != super::external::ID
+                        || m.get("modelId").is_some()
+                        || m.get("privacy_ack_v2").is_some()
+                        || self.record
+                } else if model == super::speech::ID {
                     m["engine"] != "system"
                         || m.get("modelId").is_some_and(|id| id != super::speech::ID)
                         || m.get("lang").is_some_and(|v| v != "system")
@@ -388,6 +397,19 @@ impl Capture {
                         .is_some_and(|v| v.as_str().is_none_or(|s| s.len() > 64))
                 {
                     return Err("invalid_format");
+                }
+                if external {
+                    let lang = m["lang"].as_str().ok_or(BAD)?;
+                    self.language = match lang {
+                        "system" | "auto" => None,
+                        "zh-Hans" | "zh-Hant" | "zh-CN" | "zh-TW" => Some("zh".into()),
+                        code if (2..=3).contains(&code.len())
+                            && code.bytes().all(|b| b.is_ascii_lowercase()) =>
+                        {
+                            Some(code.to_owned())
+                        }
+                        _ => return Err(BAD),
+                    };
                 }
                 self.phase = Phase::Capturing;
                 self.phase_at = Instant::now();

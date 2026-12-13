@@ -18,6 +18,7 @@ pub(crate) struct Batch {
     pub metadata_dropped: usize,
 }
 pub(crate) enum Prepared {
+    Template(crate::store::packs::install::Change),
     Directory(Batch),
     Skill(Document),
     Preview(String),
@@ -36,6 +37,7 @@ impl Prepared {
     }
     pub(crate) fn review(&self) -> (&'static str, String, &'static str) {
         match self {
+            Self::Template(change) => change.review(),
             Self::Directory(b) => (
                 "向本机知识库导入这些文档？",
                 format!(
@@ -212,6 +214,7 @@ impl Store {
         }
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
         let (response, broadcast) = match batch {
+            Prepared::Template(change) => self.install_reviewed(change)?,
             Prepared::Skill(doc) => {
                 self.write_document(true, &doc, false)?;
                 let list = self.panel_list(true)?;

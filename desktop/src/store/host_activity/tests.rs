@@ -335,3 +335,76 @@ fn sidepanel() {
         io::stdout().flush().unwrap();
     }
 }
+
+fn extract_message(s: &Store, source: &Value) -> extract::Work {
+    s.prepare_analysis(&json!({"type":"activity.analyze","id":"analysis","once":true,"source_id":source,"queue_only":true,
+       "expected_model_target":"a".repeat(64)})).unwrap()
+}
+#[test]
+fn ocr_suggestions_are_quoted_reviewed_and_never_schedule_anything_on_their_own() {
+    let s = Store::memory();
+    let source = import(&s);
+    let draft = json!({"title":"待核对事项","owner":"待确认","quote":"fixture-text"});
+    let answer = json!({"items":[draft]}).to_string();
+    let spoof = json!({"items":[draft,{"owner":"待确认","title":"下一项","quote":"不存在的引文"}]});
+    for bad in [
+        spoof,
+        json!({"items":[draft,draft]}),
+        json!({"items":[{"title":"待核对","quote":"fixture","owner":"不存在"}]}),
+        json!({"items":[{"title":"待核对","quote":"fixture","owner":"待确认","remind_at":"tomorrow"}]}),
+    ] {
+        assert_eq!(
+            s.finish_analysis(extract_message(&s, &source), Some(&bad.to_string()))["ok"],
+            false
+        );
+        assert!(state(&s)["candidates"].as_array().unwrap().is_empty());
+    }
+    let result = s.finish_analysis(extract_message(&s, &source), Some(&answer));
+    assert_eq!(result["ok"], true);
+    let snapshot = state(&s);
+    assert!(snapshot["todos"].as_array().unwrap().is_empty());
+    let candidate = &snapshot["candidates"][0];
+    assert_eq!(candidate["evidence"]["quote"], "fixture-text");
+    let mut req = json!({"type":"todo.confirm","candidate_id":candidate["id"],"expected_revision":1,"task":{"title":"本人修改","owner":"本人"}});
+    assert_eq!(send(&s, req.clone())["ok"], false);
+    req["expected_revision"] = json!(0);
+    let reply = send(&s, req.clone());
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(send(&s, req)["ok"], false);
+    let saved = &reply["state"]["todos"][0];
+    assert_eq!(saved["reminder"]["status"], "none");
+    assert_eq!(saved["title"], "本人修改");
+    assert_eq!(saved["evidence"]["quote"], "fixture-text");
+    assert_eq!(
+        s.finish_analysis(extract_message(&s, &source), Some(&answer))["state"]["candidates"],
+        json!([])
+    );
+    let late = extract_message(&s, &source);
+    assert_eq!(
+        send(&s, json!({"type":"activity.delete","source_id":source}))["ok"],
+        true
+    );
+    assert_eq!(s.finish_analysis(late, Some(&answer))["ok"], false);
+    assert_eq!(state(&s)["todos"][0]["evidence"]["quote"], "");
+}
+#[test]
+fn dismissed_candidates_stay_dismissed_and_secrets_are_never_sent_to_the_extractor() {
+    let s = Store::memory();
+    let source = import(&s);
+    let answer =
+        json!({"items":[{"title":"核对事项","owner":"待确认","quote":"fixture"}]}).to_string();
+    let view = s.finish_analysis(extract_message(&s, &source), Some(&answer));
+    let id = &view["state"]["candidates"][0]["id"];
+    let frame = json!({"type":"todo.dismiss","candidate_id":id,"expected_revision":0});
+    assert_eq!(send(&s, frame)["ok"], true);
+    assert_eq!(
+        s.finish_analysis(extract_message(&s, &source), Some(&answer))["state"]["candidates"],
+        json!([])
+    );
+    s.db.execute(
+        "UPDATE panel_activity_images SET transcript=?",
+        [format!("sk-{}", "M".repeat(40))],
+    )
+    .unwrap();
+    assert!(s.prepare_analysis(&json!({"type":"activity.analyze","id":"analysis","once":true,"source_id":source,"queue_only":true})).is_err());
+}

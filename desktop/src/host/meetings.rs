@@ -4,12 +4,14 @@
 //! desktop approval. It cannot authorize devices, media or model calls.
 mod assistant;
 mod capture;
+mod external;
 mod import;
 mod media;
 mod share;
 mod speech;
 #[cfg(test)]
 mod tests;
+mod translation_models;
 mod voice;
 mod worker;
 use super::{Context, Store, Value, Workspace, json};
@@ -89,16 +91,24 @@ impl Meeting {
         }
         info
     }
-    fn begin(&mut self, m: &Value) -> Api<Value> {
+    fn begin(&mut self, m: &Value, remote: bool) -> Api<Value> {
         if self.capture.is_some() || m["expected_capture_epoch"] != 0 {
             return Err(STALE);
         }
-        if m["privacy_ack_v1"] != true || m["privacy_ack_v2"] != true {
+        if m["privacy_ack_v1"] != true
+            || if remote {
+                m["privacy_ack_meeting_asr_v1"] != true
+                    || m.get("privacy_ack_v2").is_some()
+                    || m.get("save_recording").is_some()
+            } else {
+                m["privacy_ack_v2"] != true || m.get("privacy_ack_meeting_asr_v1").is_some()
+            }
+        {
             return Err(DENIED);
         }
         if m["queue_contract"] != 1
             || m["audio_retained"] != false
-            || m["live_asr"] != "local"
+            || (!remote && m["live_asr"] != "local")
             || m.get("sessionId").is_some()
             || m.get("capture_epoch").is_some()
             || !keys(
@@ -108,6 +118,7 @@ impl Meeting {
                     "capture_id",
                     "expected_capture_epoch",
                     "privacy_ack_v1",
+                    "privacy_ack_meeting_asr_v1",
                     "privacy_ack_v2",
                     "audio_retained",
                     "save_recording",
@@ -181,7 +192,7 @@ impl Permit {
     fn model_id(&self) -> Option<&str> {
         self.model
             .as_deref()
-            .filter(|_| self.ready && !self.expired() && !self.done())
+            .filter(|id| *id != external::ID && self.ready && !self.expired() && !self.done())
     }
     fn status(&mut self, code: Option<&'static str>) -> Option<Value> {
         let meeting = self.meeting.as_mut()?;
@@ -270,7 +281,7 @@ impl Permit {
                 if meeting.source().is_some() {
                     return Err("resource_conflict");
                 }
-                let mut ack = meeting.begin(m)?;
+                let mut ack = meeting.begin(m, self.model.as_deref() == Some(external::ID))?;
                 ack["meetingOnDevice"] = json!(self.model.as_deref() == Some(speech::ID));
                 Ok(ack)
             }
@@ -310,6 +321,8 @@ impl Permit {
 
 #[derive(Default)]
 pub(crate) struct Meetings {
+    probe: Option<translation_models::Probe>,
+    external: external::External,
     sharing: share::Sharing,
     assistant: assistant::Assistant,
     media: media::Media,
@@ -319,7 +332,8 @@ pub(crate) struct Meetings {
 }
 impl Meetings {
     pub(crate) fn busy(&self) -> bool {
-        self.sharing.pending()
+        self.external.busy()
+            || self.sharing.pending()
             || self.assistant.busy()
             || self.media.busy()
             || self.grant.as_ref().is_some_and(|p| !p.done())
@@ -335,6 +349,12 @@ impl Meetings {
             .is_some_and(|f| !f.done())
     }
     pub(crate) fn label(&self) -> String {
+        if self
+            .external_proposal()
+            .is_some_and(|(_, _, approved)| !approved)
+        {
+            return "外部转写待确认。尚未发送音频。".into();
+        }
         if self.sharing() {
             return "正在向当前配对的 Chrome 分享所选文字，5 分钟内只读。随时可以结束授权。".into();
         }
@@ -365,7 +385,13 @@ impl Meetings {
                 );
             }
             if p.model.is_none() {
+                if self.external_active() {
+                    return "已允许指定服务转写一份音频文件，不允许启动麦克风。".into();
+                }
                 return "已允许当前连接在 5 分钟内导入、校订一份文字。本机保留各版，不允许录音和录屏。".into();
+            }
+            if p.model.as_deref() == Some(external::ID) {
+                return "已允许一次实时外部转写，请在 60 秒内从 Chrome 核对并开始。".into();
             }
             if p.model.as_deref() == Some(speech::ID) {
                 return if p.ready {
@@ -416,6 +442,7 @@ impl Meetings {
         Ok(())
     }
     fn retire(&mut self) {
+        self.external.cancel_live();
         if let Some(p) = self.grant.as_mut()
             && let Some(worker) = p.worker.take()
         {
@@ -428,12 +455,20 @@ impl Meetings {
         }
     }
     pub(super) fn disconnect(&mut self, peer: u64) {
+        if let Some(probe) = &self.probe {
+            probe.disconnect(peer);
+        }
+        self.external.disconnect(peer);
         self.sharing.disconnect(peer);
         if self.grant.as_ref().is_some_and(|p| p.peer == peer) {
             self.reset();
         }
     }
     pub(crate) fn reset(&mut self) {
+        if let Some(probe) = &self.probe {
+            probe.cancel();
+        }
+        self.external.clear();
         self.sharing = share::Sharing::default();
         self.assistant.revoke();
         self.media.revoke();
@@ -480,6 +515,12 @@ impl Meetings {
             return Ok(json!({"type":"meeting.list_result","v":1,"meetings":[]}));
         }
         let p = permit.filter(|p| p.ready).ok_or(DENIED)?;
+        if kind == "meeting.start"
+            && p.model.as_deref() == Some(external::ID)
+            && !self.external.permits_stream(peer, m)
+        {
+            return Err("meeting_asr_configuration_changed");
+        }
         if kind == "meeting.start" && self.assistant.busy() {
             return Err("resource_conflict");
         }
@@ -592,6 +633,9 @@ impl Workspace {
     }
     fn arm_meeting(&mut self, system: bool, cx: &mut Context<Self>) {
         let result = (|| -> Result<(), String> {
+            if self.host.meetings.external_proposal().is_some() {
+                return Err("请先结束外部转写或拒绝待确认的接收方。".into());
+            }
             if self.review_busy() {
                 return Err("请先停止回听或等待会议校阅完成。".into());
             }
@@ -632,6 +676,7 @@ impl Workspace {
         cx.notify();
     }
     pub(crate) fn revoke_meeting(&mut self, cx: &mut Context<Self>) {
+        let external = self.host.meetings.external_proposal().is_some();
         self.end_share();
         if let Some(p) = self.host.meetings.grant.as_mut() {
             let peer = p.peer;
@@ -650,6 +695,9 @@ impl Workspace {
         }
         self.host.meetings.reset();
         self.refresh_voice_state();
+        if external && let Some(peer) = self.meeting_peer() {
+            self.send_asr_state(peer);
+        }
         cx.notify();
     }
 
@@ -658,6 +706,9 @@ impl Workspace {
     /// model shutdown and don't treat an interrupted prefix as complete.
     pub(crate) fn drain_meeting_on_exit(&mut self, cx: &mut Context<Self>) -> bool {
         self.end_share();
+        if self.host.meetings.external_active() {
+            self.revoke_meeting(cx);
+        }
         if !self.host.meetings.busy() {
             return false;
         }
@@ -711,6 +762,8 @@ impl Workspace {
     }
 
     pub(super) fn poll_meetings(&mut self, cx: &mut Context<Self>) {
+        self.poll_translation_models();
+        self.poll_weight(cx);
         self.poll_share(cx);
         // Revoke before polling staged edits or media. Late workers cannot
         // publish or send data on an expired or replaced connection.
@@ -723,6 +776,7 @@ impl Workspace {
         {
             self.revoke_meeting(cx);
         }
+        self.poll_external(cx);
         self.poll_meeting_assistant(cx);
         self.poll_meeting_media(cx);
         if self
@@ -867,6 +921,9 @@ impl Workspace {
         }
         if reply["type"] == "voice.model.state" {
             self.refresh_voice_state();
+            if self.host.meetings.external_live() {
+                self.send_asr_state(peer);
+            }
         } else {
             self.host.send(peer, reply);
             if dictation_done {
@@ -900,6 +957,12 @@ impl Workspace {
             self.revoke_meeting(cx);
         }
         let kind = m["type"].as_str().unwrap_or("");
+        if kind == "model.translation.models" {
+            return self.translation_models(peer, m);
+        }
+        if kind.starts_with("meeting.asr.") {
+            return self.external_request(peer, m, cx);
+        }
         if kind.starts_with("voice.model.")
             || kind.starts_with("voice.binary.")
             || kind == "voice.external.set"

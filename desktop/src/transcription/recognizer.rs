@@ -42,7 +42,8 @@ pub(crate) fn decode(
     wave::decode(media, stop, emit)
 }
 
-const MANIFEST: &str = include_str!("../../../../companion/assets/whisper-models.manifest.json");
+pub(super) const MANIFEST: &str =
+    include_str!("../../../../companion/assets/whisper-models.manifest.json");
 pub(super) const MODEL_IDS: [&str; 3] = ["medium", "small", "large-v3-turbo"];
 const RATE: usize = 16_000;
 const WINDOW: usize = RATE * 120;
@@ -163,7 +164,7 @@ fn load_model(path: &Path, stop: &AtomicBool) -> Result<WhisperState> {
         .map_err(|_| "无法启动本机 Whisper 转写".into())
 }
 
-fn timestamp(ms: usize) -> String {
+pub(crate) fn timestamp(ms: usize) -> String {
     format!(
         "{:02}:{:02}:{:02}.{:03}",
         ms / 3_600_000,

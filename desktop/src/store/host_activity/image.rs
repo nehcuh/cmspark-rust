@@ -104,15 +104,35 @@ impl Import {
 
 impl Store {
     pub(crate) fn activity_import(&self, m: &Value) -> std::result::Result<Import, Value> {
+        self.import_for_review(m, false)
+    }
+    pub(crate) fn import_for_review(
+        &self,
+        m: &Value,
+        review: bool,
+    ) -> std::result::Result<Import, Value> {
         let start = || -> Result<Import> {
             let id = request_id(m)?;
             if m["type"] != "activity.import"
-                || m.get("expected_model_target").is_some()
-                || m.get("once").is_some()
+                || m.get("expected_model_target").is_some() != review
+                || (if review {
+                    m["once"] != true
+                } else {
+                    m.get("once").is_some()
+                })
             {
                 return Err(UNAVAILABLE);
             }
-            fields(m, &["type", "id", "image_base64"])?;
+            fields(
+                m,
+                &[
+                    "type",
+                    "id",
+                    "image_base64",
+                    "once",
+                    "expected_model_target",
+                ],
+            )?;
             let encoded = m["image_base64"]
                 .as_str()
                 .filter(|s| (4..=8388608).contains(&s.len()) && s.len().is_multiple_of(4))
@@ -290,6 +310,7 @@ impl Store {
     }
 
     pub(super) fn clear_evidence(&self) -> Result<()> {
+        self.db.execute("DELETE FROM panel_todo_drafts WHERE NOT EXISTS(SELECT 1 FROM panel_activity_images i WHERE i.id=source)",[])?;
         self.db.execute(
             "UPDATE panel_personal_todos SET data=json_set(data,'$.evidence.quote','',
           '$.revision',json_extract(data,'$.revision')+1)

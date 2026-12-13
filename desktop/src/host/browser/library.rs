@@ -125,7 +125,12 @@ impl Read {
                 let history = db.host_history(id)?;
                 recall::recall(history["messages"].as_array().ok_or(INVALID)?, args)?
             }
-            Self::Threads => recall::threads(&db.host_search_rows()?, thread, args)?,
+            Self::Threads => {
+                // Workers never appear in host_search_rows. A delegated read also
+                // excludes the requesting parent's index entry.
+                let (_, owner) = db.board_owner(thread)?;
+                recall::threads(&db.host_search_rows()?, &owner, args)?
+            }
             Self::Knowledge => {
                 let list = db.panel_list(false)?;
                 recall::knowledge(list["docs"].as_array().ok_or(INVALID)?, args)?

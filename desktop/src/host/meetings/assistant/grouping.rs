@@ -101,7 +101,8 @@ impl Meetings {
         self.grant.as_ref().is_some_and(|p| p.grouping.is_some())
     }
     pub(crate) fn can_approve_grouping(&self) -> bool {
-        !self.exiting
+        !self.external_active()
+            && !self.exiting
             && self.grant.as_ref().is_some_and(|p| {
                 p.dictation.is_none()
                     && p.grouping.is_none()

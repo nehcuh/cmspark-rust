@@ -63,7 +63,7 @@ impl Output {
         Self::private(db.meeting_dir()?)
     }
 
-    fn private(path: PathBuf) -> Result<Arc<Self>> {
+    pub(super) fn private(path: PathBuf) -> Result<Arc<Self>> {
         let root = Root::open(&path).map_err(|_| WRITE)?;
         let out = Arc::new(Self { root, path });
         out.check()?;

@@ -311,6 +311,9 @@ impl Archive {
         };
         if !doc.job.kind.media() {
             let text = source.read_text()?;
+            if doc.job.kind == Kind::Visual && !self.0.visual_verified(id, &text) {
+                return Err(CHANGED.into());
+            }
             doc.hash = signature(&text);
             if doc.job.kind == Kind::Transcribe {
                 let mut labels = vec![];

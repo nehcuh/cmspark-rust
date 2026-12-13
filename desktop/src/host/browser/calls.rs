@@ -62,6 +62,7 @@ impl Pending {
 
 #[derive(Default)]
 pub(super) struct Calls {
+    pub(super) memory: super::site::Memory,
     pub(super) approved: Option<super::super::fleet::Command>,
     pending: BTreeMap<String, Pending>,
     catalogs: BTreeMap<String, Catalog>,
@@ -91,6 +92,9 @@ impl Calls {
             // Serialize collisions conservatively, even during confirmation.
             if self.pending.values().any(|p| p.tab == Some(tab)) {
                 return Err("该标签页正在确认、执行或等待已停止操作的回执，请稍后重试。".into());
+            }
+            if let Some(page) = catalog.and_then(|c| c.tabs.get(&tab)) {
+                self.memory.check(thread, &page.origin, &req)?;
             }
             for c in self.catalogs.values_mut() {
                 if let Some(t) = c.tabs.get_mut(&tab) {
@@ -160,8 +164,12 @@ impl Calls {
         if msg["type"] != "security.confirmation.response" || msg["stop_thread"] != true {
             return None;
         }
+        self.confirm_target(peer, msg).map(|(thread, _)| thread)
+    }
+    pub fn confirm_target(&self, peer: u64, msg: &Value) -> Option<(&str, &'static str)> {
         let p = self.pending.get(msg["confirmation_id"].as_str()?)?;
-        (p.matches(peer, true) && !p.expired(Instant::now())).then_some(&p.thread)
+        let (req, _) = p.work.as_ref()?;
+        (p.matches(peer, true) && !p.expired(Instant::now())).then_some((&p.thread, req.name))
     }
 
     #[cfg(test)]
@@ -243,6 +251,9 @@ impl Calls {
                     let call = Uuid::new_v4().to_string();
                     let mut execute = json!({"type":"tool.execute","tool_call_id":call,
                         "tool_name":req.name,"params":req.params});
+                    if let Some(key) = &req.navigation_key {
+                        execute["navigation_key"] = json!(key);
+                    }
                     if let Some(scope) = &req.scope {
                         execute["locator_scope"] = json!({"scope_id":scope,"thread_id":p.thread});
                     }
@@ -267,9 +278,21 @@ impl Calls {
                             &mut self.catalogs,
                             &p.invalidated,
                         );
+                        if let Some(tab) = req.tab
+                            && let Some(page) = self
+                                .catalogs
+                                .get(&p.thread)
+                                .filter(|c| c.peer == peer && c.deadline > now)
+                                .and_then(|c| c.tabs.get(&tab))
+                        {
+                            self.memory.record(&p.thread, &page.origin, &req, msg);
+                        }
                         if (req.name == "navigate" || (req.name == "close_tab" && result.is_ok()))
                             && let Some(id) = req.tab
                         {
+                            if result.is_ok() {
+                                self.memory.thaw(&p.thread, id);
+                            }
                             self.revoke(id, None, None);
                         }
                         if matches!(req.name, "create_tab" | "close_tab" | "get_page_text")
@@ -389,6 +412,12 @@ impl Calls {
         self.cancel(|p| p.thread == thread)
     }
 
+    pub(super) fn site_busy(&self, peer: u64, thread: &str) -> bool {
+        self.pending
+            .values()
+            .any(|p| p.thread == thread || (p.peer == peer && matches!(p.phase, Phase::Confirm(_))))
+    }
+
     pub(super) fn busy(&self) -> bool {
         !self.pending.is_empty()
     }
@@ -468,7 +497,7 @@ mod tests {
             1,
             "tool.result",
             &json!({"tool_call_id":call["tool_call_id"],
-            "result":{"success":true,"data":[{"id":1,"url":"https://ex.test"}]}}),
+            "result":{"success":true,"data":[{"id":1,"url":"https://ex.test","navigation_key":"a".repeat(64)}]}}),
         );
         assert!(rx.try_recv().unwrap().is_ok());
         let (prompt, rx) = c

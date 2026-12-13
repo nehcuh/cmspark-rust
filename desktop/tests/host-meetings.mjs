@@ -83,15 +83,24 @@ if (!navigator.locks) Object.defineProperty(navigator, "locks", { value: {
 } })
 const dir = mkdtempSync(join(tmpdir(), "cm-meeting-"))
 const calls = []
+const probes = []
 let held, cancelled = false
 const server = createServer(async (req,res) => {
   try {
+    if (req.url==="/v1/models") {
+      assert.equal(req.method,"GET")
+      assert(!req.headers.authorization)
+      probes.push(req.url)
+      res.writeHead(200,{"Content-Type":"application/json"})
+      return res.end(JSON.stringify({data:[{id:"fixture"},{id:"fixture-tr"},{id:"fixture-tr"}]}))
+    }
     assert.equal(req.url,"/v1/chat/completions")
     let body = ""
     for await (const chunk of req) body += chunk
     const request = JSON.parse(body)
     assert(request.stream && !("tools" in request))
-    assert.equal(request.model,"fixture")
+    assert.equal(request.model,process.env.CMSPARK_TEST_TRANSLATION==="1"?"fixture-tr":"fixture")
+    if (request.model==="fixture-tr") assert(!req.headers.authorization)
     assert.equal(request.messages.length,2)
     const content=request.messages.at(-1).content
     res.writeHead(200, { "Content-Type": "text/event-stream" })
@@ -135,6 +144,7 @@ server.listen(0,"127.0.0.1")
 await once(server,"listening")
 const child = spawn(resolve(process.argv[2]), ["--exact","host::tests::paired_workspace","--ignored","--nocapture"], {
   env: { PATH: process.env.PATH, HOME: dir, TMPDIR: dir, CMSPARK_HOST_FIXTURE: "isolated",
+    CMSPARK_TEST_EXTERNAL_ASR: ["1","live"].includes(process.env.CMSPARK_TEST_EXTERNAL_ASR) ? process.env.CMSPARK_TEST_EXTERNAL_ASR : "0",
     CMSPARK_HOST_EXTENSION: id, CMSPARK_HOST_MODEL: "http://127.0.0.1:"+server.address().port+"/v1", CMSPARK_TEST_WHISPER_GGML },
   cwd: dir, stdio: ["pipe","pipe","inherit"],
 })
@@ -223,10 +233,10 @@ try {
   }
   assert.equal((await rpc("meeting.create")).code, "need_privacy_ack")
   assert.equal(client.send({ type: "meeting.start", queue_contract: 1, id: "spoof" }), false)
-  async function capture(meetingId, modelId = "medium", saveRecording = false, speaker = "Fixture") {
+  async function capture(meetingId, modelId = "medium", saveRecording = false, speaker = "Fixture", liveAsr) {
     let state = {}
     const actor = createPanelMeetingCapture({
-      meetingId, modelId, env, saveRecording, speaker: speaker||undefined,
+      meetingId, modelId, env, saveRecording, speaker: speaker||undefined, liveAsr, lang:liveAsr?"zh-Hans":undefined,
       onStarted() {}, onStart() { state.started = true }, onStopped() {},
       onStatus(status) { state.status = status }, onEnd(status) { state.end = status }, onError(code) { state.error = code },
     })
@@ -323,9 +333,22 @@ try {
     send({type:"voice.model.get_state"})
     const initial = await state(d=>!d.dictation)
     assert.deepEqual(initial.desktopVoice.registered,[])
+    const denied=await rpc("voice.model.download",{modelId:"small",source:"settings"})
+    assert.equal(denied.type,"voice.model.error")
+    const prefs=await rpc("voice.model.set_prefs",{source:"settings",postprocessFillers:false,
+      postprocessLowercase:true,postprocessStripPunct:false})
+    assert.equal(prefs.postprocessLowercase,true)
+    assert.equal((await rpc("voice.model.set_prefs",{source:"settings",modelDownloadEndpoint:"https://fixture.invalid"})).type,"error")
+    const propose=(type,modelId)=>rpc("voice.model."+type,{source:"settings",modelId,user_gesture:true})
+    const candidate=await propose("download","small")
+    assert.equal(candidate.desktopVoice.operation.status,"install")
+    assert(!readdirSync(dir,{recursive:true}).some(n=>n.includes("SpeechModels")))
+    assert.equal((await propose("cancel","small")).desktopVoice.operation,undefined)
     await command("register-weight")
     const enrolled = await state(d=>d.registered.includes("medium"))
     assert.equal(enrolled.desktopVoice.active,"medium")
+    assert.equal((await propose("delete","medium")).desktopVoice.operation.status,"remove")
+    assert.deepEqual((await propose("cancel","medium")).desktopVoice.registered,["medium"])
     assert(!JSON.stringify(enrolled).includes("ggml-medium"))
     const change = {type:"voice.model.set_active",modelId:"medium",source:"settings",user_gesture:true}
     send({...change,expected_active:"small"})
@@ -401,7 +424,123 @@ try {
     assert.equal(opened,0)
     console.log("PASS "+(classic?"classic WAV":"press/release PCM")+", TS adapter to real Whisper, single bound local refinement, revoke, no archive")
   }
-  if(["1","classic"].includes(process.env.CMSPARK_TEST_DICTATION)){
+  async function testExternalFile(){
+    // Only the test host replaces the reserved .invalid destination by its
+    // loopback TLS peer and pins that individual synthetic certificate.
+    const { beginMeetingExternalImport, meetingAsrState }=load("chrome-extension/src/sidepanel/voice/meeting-external-asr.ts")
+    const get=async()=>meetingAsrState(await rpc("meeting.asr.get"))
+    const initial=await get()
+    assert(initial.desktop_remote && initial.mode==="local")
+    const set={desktop_remote:true,source:"settings",mode:"external",expected_identity:initial.configIdentity,
+      external:{style:"openai",baseUrl:"https://fixture.invalid/v1",model:"fixture-transcribe",apiKey:"fixture-synthetic-key"}}
+    const proposed=meetingAsrState(await rpc("meeting.asr.set",set))
+    assert.equal(proposed.ready,false)
+    assert(!JSON.stringify(proposed).includes("fixture-synthetic-key"))
+    assert.equal(client.send({...set,type:"meeting.asr.set",id:"stale"}),false)
+    assert.equal((await rpc("meeting.create")).code,"need_privacy_ack")
+    const media={index:0,wav:encodeMonoFloatToWav16k(samples.subarray(0,32000),16000),t0Sec:0,t1Sec:2}
+    const options={desktop:true,request:m=>rpc(m.type,m),configIdentity:proposed.configIdentity,segments:[media],
+      requestTimeoutMs:proposed.requestTimeoutMs,lang:"zh-CN",signal:new AbortController().signal}
+    assert.equal((await beginMeetingExternalImport(options)).ok,false)
+    assert((await command("approve-external-fixture")).granted)
+    const ready=await wait("confirmed recipient",async()=>{const target=await get();return target.ready && target})
+    assert(ready.ready && ready.normalizedUrl==="https://fixture.invalid/v1/audio/transcriptions")
+    const {meeting}=await rpc("meeting.create",{title:"Synthetic transfer"})
+    assert.equal((await capture(meeting.id)).state.started,undefined)
+    if(process.env.CMSPARK_TEST_EXTERNAL_ASR==="live"){
+      assert.equal(ready.desktop_live,true)
+      assert.equal((await beginMeetingExternalImport(options)).ok,false)
+      const wrong=await capture(meeting.id,"medium",false,null,initial.configIdentity)
+      assert(!wrong.state.started)
+      wrong.actor.destroy()
+      assert.equal(opened,0)
+      const save=await capture(meeting.id,"medium",true,null,ready.configIdentity)
+      assert(!save.state.started)
+      save.actor.destroy()
+      assert.equal(opened,0)
+      const active=await capture(meeting.id,"medium",false,null,ready.configIdentity)
+      assert(active.state.started,active.state.error)
+      for(let offset=0;offset<32000;offset+=640){
+        processor.onaudioprocess({currentFrame:offset,inputBuffer:{getChannelData:()=>samples.subarray(offset,offset+640)}})
+      }
+      await active.actor.stop()
+      const end=await wait("external live seal",()=>active.state.end)
+      assert.equal(end.completion.outcome,"complete")
+      assert.equal(end.committed_end,32000)
+      const loaded=(await rpc("meeting.get",{meeting_id:meeting.id})).meeting
+      assert.deepEqual(loaded.transcript.map(t=>t.text),["Synthetic transcript"])
+      await wait("consume live recipient",async()=> !(await get()).keyConfigured)
+      assert(!files().some(n=>n.endsWith(".wav")))
+      assert.equal(opened,1)
+      assert.equal(closed,1)
+      assert.equal(calls.length,0)
+      console.log("PASS live mic grant only, no file or retention, TS continuous capture, q1 to confirmed TLS fixture, real journal and end")
+      return
+    }
+    const task=await beginMeetingExternalImport(options)
+    assert.equal(task.ok,true)
+    const wrong=media.wav.slice()
+    wrong[62]^=1
+    assert.equal((await task.transcribe({...media,wav:wrong})).code,"external_segment_mismatch")
+    const result=await task.transcribe(media)
+    assert.deepEqual(result,{ok:true,text:"Synthetic transcript"})
+    task.dispose()
+    assert(await persist.write(meeting.id,"meeting.append_transcript",{source:"stt",text:result.text}))
+    assert(await persist.write(meeting.id,"meeting.set_transcript",{text:result.text,source:"user_edit",silence_cut:false}))
+    const loaded=(await rpc("meeting.get",{meeting_id:meeting.id})).meeting
+    assert.deepEqual(loaded.transcript.map(t=>t.text),[result.text])
+    const after=await get()
+    assert.equal(after.mode,"local")
+    assert.equal(after.keyConfigured,false)
+    assert.notEqual(after.configIdentity,proposed.configIdentity)
+    assert.equal((await task.transcribe(media)).ok,false)
+    assert.equal(opened,0)
+    assert(!files().some(n=>n.endsWith(".wav")))
+    assert.equal(calls.length,0)
+    console.log("PASS native WS, one-file desktop grant, TS SHA-256 manifest, tamper/replay refusal, TLS fixture and saved transcript")
+  }
+  async function testTranslationModel(){
+    const send=async m=>{
+      const id="model-center-"+randomUUID()
+      assert(client.send({...m,id}))
+      return take(queue,"configuration reply",r=>r.id===id)
+    }
+    const base="http://127.0.0.1:"+server.address().port+"/v1"
+    const ask={type:"model.translation.models",base_url:base}
+    assert.equal((await send({...ask,base_url:"https://fixture.invalid/v1"})).type,"error")
+    assert.equal((await send({...ask,arbitrary:"untrusted"})).type,"error")
+    const listed=await send(ask)
+    assert.deepEqual(listed.models,["fixture","fixture-tr"])
+    assert.equal(probes.length,1)
+    const center=await send({type:"model.center.get"})
+    const action={kind:"set_translation",mode:"local",base_url:base,model_name:"fixture-tr",temperature:null,
+      reasoning_effort:null,reasoning_wire:null,layout_receiver:"vision",layout_timeout_ms:null}
+    const saved=await send({type:"model.center.save",config_revision:center.config_revision,action})
+    assert.equal(saved.model_center.translation.local.model_name,"fixture-tr")
+    assert.equal(saved.model_center.main_model?.model_name,center.model_center.main_model?.model_name)
+    assert((await command("approve-meeting-text")).granted)
+    const {meeting}=await rpc("meeting.create",{title:"Synthetic text"})
+    await command("approve-assistant")
+    const free={text:"Synthetic message",language:"English"}
+    const ticket=await rpc("meeting.translation.prepare",free)
+    assert.equal(ticket.model,"fixture-tr")
+    assert.equal(ticket.endpoint,base)
+    const result=await rpc("meeting.translation.run",{...free,token:ticket.token})
+    assert.equal(result.text,"Translated.")
+    const stale=await rpc("meeting.translation.prepare",free)
+    await send({type:"model.center.save",config_revision:saved.config_revision,
+      action:{kind:"set_translation",mode:"inherit",inherit_target:"chat",layout_receiver:"vision",layout_timeout_ms:null}})
+    assert.notEqual((await rpc("meeting.translation.run",{...free,token:stale.token})).type,"meeting.translation.result")
+    assert.equal(calls.length,1)
+    assert.equal(opened,0)
+    assert(meeting.id)
+    console.log("PASS configured loopback model list, independent credential-free translation, changed receiver revokes pending approval")
+  }
+  if(process.env.CMSPARK_TEST_TRANSLATION==="1"){
+    await testTranslationModel()
+  }else if(["1","live"].includes(process.env.CMSPARK_TEST_EXTERNAL_ASR)){
+    await testExternalFile()
+  }else if(["1","classic"].includes(process.env.CMSPARK_TEST_DICTATION)){
     await testVoiceInput()
   }else if(process.env.CMSPARK_TEST_FILES==="only"){
     assert.equal(files().length,0)

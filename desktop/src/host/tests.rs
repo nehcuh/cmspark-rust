@@ -4,6 +4,56 @@ use std::io::{BufRead, Write};
 use std::time::Instant;
 
 #[gpui_kit::test]
+fn internal_tray_and_overlay_never_enter_the_authenticated_panel_router(cx: &mut TestAppContext) {
+    use crate::host::wire::fixture::{paired, read};
+    let dir = crate::store::private_test_dir();
+    let (server, mut socket, peer, _rx) = paired(dir.path(), false);
+    let (win, app) = crate::tests::fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.host.server = Some(server);
+            s.host.peers.insert(peer);
+            s.local
+                .as_ref()
+                .unwrap()
+                .host_create(&json!({"id":"original"}))
+                .unwrap();
+            for surface in ["summoner", "tray"] {
+                s.host.browser.connect(peer, surface, surface);
+                for kind in [
+                    "thread.create",
+                    "thread.select",
+                    "thread.peek",
+                    "thread.fork",
+                    "chat.receipt",
+                    "board.get",
+                    "file.upload",
+                ] {
+                    s.handle_host(
+                        peer,
+                        json!({"type":kind,"id":"forbidden","thread_id":"original"}),
+                        w,
+                        cx,
+                    );
+                    let reply = read(&mut socket);
+                    assert_eq!(reply["error"], "SURFACE_READ_ONLY");
+                    assert!(reply.get("messages").is_none());
+                }
+                assert!(
+                    s.local
+                        .as_ref()
+                        .unwrap()
+                        .host_id("forbidden", true)
+                        .is_err()
+                );
+                s.host.browser.disconnect(peer);
+            }
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn host_controls_are_off_and_not_exposed_to_the_linked_client(cx: &mut TestAppContext) {
     let (win, app) = crate::tests::fixture(cx, false);
     cx.update_window(win, |_, w, cx| {
@@ -134,6 +184,16 @@ fn paired_workspace(cx: &mut TestAppContext) {
     for name in ["source", "target", "thread"] {
         std::fs::create_dir(fixture.join(name)).unwrap();
     }
+    std::fs::create_dir_all(fixture.join("vault/templates")).unwrap();
+    let old_pack = fixture.join(".cmspark-agent/packs/installed/user-review");
+    std::fs::create_dir_all(&old_pack).unwrap();
+    std::fs::write(old_pack.join("pack.yaml"),"schema_version: 1\nid: user-review\nversion: 0.1.0\nname: 手动复核\norigin: user\nchannel: enterprise\nmin_capability: L1\nrequires_modules: [shell]\ntrust: {skip_l2: true}\nskill_refs: [old-skill]\ntools: {mode: unchanged}\nsystem_prompt_append: 请逐条核实结论。\n").unwrap();
+    std::fs::write(
+        fixture.join("vault/项目计划.md"),
+        "项目材料 [[计划]] vault-body-never-shared",
+    )
+    .unwrap();
+    std::fs::write(fixture.join("vault/templates/草稿.md"), "## 下一步\n").unwrap();
     std::fs::write(fixture.join("source/note.md"), "fixture-doc\n").unwrap();
     std::fs::write(
         fixture.join("thread/SKILL.md"),
@@ -155,7 +215,8 @@ fn paired_workspace(cx: &mut TestAppContext) {
                 let name = &line["docs-pick-".len()..];
                 assert!(matches!(
                     name,
-                    "source" | "target" | "thread" | "source/note.md"
+                    "source" | "target" | "thread" | "source/note.md" | "vault"
+                    | ".cmspark-agent/packs/installed/user-review"
                 ));
                 let path = fixture.join(name);
                 let pending = cx.did_prompt_for_paths();
@@ -167,6 +228,24 @@ fn paired_workspace(cx: &mut TestAppContext) {
                     });
                 }
                 publish(json!({"action":line,"pending":pending,"path":path}));
+            }
+            Ok(line) if line == "pack-confirm-remove" => {
+                let pending = cx.pending_prompt().is_some_and(|(_, detail)| detail.contains("移除本机副本") && detail.contains("user-review"));
+                if pending {
+                    cx.simulate_prompt_answer("卸载副本");
+                }
+                publish(json!({"action":line,"pending":pending}));
+            }
+            Ok(line) if line.starts_with("notes-answer-") => {
+                let answer = &line["notes-answer-".len()..];
+                let pending = cx.pending_prompt().is_some_and(|(_, detail)| {
+                    detail.contains("文件通过已配对面板下载") || detail.contains("原笔记不变")
+                });
+                if pending {
+                    assert!(matches!(answer, "取消" | "确认导出" | "清除档案"));
+                    cx.simulate_prompt_answer(answer);
+                }
+                publish(json!({"action":line,"pending":pending}));
             }
             Ok(line) if line.starts_with("docs-answer-") => {
                 let answer = &line["docs-answer-".len()..];
@@ -186,6 +265,9 @@ fn paired_workspace(cx: &mut TestAppContext) {
                             | "发送预览"
                             | "导入资料"
                             | "保存文本技能"
+                            | "安装文本模板"
+                            | "记住选择"
+                            | "开始分析"
                     ));
                     cx.simulate_prompt_answer(answer);
                 }
@@ -193,7 +275,11 @@ fn paired_workspace(cx: &mut TestAppContext) {
             }
             Ok(line) if matches!(line.as_str(), "worker-check" | "worker-yes" | "worker-no") => {
                 let pending = cx.pending_prompt().is_some_and(|(_, detail)| {
-                    detail.contains("所属对话 fleet") && detail.contains("不会重跑任务")
+                    assert!(
+                        detail.contains("所属对话 reconnect-eligible\n")
+                            && detail.contains("不会重跑任务")
+                    );
+                    true
                 });
                 if line != "worker-check" {
                     assert!(pending);
@@ -384,6 +470,11 @@ fn paired_workspace(cx: &mut TestAppContext) {
                                 status["accepted"] = json!(s.try_close(cx));
                             }
                             "approve-assistant" => s.approve_meeting_assistant(cx),
+                            "approve-external-fixture" => {
+                                s.page(Page::Meetings, w, cx);
+                                s.approve_external_fixture(cx);
+                                status["granted"] = json!(s.host.meetings.granted());
+                            }
                             "approve-video" => s.approve_meeting_video(cx),
                             "approve-wave" => s.approve_meeting_wave(cx),
                             "approve-vision" => s.approve_meeting_vision(cx),

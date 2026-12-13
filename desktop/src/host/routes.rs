@@ -1,4 +1,7 @@
 use super::*;
+
+mod enterprise;
+
 pub(super) struct Scope {
     pub(super) row: Value,
     pub(super) context: Option<Value>,
@@ -60,6 +63,16 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Only authenticated extension panels enter this RPC router. The
+        // native overlay owns a local composer, never a general RPC channel.
+        if !self.host.browser.panel_surface(peer) {
+            self.host.response(
+                peer,
+                &m,
+                json!({"type":"error","error":"SURFACE_READ_ONLY"}),
+            );
+            return;
+        }
         if matches!(
             m["type"].as_str(),
             Some("user_env.list" | "user_env.set" | "user_env.delete")
@@ -124,6 +137,36 @@ impl Workspace {
             }
         }
     }
+    /// Explicit settings and reviewed assistant choices must invalidate
+    /// old credentials and update the composer through the same path.
+    pub(super) fn panel_config(
+        &mut self,
+        m: &Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<store::host_config::Reply> {
+        let db = self.local.as_ref().ok_or("standalone_required")?;
+        let reply = db.host_config(m);
+        if reply.model_changed {
+            let base = db.get("base")?.unwrap_or_else(|| DEFAULT_BASE.into());
+            let model = db.get("model")?.unwrap_or_default();
+            self.invalidate_approval(cx);
+            self.key.update(cx, |v, cx| v.set_value("", w, cx));
+            self.base
+                .update(cx, |v, cx| v.set_value(base.clone(), w, cx));
+            self.model
+                .update(cx, |v, cx| v.set_value(model.clone(), w, cx));
+            self.connection_state = connection::State::new(base.clone().into());
+            self.endpoint = base;
+            self.chosen = model;
+            self.connection = "扩展已更新本机模型，已清除本次密钥和授权。".into();
+        }
+        if let Some(data) = &reply.broadcast {
+            self.apply_composer_settings(&data["config"], cx);
+        }
+        Ok(reply)
+    }
+
     fn host_route(
         &mut self,
         peer: u64,
@@ -140,28 +183,12 @@ impl Workspace {
         if self.studio.migration.busy() {
             return Err("migration_busy".into());
         }
-        if !self.host.browser.project_surface(peer)
-            && matches!(
-                kind,
-                "thread.delete"
-                    | "thread.restore"
-                    | "thread.batch_delete"
-                    | "thread.create"
-                    | "thread.update"
-                    | "chat.abort"
-                    | "chat.create"
-                    | "chat.steer"
-                    | "chat.regenerate"
-                    | "task_loop.arm"
-                    | "task_loop.stop"
-                    | "mcp.set_selection"
-                    | "overlay.shell.open"
-                    | "thread.execution_policy.set"
-                    | "skill.activate"
-                    | "skill.deactivate"
-            )
-        {
-            return Err("SURFACE_READ_ONLY".into());
+        if self.host.site_frame(db, peer, m) {
+            return Ok(None);
+        }
+        if matches!(kind, "thread.select" | "thread.create" | "thread.fork") {
+            let events = self.host.browser.select_site(peer, "", None);
+            self.host.send_all(events);
         }
         if !public.is_empty()
             && !self.host.board_editor(public, peer)
@@ -247,15 +274,40 @@ impl Workspace {
         ) {
             return Ok(self.host.history_frame(db, peer, m));
         }
+        // A grant is scoped to the worker ticket and parent editor revision.
+        // Revalidate the actual pending operation, never client-supplied thread/tool fields.
+        if kind == "security.confirmation.response"
+            && let Some((thread, tool)) = self.host.browser.confirm_target(peer, m)
+            && let Some((&ticket, live)) = self
+                .host
+                .live
+                .iter()
+                .find(|(_, run)| run.turn.thread == thread)
+            && let Some(owner) = &live.worker
+            && (!owner
+                .permits_read(&self.host, db, peer, thread, tool)
+                .unwrap_or(false)
+                || db.ticket_for(live.turn.row) != Some(ticket))
+        {
+            self.abort_host(ticket, live.turn.row, None)?;
+            self.refresh(cx);
+            return Ok(None);
+        }
         if kind == "security.confirmation.response" && self.host.resolve_history(db, peer, m) {
             return Ok(None);
         }
         let result = match kind {
+            "enterprise.session_trust.status" | "enterprise.session_trust.revoke" => {
+                enterprise::request(db, m)?
+            }
             "thread.execution_policy.set"
             | "task_loop.arm"
             | "task_loop.stop"
             | "thread.run_progress.toggle" => return self.loop_request(peer, m, cx),
-            kind if kind.starts_with("meeting.") || kind.starts_with("voice.") => {
+            kind if kind.starts_with("meeting.")
+                || kind.starts_with("voice.")
+                || kind == "model.translation.models" =>
+            {
                 return Ok(self.meeting_request(peer, m, cx));
             }
             kind if kind.starts_with("activity.") || kind.starts_with("todo.") => {
@@ -308,42 +360,32 @@ impl Workspace {
             "security.unattended.status" => {
                 json!({"type":"security.unattended.status","armed":false,"armedAt":null,"expiresAt":null,"remainingMs":0})
             }
+            "settings.assistant.propose" | "settings.assistant.apply" => {
+                self.suggest_settings(peer, m, w, cx);
+                return Ok(None);
+            }
             "config.test" | "settings.test" | "config.testVision" | "llm.oneshot" => {
                 self.model_request(peer, m, cx);
                 return Ok(None);
             }
             "config.get" | "config.set" | "settings.get" | "settings.set" | "model.center.get"
             | "model.center.save" => {
-                let reply = db.host_config(m);
-                if let Some(font) = db.get("conversation_font_size")? {
-                    self.client.conversation_font_size = font;
-                }
-                if reply.model_changed {
-                    let base = db.get("base")?.unwrap_or_else(|| DEFAULT_BASE.into());
-                    let model = db.get("model")?.unwrap_or_default();
-                    self.invalidate_approval(cx);
-                    self.key.update(cx, |v, cx| v.set_value("", w, cx));
-                    self.base
-                        .update(cx, |v, cx| v.set_value(base.clone(), w, cx));
-                    self.model
-                        .update(cx, |v, cx| v.set_value(model.clone(), w, cx));
-                    self.connection_state = connection::State::new(base.clone().into());
-                    self.endpoint = base;
-                    self.chosen = model;
-                    self.connection = "扩展已更新本机模型，已清除本次密钥和授权。".into();
-                }
+                let reply = self.panel_config(m, w, cx)?;
                 self.host.send(peer, reply.response);
                 if let Some(data) = reply.broadcast {
                     self.host.broadcast(data);
                 }
                 return Ok(None);
             }
-            "modules.list" => {
-                json!({"type":"modules.list","modules":{},"shell_provision":"unavailable"})
+            "modules.list" | "modules.set_enabled" | "modules.set_profile" | "modules.update" => {
+                return self.handle_plugin(peer, m, w, cx);
             }
             kind if kind == "skill.craft" || kind.starts_with("pack.distill_") => {
                 self.handle_draft(peer, m, cx);
                 return Ok(None);
+            }
+            "pack.install" | "pack.uninstall" => {
+                return self.import_documents(peer, m, w, cx);
             }
             kind if kind.starts_with("pack.") => {
                 self.handle_pack(peer, m)?;
@@ -430,6 +472,11 @@ impl Workspace {
             {
                 return self.handle_plugin(peer, m, w, cx);
             }
+            "fleet.suggest.dismiss" => return self.dismiss_parallel(peer, m).map(Some),
+            "fleet.followup.choose" => return self.fleet_followup(peer, m, true).map(Some),
+            "fleet.status" if m.get("followup_for").is_some() => {
+                return self.fleet_followup(peer, m, false).map(Some);
+            }
             "board.get" | "board.add_hint" | "board.release" | "board.stop" | "fleet.stop_all"
             | "worker.pause" | "worker.resume" => {
                 if matches!(kind, "worker.pause" | "worker.resume")
@@ -455,9 +502,22 @@ impl Workspace {
             | "thread.related"
             | "thread.distill_preview" => return self.handle_thread_management(peer, m, w, cx),
             "thread.search" => store::host_search::search(&db.host_search_rows()?, m)?,
+            "thread.export_obsidian"
+            | "obsidian.status"
+            | "obsidian.pick_vault_folder"
+            | "obsidian.refresh_profile"
+            | "obsidian.forget" => {
+                return self.notes_request(peer, m, w, cx);
+            }
             "thread.peek" => db.host_preview(public)?,
             "thread.list" => db.host_list(m)?,
-            "thread.select" => db.host_history(db.host_id(public, true)?)?,
+            "thread.select" => {
+                let history = db.host_history(db.host_id(public, true)?)?;
+                self.host
+                    .browser
+                    .select_site(peer, public, db.host_id(public, false).ok());
+                history
+            }
             "chat.receipt" => {
                 let key = required(m, "clientMessageId")?;
                 let history = db.host_history(db.host_id(public, false)?)?;
@@ -638,7 +698,7 @@ impl Workspace {
                                 || run
                                     .worker
                                     .as_ref()
-                                    .is_none_or(|owner| !owner.authorized(&self.host, peer))
+                                    .is_none_or(|owner| !owner.authorized(&self.host, peer, public))
                         })
                     {
                         return Err("WORKER_NOT_OWNED".into());
@@ -1022,7 +1082,13 @@ impl Workspace {
             && m.get("native_expected_context").is_none()
             && db.worker_parent(id)?.is_none()
         {
-            tools.extend(fleet::definitions());
+            let can_spawn =
+                store::packs::permits(&row, "spawn_worker") && db.check_board_open(id).is_ok();
+            tools.extend(
+                fleet::definitions()
+                    .into_iter()
+                    .filter(|t| can_spawn || t["function"]["name"] != "fleet_suggest_propose"),
+            );
             self.host.browser.revision(&public)
         } else {
             None

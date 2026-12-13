@@ -26,6 +26,7 @@ struct Overlay {
     token: Uuid,
     thread: String,
     input: Entity<TextareaState>,
+    plain_enter: bool,
     error: String,
     _subscriptions: Vec<Subscription>,
 }
@@ -147,11 +148,12 @@ impl Workspace {
             window_min_size: Some(size(px(345.), px(332.))),
             ..Default::default()
         };
+        let plain_enter = self.plain_enter;
         let opened = gpui_kit::open_window(opts, cx, move |w, cx| {
             let input = cx.new(|cx| {
                 TextareaState::new(w, cx)
                     .auto_grow(2, 5)
-                    .submit_on_enter(true)
+                    .submit_on_enter(plain_enter)
                     .placeholder("继续对话…")
             });
             cx.new(|cx: &mut Context<Overlay>| {
@@ -160,14 +162,21 @@ impl Workspace {
                         e,
                         InputEvent::PressEnter {
                             shift: false,
-                            secondary: false
-                        }
+                            secondary
+                        } if *secondary!=overlay.plain_enter
                     ) {
                         overlay.submit(overlay.running(cx), None, w, cx);
                     }
                 })];
                 if let Some(owner) = weak.upgrade() {
-                    subs.push(cx.observe_in(&owner, w, |overlay, _, w, cx| {
+                    subs.push(cx.observe_in(&owner, w, |overlay, owner, w, cx| {
+                        let plain = owner.read(cx).plain_enter;
+                        if plain != overlay.plain_enter {
+                            overlay.plain_enter = plain;
+                            overlay
+                                .input
+                                .update(cx, |input, cx| input.set_submit_on_enter(plain, cx));
+                        }
                         if !overlay.owns(cx) {
                             w.remove_window();
                         } else {
@@ -188,6 +197,7 @@ impl Workspace {
                     token,
                     thread,
                     input,
+                    plain_enter,
                     error: String::new(),
                     _subscriptions: subs,
                 }

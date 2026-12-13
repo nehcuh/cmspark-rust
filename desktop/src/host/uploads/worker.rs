@@ -89,6 +89,8 @@ fn child() -> Result<()> {
             pdf_extract::extract_text_from_mem(&bytes).map_err(|_| FAILED)?
         }
         b'k' if bytes.starts_with(b"PK\x03\x04") => super::document::skill_manifest(&bytes)?,
+        b'y' => super::template::parse(&bytes, false)?,
+        b'z' if bytes.len() <= 1024 * 1024 => super::template::parse(&bytes, true)?,
         kind @ (b'w' | b'x' | b's' | b'o') if bytes.starts_with(b"PK\x03\x04") => {
             super::document::office(kind, &bytes)?
         }

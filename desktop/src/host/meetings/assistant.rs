@@ -184,6 +184,7 @@ pub(super) struct Assistant {
     pub(super) visual_allowed: bool,
     catalog: BTreeMap<String, (String, String, String)>,
     model: Option<Arc<Model>>,
+    translation: Option<Arc<Model>>,
     tickets: BTreeMap<&'static str, Token>,
     pending: Vec<Pending>,
 }
@@ -202,6 +203,7 @@ impl Assistant {
         self.review = Default::default();
         self.visual_allowed = false;
         self.model = None;
+        self.translation = None;
         self.catalog.clear();
         self.tickets.clear();
         for job in &self.pending {
@@ -264,10 +266,28 @@ impl Assistant {
         db: &Store,
         run: impl FnOnce(&Model, &Path, Arc<AtomicBool>) -> Api<Outcome> + Send + 'static,
     ) -> Api<Option<Value>> {
-        let model = self.model.clone().ok_or(DENY)?;
+        let model = self.lane_model(lane).cloned().ok_or(DENY)?;
         self.launch_local(lane, owner, m, db, move |dir, cancel| {
             run(&model, dir, cancel)
         })
+    }
+    fn lane_model(&self, lane: &str) -> Option<&Arc<Model>> {
+        if lane == TRANSLATE {
+            self.translation.as_ref().or(self.model.as_ref())
+        } else {
+            self.model.as_ref()
+        }
+    }
+    fn translation_matches(&self, target: crate::Result<Option<Model>>) -> bool {
+        match (&self.translation, target) {
+            (None, Ok(None)) => true,
+            (Some(selected), Ok(Some(current))) => {
+                selected.name == current.name
+                    && selected.usage == current.usage
+                    && selected.endpoint.same_connection(&current.endpoint)
+            }
+            _ => false,
+        }
     }
     fn launch_local(
         &mut self,
@@ -359,7 +379,7 @@ impl Meetings {
 }
 impl Workspace {
     fn assistant_target(&self) -> Option<Model> {
-        if self.host.meetings.importing_file() {
+        if self.host.meetings.importing_file() || self.host.meetings.external_active() {
             return None;
         }
         let p = self.host.meetings.grant.as_ref()?;
@@ -383,8 +403,10 @@ impl Workspace {
     }
     pub(crate) fn approve_meeting_assistant(&mut self, cx: &mut Context<Self>) {
         if let Some(model) = self.assistant_target()
+            && let Ok(translation) = self.pinned_translation()
             && !self.host.meetings.assistant_enabled()
         {
+            self.host.meetings.assistant.translation = translation.map(Arc::new);
             self.host.meetings.assistant.model = Some(Arc::new(model));
             if self.host.meetings.dictating() {
                 self.refresh_voice_state();
@@ -405,11 +427,16 @@ impl Workspace {
     }
     pub(super) fn check_assistant(&mut self, cx: &mut Context<Self>) {
         if self.host.meetings.assistant_enabled()
-            && !self
+            && (!self
                 .host
                 .meetings
                 .assistant
                 .matches(self.assistant_target())
+                || !self
+                    .host
+                    .meetings
+                    .assistant
+                    .translation_matches(self.pinned_translation()))
         {
             self.revoke_meeting_assistant(cx);
         }

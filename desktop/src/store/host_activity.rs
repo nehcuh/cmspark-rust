@@ -5,6 +5,7 @@ use super::{Connection, OptionalExtension, Store, Value, db_error, json, params}
 use chrono::{SecondsFormat, Utc};
 use uuid::Uuid;
 
+pub(crate) mod extract;
 mod image;
 mod reminders;
 mod tasks;
@@ -47,6 +48,10 @@ pub(super) fn init(db: &Connection) -> super::Result<()> {
         CREATE TABLE IF NOT EXISTS panel_activity_images(
             id TEXT PRIMARY KEY, captured TEXT NOT NULL, hash TEXT UNIQUE NOT NULL,
             image BLOB NOT NULL, transcript TEXT NOT NULL, recognition TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS panel_todo_drafts(
+            id TEXT PRIMARY KEY,source TEXT NOT NULL REFERENCES panel_activity_images(id) ON DELETE CASCADE,
+            fingerprint TEXT NOT NULL,data TEXT NOT NULL,UNIQUE(source,fingerprint)
         );
         CREATE INDEX IF NOT EXISTS panel_expiry ON panel_activity_images(captured);
         CREATE TABLE IF NOT EXISTS panel_personal_todos(id TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -175,7 +180,10 @@ impl Store {
                 self.change_todo(kind, m)?;
                 self.bump_activity()?;
             }
-            "todo.confirm" | "todo.dismiss" => return Err(MISSING),
+            "todo.confirm" | "todo.dismiss" => {
+                self.review_candidate(kind, m)?;
+                self.bump_activity()?;
+            }
             _ => return Err(UNAVAILABLE),
         }
         if result.get("source").is_none() && result.get("apps").is_none() {
@@ -270,7 +278,7 @@ impl Store {
                 "retention_days":days,"max_storage_mb":mb,"ocr_language":language,"extraction_mode":"ocr",
                 "image_ai_enabled":false,"title_ai_enabled":false
             },
-            "sources":sources,"candidates":[],"todos":todos,
+            "sources":sources,"candidates":self.activity_candidates()?,"todos":todos,
             "runtime":{"platform":platform,"capture_mode":"manual-only","supported":false,
                 "running":false,"scanning":false,"fixed_window_supported":false,"chat_scope_supported":false,
                 "last_scan_at":null,"last_success_at":null,"status":"manual","error":null,

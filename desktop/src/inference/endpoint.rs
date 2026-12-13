@@ -119,6 +119,7 @@ pub struct Endpoint {
     key: Arc<Zeroizing<String>>,
     revoked: Arc<AtomicBool>,
     route: Route,
+    chat_output_limit: u64,
 }
 
 impl Endpoint {
@@ -147,7 +148,33 @@ impl Endpoint {
             key: Arc::new(Zeroizing::new(key.to_owned())),
             revoked: Arc::default(),
             route,
+            chat_output_limit: 0,
         })
+    }
+
+    /// Attach the per-request chat ceiling only to the copy used for this turn.
+    /// Probes, catalog extraction and background jobs keep their own budgets.
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn for_chat(mut self, limit: u64) -> Self {
+        self.chat_output_limit = limit.min(super::CHAT_OUTPUT_LIMIT_MAX);
+        self
+    }
+
+    pub(super) fn apply_chat_limit(&self, payload: &mut serde_json::Value) {
+        let limit = self.chat_output_limit;
+        if limit == 0 {
+            return;
+        }
+        match self.provider {
+            Provider::Responses => payload["max_output_tokens"] = limit.into(),
+            Provider::Gemini => payload["generationConfig"]["maxOutputTokens"] = limit.into(),
+            Provider::OpenAi if self.base.starts_with("https://api.openai.com/") => {
+                payload["max_completion_tokens"] = limit.into()
+            }
+            Provider::Local | Provider::OpenAi | Provider::Anthropic => {
+                payload["max_tokens"] = limit.into()
+            }
+        }
     }
 
     /// Also cancels unfinished requests made by clones of this approval.
@@ -155,6 +182,11 @@ impl Endpoint {
     pub fn revoke(&self) {
         self.revoked
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn mentions_credential(&self, text: &str) -> bool {
+        !self.key.is_empty() && text.contains(self.key.as_str())
     }
 
     pub(crate) fn same_connection(&self, other: &Self) -> bool {

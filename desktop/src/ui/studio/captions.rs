@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     inference::Provider,
     meeting::{Preview, Purpose},
-    runtime::{LANGUAGES, Model},
+    runtime::LANGUAGES,
 };
 use std::time::Instant;
 
@@ -22,10 +22,14 @@ impl Workspace {
         let Some(captions) = &self.studio.mac.captions else {
             return;
         };
-        let endpoint = self
+        let receiver = self
             .live_recording()
-            .and_then(|_| self.active_endpoint().ok());
-        captions.assist_tick(endpoint, &self.chosen, self.request_usage);
+            .and_then(|_| self.text_target(captions.translating()).ok());
+        if let Some(m) = receiver {
+            captions.assist_tick(Some(m.endpoint), &m.name, m.usage)
+        } else {
+            captions.assist_tick(None, "", false)
+        }
     }
 
     fn request_assistant(&mut self, purpose: Purpose, w: &mut Window, cx: &mut Context<Self>) {
@@ -39,21 +43,17 @@ impl Workspace {
             return;
         }
         let Some(title) = purpose.title() else { return };
-        let Ok(endpoint) = self.active_endpoint() else {
+        let translate = matches!(purpose, Purpose::Translate(_));
+        let Ok(model) = self.text_target(translate) else {
             self.notice = "请在设置中选择本机模型。".into();
             cx.notify();
             return;
         };
-        if self.chosen.is_empty() || endpoint.provider() != Provider::Local {
+        if model.endpoint.provider() != Provider::Local {
             self.notice = "实时字幕助手仅支持已配置的本机模型。".into();
             cx.notify();
             return;
         }
-        let model = Model {
-            endpoint,
-            name: self.chosen.clone(),
-            usage: self.request_usage,
-        };
         let detail = format!(
             "会议 #{id} · {title}\n模型  {}\n地址  {}\n仅分批发送确认后新录制的完整字幕片段。不会发送音视频、之前的内容或其他资料。模型结果仅供预览。\n停止录制、离开会议页或关闭助手后停止发送。本机网关仍可能转发，已发送的文字不能撤回。",
             model.name,
@@ -91,11 +91,7 @@ impl Workspace {
                         .captions
                         .as_ref()
                         .is_some_and(|c| c.same(&source))
-                    || s.chosen != model.name
-                    || s.request_usage != model.usage
-                    || !s
-                        .active_endpoint()
-                        .is_ok_and(|e| model.endpoint.same_connection(&e))
+                    || !s.unchanged_text_target(&model, translate)
                     || !source.enable(purpose, model)
                 {
                     s.notice = "确认已过期或当前录制、字幕、模型已变化，请重新核对。".into();
@@ -149,7 +145,8 @@ impl Workspace {
                         ),
                 );
         }
-        if !local {
+        let translation = local || self.pinned_translation().is_ok_and(|m| m.is_some());
+        if !translation {
             return area.child(muted(
                 "配置本机文本模型后，可在录制期间翻译或提炼要点。",
                 cx,
@@ -173,7 +170,7 @@ impl Workspace {
                     Button::new("captions-highlights")
                         .small()
                         .label("提炼要点")
-                        .disabled(pending)
+                        .disabled(!local || pending)
                         .on_click(cx.listener(|s, _, w, cx| {
                             s.request_assistant(Purpose::Highlights, w, cx)
                         })),

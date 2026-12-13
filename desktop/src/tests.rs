@@ -1248,3 +1248,40 @@ fn templates_preserve_draft_and_display_scope_in_small_window(cx: &mut TestAppCo
     })
     .unwrap();
 }
+
+#[cfg(feature = "native-runtime")]
+#[gpui_kit::test]
+fn configured_secondary_enter_preserves_normal_newlines(cx: &mut TestAppContext) {
+    let (win, app) = fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.apply_composer_settings(
+                &serde_json::json!({"summoner":{"send_shortcut":"Ctrl+Enter"}}),
+                cx,
+            )
+        });
+        w.render_frame(cx);
+        w.click("composer", cx);
+        w.input("整理会议", cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    cx.update_window(win, |_, w, cx| {
+        assert!(app.read(cx).page == Page::Chat);
+        assert_eq!(app.read(cx).input.read(cx).value().as_ref(), "整理会议\n");
+        w.press(
+            if cx.platform_info().is_mac() {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            },
+            cx,
+        );
+    })
+    .unwrap();
+    cx.update_window(win, |_, _, cx| {
+        assert!(app.read(cx).page == Page::Settings);
+        assert_eq!(app.read(cx).count(), 0);
+    })
+    .unwrap();
+}

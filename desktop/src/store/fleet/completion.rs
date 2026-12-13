@@ -15,7 +15,7 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn check_board_open(&self, owner: i64) -> Result<()> {
+    pub(crate) fn check_board_open(&self, owner: i64) -> Result<()> {
         let closed:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM native_board WHERE owner=? AND json_extract(board,'$.status')<>'open')",
             [owner],|r|r.get(0)).map_err(db_error)?;
         if closed {

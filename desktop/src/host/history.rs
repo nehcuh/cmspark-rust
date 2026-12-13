@@ -16,6 +16,9 @@ struct Pending {
     start: Instant,
 }
 impl Exports {
+    pub(super) fn pending_for(&self, peer: u64) -> bool {
+        self.0.contains_key(&peer)
+    }
     #[cfg(test)]
     pub(super) fn age(&mut self) {
         assert_eq!(self.0.len(), 1);

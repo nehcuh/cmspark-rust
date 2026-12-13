@@ -200,6 +200,7 @@ impl Upload {
                     .map(|frame| f32::from(i16::from_le_bytes(*frame)) / 32768.)
                     .collect();
                 tx.try_send(Segment {
+                    language: None,
                     voice: None,
                     start: self.cursor,
                     record: false,

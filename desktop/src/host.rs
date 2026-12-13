@@ -69,10 +69,13 @@ pub struct Host {
     pub tools: bool,
     pub(crate) digests: manage::Digests,
     probes: HashMap<u64, probe::Running>,
+    suggestions: HashMap<u64, probe::semantic::Proposal>,
     remote: Option<(inference::Endpoint, String)>,
     remote_epoch: u64,
     pub peers: HashSet<u64>,
     board_editors: HashMap<String, (u64, u64, uuid::Uuid)>,
+    followup_key: ring::hmac::Key,
+    advice: fleet::Advice,
     live: HashMap<u64, Live>,
     loops: HashMap<String, progress::Permit>,
     queued: HashMap<String, VecDeque<(u64, Value)>>,
@@ -88,6 +91,7 @@ pub struct Host {
     pub(crate) meetings: meetings::Meetings,
     plugins: plugins::State,
     import: Option<import::Pending>,
+    notes: Option<manage::obsidian::Pending>,
     pub resume: bool,
     pub(crate) keep_running: bool,
     pub(crate) controller: Option<control::Server>,
@@ -113,10 +117,16 @@ impl Host {
             tools: false,
             digests: Default::default(),
             probes: Default::default(),
+            suggestions: Default::default(),
             remote: None,
             remote_epoch: 0,
             peers: HashSet::new(),
             board_editors: Default::default(),
+            advice: Default::default(),
+            followup_key: ring::hmac::Key::new(
+                ring::hmac::HMAC_SHA256,
+                uuid::Uuid::new_v4().as_bytes(),
+            ),
             live: HashMap::new(),
             loops: HashMap::new(),
             queued: HashMap::new(),
@@ -135,6 +145,7 @@ impl Host {
             controller: None,
             plugins: Default::default(),
             import: None,
+            notes: None,
             uploads: Default::default(),
             parsing: HashMap::new(),
             overlay: None,
@@ -230,8 +241,22 @@ impl Host {
                 .insert(public.to_owned(), (peer, rev, uuid::Uuid::new_v4()));
         }
     }
-    pub(crate) fn forget_thread(&mut self, id: &str) {
+    fn release_editor(&mut self, id: &str) {
         self.board_editors.remove(id);
+        self.browser.forget_parent_grants(id);
+        if self
+            .browser
+            .reconnect
+            .as_ref()
+            .is_some_and(|r| r.parent == id)
+        {
+            self.cancel_reconnect();
+        }
+    }
+    pub(crate) fn forget_thread(&mut self, id: &str) {
+        self.browser.forget_site(id);
+        self.advice.forget(id);
+        self.release_editor(id);
         self.cancel_upload_for(id);
         self.digests.stop_thread(id);
         self.loops.remove(id);
@@ -412,6 +437,7 @@ impl Host {
         }
     }
     pub fn retire_all(&mut self) {
+        self.suggestions.clear();
         self.probes.clear();
         self.digests.stop(None);
         self.cancel_upload();
@@ -421,6 +447,7 @@ impl Host {
         }
     }
     pub fn close(&mut self) {
+        self.suggestions.clear();
         self.probes.clear();
         self.env.revoke(None);
         self.digests.revoke();
@@ -469,11 +496,18 @@ impl Host {
                 .filter(|p| self.active(*p) && self.tools)
                 .ok_or("浏览器连接或授权已失效")?;
             let row = db.host_row(run.turn.row)?;
-            if row["execution_policy"] == "plan_readonly" {
+            if let Some(owner) = &run.worker {
+                if !owner.permits_read(self, db, peer, &run.turn.thread, &call.name)? {
+                    return Err("WORKER_READ_ONLY".into());
+                }
+            } else if row["execution_policy"] == "plan_readonly" {
                 return Err("loop_off".into());
             }
             if !store::packs::permits(&row, &call.name) {
                 return Err("此对话没有授权该工具".into());
+            }
+            if call.name == "fleet_suggest_propose" {
+                return self.propose_parallel(db, &call, peer);
             }
             if call.name == "run_progress_propose" {
                 return self.propose(db, &call);
@@ -495,9 +529,29 @@ impl Host {
                     .dispatch(call.ticket, peer, *grant, scope, &call.args);
             }
             fleet::prepare(db, run.turn.row, &mut call)?;
-            let (frames, rx) =
+            let (mut frames, rx) =
                 self.browser
                     .dispatch(peer, &run.turn.thread, &call.name, call.args.take())?;
+            if let Some(owner) = &run.worker {
+                for (_, frame) in &mut frames {
+                    if frame["type"] == "security.confirmation.request" {
+                        let parent = &owner.parent;
+                        let role = crate::store::host_search::redact(
+                            row["worker_role_label"].as_str().unwrap_or("分析助手"),
+                        )
+                        .0;
+                        frame["parent_thread_id"] = json!(parent);
+                        frame["worker_role_label"] = json!(format!("本机资料 · {role}"));
+                        let preview = format!(
+                            "主对话 {parent} · 子任务 {role}（{}）\n{}",
+                            run.turn.thread,
+                            frame["full_preview"].as_str().unwrap_or_default()
+                        );
+                        frame["code_preview"] = json!(preview);
+                        frame["full_preview"] = json!(preview);
+                    }
+                }
+            }
             self.send_all(frames);
             Ok(rx)
         })();
@@ -553,6 +607,7 @@ impl Workspace {
                         s.plugin_tick(cx);
                         s.host.expire_upload();
                         s.host.expire_history();
+                        s.host.suggestions.retain(|_, proposal| proposal.active());
                         s.reap_loops();
                         s.reap_workers(None);
                         let frames = s.host.browser.tick();
@@ -586,6 +641,8 @@ impl Workspace {
             .board_editors
             .retain(|_, (owner, _, _)| *owner != peer);
         self.host.probes.remove(&peer);
+        self.host.activity.approval_nonce.remove(&peer);
+        self.host.suggestions.remove(&peer);
         self.host.history.disconnect(peer);
         self.host.meetings.disconnect(peer);
         #[cfg(target_os = "macos")]
@@ -593,6 +650,7 @@ impl Workspace {
         #[cfg(windows)]
         self.host.disconnect_identity(peer);
         self.host.plugins.disconnect(peer);
+        self.host.disconnect_notes(peer);
         self.host.cancel_import(peer, None);
         self.host.env.revoke(Some(peer));
         self.host.uploads.disconnect(peer);
@@ -767,12 +825,20 @@ impl Workspace {
         model: String,
     ) {
         let ticket = request.ticket;
+        let chat_limit = self.chat_limit();
         if model == self.chosen && endpoint.base() == self.endpoint {
             self.cache.pending.insert(ticket);
         }
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let cancel = request.cancel;
+            let endpoint = match chat_limit {
+                Ok(n) => endpoint.for_chat(n),
+                Err(e) => {
+                    let _ = tx.send_blocking(Event::Done(ticket, Err(e)));
+                    return;
+                }
+            };
             let result = endpoint.with_tools(
                 &model,
                 request.messages,

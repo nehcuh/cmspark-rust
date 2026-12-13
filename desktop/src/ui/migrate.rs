@@ -1,5 +1,6 @@
 use super::*;
 mod archive;
+mod visual;
 use crate::store::migrate::{Counts, Preview, Target};
 use std::{
     path::PathBuf,
@@ -8,6 +9,7 @@ use std::{
 
 #[derive(Default)]
 pub(crate) struct Migration {
+    visual: Option<visual::Visual>,
     active: Option<Arc<AtomicBool>>,
     preview: Option<Preview>,
     include_model: bool,
@@ -15,6 +17,9 @@ pub(crate) struct Migration {
 }
 
 impl Migration {
+    pub(crate) fn close_visual(&mut self) {
+        self.visual = None;
+    }
     pub fn busy(&self) -> bool {
         self.active.is_some()
     }
@@ -49,7 +54,7 @@ fn work(target: Target, action: Action, stop: &AtomicBool) -> Result<Outcome> {
 
 fn summary(counts: &Counts) -> String {
     format!(
-        "{} 个项目 · {} 条分组关系\n{} 个对话 · {} 条消息 · {} 场会议\n{} 份转写（含 {} 份独立原稿）· {} 份纪要 · {} 个录制文件（{:.1} MiB）",
+        "{} 个项目 · {} 条分组关系\n{} 个对话 · {} 条消息 · {} 场会议\n{} 份转写（含 {} 份独立原稿）· {} 份纪要 · {} 帧画面文字 · {} 个录制文件（{:.1} MiB）",
         counts.projects,
         counts.memberships,
         counts.threads,
@@ -58,6 +63,7 @@ fn summary(counts: &Counts) -> String {
         counts.transcripts,
         counts.originals,
         counts.minutes,
+        counts.visual_frames,
         counts.recordings,
         counts.media_bytes as f64 / 1_048_576.
     )
@@ -181,6 +187,17 @@ impl Workspace {
                         };
                         m.status =
                             format!("导入完成。原文件未修改。{restart}\n{}", summary(&counts));
+                        if (counts.preferences.available() || counts.connection.is_some())
+                            && let Some(db) = &s.local
+                        {
+                            match db.imported_config() {
+                                Ok(config) => {
+                                    s.host.config_changed(db);
+                                    s.apply_composer_settings(&config, cx);
+                                }
+                                Err(e) => s.notice = e,
+                            }
+                        }
                         if counts.meetings > 0 {
                             s.studio.archived_meetings = false;
                         }
@@ -248,11 +265,42 @@ impl Workspace {
         let c = &plan.counts;
         let can_model = c.connection.is_some() && self.model_slot_empty(cx);
         let model = can_model && m.include_model;
-        let empty =
-            c.projects == 0 && c.memberships == 0 && c.threads == 0 && c.meetings == 0 && !model;
+        let preferences = c.preferences.available() && plan.include_preferences;
+        let empty = c.projects == 0
+            && c.memberships == 0
+            && c.threads == 0
+            && c.meetings == 0
+            && !model
+            && !preferences;
         area=area.child(div().font_weight(FontWeight::MEDIUM).child(summary(c)))
             .child(muted(format!("已存在 {} 项，同标识冲突 {} 项，均不覆盖。跳过 {} 项，隐藏 {} 处疑似敏感原文。",c.duplicates,c.conflicts,c.skipped,c.masked),cx))
-            .child(muted("只复制用户与助手正文、转写原稿与校订稿、纪要和正式录制文件。排除回收站、工具记录、附件、临时音频、参考笔记及密钥配置。文本和媒体可能含私人信息，将以明文保存在本机。继续对话时历史内容可能发送给你选择的模型。",cx));
+            .when(c.damaged_visuals>0,|d|d.child(muted(format!("{} 份画面文字损坏或归属不符，原件保留在旧目录。请先备份，再在旧版画面复核中保留损坏文件并重新提取，完成后可再次导入。",c.damaged_visuals),cx)))
+            .child(muted("只复制用户与助手正文、转写原稿与校订稿、纪要、画面识别文字与说明和正式录制文件。排除截图、回收站、工具记录、附件、临时音频、参考笔记及密钥配置。文本和媒体可能含私人信息，将以明文保存在本机。继续对话时历史内容可能发送给你选择的模型。",cx));
+        if c.preferences.available() {
+            area = area
+                .child(muted(
+                    format!(
+                        "可恢复偏好 · {}。仅补空白项，保持后台摘要、独立视觉分析和自动授权关闭。",
+                        c.preferences.summary()
+                    ),
+                    cx,
+                ))
+                .child(
+                    Button::new("migration-preferences")
+                        .ghost()
+                        .label(if preferences {
+                            "已选偏好 · 点击取消"
+                        } else {
+                            "同时恢复以上偏好"
+                        })
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if let Some(plan) = s.studio.migration.preview.as_mut() {
+                                plan.include_preferences = !plan.include_preferences;
+                                cx.notify();
+                            }
+                        })),
+                );
+        }
         if let Some((base, name)) = &c.connection
             && can_model
         {
@@ -359,6 +407,11 @@ mod tests {
         let archive = root.path().canonicalize().unwrap().join("fixture");
         let threads = archive.join("threads");
         fs::create_dir_all(&threads).unwrap();
+        fs::write(
+            archive.join("config.json"),
+            r#"{"summoner":{"conversation_font_size":"large","send_shortcut":"Cmd+Enter"}}"#,
+        )
+        .unwrap();
         fs::write(threads.join("index.json"), r#"{"threads":[{"id":"fixture","alias":"演示对话","created_at":"2026-10-12T10:00:00Z","updated_at":"2026-10-12T10:00:01Z"}]}"#).unwrap();
         fs::write(threads.join("fixture.json"), r#"{"messages":[{"thread_id":"fixture","id":"turn1","role":"user","content":"整理待办","created_at":"2026-10-12T10:00:00Z"},{"thread_id":"fixture","id":"turn2","role":"assistant","content":"请核对清单","created_at":"2026-10-12T10:00:01Z"}]}"#).unwrap();
         let (window, app) = crate::tests::fixture(cx, false);
@@ -391,6 +444,8 @@ mod tests {
                         .unwrap()
                         .is_empty()
                 );
+                assert!(!m.preview.as_ref().unwrap().include_preferences);
+                click(w, cx, "migration-preferences");
                 click(w, cx, action);
             })
             .unwrap();
@@ -398,6 +453,11 @@ mod tests {
             app.read_with(cx, |s, _| {
                 let m = &s.studio.migration;
                 assert!(!m.busy() && m.preview.is_none(), "{}", m.status);
+                assert_eq!(s.plain_enter, action != "migration-confirm");
+                assert_eq!(
+                    s.client.conversation_font_size == "large",
+                    action == "migration-confirm"
+                );
                 let count = s.local.as_ref().unwrap().list("", false).unwrap().len();
                 assert_eq!(
                     count,

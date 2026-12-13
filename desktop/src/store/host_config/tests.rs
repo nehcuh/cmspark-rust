@@ -22,6 +22,14 @@ fn writes_and_competing_gpui_saves_share_revision_even_after_aba() {
     let initial = get(&store);
     assert_eq!(initial["type"], "config.updated");
     assert_eq!(initial["source"], "companion");
+    assert_eq!(
+        initial["config"]["native_approval_policy"],
+        if cfg!(target_os = "macos") {
+            "manual_with_app_launch"
+        } else {
+            "manual"
+        }
+    );
     assert_eq!(initial["config"]["llm"]["base_url"], crate::DEFAULT_BASE);
     assert_eq!(initial["config"]["llm"]["model_name"], "");
     let rev = &initial["config_revision"];
@@ -99,6 +107,8 @@ fn rejects_credential_or_unsafe_writes_without_partial_changes_or_reflection() {
         json!({"security":{"allow_all_schemes":true}}),
         json!({"auto_approve_dangerous":true,"model_name":"other"}),
         json!({"auto_approve_enterprise_tools":true}),
+        json!({"native_approval_policy":"manual_with_app_launch"}),
+        json!({"security":{"auto_approve_enterprise_tools":true}}),
         json!({"embedded_terminal":{"enabled":true}}),
         json!({"auto_approved_domains":["*"]}),
         json!({"project_directory":"fixture-secret"}),
@@ -420,4 +430,117 @@ fn sidepanel() {
         );
         io::stdout().flush().unwrap();
     }
+}
+
+#[test]
+fn attachment_and_digest_choices_share_revision_without_an_implicit_model_change() {
+    let dir = crate::store::private_test_dir();
+    let db = Store::open(dir.path()).unwrap();
+    let first = get(&db);
+    let rev = &first["config_revision"];
+    assert_eq!(
+        first["config"]["file_upload"],
+        json!({"max_file_size":10485760,"max_file_tokens":50000,"enable_vision_analysis":false})
+    );
+    assert_eq!(
+        first["config"]["thread_digest"],
+        json!({"enabled":false,"on_idle_hours":24,"max_per_day":20})
+    );
+    let result = patch(
+        &db,
+        rev,
+        json!({
+            "thread_digest_enabled":true,"thread_digest_max_per_day":2,"thread_digest_on_idle_hours":6,
+            "file_upload_max_size":2097152,"file_upload_max_tokens":2000,
+            "summoner":{"send_shortcut":"Ctrl+Enter"}
+        }),
+    );
+    assert!(!result.model_changed);
+    assert_eq!(result.response["type"], "config.updated");
+    assert_ne!(result.response["config_applied_revision"], *rev);
+    assert_eq!(result.broadcast.unwrap(), get(&db));
+    assert_eq!(
+        patch(&db, rev, json!({"file_upload_max_size":10485760})).response["type"],
+        "config.conflict"
+    );
+    let saved = get(&db);
+    drop(db);
+    let db = Store::open(dir.path()).unwrap();
+    assert_eq!(get(&db)["config"], saved["config"]);
+    assert_eq!(db.upload_limits().unwrap().max_file_size, 2097152);
+    let reply = patch(
+        &db,
+        &revision_of(&db),
+        json!({"thread_digest":{"enabled":false},"file_upload":{"max_file_tokens":1500}}),
+    );
+    assert_eq!(
+        reply.response["config"]["thread_digest"],
+        json!({"enabled":false,"max_per_day":2,"on_idle_hours":6})
+    );
+    assert_eq!(db.upload_limits().unwrap().max_file_tokens, 1500);
+    assert_eq!(db.upload_limits().unwrap().max_file_size, 2097152);
+    assert_eq!(db.get("base").unwrap(), None);
+}
+
+#[test]
+fn stale_unversioned_ambiguous_or_unsafe_patches_cannot_raise_limits_or_save_other_fields() {
+    let db = Store::memory();
+    let initial = get(&db);
+    let rev = &initial["config_revision"];
+    rejected(db.host_config(&json!({"type":"config.set","config":{"thread_digest_enabled":true}})));
+    for mut config in [
+        json!({"thread_digest_enabled":1}),
+        json!({"thread_digest":{"on_idle_hours":721}}),
+        json!({"thread_digest_max_per_day":101}),
+        json!({"thread_digest_on_idle_hours":-1}),
+        json!({"thread_digest_max_per_day":1.5}),
+        json!({"thread_digest":{"enabled":true},"thread_digest_enabled":false}),
+        json!({"thread_digest":{"endpoint":"fixture-secret"}}),
+        json!({"file_upload_max_size":10485761}),
+        json!({"file_upload_max_size":1048575}),
+        json!({"file_upload_max_tokens":999}),
+        json!({"file_upload_max_tokens":200001}),
+        json!({"file_upload_vision":true}),
+        json!({"file_upload":{"max_file_tokens":1000},"file_upload_max_tokens":3000}),
+        json!({"file_upload":{"allow_all":true}}),
+        json!({"file_upload_max_file_tokens":3000}),
+        json!({"persist_full_tool_history":true}),
+    ] {
+        config["summoner"] = json!({"send_shortcut":"Ctrl+Enter"});
+        rejected(patch(&db, rev, config));
+        assert_eq!(get(&db), initial);
+    }
+    db.set("host_data", r#"{"file_upload":{"max_file_size":99999999}}"#)
+        .unwrap();
+    assert!(db.upload_limits().is_err());
+    assert_eq!(get(&db)["type"], "error");
+}
+
+#[test]
+fn chat_budget_is_versioned_and_never_changes_the_selected_provider() {
+    let db = Store::memory();
+    db.set_connection(BASE, "current").unwrap();
+    let rev = revision_of(&db);
+    for n in [
+        json!(393217),
+        json!(-1),
+        json!(true),
+        json!("100"),
+        json!(4.5),
+    ] {
+        let r = patch(&db, &rev, json!({"max_tokens":n}));
+        assert_eq!(r.response["type"], "error");
+        assert_eq!(revision_of(&db), rev);
+    }
+    let r = patch(&db, &rev, json!({"llm":{"max_tokens":393216}}));
+    assert!(!r.model_changed);
+    assert_eq!(r.response["config"]["llm"]["max_tokens"], 393216);
+    assert_ne!(revision_of(&db), rev);
+    assert_eq!(
+        patch(&db, &rev, json!({"max_tokens":0})).response["type"],
+        "config.conflict"
+    );
+    let r = patch(&db, &revision_of(&db), json!({"max_tokens":0}));
+    assert_eq!(r.response["config"]["llm"]["max_tokens"], 0);
+    assert_eq!(r.response["config"]["llm"]["model_name"], "current");
 }

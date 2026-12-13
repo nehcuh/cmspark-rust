@@ -1,0 +1,92 @@
+import assert from "node:assert/strict"
+
+export async function testWorkerRead({a,b,parent,calls,delegation,status,run}){
+  const prior=await a.rpc("config.get",{},"config.updated")
+  const budget=await a.rpc("config.set",{config_revision:prior.config_revision,config:{max_tokens:777}},"config.updated")
+  const after=calls.length
+  const advice = {reason:"两个独立来源",subtasks:["核对需求","检查测试"]}
+  async function suggest(first){
+    const message="delegate-"+delegation.size
+    delegation.set(message,["fleet_suggest_propose",advice])
+    a.send({type:"chat.create",...parent,message})
+    if(first){
+      const card=await a.next("fleet.suggest",parent.thread_id)
+      assert.deepEqual(card.subtasks,advice.subtasks)
+    }
+    await a.next("chat.done",parent.thread_id)
+    assert(!b.queue.some(m=>m.type==="fleet.suggest"))
+    assert.equal((await status()).worker_count,0)
+    const input=calls.find(v=>v.messages.at(-1).role==="tool" && v.messages.some(m=>m.content===message))
+    return JSON.parse(input.messages.at(-1).content).data
+  }
+  assert.equal((await suggest(true)).authorized,false)
+  const dismiss={...parent,user_gesture:true}
+  await b.rpc("fleet.suggest.dismiss",dismiss,"error")
+  await a.rpc("fleet.suggest.dismiss",{...parent,user_gesture:false},"error")
+  await a.rpc("fleet.suggest.dismiss",dismiss,"fleet.suggest.dismissed")
+  assert.equal((await suggest(false)).reason,"suppressed")
+  console.log("PASS private suggestion, no implicit task, owner-only dismissal and silence")
+  for(const [tool,decision] of [["search_knowledge","allow"],["search_threads","allow"],["search_threads","deny"],["search_knowledge","revoke"],["search_threads","revoked-denial"]]){
+    const goal="index-check-"+tool+"-"+decision
+    const thread_id="worker-"+goal
+    await a.rpc("thread.create",{id:thread_id,alias:"only-metadata-parent"},"thread.created")
+    const knowledge=tool==="search_knowledge"
+    const started=await run("spawn_worker",{goal,index_read:tool},true,knowledge?"知识库的标题":"其他对话的标题",thread_id)
+    const child=started.worker_id
+    assert.deepEqual(started.tool_whitelist,[tool])
+    const prompt=await a.next("security.confirmation.request",child)
+    assert.equal(prompt.tool_name,tool)
+    assert.match(prompt.worker_role_label,/本机资料 · 分析助手/)
+    assert.equal(prompt.parent_thread_id,thread_id)
+    assert(prompt.full_preview.includes(thread_id)&&prompt.full_preview.includes(child))
+    const parentBoard=await a.rpc("board.get",{thread_id},"board.get")
+    assert.equal(parentBoard.release_key,null)
+    const blocked=await a.rpc("board.stop",{thread_id,user_gesture:true,expected_revision:parentBoard.stop_revision || "stale"},"error")
+    assert.equal(blocked.error,"BOARD_PENDING")
+    assert.equal((await b.rpc("chat.abort",{thread_id:child},"chat.error")).error,"WORKER_NOT_OWNED")
+    const confirm={type:"security.confirmation.response",confirmation_id:prompt.confirmation_id,
+      nonce_response:prompt.nonce_challenge,approved:decision!=="deny"&&decision!=="revoked-denial"}
+    const returned=()=>calls.find(v=>v.messages[0].content?.endsWith?.("任务："+goal)&&v.messages.at(-1).role==="tool")
+    b.send(confirm)
+    await b.rpc("thread.list",{},"thread.list")
+    assert(!returned())
+    if(decision.startsWith("revoke")){
+      await a.rpc("thread.update",{thread_id,updates:{tool_whitelist:[]}},"thread.updated")
+      a.send(confirm)
+      await a.next("chat.aborted",child)
+      assert(!returned())
+      await a.rpc("thread.update",{thread_id,updates:{tool_whitelist:null}},"thread.updated")
+    }else{
+      a.send(confirm)
+      await a.next("chat.done",child)
+      const output=returned().messages.at(-1).content
+      if(decision==="deny")assert.equal(JSON.parse(output).error_code,"user_denied")
+      else assert.match(output,knowledge?/lookup-note/:/only-metadata/)
+      assert.doesNotMatch(output,/body-stays-private|other-private-body/)
+      if(!knowledge&&decision==="allow"){
+        const hits=JSON.parse(output).data.hits
+        assert(hits.some(h=>h.thread_id==="only-metadata"))
+        assert(!hits.some(h=>h.thread_id===thread_id))
+      }
+      await run("collect_handback",{worker_id:child},true,null,thread_id)
+    }
+    await run("worker_release",{worker_id:child},true,null,thread_id)
+    assert.equal((await status()).worker_count,0)
+  }
+  const restricted="restricted-index"
+  await a.rpc("thread.create",{id:restricted},"thread.created")
+  await a.rpc("thread.update",{thread_id:restricted,updates:{tool_whitelist:["list_tabs","spawn_worker"]}},"thread.updated")
+  const intent="delegate-"+delegation.size
+  delegation.set(intent,["spawn_worker",{goal:"no second prompt",index_read:"search_threads"}])
+  a.send({type:"chat.create",thread_id:restricted,message:intent})
+  await a.next("chat.error",restricted)
+  assert(!a.queue.some(v=>v.type==="security.confirmation.request"&&v.thread_id===restricted))
+  assert.equal((await status()).worker_count,0)
+  console.log("PASS block premature closure, foreign abort, late denial and disallowed index before consent")
+  const turns=calls.slice(after)
+  assert(turns.some(v=>v.tools)&&turns.some(v=>v.messages.at(-1).role==="tool"))
+  assert(turns.every(v=>v.max_tokens===777))
+  await a.rpc("config.set",{config_revision:budget.config_revision,config:{max_tokens:prior.config.llm.max_tokens}},"config.updated")
+  console.log("PASS chat output cap passed to parent, approved child, refusal and tool followups")
+  console.log("PASS one worker index, per-query consent, metadata only, denial and late approval after revocation")
+}

@@ -1,6 +1,7 @@
 //! Model files remain where the user put them. Only the validated local
 //! reference is remembered. Selecting one grants no panel permission.
 use super::*;
+mod install;
 use crate::transcription::catalog;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,6 +14,7 @@ impl Workspace {
             && !self.host.meetings.busy()
             && !self.host.meetings.granted()
             && !self.studio.voice.busy()
+            && self.studio.voice.proposal.is_none()
             && self.local.is_some()
     }
 
@@ -115,7 +117,11 @@ impl Workspace {
             row = row.child(
                 Button::new("voice-cancel")
                     .small()
-                    .label("停止校验")
+                    .label(if self.studio.voice.transfer.is_some() {
+                        "停止下载"
+                    } else {
+                        "停止校验"
+                    })
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.studio.voice.cancel();
                         cx.notify();
@@ -130,7 +136,9 @@ impl Workspace {
                     .on_click(cx.listener(|s, _, _, cx| s.register_voice(cx))),
             );
         }
-        let detail = if busy {
+        let detail = if self.studio.voice.transfer.is_some() {
+            "正在本机安装并核对模型，离开本页将停止。".into()
+        } else if busy {
             "正在本机校验完整权重…".into()
         } else {
             format!(
@@ -141,6 +149,7 @@ impl Workspace {
         box_view(cx)
             .child(heading("audio-lines", 0x17837c, "本机语音模型", detail, cx))
             .child(row)
+            .child(self.install_controls(cx))
             .children(self.studio.voice.entries().enumerate().map(|(i, name)| {
                 let id = name.to_owned();
                 let remove = id.clone();
@@ -169,7 +178,7 @@ impl Workspace {
                             .tooltip("原权重文件会保留在本机。")
                             .disabled(!enabled)
                             .on_click(cx.listener(move |s, _, _, cx| {
-                                if let Err(e) = s.select_voice(&remove, true, cx) {
+                                if let Err(e) = s.propose_weight(None, &remove, true, cx) {
                                     s.notice = e;
                                     cx.notify();
                                 }

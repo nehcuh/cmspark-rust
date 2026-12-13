@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 pub(crate) mod distill;
 mod editor;
 mod experts;
+pub(crate) mod install;
 #[cfg(test)]
 mod tests;
 
@@ -163,7 +164,7 @@ impl Store {
             .map_err(db_error)?
             .ok_or(UNKNOWN)?;
         let p = decode(&value)?;
-        if p["origin"] != "user" || p["id"] != id {
+        if !matches!(p["origin"].as_str(), Some("user" | "installed")) || p["id"] != id {
             return Err(BAD.into());
         }
         Ok(p)

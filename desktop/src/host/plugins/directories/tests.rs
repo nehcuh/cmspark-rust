@@ -155,6 +155,7 @@ fn directory_identity_and_bounded_text_policy_reject_unsafe_entries() {
     for (name, body) in [
         ("hidden/.text.txt", "hidden"),
         ("secret.md", "any"),
+        ("notes.md", "Password=fixture-secret"),
         ("executable.bin", "payload"),
         ("file.txt", "bad\0data"),
     ] {

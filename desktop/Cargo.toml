@@ -5,6 +5,7 @@ publish = false
 edition = "2024"
 
 [dependencies]
+serde_yaml_ng = { version = "0.10", optional = true }
 raw-window-handle = { version = "0.6.2", optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png","jpeg","gif","webp"] }
 quick-xml = "0.41"
@@ -87,6 +88,7 @@ gpui-kit = { version = "=0.13.0", features = ["test-support"] }
 [features]
 default = ["native-runtime"]
 native-runtime = [
+    "dep:serde_yaml_ng",
     "dep:oo7", "dep:async-io", "dep:ksni", "dep:x11rb",
     "dep:url",
     "dep:security-framework",

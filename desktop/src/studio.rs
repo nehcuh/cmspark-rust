@@ -102,6 +102,7 @@ impl Studio {
     pub(crate) fn cancel_approvals(&mut self) {
         self.tools.cancel();
         self.voice.cancel();
+        self.migration.close_visual();
         self.meeting_context = uuid::Uuid::new_v4();
         {
             self.web.model_review = None;
@@ -452,6 +453,12 @@ impl Workspace {
             cx.notify();
             return false;
         }
+        if self.studio.voice.busy() {
+            self.studio.voice.cancel();
+            self.notice = "正在停止语音模型操作，请稍候再退出。".into();
+            cx.notify();
+            return false;
+        }
         if self.studio.migration.busy() {
             self.studio.migration.cancel();
             self.notice = "正在取消导入并回滚，请稍候再退出。".into();
@@ -734,6 +741,9 @@ impl Workspace {
     pub fn inspect_file(&mut self, id: u64, show: bool, cx: &mut Context<Self>) {
         let Some(db) = &self.local else { return };
         match db.job(id).and_then(|job| {
+            if !show && job.kind == crate::store::jobs::Kind::Visual {
+                return Err("请在会议页查看只读画面文字。".into());
+            }
             if !show && !job.saved() {
                 return Err("文件尚未确认保存".into());
             }
@@ -814,7 +824,24 @@ impl Workspace {
         {
             return;
         }
-        let Some(model) = self.configured_model(w, cx) else {
+        #[cfg(target_os = "macos")]
+        let translation = review
+            .as_ref()
+            .is_some_and(|task| task.kind() == crate::store::jobs::Kind::Translation);
+        #[cfg(not(target_os = "macos"))]
+        let translation = false;
+        let model = if translation {
+            match self.text_target(true) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.notice = e;
+                    cx.notify();
+                    return;
+                }
+            }
+        } else if let Some(m) = self.configured_model(w, cx) {
+            m
+        } else {
             return;
         };
         #[cfg(target_os = "macos")]
@@ -957,9 +984,7 @@ impl Workspace {
                 if s.page != target
                     || s.studio.quitting
                     || when.elapsed() >= Duration::from_secs(90)
-                    || model.name != s.chosen
-                    || model.usage != s.request_usage
-                    || !s.active_endpoint().is_ok_and(|ep| model.endpoint.same_connection(&ep))
+                    || !s.unchanged_text_target(&model,translation)
                 {
                     s.notice = "确认已过期或模型发生变化，请重新核对。".into();
                     cx.notify();

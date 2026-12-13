@@ -1,6 +1,7 @@
 //! Bounded, peer-owned uploads per conversation. GPUI only transfers ownership
 //! of frame strings. Decoding, concatenation and parsing run on a worker.
 use crate::Result;
+use crate::store::host_config::{MAX_DOC, UploadLimits};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ring::digest::{Context, SHA256};
 use serde::Deserialize;
@@ -16,13 +17,13 @@ use std::{
 
 mod document;
 mod picture;
+mod template;
 mod worker;
 pub(crate) use worker::worker_entry;
 #[cfg(test)]
 mod tests;
 
 const MIB: usize = 1024 * 1024;
-const MAX_DOC: usize = 10 * MIB;
 const MAX_WIRE: usize = (100 * MIB).div_ceil(3) * 4 + MIB;
 const MAX_TEXT: usize = 128 * 1024;
 const TTL: Duration = Duration::from_secs(120);
@@ -443,6 +444,15 @@ pub(super) fn selected_manifest(bytes: &[u8], stop: &AtomicBool) -> Result<Strin
     worker::extract(b'k', bytes, stop)
 }
 
+pub(super) fn template_manifest(bytes: &[u8], zip: bool, stop: &AtomicBool) -> Result<Value> {
+    let error = "无法读取模板。请选择单个 pack.yaml 或只包含它的 ZIP。";
+    if bytes.is_empty() || bytes.len() > if zip { MIB } else { 64 * 1024 } {
+        return Err(error.into());
+    }
+    let text = worker::extract(if zip { b'z' } else { b'y' }, bytes, stop).map_err(|_| error)?;
+    serde_json::from_str(&text).map_err(|_| error.into())
+}
+
 fn check(stop: &AtomicBool) -> Result<()> {
     if stop.load(Ordering::Acquire) {
         Err(CANCELLED.into())
@@ -451,8 +461,28 @@ fn check(stop: &AtomicBool) -> Result<()> {
     }
 }
 
+// Match Companion's file-chunker.ts estimator exactly, including the UTF-16
+// length for supplementary characters. The byte cap still applies separately.
+fn token_estimate(body: &str) -> usize {
+    body.chars()
+        .map(|c| match c {
+            '一'..='鿿' | '㐀'..='䶿' => 6,
+            _ => c.len_utf16(),
+        })
+        .sum::<usize>()
+        .div_ceil(4)
+}
+
 impl Work {
     pub(crate) fn parse(self, stop: &AtomicBool) -> Result<Parsed> {
+        self.parse_with_limits(stop, UploadLimits::default())
+    }
+
+    pub(super) fn parse_with_limits(
+        self,
+        stop: &AtomicBool,
+        limits: UploadLimits,
+    ) -> Result<Parsed> {
         check(stop)?;
         let Files(files) = match self.source {
             Source::Inline(v) => serde_json::from_value(v).map_err(|_| INVALID)?,
@@ -511,7 +541,13 @@ impl Work {
             if mime.starts_with("image/") {
                 images.push(budget.add(&mime, &data)?);
             } else {
+                if data.len() > limits.max_file_size {
+                    return Err("文档超过已设置的单文件大小，请拆分后再发送。".into());
+                }
                 let body = document::extract(&ext, &mime, &data, stop)?;
+                if token_estimate(&body) > limits.max_file_tokens {
+                    return Err("文档超过已设置的 Token 上限，请拆分后再发送。".into());
+                }
                 let attachment = serde_json::json!({"filename":&f.name,"text":body}).to_string();
                 if text.len() + attachment.len() + 1 > MAX_TEXT {
                     return Err(TOO_LONG.into());

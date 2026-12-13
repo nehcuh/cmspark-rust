@@ -110,6 +110,7 @@ pub(super) fn specs(args: &Value) -> Result<Vec<WorkerSpec<'_>>> {
         .iter()
         .map(|row| {
             Ok(WorkerSpec {
+                index: None,
                 expert: Some(&row["expert"]),
                 alias: row["alias"].as_str().ok_or(INVALID)?,
                 label: row["label"].as_str().ok_or(INVALID)?,

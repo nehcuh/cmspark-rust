@@ -203,6 +203,17 @@ impl Preview {
         self.update(|v| v.assistant.tick(endpoint, name, usage));
     }
 
+    pub(crate) fn translating(&self) -> bool {
+        self.0
+            .view
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .assistant
+            .permit
+            .as_ref()
+            .is_some_and(|p| matches!(p.purpose, Purpose::Translate(_)))
+    }
+
     pub(crate) fn assistance(&self) -> Output {
         let view = self.0.view.lock().unwrap_or_else(|e| e.into_inner());
         let a = &view.assistant;

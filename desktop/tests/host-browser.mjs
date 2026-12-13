@@ -93,6 +93,7 @@ async function client() {
   await wait(() => connected, "mutual authentication")
   return {
     send(message) { assert(socket.send(message)) },
+    current:socket.desktopBrowserConnectionCurrent(),
     async next(kind) {
       await wait(() => queue.length, kind)
       const m = queue.shift()
@@ -129,7 +130,8 @@ try {
   }
   const receipt = async m => ({
     type: "tool.result", tool_call_id: m.tool_call_id,
-    result: await bridge.execute(m.tool_name, m.params, m.locator_scope, m.task_context),
+    result: await bridge.execute(m.tool_name, m.params, m.locator_scope, m.task_context,
+      {current:a.current, native:true, navigationKey:m.navigation_key}),
   })
   a.send({ ...await begin("list"), approved: false })
   assert.equal((await a.next("security.confirmation.resolved")).approved, false)

@@ -407,7 +407,8 @@ impl Media {
 
 impl Meetings {
     pub(crate) fn can_approve_recording(&self) -> bool {
-        !self.media.allowed
+        !self.external_active()
+            && !self.media.allowed
             && !self.media.wave_allowed
             && !self.exiting
             && self.grant.as_ref().is_some_and(|p| {

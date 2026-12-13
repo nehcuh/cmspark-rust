@@ -7,6 +7,7 @@ use store::host_activity::{self, Delivery};
 #[derive(Default)]
 pub(super) struct State {
     importing: bool,
+    pub(super) approval_nonce: HashMap<u64, uuid::Uuid>,
     revoked: bool,
     watch: Option<Task<()>>,
 }
@@ -15,9 +16,11 @@ impl State {
     pub(super) fn stop(&mut self) {
         // Keep the one-slot limit until an outstanding Vision call exits.
         self.revoked = true;
+        self.approval_nonce.clear();
     }
 }
 
+mod extract;
 impl Workspace {
     pub(super) fn handle_activity(&mut self, peer: u64, m: &Value, cx: &mut Context<Self>) {
         let Some(db) = self.local.as_ref() else {
@@ -26,8 +29,13 @@ impl Workspace {
         if !self.host.active(peer) || !self.host.peers.contains(&peer) || self.studio.quitting {
             return;
         }
+        if m["type"] == "activity.analyze" {
+            self.analyze_screenshot(peer, m, cx);
+            return;
+        }
         if m["type"] != "activity.import" {
-            let answer = db.host_activity(m, || self.host.active(peer));
+            let mut answer = db.host_activity(m, || self.host.active(peer));
+            self.describe_activity_model(peer, &mut answer);
             if self.host.active(peer) {
                 self.host.send(peer, answer);
             }
@@ -37,7 +45,24 @@ impl Workspace {
             self.host.send(peer, host_activity::busy(m));
             return;
         }
-        let input = match db.activity_import(m) {
+        let once = m["once"] == true;
+        let approved = if once {
+            let Some(target) = self
+                .extraction_target(peer)
+                .filter(|t| m["expected_model_target"] == t.0)
+            else {
+                self.host.send(peer, host_activity::extract::unavailable(m));
+                return;
+            };
+            Some(target.0)
+        } else {
+            None
+        };
+        let input = match if once {
+            db.import_for_review(m, true)
+        } else {
+            db.activity_import(m)
+        } {
             Ok(value) => value,
             Err(response) => {
                 self.host.send(peer, response);
@@ -51,7 +76,7 @@ impl Workspace {
                 .background_executor()
                 .spawn(async move { input.prepare() })
                 .await;
-            let _ = this.update(cx, |s, _| {
+            let _ = this.update(cx, |s, cx| {
                 s.host.activity.importing = false;
                 if s.studio.quitting
                     || s.host.activity.revoked
@@ -61,9 +86,16 @@ impl Workspace {
                     return;
                 }
                 if let Some(db) = &s.local {
-                    let answer = db.finish_activity_import(result, || s.host.active(peer));
+                    let mut answer = db.finish_activity_import(result, || s.host.active(peer));
                     if s.host.active(peer) {
-                        s.host.send(peer, answer);
+                        if let Some(target)=approved && answer["ok"]==true{
+                            let m=json!({"type":"activity.analyze","id":answer["id"],"source_id":answer["source_id"],
+                                "queue_only":true,"expected_model_target":target,"once":true});
+                            s.analyze_screenshot(peer,&m,cx);
+                        }else{
+                            s.describe_activity_model(peer,&mut answer);
+                            s.host.send(peer, answer);
+                        }
                     }
                 }
             });

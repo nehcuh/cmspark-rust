@@ -3,6 +3,7 @@
 //! worker) can start an operation. Socket frames can only answer an existing one.
 mod calls;
 mod library;
+mod site;
 pub(super) fn local_tools() -> Vec<Value> {
     library::Read::definitions()
 }
@@ -78,6 +79,7 @@ pub(super) struct Browser {
     registry: Registry,
     overlay_owner: Option<String>,
     calls: calls::Calls,
+    site: site::Settings,
     // A grant outlives the last token, but never the issuing socket or the
     // parent lease. Looking up the child alone must not bypass that lease.
     workers: BTreeMap<String, WorkerControl>,
@@ -151,6 +153,7 @@ impl Browser {
         };
         self.reconnect.take_if(|r| r.peer == peer);
         self.workers.retain(|_, grant| grant.peer != peer);
+        self.site.disconnect(peer);
         self.calls.disconnect(peer);
         if !self.owns_overlay(&client) || self.peers.values().any(|p| self.owns_overlay(p)) {
             return vec![];
@@ -396,6 +399,11 @@ impl Browser {
             }
             events.push((peer, reply));
         } else if client.surface == Surface::Panel {
+            if kind == "tab.navigated"
+                && let Some(tab) = msg["tabId"].as_u64()
+            {
+                events.extend(self.site.navigated(peer, tab));
+            }
             events.extend(self.calls.handle_with_store(peer, kind, msg, db));
         }
         events
@@ -403,6 +411,9 @@ impl Browser {
 
     pub(super) fn take_approved(&mut self) -> Option<super::fleet::Command> {
         self.calls.approved.take()
+    }
+    pub(super) fn confirm_target(&self, peer: u64, msg: &Value) -> Option<(&str, &'static str)> {
+        self.calls.confirm_target(peer, msg)
     }
     pub(super) fn stop_target(&self, peer: u64, msg: &Value) -> Option<&str> {
         self.calls.stop_target(peer, msg)
@@ -438,6 +449,7 @@ impl Browser {
     }
     pub(super) fn tick(&mut self) -> Events {
         let mut events = self.calls.tick();
+        events.extend(self.site.expire());
         events.extend(self.expire_reconnect());
         events
     }

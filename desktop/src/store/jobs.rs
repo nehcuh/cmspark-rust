@@ -32,6 +32,7 @@ pub enum Kind {
     Import,
     Transcribe,
     Minutes,
+    Visual,
     Translation,
     MeetingAnswer,
     Open,
@@ -72,6 +73,7 @@ impl Kind {
             Self::Import => "导入会议",
             Self::Transcribe => "本机转写",
             Self::Minutes => "整理纪要",
+            Self::Visual => "旧版画面文字",
             Self::Translation => "段落翻译",
             Self::MeetingAnswer => "会议问答",
             Self::Open => "打开浏览器",
@@ -99,6 +101,7 @@ impl Kind {
             Import,
             Transcribe,
             Minutes,
+            Visual,
             Translation,
             MeetingAnswer,
             Open,
@@ -123,7 +126,7 @@ impl Kind {
         self.media() || self == Self::Transcribe || self.notes()
     }
     pub fn notes(self) -> bool {
-        self == Self::Minutes || self.review_result()
+        matches!(self, Self::Minutes | Self::Visual) || self.review_result()
     }
     pub fn review_result(self) -> bool {
         matches!(self, Self::Translation | Self::MeetingAnswer)
@@ -133,7 +136,7 @@ impl Kind {
             Self::Microphone => ext == "wav",
             Self::Screen | Self::ScreenAndMic => ext == "mp4",
             Self::Import => matches!(ext, "mp4" | "wav" | "m4a" | "webm"),
-            Self::Transcribe => ext == "txt",
+            Self::Transcribe | Self::Visual => ext == "txt",
             k if k.notes() => ext == "md",
             _ => ext.is_empty(),
         }
@@ -337,6 +340,7 @@ impl Store {
         }
         let source = parent.map(|id| self.job(id)).transpose()?;
         let valid = match kind {
+            Kind::Visual => false, // immutable, signed archive import only
             Kind::Draft => source.is_some_and(|s| s.kind == Kind::Plan && s.saved()),
             Kind::Transcribe => source.is_some_and(|s| s.can_transcribe()),
             k if k.notes() => {

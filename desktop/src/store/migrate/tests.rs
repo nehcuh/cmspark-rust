@@ -939,3 +939,155 @@ fn identical_raw_copy_is_not_duplicated_and_newly_changed_or_malformed_raw_text_
     assert!(f.plan().is_err());
     f.empty();
 }
+
+fn visual_row() -> Value {
+    json!({"meetingId":"mtg_10c22d9da06de783","recordingId":"recording_1","frameId":"frame_1",
+        "timeMs":127805,"sha256":"a".repeat(64),"width":1280,"height":720,"mime":"image/png",
+        "status":"completed","analyzedAt":AT,"model":"sensitive-model","profileId":"sensitive-profile",
+        "endpoint":"https://fixture.invalid/private","recognizedText":"发布排期","description":"两列日期",
+        "uncertainties":["password=private-value"]})
+}
+#[test]
+fn visuals_are_read_only_linked_and_digest_checked_even_when_supplemented() {
+    for existing in [false, true] {
+        let f = Fixture::new();
+        if existing {
+            f.confirm(f.plan().unwrap(), false).unwrap();
+        }
+        let source = f.source.join(MEETING).join("visual-evidence.json");
+        write(&source, json!([visual_row()]));
+        let before = fs::read(&source).unwrap();
+        let plan = f.plan().unwrap();
+        assert_eq!(plan.counts.visual_frames, 1);
+        assert_eq!(plan.counts.meetings, 1);
+        f.confirm(plan, false).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), before);
+        let jobs = f.db.jobs(true, 20).unwrap();
+        assert_eq!(jobs.len(), 4);
+        let visual = &jobs[0];
+        assert_eq!(visual.kind, Kind::Visual);
+        assert_eq!(visual.parent, Some(jobs[2].id));
+        assert!(!visual.shareable_text());
+        assert!(!visual.can_transcribe());
+        let text = f.db.visual_text(visual.id, &f.stop).unwrap();
+        assert!(
+            text.contains("00:02:07.805") && text.contains("发布排期") && text.contains("两列日期")
+        );
+        for banned in [
+            "fixture.invalid",
+            "sensitive-profile",
+            "sensitive-model",
+            "private-value",
+        ] {
+            assert!(!text.contains(banned))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let worker = f.db.archive_handle().unwrap();
+            let doc = worker.load(visual.id, &f.stop).unwrap();
+            assert!(doc.rows.is_empty());
+            assert_eq!(doc.page(0), Some(text.as_str()));
+        }
+        assert_eq!(f.db.plan_archive(visual.id, false).unwrap().len(), 4);
+        assert_eq!(f.plan().unwrap().counts.visual_frames, 0);
+        let mut changed = visual_row();
+        changed["description"] = json!("replacement");
+        write(&source, json!([changed]));
+        assert_eq!(f.plan().unwrap().counts.conflicts, 1);
+        let output = visual.existing(&f.db.meeting_dir().unwrap()).unwrap();
+        fs::write(output, text.replace("发布排期", "原文改变")).unwrap();
+        assert!(f.db.visual_text(visual.id, &f.stop).is_err());
+    }
+}
+#[test]
+fn corrupt_and_foreign_visual_evidence_stays_in_place_and_cannot_be_swapped_after_preview() {
+    let f = Fixture::new();
+    let file = f.source.join(MEETING).join("visual-evidence.json");
+    let mut other = visual_row();
+    other["meetingId"] = json!("elsewhere");
+    for body in [
+        vec![0xff, 0],
+        serde_json::to_vec(&json!([other])).unwrap(),
+        serde_json::to_vec(&json!([visual_row(), visual_row()])).unwrap(),
+    ] {
+        fs::write(&file, &body).unwrap();
+        let plan = f.plan().unwrap();
+        assert_eq!(plan.counts.damaged_visuals, 1);
+        assert_eq!(plan.counts.visual_frames, 0);
+        assert_eq!(fs::read(&file).unwrap(), body);
+        write(&file, json!([visual_row()]));
+        assert!(f.confirm(plan, false).is_err());
+        f.empty();
+    }
+    fs::write(&file, b"broken").unwrap();
+    f.confirm(f.plan().unwrap(), false).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"broken");
+    assert_eq!(f.db.jobs(true, 20).unwrap().len(), 3);
+    write(&file, json!([visual_row()]));
+    assert_eq!(f.plan().unwrap().counts.visual_frames, 1);
+    fs::hard_link(&file, f.source.join("unexpected")).unwrap();
+    assert!(f.plan().is_err());
+}
+
+#[test]
+fn passive_settings_require_a_separate_choice_and_do_not_replace_saved_values() {
+    let f = Fixture::new();
+    let cfg = f.source.join("config.json");
+    let source = json!({"summoner":{"conversation_font_size":"large","send_shortcut":"Cmd+Enter","enabled":true},
+        "llm":{"base_url":"https://private.example/","api_key":"fixture-secret","max_tokens":2345},
+        "file_upload":{"max_file_size":2*1024*1024,"max_file_tokens":3456,"enable_vision_analysis":true},
+        "thread_digest":{"enabled":true,"max_per_day":6,"on_idle_hours":8},
+        "trusted_domains":["private.example"],"auto_approve_dangerous":true});
+    write(&cfg, source.clone());
+    let draft = f.plan().unwrap();
+    assert!(draft.counts.preferences.available());
+    assert!(!draft.include_preferences);
+    assert!(!draft.counts.preferences.summary().contains("private"));
+    f.confirm(draft, true).unwrap();
+    assert!(f.db.get("host_data").unwrap().is_none());
+    let mut stale = f.plan().unwrap();
+    stale.include_preferences = true;
+    f.db.set("send_shortcut", "Enter").unwrap();
+    assert!(f.confirm(stale, false).is_err());
+    assert!(f.db.get("chat_output_limit").unwrap().is_none());
+    let mut changed = f.plan().unwrap();
+    changed.include_preferences = true;
+    write(&cfg, json!({"llm":{"max_tokens":123}}));
+    assert!(f.confirm(changed, false).is_err());
+    write(&cfg, source);
+    let before = f.db.host_config(&json!({"type":"config.get"})).response;
+    let mut accepted = f.plan().unwrap();
+    accepted.include_preferences = true;
+    f.confirm(accepted, false).unwrap();
+    let now = f.db.imported_config().unwrap();
+    assert_eq!(now["summoner"]["conversation_font_size"], "large");
+    assert_eq!(now["summoner"]["send_shortcut"], "Enter");
+    assert_eq!(now["llm"]["max_tokens"], 2345);
+    assert_eq!(now["thread_digest"]["enabled"], false);
+    assert_eq!(now["thread_digest"]["max_per_day"], 6);
+    assert_eq!(now["file_upload"]["enable_vision_analysis"], false);
+    assert_eq!(now["file_upload"]["max_file_tokens"], 3456);
+    assert!(!now.to_string().contains("private.example"));
+    assert!(!now.to_string().contains("fixture-secret"));
+    assert_eq!(
+        f.db.host_config(
+            &json!({"type":"config.set","config_revision":before["config_revision"],
+        "config":{"summoner":{"conversation_font_size":"small"}}})
+        )
+        .response["type"],
+        "config.conflict"
+    );
+    assert!(!f.plan().unwrap().counts.preferences.available());
+}
+#[test]
+fn unsafe_or_malformed_archive_settings_never_become_defaults() {
+    let f = Fixture::new();
+    write(
+        f.source.join("config.json"),
+        json!({"llm":{"max_tokens":393217},
+        "summoner":{"send_shortcut":"Cmd+X","conversation_font_size":"<b>"},
+        "file_upload":{"max_file_size":400000000,"max_file_tokens":0,"enable_vision_analysis":true},
+        "thread_digest":{"enabled":true,"max_per_day":101}}),
+    );
+    assert!(!f.plan().unwrap().counts.preferences.available());
+}

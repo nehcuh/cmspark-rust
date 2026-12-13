@@ -58,6 +58,17 @@ impl Store {
         Ok(())
     }
 
+    pub(super) fn check_pack_capacity(&self) -> Result<()> {
+        let count: i64 = self
+            .db
+            .query_row("SELECT count(*) FROM user_packs", [], |r| r.get(0))
+            .map_err(db_error)?;
+        if count >= 128 {
+            return Err("个人模板已达到 128 项，请先整理不用的模板。".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn save_pack(
         &self,
         m: &Value,
@@ -98,13 +109,7 @@ impl Store {
             }
             prior
         } else {
-            let count: i64 = self
-                .db
-                .query_row("SELECT count(*) FROM user_packs", [], |r| r.get(0))
-                .map_err(db_error)?;
-            if count >= 128 {
-                return Err("个人模板已达到 128 项，请先整理不用的模板。".into());
-            }
+            self.check_pack_capacity()?;
             json!({"id":format!("user-{}",Uuid::new_v4().simple()),"version":"1.0.0","schema_version":1,
                 "origin":"user","channel":"community","kind":"mission","editable":true,"min_capability":"L0",
                 "requires_modules":[],"materials":[],"disabled":false,"tools":{"mode":"unchanged","allow":[],"deny":[]}})

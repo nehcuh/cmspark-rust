@@ -3,7 +3,11 @@
 use super::{Connection, Store, Value, db_error, json};
 use crate::inference::validate_base;
 
+mod data;
+pub(crate) use data::{MAX_DOC, UploadLimits};
 mod profiles;
+pub(crate) mod restore;
+mod translation;
 use profiles::Profile;
 #[cfg(test)]
 mod tests;
@@ -41,7 +45,7 @@ pub(super) fn init(db: &Connection) -> super::Result<()> {
          );
          INSERT INTO host_revision VALUES (lower(hex(randomblob(16))),0);
          CREATE TEMP TRIGGER host_insert AFTER INSERT ON main.preferences
-         WHEN NEW.k IN ('base','model','conversation_font_size','send_shortcut','local_profiles','chat_profile')
+         WHEN NEW.k IN ('base','model','conversation_font_size','send_shortcut','local_profiles','chat_profile','host_data','chat_output_limit','native_translation','native-shared-workspace-enabled-v1','native-shared-acp-enabled-v1','native-tool-profiles-v1')
          BEGIN
            UPDATE host_revision SET seq=seq+1;
            DELETE FROM preferences WHERE NEW.k IN ('base','model') AND k='chat_profile';
@@ -53,7 +57,7 @@ pub(super) fn init(db: &Connection) -> super::Result<()> {
            DELETE FROM preferences WHERE k='chat_profile';
          END;
          CREATE TEMP TRIGGER host_delete AFTER DELETE ON main.preferences
-         WHEN OLD.k IN ('base','model','conversation_font_size','send_shortcut','local_profiles','chat_profile')
+         WHEN OLD.k IN ('base','model','conversation_font_size','send_shortcut','local_profiles','chat_profile','host_data','chat_output_limit','native_translation','native-shared-workspace-enabled-v1','native-shared-acp-enabled-v1','native-tool-profiles-v1')
          BEGIN
            UPDATE host_revision SET seq=seq+1;
            DELETE FROM preferences WHERE OLD.k IN ('base','model') AND k='chat_profile';
@@ -63,11 +67,14 @@ pub(super) fn init(db: &Connection) -> super::Result<()> {
 
 #[derive(Clone, PartialEq)]
 struct Snapshot {
+    translation: translation::Binding,
     base: String,
     model: String,
+    output_limit: u64,
     font: String,
     shortcut: String,
     profiles: Vec<Profile>,
+    data: data::Data,
     selected: Option<String>,
 }
 
@@ -81,6 +88,19 @@ fn revision(db: &Connection) -> Result<String> {
 }
 
 impl Store {
+    pub(crate) fn host_config_revision(&self) -> super::Result<String> {
+        revision(&self.db).map_err(str::to_owned)
+    }
+    pub(crate) fn chat_output_limit(&self) -> Result<u64> {
+        match self.get("chat_output_limit").map_err(|_| STORAGE)? {
+            None => Ok(0),
+            Some(s) => s
+                .parse::<u64>()
+                .ok()
+                .filter(|&n| n <= crate::inference::CHAT_OUTPUT_LIMIT_MAX)
+                .ok_or(STORAGE),
+        }
+    }
     pub(crate) fn host_config(&self, request: &Value) -> Reply {
         let id = request.get("id");
         if id.is_some_and(|id| {
@@ -174,6 +194,16 @@ impl Store {
             self.set("send_shortcut", &next.shortcut)
                 .map_err(|_| STORAGE)?;
         }
+        if before.output_limit != next.output_limit {
+            self.set("chat_output_limit", &next.output_limit.to_string())
+                .map_err(|_| STORAGE)?;
+        }
+        if before.data != next.data {
+            next.data.save(self)?;
+        }
+        if before.translation != next.translation {
+            next.translation.save(self)?;
+        }
         if before.profiles != next.profiles {
             let value = serde_json::to_string(&next.profiles).map_err(|_| STORAGE)?;
             self.set("local_profiles", &value).map_err(|_| STORAGE)?;
@@ -230,11 +260,14 @@ impl Snapshot {
             return Err(STORAGE);
         }
         Ok(Self {
+            translation: translation::Binding::read(store, &profiles)?,
             base,
             model,
             font,
             shortcut,
             profiles,
+            output_limit: store.chat_output_limit()?,
+            data: data::Data::read(store)?,
             selected,
         })
     }
@@ -242,7 +275,7 @@ impl Snapshot {
     fn settings(&self) -> Value {
         json!({
             "base_url":self.base, "model_name":self.model, "api_key":"",
-            "protocol":"openai", "client_header_profile":"none", "auth_style":"auto",
+            "protocol":"openai", "max_tokens":self.output_limit, "client_header_profile":"none", "auth_style":"auto",
             "native_vision":"off", "context_compaction":"off", "context_compaction_m2":false
         })
     }
@@ -253,7 +286,10 @@ impl Snapshot {
             "type":"config.updated", "source":"companion", "config_revision":revision,
             "config":{
                 "llm":self.settings(),
+                "file_upload":self.data.file_upload,
+                "thread_digest":self.data.thread_digest,
                 "summoner":{"conversation_font_size":self.font, "send_shortcut":self.shortcut},
+                "native_approval_policy":if cfg!(target_os = "macos") {"manual_with_app_launch"} else {"manual"},
                 "security":{"auto_approve_dangerous":false, "auto_approve_enterprise_tools":false, "allow_all_schemes":false},
                 "trusted_domains":[], "auto_approved_domains":[],
                 "vision":{"enabled":false,"api_key":"","base_url":"","model_name":"","reuse_main_model":false},
@@ -275,6 +311,7 @@ impl Snapshot {
 
     fn patch(&mut self, patch: &Value, has_revision: bool) -> Result<()> {
         let fields = object(patch)?;
+        self.data.patch(fields, has_revision)?;
         let mut flat = Vec::new();
         for (key, value) in fields {
             match key.as_str() {
@@ -308,6 +345,8 @@ impl Snapshot {
                 | "auto_approve_enterprise_tools"
                 | "allow_all_schemes" => disarm(key, value)?,
                 "project_directory" => return Err("PROJECT_DIRECTORY_PICKER_REQUIRED"),
+                "file_upload" | "thread_digest" => (),
+                k if k.starts_with("file_upload_") || k.starts_with("thread_digest_") => (),
                 "llm" => (),
                 _ => {
                     flat.push((key, value));
@@ -345,6 +384,12 @@ impl Snapshot {
                         .filter(|v| valid_model(v))
                         .ok_or("MODEL_NOT_CONFIGURED")?
                         .into()
+                }
+                "max_tokens" => {
+                    self.output_limit = value
+                        .as_u64()
+                        .filter(|&n| n <= crate::inference::CHAT_OUTPUT_LIMIT_MAX)
+                        .ok_or("INVALID_OUTPUT_LIMIT")?
                 }
                 "api_key" if matches!(value.as_str(), Some("" | "***")) => (),
                 "api_key" | "extra_headers" => return Err(SECRET),

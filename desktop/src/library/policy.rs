@@ -67,7 +67,7 @@ fn selected(path: &Path, legacy: bool) -> Option<&str> {
     names.last().copied()
 }
 
-pub(super) fn legacy_root(path: &Path) -> Option<&str> {
+pub(crate) fn legacy_root(path: &Path) -> Option<&str> {
     selected(path, true)
 }
 

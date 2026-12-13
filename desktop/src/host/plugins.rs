@@ -207,7 +207,7 @@ impl Pending {
             Action::Mcp(q)=>q.deny(),
             Action::Agent(session,_)=>session.deny(host,&self.request,reason),
             Action::Manage(_)=>host.response(self.peer,&self.request,json!({
-                "type":"error","family":if self.request["type"].as_str().is_some_and(|k|k.starts_with("acp.")){"acp"}else{"mcp"},
+                "type":"error","family":if self.request["type"]=="modules.set_enabled"{"modules"}else if self.request["type"].as_str().is_some_and(|k|k.starts_with("acp.")){"acp"}else{"mcp"},
                 "request_type":self.request["type"],"error":reason
             })),
         }
@@ -229,6 +229,25 @@ impl Workspace {
         let kind = m["type"].as_str().ok_or(EXPIRED)?;
         let thread = m["thread_id"].as_str().unwrap_or_default();
         let action = match kind {
+            "modules.list" | "modules.set_enabled" | "modules.set_profile" | "modules.update" => {
+                match panel::modules::request(db, m)? {
+                    panel::Reply::Review(change) => Action::Manage(change),
+                    panel::Reply::Ready(reply) => {
+                        if kind == "modules.set_enabled" && m["enabled"] == false {
+                            self.revoke_panel_workspaces(cx);
+                            for &other in &self.host.peers {
+                                if other != peer {
+                                    self.host.send(other, reply.clone());
+                                }
+                            }
+                            if let Some(db) = self.local.as_ref() {
+                                self.host.profiles_changed(db);
+                            }
+                        }
+                        return Ok(Some(reply));
+                    }
+                }
+            }
             "acp.workspace_status" | "coding.git_status" => {
                 return self.panel_git_status(peer, m).map(Some);
             }
@@ -372,6 +391,38 @@ impl Workspace {
         Ok(None)
     }
 
+    fn revoke_panel_workspaces(&mut self, cx: &mut Context<Self>) {
+        // Dropping prompt tickets and bindings also invalidates shared PTY
+        // views. Do not close an unrelated, desktop-only terminal.
+        let state = &mut self.host.plugins;
+        state.workspaces = Default::default();
+        if let Some(p) = state.pending.as_mut()
+            && let Action::Handoff(q) = &p.action
+        {
+            q.cancel();
+            p.revoked = true;
+        }
+        if let Some(run) = &state.running {
+            run.cancel.0.store(true, Ordering::Release);
+        }
+        let reject = state.pending.take_if(|p| {
+            matches!(p.action, Action::Agent(..))
+                || p.request["type"] == "modules.set_enabled"
+                || p.request["type"] == "acp.toggle_enabled"
+                || matches!(&p.action, Action::Handoff(q) if !q.working())
+        });
+        if let Some(p) = reject {
+            p.reject(&self.host, EXPIRED);
+        }
+        if let Some(last) = self.host.plugins.previous.as_ref() {
+            self.end_agent(last.session.id, cx);
+        }
+        self.notice =
+            "已停用扩展工作区请求，已取消目录选择与待处理的编程接力。请核对已完成的文件改动。"
+                .into();
+        cx.notify();
+    }
+
     pub(super) fn plugin_tick(&mut self, cx: &mut Context<Self>) {
         self.expire_agent(cx);
         self.poll_mcp(cx);
@@ -506,7 +557,11 @@ impl Workspace {
                             self.host.send(other, reply.clone());
                         }
                     }
-                    self.host.config_changed(db);
+                    if p.request["type"] == "modules.set_enabled" {
+                        self.host.profiles_changed(db);
+                    } else {
+                        self.host.config_changed(db);
+                    }
                     self.load_profiles();
                     self.notice = "已更新本机连接。".into();
                 }

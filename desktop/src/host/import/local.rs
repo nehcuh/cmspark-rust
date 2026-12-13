@@ -83,6 +83,24 @@ pub(super) fn prepare(
 ) -> Result<Prepared> {
     running(stop, started)?;
     let result = match (kind, source) {
+        (Kind::RemovePack, Source::Removal(change)) => Prepared::Template(change),
+        (Kind::PackFolder | Kind::PackFile, Source::Selection(path)) => {
+            let legacy = legacy_pack(&path, kind);
+            let file = if kind == Kind::PackFolder {
+                path.join("pack.yaml")
+            } else {
+                path.clone()
+            };
+            let zip = file
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+            if !zip && file.file_name().is_none_or(|n| n != "pack.yaml") {
+                return Err(INVALID.into());
+            }
+            let data = selected(&file)?;
+            let parsed = uploads::template_manifest(&data, zip, stop)?;
+            Prepared::Template(store::packs::install::Change::read(parsed, legacy)?)
+        }
         (Kind::KnowledgeDir, Source::Selection(path)) => {
             let root = Root::open(&path).map_err(|_| INVALID)?;
             let mut scan = Scan {
@@ -118,6 +136,7 @@ pub(super) fn prepare(
         (Kind::SkillZip, source) => {
             let bytes = match source {
                 Source::Selection(path) => selected(&path)?,
+                Source::Removal(_) => return Err(INVALID.into()),
                 Source::Zip(raw) => {
                     use base64::{Engine as _, engine::general_purpose::STANDARD};
                     Zeroizing::new(STANDARD.decode(raw).map_err(|_| INVALID)?)
@@ -247,8 +266,29 @@ impl Scan<'_> {
     }
 }
 
-pub(super) fn allowed(path: &Path, database: &Path) -> bool {
-    if policy::root(path).is_none() || path.as_os_str().len() > 4096 {
+// The sole hidden-directory exception is one explicitly selected legacy
+// user manifest. No sibling file or profile is opened.
+fn legacy_pack(path: &Path, kind: Kind) -> Option<&str> {
+    let folder = match kind {
+        Kind::PackFile if path.file_name()? == "pack.yaml" => path.parent()?,
+        Kind::PackFolder => path,
+        _ => return None,
+    };
+    let id = folder.file_name()?.to_str()?;
+    let root = folder.ancestors().nth(3)?;
+    if !store::packs::install::identifier(id)
+        || !policy::visible(id)
+        || folder != root.join("packs").join("installed").join(id)
+        || policy::legacy_root(root)? != ".cmspark-agent"
+    {
+        return None;
+    }
+    Some(id)
+}
+pub(super) fn allowed(path: &Path, database: &Path, kind: Kind) -> bool {
+    if (policy::root(path).is_none() && legacy_pack(path, kind).is_none())
+        || path.as_os_str().len() > 4096
+    {
         return false;
     }
     let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());

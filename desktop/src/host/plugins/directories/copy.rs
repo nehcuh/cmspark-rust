@@ -116,7 +116,7 @@ impl Tree {
                     return Err(CHANGED.into());
                 }
                 let text = std::str::from_utf8(&data).map_err(|_| REJECT)?;
-                if text.contains('\0') || policy::sensitive(text) {
+                if text.contains('\0') || policy::sensitive(&Zeroizing::new(text.to_lowercase())) {
                     return Err(REJECT.into());
                 }
                 self.count += 1;

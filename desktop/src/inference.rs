@@ -1,5 +1,7 @@
 //! Standalone text inference. Legacy string-based calls only accept literal loopback.
 //! Remote calls require an in-memory approval bound to one TLS endpoint and credential.
+/// Upper bound of the persisted chat preference shared with the extension.
+pub const CHAT_OUTPUT_LIMIT_MAX: u64 = 393216;
 mod endpoint;
 mod protocol;
 mod vision;
@@ -227,6 +229,7 @@ impl Endpoint {
         let cancel = self.cancellation(&cancel);
         run(|| cancel.check(), async {
             let mut payload = self.payload(model, messages, request_usage)?;
+            self.apply_chat_limit(&mut payload);
             let limit = if pictures.is_empty() {
                 MAX_REQUEST
             } else {

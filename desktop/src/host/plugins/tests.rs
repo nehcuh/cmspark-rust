@@ -465,3 +465,123 @@ read -r request || exit 0
     assert_eq!(read(&mut socket)["type"], "acp.ui_start.denied");
     assert_eq!(read(&mut socket)["state"], "closed");
 }
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn workspace_module_revokes_pending_agent_and_restore_does_not_restore_directory(
+    cx: &mut TestAppContext,
+) {
+    let dir = private_test_dir();
+    let root = dir.path().canonicalize().unwrap();
+    let agent = root.join("audit");
+    fs::write(&agent, "#!/bin/sh\ntouch launched\n").unwrap();
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o700)).unwrap();
+    let profile = Profile::new(
+        "audit",
+        Target::Program {
+            root: root.clone(),
+            program: agent,
+            args: "[]".into(),
+            agent: true,
+        },
+        true,
+        "",
+        "",
+    )
+    .unwrap();
+    let (server, mut socket, peer, _rx) = paired(&root, false);
+    let (win, app) = fixture(cx, false);
+    let list = json!({"type":"modules.list"});
+    let toggle = |enabled: bool| json!({"type":"modules.set_enabled","module":"devsec-workspace","enabled":enabled});
+    let start = json!({"type":"acp.ui_start","thread_id":"thread","agent_id":"audit","workspace_root":root,"goal":"Review this","mode":"review_readonly","cloud_disclosure_accepted":true});
+    cx.update_window(win, |_, w, cx| {
+        w.activate_window();
+        app.update(cx, |s, cx| {
+            let db = s.local.as_ref().unwrap();
+            db.host_create(&json!({"id":"thread","alias":"fixture"}))
+                .unwrap();
+            profile::change(db, &profile, false).unwrap();
+            s.host.server = Some(server);
+            s.host.peers.insert(peer);
+            s.host.browser.connect(peer, "panel", "fixture");
+            s.page(Page::Resources, w, cx);
+            s.studio.tools.show = true;
+            let state = s.handle_plugin(peer, &list, w, cx).unwrap().unwrap();
+            assert_eq!(state["modules"]["devsec-workspace"]["enabled"], true);
+            assert!(!state.to_string().contains(root.to_str().unwrap()));
+            assert!(
+                s.handle_plugin(
+                    peer,
+                    &json!({"type":"workspace.pick","thread_id":"thread"}),
+                    w,
+                    cx
+                )
+                .unwrap()
+                .is_none()
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![root.clone()]));
+    cx.run_until_parked();
+    assert_eq!(read(&mut socket)["bound"], true);
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            assert!(s.panel_grant(peer, "thread").is_some());
+            assert!(s.handle_plugin(peer, &start, w, cx).unwrap().is_none());
+            let agent_ticket = s.host.plugins.pending.as_ref().unwrap().ticket;
+            let closed = s
+                .handle_plugin(peer, &toggle(false), w, cx)
+                .unwrap()
+                .unwrap();
+            assert_eq!(closed["modules"]["devsec-workspace"]["enabled"], false);
+            assert!(s.panel_grant(peer, "thread").is_none());
+            assert!(s.plugin_review().is_none());
+            s.answer_plugin(agent_ticket, true, 1, w, cx);
+            assert!(s.handle_plugin(peer, &start, w, cx).is_err());
+            assert_eq!(
+                s.handle_plugin(peer, &json!({"type":"acp.list"}), w, cx)
+                    .unwrap()
+                    .unwrap()["enabled"],
+                false
+            );
+            let mut restore = toggle(true);
+            restore["config_revision"] = closed["config_revision"].clone();
+            assert!(s.handle_plugin(peer, &restore, w, cx).unwrap().is_none());
+            let veto = s.host.plugins.pending.as_ref().unwrap().ticket;
+            s.handle_plugin(peer, &toggle(false), w, cx).unwrap();
+            s.answer_plugin(veto, true, 1, w, cx);
+            assert!(s.handle_plugin(peer, &restore, w, cx).is_err());
+            assert!(
+                s.handle_plugin(peer, &toggle(true), w, cx)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                s.handle_plugin(peer, &list, w, cx).unwrap().unwrap()["modules"]["devsec-workspace"]
+                    ["enabled"],
+                false
+            );
+            s.host.plugins.pending.as_mut().unwrap().received -= WAIT;
+            s.plugin_tick(cx);
+        });
+        w.render_frame(cx);
+        assert!(app.read(cx).plugin_review().unwrap().2);
+        assert_ne!(w.find("plugin-approve").disabled(), Some(true));
+        w.click("plugin-approve", cx);
+        app.update(cx, |s, cx| {
+            assert_eq!(
+                s.handle_plugin(peer, &list, w, cx).unwrap().unwrap()["modules"]["devsec-workspace"]
+                    ["enabled"],
+                true
+            );
+            assert!(s.panel_grant(peer, "thread").is_none());
+            assert!(s.handle_plugin(peer, &start, w, cx).is_err());
+            assert!(s.studio.runtime.running().is_empty());
+            assert!(!root.join("launched").exists());
+        });
+    })
+    .unwrap();
+}

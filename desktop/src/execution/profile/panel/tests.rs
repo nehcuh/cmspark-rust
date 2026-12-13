@@ -193,3 +193,45 @@ fn panel_program_saves_never_launch_and_acp_only_uses_exact_enrolled_workspace()
     assert_eq!(answer["enabled"], false);
     assert!(!answer.to_string().contains(tmp.path().to_str().unwrap()));
 }
+
+#[test]
+fn workspace_module_profile_receipt_never_creates_grants_or_accepts_legacy_policy_patches() {
+    let db = Store::memory();
+    let snapshot =
+        json!({"type":"modules.list","id":"modules-list-7","profile_receipt_protocol":1});
+    let Reply::Ready(before) = modules::request(&db, &snapshot).unwrap() else {
+        panic!()
+    };
+    assert_eq!(before["type"], "modules.profile.snapshot");
+    assert_eq!(before["shell_provision"], "unavailable");
+    for name in ["appsec", "shell", "netsec", "devsec-workspace"] {
+        assert_eq!(before["modules"][name]["enabled"], false);
+        assert_eq!(before["modules"][name]["available"], false);
+        assert!(
+            modules::request(
+                &db,
+                &json!({"type":"modules.set_enabled","module":name,"enabled":true})
+            )
+            .is_err()
+        );
+    }
+    for msg in [
+        json!({"type":"modules.set_profile","profile":"enterprise"}),
+        json!({"type":"modules.set_profile","profile":"community","profile_receipt_protocol":1,"config_revision":"stale"}),
+        json!({"type":"modules.list","profile_receipt_protocol":2}),
+        json!({"type":"modules.list","thread_id":"unrelated"}),
+        json!({"type":"modules.update","module":"devsec-workspace","patch":{"enabled":true}}),
+        json!({"type":"modules.update","module":"netsec","patch":{"require_task_auth":false}}),
+        json!({"type":"modules.set_enabled","module":"devsec-workspace","enabled":false,"by":"admin"}),
+    ] {
+        assert!(modules::request(&db, &msg).is_err());
+    }
+    let Reply::Ready(reply) = modules::request(&db,&json!({
+        "type":"modules.set_profile","profile":"community","profile_receipt_protocol":1,"config_revision":before["config_revision"]
+    })).unwrap() else {panic!()};
+    assert_eq!(reply["type"], "modules.profile.result");
+    assert_eq!(reply["modules_disabled"], json!([]));
+    assert_eq!(reply["modules"], before["modules"]);
+    assert_eq!(reply["config_revision"], before["config_revision"]);
+    assert_eq!(reply["capability_profile"], "community");
+}

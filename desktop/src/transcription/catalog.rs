@@ -4,6 +4,9 @@ use super::recognizer::{MODEL_IDS, check, checked_model};
 use crate::{Result, store::Store};
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
+pub(crate) mod download;
+mod prefs;
+pub(crate) use prefs::Prefs;
 use std::{
     fs::File,
     io::Read,
@@ -45,6 +48,13 @@ pub(crate) struct Verified(PathBuf);
 pub(crate) fn verify(path: &Path, stop: &AtomicBool) -> Result<Verified> {
     id(path).ok_or(BAD)?;
     let (mut file, size, expected) = checked_model(path, stop)?;
+    checked_bytes(&mut file, size, &expected, stop)?;
+    if !same(&file, &checked_model(path, stop)?.0) {
+        return Err(BAD.into());
+    }
+    Ok(Verified(path.to_owned()))
+}
+fn checked_bytes(file: &mut File, size: usize, expected: &str, stop: &AtomicBool) -> Result<()> {
     let mut remaining = size;
     let mut digest = Context::new(&SHA256);
     let mut block = vec![0; 1024 * 1024];
@@ -56,10 +66,12 @@ pub(crate) fn verify(path: &Path, stop: &AtomicBool) -> Result<Verified> {
         remaining -= len;
     }
     check(stop)?;
-    if hex::encode(digest.finish()) != expected || !same(&file, &checked_model(path, stop)?.0) {
+    if hex::encode(digest.finish()) != expected
+        || file.metadata().map_err(|_| BAD)?.len() != size as u64
+    {
         return Err(BAD.into());
     }
-    Ok(Verified(path.to_owned()))
+    Ok(())
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -71,6 +83,9 @@ struct Registry {
 
 #[derive(Default)]
 pub(crate) struct Catalog {
+    pub(crate) proposal: Option<download::Proposal>,
+    pub(crate) transfer: Option<download::Transfer>,
+    prefs: Prefs,
     registry: Registry,
     pub(crate) checking: Option<Arc<AtomicBool>>,
 }
@@ -98,6 +113,11 @@ impl Catalog {
         self.registry.entries.get(self.active()?).cloned()
     }
     pub(crate) fn restore(&mut self, db: &Store) -> Result<bool> {
+        self.prefs = db
+            .get(prefs::KEY)?
+            .map(|raw| serde_json::from_str(&raw).map_err(|_| "无法读取听写偏好。"))
+            .transpose()?
+            .unwrap_or_default();
         let Some(raw) = db.get(KEY)? else {
             return Ok(false);
         };

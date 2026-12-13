@@ -36,6 +36,7 @@ pub(super) mod stage;
 mod stage;
 #[cfg(test)]
 mod tests;
+pub(crate) mod weight;
 #[cfg(windows)]
 mod windows;
 
@@ -71,6 +72,8 @@ pub struct Counts {
     pub transcripts: usize,
     pub originals: usize,
     pub minutes: usize,
+    pub visual_frames: usize,
+    pub damaged_visuals: usize,
     pub recordings: usize,
     pub media_bytes: u64,
     pub masked: usize,
@@ -78,10 +81,12 @@ pub struct Counts {
     pub duplicates: usize,
     pub conflicts: usize,
     pub connection: Option<(String, String)>,
+    pub preferences: super::host_config::restore::Preferences,
 }
 
 pub struct Preview {
     pub counts: Counts,
+    pub include_preferences: bool,
     path: PathBuf,
     root: Root,
     seal: String,
@@ -128,6 +133,15 @@ struct Original {
 }
 
 #[derive(Serialize)]
+struct Visual {
+    title: String,
+    started: i64,
+    attachment: String,
+    // Exact receipt of the source meeting, including its recording list.
+    family: Option<(String, String)>,
+}
+
+#[derive(Serialize)]
 struct Recording {
     name: String,
     ext: String,
@@ -152,6 +166,7 @@ struct Batch {
     incarnations: HashMap<String, String>,
     groups: groups::Groups,
     meetings: Vec<Item<Meeting>>,
+    visuals: Vec<Item<Visual>>,
     counts: Counts,
     seal: String,
 }
@@ -331,6 +346,7 @@ impl Target {
         self.verify(&path, &root)?;
         Ok(Preview {
             counts: batch.counts,
+            include_preferences: false,
             path,
             root,
             seal: batch.seal,
@@ -356,11 +372,60 @@ impl Target {
         if !root.unchanged(&plan.path) || plan.seal != batch.seal || plan.counts != batch.counts {
             return Err(CHANGED.into());
         }
+        if !plan.include_preferences {
+            batch.counts.preferences = Default::default();
+        }
         if !model {
             batch.counts.connection = None;
         }
         save::commit(&self.worker.db, batch, output.as_ref(), stop, || {
             self.verify(&plan.path, &plan.root)
         })
+    }
+}
+
+impl Store {
+    pub(crate) fn visual_text(&self, id: u64, stop: &AtomicBool) -> Result<String> {
+        use std::io::Read;
+        check(stop)?;
+        let job = self.job(id)?;
+        if job.kind != super::jobs::Kind::Visual || !job.saved() || job.archive_only() {
+            return Err(INVALID.into());
+        }
+        let path = job.existing(&self.meeting_dir()?)?;
+        let mut file = crate::library::directory::selected(&path, true).map_err(|_| CHANGED)?;
+        let before = file.metadata().map_err(|_| CHANGED)?;
+        if !(1..=2 * 1024 * 1024).contains(&before.len()) {
+            return Err(CHANGED.into());
+        }
+        let mut text = String::new();
+        Read::by_ref(&mut file)
+            .take(before.len() + 1)
+            .read_to_string(&mut text)
+            .map_err(|_| CHANGED)?;
+        let after = crate::library::directory::selected(&path, true).map_err(|_| CHANGED)?;
+        #[cfg(unix)]
+        let same = identity(&before) == identity(&after.metadata().map_err(|_| CHANGED)?);
+        #[cfg(windows)]
+        let same = directory::stamp(&file).map_err(|_| CHANGED)?
+            == directory::stamp(&after).map_err(|_| CHANGED)?;
+        check(stop)?;
+        if !same
+            || before.len() != text.len() as u64
+            || !self.visual_verified(id, &text)
+            || !self.job(id)?.saved()
+        {
+            return Err("画面文字已变化，请保留原版资料并重新核对。".into());
+        }
+        Ok(text)
+    }
+    pub(crate) fn visual_verified(&self, id: u64, text: &str) -> bool {
+        self.db
+            .query_row(
+                "SELECT digest FROM archive_visual_text WHERE job=?",
+                [id],
+                |r| r.get::<_, String>(0),
+            )
+            .is_ok_and(|expected| expected == hash(text.as_bytes()))
     }
 }

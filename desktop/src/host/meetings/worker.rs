@@ -20,6 +20,7 @@ use std::{
 };
 
 pub(super) struct Segment {
+    pub language: Option<String>,
     pub voice: Option<super::voice::Sample>,
     pub record: bool,
     pub start: usize,
@@ -45,8 +46,18 @@ pub(super) struct Worker {
     pub(super) analyze: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
+enum Engine {
+    Local(Option<PathBuf>),
+    Remote(Arc<super::external::Live>),
+}
 impl Worker {
     pub fn start(path: Option<PathBuf>, dir: PathBuf) -> Result<Self, &'static str> {
+        Self::spawn(Engine::Local(path), dir)
+    }
+    pub fn external(live: Arc<super::external::Live>, dir: PathBuf) -> Result<Self, &'static str> {
+        Self::spawn(Engine::Remote(live), dir)
+    }
+    fn spawn(engine: Engine, dir: PathBuf) -> Result<Self, &'static str> {
         let (tx, input) = mpsc::sync_channel(CAPACITY.div_ceil(SEGMENT));
         let (out, rx) = mpsc::sync_channel(CAPACITY.div_ceil(SEGMENT) + 2);
         let stop = Arc::new(AtomicBool::new(false));
@@ -56,7 +67,7 @@ impl Worker {
         let handle = std::thread::Builder::new()
             .name("panel-meeting".into())
             .spawn(move || {
-                if let Err(e) = run(path, dir, input, &out, &cancel, &allowed) {
+                if let Err(e) = run(engine, dir, input, &out, &cancel, &allowed) {
                     let _ = out.try_send(Event::Error(e));
                 }
             })
@@ -107,23 +118,27 @@ fn isolated_impulses_never_generate_transcripts() {
 }
 
 fn run(
-    path: Option<PathBuf>,
+    engine: Engine,
     dir: PathBuf,
     input: Receiver<Segment>,
     out: &SyncSender<Event>,
     stop: &AtomicBool,
     allowed: &AtomicBool,
 ) -> Result<(), &'static str> {
+    let (path, external) = match engine {
+        Engine::Local(path) => (path, None),
+        Engine::Remote(live) => (None, Some(live)),
+    };
     let mut whisper = path
         .as_deref()
         .map(|path| Captioner::open(path, stop).map_err(|_| "model_missing"))
         .transpose()?;
     #[cfg(not(target_os = "macos"))]
-    if whisper.is_none() {
+    if whisper.is_none() && external.is_none() {
         return Err(super::speech::UNAVAILABLE);
     }
     #[cfg(target_os = "macos")]
-    let speech = if whisper.is_none() {
+    let speech = if whisper.is_none() && external.is_none() {
         Some(super::speech::Speech::open(stop)?)
     } else {
         None
@@ -132,6 +147,7 @@ fn run(
     let mut wave = None;
     out.try_send(Event::Ready).map_err(|_| "aborted")?;
     while let Ok(Segment {
+        language,
         start,
         samples,
         voice,
@@ -141,7 +157,7 @@ fn run(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        if voice.is_some() && record {
+        if (voice.is_some() && record) || (external.is_some() && (voice.is_some() || record)) {
             return Err("invalid_audio");
         }
         let end = start + samples.len();
@@ -152,7 +168,16 @@ fn run(
             ));
         }
         let stamped = if has_signal(&samples) {
-            if let Some(engine) = &mut whisper {
+            if let Some(live) = &external {
+                let text = live.recognize(&samples, language.as_deref(), stop)?;
+                if text.is_empty() {
+                    String::new()
+                } else {
+                    let stamp =
+                        |n: usize| crate::transcription::timestamp(n * 1000 / super::capture::RATE);
+                    format!("[{}–{}] {text}\n", stamp(start), stamp(end))
+                }
+            } else if let Some(engine) = &mut whisper {
                 match voice {
                     Some(v) => engine.dictate(&samples, stop, v.language),
                     None => engine.window(start, &samples, stop),

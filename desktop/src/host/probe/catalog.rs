@@ -8,7 +8,7 @@ impl Workspace {
             e.provider() == Provider::Local && store::host_config::valid_model(&self.chosen)
         })
     }
-    fn catalog_extract(
+    pub(in crate::host) fn catalog_extract(
         &mut self,
         peer: u64,
         m: &Value,

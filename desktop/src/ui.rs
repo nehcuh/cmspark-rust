@@ -1064,7 +1064,13 @@ impl Workspace {
                                         if running {
                                             "正在生成"
                                         } else {
-                                            "Enter 发送"
+                                            if self.plain_enter {
+                                                "Enter 发送"
+                                            } else if cfg!(target_os = "macos") {
+                                                "⌘ Enter 发送"
+                                            } else {
+                                                "Ctrl Enter 发送"
+                                            }
                                         },
                                         cx,
                                     )
@@ -1102,7 +1108,7 @@ impl Workspace {
                         if self.linked() {
                             "由 Companion 处理对话，Shift + Enter 换行"
                         } else {
-                            "对话保存在这台 Mac 上，Shift + Enter 换行"
+                            "对话保存在本机，Shift + Enter 换行"
                         },
                         cx,
                     )

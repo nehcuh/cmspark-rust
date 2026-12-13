@@ -108,6 +108,16 @@ impl Scan<'_> {
     }
 
     pub fn json<T: DeserializeOwned>(&mut self, dir: &Folder<'_>, name: &str) -> Result<T> {
+        self.checked_json(dir, name)?.ok_or_else(|| INVALID.into())
+    }
+
+    // Invalid optional sidecar contents are distinct from a missing,
+    // over-limit, moved or linked source. The latter abort the whole import.
+    pub fn checked_json<T: DeserializeOwned>(
+        &mut self,
+        dir: &Folder<'_>,
+        name: &str,
+    ) -> Result<Option<T>> {
         check(self.stop)?;
         dir.checked(name, false, |file, size| {
             if size > MAX_JSON || size > MAX_JSON_TOTAL - self.json {
@@ -118,7 +128,7 @@ impl Scan<'_> {
             let mut bytes = Zeroizing::new(vec![0; size]);
             file.read_exact(&mut bytes).map_err(|_| INVALID)?;
             self.seal.update(&bytes);
-            serde_json::from_slice(&bytes).map_err(|_| INVALID.into())
+            Ok(serde_json::from_slice(&bytes).ok())
         })
     }
 
@@ -225,7 +235,7 @@ pub(super) fn load(
     let files = scan.list(&root.directory)?;
     let threads = files.has("threads");
     let meetings = files.has("meetings");
-    if !threads && !meetings {
+    if !threads && !meetings && !files.has("config.json") {
         return Err("未找到旧版 threads 或 meetings 目录，请选择其上级数据目录".into());
     }
     if threads {
@@ -237,8 +247,8 @@ pub(super) fn load(
     if meetings {
         scan.sub(&files, "meetings", archive::meetings)?;
     }
-    if files.has("config.json") && save::read(db, stop, || save::can_import_connection(db))? {
-        scan.batch.counts.connection = archive::connection(&mut scan, &files)?;
+    if files.has("config.json") {
+        archive::settings(&mut scan, &files, db)?;
     }
     check(stop)?;
     scan.batch.seal = hex::encode(scan.seal.finish());

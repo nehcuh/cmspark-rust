@@ -2,6 +2,7 @@
 //! Recheck the session, model and source before persisting its output.
 use super::*;
 mod drafts;
+pub(super) mod obsidian;
 use crate::store::host_threads::manage::DigestSource;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;

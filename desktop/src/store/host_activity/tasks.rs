@@ -92,7 +92,7 @@ fn apply(todo: &mut Value, patch: &Value, new: bool) -> Result<()> {
 }
 
 impl Store {
-    pub(super) fn change_todo(&self, kind: &str, m: &Value) -> Result<()> {
+    pub(super) fn change_todo(&self, kind: &str, m: &Value) -> Result<String> {
         let revision = expected(m)?;
         let now = utc_now();
         if kind == "todo.create" {
@@ -123,6 +123,7 @@ impl Store {
             {
                 return Err(STORAGE);
             }
+            Ok(id)
         } else {
             fields(m, &["id", "type", "todo_id", "expected_revision", "patch"])?;
             let id = row_id(&m["todo_id"])?;
@@ -148,7 +149,7 @@ impl Store {
             {
                 return Err(STORAGE);
             }
+            Ok(id.to_owned())
         }
-        Ok(())
     }
 }

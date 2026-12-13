@@ -9,6 +9,9 @@ fn issue(message: &str) -> Value {
     json!({"type":"voice.model.error","v":1,"code":"desktop_model_required","message":message})
 }
 impl Workspace {
+    pub(crate) fn voice_owner(&self, peer: Option<u64>) -> bool {
+        peer.is_none_or(|p| self.host.peers.len() == 1 && self.host.active(p))
+    }
     pub(crate) fn refresh_voice_state(&self) {
         for &peer in &self.host.peers {
             if self.host.active(peer) {
@@ -32,10 +35,30 @@ impl Workspace {
             result["localModelId"] = json!(id);
             result["models"][id] = json!({"status":"absent"});
         }
-        result["autoFallbackToBrowser"] = json!(false);
+        self.studio.voice.prefs().status(&mut result);
         result["desktopVoice"] = json!({"active":active,
             "registered":self.studio.voice.entries().collect::<Vec<_>>(),
             "dictation":false,"refine":false});
+        if let Some(p) = self
+            .studio
+            .voice
+            .proposal
+            .as_ref()
+            .filter(|p| p.owner == Some(peer))
+        {
+            result["desktopVoice"]["operation"] =
+                json!({"modelId":p.model.id,"status":if p.remove{"remove"}else{"install"}});
+        }
+        if let Some(t) = self
+            .studio
+            .voice
+            .transfer
+            .as_ref()
+            .filter(|p| p.owner == Some(peer))
+        {
+            result["desktopVoice"]["operation"] =
+                json!({"modelId":t.model.id,"status":"downloading","percent":t.percent()});
+        }
         if let Some(v) = permit
             .filter(|p| p.ready)
             .and_then(|p| p.dictation.as_ref())
@@ -53,6 +76,46 @@ impl Workspace {
         }
         match m["type"].as_str() {
             Some("voice.model.get_state") => self.voice_state(peer),
+            Some(kind @ ("voice.model.download" | "voice.model.delete" | "voice.model.cancel"))
+                if m["source"] == "settings"
+                    && m["user_gesture"] == true
+                    && self.voice_owner(Some(peer))
+                    && m.as_object().is_some_and(|o| {
+                        o.keys().all(|k| {
+                            matches!(
+                                k.as_str(),
+                                "type" | "v" | "id" | "source" | "user_gesture" | "modelId"
+                            )
+                        })
+                    }) =>
+            {
+                let id = m["modelId"].as_str().unwrap_or_default();
+                let result = if kind == "voice.model.cancel" {
+                    self.stop_weight(Some(peer), id, cx)
+                } else {
+                    self.propose_weight(Some(peer), id, kind == "voice.model.delete", cx)
+                };
+                match result {
+                    Ok(()) => self.voice_state(peer),
+                    Err(e) => issue(&e),
+                }
+            }
+            Some("voice.model.set_prefs") => {
+                let error = |why: &str| json!({"type":"error","error":why});
+                if m["source"] != "settings"
+                    || self.meeting_peer() != Some(peer)
+                    || !self.can_switch_voice()
+                {
+                    return error("请先结束语音授权，再从设置保存听写偏好。");
+                }
+                let Some(db) = self.local.as_ref() else {
+                    return error("本机资料库不可用");
+                };
+                match self.studio.voice.save_prefs(db, m) {
+                    Ok(()) => self.voice_state(peer),
+                    Err(e) => error(&e),
+                }
+            }
             Some("voice.model.set_active")
                 if self.meeting_peer() == Some(peer)
                     && m["source"] == "settings"
@@ -77,7 +140,7 @@ impl Workspace {
             Some("voice.binary.download" | "voice.binary.cancel") => {
                 issue("Rust 版已内置 Whisper 引擎，无需另外下载安装。")
             }
-            _ => issue("请在桌面会议页校验、登记或移除本机权重。此版本不从扩展下载或删除文件。"),
+            _ => issue("请从设置发起模型申请，在桌面会议页确认。不会直接下载或删除文件。"),
         }
     }
 }
@@ -92,7 +155,7 @@ impl Workspace {
         if self.can_share_meeting() && self.can_switch_voice() {
             self.arm_meeting(false, cx);
             if let Some(p) = self.host.meetings.grant.as_mut() {
-                p.dictation = Some(Dictation::new());
+                p.dictation = Some(Dictation::with_prefs(self.studio.voice.prefs()));
             }
         } else {
             self.notice = "请先结束其他语音授权并连接唯一 Chrome 侧栏。".into();

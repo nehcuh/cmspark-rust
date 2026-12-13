@@ -130,17 +130,26 @@ impl Workspace {
         if db.worker_parent(id)?.is_some() {
             return Err("WORKER_READ_ONLY".into());
         }
-        if !self.host.browser.project_surface(peer) || !self.host.board_editor(&thread, peer) {
+        if !self.host.browser.panel_surface(peer) || !self.host.board_editor(&thread, peer) {
             return Err("BOARD_NOT_OWNED".into());
         }
-        if self.host.parsing.contains_key(&thread)
-            || (m["type"] == "file.upload.part" && db.ticket_for(id).is_some())
+        if !self.host.turn_writer(&thread, peer)
+            || self.host.parsing.contains_key(&thread)
+            || db.ticket_for(id).is_some_and(|ticket| {
+                m["type"] == "file.upload.part"
+                    || self
+                        .host
+                        .live
+                        .get(&ticket)
+                        .is_none_or(|r| r.peer != Some(peer))
+            })
         {
             return Err("thread_busy".into());
         }
         let Some(work) = self.host.uploads.prepare(peer, m)? else {
             return Ok(());
         };
+        let limits = db.upload_limits()?;
         // Completed workers can still have their results queued for the UI.
         if self.host.parsing.len() >= uploads::MAX_PARSERS
             || self.host.parsing.values().any(|p| p.peer == peer)
@@ -187,8 +196,10 @@ impl Workspace {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.parse(&worker)))
-                        .unwrap_or_else(|_| Err("附件解析失败".into()))
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        work.parse_with_limits(&worker, limits)
+                    }))
+                    .unwrap_or_else(|_| Err("附件解析失败".into()))
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
@@ -213,7 +224,8 @@ impl Workspace {
                         return Err("migration_busy".into());
                     }
                     let db = s.local.as_ref().ok_or("offline")?;
-                    if db.host_id(&thread, false)? != id
+                    if db.upload_limits()? != limits
+                        || db.host_id(&thread, false)? != id
                         || s.host.browser.revision(&thread) != Some(revision)
                         || s.host.browser.gate(peer, &thread).is_err()
                     {

@@ -158,6 +158,7 @@ struct Workspace {
     studio: studio::Studio,
     local: Option<Store>,
     client: companion::Companion,
+    plain_enter: bool,
     socket: Option<mpsc::Sender<Value>>,
     tx: async_channel::Sender<Event>,
     drafts: HashMap<String, String>,
@@ -217,10 +218,18 @@ impl Workspace {
         };
         let endpoint = saved.unwrap_or_else(|| DEFAULT_BASE.into());
         let request_usage = pref("request_usage").as_deref() == Some("on");
+        let plain_enter = !matches!(
+            pref("send_shortcut").as_deref(),
+            Some("Ctrl+Enter" | "Cmd+Enter")
+        );
+        let mut client = companion::Companion::default();
+        if let Some(size) = pref("conversation_font_size") {
+            client.conversation_font_size = size;
+        }
         let input = cx.new(|cx| {
             TextareaState::new(w, cx)
                 .auto_grow(2, 7)
-                .submit_on_enter(true)
+                .submit_on_enter(plain_enter)
                 .placeholder("输入问题，或粘贴一段材料…")
         });
         let search = cx.new(|cx| {
@@ -249,8 +258,13 @@ impl Workspace {
                 match e {
                     InputEvent::PressEnter {
                         shift: false,
-                        secondary: false,
-                    } if s.page == Page::Chat && s.panel == Panel::None => s.submit(false, w, cx),
+                        secondary,
+                    } if *secondary != s.plain_enter
+                        && s.page == Page::Chat
+                        && s.panel == Panel::None =>
+                    {
+                        s.submit(false, w, cx)
+                    }
                     InputEvent::Change => s.draft_later(cx),
                     _ => {}
                 }
@@ -368,7 +382,8 @@ impl Workspace {
             local,
             socket,
             tx,
-            client: Default::default(),
+            client,
+            plain_enter,
             drafts: HashMap::new(),
             rows: rows.unwrap_or_default().unwrap_or_default(),
             page: if standalone && flag("--meeting") {
@@ -432,6 +447,22 @@ impl Workspace {
         app.load_draft(w, cx);
         app.sync_list(true, cx);
         app
+    }
+    #[cfg(feature = "native-runtime")]
+    fn apply_composer_settings(&mut self, config: &serde_json::Value, cx: &mut Context<Self>) {
+        let edit = &config["summoner"];
+        if let Some(font) = edit["conversation_font_size"].as_str() {
+            self.client.conversation_font_size = font.into();
+        }
+        if let Some(shortcut) = edit["send_shortcut"].as_str() {
+            let plain = shortcut == "Enter";
+            if plain != self.plain_enter {
+                self.plain_enter = plain;
+                self.input
+                    .update(cx, |input, cx| input.set_submit_on_enter(plain, cx));
+                cx.notify();
+            }
+        }
     }
     fn linked(&self) -> bool {
         self.socket.is_some()
@@ -928,6 +959,13 @@ impl Workspace {
     fn run_text(&mut self, req: store::Request, destination: inference::Endpoint) {
         self.run_text_as(req, destination, self.chosen.clone(), vec![]);
     }
+    #[cfg(feature = "native-runtime")]
+    fn chat_limit(&self) -> Result<u64> {
+        self.local.as_ref().map_or(Ok(0), |db| {
+            db.chat_output_limit()
+                .map_err(|_| "读取对话输出上限失败，请检查本机设置。".into())
+        })
+    }
     fn run_text_as(
         &mut self,
         req: store::Request,
@@ -936,12 +974,22 @@ impl Workspace {
         pictures: Vec<inference::Picture>,
     ) {
         let ticket = req.ticket;
+        #[cfg(feature = "native-runtime")]
+        let chat_limit = self.chat_limit();
         if model == self.chosen && destination.base() == self.endpoint {
             self.cache.pending.insert(ticket);
         }
         let request_usage = self.request_usage;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
+            #[cfg(feature = "native-runtime")]
+            let destination = match chat_limit {
+                Ok(n) => destination.for_chat(n),
+                Err(e) => {
+                    let _ = tx.send_blocking(Event::Done(ticket, Err(e)));
+                    return;
+                }
+            };
             let result = destination.stream_content(
                 &model,
                 (req.messages, pictures),

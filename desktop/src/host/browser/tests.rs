@@ -1,3 +1,5 @@
+#[path = "site/tests.rs"]
+mod counter;
 use super::*;
 use async_channel::Receiver;
 use uuid::Uuid;
@@ -60,7 +62,7 @@ fn list(b: &mut Browser, thread: &str) {
             {"id":1,"url":"file:///secret","title":"secret"},
             {"id":2,"url":"chrome://settings","title":"Chrome"},
             {"id":3,"url":"https://user:secret@ex.test","title":"secret"},
-            {"id":4,"url":"https://ex.test/p?secret#secret","title":"https://ex.test/?secret","junk":"secret"}
+            {"id":4,"navigation_key":"d".repeat(64),"url":"https://ex.test/p?secret#secret","title":"https://ex.test/?secret","junk":"secret"}
         ]),
     );
     assert!(b.handle(1, &msg).is_empty());
@@ -444,21 +446,20 @@ fn navigation_disconnect_and_lease_transfer_revoke_even_before_confirmation() {
 fn changed_target_or_malformed_ack_never_reaches_the_model() {
     let mut b = fixture();
     list(&mut b, "a");
-    for valid in [false, true] {
+    for (origin, key, valid) in [
+        ("https://evil.test", "d", false),
+        ("https://ex.test", "b", false),
+        ("https://ex.test", "d", true),
+    ] {
         let (req, rx) = prepare(&mut b, "a", "get_page_text", json!({"tabId":4}));
         let call = execute(&mut b, &req);
-        let origin = if valid {
-            "https://ex.test"
-        } else {
-            "https://evil.test"
-        };
         b.handle(
             1,
             &receipt(
                 &call,
                 json!({"text":"中".repeat(10000),
             "provenance":{"capture_status":"eligible","frame":"top","scope":{"kind":"document"},
-                "target":{"tab_id":4,"origin":origin,"path":"/p","secret":true}}}),
+                "target":{"tab_id":4,"origin":origin,"path":"/p","navigation_key":key.repeat(64),"secret":true}}}),
             ),
         );
         let result = rx.try_recv().unwrap();
@@ -641,7 +642,7 @@ fn pending_lists_drop_navigated_titles_and_grants_but_keep_other_tabs() {
                 json!([
                     {"id":4,"title":"stale","url":"https://ex.test/stale"},
                     {"id":6,"title":"stale","url":"https://another.test/stale"},
-                    {"id":5,"title":"fresh","url":"https://ex.test/current"}
+                    {"id":5,"navigation_key":"a".repeat(64),"title":"fresh","url":"https://ex.test/current"}
                 ]),
             ),
         );
@@ -880,7 +881,7 @@ fn structure_probe_uses_the_fixed_tag_and_only_reports_presence() {
                 .is_err()
         );
     }
-    for tag in ["h1", "main", "article"] {
+    for tag in ["h1", "main", "article", "h3", "table", "nav"] {
         let (prompt, rx) = prepare(&mut b, "a", "wait_for", json!({"tabId":4,"selector":tag}));
         assert!(
             prompt["full_preview"]
@@ -946,6 +947,10 @@ fn loading_and_absence_have_unambiguous_parameters_and_receipts() {
         json!({"tabId":4,"selector":"h1","timeout":5001}),
         json!({"tabId":4,"selector":"h1","timeout":1.5}),
         json!({"tabId":4,"interval":0}),
+        json!({"tabId":4,"interval":200}),
+        json!({"tabId":4,"selector":"p","interval":99}),
+        json!({"tabId":4,"selector":"p","interval":1001}),
+        json!({"tabId":4,"selector":"p","timeout":150,"interval":200}),
     ] {
         assert!(b.dispatch(1, "a", "wait_for", invalid).is_err());
     }
@@ -1036,6 +1041,7 @@ fn visible_structure_only_admits_a_scoped_isolated_projection() {
         ("origin", json!("https://other.test")),
         ("tab_id", json!(2)),
         ("path", json!("/elsewhere")),
+        ("navigation_key", json!("f".repeat(64))),
         ("channel", json!("main")),
         ("frame", json!("child")),
         ("tags", json!(["input"])),
@@ -1052,7 +1058,7 @@ fn visible_structure_only_admits_a_scoped_isolated_projection() {
             json!({"tabId":4,"origin":"https://ex.test"})
         );
         assert_eq!(call["locator_scope"]["thread_id"], "a");
-        let mut data = json!({"tab_id":4,"origin":"https://ex.test","path":"/p","channel":"isolated","frame":"top","tags":["main","h1"],"truncated":false});
+        let mut data = json!({"tab_id":4,"origin":"https://ex.test","path":"/p","navigation_key":"d".repeat(64),"channel":"isolated","frame":"top","tags":["main","h1"],"truncated":false});
         data[field] = value;
         b.handle(1, &receipt(&call, data));
         let result = rx.try_recv().unwrap();
@@ -1068,6 +1074,39 @@ fn visible_structure_only_admits_a_scoped_isolated_projection() {
 }
 
 #[test]
+fn old_or_malformed_list_receipts_can_only_show_the_approved_summary() {
+    let mut b = fixture();
+    for key in [
+        Value::Null,
+        json!(true),
+        json!("1".repeat(63)),
+        json!("F".repeat(64)),
+    ] {
+        let (prompt, rx) = prepare(&mut b, "a", "list_tabs", json!({}));
+        let call = execute(&mut b, &prompt);
+        b.handle(
+            1,
+            &receipt(
+                &call,
+                json!([{"id":4,"url":"https://ex.test/p?hidden","navigation_key":key}]),
+            ),
+        );
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap()["data"],
+            json!([{"id":4,"origin":"https://ex.test","title":"","active":false}])
+        );
+        assert!(
+            b.dispatch(1, "a", "get_page_text", json!({"tabId":4}))
+                .is_err()
+        );
+        assert!(
+            b.dispatch(1, "a", "press_key", json!({"tabId":4,"key":"PageDown"}))
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn sizing_a_unique_control_cannot_read_form_or_changed_page_text() {
     let mut b = fixture();
     list(&mut b, "a");
@@ -1076,6 +1115,22 @@ fn sizing_a_unique_control_cannot_read_form_or_changed_page_text() {
     assert!(b.dispatch(1, "a", info, args).is_err());
     let (mut field, _) = snapshot(&mut b, true, false);
     field["element_id"] = json!(2);
+    let (prompt, rx) = prepare(&mut b, "a", info, field.clone());
+    let call = execute(&mut b, &prompt);
+    assert_eq!(call["navigation_key"], "d".repeat(64));
+    assert!(!prompt.to_string().contains(&"d".repeat(64)));
+    b.handle(
+        1,
+        &receipt(
+            &call,
+            json!({"tag":"input","value":"private","visible":true,"width":72,"height":16,
+        "locator_kind":"snapshot","snapshot_id":field["snapshot_id"],"element_id":2}),
+        ),
+    );
+    assert_eq!(
+        rx.try_recv().unwrap().unwrap()["data"],
+        json!({"tag":"input","width":72,"height":16})
+    );
     assert!(b.dispatch(1, "a", info, field).is_err());
     for (key, value) in [
         ("snapshot_id", json!("private")),
@@ -1160,7 +1215,10 @@ fn colliding_tab_numbers_lock_and_revoke_across_sockets_without_sharing_private_
         let call = b.handle(2, &approve(&prompts[0].1)).pop().unwrap().1;
         b.handle(
             2,
-            &receipt(&call, json!([{"id":4,"url":"https://other.test/"}])),
+            &receipt(
+                &call,
+                json!([{"id":4,"navigation_key":"b".repeat(64),"url":"https://other.test/"}]),
+            ),
         );
         assert!(rx.try_recv().unwrap().is_ok());
     };
@@ -1269,6 +1327,15 @@ fn same_site_navigation_consumes_the_grant_in_both_browser_event_orders() {
         b.handle(1,&receipt(&observed,json!({"snapshot_id":id,"expires_in_ms":30000,"complete":true,
             "rows":[{"id":1,"role":"link","label":"下一页","state":"ready","can_click":true,"can_type":false,"ambiguous":false}]})));
         rx.try_recv().unwrap().unwrap();
+        assert!(
+            b.dispatch(
+                1,
+                "a",
+                "click",
+                json!({"tabId":4,"snapshot_id":id,"element_id":1})
+            )
+            .is_err()
+        );
         let args = |url: &str| json!({"tabId":4,"snapshot_id":id,"element_id":1,"url":url});
         for url in [
             "https://evil.test/",

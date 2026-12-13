@@ -8,6 +8,7 @@ use super::{
 use crate::library::policy::sensitive;
 use serde::Deserialize;
 use std::collections::HashSet;
+mod visual;
 
 pub(super) fn date(iso: &str) -> Result<i64> {
     let parsed = chrono::DateTime::parse_from_rfc3339(iso).map_err(|_| INVALID)?;
@@ -49,23 +50,46 @@ fn title(raw: String, counts: &mut Counts) -> String {
 #[derive(Deserialize)]
 struct Config {
     llm: Option<Local>,
+    #[serde(default)]
+    summoner: serde_json::Value,
+    #[serde(default)]
+    file_upload: serde_json::Value,
+    #[serde(default)]
+    thread_digest: serde_json::Value,
 }
 #[derive(Deserialize)]
 struct Local {
     base_url: Option<String>,
     model_name: Option<String>,
     protocol: Option<String>,
+    #[serde(default)]
+    max_tokens: serde_json::Value,
 }
 
-pub(super) fn connection(
-    scan: &mut Scan<'_>,
-    dir: &Folder<'_>,
-) -> Result<Option<(String, String)>> {
+pub(super) fn settings(scan: &mut Scan<'_>, dir: &Folder<'_>, db: &Connection) -> Result<()> {
     let cfg: Config = scan.json(dir, "config.json")?;
+    scan.batch.counts.preferences = save::read(db, scan.stop, || {
+        crate::store::host_config::restore::Preferences::read(
+            db,
+            &cfg.summoner,
+            &cfg.file_upload,
+            &cfg.thread_digest,
+            cfg.llm
+                .as_ref()
+                .map_or(&serde_json::Value::Null, |l| &l.max_tokens),
+        )
+    })?;
+    if save::read(db, scan.stop, || save::can_import_connection(db))? {
+        scan.batch.counts.connection = connection(cfg)?;
+    }
+    Ok(())
+}
+fn connection(cfg: Config) -> Result<Option<(String, String)>> {
     let Some(Local {
         base_url: Some(base),
         model_name: Some(model),
         protocol,
+        ..
     }) = cfg.llm
     else {
         return Ok(None);
@@ -381,7 +405,22 @@ fn meeting(scan: &mut Scan<'_>, dir: &Folder<'_>, id: &str) -> Result<()> {
             Ok(())
         })?;
     }
+    let visual = visual::read(scan, dir, id)?;
     if recordings.is_empty() && latest.is_none() && original.is_none() && minutes.is_none() {
+        if let Some((attachment, count)) = visual {
+            let data = Visual {
+                attachment,
+                title: title(meta.title, &mut scan.batch.counts),
+                started,
+                family: None,
+            };
+            if let Some(item) = scan.item(key("meeting-visual", id), data)? {
+                scan.batch.visuals.push(item);
+                scan.batch.counts.meetings += 1;
+                scan.batch.counts.visual_frames += count;
+            }
+            return Ok(());
+        }
         scan.batch.counts.skipped += 1;
         return Ok(());
     }
@@ -415,6 +454,31 @@ fn meeting(scan: &mut Scan<'_>, dir: &Folder<'_>, id: &str) -> Result<()> {
         data.stale = false;
     }
     data.original = original;
+    let mut visual_added = false;
+    if let Some((attachment, count)) = visual {
+        let revision = hash(&serde_json::to_vec(&data).map_err(|_| INVALID)?);
+        if scan
+            .known
+            .get(&origin)
+            .is_none_or(|previous| *previous == revision)
+        {
+            let family = match &data.supplement {
+                Some((source, receipt, _)) => (source.clone(), receipt.clone()),
+                None => (origin.clone(), revision),
+            };
+            let evidence = Visual {
+                attachment,
+                title: data.title.clone(),
+                started,
+                family: Some(family),
+            };
+            if let Some(item) = scan.item(key("meeting-visual", id), evidence)? {
+                scan.batch.visuals.push(item);
+                scan.batch.counts.visual_frames += count;
+                visual_added = true;
+            }
+        }
+    }
     if let Some(item) = scan.item(origin, data)? {
         let counts = &mut scan.batch.counts;
         counts.meetings += 1;
@@ -430,6 +494,8 @@ fn meeting(scan: &mut Scan<'_>, dir: &Folder<'_>, id: &str) -> Result<()> {
             .map(|r| r.size as u64)
             .sum::<u64>();
         scan.batch.meetings.push(item);
+    } else if visual_added {
+        scan.batch.counts.meetings += 1;
     }
     Ok(())
 }

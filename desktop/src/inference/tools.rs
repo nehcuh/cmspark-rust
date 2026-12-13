@@ -70,6 +70,7 @@ impl Endpoint {
                     "tools": tools,
                     "stream": false,
                 });
+                self.apply_chat_limit(&mut payload);
                 if denied {
                     payload.as_object_mut().ok_or(BAD_RESPONSE)?.remove("tools");
                 }

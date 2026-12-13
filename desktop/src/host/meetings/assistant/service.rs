@@ -160,7 +160,7 @@ impl Assistant {
         if m["type"] == "meeting.translation.prepare" {
             only(m, &["language", "text"])?;
             let token = self.prepare(TRANSLATE, scope, 300)?;
-            let model = self.model.as_ref().ok_or(DENY)?;
+            let model = self.lane_model(TRANSLATE).ok_or(DENY)?;
             return Ok(Some(
                 json!({"type":"meeting.translation.prepared","v":1,"token":token,"model":model.name,"endpoint":model.endpoint.base()}),
             ));
@@ -173,8 +173,13 @@ impl Assistant {
                 .into_iter()
                 .find(|row| row["id"] == m["segment_id"] && row["version"] == m["version"])
                 .ok_or("stale")?;
+            let chosen = self.lane_model(TRANSLATE).ok_or(DENY)?;
             if let Some(entry) = s.notes.translated.iter().find(|t| {
-                t["id"] == row["id"] && t["version"] == row["version"] && t["language"] == language
+                t["id"] == row["id"]
+                    && t["version"] == row["version"]
+                    && t["language"] == language
+                    && t["model"] == chosen.name
+                    && t["endpoint"] == chosen.endpoint.base()
             }) {
                 return Ok(Some(
                     json!({"type":"meeting.translation.result","v":1,"entry":entry}),
