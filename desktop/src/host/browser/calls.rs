@@ -473,9 +473,12 @@ impl Calls {
             // The browser announces a freshly created tab's first URL before
             // the task claim is returned. Only that exact URL is expected.
             let creating_other_url = p.work.as_ref().is_some_and(|(req, _)| {
-                req.name == "create_tab"
-                    && !opening
-                        .is_some_and(|(peer, url)| peer == p.peer && req.params["url"] == url)
+                let expected = match req.name {
+                    "create_tab" => &req.params["url"],
+                    "navigate" if req.params["open_article"] == true => &req.params["target_url"],
+                    _ => return false,
+                };
+                !opening.is_some_and(|(peer, url)| peer == p.peer && expected == url)
             });
             if (p.tab.is_none() || creating_other_url) && p.invalidated.len() < 128 {
                 p.invalidated.insert(tab);
@@ -494,7 +497,9 @@ impl Calls {
                     && opening.is_some_and(|(peer, url)| {
                         peer == p.peer
                             && p.work.as_ref().is_some_and(|(req, _)| {
-                                req.name == "navigate" && req.params["target_url"] == url
+                                req.name == "navigate"
+                                    && req.params["open_article"] != true
+                                    && req.params["target_url"] == url
                             })
                     })
                 {

@@ -228,7 +228,7 @@ impl Workspace {
         );
         cx.spawn_in(w, async move |this, cx| {
             let yes = answer.await == Ok(1);
-            let _ = this.update_in(cx, |s, w, cx| {
+            let _ = crate::update_origin(&this, cx, |s, w, cx| {
                 s.host.book.busy = false;
                 if yes && s.page == Page::Settings && asked.elapsed() < Duration::from_secs(60) {
                     if let Task::Save(ref r) = task {
@@ -267,7 +267,7 @@ impl Workspace {
         let job = cx.background_spawn(async move { execute(&dir, task) });
         cx.spawn_in(w, async move |this, cx| {
             let result = job.await;
-            let _ = this.update_in(cx, |s, w, cx| {
+            let _ = crate::update_origin(&this, cx, |s, w, cx| {
                 s.host.book.busy = false;
                 cx.notify();
                 if s.studio.quitting || s.page != Page::Settings {

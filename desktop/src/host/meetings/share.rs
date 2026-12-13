@@ -206,46 +206,45 @@ impl Workspace {
                 .background_executor()
                 .spawn(async move { Snapshot::read(&worker, id) })
                 .await;
-            let answer = this
-                .update_in(cx, |s, w, cx| {
-                    if s.host.meetings.sharing.pending != Some(ticket) {
+            let answer = crate::update_origin(&this, cx, |s, w, cx| {
+                if s.host.meetings.sharing.pending != Some(ticket) {
+                    return None;
+                }
+                let snapshot = match snapshot {
+                    Ok(data)
+                        if s.meeting_peer() == Some(peer)
+                            && s.page == Page::Meetings
+                            && s.studio.meeting_context == view =>
+                    {
+                        data
+                    }
+                    other => {
+                        s.host.meetings.sharing.pending = None;
+                        s.notice = other.err().unwrap_or_else(|| UNAVAILABLE.into());
+                        cx.notify();
                         return None;
                     }
-                    let snapshot = match snapshot {
-                        Ok(data)
-                            if s.meeting_peer() == Some(peer)
-                                && s.page == Page::Meetings
-                                && s.studio.meeting_context == view =>
-                        {
-                            data
-                        }
-                        other => {
-                            s.host.meetings.sharing.pending = None;
-                            s.notice = other.err().unwrap_or_else(|| UNAVAILABLE.into());
-                            cx.notify();
-                            return None;
-                        }
-                    };
-                    let answer = w.prompt(
-                        PromptLevel::Warning,
-                        "允许 Chrome 侧栏只读查看这份会议档案？",
-                        Some(&snapshot.prompt),
-                        &[
-                            PromptButton::cancel("取消"),
-                            PromptButton::new("仅分享 5 分钟"),
-                        ],
-                        cx,
-                    );
-                    Some((snapshot, answer))
-                })
-                .ok()
-                .flatten();
+                };
+                let answer = w.prompt(
+                    PromptLevel::Warning,
+                    "允许 Chrome 侧栏只读查看这份会议档案？",
+                    Some(&snapshot.prompt),
+                    &[
+                        PromptButton::cancel("取消"),
+                        PromptButton::new("仅分享 5 分钟"),
+                    ],
+                    cx,
+                );
+                Some((snapshot, answer))
+            })
+            .ok()
+            .flatten();
             let Some((snapshot, answer)) = answer else {
                 return;
             };
             let asked = Instant::now();
             let ok = answer.await == Ok(1);
-            let _ = this.update_in(cx, |s, _, cx| {
+            let _ = crate::update_origin(&this, cx, |s, _, cx| {
                 if s.host.meetings.sharing.pending != Some(ticket) {
                     return;
                 }

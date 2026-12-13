@@ -50,7 +50,7 @@ impl Store {
 
     // Fold completed journal entries lazily. A crash after committing the
     // line but before returning its receipt must not replay a paid request.
-    fn load_cooperation(&self, owner: i64) -> Result<Option<Plan>> {
+    pub(super) fn load_cooperation(&self, owner: i64) -> Result<Option<Plan>> {
         let Some(data) = self
             .db
             .query_row(
@@ -134,6 +134,9 @@ impl Store {
         Ok(status)
     }
 
+    pub(crate) fn plan_index(&self, owner: i64, args: &Value) -> Result<Option<&'static str>> {
+        self.current_plan(owner)?.index_for(args)
+    }
     pub(crate) fn plan_brief(&self, owner: i64, args: &Value) -> Result<String> {
         self.check_board_open(owner)?;
         let mut plan = self.current_plan(owner)?;

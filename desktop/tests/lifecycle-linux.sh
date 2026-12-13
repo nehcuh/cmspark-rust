@@ -49,11 +49,28 @@ login="$XDG_CONFIG_HOME/autostart/io.cmspark.Native.desktop"
 [[ ! -e $login ]]
 "$binary" --jobs &
 owner=$!
-visible() { xdotool search --onlyvisible --all --pid "$owner" --name "^$1$"; }
+visible() {
+  # Some X11 builds only match the legacy title in search --name. Compare
+  # _NET_WM_NAME exactly so the Chinese utility titles work as well.
+  local id title found=1
+  for id in $(xdotool search --onlyvisible --all --pid "$owner" --name '.*'); do
+    title=$(xdotool getwindowname "$id" 2>/dev/null) || continue
+    if [[ $title == "$1" ]]; then echo "$id"; found=0; fi
+  done
+  return "$found"
+}
 await_window() {
   for ((t=0;t<100;t++)); do
     kill -0 "$owner" || return 1
     if wid=$(visible "$1") && [[ $wid =~ ^[0-9]+$ ]]; then echo "$wid"; return 0; fi
+    sleep .1
+  done
+  return 1
+}
+await_hidden() {
+  local n
+  for ((n=0;n<50;n++)); do
+    if ! visible "$1" >/dev/null; then return 0; fi
     sleep .1
   done
   return 1
@@ -77,14 +94,18 @@ click() {
 }
 hide() {
   click "$main" 480 195 1
-  for ((n=0;n<50;n++)); do
-    visible CMspark >/dev/null || break
-    sleep .1
-  done
-  [[ $n -lt 50 ]]
+  await_hidden CMspark
   [[ $(timeout 6 "$binary" --status) == *"\"pid\":$owner,"* ]]
 }
 click "$main" 385 156 1
+tasks=$(await_window 'CMspark · 我的待办')
+xdotool windowfocus "$tasks"
+sleep .25
+xdotool key Escape
+await_hidden 'CMspark · 我的待办'
+[[ $(visible CMspark) == "$main" ]]
+xdotool windowfocus "$main"
+click "$main" 465 156 1
 mini=$(await_window 'CMspark Mini')
 [[ $(xdotool getwindowfocus) == "$main" ]]
 before=$(xdotool getwindowgeometry --shell "$mini")
@@ -104,6 +125,19 @@ hide
 click "$mini" 24 24 1
 actions=$(await_window 'CMspark Actions')
 ! visible CMspark >/dev/null
+click "$actions" 66 79 1
+quick=$(await_window 'CMspark · 快速对话')
+! visible CMspark >/dev/null
+xdotool windowfocus "$quick"
+sleep .25
+click "$quick" 387 33 1
+await_hidden 'CMspark · 快速对话'
+# Closing a utility while the editor is hidden must not stop the main event
+# pump. Check both the authenticated control socket and the next Mini action.
+[[ $(timeout 6 "$binary" --status) == *"\"pid\":$owner,"* ]]
+! visible CMspark >/dev/null
+click "$mini" 24 24 1
+actions=$(await_window 'CMspark Actions')
 # Only an explicit entry or a hold should raise the workspace.
 click "$actions" 83 244 1
 [[ $(await_window CMspark) == "$main" ]]
@@ -114,18 +148,14 @@ xdotool mouseup 1
 [[ $(await_window CMspark) == "$main" ]]
 ! visible 'CMspark Actions' >/dev/null
 click "$mini" 24 24 3
-for ((i=0;i<50;i++)); do
-  visible 'CMspark Mini' >/dev/null || break
-  sleep .1
-done
-[[ $i -lt 50 ]]
+await_hidden 'CMspark Mini'
 # Real session-bus SNI, even without a desktop shell hosting the tray.
 sni="org.kde.StatusNotifierItem-$owner-1"
 dbus-send --session --print-reply --dest="$sni" /StatusNotifierItem \
   org.freedesktop.DBus.Properties.Get string:org.kde.StatusNotifierItem string:Title |grep -F '"CMspark"'
 click "$main" 80 305 1
 sleep .3
-click "$main" 385 156 1
+click "$main" 465 156 1
 await_window 'CMspark Mini' >/dev/null
 hide
 dbus-send --session --print-reply --dest="$sni" /StatusNotifierItem \
@@ -139,4 +169,4 @@ owner=""
 [[ ! -e $login && ! -e "$XDG_DATA_HOME/cmspark-native/native-control-v1" ]]
 "$package" --uninstall-user
 [[ ! -e $binary && -s $XDG_DATA_HOME/cmspark-native/conversations.sqlite3 ]]
-echo 'PASS  visible pixels, independent Mini, background, authenticated relaunch, system tray and clean exit'
+echo 'PASS  visible pixels, personal tasks, independent Mini, quick chat, background, authenticated relaunch, system tray and clean exit'

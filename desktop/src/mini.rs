@@ -8,7 +8,11 @@ pub use actions::preview;
 mod capture;
 pub(crate) mod chat;
 mod meeting;
-#[cfg(target_os = "macos")]
+mod panel;
+#[cfg(any(not(target_os = "macos"), test))]
+mod region;
+mod shot;
+pub(crate) mod tasks;
 mod todo;
 mod tools;
 
@@ -27,13 +31,11 @@ pub(crate) enum Action {
     Workspace,
     Chat,
     Meetings,
+    Tasks,
     Search,
     Translate,
     Hide,
-    #[cfg(target_os = "macos")]
     Image(Shot, zeroize::Zeroizing<Vec<u8>>),
-    #[cfg(not(target_os = "macos"))]
-    Capture(Shot),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -209,6 +211,7 @@ struct Mini {
     window: AnyWindowHandle,
     palette: actions::State,
     hold: Option<Task<()>>,
+    dismiss_on_release: bool,
 }
 
 impl Mini {
@@ -232,6 +235,7 @@ impl Mini {
             closing: false,
             palette: Default::default(),
             hold: None,
+            dismiss_on_release: false,
         }
     }
 
@@ -251,6 +255,7 @@ impl Mini {
         }
         self.press.0 = Some((event.button, event.position));
         if event.button == MouseButton::Left {
+            self.dismiss_on_release = self.palette.dismiss_on_press(cx);
             self.hold = Some(cx.spawn_in(w, async move |this, cx| {
                 cx.background_executor().timer(HOLD).await;
                 let _ = this.update_in(cx, |s, w, cx| {
@@ -304,7 +309,8 @@ impl Mini {
             return;
         }
         match self.press.release(event.button, event.position) {
-            Some(Gesture::Menu) => self.toggle_palette(w, cx),
+            Some(Gesture::Menu) if !self.dismiss_on_release => self.toggle_palette(w, cx),
+            Some(Gesture::Menu) => (),
             Some(Gesture::Hide) => {
                 self.palette.close(cx);
                 self.send(Action::Hide, cx);
@@ -326,7 +332,6 @@ impl Mini {
         .detach();
     }
 
-    #[cfg(target_os = "macos")]
     fn captured(&mut self, purpose: Shot, png: Vec<u8>, cx: &mut Context<Self>) {
         self.send(Action::Image(purpose, zeroize::Zeroizing::new(png)), cx);
     }
@@ -412,9 +417,9 @@ impl crate::Workspace {
             Action::Hide => self.menu_command(Command::ToggleMini, w, cx),
             Action::Chat => self.menu_command(Command::Chat, w, cx),
             Action::Meetings => meeting::open(self, cx),
+            Action::Tasks => tasks::open(self, cx),
             Action::Translate => tools::open(tools::Kind::Translate, None, cx),
             Action::Search => tools::open(tools::Kind::Search, None, cx),
-            #[cfg(target_os = "macos")]
             Action::Image(shot, png) => match shot {
                 Shot::Ocr => tools::open(tools::Kind::Ocr, Some(png), cx),
                 Shot::Ask => tools::open(tools::Kind::Ask, Some(png), cx),
@@ -422,22 +427,6 @@ impl crate::Workspace {
                 Shot::Todo => todo::open(self, png, cx),
                 Shot::Copy => (),
             },
-            #[cfg(not(target_os = "macos"))]
-            Action::Capture(shot) => {
-                use crate::host::handoff::Destination;
-                let view = match shot {
-                    Shot::Todo => Destination::Capture,
-                    Shot::Copy => Destination::Window("mini_capture", "窗口截图"),
-                    Shot::Ocr => Destination::Window("mini_ocr", "模型识字"),
-                    Shot::Ask => Destination::Window("mini_ask", "截图问答"),
-                    Shot::Translate => Destination::Window("mini_translate_image", "截图翻译"),
-                };
-                self.host.request_view(view);
-                if !self.host.opening_view() {
-                    self.menu_command(Command::Web, w, cx);
-                    self.notice = self.host.handoff_status.clone();
-                }
-            }
         }
         cx.notify();
     }
@@ -560,7 +549,6 @@ mod tests {
         assert_eq!(cx.windows(), vec![window]);
     }
 
-    #[cfg(target_os = "macos")]
     #[gpui_kit::test]
     fn toast_never_swallows_first_click(cx: &mut TestAppContext) {
         let (tx, rx) = async_channel::bounded(2);
@@ -608,6 +596,43 @@ mod tests {
         assert!(rx.is_empty());
     }
 
+    #[gpui_kit::test]
+    fn release_cannot_reopen_a_palette_lost_during_press(cx: &mut TestAppContext) {
+        let (tx, rx) = async_channel::bounded(4);
+        cx.update(gpui_kit::init);
+        let mini = cx.open_window(size(px(EDGE), px(EDGE)), |w, cx| {
+            Mini::new(crate::ui::mascot(cx), tx, w, cx)
+        });
+        let id: AnyWindowHandle = mini.into();
+        let mut v = gpui_kit::VisualTestContext::from_window(id, cx);
+        v.update(|w, cx| w.render_frame(cx));
+        let p = point(px(20.), px(20.));
+        for blur_first in [false, true] {
+            v.update(|w, cx| w.click("mini", cx));
+            cx.run_until_parked();
+            let menu = mini
+                .read_with(cx, |s, _| s.palette.handle.unwrap())
+                .unwrap();
+            if blur_first {
+                menu.downcast::<actions::Palette>()
+                    .unwrap()
+                    .update(cx, |s, w, _| {
+                        s.blur(w);
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+            }
+            v.simulate_mouse_down(p, MouseButton::Left, Default::default());
+            if !blur_first {
+                let _ = menu.update(cx, |_, w, _| w.remove_window());
+            }
+            cx.run_until_parked();
+            v.simulate_mouse_up(p, MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            assert_eq!(cx.windows(), vec![id]);
+            assert!(rx.is_empty());
+        }
+    }
     #[gpui_kit::test]
     fn hold_is_one_shot_and_motion_cancels_it(cx: &mut TestAppContext) {
         let (tx, rx) = async_channel::bounded(4);

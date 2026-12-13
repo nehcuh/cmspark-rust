@@ -173,7 +173,20 @@ fn visit(
     Ok(())
 }
 
+fn checked_index(tools: &[String]) -> Result<Option<&'static str>, String> {
+    match tools {
+        [] => Ok(None),
+        [one] if one == "search_knowledge" => Ok(Some("search_knowledge")),
+        [one] if one == "search_threads" => Ok(Some("search_threads")),
+        _ => Err("required_tools accepts only one approved local index".into()),
+    }
+}
+
 impl Plan {
+    pub(super) fn index_for(&self, args: &Value) -> Result<Option<&'static str>, String> {
+        let (i, _) = self.resolve(args)?;
+        checked_index(&self.tasks[i].required_tools)
+    }
     pub(crate) fn new(args: &Value) -> Result<Self, String> {
         if serde_json::to_vec(args).map_err(|e| e.to_string())?.len() > MAX_PLAN_BYTES {
             return Err("plan exceeds 128 KiB".into());
@@ -189,12 +202,7 @@ impl Plan {
             if !task_ids.insert(task.id.clone()) {
                 return Err("duplicate task id".into());
             }
-            if !task.required_tools.is_empty() {
-                return Err(
-                    "required_tools is forbidden: only plain-text no-tool tasks are supported"
-                        .into(),
-                );
-            }
+            checked_index(&task.required_tools)?;
             if task.depends_on.len() > 15
                 || task.depends_on.iter().collect::<HashSet<_>>().len() != task.depends_on.len()
                 || task.input_refs.len() > 16
@@ -225,7 +233,7 @@ impl Plan {
                 id: task.id,
                 goal: text(&task.goal, 2000)?,
                 depends_on: task.depends_on,
-                required_tools: Vec::new(),
+                required_tools: task.required_tools,
                 input_refs: task.input_refs,
                 criteria,
                 attempts: Vec::new(),
@@ -311,6 +319,40 @@ impl Plan {
 
     pub(super) fn open_count(&self) -> usize {
         self.tasks.iter().filter(|t| !self.accepted(t)).count()
+    }
+
+    // Only the exact, most recent attempt can be cited for this task. Never
+    // attach a newer attempt's review version when re-reading an old worker.
+    pub(super) fn bind_receipt(&self, worker: &str, message: &str, result: &mut Value) {
+        for task in &self.tasks {
+            let Some(attempt) = task.attempts.iter().find(|a| a.worker_id == worker) else {
+                continue;
+            };
+            result["plan_id"] = json!(self.id);
+            result["plan_task_id"] = json!(task.id);
+            result["plan_task_attempt"] = json!(attempt.number);
+            let partial = result["status"] == "partial";
+            let collected =
+                attempt.status == AttemptStatus::Completed && attempt.message == message;
+            if attempt.number == task.attempts.len()
+                && (collected || (partial && attempt.status == AttemptStatus::Running))
+            {
+                // Publishing a review version is reserved for a gap-free terminal receipt.
+                result["source"]["version"] = if partial {
+                    Value::Null
+                } else {
+                    json!(attempt.source_version)
+                };
+                result["recovery"]["budget_remaining"] =
+                    json!(MAX_ATTEMPTS.saturating_sub(task.attempts.len()));
+            } else {
+                result["status"] = json!("stale");
+                result["source"]["version"] = Value::Null;
+                result["missing"] = json!(["current_attempt"]);
+                result["recovery"] = json!({"action":"none","requires_confirmation":false,"automatic":false,"budget_remaining":0});
+            }
+            return;
+        }
     }
 
     pub(crate) fn status(&self) -> Value {
@@ -684,7 +726,7 @@ mod tests {
             Plan::new(&tools)
                 .err()
                 .unwrap()
-                .contains("plain-text no-tool")
+                .contains("one approved local index")
         );
         let mut duplicate = input();
         duplicate["tasks"][1]["id"] = json!("a");
@@ -765,6 +807,20 @@ mod tests {
         plan.start(&spawn(&plan, "a", 2), "worker-a2").unwrap();
         plan.finish("worker-a2", "new message", Some("new report"))
             .unwrap();
+        for (worker, message) in [
+            ("worker-a", "unique message wording"),
+            ("worker-a2", "wrong message"),
+        ] {
+            let mut result = json!({"status":"partial","source":{"version":message},"recovery":{"action":"recollect"}});
+            plan.bind_receipt(worker, message, &mut result);
+            assert_eq!(result["status"], "stale");
+            assert_eq!(result["recovery"]["action"], "none");
+            assert!(result["source"]["version"].is_null());
+            let mut result = json!({"source":{"version":message}});
+            plan.bind_receipt(worker, message, &mut result);
+            assert_eq!(result["status"], "stale");
+            assert!(result["source"]["version"].is_null());
+        }
         assert!(
             plan.review(&review(&plan, "a", &old, vec!["unique report wording"]))
                 .is_err()

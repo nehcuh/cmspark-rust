@@ -1,14 +1,14 @@
 //! A local Mini click is the only entry to this path. No screen contents are
 //! read while picking a rectangle. No image is staged on disk, even on cancel.
 use super::native_panel as panel;
+use super::shot::{publish, validate_delay};
 use super::{Mini, Shot};
 use crate::meeting::{Permit, snapshot};
 use async_channel::{Receiver, Sender};
 use block2::RcBlock;
-use gpui_kit::{
-    AsyncApp, ClipboardItem, Context, DisplayId, Image, ImageFormat, Pixels, Point, Window,
-    WindowHandle,
-};
+use gpui_kit::{AsyncApp, Context, DisplayId, Pixels, Point, Window, WindowHandle};
+#[cfg(test)]
+use gpui_kit::{ClipboardItem, Image, ImageFormat};
 use objc2::rc::autoreleasepool;
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSError, NSPoint, NSRect, NSSize};
@@ -90,14 +90,6 @@ struct Selection {
     time: SystemTime,
 }
 
-fn validate_delay(seconds: u8) -> Result<Duration> {
-    if matches!(seconds, 0 | 3 | 5 | 10) {
-        Ok(Duration::from_secs(seconds.into()))
-    } else {
-        Err("不支持这个截图延时。")
-    }
-}
-
 pub(super) fn start(
     seconds: u8,
     purpose: Shot,
@@ -152,34 +144,6 @@ pub(super) fn start(
     })
     .detach();
     Ok(())
-}
-
-fn publish(
-    mini: &mut Mini,
-    purpose: Shot,
-    result: Result<Option<Zeroizing<Vec<u8>>>>,
-    request: &Sender<Selection>,
-    cx: &mut Context<Mini>,
-) {
-    // One commit per gesture, including cancellation. A late reply must not
-    // replace a newer clipboard entry or send an image to another Mini action.
-    if !request.close() {
-        return;
-    }
-    match result {
-        Ok(Some(mut png)) => {
-            let bytes = std::mem::take(&mut *png);
-            if purpose == Shot::Copy {
-                let image = Image::from_bytes(ImageFormat::Png, bytes);
-                cx.write_to_clipboard(ClipboardItem::new_image(&image));
-                mini.note("截图已复制", cx);
-            } else {
-                mini.captured(purpose, bytes, cx);
-            }
-        }
-        Err(reason) => mini.note(reason, cx),
-        Ok(None) => {}
-    }
 }
 
 async fn run(
@@ -332,17 +296,17 @@ mod tests {
             .update(cx, |mini, _, cx| {
                 let old = ClipboardItem::new_string("kept".into());
                 cx.write_to_clipboard(old.clone());
-                let (aborted, _rx) = async_channel::bounded(1);
+                let (aborted, _rx) = async_channel::bounded::<()>(1);
                 aborted.close();
                 publish(mini, Shot::Copy, png(), &aborted, cx);
-                let (cancel, _rx) = async_channel::bounded(1);
+                let (cancel, _rx) = async_channel::bounded::<()>(1);
                 publish(mini, Shot::Copy, Ok(None), &cancel, cx);
                 publish(mini, Shot::Copy, png(), &cancel, cx);
-                let (ask, _rx) = async_channel::bounded(1);
+                let (ask, _rx) = async_channel::bounded::<()>(1);
                 publish(mini, Shot::Ask, png(), &ask, cx);
                 publish(mini, Shot::Ask, png(), &ask, cx);
                 assert_eq!(cx.read_from_clipboard(), Some(old));
-                let (copy, _rx) = async_channel::bounded(1);
+                let (copy, _rx) = async_channel::bounded::<()>(1);
                 publish(mini, Shot::Copy, png(), &copy, cx);
                 let expected = Image::from_bytes(ImageFormat::Png, sample.to_vec());
                 assert_eq!(

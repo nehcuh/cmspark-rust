@@ -47,6 +47,13 @@ pub(super) fn map(w: &Window, show: bool) -> bool {
     .is_some()
 }
 
+pub(crate) fn dismiss_countdown(w: &Window) -> bool {
+    on_x11(w, |conn, id, _| {
+        let state = conn.get_window_attributes(id).ok()?.reply().ok()?.map_state;
+        (state == x11rb::protocol::xproto::MapState::UNMAPPED).then_some(())
+    })
+    .is_some()
+}
 pub(crate) fn move_panel(w: &Window, anchor: Point<Pixels>) -> bool {
     on_x11(w, |conn, id, screen| {
         let p = conn.query_pointer(id).ok()?.reply().ok()?;

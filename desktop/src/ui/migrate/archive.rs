@@ -71,7 +71,7 @@ impl Workspace {
                 (worker,preview)
             }).await;
             let (db,preview)=grouped;
-            let prompt=this.update_in(cx,|s,w,cx|{
+            let prompt=crate::update_origin(&this,cx,|s,w,cx|{
                 if !s.studio.migration.active.as_ref().is_some_and(|a|Arc::ptr_eq(a,&stop)){return None;}
                 s.studio.migration.active=None;
                 s.notice.clear();
@@ -87,7 +87,7 @@ impl Workspace {
             }).ok().flatten();
             let Some((plan,answer))=prompt else{return;};
             if answer.await!=Ok(1){return;}
-            if this.update_in(cx,|s,_,cx|{
+            if crate::update_origin(&this,cx,|s,_,cx|{
                 if s.studio.meeting_context!=view||!s.archive_available()||restore!=s.studio.archived_meetings|| !s.studio.meetings.iter().any(|j|j.id==id&&j.archived()==restore){
                     s.notice=WAIT.into();cx.notify();return false;
                 }
@@ -102,7 +102,7 @@ impl Workspace {
                     Plan::Purge(plan)=>db.purge_meeting(&plan,&signal),
                 }
             }).await;
-            let _=this.update_in(cx,|s,_,cx|{
+            let _=crate::update_origin(&this,cx,|s,_,cx|{
                 if !s.studio.migration.active.as_ref().is_some_and(|a|Arc::ptr_eq(a,&stop)){return;}
                 s.studio.migration.active=None;
                 s.studio.migration.close_visual();

@@ -196,7 +196,6 @@ impl Render for Review {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let mut panel = v_flex()
-            .on_action(|_: &crate::CloseWorkspace, w, _| w.remove_window())
             .size_full()
             .p_4()
             .gap_3()
@@ -212,13 +211,18 @@ impl Render for Review {
                             .text_size(px(17.))
                             .child("我的待办"),
                     )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(muted)
-                            .child("仅在本机识别"),
-                    ),
+                    .child(div().text_size(px(12.)).text_color(muted).child(
+                        if cfg!(target_os = "macos") {
+                            "仅在本机识别"
+                        } else {
+                            "手动核对 · 本机保存"
+                        },
+                    )),
             );
+        #[cfg(target_os = "macos")]
+        {
+            panel = panel.on_action(|_: &crate::CloseWorkspace, w, _| w.remove_window());
+        }
         if let Some((draft, image)) = &self.draft {
             let caption = || div().text_color(muted).text_size(px(12.));
             let text = if draft.text().is_empty() {
@@ -226,7 +230,11 @@ impl Render for Review {
             } else {
                 draft.text()
             };
-            let note = "截图和识别文字会保存在本机，可从个人待办查看。不会自动执行或设置提醒。";
+            let note = if cfg!(target_os = "macos") {
+                "截图和识别文字会保存在本机，可从个人待办查看。不会自动执行或设置提醒。"
+            } else {
+                "确认后会在本机保存截图和待办标题。不会发送截图或自动执行。"
+            };
             let content = v_flex()
                 .flex_1()
                 .min_h_0()
@@ -305,6 +313,20 @@ impl Render for Review {
                             .label(if self.saved { "完成" } else { "取消" })
                             .on_click(cx.listener(|_, _, w, _| w.remove_window())),
                     )
+                    .when(self.saved, |row| {
+                        row.child(
+                            Button::new("mini-todo-open")
+                                .primary()
+                                .label("查看待办")
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    if s.live(cx)
+                                        && s.workspace.update(cx, super::tasks::open).is_ok()
+                                    {
+                                        w.remove_window();
+                                    }
+                                })),
+                        )
+                    })
                     .when(self.draft.is_some(), |row| {
                         row.child(
                             Button::new("mini-todo-save")
@@ -323,6 +345,7 @@ mod tests {
     use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
     use serde_json::json;
 
+    #[cfg(target_os = "macos")]
     #[gpui_kit::test]
     #[ignore = "recognize a Rust-generated bitmap with local Vision"]
     fn synthetic_vision_mini_todo_opens_and_cancels_without_writing(cx: &mut TestAppContext) {

@@ -326,7 +326,7 @@ impl Workspace {
         );
         cx.spawn_in(w, async move |this, cx| {
             let remove = answer.await == Ok(1);
-            let _ = this.update_in(cx, |s, _, cx| {
+            let _ = crate::update_origin(&this, cx, |s, _, cx| {
                 let t = &mut s.studio.tools;
                 if t.profiles.removing != Some(ticket) {
                     return;

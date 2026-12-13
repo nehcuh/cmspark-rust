@@ -49,18 +49,7 @@ impl Picker {
             is_minimizable: false,
             ..Default::default()
         };
-        let action = match purpose {
-            Shot::Copy => "复制截图",
-            Shot::Ask => "截图提问",
-            Shot::Translate => "截图翻译",
-            Shot::Ocr => "识别文字",
-            Shot::Todo => "截图待办",
-        };
-        let hint = if delay.is_zero() {
-            format!("拖动框选 · {action}   /   Esc 取消")
-        } else {
-            format!("框选后 {} 秒{action}   /   Esc 取消", delay.as_secs())
-        };
+        let hint = crate::mini::shot::hint(purpose, delay);
         cx.open_window(options, move |w, cx| {
             let close = tx.clone();
             w.on_window_should_close(cx, move |_, _| {
@@ -182,7 +171,7 @@ impl Render for Picker {
                 )
                 .child(format!("{left} 秒后截图   ·   取消"));
         }
-        let mut surface = root
+        let surface = root
             .relative()
             .cursor_crosshair()
             .on_mouse_down(
@@ -204,44 +193,19 @@ impl Render for Picker {
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::finish))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish));
-        let dim = rgba(0x0b102845);
-        if let Some(rect) = self.start.and_then(|a| self.screen.select(a, self.cursor)) {
-            let x = px((rect.origin.x - self.screen.bounds.origin.x) as f32);
-            let y = px((rect.origin.y - self.screen.bounds.origin.y) as f32);
-            let width = px(rect.size.width as f32);
-            let height = px(rect.size.height as f32);
-            let shade = || div().absolute().bg(dim);
-            surface = surface
-                .child(shade().top_0().left_0().right_0().h(y))
-                .child(shade().bottom_0().top(y + height).left_0().right_0())
-                .child(shade().top(y).h(height).left_0().w(x))
-                .child(shade().top(y).h(height).left(x + width).right_0())
-                .child(
-                    div()
-                        .absolute()
-                        .top(y)
-                        .left(x)
-                        .w(width)
-                        .h(height)
-                        .border_1()
-                        .border_color(rgb(0xffffff)),
-                );
-        } else {
-            surface = surface.bg(dim).child(
-                div()
-                    .absolute()
-                    .top(px(48.))
-                    .left(px(28.))
-                    .rounded_full()
-                    .px_4()
-                    .py_2()
-                    .bg(rgba(0x171928f7))
-                    .text_sm()
-                    .text_color(rgb(0xffffff))
-                    .child(self.hint.clone()),
-            );
-        }
-        surface
+        let selection = self
+            .start
+            .and_then(|a| self.screen.select(a, self.cursor))
+            .map(|r| {
+                Bounds::new(
+                    gpui_kit::point(
+                        px((r.origin.x - self.screen.bounds.origin.x) as f32),
+                        px((r.origin.y - self.screen.bounds.origin.y) as f32),
+                    ),
+                    size(px(r.size.width as f32), px(r.size.height as f32)),
+                )
+            });
+        surface.child(crate::mini::shot::mask(selection, &self.hint))
     }
 }
 

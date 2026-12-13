@@ -320,24 +320,23 @@ impl Workspace {
                     }
                 };
                 let (title, body, button) = proposal.review();
-                let answer = this
-                    .update_in(cx, |s, w, cx| {
-                        s.notes_current(id).then(|| {
-                            w.prompt(
-                                PromptLevel::Warning,
-                                title,
-                                Some(&body),
-                                &[PromptButton::cancel("取消"), PromptButton::new(button)],
-                                cx,
-                            )
-                        })
+                let answer = crate::update_origin(&this, cx, |s, w, cx| {
+                    s.notes_current(id).then(|| {
+                        w.prompt(
+                            PromptLevel::Warning,
+                            title,
+                            Some(&body),
+                            &[PromptButton::cancel("取消"), PromptButton::new(button)],
+                            cx,
+                        )
                     })
-                    .map_err(|_| EXPIRED)?
-                    .ok_or(EXPIRED)?;
+                })
+                .map_err(|_| EXPIRED)?
+                .ok_or(EXPIRED)?;
                 if answer.await != Ok(1) {
                     return Err("已取消本次笔记操作。".into());
                 }
-                this.update_in(cx, |s, _, _| {
+                crate::update_origin(&this, cx, |s, _, _| {
                     if !s.notes_current(id) || !settings.current(s.local.as_ref().ok_or(EXPIRED)?) {
                         return Err(EXPIRED.to_owned());
                     }
@@ -374,11 +373,10 @@ impl Workspace {
                             let start = Instant::now();
                             loop {
                                 if start.elapsed() > Duration::from_secs(45)
-                                    || !this
-                                        .update_in(cx, |s, _, _| {
-                                            s.notes_current(id) && d.authorized(s, peer)
-                                        })
-                                        .unwrap_or(false)
+                                    || !crate::update_origin(&this, cx, |s, _, _| {
+                                        s.notes_current(id) && d.authorized(s, peer)
+                                    })
+                                    .unwrap_or(false)
                                 {
                                     stop.store(true, Ordering::Release);
                                     return Err("本机摘要已超时或被撤销。".into());
@@ -400,7 +398,7 @@ impl Workspace {
                                 (d, body)
                             })
                             .await;
-                        this.update_in(cx, |s, _, _| {
+                        crate::update_origin(&this, cx, |s, _, _| {
                             if !s.notes_current(id)
                                 || !settings.current(s.local.as_ref().ok_or(EXPIRED)?)
                             {
@@ -413,7 +411,7 @@ impl Workspace {
                         return markdown;
                     }
                 }
-                this.update_in(cx, |s, _, _| {
+                crate::update_origin(&this, cx, |s, _, _| {
                     if !s.notes_current(id) {
                         return Err(EXPIRED.to_owned());
                     }
@@ -423,7 +421,7 @@ impl Workspace {
                 .map_err(|_| EXPIRED)?
             }
             .await;
-            let _ = this.update_in(cx, |s, _, cx| {
+            let _ = crate::update_origin(&this, cx, |s, _, cx| {
                 s.host
                     .digests
                     .running

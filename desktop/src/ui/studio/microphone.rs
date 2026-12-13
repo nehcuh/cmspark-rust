@@ -44,7 +44,7 @@ impl Workspace {
         cx.notify();
         cx.spawn_in(w, async move |this, cx| {
             let approved = answer.await == Ok(1);
-            let applied = this.update_in(cx, |s, w, cx| {
+            let applied = crate::update_origin(&this, cx, |s, w, cx| {
                 if s.studio.mic_prompt != Some(ticket) {
                     return;
                 }

@@ -1,3 +1,4 @@
+mod article;
 #[path = "site/tests.rs"]
 mod counter;
 mod download;

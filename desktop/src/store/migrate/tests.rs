@@ -1135,7 +1135,7 @@ fn purge_of_archived_copies_removes_only_their_receipts_and_allows_explicit_reim
 fn passive_settings_require_a_separate_choice_and_do_not_replace_saved_values() {
     let f = Fixture::new();
     let cfg = f.source.join("config.json");
-    let source = json!({"summoner":{"conversation_font_size":"large","send_shortcut":"Cmd+Enter","enabled":true},
+    let source = json!({"summoner":{"conversation_font_size":"large","send_shortcut":"Cmd+Enter","enabled":true,"resume_idle_minutes":30},
         "llm":{"base_url":"https://private.example/","api_key":"fixture-secret","max_tokens":2345},
         "file_upload":{"max_file_size":2*1024*1024,"max_file_tokens":3456,"enable_vision_analysis":true},
         "thread_digest":{"enabled":true,"max_per_day":6,"on_idle_hours":8},
@@ -1158,10 +1158,12 @@ fn passive_settings_require_a_separate_choice_and_do_not_replace_saved_values() 
     assert!(f.confirm(changed, false).is_err());
     write(&cfg, source);
     let before = f.db.host_config(&json!({"type":"config.get"})).response;
+    assert_eq!(f.db.quick_idle(), 10);
     let mut accepted = f.plan().unwrap();
     accepted.include_preferences = true;
     f.confirm(accepted, false).unwrap();
     let now = f.db.imported_config().unwrap();
+    assert_eq!(f.db.quick_idle(), 30);
     assert_eq!(now["summoner"]["conversation_font_size"], "large");
     assert_eq!(now["summoner"]["send_shortcut"], "Enter");
     assert_eq!(now["llm"]["max_tokens"], 2345);
@@ -1181,6 +1183,45 @@ fn passive_settings_require_a_separate_choice_and_do_not_replace_saved_values() 
     );
     assert!(!f.plan().unwrap().counts.preferences.available());
 }
+#[test]
+#[cfg(target_os = "macos")]
+fn quick_hotkey_import_only_offers_a_known_inactive_suggestion() {
+    use crate::menu::hotkey::{HINT, PREF};
+    let f = Fixture::new();
+    let source = f.source.join("config.json");
+    for raw in ["cmd+space", "alt+space", "ctrl+shift+space", "ctrl+alt+d"] {
+        write(&source, json!({"summoner":{"hotkey":raw}}));
+        assert!(!f.plan().unwrap().counts.preferences.available());
+    }
+    write(
+        &source,
+        json!({"summoner":{"hotkey":"ctrl+alt+k"},"quick_chat_hotkey":"ctrl+alt+c"}),
+    );
+    let plan = f.plan().unwrap();
+    assert!(!plan.include_preferences);
+    assert!(plan.counts.preferences.summary().contains("⌃⌥K（未启用）"));
+    f.confirm(plan, false).unwrap();
+    assert!(f.db.get(HINT).unwrap().is_none());
+    let mut selected = f.plan().unwrap();
+    selected.include_preferences = true;
+    f.confirm(selected, false).unwrap();
+    assert_eq!(f.db.get(HINT).unwrap().as_deref(), Some("ctrl+alt+k"));
+    assert!(f.db.get(PREF).unwrap().is_none());
+    assert!(!f.plan().unwrap().counts.preferences.available());
+
+    let other = Fixture::new();
+    write(
+        other.source.join("config.json"),
+        json!({"summoner":{"hotkey":"ctrl+alt+c"}}),
+    );
+    let mut stale = other.plan().unwrap();
+    stale.include_preferences = true;
+    other.db.set(PREF, "off").unwrap();
+    assert!(other.confirm(stale, false).is_err());
+    assert!(!other.plan().unwrap().counts.preferences.available());
+    assert!(other.db.get(HINT).unwrap().is_none());
+}
+
 #[test]
 fn mini_visibility_is_opt_in_independent_of_general_preferences_and_respects_local_changes() {
     let f = Fixture::new();

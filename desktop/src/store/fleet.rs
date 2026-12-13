@@ -261,10 +261,14 @@ impl Store {
             index,
         } in members
         {
+            if let Some(plan) = args
+                && self.plan_index(parent, plan)? != index
+            {
+                return Err("WORKER_SCOPE_CHANGED".into());
+            }
             if let Some(read) = index
                 && (members.len() != 1
                     || expert.is_some()
-                    || args.is_some()
                     || !matches!(read, "search_knowledge" | "search_threads")
                     || !packs::permits(&root, read))
             {
@@ -366,7 +370,7 @@ impl Store {
     }
 
     pub(crate) fn workers(&self, parent: Option<i64>) -> Result<Vec<Value>> {
-        let mut q=self.db.prepare("SELECT w.child,c.public_id,p.public_id,t.title,w.label,w.run,w.paused,w.released,
+        let mut q=self.db.prepare("SELECT w.child,c.public_id,p.public_id,t.title,w.label,w.run,w.paused,w.collected IS NULL,
             (SELECT CASE WHEN state='' AND blank THEN 'empty' ELSE state END FROM native_reports WHERE thread=w.child ORDER BY id DESC LIMIT 1) AS terminal,
             (SELECT body FROM lines WHERE thread=w.child AND user=1 ORDER BY id LIMIT 1),
             (SELECT pack FROM expert_use WHERE child=w.child)
@@ -385,6 +389,7 @@ impl Store {
                 "alias":r.get::<_,String>(3)?,"worker_role_label":r.get::<_,String>(4)?,
                 "orchestrator_run_id":r.get::<_,String>(5)?,"agent_role":"worker","paused":paused,
                 "status":if paused{"paused"}else{"idle"},"task_status":state,
+                "pending_handback":state=="completed" && r.get::<_,bool>(7)?,
                 "mission_pack_id":r.get::<_,Option<String>>(10)?,"single_shot":true,"llm_active":running,"occupied":running,"brief":brief,
                 "tab_locks":[],"last_run_terminal":if running{Value::Null}else{json!(state)}}))
         }).map_err(db_error)?.collect::<rusqlite::Result<Vec<Value>>>().map_err(db_error)
@@ -415,13 +420,16 @@ impl Store {
         if self.ticket_for(row).is_some() {
             return Err("WORKER_STILL_RUNNING".into());
         }
-        let (line, message, body): (i64, String, String) = self
+        let (line, message, body, owner, run): (i64, String, String, String, String) = self
             .db
             .query_row(
-                "SELECT l.id,m.public_id,l.body FROM native_reports l JOIN host_messages m ON m.line=l.id
-            WHERE l.thread=? AND state='' AND NOT l.blank ORDER BY l.id DESC LIMIT 1",
-                [row],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                "SELECT l.id,m.public_id,l.body,h.public_id,w.run
+                 FROM native_reports l JOIN host_messages m ON m.line=l.id
+                 JOIN native_workers w ON w.child=l.thread JOIN host_threads h ON h.thread=w.parent
+                 WHERE w.parent=? AND w.child=? AND w.released IS NULL
+                 AND l.state='' AND NOT l.blank ORDER BY l.id DESC LIMIT 1",
+                params![parent, row],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()
             .map_err(db_error)?
@@ -439,6 +447,21 @@ impl Store {
             return Err("INVALID_REPORT_RANGE".into());
         }
         let next = offset + excerpt.encode_utf16().count();
+        let rest = &redacted[begin.len() + excerpt.len()..];
+        let complete = rest.is_empty();
+        // Legacy browser:<id> identifies a thread worker, not a grant of
+        // browser tools. The redacted text travels once, alongside the receipt.
+        let mut result = json!({
+            "schema_version":1, "task_id":format!("browser:{key}"), "executor":"browser",
+            "owner_thread_id":owner, "run_id":run,
+            "status":if complete {"completed"} else {"partial"},
+            "source":{"thread_id":key,"message_id":message,"version":complete.then_some(&message),
+                "raw_chars":next+rest.encode_utf16().count(),"availability":"thread_history"},
+            "data_not_instruction":true, "semantic_truth_verified":false, "trust":"llm_asserted",
+            "evidence":[], "artifacts":[], "missing":if complete {json!([])} else {json!(["report_incomplete"])},
+            "recovery":{"action":if complete {"none"} else {"recollect"},
+                "automatic":false,"requires_confirmation":!complete,"budget_remaining":0}
+        });
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
         let cursor: usize = tx
             .query_row(
@@ -453,13 +476,18 @@ impl Store {
             return Err("REPORT_GAP".into());
         }
         tx.execute("INSERT INTO native_receipts(child,offset) VALUES(?,?) ON CONFLICT(child) DO UPDATE SET offset=MAX(offset,excluded.offset)",params![row,next]).map_err(db_error)?;
-        if begin.len() + excerpt.len() == redacted.len() {
+        if complete {
             changed_thread(tx.execute("UPDATE native_workers SET collected=? WHERE child=? AND parent=? AND released IS NULL",params![line,row,parent]))?;
+        }
+        // Bind every page to its original attempt, including old partial
+        // reports. Only a gap-free final page can publish the review version.
+        if let Some(plan) = self.load_cooperation(parent)? {
+            plan.bind_receipt(key, &message, &mut result);
         }
         tx.commit().map_err(db_error)?;
         Ok(
             json!({"worker_id":key,"message_id":message,"report":excerpt,"trust":"llm_asserted",
-            "next_offset":next,"has_more":begin.len()+excerpt.len()<redacted.len()}),
+            "next_offset":next,"has_more":!complete,"partial":!complete,"task_result":result}),
         )
     }
     pub(crate) fn release_worker(&self, parent: i64, key: &str) -> Result<()> {
@@ -594,9 +622,19 @@ mod tests {
         assert!(db.release_worker(a, &spawn.id).is_err());
         assert!(db.host_begin(child, "forged", None, None).is_err());
         assert!(db.worker_report(a, &spawn.id, 1, 12).is_err());
+        assert!(db.worker_report(b, &spawn.id, 0, 200).is_err());
         let report = db.worker_report(a, &spawn.id, 0, 200).unwrap();
         assert_eq!(report["trust"], "llm_asserted");
         assert!(!report.to_string().contains("secret"));
+        let result = &report["task_result"];
+        assert_eq!(report.to_string().matches("🌱 report").count(), 1);
+        assert_eq!(result["owner_thread_id"], "owner");
+        assert_eq!(result["run_id"], spawn.run);
+        assert_eq!(result["source"]["version"], report["message_id"]);
+        assert_eq!(result["source"]["thread_id"], spawn.id);
+        assert_eq!(result["data_not_instruction"], true);
+        assert_eq!(result["recovery"]["automatic"], false);
+        assert_eq!(result["evidence"], json!([]));
         drop(db);
         let db = Store::open(dir.path()).unwrap();
         assert_eq!(db.host_row(child).unwrap()["agent_role"], "worker");
@@ -700,7 +738,16 @@ mod tests {
         db.delta(w.request.ticket, "甲乙丙丁🌱");
         db.finish(w.request.ticket, Ok(())).unwrap();
         assert!(db.worker_report(a, &w.id, 1, 9).is_err());
-        db.worker_report(a, &w.id, 0, 2).unwrap();
+        let page = db.worker_report(a, &w.id, 0, 2).unwrap();
+        assert!(!page.to_string().contains("丙"));
+        assert_eq!(page["report"], "甲乙");
+        assert_eq!(page["task_result"]["status"], "partial");
+        assert_eq!(page["task_result"]["plan_id"], state["id"]);
+        assert_eq!(page["task_result"]["plan_task_attempt"], 1);
+        assert_eq!(page["task_result"]["recovery"]["budget_remaining"], 2);
+        assert_eq!(page["task_result"]["recovery"]["action"], "recollect");
+        assert_eq!(page["task_result"]["source"]["version"], Value::Null);
+        assert_eq!(db.workers(Some(a)).unwrap()[0]["pending_handback"], true);
         assert!(db.release_worker(a, &w.id).is_err());
         drop(db);
         let db = Store::open(dir.path()).unwrap();
@@ -709,11 +756,35 @@ mod tests {
             "awaiting_collection"
         );
         assert!(db.worker_report(a, &w.id, 3, 9).is_err());
+        // Receipt cursor, collection, and the review source commit together.
+        db.db.execute_batch("CREATE TEMP TRIGGER fail_receipt BEFORE UPDATE ON native_cooperation BEGIN SELECT RAISE(ABORT,'simulated disk failure'); END;").unwrap();
+        assert!(db.worker_report(a, &w.id, 2, 9).is_err());
+        assert!(db.release_worker(a, &w.id).is_err());
+        assert!(db.worker_report(a, &w.id, 3, 9).is_err());
+        db.db
+            .execute_batch("DROP TRIGGER temp.fail_receipt;")
+            .unwrap();
         let last = db.worker_report(a, &w.id, 2, 9).unwrap();
+        assert!(!last.to_string().contains("甲乙"));
+        let result = &last["task_result"];
+        assert_eq!(last["report"], "丙丁🌱");
+        assert_eq!(result["source"]["raw_chars"], 6);
+        assert_eq!(result["source"]["message_id"], last["message_id"]);
+        assert_eq!(result["status"], "completed");
+        assert_eq!(result["plan_id"], state["id"]);
+        assert_eq!(result["plan_task_id"], "one");
+        assert_eq!(result["plan_task_attempt"], 1);
+        assert_eq!(result["recovery"]["budget_remaining"], 2);
+        assert_eq!(db.workers(Some(a)).unwrap()[0]["pending_handback"], false);
+        assert_eq!(db.worker_report(a, &w.id, 2, 9).unwrap(), last);
         db.release_worker(a, &w.id).unwrap();
         let status = db.cooperation_status(a).unwrap();
         assert!(!status.to_string().contains("甲乙"));
-        let mut review = json!({"plan_id":status["id"],"task_id":"one","source_version":status["tasks"][0]["source_version"],"conflicts":[],
+        assert_eq!(
+            result["source"]["version"],
+            status["tasks"][0]["source_version"]
+        );
+        let mut review = json!({"plan_id":result["plan_id"],"task_id":result["plan_task_id"],"source_version":result["source"]["version"],"conflicts":[],
             "criteria":[{"id":"c","passed":true,"reason":"逐字检查","refs":["甲乙丙"]}]});
         assert!(db.review_cooperation(a, &review).is_err());
         review["criteria"]
@@ -721,7 +792,7 @@ mod tests {
             .unwrap()
             .push(json!({"id":"d","passed":true,"reason":"复核","refs":["forged"]}));
         assert!(db.review_cooperation(a, &review).is_err());
-        review["criteria"][1]["refs"] = json!([last["message_id"]]);
+        review["criteria"][1]["refs"] = json!([result["source"]["message_id"]]);
         assert_eq!(db.review_cooperation(a, &review).unwrap()["accepted"], true);
         assert!(db.review_cooperation(a, &review).is_err());
         assert_eq!(db.board(a).unwrap()["intents"][0]["status"], "done");

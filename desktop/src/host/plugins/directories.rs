@@ -257,19 +257,18 @@ impl Workspace {
                     return Err(EXPIRED.into());
                 }
                 let proposal = Proposal::new(&m, &record, path, &database)?;
-                let prompt = this
-                    .update_in(cx, |s, w, cx| {
-                        if !s.valid_documents(ticket, &revision) {
-                            return Err(EXPIRED.to_owned());
-                        }
-                        Ok(proposal.prompt(&record, w, cx))
-                    })
-                    .map_err(|_| EXPIRED)??;
+                let prompt = crate::update_origin(&this, cx, |s, w, cx| {
+                    if !s.valid_documents(ticket, &revision) {
+                        return Err(EXPIRED.to_owned());
+                    }
+                    Ok(proposal.prompt(&record, w, cx))
+                })
+                .map_err(|_| EXPIRED)??;
                 let decision = prompt.await.ok_or(CANCELLED)?;
                 if decision == 0 {
                     return Err(CANCELLED.into());
                 }
-                this.update_in(cx, |s, _, _| {
+                crate::update_origin(&this, cx, |s, _, _| {
                     if !s.valid_documents(ticket, &revision) {
                         return Err(EXPIRED.to_owned());
                     }
@@ -299,7 +298,7 @@ impl Workspace {
                     .await
             }
             .await;
-            let _ = this.update_in(cx, |s, _, cx| {
+            let _ = crate::update_origin(&this, cx, |s, _, cx| {
                 let valid = s.valid_documents(ticket, &revision);
                 let pending = s.host.plugins.documents.0.take_if(|p| p.ticket == ticket);
                 let Some(db) = s.local.as_ref() else { return };

@@ -9,6 +9,7 @@ use component::{
     v_flex,
 };
 use uuid::Uuid;
+mod recent;
 
 use gpui_kit::{
     PromptButton, PromptLevel, ScrollHandle, base::TestSupportExt, prelude::FluentBuilder,
@@ -62,6 +63,8 @@ impl Consent {
 }
 struct Overlay {
     quick: bool,
+    recent: bool,
+    recent_focus: FocusHandle,
     waiting: bool,
     workspace: WeakEntity<Workspace>,
     token: Uuid,
@@ -182,7 +185,7 @@ impl Workspace {
         if body.trim().is_empty() || body.len() > 128 * 1024 {
             return Err("单条消息须在 128 KB 以内且不能为空".into());
         }
-        let last = self.quick_scope()?;
+        let last = self.quick_scope(cx)?;
         let endpoint = self.active_endpoint()?;
         if let Some(prompt) = Consent::check(
             approved,
@@ -304,6 +307,8 @@ impl Workspace {
                 input.update(cx, |i, cx| i.focus(w, cx));
                 Overlay {
                     quick,
+                    recent: false,
+                    recent_focus: cx.focus_handle(),
                     workspace: weak,
                     waiting: false,
                     token,
@@ -410,7 +415,7 @@ impl Overlay {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.waiting || !self.owns(cx) {
+        if self.recent || self.waiting || !self.owns(cx) {
             return;
         }
         let body = self.input.read(cx).value();
@@ -474,6 +479,9 @@ impl Overlay {
 }
 impl Render for Overlay {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.quick && self.recent {
+            return self.recent_view(cx).into_any_element();
+        }
         let mut title = "快速对话".to_owned();
         let mut body = Vec::new();
         let mut running = self.running(cx);
@@ -603,10 +611,20 @@ impl Render for Overlay {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title),
                     )
+                    .when(self.quick, |v| {
+                        v.child(
+                            Button::new("quick-recent")
+                                .ghost()
+                                .label("最近")
+                                .disabled(self.waiting || running)
+                                .on_click(cx.listener(|s, _, w, cx| s.show_recent(w, cx))),
+                        )
+                    })
                     .when(self.quick && !self.thread.is_empty(), |v| {
                         v.child(
                             Button::new("quick-new")
@@ -681,6 +699,7 @@ impl Render for Overlay {
                             })),
                     ),
             )
+            .into_any_element()
     }
 }
 

@@ -19,6 +19,12 @@ pub struct Turn {
     pub reply: String,
 }
 
+pub(crate) struct Recent {
+    pub thread: String,
+    pub title: String,
+    pub updated: i64,
+}
+
 const THREAD_SELECT: &str =
     "SELECT t.id,h.public_id,t.title,h.created,t.updated,h.trashed,h.metadata,t.pinned,
 (SELECT count(*) FROM lines WHERE thread=t.id),
@@ -64,6 +70,74 @@ fn row_value(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 }
 
 impl Store {
+    /// Compact chat needs five titles in activity order, independent of the
+    /// main window's pin order and search. No message bodies or summaries.
+    pub(crate) fn quick_recent(&self) -> Result<Vec<Recent>> {
+        let mut stmt = self.db.prepare(
+            "SELECT h.public_id,t.title,t.updated FROM threads t JOIN host_threads h ON t.id=h.thread
+             WHERE t.archived=0 AND h.trashed IS NULL
+               AND NOT EXISTS(SELECT 1 FROM native_workers w WHERE w.child=t.id)
+               AND EXISTS(SELECT 1 FROM lines l WHERE l.thread=t.id)
+             ORDER BY t.updated DESC,t.id DESC LIMIT 5"
+        ).map_err(db_error)?;
+        stmt.query_map([], |r| {
+            Ok(Recent {
+                thread: r.get(0)?,
+                title: r.get(1)?,
+                updated: r.get(2)?,
+            })
+        })
+        .map_err(db_error)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(db_error)
+    }
+
+    /// Only plain text turns may move to the independent desktop composer.
+    /// Active bindings are checked without loading documents or launching tools.
+    pub(crate) fn quick_tail(&self, thread: &str) -> Result<String> {
+        let id = self.host_id(thread, false).map_err(|_| "对话已移除")?;
+        if self.ticket_for(id).is_some() || self.ensure_parent_removable(id).is_err() {
+            return Err("任务进行中".into());
+        }
+        let row = self.host_row(id)?;
+        if row["config_override"] != json!({}) {
+            return Err("已绑定模型".into());
+        }
+        if !row["mission_pack_id"].is_null() || self.pack_prefix(id)?.is_some() {
+            return Err("已用模板".into());
+        }
+        if row["execution_policy"] != "default"
+            || row["board_mode"] == true
+            || !row["mission_board"].is_null()
+            || row["loop_state"]["status"] == "active"
+            || !row["tool_whitelist"].is_null()
+            || !self.board(id)?.is_null()
+        {
+            return Err("任务会话".into());
+        }
+        if !row["project_id"].is_null()
+            || ["active_skill_ids","active_knowledge_ids","active_mcp_server_ids","pinned_tabs"]
+                .iter().any(|k|row[*k].as_array().is_none_or(|a| !a.is_empty()))
+            || ["knowledge_selection_mode","skill_selection_mode","mcp_selection_mode"]
+                .iter().any(|k|row[*k]=="all")
+            || self.db.query_row("SELECT EXISTS(SELECT 1 FROM host_files f JOIN host_messages m ON f.line=m.line WHERE m.thread=?)",
+                                 [id], |r|r.get::<_,bool>(0)).map_err(db_error)? {
+            return Err("已关联资料".into());
+        }
+        if self
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM drafts WHERE thread=? AND body<>'')",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(db_error)?
+        {
+            return Err("主窗口有草稿".into());
+        }
+        self.last_message_id(id)?.ok_or_else(|| "暂无消息".into())
+    }
+
     pub fn host_id(&self, id: &str, trash: bool) -> Result<i64> {
         check_id(id)?;
         self.db.query_row("SELECT h.thread FROM host_threads h JOIN threads t ON t.id=h.thread WHERE h.public_id=? AND archived=0 AND (? OR h.trashed IS NULL)

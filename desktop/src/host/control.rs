@@ -731,6 +731,70 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn control_pump_survives_the_last_viewer_closing(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt;
+        let (main, app) = crate::tests::fixture(cx, false);
+        let tx = app.read_with(cx, |s, _| s.tx.clone());
+        for _ in 0..2 {
+            tx.try_send(Event::Menu(crate::menu::Command::Chat))
+                .unwrap();
+            cx.run_until_parked();
+            let chat = app.read_with(cx, |s, _| s.studio.quick.window.unwrap());
+            chat.update(cx, |_, w, cx| {
+                w.render_frame(cx);
+                w.click("overlay-return", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert_eq!(cx.windows(), vec![main]);
+            let (reply, rx) = std::sync::mpsc::sync_channel(1);
+            tx.try_send(Event::Control(super::Request {
+                action: Action::Status,
+                deadline: std::time::Instant::now() + super::TIMEOUT,
+                reply,
+            }))
+            .unwrap();
+            cx.run_until_parked();
+            assert!(
+                rx.try_recv().is_ok_and(|s| s.is_some()),
+                "main pump dropped after chat"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn main_inputs_remain_observed_after_a_compact_view_closes(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt;
+        let (main, app) = crate::tests::fixture(cx, false);
+        cx.update(|cx| app.update(cx, crate::mini::chat::open));
+        cx.run_until_parked();
+        let chat = app.read_with(cx, |s, _| s.studio.quick.window.unwrap());
+        chat.update(cx, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("overlay-return", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        main.update(cx, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.chosen = "fixture".into();
+                s.save = None;
+                s.base
+                    .update(cx, |i, cx| i.set_value("http://127.0.0.1:9942", w, cx));
+                s.input.update(cx, |i, cx| {
+                    i.set_value("主窗口草稿", w, cx);
+                    cx.emit(crate::InputEvent::Change);
+                });
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        app.read_with(cx, |s, _| {
+            assert!(s.chosen.is_empty(), "model selection was not invalidated");
+            assert!(s.save.is_some(), "draft event was lost");
+        });
+    }
+    #[gpui_kit::test]
     fn settings_control_reaches_the_existing_window_and_refuses_during_shutdown(
         cx: &mut gpui_kit::TestAppContext,
     ) {

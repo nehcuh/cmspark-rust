@@ -12,6 +12,7 @@ pub(crate) struct State {
     pub(crate) draft: String,
     last_reply: Option<String>,
     ticket: Option<u64>,
+    closed_at: Option<std::time::Instant>,
 }
 
 pub(crate) fn open(s: &mut Workspace, cx: &mut Context<Workspace>) {
@@ -27,6 +28,9 @@ pub(crate) fn open(s: &mut Workspace, cx: &mut Context<Workspace>) {
     } else if chat.token.is_some() {
         return; // GPUI is still opening the first window.
     }
+    if let Some(db) = s.local.as_ref() {
+        chat.reopen(db);
+    }
     let token = Uuid::new_v4();
     chat.token = Some(token);
     let thread = chat.thread.clone();
@@ -38,12 +42,30 @@ impl State {
         if self.token == Some(token) {
             self.window = None;
             self.token = None;
+            self.closed_at = Some(std::time::Instant::now());
+        }
+    }
+    fn reopen(&mut self, db: &Store) {
+        let Some(closed) = self.closed_at.take() else {
+            return;
+        };
+        if self.thread.is_empty() || !self.draft.is_empty() || self.running(db) {
+            return;
+        }
+        let minutes = db.quick_idle();
+        if minutes >= 0 && closed.elapsed().as_secs() >= minutes as u64 * 60 {
+            self.reset()
         }
     }
     pub(crate) fn reset(&mut self) {
         self.thread.clear();
         self.ticket = None;
         self.last_reply = None;
+    }
+    pub(crate) fn resume(&mut self, thread: String, last: String) {
+        self.thread = thread;
+        self.last_reply = Some(last);
+        self.ticket = None;
     }
     pub(crate) fn running(&self, db: &Store) -> bool {
         !self.thread.is_empty()
@@ -57,32 +79,25 @@ impl State {
 }
 
 impl Workspace {
-    pub(crate) fn quick_scope(&self) -> crate::Result<Option<String>> {
+    pub(crate) fn quick_scope(&self, cx: &gpui_kit::App) -> crate::Result<Option<String>> {
         if self.studio.quitting || self.studio.migration.busy() {
             return Err("工作区正在关闭或导入。请稍后再试。".into());
         }
         if self.chosen.is_empty() {
             return Err("请先在主窗口选择模型。".into());
         }
-        let db = self.local.as_ref().ok_or("请先打开工作区。")?;
+        if self.local.is_none() {
+            return Err("请先打开工作区。".into());
+        }
         let chat = &self.studio.quick;
         if chat.thread.is_empty() {
             return Ok(None);
         }
-        self.host.ensure_removable(&chat.thread)?;
-        let row = db
-            .host_id(&chat.thread, false)
-            .map_err(|_| "对话已移除，请新建对话。")?;
-        if db.ticket_for(row).is_some() {
-            return Err("本轮仍在生成，请稍候。".into());
-        }
-        // A concurrent edit or a newly bound template changes the request.
-        // Never append to a different revision under the old window's prompt.
-        let last = db.last_message_id(row)?;
-        if last != chat.last_reply || db.pack_prefix(row)?.is_some() {
+        let last = self.quick_tail(&chat.thread, cx)?;
+        if Some(&last) != chat.last_reply.as_ref() {
             return Err("对话已在其他窗口更改，请在主窗口继续或新建对话。".into());
         }
-        Ok(last)
+        Ok(Some(last))
     }
     pub(crate) fn send_quick(
         &mut self,
@@ -112,6 +127,38 @@ mod tests {
     use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
     use serde_json::{Value, json};
 
+    #[test]
+    fn reopen_respects_idle_without_abandoning_a_draft_or_running_turn() {
+        let mut db = Store::memory();
+        let mut chat = State::default();
+        assert!(!db.set_quick_idle(8));
+        assert_eq!(db.quick_idle(), 10);
+        let (req, turn) = db.begin_quick("", "摘要").unwrap();
+        chat.thread = turn.thread.clone();
+        chat.ticket = Some(req.ticket);
+        let reopen = |chat: &mut State, db: &Store, seconds| {
+            chat.closed_at =
+                Some(std::time::Instant::now() - std::time::Duration::from_secs(seconds));
+            chat.reopen(db);
+        };
+        reopen(&mut chat, &db, 720);
+        assert_eq!(chat.thread, turn.thread);
+        db.delta(req.ticket, "保留");
+        db.finish(req.ticket, Ok(())).unwrap();
+        reopen(&mut chat, &db, 500);
+        assert_eq!(chat.thread, turn.thread);
+        assert!(db.set_quick_idle(-1));
+        reopen(&mut chat, &db, 3600);
+        assert_eq!(chat.thread, turn.thread);
+        assert!(db.set_quick_idle(0));
+        chat.draft = "未发".into();
+        reopen(&mut chat, &db, 20);
+        assert_eq!(chat.thread, turn.thread);
+        chat.draft.clear();
+        reopen(&mut chat, &db, 0);
+        assert!(chat.thread.is_empty());
+        assert!(db.host_id(&turn.thread, false).is_ok());
+    }
     #[test]
     fn isolated_creation_keeps_the_workspace_template_and_both_drafts() {
         let mut db = Store::memory();

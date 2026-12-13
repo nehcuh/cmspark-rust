@@ -125,23 +125,21 @@ impl Review {
         title: &str,
         detail: &str,
     ) -> Checked<()> {
-        let ask = app
-            .update_in(cx, |s, w, cx| {
-                self.valid(s)?;
-                Ok::<_, &'static str>(w.prompt(
-                    PromptLevel::Warning,
-                    title,
-                    Some(detail),
-                    &[PromptButton::cancel("取消"), PromptButton::new("确认")],
-                    cx,
-                ))
-            })
-            .map_err(|_| STALE)??;
+        let ask = crate::update_origin(app, cx, |s, w, cx| {
+            self.valid(s)?;
+            Ok::<_, &'static str>(w.prompt(
+                PromptLevel::Warning,
+                title,
+                Some(detail),
+                &[PromptButton::cancel("取消"), PromptButton::new("确认")],
+                cx,
+            ))
+        })
+        .map_err(|_| STALE)??;
         if ask.await != Ok(1) {
             return Err(STALE);
         }
-        app.update_in(cx, |s, _, _| self.valid(s))
-            .map_err(|_| STALE)?
+        crate::update_origin(app, cx, |s, _, _| self.valid(s)).map_err(|_| STALE)?
     }
     async fn measure(&self, path: PathBuf, cx: &AsyncWindowContext) -> Checked<verify::Proof> {
         let dir = self.dir.clone();
@@ -160,23 +158,21 @@ impl Review {
         let mut proof = None;
         let mut result = None;
         if action == Action::Enroll {
-            let picker = app
-                .update_in(cx, |s, _, cx| {
-                    self.valid(s)?;
-                    Ok::<_, &'static str>(cx.prompt_for_paths(PathPromptOptions {
-                        files: true,
-                        directories: false,
-                        multiple: false,
-                        prompt: Some("选择要核查指纹的已签名图形应用（.exe）".into()),
-                    }))
-                })
-                .map_err(|_| STALE)??;
+            let picker = crate::update_origin(app, cx, |s, _, cx| {
+                self.valid(s)?;
+                Ok::<_, &'static str>(cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("选择要核查指纹的已签名图形应用（.exe）".into()),
+                }))
+            })
+            .map_err(|_| STALE)??;
             let path = match picker.await {
                 Ok(Ok(Some(mut paths))) if paths.len() == 1 => paths.remove(0),
                 _ => return Err(STALE),
             };
-            app.update_in(cx, |s, _, _| self.valid(s))
-                .map_err(|_| STALE)??;
+            crate::update_origin(app, cx, |s, _, _| self.valid(s)).map_err(|_| STALE)??;
             let first = self.measure(path.clone(), cx).await?;
             self.confirm(app,cx,"登记此应用的指纹？",&format!(
                 "{}\n文件 SHA-256\n{}\n签名证书 SHA-256\n{}\n\n已配对侧栏可查看文件名及指纹。完整路径只保存在本机。此操作不启动程序，也不授权模型使用它。",
@@ -226,21 +222,19 @@ impl Review {
                     self.confirm(app,cx,"用 Windows Hello 重新批准此指纹？",&format!(
                         "{}\n原指纹\n{}\n新指纹\n{}\n同一签名证书\n{}\n\n仅恢复手工核查状态，不授予启动权限。",
                         path.display(),entry.pin,first.hash,first.signer)).await?;
-                    let hello = app
-                        .update_in(cx, |s, w, _| {
-                            self.valid(s)?;
-                            verify::hello(
-                                w,
-                                &format!(
-                                    "CMspark 重新登记应用指纹 {}…，仅手工核查",
-                                    &first.hash[..12]
-                                ),
-                            )
-                        })
-                        .map_err(|_| STALE)??;
+                    let hello = crate::update_origin(app, cx, |s, w, _| {
+                        self.valid(s)?;
+                        verify::hello(
+                            w,
+                            &format!(
+                                "CMspark 重新登记应用指纹 {}…，仅手工核查",
+                                &first.hash[..12]
+                            ),
+                        )
+                    })
+                    .map_err(|_| STALE)??;
                     verify::verified(hello).await?;
-                    app.update_in(cx, |s, _, _| self.valid(s))
-                        .map_err(|_| STALE)??;
+                    crate::update_origin(app, cx, |s, _, _| self.valid(s)).map_err(|_| STALE)??;
                     let last = self.measure(path, cx).await?;
                     if !first.matches(&last) {
                         return Err(STALE);

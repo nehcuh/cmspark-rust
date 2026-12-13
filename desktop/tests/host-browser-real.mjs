@@ -9,6 +9,7 @@ import { once } from "node:events"
 import { mkdirSync, writeFileSync, readdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs"
 import { createServer } from "node:http"
 import { createServer as createSecureServer } from "node:https"
+import { connect } from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { createInterface } from "node:readline"
@@ -78,6 +79,15 @@ let origin, other, tabId, round = 0
 const sessionViews=[]
 const fileBody="Synthetic document fixture"
 const fileRequests=[]
+// These names are only exercised by tunnelling through our deny-by-default
+// proxy to the same loopback TLS listener. No external DNS or target sockets.
+const articleSource="https://developer.mozilla.org/en-US/docs/Web/API/Window"
+const articleTarget="https://doc.rust-lang.org/book/ch01-01-installation.html"
+const articleRedirect="https://doc.rust-lang.org/book/ch01-02-hello-world.html"
+const articleFinal="https://doc.rust-lang.org/book/ch01-03-hello-cargo.html"
+const articleHosts = [articleSource,articleTarget].map(url=>new URL(url).hostname)
+const articleRequests=[]
+let articleTab, changeLink, linkChanged=false
 let flow = "deny"
 const issued = []
 // Keep an explicit decision for every legacy BrowserBridge operation. Newly
@@ -109,6 +119,12 @@ function decide(request) {
     return []
   }
   if(flow==="file-denied" && round===2){
+    assert.equal("tools" in request,false)
+    assert.deepEqual(JSON.parse(request.messages.at(-1).content),{success:false,error_code:"user_denied"})
+    round++
+    return []
+  }
+  if (flow==="article-denied" && round===3) {
     assert.equal("tools" in request,false)
     assert.deepEqual(JSON.parse(request.messages.at(-1).content),{success:false,error_code:"user_denied"})
     round++
@@ -152,6 +168,37 @@ function decide(request) {
     const args = name === "list_tabs" || name === "create_tab" ? extra : { tabId, ...extra }
     issued.push(name)
     return { id: "call-" + issued.length, type: "function", function: { name, arguments: JSON.stringify(args) } }
+  }
+  if(flow.startsWith("article-")){
+    const targetOrigin=new URL(articleTarget).origin
+    assert(!JSON.stringify(request.messages).includes("ch01-") && !JSON.stringify(request.messages).includes("article_url"))
+    switch(round++){
+      case 0: return [tool("list_tabs")]
+      case 1:
+        assert.equal(data.find(t=>t.id===tabId)?.origin,new URL(articleSource).origin)
+        return [tool("get_interactive_snapshot")]
+      case 2: {
+        assert.equal(data.complete,true)
+        const links=data.rows.filter(r=>r.article_origin)
+        assert.deepEqual(links.map(r=>r.label),["Install","Redirect"])
+        assert(links.every(r=>r.article_origin===targetOrigin))
+        const row=links[Number(flow==="article-redirect")]
+        return [tool("navigate",{snapshot_id:data.snapshot_id,element_id:row.id,open_article:true})]
+      }
+      case 3:
+        assert.equal(flow,"article-open")
+        assert.deepEqual(data,{opened_background:true,address_matched:true,content_verified:false,refresh_required:true})
+        return [tool("list_tabs")]
+      case 4: {
+        const article=data.find(t=>t.origin===targetOrigin)
+        assert(article && !article.active && article.id!==tabId)
+        assert(data.find(t=>t.id===tabId)?.active)
+        articleTab=article.id
+        return [tool("get_page_text",{tabId:articleTab})]
+      }
+      case 5: assert(data.text.includes("SYNTHETIC_ARTICLE"));return []
+      default: throw Error("Unexpected model turn after article navigation")
+    }
   }
   if(flow.startsWith("file-")){
     const filenameHint=flow==="file-redirect"?"redirect.txt":"report.txt"
@@ -407,7 +454,22 @@ async function confirm(name, action = "allow", stage) {
   const code = await wait("review " + name, () => read('(()=>{const s=document.querySelector("input[maxlength=\\"6\\"]")?.closest("section");return s?.innerText.includes("确认抬升 · ' + name + '") && s.innerText.match(/不可粘贴）：([A-F0-9]{6})/)?.[1]})()'))
   const preview = await read('document.querySelector("input[maxlength=\\"6\\"]").closest("section").querySelector("pre").innerText')
   if (name === "code_review_create") assert(preview.includes("https://fixture.invalid/example/demo") && preview.includes("不会读取仓库"))
-  else if (name !== "list_tabs") assert(preview.includes(flow==="guest"?other:origin) && preview.includes("#" + tabId))
+  else if (flow.startsWith("article-") && name !== "list_tabs") {
+    const readArticle=name==="get_page_text"
+    assert(preview.includes(new URL(readArticle ? articleTarget : articleSource).origin))
+    assert(preview.includes("#" + (readArticle ? articleTab : tabId)))
+    if (name==="get_interactive_snapshot") assert(preview.includes("目标站点"))
+    if (name==="navigate") {
+      assert(preview.includes(flow==="article-redirect"?articleRedirect:articleTarget))
+      assert(preview.includes("后台新标签页") && preview.includes("另行确认"))
+      assert(preview.includes("手动核对") && preview.includes("未编辑且未接管"))
+      if (flow==="article-stale") {
+        const change=await wait("anchor change listener",()=>changeLink)
+        change()
+        await wait("changed live article href",()=>linkChanged)
+      }
+    }
+  } else if (name !== "list_tabs") assert(preview.includes(flow==="guest"?other:origin) && preview.includes("#" + tabId))
   if(stage==="save"){
     assert(preview.includes("纯文本") && preview.includes(origin+"/report.txt") && preview.includes(Buffer.byteLength(fileBody)+" 字节"))
   }
@@ -435,7 +497,7 @@ async function confirm(name, action = "allow", stage) {
   }
   if(name==="fill_form") for(const text of ["Author","City","名字甲","城市乙"]) assert(preview.includes(text))
   if(name==="drag_and_drop") assert(preview.includes("Apply") && preview.includes("Bucket"))
-  if(name==="navigate") assert(preview.includes("More") && preview.includes(origin+"/next"))
+  if(name==="navigate" && !flow.startsWith("article-")) assert(preview.includes("More") && preview.includes(origin+"/next"))
   if (name === "select_option") assert(preview.includes("View") && preview.includes("Details"))
   if (name === "type") assert(preview.includes(phrase) && preview.includes("Search"))
   if (name === "click" || name === "get_element_info") {
@@ -463,6 +525,26 @@ async function confirm(name, action = "allow", stage) {
 let panel
 try {
   const servePage = (req, res) => {
+    if(articleHosts.includes(req.headers.host)) {
+      const address = "https://"+req.headers.host+req.url
+      if(address===articleSource) {
+        res.writeHead(200,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store"})
+        return res.end('<!doctype html><title>Public docs</title><main><a href="'+articleTarget+'">Install</a> '+
+          '<a href="'+articleRedirect+'">Redirect</a> <a href="'+articleTarget+'?token=private">Query</a> '+
+          '<a href="'+articleTarget+'" download>Download</a> <a href="'+articleTarget+'" ping="/never">Ping</a></main>'+
+          '<script>fetch("/change-link").then(r=>r.text()).then(url=>{document.links[0].href=url;fetch("/link-changed")})</script>')
+      }
+      if(req.url==="/change-link"){changeLink=()=>res.end(articleFinal);return}
+      if(req.url==="/link-changed"){linkChanged=true;return res.end()}
+      if([articleTarget,articleRedirect,articleFinal].includes(address)) {
+        articleRequests.push(address)
+        if(req.headers.referer) failure=Error("The new tab leaked the source referrer")
+        if(address===articleRedirect) return res.writeHead(302,{"Location":articleFinal}).end()
+        res.writeHead(200,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store"})
+        return res.end('<!doctype html><title>Local docs</title><p>SYNTHETIC_ARTICLE</p>')
+      }
+      return res.writeHead(404).end()
+    }
     if(req.url==="/report.txt" || req.url==="/redirect.txt"){
       fileRequests.push(req.url)
       if(req.headers.cookie || req.headers.authorization || req.headers.referer)failure=Error("Non-anonymous file request")
@@ -517,9 +599,18 @@ try {
   hosts.at(-1).on("connection", socket => socket.on("error", e => {
     if (e.code !== "ECONNRESET") failure=e
   }))
-  for (const event of ["connect", "upgrade"]) {
-    hosts.at(-1).on(event, (_, socket) => socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"))
-  }
+  const rejectSocket = socket => socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+  hosts.at(-1).on("upgrade", (_, socket) => rejectSocket(socket))
+  hosts.at(-1).on("connect",(req,socket,head)=>{
+    if(!articleHosts.some(host=>req.url===host+":443")) return rejectSocket(socket)
+    const loopback=connect(site,"127.0.0.1",()=>{
+      socket.write("HTTP/1.1 200 Connection Established\r\n\r\n")
+      if(head.length) loopback.write(head)
+      socket.pipe(loopback).pipe(socket)
+    })
+    loopback.on("error",()=>socket.destroy())
+    socket.on("close",()=>loopback.destroy())
+  })
   const records = []
   rust = spawn(bin, ["--exact", "host::tests::paired_workspace", "--ignored", "--nocapture"], {
     env: { ...env, CMSPARK_HOST_FIXTURE: "isolated",
@@ -607,6 +698,35 @@ try {
     await panel.read("chrome.tabs.update("+tabId+",{url:"+url+"})")
     await wait("download fixture",()=>panel.read("chrome.tabs.get("+tabId+").then(t=>t.url==="+url+"&&t.status==='complete')"))
   }
+  await panel.read("chrome.tabs.update("+tabId+",{url:"+JSON.stringify(articleSource)+"})")
+  await wait("local documentation fixture",()=>panel.read("chrome.tabs.get("+tabId+").then(t=>t.url==="+JSON.stringify(articleSource)+"&&t.status==='complete')"))
+  await panel.read('(()=>{window.articleWarning=false;chrome.runtime.onMessage.addListener(m=>{if(m.type==="chat.error"&&m.thread_id==="article-redirect")window.articleWarning=String(m.error).includes("手动关闭不需要的页面")&&!String(m.error).includes("ch01-")})})()')
+  for (const kind of ["article-denied","article-redirect","article-open","article-stale"]) {
+    flow=kind
+    await send("Target.activateTarget", { targetId: page.targetId })
+    await start()
+    await confirm("list_tabs")
+    await confirm("get_interactive_snapshot")
+    await confirm("navigate",kind==="article-denied"?"deny":"allow")
+    if(kind==="article-open"){
+      await confirm("list_tabs")
+      await confirm("get_page_text")
+    }
+    await received(kind==="article-redirect" || kind==="article-stale"?"chat.error":"chat.done")
+    if(kind==="article-redirect") assert.equal(await panel.read("window.articleWarning"),true)
+    assert.equal(round,kind==="article-open"?6:kind==="article-denied"?4:3)
+    assert.deepEqual(articleRequests.splice(0),kind==="article-open"?[articleTarget]:
+      kind==="article-redirect"?[articleRedirect,articleFinal]:[])
+    const opened=await panel.read("chrome.tabs.query({}).then(t=>t.filter(v=>v.url?.startsWith("+JSON.stringify(new URL(articleTarget).origin+"/")+")).map(v=>({id:v.id,url:v.url,active:v.active})))")
+    assert.equal(opened.length,Number(kind==="article-redirect" || kind==="article-open"))
+    if(opened.length){
+      assert(!opened[0].active && opened[0].url===(kind==="article-open"?articleTarget:articleFinal))
+      await panel.read("chrome.tabs.remove("+opened[0].id+")")
+    }
+    assert(await panel.read("chrome.tabs.get("+tabId+").then(t=>t.url==="+JSON.stringify(articleSource)+"&&t.active)"))
+    await sleep(850)
+  }
+  console.log("PASS document link reviewed once, denial, changed href and redirected receipt refused, background tab read only after fresh approvals")
   await visit("/files")
   for(const kind of ["file-redirect","file-denied","file-approved","file-repeat"]){
     flow=kind

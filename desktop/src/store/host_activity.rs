@@ -7,11 +7,12 @@ use uuid::Uuid;
 
 pub(crate) mod extract;
 mod image;
-pub(crate) use image::checked_png;
+pub(crate) use image::{MiniTodo, checked_png};
 #[cfg(target_os = "macos")]
-pub(crate) use image::{MiniTodo, preview_ocr, read_png, scope};
+pub(crate) use image::{preview_ocr, read_png, scope};
 mod reminders;
 mod tasks;
+pub(crate) use tasks::PersonalTask;
 
 pub(crate) use reminders::Delivery;
 #[cfg(test)]
@@ -136,7 +137,6 @@ pub(crate) fn busy(m: &Value) -> Value {
 }
 
 impl Store {
-    #[cfg(target_os = "macos")]
     pub(crate) fn window_settings(&self) -> Option<(u64, u64, String)> {
         self.db.query_row("SELECT revision,interval_ms,language FROM panel_activity WHERE interval_ms BETWEEN 3000 AND 600000 AND language IN ('zh-Hans','zh-Hant','en-US')",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).ok()
     }

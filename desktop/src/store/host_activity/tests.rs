@@ -56,7 +56,6 @@ fn frame() -> Value {
     json!({"type":"activity.import","id":"mini-test","image_base64":STANDARD.encode(png())})
 }
 
-#[cfg(target_os = "macos")]
 impl MiniTodo {
     pub(crate) fn fixture(revision: u64, text: &str) -> Self {
         Self::read(
@@ -69,7 +68,6 @@ impl MiniTodo {
     }
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn mini_todo_commits_only_reviewed_text_and_rolls_back_the_source_on_any_error() {
     let db = Store::memory();

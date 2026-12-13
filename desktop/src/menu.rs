@@ -1,5 +1,7 @@
 //! Menu actions share the same GPUI navigation, recording and shutdown gates.
 #[cfg(target_os = "macos")]
+pub(crate) mod hotkey;
+#[cfg(target_os = "macos")]
 pub(crate) mod login;
 #[cfg(all(feature = "standalone", not(target_os = "macos")))]
 pub(crate) use crate::installer::login;
@@ -89,7 +91,8 @@ pub(crate) fn raise(w: &mut Window, cx: &mut App) {
     #[cfg(target_os = "linux")]
     linux::map(w, true);
     #[cfg(windows)]
-    if windows::restore(w) {
+    if !cfg!(test) {
+        windows::restore(w, cx);
         return;
     }
     cx.activate(true);
@@ -120,3 +123,12 @@ pub(crate) fn hide(w: &mut Window) {
 pub(crate) use linux::move_panel;
 #[cfg(windows)]
 pub(crate) use windows::{move_panel, nonactivating};
+
+#[cfg(target_os = "linux")]
+pub(crate) fn panel_visible(w: &Window, show: bool) -> bool {
+    linux::map(w, show)
+}
+#[cfg(target_os = "linux")]
+pub(crate) use linux::dismiss_countdown;
+#[cfg(windows)]
+pub(crate) use windows::{dismiss_countdown, panel_visible};

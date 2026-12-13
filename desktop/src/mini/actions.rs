@@ -12,21 +12,42 @@ const WIDTH: f32 = 256.;
 const HEIGHT: f32 = 284.;
 const PAD: f32 = 7.;
 
+#[derive(Clone, Copy, Default)]
+enum Presence {
+    #[default]
+    Closed,
+    Open,
+    Blurred(std::time::Instant),
+}
+type PresenceCell = std::rc::Rc<std::cell::Cell<Presence>>;
 #[derive(Default)]
 pub(super) struct State {
     pub(super) handle: Option<AnyWindowHandle>,
     generation: u64,
-    opening: bool,
     toast: bool,
+    presence: PresenceCell,
 }
 impl State {
-    pub(super) fn close(&mut self, cx: &mut App) -> bool {
+    pub(super) fn dismiss_on_press(&mut self, cx: &mut App) -> bool {
+        // Some window managers deliver the palette blur just before the
+        // matching mouse-down. Others deliver it between down and up.
+        if self.toast {
+            return false;
+        }
+        let dismiss = match self.presence.get() {
+            Presence::Open => true,
+            Presence::Blurred(at) => at.elapsed() < Duration::from_millis(140),
+            Presence::Closed => false,
+        };
+        self.close(cx);
+        dismiss
+    }
+    pub(super) fn close(&mut self, cx: &mut App) {
+        self.presence.set(Presence::Closed);
         self.generation = self.generation.wrapping_add(1);
-        let pending = std::mem::take(&mut self.opening);
-        self.handle
-            .take()
-            .is_some_and(|h| h.update(cx, |_, w, _| w.remove_window()).is_ok())
-            || pending
+        if let Some(h) = self.handle.take() {
+            let _ = h.update(cx, |_, w, _| w.remove_window());
+        }
     }
 }
 
@@ -50,19 +71,20 @@ fn place(cat: Bounds<Pixels>, screen: Bounds<Pixels>, height: f32) -> Bounds<Pix
 impl Mini {
     pub(super) fn toggle_palette(&mut self, w: &Window, cx: &mut Context<Self>) {
         let toast = self.palette.toast;
-        if !self.palette.close(cx) || toast {
+        let active = matches!(self.palette.presence.get(), Presence::Open);
+        self.palette.close(cx);
+        if !active || toast {
             self.show_palette(w, None, cx);
         }
     }
 
-    #[cfg(target_os = "macos")]
     pub(super) fn note(&mut self, text: &str, cx: &mut Context<Self>) {
         let owner = self.window.downcast::<Self>().unwrap();
         let text = text.to_owned();
         cx.defer(move |cx| {
             let _ = owner.update(cx, |s, w, cx| {
                 if s.closing
-                    || (!s.palette.toast && (s.palette.opening || s.palette.handle.is_some()))
+                    || (!s.palette.toast && matches!(s.palette.presence.get(), Presence::Open))
                 {
                     return;
                 }
@@ -98,10 +120,13 @@ impl Mini {
             is_minimizable: false,
             ..Default::default()
         };
-        self.palette.opening = true;
         self.palette.toast = toast;
+        // The palette and owner share this one generation's dismissal marker.
+        // Reading it never depends on deferred window cleanup or re-enters Mini.
+        let presence = std::rc::Rc::new(std::cell::Cell::new(Presence::Open));
+        self.palette.presence = presence.clone();
         let opened = cx.open_window(opts, move |w, cx| {
-            cx.new(|cx| Palette::new(owner, generation, message, w, cx))
+            cx.new(|cx| Palette::new(owner, generation, presence, message, w, cx))
         });
         cx.spawn(async move |this, cx| {
             let result = opened.await;
@@ -110,7 +135,12 @@ impl Mini {
                     if s.closing || s.palette.generation != generation {
                         return false;
                     }
-                    s.palette.opening = false;
+                    if !matches!(s.palette.presence.get(), Presence::Open) {
+                        return false;
+                    }
+                    if result.is_err() {
+                        s.palette.presence.set(Presence::Closed);
+                    }
                     s.palette.handle = result.as_ref().ok().map(|h| (*h).into());
                     true
                 })
@@ -127,7 +157,7 @@ impl Mini {
         .detach();
     }
 
-    fn choose(&mut self, choice: Choice, seconds: u8, _w: &mut Window, cx: &mut Context<Self>) {
+    fn choose(&mut self, choice: Choice, seconds: u8, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing {
             return;
         }
@@ -135,21 +165,18 @@ impl Mini {
             Choice::Main => Action::Workspace,
             Choice::Chat => Action::Chat,
             Choice::Meeting => Action::Meetings,
+            Choice::Tasks => Action::Tasks,
             Choice::Search => Action::Search,
             Choice::Translate => Action::Translate,
             Choice::Shot(purpose) => {
                 #[cfg(target_os = "macos")]
-                {
-                    if let Err(e) = capture::start(seconds, purpose, _w, cx) {
-                        self.note(&e, cx);
-                    }
-                    return;
-                }
+                let result = capture::start(seconds, purpose, window, cx);
                 #[cfg(not(target_os = "macos"))]
-                {
-                    let _ = seconds;
-                    Action::Capture(purpose)
+                let result = region::start(seconds, purpose, window, cx);
+                if let Err(reason) = result {
+                    self.note(&reason, cx);
                 }
+                return;
             }
         };
         self.send(action, cx);
@@ -161,11 +188,12 @@ enum Choice {
     Main,
     Chat,
     Meeting,
+    Tasks,
     Search,
     Translate,
     Shot(Shot),
 }
-struct Palette {
+pub(super) struct Palette {
     owner: WindowHandle<Mini>,
     generation: u64,
     focus: FocusHandle,
@@ -173,11 +201,14 @@ struct Palette {
     seconds: u8,
     message: Option<String>,
     chosen: bool,
+    activated: bool,
+    presence: PresenceCell,
 }
 impl Palette {
     fn new(
         owner: WindowHandle<Mini>,
         generation: u64,
+        presence: PresenceCell,
         message: Option<String>,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -199,18 +230,40 @@ impl Palette {
         let focus = cx.focus_handle();
         if message.is_none() {
             focus.focus(w, cx);
-            cx.observe_window_activation(w, |_, w, _| {
-                if !w.is_window_active() {
-                    w.remove_window();
+            // A WM can refuse keyboard focus to an otherwise visible popup.
+            // In that case no blur event is guaranteed to come.
+            if !cfg!(any(test, feature = "snapshot")) {
+                cx.spawn_in(w, async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(12))
+                        .await;
+                    let _ = cx.update(|w, cx| {
+                        this.update(cx, |s, _| {
+                            if !s.activated && !w.is_window_active() {
+                                s.dismiss(w);
+                            }
+                        })
+                    });
+                })
+                .detach();
+            }
+            cx.observe_window_activation(w, |s, w, _| {
+                if w.is_window_active() {
+                    s.activated = true;
+                } else if s.activated {
+                    s.blur(w);
                 }
             })
             .detach();
         }
         let id = Window::window_handle(w);
-        cx.on_release(move |_, cx| {
+        cx.on_release(move |s, cx| {
+            if matches!(s.presence.get(), Presence::Open) {
+                s.presence.set(Presence::Closed);
+            }
             cx.defer(move |cx| {
                 let _ = owner.update(cx, |s, _, _| {
-                    if s.palette.handle == Some(id) {
+                    if s.palette.generation == generation && s.palette.handle == Some(id) {
                         s.palette.handle = None;
                     }
                 });
@@ -225,13 +278,28 @@ impl Palette {
             seconds: 0,
             message,
             chosen: false,
+            presence,
+            activated: w.is_window_active(),
         }
     }
 
+    pub(super) fn blur(&mut self, w: &mut Window) {
+        if !self.chosen && matches!(self.presence.get(), Presence::Open) {
+            self.presence
+                .set(Presence::Blurred(std::time::Instant::now()));
+        }
+        w.remove_window();
+    }
+    fn dismiss(&mut self, w: &mut Window) {
+        self.chosen = true;
+        self.presence.set(Presence::Closed);
+        w.remove_window();
+    }
     fn choose(&mut self, choice: Choice, w: &mut Window, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.chosen, true) {
             return;
         }
+        self.presence.set(Presence::Closed);
         let (owner, generation, seconds) = (self.owner, self.generation, self.seconds);
         w.remove_window();
         cx.defer(move |cx| {
@@ -305,7 +373,7 @@ impl Render for Palette {
                         s.seconds = 0;
                         cx.notify();
                     } else {
-                        w.remove_window();
+                        s.dismiss(w);
                     }
                 }
             }));
@@ -347,6 +415,20 @@ impl Render for Palette {
             }))
             .child(
                 div()
+                    .id("mini-tasks")
+                    .test_support()
+                    .cursor_pointer()
+                    .rounded_md()
+                    .px_2()
+                    .py_1()
+                    .text_size(px(12.))
+                    .text_color(t.primary)
+                    .hover(|s| s.bg(t.accent))
+                    .child("我的待办")
+                    .on_click(cx.listener(|s, _, w, cx| s.choose(Choice::Tasks, w, cx))),
+            )
+            .child(
+                div()
                     .id("mini-close")
                     .test_support()
                     .p(px(4.))
@@ -354,7 +436,7 @@ impl Render for Palette {
                     .rounded_md()
                     .hover(|s| s.bg(t.muted))
                     .child(icon("x").size(px(15.)).text_color(t.muted_foreground))
-                    .on_click(|_, w, _| w.remove_window()),
+                    .on_click(cx.listener(|s, _, w, _| s.dismiss(w))),
             );
         let base = base.child(head);
         let row = || h_flex().gap(px(8.)).w_full();
@@ -447,44 +529,40 @@ impl Render for Palette {
             .text_color(t.button_primary_foreground)
             .hover(|s| s.bg(t.button_primary_hover))
             .child(icon("scan"))
-            .child(if !cfg!(target_os = "macos") {
-                "窗口截图"
-            } else if self.screen {
+            .child(if self.screen {
                 "仅截图并复制"
             } else {
                 "快速截图"
             })
             .on_click(cx.listener(|s, _, w, cx| s.choose(Choice::Shot(Shot::Copy), w, cx)));
         if self.screen {
-            let base = base.when(cfg!(target_os = "macos"), |v| {
-                v.child(
-                    row()
-                        .h(px(32.))
-                        .child(icon("timer").text_color(t.muted_foreground))
-                        .children([0u8, 3, 5, 10].into_iter().map(|n| {
-                            let selected = self.seconds == n;
-                            div()
-                                .id(("mini-delay", n as usize))
-                                .test_support()
-                                .flex_1()
-                                .cursor_pointer()
-                                .rounded(px(7.))
-                                .py(px(5.))
-                                .text_center()
-                                .when(selected, |s| s.bg(t.accent).text_color(t.primary))
-                                .hover(|s| s.bg(t.accent))
-                                .child(if n == 0 {
-                                    "即时".into()
-                                } else {
-                                    format!("{n} 秒")
-                                })
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.seconds = n;
-                                    cx.notify()
-                                }))
-                        })),
-                )
-            });
+            let base = base.child(
+                row()
+                    .h(px(32.))
+                    .child(icon("timer").text_color(t.muted_foreground))
+                    .children([0u8, 3, 5, 10].into_iter().map(|n| {
+                        let selected = self.seconds == n;
+                        div()
+                            .id(("mini-delay", n as usize))
+                            .test_support()
+                            .flex_1()
+                            .cursor_pointer()
+                            .rounded(px(7.))
+                            .py(px(5.))
+                            .text_center()
+                            .when(selected, |s| s.bg(t.accent).text_color(t.primary))
+                            .hover(|s| s.bg(t.accent))
+                            .child(if n == 0 {
+                                "即时".into()
+                            } else {
+                                format!("{n} 秒")
+                            })
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.seconds = n;
+                                cx.notify()
+                            }))
+                    })),
+            );
             base.child(row().child(primary))
         } else {
             base.child(
@@ -548,7 +626,7 @@ pub fn preview(mini: AnyWindowHandle, screen: bool, cx: &mut App) -> Task<AnyWin
     };
     let task = cx.open_window(opts, move |w, cx| {
         cx.new(|cx| {
-            let mut s = Palette::new(owner, 0, None, w, cx);
+            let mut s = Palette::new(owner, 0, Default::default(), None, w, cx);
             s.screen = screen;
             s
         })

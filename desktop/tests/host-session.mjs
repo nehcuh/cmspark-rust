@@ -113,7 +113,7 @@ const model = createServer(async(req,res)=>{
       return res.end(JSON.stringify({choices:[{index:0,message:{role:"assistant",content:"核对完成"},finish_reason:"stop"}],usage}))
     }
     const denied=receipt?.error_code==="user_denied" || receipt?.data?.status==="completed" && !r.tools
-    const index = r.messages[0].content?.match?.(/^你是独立的文字分析助手。.*任务：index-check-(search_knowledge|search_threads)-(allow|deny|revoke|revoked-denial|global-off)$/s)
+    const index = r.messages[0].content?.match?.(/^你是独立的文字分析助手。.*任务：(?:Plan: [^\n]+\nTask: verify\nAttempt: 1\nGoal:\n)?index-check-(search_knowledge|search_threads)-(allow|deny|revoke|revoked-denial|global-off)(?:\nDepends on:.*)?$/s)
     if(denied)assert(!r.tools)
     else if(index)assert.deepEqual(r.tools.map(t=>t.function.name),[index[1]])
     else assert(r.tools.some(t=>t.function.name==="list_tabs"))

@@ -284,21 +284,20 @@ impl Workspace {
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(125))
                             .await;
-                        if !this
-                            .update_in(cx, |s, _, cx| {
-                                let same = s
-                                    .studio
-                                    .review
-                                    .as_ref()
-                                    .and_then(|r| r.playback.as_ref())
-                                    .is_some_and(|current| Arc::ptr_eq(&control, current));
-                                if !same || s.page != Page::Meetings || s.studio.quitting {
-                                    return false;
-                                }
-                                cx.notify();
-                                true
-                            })
-                            .unwrap_or(false)
+                        if !crate::update_origin(&this, cx, |s, _, cx| {
+                            let same = s
+                                .studio
+                                .review
+                                .as_ref()
+                                .and_then(|r| r.playback.as_ref())
+                                .is_some_and(|current| Arc::ptr_eq(&control, current));
+                            if !same || s.page != Page::Meetings || s.studio.quitting {
+                                return false;
+                            }
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false)
                         {
                             stop.store(true, Ordering::Release);
                         }
@@ -312,7 +311,7 @@ impl Workspace {
             } else {
                 cx.background_executor().spawn(async move { run() }).await
             };
-            let _ = this.update_in(cx, |s, w, cx| {
+            let _ = crate::update_origin(&this, cx, |s, w, cx| {
                 let Some(r) = s.studio.review.as_mut() else {
                     return;
                 };
@@ -422,7 +421,7 @@ impl Workspace {
         );
         cx.spawn_in(w, async move |this, cx| {
             let confirmed = answer.await == Ok(1);
-            let _ = this.update_in(cx, |s, w, cx| {
+            let _ = crate::update_origin(&this, cx, |s, w, cx| {
                 let Some(r) = &mut s.studio.review else {
                     return;
                 };
@@ -497,7 +496,7 @@ impl Workspace {
         cx.notify();
         cx.spawn_in(w, async move |this, cx| {
             let approved = answer.await == Ok(1);
-            let _ = this.update_in(cx, |s, w, cx| {
+            let _ = crate::update_origin(&this, cx, |s, w, cx| {
                 let Some(r) = &mut s.studio.review else {
                     return;
                 };
@@ -613,7 +612,7 @@ impl Workspace {
         let path = cx.prompt_for_new_path(&home, Some(&name));
         cx.spawn_in(w, async move |this, cx| {
             let result = path.await;
-            let _ = this.update_in(cx, |s, w, cx| {
+            let _ = crate::update_origin(&this, cx, |s, w, cx| {
                 let Some(r) = &mut s.studio.review else {
                     return;
                 };

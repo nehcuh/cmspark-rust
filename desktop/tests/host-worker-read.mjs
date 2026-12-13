@@ -75,6 +75,48 @@ export async function testWorkerRead({a,b,parent,calls,delegation,status,run}){
     await run("worker_release",{worker_id:child},true,null,thread_id)
     assert.equal((await status()).worker_count,0)
   }
+  for(const decision of ["allow","deny","revoke"]){
+    const thread_id="planned-index-"+decision
+    await a.rpc("thread.create",{id:thread_id},"thread.created")
+    const plan=await run("cooperation_plan",{tasks:[{id:"verify",goal:"index-check-search_knowledge-"+decision,
+      required_tools:["search_knowledge"],criteria:[{id:"source",description:"核对来源标题"}]}]},true,null,thread_id)
+    const selector={plan_id:plan.plan_id,plan_task_id:"verify",plan_task_attempt:1}
+    assert.deepEqual(plan.tasks[0].required_tools,["search_knowledge"])
+    const spoof="delegate-"+delegation.size
+    delegation.set(spoof,["spawn_worker",{...selector,index_read:"search_threads"}])
+    a.send({type:"chat.create",thread_id,message:spoof})
+    await a.next("chat.error",thread_id)
+    assert(!a.queue.some(m=>m.type==="security.confirmation.request"&&m.thread_id===thread_id))
+    const before=calls.length
+    const launched=await run("spawn_worker",selector,true,"知识库的标题",thread_id)
+    const child=launched.worker_id
+    assert.deepEqual(launched.tool_whitelist,["search_knowledge"])
+    const prompt=await a.next("security.confirmation.request",child)
+    assert.equal(prompt.tool_name,"search_knowledge")
+    assert.equal(prompt.parent_thread_id,thread_id)
+    if(decision==="revoke")await a.rpc("thread.update",{thread_id,updates:{tool_whitelist:[]}},"thread.updated")
+    a.send({type:"security.confirmation.response",confirmation_id:prompt.confirmation_id,
+      nonce_response:prompt.nonce_challenge,approved:decision!=="deny"})
+    await a.next(decision==="revoke"?"chat.aborted":"chat.done",child)
+    const reply=calls.slice(before).find(v=>v.messages[0].content?.includes?.(plan.plan_id)&&v.messages.at(-1).role==="tool")
+    if(decision==="revoke"){
+      assert(!reply)
+      await a.rpc("thread.update",{thread_id,updates:{tool_whitelist:null}},"thread.updated")
+    }else{
+      const data=reply.messages.at(-1).content
+      if(decision==="allow")assert.match(data,/lookup-note/)
+      else assert.equal(JSON.parse(data).error_code,"user_denied")
+      assert.doesNotMatch(data,/body-stays-private/)
+      const result=await run("collect_handback",{worker_id:child},true,null,thread_id)
+      assert.equal(result.task_result.plan_id,plan.plan_id)
+      assert(result.task_result.source.version)
+    }
+    await run("worker_release",{worker_id:child},true,null,thread_id)
+    const board=await a.rpc("board.get",{thread_id},"board.get")
+    assert.equal(board.open_intent_count,1)
+    assert.equal((await a.rpc("board.stop",{thread_id,user_gesture:true,expected_revision:board.stop_revision},"board.stopped")).raw_board.status,"abandoned")
+  }
+  console.log("PASS planned index reads enforce immutable scope, per-query consent, denial and revocation")
   const restricted="restricted-index"
   await a.rpc("thread.create",{id:restricted},"thread.created")
   await a.rpc("thread.update",{thread_id:restricted,updates:{tool_whitelist:["list_tabs","spawn_worker"]}},"thread.updated")

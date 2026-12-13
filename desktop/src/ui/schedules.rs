@@ -123,7 +123,7 @@ impl Workspace {
         );
         cx.spawn_in(w, async move |this, cx| {
             let ok = answer.await == Ok(1);
-            let _ = this.update_in(cx, |s, w, cx| {
+            let _ = crate::update_origin(&this, cx, |s, w, cx| {
                 if s.studio.schedules.confirming != Some(token) {
                     return;
                 }

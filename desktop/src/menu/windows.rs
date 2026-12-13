@@ -66,6 +66,26 @@ pub(crate) fn move_panel(w: &Window, anchor: Point<Pixels>) -> bool {
     }
 }
 
+pub(crate) fn panel_visible(w: &Window, show: bool) -> bool {
+    let Some(hwnd) = handle(w) else { return false };
+    // SAFETY: queue the visibility change on GPUI's own HWND without stealing focus.
+    unsafe { ShowWindowAsync(hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE }) != 0 }
+}
+
+// Called on a later turn, after panel_visible(false). ShowWindowAsync
+// only acknowledges queuing, so verify the live HWND after composition.
+pub(crate) fn dismiss_countdown(w: &Window) -> bool {
+    let Some(hwnd) = handle(w) else { return false };
+    // SAFETY: the borrowed HWND is on the GPUI thread. No synchronous
+    // visibility change here, which would reenter the window's callbacks.
+    unsafe {
+        ::windows::Win32::Graphics::Dwm::DwmFlush().is_ok()
+            && IsWindow(hwnd) != 0
+            && IsIconic(hwnd) == 0
+            && IsWindowVisible(hwnd) == 0
+    }
+}
+
 pub(super) fn hide(w: &Window) -> bool {
     let Some(hwnd) = handle(w) else {
         return false;
@@ -73,23 +93,75 @@ pub(super) fn hide(w: &Window) -> bool {
     // SAFETY: asynchronous to avoid re-entering a GPUI close callback.
     unsafe { ShowWindowAsync(hwnd, SW_HIDE) != 0 }
 }
-pub(super) fn restore(w: &Window) -> bool {
-    let Some(hwnd) = handle(w) else {
-        return false;
+// Wait for the actual show, and never steal focus back after an
+// intervening switch to a third application.
+fn request_focus(
+    visible: bool,
+    minimized: bool,
+    before: usize,
+    current: usize,
+    owner: usize,
+) -> bool {
+    visible && !minimized && current != owner && (current == 0 || current == before)
+}
+
+pub(super) fn restore(w: &Window, cx: &gpui_kit::App) {
+    let Some(hwnd) = handle(w) else { return };
+    // SAFETY: only queue visibility changes here. Synchronous ShowWindow
+    // can re-enter GPUI before the current window update has unwound.
+    let before = unsafe {
+        let before = GetForegroundWindow() as usize;
+        let command = if IsIconic(hwnd) != 0 {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        if ShowWindowAsync(hwnd, command) == 0 {
+            w.request_attention();
+            return;
+        }
+        before
     };
-    // SAFETY: do not simulate keyboard input to bypass focus policy.
-    unsafe {
-        ShowWindowAsync(
-            hwnd,
-            if IsIconic(hwnd) != 0 {
-                SW_RESTORE
-            } else {
-                SW_SHOW
-            },
-        );
-        SetForegroundWindow(hwnd);
-    }
-    true
+    // Reborrow the original GPUI window after dispatch, never a cached
+    // HWND. Windows may refuse a foreground request. In that case use its
+    // normal taskbar notification, never simulated keyboard input.
+    w.spawn(cx, async move |cx| {
+        for _ in 0..4 {
+            cx.background_executor()
+                .timer(Duration::from_millis(16))
+                .await;
+            let done = cx.update(|w, _| {
+                let Some(hwnd) = handle(w) else { return true };
+                // SAFETY: no handle outlives this main-thread borrow.
+                unsafe {
+                    let visible = IsWindowVisible(hwnd) != 0;
+                    let minimized = IsIconic(hwnd) != 0;
+                    let current = GetForegroundWindow() as usize;
+                    if request_focus(visible, minimized, before, current, hwnd as usize)
+                        && SetForegroundWindow(hwnd) == 0
+                    {
+                        w.request_attention();
+                    }
+                    visible && !minimized
+                }
+            });
+            if done.unwrap_or(true) {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+#[cfg(test)]
+#[test]
+fn restoring_waits_for_visibility_and_respects_a_foreground_switch() {
+    assert!(!request_focus(false, false, 1, 1, 2));
+    assert!(!request_focus(true, true, 1, 1, 2));
+    assert!(!request_focus(true, false, 1, 2, 2));
+    assert!(!request_focus(true, false, 1, 3, 2));
+    assert!(request_focus(true, false, 1, 1, 2));
+    assert!(request_focus(true, false, 1, 0, 2));
 }
 
 #[derive(Default)]

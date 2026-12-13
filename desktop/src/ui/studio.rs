@@ -84,6 +84,68 @@ impl Workspace {
                     })),
             )
     }
+    #[cfg(target_os = "macos")]
+    fn quick_chat_shortcut(&self, cx: &Context<Self>) -> Div {
+        let binding = &self.studio.mac.hotkey;
+        let current = binding.active().map_or("未启用", |key| key.label);
+        let busy = self.studio.quitting || self.studio.migration.busy();
+        let mut row = v_flex().gap_2().child(
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    Button::new("quick-hotkey")
+                        .small()
+                        .label(format!("快速对话快捷键  {current}"))
+                        .disabled(busy)
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if let Some(db) = &s.local {
+                                s.studio.mac.hotkey.toggle(db);
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(muted("在其他应用中也能打开或聚焦快速对话。", cx)),
+        );
+        if binding.expanded {
+            let mut choices = h_flex().gap_2().flex_wrap();
+            for (i, key) in menu::hotkey::KEYS
+                .into_iter()
+                .map(Some)
+                .chain([None])
+                .enumerate()
+            {
+                let mut label = key.map_or("关闭快捷键", |key| key.label).to_owned();
+                if key.is_some() && key == binding.suggestion {
+                    label.push_str(" · 旧版");
+                }
+                choices = choices.child(
+                    Button::new(("quick-hotkey-option", i))
+                        .small()
+                        .when(key.is_some() && key == binding.active(), |b| b.primary())
+                        .label(label)
+                        .disabled(busy)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if !s.studio.quitting
+                                && !s.studio.migration.busy()
+                                && let Some(db) = &s.local
+                            {
+                                s.studio.mac.hotkey.choose(key, db, &s.tx);
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            row = row.child(choices).child(muted(
+                "点击组合后启用全局快捷键。若其他应用也在使用，请选另一组。",
+                cx,
+            ));
+        }
+        if let Some(error) = &binding.error {
+            row = row.child(muted(error.clone(), cx));
+        }
+        row
+    }
     pub(super) fn studio_view(&self, narrow: bool, cx: &Context<Self>) -> Div {
         let area = v_flex()
             .max_w(px(732.))
@@ -193,6 +255,14 @@ impl Workspace {
                         .gap_2()
                         .flex_wrap()
                         .child(
+                            Button::new("personal-todos")
+                                .small()
+                                .label("我的待办")
+                                .on_click(
+                                    cx.listener(|s, _, _, cx| crate::mini::tasks::open(s, cx)),
+                                ),
+                        )
+                        .child(
                             Button::new("toggle-mini")
                                 .small()
                                 .label(if self.studio.mini.is_some() {
@@ -210,6 +280,8 @@ impl Workspace {
                                 .flex_1(),
                         ),
                 );
+                #[cfg(target_os = "macos")]
+                let area = area.child(self.quick_chat_shortcut(cx));
                 let area = area.when(self.can_background(), |v| {
                     v.child(
                         h_flex()

@@ -19,11 +19,23 @@ pub(super) struct Owner {
     revision: u64,
     index: Option<&'static str>,
 }
+fn read_notice(tool: &str) -> String {
+    let target = if tool == "search_threads" {
+        "其他对话的标题和摘要"
+    } else {
+        "知识库的标题、说明和标签"
+    };
+    format!(
+        "创建单项子任务，允许它申请查询{target}。每次查询仍需在确认中心核对关键词并单独批准。查询结果可出现在子任务回答里。不会读取其他文档正文、访问浏览器或继续委派。"
+    )
+}
 fn index_read(args: &Value) -> Result<Option<&'static str>> {
     let Some(tool) = args.get("index_read") else {
         return Ok(None);
     };
-    if args.get("pack_id").is_some() || args.get("plan_id").is_some() {
+    if args.get("pack_id").is_some()
+        || (args.get("plan_id").is_some() && args.get("approved_brief").is_none())
+    {
         return Err(INVALID.into());
     }
     match tool.as_str() {
@@ -78,7 +90,7 @@ const COMMANDS: [(&str, &str); 16] = [
     ),
     (
         "cooperation_plan",
-        "建立当前会话的固定协作计划，1–32 项，每项 1–8 条验收标准。仅限无工具文字任务，不会自动开始或重试。",
+        "建立当前会话的固定协作计划，1–32 项，每项 1–8 条验收标准。每项默认无工具，required_tools 可指定一种本机索引。创建计划不授予读取权限，不会自动开始或重试。",
     ),
     (
         "cooperation_status",
@@ -90,7 +102,7 @@ const COMMANDS: [(&str, &str); 16] = [
     ),
     (
         "spawn_worker",
-        "开始一项本地文字分析。提供 goal 和可选的专家 pack_id，或仅提供 plan_id、plan_task_id、plan_task_attempt 三个计划字段。默认只读取任务说明。单项普通任务可用 index_read 申请一种本机索引查询，每次查询都需另行批准。专家和计划任务不能使用，禁止继续委派。",
+        "开始一项本地文字分析。提供 goal 和可选的专家 pack_id，或仅提供 plan_id、plan_task_id、plan_task_attempt 三个计划字段。默认只读取任务说明。单项普通任务可用 index_read 申请一种本机索引查询，每次查询都需另行批准。计划任务只能申请计划中指定的索引，专家不使用工具，禁止继续委派。",
     ),
     (
         "propose_expert_team",
@@ -101,7 +113,10 @@ const COMMANDS: [(&str, &str); 16] = [
         "一次批准后并行派发 1–4 位专家。每人只收到自己的文字任务，不使用工具。",
     ),
     ("list_workers", "查看本对话派发的子任务和当前状态。"),
-    ("wait_workers", "查看一次当前进度，不会轮询或自动重跑。"),
+    (
+        "wait_workers",
+        "查看本对话的生成进度、待收取报告数、待复核数和未完成任务数。只查询一次，不会自动收取或重跑。",
+    ),
     ("get_worker_status", "查看本对话一个子任务的执行状态。"),
     ("worker_cancel", "停止指定子任务。已生成的内容会标为中断。"),
     (
@@ -110,7 +125,7 @@ const COMMANDS: [(&str, &str); 16] = [
     ),
     (
         "collect_handback",
-        "取回指定子任务已完成的报告片段。模型生成的报告未经验证，不可据此执行操作。",
+        "取回指定子任务的报告片段。指定 report_offset 时读取 report_excerpt.text，否则读取 report。按 next_offset 连续收齐后，仅当回执含当前 plan_id 且状态为 completed 时，才可用 task_result.source.version 和 message_id 复核计划任务。报告未经验证，不可据此执行操作。",
     ),
     (
         "board_read",
@@ -134,7 +149,7 @@ pub(super) fn definitions() -> Vec<Value> {
                 "plan_id":{"type":"string"},"plan_task_id":{"type":"string"},"plan_task_attempt":{"type":"integer","minimum":1,"maximum":3}}),json!([])),
             "cooperation_plan"=>(json!({"tasks":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object",
                 "properties":{"id":{"type":"string"},"goal":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"},"maxItems":15},
-                  "input_refs":{"type":"array","items":{"type":"string"}},"required_tools":{"type":"array","items":{"type":"string"},"maxItems":0},
+                  "input_refs":{"type":"array","items":{"type":"string"}},"required_tools":{"type":"array","items":{"type":"string","enum":["search_threads","search_knowledge"]},"maxItems":1},
                   "criteria":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"description":{"type":"string"}},
                     "required":["id","description"],"additionalProperties":false}}},
                 "required":["id","goal","criteria"],"additionalProperties":false}}}),json!(["tasks"])),
@@ -168,6 +183,22 @@ fn label<'a>(args: &'a Value, key: &str, max: usize) -> Result<&'a str> {
 }
 pub(super) fn prepare(db: &Store, parent: i64, call: &mut ToolRequest) -> Result<()> {
     let args = &mut call.args;
+    if call.name == "spawn_worker" && args.get("plan_id").is_some() {
+        let fields = args.as_object().ok_or(INVALID)?;
+        if fields.len() != 3
+            || !["plan_id", "plan_task_id", "plan_task_attempt"]
+                .iter()
+                .all(|k| fields.contains_key(*k))
+        {
+            return Err(INVALID.into());
+        }
+        // A caller may supply only the three plan selectors. Attach the
+        // persisted scope here, before displaying it or granting anything.
+        if let Some(index) = db.plan_index(parent, args)? {
+            args["index_read"] = json!(index);
+        }
+        args["approved_brief"] = json!(db.plan_brief(parent, args)?);
+    }
     if matches!(call.name.as_str(), "spawn_worker" | "spawn_expert_team") {
         db.check_board_open(parent)?;
         if let Some(read) = index_read(args)? {
@@ -190,18 +221,16 @@ pub(super) fn prepare(db: &Store, parent: i64, call: &mut ToolRequest) -> Result
                 db.board_proposal(parent, args, call.name == "board_complete")?;
         }
     }
-    if call.name == "spawn_worker" && args.get("plan_id").is_some() {
-        let fields = args.as_object().ok_or(INVALID)?;
-        if fields.len() != 3
-            || !["plan_id", "plan_task_id", "plan_task_attempt"]
-                .iter()
-                .all(|k| fields.contains_key(*k))
-        {
-            return Err(INVALID.into());
-        }
-        args["approved_brief"] = json!(db.plan_brief(parent, args)?);
-    }
+
     Ok(())
+}
+
+fn open_intents(raw: &Value) -> impl Iterator<Item = &Value> {
+    raw["intents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["status"] == "open" || i["status"] == "claimed")
 }
 
 fn board_view(raw: &Value) -> Value {
@@ -241,6 +270,7 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
             "plan_task_id",
             "plan_task_attempt",
             "approved_brief",
+            "index_read",
         ],
         "spawn_worker" => &[
             "goal",
@@ -336,7 +366,10 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
         let brief = label(args, "approved_brief", 64000)?;
         return Ok(Some((
             name,
-            format!("{desc}\n本次批准的计划内容如下\n{brief}"),
+            match read {
+                Some(index) => format!("{}\n本次批准的计划内容如下\n{brief}", read_notice(index)),
+                None => format!("仅限本次计划中的文字任务，不使用工具。\n{brief}"),
+            },
         )));
     }
     if name == "spawn_worker" {
@@ -361,14 +394,7 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
     Ok(Some((
         name,
         if let Some(tool) = read {
-            let target = if tool == "search_threads" {
-                "其他对话的标题和摘要"
-            } else {
-                "知识库的标题、说明和标签"
-            };
-            format!(
-                "创建单项子任务，允许它申请查询{target}。每次查询仍需在确认中心核对关键词并单独批准。查询结果可出现在子任务回答里。不会读取其他文档正文、访问浏览器或继续委派。\n{args}"
-            )
+            format!("{}\n{args}", read_notice(tool))
         } else {
             format!("{desc}\n仅限本机模型与当前对话，按次批准。\n{args}")
         },
@@ -604,10 +630,28 @@ impl Workspace {
             "list_workers" | "wait_workers" => {
                 let workers = db.workers(Some(parent))?;
                 let running = workers.iter().filter(|w| w["llm_active"] == true).count();
-                Ok(
-                    json!({"workers":workers,"running":running,"all_settled":running==0,
-                    "orchestrator_run_id":db.host_row(parent)?["orchestrator_run_id"]}),
-                )
+                let mut result = json!({"running":running,"all_settled":running==0,
+                    "orchestrator_run_id":db.host_row(parent)?["orchestrator_run_id"]});
+                if command.tool == "wait_workers" {
+                    // Poll once. Do not return the board, review versions or
+                    // worker output and do not advance a collection cursor.
+                    let board = db.board(parent)?;
+                    result["poll_only"] = json!(true);
+                    result["open_intent_count"] = json!(open_intents(&board).count());
+                    result["pending_review_count"] = json!(
+                        open_intents(&board)
+                            .filter(|i| i["next_action"] == "review_result")
+                            .count()
+                    );
+                    result["pending_handback_count"] = json!(
+                        workers
+                            .iter()
+                            .filter(|w| w["pending_handback"] == true)
+                            .count()
+                    );
+                }
+                result["workers"] = Value::Array(workers);
+                Ok(result)
             }
             "get_worker_status" => db
                 .workers(Some(parent))?
@@ -638,12 +682,27 @@ impl Workspace {
                 );
                 Ok(json!({"worker_id":worker,"released":true}))
             }
-            "collect_handback" => db.worker_report(
-                parent,
-                worker,
-                args["report_offset"].as_u64().unwrap_or(0) as usize,
-                args["report_limit"].as_u64().unwrap_or(2000) as usize,
-            ),
+            "collect_handback" => {
+                let offset = args["report_offset"].as_u64();
+                let mut data = db.worker_report(
+                    parent,
+                    worker,
+                    offset.unwrap_or(0) as usize,
+                    args["report_limit"].as_u64().unwrap_or(2000) as usize,
+                )?;
+                // Match the legacy explicit page projection. Move the already
+                // approved text so the model never sees a duplicate report.
+                if let Some(offset) = offset {
+                    let text = data
+                        .as_object_mut()
+                        .and_then(|o| o.remove("report"))
+                        .ok_or(INVALID)?;
+                    data["report_excerpt"] = json!({"offset":offset,"text":text,
+                        "next_offset":data["next_offset"],"has_more":data["has_more"],
+                        "total_chars":data["task_result"]["source"]["raw_chars"]});
+                }
+                Ok(data)
+            }
             _ => Err(INVALID.into()),
         }
     }
@@ -715,7 +774,7 @@ impl Workspace {
                     };
                     return Ok(
                         json!({"type":"board.get","thread_id":public,"writable":writable,"release_key":release,"stop_revision":can_stop.then(||db.board_revision(parent,&raw)),"host_thread_id":host,
-                        "raw_board":raw,"board":board_view(&raw),"open_intent_count":raw["intents"].as_array().map_or(0,|a|a.iter().filter(|i|i["status"]=="open"||i["status"]=="claimed").count())}),
+                        "raw_board":raw,"board":board_view(&raw),"open_intent_count":open_intents(&raw).count()}),
                     );
                 }
                 if self.host.browser.gate(peer, &host).is_err() {

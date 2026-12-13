@@ -21,6 +21,19 @@ const MAX_ARGUMENTS: usize = 64 * 1024;
 const BAD_TOOLS: &str = "工具配置无效";
 const BAD_MESSAGES: &str = "工具调用仅支持按顺序排列的纯文本对话";
 const TOOL_FAILED: &str = "工具执行失败";
+const ARTICLE_UNCONFIRMED: &str =
+    "未确认外站文档是否已打开。请检查 Chrome 后台标签页，手动关闭不需要的页面，勿重复操作。";
+
+fn article_failure(article: bool, error: &str) -> &'static str {
+    if !article {
+        return TOOL_FAILED;
+    }
+    match error {
+        "TASK_TAB_NOT_STARTED" => "来源或链接已变化，Chrome 未开始打开文档。请重新确认链接。",
+        "TASK_TAB_ROLLED_BACK" => "文档核对未通过，Chrome 已关闭本次新建的后台标签页。",
+        _ => ARTICLE_UNCONFIRMED,
+    }
+}
 
 struct ToolCall {
     id: String,
@@ -118,8 +131,10 @@ impl Endpoint {
                 messages.push(assistant_message(reply.content.as_deref(), &reply.calls));
                 for tool_call in reply.calls {
                     cancel.check()?;
+                    let article =
+                        tool_call.name == "navigate" && tool_call.parsed["open_article"] == true;
                     let mut result = call(&tool_call.name, tool_call.parsed)
-                        .map_err(|_| TOOL_FAILED.to_owned())?;
+                        .map_err(|error| article_failure(article, &error).to_owned())?;
                     cancel.check()?;
                     let completed = tool_call.name == "board_complete" && result["success"] == true;
                     // A reviewed frame may accompany exactly one final, tool-free
@@ -679,6 +694,66 @@ mod tests {
             assert_eq!(callback_count, 0);
             assert!(output.is_empty());
             assert!(!error.contains(secret) && !error.contains("private"));
+        }
+    }
+
+    #[test]
+    fn unverified_article_stops_followup_and_surfaces_only_a_fixed_chrome_notice() {
+        assert_eq!(article_failure(false, "TASK_TAB_ROLLED_BACK"), TOOL_FAILED);
+        assert!(article_failure(true, "TASK_TAB_ROLLED_BACK").contains("已关闭"));
+        assert!(article_failure(true, "TASK_TAB_NOT_STARTED").contains("未开始"));
+        assert_eq!(
+            article_failure(true, "TASK_TAB_ROLLED_BACK private"),
+            ARTICLE_UNCONFIRMED
+        );
+        for external in [false, true] {
+            let (base, server) = serve(1, move |_, _| {
+                response(
+                    None,
+                    vec![
+                        call(
+                            "first",
+                            "navigate",
+                            if external {
+                                json!({"open_article":true})
+                            } else {
+                                json!({"url":"same"})
+                            },
+                        ),
+                        call("next", "navigate", json!({"url":"other"})),
+                    ],
+                    10,
+                    0,
+                )
+            });
+            let mut definitions = tools();
+            definitions[0]["function"]["name"] = json!("navigate");
+            let mut count = 0;
+            let error = Endpoint::local(&base, "")
+                .unwrap()
+                .with_tools(
+                    MODEL,
+                    messages(),
+                    Arc::default(),
+                    definitions,
+                    |_, _| {
+                        count += 1;
+                        Err("private redirect".into())
+                    },
+                    |_| {},
+                )
+                .unwrap_err();
+            server.join().unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(
+                error,
+                if external {
+                    ARTICLE_UNCONFIRMED
+                } else {
+                    TOOL_FAILED
+                }
+            );
+            assert!(!error.contains("private"));
         }
     }
 

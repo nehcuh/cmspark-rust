@@ -153,3 +153,50 @@ impl Store {
         }
     }
 }
+
+// Personal tasks stay separate from executable background jobs. The desktop
+// reads only the displayed fields, never the full archive or screenshots.
+#[derive(Clone)]
+pub(crate) struct PersonalTask {
+    pub id: String,
+    pub revision: u64,
+    pub title: String,
+    pub owner: String,
+    pub deadline: Option<String>,
+    pub feedback_pending: bool,
+}
+
+impl Store {
+    pub(crate) fn task_slice(
+        &self,
+        done: bool,
+        offset: usize,
+        limit: usize,
+    ) -> crate::Result<(usize, Vec<PersonalTask>)> {
+        let read = || -> Result<_> {
+            let status = if done { "done" } else { "open" };
+            let tx = self.db.unchecked_transaction()?;
+            let count=tx.query_row("SELECT count(*) FROM panel_personal_todos WHERE json_extract(data,'$.handling_status')=?",[status],|r|r.get(0))?;
+            let mut query=tx.prepare("SELECT id,json_extract(data,'$.revision'),json_extract(data,'$.title'),
+              json_extract(data,'$.owner'),json_extract(data,'$.due_at'),json_extract(data,'$.feedback_status')='pending'
+              FROM panel_personal_todos WHERE json_extract(data,'$.handling_status')=?
+              ORDER BY rowid DESC LIMIT ? OFFSET ?")?;
+            let rows = query
+                .query_map(params![status, limit.min(25), offset], |r| {
+                    Ok(PersonalTask {
+                        id: r.get(0)?,
+                        revision: r.get(1)?,
+                        title: r.get(2)?,
+                        owner: r.get(3)?,
+                        deadline: r.get(4)?,
+                        feedback_pending: r.get(5)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(query);
+            tx.commit()?;
+            Ok((count, rows))
+        };
+        read().map_err(|e| e.1.to_owned())
+    }
+}

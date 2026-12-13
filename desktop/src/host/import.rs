@@ -228,8 +228,7 @@ impl Workspace {
                     let display = path.display().to_string();
                     (Source::Selection(path), display)
                 };
-                if !this
-                    .update_in(cx, |s, _, _| s.import_current(ticket))
+                if !crate::update_origin(&this, cx, |s, _, _| s.import_current(ticket))
                     .unwrap_or(false)
                 {
                     return Err(EXPIRED.into());
@@ -238,27 +237,26 @@ impl Workspace {
                     .spawn(async move { local::prepare(source, kind, &stop, started) })
                     .await?;
                 let (title, detail, action) = prepared.review();
-                let answer = this
-                    .update_in(cx, |s, w, cx| {
-                        s.import_current(ticket).then(|| {
-                            w.prompt(
-                                PromptLevel::Warning,
-                                title,
-                                Some(&format!("来源 {display}\n{detail}")),
-                                &[PromptButton::cancel("取消"), PromptButton::new(action)],
-                                cx,
-                            )
-                        })
+                let answer = crate::update_origin(&this, cx, |s, w, cx| {
+                    s.import_current(ticket).then(|| {
+                        w.prompt(
+                            PromptLevel::Warning,
+                            title,
+                            Some(&format!("来源 {display}\n{detail}")),
+                            &[PromptButton::cancel("取消"), PromptButton::new(action)],
+                            cx,
+                        )
                     })
-                    .map_err(|_| EXPIRED)?
-                    .ok_or(EXPIRED)?;
+                })
+                .map_err(|_| EXPIRED)?
+                .ok_or(EXPIRED)?;
                 if answer.await != Ok(1) {
                     return Err(CANCELLED.into());
                 }
                 Ok(prepared)
             }
             .await;
-            let _ = this.update_in(cx, |s, _, cx| {
+            let _ = crate::update_origin(&this, cx, |s, _, cx| {
                 let valid = s.import_current(ticket);
                 let Some(p) = s.host.import.take_if(|p| p.ticket == ticket) else {
                     return;

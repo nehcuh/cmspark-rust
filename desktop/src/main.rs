@@ -204,6 +204,17 @@ enum Mode {
     Error(String),
 }
 
+/// Workspace is rendered by several windows. WeakEntity::update_in looks
+/// up its last viewer, which can be a different or already closed window.
+/// Use the exact window that owns this spawn_in, including recording sheets.
+fn update_origin<R>(
+    owner: &WeakEntity<Workspace>,
+    cx: &mut AsyncWindowContext,
+    f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) -> R,
+) -> gpui_kit::Result<R> {
+    cx.update(|w, app| owner.update(app, |s, cx| f(s, w, cx)))?
+}
+
 impl Workspace {
     fn new(mode: Mode, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let (local, socket, err) = match mode {
@@ -254,25 +265,29 @@ impl Workspace {
                 .placeholder("输入模型名称，或从下方选择")
                 .default_value(chosen.clone())
         });
+        let editor = cx.weak_entity();
+        let settings = cx.weak_entity();
         #[allow(unused_mut)]
         let mut subs = vec![
-            cx.subscribe_in(&input, w, |s, _, e, w, cx| {
-                match e {
-                    InputEvent::PressEnter {
-                        shift: false,
-                        secondary,
-                    } if *secondary != s.plain_enter
-                        && s.page == Page::Chat
-                        && s.panel == Panel::None =>
-                    {
-                        s.submit(false, w, cx)
+            w.subscribe(&input, cx, move |_, e: &InputEvent, w, cx| {
+                let _ = editor.update(cx, |s, cx| {
+                    match e {
+                        InputEvent::PressEnter {
+                            shift: false,
+                            secondary,
+                        } if *secondary != s.plain_enter
+                            && s.page == Page::Chat
+                            && s.panel == Panel::None =>
+                        {
+                            s.submit(false, w, cx)
+                        }
+                        InputEvent::Change => s.draft_later(cx),
+                        _ => {}
                     }
-                    InputEvent::Change => s.draft_later(cx),
-                    _ => {}
-                }
-                cx.notify()
+                    cx.notify()
+                });
             }),
-            cx.subscribe_in(&search, w, |s, _, e, _, cx| {
+            cx.subscribe(&search, |s, _, e, cx| {
                 if matches!(e, InputEvent::Change) {
                     s.debounce = Some(cx.spawn(async move |this, cx| {
                         cx.background_executor()
@@ -285,14 +300,16 @@ impl Workspace {
                     }));
                 }
             }),
-            cx.subscribe_in(&key, w, |s, _, e, _, cx| {
+            cx.subscribe(&key, |s, _, e, cx| {
                 if matches!(e, InputEvent::Change) {
                     s.key_changed(cx);
                 }
             }),
-            cx.observe_in(&key, w, |s, _, _, cx| s.check_key_change(cx)),
-            cx.observe_in(&base, w, |s, _, w, cx| s.address_changed(w, cx)),
-            cx.subscribe_in(&title, w, |s, _, e, _, cx| {
+            cx.observe(&key, |s, _, cx| s.check_key_change(cx)),
+            w.observe(&base, cx, move |_, w, cx| {
+                let _ = settings.update(cx, |s, cx| s.address_changed(w, cx));
+            }),
+            cx.subscribe(&title, |s, _, e, cx| {
                 if matches!(e, InputEvent::PressEnter { .. }) {
                     s.rename(cx)
                 }
@@ -339,15 +356,14 @@ impl Workspace {
                 {
                     batch.push(next);
                 }
-                if this
-                    .update_in(cx, |s, w, cx| {
-                        for e in batch {
-                            s.receive(e, w, cx);
-                        }
-                        s.sync_list(false, cx);
-                        cx.notify();
-                    })
-                    .is_err()
+                if update_origin(&this, cx, |s, w, cx| {
+                    for e in batch {
+                        s.receive(e, w, cx);
+                    }
+                    s.sync_list(false, cx);
+                    cx.notify();
+                })
+                .is_err()
                 {
                     break;
                 }

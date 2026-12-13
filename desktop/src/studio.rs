@@ -37,6 +37,7 @@ pub(crate) fn reopen(cx: &mut App) {
 
 #[cfg(target_os = "macos")]
 pub struct MacWorkspace {
+    pub(crate) hotkey: menu::hotkey::Hotkey,
     pub desktop: crate::desktop::State,
     pub source: Source,
     pub model: Option<PathBuf>,
@@ -65,6 +66,7 @@ pub struct Studio {
     pub mini: Option<AnyWindowHandle>,
     pub(crate) quick: crate::mini::chat::State,
     pub mini_meeting: Option<AnyWindowHandle>,
+    pub mini_tasks: Option<AnyWindowHandle>,
     #[cfg(not(target_os = "macos"))]
     pub(crate) main_handle: AnyWindowHandle,
     pub opening_mini: bool,
@@ -164,7 +166,7 @@ impl Studio {
     ) -> Self {
         let query = {
             let query = cx.new(|cx| InputState::new(w, cx).placeholder("搜索文件名和正文"));
-            subs.push(cx.subscribe_in(&query, w, |s, _, e, _, cx| {
+            subs.push(cx.subscribe(&query, |s, _, e, cx| {
                 if matches!(e, InputEvent::Change) {
                     s.search_files(cx)
                 }
@@ -175,7 +177,7 @@ impl Studio {
             let address = cx.new(|cx| InputState::new(w, cx).placeholder("https://example.com"));
             let goal = cx.new(|cx| InputState::new(w, cx).placeholder("想从这个页面了解什么？"));
             let value = cx.new(|cx| InputState::new(w, cx).placeholder("仅填写普通文本"));
-            subs.push(cx.subscribe_in(&address, w, |s, _, e, _, cx| {
+            subs.push(cx.subscribe(&address, |s, _, e, cx| {
                 if matches!(e, InputEvent::PressEnter { .. }) && s.page == Page::Web {
                     s.navigate(cx)
                 }
@@ -216,10 +218,22 @@ impl Studio {
                 .unwrap_or(true)
         });
         let weak = cx.weak_entity();
+        let main = w.window_handle();
         App::on_action(cx, move |_: &Quit, cx| {
-            if weak.update(cx, |s, cx| s.try_close(cx)).unwrap_or(true) {
-                cx.quit()
-            }
+            // A shortcut can originate in a compact window while the main
+            // workspace is hidden. Wait until the current dispatch unwinds.
+            let owner = weak.clone();
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |_, w, cx| {
+                    let _ = owner.update(cx, |s, cx| {
+                        if s.local.is_some() {
+                            s.menu_command(menu::Command::Quit, w, cx);
+                        } else {
+                            cx.quit();
+                        }
+                    });
+                });
+            });
         });
         subs.push(cx.on_app_quit(|s, _| {
             s.studio.migration.cancel();
@@ -234,6 +248,7 @@ impl Studio {
             mini: None,
             quick: Default::default(),
             mini_meeting: None,
+            mini_tasks: None,
             #[cfg(not(target_os = "macos"))]
             main_handle: w.window_handle(),
             opening_mini: false,
@@ -283,6 +298,7 @@ impl Studio {
                     None
                 },
                 termination: None,
+                hotkey: menu::hotkey::Hotkey::load(db, tx),
             },
         };
         #[cfg(target_os = "macos")]
@@ -372,7 +388,7 @@ impl Workspace {
         );
         cx.spawn_in(w, async move |this, cx| {
             let approved = answer.await == Ok(1);
-            let _ = this.update_in(cx, |s, w, cx| {
+            let _ = crate::update_origin(&this, cx, |s, w, cx| {
                 s.studio.tray_prompt = false;
                 if approved
                     && !s.studio.quitting
@@ -406,7 +422,7 @@ impl Workspace {
                     let opened = mini::open(self.cat.clone(), self.tx.clone(), cx);
                     cx.spawn_in(w, async move |this, cx| {
                         let result = opened.await;
-                        let _ = this.update_in(cx, |s, w, cx| {
+                        let _ = crate::update_origin(&this, cx, |s, w, cx| {
                             s.studio.opening_mini = false;
                             match result {
                                 Ok(h) if s.studio.quitting => mini::close(h, cx),
@@ -936,65 +952,76 @@ impl Workspace {
         self.studio.web.model_review = Some(ticket);
         cx.spawn_in(w, async move |this, cx| {
             let read: Result<Material> = match input {
-                Input::Transcript(id, path) => cx
-                    .background_executor()
-                    .spawn(async move {
-                        MinutesSource::read(&path).map(|source| Material::Transcript(id, source))
-                    })
-                    .await,
-                Input::Ready(value)=>Ok(value),
+                Input::Transcript(id, path) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            MinutesSource::read(&path)
+                                .map(|source| Material::Transcript(id, source))
+                        })
+                        .await
+                }
+                Input::Ready(value) => Ok(value),
             };
-            let prompt = this
-                .update_in(cx, |s, w, cx| {
-                    if s.studio.web.model_review != Some(ticket) {
+            let prompt = crate::update_origin(&this, cx, |s, w, cx| {
+                if s.studio.web.model_review != Some(ticket) {
+                    return None;
+                }
+                let material = match read {
+                    Ok(data) => data,
+                    Err(e) => {
+                        s.studio.web.model_review = None;
+                        s.notice = e;
+                        cx.notify();
                         return None;
                     }
-                    let material = match read {
-                        Ok(data) => data,
-                        Err(e) => {
+                };
+                let (title, description) = match &material {
+                    Material::Transcript(id, source) => (
+                        "将这份会议转写交给模型生成纪要？",
+                        format!("转写 #{id} 将分 {} 段发送，包含署名和原文。", source.count),
+                    ),
+                    Material::Review(task) => match task.description() {
+                        Ok(details) if s.matches_review(task, cx) => details,
+                        other => {
                             s.studio.web.model_review = None;
-                            s.notice = e;
+                            s.notice = other
+                                .err()
+                                .unwrap_or_else(|| "校阅内容已变化，请重新核对。".into());
                             cx.notify();
                             return None;
                         }
-                    };
-                    let (title, description) = match &material {
-                        Material::Transcript(id, source) => (
-                            "将这份会议转写交给模型生成纪要？",
-                            format!("转写 #{id} 将分 {} 段发送，包含署名和原文。", source.count),
+                    },
+                    Material::Web(_, page) => (
+                        "将当前网页快照交给模型分析？",
+                        format!(
+                            "将发送问题、页面标题、{} 字正文及可点选的控件名称。模型只提供建议。",
+                            page.text.chars().count()
                         ),
-                        Material::Review(task) => match task.description() {
-                            Ok(details) if s.matches_review(task,cx) => details,
-                            other => {
-                                s.studio.web.model_review=None;
-                                s.notice=other.err().unwrap_or_else(||"校阅内容已变化，请重新核对。".into());
-                                cx.notify();
-                                return None;
-                            }
-                        },
-                        Material::Web(_, page) => (
-                            "将当前网页快照交给模型分析？",
-                            format!(
-                                "将发送问题、页面标题、{} 字正文及可点选的控件名称。模型只提供建议。",
-                                page.text.chars().count()
-                            ),
-                        ),
-                    };
-                    let detail = format!(
-                        concat!(
-                            "{}\n模型  {}\n地址  {}\n",
-                            "仅发送文字。网关可能转发，取消或生成失败也无法撤回已发送的内容。"
-                        ),
-                        description, model.name, model.endpoint.base()
-                    );
-                    let answer = w.prompt(
-                        PromptLevel::Warning, title, Some(&detail),
-                        &[PromptButton::cancel("取消"), PromptButton::new("仅本次发送")], cx,
-                    );
-                    Some((material, answer))
-                })
-                .ok()
-                .flatten();
+                    ),
+                };
+                let detail = format!(
+                    concat!(
+                        "{}\n模型  {}\n地址  {}\n",
+                        "仅发送文字。网关可能转发，取消或生成失败也无法撤回已发送的内容。"
+                    ),
+                    description,
+                    model.name,
+                    model.endpoint.base()
+                );
+                let answer = w.prompt(
+                    PromptLevel::Warning,
+                    title,
+                    Some(&detail),
+                    &[
+                        PromptButton::cancel("取消"),
+                        PromptButton::new("仅本次发送"),
+                    ],
+                    cx,
+                );
+                Some((material, answer))
+            })
+            .ok()
+            .flatten();
             let decision = if let Some((material, answer)) = prompt {
                 let when = std::time::Instant::now();
                 Some((material, answer.await == Ok(1), when))
@@ -1019,7 +1046,7 @@ impl Workspace {
                 if s.page != target
                     || s.studio.quitting
                     || when.elapsed() >= Duration::from_secs(90)
-                    || !s.unchanged_text_target(&model,translation)
+                    || !s.unchanged_text_target(&model, translation)
                 {
                     s.notice = "确认已过期或模型发生变化，请重新核对。".into();
                     cx.notify();
@@ -1028,12 +1055,12 @@ impl Workspace {
                 let req = match material {
                     Material::Transcript(id, source) => Request::Minutes(id, model, source),
                     Material::Review(task) => {
-                        if !s.matches_review(&task,cx) {
-                            s.notice="转写版本、段落或问题已变化，未发送。".into();
+                        if !s.matches_review(&task, cx) {
+                            s.notice = "转写版本、段落或问题已变化，未发送。".into();
                             cx.notify();
                             return;
                         }
-                        Request::Review(model,task)
+                        Request::Review(model, task)
                     }
                     Material::Web(goal, page) => {
                         if s.studio.runtime.snapshot.as_ref() != Some(&page)
@@ -1211,6 +1238,42 @@ impl Workspace {
             self.notice = "已加入本机草稿。请检查内容后再发送。".into()
         }
         cx.notify()
+    }
+}
+
+#[cfg(test)]
+mod quit_tests {
+    #[gpui_kit::test]
+    fn quitting_from_quick_chat_reveals_a_veto_in_the_original_workspace(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt;
+        let (main, workspace) = crate::tests::fixture(cx, false);
+        cx.update(|cx| {
+            workspace.update(cx, |s, cx| {
+                // A local key update must never be interrupted by Quit.
+                s.host.book.busy = true;
+                s.studio.quick.draft = "保留未发送的草稿".into();
+                crate::mini::chat::open(s, cx);
+            })
+        });
+        cx.run_until_parked();
+        let chat = workspace.read_with(cx, |s, _| s.studio.quick.window.unwrap());
+        chat.update(cx, |_, w, cx| {
+            w.render_frame(cx);
+            w.activate_window();
+        })
+        .unwrap();
+        assert_eq!(cx.read(|cx| cx.active_window()), Some(chat));
+        cx.dispatch_action(chat, crate::Quit);
+        cx.run_until_parked();
+        workspace.read_with(cx, |s, _| {
+            assert!(s.notice.contains("正在更新本机密钥"));
+            assert!(!s.studio.quitting);
+            assert_eq!(s.studio.quick.window, Some(chat));
+            assert_eq!(s.studio.quick.draft, "保留未发送的草稿");
+        });
+        assert_eq!(cx.read(|cx| cx.active_window()), Some(main));
     }
 }
 

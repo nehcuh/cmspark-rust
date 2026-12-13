@@ -2,6 +2,31 @@
 //! background model use, vision, API key, or application/file-system access.
 use super::{Connection, Store, Value, data::Data, json, valid_font, valid_shortcut};
 use rusqlite::params;
+pub(crate) const QUICK_IDLE: &str = "quick_resume_idle_minutes";
+pub(crate) const IDLE_OPTIONS: [(i64, &str); 5] = [
+    (0, "新建"),
+    (5, "5 分"),
+    (10, "10 分"),
+    (30, "30 分"),
+    (-1, "继续"),
+];
+fn interval(n: i64) -> bool {
+    IDLE_OPTIONS.iter().any(|(v, _)| *v == n)
+}
+impl Store {
+    pub(crate) fn quick_idle(&self) -> i64 {
+        self.get(QUICK_IDLE)
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse().ok())
+            .filter(|v| interval(*v))
+            .unwrap_or(10)
+    }
+    pub(crate) fn set_quick_idle(&self, n: i64) -> bool {
+        interval(n) && self.set(QUICK_IDLE, &n.to_string()).is_ok()
+    }
+}
+
 #[derive(Default, PartialEq, Eq)]
 pub(crate) struct Preferences {
     rows: Vec<(&'static str, String, String)>,
@@ -49,6 +74,34 @@ impl Preferences {
     ) -> rusqlite::Result<Self> {
         let mut rows = vec![];
         let empty = |key: &str| missing(db, key);
+        // A legacy shortcut can only populate a suggestion. The registration
+        // itself always requires a separate native user choice.
+        #[cfg(target_os = "macos")]
+        {
+            use crate::menu::hotkey::{HINT, PREF, known};
+            if let Some(key) = summoner["hotkey"].as_str().and_then(known)
+                && empty(PREF)?
+                && empty(HINT)?
+            {
+                rows.push((
+                    HINT,
+                    key.combo.to_owned(),
+                    format!("快速对话快捷键建议 {}（未启用）", key.label),
+                ));
+            }
+        }
+        if let Some(minutes) = summoner["resume_idle_minutes"]
+            .as_i64()
+            .filter(|n| interval(*n))
+            && empty(QUICK_IDLE)?
+        {
+            let label = match minutes {
+                0 => "快速对话每次新建".to_owned(),
+                -1 => "快速对话始终继续".to_owned(),
+                n => format!("快速对话闲置 {n} 分钟后新建"),
+            };
+            rows.push((QUICK_IDLE, minutes.to_string(), label));
+        }
         if let Some(font) = summoner["conversation_font_size"]
             .as_str()
             .filter(|v| valid_font(v))

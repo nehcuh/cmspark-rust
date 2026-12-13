@@ -39,20 +39,25 @@ pub(crate) struct Prepared {
 }
 
 /// A local review has no database effect until the user accepts the title.
-#[cfg(target_os = "macos")]
 pub(crate) struct MiniTodo {
     picture: Picture,
     revision: u64,
 }
 
-#[cfg(target_os = "macos")]
 impl MiniTodo {
     pub(crate) fn prepare(
         bytes: Zeroizing<Vec<u8>>,
         revision: u64,
         language: &str,
     ) -> crate::Result<Self> {
-        Self::read(bytes, revision, language, vision::recognize)
+        #[cfg(target_os = "macos")]
+        {
+            Self::read(bytes, revision, language, vision::recognize)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self::read(bytes, revision, language, |_, _| None)
+        }
     }
 
     pub(super) fn read(
