@@ -22,8 +22,7 @@ impl Workspace {
                 }
             }
         };
-        self.host.status = note.clone();
-        self.notice = note;
+        self.announce_pairing(note);
         cx.notify()
     }
 
@@ -178,7 +177,6 @@ impl Workspace {
                                 if let Err(e) = s.close_host(true) {
                                     s.host.status = e;
                                 }
-                                s.notice.clear();
                                 cx.notify();
                             }),
                         ))
@@ -195,7 +193,6 @@ impl Workspace {
                                 if let Err(e) = s.close_host(false) {
                                     s.host.status = e;
                                 }
-                                s.notice.clear();
                                 cx.notify();
                             })),
                     ),

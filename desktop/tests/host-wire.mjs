@@ -119,8 +119,10 @@ async function probe(bin) {
     { stdio: ["ignore", "pipe", "inherit"] })
   const exit = once(child, "exit")
   const keys = []
+  let enrollments = 0
   createInterface({ input: child.stdout }).on("line", line => {
     if (line.startsWith("WIRE ")) keys.push(JSON.parse(line.slice(5)))
+    if (line === "WIRE_ENROLLED") enrollments++
   })
 
   try {
@@ -137,7 +139,7 @@ async function probe(bin) {
     }
     for (const [headers, path] of [
       [{}, "/"], [{ origin: "https://example.invalid" }, "/"],
-      [{ origin: "chrome-extension://" + "a".repeat(32) }, "/"],
+      [{ origin: "chrome-extension://malformed" }, "/"],
       [{ origin, headers: { Host: "localhost:" + port } }, "/"], [{ origin }, "/?wrong=1"],
     ]) {
       const bad = raw(headers, path)
@@ -169,7 +171,8 @@ async function probe(bin) {
       await wait(link.closed, test)
       assert.equal(link.frames.length, 1)
     }
-    console.log("PASS pinned extension origin, Host, path, pre-auth gate, version, nonce replay and forged surface")
+    assert.equal(enrollments, 0)
+    console.log("PASS extension origin, Host, path, pre-auth gate, version, nonce replay and forged surface")
 
     // Keep an authenticated legacy connection live during a first switch.
     // Never use a real Companion port, secret or config directory.
@@ -209,8 +212,10 @@ async function probe(bin) {
           delete chrome.runtime.lastError
         }
       }
+      // Start with no ID on the Rust side. The real service-worker path must
+      // complete auth.enroll / auth.confirm, then fail its first storage write.
       const first = a.pair(key)
-      await wait(() => fail, "proof before storage")
+      await wait(() => fail && enrollments === 1, "first enrollment confirmed before storage failure")
       assert.equal(await a.pair(previous), false)
       assert(prior() && stored.wsSharedSecret === previous && a.inbox.length === 0)
       fail()
@@ -218,12 +223,20 @@ async function probe(bin) {
       assert(prior() && stored.wsSharedSecret === previous && a.inbox.length === 0)
       chrome.storage.local.set = save
       await wait(() => [...sockets].every(s => ![url, url + "/"].includes(s.url) || s.readyState === WebSocket.CLOSED), "staged socket closed")
+      // The confirmed identity remains pinned despite the failed storage
+      // write. A different valid extension must not receive a challenge.
+      const other = raw({ origin: "chrome-extension://" + "a".repeat(32) })
+      await wait(other.closed, "pinned identity after failed first write")
+      assert.equal(other.frames.length, 0)
+      assert(prior() && stored.wsSharedSecret === previous)
       assert(await a.pair(key))
-      assert(!prior() && a.connected())
+      assert(!prior() && a.connected() && stored.wsSharedSecret === key)
+      assert.equal(enrollments, 1)
       await wait(() => !legacy.clients.size, "legacy peer closed")
       assert.equal(JSON.stringify(await a.upload({ type: "ws.getPairingStatus" })),
         JSON.stringify({ paired: true, desktop: "rust", port }))
       console.log("PASS verified first switch, actual Companion proof, storage rollback, concurrent writer guard and safe status")
+      console.log("PASS first enrollment pins the extension and retries the original code after failed browser storage")
     } finally {
       for (const peer of legacy.clients) peer.terminate()
       legacy.close()

@@ -861,11 +861,38 @@ impl Workspace {
         request: Option<(u64, &Value)>,
         stop_children: bool,
     ) -> Result<()> {
-        let db = self.local.as_mut().ok_or("offline")?;
-        if db.ticket_for(id) != Some(ticket) {
+        if self
+            .host
+            .live
+            .get(&ticket)
+            .is_some_and(|run| run.turn.row != id)
+        {
             return Err("stale_ticket".into());
         }
         self.cache.pending.remove(&ticket);
+        let active = self.local.as_ref().and_then(|db| db.ticket_for(id));
+        if active != Some(ticket) {
+            // A successor owns the queue, browser calls and thread-wide events.
+            // Retiring the old grant must never send chat.aborted for that turn.
+            if active.is_some()
+                || self
+                    .host
+                    .live
+                    .iter()
+                    .any(|(&other, run)| other != ticket && run.turn.row == id)
+            {
+                self.host.release_ticket(ticket);
+            } else {
+                self.host.retire(ticket);
+            }
+            return Err(if self.local.is_none() {
+                "offline"
+            } else {
+                "stale_ticket"
+            }
+            .into());
+        }
+        let db = self.local.as_mut().ok_or("offline")?;
         // Set the worker cancellation flag before releasing a waiting tool.
         let stopped = db.stop_thread(id);
         if stopped.is_err() {

@@ -96,6 +96,7 @@ pub struct Host {
     pub extension: Entity<InputState>,
     pub pair_advanced: bool,
     pub pair_settings: bool,
+    pairing_notice: Option<String>,
     pub server: Option<wire::Server>,
     pub status: String,
     pub tools: bool,
@@ -167,6 +168,7 @@ impl Host {
             }),
             pair_advanced: false,
             pair_settings: false,
+            pairing_notice: None,
             server: None,
             status: String::new(),
             tools: false,
@@ -485,11 +487,14 @@ impl Host {
     pub fn retire(&mut self, ticket: u64) {
         self.retire_request(ticket, None);
     }
-    fn retire_request(&mut self, ticket: u64, request: Option<(u64, &Value)>) {
+    fn release_ticket(&mut self, ticket: u64) -> Option<Live> {
         self.plugins.retire_mcp(ticket);
         #[cfg(target_os = "macos")]
         self.apps.cancel(ticket);
-        if let Some(run) = self.live.remove(&ticket) {
+        self.live.remove(&ticket)
+    }
+    fn retire_request(&mut self, ticket: u64, request: Option<(u64, &Value)>) {
+        if let Some(run) = self.release_ticket(ticket) {
             let id = &run.turn.thread;
             if !run.files.is_empty()
                 && let Some(peer) = run.peer
@@ -726,7 +731,9 @@ impl Workspace {
                         if s.host.server.as_ref().is_some_and(wire::Server::expired) {
                             let _ = s.close_host(false);
                             s.host.status = "配对码已过期，点击「配对」重新生成。".into();
-                            s.notice = s.host.status.clone();
+                            if s.notice.is_empty() {
+                                s.announce_pairing(s.host.status.clone());
+                            }
                             cx.notify();
                             return;
                         }
@@ -803,11 +810,7 @@ impl Workspace {
         if self.host.peers.is_empty() {
             if self.host.server.is_some() {
                 self.host.status = "扩展已断开，等待重新连接。".into();
-                if self.notice == "Chrome 扩展已连接。"
-                    || self.notice == "已连接。暂时无法保存自动连接设置。"
-                {
-                    self.notice.clear();
-                }
+                self.clear_pairing_notice();
             }
             // The paired overlay belongs to this session. Independent desktop
             // turns own neither an extension peer nor the overlay lease.
@@ -831,12 +834,22 @@ impl Workspace {
             .map(|(t, r)| (*t, r.turn.row))
             .collect::<Vec<_>>()
         {
-            if let Err(e) = self.abort_host(ticket, id, None) {
-                self.notice = e;
+            self.stop_disconnected_turn(ticket, id);
+        }
+    }
+    fn stop_disconnected_turn(&mut self, ticket: u64, row: i64) {
+        match self.abort_host(ticket, row, None) {
+            // This task already ended or was replaced before the socket closed.
+            Err(e) if e == "stale_ticket" => (),
+            Err(_) => {
+                self.notice =
+                    "扩展已断开，任务的停止状态未能保存或核实。请重新打开会话检查。".into()
             }
+            Ok(()) => (),
         }
     }
     pub fn close_host(&mut self, rotate: bool) -> Result<()> {
+        self.clear_pairing_notice();
         self.host.env.revoke(None);
         self.stop_extension_turns();
         // Invalidate the startup grant before attempting rotation. In case of
@@ -907,6 +920,30 @@ impl Workspace {
         Ok(())
     }
 
+    pub(crate) fn announce_pairing(&mut self, status: String) {
+        self.host.status.clone_from(&status);
+        self.notice.clone_from(&status);
+        self.host.pairing_notice = Some(status);
+    }
+
+    fn clear_pairing_notice(&mut self) -> bool {
+        if self.host.pairing_notice.take().as_ref() != Some(&self.notice) {
+            return false;
+        }
+        self.notice.clear();
+        true
+    }
+
+    fn pairing_status(&mut self, status: &str) {
+        // Enrollment may finish before the panel opens its working socket.
+        // Update only the banner owned by this pairing attempt.
+        if self.clear_pairing_notice() {
+            self.announce_pairing(status.into());
+        } else {
+            self.host.status = status.into();
+        }
+    }
+
     pub fn host_event(&mut self, update: wire::Update, w: &mut Window, cx: &mut Context<Self>) {
         if self.studio.quitting {
             return;
@@ -921,15 +958,12 @@ impl Workspace {
                         .and_then(wire::Server::extension_id)
                         == Some(id.as_str()) =>
             {
-                self.host.status = if self.sync_pairing_id(w, cx).is_ok() {
+                let status = if self.sync_pairing_id(w, cx).is_ok() {
                     "扩展身份已验证。若侧栏未连上，请再次粘贴原配对码。"
                 } else {
                     "扩展身份已验证，但未能保存连接设置。请检查本机存储。"
-                }
-                .into();
-                if self.notice.starts_with("配对码已复制") {
-                    self.notice = self.host.status.clone();
-                }
+                };
+                self.pairing_status(status);
                 cx.notify();
             }
             wire::Update::Connect {
@@ -952,13 +986,12 @@ impl Workspace {
                     peer,
                     json!({"type":"computer.state","coordinateEnabled":false}),
                 );
-                self.host.status = "Chrome 扩展已连接。".into();
-                if self.sync_pairing_id(w, cx).is_err() {
-                    self.host.status = "已连接。暂时无法保存自动连接设置。".into();
-                }
-                if self.notice.starts_with("配对码已复制") {
-                    self.notice = self.host.status.clone();
-                }
+                let status = if self.sync_pairing_id(w, cx).is_ok() {
+                    "Chrome 扩展已连接。"
+                } else {
+                    "已连接。暂时无法保存自动连接设置。"
+                };
+                self.pairing_status(status);
                 cx.notify();
             }
             wire::Update::Disconnect(p) => {
@@ -1036,10 +1069,6 @@ impl Workspace {
             .collect::<Vec<_>>();
         for (ticket, row) in linked {
             if self.abort_host_turn(ticket, row, None, false).is_err() {
-                // A stale ticket may no longer have a matching database row.
-                // Retire its grants without cancelling another writer's ticket.
-                self.cache.pending.remove(&ticket);
-                self.host.retire(ticket);
                 failed += 1;
             }
         }
@@ -1073,9 +1102,7 @@ impl Workspace {
             .map(|(&ticket, r)| (ticket, r.turn.row))
             .collect::<Vec<_>>();
         for (ticket, row) in tickets {
-            if let Err(e) = self.abort_host(ticket, row, None) {
-                self.notice = e;
-            }
+            self.stop_disconnected_turn(ticket, row);
         }
     }
     fn run_with_tools(

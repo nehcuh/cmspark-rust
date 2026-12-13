@@ -107,3 +107,58 @@ fn a_journal_failure_cannot_resurrect_waiting_calls_or_drop_other_text(cx: &mut 
         })
     });
 }
+
+#[gpui_kit::test]
+fn disconnect_releases_only_the_replaced_turn(cx: &mut TestAppContext) {
+    let dir = private_test_dir();
+    let (server, _socket, peer, _rx) = wire::fixture::paired(dir.path(), false);
+    let (_window, app) = crate::tests::fixture(cx, false);
+    cx.update(|cx| {
+        app.update(cx, |s, _| {
+            s.host.server = Some(server);
+            let next = peer + 1;
+            for p in [peer, next] {
+                s.host.peers.insert(p);
+                s.host.browser.connect(p, "panel", &p.to_string());
+            }
+            let db = s.local.as_mut().unwrap();
+            db.host_create(&json!({"id":"replace"})).unwrap();
+            let row = db.host_id("replace", false).unwrap();
+            let old = db.host_begin(row, "synthetic", None, None).unwrap();
+            s.host.track(db, old.ticket, Some(peer), false);
+            s.cache.pending.insert(old.ticket);
+            db.stop_thread(row).unwrap();
+            let new = db.host_begin(row, "replacement", None, None).unwrap();
+            s.host.track(db, new.ticket, Some(next), false);
+            s.cache.pending.insert(new.ticket);
+            let (_, rx) = s
+                .host
+                .browser
+                .dispatch(next, "replace", "list_tabs", json!({}))
+                .unwrap();
+
+            s.notice.clear();
+            s.host_disconnected(peer);
+            assert!(s.notice.is_empty());
+            assert!(!s.host.live.contains_key(&old.ticket));
+            assert!(!s.cache.pending.contains(&old.ticket));
+            assert!(s.host.peers.contains(&next));
+            assert!(s.host.live.contains_key(&new.ticket));
+            assert!(s.cache.pending.contains(&new.ticket));
+            assert!(s.host.browser.busy() && rx.try_recv().is_err());
+            assert!(!new.cancel.load(Ordering::Acquire));
+            let db = s.local.as_mut().unwrap();
+            assert_eq!(db.ticket_for(row), Some(new.ticket));
+            db.select(row).unwrap();
+            assert!(db.delta(new.ticket, "delivered"));
+            assert!(db.finish(new.ticket, Ok(())).unwrap());
+
+            // The last peer leaves after the database has already gone away.
+            s.local.take();
+            s.host_disconnected(next);
+            assert!(!s.host.live.contains_key(&new.ticket));
+            assert!(!s.cache.pending.contains(&new.ticket));
+            assert!(!s.host.browser.busy());
+        })
+    });
+}

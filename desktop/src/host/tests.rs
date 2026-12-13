@@ -112,8 +112,8 @@ fn failed_restore_can_be_disabled_and_disconnect_clears_success(cx: &mut TestApp
             s.host.server = Some(server);
             s.host.peers.insert(10);
             s.host.peers.insert(11);
+            s.announce_pairing("Chrome 扩展已连接。".into());
             s.host.status = "connected".into();
-            s.notice = "Chrome 扩展已连接。".into();
             s.host_disconnected(10);
             assert_eq!(s.host.status, "connected");
             s.host_disconnected(11);
@@ -708,6 +708,7 @@ fn chat_pair_button_copies_without_manual_id_and_keeps_permissions_off(cx: &mut 
         app.update(cx, |s, _| {
             assert!(s.set_host_resume(true).is_err());
             s.close_host(false).unwrap();
+            assert!(s.notice.is_empty());
         });
     })
     .unwrap();
@@ -773,8 +774,9 @@ fn enrollment_receipt_repairs_id_without_rpc_and_rejects_a_stale_receipt(cx: &mu
     cx.update_window(win, |_, w, cx| {
         app.update(cx, |s, cx| {
             s.local = Some(Store::open(dir.path()).unwrap());
-            s.host.server =
-                Some(super::wire::Server::start(dir.path(), 0, id, s.tx.clone()).unwrap());
+            let (server, _socket, peer, _rx) = super::wire::fixture::paired(dir.path(), false);
+            s.host.server = Some(server);
+            s.announce_pairing("配对码已复制。".into());
             s.host_event(super::wire::Update::Enrolled("a".repeat(32)), w, cx);
             assert!(
                 s.local
@@ -797,8 +799,50 @@ fn enrollment_receipt_repairs_id_without_rpc_and_rejects_a_stale_receipt(cx: &mu
             assert_eq!(s.host.extension.read(cx).value().as_str(), id);
             assert!(s.host.peers.is_empty() && !s.host.resume && !s.host.tools);
             assert!(s.host.status.contains("再次粘贴"));
+            assert_eq!(s.notice, s.host.status);
+            let connect = || super::wire::Update::Connect {
+                peer,
+                surface: "panel",
+                client_instance_id: "panel".into(),
+            };
+            s.host_event(connect(), w, cx);
+            assert_eq!(s.notice, "Chrome 扩展已连接。");
+            s.host_event(super::wire::Update::Enrolled(id.into()), w, cx);
+            assert_eq!(s.notice, "Chrome 扩展已连接。");
+            s.notice = "保留其他操作的提示".into();
+            s.host_event(connect(), w, cx);
+            s.host_event(super::wire::Update::Disconnect(peer), w, cx);
+            assert_eq!(s.notice, "保留其他操作的提示");
             s.close_host(false).unwrap();
+            assert_eq!(s.notice, "保留其他操作的提示");
         });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn close_and_rotate_clear_enrollment_before_panel_connects(cx: &mut TestAppContext) {
+    let (win, app) = crate::tests::fixture(cx, true);
+    let dir = crate::store::private_test_dir();
+    let id = "abcdefghijklmnopabcdefghijklmnop";
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, _| {
+            s.local = Some(Store::open(dir.path()).unwrap());
+            s.host.server =
+                Some(super::wire::Server::start(dir.path(), 0, id, s.tx.clone()).unwrap());
+        });
+        for rotate in [true, false] {
+            w.render_frame(cx);
+            w.click("quick-pair", cx);
+            app.update(cx, |s, cx| {
+                s.host_event(super::wire::Update::Enrolled(id.into()), w, cx);
+                assert!(s.notice.contains("再次粘贴"));
+                assert!(s.host.peers.is_empty());
+                s.close_host(rotate).unwrap();
+                assert!(s.notice.is_empty());
+                assert_eq!(s.host.server.is_some(), rotate);
+            });
+        }
     })
     .unwrap();
 }

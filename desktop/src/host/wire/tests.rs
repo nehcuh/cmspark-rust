@@ -177,7 +177,9 @@ fn extension_fixture() {
     );
     let dir = isolated();
     let (tx, rx) = async_channel::bounded(32);
-    let mut server = Server::start(dir.path(), 0, ID, tx).unwrap();
+    let mut server = Server::pair(dir.path(), None, tx).unwrap();
+    assert!(server.extension_id().is_none());
+    assert!(key::remembered(dir.path()).unwrap().is_none());
     let announce = |s: &Server| println!("WIRE {}", json!({"key":s.pairing_key(),"port":s.port()}));
     announce(&server);
     let mut uploads = crate::host::uploads::Uploads::default();
@@ -189,6 +191,14 @@ fn extension_fixture() {
             continue;
         };
         match update {
+            Update::Enrolled(id) => {
+                assert_eq!(id, ID);
+                assert!(
+                    key::resume(dir.path(), ID, server.port()).unwrap().as_str()
+                        == server.pairing_key()
+                );
+                println!("WIRE_ENROLLED");
+            }
             Update::Connect {
                 peer,
                 surface,
@@ -315,44 +325,105 @@ fn full_app_queue_and_blocked_writer_preserve_legal_punctuation_and_single_deliv
     server.stop();
 }
 
+fn pairing_socket(port: u16, origin: &str) -> Option<tungstenite::WebSocket<TcpStream>> {
+    use tungstenite::client::IntoClientRequest;
+    let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut req = format!("ws://127.0.0.1:{port}/")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert("origin", origin.parse().unwrap());
+    tungstenite::client(req, tcp).ok().map(|p| p.0)
+}
+
+fn stage_pairing(
+    port: u16,
+    id: &str,
+    secret: &str,
+) -> (
+    tungstenite::WebSocket<TcpStream>,
+    tungstenite::Message,
+    tungstenite::Message,
+) {
+    use ring::hmac;
+    use tungstenite::Message;
+    let mut socket = pairing_socket(port, &format!("chrome-extension://{id}")).unwrap();
+    let challenge = fixture::read(&mut socket);
+    let nonce = challenge["nonce"].as_str().unwrap();
+    let client_nonce = "1234567890abcdef".repeat(2);
+    let mac = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    let proof = |role: &str| {
+        let body = format!("CMspark/ws/v1|{role}|{port}|{id}|{nonce}|{client_nonce}");
+        hex::encode(hmac::sign(&mac, body.as_bytes()))
+    };
+    let frame = json!({"type":"auth.handshake","native_auth":1,"protocol_version":1,
+        "client_nonce":client_nonce,"proof":proof("extension")});
+    let reply = json!({"type":"auth.confirm","proof":proof("confirm")});
+    (
+        socket,
+        Message::text(frame.to_string()),
+        Message::text(reply.to_string()),
+    )
+}
+
+fn wait_for_enrollment(rx: &async_channel::Receiver<Event>) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(Event::Host(Update::Enrolled(bound))) = rx.try_recv() {
+            assert_eq!(bound, ID);
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn confirmed_pairing_can_retry_the_original_code_when_the_final_reply_is_lost() {
+    let dir = isolated();
+    let (tx, rx) = async_channel::bounded(16);
+    let server = Server::pair(dir.path(), None, tx.clone()).unwrap();
+    let code = Zeroizing::new(server.pairing_key().to_owned());
+    let port = server.port();
+    let (mut lost, proof, confirm) = stage_pairing(port, ID, &code);
+    lost.send(proof).unwrap();
+    assert_eq!(fixture::read(&mut lost)["type"], "auth.enroll");
+    assert!(key::remembered(dir.path()).unwrap().is_none());
+    lost.send(confirm).unwrap();
+    // Commit is observed on the desktop channel only. Never consume auth.ok
+    // or store anything on the client before losing the socket.
+    wait_for_enrollment(&rx);
+    drop(lost);
+    assert!(!server.expired() && server.expires_in().is_none());
+    assert!(key::resume(dir.path(), ID, port).unwrap().as_str() == code.as_str());
+    assert!(pairing_socket(port, &format!("chrome-extension://{OTHER}")).is_none());
+    let retry = || {
+        let (mut socket, proof, _) = stage_pairing(port, ID, &code);
+        socket.send(proof).unwrap();
+        assert_eq!(fixture::read(&mut socket)["type"], "auth.ok");
+    };
+    retry();
+    drop(server);
+    // A lost UI receipt leaves no database hint. The durable pin alone must
+    // restore the original port and avoid asking for enrollment a second time.
+    let resumed = Server::pair_on(dir.path(), None, tx, [0, port]).unwrap();
+    assert_eq!(resumed.extension_id(), Some(ID));
+    assert_eq!(resumed.port(), port);
+    retry();
+}
+
 #[test]
 fn first_pairing_pins_only_after_proof_and_rechecks_concurrent_origins() {
-    use ring::hmac;
-    use tungstenite::{Message, client::IntoClientRequest};
     let dir = isolated();
     let (tx, rx) = async_channel::bounded(16);
     let server = Server::pair(dir.path(), None, tx.clone()).unwrap();
     let port = server.port();
-    let connect = |origin: &str| {
-        let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let mut req = format!("ws://127.0.0.1:{port}/")
-            .into_client_request()
-            .unwrap();
-        req.headers_mut().insert("origin", origin.parse().unwrap());
-        tungstenite::client(req, tcp).ok().map(|p| p.0)
-    };
+    let connect = |origin: &str| pairing_socket(port, origin);
     assert!(connect("https://example.invalid").is_none());
     assert!(connect("chrome-extension://short").is_none());
     let file = dir.path().join("extension-pairing-v1");
     assert!(!file.exists());
-    let stage = |id: &str, secret: &str| {
-        let mut socket = connect(&format!("chrome-extension://{id}")).unwrap();
-        let challenge = fixture::read(&mut socket);
-        let nonce = challenge["nonce"].as_str().unwrap();
-        let client_nonce = "1234567890abcdef".repeat(2);
-        let body = format!("CMspark/ws/v1|extension|{port}|{id}|{nonce}|{client_nonce}");
-        let mac = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
-        let frame = json!({"type":"auth.handshake","native_auth":1,"protocol_version":1,"client_nonce":client_nonce,
-            "proof":hex::encode(hmac::sign(&mac,body.as_bytes()))});
-        let confirmation = body.replace("|extension|", "|confirm|");
-        let reply = json!({"type":"auth.confirm","proof":hex::encode(hmac::sign(&mac,confirmation.as_bytes()))});
-        (
-            socket,
-            Message::text(frame.to_string()),
-            Message::text(reply.to_string()),
-        )
-    };
+    let stage = |id: &str, secret: &str| stage_pairing(port, id, secret);
     let (mut failed, invalid, _) = stage(OTHER, "not the code");
     failed.send(invalid).unwrap();
     assert!(failed.read().is_err());
@@ -371,15 +442,7 @@ fn first_pairing_pins_only_after_proof_and_rechecks_concurrent_origins() {
     first.send(confirm).unwrap();
     assert_eq!(fixture::read(&mut first)["type"], "auth.ok");
     assert_eq!(server.extension_id(), Some(ID));
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if let Ok(Event::Host(Update::Enrolled(bound))) = rx.try_recv() {
-            assert_eq!(bound, ID);
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_for_enrollment(&rx);
     second.send(competing).unwrap();
     assert!(second.read().is_err());
     assert!(connect(&format!("chrome-extension://{OTHER}")).is_none());
