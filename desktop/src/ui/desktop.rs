@@ -11,8 +11,8 @@ impl Workspace {
         self.local.is_some()
             && self.page == Page::Resources
             && !self.disconnected
-            && self.studio.mac.tools.show
-            && self.studio.mac.tools.pending.is_none()
+            && self.studio.tools.show
+            && self.studio.tools.pending.is_none()
             && !self.studio.runtime.busy(Service::Tools)
     }
 

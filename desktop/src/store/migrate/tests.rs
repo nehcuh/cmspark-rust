@@ -1,6 +1,7 @@
 use super::*;
 use crate::store::jobs::Kind;
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 
 const AT: &str = "2026-12-12T12:29:26.977Z";
@@ -84,8 +85,16 @@ impl Fixture {
         pcm.resize(32_044, 0);
         fs::write(meeting.join(RECORDING), pcm).unwrap();
         // Temporary audio and material sidecars must never be dereferenced.
-        symlink(source.join("config.json"), meeting.join("audio")).unwrap();
-        symlink(source.join("config.json"), meeting.join("reference.json")).unwrap();
+        #[cfg(unix)]
+        {
+            symlink(source.join("config.json"), meeting.join("audio")).unwrap();
+            symlink(source.join("config.json"), meeting.join("reference.json")).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            fs::write(meeting.join("audio"), b"not a recording").unwrap();
+            fs::write(meeting.join("reference.json"), b"invalid JSON").unwrap();
+        }
         let db = Store::open(&temp.path().join("native")).unwrap();
         Self {
             db,
@@ -167,6 +176,8 @@ fn only_confirmed_fields_survive_and_the_local_chat_can_continue() {
         fs::read(&source).unwrap()
     );
     let after = source.metadata().unwrap();
+    assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+    #[cfg(unix)]
     assert_eq!(
         (before.ino(), before.mtime_nsec()),
         (after.ino(), after.mtime_nsec())
@@ -262,9 +273,12 @@ fn malformed_ownership_and_links_cannot_inject_data() {
     write(&history, exchange);
     assert!(f.plan().is_err());
     fs::remove_file(&history).unwrap();
-    symlink(f.source.join("config.json"), &history).unwrap();
-    assert!(f.plan().is_err());
-    fs::remove_file(&history).unwrap();
+    #[cfg(unix)]
+    {
+        symlink(f.source.join("config.json"), &history).unwrap();
+        assert!(f.plan().is_err());
+        fs::remove_file(&history).unwrap();
+    }
     let other = f._temp.path().join("other");
     write(&other, messages("linked"));
     fs::hard_link(&other, &history).unwrap();
@@ -332,8 +346,14 @@ fn worker_timeout_and_canonical_overlap_are_checked_before_creating_output() {
     let base = tmp.path().canonicalize().unwrap();
     let parent = base.join("real");
     fs::create_dir(&parent).unwrap();
-    let alias = base.join("alias");
-    symlink(&parent, &alias).unwrap();
+    #[cfg(unix)]
+    let alias = {
+        let alias = base.join("alias");
+        symlink(&parent, &alias).unwrap();
+        alias
+    };
+    #[cfg(windows)]
+    let alias = &parent;
     let db = Store::open(&alias.join("native")).unwrap();
     let native = parent.join("native");
     assert_eq!(
@@ -372,11 +392,17 @@ fn confirmation_cannot_be_redirected_or_reopen_a_replaced_database() {
     assert!(other.list("", false).unwrap().is_empty());
     let path = Path::new(f.db.db.path().unwrap());
     let old = path.with_extension("old");
-    fs::rename(path, &old).unwrap();
-    fs::copy(&old, path).unwrap();
-    assert!(f.db.migration_target(true).is_err());
-    fs::remove_file(path).unwrap();
-    fs::rename(&old, path).unwrap();
+    // The Windows VFS denies delete sharing while SQLite holds the file.
+    #[cfg(windows)]
+    assert!(fs::rename(path, &old).is_err());
+    #[cfg(unix)]
+    {
+        fs::rename(path, &old).unwrap();
+        fs::copy(&old, path).unwrap();
+        assert!(f.db.migration_target(true).is_err());
+        fs::remove_file(path).unwrap();
+        fs::rename(&old, path).unwrap();
+    }
     let lock = path.with_file_name("native.lock");
     fs::rename(&lock, lock.with_extension("moved")).unwrap();
     fs::write(&lock, []).unwrap();
@@ -481,6 +507,7 @@ fn many_recordings_close_their_handles_and_do_not_claim_the_whole_transcript() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn collisions_and_replaced_staging_names_never_remove_someone_elses_file() {
     let f = Fixture::new();
@@ -520,6 +547,7 @@ fn collisions_and_replaced_staging_names_never_remove_someone_elses_file() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn commit_retry_revalidates_publication_instead_of_adopting_a_replacement() {
     let f = Fixture::new();
@@ -629,6 +657,7 @@ fn header_only_webm_stays_in_archive_even_if_named_complete() {
     archive_webm(&payload, false);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "Requires a synthetic WebM+Opus fixture"]
 fn synthetic_webm_archive_checks_audio_and_preserves_partial_provenance() {
@@ -669,5 +698,70 @@ fn archive_webm(payload: &[u8], valid: bool) {
         let child =
             f.db.start_job(crate::store::jobs::Kind::Transcribe, Some(job.id), "txt");
         assert_eq!(child.is_err(), partial || !valid);
+    }
+}
+#[cfg(windows)]
+#[test]
+fn pinned_windows_output_refuses_collisions_and_replacement_and_rolls_back_by_handle() {
+    let f = Fixture::new();
+    let output = Output::open(&f.db).unwrap();
+    let dir = f.db.meeting_dir().unwrap();
+    let existing = dir.join("prior.txt");
+    fs::write(&existing, "prior").unwrap();
+    let mut pending = output.text("pending", &f.stop).unwrap();
+    assert!(pending.publish("prior.txt").is_err());
+    assert_eq!(fs::read_to_string(existing).unwrap(), "prior");
+    pending.publish("accepted.txt").unwrap();
+    let accepted = dir.join("accepted.txt");
+    assert!(fs::rename(&accepted, dir.join("stolen.txt")).is_err());
+    assert!(fs::write(&accepted, "other").is_err());
+    assert!(fs::rename(&dir, dir.with_file_name("moved")).is_err());
+    pending.verify().unwrap();
+    drop(pending);
+    assert!(!accepted.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_picker_ignores_devices_network_paths_and_file_streams() {
+    for name in [
+        "foo:bar",
+        "NUL",
+        "con.txt",
+        "COM1",
+        "LPT¹.txt",
+        "..",
+        "name. ",
+        "a/b",
+        "a\\b",
+    ] {
+        assert!(!directory::component(name), "{name}");
+    }
+    assert!(directory::component(".cmspark-agent"));
+    for path in [
+        r"\\localhost\share",
+        r"\\.\C:\Users",
+        r"\\?\UNC\host\share",
+        "relative",
+    ] {
+        assert!(Root::open(Path::new(path)).is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sharing_destination_after_preview_refuses_import_before_media_creation() {
+    use std::os::unix::fs::PermissionsExt;
+    for target in ["", "native.lock", "conversations.sqlite3"] {
+        let f = Fixture::new();
+        let preview = f.plan().unwrap();
+        let root = Path::new(f.db.db.path().unwrap()).parent().unwrap();
+        let path = root.join(target);
+        let previous = fs::metadata(&path).unwrap().permissions();
+        fs::set_permissions(&path, fs::Permissions::from_mode(previous.mode() | 0o040)).unwrap();
+        assert!(f.confirm(preview, true).is_err());
+        fs::set_permissions(&path, previous).unwrap();
+        assert!(!root.join("Meetings").exists());
+        f.empty();
     }
 }

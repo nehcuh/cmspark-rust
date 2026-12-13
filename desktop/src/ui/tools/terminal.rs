@@ -91,12 +91,12 @@ fn key(k: &Keystroke, application: bool) -> Option<String> {
 impl Workspace {
     fn terminal_current(&self, ticket: Uuid) -> bool {
         self.page == Page::Resources
-            && self.studio.mac.tools.show
+            && self.studio.tools.show
             && !self.disconnected
             && !self.studio.quitting
-            && !self.studio.mac.migration.busy()
+            && !self.studio.migration.busy()
             && !self.studio.runtime.busy(Service::Tools)
-            && self.studio.mac.tools.terminal.as_ref().is_some_and(|s| {
+            && self.studio.tools.terminal.as_ref().is_some_and(|s| {
                 s.ticket == ticket
                     && self
                         .local
@@ -108,7 +108,6 @@ impl Workspace {
     fn close_terminal(&mut self, ticket: Uuid, message: &str, cx: &mut Context<Self>) {
         if self
             .studio
-            .mac
             .tools
             .terminal
             .take_if(|s| s.ticket == ticket)
@@ -124,7 +123,7 @@ impl Workspace {
             self.close_terminal(ticket, "终端会话已关闭。", cx);
             return None;
         }
-        let state = self.studio.mac.tools.terminal.as_mut()?;
+        let state = self.studio.tools.terminal.as_mut()?;
         match &mut state.stage {
             Stage::Running(shell, _) => {
                 match shell.poll() {
@@ -161,18 +160,18 @@ impl Workspace {
                 let Some(db) = &s.local else { return };
                 if event.click_count() != 1
                     || !w.is_window_active()
-                    || !s.studio.mac.tools.plugin_idle()
+                    || !s.studio.tools.plugin_idle()
                     || s.page != Page::Resources
-                    || !s.studio.mac.tools.show
+                    || !s.studio.tools.show
                     || s.studio.quitting
-                    || s.studio.mac.tools.mode != Mode::Terminal
+                    || s.studio.tools.mode != Mode::Terminal
                     || s.studio.runtime.busy(Service::Tools)
                     || s.plugin_review().is_some()
                 {
                     return;
                 }
                 let ticket = Uuid::new_v4();
-                s.studio.mac.tools.terminal = Some(State {
+                s.studio.tools.terminal = Some(State {
                     ticket,
                     thread: db.selected,
                     since: Instant::now(),
@@ -203,7 +202,7 @@ impl Workspace {
                         };
                         match selected {
                             Ok(dir) => {
-                                if let Some(t) = s.studio.mac.tools.terminal.as_mut()
+                                if let Some(t) = s.studio.tools.terminal.as_mut()
                                     && matches!(t.stage, Stage::Picking)
                                     && t.since.elapsed() < TTL
                                 {
@@ -239,7 +238,6 @@ impl Workspace {
         }
         let Some(mut session) = self
             .studio
-            .mac
             .tools
             .terminal
             .take_if(|s| s.allow(ticket, clicks))
@@ -259,7 +257,7 @@ impl Workspace {
                 let focus = cx.focus_handle();
                 focus.focus(w, cx);
                 session.stage = Stage::Running(Box::new(shell), focus);
-                self.studio.mac.tools.terminal = Some(session);
+                self.studio.tools.terminal = Some(session);
             }
             Err(e) => self.notice = e,
         }
@@ -279,7 +277,7 @@ impl Workspace {
         let Some(State {
             stage: Stage::Running(shell, focus),
             ..
-        }) = &mut self.studio.mac.tools.terminal
+        }) = &mut self.studio.tools.terminal
         else {
             return;
         };
@@ -296,7 +294,7 @@ impl Workspace {
     }
 
     pub(super) fn terminal_card(&self, cx: &Context<Self>) -> Option<Div> {
-        let session = self.studio.mac.tools.terminal.as_ref()?;
+        let session = self.studio.tools.terminal.as_ref()?;
         let ticket = session.ticket;
         let running = matches!(session.stage, Stage::Running(..));
         let cancel = Button::new("terminal-stop")

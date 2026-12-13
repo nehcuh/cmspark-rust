@@ -10,7 +10,7 @@ pub(super) struct Selection {
 
 impl Workspace {
     pub(super) fn conversation_controls(&self, cx: &Context<Self>) -> Option<Div> {
-        let tools = &self.studio.mac.tools;
+        let tools = &self.studio.tools;
         let p = tools.profiles.selected.as_ref()?;
         if p.http() {
             return None;
@@ -39,7 +39,7 @@ impl Workspace {
                         })
                         .disabled(current.is_none() && !tools.current(self.local.as_ref()))
                         .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
-                            let tools = &mut s.studio.mac.tools;
+                            let tools = &mut s.studio.tools;
                             if !w.is_window_active()
                                 || e.click_count() != 1
                                 || s.page != Page::Resources
@@ -85,7 +85,7 @@ impl Workspace {
                                     cx.background_executor().timer(Duration::from_secs(1)).await;
                                     if !this
                                         .update(cx, |s, cx| {
-                                            let t = &mut s.studio.mac.tools;
+                                            let t = &mut s.studio.tools;
                                             if t.conversation
                                                 .as_ref()
                                                 .is_none_or(|v| v.ticket != ticket)
@@ -96,7 +96,7 @@ impl Workspace {
                                                 && t.show
                                                 && !s.disconnected
                                                 && !s.studio.quitting
-                                                && !s.studio.mac.migration.busy()
+                                                && !s.studio.migration.busy()
                                                 && t.current(s.local.as_ref())
                                             {
                                                 return true;

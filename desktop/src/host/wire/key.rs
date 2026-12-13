@@ -52,6 +52,8 @@ pub(in crate::host) fn read_limited(
     name: &str,
     limit: u64,
 ) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    #[cfg(windows)]
+    let binding = crate::host::vault::binding(dir, name)?;
     let meta = dir.symlink_metadata()?;
     if !dir.is_absolute() || !meta.is_dir() || !safe(&meta) {
         return Err(ErrorKind::PermissionDenied.into());
@@ -83,7 +85,7 @@ pub(in crate::host) fn read_limited(
         return Err(ErrorKind::InvalidData.into());
     }
     #[cfg(windows)]
-    let buf = dpapi(&mut buf, false)?;
+    let buf = dpapi(&mut buf, false, binding.as_ref().map(|b| b.1))?;
     Ok(Some(buf))
 }
 
@@ -118,7 +120,9 @@ pub(in crate::host) fn save_named(
     #[cfg(windows)]
     let mut buf = buf;
     #[cfg(windows)]
-    let buf = dpapi(&mut buf, true).map_err(|_| FAILED)?;
+    let binding = crate::host::vault::binding(dir, name).map_err(|_| UNSAFE)?;
+    #[cfg(windows)]
+    let buf = dpapi(&mut buf, true, binding.as_ref().map(|b| b.1)).map_err(|_| FAILED)?;
     let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|_| FAILED)?;
     let meta = file.as_file().metadata().map_err(|_| FAILED)?;
     if !safe(&meta) {
@@ -178,7 +182,11 @@ pub(super) fn replace(
 
 /// Current-user protection, no prompts, no system-wide or plaintext fallback.
 #[cfg(windows)]
-fn dpapi(input: &mut [u8], protect: bool) -> io::Result<Zeroizing<Vec<u8>>> {
+fn dpapi(
+    input: &mut [u8],
+    protect: bool,
+    mut entropy: Option<[u8; 32]>,
+) -> io::Result<Zeroizing<Vec<u8>>> {
     use std::{
         ffi::c_void,
         ptr::{null, null_mut},
@@ -222,13 +230,18 @@ fn dpapi(input: &mut [u8], protect: bool) -> io::Result<Zeroizing<Vec<u8>>> {
         size: 0,
         data: null_mut(),
     };
-    // SAFETY: input is bounded and fits a DWORD and remains valid throughout the
-    // synchronous call. All optional parameters are null. DPAPI allocates dst.
+    let optional = entropy.as_mut().map(|bytes| Blob {
+        size: bytes.len() as u32,
+        data: bytes.as_mut_ptr(),
+    });
+    let extra = optional.as_ref().map_or(null(), std::ptr::from_ref);
+    // SAFETY: input and any entropy fit a DWORD and stay live throughout
+    // the synchronous call. DPAPI allocates dst. No UI or fallback is allowed.
     let ok = unsafe {
         if protect {
-            CryptProtectData(&src, null(), null(), null_mut(), null(), 1, &mut dst)
+            CryptProtectData(&src, null(), extra, null_mut(), null(), 1, &mut dst)
         } else {
-            CryptUnprotectData(&src, null_mut(), null(), null_mut(), null(), 1, &mut dst)
+            CryptUnprotectData(&src, null_mut(), extra, null_mut(), null(), 1, &mut dst)
         }
     };
     if ok == 0 || dst.data.is_null() {
@@ -243,4 +256,15 @@ fn dpapi(input: &mut [u8], protect: bool) -> io::Result<Zeroizing<Vec<u8>>> {
         LocalFree(dst.data.cast());
         Ok(copy)
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn vault_rejects_legacy_unbound_dpapi_without_rewriting_it() {
+    let root = crate::store::private_test_dir();
+    let legacy = dpapi(&mut [42; 32], true, None).unwrap();
+    let name = "models-key-v1";
+    fs::write(root.path().join(name), &legacy).unwrap();
+    assert!(read_named(root.path(), name).is_err());
+    assert_eq!(fs::read(root.path().join(name)).unwrap(), *legacy);
 }

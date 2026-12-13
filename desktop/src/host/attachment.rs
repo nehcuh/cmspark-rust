@@ -56,8 +56,7 @@ impl Workspace {
         m: &mut Value,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        #[cfg(target_os = "macos")]
-        if self.studio.mac.migration.busy() {
+        if self.studio.migration.busy() {
             return Err("migration_busy".into());
         }
         let db = self.local.as_ref().ok_or("offline")?;
@@ -130,8 +129,7 @@ impl Workspace {
                 let submit = (|| {
                     let parsed = result?;
 
-                    #[cfg(target_os = "macos")]
-                    if s.studio.mac.migration.busy() {
+                    if s.studio.migration.busy() {
                         return Err("migration_busy".into());
                     }
                     let db = s.local.as_ref().ok_or("offline")?;

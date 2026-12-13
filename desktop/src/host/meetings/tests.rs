@@ -145,6 +145,7 @@ fn strict_credit_offsets_retry_and_end_require_exact_contiguous_bytes() {
     c.accept(
         &db,
         worker::Commit {
+            wave: None,
             start: 0,
             end: 737,
             text: String::new(),
@@ -180,6 +181,7 @@ fn credit_limit_and_cancellation_block_late_delivery() {
         c.accept(
             &db,
             worker::Commit {
+                wave: None,
                 start: 0,
                 end: SEGMENT,
                 text: "late".into(),
@@ -193,7 +195,7 @@ fn credit_limit_and_cancellation_block_late_delivery() {
 
 #[test]
 fn saved_prefix_survives_disconnect_and_cannot_follow_a_replaced_path() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::store::private_test_dir();
     let db = Store::open(tmp.path()).unwrap();
     let dir = db.meeting_dir().unwrap();
     let mut file = Writer::new(&dir).unwrap();
@@ -204,6 +206,7 @@ fn saved_prefix_survives_disconnect_and_cannot_follow_a_replaced_path() {
     c.accept(
         &db,
         worker::Commit {
+            wave: None,
             start: 0,
             end: SEGMENT,
             text: "synthetic".into(),
@@ -215,17 +218,28 @@ fn saved_prefix_survives_disconnect_and_cannot_follow_a_replaced_path() {
     let job = db.jobs(true, 5).unwrap().remove(0);
     assert!(job.saved() && job.archive_only());
     let path = job.existing(&dir).unwrap();
-    let old = dir.join("old");
-    std::fs::rename(&path, &old).unwrap();
-    std::fs::write(&path, "replacement").unwrap();
-    assert!(file.append("refused").is_err());
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement");
-    std::fs::remove_file(&path).unwrap();
-    std::fs::rename(&old, &path).unwrap();
-    let link = dir.join("link");
-    std::fs::hard_link(&path, &link).unwrap();
-    assert!(file.append("refused").is_err());
-    std::fs::remove_file(link).unwrap();
+    #[cfg(unix)]
+    {
+        let old = dir.join("old");
+        std::fs::rename(&path, &old).unwrap();
+        std::fs::write(&path, "replacement").unwrap();
+        assert!(file.append("refused").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&old, &path).unwrap();
+        let link = dir.join("link");
+        std::fs::hard_link(&path, &link).unwrap();
+        assert!(file.append("refused").is_err());
+        std::fs::remove_file(link).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        // The writer and the archive exclusively pin this file until
+        // their last readback/commit. No replacement can enter the flow.
+        assert!(std::fs::rename(&path, dir.join("old")).is_err());
+        assert!(std::fs::write(&path, "replacement").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
     drop(file);
     drop(c);
     drop(db);

@@ -8,11 +8,7 @@ const PRE_ROLL: usize = RATE / 5;
 const PAUSE: usize = RATE * 7 / 10;
 const WINDOW: usize = RATE * 8;
 
-pub(super) fn audible(pcm: &[f32]) -> bool {
-    // A conservative energy gate, not a claim of speech detection. No
-    // timeouts or device reconnect attempts are driven by microphone volume.
-    pcm.iter().map(|x| x * x).sum::<f32>() > (pcm.len() as f32) * 0.003_f32.powi(2)
-}
+pub(super) use crate::transcription::audible;
 
 type Emit<'a> = dyn FnMut(usize, &[f32]) -> Result<(), String> + 'a;
 

@@ -1,5 +1,6 @@
 //! Core Audio converts the current default microphone directly to our mono PCM contract.
 use super::{CANCELLED, LIMIT, MAX_CAPTURE, POLL, SAVE_ERROR, STARTUP};
+use crate::transcription::pcm_header as header;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::runtime::Bool;
@@ -68,16 +69,6 @@ pub(super) fn request_access(stop: &AtomicBool) -> Result<(), String> {
         }
     }
     Err("麦克风授权等待超时，请确认权限后重试。".into())
-}
-
-fn header(size: u32) -> [u8; 44] {
-    let mut out =
-        *b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\0\0\0\0\0\0\0\0\x02\0\x10\0data\0\0\0\0";
-    out[4..8].copy_from_slice(&(size + 36).to_le_bytes());
-    out[24..28].copy_from_slice(&RATE.to_le_bytes());
-    out[28..32].copy_from_slice(&(RATE * 2).to_le_bytes());
-    out[40..44].copy_from_slice(&size.to_le_bytes());
-    out
 }
 
 struct Wav {

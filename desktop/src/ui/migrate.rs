@@ -61,13 +61,18 @@ fn summary(counts: &Counts) -> String {
 
 impl Workspace {
     fn migration_idle(&self) -> bool {
-        !self.review_busy()
+        #[cfg(target_os = "macos")]
+        if self.review_busy() {
+            return false;
+        }
+        !self.studio.quitting
             && self.local.is_some()
             && !self.linked()
             && !self.busy()
+            && !self.host.meetings.busy()
             && self.connection_state.request.is_none()
             && self.studio.runtime.running().is_empty()
-            && !self.studio.mac.migration.busy()
+            && !self.studio.migration.busy()
     }
 
     fn model_slot_empty(&self, cx: &App) -> bool {
@@ -99,7 +104,7 @@ impl Workspace {
                 }
                 Ok(Ok(_)) => {}
                 _ => {
-                    s.studio.mac.migration.status = "无法打开目录选择器".into();
+                    s.studio.migration.status = "无法打开目录选择器".into();
                     cx.notify();
                 }
             });
@@ -109,7 +114,7 @@ impl Workspace {
 
     fn start_migration(&mut self, action: Action, cx: &mut Context<Self>) {
         if !self.migration_idle() {
-            self.studio.mac.migration.status = "请先等待对话和任务完成，再重新预检。".into();
+            self.studio.migration.status = "请先等待对话和任务完成，再重新预检。".into();
             cx.notify();
             return;
         }
@@ -121,13 +126,13 @@ impl Workspace {
         let target = match db.migration_target(media) {
             Ok(target) => target,
             Err(e) => {
-                self.studio.mac.migration.status = e;
+                self.studio.migration.status = e;
                 cx.notify();
                 return;
             }
         };
         let stop = Arc::new(AtomicBool::new(false));
-        let m = &mut self.studio.mac.migration;
+        let m = &mut self.studio.migration;
         m.active = Some(stop.clone());
         m.status = if copying {
             "正在复核并导入本机副本…"
@@ -150,7 +155,7 @@ impl Workspace {
                 })
                 .await;
             let _ = this.update(cx, |s, cx| {
-                let m = &mut s.studio.mac.migration;
+                let m = &mut s.studio.migration;
                 if !m
                     .active
                     .as_ref()
@@ -189,12 +194,19 @@ impl Workspace {
     }
 
     pub(super) fn migration_view(&self, cx: &Context<Self>) -> Div {
-        let m = &self.studio.mac.migration;
+        let m = &self.studio.migration;
         let idle = self.migration_idle();
+        let hint = if cfg!(target_os = "macos") {
+            "可按 ⌘⇧. 显示隐藏目录。"
+        } else if cfg!(target_os = "linux") {
+            "可按 Ctrl+H 显示隐藏目录。WebM 录制仅归档。"
+        } else {
+            "请选择本地磁盘上的完整目录。WebM 录制仅归档。"
+        };
         let mut area=v_flex().gap_3().p_4().rounded(px(12.)).border_1().border_color(cx.theme().border)
             .child(h_flex().gap_3().child(badge("folder-open",0x6559ce,cx))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("从旧版导入")))
-            .child(muted("先退出旧版，选择 .cmspark-agent 或它的完整备份。可按 ⌘⇧. 显示隐藏目录。预检只读取对话、会议档案和本机模型配置，不连接旧服务。",cx));
+            .child(muted(format!("先退出旧版，选择 .cmspark-agent 或它的完整备份。{hint}预检只读取对话、会议档案和本机模型配置，不连接旧服务。"),cx));
         if !m.status.is_empty() {
             area = area.child(muted(m.status.clone(), cx));
         }
@@ -210,7 +222,7 @@ impl Workspace {
                     })
                     .disabled(stopping)
                     .on_click(cx.listener(|s, _, _, cx| {
-                        s.studio.mac.migration.cancel();
+                        s.studio.migration.cancel();
                         cx.notify();
                     })),
             );
@@ -251,8 +263,7 @@ impl Workspace {
                             "同时导入本机模型设置"
                         })
                         .on_click(cx.listener(|s, _, _, cx| {
-                            s.studio.mac.migration.include_model =
-                                !s.studio.mac.migration.include_model;
+                            s.studio.migration.include_model = !s.studio.migration.include_model;
                             cx.notify();
                         })),
                 );
@@ -272,7 +283,7 @@ impl Workspace {
                         .ghost()
                         .label("取消预检")
                         .on_click(cx.listener(|s, _, _, cx| {
-                            s.studio.mac.migration.preview = None;
+                            s.studio.migration.preview = None;
                             cx.notify();
                         })),
                 )
@@ -286,12 +297,108 @@ impl Workspace {
                                 return;
                             }
                             let include =
-                                s.studio.mac.migration.include_model && s.model_slot_empty(cx);
-                            if let Some(plan) = s.studio.mac.migration.preview.take() {
+                                s.studio.migration.include_model && s.model_slot_empty(cx);
+                            if let Some(plan) = s.studio.migration.preview.take() {
                                 s.start_migration(Action::Confirm(Box::new(plan), include), cx);
                             }
                         })),
                 ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Page, Store};
+    use gpui_kit::{
+        App, AppContext, InputEvent, MouseMoveEvent, ScrollDelta, ScrollEvent, TestAppContext,
+        Window, point, px, test::TestWindowExt,
+    };
+
+    fn click(w: &mut Window, cx: &mut App, id: &'static str) {
+        w.render_frame(cx);
+        let button = w.find(id).bounds();
+        let viewport = w.viewport_size();
+        if button.bottom() > viewport.height || button.top() < px(95.) {
+            let position = point(viewport.width * 0.6, viewport.height / 2.);
+            w.dispatch_event(
+                MouseMoveEvent {
+                    position,
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            w.render_frame(cx);
+            w.dispatch_event(
+                ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(0.), position.y - button.center().y)),
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            w.render_frame(cx);
+        }
+        assert!(w.find(id).visible(), "{id}");
+        w.click(id, cx);
+    }
+
+    #[gpui_kit::test]
+    fn archive_picker_requires_separate_confirmation_in_settings(cx: &mut TestAppContext) {
+        use std::fs;
+        let root = crate::store::private_test_dir();
+        let archive = root.path().canonicalize().unwrap().join("fixture");
+        let threads = archive.join("threads");
+        fs::create_dir_all(&threads).unwrap();
+        fs::write(threads.join("index.json"), r#"{"threads":[{"id":"fixture","alias":"演示对话","created_at":"2026-10-12T10:00:00Z","updated_at":"2026-10-12T10:00:01Z"}]}"#).unwrap();
+        fs::write(threads.join("fixture.json"), r#"{"messages":[{"thread_id":"fixture","id":"turn1","role":"user","content":"整理待办","created_at":"2026-10-12T10:00:00Z"},{"thread_id":"fixture","id":"turn2","role":"assistant","content":"请核对清单","created_at":"2026-10-12T10:00:01Z"}]}"#).unwrap();
+        let (window, app) = crate::tests::fixture(cx, false);
+        cx.update_window(window, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.local = Some(Store::open(&root.path().join("native")).unwrap());
+                s.page(Page::Settings, w, cx);
+            });
+        })
+        .unwrap();
+        for action in ["migration-cancel", "migration-confirm"] {
+            cx.update_window(window, |_, w, cx| click(w, cx, "migration-pick"))
+                .unwrap();
+            assert!(cx.did_prompt_for_paths());
+            cx.simulate_path_prompt_response(|options| {
+                assert!(options.directories && !options.files && !options.multiple);
+                Some(vec![archive.clone()])
+            });
+            cx.run_until_parked();
+            cx.update_window(window, |_, w, cx| {
+                let state = app.read(cx);
+                let m = &state.studio.migration;
+                assert!(m.preview.is_some(), "{}", m.status);
+                assert!(
+                    state
+                        .local
+                        .as_ref()
+                        .unwrap()
+                        .list("", false)
+                        .unwrap()
+                        .is_empty()
+                );
+                click(w, cx, action);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            app.read_with(cx, |s, _| {
+                let m = &s.studio.migration;
+                assert!(!m.busy() && m.preview.is_none(), "{}", m.status);
+                let count = s.local.as_ref().unwrap().list("", false).unwrap().len();
+                assert_eq!(
+                    count,
+                    usize::from(action == "migration-confirm"),
+                    "{}",
+                    m.status
+                );
+            });
+        }
     }
 }

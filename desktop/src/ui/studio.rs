@@ -1,7 +1,8 @@
 use super::*;
+use crate::runtime::Request;
 use crate::store::jobs::{Job, Kind, Service};
 #[cfg(target_os = "macos")]
-use crate::{browser::Action, meeting::Source, runtime::Request};
+use crate::{browser::Action, meeting::Source};
 
 #[cfg(target_os = "macos")]
 mod captions;
@@ -38,23 +39,25 @@ pub(super) fn heading(
 }
 
 impl Workspace {
-    #[cfg(not(target_os = "macos"))]
-    pub(super) fn recording_indicator(&self, _: &Context<Self>) -> Div {
+    pub(super) fn recording_indicator(&self, cx: &Context<Self>) -> Div {
+        if self.host.meetings.busy() && self.host.meetings.granted() {
+            return h_flex().child(
+                Button::new("revoke-panel-indicator")
+                    .small()
+                    .ghost()
+                    .icon(icon("square").size(px(12.)).text_color(rgb(0xdc5063)))
+                    .label("撤销扩展转写")
+                    .on_click(cx.listener(|s, _, _, cx| s.revoke_meeting(cx))),
+            );
+        }
+        #[cfg(target_os = "macos")]
+        return self.device_indicator(cx);
+        #[cfg(not(target_os = "macos"))]
         div()
     }
     #[cfg(target_os = "macos")]
-    pub(super) fn recording_indicator(&self, cx: &Context<Self>) -> Div {
+    fn device_indicator(&self, cx: &Context<Self>) -> Div {
         let Some(r) = self.studio.runtime.recording() else {
-            if self.host.meetings.busy() && self.host.meetings.granted() {
-                return h_flex().child(
-                    Button::new("revoke-panel-indicator")
-                        .small()
-                        .ghost()
-                        .icon(icon("square").size(px(12.)).text_color(rgb(0xdc5063)))
-                        .label("撤销扩展转写")
-                        .on_click(cx.listener(|s, _, _, cx| s.revoke_meeting(cx))),
-                );
-            }
             return div();
         };
         let id = r.id;
@@ -105,6 +108,13 @@ impl Workspace {
                     .child(self.job_list(true, narrow, cx))
             }
             #[cfg(not(target_os = "macos"))]
+            Page::Meetings => area
+                .child(self.offline_meeting_card(cx))
+                .when(self.host.server.is_some(), |v| {
+                    v.child(self.extension_meeting(cx))
+                })
+                .child(self.job_list(true, narrow, cx)),
+            #[cfg(not(target_os = "macos"))]
             Page::Web => area.child(self.tabs_card(cx)),
             #[cfg(target_os = "macos")]
             Page::Web => area
@@ -113,9 +123,11 @@ impl Workspace {
                 .when(self.studio.runtime.snapshot.is_some(), |v| {
                     v.child(self.page_card(cx))
                 }),
+            #[cfg(not(target_os = "macos"))]
+            Page::Resources => area.child(self.tools_view(cx)),
             #[cfg(target_os = "macos")]
             Page::Resources => area.child(self.tool_switch(cx)).when_else(
-                self.studio.mac.tools.show,
+                self.studio.tools.show,
                 |v| v.child(self.tools_view(cx)).child(self.desktop_card(cx)),
                 |v| v.child(self.files_view(cx)),
             ),
@@ -187,13 +199,12 @@ impl Workspace {
             _ => area,
         }
     }
-    #[cfg(target_os = "macos")]
     fn extension_meeting(&self, cx: &Context<Self>) -> Div {
         let state = &self.host.meetings;
         let model = self.active_endpoint().ok().filter(|e| {
             e.provider() == crate::inference::Provider::Local && !self.chosen.trim().is_empty()
         });
-        box_view(cx)
+        let card = box_view(cx)
             .child(heading(
                 "globe",
                 0x17837c,
@@ -216,12 +227,22 @@ impl Workspace {
                             || state.busy(),
                     )
                     .on_click(cx.listener(|s, _, _, cx| s.approve_meeting(cx)))
-            }))
-            .when(!state.granted(),|card|card
+            }));
+        #[cfg(target_os = "macos")]
+        let card = card.when(!state.granted(),|card|card
                 .child(muted("也可使用 macOS 当前系统语言进行设备端识别。需系统语音权限，不支持时停止，不会切换到云端。",cx))
                 .child(h_flex().child(Button::new("approve-panel-speech").small().label("允许一次 macOS 系统转写")
                     .disabled(self.host.peers.len()!=1 || self.studio.runtime.busy(Service::Meeting)||state.busy())
-                    .on_click(cx.listener(|s,_,_,cx|s.approve_system_speech(cx))))))
+                    .on_click(cx.listener(|s,_,_,cx|s.approve_system_speech(cx))))));
+        card.when(state.can_approve_recording(), |card|card
+                .child(muted(if cfg!(target_os="macos"){"可额外允许 Chrome 保存本次录音，或录屏和声音。请先取得参会者同意，开始前仍需在扩展中主动选择共享范围。"}else{"可额外允许 Chrome 保存本次麦克风录音。请先取得参会者同意。"},cx))
+                .child(h_flex().gap_2().flex_wrap().child(Button::new("approve-panel-wave").small().label("仅本次允许保存录音")
+                    .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_wave(cx))))
+                    .when(cfg!(target_os="macos"),|row|row.child(Button::new("approve-panel-video").small().label("仅本次允许保存录屏")
+                    .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_video(cx)))))))
+            .when(state.wave_allowed(),|card|card.child(muted("已允许保留本次麦克风录音，含中断片段。此连接结束或转写完成 5 分钟后，录音仅可在本机访问。",cx)))
+            .when(state.video_allowed(),|card|card.child(muted("已允许保留本次录屏和声音，含中断片段。此连接结束或转写完成 5 分钟后，录屏仅可在本机访问。",cx)))
+            .when(state.verifying_recording(),|card|card.child(muted("录屏已收齐，正在校验完整音轨。中断后可在下方档案中重新校验。",cx)))
             .when(state.granted(), |card| {
                 let enabled = state.assistant_enabled();
                 let detail = model.as_ref().map(|m|format!(
@@ -237,6 +258,11 @@ impl Workspace {
                     .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_assistant(cx)))
                 }))
             })
+            .when(state.can_approve_vision(),|card|card
+                .child(muted("可在扩展中选择本次录屏的截图并逐批确认。选定画面及相邻转写将发送到上述本机模型，网关可能转发。",cx))
+                .child(h_flex().child(Button::new("approve-panel-vision").small().label("允许本次画面复核")
+                    .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_vision(cx))))))
+            .when(state.vision_allowed(),|card|card.child(muted("已允许本次画面复核，撤销助手授权可停止。",cx)))
     }
     #[cfg(target_os = "macos")]
     fn capture_card(&self, narrow: bool, cx: &Context<Self>) -> Div {
@@ -444,6 +470,55 @@ impl Workspace {
                 v.child(muted(rt.media_status.clone(), cx).text_color(t.secondary_foreground))
             })
     }
+    #[cfg(not(target_os = "macos"))]
+    fn offline_meeting_card(&self, cx: &Context<Self>) -> Div {
+        let rt = &self.studio.runtime;
+        let busy = rt.busy(Service::Meeting);
+        let model = self
+            .studio
+            .speech_model()
+            .and_then(|p| p.file_name()?.to_str())
+            .map(|name| format!("已选择 {name}，转写前会校验权重。"))
+            .unwrap_or_else(|| {
+                "可选 Whisper small、medium 或 large-v3-turbo 原版 GGML 权重。".into()
+            });
+        box_view(cx)
+            .child(heading(
+                "audio-lines",
+                0x6559ce,
+                "录音转文字",
+                "导入本机 WAV 录音，再从下方记录选择本机转写。音频和文字保存在本机，无需联网。",
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("import")
+                            .primary()
+                            .icon(icon("folder-open"))
+                            .label("导入 WAV")
+                            .disabled(busy || self.studio.migration.busy())
+                            .on_click(cx.listener(|s, _, _, cx| s.pick_file(false, cx))),
+                    )
+                    .child(
+                        Button::new("select-whisper")
+                            .label(if self.studio.speech_model().is_some() {
+                                "更换转写模型"
+                            } else {
+                                "选择转写模型"
+                            })
+                            .disabled(busy)
+                            .on_click(cx.listener(|s, _, _, cx| s.pick_file(true, cx))),
+                    ),
+            )
+            .child(muted(model, cx).min_w_0().truncate())
+            .when(busy, |v| v.child(self.progress(Service::Meeting, cx)))
+            .when(!rt.media_status.is_empty(), |v| {
+                v.child(muted(rt.media_status.clone(), cx))
+            })
+    }
     pub(super) fn progress(&self, service: Service, cx: &Context<Self>) -> Div {
         let Some(j) = self
             .studio
@@ -526,7 +601,9 @@ impl Workspace {
                             cx,
                         ))
                         .child(muted(
-                            if meetings {
+                            if meetings && !cfg!(target_os = "macos") {
+                                "支持单声道或双声道 WAV，最长 3 小时。"
+                            } else if meetings {
                                 "录制或导入后，在这里转写并整理纪要。"
                             } else {
                                 "这里会显示任务进度和执行结果。"
@@ -550,7 +627,6 @@ impl Workspace {
         let key = id as usize;
         let media = job.kind.meeting();
         let t = cx.theme();
-        #[cfg(target_os = "macos")]
         let busy = self.studio.runtime.busy(job.kind.service());
         let related = job
             .parent
@@ -596,19 +672,42 @@ impl Workspace {
                 d.child(self.progress(job.kind.service(), cx))
             });
         #[cfg(target_os = "macos")]
-        let buttons = buttons
-            .when(meetings && job.saved() && !job.archive_only(), |d| {
+        let buttons = buttons.when(
+            meetings
+                && job.saved()
+                && job.archive_only()
+                && job.kind == Kind::Import
+                && job.detail == crate::store::jobs::extension::media::seal::WAITING,
+            |d| {
+                let state = &self.host.meetings;
+                let running = state.checking_recording(id);
                 d.child(
-                    Button::new(("review", key))
+                    Button::new(("recheck-recording", key))
                         .small()
-                        .label(if job.kind == Kind::Transcribe {
-                            "校阅与问答"
+                        .label(if running {
+                            "停止校验"
                         } else {
-                            "查看档案"
+                            "重新校验音轨"
                         })
-                        .on_click(cx.listener(move |s, _, w, cx| s.open_review(id, w, cx))),
+                        .disabled(!running && (busy || state.busy() || state.granted()))
+                        .on_click(cx.listener(move |s, _, _, cx| s.recheck_recording(id, cx))),
                 )
-            })
+            },
+        );
+        #[cfg(target_os = "macos")]
+        let buttons = buttons.when(meetings && job.saved() && !job.archive_only(), |d| {
+            d.child(
+                Button::new(("review", key))
+                    .small()
+                    .label(if job.kind == Kind::Transcribe {
+                        "校阅与问答"
+                    } else {
+                        "查看档案"
+                    })
+                    .on_click(cx.listener(move |s, _, w, cx| s.open_review(id, w, cx))),
+            )
+        });
+        let buttons = buttons
             .when(
                 media
                     && (job.saved()
@@ -620,7 +719,11 @@ impl Workspace {
                             .ghost()
                             .small()
                             .icon(icon("folder-open"))
-                            .tooltip("在访达中显示")
+                            .tooltip(if cfg!(target_os = "macos") {
+                                "在访达中显示"
+                            } else {
+                                "在文件夹中显示"
+                            })
                             .on_click(cx.listener(move |s, _, _, cx| s.inspect_file(id, true, cx))),
                     )
                 },
@@ -634,50 +737,55 @@ impl Workspace {
                         .on_click(cx.listener(move |s, _, _, cx| s.inspect_file(id, false, cx))),
                 )
             })
-            .when(meetings && job.saved() && job.archive_only(), |d| {
-                d.child(muted(
-                    if job.kind == Kind::Transcribe {
-                        "实时转写片段 · 仅归档"
-                    } else {
-                        "未完整或来源不明的 WebM 仅归档"
-                    },
-                    cx,
-                ))
-            })
             .when(
-                meetings && job.saved() && job.kind.media() && !job.archive_only(),
+                meetings
+                    && job.saved()
+                    && (job.archive_only() || (job.kind.media() && !job.can_transcribe())),
                 |d| {
-                    d.child(
-                        Button::new(("transcribe", key))
-                            .small()
-                            .label("本机转写")
-                            .disabled(busy)
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                if let Some(model) = s.studio.mac.model.clone() {
-                                    s.run_task(Request::Transcribe(id, model), cx)
-                                } else {
-                                    s.pick_file(true, cx)
-                                }
-                            })),
-                    )
+                    d.child(muted(
+                        if !cfg!(target_os = "macos") {
+                            "仅归档 · 本机转写支持 WAV"
+                        } else if job.kind == Kind::Transcribe {
+                            "实时转写片段 · 仅归档"
+                        } else {
+                            "未完成校验的录制仅归档"
+                        },
+                        cx,
+                    ))
                 },
             )
-            .when(
-                meetings && job.saved() && job.kind == Kind::Transcribe,
-                |d| {
-                    d.child(
-                        Button::new(("minutes", key))
-                            .small()
-                            .label(if self.chosen.is_empty() {
-                                "设置模型"
+            .when(meetings && job.can_transcribe(), |d| {
+                d.child(
+                    Button::new(("transcribe", key))
+                        .small()
+                        .label("本机转写")
+                        .disabled(busy)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if let Some(model) = s.studio.speech_model().cloned() {
+                                s.run_task(Request::Transcribe(id, model), cx)
                             } else {
-                                "生成纪要"
-                            })
-                            .disabled(busy)
-                            .on_click(cx.listener(move |s, _, w, cx| s.ask_model(Some(id), w, cx))),
-                    )
-                },
-            );
+                                s.pick_file(true, cx)
+                            }
+                        })),
+                )
+            });
+        #[cfg(target_os = "macos")]
+        let buttons = buttons.when(
+            meetings && job.saved() && job.kind == Kind::Transcribe,
+            |d| {
+                d.child(
+                    Button::new(("minutes", key))
+                        .small()
+                        .label(if self.chosen.is_empty() {
+                            "设置模型"
+                        } else {
+                            "生成纪要"
+                        })
+                        .disabled(busy)
+                        .on_click(cx.listener(move |s, _, w, cx| s.ask_model(Some(id), w, cx))),
+                )
+            },
+        );
         v_flex()
             .gap_2()
             .border_b_1()
@@ -1054,7 +1162,7 @@ impl Workspace {
                                 .disabled(body.len() > 128 * 1024)
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     if s.page == Page::Resources
-                                        && !s.studio.mac.tools.show
+                                        && !s.studio.tools.show
                                         && s.studio.mac.preview == Some(index)
                                         && let Some(lib) = Library::resolve(
                                             s.studio.runtime.library.as_ref(),

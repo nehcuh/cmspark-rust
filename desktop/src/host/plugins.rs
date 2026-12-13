@@ -15,10 +15,12 @@ use std::{
     time::Instant,
 };
 use uuid::Uuid;
+mod mcp;
 #[cfg(test)]
 mod tests;
 mod turns;
 mod workspace;
+pub(super) use mcp::{McpGrant, mcp_tools};
 
 const EXPIRED: &str = "本次请求已失效，请重新提交。";
 const BUSY: &str = "请先在桌面的「程序与工具」完成当前操作。";
@@ -44,9 +46,11 @@ struct Pending {
 enum Action {
     Manage(Box<panel::Change>),
     Agent(Session, Box<Prepared>),
+    Mcp(Box<mcp::Prompt>),
 }
 struct Session {
     id: Uuid,
+    created: chrono::DateTime<chrono::Utc>,
     peer: u64,
     thread: String,
     revision: u64,
@@ -70,9 +74,10 @@ impl State {
     pub(super) fn busy_for(&self, thread: &str) -> bool {
         self.workspaces.selecting(thread)
             || self.retained().is_some_and(|s| s.thread == thread)
-            || self.pending.as_ref().is_some_and(
-                |p| matches!(&p.action,Action::Agent(session,_) if session.thread==thread),
-            )
+            || self.pending.as_ref().is_some_and(|p| {
+                matches!(&p.action,Action::Agent(session,_) if session.thread==thread)
+                    || matches!(&p.action,Action::Mcp(q) if q.thread==thread)
+            })
             || self
                 .running
                 .as_ref()
@@ -86,7 +91,14 @@ impl State {
     }
     pub(super) fn stop_thread(&mut self, thread: &str) {
         self.workspaces.revoke(thread);
-        self.previous.take_if(|p| p.session.thread == thread);
+        self.revoke_previous(None, thread);
+        if let Some(p) = self.pending.as_mut()
+            && let Action::Mcp(q) = &p.action
+            && q.thread == thread
+        {
+            p.revoked = true;
+            q.cancel();
+        }
         if let Some(p) = self.pending.as_mut()
             && matches!(&p.action,Action::Agent(session,_) if session.thread==thread)
         {
@@ -159,6 +171,7 @@ impl Session {
 impl Pending {
     fn allow(&self, ticket: Uuid, clicks: usize) -> bool {
         self.ticket == ticket
+            && !matches!(&self.action,Action::Mcp(q) if q.working())
             && self.ready
             && !self.revoked
             && clicks <= 1
@@ -166,6 +179,7 @@ impl Pending {
     }
     fn reject(&self, host: &Host, reason: &str) {
         match &self.action {
+            Action::Mcp(q)=>q.deny(),
             Action::Agent(session,_)=>session.deny(host,&self.request,reason),
             Action::Manage(_)=>host.response(self.peer,&self.request,json!({
                 "type":"error","family":if self.request["type"]=="acp.adopt_discovered"{"acp"}else{"mcp"},
@@ -199,7 +213,7 @@ impl Workspace {
             k if k.starts_with("terminal.") => {
                 return Ok(Some(json!({
                     "type":"terminal.error", "code":"native_only",
-                    "error":"请在 CMspark 桌面「工作资源 → 程序与工具」中打开交互终端。扩展无法控制本机终端。"
+                    "error": if cfg!(target_os="macos"){"请在 CMspark 桌面「工作资源 → 程序与工具」中打开交互终端。扩展无法控制本机终端。"}else{"扩展无法控制终端。请在桌面的「工作资源」中核对并运行单次程序。"}
                 })));
             }
             "acp.sessions.list" => {
@@ -216,10 +230,10 @@ impl Workspace {
                     return Err(EXPIRED.into());
                 }
                 self.host.browser.gate(peer, thread).map_err(|_| EXPIRED)?;
-                // Native one-shot invocations have no resumable sessions.
+                let rows = self.agent_receipts(peer, thread);
                 return Ok(Some(
                     json!({"type":"acp.sessions.list_result","thread_id":thread,
-                    "request_id":request,"status":"disabled","rows":[]}),
+                    "request_id":request,"status":"ok","rows":rows}),
                 ));
             }
             "acp.session.cancel" => {
@@ -268,6 +282,7 @@ impl Workspace {
                 Action::Agent(
                     Session {
                         id: Uuid::new_v4(),
+                        created: chrono::Utc::now(),
                         peer,
                         thread: thread.into(),
                         row,
@@ -288,7 +303,7 @@ impl Workspace {
             || self.host.plugins.running.is_some()
             || self.host.plugins.retained().is_some()
             || self.studio.runtime.busy(Service::Tools)
-            || !self.studio.mac.tools.plugin_idle()
+            || !self.studio.tools.plugin_idle()
         {
             return Err(BUSY.into());
         }
@@ -317,6 +332,7 @@ impl Workspace {
 
     pub(super) fn plugin_tick(&mut self, cx: &mut Context<Self>) {
         self.expire_agent(cx);
+        self.poll_mcp(cx);
         let state = &mut self.host.plugins;
         if let Some(p) = state
             .pending
@@ -369,6 +385,7 @@ impl Workspace {
         let (summary, run) = match &p.action {
             Action::Manage(change) => (change.summary.as_str(), false),
             Action::Agent(_, prep) => (prep.preview.as_str(), true),
+            Action::Mcp(q) => (q.preview.as_str(), true),
         };
         Some((p.ticket, summary, p.allow(p.ticket, 1), run))
     }
@@ -392,16 +409,21 @@ impl Workspace {
         cx.notify();
         if !approve {
             p.reject(&self.host, "user_denied");
-            self.notice = "已拒绝扩展请求。".into();
+            self.notice = if matches!(&p.action, Action::Mcp(_)) {
+                "已停止本次 MCP 请求，未向模型发送结果。"
+            } else {
+                "已拒绝扩展请求。"
+            }
+            .into();
             return;
         }
         if self.studio.quitting
-            || self.studio.mac.migration.busy()
+            || self.studio.migration.busy()
             || !self.host.active(p.peer)
             || !self.host.peers.contains(&p.peer)
             || self.page != Page::Resources
-            || !self.studio.mac.tools.show
-            || !self.studio.mac.tools.plugin_idle()
+            || !self.studio.tools.show
+            || !self.studio.tools.plugin_idle()
             || !w.is_window_active()
             || self.studio.runtime.busy(Service::Tools)
         {
@@ -413,6 +435,11 @@ impl Workspace {
             return;
         };
         match p.action {
+            Action::Mcp(q) => {
+                if let Err(e) = q.approve(p.peer, self) {
+                    self.notice = e;
+                }
+            }
             Action::Manage(change) => match change.approve(db) {
                 Ok(reply) => {
                     self.host.response(p.peer, &p.request, reply.clone());

@@ -208,3 +208,30 @@ fn update_requires_transaction_even_when_the_first_field_is_valid() {
     assert!(db.host_update(id, &update).is_err());
     assert_eq!(db.host_row(id).unwrap()["alias"], "atomic");
 }
+
+#[test]
+fn desktop_archive_and_panel_trash_retire_loop_before_restore() {
+    let root = crate::store::private_test_dir();
+    let mut db = Store::open(root.path()).unwrap();
+    let row = created(&db, "archive-loop");
+    for desktop in [true, false] {
+        let mut task =
+            crate::store::task_loop::TaskLoop::from_row(&db.host_row(row).unwrap()).unwrap();
+        task.arm("explicit_command", false, 1000).unwrap();
+        db.save_loop(row, &task, false).unwrap();
+        if desktop {
+            db.select(row).unwrap();
+            db.archive(true).unwrap();
+            assert!(db.host_id("archive-loop", true).is_err());
+            db.select(row).unwrap();
+            db.archive(false).unwrap();
+        } else {
+            db.host_remove("archive-loop", "trash", false).unwrap();
+            db.host_remove("archive-loop", "restore", false).unwrap();
+        }
+        assert_eq!(
+            db.host_row(row).unwrap()["loop_state"]["status"],
+            "stopped_user"
+        );
+    }
+}

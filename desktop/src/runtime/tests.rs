@@ -1,15 +1,13 @@
 use super::*;
 use crate::inference::tests::serve;
 use serde_json::{Value, json};
-#[cfg(target_os = "macos")]
-use std::{
-    fs,
-    os::unix::fs::{PermissionsExt, symlink},
-    sync::mpsc,
-    time::Duration,
-};
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::{PermissionsExt, symlink};
 #[cfg(not(target_os = "macos"))]
-use std::{io::Write, time::Duration};
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::{sync::mpsc, time::Duration};
 use tempfile::TempDir;
 
 #[cfg(target_os = "macos")]
@@ -91,7 +89,6 @@ impl Fixture {
     }
 }
 
-#[cfg(target_os = "macos")]
 impl Fixture {
     fn path(&self, job: &Job) -> PathBuf {
         job.path(&self.db.meeting_dir().unwrap()).unwrap()
@@ -109,6 +106,7 @@ impl Fixture {
         path
     }
 
+    #[cfg(target_os = "macos")]
     fn transcript(&mut self) -> Job {
         self.start(Request::Import(self.wav()));
         let media = self.finish();
@@ -124,6 +122,7 @@ impl Fixture {
         self.db.job(job.id).unwrap()
     }
 
+    #[cfg(target_os = "macos")]
     fn minutes(&mut self, parent: u64, line: usize, quote: &str) -> Job {
         let quote = quote.to_owned();
         let text = fs::read_to_string(self.path(&self.db.job(parent).unwrap())).unwrap();
@@ -164,7 +163,6 @@ fn model(endpoint: String) -> Model {
     }
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn import_is_exclusive_and_late_stop_or_old_events_cannot_lose_a_saved_file() {
     let mut f = Fixture::new();
@@ -184,20 +182,22 @@ fn import_is_exclusive_and_late_stop_or_old_events_cannot_lose_a_saved_file() {
     let path = f.path(&media);
     assert_ne!(input, path);
     assert_eq!(fs::read(&path).unwrap(), fs::read(input).unwrap());
+    #[cfg(unix)]
     assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+    #[cfg(windows)]
+    crate::store::migrate::verify_private(&File::open(path.clone()).unwrap()).unwrap();
     let missing = f._root.path().join("nonexistent.bin");
     let next = f.start(Request::Transcribe(id, missing));
     f.runtime.stop(id);
-    for update in [
-        Update::Ready(id),
-        Update::Finished {
-            id,
-            browser: None,
-            result: Err("stale".into()),
-        },
-    ] {
-        assert!(f.runtime.apply(&f.db, update).unwrap().is_none());
-    }
+    #[cfg(target_os = "macos")]
+    assert!(f.runtime.apply(&f.db, Update::Ready(id)).unwrap().is_none());
+    let stale = Update::Finished {
+        id,
+        #[cfg(target_os = "macos")]
+        browser: None,
+        result: Err("stale".into()),
+    };
+    assert!(f.runtime.apply(&f.db, stale).unwrap().is_none());
     let run = &f.runtime.running()[0];
     assert_eq!(run.id, next);
     assert!(!run.stopping() && run.ready.is_none());
@@ -245,7 +245,6 @@ fn early_stop_does_not_hide_a_recording_that_needs_review() {
     }
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn invalid_imports_never_publish_a_copy_or_leave_a_temporary_file() {
     let mut f = Fixture::new();
@@ -258,12 +257,22 @@ fn invalid_imports_never_publish_a_copy_or_leave_a_temporary_file() {
     );
     assert!(f.db.jobs(true, 5).unwrap().is_empty());
     let link = input.with_file_name("link.wav");
+    #[cfg(unix)]
     symlink(&input, &link).unwrap();
+    #[cfg(windows)]
+    fs::hard_link(&input, &link).unwrap();
     let bad = input.with_extension("mp4");
     fs::copy(&input, &bad).unwrap();
     let truncated = input.with_file_name("broken.wav");
     fs::write(&truncated, b"RIFF").unwrap();
-    for invalid in [link, bad, truncated] {
+    #[cfg(not(target_os = "macos"))]
+    assert!(Request::Import(bad).spec().is_err());
+    for invalid in [
+        link,
+        #[cfg(target_os = "macos")]
+        bad,
+        truncated,
+    ] {
         f.start(Request::Import(invalid));
         let job = f.finish();
         assert_eq!(job.state, "error");
@@ -329,7 +338,13 @@ fn synthetic_webm_import_to_whisper_and_cited_minutes() {
     speech_pipeline("CMSPARK_SYNTHETIC_WEBM", "webm");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "macos"))]
+#[test]
+#[ignore = "Requires an explicit synthetic speech WAV and a catalogued local GGML weight"]
+fn synthetic_speech_import_to_whisper() {
+    speech_pipeline("CMSPARK_SYNTHETIC_WAV", "wav");
+}
+
 fn speech_pipeline(key: &str, ext: &str) {
     let mut f = Fixture::new();
     let speech = PathBuf::from(std::env::var_os(key).expect("synthetic speech fixture"));
@@ -343,19 +358,23 @@ fn speech_pipeline(key: &str, ext: &str) {
     );
     f.start(Request::Import(speech));
     let media = f.finish();
-    assert!(media.saved(), "{}", media.detail);
+    assert!(media.saved(), "{}", f.runtime.media_status);
     f.start(Request::Transcribe(media.id, model));
     let transcript = f.finish();
-    assert!(transcript.saved(), "{}", transcript.detail);
+    assert!(transcript.saved(), "{}", f.runtime.media_status);
     assert_eq!(transcript.parent, Some(media.id));
     let text = fs::read_to_string(f.path(&transcript)).unwrap();
     let (stamp, first) = text.lines().next().unwrap().split_once("] ").unwrap();
     assert!(stamp.starts_with("[00:") && stamp.contains('–'));
-    let quote: String = first.chars().take(25).collect();
-    let notes = f.minutes(transcript.id, 1, &quote);
-    assert!(notes.saved(), "{}", notes.detail);
-    let content = fs::read_to_string(f.path(&notes)).unwrap();
-    assert!(content.contains(stamp) && content.contains(&quote));
+    assert!(!first.trim().is_empty());
+    #[cfg(target_os = "macos")]
+    {
+        let quote: String = first.chars().take(25).collect();
+        let notes = f.minutes(transcript.id, 1, &quote);
+        assert!(notes.saved(), "{}", notes.detail);
+        let content = fs::read_to_string(f.path(&notes)).unwrap();
+        assert!(content.contains(stamp) && content.contains(&quote));
+    }
 }
 
 #[cfg(target_os = "macos")]

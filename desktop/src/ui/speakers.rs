@@ -176,7 +176,7 @@ impl Workspace {
         if self.review_busy() {
             return;
         }
-        let busy = self.studio.mac.migration.busy()
+        let busy = self.studio.migration.busy()
             || self.busy()
             || self.studio.runtime.busy(Service::Meeting);
         let Some(r) = self.studio.mac.review.as_mut() else {

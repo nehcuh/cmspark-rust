@@ -7,6 +7,7 @@ mod resources;
 mod service;
 #[cfg(test)]
 mod tests;
+mod vision;
 
 use super::{Api, Context, Meeting, Meetings, Service, Store, Uuid, Value, Workspace, json};
 use crate::{
@@ -64,6 +65,11 @@ pub(super) fn handles(m: &Value) -> bool {
                 | "meeting.translation.prepare"
                 | "meeting.translation.run"
                 | "meeting.translation.cancel"
+                | "meeting.visual.list"
+                | "meeting.visual.prepare"
+                | vision::LANE
+                | "meeting.visual.cancel"
+                | "meeting.visual.remove"
         )
     )
 }
@@ -71,6 +77,7 @@ pub(super) fn handles(m: &Value) -> bool {
 fn fault(kind: &str, code: &str) -> Value {
     let message = match code {
         DENY => "请先在桌面会议页为当前配对连接单独允许本机翻译与会议助手。",
+        "vision_not_approved" => "请先在桌面会议页为本次已完成的录屏允许本机画面复核。",
         STALE | "minutes_consent_changed" | "assist_context_expired" => {
             "本次确认已失效，内容、模型或会话可能已变化，请重新核对。"
         }
@@ -161,6 +168,8 @@ impl Pending {
 
 #[derive(Default)]
 pub(super) struct Assistant {
+    review: vision::Review,
+    pub(super) visual_allowed: bool,
     catalog: BTreeMap<String, (String, String, String)>,
     model: Option<Arc<Model>>,
     tickets: BTreeMap<&'static str, Token>,
@@ -178,6 +187,8 @@ impl Assistant {
         !self.pending.is_empty()
     }
     pub(super) fn revoke(&mut self) {
+        self.review = Default::default();
+        self.visual_allowed = false;
         self.model = None;
         self.catalog.clear();
         self.tickets.clear();
@@ -251,6 +262,7 @@ impl Assistant {
             LIVE => 120,
             MATERIAL => 12,
             MINUTES | EDIT => 165,
+            vision::LANE => 145,
             _ => 7,
         };
         let task = std::thread::Builder::new()
@@ -266,7 +278,10 @@ impl Assistant {
             lane,
             owner: owner.into(),
             request,
-            token: m["token"].as_str().map(str::to_owned),
+            token: m["token"]
+                .as_str()
+                .or_else(|| m["consent_token"].as_str())
+                .map(str::to_owned),
             stop,
             deadline: Instant::now() + Duration::from_secs(seconds),
             task,
@@ -285,6 +300,9 @@ impl Assistant {
         }
         let index = self.pending.iter().position(|p| p.task.is_finished())?;
         let p = self.pending.swap_remove(index);
+        if p.lane == vision::LANE {
+            self.review.clear_plan();
+        }
         let result = p.task.join().unwrap_or(Err(FAILED));
         let db = db?;
         let meeting = meeting.filter(|s| s.id == p.owner || p.owner.is_empty())?;
@@ -309,7 +327,7 @@ impl Workspace {
             || self.host.meetings.exiting
             || p.expired()
             || self.studio.quitting
-            || self.studio.mac.migration.busy()
+            || self.studio.migration.busy()
             || self.studio.runtime.busy(Service::Meeting)
             || self.chosen.trim().is_empty()
         {
@@ -335,10 +353,10 @@ impl Workspace {
     }
     pub(crate) fn revoke_meeting_assistant(&mut self, cx: &mut Context<Self>) {
         self.host.meetings.assistant.revoke();
-        self.notice = "已停止扩展助手。已交给模型的文字无法撤回，转写仍可独立使用。".into();
+        self.notice = "已停止扩展助手。已交给模型的文字和画面无法撤回，转写仍可独立使用。".into();
         cx.notify();
     }
-    fn check_assistant(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn check_assistant(&mut self, cx: &mut Context<Self>) {
         if self.host.meetings.assistant_enabled()
             && !self
                 .host

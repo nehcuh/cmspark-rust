@@ -4,10 +4,12 @@
 use super::*;
 use ring::digest::{SHA256, digest};
 use std::sync::{
-    Arc, Weak,
+    Arc, Mutex, Weak,
     mpsc::{self, Receiver, SyncSender},
 };
 use zeroize::Zeroizing;
+#[cfg(all(test, unix))]
+mod tests;
 
 const IDLE: Duration = Duration::from_secs(300);
 const MAX: Duration = Duration::from_secs(1800);
@@ -20,8 +22,21 @@ pub(super) struct Lease(Weak<Gate>);
 struct Gate {
     provider: String,
     closed: Arc<AtomicBool>,
+    group: Arc<Mutex<Option<platform::Group>>>,
     busy: AtomicBool,
     tx: SyncSender<Turn>,
+}
+impl Gate {
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        // The app can exit without another worker tick. Signal the reviewed
+        // child's process group synchronously. Resident::drop removes this
+        // registration *before* Session can wait and release the leader PID.
+        let group = self.group.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(group) = group.as_ref() {
+            platform::stop(group);
+        }
+    }
 }
 struct Turn {
     program: Program,
@@ -31,10 +46,13 @@ struct Turn {
 }
 impl Drop for Conversation {
     fn drop(&mut self) {
-        self.0.closed.store(true, Ordering::Release);
+        self.close()
     }
 }
 impl Conversation {
+    pub(crate) fn close(&self) {
+        self.0.close()
+    }
     pub(crate) fn new(p: &profile::Profile) -> Result<Self> {
         if p.disabled || p.http() {
             return Err(CLOSED.into());
@@ -43,16 +61,19 @@ impl Conversation {
         let (tx, rx) = mpsc::sync_channel(1);
         let closed = Arc::new(AtomicBool::new(false));
         let stop = closed.clone();
+        let group = Arc::new(Mutex::new(None));
+        let registration = group.clone();
         thread::Builder::new()
             .name("tool-conversation".into())
             .spawn(move || {
                 let _guard = OnExit(&stop);
-                serve(rx, &stop);
+                serve(rx, &stop, &registration);
             })
             .map_err(|_| CLOSED)?;
         Ok(Self(Arc::new(Gate {
             provider,
             closed,
+            group,
             busy: AtomicBool::new(false),
             tx,
         })))
@@ -76,9 +97,14 @@ impl Conversation {
     }
 }
 impl Lease {
+    pub(super) fn active(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|g| !g.closed.load(Ordering::Acquire) && !g.busy.load(Ordering::Acquire))
+    }
     pub(super) fn revoke(&self) {
         if let Some(g) = self.0.upgrade() {
-            g.closed.store(true, Ordering::Release)
+            g.close()
         }
     }
     pub(super) fn execute(
@@ -108,6 +134,10 @@ impl Lease {
                 return Err(CLOSED.into());
             }
             match rx.recv_timeout(WAIT) {
+                Ok(_) if stop.load(Ordering::Acquire) => {
+                    self.revoke();
+                    return Err(CLOSED.into());
+                }
                 Ok(result) => return result,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(_) => return Err(CLOSED.into()),
@@ -133,9 +163,15 @@ struct Resident<'a> {
     _home: tempfile::TempDir,
     proof: ring::digest::Digest,
     protocol: protocol::Context,
+    group: &'a Mutex<Option<platform::Group>>,
+}
+impl Drop for Resident<'_> {
+    fn drop(&mut self) {
+        self.group.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
 }
 
-fn serve(rx: Receiver<Turn>, stop: &AtomicBool) {
+fn serve(rx: Receiver<Turn>, stop: &AtomicBool, group: &Mutex<Option<platform::Group>>) {
     let born = Instant::now();
     let mut idle = born;
     let mut current: Option<Resident> = None;
@@ -182,17 +218,23 @@ fn serve(rx: Receiver<Turn>, stop: &AtomicBool) {
                         return Err(CHANGED.into());
                     }
                     r.process.idle()?;
+                    if !r.process.buffer.is_empty() {
+                        return Err(BROKEN.into());
+                    }
                     r
                 }
                 None => {
                     let env = turn.auth.as_ref().map(|(n, v)| (n.as_str(), v.as_str()));
                     let (process, home) = program.start(dir, turn.created, stop, env)?;
-                    current.insert(Resident {
+                    let state = current.insert(Resident {
                         process,
                         _home: home,
                         proof,
                         protocol: protocol::Context::default(),
-                    })
+                        group,
+                    });
+                    *group.lock().unwrap_or_else(|e| e.into_inner()) = Some(state.process.group());
+                    state
                 }
             };
             if turn.created.elapsed() > Duration::from_secs(90) || stop.load(Ordering::Acquire) {
@@ -225,16 +267,21 @@ impl Session<'_> {
             return Err(CLOSED.into());
         }
         let mut bytes = [0; 8192];
-        match self.stdout.read(&mut bytes) {
-            Ok(0) => return Err(BROKEN.into()),
-            Ok(n) => self.buffer.extend_from_slice(&bytes[..n]),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(_) => return Err(BROKEN.into()),
+        loop {
+            match self.stdout.read(&mut bytes) {
+                Ok(0) => return Err(BROKEN.into()),
+                Ok(n) => self.buffer.extend_from_slice(&bytes[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => return Err(BROKEN.into()),
+            }
+            if self.buffer.len() > 64 * 1024 {
+                return Err(BROKEN.into());
+            }
         }
-        if self.buffer.len() > LIMIT {
-            return Err(BROKEN.into());
-        }
+        let mut budget = 64u32;
+        self.until = Instant::now() + Duration::from_secs(1);
         while let Some(end) = self.buffer.iter().position(|&b| b == b'\n') {
+            budget = budget.checked_sub(1).ok_or(BROKEN)?;
             let frame: Value = serde_json::from_slice(&self.buffer[..end]).map_err(|_| BROKEN)?;
             self.buffer.drain(..=end);
             if frame["jsonrpc"] != "2.0"

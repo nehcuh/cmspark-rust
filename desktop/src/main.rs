@@ -11,13 +11,22 @@ pub mod companion;
 mod connection;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod desktop;
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 mod execution;
 #[cfg(feature = "native-runtime")]
 mod host;
 pub mod inference;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod library;
+#[cfg(all(not(target_os = "macos"), feature = "native-runtime"))]
+mod library {
+    #[cfg(target_os = "linux")]
+    pub(crate) mod directory;
+    #[cfg(windows)]
+    #[path = "directory_windows.rs"]
+    pub(crate) mod directory;
+    pub(crate) mod policy;
+}
 #[cfg(feature = "native-runtime")]
 mod markdown;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
@@ -28,7 +37,7 @@ mod menu;
 mod mini;
 #[cfg(feature = "native-runtime")]
 mod planner;
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 mod protocol;
 #[cfg(feature = "native-runtime")]
 mod runtime;
@@ -39,7 +48,7 @@ mod studio;
 mod tabs;
 #[cfg(test)]
 mod tests;
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 pub mod transcription;
 mod transport;
 mod ui;
@@ -365,7 +374,7 @@ impl Workspace {
             client: Default::default(),
             drafts: HashMap::new(),
             rows: rows.unwrap_or_default().unwrap_or_default(),
-            page: if independent && flag("--meeting") {
+            page: if standalone && flag("--meeting") {
                 Page::Meetings
             } else if standalone && flag("--browser") {
                 Page::Web
@@ -412,7 +421,7 @@ impl Workspace {
         };
         #[cfg(all(target_os = "macos", feature = "native-runtime"))]
         if independent && flag("--tools") {
-            app.studio.mac.tools.show = true
+            app.studio.tools.show = true
         }
         #[cfg(feature = "native-runtime")]
         {
@@ -785,7 +794,7 @@ impl Workspace {
         if self.disconnected || self.local.is_none() && !self.linked() {
             return;
         }
-        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        #[cfg(feature = "native-runtime")]
         if self.page != p {
             self.studio.cancel_approvals();
         }
@@ -803,6 +812,10 @@ impl Workspace {
         if p == Page::Chat {
             self.input.update(cx, |i, cx| i.focus(w, cx));
         }
+        #[cfg(all(feature = "native-runtime", not(target_os = "macos")))]
+        if p == Page::Resources && self.local.is_some() {
+            self.load_profiles();
+        }
         if p == Page::Resources && self.linked() {
             let mut out = self.client.refresh();
             out.extend(self.client.browser());
@@ -816,8 +829,8 @@ impl Workspace {
         if self.studio.quitting {
             return;
         }
-        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
-        if self.studio.mac.migration.busy() {
+        #[cfg(feature = "native-runtime")]
+        if self.studio.migration.busy() {
             self.notice = "导入完成后可继续对话".into();
             cx.notify();
             return;
@@ -1006,7 +1019,17 @@ impl Workspace {
         self.panel = Panel::None;
         if let Some(db) = &mut self.local {
             #[cfg(feature = "native-runtime")]
-            let prior = db.public_id(db.selected).ok();
+            let prior = match db.public_id(db.selected).and_then(|id| {
+                self.host.ensure_removable(&id)?;
+                Ok(id)
+            }) {
+                Ok(id) => id,
+                Err(e) => {
+                    self.notice = e;
+                    cx.notify();
+                    return;
+                }
+            };
             if let Err(e) = if delete {
                 db.delete()
             } else {
@@ -1017,7 +1040,10 @@ impl Workspace {
                 return;
             }
             #[cfg(feature = "native-runtime")]
-            self.host.list_changed(db, prior.filter(|_| delete));
+            {
+                self.host.forget_thread(&prior);
+                self.host.list_changed(db, delete.then_some(prior));
+            }
             self.load_draft(w, cx);
             self.refresh(cx);
             self.sync_list(true, cx);

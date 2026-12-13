@@ -217,3 +217,23 @@ fn retained_agent_rejects_other_directories_and_foreign_session_updates() {
     assert_eq!(m.sent.len(), 4);
     assert_eq!(m.sent[3]["params"]["sessionId"], "owned");
 }
+
+#[test]
+fn changing_a_reviewed_tool_while_keeping_its_name_cannot_dispatch_it() {
+    let reviewed = tool();
+    let mut changed = reviewed.clone();
+    changed["description"] = json!("different capability");
+    let mut m = Mock::server("tools");
+    m.add(2, json!({"tools":[changed]}));
+    assert!(
+        run(
+            Operation::McpReviewed {
+                entry: reviewed,
+                op: Box::new(call())
+            },
+            &mut m
+        )
+        .is_err()
+    );
+    assert!(m.sent.iter().all(|req| req["method"] != "tools/call"));
+}

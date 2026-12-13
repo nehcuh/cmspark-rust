@@ -129,7 +129,7 @@ fn search_request(request: &Value) -> Result<(&str, &str, usize)> {
 
 /// `trim()` and regex `\s`: WhiteSpace ∪ LineTerminator. This is not
 /// `char::is_whitespace`, which accepts U+0085 and rejects U+FEFF.
-fn is_js_space(c: char) -> bool {
+pub(super) fn is_js_space(c: char) -> bool {
     matches!(
         c,
         '\u{0009}'..='\u{000D}'
@@ -146,11 +146,11 @@ fn is_js_space(c: char) -> bool {
     )
 }
 
-fn js_trim(text: &str) -> &str {
+pub(super) fn js_trim(text: &str) -> &str {
     text.trim_matches(is_js_space)
 }
 
-fn utf16_len(text: &str) -> usize {
+pub(super) fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
@@ -171,7 +171,7 @@ pub(crate) fn utf16_prefix(text: &str, units: usize) -> &str {
 
 /// `normalizeSearchQuery`: trim, 120 units, each run of whitespace to one
 /// space, trim.
-fn normalize_query(raw: &str) -> String {
+pub(super) fn normalize_query(raw: &str) -> String {
     let mut out = String::new();
     let mut space = false;
     for c in utf16_prefix(js_trim(raw), QUERY_MAX_CHARS).chars() {
@@ -470,7 +470,7 @@ fn trimmed_list(value: Option<&Value>) -> Vec<&str> {
         .collect()
 }
 
-struct Field {
+pub(super) struct Field {
     /// Lowercased text. A CJK query tests containment in it.
     text: String,
     /// Byte ranges of `lowerTokens(text)`. A Latin query tests each token.
@@ -481,7 +481,7 @@ struct Field {
 }
 
 impl Field {
-    fn new(text: impl Into<String>, weight: f64, pinyin: bool) -> Self {
+    pub(super) fn new(text: impl Into<String>, weight: f64, pinyin: bool) -> Self {
         let text = text.into().to_lowercase();
         Self {
             tokens: token_ranges(&text),
@@ -567,7 +567,7 @@ fn field_score(field: &Field, token: &str, cjk: bool) -> f64 {
 
 /// `scoreSearchCandidate`: the sum over query tokens, then fields, in that
 /// order. Companion adds the same doubles in the same order, so ties fall alike.
-fn score(fields: &[Field], query: &str) -> f64 {
+pub(super) fn score(fields: &[Field], query: &str) -> f64 {
     let q = js_trim(query).to_lowercase();
     if q.is_empty() {
         return 0.0;

@@ -6,16 +6,13 @@ use crate::{
     runtime::{Model, Request, Runtime, Update},
     store::jobs::Job,
 };
-#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
 const COUNT: usize = 20;
 #[cfg(target_os = "macos")]
 pub struct MacWorkspace {
     pub desktop: crate::desktop::State,
-    pub tools: crate::ui::tools::Tools,
     pub review: Option<crate::ui::speakers::Review>,
-    pub migration: crate::ui::migrate::Migration,
     pub source: Source,
     pub address: Entity<InputState>,
     pub value: Entity<InputState>,
@@ -40,6 +37,10 @@ pub struct MacWorkspace {
 }
 
 pub struct Studio {
+    #[cfg(not(target_os = "macos"))]
+    speech_model: Option<PathBuf>,
+    pub tools: crate::ui::tools::Tools,
+    pub migration: crate::ui::migrate::Migration,
     pub plans: crate::ui::goals::Goals,
     pub schedules: crate::ui::schedules::Schedules,
     pub runtime: Runtime,
@@ -54,24 +55,44 @@ pub struct Studio {
 }
 
 impl Studio {
+    pub(crate) fn choose_speech_model(&mut self, file: PathBuf) {
+        #[cfg(target_os = "macos")]
+        {
+            self.mac.model = Some(file);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.speech_model = Some(file);
+        }
+    }
+
+    pub(crate) fn speech_model(&self) -> Option<&PathBuf> {
+        #[cfg(target_os = "macos")]
+        return self.mac.model.as_ref();
+        #[cfg(not(target_os = "macos"))]
+        self.speech_model.as_ref()
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) fn allow_termination(&mut self) {
         self.mac.termination = None;
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn cancel_approvals(&mut self) {
-        if let Some(review) = &mut self.mac.review {
-            review.cancel_knowledge_prompt();
+        self.tools.cancel();
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(review) = &mut self.mac.review {
+                review.cancel_knowledge_prompt();
+            }
+            self.mac.caption_prompt = None;
+            self.mac.caption_languages = false;
+            if let Some(captions) = &self.mac.captions {
+                captions.disable();
+            }
+            self.mac.model_review = None;
+            self.mac.desktop.clear();
         }
-        self.mac.caption_prompt = None;
-        self.mac.caption_languages = false;
-        if let Some(captions) = &self.mac.captions {
-            captions.disable();
-        }
-        self.mac.model_review = None;
-        self.mac.tools.cancel();
-        self.mac.desktop.clear();
     }
     pub fn new(
         db: Option<&Store>,
@@ -105,7 +126,7 @@ impl Studio {
             weak.update(cx, |s, cx| {
                 #[cfg(target_os = "macos")]
                 if s.host.keep_running && !s.studio.quitting && s.studio.mac.menu.is_some() {
-                    s.studio.mac.tools.cancel();
+                    s.studio.tools.cancel();
                     s.studio.mac.desktop.clear();
                     cx.hide();
                     return false;
@@ -121,20 +142,22 @@ impl Studio {
             }
         });
         subs.push(cx.on_app_quit(|s, _| {
+            s.studio.migration.cancel();
+            s.studio.cancel_approvals();
             #[cfg(target_os = "macos")]
-            {
-                s.studio.cancel_approvals();
-                s.studio.mac.migration.cancel();
-                s.cancel_review();
-                s.host.meetings.reset();
-            }
+            s.cancel_review();
+            s.host.meetings.reset();
             s.studio.runtime.stop_all();
             std::future::ready(())
         }));
         let mut state = Self {
+            tools: crate::ui::tools::Tools::new(w, cx),
             plans: crate::ui::goals::Goals::new(db, w, cx),
             schedules: crate::ui::schedules::Schedules::new(w, cx),
             runtime: Runtime::default(),
+            migration: Default::default(),
+            #[cfg(not(target_os = "macos"))]
+            speech_model: None,
             meetings: vec![],
             history: vec![],
             limit: COUNT,
@@ -144,9 +167,7 @@ impl Studio {
             #[cfg(target_os = "macos")]
             mac: MacWorkspace {
                 desktop: Default::default(),
-                tools: crate::ui::tools::Tools::new(w, cx),
                 review: None,
-                migration: Default::default(),
                 query,
                 results: vec![],
                 preview: None,
@@ -275,7 +296,6 @@ impl Workspace {
         self.page(page, w, cx)
     }
     fn release_on_exit(&mut self, cx: &mut Context<Self>) -> bool {
-        #[cfg(target_os = "macos")]
         if self.host.meetings.busy() {
             return false;
         }
@@ -301,8 +321,8 @@ impl Workspace {
         if self.local.is_none() {
             return true;
         }
-        if self.host.env.busy() {
-            self.notice = "本机变量正在保存，请稍候再退出。".into();
+        if self.host.env.busy() || self.host.book.busy {
+            self.notice = "正在更新本机密钥，请稍候再退出。".into();
             cx.notify();
             return false;
         }
@@ -313,9 +333,8 @@ impl Workspace {
             cx.notify();
             return false;
         }
-        #[cfg(target_os = "macos")]
-        if self.studio.mac.migration.busy() {
-            self.studio.mac.migration.cancel();
+        if self.studio.migration.busy() {
+            self.studio.migration.cancel();
             self.notice = "正在取消导入并回滚，请稍候再退出。".into();
             cx.notify();
             return false;
@@ -327,7 +346,6 @@ impl Workspace {
             cx.notify();
             return false;
         }
-        #[cfg(target_os = "macos")]
         if self.drain_meeting_on_exit(cx) {
             return false;
         }
@@ -361,7 +379,6 @@ impl Workspace {
             if let Some(h) = self.studio.mac.mini.take() {
                 mini::close(h, cx);
             }
-            #[cfg(target_os = "macos")]
             self.studio.cancel_approvals();
             self.tabs.clear();
             self.studio.runtime.stop_all();
@@ -404,14 +421,22 @@ impl Workspace {
     pub fn run_task(&mut self, req: Request, cx: &mut Context<Self>) {
         let Some(db) = &self.local else { return };
         self.studio.plans.cancel_deletion();
+        if self.host.meetings.busy()
+            && req
+                .spec()
+                .is_ok_and(|(kind, _, _)| kind.service() == crate::store::jobs::Service::Meeting)
+        {
+            self.notice = "请先结束扩展会议转写或撤销本次授权。".into();
+            cx.notify();
+            return;
+        }
         #[cfg(target_os = "macos")]
         if self.review_busy() {
             self.notice = "正在校阅会议，请稍候。".into();
             cx.notify();
             return;
         }
-        #[cfg(target_os = "macos")]
-        if self.studio.mac.migration.busy() {
+        if self.studio.migration.busy() {
             self.notice = "稍后再启动任务，正在导入旧数据。".into();
             cx.notify();
             return;
@@ -549,7 +574,6 @@ impl Workspace {
         )
     }
 
-    #[cfg(target_os = "macos")]
     pub fn pick_file(&mut self, model: bool, cx: &mut Context<Self>) {
         let selection = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -571,7 +595,7 @@ impl Workspace {
                     Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
                         let file = paths.remove(0);
                         if model {
-                            s.studio.mac.model = Some(file);
+                            s.studio.choose_speech_model(file);
                             s.studio.runtime.media_status.clear()
                         } else {
                             s.run_task(Request::Import(file), cx)
@@ -586,7 +610,6 @@ impl Workspace {
         .detach()
     }
 
-    #[cfg(target_os = "macos")]
     pub fn inspect_file(&mut self, id: u64, show: bool, cx: &mut Context<Self>) {
         let Some(db) = &self.local else { return };
         match db.job(id).and_then(|job| {
@@ -842,7 +865,7 @@ impl Workspace {
                 Ok(Ok(Some(mut paths)))
                     if paths.len() == 1
                         && s.page == Page::Resources
-                        && !s.studio.mac.tools.show
+                        && !s.studio.tools.show
                         && !s.studio.runtime.busy(Service::Files) =>
                 {
                     s.studio.mac.searching = None;
@@ -921,7 +944,6 @@ impl Workspace {
         cx.notify()
     }
 
-    #[cfg(target_os = "macos")]
     pub fn append_reference(
         &mut self,
         title: &str,

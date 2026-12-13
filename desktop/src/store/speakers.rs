@@ -1,12 +1,12 @@
 //! Job-backed meeting archive. A review never changes its source file. A
 //! separate transcript job is created for each save, so older minutes stay
 //! bound to exactly the transcript that produced them.
+use super::review_labels::{ReviewLabels, signature};
 use super::{
     Connection, OptionalExtension, Result, Store,
     jobs::{Job, Kind},
     params,
 };
-use ring::digest::{SHA256, digest};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -38,10 +38,6 @@ fn check(stop: &AtomicBool) -> Result<()> {
     } else {
         Ok(())
     }
-}
-
-fn signature(text: &str) -> String {
-    hex::encode(digest(&SHA256, text.as_bytes()))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -135,63 +131,6 @@ fn exists(db: &Connection, name: &str) -> Result<bool> {
         |r| r.get(0),
     )
     .map_err(|_| MISSING.into())
-}
-
-pub(super) struct ReviewLabels {
-    digest: String,
-    data: String,
-}
-
-impl ReviewLabels {
-    pub(super) fn new(text: &str, labels: &[(String, bool)]) -> Result<Self> {
-        Ok(Self {
-            digest: signature(text),
-            data: serde_json::to_string(labels).map_err(|_| INVALID)?,
-        })
-    }
-    pub(super) fn prepare(db: &rusqlite::Transaction<'_>) -> Result<()> {
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS speaker_reviews(
-        job INTEGER PRIMARY KEY REFERENCES native_jobs(id) ON DELETE CASCADE,
-        previous INTEGER REFERENCES native_jobs(id) ON DELETE SET NULL,
-        digest TEXT NOT NULL, labels TEXT NOT NULL);",
-        )
-        .map_err(|_| WRITE)?;
-        // Upgrade the initial standalone schema in the same transaction as
-        // the new revision. Keep the old references and all user edits intact.
-        let action: String = db
-            .query_row(
-                "SELECT on_delete FROM pragma_foreign_key_list('speaker_reviews')
-             WHERE \"from\"='previous' AND \"table\"='native_jobs' AND \"to\"='id'",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|_| WRITE)?;
-        match action.as_str() {
-            "SET NULL" => Ok(()),
-            "NO ACTION" => db.execute_batch(
-                "ALTER TABLE speaker_reviews RENAME COLUMN previous TO old_previous;
-                 ALTER TABLE speaker_reviews ADD COLUMN previous INTEGER REFERENCES native_jobs(id) ON DELETE SET NULL;
-                 UPDATE speaker_reviews SET previous=old_previous;
-                 ALTER TABLE speaker_reviews DROP COLUMN old_previous;"
-            ).map_err(|_| WRITE.into()),
-            _ => Err(WRITE.into()),
-        }
-    }
-
-    pub(super) fn save(
-        &self,
-        db: &rusqlite::Transaction<'_>,
-        job: i64,
-        previous: Option<u64>,
-    ) -> Result<()> {
-        db.execute(
-            "INSERT INTO speaker_reviews(job,previous,digest,labels) VALUES (?,?,?,?)",
-            params![job, previous, self.digest, self.data],
-        )
-        .map_err(|_| WRITE)?;
-        Ok(())
-    }
 }
 
 fn parse_rows(text: &str, labels: &[(String, bool)]) -> Result<Vec<Row>> {

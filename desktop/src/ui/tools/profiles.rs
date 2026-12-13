@@ -24,8 +24,11 @@ struct Editor {
 
 impl Tools {
     pub(crate) fn plugin_idle(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.terminal.is_some() {
+            return false;
+        }
         self.pending.is_none()
-            && self.terminal.is_none()
             && self.conversation.is_none()
             && self.profiles.editor.is_none()
             && self.profiles.removing.is_none()
@@ -34,7 +37,10 @@ impl Tools {
 
     pub(crate) fn cancel(&mut self) {
         self.pending = None;
-        self.terminal = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.terminal = None;
+        }
         self.conversation = None;
         self.profiles.editor = None;
         self.profiles.removing = None;
@@ -84,19 +90,15 @@ impl Tools {
 impl Workspace {
     pub(super) fn plugin_card(&self, cx: &Context<Self>) -> Option<Div> {
         let (id, summary, ready, run) = self.plugin_review()?;
-        let description = if run {
-            "本次只批准一轮。程序拥有当前账户权限，可能访问其他目录或联网。反向文件和终端请求会被拒绝，输出只在桌面显示。"
+        let (title, approve, deny, description) = self.mcp_review().unwrap_or(if run {
+            ("Chrome 请求运行 ACP","仅运行这次","拒绝","本次只批准一轮。程序拥有当前账户权限，可能访问其他目录或联网。反向文件和终端请求会被拒绝，输出只在桌面显示。")
         } else {
-            "请核对连接和启动参数。本次只更新设置，不授予自动执行权限。"
-        };
+            ("Chrome 请求更改工具设置","批准更改","拒绝","请核对连接和启动参数。本次只更新设置，不授予自动执行权限。")
+        });
         Some(
             v_flex()
                 .gap_2()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(if run {
-                    "Chrome 请求运行 ACP"
-                } else {
-                    "Chrome 请求更改工具设置"
-                }))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                 .child(
                     div()
                         .id("plugin-review")
@@ -130,17 +132,13 @@ impl Workspace {
                         .justify_between()
                         .gap_2()
                         .w_full()
-                        .child(Button::new("plugin-reject").label("拒绝").on_click(
+                        .child(Button::new("plugin-reject").label(deny).on_click(
                             cx.listener(move |s, _, w, cx| s.answer_plugin(id, false, 1, w, cx)),
                         ))
                         .child(
                             Button::new("plugin-approve")
                                 .primary()
-                                .label(if run {
-                                    "仅运行这次"
-                                } else {
-                                    "批准更改"
-                                })
+                                .label(approve)
                                 .disabled(!ready)
                                 .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
                                     s.answer_plugin(id, true, e.click_count(), w, cx)
@@ -151,7 +149,7 @@ impl Workspace {
     }
     pub(crate) fn load_profiles(&mut self) {
         let Some(db) = &self.local else { return };
-        let profiles = &mut self.studio.mac.tools.profiles;
+        let profiles = &mut self.studio.tools.profiles;
         profiles.rows = profile::list(db).unwrap_or_else(|e| {
             self.notice = e;
             vec![]
@@ -162,13 +160,13 @@ impl Workspace {
             .is_some_and(|p| !profiles.rows.contains(p))
         {
             profiles.selected = None;
-            self.studio.mac.tools.cancel();
+            self.studio.tools.cancel();
         }
     }
 
     fn edit_profile(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.notice.clear();
-        let tools = &mut self.studio.mac.tools;
+        let tools = &mut self.studio.tools;
         let result = tools.destination(cx).and_then(|target| {
             let (description, binding) = target.review()?;
             Ok(Editor {
@@ -182,7 +180,7 @@ impl Workspace {
                 secret: cx.new(|cx| {
                     InputState::new(w, cx)
                         .masked(true)
-                        .placeholder("可选密钥 · 仅存入登录钥匙串")
+                        .placeholder("可选密钥 · 仅存入系统凭据库")
                 }),
             })
         });
@@ -205,7 +203,7 @@ impl Workspace {
         else {
             return;
         };
-        let profiles = &mut self.studio.mac.tools.profiles;
+        let profiles = &mut self.studio.tools.profiles;
         let Some(editor) = profiles.editor.as_ref() else {
             return;
         };
@@ -236,7 +234,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
-                let profiles = &mut s.studio.mac.tools.profiles;
+                let profiles = &mut s.studio.tools.profiles;
                 profiles.saving = false;
                 if profiles
                     .editor
@@ -257,7 +255,7 @@ impl Workspace {
     }
 
     fn save_profile(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = &self.studio.mac.tools.profiles.editor else {
+        let Some(editor) = &self.studio.tools.profiles.editor else {
             return;
         };
         let value = Zeroizing::new(editor.secret.read(cx).value().to_string());
@@ -279,20 +277,21 @@ impl Workspace {
     }
 
     fn remove_profile(&mut self, entry: Profile, w: &mut Window, cx: &mut Context<Self>) {
+        self.studio.tools.conversation = None;
         let ticket = uuid::Uuid::new_v4();
-        self.studio.mac.tools.profiles.removing = Some(ticket);
+        self.studio.tools.profiles.removing = Some(ticket);
         let when = std::time::Instant::now();
         let answer = w.prompt(
             PromptLevel::Warning,
             &format!("删除连接 {}？", entry.name),
-            Some("将移除本机连接和对应的钥匙串凭据。不会撤销服务端令牌。"),
+            Some("将移除本机连接和对应的系统凭据。不会撤销服务端令牌。"),
             &[PromptButton::cancel("保留"), PromptButton::new("删除连接")],
             cx,
         );
         cx.spawn_in(w, async move |this, cx| {
             let remove = answer.await == Ok(1);
             let _ = this.update_in(cx, |s, _, cx| {
-                let t = &mut s.studio.mac.tools;
+                let t = &mut s.studio.tools;
                 if t.profiles.removing != Some(ticket) {
                     return;
                 }
@@ -325,7 +324,7 @@ impl Workspace {
     ) {
         let Some(db) = &self.local else { return };
         let remove = secret.is_none();
-        let profiles = &mut self.studio.mac.tools.profiles;
+        let profiles = &mut self.studio.tools.profiles;
         if profiles.saving || self.studio.quitting {
             return;
         }
@@ -367,7 +366,7 @@ impl Workspace {
         result: Result<()>,
         cx: &mut Context<Self>,
     ) {
-        let state = &mut self.studio.mac.tools.profiles;
+        let state = &mut self.studio.tools.profiles;
         state.saving = false;
         let Some(db) = &self.local else { return };
         // Roll back a failed credential write. On failed deletion leave the
@@ -397,7 +396,7 @@ impl Workspace {
     }
 
     pub(super) fn profiles_view(&self, cx: &Context<Self>) -> Div {
-        let t = &self.studio.mac.tools;
+        let t = &self.studio.tools;
         let state = &t.profiles;
         let mut card = v_flex().gap_2();
         if !state.rows.is_empty() {
@@ -411,7 +410,7 @@ impl Workspace {
                             .ghost()
                             .label("临时连接")
                             .on_click(
-                                cx.listener(|s, _, w, cx| s.studio.mac.tools.select(None, w, cx)),
+                                cx.listener(|s, _, w, cx| s.studio.tools.select(None, w, cx)),
                             ),
                     )
                     .children(state.rows.iter().cloned().enumerate().map(|(i, entry)| {
@@ -435,7 +434,7 @@ impl Workspace {
                             .tooltip(label)
                             .when_else(active, |b| b.primary(), |b| b.ghost())
                             .on_click(cx.listener(move |s, _, w, cx| {
-                                s.studio.mac.tools.select(Some(entry.clone()), w, cx)
+                                s.studio.tools.select(Some(entry.clone()), w, cx)
                             }))
                     })),
             );
@@ -448,7 +447,7 @@ impl Workspace {
             {
                 "连接已停用"
             } else if p.authenticated() {
-                "使用钥匙串凭据"
+                "使用系统凭据"
             } else {
                 "匿名"
             };
@@ -478,9 +477,9 @@ impl Workspace {
     }
 
     pub(super) fn profile_editing(&self, cx: &Context<Self>) -> Option<Div> {
-        let state = &self.studio.mac.tools.profiles;
+        let state = &self.studio.tools.profiles;
         if state.saving {
-            return Some(muted("正在更新登录钥匙串…", cx));
+            return Some(muted("正在更新系统凭据库…", cx));
         }
         let editor = state.editor.as_ref()?;
         let env = matches!(editor.target, Target::Program { .. });
@@ -494,18 +493,20 @@ impl Workspace {
             .when(env,|v|v.child(Input::new(&editor.variable).aria_label("凭据变量名")))
             .when(secure,|v|v.child(Input::new(&editor.secret).aria_label("连接密钥"))
                 .child(muted(if env {"批准后，所选程序及其子进程可以读取该变量。"}else{"批准后，仅向此 HTTPS 地址附加 Bearer 凭据。"},cx)))
-            .when(env,|v|v.child(muted("也可留空密钥，按变量名复制到此连接的钥匙串。之后修改或删除原变量不会更新副本。",cx))
+            .when(env,|v|v.child(muted("也可留空密钥，按变量名复制到此连接的系统凭据库。之后修改或删除原变量不会更新副本。",cx))
                 .child(Button::new("profile-from-env").small().label("复制同名变量并保存连接").on_click(cx.listener(|s,_,_,cx|s.save_from_env(cx)))))
             .child(h_flex().flex_wrap().gap_2()
                 .child(Button::new("profile-share").small().label(if editor.shared {"已允许扩展查看名称"}else{"允许扩展查看名称"})
                     .when(editor.shared,|b|b.primary())
                     .on_click(cx.listener(|s,_,_,cx|{
-                        if let Some(e) = &mut s.studio.mac.tools.profiles.editor { e.shared = !e.shared; }
+                        if let Some(e) = &mut s.studio.tools.profiles.editor { e.shared = !e.shared; }
                         cx.notify();
                     }))))
+            .when(editor.shared && matches!(editor.target, Target::Program {agent:false,..}), |v|v.child(muted(
+                "开启扩展工具后，在对话中手动选择此连接，本机模型可申请查询目录或调用。每次运行和发送结果都需分别确认。",cx)))
             .child(h_flex().gap_2().justify_between()
                 .child(Button::new("profile-cancel").label("取消").on_click(cx.listener(|s,_,_,cx|{
-                    s.studio.mac.tools.cancel();cx.notify();
+                    s.studio.tools.cancel();cx.notify();
                 })))
                 .child(Button::new("profile-save").label("保存连接").primary()
                     .on_click(cx.listener(|s,_,_,cx|s.save_profile(cx))))))

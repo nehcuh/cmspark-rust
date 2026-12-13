@@ -2,6 +2,10 @@
 //! All transitions run on the host's event loop. Only dispatch (from the model
 //! worker) can start an operation. Socket frames can only answer an existing one.
 mod calls;
+mod library;
+pub(super) fn local_tools() -> Vec<Value> {
+    library::Read::definitions()
+}
 #[cfg(test)]
 mod tests;
 mod tools;
@@ -236,7 +240,16 @@ impl Browser {
         Ok(response)
     }
 
+    #[cfg(test)]
     pub(super) fn handle(&mut self, peer: u64, msg: &Value) -> Events {
+        self.handle_with_store(peer, msg, None)
+    }
+    pub(super) fn handle_with_store(
+        &mut self,
+        peer: u64,
+        msg: &Value,
+        db: Option<&crate::store::Store>,
+    ) -> Events {
         let Some(client) = self.peers.get(&peer) else {
             return vec![];
         };
@@ -249,7 +262,7 @@ impl Browser {
             && kind == "security.confirmation.response"
             && msg["stop_thread"] == true
         {
-            let mut events = self.calls.handle(peer, kind, msg);
+            let mut events = self.calls.handle_with_store(peer, kind, msg, db);
             events.extend(self.calls.tick());
             return events;
         }
@@ -263,7 +276,7 @@ impl Browser {
             }
             events.push((peer, reply));
         } else if client.surface == Surface::Panel {
-            events.extend(self.calls.handle(peer, kind, msg));
+            events.extend(self.calls.handle_with_store(peer, kind, msg, db));
         }
         events
     }

@@ -11,7 +11,7 @@ use std::{
 use tokio::time::timeout;
 
 const MAX_ROUNDS: usize = 8;
-const MAX_TOOLS: usize = 32;
+pub(crate) const MAX_TOOLS: usize = 32;
 const MAX_TOOL_CALLS: usize = 16;
 const MAX_TOOL_NAME: usize = 64;
 const MAX_TOOL_ID: usize = 256;

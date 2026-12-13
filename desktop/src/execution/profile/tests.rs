@@ -1,15 +1,14 @@
 use super::*;
-use std::{fs, os::unix::fs::PermissionsExt, sync::atomic::AtomicBool};
+use std::sync::atomic::AtomicBool;
+#[cfg(unix)]
+use std::{fs, os::unix::fs::PermissionsExt};
 
 const TOKEN: &str = "sdk-test-only-1095";
 fn http(url: &str) -> Target {
     Target::HttpsOrLoopback { url: url.into() }
 }
 fn dir() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("profile-test-")
-        .tempdir_in("/private/tmp")
-        .unwrap()
+    crate::store::private_test_dir()
 }
 
 #[test]
@@ -110,6 +109,7 @@ fn unsafe_destinations_and_credential_fields_are_rejected() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn local_agent_receives_only_selected_variable_and_cannot_echo_it_or_rebind_program() {
     let root = dir();
@@ -173,6 +173,9 @@ echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
 fn live_sdks() {
     let node = PathBuf::from(std::env::var_os("CMSPARK_FIXTURE_NODE").unwrap());
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/host-profile.mjs");
+    #[cfg(windows)]
+    let root = crate::execution::fixture_project();
+    #[cfg(unix)]
     let root = dir();
     for (name, mode) in [("mcp", Mode::Call), ("acp", Mode::Agent)] {
         let p = Profile::new(

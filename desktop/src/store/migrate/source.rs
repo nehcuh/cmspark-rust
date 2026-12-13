@@ -90,10 +90,15 @@ impl Scan<'_> {
         let m = file.metadata().map_err(|_| INVALID)?;
         self.seal.update(name.as_bytes());
         self.seal.update(&[0]);
-        self.seal.update(&m.dev().to_le_bytes());
-        self.seal.update(&m.ino().to_le_bytes());
-        self.seal.update(&m.ctime().to_le_bytes());
-        self.seal.update(&m.ctime_nsec().to_le_bytes());
+        #[cfg(windows)]
+        windows::identify(&mut self.seal, file)?;
+        #[cfg(unix)]
+        {
+            self.seal.update(&m.dev().to_le_bytes());
+            self.seal.update(&m.ino().to_le_bytes());
+            self.seal.update(&m.ctime().to_le_bytes());
+            self.seal.update(&m.ctime_nsec().to_le_bytes());
+        }
         self.seal.update(&m.len().to_le_bytes());
         Ok(())
     }
@@ -185,7 +190,10 @@ impl Scan<'_> {
                 name: name.into(),
                 ext: ext.into(),
                 size,
+                #[cfg(unix)]
                 modified: (meta.mtime(), meta.mtime_nsec()),
+                #[cfg(windows)]
+                modified: windows::modified(&meta),
                 partial: name.ends_with(".partial.webm"),
                 staged,
             })

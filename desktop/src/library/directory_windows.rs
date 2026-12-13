@@ -1,0 +1,312 @@
+//! Pin each component without delete sharing. The picker grants one local
+//! directory, never a network path, an alternate data stream or a reparse point.
+use std::{
+    ffi::{CString, OsString},
+    fs::{self, File, ReadDir},
+    io,
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::OpenOptionsExt,
+        io::AsRawHandle,
+    },
+    path::{Component, Path, PathBuf, Prefix},
+};
+use windows_sys::Win32::Storage::FileSystem::*;
+
+type Id = (u64, u64);
+const OPEN: u32 =
+    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_BACKUP_SEMANTICS;
+const REFUSE: u32 = FILE_ATTRIBUTE_REPARSE_POINT
+    | FILE_ATTRIBUTE_DEVICE
+    | FILE_ATTRIBUTE_OFFLINE
+    | FILE_ATTRIBUTE_RECALL_ON_OPEN
+    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+
+pub(crate) fn wide(path: &Path) -> io::Result<Vec<u16>> {
+    let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
+    if name.contains(&0) || name.len() >= 32767 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    name.push(0);
+    Ok(name)
+}
+
+pub(crate) fn component(name: &str) -> bool {
+    if name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name.contains(['/', '\\', ':', '"', '*', '?', '<', '>', '|'])
+        || name.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_uppercase();
+    !matches!(
+        base.as_str(),
+        "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) && !["COM", "LPT"].iter().any(|prefix| {
+        base.strip_prefix(prefix)
+            .is_some_and(|s| s.chars().count() == 1 && "0123456789¹²³".contains(s))
+    })
+}
+
+pub(crate) fn path(file: &File) -> io::Result<PathBuf> {
+    let mut buf = vec![0u16; 32768];
+    // SAFETY: the handle and output slice are live for this call. The returned
+    // path is used only while all of the parent handles stay pinned.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+    } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(PathBuf::from(OsString::from_wide(&buf[..n])))
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub(crate) struct Stamp {
+    pub id: Id,
+    pub born: i64,
+    pub changed: i64,
+    pub modified: i64,
+    pub size: u64,
+    attrs: u32,
+}
+
+pub(crate) fn stamp(file: &impl AsRawHandle) -> io::Result<Stamp> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let mut basic = FILE_BASIC_INFO::default();
+    let raw = file.as_raw_handle();
+    // SAFETY: both structures have the documented layout. The SQLite handle,
+    // when present, is borrowed from its live connection for these calls.
+    if unsafe {
+        GetFileType(raw) != FILE_TYPE_DISK
+            || GetFileInformationByHandle(raw, &mut info) == 0
+            || GetFileInformationByHandleEx(
+                raw,
+                FileBasicInfo,
+                (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            ) == 0
+    } {
+        return Err(io::Error::last_os_error());
+    }
+    let attrs = basic.FileAttributes;
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    if index == 0
+        || attrs != info.dwFileAttributes
+        || attrs & REFUSE != 0
+        || (attrs & FILE_ATTRIBUTE_DIRECTORY == 0 && info.nNumberOfLinks != 1)
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(Stamp {
+        id: (u64::from(info.dwVolumeSerialNumber), index),
+        born: basic.CreationTime,
+        changed: basic.ChangeTime,
+        modified: basic.LastWriteTime,
+        size: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+        attrs,
+    })
+}
+
+fn open(path: &Path) -> io::Result<(File, Stamp)> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(OPEN)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)?;
+    let s = stamp(&file)?;
+    Ok((file, s))
+}
+
+pub(crate) fn database(path: &Path) -> io::Result<Id> {
+    let file = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(OPEN)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(path)?;
+    let s = stamp(&file)?;
+    if s.attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(s.id)
+}
+
+pub(crate) struct Root {
+    pub directory: File,
+    parents: Vec<(File, Id)>,
+    selected: Stamp,
+}
+
+impl Root {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let mut it = path.components();
+        let Some(Component::Prefix(prefix)) = it.next() else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        if it.next() != Some(Component::RootDir) || !letter.is_ascii_alphabetic() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut current = PathBuf::from(format!("{}:\\", char::from(letter)));
+        let drive = wide(&current)?;
+        const FIXED: u32 = 3;
+        // SAFETY: drive is an absolute drive-letter root with a trailing NUL.
+        if unsafe { GetDriveTypeW(drive.as_ptr()) } != FIXED {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let (mut directory, mut selected) = open(&current)?;
+        let mut parents = vec![];
+        for part in it {
+            let Component::Normal(name) = part else {
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            if !name.to_str().is_some_and(component) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            current.push(name);
+            let (next, after) = open(&current)?;
+            if after.id.0 != selected.id.0 || after.attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            parents.push((directory, selected.id));
+            directory = next;
+            selected = after;
+        }
+        if parents.is_empty() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(Self {
+            directory,
+            parents,
+            selected,
+        })
+    }
+
+    pub fn id(&self) -> Id {
+        self.selected.id
+    }
+    pub fn contains(&self, id: Id) -> bool {
+        self.id() == id || self.parents.iter().any(|(_, parent)| *parent == id)
+    }
+    pub fn unchanged(&self, path: &Path) -> bool {
+        Self::open(path).is_ok_and(|new| {
+            new.selected == self.selected
+                && new
+                    .parents
+                    .iter()
+                    .map(|(_, id)| id)
+                    .eq(self.parents.iter().map(|(_, id)| id))
+        })
+    }
+}
+
+pub(crate) struct Listing {
+    stream: ReadDir,
+    volume: u64,
+}
+impl Listing {
+    pub fn new(file: &File) -> io::Result<Self> {
+        Ok(Self {
+            stream: fs::read_dir(path(file)?)?,
+            volume: stamp(file)?.id.0,
+        })
+    }
+    pub fn next(&mut self) -> io::Result<Option<Entry>> {
+        let Some(item) = self.stream.next() else {
+            return Ok(None);
+        };
+        let name = item?.file_name();
+        let name = name.to_str().ok_or(io::ErrorKind::InvalidData)?;
+        if !component(name) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(Some(Entry {
+            name: CString::new(name)?,
+            volume: self.volume,
+        }))
+    }
+}
+
+pub(crate) struct Entry {
+    pub name: CString,
+    volume: u64,
+}
+impl Entry {
+    pub fn inspect(&self, parent: &File) -> Option<Child> {
+        let path = path(parent).ok()?.join(self.name.to_str().ok()?);
+        let (file, before) = open(&path).ok()?;
+        (before.id.0 == self.volume).then_some(Child { file, before, path })
+    }
+}
+
+pub(crate) struct Child {
+    file: File,
+    before: Stamp,
+    path: PathBuf,
+}
+impl Child {
+    pub fn is_directory(&self) -> bool {
+        self.before.attrs & FILE_ATTRIBUTE_DIRECTORY != 0
+    }
+    pub fn size(&self) -> usize {
+        self.before.size as usize
+    }
+    pub fn open(&self, _: &File) -> Option<File> {
+        self.file.try_clone().ok()
+    }
+    pub fn unchanged(&self, _: &File, file: &File) -> bool {
+        stamp(file).is_ok_and(|s| s == self.before)
+            && open(&self.path).is_ok_and(|(_, s)| s == self.before)
+    }
+}
+
+pub(crate) fn selected(input: &Path, private: bool) -> io::Result<File> {
+    select_file(input, private, false)
+}
+
+/// An active, private extension recording can still be pinned for append.
+/// Query identity and ACLs without acquiring a read or write data handle.
+pub(crate) fn inspect_private(input: &Path) -> io::Result<File> {
+    select_file(input, true, true)
+}
+
+fn select_file(input: &Path, private: bool, metadata: bool) -> io::Result<File> {
+    let invalid = io::ErrorKind::InvalidInput;
+    let root = Root::open(input.parent().ok_or(invalid)?)?;
+    let name = input
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| component(n))
+        .ok_or(invalid)?;
+    let resolved = path(&root.directory)?.join(name);
+    // A private validation read can coincide with the original exclusive
+    // staging handle. It still cannot write or replace that pinned file.
+    let share = if metadata || (private && name.ends_with(".part.wav")) {
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    } else {
+        FILE_SHARE_READ
+    };
+    let mut options = File::options();
+    if metadata {
+        options.access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL);
+    } else {
+        options.read(true);
+    }
+    let file = options
+        .custom_flags(OPEN)
+        .share_mode(share)
+        .open(&resolved)?;
+    let info = stamp(&file)?;
+    if info.attrs & FILE_ATTRIBUTE_DIRECTORY != 0 || info.id.0 != root.id().0 {
+        return Err(invalid.into());
+    }
+    Ok(file)
+}

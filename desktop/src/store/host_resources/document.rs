@@ -2,12 +2,7 @@ use super::{INVALID, Result, UNSUPPORTED, Value, json};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use uuid::Uuid;
 
-#[cfg(target_os = "macos")]
 use crate::library::policy;
-#[cfg(not(target_os = "macos"))]
-#[allow(dead_code)]
-#[path = "../../library/policy.rs"]
-mod policy;
 
 const MAX: usize = 512 * 1024;
 const SIZE: &str = "单份文档请使用不超过 512 KiB 的 UTF-8 纯文本。";

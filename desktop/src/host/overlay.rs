@@ -11,9 +11,10 @@ use component::{
 use uuid::Uuid;
 
 use gpui_kit::{PromptButton, PromptLevel};
-struct Consent {
+pub(super) struct Consent {
     endpoint: inference::Endpoint,
     fingerprint: String,
+    model: String,
     draft: String,
     last: Option<String>,
     epoch: u64,
@@ -29,6 +30,96 @@ struct Overlay {
     _subscriptions: Vec<Subscription>,
 }
 impl Workspace {
+    pub(super) fn submit_overlay(
+        &mut self,
+        token: Uuid,
+        thread: &str,
+        body: &str,
+        stop: bool,
+        approved: Option<Consent>,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<Consent>> {
+        if self.studio.quitting
+            || self
+                .host
+                .overlay
+                .as_ref()
+                .is_none_or(|(id, current)| *id != token || current != thread)
+            || !self.host.browser.in_overlay(thread)
+            || self.host.peers.is_empty()
+        {
+            return Err("浮窗已关闭，请返回侧栏。".into());
+        }
+        let db = self.local.as_ref().ok_or("对话不可用")?;
+        let id = db.host_id(thread, false)?;
+        if stop {
+            if let Some(ticket) = db.ticket_for(id) {
+                if !self
+                    .host
+                    .live
+                    .get(&ticket)
+                    .is_some_and(Live::extension_managed)
+                {
+                    return Err("请在主窗口停止该任务。".into());
+                }
+                self.abort_host(ticket, id, None)?;
+                cx.notify();
+            }
+            return Ok(None);
+        }
+        if body.trim().is_empty() {
+            return Err("请输入消息".into());
+        }
+        if self.host.parsing_for(thread) {
+            return Err("请等待附件传输完成。".into());
+        }
+        let scope = self.host_scope(id, &json!({"thread_id":thread}))?;
+        if db.ticket_for(id).is_some() {
+            return Err("本轮仍在生成，请先停止。".into());
+        }
+        if let Some(a) = approved {
+            if a.started.elapsed() > Duration::from_secs(60)
+                || a.epoch != self.host.remote_epoch
+                || a.draft != body
+                || a.last != db.last_message_id(id)?
+                || a.model != scope.model
+                || a.fingerprint != scope.fingerprint
+                || !a.endpoint.same_connection(&scope.endpoint)
+            {
+                return Err("模型、授权或内容已变化，请重新核对。".into());
+            }
+        } else if scope.endpoint.provider() != inference::Provider::Local {
+            return Ok(Some(Consent {
+                endpoint: scope.endpoint,
+                model: scope.model,
+                fingerprint: scope.fingerprint,
+                draft: body.to_string(),
+                last: db.last_message_id(id)?,
+                epoch: self.host.remote_epoch,
+                started: std::time::Instant::now(),
+            }));
+        }
+        let db = self.local.as_mut().ok_or("对话不可用")?;
+        let mut req = db.host_begin(id, body, None, None)?;
+        if let Some(ctx) = scope.context
+            && let Some(last) = req.messages.last_mut()
+        {
+            last["content"] = json!(format!(
+                "{}\n\n本轮用户请求\n{}",
+                ctx["content"].as_str().unwrap_or_default(),
+                body
+            ));
+        }
+        self.host.track(db, req.ticket, None, false);
+        if let Some(live) = self.host.live.get_mut(&req.ticket) {
+            live.overlay = true;
+        }
+        self.run_text_as(req, scope.endpoint, scope.model, vec![]);
+        self.refresh(cx);
+        cx.notify();
+        Ok(None)
+    }
+
     pub(super) fn open_overlay(&mut self, thread: &str, cx: &mut Context<Self>) -> Result<()> {
         if let Some((_, current)) = &self.host.overlay
             && self.host.browser.in_overlay(current)
@@ -37,6 +128,7 @@ impl Workspace {
         }
         let frames = self.host.browser.take_overlay(thread)?;
         self.host.send_all(frames);
+        self.reap_loops();
         let token = Uuid::new_v4();
         let thread = thread.to_owned();
         self.host.overlay = Some((token, thread.clone()));
@@ -156,6 +248,10 @@ impl Overlay {
                     .as_ref()
                     .is_some_and(|(id, _)| *id == self.token)
                 && app.host.browser.in_overlay(&self.thread)
+                && app
+                    .local
+                    .as_ref()
+                    .is_some_and(|db| db.host_id(&self.thread, false).is_ok())
         })
     }
     fn running(&self, cx: &App) -> bool {
@@ -182,65 +278,8 @@ impl Overlay {
         let Some(owner) = self.workspace.upgrade() else {
             return;
         };
-        let result = owner.update(cx, |app, cx| -> Result<Option<Consent>> {
-            let db = app.local.as_ref().ok_or("对话不可用")?;
-            let id = db.host_id(&self.thread, false)?;
-            if stop {
-                if let Some(ticket) = db.ticket_for(id) {
-                    app.abort_host(ticket, id, None)?;
-                    cx.notify();
-                }
-                return Ok(None);
-            }
-            if body.trim().is_empty() {
-                return Err("请输入消息".into());
-            }
-            if app.host.parsing_for(&self.thread) {
-                return Err("请等待附件传输完成。".into());
-            }
-            let scope = app.host_scope(id, &json!({"thread_id":self.thread}))?;
-            if db.ticket_for(id).is_some() {
-                return Err("本轮仍在生成，请先停止。".into());
-            }
-            if let Some(a) = approved {
-                if a.started.elapsed() > Duration::from_secs(60)
-                    || a.epoch != app.host.remote_epoch
-                    || a.draft != body.as_str()
-                    || a.last != db.last_message_id(id)?
-                    || a.fingerprint != scope.fingerprint
-                    || !a.endpoint.same_connection(&scope.endpoint)
-                {
-                    return Err("模型、授权或内容已变化，请重新核对。".into());
-                }
-            } else if scope.endpoint.provider() != inference::Provider::Local {
-                return Ok(Some(Consent {
-                    endpoint: scope.endpoint,
-                    fingerprint: scope.fingerprint,
-                    draft: body.to_string(),
-                    last: db.last_message_id(id)?,
-                    epoch: app.host.remote_epoch,
-                    started: std::time::Instant::now(),
-                }));
-            }
-            let db = app.local.as_mut().ok_or("对话不可用")?;
-            let mut req = db.host_begin(id, &body, None, None)?;
-            if let Some(ctx) = scope.context
-                && let Some(last) = req.messages.last_mut()
-            {
-                last["content"] = json!(format!(
-                    "{}\n\n本轮用户请求\n{}",
-                    ctx["content"].as_str().unwrap_or_default(),
-                    body
-                ));
-            }
-            app.host.track(db, req.ticket, None, false);
-            if let Some(live) = app.host.live.get_mut(&req.ticket) {
-                live.overlay = true;
-            }
-            app.run_text_as(req, scope.endpoint, scope.model, vec![]);
-            app.refresh(cx);
-            cx.notify();
-            Ok(None)
+        let result = owner.update(cx, |app, cx| {
+            app.submit_overlay(self.token, &self.thread, body.as_str(), stop, approved, cx)
         });
         match result {
             Err(e) => self.error = e,
@@ -252,7 +291,7 @@ impl Overlay {
                     Some(&format!(
                         "本条消息、对话历史和所选资料将发送至 {} · {}。",
                         grant.endpoint.base(),
-                        owner.read(cx).chosen
+                        grant.model
                     )),
                     &[
                         PromptButton::cancel("保留草稿"),

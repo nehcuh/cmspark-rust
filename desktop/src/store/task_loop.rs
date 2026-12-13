@@ -282,6 +282,10 @@ impl TaskLoop {
             }
         }
     }
+    pub(crate) fn window(&self) -> Result<std::ops::RangeInclusive<i64>, String> {
+        let state = self.loop_state.as_ref().ok_or("loop_off")?;
+        Ok(state.started_at_ms..=state.started_at_ms.saturating_add(state.wall_clock_ms))
+    }
     pub(crate) fn permits(&self, now: i64) -> bool {
         self.active()
             && self.loop_state.as_ref().is_some_and(|s| {

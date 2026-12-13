@@ -10,6 +10,7 @@ pub(super) struct Permit {
     peer: u64,
     revision: u64,
     fingerprint: Option<String>,
+    window: std::ops::RangeInclusive<i64>,
 }
 #[derive(Default)]
 pub(super) struct Feedback {
@@ -62,9 +63,10 @@ impl Host {
         }
     }
 
-    fn valid_permit(&self, public: &str, peer: u64) -> bool {
+    pub(super) fn valid_permit(&self, public: &str, peer: u64) -> bool {
         self.loops.get(public).is_some_and(|p| {
             p.peer == peer
+                && p.window.contains(&Utc::now().timestamp_millis())
                 && self.active(peer)
                 && self.tools
                 && self.browser.gate(peer, public).is_ok()
@@ -80,10 +82,15 @@ impl Host {
         m: &Value,
     ) -> Result<Option<Value>> {
         let public = row["id"].as_str().ok_or("thread_not_found")?;
-        if !self.loops.contains_key(public) {
+        let Some(permit) = self.loops.get(public) else {
             return Ok(None);
+        };
+        if !self.valid_permit(public, permit.peer) {
+            self.stop_progress(db, public)?;
+            self.queued.remove(public);
+            return Err("loop_owner_changed".into());
         }
-        if !self.valid_permit(public, peer) {
+        if permit.peer != peer {
             return Err("loop_owner_changed".into());
         }
         if !TaskLoop::from_row(row)?.permits(Utc::now().timestamp_millis()) {
@@ -238,6 +245,45 @@ impl Host {
 }
 
 impl Workspace {
+    // Lease transitions are synchronous. Also handle idle expiration and lost peers.
+    pub(super) fn reap_loops(&mut self) {
+        let stale = self
+            .host
+            .loops
+            .iter()
+            .filter(|(id, permit)| !self.host.valid_permit(id, permit.peer))
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in stale {
+            if let Err(e) = self.cancel_thread_scope(&id) {
+                self.host.status = e;
+            }
+        }
+    }
+
+    pub(super) fn cancel_thread_scope(&mut self, public: &str) -> Result<()> {
+        let db = self.local.as_ref().ok_or("offline")?;
+        let id = db.host_id(public, false)?;
+        self.host.queued.remove(public);
+        if self.host.parsing_for(public) {
+            self.host.cancel_upload();
+        }
+        self.host.plugins.stop_thread(public);
+        self.host.digests.stop_thread(public);
+        if let Some(ticket) = db.ticket_for(id)
+            && self
+                .host
+                .live
+                .get(&ticket)
+                .is_some_and(Live::extension_managed)
+        {
+            return self.abort_host(ticket, id, None);
+        }
+        let events = self.host.browser.stop(public);
+        self.host.send_all(events);
+        self.host.stop_progress(db, public)?;
+        Ok(())
+    }
     pub(super) fn loop_request(
         &mut self,
         peer: u64,
@@ -276,22 +322,11 @@ impl Workspace {
                 _ => return Err("invalid_policy".into()),
             };
             if limit {
-                self.host.loops.remove(public);
-                self.host.queued.remove(public);
                 task.stop();
-                #[cfg(target_os = "macos")]
-                self.host.plugins.stop_thread(public);
             }
             db.save_loop(id, &task, limit)?;
-            if limit
-                && let Some(ticket) = db.ticket_for(id)
-                && self
-                    .host
-                    .live
-                    .get(&ticket)
-                    .is_some_and(|r| r.peer.is_some())
-            {
-                self.abort_host(ticket, id, None)?;
+            if limit {
+                self.cancel_thread_scope(public)?;
             }
             let db = self.local.as_ref().ok_or("offline")?;
             self.host.updated(db, id);
@@ -347,6 +382,7 @@ impl Workspace {
                 peer,
                 revision,
                 fingerprint: None,
+                window: task.window()?,
             },
         );
         let started = steer.is_some();

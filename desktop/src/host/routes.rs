@@ -106,8 +106,7 @@ impl Workspace {
             .ok_or("invalid_request")?;
         let public = m["thread_id"].as_str().unwrap_or("");
         let db = self.local.as_ref().ok_or("standalone_required")?;
-        #[cfg(target_os = "macos")]
-        if self.studio.mac.migration.busy() {
+        if self.studio.migration.busy() {
             return Err("migration_busy".into());
         }
         if matches!(
@@ -129,7 +128,6 @@ impl Workspace {
             | "task_loop.arm"
             | "task_loop.stop"
             | "thread.run_progress.toggle" => return self.loop_request(peer, m, cx),
-            #[cfg(target_os = "macos")]
             kind if kind.starts_with("meeting.")
                 || kind.starts_with("voice.stt.")
                 || matches!(kind, "voice.model.get_state" | "voice.system.state") =>
@@ -150,8 +148,17 @@ impl Workspace {
                 {
                     return Err("invalid_idle_request".into());
                 }
-                json!({"type":"cockpit.idle.result","state":if db.busy()||self.host.env.busy()||self.host.uploads.has_stage()||self.host.parsing.is_some()||self.host.browser.busy(){"BUSY"}else{"IDLE"}})
+                json!({"type":"cockpit.idle.result","state":if db.busy()||self.host.env.busy()||self.host.book.busy||self.host.uploads.has_stage()||self.host.parsing.is_some()||self.host.browser.busy(){"BUSY"}else{"IDLE"}})
             }
+            #[cfg(target_os = "macos")]
+            kind if kind.starts_with("apps.")
+                || kind.starts_with("computer.maximum.")
+                || kind.starts_with("security.unattended.")
+                || kind == "computer.get_state" =>
+            {
+                self.app_request(peer, m, cx)
+            }
+            #[cfg(not(target_os = "macos"))]
             "security.unattended.status" => {
                 json!({"type":"security.unattended.status","armed":false,"armedAt":null,"expiresAt":null,"remainingMs":0})
             }
@@ -182,7 +189,21 @@ impl Workspace {
                 return Ok(None);
             }
             kind if kind.starts_with("skill.") || kind.starts_with("knowledge.") => {
-                let result = db.host_resources(m)?;
+                if !public.is_empty()
+                    && let Err(denied) = self.host.browser.gate(peer, public)
+                {
+                    return Ok(Some(denied));
+                }
+                let mut result = db.host_resources(m)?;
+                for frame in &mut result.broadcast {
+                    if frame["type"] == "thread.updated"
+                        && let Some(id) = frame["thread"]["id"].as_str()
+                    {
+                        self.cancel_thread_scope(id)?;
+                        let db = self.local.as_ref().ok_or("offline")?;
+                        frame["thread"] = db.host_row(db.host_id(id, false)?)?;
+                    }
+                }
                 self.host.send(peer, result.response);
                 for frame in result.broadcast {
                     self.host.broadcast(frame);
@@ -190,6 +211,7 @@ impl Workspace {
                 return Ok(None);
             }
             "log.event" => return Ok(None), // never echo client diagnostics or persist arbitrary page contents
+            #[cfg(not(target_os = "macos"))]
             "computer.maximum.get" => json!({"type":"computer.maximum.status","expiresAt":null}),
             "mcp.set_selection" => {
                 let id = db.host_id(public, false)?;
@@ -203,28 +225,16 @@ impl Workspace {
                     return Err("invalid_mcp_selection".into());
                 }
                 db.host_update(id, &json!({"updates":updates}))?;
-                self.host.updated(db, id);
+                self.cancel_thread_scope(public)?;
+                self.host.updated(self.local.as_ref().ok_or("offline")?, id);
                 json!({"type":"mcp.selection_updated","thread_id":public})
             }
-            #[cfg(target_os = "macos")]
             kind if kind.starts_with("terminal.")
                 || matches!(kind, "workspace.pick" | "workspace.set" | "workspace.clear")
                 || kind.starts_with("mcp.")
                 || kind.starts_with("acp.") =>
             {
                 return self.handle_plugin(peer, m, w, cx);
-            }
-            #[cfg(not(target_os = "macos"))]
-            "mcp.list" => json!({"type":"mcp.list","servers":[],"supported":false}),
-            #[cfg(not(target_os = "macos"))]
-            "voice.system.state" => {
-                let platform = if cfg!(windows) { "win32" } else { "other" };
-                let reason = if cfg!(windows) {
-                    "helper_missing"
-                } else {
-                    "not_win32"
-                };
-                json!({"type":"voice.system.state","v":1,"platform":platform,"helper":{"ok":false,"reason":reason},"systemSpeech":{"available":false,"reason":reason}})
             }
             "overlay.shell.open" => {
                 let row = db.host_id(public, false)?;
@@ -262,16 +272,19 @@ impl Workspace {
                             "config_override",
                             "active_skill_ids",
                             "active_knowledge_ids",
+                            "active_mcp_server_ids",
+                            "knowledge_selection_mode",
+                            "skill_selection_mode",
+                            "mcp_selection_mode",
+                            "knowledge_smart_match",
+                            "knowledge_route_by_group",
                         ]
                         .iter()
                         .any(|key| m["updates"].get(*key).is_some())
                         {
-                            if self.host.stop_progress(db, public)? {
-                                changed["thread"] = db.host_row(id)?;
-                            }
-                            let events = self.host.browser.stop(public);
-                            self.host.send_all(events);
-                            self.host.queued.remove(public);
+                            self.cancel_thread_scope(public)?;
+                            changed["thread"] =
+                                self.local.as_ref().ok_or("offline")?.host_row(id)?;
                         }
                         changed
                     }
@@ -326,12 +339,7 @@ impl Workspace {
                     // Don't discard a draft that has not yet reached SQLite.
                     let selected =
                         mode != "restore" && db.host_id(&id, true).ok() == Some(db.selected);
-                    #[cfg(target_os = "macos")]
-                    let plugin_busy = self.host.plugins.busy_for(&id);
-                    #[cfg(not(target_os = "macos"))]
-                    let plugin_busy = false;
-                    if plugin_busy
-                        || self.host.parsing_for(&id)
+                    if self.host.ensure_removable(&id).is_err()
                         || self.host.browser.gate(peer, &id).is_err()
                         || selected
                             && (self.unread_draft
@@ -347,13 +355,7 @@ impl Workspace {
                     match db.host_remove(&id,mode,m["only_empty"]==true){
                         Ok(frame)=>{
                             deselect|=selected;
-                            self.host.digests.stop_thread(&id);
-                            self.host.loops.remove(&id);
-                            #[cfg(target_os="macos")]
-                            self.host.plugins.stop_thread(&id);
-                            let frames=self.host.browser.stop(&id);
-                            self.host.send_all(frames);
-                            self.host.queued.remove(&id);
+                            self.host.forget_thread(&id);
                             if single{
                                 for &p in &self.host.peers{if p!=peer{self.host.send(p,frame.clone());}}
                                 if deselect {self.clear_removed_thread(w,cx)?;}
@@ -387,7 +389,7 @@ impl Workspace {
                         .host
                         .live
                         .get(&ticket)
-                        .is_none_or(|run| run.peer.is_none())
+                        .is_none_or(|run| !run.extension_managed())
                     {
                         return Err("desktop_turn".into());
                     }
@@ -426,13 +428,13 @@ impl Workspace {
                     && let Some(ticket) = db.ticket_for(id)
                 {
                     db.signal_stop(id);
-                    let events = self.host.browser.handle(peer, m);
+                    let events = self.host.browser.handle_with_store(peer, m, Some(db));
                     self.host.send_all(events);
                     self.abort_host(ticket, id, None)?;
                     self.refresh(cx);
                     return Ok(None);
                 }
-                let events = self.host.browser.handle(peer, m);
+                let events = self.host.browser.handle_with_store(peer, m, Some(db));
                 if let Some((_, thread)) = &self.host.overlay
                     && !self.host.browser.in_overlay(thread)
                 {
@@ -440,7 +442,9 @@ impl Workspace {
                     cx.notify();
                 }
                 self.host.send_all(events);
-
+                if kind.starts_with("composer.lease.") {
+                    self.reap_loops();
+                }
                 return Ok(None);
             }
             _ => return Err("unsupported_request".into()),
@@ -627,8 +631,14 @@ impl Workspace {
             return Err("queued_context_changed".into());
         }
         if m["enqueue"] == true || steer {
-            if db.ticket_for(id).is_none() {
-                return Err("idle_enqueue".into());
+            let ticket = db.ticket_for(id).ok_or("idle_enqueue")?;
+            if !self
+                .host
+                .live
+                .get(&ticket)
+                .is_some_and(Live::extension_managed)
+            {
+                return Err("desktop_turn".into());
             }
             let q = self.host.queued.entry(public.clone()).or_default();
             if let Some(key) = client
@@ -676,9 +686,40 @@ impl Workspace {
             && files.is_none()
             && row["execution_policy"] != "plan_readonly"
         {
-            browser::tools()
+            let mut defs = browser::tools();
+            defs.extend(browser::local_tools());
+            defs
         } else {
             vec![]
+        };
+        #[cfg(target_os = "macos")]
+        let launch = if !tools.is_empty()
+            && model == self.chosen
+            && endpoint.base() == self.endpoint
+            && !self.host.loops.contains_key(&public)
+        {
+            let scope = self.app_scope();
+            self.host.apps.tool(peer, &scope).map(|(grant, tool)| {
+                tools.push(tool);
+                (grant, scope)
+            })
+        } else {
+            None
+        };
+        let mcp = if !tools.is_empty()
+            && local
+            && model == self.chosen
+            && endpoint.base() == self.endpoint
+            && !regen
+            && !self.host.loops.contains_key(&public)
+            && m.get("native_expected_context").is_none()
+        {
+            self.host
+                .browser
+                .revision(&public)
+                .and_then(|revision| plugins::mcp_tools(db, &row, revision, &mut tools))
+        } else {
+            None
         };
         if let Some(allowed) = row["tool_whitelist"].as_array() {
             tools.retain(|v| allowed.contains(&v["function"]["name"]));
@@ -733,7 +774,12 @@ impl Workspace {
         self.host.track(db, request.ticket, Some(peer), regen);
         if let Some(run) = self.host.live.get_mut(&request.ticket) {
             run.files = names;
+            run.mcp = mcp;
             run.feedback.next = next;
+            #[cfg(target_os = "macos")]
+            {
+                run.launch = launch;
+            }
         }
         if tools.is_empty() {
             self.run_text_as(request, endpoint, model, pictures);

@@ -1,5 +1,7 @@
 use super::*;
-use std::{fs, os::unix::fs::symlink};
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use tempfile::tempdir;
 
 #[test]
@@ -128,6 +130,7 @@ fn only_authenticated_model_bytes_reach_the_decoder() {
     assert!(verify(3).is_err());
     fs::write(&path, b"abd").unwrap();
     assert!(verify(3).is_err());
+    #[cfg(target_os = "macos")]
     assert!(find_model(dir.path()).is_none());
     assert!(load_model(&path, &stop).is_err());
     stop.store(true, Ordering::Release);
@@ -135,6 +138,7 @@ fn only_authenticated_model_bytes_reach_the_decoder() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn discovery_and_load_both_reject_symlinked_parent_directories() {
     let tmp = tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
@@ -185,10 +189,15 @@ fn synthetic_wav(path: &Path) {
         data.extend(sample.to_le_bytes());
     }
     fs::write(path, data).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
 }
 
 #[test]
-fn avfoundation_reads_mono_pcm_and_propagates_consumer_failure_or_stop() {
+fn reads_mono_pcm_and_propagates_consumer_failure_or_stop() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("sample.wav");
     synthetic_wav(&path);
@@ -213,6 +222,7 @@ fn avfoundation_reads_mono_pcm_and_propagates_consumer_failure_or_stop() {
 }
 
 #[test]
+#[cfg(unix)]
 fn unreadable_media_and_symlinks_never_reach_inference() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("sample.wav");

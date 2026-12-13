@@ -55,6 +55,50 @@ impl Workspace {
                     ),
             );
         }
+        #[cfg(target_os = "macos")]
+        if running && paired > 0 && host.tools && self.connection_state.remote.is_none() {
+            let mut choices = h_flex().gap_2().flex_wrap();
+            for (index, t) in crate::desktop::Target::ALL.into_iter().enumerate() {
+                choices = choices.child(
+                    Button::new(("host-app", index))
+                        .small()
+                        .label(t.label())
+                        .when(host.apps.selected(t), |b| b.primary())
+                        .on_click(cx.listener(move |s, _, _, cx| s.select_launch_target(t, cx))),
+                );
+            }
+            form = form
+                .child(muted(
+                    "允许侧栏申请启动哪些应用？选择后仍需在本机确认。更改清单会撤销原授权。",
+                    cx,
+                ))
+                .child(choices);
+            if let Some((id, summary)) = self.app_review() {
+                form = form.child(muted(summary, cx)).child(
+                    h_flex()
+                        .gap_2()
+                        .child(Button::new("apps-deny").label("拒绝").on_click(
+                            cx.listener(move |s, _, _, cx| s.confirm_launch(id, false, cx)),
+                        ))
+                        .child(
+                            Button::new("apps-approve")
+                                .label("批准本次启动范围")
+                                .on_click(
+                                    cx.listener(move |s, _, _, cx| s.confirm_launch(id, true, cx)),
+                                ),
+                        ),
+                );
+            } else if host.apps.owner().is_some() {
+                form = form.child(
+                    Button::new("apps-revoke")
+                        .label("立即撤销启动授权")
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.revoke_launch_grant();
+                            cx.notify();
+                        })),
+                );
+            }
+        }
         if running {
             if paired > 0 {
                 let granted = host.peers.iter().any(|p| host.env.enabled(*p));

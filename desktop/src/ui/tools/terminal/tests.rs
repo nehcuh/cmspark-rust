@@ -40,7 +40,7 @@ fn only_local_directory_approval_can_start_and_focused_keystrokes_can_drive_a_pt
         w.activate_window();
         app.update(cx, |s, cx| {
             s.page(Page::Resources, w, cx);
-            let t = &mut s.studio.mac.tools;
+            let t = &mut s.studio.tools;
             t.show = true;
             // Neither field from the neighboring noninteractive form is input.
             t.program = Some(dir.path().join("nonexistent"));
@@ -62,18 +62,11 @@ fn only_local_directory_approval_can_start_and_focused_keystrokes_can_drive_a_pt
         cx.update_window(win, |_, w, cx| {
             w.render_frame(cx);
             assert!(w.is_window_active());
-            assert!(app.read(cx).studio.mac.tools.plugin_idle());
+            assert!(app.read(cx).studio.tools.plugin_idle());
             assert!(w.find("open-interactive").visible());
             w.click("open-interactive", cx);
             assert!(matches!(
-                app.read(cx)
-                    .studio
-                    .mac
-                    .tools
-                    .terminal
-                    .as_ref()
-                    .unwrap()
-                    .stage,
+                app.read(cx).studio.tools.terminal.as_ref().unwrap().stage,
                 Stage::Picking
             ));
         })
@@ -87,13 +80,13 @@ fn only_local_directory_approval_can_start_and_focused_keystrokes_can_drive_a_pt
         cx.run_until_parked();
         cx.update_window(win, |_, w, cx| {
             if stage == "cancel" {
-                assert!(app.read(cx).studio.mac.tools.terminal.is_none());
+                assert!(app.read(cx).studio.tools.terminal.is_none());
                 return;
             }
             w.render_frame(cx);
             assert_eq!(w.find("terminal-approve").disabled(), Some(true));
             app.update(cx, |s, cx| {
-                let state = s.studio.mac.tools.terminal.as_mut().unwrap();
+                let state = s.studio.tools.terminal.as_mut().unwrap();
                 assert!(matches!(state.stage, Stage::Review(_)));
                 state.since -= if stage == "expired" { TTL } else { WAIT };
                 let ticket = state.ticket;
@@ -101,7 +94,7 @@ fn only_local_directory_approval_can_start_and_focused_keystrokes_can_drive_a_pt
                 s.start_terminal(ticket, 2, w, cx);
             });
             if stage == "expired" {
-                assert!(app.read(cx).studio.mac.tools.terminal.is_none());
+                assert!(app.read(cx).studio.tools.terminal.is_none());
                 return;
             }
             w.render_frame(cx);
@@ -109,25 +102,10 @@ fn only_local_directory_approval_can_start_and_focused_keystrokes_can_drive_a_pt
             w.click("terminal-approve", cx);
             w.render_frame(cx);
             assert!(matches!(
-                app.read(cx)
-                    .studio
-                    .mac
-                    .tools
-                    .terminal
-                    .as_ref()
-                    .unwrap()
-                    .stage,
+                app.read(cx).studio.tools.terminal.as_ref().unwrap().stage,
                 Stage::Running(..)
             ));
-            let ticket = app
-                .read(cx)
-                .studio
-                .mac
-                .tools
-                .terminal
-                .as_ref()
-                .unwrap()
-                .ticket;
+            let ticket = app.read(cx).studio.tools.terminal.as_ref().unwrap().ticket;
             if stage == "other-thread" {
                 app.update(cx, |s, cx| {
                     let db = s.local.as_mut().unwrap();
@@ -149,7 +127,7 @@ fn only_local_directory_approval_can_start_and_focused_keystrokes_can_drive_a_pt
                 loop {
                     let screen = app.update(cx, |s, cx| {
                         s.terminal_tick(ticket, cx);
-                        let state = s.studio.mac.tools.terminal.as_ref().unwrap();
+                        let state = s.studio.tools.terminal.as_ref().unwrap();
                         let Stage::Running(shell, focus) = &state.stage else {
                             panic!("expected running")
                         };
@@ -161,7 +139,7 @@ fn only_local_directory_approval_can_start_and_focused_keystrokes_can_drive_a_pt
                         app.update(cx, |s, cx| {
                             let x = Keystroke::parse("x").unwrap();
                             s.type_terminal(ticket, &x, w, cx);
-                            let state = s.studio.mac.tools.terminal.as_ref().unwrap();
+                            let state = s.studio.tools.terminal.as_ref().unwrap();
                             let Stage::Running(_, focus) = &state.stage else {
                                 panic!()
                             };
@@ -182,7 +160,7 @@ fn only_local_directory_approval_can_start_and_focused_keystrokes_can_drive_a_pt
                 }
                 w.click("terminal-stop", cx);
             }
-            assert!(app.read(cx).studio.mac.tools.terminal.is_none());
+            assert!(app.read(cx).studio.tools.terminal.is_none());
         })
         .unwrap();
         cx.run_until_parked();

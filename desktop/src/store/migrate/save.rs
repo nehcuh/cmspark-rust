@@ -1,7 +1,7 @@
 //! Stage all file content before BEGIN IMMEDIATE. Only exclusive renames,
 //! identity checks and database changes remain in the atomic publish step.
 use super::*;
-use crate::store::speakers::ReviewLabels;
+use crate::store::review_labels::ReviewLabels;
 use rusqlite::{ErrorCode, Transaction, TransactionBehavior};
 use std::{
     sync::Arc,
@@ -146,10 +146,15 @@ impl Prepared {
         for (index, recording) in data.recordings.into_iter().enumerate() {
             check(stop)?;
             let stage = recording.staged.ok_or(WRITE)?;
-            let archive_only =
-                recording.partial || (recording.ext == "webm" && !stage.playable_webm(stop)?);
+            #[cfg(target_os = "macos")]
+            let playable = recording.ext != "webm" || stage.playable_webm(stop)?;
+            #[cfg(not(target_os = "macos"))]
+            let playable = recording.ext != "webm";
+            let archive_only = recording.partial || !playable;
             let label = if recording.partial {
                 "旧版未完整录制"
+            } else if archive_only && !cfg!(target_os = "macos") {
+                "旧版 WebM 录制，仅归档"
             } else if archive_only {
                 "旧版音轨未通过校验，仅归档"
             } else {

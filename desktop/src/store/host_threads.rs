@@ -21,10 +21,27 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     CREATE TABLE IF NOT EXISTS host_files(
       line INTEGER PRIMARY KEY REFERENCES lines(id) ON DELETE CASCADE, digest TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS browser_observations(
+      seq INTEGER PRIMARY KEY, thread INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+      execution TEXT NOT NULL, tab INTEGER NOT NULL, origin TEXT NOT NULL, observed TEXT NOT NULL,
+      closed TEXT, call_id TEXT NOT NULL UNIQUE, observation TEXT UNIQUE, digest TEXT, body TEXT,
+      truncated INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS observed_in_thread ON browser_observations(thread, seq);
     CREATE TABLE IF NOT EXISTS retired_submissions(
       thread INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
       submission TEXT NOT NULL, PRIMARY KEY(thread,submission)
     );
+    CREATE TRIGGER IF NOT EXISTS host_retire_archive AFTER UPDATE OF archived ON threads
+        WHEN new.archived=1 BEGIN
+        UPDATE host_threads SET metadata=json_set(metadata,'$.loop_state.status','stopped_user')
+          WHERE thread=new.id AND json_extract(metadata,'$.loop_state.status')='active';
+    END;
+    CREATE TRIGGER IF NOT EXISTS host_retire_trash AFTER UPDATE OF trashed ON host_threads
+        WHEN new.trashed IS NOT NULL AND json_extract(new.metadata,'$.loop_state.status')='active' BEGIN
+        UPDATE host_threads SET metadata=json_set(metadata,'$.loop_state.status','stopped_user')
+          WHERE thread=new.thread;
+    END;
     CREATE TRIGGER IF NOT EXISTS host_add_thread AFTER INSERT ON threads BEGIN
         INSERT INTO host_threads(thread,created) VALUES(new.id,new.updated);
     END;

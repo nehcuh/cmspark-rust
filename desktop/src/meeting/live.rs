@@ -37,20 +37,14 @@ pub(crate) struct Live {
 }
 
 impl Live {
-    pub(crate) fn audible(pcm: &[f32]) -> bool {
-        mixer::audible(pcm)
-    }
-    /// The extension supplies ordered mono segments with absolute sample
-    /// offsets and owns its credit queue. Share the exact caption engine,
-    /// cancellation and local preview used by the device path.
-    pub(crate) fn open(&self, stop: &AtomicBool) -> Result<Captioner, String> {
+    fn open(&self, stop: &AtomicBool) -> Result<Captioner, String> {
         self.preview.update(|v| v.status = "正在校验并加载本机模型");
         let engine = Captioner::open(&self.model, stop)?;
         self.preview.update(|v| v.status = "");
         Ok(engine)
     }
 
-    pub(crate) fn recognize(
+    fn recognize(
         &self,
         engine: &mut Captioner,
         start: usize,

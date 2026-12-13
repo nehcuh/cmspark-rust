@@ -7,15 +7,12 @@ use std::time::Instant;
 
 impl Host {
     fn manageable(&self, peer: u64, id: &str) -> bool {
-        #[cfg(target_os = "macos")]
-        if self.plugins.busy_for(id) {
+        if self.ensure_removable(id).is_err() {
             return false;
         }
-        !self.parsing_for(id)
-            && !self.loops.contains_key(id)
+        !self.loops.contains_key(id)
             && !self.queued.contains_key(id)
             && !self.browser.busy()
-            && self.overlay.as_ref().is_none_or(|(_, key)| key != id)
             && self.browser.gate(peer, id).is_ok()
     }
 }
@@ -43,11 +40,7 @@ impl Workspace {
                     .as_str()
                     .filter(|_| event["type"] == "thread.deleted")
                 {
-                    let stopped = self.host.browser.stop(id);
-                    self.host.send_all(stopped);
-                    self.host.queued.remove(id);
-                    #[cfg(target_os = "macos")]
-                    self.host.plugins.stop_thread(id);
+                    self.host.forget_thread(id);
                 }
                 self.host.broadcast(event);
             }
@@ -213,8 +206,7 @@ struct Approval {
 
 impl Approval {
     fn authorized(&self, s: &Workspace) -> bool {
-        #[cfg(target_os = "macos")]
-        if s.studio.mac.migration.busy() {
+        if s.studio.migration.busy() {
             return false;
         }
         !self.stop.load(Ordering::Acquire)

@@ -1,18 +1,10 @@
 use super::{TTL, WAIT};
-use crate::host::wire::fixture::{paired, read};
-use crate::{
-    Page,
-    execution::profile::{self, Profile, Target},
-    store::private_test_dir,
-    tests::fixture,
-};
+use crate::host::wire::fixture::paired;
+#[cfg(unix)]
+use crate::host::wire::fixture::read;
+use crate::{Page, execution::profile, store::private_test_dir, tests::fixture};
 use gpui_kit::{AppContext, TestAppContext, px, test::TestWindowExt};
 use serde_json::json;
-use std::{
-    fs,
-    os::unix::fs::PermissionsExt,
-    time::{Duration, Instant},
-};
 
 #[gpui_kit::test]
 fn desktop_controls_require_fresh_single_click_and_live_peer(cx: &mut TestAppContext) {
@@ -26,7 +18,7 @@ fn desktop_controls_require_fresh_single_click_and_live_peer(cx: &mut TestAppCon
                 s.host.server = Some(server);
                 s.host.peers.insert(peer);
                 s.page(Page::Resources, w, cx);
-                s.studio.mac.tools.show = true;
+                s.studio.tools.show = true;
                 cx.notify();
             });
         })
@@ -75,12 +67,22 @@ fn desktop_controls_require_fresh_single_click_and_live_peer(cx: &mut TestAppCon
     }
 }
 
+#[cfg(unix)]
+use crate::execution::profile::{Profile, Target};
+#[cfg(unix)]
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    time::{Duration, Instant},
+};
+#[cfg(unix)]
 #[gpui_kit::test]
 fn acp_review_requires_scope_and_only_returns_native_lifecycle(cx: &mut TestAppContext) {
     for keep in [false, true] {
         exercise_agent(cx, keep)
     }
 }
+#[cfg(unix)]
 fn exercise_agent(cx: &mut TestAppContext, keep: bool) {
     let dir = private_test_dir();
     let root = dir.path().canonicalize().unwrap();
@@ -130,7 +132,7 @@ read -r request || exit 0
             s.host.peers.insert(peer);
             s.host.browser.connect(peer, "panel", "fixture");
             s.page(Page::Resources, w, cx);
-            s.studio.mac.tools.show = true;
+            s.studio.tools.show = true;
             assert!(s.handle_plugin(peer, &start, w, cx).is_err());
             for kind in ["terminal.open", "terminal.input", "terminal.tail.read"] {
                 let request = json!({"type":kind,"user_gesture":true,"thread_id":"thread",
@@ -139,7 +141,7 @@ read -r request || exit 0
                 assert_eq!(reply["type"], "terminal.error");
                 assert_eq!(reply["code"], "native_only");
                 assert!(!reply.to_string().contains(root.to_str().unwrap()));
-                assert!(s.studio.mac.tools.plugin_idle());
+                assert!(s.studio.tools.plugin_idle());
             }
         });
     })
@@ -301,6 +303,31 @@ read -r request || exit 0
             assert!(!msg.to_string().contains(root.to_str().unwrap()));
         }
     }
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            let request =
+                json!({"type":"acp.sessions.list","request_id":"test","thread_id":"thread"});
+            let reply = s.handle_plugin(peer, &request, w, cx).unwrap().unwrap();
+            assert_eq!(reply["status"], "ok");
+            let row = &reply["rows"][0];
+            assert_eq!(row["session_id"], offered["session_id"]);
+            assert_eq!(
+                row["observed_state"],
+                if keep { "running" } else { "closed" }
+            );
+            assert_eq!(row["created_at"].as_str().unwrap().len(), 24);
+            assert!(s.agent_receipts(peer + 1, "thread").is_empty());
+            for forbidden in [
+                "Review this",
+                "Second private turn",
+                "DESKTOP_ONLY",
+                root.to_str().unwrap(),
+            ] {
+                assert!(!reply.to_string().contains(forbidden))
+            }
+        });
+    })
+    .unwrap();
     if keep {
         cx.update_window(win,|_,w,cx|{
             app.update(cx,|s,cx|{

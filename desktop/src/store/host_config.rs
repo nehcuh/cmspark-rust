@@ -96,7 +96,6 @@ impl Store {
         let mut reply = self
             .config_transaction(request)
             .unwrap_or_else(|error| Reply::only(json!({"type":"error","error":error})));
-        #[cfg(target_os = "macos")]
         for frame in std::iter::once(&mut reply.response).chain(reply.broadcast.iter_mut()) {
             if frame["type"] == "config.updated" {
                 frame["config"]["mcp"]["enabled"] =

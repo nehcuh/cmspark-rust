@@ -93,9 +93,7 @@ impl Workspace {
             {
                 r.cancel.0.store(true, Ordering::Release);
             }
-            state
-                .previous
-                .take_if(|p| p.session.peer == peer && p.session.thread == thread);
+            state.revoke_previous(Some(peer), thread);
             cx.notify();
             receipt["workspace_root"] = Value::Null;
             return Ok(Some(
@@ -158,7 +156,7 @@ impl Workspace {
             || state.retained().is_some()
             || state.pending.is_some()
             || state.running.is_some()
-            || !self.studio.mac.tools.plugin_idle()
+            || !self.studio.tools.plugin_idle()
             || self.studio.runtime.busy(Service::Tools)
         {
             reply["error"] = json!(BUSY);
@@ -192,7 +190,7 @@ impl Workspace {
                 let current = s.local.as_ref().is_some_and(|db| {
                     allowed(db, row) && db.host_id(&thread, false).ok() == Some(row)
                 }) && !s.studio.quitting
-                    && !s.studio.mac.migration.busy()
+                    && !s.studio.migration.busy()
                     && when.elapsed() < TTL
                     && s.host.browser.gate(peer, &thread).is_ok()
                     && s.host.browser.revision(&thread) == Some(revision);

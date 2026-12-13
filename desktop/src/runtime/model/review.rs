@@ -1,6 +1,6 @@
 //! On-demand work on a single immutable, saved transcript. Each operation
 //! issues exactly one ordinary text request, without tools or prior turns.
-use super::{Model, json_body, safe, valid_row};
+use super::{LANGUAGES, Model, json_body, safe, valid_row};
 use crate::{
     Result,
     store::{jobs::Kind, speakers::Document},
@@ -11,18 +11,6 @@ use std::{
     fmt::Write as _,
     sync::{Arc, atomic::AtomicBool},
 };
-
-// companion/src/mini/translation-contract.ts, also used by meeting-translation.
-pub const LANGUAGES: [&str; 8] = [
-    "简体中文",
-    "繁體中文",
-    "English",
-    "日本語",
-    "한국어",
-    "Français",
-    "Deutsch",
-    "Español",
-];
 
 pub enum ReviewAction {
     Translate { line: usize, language: usize },

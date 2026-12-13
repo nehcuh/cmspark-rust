@@ -99,7 +99,7 @@ impl Calls {
                     }
                 }
             }
-        } else {
+        } else if req.local.is_none() {
             self.catalogs.remove(thread);
             let acquiring = self.pending.values().filter(|p| p.tab.is_none()).count();
             if self.catalogs.len() + acquiring >= MAX_ACTIVE {
@@ -127,6 +127,10 @@ impl Calls {
             "risk_category":"browser", "auto_confirm_eligible":false,
             "code_preview":req.preview, "full_preview":req.preview
         });
+        if req.local.is_some() {
+            msg["worker_role_label"] = json!("本机资料");
+            msg["risk_category"] = json!("local_read");
+        }
         if let Some(tab) = req.tab {
             msg["tab_id"] = json!(tab);
         }
@@ -155,7 +159,17 @@ impl Calls {
         (p.matches(peer, true) && !p.expired(Instant::now())).then_some(&p.thread)
     }
 
+    #[cfg(test)]
     pub fn handle(&mut self, peer: u64, kind: &str, msg: &Value) -> Events {
+        self.handle_with_store(peer, kind, msg, None)
+    }
+    pub fn handle_with_store(
+        &mut self,
+        peer: u64,
+        kind: &str,
+        msg: &Value,
+        db: Option<&crate::store::Store>,
+    ) -> Events {
         match kind {
             "security.confirmation.response" | "tool.result" => {
                 let confirmation = kind == "security.confirmation.response";
@@ -203,6 +217,13 @@ impl Calls {
                         let _ = tx.try_send(reply);
                         return out;
                     }
+                    if let Some(read) = req.local {
+                        let reply = db
+                            .ok_or_else(|| "本机资料不可用。".to_string())
+                            .and_then(|db| read.run(db, &p.thread, &req.params));
+                        let _ = tx.try_send(reply);
+                        return out;
+                    }
                     // Never reuse the confirmation id or any id supplied by the model.
                     let call = Uuid::new_v4().to_string();
                     let mut execute = json!({"type":"tool.execute","tool_call_id":call,
@@ -223,7 +244,7 @@ impl Calls {
                     out
                 } else {
                     if !tx.is_closed() && now < p.deadline {
-                        let result = req.receipt(
+                        let mut result = req.receipt(
                             msg,
                             peer,
                             &p.thread,
@@ -236,6 +257,14 @@ impl Calls {
                             && let Some(id) = req.tab
                         {
                             self.revoke(id, None, None);
+                        }
+                        if matches!(req.name, "create_tab" | "close_tab" | "get_page_text")
+                            && let (Ok(value), Some(db), Some(execution)) =
+                                (&mut result, db, req.execution.as_deref())
+                            && let Err(e) =
+                                db.note_page(&p.thread, execution, id, req.name, &mut value["data"])
+                        {
+                            result = Err(e);
                         }
                         if tx.try_send(result).is_err() {
                             self.catalogs.remove(&p.thread);

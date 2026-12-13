@@ -101,6 +101,26 @@ fn prompt_args(item: &Value, args: &Value) -> bool {
         .iter()
         .all(|(key, val)| val.is_string() && arr.iter().any(|a| a["name"] == *key))
 }
+/// Only metadata visible to the approving user participates in a model
+/// operation. Omit private server metadata, icons, and unrelated fields.
+pub(crate) fn public_item(item: &Value) -> Value {
+    let mut visible = json!({});
+    for field in [
+        "name",
+        "title",
+        "description",
+        "uri",
+        "mimeType",
+        "inputSchema",
+        "arguments",
+    ] {
+        if let Some(v) = item.get(field) {
+            visible[field] = v.clone();
+        }
+    }
+    visible
+}
+
 impl<T: Transport> Client<'_, T> {
     fn catalog(&mut self, cap: &str) -> Result<Vec<Value>> {
         let mut output = Vec::new();
@@ -147,6 +167,10 @@ impl<T: Transport> Client<'_, T> {
         Ok(["tools", "resources", "prompts"].map(|cap| info["capabilities"][cap].is_object()))
     }
     pub(super) fn mcp(&mut self, op: Operation) -> Result<String> {
+        let (op, approved) = match op {
+            Operation::McpReviewed { entry, op } => (*op, Some(entry)),
+            op => (op, None),
+        };
         let caps = match self.context.established {
             Some(Established::Mcp(caps)) => caps,
             Some(_) => return Err(BAD.into()),
@@ -178,12 +202,15 @@ impl<T: Transport> Client<'_, T> {
             Operation::McpCall { .. } => "tools",
             Operation::McpRead { .. } => "resources",
             Operation::McpPrompt { .. } => "prompts",
-            Operation::AcpPrompt { .. } => return Err(BAD.into()),
+            Operation::AcpPrompt { .. } | Operation::McpReviewed { .. } => return Err(BAD.into()),
         };
         if !available(cap) {
             return Err(DIFFERENT.into());
         }
-        let items = self.catalog(cap)?;
+        let mut items = self.catalog(cap)?;
+        if let Some(approved) = approved {
+            items.retain(|item| public_item(item) == approved);
+        }
         let result = match op {
             Operation::McpCall { name, arguments } => {
                 if !arguments.is_object()

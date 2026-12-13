@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(unix)]
 use std::{fs, os::unix::fs::PermissionsExt};
 
 fn review(db: &Store, m: Value) -> Box<Change> {
@@ -112,11 +113,16 @@ fn no_secret_transfer_trust_promotion_private_server_probe_or_foreign_grant() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn panel_program_saves_never_launch_and_acp_only_uses_exact_enrolled_workspace() {
     let tmp = tempfile::Builder::new()
         .prefix("acp-panel-")
-        .tempdir_in("/private/tmp")
+        .tempdir_in(if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        })
         .unwrap();
     let exe = tmp.path().join("agent");
     fs::write(&exe, "#!/bin/sh\ntouch launched\n").unwrap();

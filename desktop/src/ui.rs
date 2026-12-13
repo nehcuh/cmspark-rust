@@ -7,7 +7,7 @@ pub(crate) mod goals;
 mod host;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod login;
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 pub(crate) mod migrate;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod schedules;
@@ -17,7 +17,7 @@ pub(crate) mod speakers;
 mod studio;
 #[cfg(feature = "native-runtime")]
 mod tabs;
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 pub(crate) mod tools;
 mod updates;
 #[cfg(not(feature = "native-runtime"))]
@@ -422,7 +422,7 @@ impl Workspace {
                     ),
             )
             .when(
-                self.local.is_some() && cfg!(all(target_os = "macos", feature = "native-runtime")),
+                self.local.is_some() && cfg!(feature = "native-runtime"),
                 |v| v.child(self.side_action("meetings", "mic", "会议记录", Page::Meetings, cx)),
             )
             .when(
@@ -440,9 +440,7 @@ impl Workspace {
             )
             .child(self.side_action("prompts", "panels-top-left", "常用指令", Page::Library, cx))
             .when(
-                self.linked()
-                    || self.local.is_some()
-                        && cfg!(all(target_os = "macos", feature = "native-runtime")),
+                self.linked() || self.local.is_some() && cfg!(feature = "native-runtime"),
                 |v| {
                     v.child(self.side_action(
                         "resources",
@@ -1157,7 +1155,7 @@ impl Workspace {
                     },
                     &self.key,
                 ))
-                .child(muted("密钥只在本次运行中使用，退出后需要重新填写。", cx))
+                .child(self.saved_connections(cx))
                 .when(remote, |v| v.child(self.remote_confirmation(cx)))
                 .child(
                     h_flex()
@@ -1267,9 +1265,13 @@ impl Workspace {
                             cx,
                         )),
                 );
+            #[cfg(feature = "native-runtime")]
+            {
+                form = form.child(self.migration_view(cx));
+            }
             #[cfg(all(target_os = "macos", feature = "native-runtime"))]
             {
-                form = form.child(self.migration_view(cx)).child(login::Login);
+                form = form.child(login::Login);
             }
             #[cfg(feature = "native-runtime")]
             {
@@ -1639,8 +1641,55 @@ impl Workspace {
         }))).child(muted(match current {
             inference::Provider::Local=>"oMLX、Ollama 等本机服务。仅允许回环地址。",
             inference::Provider::OpenAi=>"适用于 OpenAI Chat Completions、DeepSeek 等兼容接口。请使用 HTTPS 公网域名。",
-            _=>"使用服务的原生协议。请使用 HTTPS 公网域名，地址和密钥仅本次运行有效。"
+            _=>"使用服务的原生协议。请使用 HTTPS 公网域名，联网授权仅本次运行有效。"
         },cx))
+    }
+    #[cfg(not(feature = "native-runtime"))]
+    fn saved_connections(&self, cx: &Context<Self>) -> Div {
+        muted("密钥只在本次运行中使用，退出后需要重新填写。", cx)
+    }
+    #[cfg(feature = "native-runtime")]
+    fn saved_connections(&self, cx: &Context<Self>) -> Div {
+        let book = &self.host.book;
+        let mut panel=v_flex().gap_2()
+            .child(muted("默认只在本次运行中使用。可选择将连接和密钥加密保存在这台电脑，重新打开时手动载入。",cx))
+            .child(h_flex().gap_2().flex_wrap()
+                .child(Button::new("model-book").small().label(if book.busy{"正在更新…"}else if book.loaded{"收起已存连接"}else{"载入本机连接"})
+                    .disabled(book.busy).on_click(cx.listener(|s,_,w,cx|s.model_book_list(w,cx))))
+                .child(Button::new("model-save").small().label("加密保存此连接").disabled(book.busy||self.key.read(cx).value().is_empty())
+                    .on_click(cx.listener(|s,_,w,cx|s.model_book_change(None,w,cx)))));
+        if book.loaded {
+            for (idx, label) in book.labels.iter().enumerate() {
+                let fill = label.clone();
+                let remove = label.clone();
+                panel = panel.child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(muted(label.summary(), cx).flex_1().min_w_0())
+                        .child(
+                            Button::new(("model-fill", idx))
+                                .small()
+                                .disabled(book.busy)
+                                .label("填入")
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.model_book_fill(fill.clone(), w, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new(("model-remove", idx))
+                                .small()
+                                .ghost()
+                                .disabled(book.busy)
+                                .label("删除")
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.model_book_change(Some(remove.clone()), w, cx)
+                                })),
+                        ),
+                );
+            }
+        }
+        panel
     }
     fn remote_confirmation(&self, cx: &Context<Self>) -> Div {
         let approved = self.approved(cx);

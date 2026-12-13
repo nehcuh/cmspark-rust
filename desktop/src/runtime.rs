@@ -1,6 +1,7 @@
 //! Native background work is owned by the independent workspace. No localhost
 //! RPC endpoint, inherited Companion session, shell, or implicit retries.
 use crate::store::revision::matches_revision;
+use crate::transcription;
 use crate::{
     Event, Result, Store,
     planner::Plan,
@@ -11,9 +12,7 @@ use crate::{
     browser::{Action, Browser, Snapshot},
     library::Library,
     meeting::{self, Source},
-    transcription,
 };
-#[cfg(target_os = "macos")]
 use std::{
     fs::File,
     io::{Read, Write},
@@ -27,10 +26,9 @@ use std::{
     time::Instant,
 };
 mod model;
-pub use model::Model;
+pub use model::{LANGUAGES, Model};
 #[cfg(target_os = "macos")]
-pub use model::{LANGUAGES, Proposal, ReviewAction, ReviewTask};
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+pub use model::{Proposal, ReviewAction, ReviewTask};
 pub(crate) use model::{json_body, verified_notes};
 
 /// A private, immutable copy of exactly the transcript reviewed for release.
@@ -65,7 +63,6 @@ impl MinutesSource {
 }
 
 pub enum Request {
-    #[cfg(target_os = "macos")]
     Execute(Box<crate::execution::Prepared>),
     Plan(String, Option<Model>),
     Draft(u64, u64, Model),
@@ -77,9 +74,7 @@ pub enum Request {
     LegacyFolder(PathBuf),
     #[cfg(target_os = "macos")]
     Record(Source, Option<meeting::Live>),
-    #[cfg(target_os = "macos")]
     Import(PathBuf),
-    #[cfg(target_os = "macos")]
     Transcribe(u64, PathBuf),
     #[cfg(target_os = "macos")]
     Minutes(u64, Model, MinutesSource),
@@ -95,9 +90,8 @@ pub enum Request {
     Close,
 }
 impl Request {
-    fn spec(&self) -> Result<(Kind, Option<u64>, &str)> {
+    pub(crate) fn spec(&self) -> Result<(Kind, Option<u64>, &str)> {
         Ok(match self {
-            #[cfg(target_os = "macos")]
             Self::Execute(invocation) => {
                 use crate::execution::Mode;
                 (
@@ -129,7 +123,6 @@ impl Request {
                 None,
                 s.extension(),
             ),
-            #[cfg(target_os = "macos")]
             Self::Import(path) => (
                 Kind::Import,
                 None,
@@ -141,8 +134,13 @@ impl Request {
                     .as_str()
                 {
                     "wav" => "wav",
+                    #[cfg(not(target_os = "macos"))]
+                    _ => return Err("请选择 WAV 会议录音。".into()),
+                    #[cfg(target_os = "macos")]
                     "m4a" => "m4a",
+                    #[cfg(target_os = "macos")]
                     "mp4" => "mp4",
+                    #[cfg(target_os = "macos")]
                     "webm"
                         if path
                             .file_name()
@@ -154,11 +152,12 @@ impl Request {
                     {
                         return Err("未完整录制的 WebM 仅可从旧版归档，不可自动转写。".into());
                     }
+                    #[cfg(target_os = "macos")]
                     "webm" => "webm",
+                    #[cfg(target_os = "macos")]
                     _ => return Err("请选择 WAV、M4A、MP4 或 WebM 文件".into()),
                 },
             ),
-            #[cfg(target_os = "macos")]
             Self::Transcribe(id, _) => (Kind::Transcribe, Some(*id), "txt"),
             #[cfg(target_os = "macos")]
             Self::Minutes(id, ..) => (Kind::Minutes, Some(*id), "md"),
@@ -199,7 +198,6 @@ pub struct Running {
 }
 
 impl Running {
-    #[cfg(target_os = "macos")]
     pub(crate) fn cancel_token(&self) -> Arc<AtomicBool> {
         self.stop.clone()
     }
@@ -234,12 +232,10 @@ pub enum Update {
 }
 pub enum Output {
     Drafted,
-    #[cfg(target_os = "macos")]
     Text(String),
     Plan(Plan),
     #[cfg(target_os = "macos")]
     Files(Arc<Library>),
-    #[cfg(target_os = "macos")]
     Stored,
     #[cfg(target_os = "macos")]
     Review(Box<crate::store::speakers::PendingResponse>),
@@ -263,16 +259,13 @@ pub struct Runtime {
     pub advice: Option<Proposal>,
     #[cfg(target_os = "macos")]
     pub web_status: String,
-    #[cfg(target_os = "macos")]
     pub media_status: String,
     #[cfg(target_os = "macos")]
     pub library: Option<Arc<Library>>,
     #[cfg(target_os = "macos")]
     pub file_status: String,
     pub plan_status: String,
-    #[cfg(target_os = "macos")]
     pub tool_status: String,
-    #[cfg(target_os = "macos")]
     pub tool_output: Option<String>,
 }
 
@@ -325,7 +318,6 @@ impl Runtime {
             Request::Draft(..) | Request::ScheduledDraft(..) => true,
             #[cfg(target_os = "macos")]
             Request::Minutes(..) | Request::Suggest(..) | Request::Review(..) => true,
-            #[cfg(target_os = "macos")]
             _ => false,
         };
         if self.busy(kind.service()) {
@@ -368,7 +360,9 @@ impl Runtime {
         if kind.service() == Service::Goals {
             self.plan_status.clear();
         }
-        #[cfg(target_os = "macos")]
+        if kind.meeting() {
+            self.media_status.clear();
+        }
         let (directory, source) = {
             let directory = if kind.meeting() {
                 Some(db.meeting_dir()?)
@@ -376,7 +370,11 @@ impl Runtime {
                 None
             };
             let source = if let (Some(id), Some(dir)) = (parent, &directory) {
-                Some(db.job(id)?.existing(dir)?)
+                let source = db.job(id)?;
+                if kind == Kind::Transcribe && !source.can_transcribe() {
+                    return Err("录音未确认保存、仅归档或此平台不支持该格式。".into());
+                }
+                Some(source.existing(dir)?)
             } else {
                 None
             };
@@ -389,20 +387,19 @@ impl Runtime {
             .transpose()?;
         let job = db.start_job(kind, parent, ext)?;
         let id = job.id;
+        if kind.service() == Service::Tools {
+            self.tool_output = None;
+            self.tool_status.clear();
+        }
         #[cfg(target_os = "macos")]
         let (mut browser, page) = {
-            let browser = if kind.service() == Service::Tools {
-                self.tool_output = None;
-                self.tool_status.clear();
-                None
-            } else if kind.service() == Service::Goals {
+            let browser = if matches!(kind.service(), Service::Tools | Service::Goals) {
                 None
             } else if kind == Kind::Folder {
                 self.file_status.clear();
                 self.library = None;
                 None
             } else if kind.meeting() {
-                self.media_status.clear();
                 None
             } else {
                 self.advice = None;
@@ -462,7 +459,6 @@ impl Runtime {
                                 let session = browser.as_mut().ok_or("请重新打开浏览器")?;
                                 session.execute(action, &signal).map(Output::Page)
                             }
-                            #[cfg(target_os = "macos")]
                             Request::Execute(invocation) => {
                                 invocation.execute(&signal).map(Output::Text)
                             }
@@ -551,14 +547,13 @@ impl Runtime {
                                     .suggest(&goal, page, signal.clone())
                                     .map(Output::Advice)
                             }
-                            #[cfg(target_os = "macos")]
                             task => {
                                 let destination =
                                     job.path(directory.as_deref().ok_or("未找到会议目录")?)?;
                                 save(task, source, &destination, signal.clone(), || {
+                                    #[cfg(target_os = "macos")]
                                     let _ = publish(Event::Work(Box::new(Update::Ready(id))));
                                 })?;
-                                #[cfg(target_os = "macos")]
                                 Ok(Output::Stored)
                             }
                         }
@@ -690,9 +685,7 @@ impl Runtime {
             Err(_) if run.kind.service() == Service::Tools => {
                 ("error", "程序或服务运行失败，请核对实际结果")
             }
-            #[cfg(target_os = "macos")]
             Ok(Output::Text(_)) => ("done", "程序或服务已返回，请核对实际结果"),
-            #[cfg(target_os = "macos")]
             Ok(Output::Stored) => ("done", "文件已保存"),
             #[cfg(target_os = "macos")]
             Ok(Output::Review(_)) => ("error", "未经核对的答复未保存。"),
@@ -735,6 +728,8 @@ impl Runtime {
             {
                 ("stopped", "已停止会议处理")
             }
+            #[cfg(not(target_os = "macos"))]
+            Err(_) if cancelled && media => ("stopped", "已停止会议处理"),
             // Never copy worker errors (potentially derived from private data)
             // into the persisted job journal. Keep diagnostics in this session.
             Err(_) => (
@@ -768,23 +763,23 @@ impl Runtime {
         .to_owned();
         if run.kind.service() == Service::Goals {
             self.plan_status = status;
+        } else if media {
+            self.media_status = status;
+        } else if run.kind.service() == Service::Tools {
+            self.tool_status = status;
+            if !cancelled && let Ok(Output::Text(text)) = result {
+                self.tool_output = Some(text);
+            }
         } else {
             #[cfg(target_os = "macos")]
             {
-                if run.kind.service() == Service::Tools {
-                    self.tool_status = status;
-                    if !cancelled && let Ok(Output::Text(text)) = result {
-                        self.tool_output = Some(text);
-                    }
-                } else if run.kind == Kind::Folder {
+                if run.kind == Kind::Folder {
                     self.file_status = status;
                     if state == "done"
                         && let Ok(Output::Files(lib)) = result
                     {
                         self.library = Some(lib)
                     }
-                } else if media {
-                    self.media_status = status
                 } else {
                     self.web_status = status;
                     if !cancelled && run.kind != Kind::Suggest {
@@ -832,17 +827,17 @@ impl Drop for Runtime {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn save(
     task: Request,
     source: Option<PathBuf>,
     out: &Path,
     stop: Arc<AtomicBool>,
-    ready: impl FnOnce(),
+    _ready: impl FnOnce(),
 ) -> Result<()> {
     let source = || source.as_deref().ok_or("未找到原始文件".to_owned());
     match task {
-        Request::Record(s, live) => meeting::record_live(s, out, stop, ready, live)?,
+        #[cfg(target_os = "macos")]
+        Request::Record(s, live) => meeting::record_live(s, out, stop, _ready, live)?,
         Request::Import(input) => crate::store::migrate::publish_private(
             out,
             &stop,
@@ -866,6 +861,7 @@ fn save(
             let text = transcription::transcribe(source()?, &model, stop.clone())?;
             write_text(out, &text, &stop)?;
         }
+        #[cfg(target_os = "macos")]
         Request::Minutes(_, model, approved) => {
             if MinutesSource::read(source()?)?.text != approved.text {
                 return Err("转写内容已变化，请重新核对。".into());
@@ -884,7 +880,6 @@ fn save(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 fn write_text(out: &Path, text: &str, stop: &AtomicBool) -> Result<()> {
     if text.trim().is_empty() {
         return Err("没有可保存的内容".into());
@@ -914,10 +909,13 @@ fn read_private(path: &Path) -> Result<File> {
     Ok(f)
 }
 
-#[cfg(target_os = "macos")]
 fn copy_media(path: &Path, out: &mut File, stop: &AtomicBool) -> Result<()> {
     use std::io::Seek;
+    #[cfg(target_os = "macos")]
     let mut file = read_private(path)?;
+    #[cfg(not(target_os = "macos"))]
+    let mut file = crate::library::directory::selected(path, false)
+        .map_err(|_| "请选择本机磁盘上的普通文件，不支持链接或网络位置")?;
     let info = file.metadata().map_err(|_| "无法读取文件信息")?;
     const MAX: u64 = 32 * 1024 * 1024 * 1024;
     if info.len() > MAX {

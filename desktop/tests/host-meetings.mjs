@@ -1,11 +1,12 @@
 // Run with the standalone test executable, CMSPARK_SYNTHETIC_WAV (16 kHz
 // mono S16) and CMSPARK_TEST_WHISPER_GGML (public local weights). No media
 // devices or personal profile. The TS controller gets a synthetic AudioContext.
+// Optionally pass CMSPARK_SYNTHETIC_WEBM to exercise video and frame review.
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
 import { createServer } from "node:http"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
@@ -32,6 +33,33 @@ const { WebSocket } = req("ws")
 const load = file => req("tsx/cjs/api").require(fileURLToPath(new URL("../../../" + file, import.meta.url)), fileURLToPath(import.meta.url))
 const { WSClient } = load("chrome-extension/src/background/ws-client.ts")
 const { createPanelMeetingCapture } = load("chrome-extension/src/sidepanel/voice/meeting-panel-continuous.ts")
+const { meetingDirectoryStore } = load("chrome-extension/src/sidepanel/voice/meeting-directory-store.ts")
+const { createRecordingReader, recordingResponse } = load("chrome-extension/src/background/meeting-recording-playback.ts")
+const { createMeetingVisualRelay }=load("chrome-extension/src/background/meeting-visual-relay.ts")
+const { visualRequest, encodeMeetingFrame, frameMetadata }=load("chrome-extension/src/sidepanel/voice/meeting-visual-client.ts")
+const { validVisualMessage }=load("companion/src/meeting/meeting-visual-schema.ts")
+const visualRelay=createMeetingVisualRelay()
+const visualSender={id,url:"chrome-extension://"+id+"/sidepanel.html",documentId:randomUUID(),frameId:0}
+const imageCalls=[]
+function hookVisual(client) {
+  const channel=()=>{
+    const handlers=new Set()
+    return { addListener:f=>handlers.add(f), removeListener:f=>handlers.delete(f), emit:m=>{for (const f of handlers) f(m)} }
+  }
+  const checked={ getState:()=>client.getState(),
+    desktopBrowserConnectionCurrent:()=>client.desktopBrowserConnectionCurrent(),
+    send:m=>{ assert(validVisualMessage(m));return client.send(m) }}
+  chrome.runtime.connect=({name})=>{
+    assert.equal(name,"cmspark-meeting-visual")
+    const rx=channel(), tx=channel(), onDisconnect=channel(), disconnect=()=>onDisconnect.emit()
+    visualRelay.attach({sender:visualSender,onMessage:tx,onDisconnect,disconnect,postMessage:rx.emit},id,checked)
+    return {onMessage:rx,onDisconnect,disconnect,postMessage:tx.emit}
+  }
+  const request=chrome.runtime.sendMessage
+  chrome.runtime.sendMessage=(m,done)=>m.type.startsWith("meeting.visual.") ?
+    Promise.resolve(visualRelay.forward(m,visualSender,id,checked)) : request(m,done)
+}
+const movie = process.env.CMSPARK_SYNTHETIC_WEBM && readFileSync(process.env.CMSPARK_SYNTHETIC_WEBM)
 const { checkedMeetingPcmReply, projectCaptureStatus } = load("companion/src/voice/meeting-pcm-contract.ts")
 const { validMeetingPcmMessage } = load("companion/src/voice/meeting-pcm-schema.ts")
 const { createMeetingPersistence, saveMeetingMaterials } = load("chrome-extension/src/sidepanel/voice/meeting-close.ts")
@@ -59,10 +87,21 @@ const server = createServer(async (req,res) => {
     assert(request.stream && !("tools" in request))
     assert.equal(request.model,"fixture")
     assert.equal(request.messages.length,2)
-    const data = JSON.parse(request.messages.at(-1).content)
-    calls.push(data)
+    const content=request.messages.at(-1).content
     res.writeHead(200, { "Content-Type": "text/event-stream" })
     const send = result => res.end("data: " + JSON.stringify({ choices:[{delta:{content:JSON.stringify(result)},finish_reason:"stop"}] }) + "\n\ndata: [DONE]\n\n")
+    if (Array.isArray(content)) {
+      assert.equal(content.length,2)
+      const data=JSON.parse(content[0].text)
+      assert.deepEqual(Object.keys(data),["nearbyTranscript"])
+      assert(data.nearbyTranscript)
+      assert.match(content[1].image_url.url,/^data:image\/(png|jpeg);base64,/)
+      assert(!Buffer.from(content[1].image_url.url.split(",")[1],"base64").includes("SHOULD_BE_STRIPPED"))
+      imageCalls.push(data)
+      return send({recognizedText:"Test",description:"Synthetic frame",uncertainties:[]})
+    }
+    const data = JSON.parse(content)
+    calls.push(data)
     if (data.target) {
       assert.deepEqual(Object.keys(data).sort(), ["target","text"])
       if (data.text === "cancel this") {
@@ -99,7 +138,7 @@ async function wait(name, predicate) {
   while (Date.now() < until) {
     if (failure) throw failure
     if (child.exitCode != null) throw Error("child exited")
-    const result = predicate()
+    const result = await predicate()
     if (result) return result
     await delay(4)
   }
@@ -159,11 +198,13 @@ try {
         pending.delete(m.id)
       }
       if (m.type === "meeting.capture.status") assert(projectCaptureStatus(m))
+      if (visualRelay.receive(m)) return
       for (const f of listeners) f(m)
       if (!sent) queue.push(m)
     } catch (e) { failure = e }
   } })
   await client.connectStored()
+  hookVisual(client)
   await take(queue,"connection",m => m.type === "connected")
   const rpc = async (type, args = {}) => {
     const id = "rpc-" + ++seq
@@ -172,10 +213,10 @@ try {
   }
   assert.equal((await rpc("meeting.create")).code, "need_privacy_ack")
   assert.equal(client.send({ type: "meeting.start", queue_contract: 1, id: "spoof" }), false)
-  async function capture(meetingId, modelId = "medium") {
+  async function capture(meetingId, modelId = "medium", saveRecording = false) {
     let state = {}
     const actor = createPanelMeetingCapture({
-      meetingId, modelId, env, speaker: "Fixture",
+      meetingId, modelId, env, saveRecording, speaker: "Fixture",
       onStarted() {}, onStart() { state.started = true }, onStopped() {},
       onStatus(status) { state.status = status }, onEnd(status) { state.end = status }, onError(code) { state.error = code },
     })
@@ -189,7 +230,10 @@ try {
   refused.actor.destroy()
   console.log("PASS no desktop authorization, no audio graph")
   async function approve() {
-    await command("approve-meeting")
+    // The actual button remains disabled until the previous model has
+    // finished retiring. Use the same state, not a timing assumption.
+    await wait("previous meeting worker retirement",async ()=>(await command("meeting-status")).available)
+    assert.equal((await command("approve-meeting")).granted,true)
     const ready = await take(queue,"model",m => m.type === "voice.model.state" && m.models[m.localModelId].status === "ready")
     const created = await rpc("meeting.create", { title: "Synthetic" })
     assert.equal(created.type, "meeting.created")
@@ -197,6 +241,11 @@ try {
   }
   const { meeting, model } = await approve()
   const inMeeting=(type,fields={})=>rpc("meeting."+type,{meeting_id:meeting,...fields})
+  assert.equal((await inMeeting("get")).meeting.desktop_video_allowed,false)
+  if (movie) {
+    await command("approve-video")
+    assert.equal((await inMeeting("get")).meeting.desktop_video_allowed,true)
+  }
   assert.equal((await inMeeting("live",{action:"prepare"})).code,"assistant_not_approved")
   await command("approve-assistant")
   const item={name:"glossary.md",content:Buffer.from("SYNTHETIC GLOSSARY").toString("base64")}
@@ -211,6 +260,51 @@ try {
   assert.equal(calls.length,0)
   const { actor, state } = await capture(meeting, model)
   assert.equal(state.started, true, state.error)
+  let recordingId, replay, finishMovie
+  async function beginMovie() {
+    let polls=0
+    recordingId=(await wait("id",()=>state.status?.capture_id))
+    const req=async frame=>{
+      assert(client.send({v:1,...frame}))
+      const reply=await take(queue,frame.type,m=>m.id===frame.id)
+      if(reply.type==="meeting.video.verifying") polls++
+      return reply
+    }
+    const store=meetingDirectoryStore(req,meeting,recordingId)
+    const row={state:"open",chunks:0}
+    await assert.rejects(meetingDirectoryStore(req,meeting,randomUUID()).save(row))
+    await store.save(row)
+    await assert.rejects(store.save(row))
+    const failed=await req({id:meeting,capture_id:recordingId,type:"meeting.video.append",offset:42,data:"AAAA"})
+    assert.equal(failed.type,"meeting.error")
+    const mid=Math.min(1024*1024,Math.floor(movie.length/2))
+    await store.append(row,new Blob([movie.subarray(0,mid)]),1000)
+    return async ()=>{
+      await store.append(row,new Blob([movie.subarray(mid)]),2000)
+      await store.save({state:"complete",elapsedMs:2000})
+      const [file]=(await inMeeting("recordings.list")).recordings
+      assert.equal(file.name,recordingId+".webm")
+      assert.equal(file.bytes,movie.length)
+      const reader=createRecordingReader(frame=>client.send(frame))
+      listeners.add(m=>reader.receive(m))
+      replay=(name=file.name,range)=>recordingResponse(new Request("https://localhost/recording?"+
+          new URLSearchParams({meeting,file:name,size:String(file.bytes)}),{headers:range?{Range:range}:{}}),reader.open())
+      assert.equal((await replay("../"+file.name)).status,404)
+      const range=await replay(file.name,"bytes=32-123")
+      assert.equal(range.status,206)
+      assert.deepEqual(Buffer.from(await range.arrayBuffer()),movie.subarray(32,124))
+      if (movie.length<8*1024*1024) {
+        assert.deepEqual(Buffer.from(await (await replay()).arrayBuffer()),movie)
+      } else {
+        const tail=await replay(file.name,"bytes=-8192")
+        assert.deepEqual(Buffer.from(await tail.arrayBuffer()),movie.subarray(-8192))
+        const archive=readdirSync(dir,{recursive:true}).find(name=>name.includes("Meetings/") && name.endsWith(".webm"))
+        assert(movie.equals(readFileSync(join(dir,archive))))
+      }
+      assert(polls>0)
+      console.log("PASS TS video writer, scoped byte-exact archive and replay,",movie.length,"bytes,",polls,"verification polls")
+    }
+  }
   const accept = async (from, to, position = from) => {
     processor.onaudioprocess({ currentFrame: position, inputBuffer: { getChannelData: () => samples.subarray(from, to) } })
     if (to - from === 640) await wait("accepted", () => state.status.server_received_end >= to)
@@ -219,7 +313,7 @@ try {
     await accept(i, Math.min(i+640, samples.length))
   }
   await wait("durable segment", () => state.status.saved_text_segments >= 1)
-  const files = () => readdirSync(dir, { recursive: true }).filter(name => name.includes("Meetings/"))
+  const files = () => readdirSync(dir, { recursive: true }).filter(name => name.includes("Meetings/") && !name.endsWith(".webm"))
   assert.equal(files().length, 1)
   assert(files()[0].endsWith(".txt"))
   const original = join(dir,files()[0])
@@ -231,17 +325,19 @@ try {
   assert.equal((await inMeeting("live",{action:"run",token:live.token,run:randomUUID()})).code,"stale")
   assert.equal(calls.length,1)
   console.log("PASS explicit desktop grant, immutable glossary and live summary bound to committed transcript")
+  if (movie) finishMovie=await beginMovie()
   await actor.stop()
+  if (finishMovie) await finishMovie()
   const status = await wait("drained", () => state.end)
   assert.equal(status.completion.outcome, "complete")
   assert.equal(status.server_received_end, samples.length)
   assert.equal(status.committed_end, samples.length)
   const saved = (await rpc("meeting.get", { meeting_id: meeting })).meeting
   assert(saved.original_transcript[0].text && first.includes(saved.original_transcript[0].text.slice(0, 4)))
-  assert.equal(saved.privacy.audio_retained, false)
+  assert.equal(saved.privacy.audio_retained, !!movie)
   assert.equal((await rpc("meeting.end", { meeting_id: meeting })).type, "meeting.ended")
   assert.equal(closed, 1)
-  console.log("PASS real TS credit flow, committed Whisper text, final partial block, local TXT only")
+  console.log("PASS real TS credit flow, committed Whisper text and final partial block")
   const persist=createMeetingPersistence({
     send(m,done){done({ok:client.send(m)})},
     subscribe(f){listeners.add(f);return ()=>listeners.delete(f)},
@@ -258,18 +354,57 @@ try {
   assert.equal((await inMeeting("translation.run",tr)).entry.text,"Translated.")
   assert.equal(calls.length,2)
   const text=saved.transcript.map(line=>line.speaker+": "+line.text).join("\n")
-  const fields={text,reference_notes:"SYNTHETIC NOTE",reference_name:"notes.md",expected_revision:null,include_visual:false}
+  const fields={text,reference_notes:"SYNTHETIC NOTE",reference_name:"notes.md",expected_revision:null,include_visual:true}
   const current=await saveMeetingMaterials({id:meeting,text,referenceNotes:fields.reference_notes,referenceName:fields.reference_name,
       persistence:persist,expectedRevision:null})
   assert.equal(current.reference_notes,fields.reference_notes)
+  const visual=(action,reply,fields={})=>visualRequest(meeting,action,reply,fields)
+  let frame
+  if (movie) {
+    const image=Buffer.concat([Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=","base64"),Buffer.from("SHOULD_BE_STRIPPED")])
+    frame={frameId:randomUUID(),recordingId,meetingId:meeting,timeMs:350,width:1,height:1,mime:"image/png",
+      sha256:createHash("sha256").update(image).digest("hex"),blob:new Blob([image])}
+    const prepare=(rows=[frame])=>visual("prepare","prepared",{frames:rows.map(frameMetadata)})
+    const execute=async (p,rows=[frame])=>visual("execute","finished",{consent_token:p.consent_token,frames:await Promise.all(rows.map(encodeMeetingFrame))})
+    await assert.rejects(prepare(),e=>e.code==="vision_not_approved")
+    await command("approve-vision")
+    await assert.rejects(prepare([{...frame,recordingId:randomUUID()}]))
+    const second={...frame,frameId:randomUUID()}
+    const batch=await prepare([frame,second])
+    assert(batch.frames[0].nearbyTranscript)
+    const owner=visualSender.documentId
+    visualSender.documentId=randomUUID()
+    await assert.rejects(execute(batch,[frame,second]),e=>e.code==="consent_changed")
+    visualSender.documentId=owner
+    await assert.rejects(execute(batch,[frame,{...second,blob:new Blob([Buffer.alloc(image.length)])}]),e=>e.code==="consent_changed")
+    const cancelled=await prepare()
+    await visual("cancel","cancelled",{consent_token:cancelled.consent_token})
+    await assert.rejects(execute(cancelled))
+    assert.equal(imageCalls.length,0)
+    const ready=await prepare()
+    assert.deepEqual((await execute(ready)).completed,[frame.frameId])
+    await assert.rejects(execute(ready))
+    assert.equal(imageCalls.length,1)
+    assert.equal((await visual("list","listed")).evidence[0].description,"Synthetic frame")
+    console.log("PASS TS visual relay, separate desktop approval, owner, cancellation, whole-batch digest checks and stripped metadata")
+  }
   const reviewed=await persist.prepareMinutes(meeting,fields)
   assert.equal(reviewed.material.selected.length,1)
   const confirmed={...fields,consent_token:reviewed.consent_token,selected_confirmed:1}
+  if (movie) {
+    assert.equal(reviewed.material.visual_sources[0].frameId,frame.frameId)
+    assert.equal((await inMeeting("generate_minutes",confirmed)).code,"minutes_consent_changed")
+    confirmed.visual_frames_confirmed=1
+  }
   assert.equal((await inMeeting("generate_minutes",{...confirmed,template_md:"changed"})).code,"minutes_consent_changed")
   assert.equal(calls.length,2)
   const generated=await inMeeting("generate_minutes",confirmed)
   assert.equal(generated.type,"meeting.minutes_result",generated.message)
   assert.equal(calls[2].reference,fields.reference_notes)
+  if (movie) {
+    assert.equal(calls[2].visual[0].recognizedText,"Test")
+    assert.equal(generated.minutes.visual_sources[0].frameId,frame.frameId)
+  }
   assert.equal((await inMeeting("generate_minutes",confirmed)).code,"minutes_consent_changed")
   const ask=async (mode,prompt,extra={})=>{
     const input={mode,prompt,...extra}
@@ -291,9 +426,14 @@ try {
   const doc=await exportDoc()
   assert.equal((await exportDoc()).doc_id,doc.doc_id)
   assert.equal((await inMeeting("material",{action:"catalog"})).catalog.length,1)
-  assert.equal((await inMeeting("recordings.list")).recordings.length,0)
+  assert.equal((await inMeeting("recordings.list")).recordings.length,movie?1:0)
   assert.equal(files().filter(name=>name.endsWith(".md")).length,3)
   assert.equal(readFileSync(original,"utf8"),first)
+  if (movie) {
+    await visual("remove","removed",{frameId:frame.frameId})
+    assert.deepEqual((await visual("list","listed")).evidence,[])
+    assert((await inMeeting("get")).meeting.minutes.stale)
+  }
   console.log("PASS segment translation, evidence and forged-quote rejection, changed scope, manual revision and deduplicated knowledge export")
   const free={text:"cancel this",...lang}
   const permit=await rpc("meeting.translation.prepare",free)
@@ -304,16 +444,50 @@ try {
   await wait("closed model transport",()=>cancelled)
   assert.equal((await inMeeting("translation.prepare",lang)).code,"assistant_not_approved")
   assert.equal((await inMeeting("get")).meeting.id,meeting)
-  const completed=files().length
+  let completed=files().length
   console.log("PASS revoked assistant closes in-flight model stream without revoking access to the current meeting")
   await command("revoke-meeting")
+  if (movie) assert.equal((await replay()).status,404)
   assert.equal((await rpc("meeting.get", { meeting_id: meeting })).type, "meeting.error")
+  const voice=await approve()
+  const denied=await capture(voice.meeting,voice.model,true)
+  assert.equal(denied.state.error,"recording_not_approved")
+  denied.actor.destroy()
+  assert.equal(opened,1)
+  await command("approve-wave")
+  const mic=await capture(voice.meeting,voice.model,true)
+  assert(mic.state.started)
+  const synthetic=new Float32Array(737)
+  synthetic[155]=-.25
+  synthetic[736]=.125
+  processor.onaudioprocess({currentFrame:0,inputBuffer:{getChannelData:()=>synthetic}})
+  await wait("microphone checkpoint",()=>mic.state.status.server_received_end===640)
+  await mic.actor.stop()
+  assert.equal((await wait("saved playback",()=>mic.state.end)).completion.outcome,"complete")
+  const [audio]=(await rpc("meeting.recordings.list",{meeting_id:voice.meeting})).recordings
+  assert.equal(audio.name,mic.state.end.capture_id+".wav")
+  assert.equal(audio.bytes,44+737*2)
+  const reader=createRecordingReader(frame=>client.send(frame))
+  listeners.add(m=>reader.receive(m))
+  const playback=()=>recordingResponse(new Request("https://localhost/wav?"+
+    new URLSearchParams({meeting:voice.meeting,file:audio.name,size:String(audio.bytes)})),reader.open())
+  const wav=Buffer.from(await (await playback()).arrayBuffer())
+  assert.equal(wav.toString("ascii",0,4),"RIFF")
+  assert.equal(wav.readUInt32LE(40),737*2)
+  assert.equal(wav.readInt16LE(44+155*2),-8192)
+  assert.equal(wav.readInt16LE(44+736*2),4096)
+  assert.deepEqual(wav,readFileSync(join(dir,files().find(n=>n.endsWith(".wav")))))
+  assert.equal((await rpc("meeting.end",{meeting_id:voice.meeting})).audio_deleted,false)
+  await command("revoke-meeting")
+  assert.equal((await playback()).status,404)
+  completed=files().length
+  console.log("PASS microphone recording requires independent approval and returns exact retained PCM through the TS recording reader")
   const other = await approve()
   const active = await capture(other.meeting, other.model)
   assert(active.state.started)
   await command("revoke-meeting")
   assert.equal((await wait("revoked", () => active.state.end)).completion.outcome, "cancelled")
-  assert.equal(closed, 2)
+  assert.equal(closed, 3)
   assert.equal((await rpc("meeting.list")).meetings.length, 0)
   assert.equal(readFileSync(original, "utf8"), first)
   console.log("PASS desktop revocation stopped tracks, hid previous sessions and preserved the committed local transcript")
@@ -328,7 +502,7 @@ try {
   const end = await wait("quit drain", () => exit.state.end)
   assert.equal(end.completion.outcome, "complete")
   assert.equal(end.committed_end, 737)
-  assert.equal(closed, 3)
+  assert.equal(closed, 4)
   assert.equal(files().length,completed)
   console.log("PASS desktop close requested a normal seal and drained the final 97 silent frames")
 } finally {

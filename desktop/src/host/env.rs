@@ -8,21 +8,20 @@ use std::{
 };
 type Permit = Arc<Mutex<bool>>;
 const DENIED: &str = "DESKTOP_APPROVAL_REQUIRED";
-use super::{Context, Value, Workspace, json, wire::key};
-use ring::{
-    aead,
-    rand::{SecureRandom, SystemRandom},
-};
+#[cfg(test)]
+use super::wire::key;
+use super::{Context, Value, Workspace, json, vault::Vault};
 use std::{
     collections::{BTreeMap, VecDeque},
     path::Path,
 };
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(test)]
 const DATA: &str = "environment-v1";
 const IO: &str = "IO_ERROR";
 const BAD: &str = "INVALID_PAYLOAD";
-const LIMIT: u64 = 7 * 1024 * 1024;
+
 type Checked<T> = std::result::Result<T, &'static str>;
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -155,120 +154,13 @@ fn parse(m: &mut Value) -> Checked<Op> {
     }
 }
 
-// Keychain identity is bound to the native data directory, separate from
-// program credentials. Tests and snapshots never touch any real Keychain.
-#[cfg(all(target_os = "macos", not(any(test, feature = "snapshot"))))]
-fn master(dir: &Path, create: bool) -> Checked<Zeroizing<Vec<u8>>> {
-    use ring::digest::{SHA256, digest};
-    use security_framework::passwords::{get_generic_password, set_generic_password};
-    const SERVICE: &str = "com.cmspark.native.environment.v1";
-    let account = hex::encode(digest(&SHA256, dir.as_os_str().as_encoded_bytes()));
-    match get_generic_password(SERVICE, &account) {
-        Ok(bytes) => Ok(Zeroizing::new(bytes)),
-        Err(e) if create && e.code() == -25300 => {
-            let bytes = fresh::<32>()?;
-            set_generic_password(SERVICE, &account, bytes.as_ref()).map_err(|_| IO)?;
-            Ok(Zeroizing::new(bytes.to_vec()))
-        }
-        _ => Err(IO),
-    }
-}
-#[cfg(all(target_os = "linux", not(any(test, feature = "snapshot"))))]
-fn master(dir: &Path, create: bool) -> Checked<Zeroizing<Vec<u8>>> {
-    let account = hex::encode(ring::digest::digest(
-        &ring::digest::SHA256,
-        dir.as_os_str().as_encoded_bytes(),
-    ));
-    async_io::block_on(async {
-        let service = oo7::Keyring::new().await.map_err(|_| IO)?;
-        let attributes = [
-            ("application", "com.cmspark.native.environment.v1"),
-            ("directory", account.as_str()),
-        ];
-        let items = service.search_items(&attributes).await.map_err(|_| IO)?;
-        match items.as_slice() {
-            [item] => Ok(Zeroizing::new(
-                item.secret().await.map_err(|_| IO)?.as_bytes().to_vec(),
-            )),
-            [] if create => {
-                let secret = fresh::<32>()?;
-                service
-                    .create_item(
-                        "CMspark Native",
-                        &attributes,
-                        oo7::Secret::blob(secret.as_slice()),
-                        false,
-                    )
-                    .await
-                    .map_err(|_| IO)?;
-                Ok(Zeroizing::new(secret.to_vec()))
-            }
-            _ => Err(IO),
-        }
-    })
-}
-#[cfg(any(windows, test, feature = "snapshot"))]
-fn master(dir: &Path, create: bool) -> Checked<Zeroizing<Vec<u8>>> {
-    // In production this branch is Windows-only. wire::key wraps
-    // both the master key and the file in current-user DPAPI.
-    const KEY: &str = "environment-key-v1";
-    if let Some(bytes) = key::read_named(dir, KEY).map_err(|_| IO)? {
-        return Ok(bytes);
-    }
-    if !create {
-        return Err(IO);
-    }
-    let secret = Zeroizing::new(fresh::<32>()?.to_vec());
-    key::save_named(dir, KEY, secret.clone(), false).map_err(|_| IO)?;
-    Ok(secret)
-}
-fn fresh<const N: usize>() -> Checked<Zeroizing<[u8; N]>> {
-    let mut bytes = Zeroizing::new([0u8; N]);
-    SystemRandom::new().fill(bytes.as_mut()).map_err(|_| IO)?;
-    Ok(bytes)
-}
-fn cipher(dir: &Path, create: bool) -> Checked<aead::LessSafeKey> {
-    let bytes = master(dir, create)?;
-    aead::UnboundKey::new(&aead::AES_256_GCM, &bytes)
-        .map(aead::LessSafeKey::new)
-        .map_err(|_| IO)
-}
 fn read(dir: &Path) -> Checked<Variables> {
-    let Some(mut file) = key::read_limited(dir, DATA, LIMIT).map_err(|_| IO)? else {
-        return Ok(Variables::default());
-    };
-    let (prefix, body) = file.split_at_mut_checked(12).ok_or(IO)?;
-    let nonce = aead::Nonce::try_assume_unique_for_key(prefix).map_err(|_| IO)?;
-    let raw = cipher(dir, false)?
-        .open_in_place(nonce, aead::Aad::from(DATA), body)
-        .map_err(|_| IO)?;
-    serde_json::from_slice(raw).map_err(|_| IO)
+    Vault::Variables.read(dir)
 }
 fn persist(dir: &Path, state: &Variables, permit: &Permit) -> Checked<()> {
-    let nonce = fresh::<12>()?;
-    let mut body = Zeroizing::new(serde_json::to_vec(state).map_err(|_| IO)?);
-    if body.len() + 4096 > LIMIT as usize {
-        return Err("VALUE_TOO_LONG");
-    }
-    cipher(dir, true)?
-        .seal_in_place_append_tag(
-            aead::Nonce::assume_unique_for_key(*nonce),
-            aead::Aad::from(DATA),
-            &mut *body,
-        )
-        .map_err(|_| IO)?;
-    let mut buf = Zeroizing::new(nonce.to_vec());
-    buf.extend_from_slice(&body);
-    // Keychain work may have blocked while pairing was revoked. Serialize
-    // only the final commit against withdrawal, never an OS key prompt.
-    let guard = permit.lock().map_err(|_| IO)?;
-    if !*guard {
-        return Err(DENIED);
-    }
-    key::save_named(dir, DATA, buf, true).map_err(|_| IO)
+    Vault::Variables.persist(dir, state, permit)
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn for_profile(
     dir: &Path,
     name: &str,
@@ -514,7 +406,6 @@ mod tests {
         assert_eq!(patch(dir, Value::Object(extra)), Err("TOO_MANY_KEYS"));
         assert_eq!(std::fs::read(dir.join(DATA)).unwrap(), disk);
         assert_eq!(read(dir).unwrap().vars["TOKEN"], secret);
-        #[cfg(target_os = "macos")]
         {
             assert_eq!(*for_profile(dir, "TOKEN").unwrap(), secret);
             assert!(for_profile(dir, "BLANK").is_err());

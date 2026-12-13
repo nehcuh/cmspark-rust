@@ -10,7 +10,7 @@ use gpui_kit::{
 fn open(app: &Entity<Workspace>, w: &mut Window, cx: &mut App) {
     app.update(cx, |s, cx| {
         s.page(Page::Resources, w, cx);
-        let t = &mut s.studio.mac.tools;
+        let t = &mut s.studio.tools;
         t.show = true;
         t.mode = Mode::List;
         t.http = true;
@@ -31,7 +31,7 @@ fn open(app: &Entity<Workspace>, w: &mut Window, cx: &mut App) {
     w.click("profile-new", cx);
     w.render_frame(cx);
     app.update(cx, |s, cx| {
-        let edit = s.studio.mac.tools.profiles.editor.as_ref().unwrap();
+        let edit = s.studio.tools.profiles.editor.as_ref().unwrap();
         assert!(edit.description.contains("https://sdk.test/mcp"));
         assert!(!edit.shared);
         edit.name.update(cx, |v, cx| v.set_value("calendar", w, cx));
@@ -57,7 +57,6 @@ fn saving_only_remembers_destination_and_deletion_requires_confirmation(cx: &mut
         w.render_frame(cx);
         app.update(cx, |s, cx| {
             s.studio
-                .mac
                 .tools
                 .endpoint
                 .update(cx, |v, cx| v.set_value("https://other.test/mcp", w, cx));
@@ -66,7 +65,7 @@ fn saving_only_remembers_destination_and_deletion_requires_confirmation(cx: &mut
         w.render_frame(cx);
         w.click("prepare-process", cx);
         w.render_frame(cx);
-        let t = &app.read(cx).studio.mac.tools;
+        let t = &app.read(cx).studio.tools;
         let preview = &t.pending.as_ref().unwrap().preview;
         assert!(preview.contains("https://sdk.test/mcp") && !preview.contains("other.test"));
         assert_eq!(w.find("confirm-process").disabled(), Some(true));
@@ -90,7 +89,7 @@ fn saving_only_remembers_destination_and_deletion_requires_confirmation(cx: &mut
                 profile::list(s.local.as_ref().unwrap()).unwrap().is_empty(),
                 answer == "删除连接"
             );
-            assert!(s.studio.mac.tools.pending.is_none());
+            assert!(s.studio.tools.pending.is_none());
         });
     }
 }
@@ -104,7 +103,7 @@ fn failed_credential_save_cannot_become_anonymous_and_navigation_discards_editor
         cx.update_window(win, |_, w, cx| {
             open(&app, w, cx);
             app.update(cx, |s, cx| {
-                let edit = s.studio.mac.tools.profiles.editor.as_ref().unwrap();
+                let edit = s.studio.tools.profiles.editor.as_ref().unwrap();
                 edit.secret
                     .update(cx, |v, cx| v.set_value("fixture-secret", w, cx));
             });
@@ -122,12 +121,91 @@ fn failed_credential_save_cannot_become_anonymous_and_navigation_discards_editor
         cx.run_until_parked();
         cx.update(|cx| {
             let s = app.read(cx);
-            let state = &s.studio.mac.tools.profiles;
+            let state = &s.studio.tools.profiles;
             assert!(state.editor.is_none() && !state.saving && state.selected.is_none());
             assert!(profile::list(s.local.as_ref().unwrap()).unwrap().is_empty());
             if !small {
-                assert!(s.notice.contains("钥匙串") && !s.notice.contains("fixture-secret"));
+                assert!(s.notice.contains("系统凭据") && !s.notice.contains("fixture-secret"));
             }
         });
     }
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn continuing_a_stored_stdio_connection_does_not_start_it_or_share_an_approval(
+    cx: &mut TestAppContext,
+) {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = crate::store::private_test_dir();
+    let program = dir.path().join("no-autostart");
+    fs::write(&program, "#!/bin/sh\ntouch unexpected\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let entry = profile::Profile::new(
+        "fixture",
+        profile::Target::Program {
+            agent: false,
+            program,
+            root: dir.path().to_owned(),
+            args: "[]".into(),
+        },
+        false,
+        "",
+        "",
+    )
+    .unwrap();
+    let (win, app) = fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        w.activate_window();
+        app.update(cx, |s, cx| {
+            profile::change(s.local.as_ref().unwrap(), &entry, false).unwrap();
+            s.page(Page::Resources, w, cx);
+            s.studio.tools.show = true;
+            s.load_profiles();
+            cx.notify();
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        w.click(("profile-select", 0usize), cx);
+        for action in ["deny", "reset", "navigate"] {
+            w.render_frame(cx);
+            w.click("tool-conversation", cx);
+            w.render_frame(cx);
+            assert!(app.read(cx).studio.tools.conversation.is_some());
+            assert!(app.read(cx).studio.runtime.running().is_empty());
+            match action {
+                "deny" => {
+                    w.click("prepare-process", cx);
+                    w.render_frame(cx);
+                    assert!(
+                        app.read(cx)
+                            .studio
+                            .tools
+                            .pending
+                            .as_ref()
+                            .unwrap()
+                            .preview
+                            .contains("连续会话")
+                    );
+                    assert_eq!(w.find("confirm-process").disabled(), Some(true));
+                    w.click("deny-process", cx);
+                }
+                "reset" => {
+                    w.click("profile-reset", cx);
+                    w.render_frame(cx);
+                    w.click(("profile-select", 0usize), cx);
+                }
+                _ => {
+                    app.update(cx, |s, cx| s.page(Page::Web, w, cx));
+                }
+            }
+            let t = &app.read(cx).studio.tools;
+            assert!(t.conversation.is_none() && t.pending.is_none());
+            assert!(!dir.path().join("unexpected").exists());
+        }
+    })
+    .unwrap();
 }

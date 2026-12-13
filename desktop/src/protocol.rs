@@ -5,6 +5,7 @@ use crate::Result;
 use serde_json::{Value, json};
 pub mod http;
 mod mcp;
+pub(crate) use mcp::public_item;
 #[cfg(test)]
 mod tests;
 
@@ -17,6 +18,7 @@ pub trait Transport {
 }
 pub enum Operation {
     McpList,
+    McpReviewed { entry: Value, op: Box<Operation> },
     McpCall { name: String, arguments: Value },
     McpRead { uri: String },
     McpPrompt { name: String, arguments: Value },

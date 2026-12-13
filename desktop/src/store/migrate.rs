@@ -1,25 +1,38 @@
 //! Explicit Companion archive import. The preview retains counts and a seal,
 //! never the original chat rows, credentials or the user's file selections in SQLite.
 use super::{Connection, OpenFlags, Result, Store, params};
+#[cfg(windows)]
+use crate::library::directory;
 use crate::library::directory::Root;
 use ring::digest::{Context, SHA256, digest};
 use serde::Serialize;
 use stage::Output;
 pub(crate) use stage::publish_private;
+#[cfg(windows)]
+pub(super) use stage::{create_private, discard_private};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     collections::HashMap,
     fs::{self, File},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
+#[cfg(windows)]
+pub(crate) use windows::permissions::private as verify_private;
 
 mod archive;
 pub(super) mod save;
 mod source;
+#[cfg(unix)]
 pub(super) mod stage;
+#[cfg(windows)]
+#[path = "migrate/stage_windows.rs"]
+mod stage;
 #[cfg(test)]
 mod tests;
+#[cfg(windows)]
+mod windows;
 
 const INVALID: &str = "无法核验旧版档案，请检查目录、文件格式和访问权限";
 const CHANGED: &str = "预检后资料或本机记录已变化，请退出旧版并重新选择目录";
@@ -121,6 +134,7 @@ struct Batch {
 }
 
 type Identity = (u64, u64);
+#[cfg(unix)]
 fn identity(metadata: &fs::Metadata) -> Identity {
     (metadata.dev(), metadata.ino())
 }
@@ -133,6 +147,7 @@ struct Destination {
     lock: Identity,
 }
 
+#[cfg(unix)]
 impl Destination {
     fn current(store: &Store) -> Result<Self> {
         use rusqlite::ffi;
@@ -154,7 +169,14 @@ impl Destination {
             .ok_or(WRITE)?
             .metadata()
             .map_err(|_| WRITE)?;
-        if !directory.is_dir()
+        // Store::open has already tightened these exact objects. Do not
+        // import private content if permissions changed after the preview.
+        let private =
+            |m: &fs::Metadata| m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0;
+        if !private(&directory)
+            || !private(&file)
+            || !private(&lock)
+            || !directory.is_dir()
             || !file.is_file()
             || !lock.is_file()
             || file.nlink() != 1
@@ -212,12 +234,15 @@ impl Destination {
 pub struct Target {
     // Retain a copy of the exclusive process lock throughout the worker.
     worker: Store,
+    #[cfg(windows)]
+    _pinned: Root,
     destination: Destination,
     media: bool,
 }
 
 impl Store {
     // Avoid Store::init here: opening a worker must never run crash recovery.
+    #[cfg(target_os = "macos")]
     pub(super) fn meeting_worker(&self) -> Result<Store> {
         Ok(self.migration_target(false)?.worker)
     }
@@ -227,12 +252,13 @@ impl Store {
             return Err("请先等待当前对话完成".into());
         }
         let destination = Destination::current(self)?;
-        let lock = self
-            ._lock
-            .as_ref()
-            .ok_or(WRITE)?
-            .try_clone()
-            .map_err(|_| WRITE)?;
+        #[cfg(windows)]
+        let pinned = Root::open(&destination.path).map_err(|_| CHANGED)?;
+        #[cfg(windows)]
+        if pinned.id() != destination.directory {
+            return Err(CHANGED.into());
+        }
+        let lock = self._lock.as_ref().ok_or(WRITE)?.clone();
         let db = Connection::open_with_flags(
             self.db.path().ok_or(WRITE)?,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -257,6 +283,8 @@ impl Store {
             .map_err(|_| WRITE)?;
         Ok(Target {
             worker,
+            #[cfg(windows)]
+            _pinned: pinned,
             destination,
             media,
         })

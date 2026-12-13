@@ -6,17 +6,18 @@ use std::collections::{HashSet, VecDeque};
 use store::host_threads::Turn;
 
 mod activity;
+#[cfg(target_os = "macos")]
+pub(crate) mod apps;
 mod attachment;
+pub(crate) mod book;
 mod browser;
 pub(crate) mod control;
 pub(crate) mod env;
 #[cfg(target_os = "macos")]
 pub(crate) mod listener;
 mod manage;
-#[cfg(target_os = "macos")]
 mod meetings;
 mod overlay;
-#[cfg(target_os = "macos")]
 mod plugins;
 mod progress;
 mod resume;
@@ -24,6 +25,7 @@ mod routes;
 #[cfg(test)]
 mod tests;
 pub(crate) mod uploads;
+mod vault;
 pub(crate) mod wire;
 
 type Outcome = Result<Value>;
@@ -36,10 +38,19 @@ pub(crate) struct ToolRequest {
 struct Live {
     turn: Turn,
     peer: Option<u64>,
+    mcp: Option<plugins::McpGrant>,
     overlay: bool,
+    #[cfg(target_os = "macos")]
+    launch: Option<(uuid::Uuid, apps::Scope)>,
     pending: String,
     files: Vec<String>,
     feedback: progress::Feedback,
+}
+
+impl Live {
+    fn extension_managed(&self) -> bool {
+        self.peer.is_some() || self.overlay
+    }
 }
 
 pub struct Host {
@@ -57,9 +68,10 @@ pub struct Host {
     browser: browser::Browser,
     activity: activity::State,
     pub(crate) env: env::Queue,
+    pub(crate) book: book::Book,
     #[cfg(target_os = "macos")]
+    pub(crate) apps: apps::Apps,
     pub(crate) meetings: meetings::Meetings,
-    #[cfg(target_os = "macos")]
     plugins: plugins::State,
     pub resume: bool,
     #[cfg(target_os = "macos")]
@@ -95,13 +107,14 @@ impl Host {
             browser: browser::Browser::new(),
             activity: Default::default(),
             env: Default::default(),
+            book: Default::default(),
             #[cfg(target_os = "macos")]
+            apps: Default::default(),
             meetings: Default::default(),
             resume: false,
             #[cfg(target_os = "macos")]
             keep_running: false,
             controller: None,
-            #[cfg(target_os = "macos")]
             plugins: Default::default(),
             uploads: Default::default(),
             parsing: None,
@@ -149,6 +162,37 @@ impl Host {
             self.broadcast(json!({"type":"thread.updated","thread":row}));
         }
     }
+    pub(crate) fn ensure_removable(&self, id: &str) -> Result<()> {
+        if self
+            .overlay
+            .as_ref()
+            .is_some_and(|(_, thread)| thread == id)
+            || self.browser.in_overlay(id)
+        {
+            return Err("请先在快速对话浮窗中保留草稿并交还侧栏。".into());
+        }
+        if self.plugins.busy_for(id) || self.parsing_for(id) {
+            return Err("请先结束此对话中的程序调用或附件传输。".into());
+        }
+        Ok(())
+    }
+    pub(crate) fn forget_thread(&mut self, id: &str) {
+        self.digests.stop_thread(id);
+        self.loops.remove(id);
+        self.plugins.stop_thread(id);
+        let frames = self.browser.stop(id);
+        self.send_all(frames);
+        self.queued.remove(id);
+        if self
+            .overlay
+            .as_ref()
+            .is_some_and(|(_, thread)| thread == id)
+        {
+            self.overlay = None;
+            let frames = self.browser.disconnect(0);
+            self.send_all(frames);
+        }
+    }
     pub fn list_changed(&self, db: &Store, deleted: Option<String>) {
         if let Some(id) = deleted {
             self.broadcast(json!({"type":"thread.deleted","thread_id":id,"mode":"hard"}));
@@ -178,7 +222,10 @@ impl Host {
                 Live {
                     turn,
                     peer,
+                    mcp: None,
                     overlay: false,
+                    #[cfg(target_os = "macos")]
+                    launch: None,
                     pending: String::new(),
                     files: vec![],
                     feedback: Default::default(),
@@ -211,6 +258,7 @@ impl Host {
         commit: &Result<bool>,
     ) -> Option<String> {
         self.flush(ticket);
+        self.plugins.retire_mcp(ticket);
         let run = self.live.remove(&ticket)?;
         let id = run.turn.thread.as_str();
         let frames = self.browser.stop(id);
@@ -261,6 +309,9 @@ impl Host {
         self.retire_request(ticket, None);
     }
     fn retire_request(&mut self, ticket: u64, request: Option<(u64, &Value)>) {
+        self.plugins.retire_mcp(ticket);
+        #[cfg(target_os = "macos")]
+        self.apps.cancel(ticket);
         if let Some(run) = self.live.remove(&ticket) {
             let id = &run.turn.thread;
             if !run.files.is_empty()
@@ -301,9 +352,10 @@ impl Host {
         self.activity.stop();
         #[cfg(target_os = "macos")]
         {
-            self.meetings.reset();
-            self.plugins = Default::default();
+            self.apps = Default::default();
         }
+        self.meetings.reset();
+        self.plugins = Default::default();
         if let Some(mut server) = self.server.take() {
             server.stop();
         }
@@ -330,7 +382,7 @@ impl Host {
             if call.name == "run_progress_propose" {
                 return self.propose(db, &call);
             }
-            if run.feedback.next.is_some() && !self.loops.contains_key(&run.turn.thread) {
+            if run.feedback.next.is_some() && !self.valid_permit(&run.turn.thread, peer) {
                 return Err("loop_off".into());
             }
             if row["tool_whitelist"]
@@ -338,6 +390,19 @@ impl Host {
                 .is_some_and(|allowed| !allowed.contains(&json!(call.name)))
             {
                 return Err("此对话没有授权该工具".into());
+            }
+            if call.name.starts_with("mcp_") {
+                return self.dispatch_mcp(db, &call);
+            }
+            #[cfg(target_os = "macos")]
+            if call.name == "host_app" {
+                self.browser
+                    .gate(peer, &run.turn.thread)
+                    .map_err(|_| "对话已交接。")?;
+                let (grant, scope) = run.launch.as_ref().ok_or("未授权启动应用。")?;
+                return self
+                    .apps
+                    .dispatch(call.ticket, peer, *grant, scope, &call.args);
             }
             let (frames, rx) =
                 self.browser
@@ -381,12 +446,12 @@ impl Workspace {
                         for t in s.host.live.keys().copied().collect::<Vec<_>>() {
                             s.host.flush(t);
                         }
+                        s.poll_meetings(cx);
                         #[cfg(target_os = "macos")]
-                        {
-                            s.poll_meetings(cx);
-                            s.plugin_tick(cx);
-                        }
+                        s.app_tick(cx);
+                        s.plugin_tick(cx);
                         s.host.uploads.expire();
+                        s.reap_loops();
                         let frames = s.host.browser.tick();
                         s.host.send_all(frames);
                         let gone = s
@@ -414,11 +479,10 @@ impl Workspace {
         if !self.host.peers.remove(&peer) {
             return;
         }
+        self.host.meetings.disconnect(peer);
         #[cfg(target_os = "macos")]
-        {
-            self.host.meetings.disconnect(peer);
-            self.host.plugins.disconnect(peer);
-        }
+        self.host.apps.disconnect(peer);
+        self.host.plugins.disconnect(peer);
         self.host.env.revoke(Some(peer));
         self.host.uploads.disconnect(peer);
         self.host.digests.stop(Some(peer));
@@ -429,9 +493,10 @@ impl Workspace {
             self.host.cancel_upload();
         }
         if self.host.peers.is_empty() {
-            if self.host.remote.is_some() {
-                self.stop_extension_turns();
-            }
+            // The paired overlay belongs to this session. Independent desktop
+            // turns own neither an extension peer nor the overlay lease.
+            self.stop_extension_turns();
+            self.drop_overlay();
             self.host.remote_epoch = self.host.remote_epoch.wrapping_add(1);
             self.host.remote = None;
             self.host.tools = false;
@@ -559,6 +624,8 @@ impl Workspace {
         }
     }
     fn stop_extension_turns(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.revoke_launch_grant();
         self.host.digests.stop(None);
         self.host.cancel_upload();
         if let Some(db) = self.local.as_ref() {
@@ -569,7 +636,7 @@ impl Workspace {
             .host
             .live
             .iter()
-            .filter(|(_, r)| r.peer.is_some() || r.overlay)
+            .filter(|(_, r)| r.extension_managed())
             .map(|(&ticket, r)| (ticket, r.turn.row))
             .collect::<Vec<_>>();
         for (ticket, row) in tickets {

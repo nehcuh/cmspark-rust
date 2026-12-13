@@ -2,7 +2,6 @@
 #[cfg(target_os = "macos")]
 use crate::browser::Snapshot;
 use crate::{Result, inference};
-#[cfg(target_os = "macos")]
 use serde::Deserialize;
 use serde_json::json;
 #[cfg(target_os = "macos")]
@@ -12,7 +11,19 @@ use std::sync::{Arc, atomic::AtomicBool};
 #[cfg(target_os = "macos")]
 mod review;
 #[cfg(target_os = "macos")]
-pub use review::{LANGUAGES, ReviewAction, ReviewTask};
+pub use review::{ReviewAction, ReviewTask};
+
+// companion/src/mini/translation-contract.ts, also used by meeting-translation.
+pub const LANGUAGES: [&str; 8] = [
+    "简体中文",
+    "繁體中文",
+    "English",
+    "日本語",
+    "한국어",
+    "Français",
+    "Deutsch",
+    "Español",
+];
 
 pub struct Model {
     pub endpoint: inference::Endpoint,
@@ -29,7 +40,6 @@ pub struct Proposal {
     pub click: Option<u64>,
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn json_body(text: &str) -> &str {
     let s = text.trim();
     if let Some(code) = s.strip_prefix("```json").or_else(|| s.strip_prefix("```"))
@@ -171,7 +181,6 @@ pub(super) fn sections(text: &str) -> Result<Vec<Vec<&str>>> {
     Ok(out)
 }
 
-#[cfg(target_os = "macos")]
 fn valid_row(row: &str) -> bool {
     let Some((stamp, body)) = row.strip_prefix('[').and_then(|s| s.split_once("] ")) else {
         return false;
@@ -203,12 +212,10 @@ fn valid_row(row: &str) -> bool {
     }
 }
 
-#[cfg(target_os = "macos")]
 #[derive(Deserialize)]
 struct Notes {
     items: Vec<Item>,
 }
-#[cfg(target_os = "macos")]
 #[derive(Deserialize)]
 struct Item {
     point: String,
@@ -216,7 +223,6 @@ struct Item {
     quote: String,
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn verified_notes(result: &str, rows: &[&str]) -> Result<String> {
     let invalid = "纪要中有无法对应原文的引用，请检查转写后重试";
     let notes: Notes = serde_json::from_str(json_body(result))
@@ -258,7 +264,6 @@ pub(crate) fn verified_notes(result: &str, rows: &[&str]) -> Result<String> {
 }
 
 // Keep both source excerpts and model text inert in exported Markdown.
-#[cfg(target_os = "macos")]
 fn safe(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('<', "&lt;")

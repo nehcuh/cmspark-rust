@@ -1,4 +1,4 @@
-//! Darwin descriptor-relative operations. A displayed relative title is never
+//! Unix descriptor-relative operations. A displayed relative title is never
 //! passed to the OS. All opens after "/" take a single checked component.
 use std::{
     ffi::{CStr, CString},
@@ -12,7 +12,15 @@ use std::{
 
 const FLAGS: libc::c_int = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOFOLLOW;
 // Darwin <sys/stat.h> SF_DATALESS. Reading a placeholder could fetch remote data.
-const DATALESS: u32 = 0x4000_0000;
+#[cfg(target_os = "macos")]
+fn forbidden(s: &Identity, system_parent: bool) -> bool {
+    const DATALESS: u32 = 0x4000_0000;
+    s.flags & DATALESS != 0 || (s.flags & libc::UF_HIDDEN != 0 && !system_parent)
+}
+#[cfg(target_os = "linux")]
+fn forbidden(_: &Identity, _: bool) -> bool {
+    false
+}
 
 fn open_at(parent: &File, name: &CStr, directory: bool) -> io::Result<File> {
     let flags = FLAGS | if directory { libc::O_DIRECTORY } else { 0 };
@@ -32,7 +40,9 @@ struct Identity {
     dev: libc::dev_t,
     ino: libc::ino_t,
     mode: libc::mode_t,
+    #[cfg(target_os = "macos")]
     birth: (i64, i64),
+    #[cfg(target_os = "macos")]
     flags: u32,
 }
 
@@ -71,7 +81,9 @@ fn stamp(file: &File, name: Option<&CStr>) -> io::Result<Stamp> {
             dev: s.st_dev,
             ino: s.st_ino,
             mode: s.st_mode,
+            #[cfg(target_os = "macos")]
             birth: (s.st_birthtime, s.st_birthtime_nsec),
+            #[cfg(target_os = "macos")]
             flags: s.st_flags,
         },
         size: s.st_size,
@@ -84,6 +96,7 @@ fn stamp(file: &File, name: Option<&CStr>) -> io::Result<Stamp> {
 // A .app TLD in knowledge/sites is ambiguous on macOS. Do not traverse
 // the directory if a bundle marker (including a link) exists or if its
 // absence cannot be established using the original directory descriptor.
+#[cfg(target_os = "macos")]
 pub(super) fn excludes_bundle(file: &File) -> bool {
     [
         c"Contents",
@@ -96,6 +109,53 @@ pub(super) fn excludes_bundle(file: &File) -> bool {
     .all(|name| stamp(file, Some(name)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
 }
 
+#[cfg(target_os = "linux")]
+fn local(file: &File) -> bool {
+    let mut info = MaybeUninit::uninit();
+    // SAFETY: inspect the fs type only after a successful call. Fail closed
+    // on network, FUSE, synthetic and unknown filesystems.
+    unsafe {
+        libc::fstatfs(file.as_raw_fd(), info.as_mut_ptr()) == 0
+            && matches!(
+                info.assume_init().f_type as u64,
+                0xef53
+                    | 0x0102_1994
+                    | 0x8584_58f6
+                    | 0x5846_5342
+                    | 0x9123_683e
+                    | 0x794c_7630
+                    | 0xf2f5_2010
+                    | 0x2fc1_2fc1
+            )
+    }
+}
+
+// st_dev alone cannot detect a bind mount back into the same volume.
+#[cfg(target_os = "linux")]
+fn mount(file: &File) -> io::Result<u64> {
+    let mut status = MaybeUninit::uninit();
+    // SAFETY: the descriptor remains live and the empty path targets it.
+    let result = unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_MNT_ID,
+            status.as_mut_ptr(),
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: statx initialized the buffer on success.
+    let status = unsafe { status.assume_init() };
+    if status.stx_mask & libc::STATX_MNT_ID == 0 {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(status.stx_mnt_id)
+}
+
+#[cfg(target_os = "macos")]
 fn local(file: &File) -> bool {
     let mut info = MaybeUninit::uninit();
     // SAFETY: only examine the statfs buffer after success.
@@ -120,7 +180,8 @@ impl Root {
         let mut directory = File::open("/")?;
         let mut selected = stamp(&directory, None)?;
         let mut chain = vec![selected.id];
-        for component in components {
+        let mut components = components.peekable();
+        while let Some(component) = components.next() {
             let Component::Normal(name) = component else {
                 return Err(io::ErrorKind::InvalidInput.into());
             };
@@ -128,15 +189,20 @@ impl Root {
             let before = stamp(&directory, Some(&name))?;
             // Darwin hides the top-level mount and temporary directory parents
             // from Finder. Neither may itself be the selected folder.
-            let system_parent =
-                chain.len() == 1 && matches!(name.to_bytes(), b"private" | b"Volumes");
+            let system_parent = components.peek().is_some()
+                && chain.len() == 1
+                && matches!(name.to_bytes(), b"private" | b"Volumes");
             if before.id.mode & libc::S_IFMT != libc::S_IFDIR
-                || before.id.flags & DATALESS != 0
-                || (before.id.flags & libc::UF_HIDDEN != 0 && !system_parent)
+                || forbidden(&before.id, system_parent)
             {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            directory = open_at(&directory, &name, true)?;
+            let opened = open_at(&directory, &name, true)?;
+            #[cfg(target_os = "linux")]
+            if components.peek().is_none() && mount(&directory)? != mount(&opened)? {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            directory = opened;
             selected = stamp(&directory, None)?;
             if !local(&directory) || selected.id != before.id {
                 return Err(io::ErrorKind::PermissionDenied.into());
@@ -144,7 +210,7 @@ impl Root {
             chain.push(selected.id);
         }
         if chain.len() < 2
-            || selected.id.flags & libc::UF_HIDDEN != 0
+            || forbidden(&selected.id, false)
             || chain[chain.len() - 2].dev != selected.id.dev
         {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -189,10 +255,14 @@ impl Listing {
             // NUL-terminated name before the next readdir call. errno is local
             // to this worker and distinguishes end-of-directory from failure.
             unsafe {
-                *libc::__error() = 0;
+                #[cfg(target_os = "macos")]
+                let errno = libc::__error();
+                #[cfg(target_os = "linux")]
+                let errno = libc::__errno_location();
+                *errno = 0;
                 let raw = libc::readdir(self.stream.as_ptr());
                 if raw.is_null() {
-                    return if *libc::__error() == 0 {
+                    return if *errno == 0 {
                         Ok(None)
                     } else {
                         Err(io::Error::last_os_error())
@@ -231,10 +301,7 @@ impl Entry {
     pub fn inspect(&self, parent: &File) -> Option<Child<'_>> {
         let before = stamp(parent, Some(&self.name)).ok()?;
         let id = before.id;
-        if id.dev != self.device
-            || id.ino != self.ino
-            || id.flags & (libc::UF_HIDDEN | DATALESS) != 0
-        {
+        if id.dev != self.device || id.ino != self.ino || forbidden(&id, false) {
             return None;
         }
         match id.mode & libc::S_IFMT {
@@ -264,6 +331,10 @@ impl Child<'_> {
 
     pub fn open(&self, parent: &File) -> Option<File> {
         let opened = open_at(parent, self.name, self.is_directory()).ok()?;
+        #[cfg(target_os = "linux")]
+        if mount(parent).ok()? != mount(&opened).ok()? {
+            return None;
+        }
         (stamp(&opened, None).ok()? == self.before).then_some(opened)
     }
 
@@ -271,4 +342,29 @@ impl Child<'_> {
         stamp(file, None).ok() == Some(self.before)
             && stamp(parent, Some(self.name)).ok() == Some(self.before)
     }
+}
+
+/// Open a single picked file or an app-private meeting file, keeping the
+/// parent's no-link and local-mount checks during the final lookup.
+#[cfg(target_os = "linux")]
+pub(crate) fn selected(path: &Path, private: bool) -> io::Result<File> {
+    use std::os::unix::fs::MetadataExt;
+    let invalid = io::ErrorKind::InvalidInput;
+    let root = Root::open(path.parent().ok_or(invalid)?)?;
+    let name = CString::new(path.file_name().ok_or(invalid)?.as_encoded_bytes())?;
+    let before = stamp(&root.directory, Some(&name))?;
+    if before.id.mode & libc::S_IFMT != libc::S_IFREG || before.links != 1 {
+        return Err(invalid.into());
+    }
+    let file = open_at(&root.directory, &name, false)?;
+    let metadata = file.metadata()?;
+    if mount(&file)? != mount(&root.directory)?
+        || stamp(&file, None)? != before
+        || stamp(&root.directory, Some(&name))? != before
+        || (private
+            && (metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0))
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
 }

@@ -3,6 +3,7 @@
 //! No input device or prior desktop transcript is opened by this module.
 mod assistant;
 mod capture;
+mod media;
 mod speech;
 #[cfg(test)]
 mod tests;
@@ -39,6 +40,7 @@ fn error(code: &str, voice: bool) -> Value {
         DENIED => "请先在桌面版会议页允许本次本机转写，并确认会议隐私提示。",
         "model_missing" => "请在桌面版选择并校验本机 Whisper 模型。",
         "save_failed" => "原稿保存失败，未确认保存的部分请另行保留。",
+        "recording_not_approved" => "请先在桌面会议页单独允许保存本次麦克风录音。",
         "contract_unavailable" => "当前仅支持本机连续转写，不保留音频。",
         _ => "本次连续转写未完成，请核对桌面会议页。",
     };
@@ -56,6 +58,7 @@ fn model_state(model: Option<&str>) -> Value {
 }
 
 struct Meeting {
+    retained: bool,
     notes: assistant::Notes,
     id: String,
     title: String,
@@ -67,7 +70,7 @@ struct Meeting {
 impl Meeting {
     fn snapshot(&self) -> Value {
         let mut info = json!({"id":self.id,"title":self.title,"started_at":self.started,"ended_at":self.ended,
-            "thread_id":null,"privacy":{"stt_engine":"local","audio_retained":false},
+            "thread_id":null,"privacy":{"stt_engine":"local","audio_retained":self.retained},
             "capture_epoch":0,"status":"draft","transcript":[],"original_transcript":[]});
         if let Some(c) = &self.capture {
             info["capture_epoch"] = json!(1);
@@ -100,6 +103,7 @@ impl Meeting {
                     "privacy_ack_v1",
                     "privacy_ack_v2",
                     "audio_retained",
+                    "save_recording",
                     "speaker",
                     "live_asr",
                 ],
@@ -129,7 +133,9 @@ impl Meeting {
                     .ok_or(BAD)
             })
             .transpose()?;
-        let active = Capture::new(capture.into(), speaker);
+        let mut active = Capture::new(capture.into(), speaker);
+        active.record = m["save_recording"] == true;
+        self.retained = active.record;
         let status = active.status(&self.id);
         self.capture = Some(active);
         Ok(
@@ -187,6 +193,7 @@ impl Permit {
                 .transpose()?
                 .unwrap_or("Chrome 扩展会议");
             let session = Meeting {
+                retained: false,
                 notes: Default::default(),
                 id: Uuid::new_v4().to_string(),
                 title: title.into(),
@@ -260,7 +267,7 @@ impl Permit {
                     .ended
                     .get_or_insert_with(|| chrono::Utc::now().to_rfc3339());
                 Ok(
-                    json!({"type":"meeting.ended","v":1,"meeting":meeting.snapshot(),"audio_deleted":true}),
+                    json!({"type":"meeting.ended","v":1,"meeting":meeting.snapshot(),"audio_deleted":!meeting.retained}),
                 )
             }
             _ => Err("contract_unavailable"),
@@ -271,6 +278,7 @@ impl Permit {
 #[derive(Default)]
 pub(crate) struct Meetings {
     assistant: assistant::Assistant,
+    media: media::Media,
     grant: Option<Permit>,
     exiting: bool,
     retiring: Option<JoinHandle<()>>,
@@ -278,6 +286,7 @@ pub(crate) struct Meetings {
 impl Meetings {
     pub(crate) fn busy(&self) -> bool {
         self.assistant.busy()
+            || self.media.busy()
             || self.grant.as_ref().is_some_and(|p| !p.done())
             || self.retiring.as_ref().is_some_and(|t| !t.is_finished())
     }
@@ -323,8 +332,10 @@ impl Meetings {
                 .and_then(|s| s.strip_suffix(".bin"))
                 .filter(|s| matches!(*s, "small" | "medium" | "large-v3-turbo"))
                 .ok_or("请先选择受支持的 Whisper 模型。")?
-        } else {
+        } else if cfg!(target_os = "macos") {
             speech::ID
+        } else {
+            return Err("请选择受支持的本机 Whisper 模型。".into());
         };
         let worker = Worker::start(path.map(Path::to_owned), db.meeting_dir()?)
             .map_err(|_| "无法启动转写线程。")?;
@@ -343,6 +354,9 @@ impl Meetings {
             && let Some(worker) = p.worker.take()
         {
             self.retiring = worker.retire();
+            if let Some(c) = p.active() {
+                self.media.seal_wave(c);
+            }
             p.deadline = Instant::now() + Duration::from_secs(300);
         }
     }
@@ -353,6 +367,7 @@ impl Meetings {
     }
     pub(crate) fn reset(&mut self) {
         self.assistant.revoke();
+        self.media.revoke();
         self.retire();
         self.grant = None;
     }
@@ -392,7 +407,27 @@ impl Meetings {
             return Ok(json!({"type":"meeting.list_result","v":1,"meetings":[]}));
         }
         let p = permit.filter(|p| p.ready).ok_or(DENIED)?;
-        let result = p.request(m, kind, db);
+        if kind == "meeting.start" && self.assistant.busy() {
+            return Err("resource_conflict");
+        }
+        if kind == "meeting.start"
+            && m.get("save_recording")
+                .is_some_and(|v| v != true || !self.media.wave_allowed)
+        {
+            return Err("recording_not_approved");
+        }
+        let mut result = p.request(m, kind, db);
+        if let Ok(reply) = &mut result {
+            if kind == "meeting.get" {
+                reply["meeting"]["desktop_video_allowed"] =
+                    json!(self.media.allowed && p.active().is_none());
+                reply["meeting"]["desktop_wave_allowed"] =
+                    json!(self.media.wave_allowed && p.active().is_none());
+            }
+            if kind == "meeting.recordings.list" {
+                reply["recordings"] = self.media.list();
+            }
+        }
         if p.done() {
             self.retire();
         }
@@ -404,6 +439,7 @@ impl Workspace {
     pub(crate) fn approve_meeting(&mut self, cx: &mut Context<Self>) {
         self.arm_meeting(false, cx)
     }
+    #[cfg(target_os = "macos")]
     pub(crate) fn approve_system_speech(&mut self, cx: &mut Context<Self>) {
         self.arm_meeting(true, cx)
     }
@@ -412,7 +448,7 @@ impl Workspace {
             if self.host.peers.len() != 1
                 || self.host.meetings.exiting
                 || self.studio.quitting
-                || self.studio.mac.migration.busy()
+                || self.studio.migration.busy()
                 || self.studio.runtime.busy(Service::Meeting)
                 || self.host.meetings.granted()
             {
@@ -427,9 +463,8 @@ impl Workspace {
             } else {
                 Some(
                     self.studio
-                        .mac
-                        .model
-                        .as_deref()
+                        .speech_model()
+                        .map(|p| p.as_path())
                         .ok_or("请先选择本机 Whisper 模型。")?,
                 )
             };
@@ -469,6 +504,7 @@ impl Workspace {
             return true;
         }
         self.host.meetings.exiting = true;
+        self.host.meetings.media.begin_exit();
         self.host.meetings.assistant.revoke();
         if let Some(p) = self.host.meetings.grant.as_mut()
             && let Some(meeting) = &mut p.meeting
@@ -515,6 +551,7 @@ impl Workspace {
 
     pub(super) fn poll_meetings(&mut self, cx: &mut Context<Self>) {
         self.poll_meeting_assistant(cx);
+        self.poll_meeting_media(cx);
         if self
             .host
             .meetings
@@ -533,7 +570,7 @@ impl Workspace {
         if !self.host.active(peer)
             || p.expired()
             || self.studio.quitting
-            || self.studio.mac.migration.busy()
+            || self.studio.migration.busy()
             || self.studio.runtime.busy(Service::Meeting)
             || self.host.peers.len() != 1
         {
@@ -569,13 +606,15 @@ impl Workspace {
                 Some(model_state(Some(&p.model)))
             }
             Event::Error(code) => p.status(Some(code)),
-            Event::Saved(commit) => {
+            Event::Saved(commit, gate) => {
                 let Some(c) = p.meeting.as_mut().and_then(|m| m.capture.as_mut()) else {
                     self.revoke_meeting(cx);
                     return;
                 };
                 if let Err(e) = c.accept(db, commit) {
                     c.fail(e);
+                } else {
+                    let _ = gate.send(());
                 }
                 let _ = self.studio.refresh(db);
                 p.status(None)
@@ -615,6 +654,9 @@ impl Workspace {
         }
         if assistant::handles(m) {
             return self.meeting_assist_request(peer, m, cx);
+        }
+        if media::handles(m) {
+            return self.meeting_media_request(peer, m, cx);
         }
         let Some(db) = self.local.as_ref() else {
             return Some(error(DENIED, false));

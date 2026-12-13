@@ -111,6 +111,7 @@ impl Meeting {
 }
 
 pub(super) enum Outcome {
+    Visual(Vec<Value>, Vec<Value>),
     Reply(Value),
     Add(String, String, String),
     Reference(String, String, Arc<Archive>),
@@ -131,6 +132,7 @@ pub(super) fn stage(dir: &Path, kind: Kind, body: &str) -> Api<Arc<Archive>> {
 impl Assistant {
     pub(super) fn accept(&mut self, s: &mut Meeting, db: &Store, result: Outcome) -> Api<Value> {
         match result {
+            Outcome::Visual(rows, failed) => self.review.apply(s, rows, failed),
             Outcome::Reply(reply) => Ok(reply),
             Outcome::Add(kind, name, body) => {
                 if s.recording() {

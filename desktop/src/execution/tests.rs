@@ -5,7 +5,11 @@ use tempfile::{Builder, TempDir};
 fn directory() -> TempDir {
     Builder::new()
         .prefix("invoke-")
-        .tempdir_in("/private/tmp")
+        .tempdir_in(if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        })
         .unwrap()
 }
 fn fixture(root: &Path, body: &str) -> PathBuf {

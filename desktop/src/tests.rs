@@ -595,7 +595,7 @@ fn command_approval_never_overlaps_preview_and_clears_on_navigation(cx: &mut Tes
             for n in [1, 6144] {
                 app.update(cx, |s, cx| {
                     s.page(Page::Resources, w, cx);
-                    s.studio.mac.tools.show = true;
+                    s.studio.tools.show = true;
                     cx.notify()
                 });
                 w.render_frame(cx);
@@ -610,7 +610,7 @@ fn command_approval_never_overlaps_preview_and_clears_on_navigation(cx: &mut Tes
                 )
                 .unwrap();
                 app.update(cx, |s, cx| {
-                    s.studio.mac.tools.pending = Some(preview);
+                    s.studio.tools.pending = Some(preview);
                     cx.notify()
                 });
                 w.render_frame(cx);
@@ -623,7 +623,7 @@ fn command_approval_never_overlaps_preview_and_clears_on_navigation(cx: &mut Tes
                 assert!(bounds.top() < px(700.), "{bounds:?}");
                 assert!(approve.disabled().unwrap());
                 app.update(cx, |s, cx| s.page(Page::Web, w, cx));
-                assert!(app.read(cx).studio.mac.tools.pending.is_none());
+                assert!(app.read(cx).studio.tools.pending.is_none());
             }
         })
         .unwrap();

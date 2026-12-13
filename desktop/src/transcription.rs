@@ -5,12 +5,25 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "macos")]
-pub(crate) use macos::Captioner;
-#[cfg(target_os = "macos")]
-pub(crate) use macos::decode;
+mod recognizer;
+pub(crate) use recognizer::{Captioner, decode};
+
+pub(crate) fn audible(pcm: &[f32]) -> bool {
+    // A conservative energy gate, not a claim of speech detection. No
+    // timeouts or device reconnect attempts are driven by microphone volume.
+    pcm.iter().map(|x| x * x).sum::<f32>() > (pcm.len() as f32) * 0.003_f32.powi(2)
+}
+
+pub(crate) fn pcm_header(size: u32) -> [u8; 44] {
+    const RATE: u32 = 16_000;
+    let mut out =
+        *b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\0\0\0\0\0\0\0\0\x02\0\x10\0data\0\0\0\0";
+    out[4..8].copy_from_slice(&(size + 36).to_le_bytes());
+    out[24..28].copy_from_slice(&RATE.to_le_bytes());
+    out[28..32].copy_from_slice(&(RATE * 2).to_le_bytes());
+    out[40..44].copy_from_slice(&size.to_le_bytes());
+    out
+}
 
 /// A magic number cannot distinguish a playable Opus track from a video-only
 /// or truncated WebM. Run this to completion on the import worker.
@@ -32,7 +45,7 @@ pub fn default_model() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         let root = std::env::home_dir()?.join(".cmspark-agent/models/whisper");
-        macos::find_model(&root)
+        recognizer::find_model(&root)
     }
     #[cfg(not(target_os = "macos"))]
     None
@@ -41,13 +54,5 @@ pub fn default_model() -> Option<PathBuf> {
 /// Run on a worker thread. Timestamps use the media timeline, not inference
 /// elapsed time. Never return a partial transcript on failure or cancellation.
 pub fn transcribe(media: &Path, model: &Path, stop: Arc<AtomicBool>) -> Result<String, String> {
-    #[cfg(target_os = "macos")]
-    {
-        macos::transcribe(media, model, &stop)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (media, model, stop);
-        Err("当前平台尚未接入本机会议转写".into())
-    }
+    recognizer::transcribe(media, model, &stop)
 }

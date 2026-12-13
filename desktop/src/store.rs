@@ -1,4 +1,4 @@
-//! The standalone database only imports reviewed archives. Provider credentials stay in memory.
+//! The standalone database only imports reviewed archives. Saved credentials live in a separate encrypted vault.
 use chrono::Local;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -21,10 +21,16 @@ pub(crate) mod host_search;
 pub(crate) mod host_threads;
 #[cfg(feature = "native-runtime")]
 pub mod jobs;
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 pub mod migrate;
 #[cfg(feature = "native-runtime")]
+mod observations;
+#[cfg(feature = "native-runtime")]
 pub mod plans;
+#[cfg(feature = "native-runtime")]
+pub(crate) mod recall;
+#[cfg(feature = "native-runtime")]
+mod review_labels;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod schedules;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
@@ -64,9 +70,25 @@ struct Run {
     body: String,
 }
 
+// A terminal fork in another thread may inherit an open file description
+// until exec. Release the lock explicitly only after the last real database
+// owner (including a migration or recording worker) has closed SQLite.
+struct DirectoryLock(File);
+impl std::ops::Deref for DirectoryLock {
+    type Target = File;
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+impl Drop for DirectoryLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 pub struct Store {
     db: Connection,
-    _lock: Option<File>,
+    _lock: Option<Arc<DirectoryLock>>,
     seq: u64,
     runs: Vec<Run>,
     pub selected: i64,
@@ -159,7 +181,7 @@ impl Store {
             OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(db_error)?;
-        Self::init(db, Some(lock))
+        Self::init(db, Some(Arc::new(DirectoryLock(lock))))
     }
 
     #[cfg(any(test, feature = "snapshot"))]
@@ -167,7 +189,7 @@ impl Store {
         Self::init(Connection::open_in_memory().unwrap(), None).unwrap()
     }
 
-    fn init(db: Connection, lock: Option<File>) -> Result<Self> {
+    fn init(db: Connection, lock: Option<Arc<DirectoryLock>>) -> Result<Self> {
         db.execute_batch(
             "
           PRAGMA foreign_keys=ON;
@@ -913,6 +935,23 @@ mod tests {
         assert_eq!(s.draft().unwrap(), "next");
         assert_eq!(s.begin("下一条", false).unwrap().messages.len(), 3);
     }
+    #[test]
+    #[cfg(unix)]
+    fn inherited_descriptor_does_not_own_the_reopened_store() {
+        let dir = private_test_dir();
+        let db = Store::open(dir.path()).unwrap();
+        let owner = db._lock.as_ref().unwrap().clone();
+        let inherited = owner.try_clone().unwrap();
+        drop(db);
+        assert!(Store::open(dir.path()).is_err());
+        drop(owner);
+        let reopened = Store::open(dir.path()).unwrap();
+        drop(inherited);
+        assert!(Store::open(dir.path()).is_err());
+        drop(reopened);
+        assert!(Store::open(dir.path()).is_ok());
+    }
+
     #[test]
     fn persistence_search_archive_and_lock() {
         let dir = private_test_dir();

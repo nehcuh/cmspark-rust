@@ -24,6 +24,9 @@ impl Assistant {
         if !unbound && m["meeting_id"] != s.id {
             return Err(DENY);
         }
+        if kind.starts_with("meeting.visual.") {
+            return self.visual(s, m, db);
+        }
         if kind == "meeting.translation.list" {
             only(m, &[])?;
             return Ok(Some(
@@ -281,11 +284,15 @@ impl Assistant {
                 "expected_revision",
                 "consent_token",
                 "selected_confirmed",
+                "visual_frames_confirmed",
             ],
         )?;
-        if m.get("include_visual").is_some_and(|v| v != false) {
-            return Err("unsupported");
-        }
+        let include = m
+            .get("include_visual")
+            .map(|v| v.as_bool().ok_or(BAD))
+            .transpose()?
+            .unwrap_or(true);
+        let evidence: &[Value] = if include { &self.review.evidence } else { &[] };
         let raw = s.plaintext();
         if raw.is_empty() || s.source().is_none() {
             return Err("empty_transcript");
@@ -302,19 +309,27 @@ impl Assistant {
             .map(|v| text(v, 16_000))
             .transpose()?
             .unwrap_or("");
-        let request = json!({"transcript":numbered(s),"template":template,"reference":s.notes.reference,"selected":s.notes.selected});
+        let request = json!({"transcript":numbered(s),"template":template,"reference":s.notes.reference,"selected":s.notes.selected,
+            "include_visual":include,"visual":evidence});
         clean(&request.to_string(), 240_000)?;
         let fingerprint =
             hash(&json!([scope(s), request, s.notes.minutes["revision"]]).to_string());
         if m["type"] == "meeting.prepare_minutes" {
             let token = self.prepare(MINUTES, fingerprint, 120)?;
-            return Ok(Some(
-                json!({"type":"meeting.minutes_prepared","v":1,"consent_token":token,"target":self.target()?,
+            let mut reply = json!({"type":"meeting.minutes_prepared","v":1,"consent_token":token,"target":self.target()?,
             "material":{"transcript_chars":len(&raw),"reference_name":s.notes.name,"reference_chars":len(&s.notes.reference),
-                "template_chars":len(template),"selected":s.notes.labels()}}),
-            ));
+                "template_chars":len(template),"selected":s.notes.labels()}});
+            if let Some(frames) = request["visual"].as_array().filter(|v| !v.is_empty()) {
+                reply["material"]["visual_frames"] = json!(frames.len());
+                reply["material"]["visual_chars"] = json!(len(&request["visual"].to_string()));
+                reply["material"]["visual_sources"] = json!(vision::sources(frames));
+            }
+            return Ok(Some(reply));
         }
-        if !s.notes.selected.is_empty() && m["selected_confirmed"] != s.notes.selected.len() {
+        if !s.notes.selected.is_empty() && m["selected_confirmed"] != s.notes.selected.len()
+            || (!evidence.is_empty() || m.get("visual_frames_confirmed").is_some())
+                && m["visual_frames_confirmed"] != evidence.len()
+        {
             return Err("minutes_consent_changed");
         }
         self.verify(MINUTES, &m["consent_token"], &fingerprint, true)

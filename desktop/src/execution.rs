@@ -7,18 +7,19 @@ use crate::{
 };
 use serde_json::Value;
 mod conversation;
+#[cfg(unix)]
+#[path = "execution/unix.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "execution/windows.rs"]
+mod platform;
+use platform::{ChildStderr, ChildStdout, identity};
 pub(crate) mod profile;
 pub(crate) use conversation::Conversation;
 use std::{
-    fs::File,
     io::{self, Read, Write},
-    os::unix::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawFd,
-        process::CommandExt,
-    },
     path::{Path, PathBuf},
-    process::{Child, ChildStderr, ChildStdout, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -27,6 +28,17 @@ use std::{
 const CHANGED: &str = "程序或目录已变化，请重新核对。";
 const BROKEN: &str = "子进程响应中断，请检查程序与启动参数。";
 const LIMIT: usize = 1024 * 1024;
+
+// A working directory must pass the production path policy. Windows TEMP
+// usually lives under AppData, which deliberately isn't an eligible project.
+#[cfg(all(test, windows))]
+fn fixture_project() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("cmspark-tools-")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .unwrap()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum Mode {
     #[default]
@@ -67,24 +79,6 @@ struct Identity {
     ino: u64,
     stamp: Option<(i64, i64, u64)>,
 }
-fn identity(p: &Path, directory: bool) -> Result<Identity> {
-    if !p.is_absolute() || p.canonicalize().as_deref().ok() != Some(p) {
-        return Err(CHANGED.into());
-    }
-    let m = p.symlink_metadata().map_err(|_| CHANGED)?;
-    if directory {
-        if !m.is_dir() || policy::root(p).is_none() {
-            return Err("请选择单独的工作目录，不能选择主目录、隐藏或系统目录。".into());
-        }
-    } else if !m.is_file() || m.mode() & 0o111 == 0 || m.mode() & 0o6002 != 0 {
-        return Err("请选择有执行权限且不可由所有人改写的普通程序。".into());
-    }
-    Ok(Identity {
-        dev: m.dev(),
-        ino: m.ino(),
-        stamp: (!directory).then_some((m.ctime(), m.ctime_nsec(), m.len())),
-    })
-}
 fn unsafe_text(s: &str) -> bool {
     s.chars().any(char::is_control) || unsafe_body(s)
 }
@@ -92,7 +86,7 @@ fn unsafe_body(s: &str) -> bool {
     s.chars().any(|ch|(ch.is_control()&&!matches!(ch,'\r'|'\n'|'\t'))||matches!(ch,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{feff}'))
 }
 
-fn unsafe_json(value: &Value) -> bool {
+pub(crate) fn unsafe_json(value: &Value) -> bool {
     let forbidden = |s: &str| unsafe_body(s) || policy::sensitive(&s.to_lowercase());
     match value {
         Value::String(s) => forbidden(s),
@@ -125,6 +119,26 @@ struct Program {
     before: (Identity, Identity),
 }
 impl Prepared {
+    /// Pin a model request to the exact public catalog entry the user saw.
+    /// The server is queried again only after a fresh desktop confirmation.
+    pub(crate) fn pin_catalog(&mut self, entry: Value) -> Result<()> {
+        let Route::Local(program) = &mut self.route else {
+            return Err(CHANGED.into());
+        };
+        let op = program.op.take().ok_or(CHANGED)?;
+        match &op {
+            Operation::McpRead { uri } if entry["uri"] == *uri => {}
+            Operation::McpCall { name, .. } | Operation::McpPrompt { name, .. }
+                if entry["name"] == *name => {}
+            _ => return Err(CHANGED.into()),
+        }
+        program.op = Some(Operation::McpReviewed {
+            entry,
+            op: Box::new(op),
+        });
+        Ok(())
+    }
+
     pub fn inspect(
         mode: Mode,
         exe: &Path,
@@ -136,6 +150,8 @@ impl Prepared {
         if !exe.is_absolute() {
             return Err("请选择程序的完整路径".into());
         }
+        #[cfg(windows)]
+        platform::preflight(exe, root)?;
         let selected = exe.to_path_buf();
         let supplied = exe.to_str().ok_or("路径需要使用 UTF-8")?;
         let exe = exe.canonicalize().map_err(|_| "未找到所选程序")?;
@@ -298,7 +314,7 @@ impl Prepared {
         stop: &AtomicBool,
         get: impl FnOnce(&str) -> Result<zeroize::Zeroizing<String>>,
     ) -> Result<String> {
-        if stop.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) || self.lease.as_ref().is_some_and(|l| !l.active()) {
             return Err("已取消".into());
         }
         if self.created.elapsed() > Duration::from_secs(90) {
@@ -348,40 +364,26 @@ impl Prepared {
     }
 }
 impl Program {
-    fn directory(&self) -> Result<File> {
-        let root = File::options()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.root)
-            .map_err(|_| CHANGED)?;
-        let meta = root.metadata().map_err(|_| CHANGED)?;
-        if (meta.dev(), meta.ino()) != (self.before.1.dev, self.before.1.ino)
-            || (identity(&self.exe, false)?, identity(&self.root, true)?) != self.before
-        {
-            return Err(CHANGED.into());
-        }
-        if self.selected.canonicalize().as_ref().ok() != Some(&self.exe) {
-            return Err(CHANGED.into());
-        }
-        Ok(root)
-    }
     fn start<'a>(
         &self,
-        root: File,
+        root: platform::Scope,
         created: Instant,
         stop: &'a AtomicBool,
         credential: Option<(&str, &str)>,
     ) -> Result<(Session<'a>, tempfile::TempDir)> {
         // Isolate program caches and temporary files without disclosing the
         // user's real home directory, credentials, or environment.
-        let scratch = tempfile::Builder::new()
-            .prefix("cmspark-tool-")
-            .tempdir()
-            .map_err(|_| "无法创建临时工作目录。")?;
+        let mut scratch = tempfile::Builder::new();
+        scratch.prefix("cmspark-tool-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            scratch.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let scratch = scratch.tempdir().map_err(|_| "无法创建临时工作目录。")?;
         // Keep the reviewed binary as exec target, but preserve argv[0] for
         // virtual environments and multi-call executables.
         let mut cmd = Command::new(&self.exe);
-        cmd.arg0(&self.selected);
         cmd.env_clear().env("TMPDIR", scratch.path());
         if self.op.is_some() {
             cmd.env("HOME", scratch.path());
@@ -390,11 +392,6 @@ impl Program {
             }
         }
         cmd.args(&self.args)
-            .process_group(0)
-            .env(
-                "PATH",
-                "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin",
-            )
             .env("LANG", "en_US.UTF-8")
             .env("PWD", &self.root)
             .stdin(if self.op.is_some() {
@@ -404,16 +401,7 @@ impl Program {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // SAFETY: the directory descriptor is owned until exec. fchdir is
-        // async-signal-safe and binds the child to the reviewed directory.
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::fchdir(root.as_raw_fd()) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        platform::configure(self, &mut cmd, &root, scratch.path())?;
         if stop.load(Ordering::Acquire) || created.elapsed() > Duration::from_secs(90) {
             return Err("已取消或本次确认已过期。".into());
         }
@@ -442,6 +430,8 @@ impl Program {
 }
 
 struct Session<'a> {
+    #[cfg(windows)]
+    job: platform::Group,
     child: Child,
     stdout: ChildStdout,
     stderr: ChildStderr,
@@ -452,47 +442,7 @@ struct Session<'a> {
     stop: &'a AtomicBool,
     reaped: bool,
 }
-fn nonblocking(fd: &impl AsRawFd) -> Result<()> {
-    // SAFETY: fd belongs to a live pipe on this worker.
-    let rc = unsafe {
-        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
-        if flags < 0 {
-            -1
-        } else {
-            libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK)
-        }
-    };
-    if rc < 0 {
-        Err("无法配置子进程管道".into())
-    } else {
-        Ok(())
-    }
-}
-impl<'a> Session<'a> {
-    fn launch(mut cmd: Command, stop: &'a AtomicBool) -> Result<Self> {
-        let mut child = cmd
-            .spawn()
-            .map_err(|_| "进程启动失败，请核对系统授权与程序路径。")?;
-        let stdout = child.stdout.take().expect("piped stdout");
-        let stderr = child.stderr.take().expect("piped stderr");
-        let s = Self {
-            stderr,
-            diagnostic: Default::default(),
-            child,
-            stdout,
-            buffer: vec![],
-            total: 0,
-            until: Instant::now() + Duration::from_secs(180),
-            stop,
-            reaped: false,
-        };
-        nonblocking(&s.stdout)?;
-        nonblocking(&s.stderr)?;
-        if let Some(tx) = &s.child.stdin {
-            nonblocking(tx)?
-        }
-        Ok(s)
-    }
+impl Session<'_> {
     // Never publish raw stderr, which may contain prompts or credentials.
     // Drain concurrently with stdout even when the service fills the pipe.
     fn drain_stderr(&mut self) {
@@ -541,65 +491,6 @@ impl<'a> Session<'a> {
             Ok(())
         }
     }
-    // Observe an exited child without releasing its PID. All process-group
-    // signals must precede wait(), even when the leader already exited.
-    fn exited(&self) -> Result<bool> {
-        // SAFETY: waitid writes a siginfo_t for our unreaped child only.
-        unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            let pid = self.child.id();
-            if libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            ) == 0
-            {
-                Ok(info.si_pid() == pid as libc::pid_t)
-            } else if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                Ok(false)
-            } else {
-                Err("无法核对程序的退出状态".into())
-            }
-        }
-    }
-    fn signal_group(&self, signal: libc::c_int) {
-        let id = self.child.id() as libc::pid_t;
-        if id > 1 && !self.reaped {
-            // SAFETY: this process group was created for the unreaped leader.
-            unsafe {
-                libc::kill(-id, signal);
-            }
-        }
-    }
-    fn reap(&mut self) -> Result<std::process::ExitStatus> {
-        self.signal_group(libc::SIGKILL);
-        let _ = self.child.kill();
-        let start = Instant::now();
-        loop {
-            if let Some(status) = self.child.try_wait().map_err(|_| BROKEN)? {
-                self.reaped = true;
-                return Ok(status);
-            }
-            if start.elapsed() >= Duration::from_secs(1) {
-                // Never block UI shutdown on an uninterruptible kernel wait.
-                // Still reap our own child if the kernel releases it later.
-                let pid = self.child.id() as libc::pid_t;
-                self.reaped = true;
-                let _ = thread::Builder::new()
-                    .name("program-reaper".into())
-                    .spawn(move || {
-                        // SAFETY: ownership of this unreaped child is transferred once.
-                        while unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } < 0
-                            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
-                        {
-                        }
-                    });
-                return Err("程序退出等待超时，请核对相关进程。".into());
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
     fn finish_protocol(&mut self) {
         drop(self.child.stdin.take());
         let start = Instant::now();
@@ -628,6 +519,11 @@ impl<'a> Session<'a> {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     // A background grandchild may still hold stdout after the
                     // reviewed parent exits. Never wait on it for three minutes.
+                    #[cfg(windows)]
+                    if self.exited()? {
+                        self.job.stop();
+                    }
+                    #[cfg(unix)]
                     if self.exited()? {
                         // Drain the race between EAGAIN and waitid before EOF.
                         match self.stdout.read(&mut chunk) {
@@ -680,21 +576,7 @@ impl Transport for Session<'_> {
         if bytes.len() > LIMIT {
             return Err("请求内容过长".into());
         }
-        let mut remaining = &bytes[..];
-        while !remaining.is_empty() {
-            self.check()?;
-            self.drain_stderr();
-            match self.child.stdin.as_mut().ok_or(BROKEN)?.write(remaining) {
-                Ok(0) => return Err(BROKEN.into()),
-                Ok(n) => remaining = &remaining[n..],
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10))
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => return Err(BROKEN.into()),
-            }
-        }
-        Ok(())
+        self.write_frame(bytes)
     }
     fn receive(&mut self) -> Result<Value> {
         let mut offset = 0;
@@ -714,22 +596,5 @@ impl Transport for Session<'_> {
         }
     }
 }
-impl Drop for Session<'_> {
-    fn drop(&mut self) {
-        if !self.reaped {
-            drop(self.child.stdin.take());
-            if matches!(self.exited(), Ok(false)) {
-                self.signal_group(libc::SIGTERM);
-                let start = Instant::now();
-                while start.elapsed() < Duration::from_millis(100)
-                    && matches!(self.exited(), Ok(false))
-                {
-                    thread::sleep(Duration::from_millis(5));
-                }
-            }
-            let _ = self.reap();
-        }
-    }
-}
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

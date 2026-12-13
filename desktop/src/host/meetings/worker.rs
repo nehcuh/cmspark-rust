@@ -2,8 +2,8 @@
 //! never enter the global UI queue. Worker handles are retired asynchronously.
 use super::{CAPACITY, SEGMENT};
 use crate::{
-    meeting::Live,
-    store::jobs::extension::{Archive, Writer},
+    store::jobs::extension::{Archive, Writer, media::Recording},
+    transcription::{Captioner, audible},
 };
 use std::{
     path::PathBuf,
@@ -16,10 +16,12 @@ use std::{
 };
 
 pub(super) struct Segment {
+    pub record: bool,
     pub start: usize,
     pub samples: Vec<f32>,
 }
 pub(super) struct Commit {
+    pub wave: Option<Arc<Recording>>,
     pub start: usize,
     pub end: usize,
     pub text: String,
@@ -27,7 +29,7 @@ pub(super) struct Commit {
 }
 pub(super) enum Event {
     Ready,
-    Saved(Commit),
+    Saved(Commit, mpsc::Sender<()>),
     Error(&'static str),
 }
 pub(super) struct Worker {
@@ -75,32 +77,52 @@ fn run(
     out: &SyncSender<Event>,
     stop: &AtomicBool,
 ) -> Result<(), &'static str> {
-    let mut whisper = if let Some(path) = path {
-        let (live, _) = Live::new(path);
-        let engine = live.open(stop).map_err(|_| "model_missing")?;
-        Some((live, engine))
-    } else {
-        None
-    };
+    let mut whisper = path
+        .as_deref()
+        .map(|path| Captioner::open(path, stop).map_err(|_| "model_missing"))
+        .transpose()?;
+    #[cfg(not(target_os = "macos"))]
+    if whisper.is_none() {
+        return Err(super::speech::UNAVAILABLE);
+    }
+    #[cfg(target_os = "macos")]
     let speech = if whisper.is_none() {
         Some(super::speech::Speech::open(stop)?)
     } else {
         None
     };
     let mut writer = None;
+    let mut wave = None;
     out.try_send(Event::Ready).map_err(|_| "aborted")?;
-    while let Ok(Segment { start, samples }) = input.recv() {
+    while let Ok(Segment {
+        start,
+        samples,
+        record,
+    }) = input.recv()
+    {
         if stop.load(Ordering::Acquire) {
             break;
         }
         let end = start + samples.len();
-        let stamped = if samples.chunks(320).any(Live::audible) {
-            if let Some((live, engine)) = &mut whisper {
-                live.recognize(engine, start, &samples, stop)
+        if record {
+            wave = Some(Arc::new(
+                Recording::wave(&dir, wave.as_deref(), start, &samples)
+                    .map_err(|_| "save_failed")?,
+            ));
+        }
+        let stamped = if samples.chunks(320).any(audible) {
+            if let Some(engine) = &mut whisper {
+                engine
+                    .window(start, &samples, stop)
                     .map_err(|_| "infer_failed")?
             } else {
-                let speech = speech.as_ref().ok_or("infer_failed")?;
-                objc2::rc::autoreleasepool(|_| speech.recognize(start, &samples, stop))?
+                #[cfg(target_os = "macos")]
+                {
+                    let speech = speech.as_ref().ok_or("infer_failed")?;
+                    objc2::rc::autoreleasepool(|_| speech.recognize(start, &samples, stop))?
+                }
+                #[cfg(not(target_os = "macos"))]
+                return Err(super::speech::UNAVAILABLE);
             }
         } else {
             String::new()
@@ -130,13 +152,23 @@ fn run(
         } else {
             None
         };
-        out.try_send(Event::Saved(Commit {
-            start,
-            end,
-            text,
-            archive,
-        }))
+        // Do not modify an archive while the host is validating its inode
+        // and length. Dropping the receive queue releases the worker too.
+        let (gate, wait) = mpsc::channel();
+        out.try_send(Event::Saved(
+            Commit {
+                wave: wave.clone(),
+                start,
+                end,
+                text,
+                archive,
+            },
+            gate,
+        ))
         .map_err(|_| "aborted")?;
+        if wait.recv().is_err() {
+            break;
+        }
     }
     Ok(())
 }

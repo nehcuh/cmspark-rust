@@ -235,8 +235,8 @@ impl Workspace {
         self.cache.description()
     }
     pub fn settings(&mut self, save: bool, w: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
-        if self.studio.mac.migration.busy() {
+        #[cfg(feature = "native-runtime")]
+        if self.studio.migration.busy() {
             self.notice = "导入完成后再修改模型连接".into();
             cx.notify();
             return;

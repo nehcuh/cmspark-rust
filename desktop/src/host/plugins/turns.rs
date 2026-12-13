@@ -8,6 +8,20 @@ pub(super) struct Previous {
     completed: Instant,
 }
 impl State {
+    pub(super) fn revoke_previous(&mut self, peer: Option<u64>, thread: &str) {
+        let Some(p) = self
+            .previous
+            .as_mut()
+            .filter(|p| p.session.thread == thread && peer.is_none_or(|id| p.session.peer == id))
+        else {
+            return;
+        };
+        if let Some(context) = &p.session.link {
+            context.close();
+        } else {
+            self.previous = None;
+        }
+    }
     pub(super) fn retained(&self) -> Option<&Session> {
         self.previous
             .as_ref()
@@ -28,12 +42,42 @@ impl Session {
     }
 }
 impl Workspace {
+    pub(super) fn agent_receipts(&self, peer: u64, thread: &str) -> Vec<Value> {
+        let state = &self.host.plugins;
+        let pending = state.pending.as_ref().and_then(|p| match &p.action {
+            Action::Agent(s, _) if !p.revoked => Some((s, "offered")),
+            _ => None,
+        });
+        let running = state.running.as_ref().map(|r| (&r.session, "running"));
+        let last = state
+            .previous
+            .as_ref()
+            .filter(|p| p.completed.elapsed() < Duration::from_secs(300))
+            .map(|p| {
+                (
+                    &p.session,
+                    if p.session.link.is_some() {
+                        "running"
+                    } else {
+                        "closed"
+                    },
+                )
+            });
+        [pending,running,last].into_iter().flatten()
+            .filter(|(s,_)|s.peer==peer && s.thread==thread && s.valid(self))
+            .map(|(s,status)|json!({
+                "thread_id":thread,"session_id":s.id.to_string(),"agent_id":s.entry.name,"mode":"review_readonly",
+                "created_at":s.created.to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
+                "updated_at":chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
+                "observed_state":status,"history_status":status,"source":"live"
+            })).collect()
+    }
     pub(super) fn next_agent_turn(&mut self, peer: u64, m: &Value) -> Result<Action> {
         let p = &self.host.plugins;
         if p.pending.is_some()
             || p.running.is_some()
             || self.studio.runtime.busy(Service::Tools)
-            || !self.studio.mac.tools.plugin_idle()
+            || !self.studio.tools.plugin_idle()
         {
             return Err(BUSY.into());
         }
@@ -76,6 +120,7 @@ impl Workspace {
         session.parent = (!live).then_some(session.id);
         if !live {
             session.id = Uuid::new_v4();
+            session.created = chrono::Utc::now();
         }
         Ok(Action::Agent(session, Box::new(prepared)))
     }
@@ -102,7 +147,7 @@ impl Workspace {
         if last.completed.elapsed() >= Duration::from_secs(300)
             || last.session.link.is_some()
                 && (self.studio.quitting
-                    || self.studio.mac.migration.busy()
+                    || self.studio.migration.busy()
                     || !last.session.valid(self))
         {
             self.end_agent(last.session.id, cx);
@@ -141,7 +186,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !w.is_window_active() || self.page != Page::Resources || !self.studio.mac.tools.show {
+        if !w.is_window_active() || self.page != Page::Resources || !self.studio.tools.show {
             return;
         }
         let Some(p) = self

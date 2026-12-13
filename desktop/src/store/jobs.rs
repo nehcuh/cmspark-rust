@@ -2,11 +2,10 @@
 //! replayed. In particular a missing browser acknowledgement cannot imply failure.
 use super::{Connection, Result, Store, db_error, params};
 use chrono::{DateTime, Local};
-#[cfg(target_os = "macos")]
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-#[cfg(all(target_os = "macos", feature = "native-runtime"))]
+#[cfg(feature = "native-runtime")]
 pub(crate) mod extension;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,7 +147,6 @@ pub struct Job {
     pub state: String,
     pub detail: String,
     pub date: String,
-    #[cfg(target_os = "macos")]
     file: String,
     archive_only: bool,
 }
@@ -156,6 +154,12 @@ pub struct Job {
 impl Job {
     pub fn archive_only(&self) -> bool {
         self.archive_only
+    }
+    pub fn can_transcribe(&self) -> bool {
+        self.saved()
+            && self.kind.media()
+            && !self.archive_only()
+            && (cfg!(target_os = "macos") || self.file.ends_with(".wav"))
     }
     pub fn saved(&self) -> bool {
         self.state == "done"
@@ -174,7 +178,6 @@ impl Job {
         }
     }
 
-    #[cfg(target_os = "macos")]
     pub fn path(&self, directory: &Path) -> Result<PathBuf> {
         let (id, ext) = self.file.rsplit_once('.').ok_or("找不到会议文件")?;
         if !self.kind.meeting()
@@ -189,9 +192,18 @@ impl Job {
         }
         Ok(path)
     }
-    #[cfg(target_os = "macos")]
     pub fn existing(&self, directory: &Path) -> Result<PathBuf> {
         let path = self.path(directory)?;
+        #[cfg(not(target_os = "macos"))]
+        {
+            #[cfg(target_os = "linux")]
+            let result = crate::library::directory::selected(&path, true);
+            #[cfg(windows)]
+            let result = crate::library::directory::inspect_private(&path);
+            let _file = result.map_err(|_| "请检查会议文件的路径与访问权限")?;
+            #[cfg(windows)]
+            super::migrate::verify_private(&_file)?;
+        }
         if !path.is_file() {
             return Err("会议文件已被移动或删除".into());
         }
@@ -239,7 +251,6 @@ fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
         parent: row.get(2)?,
         date,
         state: row.get(4)?,
-        #[cfg(target_os = "macos")]
         file: row.get(5)?,
         detail: row.get(6)?,
         archive_only: row.get(7)?,
@@ -247,7 +258,7 @@ fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
 }
 
 impl Store {
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     pub fn meeting_dir(&self) -> Result<PathBuf> {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let root = self
@@ -309,9 +320,7 @@ impl Store {
         let source = parent.map(|id| self.job(id)).transpose()?;
         let valid = match kind {
             Kind::Draft => source.is_some_and(|s| s.kind == Kind::Plan && s.saved()),
-            Kind::Transcribe => {
-                source.is_some_and(|s| s.kind.media() && s.saved() && !s.archive_only())
-            }
+            Kind::Transcribe => source.is_some_and(|s| s.can_transcribe()),
             k if k.notes() => {
                 source.is_some_and(|s| s.kind == Kind::Transcribe && s.saved() && !s.archive_only())
             }

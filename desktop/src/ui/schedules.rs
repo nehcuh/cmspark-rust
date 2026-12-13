@@ -213,7 +213,10 @@ impl Workspace {
             return;
         }
         #[cfg(target_os = "macos")]
-        if self.review_busy() || self.studio.mac.migration.busy() {
+        if self.review_busy() {
+            return;
+        }
+        if self.studio.migration.busy() {
             return;
         }
         let schedules = &mut self.studio.schedules;

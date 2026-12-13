@@ -1204,6 +1204,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tungstenite",
+ "unicode-segmentation",
  "url",
  "uuid",
  "vt100",

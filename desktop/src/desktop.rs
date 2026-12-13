@@ -36,6 +36,14 @@ impl Target {
         Self::Preview,
         Self::Calculator,
     ];
+    pub(crate) fn token(self) -> &'static str {
+        match self {
+            Self::Finder => "mac.app.finder",
+            Self::TextEdit => "mac.app.textedit",
+            Self::Preview => "mac.app.preview",
+            Self::Calculator => "mac.app.calculator",
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Finder => "访达",
@@ -44,7 +52,7 @@ impl Target {
             Self::Calculator => "计算器",
         }
     }
-    fn bundle(self) -> &'static str {
+    pub(crate) fn bundle(self) -> &'static str {
         match self {
             Self::Finder => "com.apple.finder",
             Self::TextEdit => "com.apple.TextEdit",
@@ -313,6 +321,33 @@ impl<H: PartialEq> Check<H> {
             self.app.label(),
             current.pid
         )))
+    }
+}
+
+// A scoped launch has no command arguments, files, window mutation or
+// coordinate input. Existing instances are acknowledged without activation.
+// AppKit checks the immutable system bundle and running process on both sides.
+fn begin_launch<P: Platform>(host: &P, target: Target) -> Result<Check<P::Handle>> {
+    let expected = match host.probe(target)? {
+        Some(process) if process.pid > 1 && process.started != 0 => Expected::Running(process),
+        Some(_) => return Err(STALE),
+        None => Expected::Launching(host.launch(target)?),
+    };
+    Ok(Check {
+        id: Uuid::new_v4(),
+        app: target,
+        expected,
+        action: Action::Launch,
+        issued: Instant::now(),
+    })
+}
+pub(crate) struct LaunchReceipt(Check<Handle>);
+impl LaunchReceipt {
+    pub(crate) fn issue(permit: crate::host::apps::LaunchPermit) -> Result<Self> {
+        begin_launch(&AppKit, permit.target()).map(Self)
+    }
+    pub(crate) fn poll(&mut self) -> Result<Option<String>> {
+        self.0.verify(&AppKit)
     }
 }
 

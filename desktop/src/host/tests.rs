@@ -87,32 +87,77 @@ fn paired_workspace(cx: &mut TestAppContext) {
                                 status["key"] =
                                     json!(s.host.server.as_ref().unwrap().pairing_key());
                             }
+                            #[cfg(target_os = "macos")]
+                            "select-calculator" => {
+                                s.select_launch_target(crate::desktop::Target::Calculator, cx)
+                            }
+                            #[cfg(target_os = "macos")]
+                            "approve-launch" => {
+                                let (id, _) = s.app_review().unwrap();
+                                s.confirm_launch(id, true, cx);
+                            }
                             "enable-vars" => s.toggle_variable_edits(),
                             "toggle" => s.toggle_host_tools(),
                             "toggle-digests" => s.enable_local_digests(),
+                            "choose-overlay" => {
+                                let thread = s.host.overlay.as_ref().unwrap().1.clone();
+                                let row =
+                                    s.local.as_ref().unwrap().host_id(&thread, false).unwrap();
+                                s.choose(&row.to_string(), w, cx);
+                            }
+                            "archive-chosen" | "delete-chosen" => {
+                                s.remove(line == "delete-chosen", w, cx);
+                                status["notice"] = json!(s.notice);
+                                status["selected"] = json!(s.local.as_ref().unwrap().selected);
+                            }
+                            "overlay-turn" => {
+                                let (token, thread) = s.host.overlay.clone().unwrap();
+                                assert!(
+                                    s.submit_overlay(
+                                        token,
+                                        &thread,
+                                        "hold-overlay",
+                                        false,
+                                        None,
+                                        cx
+                                    )
+                                    .unwrap()
+                                    .is_none()
+                                );
+                            }
+                            "desktop-hold" => {
+                                s.fresh(w, cx);
+                                s.set_input("hold-desktop".into(), w, cx);
+                                s.submit(false, w, cx);
+                            }
                             "desktop" => {
                                 s.fresh(w, cx);
                                 s.set_input("desktop".into(), w, cx);
                                 s.submit(false, w, cx);
                             }
-                            #[cfg(target_os = "macos")]
                             "approve-meeting" => {
-                                s.studio.mac.model = Some(
+                                s.studio.choose_speech_model(
                                     std::env::var_os("CMSPARK_TEST_WHISPER_GGML")
                                         .unwrap()
                                         .into(),
                                 );
-                                s.approve_meeting(cx)
+                                s.approve_meeting(cx);
+                                status["granted"] = json!(s.host.meetings.granted());
                             }
-                            #[cfg(target_os = "macos")]
+                            "meeting-status" => {
+                                status["available"] =
+                                    json!(!s.host.meetings.granted() && !s.host.meetings.busy());
+                            }
                             "revoke-meeting" => s.revoke_meeting(cx),
-                            #[cfg(target_os = "macos")]
                             "quit-meeting" => {
                                 status["accepted"] = json!(s.try_close(cx));
                             }
-                            #[cfg(target_os = "macos")]
                             "approve-assistant" => s.approve_meeting_assistant(cx),
                             #[cfg(target_os = "macos")]
+                            "approve-video" => s.approve_meeting_video(cx),
+                            "approve-wave" => s.approve_meeting_wave(cx),
+                            #[cfg(target_os = "macos")]
+                            "approve-vision" => s.approve_meeting_vision(cx),
                             "revoke-assistant" => s.revoke_meeting_assistant(cx),
                             "status" => {}
                             "stop" => s.stop_selected(cx),
@@ -123,6 +168,7 @@ fn paired_workspace(cx: &mut TestAppContext) {
                         status["tools"] = json!(s.host.tools);
                         status["digests"] = json!(s.host.digests.enabled());
                         status["model"] = json!(s.chosen);
+                        status["overlay"] = json!(s.host.overlay.is_some());
                         status["peers"] = json!(s.host.peers.len());
                         status["threads"] = json!(db.list("", false).unwrap().len());
                         status["cache_known"] = json!(s.cache.known);

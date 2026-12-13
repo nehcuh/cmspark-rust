@@ -4,13 +4,9 @@
 use super::*;
 use std::{
     ffi::{CStr, CString},
-    fs::OpenOptions,
     io::Write,
     mem::MaybeUninit,
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::fs::OpenOptionsExt,
-    },
+    os::fd::{AsRawFd, FromRawFd},
     sync::Arc,
 };
 use uuid::Uuid;
@@ -25,7 +21,10 @@ pub(in crate::store) struct Output {
 // rename changes ctime, so publication rechecks identity, size and mtime.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp {
+    #[cfg(target_os = "macos")]
     id: (libc::dev_t, libc::ino_t, i64, i64),
+    #[cfg(target_os = "linux")]
+    id: (libc::dev_t, libc::ino_t),
     length: i64,
     modified: (i64, i64),
     changed: (i64, i64),
@@ -58,6 +57,9 @@ impl Stamp {
             return Err(CHANGED.into());
         }
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            id: (meta.st_dev, meta.st_ino),
+            #[cfg(target_os = "macos")]
             id: (
                 meta.st_dev,
                 meta.st_ino,
@@ -83,6 +85,11 @@ impl Output {
         Self::private(db.meeting_dir()?)
     }
     fn private(path: PathBuf) -> Result<Arc<Self>> {
+        #[cfg(target_os = "linux")]
+        let dir = Root::open(&path).map_err(|_| WRITE)?.directory;
+        #[cfg(target_os = "macos")]
+        use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
+        #[cfg(target_os = "macos")]
         let dir = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY)
@@ -100,6 +107,7 @@ impl Output {
     // Picker-authorized exports may go to a normal user directory. The new
     // file is always 0600. Reuse descriptor-relative local-only traversal,
     // accepting only Darwin's own temporary-directory aliases.
+    #[cfg(target_os = "macos")]
     pub(in crate::store) fn for_export(parent: &Path) -> Result<Arc<Self>> {
         if !parent.is_absolute() || parent.is_symlink() {
             return Err(WRITE.into());
@@ -200,6 +208,7 @@ impl Output {
 impl Staged {
     // Run on the private staged copy before BEGIN IMMEDIATE. The original
     // archive may change or disappear before confirmation.
+    #[cfg(target_os = "macos")]
     pub(super) fn playable_webm(&self, stop: &AtomicBool) -> Result<bool> {
         self.output.check()?;
         self.verify()?;
@@ -230,8 +239,19 @@ impl Staged {
         self.verify()?;
         let fd = dir.as_raw_fd();
         // SAFETY: both components are local, NUL-terminated, and relative to
-        // the same live descriptor. RENAME_EXCL atomically refuses a collision.
+        // the same live descriptor. Both variants atomically refuse collisions.
         if unsafe {
+            #[cfg(target_os = "linux")]
+            {
+                libc::renameat2(
+                    fd,
+                    self.name.as_ptr(),
+                    fd,
+                    dest.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            }
+            #[cfg(target_os = "macos")]
             libc::renameatx_np(fd, self.name.as_ptr(), fd, dest.as_ptr(), libc::RENAME_EXCL)
         } != 0
         {

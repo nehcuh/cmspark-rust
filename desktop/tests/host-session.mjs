@@ -58,7 +58,15 @@ const model = createServer(async(req,res)=>{
     const propose=input.content==="loop-check"
     if(propose)assert(r.tools.some(t=>t.function.name==="run_progress_propose"))
     const items=["观察原页","复核结果"].map(text=>({text,tool:"list_tabs",done:true}))
-    const action=propose?{name:"run_progress_propose",arguments:JSON.stringify({items})}:{name:"list_tabs",arguments:"{}"}
+    const read={
+      "look-up-thread":["thread_recall",{query:"queued"}],
+      "look-up-other":["search_threads",{query:"only-metadata"}],
+      "look-up-note":["search_knowledge",{query:"lookup-note"}],
+      "look-up-skill":["use_skill",{name:"look-up"}],
+      "look-up-browser":["browser_sources",{}],
+    }[input.content]
+    if(read)assert(r.tools.some(t=>t.function.name===read[0]))
+    const action=read?{name:read[0],arguments:JSON.stringify(read[1])}:propose?{name:"run_progress_propose",arguments:JSON.stringify({items})}:{name:"list_tabs",arguments:"{}"}
     const message=finish ? {role:"assistant",content:denied?"已尊重拒绝":"已列出标签"} :
       {role:"assistant",content:null,tool_calls:[{index:0,id:propose?"plan-call":"local-call",type:"function",function:action}]}
     res.writeHead(200,{"Content-Type":"application/json"})
@@ -187,9 +195,33 @@ try{
   assert.equal((await b.c.requestCockpitIdle()).state,"IDLE")
   await a.rpc("overlay.shell.open",{thread_id:"first"},"overlay.shell.accepted")
   await b.next("composer.lease","first",m=>m.holder==="overlay")
+  await command("choose-overlay")
+  for(const cmd of ["archive-chosen","delete-chosen"]){
+    const attempt=await command(cmd)
+    assert(attempt.overlay && attempt.selected>0)
+    assert.match(attempt.notice,/交还侧栏/)
+  }
+  await command("overlay-turn")
+  await a.next("chat.token","first",()=>pending.has("hold-overlay"))
   assert.equal((await b.rpc("chat.abort",{thread_id:"first"},"chat.error")).data.error_code,"OVERLAY_STANDBY")
   await b.rpc("composer.lease.release_overlay",{},"composer.lease.released")
   await a.next("composer.lease","first",m=>m.holder==="panel")
+  assert.equal((await a.rpc("chat.abort",{thread_id:"first"},"chat.aborted")).stopped,true)
+  pending.get("hold-overlay")()
+  pending.delete("hold-overlay")
+  assert.equal((await b.rpc("thread.select",{thread_id:"first"},"thread.messages")).messages.at(-1).interrupted,true)
+  await command("desktop-hold")
+  const independent=await a.next("chat.user",null,m=>m.content==="hold-desktop")
+  await a.next("chat.token",independent.thread_id)
+  assert.equal((await a.rpc("chat.abort",{thread_id:independent.thread_id},"chat.error")).error,"desktop_turn")
+  for (const type of ["chat.create","chat.steer"]) {
+    const refused=await a.rpc(type,{thread_id:independent.thread_id,message:"do-not-mix",enqueue:true},"chat.error")
+    assert.equal(refused.error,"desktop_turn")
+  }
+  pending.get("hold-desktop")()
+  await a.next("chat.done",independent.thread_id)
+  assert(!calls.some(v=>v.messages.at(-1).content==="do-not-mix"))
+  console.log("PASS overlay handoff cancels the live turn, private desktop turn remains isolated")
   await a.rpc("thread.update",{thread_id:"second",updates:{tool_whitelist:[]}},"thread.updated")
   const restricted=await a.rpc("thread.fork",{thread_id:"second",message_id:end.message_id,operation_id:"restricted"},"thread.forked")
   assert.deepEqual(restricted.thread.tool_whitelist,[])
@@ -286,8 +318,38 @@ try{
   await a.rpc("thread.restore",{thread_id:"docs"},"thread.restored")
   console.log("PASS invalidated first queue item closes later items with original request IDs")
   await command("toggle")
+  if(process.platform==="darwin"){
+    await command("select-calculator")
+    const list=await a.rpc("apps.list",{},"apps.list")
+    assert.equal(list.entries[0].token,"mac.app.calculator")
+    assert.equal(list.entries[0].coordinateAllowed,false)
+    const review=await a.rpc("computer.maximum.review",{},"computer.maximum.reviewed")
+    assert.equal(review.scope,"launch_only")
+    const grant={review_id:review.review_id,images:false,confirmation_phrase:"我了解风险"}
+    await b.rpc("computer.maximum.arm",grant,"computer.maximum.error")
+    await a.rpc("computer.maximum.arm",grant,"native.approval.pending")
+    assert.equal((await a.rpc("computer.maximum.get")).expiresAt,null)
+    await command("approve-launch")
+    assert((await a.next("computer.maximum.status",null,m=>m.expiresAt)).expiresAt>Date.now())
+    assert.equal((await b.rpc("computer.maximum.get")).expiresAt,null)
+    await a.rpc("computer.maximum.arm",grant,"computer.maximum.error")
+    await a.rpc("security.unattended.arm",{confirmation_phrase:"我了解风险",ack_desktop:true,ack_session:true},"security.unattended.error")
+  }
   a.send({type:"chat.create",thread_id:"second",message:"tabs"})
   const prompt=await a.next("security.confirmation.request","second")
+  if(process.platform==="darwin"){
+    const tool=calls.at(-1).tools.find(t=>t.function.name==="host_app")
+    assert.deepEqual(tool.function.parameters.properties.app.enum,["mac.app.calculator"])
+    assert.equal((await a.rpc("computer.maximum.revoke")).expiresAt,null)
+    const phrase={confirmation_phrase:"我了解风险"}
+    await a.rpc("security.unattended.arm",phrase,"security.unattended.error")
+    await a.rpc("security.unattended.arm",{...phrase,ack_desktop:true,ack_session:true},"native.approval.pending")
+    await command("approve-launch")
+    assert((await a.next("security.unattended.status",null,v=>v.armed)).armed)
+    await command("select-calculator")
+    assert.equal((await a.next("security.unattended.status",null,v=>!v.armed)).armed,false)
+    console.log("PASS app launch scope, local confirmation, identity, mutually exclusive grants, replay and removal")
+  }
   const approve={type:"security.confirmation.response",confirmation_id:prompt.confirmation_id,approved:true,nonce_response:prompt.nonce_challenge}
   b.send(approve)
   await b.rpc("thread.list",{},"thread.list")
@@ -296,12 +358,36 @@ try{
   const exec=await a.next("tool.execute")
   a.send({type:"tool.result",tool_call_id:exec.tool_call_id,result:{success:true,data:[{id:9,url:"https://example.test/page",title:"样本"}]}})
   assert.equal((await a.next("chat.done","second")).content,"已列出标签")
+  await a.rpc("thread.create",{id:"only-metadata",alias:"only-metadata"},"thread.created")
+  a.send({type:"skill.import",content:"---\nname: look-up\ndescription: 测试\ntype: prompt_template\n---\nfixture-confirmed-skill"})
+  await a.next("skill.list",null,m=>m.skills.some(v=>v.name==="look-up"))
+  const doc={name:"lookup-note.md",content:Buffer.from("body-stays-private").toString("base64")}
+  a.send({type:"knowledge.import",file:doc,title:"lookup-note",tags:["检索"],user_gesture:true})
+  await a.next("knowledge.list",null,m=>m.imported?.title==="lookup-note")
+  for(const [what,pattern] of [["thread",/queued/],["other",/only-metadata/],["note",/lookup-note/],["skill",/fixture-confirmed-skill/],["browser",/"sources":\[\]/]]){
+    a.send({type:"chat.create",thread_id:"second",message:"look-up-"+what})
+    const prompt=await a.next("security.confirmation.request","second")
+    assert.equal(prompt.worker_role_label,"本机资料")
+    assert.equal(JSON.stringify(prompt).includes("body-stays-private"),false)
+    const accepted={...approve,confirmation_id:prompt.confirmation_id,nonce_response:prompt.nonce_challenge}
+    b.send(accepted)
+    await b.rpc("thread.list",{},"thread.list")
+    a.send(accepted)
+    await a.next("chat.done","second")
+    const output=calls.at(-1).messages.at(-1)
+    assert.equal(output.role,"tool")
+    assert.match(output.content,pattern)
+    assert(!output.content.includes("body-stays-private"))
+    assert(!a.queue.some(v=>v.type==="tool.execute"))
+    assert(!b.queue.some(v=>v.type==="tool.execute"))
+  }
+  console.log("PASS approved local reads use the host database, exclude note bodies and never run in Chrome")
   a.send({type:"chat.create",thread_id:"second",message:"restrict tool"})
   const revoked=await a.next("security.confirmation.request","second")
   await a.rpc("chat.create",{thread_id:"second",message:"do-not-run",enqueue:true},"chat.enqueued")
   await a.rpc("thread.update",{thread_id:"second",updates:{tool_whitelist:[]}},"thread.updated")
   a.send({...approve,confirmation_id:revoked.confirmation_id,nonce_response:revoked.nonce_challenge})
-  await a.next("chat.error","second")
+  await a.next("chat.aborted","second")
   await a.rpc("thread.update",{thread_id:"second",updates:{tool_whitelist:null}},"thread.updated")
   assert(!calls.some(r=>r.messages.at(-1).content==="do-not-run"))
   a.send({type:"chat.create",thread_id:"second",message:"deny"})
@@ -319,6 +405,33 @@ try{
   await a.next("security.confirmation.resolved",null,m=>m.confirmation_id===hard.confirmation_id)
   await a.next("chat.aborted","second")
   assert.equal(calls.length,previous)
+  await a.rpc("thread.create",{id:"handoff"},"thread.created")
+  const handoff={thread_id:"handoff", user_gesture:true}
+  await a.rpc("task_loop.arm",handoff,"task_loop.armed")
+  await a.rpc("overlay.shell.open",handoff,"overlay.shell.accepted")
+  await a.next("task_loop.status","handoff",m=>m.status==="stopped_user")
+  await command("overlay-turn")
+  await a.next("chat.token","handoff",()=>pending.has("hold-overlay"))
+  await b.rpc("composer.lease.release_overlay",{},"composer.lease.released")
+  await b.rpc("thread.execution_policy.set",{...handoff,policy:"plan_readonly"},"thread.execution_policy.updated")
+  await a.next("chat.aborted","handoff")
+  pending.get("hold-overlay")()
+  pending.delete("hold-overlay")
+  b.send({type:"chat.create",thread_id:"handoff",message:"after-handoff"})
+  assert.equal((await b.next("chat.done","handoff")).content,"来自after-handoff")
+  await b.rpc("thread.execution_policy.set",{...handoff,policy:"default"},"thread.execution_policy.updated")
+  await b.rpc("task_loop.arm",handoff,"task_loop.armed")
+  b.send({type:"chat.create",thread_id:"handoff",message:"loop-check"})
+  const oldPrompt=await b.next("security.confirmation.request","handoff")
+  await b.rpc("chat.create",{thread_id:"handoff",enqueue:true,message:"queued-after-scope-change"},"chat.enqueued")
+  await b.rpc("thread.update",{thread_id:"handoff",updates:{tool_whitelist:[]}},"thread.updated")
+  await b.next("chat.aborted","handoff")
+  await b.next("task_loop.status","handoff",m=>m.status==="stopped_user")
+  b.send({...approve,confirmation_id:oldPrompt.confirmation_id,nonce_response:oldPrompt.nonce_challenge})
+  await b.rpc("thread.list",{},"thread.list")
+  assert(!b.queue.some(m=>m.type==="tool.execute"))
+  assert(!calls.some(r=>r.messages.at(-1).content==="queued-after-scope-change"))
+  console.log("PASS idle lease expiry on overlay claim, readonly turn cancellation and live loop scope revocation")
   await a.rpc("thread.create",{id:"loop"},"thread.created")
   const turn={thread_id:"loop",user_gesture:true}
   await a.rpc("thread.execution_policy.set",{...turn,policy:"plan_readonly"},"thread.execution_policy.updated")
@@ -366,6 +479,21 @@ try{
   assert.equal(saved.messages.at(-1).content,"来自")
   console.log("PASS credential rotation, late data rejection, reconnect and history")
   await exerciseManagement({client:rejoined, command, calls, pending, connect:client})
+  await rejoined.rpc("thread.create",{id:"last-overlay"},"thread.created")
+  await rejoined.rpc("overlay.shell.open",{thread_id:"last-overlay"},"overlay.shell.accepted")
+  await command("overlay-turn")
+  await rejoined.next("chat.token","last-overlay",()=>pending.has("hold-overlay"))
+  for(const socket of sockets)socket.terminate()
+  let snapshot
+  for (let i=0;i<30;i++){
+    snapshot=await command("status")
+    if(snapshot.peers===0&&!snapshot.overlay&&!snapshot.busy)break
+    await delay(15)
+  }
+  assert.equal(snapshot.peers,0)
+  assert(!snapshot.overlay&&!snapshot.busy)
+  pending.get("hold-overlay")()
+  console.log("PASS last socket loss cancels a local paired overlay and closes the window")
   child.stdin.end("quit\n")
   assert.equal((await exit)[0],0)
 }finally{

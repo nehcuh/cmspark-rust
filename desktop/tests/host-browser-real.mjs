@@ -51,11 +51,15 @@ const pageEvents = []
 const phrase = "测试🌱"
 const fixture = '<!doctype html><meta charset=utf-8><title>Isolated fixture</title>' +
   '<main><h1>Local fixture</h1><input aria-label="Search"><button>Apply</button>' +
+  '<select aria-label="View"><option>Basic</option><option value="HIDDEN_OPTION">Details</option></select>' +
   '<input type=password value=HIDDEN_SECRET><p hidden>HIDDEN_TEXT</p>' +
   '<p style="height:6000px">VISIBLE_TEXT</p></main>' +
   '<script>const field = document.querySelector("input");' +
   'field.oninput=()=>fetch(field.value==="测试🌱"?"/typed":"/unexpected");' +
   'document.querySelector("button").onclick=()=>fetch(field.value==="测试🌱"?"/clicked":"/unexpected");' +
+  'document.querySelector("button").onmouseover=e=>{if(!e.isTrusted)fetch("/over")};' +
+  'document.querySelector("button").ondblclick=()=>fetch("/double");' +
+  'document.querySelector("select").onchange=e=>fetch(e.target.value==="HIDDEN_OPTION"?"/choice":"/unexpected");' +
   'addEventListener("keydown", e=>{if(e.key==="PageDown")fetch("/paged")});' +
   'addEventListener("scroll",()=>{if(scrollY>0)fetch("/scrolled")},{once:true})</script>'
 
@@ -65,10 +69,11 @@ const issued = []
 // Keep an explicit decision for every legacy BrowserBridge operation. Newly
 // added names must be reviewed before the integration fixture accepts them.
 const allowed = ["list_tabs","create_tab","close_tab","get_page_text","get_interactive_snapshot",
-  "get_element_info","click","type","scroll","scroll_to","press_key","wait_for"]
+  "get_element_info","click","type","scroll","scroll_to","press_key","wait_for","hover","dblclick","select_option"]
+const desktopReads = ["search_threads","thread_recall","use_skill","search_knowledge","browser_sources"]
 const excluded = [
   // These legacy actions lack a document-bound single-use control or verified task ownership.
-  "navigate","dblclick","fill_form","hover","select_option","drag_and_drop",
+  "navigate","fill_form","drag_and_drop",
   // These can include hidden content, other sites, files or unrelated downloads.
   "screenshot","analyze_image","analyze_image_fetch","get_page_html","upload_file",
   "browser_download","download","downloads_find","downloads.find",
@@ -89,7 +94,7 @@ function decide(request) {
     round++
     return []
   }
-  assert.deepEqual(request.tools.map(t => t.function.name).sort(), [...allowed].sort())
+  assert.deepEqual(request.tools.map(t => t.function.name).sort(), [...allowed,...desktopReads].sort())
   assert(!JSON.stringify(request.messages).includes("HIDDEN_"))
   const results = request.messages.filter(m => m.role === "tool").map(m => JSON.parse(m.content))
   assert(results.every(x => x.success))
@@ -102,10 +107,23 @@ function decide(request) {
   }
   const locate = label => {
     assert.equal(data.complete, true)
-    assert.equal(data.rows.length, 2)
+    assert.equal(data.rows.length, 3)
     const row = data.rows.find(r => r.label === label)
     assert(row && !row.ambiguous)
     return { snapshot_id: data.snapshot_id, element_id: row.id }
+  }
+  if (flow === "options") {
+    switch (round++) {
+      case 0: return [tool("list_tabs")]
+      case 1: tabId=data[0].id; return [tool("get_interactive_snapshot")]
+      case 2: return [tool("hover", locate("Apply"))]
+      case 3: assert.equal(data.dispatched,"hover"); return [tool("get_interactive_snapshot")]
+      case 4: return [tool("dblclick",locate("Apply"))]
+      case 5: assert.equal(data.dispatched,"dblclick"); return [tool("get_interactive_snapshot")]
+      case 6: return [tool("select_option",{...locate("View"),value:"Details"})]
+      case 7: assert.equal(data.selected,true); return []
+      default: throw Error("Unexpected model call")
+    }
   }
   switch (round++) {
     case 0: return [tool("list_tabs")]
@@ -119,6 +137,7 @@ function decide(request) {
       if (flow === "allow") {
         assert.equal(results[1].data.present, true)
         assert.match(results[2].data.text, /VISIBLE_TEXT/)
+        assert.match(results[2].data.observation_id,/^[a-f0-9-]{36}$/)
       }
       return [tool("type", { ...locate("Search"), value: phrase })]
     case 3:
@@ -186,6 +205,7 @@ async function confirm(name, action = "allow") {
   const code = await wait("review " + name, () => read('(()=>{const s=document.querySelector("input[maxlength=\\"6\\"]")?.closest("section");return s?.innerText.includes("确认抬升 · ' + name + '") && s.innerText.match(/不可粘贴）：([A-F0-9]{6})/)?.[1]})()'))
   const preview = await read('document.querySelector("input[maxlength=\\"6\\"]").closest("section").querySelector("pre").innerText')
   if (name !== "list_tabs") assert(preview.includes(origin) && preview.includes("#" + tabId))
+  if (name === "select_option") assert(preview.includes("View") && preview.includes("Details"))
   if (name === "type") assert(preview.includes(phrase) && preview.includes("Search"))
   if (name === "click" || name === "get_element_info") assert(preview.includes("Apply"))
   const click = async target => {
@@ -298,6 +318,16 @@ try {
   assert.equal(round, 1)
   assert.deepEqual(pageEvents, [])
   console.log("PASS stop cancels the entire task without another model request")
+  await sleep(850)
+  flow = "options"
+  await start()
+  for (const name of ["list_tabs","get_interactive_snapshot","hover","get_interactive_snapshot","dblclick",
+    "get_interactive_snapshot","select_option"]) await confirm(name)
+  await received("chat.done")
+  await wait("option change", () => pageEvents.includes("/choice"))
+  assert.deepEqual(pageEvents.splice(0), ["/over","/double","/choice"])
+  assert.equal(round, 8)
+  console.log("PASS one-use snapshot events, native selection by visible label and no hidden option value sent to model")
   await sleep(850)
   flow = "allow"
   await start()

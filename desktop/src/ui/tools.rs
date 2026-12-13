@@ -10,6 +10,7 @@ use crate::{
 use std::path::PathBuf;
 mod conversation;
 mod profiles;
+#[cfg(target_os = "macos")]
 mod terminal;
 
 pub struct Tools {
@@ -24,13 +25,14 @@ pub struct Tools {
     content: Entity<TextareaState>,
     pub pending: Option<Prepared>,
     profiles: profiles::Profiles,
+    #[cfg(target_os = "macos")]
     terminal: Option<terminal::State>,
     conversation: Option<conversation::Selection>,
 }
 impl Tools {
     pub fn new(w: &mut Window, cx: &mut Context<Workspace>) -> Self {
         Self {
-            show: false,
+            show: !cfg!(target_os = "macos"),
             mode: Mode::Terminal,
             http: false,
             endpoint: cx.new(|cx| {
@@ -42,6 +44,7 @@ impl Tools {
             directory: None,
             pending: None,
             profiles: Default::default(),
+            #[cfg(target_os = "macos")]
             terminal: None,
             conversation: None,
             arguments: cx.new(|cx| {
@@ -109,7 +112,7 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let selected = pick.await;
             let _ = this.update(cx, |s, cx| {
-                let tools = &mut s.studio.mac.tools;
+                let tools = &mut s.studio.tools;
                 if s.page != Page::Resources || !tools.show || tools.pending.is_some() {
                     return;
                 }
@@ -129,6 +132,7 @@ impl Workspace {
         })
         .detach()
     }
+    #[cfg(target_os = "macos")]
     pub(super) fn tool_switch(&self, cx: &Context<Self>) -> Div {
         h_flex().gap_1().flex_wrap().children(
             [(false, "本机资料"), (true, "程序与工具")]
@@ -139,13 +143,13 @@ impl Workspace {
                         .label(label)
                         .small()
                         .when_else(
-                            show == self.studio.mac.tools.show,
+                            show == self.studio.tools.show,
                             |b| b.primary(),
                             |b| b.ghost(),
                         )
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.studio.cancel_approvals();
-                            s.studio.mac.tools.show = show;
+                            s.studio.tools.show = show;
                             s.notice.clear();
                             if show {
                                 s.load_profiles();
@@ -157,7 +161,7 @@ impl Workspace {
     }
     pub(super) fn tools_view(&self, cx: &Context<Self>) -> Div {
         let rt = &self.studio.runtime;
-        let t = &self.studio.mac.tools;
+        let t = &self.studio.tools;
         let mut panel = box_view(cx).child(heading(
             "terminal",
             0x247b72,
@@ -168,6 +172,7 @@ impl Workspace {
         if rt.busy(Service::Tools) {
             return panel.child(self.progress(Service::Tools, cx));
         }
+        #[cfg(target_os = "macos")]
         if let Some(card) = self.terminal_card(cx) {
             return panel.child(card);
         }
@@ -216,11 +221,11 @@ impl Workspace {
                 .child(div().id("command-preview").max_h(px(176.)).overflow_y_scroll().bg(cx.theme().muted).p_3().rounded(px(9.)).child(p.preview.clone()))
                 .child(muted(if p.via_http() {"向所列服务发送初始化、目录查询和本次操作。服务可能产生外部更改。结束时尝试关闭本次会话。批准在 90 秒内有效。"} else {"程序拥有当前账户的权限，可访问网络和目录外的文件。请确认程序来源和参数可信。工作目录只指定起始位置。批准在 90 秒内有效。"},cx))
                 .child(h_flex().gap_2().justify_between().w_full()
-                .child(Button::new("deny-process").label("取消").on_click(cx.listener(|s,_,_,cx|{s.studio.mac.tools.cancel();cx.notify()})))
+                .child(Button::new("deny-process").label("取消").on_click(cx.listener(|s,_,_,cx|{s.studio.tools.cancel();cx.notify()})))
                    .child(Button::new("confirm-process").primary().label("仅批准本次").disabled(!p.can_confirm(ticket,1)).on_click(cx.listener(move |s,e:&ClickEvent,w,cx|{
-                       if s.page==Page::Resources&&s.studio.mac.tools.show&&w.is_window_active()&&let Some(p)=s.studio.mac.tools.pending.take_if(|p|p.can_confirm(ticket,e.click_count())){
-                           if s.studio.mac.tools.current(s.local.as_ref()) {s.run_task(Request::Execute(Box::new(p)),cx)}
-                           else {s.notice="连接已变化，请重新选择。".into();s.studio.mac.tools.cancel();s.load_profiles();cx.notify();}
+                       if s.page==Page::Resources&&s.studio.tools.show&&w.is_window_active()&&let Some(p)=s.studio.tools.pending.take_if(|p|p.can_confirm(ticket,e.click_count())){
+                           if s.studio.tools.current(s.local.as_ref()) {s.run_task(Request::Execute(Box::new(p)),cx)}
+                           else {s.notice="连接已变化，请重新选择。".into();s.studio.tools.cancel();s.load_profiles();cx.notify();}
                        }
                    }))));
         }
@@ -258,7 +263,7 @@ impl Workspace {
                             .label(mode.label())
                             .when_else(t.mode == mode, |b| b.primary(), |b| b.ghost())
                             .on_click(cx.listener(move |s, _, w, cx| {
-                                let tools = &mut s.studio.mac.tools;
+                                let tools = &mut s.studio.tools;
                                 if tools.mode != mode {
                                     if mode==Mode::Terminal||mode.mcp()!=tools.mode.mcp(){
                                         tools.conversation=None;
@@ -272,16 +277,20 @@ impl Workspace {
                             }))
                     })),
             )
-            .when(t.mode == Mode::Terminal, |v|v.child(
-                h_flex().gap_2().flex_wrap().child(self.terminal_button(cx))
-                    .child(muted("单独选择目录，只接受本机键入。",cx))
-            ))
+            .map(|v|{
+                #[cfg(target_os="macos")]
+                let v=v.when(t.mode == Mode::Terminal, |v|v.child(
+                    h_flex().gap_2().flex_wrap().child(self.terminal_button(cx))
+                        .child(muted("单独选择目录，只接受本机键入。",cx))
+                ));
+                v
+            })
             .when(t.profiles.selected.is_none(),|v|v
             .when(t.mode.mcp(),|v|v.child(h_flex().gap_2().children([(false,"本机程序"),(true,"HTTP 服务")].into_iter().enumerate().map(|(i,(remote,label))|{
                 Button::new(("mcp-transport",i)).small().label(label)
                 .when_else(remote==t.http,|b|b.primary(),|b|b.ghost())
                 .on_click(cx.listener(move|s,_,w,cx|{
-                    let t=&mut s.studio.mac.tools;
+                    let t=&mut s.studio.tools;
                     if t.http!=remote{
                        t.http=remote;
                        for f in [&t.target,&t.content]{f.update(cx,|v,cx|v.set_value("",w,cx));}
@@ -318,11 +327,12 @@ impl Workspace {
                         .primary()
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.notice.clear();
+                            #[cfg(target_os="macos")]
                             s.studio.mac.desktop.clear();
-                            match s.studio.mac.tools.prepare(cx) {
+                            match s.studio.tools.prepare(cx) {
                                 Ok(p) => {
                                     let ticket = p.ticket;
-                                    s.studio.mac.tools.pending = Some(p);
+                                    s.studio.tools.pending = Some(p);
                                     cx.spawn(async move |this, cx| {
                                         cx.background_executor()
                                             .timer(Duration::from_millis(560))
@@ -331,7 +341,6 @@ impl Workspace {
                                             .update(cx, |s, cx| {
                                                 let current = s
                                                     .studio
-                                                    .mac
                                                     .tools
                                                     .pending
                                                     .as_ref()
@@ -350,7 +359,6 @@ impl Workspace {
                                             .await;
                                         let _ = this.update(cx, |s, cx| {
                                             if s.studio
-                                                .mac
                                                 .tools
                                                 .pending
                                                 .take_if(|p| p.ticket == ticket)

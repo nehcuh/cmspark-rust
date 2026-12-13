@@ -355,7 +355,7 @@ fn preview_and_approval_have_separate_hit_areas(cx: &mut gpui_kit::TestAppContex
         cx.update_window(handle.into(), |_, w, cx| {
             app.update(cx, |s, cx| {
                 s.page(Page::Resources, w, cx);
-                s.studio.mac.tools.show = true;
+                s.studio.tools.show = true;
                 s.studio.mac.desktop.select(Target::Calculator);
                 cx.notify()
             });
@@ -397,7 +397,7 @@ fn preview_and_approval_have_separate_hit_areas(cx: &mut gpui_kit::TestAppContex
             assert!(app.read(cx).studio.mac.desktop.review().is_none());
             w.render_frame(cx);
             w.click(("resource-section", 1usize), cx);
-            assert!(app.read(cx).studio.mac.tools.show);
+            assert!(app.read(cx).studio.tools.show);
             assert!(app.read(cx).studio.mac.desktop.review().is_none());
             app.update(cx, |s, cx| {
                 stage(s);
@@ -407,4 +407,18 @@ fn preview_and_approval_have_separate_hit_areas(cx: &mut gpui_kit::TestAppContex
         })
         .unwrap();
     }
+}
+
+#[test]
+fn scoped_start_never_activates_an_existing_instance_or_accepts_substitution() {
+    let host = Fake::new(4422);
+    let mut check = begin_launch(&host, Target::Calculator).unwrap();
+    assert!(host.calls.borrow().is_empty());
+    assert_eq!(
+        check.verify(&host).unwrap().as_deref(),
+        Some("计算器  ·  进程 4422  ·  应用已打开")
+    );
+    host.started.set(12);
+    assert!(check.verify(&host).is_err());
+    assert!(host.calls.borrow().is_empty());
 }

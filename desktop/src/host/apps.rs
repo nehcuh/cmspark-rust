@@ -1,0 +1,323 @@
+//! The panel can review a desktop-selected scope but cannot enroll a
+//! program, decide an approval, or supply launch arguments or file paths.
+mod grants;
+use super::{Context, Outcome, Result, Value, Workspace, json};
+use crate::desktop::{LaunchReceipt, Target};
+pub(super) use grants::Scope;
+use grants::{Grants, Kind};
+use uuid::Uuid;
+
+const DENIED: &str = "请先在桌面设置中核对应用并授权本次连接。";
+pub(crate) struct LaunchPermit(Target);
+impl LaunchPermit {
+    pub(crate) fn target(self) -> Target {
+        self.0
+    }
+}
+#[derive(Default)]
+pub(crate) struct Apps {
+    grants: Grants,
+    chosen: Vec<(Target, String)>,
+    running: Option<Waiting>,
+}
+struct Waiting {
+    peer: u64,
+    ticket: u64,
+    token: String,
+    grant: Uuid,
+    check: LaunchReceipt,
+    reply: async_channel::Sender<Outcome>,
+}
+impl Apps {
+    pub(crate) fn selected(&self, t: Target) -> bool {
+        self.chosen.iter().any(|(v, _)| *v == t)
+    }
+    fn list(&self, kind: &str) -> Value {
+        let entries: Vec<_> = self
+            .chosen
+            .iter()
+            .map(|(t, added)| {
+                json!({
+                    "token":t.token(),"display_name":t.label(),"kind":"gui","bundleId":t.bundle(),
+                    "added_at":added,"source":"user","enabled":true,"policy":"ai","max_policy":"ai",
+                    "coordinateAllowed":false
+                })
+            })
+            .collect();
+        let modes: serde_json::Map<String, Value> = self
+            .chosen
+            .iter()
+            .map(|(t, _)| (t.token().to_owned(), json!("unsupported")))
+            .collect();
+        json!({"type":kind,"platform":"darwin","enabled":true,"entries":entries,"presets":[],"coordinate_modes":modes,"scope":"launch_only"})
+    }
+    pub(super) fn disconnect(&mut self, peer: u64) {
+        self.grants.disconnect(peer);
+        self.running.take_if(|w| w.peer == peer);
+    }
+    pub(super) fn cancel(&mut self, ticket: u64) {
+        self.running.take_if(|w| w.ticket == ticket);
+    }
+    pub(crate) fn owner(&self) -> Option<u64> {
+        self.grants.owner().map(|(p, _)| p)
+    }
+    pub(super) fn tool(&self, peer: u64, scope: &Scope) -> Option<(Uuid, Value)> {
+        let (owner, id) = self.grants.owner()?;
+        if peer != owner || !self.grants.available() {
+            return None;
+        }
+        let names: Vec<_> = scope
+            .apps
+            .iter()
+            .filter(|(token, _)| self.grants.permits(peer, scope, token))
+            .map(|(k, _)| k)
+            .collect();
+        if names.is_empty() {
+            return None;
+        }
+        Some((
+            id,
+            json!({"type":"function","function":{
+                "name":"host_app","description":"仅用户明确要求时启动已授权的本机应用。已在运行则只确认状态。不能访问文件、输入、点击或截图。",
+                "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["launch"]},"app":{"type":"string","enum":names}},
+                "additionalProperties":false,"required":["app","action"]}
+            }}),
+        ))
+    }
+    fn validate(
+        &mut self,
+        peer: u64,
+        grant: Uuid,
+        scope: &Scope,
+        args: &Value,
+    ) -> Result<LaunchPermit> {
+        if self.running.is_some()
+            || args.as_object().is_none_or(|m| m.len() != 2)
+            || args["action"] != "launch"
+        {
+            return Err(DENIED.into());
+        }
+        let token = args["app"].as_str().ok_or(DENIED)?;
+        let target = Target::ALL
+            .into_iter()
+            .find(|&t| t.token() == token && self.selected(t))
+            .ok_or(DENIED)?;
+        if !self.grants.take_action(grant, peer, scope, token) {
+            return Err(DENIED.into());
+        }
+        Ok(LaunchPermit(target))
+    }
+    pub(super) fn dispatch(
+        &mut self,
+        ticket: u64,
+        peer: u64,
+        grant: Uuid,
+        scope: &Scope,
+        args: &Value,
+    ) -> Result<async_channel::Receiver<Outcome>> {
+        let permit = self.validate(peer, grant, scope, args)?;
+        let token = permit.0.token().to_owned();
+        let check = LaunchReceipt::issue(permit)?;
+        let (reply, rx) = async_channel::bounded(1);
+        self.running = Some(Waiting {
+            peer,
+            ticket,
+            token,
+            grant,
+            check,
+            reply,
+        });
+        Ok(rx)
+    }
+}
+
+impl Workspace {
+    pub(super) fn app_scope(&self) -> Scope {
+        let model = if self.host.tools
+            && !self.chosen.is_empty()
+            && self
+                .active_endpoint()
+                .is_ok_and(|e| e.provider() == crate::inference::Provider::Local)
+        {
+            format!("{}\n{}", self.chosen, self.endpoint)
+        } else {
+            String::new()
+        };
+        let apps = self
+            .host
+            .apps
+            .chosen
+            .iter()
+            .map(|(t, _)| (t.token().to_owned(), t.label().to_owned()))
+            .collect();
+        Scope { model, apps }
+    }
+    pub(crate) fn select_launch_target(&mut self, t: Target, cx: &mut Context<Self>) {
+        self.revoke_launch_grant();
+        let apps = &mut self.host.apps;
+        if apps.selected(t) {
+            apps.chosen.retain(|(other, _)| *other != t);
+        } else {
+            apps.chosen.push((t, chrono::Utc::now().to_rfc3339()));
+        }
+        self.host.broadcast(self.host.apps.list("apps.updated"));
+        cx.notify();
+    }
+    pub(crate) fn revoke_launch_grant(&mut self) {
+        let mut retired = self.host.apps.grants.owner().map(|(p, _)| p);
+        if let Some((p, _, _, _)) = self.host.apps.grants.pending() {
+            retired = Some(p);
+        }
+        self.host.apps.grants = Default::default();
+        self.host.apps.running = None;
+        if let Some(p) = retired {
+            let scope = self.app_scope();
+            for method in ["computer.maximum.get", "security.unattended.status"] {
+                let status = self
+                    .host
+                    .apps
+                    .grants
+                    .request(p, &json!({"type":method}), &scope);
+                self.host.send(p, status);
+            }
+        }
+    }
+    pub(super) fn app_request(&mut self, peer: u64, m: &Value, cx: &mut Context<Self>) -> Value {
+        let kind = m["type"].as_str().unwrap_or("");
+        if kind == "apps.list" {
+            return self.host.apps.list("apps.list");
+        }
+        if kind == "computer.get_state" {
+            return json!({"type":"computer.state","coordinateEnabled":false,"scope":"launch_only"});
+        }
+        if kind.starts_with("apps.") {
+            return json!({"type":"apps.error","error":DENIED,"code":"DESKTOP_REQUIRED"});
+        }
+        let scope = self.app_scope();
+        let frames = self.host.apps.grants.tick(&scope);
+        self.host.send_all(frames);
+        if kind.ends_with(".arm") && (scope.model.is_empty() || scope.apps.is_empty()) {
+            return json!({"type":if kind.starts_with("computer."){"computer.maximum.error"}else{"security.unattended.error"},"error":DENIED});
+        }
+        let frame = self.host.apps.grants.request(peer, m, &scope);
+        if frame["type"] == "native.approval.pending" {
+            self.host.status = "请在下方核对应用启动授权。".into();
+        }
+        if self.host.apps.grants.owner().is_none() {
+            self.host.apps.running = None;
+        }
+        cx.notify();
+        frame
+    }
+    pub(crate) fn app_review(&self) -> Option<(Uuid, String)> {
+        let (_, kind, id, scope) = self.host.apps.grants.pending()?;
+        let label = match kind {
+            Kind::Maximum => "桌面应用",
+            Kind::Unattended => "无人值守",
+        };
+        let names = scope
+            .apps
+            .iter()
+            .map(|(_, n)| n.as_str())
+            .collect::<Vec<_>>()
+            .join("、");
+        Some((
+            id,
+            format!(
+                "{label} · {names}\n{}\n仅限此连接和模型，无参数启动，最长 8 小时。不授权点击、输入、截图或读取文件。应用启动后可能显示上次的窗口。",
+                scope.model
+            ),
+        ))
+    }
+    pub(crate) fn confirm_launch(&mut self, id: Uuid, approve: bool, cx: &mut Context<Self>) {
+        let scope = self.app_scope();
+        if let Some((peer, frame)) = self.host.apps.grants.confirm(id, &scope, approve) {
+            if self.host.active(peer) {
+                self.host.send(peer, frame);
+                self.host.status = if self.host.apps.owner() == Some(peer) {
+                    "已批准本次应用启动权限。"
+                } else {
+                    "已拒绝或授权已过期。"
+                }
+                .into();
+            } else {
+                self.host.apps.disconnect(peer);
+            }
+        }
+        cx.notify();
+    }
+    pub(super) fn app_tick(&mut self, cx: &mut Context<Self>) {
+        if self.host.apps.running.is_none() && self.host.apps.grants.idle() {
+            return;
+        }
+        let scope = self.app_scope();
+        let events = self.host.apps.grants.tick(&scope);
+        if !events.is_empty() {
+            self.host.status = "启动授权已过期或范围已更改。".into();
+            self.host.send_all(events);
+            cx.notify();
+        }
+        let Some(mut w) = self.host.apps.running.take() else {
+            return;
+        };
+        if !self.host.active(w.peer)
+            || !self.host.live.contains_key(&w.ticket)
+            || self.host.apps.grants.owner() != Some((w.peer, w.grant))
+            || !self.host.apps.grants.permits(w.peer, &scope, &w.token)
+        {
+            return;
+        }
+        match w.check.poll() {
+            Ok(None) => self.host.apps.running = Some(w),
+            Ok(Some(_)) => {
+                let _ = w.reply.try_send(Ok(
+                    json!({"success":true,"data":{"app":w.token,"running":true}}),
+                ));
+            }
+            Err(e) => {
+                let _ = w.reply.try_send(Err(e.into()));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_launch_for_the_exact_approved_peer_scope_and_ticket_can_reach_appkit() {
+        let mut apps = Apps::default();
+        apps.chosen.push((Target::Calculator, "test".into()));
+        let key = Target::Calculator.token();
+        let scope = Scope {
+            model: "local".into(),
+            apps: vec![(key.into(), "计算器".into())],
+        };
+        let action = json!({"action":"launch","app":key});
+        assert!(apps.tool(1, &scope).is_none());
+        let ask = json!({"type":"security.unattended.arm","confirmation_phrase":"我了解风险","ack_desktop":true,"ack_session":true});
+        apps.grants.request(1, &ask, &scope);
+        let (_, _, id, _) = apps.grants.pending().unwrap();
+        assert!(apps.validate(1, id, &scope, &action).is_err());
+        apps.grants.confirm(id, &scope, true);
+        let (lease, definition) = apps.tool(1, &scope).unwrap();
+        assert_eq!(
+            definition["function"]["parameters"]["properties"]["app"]["enum"],
+            json!([key])
+        );
+        assert!(apps.tool(2, &scope).is_none());
+        for bad in [
+            json!({"action":"launch","app":key,"params":{}}),
+            json!({"action":"launch","app":"mac.app.finder"}),
+            json!({"action":"run_template","app":key}),
+        ] {
+            assert!(apps.validate(1, lease, &scope, &bad).is_err());
+        }
+        assert_eq!(
+            apps.validate(1, lease, &scope, &action).unwrap().target(),
+            Target::Calculator
+        );
+        apps.disconnect(1);
+        assert!(apps.validate(1, lease, &scope, &action).is_err());
+    }
+}

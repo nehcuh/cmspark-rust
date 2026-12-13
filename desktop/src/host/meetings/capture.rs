@@ -5,7 +5,10 @@ use super::{
     Api, Value, json, keys,
     worker::{Commit, Segment},
 };
-use crate::store::{Store, jobs::extension::Archive};
+use crate::store::{
+    Store,
+    jobs::extension::{Archive, media::Recording},
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     collections::VecDeque,
@@ -51,6 +54,8 @@ enum Phase {
 }
 
 pub(super) struct Capture {
+    pub record: bool,
+    wave: Option<Arc<Recording>>,
     pub id: String,
     pub speaker: Option<String>,
     pub received: usize,
@@ -73,6 +78,8 @@ impl Capture {
     pub fn new(id: String, speaker: Option<String>) -> Self {
         let now = Instant::now();
         Self {
+            wave: None,
+            record: false,
             id,
             speaker,
             received: 0,
@@ -93,6 +100,11 @@ impl Capture {
     }
     pub fn done(&self) -> bool {
         matches!(self.phase, Phase::Finished | Phase::Failed)
+    }
+    pub(super) fn sealed_wave(&self) -> Option<Arc<Recording>> {
+        self.wave
+            .clone()
+            .filter(|_| self.outcome == Some("complete"))
     }
     pub fn request_stop(&mut self) {
         if self.phase == Phase::Capturing {
@@ -199,8 +211,23 @@ impl Capture {
         {
             return Err(BAD);
         }
+        if self.record != commit.wave.is_some() {
+            return Err("save_failed");
+        }
+        if let Some(file) = commit.wave {
+            if file.bytes() != 44 + commit.end as u64 * 2 {
+                return Err("save_failed");
+            }
+            file.journal(store, false).map_err(|_| "save_failed")?;
+            self.wave = Some(file);
+        }
         if let Some(archive) = commit.archive {
             archive.commit(store, false).map_err(|_| "save_failed")?;
+            if self.archive.is_none()
+                && let Some(file) = &self.wave
+            {
+                file.link(store, &archive).map_err(|_| "save_failed")?;
+            }
             self.archive = Some(archive);
             let mut line = json!({"segment_id":format!("{}-1-s{}",self.id,self.committed/SEGMENT),
                 "t0":self.committed as f64/RATE as f64,"t1":commit.end as f64/RATE as f64,
@@ -221,6 +248,13 @@ impl Capture {
         if self.phase == Phase::Draining && self.committed == self.received {
             let outcome = match self.reason {
                 Some("user_stop") => {
+                    if self.record {
+                        self.wave
+                            .as_ref()
+                            .ok_or("save_failed")?
+                            .journal(store, true)
+                            .map_err(|_| "save_failed")?;
+                    }
                     if let Some(archive) = &self.archive {
                         archive.commit(store, true).map_err(|_| "save_failed")?;
                     }
@@ -238,6 +272,7 @@ impl Capture {
         if !self.partial.is_empty() {
             let samples = std::mem::take(&mut self.partial);
             tx.try_send(Segment {
+                record: self.record,
                 start: self.received - samples.len(),
                 samples,
             })

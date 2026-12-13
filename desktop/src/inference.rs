@@ -6,6 +6,8 @@ mod vision;
 pub(crate) use vision::Picture;
 #[cfg(feature = "native-runtime")]
 mod tools;
+#[cfg(feature = "native-runtime")]
+pub(crate) use tools::MAX_TOOLS;
 
 use crate::transport::run;
 pub use endpoint::{Endpoint, Provider, validate_endpoint};

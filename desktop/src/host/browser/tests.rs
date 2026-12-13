@@ -166,7 +166,31 @@ fn no_browser_authority_from_raw_frames_unverified_surfaces_or_unlisted_tabs() {
     for peer in [3, 4, 7, 8] {
         assert!(b.dispatch(peer, "a", "list_tabs", json!({})).is_err());
     }
-    assert_eq!(tools().len(), 12);
+    let mut names = tools()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "click",
+            "close_tab",
+            "create_tab",
+            "dblclick",
+            "get_element_info",
+            "get_interactive_snapshot",
+            "get_page_text",
+            "hover",
+            "list_tabs",
+            "press_key",
+            "scroll",
+            "scroll_to",
+            "select_option",
+            "type",
+            "wait_for"
+        ]
+    );
     for schema in tools() {
         let name = schema["function"]["name"].as_str().unwrap();
         assert_eq!(

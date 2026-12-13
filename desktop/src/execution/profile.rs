@@ -16,7 +16,7 @@ mod tests;
 const KEY: &str = "native-tool-profiles-v1";
 const SERVICE: &str = "com.cmspark.native.tool.v1";
 const INVALID: &str = "工具连接配置无效，请核对。";
-const VAULT: &str = "未能访问登录钥匙串中的工具凭据。请核对授权或重新保存连接。";
+const VAULT: &str = "未能访问系统凭据库中的工具凭据。请核对授权或重新保存连接。";
 const MAX: usize = 32;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,7 +86,7 @@ fn fingerprint(data: &impl Serialize) -> Result<String> {
     Ok(hex::encode(digest(&SHA256, &bytes)))
 }
 
-fn identity(invocation: &Prepared) -> Result<String> {
+pub(crate) fn identity(invocation: &Prepared) -> Result<String> {
     let Route::Local(program) = &invocation.route else {
         return Err(INVALID.into());
     };
@@ -145,6 +145,12 @@ impl Profile {
         // Reuse the usual destination + argument validation without sending
         // anything. The actual MCP action or ACP prompt is never a preference.
         let checked = target.prepare(Mode::List, "", "")?;
+        #[cfg(windows)]
+        if token.len()
+            > windows_sys::Win32::Security::Credentials::CRED_MAX_CREDENTIAL_BLOB_SIZE as usize
+        {
+            return Err("Windows 工具凭据最多 2560 字节。".into());
+        }
         if !token.is_empty()
             && (!valid_credential(token) || name.contains(token) || checked.preview.contains(token))
         {
@@ -222,13 +228,13 @@ impl Profile {
         let (label, variable) = match &self.auth {
             Auth::Anonymous => ("无凭据".to_owned(), None),
             Auth::Bearer if matches!(&self.target,Target::HttpsOrLoopback{url} if url.starts_with("https://")) => {
-                ("Bearer · 登录钥匙串".into(), None)
+                ("Bearer · 系统凭据库".into(), None)
             }
             Auth::Environment {
                 name,
                 identity: enrolled,
             } if env_name(name) && identity(&prepared)? == *enrolled => {
-                (format!("环境变量 {name} · 登录钥匙串"), Some(name.clone()))
+                (format!("环境变量 {name} · 系统凭据库"), Some(name.clone()))
             }
             _ => return Err("连接或程序已变化，请重新保存并授权。".into()),
         };
@@ -334,6 +340,9 @@ pub(super) struct Credential {
     pub(super) variable: Option<String>,
 }
 
+#[cfg(not(target_os = "macos"))]
+mod vault;
+#[cfg(target_os = "macos")]
 pub(super) fn read(account: &str) -> Result<Zeroizing<String>> {
     if cfg!(any(test, feature = "snapshot")) {
         return Err(VAULT.into());
@@ -348,6 +357,26 @@ pub(super) fn read(account: &str) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(text.to_owned()))
 }
 
+#[cfg(not(target_os = "macos"))]
+pub(super) fn read(account: &str) -> Result<Zeroizing<String>> {
+    if cfg!(any(test, feature = "snapshot")) {
+        return Err(VAULT.into());
+    }
+    let bytes = vault::load(account)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| VAULT)?;
+    if !valid_credential(text) {
+        return Err(VAULT.into());
+    }
+    Ok(Zeroizing::new(text.to_owned()))
+}
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn write(account: &str, token: Option<&str>) -> Result<()> {
+    if cfg!(any(test, feature = "snapshot")) || token.is_some_and(|t| !valid_credential(t)) {
+        return Err(VAULT.into());
+    }
+    vault::change(account, token)
+}
+#[cfg(target_os = "macos")]
 pub(crate) fn write(account: &str, token: Option<&str>) -> Result<()> {
     if cfg!(any(test, feature = "snapshot")) {
         return Err(VAULT.into());
