@@ -34,6 +34,8 @@ macOS 可以直接执行 `bash desktop/package-macos.sh --dmg`，生成带权限
 
 ## 维护边界
 
+待评估的功能记录在[产品待办](docs/backlog.md)。
+
 - [Cargo.toml](Cargo.toml) 的 `workspace.package.version` 是桌面版本来源。更新检查只读取本仓库的正式发行包。两个 Rust crate 共享根目录锁文件。
 - [desktop](desktop) 存放界面、后台、内置模板与资源。[lease](lease) 管理输入权。[verification](verification) 保留 Anneal 对单个版本比较函数的证明、反例和回执。
 - [chrome-extension](chrome-extension) 是独立可选的浏览器客户端。只有构建扩展和运行[配对验收](desktop/tests/integration)时才需要 Node。单独编译桌面无需安装扩展或检出其他仓库。

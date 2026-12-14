@@ -4,7 +4,7 @@ use super::*;
 
 impl Workspace {
     fn local_catalog_model(&self) -> Option<Endpoint> {
-        self.active_endpoint().ok().filter(|e| {
+        self.auxiliary_endpoint().ok().filter(|e| {
             e.provider() == Provider::Local && store::host_config::valid_model(&self.chosen)
         })
     }
@@ -16,13 +16,33 @@ impl Workspace {
         cx: &mut Context<Self>,
         finish: impl FnOnce(&mut Workspace, Result<String>) -> Value + 'static,
     ) {
-        let endpoint = self.local_catalog_model().filter(|_| {
+        self.catalog_extract_for(peer, m, messages, None, cx, finish)
+    }
+    pub(in crate::host) fn catalog_extract_for(
+        &mut self,
+        peer: u64,
+        m: &Value,
+        messages: Vec<Value>,
+        todo: Option<(crate::runtime::Model, String)>,
+        cx: &mut Context<Self>,
+        finish: impl FnOnce(&mut Workspace, Result<String>) -> Value + 'static,
+    ) {
+        let receiver = match &todo {
+            Some((model, revision)) => (model.endpoint.provider() == Provider::Local
+                && self.current_todo_receiver(model, revision)
+                && self.host.active(peer))
+            .then(|| (model.endpoint.clone(), model.name.clone())),
+            None => self
+                .local_catalog_model()
+                .map(|endpoint| (endpoint, self.chosen.clone())),
+        }
+        .filter(|_| {
             self.host.browser.panel_surface(peer)
                 && !self.studio.quitting
                 && !self.host.probes.contains_key(&peer)
                 && self.host.probes.len() < 4
         });
-        let Some(endpoint) = endpoint else {
+        let Some((endpoint, model)) = receiver else {
             let reply = finish(
                 self,
                 Err("请先选定本机模型，等待正在处理的请求完成。".into()),
@@ -33,12 +53,12 @@ impl Workspace {
         let job = Request {
             endpoint,
             messages,
-            model: self.chosen.clone(),
+            model,
             task: Task::Extract,
             stop: Arc::default(),
             fallback: false,
         };
-        self.dispatch_panel_model(peer, m, job, cx, move |w, reply| {
+        self.dispatch_panel_model(peer, m, job, todo, cx, move |w, reply| {
             let text = if w.studio.migration.busy() || !w.host.browser.panel_surface(peer) {
                 Err(STOPPED.to_string())
             } else if reply["ok"] == true {

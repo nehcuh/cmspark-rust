@@ -280,6 +280,45 @@ fn save(
     result.map_err(|e| format!("{e}已保留之前的片段，请在文件夹中核对。"))
 }
 
+fn open(stop: Arc<AtomicBool>) -> Result<(Input, impl Sized), String> {
+    if stop.load(Ordering::Acquire) {
+        return Err(CANCELLED.into());
+    }
+    #[cfg(not(test))]
+    let pair = device::open(stop)?;
+    #[cfg(test)]
+    let pair = tests::synthetic(stop)?;
+    Ok(pair)
+}
+
+pub(super) fn dictate(
+    signals: &super::dictation::Signals,
+) -> Result<super::dictation::Pcm, String> {
+    let (input, stream) = open(signals.stop.clone())?;
+    let mut clock = crate::transcription::PcmClock::new(input.rate);
+    let mut append = |packet: Packet, pcm: &mut super::dictation::Pcm| {
+        clock.push(&packet.bytes[..packet.len], |_, block| {
+            super::dictation::extend(pcm, block.into_iter())
+        });
+        Ok(())
+    };
+    let captured = signals.listen(
+        &input.rx,
+        || input.failed.get().map(Failure::message),
+        &mut append,
+    );
+    drop(stream);
+    if let Some(reason) = input.failed.get() {
+        return Err(reason.message().into());
+    }
+    let mut pcm = captured?;
+    for packet in input.rx.try_iter() {
+        append(packet, &mut pcm)?;
+    }
+    super::dictation::extend(&mut pcm, clock.finish().into_iter());
+    Ok(pcm)
+}
+
 pub(super) fn record(
     path: &Path,
     stop: Arc<AtomicBool>,
@@ -288,12 +327,6 @@ pub(super) fn record(
 ) -> Result<(), String> {
     let _permit = super::Permit::acquire(&stop)?;
     let file = Microphone::open(path).map_err(|_| SAVE_ERROR)?;
-    if stop.load(Ordering::Acquire) {
-        return Err(CANCELLED.into());
-    }
-    #[cfg(not(test))]
-    let (input, stream) = device::open(stop.clone())?;
-    #[cfg(test)]
-    let (input, stream) = tests::synthetic(stop.clone())?;
+    let (input, stream) = open(stop.clone())?;
     save(file, &stop, ready, captions, input, stream)
 }

@@ -25,14 +25,17 @@ use std::{
 mod model;
 pub use model::Proposal;
 pub use model::{LANGUAGES, Model};
+pub(crate) use model::{
+    MINUTES_TEMPLATE_LIMIT, MinutesContext, MinutesTemplate, json_body, verified_notes,
+};
 pub use model::{ReviewAction, ReviewTask};
-pub(crate) use model::{json_body, verified_notes};
 
 /// A private, immutable copy of exactly the transcript reviewed for release.
 /// A changed file or a new approval session must never substitute its content.
 pub struct MinutesSource {
     text: zeroize::Zeroizing<String>,
     pub count: usize,
+    pub(crate) context: MinutesContext,
 }
 
 impl MinutesSource {
@@ -49,7 +52,11 @@ impl MinutesSource {
             return Err("转写文本已变化或超出 2 MiB".into());
         }
         let count = model::sections(&text)?.len();
-        Ok(Self { text, count })
+        Ok(Self {
+            text,
+            count,
+            context: MinutesContext::default(),
+        })
     }
 }
 
@@ -141,7 +148,10 @@ impl Request {
                 },
             ),
             Self::Transcribe(id, _) => (Kind::Transcribe, Some(*id), "txt"),
-            Self::Minutes(id, ..) => (Kind::Minutes, Some(*id), "md"),
+            Self::Minutes(id, _, source) => {
+                source.context.validate()?;
+                (Kind::Minutes, Some(*id), "md")
+            }
             Self::Review(_, task) => {
                 task.description()?;
                 (task.kind(), Some(task.doc.job.id), "md")
@@ -799,7 +809,7 @@ fn save(
             if MinutesSource::read(source()?)?.text != approved.text {
                 return Err("转写内容已变化，请重新核对。".into());
             }
-            let summary = model.minutes(&approved.text, stop.clone())?;
+            let summary = model.minutes(&approved.text, &approved.context, stop.clone())?;
             write_text(out, &summary, &stop)?;
         }
         _ => return Err("无效的会议任务".into()),

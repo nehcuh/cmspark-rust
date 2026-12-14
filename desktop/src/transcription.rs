@@ -22,6 +22,22 @@ pub(crate) fn audible(pcm: &[f32]) -> bool {
     pcm.iter().map(|x| x * x).sum::<f32>() > (pcm.len() as f32) * 0.003_f32.powi(2)
 }
 
+/// Treat silence and isolated impulses alike for every one-shot decoder.
+/// This never drops samples from a user-approved meeting recording.
+pub(crate) fn has_signal(samples: &[f32]) -> bool {
+    // At least 1 ms of non-zero PCM and an audible 20 ms block at 16 kHz.
+    samples.chunks(320).any(audible) && samples.iter().filter(|&&v| v != 0.).nth(15).is_some()
+}
+
+pub(crate) fn plain_speech(stamped: &str) -> Option<String> {
+    let text = stamped
+        .lines()
+        .filter_map(|s| s.split_once("] ").map(|(_, body)| body))
+        .collect::<Vec<_>>()
+        .join(" ");
+    (stamped.is_empty() || !text.trim().is_empty()).then_some(text)
+}
+
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) fn pcm_header(size: u32) -> [u8; 44] {
     pcm_header_at(size, 16_000)

@@ -75,6 +75,37 @@ fn selected(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
+/// Read a single regular file picked by the desktop user. File paths stay
+/// on this side of the parser boundary, including on failure.
+pub(in crate::host) fn selected_attachment(
+    path: &Path,
+    database: &Path,
+) -> Result<Zeroizing<Vec<u8>>> {
+    if !database.is_absolute() || !allowed(path, database, Kind::KnowledgeFile) {
+        return Err(INVALID.into());
+    }
+    selected(path)
+}
+
+/// Called on a worker for one explicit desktop selection. The existing
+/// document parser receives only file bytes and a validated extension.
+pub(crate) fn read_minutes_file(path: &Path, database: &Path) -> Result<String> {
+    if !allowed(path, database, Kind::KnowledgeFile) {
+        return Err(INVALID.into());
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .ok_or(INVALID)?
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "md" | "txt" | "docx") {
+        return Err("请选择 Markdown、TXT 或 DOCX 文件。".into());
+    }
+    let data = selected(path)?;
+    let text = uploads::selected_text(&ext, &data, &AtomicBool::default())?;
+    Ok(store::host_resources::minutes_text(&text, ext == "md")?.to_owned())
+}
+
 pub(super) fn prepare(
     source: Source,
     kind: Kind,
@@ -295,4 +326,75 @@ pub(super) fn allowed(path: &Path, database: &Path, kind: Kind) -> bool {
     let file = lower(path);
     let db = lower(database);
     !file.starts_with(&db) && !db.starts_with(&file)
+}
+
+#[cfg(test)]
+mod minutes_tests {
+    use super::read_minutes_file;
+    use crate::execution::fixture_project;
+    use std::{
+        fs,
+        io::{Cursor, Write},
+    };
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    fn minutes_file_accepts_only_complete_protected_text_and_passive_docx() {
+        let fixture = fixture_project();
+        let root = fixture.path().canonicalize().unwrap();
+        let database = root.join("database");
+        fs::create_dir(&database).unwrap();
+        let read = |name: &str| read_minutes_file(&root.join(name), &database);
+        fs::write(
+            root.join("SKILL.md"),
+            "\u{feff}---\nname: local-source\n---\n仅供本场参考\n",
+        )
+        .unwrap();
+        assert_eq!(read("SKILL.md").unwrap(), "仅供本场参考");
+        fs::write(root.join("notes.TXT"), "会议背景\n核对编号").unwrap();
+        assert_eq!(read("notes.TXT").unwrap(), "会议背景\n核对编号");
+        let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
+        for (path, text) in [
+            (
+                "word/document.xml",
+                "<w:document><w:body><w:p><w:r><w:t>参考正文</w:t></w:r></w:p></w:body></w:document>",
+            ),
+            ("word/_rels/document.xml.rels", "UNREAD"),
+            ("word/vbaProject.bin", "UNREAD"),
+        ] {
+            archive
+                .start_file(path, SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(text.as_bytes()).unwrap();
+        }
+        fs::write(
+            root.join("brief.docx"),
+            archive.finish().unwrap().into_inner(),
+        )
+        .unwrap();
+        assert_eq!(read("brief.docx").unwrap(), "参考正文");
+        for (name, text) in [
+            ("database/notes.txt", "私有记录"),
+            ("hidden.exe", "不可读取"),
+            (".hidden.txt", "不可读取"),
+            ("broken.docx", "not a document"),
+            ("empty.md", "---\nname: empty\n---\n"),
+            ("broken.md", "---\nname: hidden\nincomplete"),
+            ("unsafe.md", "-----BEGIN PRIVATE KEY-----"),
+            ("control.txt", "text\u{202e}hidden"),
+        ] {
+            fs::write(root.join(name), text).unwrap();
+            assert!(read(name).is_err(), "{name}");
+        }
+        fs::write(root.join("long.md"), "x".repeat(100_001)).unwrap();
+        assert!(read("long.md").is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("notes.TXT"), root.join("linked.txt")).unwrap();
+            assert!(read("linked.txt").is_err());
+            fs::hard_link(root.join("notes.TXT"), root.join("alias.txt")).unwrap();
+            assert!(read("alias.txt").is_err());
+        }
+        assert_eq!(fs::read_dir(database).unwrap().count(), 1);
+    }
 }

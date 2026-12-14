@@ -4,13 +4,32 @@ use crate::{Store, Workspace, inference, menu};
 use gpui_kit::{AnyWindowHandle, Context};
 use uuid::Uuid;
 
+// Only a pending, unsent draft holds bytes. Never persist the expanded file
+// content, borrow an extension upload slot or return it as conversation history.
+pub(crate) struct Files {
+    pub(crate) names: Vec<String>,
+    pub(crate) background: String,
+    pub(crate) pictures: Vec<inference::Picture>,
+    pub(crate) digest: String,
+    pub(crate) limits: crate::store::host_config::UploadLimits,
+    pub(crate) selection: Uuid,
+}
+
+pub(crate) struct Project {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) revision: i64,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) token: Option<Uuid>,
     pub(crate) window: Option<AnyWindowHandle>,
     pub(crate) thread: String,
     pub(crate) draft: String,
-    last_reply: Option<String>,
+    pub(crate) files: Option<Files>,
+    pub(crate) project: Option<Project>,
+    pub(crate) last_reply: Option<String>,
     ticket: Option<u64>,
     closed_at: Option<std::time::Instant>,
 }
@@ -49,7 +68,11 @@ impl State {
         let Some(closed) = self.closed_at.take() else {
             return;
         };
-        if self.thread.is_empty() || !self.draft.is_empty() || self.running(db) {
+        if self.thread.is_empty()
+            || !self.draft.is_empty()
+            || self.files.is_some()
+            || self.running(db)
+        {
             return;
         }
         let minutes = db.quick_idle();
@@ -59,11 +82,15 @@ impl State {
     }
     pub(crate) fn reset(&mut self) {
         self.thread.clear();
+        self.project = None;
+        self.files = None;
         self.ticket = None;
         self.last_reply = None;
     }
     pub(crate) fn resume(&mut self, thread: String, last: String) {
         self.thread = thread;
+        self.project = None;
+        self.files = None;
         self.last_reply = Some(last);
         self.ticket = None;
     }
@@ -107,13 +134,23 @@ impl Workspace {
     ) -> crate::Result<()> {
         let db = self.local.as_mut().ok_or("对话不可用")?;
         let chat = &mut self.studio.quick;
-        let (req, turn) = db.begin_quick(&chat.thread, body)?;
+        let project = chat.project.as_ref().map(|p| (p.id.as_str(), p.revision));
+        let files = chat
+            .files
+            .as_ref()
+            .map(|f| (f.names.as_slice(), f.background.as_str(), f.digest.as_str()));
+        let (req, turn) = db.begin_quick_with(&chat.thread, body, project, files)?;
+        let pictures = chat.files.take().map(|f| f.pictures).unwrap_or_default();
+        let assigned = chat.project.take().is_some();
         chat.thread = turn.thread;
         chat.last_reply = Some(turn.reply);
         chat.ticket = Some(req.ticket);
         chat.draft.clear();
         self.host.track(db, req.ticket, None, false);
-        self.run_text(req, endpoint);
+        if assigned {
+            self.host.quick_projects_changed(db);
+        }
+        self.run_text_as(req, endpoint, self.chosen.clone(), pictures);
         self.refresh(cx);
         self.update_menu();
         cx.notify();

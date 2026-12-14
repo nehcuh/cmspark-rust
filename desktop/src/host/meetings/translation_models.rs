@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     inference::{Endpoint, Provider},
     runtime::Model,
+    store::host_config::ModelTask,
 };
 use std::sync::{
     Arc,
@@ -38,37 +39,68 @@ fn error() -> Value {
 }
 impl Workspace {
     pub(crate) fn text_target(&self, translate: bool) -> crate::Result<Model> {
-        if translate && let Some(m) = self.pinned_translation()? {
-            return Ok(m);
+        if translate {
+            self.task_target(ModelTask::Translation)
+        } else {
+            self.main_target()
         }
+    }
+    fn main_target(&self) -> crate::Result<Model> {
         if self.chosen.is_empty() {
             return Err("请在设置中选择模型。".into());
         }
         Ok(Model {
-            endpoint: self.active_endpoint()?,
+            endpoint: self.auxiliary_endpoint()?,
             name: self.chosen.clone(),
             usage: self.request_usage,
         })
     }
     pub(crate) fn unchanged_text_target(&self, model: &Model, translate: bool) -> bool {
-        self.text_target(translate).is_ok_and(|m| {
-            model.name == m.name
-                && model.usage == m.usage
-                && model.endpoint.same_connection(&m.endpoint)
-        })
+        self.text_target(translate)
+            .is_ok_and(|m| model.same_target(&m))
+    }
+    pub(crate) fn unchanged_task_target(&self, model: &Model, task: ModelTask) -> bool {
+        self.task_target(task).is_ok_and(|m| model.same_target(&m))
+    }
+    pub(crate) fn task_target(&self, task: ModelTask) -> crate::Result<Model> {
+        match self.pinned_task(task)? {
+            Some(model) => Ok(model),
+            None => self.task_options(self.main_target()?, task),
+        }
+    }
+    fn task_options(&self, mut model: Model, task: ModelTask) -> crate::Result<Model> {
+        use crate::inference::Effort;
+        let effort = self.auxiliary_effort()?;
+        model.endpoint = match task {
+            ModelTask::Translation | ModelTask::ImageTranslation => model
+                .endpoint
+                .with_translation_effort(&model.name, effort, task == ModelTask::ImageTranslation),
+            ModelTask::Visual => model.endpoint.with_effort(Effort::None, true),
+            ModelTask::Minutes | ModelTask::Todo => model.endpoint.with_effort(effort, true),
+        };
+        Ok(model)
     }
     pub(crate) fn pinned_translation(&self) -> crate::Result<Option<Model>> {
+        self.pinned_task(ModelTask::Translation)
+    }
+    // Only an unbound task inherits chat. A damaged or deleted binding must
+    // never silently redirect a transcript or image to a different endpoint.
+    pub(crate) fn pinned_task(&self, task: ModelTask) -> crate::Result<Option<Model>> {
         let Some(db) = &self.local else {
             return Ok(None);
         };
-        let Some((base, name)) = db.translation_target()? else {
+        let Some((base, name)) = db.task_target(task)? else {
             return Ok(None);
         };
-        Ok(Some(Model {
-            endpoint: Endpoint::local(&base, "")?,
-            name,
-            usage: self.request_usage,
-        }))
+        self.task_options(
+            Model {
+                endpoint: Endpoint::local(&base, "")?,
+                name,
+                usage: self.request_usage,
+            },
+            task,
+        )
+        .map(Some)
     }
     pub(crate) fn translation_destination(&self) -> String {
         match self.pinned_translation() {

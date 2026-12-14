@@ -48,6 +48,14 @@ pub(super) fn read(raw: Option<String>) -> Result<Vec<Profile>> {
     Ok(profiles)
 }
 
+pub(super) fn task_profile<'a>(profiles: &'a [Profile], id: &str) -> Result<&'a Profile> {
+    let profile = profiles.iter().find(|p| p.id == id).ok_or(NOT_FOUND)?;
+    if crate::library::policy::sensitive(&profile.model_name.to_lowercase()) {
+        return Err("MODEL_ENDPOINT_INVALID");
+    }
+    Ok(profile)
+}
+
 impl Snapshot {
     pub(super) fn center(&self, revision: &str) -> Value {
         let selected = self
@@ -67,7 +75,10 @@ impl Snapshot {
             "type":"model.center.state","config_revision":revision,
             "model_center":{
                 "profiles":profiles, "main_model":main, "chat_profile_id":self.selected,
-                "meeting_minutes_profile_id":null,"meeting_visual_profile_id":null,
+                "meeting_minutes_profile_id":self.tasks.meeting_minutes,
+                "meeting_visual_profile_id":self.tasks.meeting_visual,
+                "image_translation_profile_id":self.tasks.image_translation,
+                "screenshot_todo_profile_id":self.tasks.screenshot_todo,
                 "configured_vision":null,
                 "translation":self.translation.view()
             }
@@ -82,12 +93,11 @@ impl Snapshot {
             "save_current" => &["name"],
             "rename" => &["profile_id", "name"],
             "remove" => &["profile_id"],
-            "bind" if data["scope"] == "chat" => &["scope", "profile_id"],
+            "bind" => &["scope", "profile_id"],
             "set_translation" => {
                 self.translation = super::translation::Binding::parse(data, &self.profiles)?;
                 return Ok(());
             }
-            "bind" => return Err(RESTRICTED),
             _ => return Err(INVALID),
         };
         if allowed.len() + 1 != fields.len() || allowed.iter().any(|k| !fields.contains_key(*k)) {
@@ -102,6 +112,15 @@ impl Snapshot {
         };
         let id = &data["profile_id"];
         if kind == "bind" {
+            let scope = data["scope"].as_str().ok_or(INVALID)?;
+            if scope != "chat" {
+                let profile = if id.is_null() {
+                    None
+                } else {
+                    Some(task_profile(&self.profiles, id.as_str().ok_or(INVALID)?)?)
+                };
+                return self.tasks.bind(scope, profile);
+            }
             if id.is_null() {
                 self.selected = None;
             } else {
@@ -116,6 +135,7 @@ impl Snapshot {
             let index = position(id)?;
             if self.selected.as_ref() == Some(&self.profiles[index].id)
                 || self.translation.references(&self.profiles[index].id)
+                || self.tasks.references(&self.profiles[index].id)
             {
                 return Err("MODEL_PROFILE_IN_USE");
             }

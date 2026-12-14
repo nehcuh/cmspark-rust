@@ -129,6 +129,7 @@ impl Fixture {
             let request: Value = serde_json::from_slice(&body).unwrap();
             let rows: Value =
                 serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(rows.as_object().unwrap().len(), 1);
             assert_eq!(rows["transcript"][line - 1]["line"], line);
             assert_eq!(
                 rows["transcript"][line - 1]["text"],
@@ -420,6 +421,63 @@ fn minutes_publish_only_when_the_selected_row_supports_the_quote() {
     assert!(notes.contains("[00:00:01.200–00:00:02.300]") && notes.contains("周五交付"));
     assert!(!notes.contains("周一检查"));
     assert_eq!(fs::read_to_string(f.path(&transcript)).unwrap(), TRANSCRIPT);
+}
+
+#[test]
+fn minutes_use_only_the_selected_materials_and_require_transcript_evidence() {
+    let mut f = Fixture::new();
+    let transcript = f.transcript();
+    let path = f.path(&transcript);
+    for valid in [false, true] {
+        let mut source = MinutesSource::read(&path).unwrap();
+        source.context = MinutesContext {
+            template: "## 决议\n## 待办\n## 未涉及的话题\n".into(),
+            reference: "甲方别名".into(),
+            selected: vec![
+                json!({"kind":"skill","name":"复盘","text":"优先列出分工","key":"local-id"}),
+                json!({"kind":"knowledge","name":"背景","text":"资料声称周六交付"}),
+            ],
+        };
+        let (base, server) = serve(move |socket, _, bytes| {
+            let wire: Value = serde_json::from_slice(&bytes).unwrap();
+            let messages = &wire["messages"];
+            let system = messages[0]["content"].as_str().unwrap();
+            assert!(system.contains("section") && system.contains("transcript"));
+            assert!(!system.contains("优先列出分工") && !system.contains("甲方别名"));
+            let request: Value =
+                serde_json::from_str(messages[1]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(request["template"], "## 决议\n## 待办\n## 未涉及的话题\n");
+            assert_eq!(request["reference"], "甲方别名");
+            assert_eq!(
+                request["selected"],
+                json!([
+                    {"kind":"skill","name":"复盘","text":"优先列出分工"},
+                    {"kind":"knowledge","name":"背景","text":"资料声称周六交付"}
+                ])
+            );
+            let notes = json!({"items":[
+                {"section":2,"point":"开展检查","line":1,"quote":"周一检查"},
+                {"section":"决议","point":"交付日期","line":2,"quote":if valid {"周五交付"}else{"周六交付"}}
+            ]});
+            let delta = json!({"choices":[{"delta":{"content":notes.to_string()}}]});
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {delta}\n\ndata: [DONE]\n\n").unwrap();
+        });
+        f.start(Request::Minutes(transcript.id, model(base), source));
+        let notes = f.finish();
+        server.join().unwrap();
+        assert_eq!(notes.saved(), valid, "{}", notes.detail);
+        if valid {
+            let text = fs::read_to_string(f.path(&notes)).unwrap();
+            assert!(text.find("## 决议").unwrap() < text.find("## 待办").unwrap());
+            assert!(text.contains("[00:00:01.200–00:00:02.300]　「周五交付」"));
+            assert!(
+                !text.contains("周六") && !text.contains("未涉及") && !text.contains("甲方别名")
+            );
+        } else {
+            assert!(!f.path(&notes).exists());
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), TRANSCRIPT);
+    }
 }
 
 #[test]

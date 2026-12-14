@@ -8,6 +8,10 @@ pub(super) const MAX_BINDINGS: i64 = 8192;
 pub(super) const MAX_REVISION: i64 = 9_007_199_254_740_991;
 const PROJECT_SELECT: &str = "SELECT id,name,created_at,updated_at,archived_at FROM projects";
 type ProjectResult<T> = std::result::Result<T, &'static str>;
+type ProjectChoice = (String, String);
+
+#[cfg(test)]
+mod quick_tests;
 
 pub(super) fn init(db: &Connection) -> super::Result<()> {
     db.execute_batch(
@@ -192,7 +196,157 @@ fn error_copy(code: &str) -> &'static str {
     }
 }
 
+fn check_revision(current: i64, expected: i64) -> ProjectResult<()> {
+    if current != expected {
+        return Err("PROJECT_CONFLICT");
+    }
+    if !(0..MAX_REVISION).contains(&current) {
+        return Err("PROJECT_LIMIT");
+    }
+    Ok(())
+}
+
+fn advance_revision(db: &Connection, current: i64) -> ProjectResult<()> {
+    let changed = db
+        .execute(
+            "UPDATE project_state SET revision=revision+1 WHERE singleton=1 AND revision=?",
+            [current],
+        )
+        .map_err(write_error)?;
+    if changed != 1 {
+        return Err("PROJECT_CONFLICT");
+    }
+    Ok(())
+}
+
+fn set_binding(
+    db: &Connection,
+    row: i64,
+    target: Option<&str>,
+    busy: impl FnOnce() -> bool,
+) -> ProjectResult<()> {
+    if let Some(id) = target {
+        let project = db
+            .query_row(&format!("{PROJECT_SELECT} WHERE id=?"), [id], project_row)
+            .optional()
+            .map_err(|_| "PROJECT_STORE_INVALID")?
+            .ok_or("PROJECT_NOT_FOUND")?;
+        if !project["archived_at"].is_null() {
+            return Err("PROJECT_ARCHIVED");
+        }
+    }
+    // Keep the wire protocol’s target-error precedence even for a busy editor.
+    if busy() {
+        return Err("PROJECT_THREAD_BUSY");
+    }
+    if let Some(id) = target {
+        let other: i64 = db
+            .query_row(
+                "SELECT count(*) FROM project_bindings WHERE thread<>?",
+                [row],
+                |row| row.get(0),
+            )
+            .map_err(|_| "PROJECT_STORE_INVALID")?;
+        if other >= MAX_BINDINGS {
+            return Err("PROJECT_LIMIT");
+        }
+        db.execute(
+            "INSERT INTO project_bindings(thread,project_id) VALUES(?,?)
+             ON CONFLICT(thread) DO UPDATE SET project_id=excluded.project_id",
+            params![row, id],
+        )
+        .map_err(write_error)?;
+    } else {
+        db.execute("DELETE FROM project_bindings WHERE thread=?", [row])
+            .map_err(write_error)?;
+    }
+    Ok(())
+}
+
+/// The thread, first message, membership and revision share the turn's transaction.
+pub(super) fn bind_new(
+    tx: &rusqlite::Transaction<'_>,
+    row: i64,
+    id: &str,
+    expected: i64,
+) -> super::Result<()> {
+    if !valid_uuid(id) {
+        return Err(error_copy("PROJECT_INVALID").into());
+    }
+    let current = revision(tx).map_err(|_| error_copy("PROJECT_STORE_INVALID"))?;
+    check_revision(current, expected).map_err(error_copy)?;
+    set_binding(tx, row, Some(id), || false).map_err(error_copy)?;
+    advance_revision(tx, current).map_err(error_copy)?;
+    Ok(())
+}
+
 impl Store {
+    pub(crate) fn quick_projects(&self) -> super::Result<(i64, Vec<ProjectChoice>)> {
+        let current = revision(&self.db).map_err(db_error)?;
+        let mut stmt = self
+            .db
+            .prepare("SELECT id,name FROM projects WHERE archived_at IS NULL ORDER BY rowid")
+            .map_err(db_error)?;
+        let projects = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(db_error)?;
+        Ok((current, projects))
+    }
+
+    pub(crate) fn quick_project(&self, thread: &str) -> super::Result<Option<ProjectChoice>> {
+        let row = self.host_id(thread, false)?;
+        self.db.query_row(
+            "SELECT p.id, CASE WHEN p.archived_at IS NULL THEN p.name ELSE p.name || '（已归档）' END
+             FROM project_bindings b JOIN projects p ON p.id=b.project_id WHERE b.thread=?",
+            [row],
+            |r| Ok((r.get(0)?, r.get(1)?))
+        ).optional().map_err(db_error)
+    }
+
+    pub(crate) fn quick_create_project(
+        &self,
+        name: &str,
+        expected: i64,
+    ) -> super::Result<ProjectChoice> {
+        let changed = self.quick_project_change(json!({
+            "type": "project.create", "name": name, "expected_revision": expected,
+        }))?;
+        let id = changed["project"]["id"]
+            .as_str()
+            .ok_or("项目记录不可用。")?;
+        let name = changed["project"]["name"]
+            .as_str()
+            .ok_or("项目记录不可用。")?;
+        Ok((id.to_owned(), name.to_owned()))
+    }
+
+    pub(crate) fn quick_set_project(
+        &self,
+        thread: &str,
+        id: Option<&str>,
+        expected: i64,
+    ) -> super::Result<()> {
+        // The host checks pending approvals, editor leases and the displayed tail.
+        // Recheck database-side eligibility before changing a live conversation.
+        self.quick_target(thread)?.reply()?;
+        self.quick_project_change(json!({
+            "type": "thread.project.set", "thread_id": thread, "project_id": id, "expected_revision": expected,
+        }))?;
+        Ok(())
+    }
+
+    fn quick_project_change(&self, mut message: Value) -> super::Result<Value> {
+        message["user_gesture"] = json!(true);
+        message["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+        let reply = self.project_request(&message, |_| false);
+        if reply["type"] != "project.changed" {
+            return Err(reply["error"].as_str().unwrap_or("项目记录不可用。").into());
+        }
+        Ok(reply)
+    }
+
     pub(crate) fn project_request(&self, m: &Value, busy: impl Fn(&str) -> bool) -> Value {
         let operation = m
             .get("operation_id")
@@ -263,12 +417,7 @@ impl Store {
                 }));
             }
         }
-        if current != expected {
-            return Err("PROJECT_CONFLICT");
-        }
-        if current == MAX_REVISION {
-            return Err("PROJECT_LIMIT");
-        }
+        check_revision(current, expected)?;
         let stamp = now();
         let mut changed = None;
         let mut result = json!({"revision":current+1});
@@ -301,44 +450,7 @@ impl Store {
                 {
                     return Err("PROJECT_THREAD_NOT_FOUND");
                 }
-                let target = m["project_id"].as_str();
-                if let Some(id) = target {
-                    let project = tx
-                        .query_row(&format!("{PROJECT_SELECT} WHERE id=?"), [id], project_row)
-                        .optional()
-                        .map_err(|_| "PROJECT_STORE_INVALID")?
-                        .ok_or("PROJECT_NOT_FOUND")?;
-                    if !project["archived_at"].is_null() {
-                        return Err("PROJECT_ARCHIVED");
-                    }
-                }
-                if busy(public) {
-                    return Err("PROJECT_THREAD_BUSY");
-                }
-                let bound: i64 = tx
-                    .query_row(
-                        "SELECT count(*) FROM project_bindings WHERE thread=?",
-                        [row],
-                        |row| row.get(0),
-                    )
-                    .map_err(|_| "PROJECT_STORE_INVALID")?;
-                let count: i64 = tx
-                    .query_row("SELECT count(*) FROM project_bindings", [], |row| {
-                        row.get(0)
-                    })
-                    .map_err(|_| "PROJECT_STORE_INVALID")?;
-                if target.is_some() && bound == 0 && count >= MAX_BINDINGS {
-                    return Err("PROJECT_LIMIT");
-                }
-                tx.execute("DELETE FROM project_bindings WHERE thread=?", [row])
-                    .map_err(write_error)?;
-                if let Some(id) = target {
-                    tx.execute(
-                        "INSERT INTO project_bindings(thread,project_id) VALUES(?,?)",
-                        params![row, id],
-                    )
-                    .map_err(write_error)?;
-                }
+                set_binding(&tx, row, m["project_id"].as_str(), || busy(public))?;
                 result["thread"] = self.host_row(row).map_err(|_| "PROJECT_STORE_INVALID")?;
                 result["thread_id"] = json!(public);
                 result["project_id"] = m["project_id"].clone();
@@ -393,11 +505,7 @@ impl Store {
                 changed = Some(id.to_string());
             }
         }
-        tx.execute(
-            "UPDATE project_state SET revision=? WHERE singleton=1",
-            [current + 1],
-        )
-        .map_err(write_error)?;
+        advance_revision(&tx, current)?;
         if let Some(id) = changed {
             result["project"] = tx
                 .query_row(&format!("{PROJECT_SELECT} WHERE id=?"), [id], project_row)
@@ -437,6 +545,10 @@ mod tests {
         );
         set["thread_id"] = json!("T");
         set["project_id"] = json!(project);
+        assert_eq!(
+            store.project_request(&set, |_| true)["error_code"],
+            "PROJECT_THREAD_BUSY"
+        );
         assert_eq!(store.project_request(&set, |_| false)["revision"], 2);
         assert_eq!(store.host_row(row).unwrap()["project_id"], project);
         let mut archive = request("project.archive", "123e4567-e89b-42d3-a456-426614174002", 2);
@@ -450,10 +562,18 @@ mod tests {
         assert!(archived["project"]["archived_at"].is_string());
         set["operation_id"] = json!("123e4567-e89b-42d3-a456-426614174003");
         set["expected_revision"] = json!(3);
+        for busy in [false, true] {
+            assert_eq!(
+                store.project_request(&set, |_| busy)["error_code"],
+                "PROJECT_ARCHIVED"
+            );
+        }
+        set["project_id"] = Value::Null;
         assert_eq!(
-            store.project_request(&set, |_| false)["error_code"],
-            "PROJECT_ARCHIVED"
+            store.project_request(&set, |_| true)["error_code"],
+            "PROJECT_THREAD_BUSY"
         );
+        assert_eq!(store.host_row(row).unwrap()["project_id"], project);
         store
             .db
             .execute("DELETE FROM threads WHERE id=?", [row])

@@ -84,6 +84,7 @@ impl Endpoint {
                     "stream": false,
                 });
                 self.apply_chat_limit(&mut payload);
+                self.apply_effort(model, &mut payload);
                 if final_only {
                     payload.as_object_mut().ok_or(BAD_RESPONSE)?.remove("tools");
                 }
@@ -532,6 +533,7 @@ mod tests {
         let expected_tools = tools();
         let (base, server) = serve(2, move |round, request| {
             assert_eq!(request["model"], MODEL);
+            assert_eq!(request["reasoning_effort"], "none");
             assert_eq!(request["stream"], false);
             assert_eq!(request["tools"], Value::Array(expected_tools.clone()));
             if round == 1 {
@@ -568,6 +570,7 @@ mod tests {
         let mut callback_count = 0;
         let mut output = String::new();
         let cache = endpoint
+            .with_effort(crate::inference::Effort::None, true)
             .with_tools(
                 MODEL,
                 messages(),

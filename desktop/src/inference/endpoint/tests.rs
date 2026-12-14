@@ -28,10 +28,12 @@ fn turns() -> Vec<Value> {
 
 fn tls(
     provider: Provider,
+    hostname: &str,
     cert_name: &str,
     respond: impl FnOnce(Server) + Send + 'static,
 ) -> (Endpoint, thread::JoinHandle<()>) {
-    let mut endpoint = Endpoint::confirm_remote(provider, "https://provider.test/", KEY).unwrap();
+    let mut endpoint =
+        Endpoint::confirm_remote(provider, &format!("https://{hostname}/"), KEY).unwrap();
     let Route::Remote(remote) = &mut endpoint.route else {
         unreachable!()
     };
@@ -45,7 +47,16 @@ fn serve(
     path: &'static str,
     respond: impl FnOnce(&mut Server, Vec<u8>) + Send + 'static,
 ) -> (Endpoint, thread::JoinHandle<()>) {
-    tls(provider, HOSTNAME, move |mut socket| {
+    serve_at(provider, HOSTNAME, path, respond)
+}
+
+fn serve_at(
+    provider: Provider,
+    host: &'static str,
+    path: &'static str,
+    respond: impl FnOnce(&mut Server, Vec<u8>) + Send + 'static,
+) -> (Endpoint, thread::JoinHandle<()>) {
+    tls(provider, host, host, move |mut socket| {
         let mut reader = BufReader::new(&mut socket);
         let mut headers = String::new();
         while !headers.ends_with("\r\n\r\n") {
@@ -53,7 +64,7 @@ fn serve(
         }
         assert!(headers.starts_with(&format!("{path} HTTP/1.1\r\n")));
         let headers = headers.to_ascii_lowercase();
-        assert!(headers.contains("host: provider.test\r\n"));
+        assert!(headers.contains(&format!("host: {host}\r\n")));
         assert_eq!(headers.matches(KEY).count(), 1);
         match provider {
             Provider::Anthropic => {
@@ -70,7 +81,7 @@ fn serve(
         let mut body = vec![0; len];
         reader.read_exact(&mut body).unwrap();
         assert!(!String::from_utf8_lossy(&body).contains(KEY));
-        assert_eq!(socket.conn.server_name(), Some(HOSTNAME));
+        assert_eq!(socket.conn.server_name(), Some(host));
         respond(&mut socket, body);
     })
 }
@@ -83,6 +94,67 @@ fn send(socket: &mut Server, content: &str) {
     )
     .unwrap();
     socket.flush().unwrap();
+}
+
+#[cfg(feature = "native-runtime")]
+#[test]
+fn reasoning_matches_the_approved_provider_and_preserves_the_output_limit() {
+    for (provider, host, path, model, keys, response) in [
+        (
+            Provider::OpenAi,
+            "api.openai.com",
+            "POST /v1/chat/completions",
+            "gpt-5.4",
+            json!({"reasoning_effort":"xhigh","max_completion_tokens":1024}),
+            json!({"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}),
+        ),
+        (
+            Provider::Responses,
+            "api.openai.com",
+            "POST /v1/responses",
+            "gpt-6.2-sol",
+            json!({"reasoning":{"effort":"max"},"max_output_tokens":1024}),
+            json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}),
+        ),
+        (
+            Provider::Anthropic,
+            "api.anthropic.com",
+            "POST /v1/messages",
+            "claude-opus-4-6",
+            json!({"thinking":{"type":"adaptive"},"output_config":{"effort":"max"},"max_tokens":1024}),
+            json!({"stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]}),
+        ),
+        (
+            Provider::OpenAi,
+            HOSTNAME,
+            "POST /v1/chat/completions",
+            "gpt-5.4",
+            json!({"max_tokens":1024}),
+            json!({"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}),
+        ),
+    ] {
+        let (endpoint, server) = serve_at(provider, host, path, move |socket, body| {
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            for key in [
+                "reasoning_effort",
+                "reasoning",
+                "thinking",
+                "output_config",
+                "max_tokens",
+                "max_output_tokens",
+                "max_completion_tokens",
+            ] {
+                assert_eq!(request.get(key), keys.get(key), "{model} {key}");
+            }
+            send(socket, &response.to_string());
+        });
+        let result = endpoint
+            .with_effort(Effort::Max, false)
+            .for_chat(1024)
+            .stream_measured(model, turns(), Arc::default(), false, |_| {});
+        server.join().unwrap();
+        result.unwrap();
+    }
 }
 
 #[test]
@@ -331,7 +403,7 @@ fn tls_streams_read_only_visible_deltas_and_normalize_cache_denominators() {
 
 #[test]
 fn tls_mismatched_identity_never_receives_credentials() {
-    let (ep, server) = tls(Provider::OpenAi, "wrong.test", |mut socket| {
+    let (ep, server) = tls(Provider::OpenAi, HOSTNAME, "wrong.test", |mut socket| {
         let mut byte = [0u8; 1];
         assert!(socket.read(&mut byte).is_err());
     });

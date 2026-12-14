@@ -11,6 +11,8 @@ use std::{
 use store::host_resources::import::Prepared;
 use uuid::Uuid;
 mod local;
+pub(crate) use local::read_minutes_file;
+pub(super) use local::selected_attachment;
 #[cfg(test)]
 mod tests;
 

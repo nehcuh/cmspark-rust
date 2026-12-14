@@ -16,6 +16,11 @@ use std::{
 use tokio::{net::TcpStream, time::timeout};
 use zeroize::Zeroizing;
 
+#[cfg(feature = "native-runtime")]
+mod effort;
+#[cfg(feature = "native-runtime")]
+pub(crate) use effort::Effort;
+
 const BAD_ENDPOINT: &str = "远程服务需要 HTTPS 域名和接口前缀，不能包含账号、参数或密钥";
 const BAD_KEY: &str = "请填写有效的 API Key";
 const CONNECT: &str = "无法连接模型服务，请检查地址、网络和端口";
@@ -120,6 +125,8 @@ pub struct Endpoint {
     revoked: Arc<AtomicBool>,
     route: Route,
     chat_output_limit: u64,
+    #[cfg(feature = "native-runtime")]
+    effort: Option<effort::Choice>,
 }
 
 impl Endpoint {
@@ -149,6 +156,8 @@ impl Endpoint {
             revoked: Arc::default(),
             route,
             chat_output_limit: 0,
+            #[cfg(feature = "native-runtime")]
+            effort: None,
         })
     }
 

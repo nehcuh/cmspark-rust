@@ -224,7 +224,7 @@ impl Workspace {
             && let Some(db) = &self.local
             && db.get("base").ok().flatten().as_ref() == Some(&self.endpoint)
             && db.get("model").ok().flatten().as_ref() == Some(&self.chosen)
-            && let Ok(endpoint) = self.active_endpoint()
+            && let Ok(endpoint) = self.auxiliary_endpoint()
             && endpoint.provider() == inference::Provider::Local
         {
             self.host.digests.permit = Some((endpoint, self.chosen.clone()));
@@ -319,8 +319,8 @@ impl Approval {
             && s.host.digests.peers.contains(&self.peer)
             && self.endpoint.provider() == inference::Provider::Local
             && s.chosen == self.model
-            && s.active_endpoint()
-                .is_ok_and(|e| self.endpoint.same_connection(&e))
+            && s.auxiliary_endpoint()
+                .is_ok_and(|e| self.endpoint.same_generation(&e))
     }
     fn valid(&self, s: &Workspace, job: &DigestJob) -> bool {
         self.authorized(s)

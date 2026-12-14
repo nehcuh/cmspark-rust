@@ -1,4 +1,4 @@
-//! Non-conversation calls share the desktop's active transport and revocation.
+//! Non-conversation calls use the approved transport and revocation scope.
 //! Never redirect a saved key based on a frame or change a saved connection.
 use super::*;
 use crate::inference::{Endpoint, Picture, Provider};
@@ -57,7 +57,12 @@ struct Request {
 }
 impl Request {
     fn read(w: &Workspace, m: &Value, task: Task) -> Result<Self> {
-        let endpoint = w.active_endpoint().map_err(|_| INVALID)?;
+        let endpoint = if task == Task::Notebook {
+            w.auxiliary_endpoint()
+        } else {
+            w.active_endpoint()
+        }
+        .map_err(|_| INVALID)?;
         let remote = endpoint.provider() != Provider::Local;
         if remote && !w.host_remote() {
             return Err("请在桌面端明确允许本次扩展连接使用当前远程模型。".into());
@@ -207,13 +212,14 @@ impl Workspace {
                 return;
             }
         };
-        self.dispatch_panel_model(peer, m, job, cx, |_, reply| reply)
+        self.dispatch_panel_model(peer, m, job, None, cx, |_, reply| reply)
     }
     fn dispatch_panel_model(
         &mut self,
         peer: u64,
         m: &Value,
         job: Request,
+        todo: Option<(crate::runtime::Model, String)>,
         cx: &mut Context<Self>,
         finish: impl FnOnce(&mut Workspace, Value) -> Value + 'static,
     ) {
@@ -265,11 +271,20 @@ impl Workspace {
                     }
                     let reply = if stop.load(Ordering::Acquire)
                         || w.studio.quitting
-                        || w.chosen != original
                         || w.host.remote_epoch != epoch
-                        || !w
-                            .active_endpoint()
-                            .is_ok_and(|current| current.same_connection(&endpoint))
+                        || match &todo {
+                            Some((model, revision)) => {
+                                !w.current_todo_receiver(model, revision)
+                                    || !w.host.browser.panel_surface(peer)
+                                    || !w.host.active(peer)
+                            }
+                            None => {
+                                w.chosen != original
+                                    || !w
+                                        .active_endpoint()
+                                        .is_ok_and(|current| current.same_connection(&endpoint))
+                            }
+                        }
                         || (endpoint.provider() != Provider::Local && !w.host_remote())
                     {
                         task.error(STOPPED)

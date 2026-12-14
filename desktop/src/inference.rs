@@ -12,6 +12,8 @@ mod tools;
 pub(crate) use tools::MAX_TOOLS;
 
 use crate::transport::run;
+#[cfg(feature = "native-runtime")]
+pub(crate) use endpoint::Effort;
 pub use endpoint::{Endpoint, Provider, validate_endpoint};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use serde_json::Value;
@@ -230,6 +232,8 @@ impl Endpoint {
         run(|| cancel.check(), async {
             let mut payload = self.payload(model, messages, request_usage)?;
             self.apply_chat_limit(&mut payload);
+            #[cfg(feature = "native-runtime")]
+            self.apply_effort(model, &mut payload);
             let limit = if pictures.is_empty() {
                 MAX_REQUEST
             } else {

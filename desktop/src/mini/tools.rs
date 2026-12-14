@@ -230,7 +230,8 @@ impl Tool {
     fn current(&self, model: &crate::runtime::Model, cx: &App) -> bool {
         self.owner.upgrade().is_some_and(|app| {
             app.read(cx)
-                .unchanged_text_target(model, self.kind == Kind::Translate)
+                .local_mini_model(self.kind.mode())
+                .is_ok_and(|current| model.same_target(&current))
         })
     }
     fn sync_target(&mut self, cx: &App) {
@@ -779,6 +780,49 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(cx.windows(), vec![main]);
         }
+    }
+
+    #[gpui_kit::test]
+    fn screenshot_translation_sends_only_to_its_confirmed_image_model(cx: &mut TestAppContext) {
+        let (main, app) = crate::tests::fixture(cx, false);
+        let (base, server) = crate::inference::tests::serve(|socket, headers, bytes| {
+            assert!(!headers.to_ascii_lowercase().contains("authorization:"));
+            let request: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(request["model"], "image-translator");
+            assert!(request.get("reasoning_effort").is_none());
+            assert!(
+                request["messages"][1]["content"][1]["image_url"]["url"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("data:image/png;base64,")
+            );
+            let result = json!({"version":1,"detected":"English","blocks":[{"type":"paragraph","text":[{"s":"Hello","lang":"English","t":"你好"}]}]});
+            let frame = json!({"choices":[{"delta":{"content":result.to_string()}}]});
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {frame}\n\ndata: [DONE]\n\n").unwrap();
+        });
+        main.update(cx,|_,_,cx|{
+            app.update(cx, |s,cx| {
+                s.chosen="chat".into();
+                let db=s.local.as_ref().unwrap();
+                let save=|action:Value| db.host_config(&json!({"type":"model.center.save","config_revision":db.host_config_revision().unwrap(),"action":action})).response;
+                let created=save(json!({"kind":"create","name":"image","provider":{"protocol":"openai","base_url":base,"model_name":"image-translator"}}));
+                let selected=save(json!({"kind":"bind","scope":"image_translation","profile_id":created["model_center"]["profiles"][0]["id"]}));
+                assert_eq!(selected["type"],"model.center.state");
+                let png=crate::store::host_activity::MiniTodo::fixture(0,"").png().to_vec();
+                open(Kind::ImageTranslation,Some(zeroize::Zeroizing::new(png)),cx);
+            });
+        }).unwrap();
+        let (window, tool) = current(cx, main);
+        window
+            .update(cx, |_, w, cx| {
+                assert!(tool.read(cx).stop.is_none());
+                assert!(tool.read(cx).description.contains("image-translator"));
+                w.click("mini-run", cx);
+            })
+            .unwrap();
+        wait(cx, &tool);
+        assert_eq!(tool.read_with(cx, |s, _| s.output.clone()), "你好");
+        server.join().unwrap();
     }
 
     #[gpui_kit::test]

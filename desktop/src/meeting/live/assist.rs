@@ -118,7 +118,7 @@ impl Assistant {
             && (p.model.name != name
                 || p.model.usage != usage
                 || !endpoint.is_some_and(|e| {
-                    e.provider() == Provider::Local && p.model.endpoint.same_connection(&e)
+                    e.provider() == Provider::Local && p.model.endpoint.same_generation(&e)
                 }))
         {
             self.revoke("模型或连接已更改，已停止发送字幕。");

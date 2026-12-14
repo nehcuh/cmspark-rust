@@ -1,14 +1,17 @@
 //! Paired extension settings. Only the saved local connection crosses this boundary.
 //! Neither a remote approval nor any in-memory credential is a Store preference.
 use super::{Connection, Store, Value, db_error, json};
-use crate::inference::validate_base;
+use crate::inference::{Effort, validate_base};
+use serde::Deserialize;
 
 mod data;
 pub(crate) use data::{MAX_DOC, UploadLimits};
 mod profiles;
 pub(crate) mod restore;
+mod tasks;
 mod translation;
 use profiles::Profile;
+pub(crate) use tasks::ModelTask;
 #[cfg(test)]
 mod tests;
 
@@ -45,19 +48,19 @@ pub(super) fn init(db: &Connection) -> super::Result<()> {
          );
          INSERT INTO host_revision VALUES (lower(hex(randomblob(16))),0);
          CREATE TEMP TRIGGER host_insert AFTER INSERT ON main.preferences
-         WHEN NEW.k IN ('base','model','conversation_font_size','send_shortcut','local_profiles','chat_profile','host_data','chat_output_limit','native_translation','native-shared-workspace-enabled-v1','native-shared-acp-enabled-v1','native-shared-mcp-enabled-v1','native-tool-profiles-v1')
+         WHEN NEW.k IN ('base','model','conversation_font_size','send_shortcut','local_profiles','chat_profile','host_data','chat_output_limit','reasoning_effort','auxiliary_reasoning_effort','native_translation','native_task_profiles','native-shared-workspace-enabled-v1','native-shared-acp-enabled-v1','native-shared-mcp-enabled-v1','native-tool-profiles-v1')
          BEGIN
            UPDATE host_revision SET seq=seq+1;
            DELETE FROM preferences WHERE NEW.k IN ('base','model') AND k='chat_profile';
          END;
          CREATE TEMP TRIGGER host_update AFTER UPDATE OF v ON main.preferences
-         WHEN NEW.v<>OLD.v AND NEW.k IN ('base','model')
+         WHEN NEW.v<>OLD.v AND NEW.k IN ('base','model','native_task_profiles','reasoning_effort','auxiliary_reasoning_effort')
          BEGIN
            UPDATE host_revision SET seq=seq+1;
-           DELETE FROM preferences WHERE k='chat_profile';
+           DELETE FROM preferences WHERE NEW.k IN ('base','model') AND k='chat_profile';
          END;
          CREATE TEMP TRIGGER host_delete AFTER DELETE ON main.preferences
-         WHEN OLD.k IN ('base','model','conversation_font_size','send_shortcut','local_profiles','chat_profile','host_data','chat_output_limit','native_translation','native-shared-workspace-enabled-v1','native-shared-acp-enabled-v1','native-shared-mcp-enabled-v1','native-tool-profiles-v1')
+         WHEN OLD.k IN ('base','model','conversation_font_size','send_shortcut','local_profiles','chat_profile','host_data','chat_output_limit','reasoning_effort','auxiliary_reasoning_effort','native_translation','native_task_profiles','native-shared-workspace-enabled-v1','native-shared-acp-enabled-v1','native-shared-mcp-enabled-v1','native-tool-profiles-v1')
          BEGIN
            UPDATE host_revision SET seq=seq+1;
            DELETE FROM preferences WHERE OLD.k IN ('base','model') AND k='chat_profile';
@@ -68,14 +71,38 @@ pub(super) fn init(db: &Connection) -> super::Result<()> {
 #[derive(Clone, PartialEq)]
 struct Snapshot {
     translation: translation::Binding,
+    tasks: tasks::Bindings,
     base: String,
     model: String,
     output_limit: u64,
+    chat_effort: Effort,
+    auxiliary_effort: Effort,
     font: String,
     shortcut: String,
     profiles: Vec<Profile>,
     data: data::Data,
     selected: Option<String>,
+}
+
+const CHAT_EFFORT: &str = "reasoning_effort";
+const AUX_EFFORT: &str = "auxiliary_reasoning_effort";
+
+// Each preference has its own default. Only a missing setting uses it.
+fn parse_effort(key: &str, value: &Value) -> Result<Effort> {
+    let invalid = if key == AUX_EFFORT {
+        "INVALID_AUXILIARY_REASONING_EFFORT"
+    } else {
+        "INVALID_REASONING_EFFORT"
+    };
+    // Serde's external-tag enum format also accepts {"low": null}.
+    if !value.is_string() {
+        return Err(invalid);
+    }
+    let effort = Effort::deserialize(value).map_err(|_| invalid)?;
+    if key == AUX_EFFORT && !matches!(effort, Effort::None | Effort::Low) {
+        return Err(invalid);
+    }
+    Ok(effort)
 }
 
 fn revision(db: &Connection) -> Result<String> {
@@ -90,6 +117,16 @@ fn revision(db: &Connection) -> Result<String> {
 impl Store {
     pub(crate) fn host_config_revision(&self) -> super::Result<String> {
         revision(&self.db).map_err(str::to_owned)
+    }
+    pub(crate) fn reasoning_efforts(&self) -> crate::Result<(Effort, Effort)> {
+        let read = |key, default| match self.get(key)? {
+            None => Ok(default),
+            Some(raw) => parse_effort(key, &Value::String(raw)).map_err(str::to_owned),
+        };
+        Ok((
+            read(CHAT_EFFORT, Effort::Medium)?,
+            read(AUX_EFFORT, Effort::Low)?,
+        ))
     }
     pub(crate) fn chat_output_limit(&self) -> Result<u64> {
         match self.get("chat_output_limit").map_err(|_| STORAGE)? {
@@ -198,11 +235,23 @@ impl Store {
             self.set("chat_output_limit", &next.output_limit.to_string())
                 .map_err(|_| STORAGE)?;
         }
+        for (key, old, new) in [
+            (CHAT_EFFORT, before.chat_effort, next.chat_effort),
+            (AUX_EFFORT, before.auxiliary_effort, next.auxiliary_effort),
+        ] {
+            if old != new {
+                self.set(key, json!(new).as_str().ok_or(STORAGE)?)
+                    .map_err(|_| STORAGE)?;
+            }
+        }
         if before.data != next.data {
             next.data.save(self)?;
         }
         if before.translation != next.translation {
             next.translation.save(self)?;
+        }
+        if before.tasks != next.tasks {
+            next.tasks.save(self)?;
         }
         if before.profiles != next.profiles {
             let value = serde_json::to_string(&next.profiles).map_err(|_| STORAGE)?;
@@ -247,6 +296,7 @@ impl Snapshot {
         let shortcut = get("send_shortcut")?.unwrap_or_else(|| "Enter".into());
         let profiles = profiles::read(get("local_profiles")?)?;
         let selected = get("chat_profile")?;
+        let (chat_effort, auxiliary_effort) = store.reasoning_efforts().map_err(|_| STORAGE)?;
         if validate_base(&base).is_err()
             || (!model.is_empty() && !valid_model(&model))
             || !valid_font(&font)
@@ -261,12 +311,15 @@ impl Snapshot {
         }
         Ok(Self {
             translation: translation::Binding::read(store, &profiles)?,
+            tasks: tasks::Bindings::read(store, &profiles)?,
             base,
             model,
             font,
             shortcut,
             profiles,
             output_limit: store.chat_output_limit()?,
+            chat_effort,
+            auxiliary_effort,
             data: data::Data::read(store)?,
             selected,
         })
@@ -275,6 +328,7 @@ impl Snapshot {
     fn settings(&self) -> Value {
         json!({
             "base_url":self.base, "model_name":self.model, "api_key":"",
+            "reasoning_effort":self.chat_effort, "auxiliary_reasoning_effort":self.auxiliary_effort,
             "protocol":"openai", "max_tokens":self.output_limit, "client_header_profile":"none", "auth_style":"auto",
             "native_vision":"off", "context_compaction":"off", "context_compaction_m2":false
         })
@@ -370,8 +424,13 @@ impl Snapshot {
 
     fn llm<'a>(&mut self, fields: impl Iterator<Item = (&'a String, &'a Value)>) -> Result<()> {
         let current = self.settings();
+        let mut needs_model = false;
         for (key, value) in fields {
+            // A standalone task may have a bound receiver before chat is set.
+            needs_model |= !matches!(key.as_str(), CHAT_EFFORT | AUX_EFFORT);
             match key.as_str() {
+                CHAT_EFFORT => self.chat_effort = parse_effort(key, value)?,
+                AUX_EFFORT => self.auxiliary_effort = parse_effort(key, value)?,
                 "base_url" => {
                     let base = value.as_str().ok_or("MODEL_ENDPOINT_INVALID")?;
                     validate_base(base)
@@ -397,7 +456,7 @@ impl Snapshot {
                 _ => return Err(RESTRICTED),
             }
         }
-        if self.model.is_empty() {
+        if needs_model && self.model.is_empty() {
             return Err("MODEL_NOT_CONFIGURED");
         }
         Ok(())

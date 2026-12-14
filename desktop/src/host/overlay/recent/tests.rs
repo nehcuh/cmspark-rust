@@ -478,3 +478,69 @@ fn recent_plain_chat_resumes_only_the_chosen_turn_and_rechecks_before_sending(
         })
     });
 }
+
+#[gpui_kit::test]
+fn quick_expanded_history_sits_beside_chat_and_collapses_without_losing_draft(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{px, size};
+    let (_, app) = crate::tests::fixture(cx, false);
+    let thread = cx.update(|cx| {
+        app.update(cx, |s, cx| {
+            let db = s.local.as_mut().unwrap();
+            plain(db, "其他会话");
+            let turn = plain(db, "继续讨论");
+            open(s, cx);
+            turn.thread
+        })
+    });
+    cx.run_until_parked();
+    let h = app.read_with(cx, |s, _| s.studio.quick.window.unwrap());
+    cx.update_window(h, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("quick-recent", cx);
+    })
+    .unwrap();
+    cx.simulate_window_resize(h, size(px(816.), px(586.)));
+    cx.run_until_parked();
+    cx.update_window(h, |_, w, cx| {
+        w.render_frame(cx);
+        let left = w.find("quick-recent-list").bounds();
+        let right = w.find("overlay-body").bounds();
+        assert!(left.right() <= right.left());
+        w.click("quick-history-0", cx);
+        w.render_frame(cx);
+        assert!(w.find("quick-back").visible() && w.find("quick-new").visible());
+        w.click("overlay-input", cx);
+        w.input("独立的草稿", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(h, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("quick-history-1", cx);
+        w.render_frame(cx);
+        w.click("quick-back", cx);
+    })
+    .unwrap();
+    cx.simulate_window_resize(h, size(px(345.), px(332.)));
+    cx.run_until_parked();
+    cx.update_window(h, |_, w, cx| {
+        w.render_frame(cx);
+        for id in [
+            "quick-recent",
+            "quick-attach",
+            "quick-voice",
+            "quick-project",
+            "overlay-send",
+        ] {
+            assert!(w.find(id).visible());
+            assert!(w.find(id).bounds().right() <= w.viewport_size().width);
+        }
+    })
+    .unwrap();
+    app.read_with(cx, |s, _| {
+        assert_eq!(s.studio.quick.thread, thread);
+        assert_eq!(s.studio.quick.draft, "独立的草稿");
+    });
+}

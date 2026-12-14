@@ -13,13 +13,13 @@ enum Plan {
 const WAIT: &str = "请先关闭校阅、结束扩展授权并等待当前操作完成。";
 impl Workspace {
     pub(crate) fn archive_available(&self) -> bool {
-        if self.studio.review.is_some() {
+        if self.studio.review.is_some() || self.studio.minutes_setup.editing() {
             return false;
         }
         self.page == Page::Meetings && self.migration_idle() && !self.host.meetings.granted()
     }
     pub(crate) fn show_meeting_archive(&mut self, cx: &mut Context<Self>) {
-        if self.studio.migration.busy() {
+        if self.studio.migration.busy() || self.studio.minutes_setup.editing() {
             return;
         }
         self.studio.archived_meetings = !self.studio.archived_meetings;

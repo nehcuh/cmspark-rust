@@ -6,7 +6,7 @@ use crate::{
     transcription::{
         Captioner,
         acoustic::{Features, Vector},
-        audible, embedding,
+        embedding, has_signal, plain_speech,
     },
 };
 use std::{
@@ -145,20 +145,6 @@ impl Drop for Worker {
     }
 }
 
-fn has_signal(samples: &[f32]) -> bool {
-    // An isolated click can exceed the RMS threshold in a 20 ms block.
-    // Do not ask a generative decoder to invent text for less than one
-    // millisecond of non-zero PCM over the entire window. This decision
-    // never drops samples from a user-approved recording or credit stream.
-    const MIN_ACTIVE: usize = super::capture::RATE / 1000;
-    samples.chunks(320).any(audible)
-        && samples
-            .iter()
-            .filter(|&&v| v != 0.)
-            .nth(MIN_ACTIVE - 1)
-            .is_some()
-}
-
 #[test]
 fn isolated_impulses_never_generate_transcripts() {
     let mut window = vec![0.; 737];
@@ -256,14 +242,7 @@ fn run(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let text = stamped
-            .lines()
-            .filter_map(|s| s.split_once("] ").map(|(_, body)| body))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !stamped.is_empty() && text.trim().is_empty() {
-            return Err("infer_failed");
-        }
+        let text = plain_speech(&stamped).ok_or("infer_failed")?;
         if let Some(token) = voice {
             out.try_send(Event::Dictated(token, text))
                 .map_err(|_| "aborted")?;

@@ -52,6 +52,43 @@ fn check_closed(socket: &mut TcpStream) {
     assert_eq!(socket.read(&mut [0]).unwrap(), 0);
 }
 
+#[cfg(feature = "native-runtime")]
+#[test]
+fn auxiliary_effort_and_translation_overrides_do_not_leak_into_chat() {
+    for (model, auxiliary, translation, expected) in [
+        (MODEL, false, None, None),
+        (MODEL, true, None, Some("low")),
+        (MODEL, true, Some(false), None),
+        ("omlx/qwen4-35b", true, Some(false), None),
+        ("oMLX/Qwen4-35B", true, Some(true), Some("none")),
+        ("omlx/qwen40", true, Some(true), None),
+    ] {
+        let (base, server) = serve(move |socket, _, body| {
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                request.get("reasoning_effort"),
+                expected.map(Value::from).as_ref()
+            );
+            assert!(request.get("thinking").is_none());
+            assert_eq!(request["stream_options"]["include_usage"], true);
+            write!(socket, "{HEADERS}{DELTA}{DONE}").unwrap();
+        });
+        let original = Endpoint::local(&base, "").unwrap();
+        let mut endpoint = original.clone().with_effort(Effort::High, auxiliary);
+        if let Some(image) = translation {
+            endpoint = endpoint.with_translation_effort(model, Effort::Low, image);
+        }
+        assert_eq!(original.wire_effort(model), None);
+        assert_eq!(
+            endpoint.wire_effort(model).map(|e| json!(e)),
+            expected.map(Value::from)
+        );
+        let result = endpoint.stream_measured(model, messages(), Arc::default(), true, |_| {});
+        server.join().unwrap();
+        result.unwrap();
+    }
+}
+
 fn chat(response: String) -> (Vec<String>, Result<(), String>) {
     let (base, handle) = serve(move |socket, headers, _| {
         assert!(!headers.to_ascii_lowercase().contains("authorization:"));

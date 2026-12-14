@@ -9,15 +9,31 @@ use component::{
     v_flex,
 };
 use uuid::Uuid;
+mod composer;
+mod files;
+mod projects;
 mod recent;
+mod voice;
+use component::Sizable;
+use recent::icon;
+const SPLIT_WIDTH: f32 = 674.;
+const SIDEBAR_WIDTH: f32 = 264.;
+const HISTORY_LIMIT: usize = 12;
 
 use gpui_kit::{
     PromptButton, PromptLevel, ScrollHandle, base::TestSupportExt, prelude::FluentBuilder,
 };
 #[derive(PartialEq)]
 enum Source {
-    Desktop(String),
-    Panel { fingerprint: String, epoch: u64 },
+    Desktop {
+        thread: String,
+        files: Option<Uuid>,
+        project: Option<(String, Option<i64>)>,
+    },
+    Panel {
+        fingerprint: String,
+        epoch: u64,
+    },
 }
 
 pub(super) struct Consent {
@@ -64,6 +80,11 @@ impl Consent {
 struct Overlay {
     quick: bool,
     recent: bool,
+    compact_size: Option<Size<Pixels>>,
+    import: Option<files::Import>,
+    voice: Option<voice::Session>,
+    projects: Option<projects::Picker>,
+    history_limit: usize,
     recent_focus: FocusHandle,
     recent_filter: Entity<InputState>,
     recent_page: usize,
@@ -184,19 +205,45 @@ impl Workspace {
             }
             return Ok(None);
         }
-        if body.trim().is_empty() || body.len() > 128 * 1024 {
-            return Err("单条消息须在 128 KB 以内且不能为空".into());
+        if (body.trim().is_empty() && quick.files.is_none()) || body.len() > 128 * 1024 {
+            return Err("请输入消息或添加附件，文字限 128 KB。".into());
         }
         let last = self.quick_scope(cx)?;
         let endpoint = self.active_endpoint()?;
-        if let Some(prompt) = Consent::check(
-            approved,
-            Source::Desktop(thread.into()),
-            &endpoint,
-            &self.chosen,
-            body,
-            || Ok(last),
-        )? {
+        let db = self.local.as_ref().ok_or("对话不可用")?;
+        if let Some(files) = &quick.files {
+            if db.upload_limits()? != files.limits {
+                return Err("附件限额已更新，请重新选择文件。".into());
+            }
+            if endpoint.mentions_credential(&files.background)
+                || files.names.iter().any(|v| endpoint.mentions_credential(v))
+            {
+                return Err("附件可能包含当前连接的密钥，未发送。".into());
+            }
+        }
+        let project = if let Some(p) = &quick.project {
+            let (revision, projects) = db.quick_projects()?;
+            if revision != p.revision
+                || !projects
+                    .iter()
+                    .any(|(id, name)| *id == p.id && *name == p.name)
+            {
+                return Err("项目已变化，请重新选择。".into());
+            }
+            Some((p.id.clone(), Some(revision)))
+        } else if !thread.is_empty() {
+            db.quick_project(thread)?.map(|(id, _)| (id, None))
+        } else {
+            None
+        };
+        let source = Source::Desktop {
+            thread: thread.into(),
+            files: quick.files.as_ref().map(|f| f.selection),
+            project,
+        };
+        if let Some(prompt) =
+            Consent::check(approved, source, &endpoint, &self.chosen, body, || Ok(last))?
+        {
             return Ok(Some(prompt));
         }
         self.send_quick(body, endpoint, cx)?;
@@ -251,7 +298,7 @@ impl Workspace {
                     .auto_grow(2, 5)
                     .submit_on_enter(plain_enter)
                     .placeholder(if quick {
-                        "问点什么…"
+                        "输入消息，或添加附件…"
                     } else {
                         "继续对话…"
                     })
@@ -267,6 +314,9 @@ impl Workspace {
                                 s.studio.quick.draft = overlay.input.read(cx).value().to_string();
                             }
                         });
+                        if overlay.recent {
+                            cx.notify();
+                        }
                     }
                     if matches!(
                         e,
@@ -324,6 +374,11 @@ impl Workspace {
                 Overlay {
                     quick,
                     recent: false,
+                    compact_size: None,
+                    import: None,
+                    voice: None,
+                    projects: None,
+                    history_limit: HISTORY_LIMIT,
                     recent_focus: cx.focus_handle(),
                     recent_filter,
                     recent_page: 0,
@@ -435,7 +490,10 @@ impl Overlay {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.recent || self.waiting || !self.owns(cx) {
+        if self.waiting
+            || !self.owns(cx)
+            || (!stop && (self.input_busy() || self.projects.is_some()))
+        {
             return;
         }
         let body = self.input.read(cx).value();
@@ -456,11 +514,29 @@ impl Overlay {
             Err(e) => self.error = e,
             Ok(Some(grant)) => {
                 self.waiting = true;
+                let files = if self.quick {
+                    owner
+                        .read(cx)
+                        .studio
+                        .quick
+                        .files
+                        .as_ref()
+                        .map(|f| {
+                            format!(
+                                "\n本轮还会发送 {} 份附件的内容和文件名。\n{}",
+                                f.names.len(),
+                                f.names.join("、")
+                            )
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 let answer = w.prompt(
                     PromptLevel::Warning,
                     "发送给远程模型？",
                     Some(&format!(
-                        "{}将发送至 {} · {}。",
+                        "{}将发送至 {} · {}。{files}",
                         if self.quick {
                             "本条消息和此对话的历史记录"
                         } else {
@@ -498,9 +574,17 @@ impl Overlay {
     }
 }
 impl Render for Overlay {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.quick && self.recent {
-            return self.recent_view(cx).into_any_element();
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let size = w.viewport_size();
+        let split = self.quick && self.recent && size.width >= px(SPLIT_WIDTH);
+        if self.quick && self.recent && !split {
+            // A manual resize must not hide the stop/cancel controls.
+            if self.input_busy() || self.projects.is_some() || self.waiting {
+                self.recent = false;
+                self.compact_size = None;
+            } else {
+                return self.recent_view(false, cx).into_any_element();
+            }
         }
         let mut title = "快速对话".to_owned();
         let mut body = Vec::new();
@@ -524,17 +608,18 @@ impl Render for Overlay {
                         .items_center()
                         .justify_center()
                         .gap_2()
-                        .child(img(app.cat.clone()).size(px(55.)))
+                        .child(img(app.cat.clone()).size(px(72.)))
                         .child(
                             div()
+                                .text_size(px(20.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("想问点什么？"),
+                                .child("今天想聊点什么？"),
                         )
                         .child(
                             div()
                                 .text_size(px(12.))
                                 .text_color(t.muted_foreground)
-                                .child("新对话会保存在主窗口的历史记录里。"),
+                                .child("对话会自动保存在历史记录中"),
                         )
                         .into_any_element(),
                 );
@@ -568,11 +653,46 @@ impl Render for Overlay {
                 };
             }
             if let Some(list) = history["messages"].as_array() {
-                for entry in list.iter().rev().take(12).rev() {
+                if self.quick && list.len() > self.history_limit {
+                    body.push(
+                        h_flex()
+                            .justify_center()
+                            .child(
+                                Button::new("quick-older")
+                                    .small()
+                                    .ghost()
+                                    .label("查看更早的消息")
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.history_limit = s.history_limit.saturating_add(20);
+                                        s.scroll.set_offset(point(px(0.), px(0.)));
+                                        s.last_size = usize::MAX;
+                                        cx.notify()
+                                    })),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                for entry in list.iter().rev().take(self.history_limit).rev() {
                     let user = entry["role"] == "user";
                     let text = entry["content"].as_str().unwrap_or("");
                     length += text.len() + 1;
                     let error = entry["error"].as_str();
+                    if self.quick {
+                        let key =
+                            gpui_kit::hash(&(self.thread.as_str(), entry["id"].as_str())) as usize;
+                        let state = error.unwrap_or(if !user && running && text.is_empty() {
+                            "live"
+                        } else {
+                            ""
+                        });
+                        body.push(
+                            owner
+                                .read(cx)
+                                .conversation_line(key, (user, text, state), true, cx)
+                                .into_any_element(),
+                        );
+                        continue;
+                    }
                     body.push(
                         v_flex()
                             .w_full()
@@ -612,113 +732,55 @@ impl Render for Overlay {
             }
         }
         if length != self.last_size {
+            if self.last_size != usize::MAX {
+                self.scroll.scroll_to_bottom();
+            }
             self.last_size = length;
-            self.scroll.scroll_to_bottom();
         }
         let theme = cx.theme();
         let frame = v_flex();
         #[cfg(target_os = "macos")]
         let frame = frame.on_action(cx.listener(|_, _: &CloseWorkspace, w, _| w.remove_window()));
-        frame
-            .size_full()
+        let width = size.width - if split { px(SIDEBAR_WIDTH) } else { px(0.) };
+        let mut frame = frame
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .p_4()
             .gap_3()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .when(self.quick, |v| {
-                        v.child(
-                            Button::new("quick-recent")
-                                .ghost()
-                                .label("最近")
-                                .disabled(self.waiting || running)
-                                .on_click(cx.listener(|s, _, w, cx| s.show_recent(w, cx))),
-                        )
-                    })
-                    .when(self.quick && !self.thread.is_empty(), |v| {
-                        v.child(
-                            Button::new("quick-new")
-                                .ghost()
-                                .label("新对话")
-                                .disabled(self.waiting || running)
-                                .on_click(cx.listener(|s, _, w, cx| {
-                                    if s.waiting || s.running(cx) || !s.owns(cx) {
-                                        return;
-                                    }
-                                    let _ =
-                                        s.workspace.update(cx, |app, _| app.studio.quick.reset());
-                                    s.thread.clear();
-                                    s.error.clear();
-                                    s.input.update(cx, |i, cx| i.focus(w, cx));
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("overlay-return")
-                            .ghost()
-                            .label(if self.quick { "收起" } else { "交还侧栏" })
-                            .on_click(cx.listener(|_, _, w, _| w.remove_window())),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .id("overlay-body")
-                    .test_support()
-                    .flex_1()
-                    .gap_3()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .text_size(px(14.))
-                    .children(body),
-            )
-            .child(
-                div()
-                    .id("overlay-input")
-                    .test_support()
-                    .child(Textarea::new(&self.input)),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(12.))
-                            .text_color(theme.muted_foreground)
-                            .child(if self.error.is_empty() {
-                                destination
-                            } else {
-                                self.error.clone()
-                            }),
-                    )
-                    .child(
-                        Button::new("overlay-send")
-                            .primary()
-                            .disabled(self.waiting || !self.owns(cx))
-                            .label(if running { "停止" } else { "发送" })
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                if s.quick && running {
-                                    // Process any Enter already emitted by the text
-                                    // area while this ticket is still running.
-                                    cx.defer_in(w, |s, w, cx| s.submit(true, None, w, cx));
-                                } else {
-                                    s.submit(running, None, w, cx);
-                                }
-                            })),
-                    ),
-            )
+            .child(self.header(title, split, running, cx));
+        if self.projects.is_some() {
+            frame = frame.child(div().flex_1().min_h_0().child(self.projects_view(cx)));
+        } else {
+            frame = frame
+                .child(
+                    v_flex()
+                        .id("overlay-body")
+                        .test_support()
+                        .flex_1()
+                        .gap_3()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .text_size(px(14.))
+                        .children(body),
+                )
+                .child(self.composer(running, destination, width, cx));
+        }
+        h_flex()
+            .size_full()
+            .when(split, |row| {
+                row.child(
+                    div()
+                        .w(px(SIDEBAR_WIDTH))
+                        .h_full()
+                        .flex_none()
+                        .child(self.recent_view(true, cx)),
+                )
+            })
+            .child(frame)
             .into_any_element()
     }
 }
@@ -734,7 +796,12 @@ mod tests {
         let remote =
             inference::Endpoint::confirm_remote(provider, provider.default_base(), "synthetic")
                 .unwrap();
-        let quick = || Source::Desktop("thread".into());
+        let desktop = |thread: &str, files, project| Source::Desktop {
+            thread: thread.into(),
+            files,
+            project,
+        };
+        let quick = || desktop("thread", None, None);
         let check = |approval, source, body: &str, last: &str| {
             Consent::check(approval, source, &remote, "example", body, || {
                 Ok(Some(last.to_owned()))
@@ -751,7 +818,7 @@ mod tests {
         assert!(
             check(
                 Some(prompt()),
-                Source::Desktop("other".into()),
+                desktop("other", None, None),
                 "prompt",
                 "reply"
             )
@@ -769,6 +836,20 @@ mod tests {
             )
             .is_err()
         );
+        let batch = super::Uuid::new_v4();
+        let first = || desktop("thread", Some(batch), Some(("project".into(), Some(1))));
+        let grant = || check(None, first(), "prompt", "reply").unwrap().unwrap();
+        for changed in [
+            desktop(
+                "thread",
+                Some(super::Uuid::new_v4()),
+                Some(("project".into(), Some(1))),
+            ),
+            desktop("thread", Some(batch), Some(("project".into(), Some(2)))),
+            desktop("thread", Some(batch), None),
+        ] {
+            assert!(check(Some(grant()), changed, "prompt", "reply").is_err());
+        }
         let mut stale = prompt();
         stale.started -= Duration::from_secs(61);
         assert!(check(Some(stale), quick(), "prompt", "reply").is_err());

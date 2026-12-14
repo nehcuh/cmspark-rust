@@ -9,6 +9,7 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use std::sync::Arc;
 use std::{
+    io::ErrorKind,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -26,6 +27,37 @@ const CONNECT: &str = "无法连接服务，请检查地址、网络和端口";
 pub(crate) const TLS: &str = "无法验证远程服务的 HTTPS 连接，请检查证书和域名";
 const DNS: &str = "远程地址须解析到公网，请检查域名和网络";
 
+// Keep only the failure stage and error kind. Resolver and TLS diagnostics
+// can contain endpoint details that should never reach a user-facing notice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectError {
+    Resolve(ErrorKind),
+    NonPublic,
+    Tcp(ErrorKind),
+    Tls(ErrorKind),
+}
+
+impl From<ConnectError> for String {
+    fn from(error: ConnectError) -> Self {
+        match error {
+            ConnectError::Resolve(_) | ConnectError::NonPublic => DNS,
+            ConnectError::Tcp(_) => CONNECT,
+            ConnectError::Tls(_) => TLS,
+        }
+        .into()
+    }
+}
+
+fn validate_addresses(addresses: &[SocketAddr]) -> Result<(), ConnectError> {
+    if addresses.is_empty() {
+        return Err(ConnectError::Resolve(ErrorKind::NotFound));
+    }
+    if addresses.iter().any(|a| !public_ip(a.ip())) {
+        return Err(ConnectError::NonPublic);
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(crate) struct TlsTarget {
     host: String,
@@ -42,40 +74,43 @@ impl TlsTarget {
             fixture: None,
         }
     }
-    pub async fn connect(&self) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+    pub async fn connect(
+        &self,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, ConnectError> {
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         #[cfg(test)]
         let (roots, addresses) = if let Some((socket, cert)) = &self.fixture {
             let mut roots = roots;
-            roots.add(cert.clone()).map_err(|_| TLS)?;
+            roots
+                .add(cert.clone())
+                .map_err(|_| ConnectError::Tls(ErrorKind::InvalidData))?;
             (roots, vec![*socket])
         } else {
             (roots, self.resolve().await?)
         };
         #[cfg(not(test))]
         let addresses = self.resolve().await?;
-        let key = ServerName::try_from(self.host.clone()).map_err(|_| TLS)?;
+        let key = ServerName::try_from(self.host.clone())
+            .map_err(|_| ConnectError::Tls(ErrorKind::InvalidInput))?;
         let config = ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         // Pin the validated DNS results. No second lookup in the TLS or HTTP stack.
         let socket = TcpStream::connect(addresses.as_slice())
             .await
-            .map_err(|_| CONNECT)?;
+            .map_err(|e| ConnectError::Tcp(e.kind()))?;
         TlsConnector::from(Arc::new(config))
             .connect(key, socket)
             .await
-            .map_err(|_| TLS.into())
+            .map_err(|e| ConnectError::Tls(e.kind()))
     }
 
-    async fn resolve(&self) -> Result<Vec<SocketAddr>, String> {
+    async fn resolve(&self) -> Result<Vec<SocketAddr>, ConnectError> {
         let addresses: Vec<_> = lookup_host((self.host.as_str(), self.port))
             .await
-            .map_err(|_| DNS)?
+            .map_err(|e| ConnectError::Resolve(e.kind()))?
             .collect();
-        if addresses.is_empty() || addresses.iter().any(|a| !public_ip(a.ip())) {
-            return Err(DNS.into());
-        }
+        validate_addresses(&addresses)?;
         Ok(addresses)
     }
 }
@@ -277,6 +312,31 @@ pub(crate) mod fixture {
             }
         });
         (peer, server)
+    }
+
+    #[test]
+    fn dns_distinguishes_missing_answers_and_rejects_mixed_reserved_addresses() {
+        let public = "8.8.8.8:443".parse().unwrap();
+        let public_v6 = "[2606:4700:4700::1111]:443".parse().unwrap();
+        assert_eq!(validate_addresses(&[public, public_v6]), Ok(()));
+        assert_eq!(
+            validate_addresses(&[]),
+            Err(ConnectError::Resolve(ErrorKind::NotFound))
+        );
+        for ip in [
+            "198.18.0.0",
+            "198.18.1.2",
+            "198.19.255.255",
+            "10.0.0.1",
+            "::1",
+        ] {
+            let private = SocketAddr::new(ip.parse().unwrap(), 443);
+            assert_eq!(validate_addresses(&[private]), Err(ConnectError::NonPublic));
+            assert_eq!(
+                validate_addresses(&[public, private, public_v6]),
+                Err(ConnectError::NonPublic)
+            );
+        }
     }
 
     #[test]

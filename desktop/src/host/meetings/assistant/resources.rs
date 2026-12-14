@@ -2,6 +2,7 @@
 //! per-grant handles to documents already available to this paired panel.
 use super::*;
 use crate::host::uploads::Uploads;
+use crate::store::host_resources::MinutesEntry;
 
 impl Assistant {
     pub(super) fn materials(
@@ -20,22 +21,10 @@ impl Assistant {
                 only(m, &["action"])?;
                 let mut rows = vec![];
                 self.catalog.clear();
-                for (kind, list) in [("skill", "skills"), ("knowledge", "docs")] {
-                    let response = db
-                        .host_resources(&json!({"type":format!("{kind}.list")}))
-                        .map_err(|_| BAD)?
-                        .response;
-                    for doc in response[list].as_array().ok_or(BAD)? {
-                        if rows.len() >= 1024 {
-                            return Err("too_long");
-                        }
-                        let name = text(&doc["title"], 255)?;
-                        let id = text(&doc["id"], 256)?;
-                        let handle = uid();
-                        self.catalog
-                            .insert(handle.clone(), (kind.into(), name.into(), id.into()));
-                        rows.push(json!({"id":handle,"kind":kind,"name":name}));
-                    }
+                for MinutesEntry { kind, id, name } in db.minutes_catalog().map_err(|_| BAD)? {
+                    let handle = uid();
+                    rows.push(json!({"id":handle,"kind":kind,"name":name}));
+                    self.catalog.insert(handle, (kind, name, id));
                 }
                 Ok(Some(
                     json!({"type":"meeting.material.result","v":1,"catalog":rows}),
@@ -71,14 +60,13 @@ impl Assistant {
                     .get(text(&m["doc_id"], 64)?)
                     .filter(|(k, _, _)| k == kind)
                     .ok_or(BAD)?;
-                let read = if kind == "skill" {
-                    json!({"type":"skill.export","skill_name":id})
-                } else {
-                    json!({"type":"knowledge.export","id":id,"user_gesture":true})
+                let entry = MinutesEntry {
+                    kind: kind.into(),
+                    name: name.clone(),
+                    id: id.clone(),
                 };
-                let response = db.host_resources(&read).map_err(|_| BAD)?.response;
-                let (_, body) =
-                    crate::markdown::split(text(&response["content"], 140_000)?).ok_or(BAD)?;
+                let material = db.minutes_material(&entry).map_err(|_| BAD)?;
+                let body = material["text"].as_str().ok_or(BAD)?;
                 s.notes.add(kind, name, body).map(Some)
             }
             _ => Err(BAD),

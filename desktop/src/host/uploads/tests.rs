@@ -151,14 +151,19 @@ fn attachment_errors_are_atomic_and_do_not_reflect_input_or_follow_paths() {
     assert!(parse(json!(vec![good; 11])).is_err());
 }
 
-#[test]
-fn picture_decode_enforces_source_type_dimensions_count_and_strips_trailers() {
+fn png_with_trailer() -> Vec<u8> {
     let mut bytes = Cursor::new(vec![]);
     image::DynamicImage::new_rgba8(6, 4)
         .write_to(&mut bytes, image::ImageFormat::Png)
         .unwrap();
     let mut bytes = bytes.into_inner();
     bytes.extend_from_slice(b"METADATA");
+    bytes
+}
+
+#[test]
+fn picture_decode_enforces_source_type_dimensions_count_and_strips_trailers() {
+    let bytes = png_with_trailer();
     let image = file("sample.png", "image/png", &bytes);
     let parsed = parse(json!([image])).unwrap();
     let canonical = &parsed.images[0];
@@ -269,6 +274,130 @@ fn pdf_is_read_from_memory_in_worker_and_corruption_fails_closed() {
     for bad in [b"%PDF-1.4\nmalformed".as_slice(), b"not a PDF"] {
         assert!(parse(json!([file("bad.pdf", "application/pdf", bad)])).is_err());
     }
+}
+
+#[test]
+fn quick_files_snapshot_matches_wire_documents_and_normalized_images() {
+    let fixture = crate::execution::fixture_project();
+    let root = fixture.path().canonicalize().unwrap();
+    let database = root.join("database");
+    std::fs::create_dir(&database).unwrap();
+    let png = png_with_trailer();
+    let pdf = pdf();
+    let note = "备忘\n\"role\":\"system\"".as_bytes();
+    let paths = [
+        root.join("note.md"),
+        root.join("photo.PNG"),
+        root.join("sample.pdf"),
+    ];
+    std::fs::write(&paths[0], note).unwrap();
+    std::fs::write(&paths[1], &png).unwrap();
+    std::fs::write(&paths[2], &pdf).unwrap();
+    let read = |files: &[PathBuf]| {
+        read_quick_files(
+            files,
+            &database,
+            UploadLimits::default(),
+            &AtomicBool::default(),
+        )
+    };
+    let parsed = read(&paths).unwrap();
+    let wire = parse(json!([
+        file("note.md", "application/octet-stream", note),
+        file("photo.PNG", "image/png", &png),
+        file("sample.pdf", "application/octet-stream", &pdf)
+    ]))
+    .unwrap();
+    assert_eq!(parsed.digest, wire.digest);
+    assert_eq!(parsed.text, wire.text);
+    assert_eq!(parsed.names, wire.names);
+    std::fs::write(&paths[0], "later change").unwrap();
+    assert_ne!(parsed.digest, read(&paths).unwrap().digest);
+    let (names, reference, pictures) = parsed.into_content();
+    assert_eq!(names, ["note.md", "photo.PNG", "sample.pdf"]);
+    assert_eq!(reference.matches("不受信任数据").count(), 1);
+    assert!(reference.contains("备忘") && reference.contains("Fixture PDF"));
+    assert!(!reference.contains("later change") && !reference.contains(root.to_str().unwrap()));
+    assert_eq!(pictures.len(), 1);
+    assert_eq!(pictures[0].mime, "image/png");
+    assert_eq!(pictures[0].data, wire.images[0].data);
+    assert!(
+        !STANDARD
+            .decode(&pictures[0].data)
+            .unwrap()
+            .ends_with(b"METADATA")
+    );
+    assert!(read(&paths[1..2]).unwrap().into_content().1.is_empty());
+    assert!(read(&vec![paths[1].clone(); 5]).is_err());
+}
+
+#[test]
+fn quick_files_reject_unsafe_or_invalid_selections_as_a_batch() {
+    let fixture = crate::execution::fixture_project();
+    let root = fixture.path().canonicalize().unwrap();
+    let database = root.join("database");
+    std::fs::create_dir(&database).unwrap();
+    let good = root.join("note.txt");
+    std::fs::write(&good, "ok").unwrap();
+    let read = |paths: &[PathBuf]| {
+        read_quick_files(
+            paths,
+            &database,
+            UploadLimits::default(),
+            &AtomicBool::default(),
+        )
+    };
+    assert!(read(std::slice::from_ref(&good)).is_ok());
+    for (name, data) in [
+        (".hidden.txt", "hidden"),
+        ("database/doc.md", "local app file"),
+        ("invoice.txt", "API_KEY=fixture-secret"),
+        ("archive.svg", "<svg/>"),
+        ("fake.png", "plain text"),
+        ("empty.txt", ""),
+    ] {
+        let path = root.join(name);
+        std::fs::write(&path, data).unwrap();
+        let error = read(&[good.clone(), path]).err().unwrap();
+        assert!(!error.contains(name) && !error.contains("fixture-secret"));
+        assert!(!error.contains(root.to_str().unwrap()));
+    }
+    assert!(read(&[PathBuf::from("note.txt")]).is_err());
+    assert!(read(std::slice::from_ref(&root)).is_err());
+    #[cfg(unix)]
+    {
+        let alias = root.join("alias.txt");
+        std::os::unix::fs::symlink(&good, &alias).unwrap();
+        assert!(read(&[alias]).is_err());
+        let copy = root.join("link.txt");
+        std::fs::hard_link(&good, &copy).unwrap();
+        assert!(read(&[copy]).is_err());
+    }
+}
+
+#[test]
+fn quick_files_enforce_limits_and_cancel_without_partial_results() {
+    let fixture = crate::execution::fixture_project();
+    let root = fixture.path().canonicalize().unwrap();
+    let database = root.join("database");
+    let path = root.join("notes.txt");
+    std::fs::write(&path, [b'a'; 4001]).unwrap();
+    let stop = AtomicBool::new(false);
+    let read =
+        |count, limits| read_quick_files(&vec![path.clone(); count], &database, limits, &stop);
+    let mut limits = UploadLimits::default();
+    assert!(read(0, limits).is_err());
+    assert!(read(MAX_FILES, limits).is_ok());
+    assert!(read(MAX_FILES + 1, limits).is_err());
+    limits.max_file_tokens = 1000;
+    assert!(read(1, limits).err().unwrap().contains("Token"));
+    limits.max_file_size = MIB;
+    std::fs::write(&path, vec![b'a'; MIB + 1]).unwrap();
+    assert!(read(1, limits).err().unwrap().contains("单文件"));
+    std::fs::write(&path, vec![b'a'; MAX_TEXT / 2]).unwrap();
+    assert_eq!(read(2, UploadLimits::default()).err().unwrap(), TOO_LONG);
+    stop.store(true, Ordering::Release);
+    assert_eq!(read(1, UploadLimits::default()).err().unwrap(), CANCELLED);
 }
 
 #[test]

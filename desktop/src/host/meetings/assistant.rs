@@ -1,5 +1,5 @@
 //! The speech grant never authorizes generative inference. The desktop
-//! separately pins a single local connection for the current paired panel.
+//! separately pins local task receivers for the current paired panel.
 //! Preview tokens and model replies cannot cross that boundary.
 mod content;
 mod generation;
@@ -19,6 +19,7 @@ use crate::{
     inference::Provider,
     library::policy,
     runtime::Model,
+    store::host_config::ModelTask,
     store::jobs::{
         Kind,
         extension::{Archive, Writer},
@@ -188,10 +189,14 @@ impl Pending {
 #[derive(Default)]
 pub(super) struct Assistant {
     review: vision::Review,
-    pub(super) visual_allowed: bool,
+    // A frame batch always needs its own explicit grant, even when it
+    // inherits the same local connection as the meeting assistant.
+    pub(super) visual: Option<Arc<Model>>,
+    pub(super) visual_bound: bool,
     catalog: BTreeMap<String, (String, String, String)>,
     model: Option<Arc<Model>>,
     translation: Option<Arc<Model>>,
+    minutes: Option<Arc<Model>>,
     tickets: BTreeMap<&'static str, Token>,
     pending: Vec<Pending>,
 }
@@ -208,9 +213,11 @@ impl Assistant {
     }
     pub(super) fn revoke(&mut self) {
         self.review = Default::default();
-        self.visual_allowed = false;
+        self.visual = None;
+        self.visual_bound = false;
         self.model = None;
         self.translation = None;
+        self.minutes = None;
         self.catalog.clear();
         self.tickets.clear();
         for job in &self.pending {
@@ -219,13 +226,9 @@ impl Assistant {
     }
 
     fn matches(&self, target: Option<Model>) -> bool {
-        self.model.as_ref().is_some_and(|m| {
-            target.is_some_and(|now| {
-                m.name == now.name
-                    && m.usage == now.usage
-                    && m.endpoint.same_connection(&now.endpoint)
-            })
-        })
+        self.model
+            .as_ref()
+            .is_some_and(|m| target.is_some_and(|now| m.same_target(&now)))
     }
     fn prepare(&mut self, lane: &'static str, scope: String, seconds: u64) -> Api<String> {
         if self.pending.iter().any(|p| p.lane == lane) {
@@ -280,22 +283,34 @@ impl Assistant {
         })
     }
     fn lane_model(&self, lane: &str) -> Option<&Arc<Model>> {
-        if lane == TRANSLATE {
-            self.translation.as_ref().or(self.model.as_ref())
-        } else {
-            self.model.as_ref()
+        match lane {
+            TRANSLATE => self.translation.as_ref().or(self.model.as_ref()),
+            MINUTES => self.minutes.as_ref().or(self.model.as_ref()),
+            vision::LANE => self.visual.as_ref(),
+            _ => self.model.as_ref(),
         }
     }
-    fn translation_matches(&self, target: crate::Result<Option<Model>>) -> bool {
-        match (&self.translation, target) {
+    fn binding_matches(selected: Option<&Model>, target: crate::Result<Option<Model>>) -> bool {
+        match (selected, target) {
             (None, Ok(None)) => true,
-            (Some(selected), Ok(Some(current))) => {
-                selected.name == current.name
-                    && selected.usage == current.usage
-                    && selected.endpoint.same_connection(&current.endpoint)
-            }
+            (Some(selected), Ok(Some(current))) => selected.same_target(&current),
             _ => false,
         }
+    }
+    fn bindings_current(&self, workspace: &Workspace) -> bool {
+        let translation = if self.translation.is_some() {
+            workspace.task_target(ModelTask::Translation).map(Some)
+        } else {
+            workspace.pinned_translation()
+        };
+        Self::binding_matches(self.translation.as_deref(), translation)
+            && Self::binding_matches(self.minutes.as_deref(), workspace.pinned_minutes())
+            && self.visual.as_ref().is_none_or(|model| {
+                workspace
+                    .pinned_task(ModelTask::Visual)
+                    .is_ok_and(|p| p.is_some() == self.visual_bound)
+                    && workspace.unchanged_task_target(model, ModelTask::Visual)
+            })
     }
     fn launch_local(
         &mut self,
@@ -387,6 +402,19 @@ impl Meetings {
     }
 }
 impl Workspace {
+    fn pinned_minutes(&self) -> crate::Result<Option<Model>> {
+        if self.host.meetings.dictating() {
+            return Ok(None);
+        }
+        self.pinned_task(ModelTask::Minutes)
+    }
+
+    pub(crate) fn meeting_local_target(&self, task: ModelTask) -> Option<Model> {
+        self.task_target(task)
+            .ok()
+            .filter(|model| model.endpoint.provider() == Provider::Local)
+    }
+
     fn assistant_target(&self) -> Option<Model> {
         if self.host.meetings.importing_file() || self.host.meetings.external_active() {
             return None;
@@ -403,7 +431,7 @@ impl Workspace {
         {
             return None;
         }
-        let endpoint = self.active_endpoint().ok()?;
+        let endpoint = self.auxiliary_endpoint().ok()?;
         (endpoint.provider() == Provider::Local).then(|| Model {
             endpoint,
             name: self.chosen.clone(),
@@ -412,10 +440,12 @@ impl Workspace {
     }
     pub(crate) fn approve_meeting_assistant(&mut self, cx: &mut Context<Self>) {
         if let Some(model) = self.assistant_target()
-            && let Ok(translation) = self.pinned_translation()
+            && let Ok(translation) = self.task_target(ModelTask::Translation)
+            && let Ok(minutes) = self.pinned_minutes()
             && !self.host.meetings.assistant_enabled()
         {
-            self.host.meetings.assistant.translation = translation.map(Arc::new);
+            self.host.meetings.assistant.translation = Some(Arc::new(translation));
+            self.host.meetings.assistant.minutes = minutes.map(Arc::new);
             self.host.meetings.assistant.model = Some(Arc::new(model));
             if self.host.meetings.dictating() {
                 self.refresh_voice_state();
@@ -441,11 +471,7 @@ impl Workspace {
                 .meetings
                 .assistant
                 .matches(self.assistant_target())
-                || !self
-                    .host
-                    .meetings
-                    .assistant
-                    .translation_matches(self.pinned_translation()))
+                || !self.host.meetings.assistant.bindings_current(self))
         {
             self.revoke_meeting_assistant(cx);
         }

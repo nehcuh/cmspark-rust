@@ -1,6 +1,6 @@
 //! Match the composer caps on source and normalized bytes. Decode only the
 //! first frame. A fresh encoder drops metadata, ancillary chunks and trailers.
-use super::{Image, MIB, Result, STANDARD};
+use super::{MIB, Picture, Result, STANDARD};
 use base64::Engine as _;
 use image::{
     DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, codecs::jpeg::JpegEncoder,
@@ -18,7 +18,7 @@ pub(super) struct Budget {
 }
 
 impl Budget {
-    pub(super) fn add(&mut self, mime: &str, bytes: &[u8]) -> Result<Image> {
+    pub(super) fn add(&mut self, mime: &str, bytes: &[u8]) -> Result<Picture> {
         self.count += 1;
         self.source += bytes.len();
         if self.count > 4 || bytes.len() > 4 * MIB || self.source > 6 * MIB {
@@ -72,7 +72,7 @@ impl Budget {
         if self.result > 6 * MIB || data.len() > 4 * MIB {
             return Err(SIZE.into());
         }
-        Ok(Image {
+        Ok(Picture {
             mime: result_mime.into(),
             data: STANDARD.encode(data),
         })

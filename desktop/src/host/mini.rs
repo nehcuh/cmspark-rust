@@ -124,7 +124,13 @@ impl Host {
 
 impl Workspace {
     pub(crate) fn local_mini_model(&self, mode: &str) -> Result<Model> {
-        let model = self.text_target(mode == "text").map_err(|_| UNAVAILABLE)?;
+        use crate::store::host_config::ModelTask;
+        let model = match mode {
+            "layout" => self.task_target(ModelTask::ImageTranslation),
+            "text" => self.task_target(ModelTask::Translation),
+            _ => self.text_target(false),
+        }
+        .map_err(|_| UNAVAILABLE)?;
         if model.endpoint.provider() != inference::Provider::Local
             || !store::host_config::valid_model(&model.name)
             || model.endpoint.mentions_credential(&model.name)
@@ -143,6 +149,10 @@ impl Workspace {
             peer,
             document,
             self.host.remote_epoch,
+            self.local
+                .as_ref()
+                .ok_or(UNAVAILABLE)?
+                .host_config_revision()?,
             model.endpoint.base(),
             model.name
         ]);

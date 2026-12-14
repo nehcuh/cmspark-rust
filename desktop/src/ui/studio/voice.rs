@@ -36,6 +36,7 @@ impl Workspace {
             id,
             remove,
         )?;
+        self.studio.weight_error = None;
         if !remove || remove_selected {
             self.studio
                 .replace_speech_model(self.studio.voice.selected());
@@ -110,6 +111,7 @@ impl Workspace {
         if self.page != Page::Meetings || !self.can_switch_voice() {
             return;
         }
+        self.studio.weight_error = None;
         let view = self.studio.meeting_context;
         let stop = Arc::<AtomicBool>::default();
         self.studio.voice.checking = Some(stop.clone());
@@ -177,6 +179,11 @@ impl Workspace {
 
     fn speaker_catalog(&self, cx: &Context<Self>) -> Div {
         let registered = self.studio.voice.speaker_path().is_some();
+        let retry = self
+            .studio
+            .weight_error
+            .as_ref()
+            .is_some_and(|(id, _)| *id == catalog::speaker::ID);
         let enabled = self.can_switch_voice();
         v_flex().gap_2()
             .child(h_flex().gap_2().flex_wrap()
@@ -188,7 +195,7 @@ impl Workspace {
                         .on_click(cx.listener(|s,_,_,cx|s.pick_speaker(cx)))
                 ))
                 .child(Button::new("speaker-install").small()
-                    .label(if registered {"移除登记"} else {"下载模型"})
+                    .label(if registered {"移除登记"} else if retry {"重试下载"} else {"下载模型"})
                     .disabled(!enabled)
                     .on_click(cx.listener(move |s,_,_,cx| {
                         if let Err(e) = s.propose_weight(None,catalog::speaker::ID,registered,cx){
@@ -196,6 +203,7 @@ impl Workspace {
                             cx.notify()
                         }
                     }))))
+            .children(self.install_status(true, cx))
             .child(muted("可选择原版 speaker.onnx。仅供本机区分会议发言人，不能确认身份。使用前重新校验，移除登记会保留原文件。",cx))
     }
 
@@ -213,21 +221,20 @@ impl Workspace {
                 .disabled(!enabled)
                 .on_click(cx.listener(|s, _, _, cx| s.pick_file(true, cx))),
         );
-        if busy {
+        if busy && self.studio.voice.transfer.is_none() {
             row = row.child(
                 Button::new("voice-cancel")
                     .small()
-                    .label(if self.studio.voice.transfer.is_some() {
-                        "停止下载"
-                    } else {
-                        "停止校验"
-                    })
+                    .label("停止校验")
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.studio.voice.cancel();
                         cx.notify();
                     })),
             );
-        } else if !matched && let Some(id) = current {
+        } else if !busy
+            && !matched
+            && let Some(id) = current
+        {
             row = row.child(
                 Button::new("voice-register")
                     .small()
@@ -249,7 +256,11 @@ impl Workspace {
         box_view(cx)
             .child(heading("audio-lines", 0x17837c, "本机语音模型", detail, cx))
             .child(row)
-            .child(self.install_controls(cx))
+            .when(
+                self.studio.voice.proposal.is_none() && self.studio.voice.transfer.is_none(),
+                |v| v.child(self.whisper_downloads(cx)),
+            )
+            .children(self.install_status(false, cx))
             .children(self.studio.voice.entries().enumerate().map(|(i, name)| {
                 let id = name.to_owned();
                 let remove = id.clone();

@@ -399,8 +399,13 @@ fn profiles_reject_secrets_remote_unsupported_bindings_and_extra_fields() {
         json!({"kind":"create","name":"A","provider":{"protocol":"openai","base_url":"https://remote.example/v1","model_name":"local"}}),
         json!({"kind":"create","name":"A","provider":{"protocol":"anthropic","base_url":BASE,"model_name":"local"}}),
         json!({"kind":"save_current","name":"A"}),
-        json!({"kind":"bind","scope":"meeting_minutes","profile_id":null}),
+        json!({"kind":"bind","scope":"translation","profile_id":null}),
+        json!({"kind":"bind","scope":"unknown","profile_id":null}),
+        json!({"kind":"bind","scope":"meeting_minutes"}),
+        json!({"kind":"bind","scope":"meeting_minutes","profile_id":"missing"}),
         json!({"kind":"bind","scope":"meeting_visual","profile_id":"configured_vision"}),
+        json!({"kind":"bind","scope":"image_translation","profile_id":{} }),
+        json!({"kind":"bind","scope":"screenshot_todo","profile_id":null,"api_key":"fixture-secret"}),
         json!({"kind":"bind","scope":"chat","profile_id":null,"api_key":"fixture-secret"}),
         json!({"kind":"set_translation","mode":"inherit"}),
         json!({"kind":"bind","scope":"chat"}),
@@ -409,6 +414,140 @@ fn profiles_reject_secrets_remote_unsupported_bindings_and_extra_fields() {
     }
     assert_eq!(revision_of(&store), rev);
     assert!(store.get("local_profiles").unwrap().is_none());
+}
+
+#[test]
+fn task_profiles_persist_independently_without_switching_chat_or_translation() {
+    let dir = crate::store::private_test_dir();
+    let store = Store::open(dir.path()).unwrap();
+    store.set_connection(BASE, "chat").unwrap();
+    let chat = action(&store, json!({"kind":"save_current","name":"chat"}));
+    let chat_id = &chat.response["model_center"]["profiles"][0]["id"];
+    action(
+        &store,
+        json!({"kind":"bind","scope":"chat","profile_id":chat_id}),
+    );
+    let translation = json!({"kind":"set_translation","mode":"local","base_url":BASE,
+        "model_name":"translate","layout_receiver":"vision"});
+    action(&store, translation);
+    let tasks = [
+        (ModelTask::Minutes, "meeting_minutes"),
+        (ModelTask::Visual, "meeting_visual"),
+        (ModelTask::ImageTranslation, "image_translation"),
+        (ModelTask::Todo, "screenshot_todo"),
+    ];
+    let mut ids = Vec::new();
+    let base = "http://[::1]:8844/v1";
+    for (i, (task, scope)) in tasks.iter().copied().enumerate() {
+        assert_eq!(task.scope(), scope);
+        let key = format!("{scope}_profile_id");
+        assert_eq!(center(&store)["model_center"].get(&key), Some(&Value::Null));
+        assert_eq!(store.task_target(task).unwrap(), None);
+        let new = action(
+            &store,
+            json!({"kind":"create","name":scope,
+            "provider":{"protocol":"openai","base_url":base,"model_name":scope}}),
+        );
+        let id = new.response["model_center"]["profiles"][i + 1]["id"].clone();
+        assert!(id.is_string());
+        let rev = revision_of(&store);
+        let bind = json!({"kind":"bind","scope":scope,"profile_id":id});
+        let bound = action(&store, bind.clone());
+        assert!(!bound.model_changed);
+        assert_eq!(bound.broadcast.unwrap(), get(&store));
+        assert_eq!(bound.response["model_center"][&key], id);
+        assert_ne!(revision_of(&store), rev);
+        let same = action(&store, bind);
+        assert!(same.broadcast.is_none() && !same.model_changed);
+        assert_eq!(
+            same.response["config_revision"],
+            bound.response["config_revision"]
+        );
+        let stale = store.host_config(&json!({"type":"model.center.save","config_revision":rev,
+            "action":{"kind":"bind","scope":scope,"profile_id":null}}));
+        assert_eq!(stale.response["error"], "CONFIG_REVISION_CONFLICT");
+        rejected(stale);
+        ids.push(id);
+    }
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
+    for ((task, scope), id) in tasks.into_iter().zip(ids) {
+        assert_eq!(
+            store.task_target(task).unwrap(),
+            Some((base.to_owned(), scope.to_owned()))
+        );
+        let remove = json!({"kind":"remove","profile_id":id});
+        assert_eq!(
+            action(&store, remove.clone()).response["error"],
+            "MODEL_PROFILE_IN_USE"
+        );
+        let clear = action(
+            &store,
+            json!({"kind":"bind","scope":scope,"profile_id":null}),
+        );
+        assert_eq!(
+            clear.response["model_center"].get(format!("{scope}_profile_id")),
+            Some(&Value::Null)
+        );
+        assert!(clear.broadcast.is_some() && !clear.model_changed);
+        assert_eq!(store.task_target(task).unwrap(), None);
+        assert_eq!(
+            action(&store, remove).response["type"],
+            "model.center.state"
+        );
+    }
+    assert_eq!(
+        store.task_target(ModelTask::Translation).unwrap(),
+        Some((BASE.into(), "translate".into()))
+    );
+    assert_eq!(center(&store)["model_center"]["chat_profile_id"], *chat_id);
+    assert_eq!(get(&store)["config"]["llm"]["model_name"], "chat");
+    assert_eq!(get(&store)["config"]["llm"]["base_url"], BASE);
+}
+
+#[test]
+fn task_binding_fails_closed_on_ignored_writes_and_damaged_or_missing_profiles() {
+    let db = Store::memory();
+    db.set_connection(BASE, "chat").unwrap();
+    let created = action(&db, json!({"kind":"save_current","name":"valid"}));
+    let id = &created.response["model_center"]["profiles"][0]["id"];
+    let bind = json!({"kind":"bind","scope":"meeting_minutes","profile_id":id});
+    let rev = revision_of(&db);
+    db.db
+        .execute_batch(
+            "CREATE TEMP TRIGGER skip_task BEFORE INSERT ON preferences
+        WHEN NEW.k='native_task_profiles' BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    assert_eq!(action(&db, bind.clone()).response["error"], STORAGE);
+    assert_eq!(revision_of(&db), rev);
+    assert_eq!(db.task_target(ModelTask::Minutes).unwrap(), None);
+    db.db.execute_batch("DROP TRIGGER skip_task").unwrap();
+    assert_eq!(action(&db, bind).response["type"], "model.center.state");
+    let saved = db.get("native_task_profiles").unwrap().unwrap();
+    assert!(saved.contains(id.as_str().unwrap()));
+    assert!(!saved.contains(BASE));
+    for bad in [
+        "not JSON",
+        r#"{"meeting_minutes":"missing"}"#,
+        r#"{"meeting_minutes":{"api_key":"fixture-secret"}}"#,
+        r#"{"unexpected":"fixture-secret"}"#,
+    ] {
+        db.set("native_task_profiles", bad).unwrap();
+        assert!(db.task_target(ModelTask::Minutes).is_err());
+        rejected(db.host_config(&json!({"type":"model.center.get"})));
+    }
+    db.set("native_task_profiles", &saved).unwrap();
+    for bad in [
+        json!([]),
+        json!([{"id":id,"name":"p","base_url":"https://remote.example/v1","model_name":"other"}]),
+        json!([{"id":id,"name":"p","base_url":BASE,"model_name":"sk-1234567890123456789"}]),
+        json!([{"id":id,"name":"p","base_url":BASE,"model_name":"other","api_key":"fixture-secret"}]),
+    ] {
+        db.set("local_profiles", &bad.to_string()).unwrap();
+        assert!(db.task_target(ModelTask::Minutes).is_err());
+        rejected(db.host_config(&json!({"type":"model.center.get"})));
+    }
 }
 
 // Stdin/stdout peer for desktop/tests/integration/host-config.mjs. No socket, user preferences,
@@ -514,6 +653,141 @@ fn stale_unversioned_ambiguous_or_unsafe_patches_cannot_raise_limits_or_save_oth
         .unwrap();
     assert!(db.upload_limits().is_err());
     assert_eq!(get(&db)["type"], "error");
+}
+
+#[test]
+fn reasoning_preferences_are_independent_versioned_and_survive_reopening() {
+    let dir = crate::store::private_test_dir();
+    let db = Store::open(dir.path()).unwrap();
+    let initial = get(&db);
+    let llm = &initial["config"]["llm"];
+    assert_eq!(llm[CHAT_EFFORT], "medium");
+    assert_eq!(llm[AUX_EFFORT], "low");
+    assert_eq!(
+        db.reasoning_efforts().unwrap(),
+        (Effort::Medium, Effort::Low)
+    );
+
+    // A bound task can be configured before the main endpoint is selected.
+    let old = &initial["config_revision"];
+    let saved = patch(
+        &db,
+        old,
+        json!({"llm":{"auxiliary_reasoning_effort":"none"}}),
+    );
+    assert_eq!(saved.response["type"], "config.updated");
+    assert_eq!(saved.response["config_applied_revision"], revision_of(&db));
+    assert_eq!(saved.broadcast.unwrap(), get(&db));
+    assert!(!saved.model_changed);
+    assert!(db.get("model").unwrap().is_none());
+    assert_ne!(old, &revision_of(&db));
+    let stale = patch(&db, old, json!({"auxiliary_reasoning_effort":"low"}));
+    assert_eq!(stale.response["type"], "config.conflict");
+    assert_eq!(stale.response["config"]["llm"][AUX_EFFORT], "none");
+    assert_eq!(
+        db.reasoning_efforts().unwrap(),
+        (Effort::Medium, Effort::None)
+    );
+
+    db.set_connection(BASE, "main").unwrap();
+    let saved = action(&db, json!({"kind":"save_current","name":"main"}));
+    let profile = &saved.response["model_center"]["profiles"][0]["id"];
+    assert!(profile.is_string());
+    action(
+        &db,
+        json!({"kind":"bind","scope":"chat","profile_id":profile}),
+    );
+    for level in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        let applied = patch(&db, &revision_of(&db), json!({"reasoning_effort":level}));
+        let settings = db.host_config(&json!({"type":"settings.get"})).response;
+        assert!(!applied.model_changed);
+        assert_eq!(settings["settings"], applied.response["config"]["llm"]);
+        assert_eq!(settings["settings"][CHAT_EFFORT], level);
+        assert_eq!(settings["settings"][AUX_EFFORT], "none");
+        assert_eq!(&center(&db)["model_center"]["chat_profile_id"], profile);
+    }
+    let request = json!({"type":"settings.set","config_revision":revision_of(&db),
+        "settings":{"auxiliary_reasoning_effort":"low","reasoning_effort":"xhigh"}});
+    let applied = db.host_config(&request);
+    assert_eq!(applied.response["type"], "settings.saved");
+    assert_eq!(applied.response["settings"][CHAT_EFFORT], "xhigh");
+    assert_eq!(applied.response["settings"][AUX_EFFORT], "low");
+    assert_eq!(applied.broadcast.unwrap(), get(&db));
+    assert!(!applied.model_changed);
+    assert_eq!(
+        db.host_config(&request).response["error"],
+        "CONFIG_REVISION_CONFLICT"
+    );
+    let unchanged = patch(&db, &revision_of(&db), json!({"llm":request["settings"]}));
+    assert!(unchanged.broadcast.is_none());
+    assert_eq!(
+        unchanged.response["config_revision"],
+        applied.response["config_revision"]
+    );
+    drop(db);
+    let db = Store::open(dir.path()).unwrap();
+    assert_eq!(
+        db.reasoning_efforts().unwrap(),
+        (Effort::XHigh, Effort::Low)
+    );
+    assert_eq!(&center(&db)["model_center"]["chat_profile_id"], profile);
+    assert_eq!(get(&db)["config"]["llm"]["model_name"], "main");
+}
+
+#[test]
+fn reasoning_rejects_unknown_or_corrupt_values_without_partial_writes() {
+    let db = Store::memory();
+    let initial = get(&db);
+    let rev = &initial["config_revision"];
+    for request in [
+        json!({"type":"config.set","config":{"reasoning_effort":"high"}}),
+        json!({"type":"settings.set","settings":{"auxiliary_reasoning_effort":"none"}}),
+        json!({"type":"settings.set","config_revision":rev,"settings":{"reasoning_effort":"high","auxiliary_reasoning_effort":"medium"}}),
+    ] {
+        rejected(db.host_config(&request));
+    }
+    for llm in [
+        json!({"reasoning_effort":"HIGH"}),
+        json!({"reasoning_effort":"fixture-secret"}),
+        json!({"reasoning_effort":null}),
+        json!({"reasoning_effort":{"low":null}}),
+        json!({"auxiliary_reasoning_effort":false}),
+        json!({"auxiliary_reasoning_effort":"minimal"}),
+        json!({"auxiliary_reasoning_effort":"high","reasoning_effort":"max"}),
+        json!({"auxiliary_reasoning_effort":"low","reasoning_wire":"none"}),
+        json!({"reasoning_effort":"low","api_key":"fixture-secret"}),
+        json!({"reasoning_effort":"low","base_url":BASE}),
+    ] {
+        rejected(patch(
+            &db,
+            rev,
+            json!({"llm":llm, "summoner":{"send_shortcut":"Ctrl+Enter"}}),
+        ));
+        assert_eq!(get(&db), initial);
+    }
+    db.db
+        .execute_batch(
+            "CREATE TEMP TRIGGER no_effort BEFORE INSERT ON preferences
+        WHEN NEW.k='auxiliary_reasoning_effort' BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    let reject = patch(
+        &db,
+        rev,
+        json!({"llm":{"reasoning_effort":"high","auxiliary_reasoning_effort":"none"}}),
+    );
+    assert_eq!(reject.response["error"], STORAGE);
+    rejected(reject);
+    assert_eq!(get(&db), initial);
+    assert!(db.get(CHAT_EFFORT).unwrap().is_none());
+    db.db.execute_batch("DROP TRIGGER no_effort").unwrap();
+    db.set(AUX_EFFORT, "high").unwrap();
+    assert!(db.reasoning_efforts().is_err());
+    rejected(db.host_config(&json!({"type":"settings.get"})));
+    db.set(AUX_EFFORT, "none").unwrap();
+    db.set(CHAT_EFFORT, "fixture-secret").unwrap();
+    assert!(db.reasoning_efforts().is_err());
+    rejected(db.host_config(&json!({"type":"config.get"})));
 }
 
 #[test]

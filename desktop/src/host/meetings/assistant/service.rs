@@ -138,8 +138,8 @@ pub(super) fn scope(s: &Meeting) -> String {
 }
 
 impl Assistant {
-    fn target(&self) -> Api<Value> {
-        let model = self.model.as_ref().ok_or(DENY)?;
+    fn target(&self, lane: &str) -> Api<Value> {
+        let model = self.lane_model(lane).ok_or(DENY)?;
         Ok(
             json!({"model_name":model.name,"base_url":model.endpoint.base(),"profile_name":"桌面本机模型"}),
         )
@@ -286,9 +286,15 @@ impl Assistant {
         }
         let template = m
             .get("template_md")
-            .map(|v| text(v, 16_000))
+            .map(|v| {
+                clean(
+                    v.as_str().ok_or(BAD)?,
+                    crate::runtime::MINUTES_TEMPLATE_LIMIT,
+                )
+            })
             .transpose()?
-            .unwrap_or("");
+            .unwrap_or("")
+            .trim();
         let request = json!({"transcript":numbered(s),"template":template,"reference":s.notes.reference,"selected":s.notes.selected,
             "include_visual":include,"visual":evidence});
         clean(&request.to_string(), 240_000)?;
@@ -296,7 +302,7 @@ impl Assistant {
             hash(&json!([scope(s), request, s.notes.minutes["revision"]]).to_string());
         if m["type"] == "meeting.prepare_minutes" {
             let token = self.prepare(MINUTES, fingerprint, 120)?;
-            let mut reply = json!({"type":"meeting.minutes_prepared","v":1,"consent_token":token,"target":self.target()?,
+            let mut reply = json!({"type":"meeting.minutes_prepared","v":1,"consent_token":token,"target":self.target(MINUTES)?,
             "material":{"transcript_chars":len(&raw),"reference_name":s.notes.name,"reference_chars":len(&s.notes.reference),
                 "template_chars":len(template),"selected":s.notes.labels()}});
             if let Some(frames) = request["visual"].as_array().filter(|v| !v.is_empty()) {
@@ -346,7 +352,7 @@ impl Assistant {
         if m["type"] == "meeting.prepare_assist" {
             let token = self.prepare(EDIT, fingerprint, 120)?;
             return Ok(Some(
-                json!({"type":"meeting.assist_prepared","v":1,"meeting_id":s.id,"consent_token":token,"target":self.target()?,
+                json!({"type":"meeting.assist_prepared","v":1,"meeting_id":s.id,"consent_token":token,"target":self.target(EDIT)?,
                 "material":{"minutes_chars":len(md),"transcript_chars":len(&s.plaintext()),"prompt_chars":len(prompt),"history_turns":history.len()}}),
             ));
         }

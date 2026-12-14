@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 import { useAgentStore } from "../store/agentStore"
 import { modelEndpointLabel, type SettingsDestinationId } from "../utils/settings-navigation"
-import { requestModelCenter, type ModelCenterState } from "../utils/model-center"
+import { hasNativeTaskProfiles, isNativeModelEndpoint, requestModelCenter, type ModelCenterState } from "../utils/model-center"
 import { useMeetingAsrState } from "./MeetingExternalAsrSettings"
 import { SettingsNavRow } from "./SettingsPage"
 import { useActivity } from "./personal-workspace/useActivity"
@@ -24,7 +24,14 @@ export function SettingsModelUses({ active, onOpen }: { active: boolean; onOpen:
     return () => controller.abort()
   }, [active, connected, state.configRevision])
   const config = state.config
-  const main = config.model_name && (config.api_key_set || state.companionConfig?.api_key_set || config.api_key)
+  const currentBindings = connected && modelCenter?.config_revision === state.configRevision ? modelCenter.model_center : null
+  const native = hasNativeTaskProfiles(currentBindings)
+  const ready = (model: { model_name: string; base_url: string; has_key: boolean }) =>
+    native ? !!model.model_name && isNativeModelEndpoint(model.base_url) : model.has_key
+  const localMain = currentBindings?.main_model
+  const main = native
+    ? localMain && ready(localMain) ? [localMain.model_name, modelEndpointLabel(localMain.base_url)].filter(Boolean).join(" · ") : "未配置本机模型"
+    : config.model_name && (config.api_key_set || state.companionConfig?.api_key_set || config.api_key)
     ? [config.model_name, modelEndpointLabel(config.base_url)].filter(Boolean).join(" · ")
     : "未配置模型"
   const nativeVision = resolveNativeVision({ modelName: config.model_name, baseUrl: config.base_url, mode: config.native_vision })
@@ -52,26 +59,34 @@ export function SettingsModelUses({ active, onOpen }: { active: boolean; onOpen:
     ? "音频在本机识别，回退时按浏览器识别的确认流程处理。"
     : voice?.sttEngine === "external" ? "录音按听写确认发送到已选转写服务。"
     : "浏览器语音识别可能由浏览器厂商处理录音。"
-  const activityTarget = activity?.config.extraction_mode === "ocr" || (activity && !activity.config.extraction_mode)
+  const nativeTarget = (id: string | null | undefined) => {
+    if (!id) return `跟随本机主模型 · ${main}`
+    const profile = currentBindings?.profiles.find(p => p.id === id)
+    return profile && ready(profile)
+      ? [profile.name, profile.model_name, modelEndpointLabel(profile.base_url)].filter(Boolean).join(" · ")
+      : "所选本机方案未就绪"
+  }
+  const activityTarget = native
+    ? `本机 OCR → ${nativeTarget(currentBindings?.screenshot_todo_profile_id)}`
+    : activity?.config.extraction_mode === "ocr" || (activity && !activity.config.extraction_mode)
     ? activity.config.ocr_ai_enabled ? `OCR → ${main}` : "本机 OCR"
     : activity?.runtime.model_target?.replace(/ · (openai|anthropic)$/, "")
-  const currentBindings = connected && modelCenter?.config_revision === state.configRevision ? modelCenter.model_center : null
   const minutesId = currentBindings?.meeting_minutes_profile_id
   const minutesProfile = currentBindings?.profiles.find(profile => profile.id === minutesId)
   const minutes = !currentBindings ? "等待配置状态" : !minutesId ? `继承对话模型 · ${main}`
-    : minutesProfile?.has_key ? [minutesProfile.name, minutesProfile.model_name, modelEndpointLabel(minutesProfile.base_url)].filter(Boolean).join(" · ")
+    : minutesProfile && ready(minutesProfile) ? [minutesProfile.name, minutesProfile.model_name, modelEndpointLabel(minutesProfile.base_url)].filter(Boolean).join(" · ")
     : "独立纪要模型未就绪"
   const translation = currentBindings?.translation
   const translationProfile = translation?.mode === "profile" ? currentBindings?.profiles.find(profile => profile.id === translation.profile_id) : undefined
   const translationMain = currentBindings?.main_model
-    ? (currentBindings.main_model.has_key
+    ? (ready(currentBindings.main_model)
         ? [currentBindings.main_model.profile_name, currentBindings.main_model.model_name, modelEndpointLabel(currentBindings.main_model.base_url)].filter(Boolean).join(" · ")
         : "主对话模型未就绪")
     : main
   const translationCurrent = !currentBindings ? "等待配置状态"
     : !translation || translation.mode === "inherit"
       ? (translation?.legacy_inherit_minutes ? `沿用旧设置（会议纪要）· ${minutes}` : `跟随主对话模型 · ${translationMain}`)
-    : translation.mode === "profile" ? (translationProfile?.has_key ? [translationProfile.name, translationProfile.model_name, modelEndpointLabel(translationProfile.base_url)].filter(Boolean).join(" · ") : "所选翻译配置未就绪")
+    : translation.mode === "profile" ? (translationProfile && ready(translationProfile) ? [translationProfile.name, translationProfile.model_name, modelEndpointLabel(translationProfile.base_url)].filter(Boolean).join(" · ") : "所选翻译配置未就绪")
     : translation.mode === "local" ? ["本地模型", translation.local?.model_name, modelEndpointLabel(translation.local?.base_url), translation.layout_receiver === "local" ? "保留版式用本地" : undefined].filter(Boolean).join(" · ")
     : translation.custom?.has_key ? ["远程模型", translation.custom.model_name, modelEndpointLabel(translation.custom.base_url)].filter(Boolean).join(" · ")
     : "远程翻译模型未就绪"
@@ -87,10 +102,10 @@ export function SettingsModelUses({ active, onOpen }: { active: boolean; onOpen:
     { id: "input-asr-refiner", title: "听写纠错", current: state.asrRefinerEnabled ? `继承对话模型 · ${main}` : "已关闭", description: "启用后，按听写的确认流程发送转写文本。" },
     { id: "input-dictation-engine", title: "聊天听写", current: engine, description: voiceData },
     { id: "model-meeting-transcribe", title: "会议转写", current: meetingEngine, description: "会议麦克风和导入录音共用此设置。提交前核对本次音频和接收方。" },
-    { id: "model-meeting-visual", title: "会议画面理解", current: !currentBindings ? "等待配置状态" : visual?.model_name ?? (visualId ? "所选服务未就绪" : "已关闭"), description: "确认后，向所选模型发送截图和相邻转写。" },
+    { id: "model-meeting-visual", title: "会议画面理解", current: !currentBindings ? "等待配置状态" : native ? nativeTarget(visualId) : visual?.model_name ?? (visualId ? "所选服务未就绪" : "已关闭"), description: native ? "仍需逐次授权，确认后才会发送所选画面和相邻转写。" : "确认后，向所选模型发送截图和相邻转写。" },
     { id: "model-meeting-minutes", title: "会议纪要", current: minutes, description: "长会议适合能稳定处理长文本并按模板输出的模型。确认后发送逐字稿、模板和所选参考笔记。" },
-    { id: "model-translation", title: "翻译", current: translationCurrent, description: "可跟随主对话模型或单独设置本地/远程/已保存模型，配置温度、思考强度、截图「保留版式」接收方与截图翻译超时。" },
-    { id: "model-activity", title: "活动提取", current: activityTarget ?? "打开活动记录核对目标", description: "取决于活动设置，可使用本机 OCR、文本模型或视觉模型。" },
+    { id: "model-translation", title: "翻译", current: translationCurrent, description: native ? `截图翻译 · ${nativeTarget(currentBindings?.image_translation_profile_id)}。请在桌面端「设置 → 任务模型」选择。` : "可跟随主对话模型或单独设置本地/远程/已保存模型，配置温度、思考强度、截图「保留版式」接收方与截图翻译超时。" },
+    { id: "model-activity", title: "活动提取", current: activityTarget ?? "打开活动记录核对目标", description: native ? "截图提取待办需单独确认，只发送识别文字。请在桌面端「设置 → 任务模型」选择。" : "取决于活动设置，可使用本机 OCR、文本模型或视觉模型。" },
     { id: "model-local", title: "本机模型", current: local ? `Qwen3-VL ${local.variant}` : "等待本机状态", description: "管理工作中心本机图像处理所用的模型和运行环境。" },
     { id: "model-background", title: "后台任务", current: `继承对话模型 · ${main}`, description: "摘要与标签适合低延迟、结构化输出稳定的模型，处理相应会话文本。" },
     { id: "model-profiles", title: "文本模型配置", description: "保存文本模型连接为命名配置，供会议和翻译等用途引用。" },

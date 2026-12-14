@@ -158,6 +158,8 @@ struct Workspace {
     tabs: tabs::State,
     #[cfg(feature = "native-runtime")]
     studio: studio::Studio,
+    #[cfg(feature = "native-runtime")]
+    task_models: Option<ui::task_models::Editor>,
     local: Option<Store>,
     client: companion::Companion,
     plain_enter: bool,
@@ -397,6 +399,8 @@ impl Workspace {
             tabs: Default::default(),
             #[cfg(feature = "native-runtime")]
             studio,
+            #[cfg(feature = "native-runtime")]
+            task_models: None,
             local,
             socket,
             tx,
@@ -858,6 +862,7 @@ impl Workspace {
         if self.page != p {
             self.studio.cancel_approvals();
             self.host.pair_settings = false;
+            self.task_models = None;
         }
         if self.page == Page::Resources {
             self.client.close_reader();
@@ -1011,11 +1016,29 @@ impl Workspace {
         self.run_text_as(req, destination, self.chosen.clone(), vec![]);
     }
     #[cfg(feature = "native-runtime")]
-    fn chat_limit(&self) -> Result<u64> {
-        self.local.as_ref().map_or(Ok(0), |db| {
-            db.chat_output_limit()
-                .map_err(|_| "读取对话输出上限失败，请检查本机设置。".into())
-        })
+    fn chat_endpoint(&self, endpoint: inference::Endpoint) -> Result<inference::Endpoint> {
+        let Some(db) = &self.local else {
+            return Ok(endpoint);
+        };
+        let limit = db
+            .chat_output_limit()
+            .map_err(|_| "读取对话输出上限失败，请检查本机设置。")?;
+        let (chat, _) = db.reasoning_efforts()?;
+        Ok(endpoint.for_chat(limit).with_effort(chat, false))
+    }
+    #[cfg(feature = "native-runtime")]
+    fn auxiliary_effort(&self) -> Result<inference::Effort> {
+        self.local
+            .as_ref()
+            .map_or(Ok(inference::Effort::Low), |db| {
+                db.reasoning_efforts().map(|(_, aux)| aux)
+            })
+    }
+    #[cfg(feature = "native-runtime")]
+    fn auxiliary_endpoint(&self) -> Result<inference::Endpoint> {
+        Ok(self
+            .active_endpoint()?
+            .with_effort(self.auxiliary_effort()?, true))
     }
     fn run_text_as(
         &mut self,
@@ -1025,17 +1048,17 @@ impl Workspace {
         pictures: Vec<inference::Picture>,
     ) {
         let ticket = req.ticket;
-        #[cfg(feature = "native-runtime")]
-        let chat_limit = self.chat_limit();
         if model == self.chosen && destination.base() == self.endpoint {
             self.cache.pending.insert(ticket);
         }
+        #[cfg(feature = "native-runtime")]
+        let destination = self.chat_endpoint(destination);
         let request_usage = self.request_usage;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             #[cfg(feature = "native-runtime")]
-            let destination = match chat_limit {
-                Ok(n) => destination.for_chat(n),
+            let destination = match destination {
+                Ok(endpoint) => endpoint,
                 Err(e) => {
                     let _ = tx.send_blocking(Event::Done(ticket, Err(e)));
                     return;
@@ -1240,6 +1263,16 @@ fn setup() -> Mode {
                 db.select(0).unwrap();
             }
         }
+        #[cfg(feature = "native-runtime")]
+        if !flag("--empty") && (flag("--recent") || flag("--projects")) {
+            for (idx, name) in ["产品设计", "用户研究", "团队协作"].iter().enumerate() {
+                let (revision, _) = db.quick_projects().unwrap();
+                let (project, _) = db.quick_create_project(name, revision).unwrap();
+                let thread = db.public_id([1, 3, 5][idx]).unwrap();
+                db.quick_set_project(&thread, Some(&project), revision + 1)
+                    .unwrap();
+            }
+        }
         if flag("--chat") {
             db.select(1).unwrap();
             let r = db.begin("哪些事项还需要确认？", false).unwrap();
@@ -1390,7 +1423,7 @@ fn main() {
                             .collect::<String>()
                     ));
                     #[cfg(feature = "native-runtime")]
-                    if flag("--recent") {
+                    if flag("--recent") || flag("--quick") {
                         cx.update(|cx| _view.update(cx, mini::chat::open));
                         for _ in 0..100 {
                             cx.background_executor()
@@ -1399,9 +1432,32 @@ fn main() {
                             if let Some(h) = cx.update(|cx| _view.read(cx).studio.quick.window) {
                                 h.update(cx, |_, w, cx| {
                                     w.render_frame(cx);
-                                    w.click("quick-recent", cx);
+                                    if flag("--recent") {
+                                        w.click("quick-recent", cx);
+                                    }
+                                })
+                                .unwrap();
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(220))
+                                    .await;
+                                h.update(cx, |_, w, cx| {
                                     w.render_frame(cx);
-                                    assert!(w.find("quick-recent-list").visible());
+                                    if flag("--recent") {
+                                        assert!(w.find("quick-recent-list").visible());
+                                        if flag("--chat") {
+                                            w.click("quick-history-0", cx);
+                                            w.render_frame(cx);
+                                            assert!(w.find("quick-new").visible());
+                                        }
+                                    }
+                                    if flag("--projects") {
+                                        w.click("quick-project", cx);
+                                        w.render_frame(cx);
+                                        assert!(w.find("quick-project-back").visible());
+                                    } else {
+                                        assert!(w.find("quick-attach").visible());
+                                        assert!(w.find("quick-voice").visible());
+                                    }
                                     w.render_to_image().unwrap().save(&file).unwrap();
                                     w.remove_window();
                                 })

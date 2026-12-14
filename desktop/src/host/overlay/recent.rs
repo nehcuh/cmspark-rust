@@ -71,7 +71,7 @@ fn timestamp(ms: i64) -> String {
         .to_string()
 }
 
-fn icon(name: &'static str) -> Icon {
+pub(super) fn icon(name: &'static str) -> Icon {
     Icon::default()
         .path(format!("icons/{name}.svg"))
         .size(px(16.))
@@ -79,8 +79,32 @@ fn icon(name: &'static str) -> Icon {
 
 impl Overlay {
     pub(super) fn show_recent(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.quick || self.waiting || self.running(cx) || !self.owns(cx) {
+        if !self.quick
+            || self.waiting
+            || self.input_busy()
+            || self.projects.is_some()
+            || !self.owns(cx)
+        {
             return;
+        }
+        if self.recent {
+            self.back(w, cx);
+            return;
+        }
+        let previous = w.viewport_size();
+        if previous.width < px(SPLIT_WIDTH)
+            && !w.is_fullscreen()
+            && let Some(display) = w.display(cx).or_else(|| cx.primary_display())
+        {
+            let bounds = display.visible_bounds().size;
+            let width = px(816.).min(bounds.width - px(24.));
+            if width >= px(SPLIT_WIDTH) {
+                self.compact_size = Some(previous);
+                w.resize(size(
+                    width,
+                    previous.height.max(px(586.).min(bounds.height - px(64.))),
+                ));
+            }
         }
         self.recent = true;
         self.recent_page = 0;
@@ -94,6 +118,11 @@ impl Overlay {
     fn back(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.error.clear();
         self.recent = false;
+        if let Some(previous) = self.compact_size.take()
+            && !w.is_fullscreen()
+        {
+            w.resize(previous);
+        }
         self.input.update(cx, |i, cx| i.focus(w, cx));
         cx.notify();
     }
@@ -102,6 +131,8 @@ impl Overlay {
         if !self.quick
             || !self.recent
             || self.waiting
+            || self.input_busy()
+            || self.projects.is_some()
             || self.running(cx)
             || !self.owns(cx)
             || !self.input.read(cx).value().is_empty()
@@ -116,6 +147,7 @@ impl Overlay {
         let app = owner.read(cx);
         if app.studio.quick.thread != self.thread
             || !app.studio.quick.draft.is_empty()
+            || app.studio.quick.files.is_some()
             || !choice.current(app, cx)
         {
             self.error = "对话已变化，请重新选择。".into();
@@ -131,7 +163,14 @@ impl Overlay {
                 });
                 self.thread.clone_from(&choice.row.thread);
                 self.last_size = 0;
-                self.back(w, cx);
+                self.history_limit = HISTORY_LIMIT;
+                if w.viewport_size().width < px(SPLIT_WIDTH) {
+                    self.back(w, cx);
+                } else {
+                    self.error.clear();
+                    self.input.update(cx, |i, cx| i.focus(w, cx));
+                    cx.notify();
+                }
             }
             QuickTarget::Workspace(_) => {
                 let main = app.studio.main_handle;
@@ -178,9 +217,10 @@ impl Overlay {
         }
     }
 
-    pub(super) fn recent_view(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn recent_view(&self, split: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme();
-        let draft = !self.input.read(cx).value().is_empty();
+        let draft = !self.input.read(cx).value().is_empty() || self.has_files(cx);
+        let busy = self.waiting || self.input_busy() || self.projects.is_some() || self.running(cx);
         let owner = self.workspace.upgrade();
         let app = owner.as_ref().map(|o| o.read(cx));
         let page = self.recent_page;
@@ -225,7 +265,7 @@ impl Overlay {
             let tail = app
                 .ok_or_else(|| "工作区已关闭".to_string())
                 .and_then(|s| s.quick_target(&row.thread, cx));
-            let enabled = !draft && tail.is_ok();
+            let enabled = !draft && !busy && tail.is_ok();
             let reason = match &tail {
                 Err(e) => e.as_str(),
                 Ok(QuickTarget::Workspace(reason)) => *reason,
@@ -254,29 +294,12 @@ impl Overlay {
             let item = h_flex()
                 .id(("quick-entry", key as usize))
                 .w_full()
-                .h(px(56.))
+                .h(px(58.))
                 .flex_none()
                 .rounded(px(11.))
                 .px_3()
                 .gap_2()
-                .when(current, |v| v.bg(t.accent))
-                .child(
-                    h_flex()
-                        .size(px(32.))
-                        .flex_none()
-                        .justify_center()
-                        .rounded(px(10.))
-                        .bg(if current {
-                            t.background
-                        } else {
-                            t.primary.opacity(0.075)
-                        })
-                        .child(icon("message-square").text_color(if enabled {
-                            t.primary
-                        } else {
-                            t.muted_foreground
-                        })),
-                )
+                .when(current, |v| v.bg(t.accent).text_color(t.primary))
                 .child(
                     v_flex()
                         .flex_1()
@@ -302,13 +325,7 @@ impl Overlay {
                         ),
                 )
                 .when(current, |v| {
-                    v.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(12.))
-                            .text_color(t.muted_foreground)
-                            .child("当前"),
-                    )
+                    v.child(div().size(px(6.)).rounded_full().bg(t.primary))
                 })
                 .when(enabled, |v| {
                     let Some(choice) = choice else { return v };
@@ -317,7 +334,9 @@ impl Overlay {
                             Button::new(SharedString::from(format!("quick-open-{i}")))
                                 .small()
                                 .ghost()
-                                .label("主窗口查看")
+                                .icon(icon("external-link"))
+                                .tooltip("在主窗口查看")
+                                .accessibility_label("在主窗口查看")
                                 .on_click(
                                     cx.listener(move |s, _, w, cx| s.select_recent(&choice, w, cx)),
                                 ),
@@ -325,7 +344,6 @@ impl Overlay {
                     }
                     v.cursor_pointer()
                         .hover(|d| d.bg(t.border.opacity(0.55)))
-                        .child(icon("chevron-right").text_color(t.muted_foreground))
                         .on_click(cx.listener(move |s, _, w, cx| s.select_recent(&choice, w, cx)))
                 });
             list = list.child(
@@ -337,23 +355,26 @@ impl Overlay {
                     .child(item),
             );
         }
-        let note = if !self.error.is_empty() {
+        let note = if !split && !self.error.is_empty() {
             self.error.clone()
         } else if draft {
-            "请先返回处理草稿，再切换对话。".into()
+            "请先处理未发送的草稿或附件，再切换对话。".into()
+        } else if busy {
+            "当前操作结束后可切换对话。".into()
         } else {
             match idle {
-                Some(-1) => "收起后可继续上次对话，退出应用前请另存草稿。".into(),
-                Some(0) => "收起后默认新建对话，有草稿或正在生成时保留。".into(),
-                Some(n) => format!("收起 {n} 分钟后新建对话，有草稿或正在生成时保留。"),
+                Some(-1) => "下次打开时继续上次对话。".into(),
+                Some(0) => "下次打开时默认新建对话。".into(),
+                Some(n) => format!("收起超过 {n} 分钟后，默认新建对话。"),
                 None => "暂时无法读取续聊设置。".into(),
             }
         };
         let frame = v_flex()
             .size_full()
-            .p_4()
+            .p_3()
             .gap_3()
-            .bg(t.background)
+            .bg(if split { t.muted } else { t.background })
+            .when(split, |v| v.border_r_1().border_color(t.border))
             .text_color(t.foreground)
             .track_focus(&self.recent_focus)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
@@ -368,10 +389,10 @@ impl Overlay {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(icon("paw-print").text_color(t.primary).size(px(20.)))
+                            .child(icon("clock-3").text_color(t.primary).size(px(17.)))
                             .child(
                                 div()
-                                    .text_size(px(17.))
+                                    .text_size(px(15.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("最近对话"),
                             ),
@@ -380,24 +401,33 @@ impl Overlay {
                         Button::new("quick-back")
                             .small()
                             .ghost()
-                            .icon(icon("arrow-left"))
-                            .label("返回")
+                            .icon(icon(if split {
+                                "panel-left-close"
+                            } else {
+                                "arrow-left"
+                            }))
+                            .tooltip("收起历史会话")
+                            .accessibility_label("收起历史会话")
+                            .when(!split, |b| b.label("返回"))
                             .on_click(cx.listener(|s, _, w, cx| s.back(w, cx))),
                     ),
             )
             .child(
+                h_flex().gap_2().w_full().flex_none().child(
+                    div()
+                        .id("quick-filter")
+                        .test_support()
+                        .min_w_0()
+                        .flex_1()
+                        .child(Input::new(&self.recent_filter).small().cleanable(true)),
+                ),
+            )
+            .child(list)
+            .child(
                 h_flex()
-                    .gap_2()
-                    .w_full()
+                    .justify_center()
                     .flex_none()
-                    .child(
-                        div()
-                            .id("quick-filter")
-                            .test_support()
-                            .min_w_0()
-                            .flex_1()
-                            .child(Input::new(&self.recent_filter).small().cleanable(true)),
-                    )
+                    .gap_2()
                     .child(
                         Button::new("quick-prev")
                             .small()
@@ -423,58 +453,57 @@ impl Overlay {
                             .on_click(cx.listener(move |s, _, _, cx| s.page_recent(page + 1, cx))),
                     ),
             )
-            .child(list)
             .child(
-                h_flex()
+                v_flex()
                     .border_t_1()
                     .border_color(t.border)
                     .pt_3()
                     .flex_none()
-                    .flex_wrap()
-                    .justify_between()
-                    .gap_1()
+                    .gap_2()
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(t.muted_foreground)
-                            .child("续聊时限"),
+                            .child("收起后保留上下文"),
                     )
-                    .children(
-                        crate::store::host_config::restore::IDLE_OPTIONS
-                            .into_iter()
-                            .map(|(minutes, label)| {
-                                Button::new(SharedString::from(format!("quick-idle-{minutes}")))
-                                    .small()
-                                    .label(match minutes {
-                                        0 => "新对话",
-                                        -1 => "不限",
-                                        _ => label,
-                                    })
-                                    .when_else(
-                                        idle == Some(minutes),
-                                        |b| b.primary(),
-                                        |b| b.ghost(),
-                                    )
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        if !s.owns(cx) {
-                                            return;
-                                        }
-                                        let saved = s.workspace.upgrade().is_some_and(|owner| {
-                                            let app = owner.read(cx);
-                                            !app.studio.migration.busy()
-                                                && app
-                                                    .local
-                                                    .as_ref()
-                                                    .is_some_and(|db| db.set_quick_idle(minutes))
-                                        });
-                                        s.error = if saved {
-                                            String::new()
-                                        } else {
-                                            "设置未保存，请重试。".into()
-                                        };
-                                        cx.notify();
-                                    }))
-                            }),
+                    .child(
+                        h_flex().justify_between().flex_wrap().children(
+                            crate::store::host_config::restore::IDLE_OPTIONS
+                                .into_iter()
+                                .map(|(minutes, label)| {
+                                    Button::new(SharedString::from(format!("quick-idle-{minutes}")))
+                                        .xsmall()
+                                        .label(match minutes {
+                                            0 => "新建",
+                                            -1 => "不限",
+                                            _ => label,
+                                        })
+                                        .when_else(
+                                            idle == Some(minutes),
+                                            |b| b.primary(),
+                                            |b| b.ghost(),
+                                        )
+                                        .on_click(cx.listener(move |s, _, _, cx| {
+                                            if !s.owns(cx) {
+                                                return;
+                                            }
+                                            let saved =
+                                                s.workspace.upgrade().is_some_and(|owner| {
+                                                    let app = owner.read(cx);
+                                                    !app.studio.migration.busy()
+                                                        && app.local.as_ref().is_some_and(|db| {
+                                                            db.set_quick_idle(minutes)
+                                                        })
+                                                });
+                                            s.error = if saved {
+                                                String::new()
+                                            } else {
+                                                "设置未保存，请重试。".into()
+                                            };
+                                            cx.notify();
+                                        }))
+                                }),
+                        ),
                     ),
             )
             .child(

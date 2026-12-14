@@ -33,6 +33,8 @@ impl Source {
     }
 }
 
+mod dictation;
+pub(crate) use dictation::QuickDictation;
 mod live;
 pub(crate) use live::{Live, Preview, Purpose};
 #[cfg(target_os = "macos")]
@@ -298,6 +300,8 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let shot = Permit::reserve().unwrap();
         assert!(Permit::acquire(&cancel).is_err());
+        // A blocked quick chat must fail before loading a model or opening input.
+        assert!(QuickDictation::start("unused".into(), Default::default()).is_err());
         drop(shot);
         let meeting = Permit::acquire(&cancel).unwrap();
         assert!(Permit::reserve().is_err());

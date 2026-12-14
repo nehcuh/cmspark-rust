@@ -72,6 +72,14 @@ pub struct Request {
     pub messages: Vec<Value>,
 }
 
+#[derive(Default)]
+struct Submission<'a> {
+    client: Option<&'a str>,
+    attachment: Option<&'a str>,
+    #[cfg(feature = "native-runtime")]
+    project: Option<(&'a str, i64)>,
+}
+
 #[cfg(feature = "native-runtime")]
 impl Request {
     // References are per request. Never persist the expanded text in the dialogue.
@@ -485,19 +493,81 @@ impl Store {
         self.runs.iter().any(|r| r.thread == self.selected)
     }
     pub fn begin(&mut self, body: &str, retry: bool) -> Result<Request> {
-        self.begin_for(self.selected, body, retry, (None, None), true, None)
+        self.begin_for(
+            self.selected,
+            body,
+            retry,
+            Submission::default(),
+            true,
+            None,
+        )
     }
-    #[cfg(feature = "native-runtime")]
+    #[cfg(all(test, feature = "native-runtime"))]
     pub(crate) fn begin_quick(
         &mut self,
         thread: &str,
         body: &str,
     ) -> Result<(Request, host_threads::Turn)> {
-        let request = if thread.is_empty() {
-            self.begin_for(0, body, false, (None, None), false, None)?
-        } else {
-            self.host_begin(self.host_id(thread, false)?, body, None, None)?
+        self.begin_quick_turn(thread, body, Submission::default())
+    }
+
+    /// Only the validated local file selection for this request is accepted.
+    /// The caller sends its pictures to inference directly, never to SQLite.
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn begin_quick_with(
+        &mut self,
+        thread: &str,
+        body: &str,
+        project: Option<(&str, i64)>,
+        files: Option<(&[String], &str, &str)>,
+    ) -> Result<(Request, host_threads::Turn)> {
+        if !thread.is_empty() {
+            if project.is_some() {
+                return Err("请先在项目菜单中调整当前对话的归属。".into());
+            }
+            self.quick_target(thread)?.reply()?;
+        }
+        let mut submission = Submission {
+            project,
+            ..Submission::default()
         };
+        let Some((names, reference, digest)) = files else {
+            return self.begin_quick_turn(thread, body, submission);
+        };
+        if body.len() > 128 * 1024
+            || !(1..=10).contains(&names.len())
+            || names.iter().any(|name| {
+                name.trim().is_empty() || name.len() > 512 || name.chars().any(char::is_control)
+            })
+            || digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        {
+            return Err("消息过长或附件信息无效，请重新选择。".into());
+        }
+        // Distinguish one-shot local uploads from panel and archive receipts.
+        // All receipts still prevent regeneration without the original files.
+        let receipt = format!("quick:{digest}");
+        submission.attachment = Some(&receipt);
+        let display = format!("{}\n📎 {}", body, names.join(", "));
+        let (request, turn) = self.begin_quick_turn(thread, &display, submission)?;
+        Ok((request.with_reference(Some(reference)), turn))
+    }
+
+    #[cfg(feature = "native-runtime")]
+    fn begin_quick_turn(
+        &mut self,
+        thread: &str,
+        body: &str,
+        submission: Submission<'_>,
+    ) -> Result<(Request, host_threads::Turn)> {
+        let id = if thread.is_empty() {
+            0
+        } else {
+            self.host_id(thread, false)?
+        };
+        let request = self.begin_for(id, body, false, submission, false, None)?;
         // Host identifiers are minted by the same SQLite triggers as a
         // normal desktop turn. If they cannot be read, do not start a model
         // or leave a live ticket that no window can address.
@@ -517,7 +587,7 @@ impl Store {
         thread: i64,
         body: &str,
         retry: bool,
-        (submission, attachment): (Option<&str>, Option<&str>),
+        submission: Submission<'_>,
         foreground: bool,
         replace_from: Option<i64>,
     ) -> Result<Request> {
@@ -531,7 +601,7 @@ impl Store {
         // At most ten validated 512-byte filenames plus the display marker.
         // The wire request has a separate 128 KiB bound on the original text.
         let limit = 128 * 1024
-            + if attachment.is_some() {
+            + if submission.attachment.is_some() {
                 10 * 512 + 24
             } else {
                 0
@@ -572,6 +642,10 @@ impl Store {
             )
             .map_err(db_error)?;
             id = tx.last_insert_rowid();
+            #[cfg(feature = "native-runtime")]
+            if let Some((project, expected)) = submission.project {
+                projects::bind_new(&tx, id, project, expected)?;
+            }
             #[cfg(feature = "native-runtime")]
             if foreground && let Some(pack) = &self.draft_pack {
                 tx.execute(
@@ -693,7 +767,7 @@ impl Store {
                 tx.execute("DELETE FROM drafts WHERE thread=?", [thread])
                     .map_err(db_error)?;
             }
-            Self::append_prompt(&tx, id, body, submission, attachment)?;
+            Self::append_prompt(&tx, id, body, submission.client, submission.attachment)?;
         }
         let row = Self::append_pending(&tx, id)?;
         tx.commit().map_err(db_error)?;

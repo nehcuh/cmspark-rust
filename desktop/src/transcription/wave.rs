@@ -205,6 +205,14 @@ impl PcmClock {
         }
     }
 
+    /// Render the final right filter margin for an in-memory utterance.
+    /// A recording with live subtitles gets this tail on its saved WAV pass.
+    pub(crate) fn finish(mut self) -> Vec<f32> {
+        let after = self.first + self.history.len();
+        let end = (after * RATE).div_ceil(self.sampler.rate);
+        self.sampler.render(&self.history, self.first, self.at, end)
+    }
+
     // Never pad a callback boundary. Wait for the right filter margin and
     // discard all but the left margin. A partial final window is recovered
     // by the full WAV pass, never published as completed live transcription.
@@ -361,6 +369,8 @@ mod tests {
             assert!(streamed.len() >= RATE);
             assert!(saved.len() - streamed.len() <= RADIUS * 2);
             assert_eq!(streamed, saved[..streamed.len()]);
+            streamed.extend(clock.finish());
+            assert_eq!(streamed, saved);
         }
     }
 

@@ -45,6 +45,7 @@ mod history;
 #[path = "host/apps/windows/mod.rs"]
 mod identities;
 mod import;
+pub(crate) use import::read_minutes_file;
 #[cfg(target_os = "macos")]
 pub(crate) mod listener;
 mod manage;
@@ -1129,15 +1130,15 @@ impl Workspace {
         if let Some(run) = self.host.live.get_mut(&ticket) {
             run.tools_offered = true;
         }
-        let chat_limit = self.chat_limit();
         if model == self.chosen && endpoint.base() == self.endpoint {
             self.cache.pending.insert(ticket);
         }
+        let chat_endpoint = self.chat_endpoint(endpoint);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let cancel = request.cancel;
-            let endpoint = match chat_limit {
-                Ok(n) => endpoint.for_chat(n),
+            let endpoint = match chat_endpoint {
+                Ok(endpoint) => endpoint,
                 Err(e) => {
                     let _ = tx.send_blocking(Event::Done(ticket, Err(e)));
                     return;

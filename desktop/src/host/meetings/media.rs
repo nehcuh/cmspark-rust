@@ -429,7 +429,7 @@ impl Meetings {
     pub(crate) fn can_approve_vision(&self) -> bool {
         self.assistant_enabled()
             && self.video_allowed()
-            && !self.assistant.visual_allowed
+            && self.assistant.visual.is_none()
             && !self.exiting
             && self
                 .grant
@@ -438,7 +438,7 @@ impl Meetings {
             && self.media.saved.as_ref().is_some_and(|v| !v.partial)
     }
     pub(crate) fn vision_allowed(&self) -> bool {
-        self.assistant.visual_allowed
+        self.assistant.visual.is_some()
     }
 }
 impl Workspace {
@@ -471,11 +471,17 @@ impl Workspace {
     }
     pub(crate) fn approve_meeting_vision(&mut self, cx: &mut Context<Self>) {
         self.check_assistant(cx);
-        if self.host.meetings.can_approve_vision() {
-            self.host.meetings.assistant.visual_allowed = true;
+        if self.host.meetings.can_approve_vision()
+            && let Some(model) =
+                self.meeting_local_target(crate::store::host_config::ModelTask::Visual)
+        {
+            self.host.meetings.assistant.visual_bound = self
+                .pinned_task(crate::store::host_config::ModelTask::Visual)
+                .is_ok_and(|p| p.is_some());
+            self.host.meetings.assistant.visual = Some(Arc::new(model));
             self.notice.clear();
         } else {
-            self.notice = "需先完成本次录屏，并单独允许本机会议助手。".into();
+            self.notice = "需先完成本次录屏，允许本机会议助手并核对画面模型。".into();
         }
         cx.notify()
     }

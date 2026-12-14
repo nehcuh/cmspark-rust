@@ -141,6 +141,38 @@ struct Chunk {
     sample_time: Option<f64>,
 }
 
+impl Chunk {
+    fn samples(&self, next: &mut Option<f64>) -> Result<&[u8], String> {
+        if self.len == 0 || self.len > BLOCK_BYTES || !self.len.is_multiple_of(2) {
+            return Err(GAP.into());
+        }
+        if let Some(start) = self.sample_time
+            && (!start.is_finite() || next.is_some_and(|t| (start - t).abs() > 0.5))
+        {
+            return Err(GAP.into());
+        }
+        *next = self.sample_time.map(|s| s + (self.len / 2) as f64);
+        Ok(&self.data[..self.len])
+    }
+
+    fn dictate(
+        &self,
+        next: &mut Option<f64>,
+        pcm: &mut super::dictation::Pcm,
+    ) -> Result<(), String> {
+        let bytes = self.samples(next)?;
+        super::dictation::extend(
+            pcm,
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b) as f32 / 32768.),
+        );
+        Ok(())
+    }
+}
+
 struct Input {
     queue: AudioQueueRef,
     closing: Arc<AtomicBool>,
@@ -256,6 +288,18 @@ impl Input {
         Ok(input)
     }
 
+    fn start(stop: &AtomicBool) -> Result<Self, String> {
+        let input = Self::open()?;
+        if stop.load(Ordering::Acquire) {
+            return Err(CANCELLED.into());
+        }
+        // SAFETY: a live, configured queue owned exclusively by this worker.
+        if unsafe { AudioQueueStart(input.queue, null()) } != 0 {
+            return Err(INPUT_ERROR.into());
+        }
+        Ok(input)
+    }
+
     fn close(&mut self) -> Result<(), String> {
         self.closing.store(true, Ordering::Release);
         // Stop synchronously, then fence callbacks before disposing their buffers.
@@ -319,13 +363,7 @@ impl Writer {
     }
 
     fn append(&mut self, path: &Path, chunk: Chunk, stop: &AtomicBool) -> Result<(), String> {
-        if let Some(start) = chunk.sample_time
-            && (!start.is_finite() || self.next_sample.is_some_and(|t| (start - t).abs() > 0.5))
-        {
-            return Err(GAP.into());
-        }
-        self.next_sample = chunk.sample_time.map(|s| s + (chunk.len / 2) as f64);
-        let data = chunk.data.get(..chunk.len).ok_or(GAP)?;
+        let data = chunk.samples(&mut self.next_sample)?;
         if let Some(wav) = self.wav.as_mut() {
             return wav.push(data);
         }
@@ -350,20 +388,32 @@ impl Writer {
     }
 }
 
+pub(super) fn dictate(
+    signals: &super::dictation::Signals,
+) -> Result<super::dictation::Pcm, String> {
+    request_access(&signals.stop)?;
+    let mut input = Input::start(&signals.stop)?;
+    let mut next = None;
+    let captured = signals.listen(
+        &input.rx,
+        || input.failed.load(Ordering::Acquire).then_some(GAP),
+        |chunk, pcm| chunk.dictate(&mut next, pcm),
+    );
+    input.close()?;
+    let mut pcm = captured?;
+    for chunk in input.rx.try_iter() {
+        chunk.dictate(&mut next, &mut pcm)?;
+    }
+    Ok(pcm)
+}
+
 pub(super) fn capture(
     path: &Path,
     stop: &AtomicBool,
     ready: impl FnOnce(),
     captions: Option<&super::live::Sink>,
 ) -> Result<(), String> {
-    let mut input = Input::open()?;
-    if stop.load(Ordering::Acquire) {
-        return Err(CANCELLED.into());
-    }
-    // SAFETY: a live, configured queue owned exclusively by this worker.
-    if unsafe { AudioQueueStart(input.queue, null()) } != 0 {
-        return Err(INPUT_ERROR.into());
-    }
+    let mut input = Input::start(stop)?;
     let started = Instant::now();
     let mut last = started;
     let mut writer = Writer::default();
@@ -428,6 +478,21 @@ mod tests {
             len: BLOCK_BYTES,
             sample_time: Some(sample_time),
         }
+    }
+
+    #[test]
+    fn quick_dictation_decodes_signed_pcm_and_rejects_missing_frames() {
+        let mut pcm = super::super::dictation::Pcm::default();
+        let mut next = None;
+        chunk(0.).dictate(&mut next, &mut pcm).unwrap();
+        chunk(640.).dictate(&mut next, &mut pcm).unwrap();
+        assert_eq!(pcm.len(), 1280);
+        assert_eq!(pcm[0], -320. / 32768.);
+        assert_eq!(pcm[1279], 319. / 32768.);
+        for at in [1281., 1279., f64::NAN] {
+            assert_eq!(chunk(at).dictate(&mut next, &mut pcm).unwrap_err(), GAP);
+        }
+        assert_eq!(pcm.len(), 1280);
     }
 
     #[test]

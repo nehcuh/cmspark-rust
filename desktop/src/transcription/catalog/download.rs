@@ -3,21 +3,52 @@
 use super::*;
 use crate::{
     store::migrate::weight,
-    transport::{self, TlsTarget},
+    transport::{self, ConnectError, TlsTarget},
 };
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, Uri, body::Bytes, header};
 use serde_json::Value;
 use std::{
-    io::Write,
+    io::{ErrorKind, Write},
     sync::atomic::AtomicU64,
     time::{Duration, Instant},
 };
 
-const UNEXPECTED: &str = "下载源、文件长度或 SHA-256 与内置清单不符，未安装。";
-const NETWORK: &str = "无法从已核准的 HTTPS 地址取得权重，未安装。";
+const SOURCE: &str = "模型下载地址或重定向未通过安全检查，请检查应用更新或手动选择本机模型文件。";
+const UNEXPECTED: &str = "模型文件不完整或未通过 SHA-256 校验，未安装。";
+const NETWORK: &str = "未收到完整的模型下载响应，请检查网络后重试。";
+const TIMEOUT: &str = "模型下载超时，请检查网络后重试。";
 const CANCELLED: &str = "下载已停止，未安装。";
 const MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
+// ggerganov/whisper.cpp on Hugging Face. An Xet object key is not the
+// file digest: authenticate the received bytes against the manifest below.
+const WHISPER_XET: &str = "/xet-bridge-us/641ab5d15d107c5c5f346372/";
+
+fn connection_failure(error: ConnectError) -> &'static str {
+    match error {
+        ConnectError::Resolve(ErrorKind::TimedOut)
+        | ConnectError::Tcp(ErrorKind::TimedOut)
+        | ConnectError::Tls(ErrorKind::TimedOut) => TIMEOUT,
+        ConnectError::Resolve(_) => "无法解析模型下载域名，请检查 DNS 设置后重试。",
+        ConnectError::NonPublic => {
+            "下载域名解析到了内网或保留地址。请检查代理的 Fake-IP 设置，或手动选择本机模型文件。"
+        }
+        ConnectError::Tcp(_) => "无法连接模型下载服务器，请检查网络或代理设置。",
+        ConnectError::Tls(_) => "模型下载的 HTTPS 验证失败，请检查系统时间和证书。",
+    }
+}
+
+fn http_failure(status: u16) -> &'static str {
+    match status {
+        300..=399 => SOURCE,
+        401 | 403 => "模型下载服务器拒绝访问，请稍后重试或手动选择本机模型文件。",
+        404 => "下载源找不到该模型，请检查应用更新或手动选择本机模型文件。",
+        408 | 504 => TIMEOUT,
+        429 => "模型下载请求过于频繁，请稍后重试。",
+        500..=599 => "模型下载服务器暂时不可用，请稍后重试。",
+        _ => NETWORK,
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Artifact {
@@ -84,30 +115,34 @@ pub(crate) fn manifest(id: &str) -> Option<Artifact> {
 }
 fn destination(url: &str, speaker: bool) -> Result<(String, String)> {
     if url.len() > 12288 || url.contains(['\\', '#']) || !url.is_ascii() {
-        return Err(UNEXPECTED.into());
+        return Err(SOURCE.into());
     }
-    let uri: Uri = url.parse().map_err(|_| UNEXPECTED)?;
-    let host = uri.authority().ok_or(UNEXPECTED)?.as_str();
-    if uri.scheme_str() != Some("https")
-        || if speaker {
-            !matches!(host, "github.com" | "release-assets.githubusercontent.com")
-        } else {
-            !matches!(
-                host,
-                "huggingface.co"
-                    | "cas-bridge.xethub.hf.co"
-                    | "cdn-lfs.hf.co"
-                    | "cdn-lfs-us-1.hf.co"
-                    | "cdn-lfs-eu-1.hf.co"
-                    | "cdn-lfs.huggingface.co"
-            )
-        }
+    let uri: Uri = url.parse().map_err(|_| SOURCE)?;
+    let host = uri.authority().ok_or(SOURCE)?.as_str();
+    let allowed = match (speaker, host) {
+        (true, "github.com" | "release-assets.githubusercontent.com") => true,
+        (false, "us.aws.cdn.hf.co") => uri
+            .path()
+            .strip_prefix(WHISPER_XET)
+            .is_some_and(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())),
+        (
+            false,
+            "huggingface.co"
+            | "cas-bridge.xethub.hf.co"
+            | "cdn-lfs.hf.co"
+            | "cdn-lfs-us-1.hf.co"
+            | "cdn-lfs-eu-1.hf.co"
+            | "cdn-lfs.huggingface.co",
+        ) => true,
+        _ => false,
+    };
+    let path = uri.path_and_query().ok_or(SOURCE)?.as_str();
+    if !allowed
+        || uri.scheme_str() != Some("https")
+        || !path.starts_with('/')
+        || path.starts_with("//")
     {
-        return Err(UNEXPECTED.into());
-    }
-    let path = uri.path_and_query().ok_or(UNEXPECTED)?.as_str();
-    if !path.starts_with('/') || path.starts_with("//") {
-        return Err(UNEXPECTED.into());
+        return Err(SOURCE.into());
     }
     Ok((host.into(), path.into()))
 }
@@ -126,6 +161,11 @@ impl Downloaded {
     }
 }
 impl Artifact {
+    /// The pinned public manifest URL, never a signed redirect target.
+    pub(crate) fn source_url(&self) -> &str {
+        &self.url
+    }
+
     pub(crate) fn fetch(
         &self,
         db: &Store,
@@ -172,7 +212,7 @@ impl Artifact {
             if stop.load(Ordering::Acquire) {
                 Err(CANCELLED.to_owned())
             } else if start.elapsed() > Duration::from_secs(3600) {
-                Err(NETWORK.to_owned())
+                Err(TIMEOUT.to_owned())
             } else {
                 Ok(())
             }
@@ -187,7 +227,7 @@ impl Artifact {
                         || (host == "release-assets.githubusercontent.com"
                             && !path.starts_with("/github-production-release-asset/")))
                 {
-                    return Err(UNEXPECTED.into());
+                    return Err(SOURCE.into());
                 }
                 let tls = TlsTarget::new(host.clone(), 443);
                 #[cfg(test)]
@@ -202,19 +242,24 @@ impl Artifact {
                     .header(header::ACCEPT_ENCODING, "identity")
                     .header(header::USER_AGENT, "CMspark-Whisper")
                     .body(Full::new(Bytes::new()))
-                    .map_err(|_| NETWORK)?;
+                    .map_err(|_| SOURCE)?;
                 let reply = tokio::time::timeout(Duration::from_secs(35), async {
-                    transport::exchange(tls.connect().await?, req, active).await
+                    let socket = tls.connect().await.map_err(connection_failure)?;
+                    transport::exchange(socket, req, active)
+                        .await
+                        .map_err(|_| NETWORK)
                 })
                 .await
-                .map_err(|_| NETWORK)?
-                .map_err(|_| NETWORK)?;
+                .map_err(|_| TIMEOUT)??;
                 if matches!(reply.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                    if reply.headers().get_all(header::LOCATION).iter().count() != 1 {
+                        return Err(SOURCE.into());
+                    }
                     let next = reply
                         .headers()
                         .get(header::LOCATION)
                         .and_then(|s| s.to_str().ok())
-                        .ok_or(UNEXPECTED)?;
+                        .ok_or(SOURCE)?;
                     url = if next.starts_with('/') && !next.starts_with("//") {
                         format!("https://{host}{next}")
                     } else {
@@ -222,8 +267,10 @@ impl Artifact {
                     };
                     continue;
                 }
-                if reply.status().as_u16() != 200
-                    || reply.headers().contains_key(header::CONTENT_RANGE)
+                if reply.status().as_u16() != 200 {
+                    return Err(http_failure(reply.status().as_u16()).into());
+                }
+                if reply.headers().contains_key(header::CONTENT_RANGE)
                     || reply
                         .headers()
                         .get(header::CONTENT_ENCODING)
@@ -244,7 +291,7 @@ impl Artifact {
                     active()?;
                     let Some(frame) = tokio::time::timeout(Duration::from_secs(30), body.frame())
                         .await
-                        .map_err(|_| NETWORK)?
+                        .map_err(|_| TIMEOUT)?
                     else {
                         break;
                     };
@@ -266,7 +313,7 @@ impl Artifact {
                 }
                 return active();
             }
-            Err(UNEXPECTED.into())
+            Err(SOURCE.into())
         })
     }
 }
@@ -329,6 +376,137 @@ mod tests {
         s.write_all(body).unwrap();
         s.flush().unwrap()
     }
+
+    #[test]
+    fn connection_failures_are_distinct_with_actionable_public_address_guidance() {
+        assert!(connection_failure(ConnectError::Resolve(ErrorKind::NotFound)).contains("DNS"));
+        let reserved = connection_failure(ConnectError::NonPublic);
+        assert!(reserved.contains("Fake-IP") && reserved.contains("本机模型文件"));
+        assert!(
+            connection_failure(ConnectError::Tcp(ErrorKind::ConnectionRefused))
+                .contains("无法连接")
+        );
+        assert!(connection_failure(ConnectError::Tls(ErrorKind::InvalidData)).contains("HTTPS"));
+        for error in [
+            ConnectError::Resolve(ErrorKind::TimedOut),
+            ConnectError::Tcp(ErrorKind::TimedOut),
+            ConnectError::Tls(ErrorKind::TimedOut),
+        ] {
+            assert_eq!(connection_failure(error), TIMEOUT);
+        }
+        assert_eq!(http_failure(504), TIMEOUT);
+        assert!(http_failure(429).contains("频繁"));
+    }
+
+    #[test]
+    fn speaker_tls_failure_is_visible_without_exposing_peer_details() {
+        let tmp = crate::store::private_test_dir();
+        let db = Store::open(tmp.path()).unwrap();
+        let (endpoint, server) = fixture::tls("wrong.test", |mut stream| {
+            assert!(stream.read(&mut [0u8; 1]).is_err());
+        });
+        let mut model = manifest(speaker::ID).unwrap();
+        model.fixture = Some(endpoint);
+        let error = model
+            .fetch(&db, &AtomicBool::default(), &AtomicU64::default())
+            .err()
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            error,
+            connection_failure(ConnectError::Tls(ErrorKind::InvalidData))
+        );
+        assert!(!db.weight_path(speaker::NAME).unwrap().exists());
+    }
+
+    #[test]
+    fn failed_redirect_never_echoes_signed_url_or_response_text() {
+        let tmp = crate::store::private_test_dir();
+        let db = Store::open(tmp.path()).unwrap();
+        let (endpoint, server) = fixture::tls_sequence("huggingface.co", 2, |i, mut s| {
+            let header = request(&mut s);
+            if i == 0 {
+                write!(s, "HTTP/1.1 302 Found\r\nLocation: /model?signature=private\r\nContent-Length: 0\r\n\r\n").unwrap();
+            } else {
+                assert!(header.starts_with("get /model?signature=private "));
+                write!(
+                    s,
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\n\r\nsecret"
+                )
+                .unwrap();
+            }
+            s.flush().unwrap();
+        });
+        let error = fixture_artifact(endpoint)
+            .fetch(&db, &AtomicBool::default(), &AtomicU64::default())
+            .err()
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(error, http_failure(403));
+        assert!(error.contains("拒绝访问"));
+        assert_eq!(
+            db.directory()
+                .unwrap()
+                .join("SpeechModels")
+                .read_dir()
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn whisper_xet_accepts_only_the_repository_object_and_preserves_signed_query() {
+        assert_eq!(
+            manifest("large-v3-turbo").unwrap().source_url(),
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin"
+        );
+        let host = "us.aws.cdn.hf.co";
+        let prefix = "/xet-bridge-us/641ab5d15d107c5c5f346372/";
+        let key = "5a4b65b05933d70ce9d5aa6265eb128fa5eba38f6fee40836fdedc4d2fde42ad";
+        let path = format!("{prefix}{key}?Signature=a%2Fb%3D&Expires=123&Key-Pair-Id=ABC");
+        let url = format!("https://{host}{path}");
+        assert_eq!(
+            destination(&url, false).unwrap(),
+            (host.to_owned(), path.clone())
+        );
+        assert_eq!(destination(&url, true).unwrap_err(), SOURCE);
+        for rejected in [
+            format!("http://{host}{path}"),
+            format!("https://{host}:443{path}"),
+            format!("https://user@{host}{path}"),
+            format!("https://{host}.invalid{path}"),
+            format!("https://eu.aws.cdn.hf.co{path}"),
+            format!("https://{host}/xet-bridge-us/641ab5d15d107c5c5f346373/{key}"),
+            format!("https://{host}{prefix}?key={key}"),
+            format!("https://{host}{prefix}../{key}"),
+            format!("https://{host}{prefix}%2e%2e%2f{key}"),
+            format!("https://{host}{prefix}{key}/extra"),
+            format!("https://{host}{prefix}{}", &key[1..]),
+            format!("https://{host}{prefix}{key}0"),
+            format!("https://{host}{prefix}z{}", &key[1..]),
+        ] {
+            assert_eq!(destination(&rejected, false).unwrap_err(), SOURCE);
+        }
+    }
+
+    #[test]
+    fn ambiguous_redirect_is_a_source_error_before_any_second_request() {
+        let tmp = crate::store::private_test_dir();
+        let db = Store::open(tmp.path()).unwrap();
+        let (endpoint, server) = fixture::tls("huggingface.co", |mut stream| {
+            request(&mut stream);
+            write!(stream, "HTTP/1.1 302 Found\r\nLocation: /first?signature=private\r\nLocation: /second\r\nContent-Length: 0\r\n\r\n").unwrap();
+            stream.flush().unwrap();
+        });
+        let error = fixture_artifact(endpoint)
+            .fetch(&db, &AtomicBool::default(), &AtomicU64::default())
+            .err()
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(error, SOURCE);
+    }
+
     #[test]
     fn redirect_policy_never_accepts_unknown_hosts_or_plain_http() {
         for id in MODEL_IDS {

@@ -166,7 +166,7 @@ impl Assistant {
                 json!({"v":1,"type":"meeting.visual.listed","meeting_id":s.id,"progress":progress,"evidence":self.review.evidence}),
             ));
         }
-        if !self.visual_allowed || self.model.is_none() || !s.retained || s.recording() {
+        if self.visual.is_none() || self.model.is_none() || !s.retained || s.recording() {
             return Err("vision_not_approved");
         }
         let valid = mine.filter(|p| p.token == m["consent_token"]);
@@ -199,7 +199,7 @@ impl Assistant {
                 if plan.is_some_and(|p| p.until > Instant::now() && p.owner != owner) {
                     return Err(BUSY);
                 }
-                let model = self.model.as_ref().ok_or(DENY)?;
+                let model = self.lane_model(LANE).ok_or(DENY)?;
                 let frames = prepare(s, m, &self.review.evidence)?;
                 let token = uid();
                 let reply = json!({"v":1,"type":"meeting.visual.prepared","meeting_id":s.id,"consent_token":token,

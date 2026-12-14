@@ -8,6 +8,7 @@ use uuid::Uuid;
 pub(crate) mod archive;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod extension;
+mod minutes;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Service {
@@ -240,6 +241,10 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
         archive_only INTEGER NOT NULL DEFAULT 0 CHECK(archive_only IN (0,1))
       );
       CREATE INDEX IF NOT EXISTS native_jobs_parent ON native_jobs(parent,id);
+      CREATE TABLE IF NOT EXISTS native_minutes_context (
+        transcript INTEGER PRIMARY KEY REFERENCES native_jobs(id) ON DELETE CASCADE,
+        snapshot TEXT NOT NULL
+      );
       UPDATE native_jobs SET state='interrupted', detail='运行意外中断，请先核对结果。' WHERE state='running';
     ").map_err(db_error)?;
     // Older importers minted plain .webm names for both complete recordings

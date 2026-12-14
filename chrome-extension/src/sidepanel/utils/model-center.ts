@@ -45,11 +45,39 @@ export type ModelCenterView = {
   profiles: ModelProfile[]
   chat_profile_id: string | null
   meeting_visual_profile_id?: string | null
+  image_translation_profile_id?: string | null
+  screenshot_todo_profile_id?: string | null
   configured_vision?: { model_name: string; base_url: string } | null
   main_model?: { model_name: string; base_url: string; has_key: boolean; profile_name: string | null } | null
   meeting_minutes_profile_id: string | null
   translation?: TranslationModelView
 }
+
+// The desktop supplies both fields even before either task has a binding.
+// Older model centers and views still loading must retain the legacy form.
+export function hasNativeTaskProfiles(view: ModelCenterView | undefined | null): boolean {
+  return !!view && (["image_translation_profile_id", "screenshot_todo_profile_id"] as const).every(key =>
+    Object.hasOwn(view, key) && (view[key] === null || typeof view[key] === "string" && view[key].length > 0))
+}
+
+export function isNativeModelEndpoint(base: string): boolean {
+  const port = /^http:\/\/(?:127\.0\.0\.1|\[::1\]):([0-9]+)(?:\/(?:v1\/?)?)?$/.exec(base)?.[1]
+  return !!port && Number(port) > 0 && Number(port) <= 65535
+}
+
+export function profileUses(view: ModelCenterView, id: string): string[] {
+  const uses: string[] = []
+  if (view.chat_profile_id === id) uses.push("对话")
+  if (view.meeting_minutes_profile_id === id) uses.push("会议纪要")
+  if (view.meeting_visual_profile_id === id) uses.push("会议画面")
+  if (view.translation?.mode === "profile" && view.translation.profile_id === id) uses.push("翻译")
+  if (hasNativeTaskProfiles(view)) {
+    if (view.image_translation_profile_id === id) uses.push("截图翻译")
+    if (view.screenshot_todo_profile_id === id) uses.push("截图提取待办")
+  }
+  return uses
+}
+
 export type ModelCenterState = {
   type: "model.center.state"
   id: string

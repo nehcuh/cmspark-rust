@@ -13,6 +13,8 @@ mod login;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod migrate;
 #[cfg(feature = "native-runtime")]
+pub(crate) mod minutes;
+#[cfg(feature = "native-runtime")]
 pub(crate) mod schedules;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod speakers;
@@ -20,6 +22,8 @@ pub(crate) mod speakers;
 mod studio;
 #[cfg(feature = "native-runtime")]
 mod tabs;
+#[cfg(feature = "native-runtime")]
+pub(crate) mod task_models;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod templates;
 #[cfg(feature = "native-runtime")]
@@ -592,6 +596,11 @@ impl Workspace {
                 });
                 #[cfg(feature = "native-runtime")]
                 let row = row.when(
+                    self.page == Page::Meetings && self.local.is_some() && !self.linked(),
+                    |r| r.child(self.minutes_button(narrow, cx)),
+                );
+                #[cfg(feature = "native-runtime")]
+                let row = row.when(
                     self.page == Page::Settings && self.local.is_some() && !self.linked(),
                     |r| {
                         r.child(
@@ -914,11 +923,21 @@ impl Workspace {
         (false, "", "")
     }
     fn row(&self, index: usize, cx: &App) -> impl IntoElement + use<> {
+        self.conversation_line(index, self.line(index), false, cx)
+    }
+
+    pub(crate) fn conversation_line(
+        &self,
+        index: usize,
+        (user, body, state): (bool, &str, &str),
+        compact: bool,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
         let t = cx.theme();
-        let (user, body, state) = self.line(index);
         let size = match self.client.conversation_font_size.as_str() {
             "small" => 14.,
             "large" => 18.,
+            _ if compact => 14.,
             _ => 16.,
         };
         let copy = Clipboard::new(("copy", index))
@@ -930,8 +949,7 @@ impl Workspace {
             .id(("line", index))
             .test_support()
             .w_full()
-            .px_2()
-            .pt_3()
+            .when_else(compact, |v| v.flex_none().pt_1(), |v| v.px_2().pt_3())
             .gap_2()
             .text_size(px(size))
             .line_height(px(size * 1.72));
@@ -942,15 +960,18 @@ impl Workspace {
                     .bg(t.accent)
                     .rounded(px(18.))
                     .rounded_br(px(6.))
-                    .px_4()
-                    .py_3()
+                    .when_else(compact, |v| v.px_3().py_2(), |v| v.px_4().py_3())
                     .child(body.to_owned()),
             )
         } else {
             let fallback = self.brand.clone();
             line.items_start()
-                .gap_3()
-                .child(img(self.cat.clone()).size(px(37.)).flex_none())
+                .gap(if compact { px(8.) } else { px(12.) })
+                .child(
+                    img(self.cat.clone())
+                        .size(px(if compact { 30. } else { 37. }))
+                        .flex_none(),
+                )
                 .child(
                     v_flex()
                         .flex_1()
@@ -1219,25 +1240,37 @@ impl Workspace {
         if self.local.is_some() && !self.linked() && self.host.pair_settings {
             return form.child(self.host_view(cx));
         }
-        form = form.child(
-            h_flex()
-                .gap_3()
-                .child(badge(
-                    if self.linked() { "link" } else { "cpu" },
-                    0x6756df,
-                    cx,
-                ))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(21.))
-                        .child(if self.linked() {
-                            "Companion 连接"
-                        } else {
-                            "模型连接"
-                        }),
-                ),
-        );
+        #[cfg(feature = "native-runtime")]
+        if let Some(editor) = &self.task_models {
+            return self.task_model_settings(form, editor, cx);
+        }
+        let header = h_flex()
+            .gap_3()
+            .child(badge(
+                if self.linked() { "link" } else { "cpu" },
+                0x6756df,
+                cx,
+            ))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(21.))
+                    .child(if self.linked() {
+                        "Companion 连接"
+                    } else {
+                        "模型连接"
+                    }),
+            );
+        #[cfg(feature = "native-runtime")]
+        let header = header.when(self.local.is_some() && !self.linked(), |h| {
+            h.child(div().flex_1()).child(
+                Button::new("task-models")
+                    .label("任务模型")
+                    .icon(icon("settings"))
+                    .on_click(cx.listener(|s, _, w, cx| s.open_task_models(w, cx))),
+            )
+        });
+        form = form.child(header);
         if self.linked() {
             form = form
                 .child(muted(
@@ -1694,6 +1727,10 @@ impl Render for Workspace {
                                 "reader"
                             } else {
                                 match self.page {
+                                    #[cfg(feature = "native-runtime")]
+                                    Page::Meetings if self.studio.minutes_setup.preparing() => {
+                                        "minutes-preparation-scroll"
+                                    }
                                     Page::Meetings => "meeting-scroll",
                                     Page::Web => "web-scroll",
                                     Page::Tasks => "tasks-scroll",

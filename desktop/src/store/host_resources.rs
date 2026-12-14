@@ -9,6 +9,8 @@ mod folders;
 pub(crate) mod graph;
 pub(crate) mod import;
 pub(crate) mod matched;
+mod minutes;
+pub(crate) use minutes::{MinutesEntry, minutes_text};
 pub(crate) mod passages;
 pub(crate) mod suggestions;
 use document::Document;
@@ -104,20 +106,7 @@ impl Store {
                 )?);
                 json!({"type":if active {"skill.activated"} else {"skill.deactivated"},"skill_name":name})
             }
-            "skill.export" | "knowledge.export" => {
-                let skill = kind == "skill.export";
-                if !skill {
-                    gesture(m)?;
-                }
-                let doc =
-                    self.document(skill, required(m, if skill { "skill_name" } else { "id" })?)?;
-                let content = doc.markdown(skill)?;
-                if skill {
-                    json!({"type":"skill.exported","skill_name":doc.id(),"format":"markdown","content":content})
-                } else {
-                    json!({"type":"knowledge.exported","format":"markdown","filename":format!("{}.md",doc.id()),"content":content,"redacted_hits":0})
-                }
-            }
+            "skill.export" | "knowledge.export" => self.export_resource(m, None)?,
             "skill.delete" | "knowledge.delete" => {
                 let skill = kind == "skill.delete";
                 if !skill {
@@ -182,6 +171,29 @@ impl Store {
         Ok(Reply {
             response,
             broadcast,
+        })
+    }
+
+    // A meeting picker must still refer to the title the user saw. Check it
+    // on the same validated row as the body, never via a second lookup.
+    fn export_resource(&self, m: &Value, expected_title: Option<&str>) -> Result<Value> {
+        let skill = match m["type"].as_str() {
+            Some("skill.export") => true,
+            Some("knowledge.export") => {
+                gesture(m)?;
+                false
+            }
+            _ => return Err(UNSUPPORTED.into()),
+        };
+        let doc = self.document(skill, required(m, if skill { "skill_name" } else { "id" })?)?;
+        if expected_title.is_some_and(|title| doc.meta["title"] != title) {
+            return Err(MISSING.into());
+        }
+        let content = doc.markdown(skill)?;
+        Ok(if skill {
+            json!({"type":"skill.exported","skill_name":doc.id(),"format":"markdown","content":content})
+        } else {
+            json!({"type":"knowledge.exported","format":"markdown","filename":format!("{}.md",doc.id()),"content":content,"redacted_hits":0})
         })
     }
 

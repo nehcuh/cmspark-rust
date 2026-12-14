@@ -1,4 +1,5 @@
-//! Local-only review. No model, extension request, reminder or automation runs.
+//! Local review. OCR and manual saving work independently of the optional,
+//! explicitly bound local text model. Only a click on Save writes a task.
 use crate::{Result, Workspace, store::host_activity::MiniTodo};
 use gpui_kit::{
     component::{
@@ -14,10 +15,13 @@ use gpui_kit::{
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
+mod extraction;
+
 struct Review {
     workspace: WeakEntity<Workspace>,
     title: Entity<InputState>,
     draft: Option<(MiniTodo, Arc<RenderImage>)>,
+    extraction: Option<extraction::Extraction>,
     error: String,
     saved: bool,
 }
@@ -125,9 +129,11 @@ impl Review {
     fn new(workspace: WeakEntity<Workspace>, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let title = cx.new(|cx| InputState::new(w, cx).placeholder("输入要完成的事项"));
         if let Some(owner) = workspace.upgrade() {
-            cx.observe_in(&owner, w, |_, owner, w, cx| {
+            cx.observe_in(&owner, w, |view, owner, w, cx| {
                 if owner.read(cx).studio.quitting || owner.read(cx).studio.migration.busy() {
                     w.remove_window();
+                } else {
+                    view.refresh_receiver(w, cx);
                 }
             })
             .detach();
@@ -136,6 +142,7 @@ impl Review {
             workspace,
             title,
             draft: None,
+            extraction: None,
             error: String::new(),
             saved: false,
         }
@@ -158,8 +165,12 @@ impl Review {
             input.focus(w, cx);
         });
         self.draft = Some(item);
+        self.refresh_receiver(w, cx);
     }
-    fn save(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn save(&mut self, _: &ClickEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.refresh_receiver(w, cx) {
+            return;
+        }
         let Some((draft, _)) = &self.draft else {
             return;
         };
@@ -182,6 +193,7 @@ impl Review {
         match result {
             Ok(()) => {
                 self.draft = None;
+                self.extraction = None;
                 self.saved = true;
                 self.error.clear();
             }
@@ -211,13 +223,7 @@ impl Render for Review {
                             .text_size(px(17.))
                             .child("我的待办"),
                     )
-                    .child(div().text_size(px(12.)).text_color(muted).child(
-                        if cfg!(target_os = "macos") {
-                            "仅在本机识别"
-                        } else {
-                            "手动核对 · 本机保存"
-                        },
-                    )),
+                    .child(self.extraction_button(cx)),
             );
         #[cfg(target_os = "macos")]
         {
@@ -235,28 +241,31 @@ impl Render for Review {
             } else {
                 "确认后会在本机保存截图和待办标题。不会发送截图或自动执行。"
             };
-            let content = v_flex()
-                .flex_1()
-                .min_h_0()
-                .gap_2()
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(140.))
-                        .rounded(px(10.))
-                        .bg(theme.muted)
-                        .overflow_hidden()
-                        .child(img(image.clone()).size_full()),
-                )
-                .child(caption().child("识别文字"))
-                .child(
-                    div()
-                        .id("mini-todo-text")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(text.to_owned()),
-                );
+            let content = self.extraction_panel(text, cx).unwrap_or_else(|| {
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(140.))
+                            .rounded(px(10.))
+                            .bg(theme.muted)
+                            .overflow_hidden()
+                            .child(img(image.clone()).size_full()),
+                    )
+                    .child(caption().child("识别文字"))
+                    .child(
+                        div()
+                            .id("mini-todo-text")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(text.to_owned()),
+                    )
+                    .into_any_element()
+            });
             panel = panel
                 .child(content)
                 .child(
@@ -344,6 +353,93 @@ mod tests {
     use super::{MiniTodo, Review, preview};
     use gpui_kit::{AppContext, TestAppContext, base::Root, px, size, test::TestWindowExt};
     use serde_json::json;
+
+    #[gpui_kit::test]
+    fn model_ocr_is_opt_in_review_only_and_invalidated_by_rebinding(cx: &mut TestAppContext) {
+        use crate::store::host_activity::extract::fixture::{TEXT, bind, install, receiver};
+        let (_main, app) = crate::tests::fixture(cx, false);
+        let owner = app.downgrade();
+        let mut view = None;
+        let handle = cx.open_window(size(px(484.), px(558.)), |w, cx| {
+            let review = cx.new(|cx| Review::new(owner, w, cx));
+            view = Some(review.clone());
+            Root::new(review, w, cx)
+        });
+        let view = view.unwrap();
+        let (base, server) = receiver();
+        let profile = cx
+            .update_window(handle.into(), |_, w, cx| {
+                view.update(cx, |s, cx| {
+                    s.display(preview(MiniTodo::fixture(0, TEXT)).unwrap(), w, cx);
+                    assert!(s.extraction.is_none());
+                    s.title
+                        .update(cx, |input, cx| input.set_value("仅保留在输入框", w, cx));
+                });
+                app.update(cx, |s, cx| {
+                    let id = install(s.local.as_ref().unwrap(), &base);
+                    cx.notify();
+                    id
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            w.click("mini-todo-extract", cx);
+            w.render_frame(cx);
+            assert!(w.find("mini-todo-send").visible());
+            assert!(!server.is_finished());
+            w.click("mini-todo-send", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            assert!(
+                w.find("mini-todo-use-0").visible(),
+                "{}",
+                view.read(cx).error
+            );
+            assert_eq!(
+                view.read(cx).title.read(cx).value().as_str(),
+                "仅保留在输入框"
+            );
+            w.click("mini-todo-use-0", cx);
+            assert_eq!(view.read(cx).title.read(cx).value().as_str(), "提交发票");
+            app.update(cx, |s, cx| {
+                let db = s.local.as_ref().unwrap();
+                let state =
+                    db.host_activity(&json!({"type":"activity.state","id":"review"}), || true);
+                for key in ["todos", "sources", "candidates"] {
+                    assert_eq!(state["state"][key], json!([]));
+                }
+                bind(db, &json!(null));
+                bind(db, &profile);
+                cx.notify();
+            });
+        })
+        .unwrap();
+        server.join().unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| {
+            assert_eq!(
+                view.read(cx).title.read(cx).value().as_str(),
+                "仅保留在输入框"
+            );
+            assert!(view.read(cx).error.contains("已失效"));
+            w.render_frame(cx);
+            w.click("mini-todo-extract", cx);
+            w.render_frame(cx);
+            assert!(w.find("mini-todo-send").visible());
+            // No notification yet. The confirmation handler itself must reject
+            // a revoked profile without falling back to chat.
+            bind(app.read(cx).local.as_ref().unwrap(), &json!(null));
+            w.click("mini-todo-send", cx);
+            assert!(view.read(cx).extraction.is_none());
+            assert!(!view.read(cx).saved);
+        })
+        .unwrap();
+    }
 
     #[cfg(target_os = "macos")]
     #[gpui_kit::test]

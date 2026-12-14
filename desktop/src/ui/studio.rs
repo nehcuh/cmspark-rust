@@ -2,6 +2,7 @@ use super::*;
 use crate::browser::Action;
 use crate::meeting::Source;
 use crate::runtime::Request;
+use crate::store::host_config::ModelTask;
 use crate::store::jobs::{Job, Kind, Service};
 use crate::studio::MinutesPhase;
 
@@ -159,7 +160,9 @@ impl Workspace {
             Page::Meetings => {
                 let reviewing = self.studio.review.is_some();
                 let first = reviewing && self.studio.runtime.recording().is_none();
-                let area = area.when(first, |v| v.child(self.speaker_review(cx)));
+                let area = area
+                    .children(self.minutes_card(cx))
+                    .when(first, |v| v.child(self.speaker_review(cx)));
                 #[cfg(target_os = "macos")]
                 let area = area.child(self.capture_card(narrow, cx));
                 #[cfg(not(target_os = "macos"))]
@@ -454,26 +457,48 @@ impl Workspace {
             .when(state.granted() && !state.sharing() && !state.importing_file() && !state.dictating() && state.external_proposal().is_none(), |card| {
                 let enabled = state.assistant_enabled();
                 let translation=self.translation_destination();
-                let detail = model.as_ref().map(|m|format!(
-                    "{} · {}\n{translation}\n允许本次扩展会议使用转写、笔记、选定的技能和知识、输入的文字生成译文、纪要与答复。仅发送给以上接收方，本机网关仍可能转发。结果保存在本机，不会自动加入知识库。",
-                    self.chosen,m.base()
-                )).unwrap_or_else(||"翻译与会议助手需单独授权，请先选择本机对话模型。".into());
+                let main = self.text_target(false).ok().filter(|m| m.endpoint.provider() == crate::inference::Provider::Local);
+                let minutes = self.meeting_local_target(ModelTask::Minutes);
+                let detail = match (&main, &minutes) {
+                    (Some(chat), Some(notes)) => format!(
+                        "会议助手 · {} · {}\n会议纪要 · {} · {}\n{translation}\n本次扩展会议可向以上接收方发送转写、笔记、选定的技能和知识及输入的文字。画面复核需另行授权。本机网关可能转发。结果保存在本机，不会自动加入知识库。",
+                        chat.name,chat.endpoint.base(),notes.name,notes.endpoint.base()
+                    ),
+                    (None, _) => "翻译与会议助手需单独授权，请先选择本机对话模型。".into(),
+                    _ => "请先在设置中核对会议纪要的本机模型。".into(),
+                };
                 card.child(muted(detail,cx)).child(h_flex().child(if enabled {
                     Button::new("end-panel-assistant").small().label("撤销助手授权")
                     .on_click(cx.listener(|s,_,_,cx|s.revoke_meeting_assistant(cx)))
                 } else {
                     Button::new("approve-panel-assistant").small().label("仅本次允许翻译与会议助手")
-                    .disabled(model.is_none())
+                    .disabled(main.is_none() || minutes.is_none())
                     .on_click(cx.listener(move|s,_,_,cx|{
-                        if s.translation_destination()==translation{s.approve_meeting_assistant(cx)}
-                        else{s.notice="翻译接收方已变化，请重新核对。".into();cx.notify()}
+                        if main.as_ref().is_some_and(|m|s.unchanged_text_target(m,false))
+                            && minutes.as_ref().is_some_and(|m|s.unchanged_task_target(m,ModelTask::Minutes))
+                            && s.translation_destination()==translation{s.approve_meeting_assistant(cx)}
+                        else{s.notice="会议模型已变化，请重新核对。".into();cx.notify()}
                     }))
                 }))
             })
-            .when(state.can_approve_vision(),|card|card
-                .child(muted("可在扩展中选择本次录屏的截图并逐批确认。选定画面及相邻转写将发送到上述本机模型，网关可能转发。",cx))
-                .child(h_flex().child(Button::new("approve-panel-vision").small().label("允许本次画面复核")
-                    .on_click(cx.listener(|s,_,_,cx|s.approve_meeting_vision(cx))))))
+            .when(state.can_approve_vision(),|card|{
+                let visual = self.meeting_local_target(ModelTask::Visual);
+                let detail = visual.as_ref().map(|m|format!(
+                    "会议画面 · {} · {}\n在扩展中逐批确认后，选定的录屏画面及相邻转写将发送到此本机模型。网关可能转发。",
+                    m.name, m.endpoint.base()
+                )).unwrap_or_else(|| "请先在设置中核对会议画面的本机模型。".into());
+                card.child(muted(detail,cx))
+                    .child(h_flex().child(Button::new("approve-panel-vision").small().label("允许本次画面复核")
+                        .disabled(visual.is_none())
+                        .on_click(cx.listener(move|s,_,_,cx|{
+                            if visual.as_ref().is_some_and(|m|s.unchanged_task_target(m,ModelTask::Visual)){
+                                s.approve_meeting_vision(cx)
+                            } else {
+                                s.notice="会议画面模型已变化，请重新核对。".into();
+                                cx.notify()
+                            }
+                        }))))
+            })
             .when(state.vision_allowed(),|card|card.child(muted("已允许本次画面复核，撤销助手授权可停止。",cx)))
     }
     #[cfg(target_os = "macos")]
@@ -727,6 +752,10 @@ impl Workspace {
         } else {
             &self.studio.history
         };
+        let receiver = meetings
+            .then(|| self.task_target(ModelTask::Minutes).ok())
+            .flatten()
+            .map(|m| format!("{} · {}", m.name, m.endpoint.base()));
         v_flex()
             .gap_2()
             .child(
@@ -753,7 +782,10 @@ impl Workspace {
                                     } else {
                                         "已归档"
                                     })
-                                    .disabled(self.studio.migration.busy())
+                                    .disabled(
+                                        self.studio.migration.busy()
+                                            || self.studio.minutes_setup.editing(),
+                                    )
                                     .on_click(
                                         cx.listener(|s, _, _, cx| s.show_meeting_archive(cx)),
                                     ),
@@ -793,7 +825,10 @@ impl Workspace {
                         )),
                 )
             })
-            .children(rows.iter().map(|j| self.job_row(j, meetings, narrow, cx)))
+            .children(
+                rows.iter()
+                    .map(|j| self.job_row(j, meetings, narrow, receiver.as_deref(), cx)),
+            )
             .when(rows.len() == self.studio.limit, |v| {
                 v.child(
                     Button::new("show-more")
@@ -803,7 +838,14 @@ impl Workspace {
                 )
             })
     }
-    fn job_row(&self, job: &Job, meetings: bool, narrow: bool, cx: &Context<Self>) -> Div {
+    fn job_row(
+        &self,
+        job: &Job,
+        meetings: bool,
+        narrow: bool,
+        receiver: Option<&str>,
+        cx: &Context<Self>,
+    ) -> Div {
         let id = job.id;
         let key = id as usize;
         let media = job.kind.meeting();
@@ -1022,17 +1064,34 @@ impl Workspace {
         let can_summarize =
             meetings && job.saved() && job.kind == Kind::Transcribe && !job.archive_only();
         let phase = self.studio.minutes_phase(id).filter(|_| can_summarize);
+        let setup = &self.studio.minutes_setup;
         let buttons = buttons.when(can_summarize, |d| {
             d.child(
+                Button::new(("minutes-edit", key))
+                    .small()
+                    .ghost()
+                    .label(if setup.has_snapshot(id) {
+                        "纪要设置 · 已配置"
+                    } else {
+                        "纪要设置"
+                    })
+                    .disabled(
+                        self.studio.model_pending()
+                            || setup.editing()
+                            || self.studio.migration.busy(),
+                    )
+                    .on_click(cx.listener(move |s, _, w, cx| s.edit_minutes(Some(id), w, cx))),
+            )
+            .child(
                 Button::new(("minutes", key))
                     .small()
                     .label(match phase {
                         Some(MinutesPhase::Reading) => "读取中…",
                         Some(MinutesPhase::Confirm) => "等待确认",
-                        _ if self.chosen.is_empty() => "设置模型",
+                        _ if receiver.is_none() => "设置模型",
                         _ => "生成纪要",
                     })
-                    .disabled(busy || self.studio.model_pending())
+                    .disabled(busy || self.studio.model_pending() || setup.editing())
                     .on_click(cx.listener(move |s, _, w, cx| s.ask_model(Some(id), w, cx))),
             )
         });
@@ -1060,14 +1119,16 @@ impl Workspace {
             .when(!job.active() && (!job.saved() || !media), |d| {
                 d.child(muted(job.detail.clone(), cx))
             })
-            .when(can_summarize && !self.chosen.is_empty(), |d| {
-                d.child(muted(
-                    format!(
-                        "生成纪要会把这份转写发送给 {}。网关可能转发内容。",
-                        self.destination()
-                    ),
-                    cx,
-                ))
+            .when(can_summarize, |row| {
+                row.children(self.minutes_editor(Some(id), cx))
+                    .when_some(receiver, |d, target| {
+                        d.child(muted(
+                            format!(
+                                "纪要模型 · {target}。确认后发送转写与所选资料，网关可能转发。"
+                            ),
+                            cx,
+                        ))
+                    })
             })
     }
     fn minutes_feedback(&self, transcript: u64, phase: MinutesPhase, cx: &Context<Self>) -> Div {

@@ -45,8 +45,8 @@ impl Consent {
         app.chosen == self.model.name
             && app.request_usage == self.model.usage
             && app
-                .active_endpoint()
-                .is_ok_and(|endpoint| self.model.endpoint.same_connection(&endpoint))
+                .auxiliary_endpoint()
+                .is_ok_and(|endpoint| self.model.endpoint.same_generation(&endpoint))
     }
 }
 

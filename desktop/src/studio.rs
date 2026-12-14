@@ -119,9 +119,12 @@ pub struct Studio {
     pub runtime: Runtime,
     pub meetings: Vec<Job>,
     pub(crate) voice: crate::transcription::catalog::Catalog,
+    pub(crate) weight_timer: Option<Task<()>>,
+    pub(crate) weight_error: Option<(&'static str, String)>,
     pub archived_meetings: bool,
     pub meeting_context: uuid::Uuid,
     minutes: Option<MinutesStatus>,
+    pub(crate) minutes_setup: crate::ui::minutes::Setup,
     pub auto_transcribe: bool,
     pub live_captions: bool,
     pub captions: Option<crate::meeting::Preview>,
@@ -190,6 +193,17 @@ impl Studio {
         self.text_review = None;
         self.tools.cancel();
         self.voice.cancel();
+        self.weight_error = None;
+        self.minutes_setup.cancel_import();
+        if self
+            .voice
+            .proposal
+            .as_ref()
+            .is_some_and(|p| p.owner.is_none())
+        {
+            self.voice.proposal = None;
+            self.weight_timer = None;
+        }
         self.migration.close_visual();
         self.meeting_context = uuid::Uuid::new_v4();
         self.minutes = None;
@@ -332,9 +346,12 @@ impl Studio {
             meetings: vec![],
             review: None,
             voice: Default::default(),
+            weight_timer: None,
+            weight_error: None,
             archived_meetings: false,
             meeting_context: uuid::Uuid::new_v4(),
             minutes: None,
+            minutes_setup: Default::default(),
             auto_transcribe: false,
             live_captions: false,
             captions: None,
@@ -384,6 +401,7 @@ impl Studio {
         self.schedules.refresh(db)?;
         self.history = db.jobs(false, self.limit)?;
         self.meetings = db.jobs_view(true, self.limit, self.archived_meetings)?;
+        self.minutes_setup.refresh(db, &self.meetings)?;
         Ok(())
     }
 }
@@ -904,7 +922,7 @@ impl Workspace {
             self.notice = "请先选择并保存模型，再返回发起任务".into();
             return None;
         }
-        match self.active_endpoint() {
+        match self.auxiliary_endpoint() {
             Ok(endpoint) => Some(Model {
                 endpoint,
                 name: self.chosen.clone(),
@@ -941,13 +959,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         use crate::runtime::{MinutesSource, ReviewTask};
+        use crate::store::host_config::ModelTask;
         enum Material {
             Transcript(u64, MinutesSource),
             Review(ReviewTask),
             Web(String, crate::browser::Snapshot),
         }
         enum Input {
-            Transcript(Job, PathBuf),
+            Transcript(Job, PathBuf, crate::runtime::MinutesContext),
             Ready(Material),
         }
         let meeting = transcript.is_some() || review.is_some();
@@ -977,13 +996,30 @@ impl Workspace {
                 return;
             }
         }
-        let translation = review
+        let task = if transcript.is_some() {
+            Some(ModelTask::Minutes)
+        } else if review
             .as_ref()
-            .is_some_and(|task| task.kind() == crate::store::jobs::Kind::Translation);
-        let model = if translation {
-            match self.text_target(true) {
+            .is_some_and(|task| task.kind() == crate::store::jobs::Kind::Translation)
+        {
+            Some(ModelTask::Translation)
+        } else {
+            None
+        };
+        let model = if let Some(task) = task {
+            match self.task_target(task) {
                 Ok(m) => m,
                 Err(e) => {
+                    if transcript.is_some() {
+                        if self.chosen.trim().is_empty() {
+                            self.page(Page::Settings, w, cx);
+                        } else {
+                            self.studio.set_minutes(
+                                transcript,
+                                MinutesPhase::Blocked("请先检查纪要模型和服务地址，转写尚未发送。"),
+                            );
+                        }
+                    }
                     self.notice = e;
                     cx.notify();
                     return;
@@ -992,14 +1028,11 @@ impl Workspace {
         } else if let Some(m) = self.configured_model(w, cx) {
             m
         } else {
-            if transcript.is_some() && self.page == target {
-                self.studio.set_minutes(
-                    transcript,
-                    MinutesPhase::Blocked("请先检查模型和服务地址，转写尚未发送。"),
-                );
-                cx.notify();
-            }
             return;
+        };
+        let target_current = move |s: &Workspace, model: &Model| match task {
+            Some(task) => s.unchanged_task_target(model, task),
+            None => s.unchanged_text_target(model, false),
         };
         let selected = if let Some(task) = review {
             if !self.matches_review(&task, cx) || transcript.is_some() {
@@ -1032,7 +1065,23 @@ impl Workspace {
                 self.minutes_blocked(transcript, "无法访问会议目录，请检查本机文件权限。", cx);
                 return;
             };
-            Some(Input::Transcript(job, directory))
+            if self.studio.minutes_setup.editing() {
+                self.minutes_blocked(transcript, "请先保存或取消正在编辑的纪要设置。", cx);
+                return;
+            }
+            let Ok(context) = db.minutes_context(id) else {
+                self.minutes_blocked(
+                    transcript,
+                    "纪要模板或资料不可用，请在「纪要设置」中核对。",
+                    cx,
+                );
+                return;
+            };
+            if !self.minutes_material_allowed(&context, Some(&model)) {
+                self.minutes_blocked(transcript, "纪要资料包含连接凭证，未发送。请先移除。", cx);
+                return;
+            }
+            Some(Input::Transcript(job, directory, context))
         } else {
             None
         };
@@ -1062,12 +1111,15 @@ impl Workspace {
         }
         cx.spawn_in(w, async move |this, cx| {
             let read = match input {
-                Input::Transcript(job, directory) => {
+                Input::Transcript(job, directory, context) => {
                     cx.background_executor()
                         .spawn(async move {
                             job.existing(&directory)
                                 .and_then(|path| MinutesSource::read(&path))
-                                .map(|source| Material::Transcript(job.id, source))
+                                .map(|mut source| {
+                                    source.context = context;
+                                    Material::Transcript(job.id, source)
+                                })
                                 .map_err(|e| minutes_read_problem(&e))
                         })
                         .await
@@ -1090,11 +1142,23 @@ impl Workspace {
                         return None;
                     }
                 };
+                if !target_current(s, &model) {
+                    s.studio.web.model_review = None;
+                    s.minutes_blocked(transcript, "模型发生变化，请重新核对。", cx);
+                    return None;
+                }
                 let (title, description) = match &material {
-                    Material::Transcript(id, source) => (
-                        "将这份会议转写交给模型生成纪要？",
-                        format!("转写 #{id} 将分 {} 段发送，包含署名和原文。", source.count),
-                    ),
+                    Material::Transcript(id, source) => {
+                        if !s.minutes_context_current(*id, &source.context, &model) {
+                            s.studio.web.model_review = None;
+                            s.minutes_blocked(transcript, "纪要资料已变化，请重新核对。", cx);
+                            return None;
+                        }
+                        (
+                            "将这份会议转写交给模型生成纪要？",
+                            crate::ui::minutes::disclosure(*id, source),
+                        )
+                    }
                     Material::Review(task) => match task.description() {
                         Ok(details) if s.matches_review(task, cx) => details,
                         other => {
@@ -1177,14 +1241,18 @@ impl Workspace {
                     cx.notify();
                     return;
                 }
-                if when.elapsed() >= Duration::from_secs(90)
-                    || !s.unchanged_text_target(&model, translation)
-                {
+                if when.elapsed() >= Duration::from_secs(90) || !target_current(s, &model) {
                     s.minutes_blocked(transcript, "确认已过期或模型发生变化，请重新核对。", cx);
                     return;
                 }
                 let req = match material {
-                    Material::Transcript(id, source) => Request::Minutes(id, model, source),
+                    Material::Transcript(id, source) => {
+                        if !s.minutes_context_current(id, &source.context, &model) {
+                            s.minutes_blocked(transcript, "纪要资料已变化，请重新核对。", cx);
+                            return;
+                        }
+                        Request::Minutes(id, model, source)
+                    }
                     Material::Review(task) => {
                         if !s.matches_review(&task, cx) {
                             s.notice = "转写版本、段落或问题已变化，未发送。".into();
@@ -1428,6 +1496,79 @@ mod tests {
     use super::MinutesPhase;
     use crate::{menu, tests::fixture};
     use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn bound_minutes_work_without_chat_and_reject_a_changed_receiver(cx: &mut TestAppContext) {
+        use crate::{Page, Store, store::jobs::Kind};
+        use serde_json::{Value, json};
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let root = crate::store::private_test_dir();
+        let db = Store::open(root.path()).unwrap();
+        let submit = |db: &Store, action: Value| {
+            let reply = db.host_config(&json!({
+                "type":"model.center.save","id":"model-center-notes",
+                "config_revision":db.host_config_revision().unwrap(),"action":action
+            }));
+            assert_eq!(reply.response["type"], "model.center.state");
+            assert!(!reply.model_changed);
+            reply.response
+        };
+        let created = submit(
+            &db,
+            json!({"kind":"create","name":"会议",
+            "provider":{"protocol":"openai","base_url":"http://127.0.0.1:32109/v1","model_name":"notes-only"}}),
+        );
+        let id = &created["model_center"]["profiles"][0]["id"];
+        assert!(id.is_string());
+        submit(
+            &db,
+            json!({"kind":"bind","scope":"meeting_minutes","profile_id":id}),
+        );
+        let audio = db.start_job(Kind::Import, None, "wav").unwrap();
+        db.finish_job(audio.id, "done", "").unwrap();
+        let transcript = db
+            .start_job(Kind::Transcribe, Some(audio.id), "txt")
+            .unwrap();
+        let path = transcript.path(&db.meeting_dir().unwrap()).unwrap();
+        fs::write(&path, "[00:00:00.000–00:00:01.000] 合成会议内容").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        db.finish_job(transcript.id, "done", "").unwrap();
+        let (window, app) = fixture(cx, false);
+        cx.update_window(window, |_, w, cx| {
+            w.activate_window();
+            app.update(cx, |s, cx| {
+                s.local = Some(db);
+                s.chosen.clear();
+                s.page(Page::Meetings, w, cx);
+                s.ask_model(Some(transcript.id), w, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let detail = cx.pending_prompt().unwrap().1;
+        assert!(detail.contains("notes-only") && detail.contains("127.0.0.1:32109"));
+        assert!(!detail.contains("合成会议内容"));
+        cx.update(|cx| {
+            app.update(cx, |s, _| {
+                s.chosen = "chat".into();
+                submit(
+                    s.local.as_ref().unwrap(),
+                    json!({"kind":"bind","scope":"meeting_minutes","profile_id":null}),
+                );
+            })
+        });
+        cx.simulate_prompt_answer("仅本次发送");
+        cx.run_until_parked();
+        app.read_with(cx, |s, _| {
+            assert!(s.notice.contains("变化"));
+            assert!(matches!(
+                s.studio.minutes_phase(transcript.id),
+                Some(MinutesPhase::Blocked(_))
+            ));
+            assert!(s.studio.runtime.running().is_empty());
+            assert_eq!(s.local.as_ref().unwrap().jobs(true, 10).unwrap().len(), 2);
+        });
+    }
 
     #[gpui_kit::test]
     fn minutes_feedback_tracks_one_row_and_expires_across_views(cx: &mut TestAppContext) {

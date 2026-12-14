@@ -29,6 +29,7 @@ pub(crate) struct Recent {
     pub folder: Option<String>,
     pub tag: Option<String>,
     last_line: i64,
+    project_id: Option<String>,
     // A binding can change without touching the title or activity time.
     // Keep only a digest, never pass the settings themselves to the view.
     metadata_digest: Vec<u8>,
@@ -110,14 +111,16 @@ impl Store {
             .db
             .prepare(
                 "WITH recent AS (
-             SELECT h.public_id,t.title,t.updated,t.id,p.name AS project,
+             SELECT h.public_id,t.title,t.updated,t.id,
+               CASE WHEN p.archived_at IS NULL THEN p.name ELSE p.name || '（已归档）' END AS project,
                json_extract(h.metadata,'$.topic_folder') AS folder,
                (SELECT value FROM json_each(h.metadata,'$.user_tags')
                 WHERE type='text' AND (?1='' OR instr(lower(value),lower(?1))>0) LIMIT 1) AS tag,
-               (SELECT max(id) FROM lines WHERE thread=t.id) AS last_line
+               (SELECT max(id) FROM lines WHERE thread=t.id) AS last_line,
+               b.project_id
              FROM threads t JOIN host_threads h ON t.id=h.thread
              LEFT JOIN project_bindings b ON b.thread=t.id
-             LEFT JOIN projects p ON p.id=b.project_id AND p.archived_at IS NULL
+             LEFT JOIN projects p ON p.id=b.project_id
              WHERE t.archived=0 AND h.trashed IS NULL
                AND NOT EXISTS(SELECT 1 FROM native_workers w WHERE w.child=t.id)
             )
@@ -139,9 +142,10 @@ impl Store {
                     folder: r.get(5)?,
                     tag: r.get(6)?,
                     last_line: r.get(7)?,
+                    project_id: r.get(8)?,
                     metadata_digest: ring::digest::digest(
                         &ring::digest::SHA256,
-                        r.get::<_, String>(8)?.as_bytes(),
+                        r.get::<_, String>(9)?.as_bytes(),
                     )
                     .as_ref()
                     .to_vec(),
@@ -160,8 +164,8 @@ impl Store {
         self.quick_target(thread)?.reply()
     }
 
-    /// Only plain text turns may move to the independent desktop composer.
-    /// Active bindings are checked without loading documents or launching tools.
+    /// Projects group conversations without injecting context. Only local,
+    /// one-shot attachments are safe to follow up outside the owning panel.
     pub(crate) fn quick_target(&self, thread: &str) -> Result<QuickTarget> {
         let id = self.host_id(thread, false).map_err(|_| "对话已移除")?;
         if self.ticket_for(id).is_some() || self.ensure_parent_removable(id).is_err() {
@@ -208,13 +212,26 @@ impl Store {
             .any(|k| row[*k].as_array().is_none_or(|a| !a.is_empty()))
     }
     pub(crate) fn needs_panel(&self, id: i64, row: &Value) -> Result<bool> {
-        Ok(!row["project_id"].is_null()
-            || ["active_mcp_server_ids","pinned_tabs"]
-                .iter().any(|k|row[*k].as_array().is_none_or(|a| !a.is_empty()))
-            || ["knowledge_selection_mode","skill_selection_mode","mcp_selection_mode"]
-                .iter().any(|k|row[*k]=="all")
-            || self.db.query_row("SELECT EXISTS(SELECT 1 FROM host_files f JOIN host_messages m ON f.line=m.line WHERE m.thread=?)",
-                                 [id], |r|r.get::<_,bool>(0)).map_err(db_error)?)
+        Ok(["active_mcp_server_ids", "pinned_tabs"]
+            .iter()
+            .any(|k| row[*k].as_array().is_none_or(|a| !a.is_empty()))
+            || [
+                "knowledge_selection_mode",
+                "skill_selection_mode",
+                "mcp_selection_mode",
+            ]
+            .iter()
+            .any(|k| row[*k] == "all")
+            || self
+                .db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM host_files f JOIN host_messages m ON f.line=m.line
+                WHERE m.thread=? AND (m.submission IS NOT NULL OR length(f.digest)<>70
+                   OR substr(f.digest,1,6)<>'quick:' OR substr(f.digest,7) GLOB '*[^a-f0-9]*'))",
+                    [id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(db_error)?)
     }
 
     pub fn host_id(&self, id: &str, trash: bool) -> Result<i64> {
@@ -404,7 +421,18 @@ impl Store {
         if id <= 0 {
             return Err("thread_not_found".into());
         }
-        self.begin_for(id, body, false, (client, digest), false, None)
+        self.begin_for(
+            id,
+            body,
+            false,
+            Submission {
+                client,
+                attachment: digest,
+                ..Submission::default()
+            },
+            false,
+            None,
+        )
     }
     pub fn host_regenerate(
         &mut self,
@@ -420,7 +448,7 @@ impl Store {
             Some(v) if user => v.as_str().ok_or("invalid_edit")?,
             _ => return Err("cannot_edit_reply".into()),
         };
-        self.begin_for(id, selected, false, (None, None), false, Some(row))
+        self.begin_for(id, selected, false, Submission::default(), false, Some(row))
     }
     pub fn host_create(&self, m: &Value) -> Result<Value> {
         let alias = title(&m["alias"])?;
