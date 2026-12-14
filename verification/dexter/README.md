@@ -14,12 +14,12 @@ bash verification/dexter/setup.sh "$HOME/CMsparkModels/Dexter-1"
 
 脚本会创建全新的私有目录，按固定提交取官方源码，通过官方锁文件安装独立的 Python 3.13.18 环境，并验证所需 11 个文件的 SHA-256。安装成功后会显示 `Verified pinned Dexter model files.`。如网络中断，先检查此次新建的不完整目录。脚本拒绝覆盖已有目录。请勿从别人提供的虚拟环境或共享目录运行，校验权重无法证明 Python 解释器和已安装包可信。
 
-正常从 Finder 打开的 CMspark 会检测 `~/CMsparkModels/Dexter-1`。自选目录时，请使用绝对路径、可见目录、无符号链接，保持安装目录权限 0700，并在启动应用前设置 `CMSPARK_DEXTER_HOME`。变量优先级高于默认目录。不要把它设到 CMspark 的普通数据目录。
+正常从 Finder 打开的 CMspark 会检测 `~/CMsparkModels/Dexter-1`。自选目录时，请使用绝对路径、可见目录、无符号链接，保持安装目录权限 0700，并在启动应用前设置 `CMSPARK_DEXTER_HOME`。变量优先级高于默认目录。程序会先逐级拒绝符号链接，再规范化安装路径，支持末尾的 `/`。安装目录不得位于应用数据目录内，也不得包含该目录。模型 `checkpoint` 顶层只允许 `processor` 和 `pretrained_model` 两个目录。
 
 1. 在设置中打开「桌面视觉定位 · 实验」，核对显示的环境路径。
 2. 选择本机不超过 6 MiB 的不透明静态 PNG。支持 1024×768、1280×800、1366×768 和 1512×982，保留原尺寸。
 3. 输入一句明确的指令，例如 `Click the Save button.` 或 `Scroll down the page.`，再手动发起预览。此次验证只覆盖英文合成界面和英文指令。
-4. 核对标注。模型可能定位错误，也可能不给建议。每次请求都会单独启动并校验模型，可能需要数秒，可中途停止。
+4. 核对标注。模型可能定位错误，也可能不给建议。每次请求都会单独启动并校验模型，首次可能需要数十秒，可中途停止。任一 CMspark 进程中同时最多启动一个预览。前一次预览的进程或进程组仍存在时，新的请求会被拒绝。
 
 Rust 只传输重新编码的 RGB 像素和指令，清除 PNG 附加元数据，不会遮挡画面中的敏感信息。请自行遮盖隐私后再选择。应用使用内嵌的 `predict.py`，以隔离模式从标准输入接收单行 JSON。子进程禁止联网，读文件内容限于运行环境、指定的系统目录和临时目录，缓存写入限于临时目录，完成或取消时回收进程组。系统沙箱不可用时预览失败。功能不读实时桌面、不模拟系统输入、不把画面或指令写入会话。
 
@@ -69,7 +69,10 @@ dexter_python verification/dexter/bench.py --model-dir "$CMSPARK_DEXTER_HOME/che
   --output "$CMSPARK_DEXTER_HOME/measurement.json"
 dexter_python verification/dexter/validate.py --model-dir "$CMSPARK_DEXTER_HOME/checkpoint" \
   --fixture "$CMSPARK_TEST_DEXTER_PNG" --output "$CMSPARK_DEXTER_HOME/proposals.json"
-cargo test --locked --bin cmspark-native -- dexter:: --include-ignored --test-threads=1
+CMSPARK_DEXTER_HOME="$CMSPARK_DEXTER_HOME/" cargo test --locked --bin cmspark-native \
+  --features standalone -- dexter visual_preview:: --include-ignored --test-threads=1
 ```
 
-最后一条命令还需要本仓库的 Rust 桌面构建环境。常规测试不需要模型。显式运行 `--include-ignored` 时，额外使用刚生成的 Save 图片，经过 Rust 文件检查和沙箱调用真实模型，校验建议位置、标注底图和进行中取消。
+最后一条命令还需要本仓库的 Rust 桌面构建环境。常规测试不需要模型。显式运行 `--include-ignored` 时，额外使用刚生成的 Save 图片，经过 Rust 文件检查和沙箱调用真实模型，校验建议位置、标注底图、运行时重入拦截和取消后的锁释放。命令刻意在安装路径末尾加 `/`，覆盖真实沙箱路径的规范化。
+
+复审时上述 10 个 Rust 用例及 5 个 Python 用例全部通过。无模型测试还覆盖了指令首尾空格、非断行空格、全角空格与不可见字符，目录双向重叠与祖先链接，以及传输 6 MiB 请求时的提前退出、阻塞超时、中途取消和回收后重试。子进程测试使用一次性本机测试程序，完成后检查进程和进程组已消失，再核对成功传输的字节数。

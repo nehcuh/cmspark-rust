@@ -198,7 +198,6 @@ function revealSettingsPanel() {
 
 export function SettingsSlideout() {
   const { state, dispatch } = useAgentStore()
-  const approvalPolicy = state.config.native_approval_policy
   const { native, launchOnly, ready: permissionsReady, maximum, unattendedLaunch, launchActive, cruise } = desktopPermissionView(state)
   const host = useContextPanelHostOptional()
   const [showKey, setShowKey] = useState(false)
@@ -235,7 +234,7 @@ export function SettingsSlideout() {
   const [unattendedAckSession, setUnattendedAckSession] = useState(false)
   const [unattendedIncludeProtocol, setUnattendedIncludeProtocol] = useState(false)
   useEffect(() => {
-    if (!approvalPolicy && state.connectionState === "connected") return
+    if (!native && state.connectionState === "connected") return
     setEntBConfirm(false)
     setEntBPhrase("")
     setEntBMsg(null)
@@ -249,7 +248,7 @@ export function SettingsSlideout() {
     setUnattendedAckSession(false)
     setUnattendedIncludeProtocol(false)
     setDesktopMaximumDialog(false)
-  }, [approvalPolicy, state.connectionState])
+  }, [native, state.connectionState])
   // WP5-I4 实验区:删除模型两步确认按钮的待命态(非 store——纯组件内 UI 态)。
   const modelChecksHeading = useRef<HTMLDivElement>(null)
   const modelStorageHeading = useRef<HTMLDivElement>(null)
@@ -1586,7 +1585,7 @@ export function SettingsSlideout() {
   }
 
   const handleEnterpriseAutoApproveToggle = (checked: boolean) => {
-    if (approvalPolicy) return
+    if (native) return
     if (!checked) {
       submitImmediate({ auto_approve_enterprise_tools: false })
       setEntBConfirm(false)
@@ -1600,7 +1599,7 @@ export function SettingsSlideout() {
   }
 
   const handleEnterpriseAutoApproveConfirm = () => {
-    if (approvalPolicy) return
+    if (native) return
     if (entBPhrase.trim() !== ENT_B_PHRASE) {
       setEntBMsg(`请输入「${ENT_B_PHRASE}」`)
       return
@@ -3835,7 +3834,7 @@ export function SettingsSlideout() {
             if (native) {
               return <>
                 <section style={styles.field}>
-                  {cruise ? showingCruise && <NativeCruiseControls key={cruise.revision} status={cruise} /> : <>
+                  {cruise ? showingCruise && <NativeCruiseControls key={cruise.revision} status={cruise} chat={state.nativeChat} /> : <>
                     <strong>网页操作 · 每次确认</strong>
                     <div style={styles.helpText}>{permissionsReady ? "当前桌面端未提供巡航状态。更新或重新连接桌面端后可查看支持的档位。" : "连接桌面端后可查看支持的档位。"}</div>
                   </>}
@@ -4097,7 +4096,7 @@ export function SettingsSlideout() {
             </div>
           </div>
 
-          {approvalPolicy ? (
+          {native ? (
             <div style={styles.field}>
               <div style={styles.label}>企业会话授权不可用</div>
               <div style={styles.helpText}>
@@ -4430,7 +4429,9 @@ export function SettingsSlideout() {
 
           <SettingsPage id="tools-capabilities" active={activeDestination === "tools-capabilities"}>
           {/* --- How permissions work --- */}
-          <div style={styles.field}>
+          {native ? <div style={styles.helpText}>
+            在「隐私与权限 → 网页操作与应用授权」管理网页巡航。巡航不会授权访问工作区、运行系统命令或启动应用。
+          </div> : <div style={styles.field}>
             <div style={styles.helpText}>三道门互不替代，请勿混淆：</div>
             <ul
               style={{
@@ -4455,17 +4456,17 @@ export function SettingsSlideout() {
             <div style={{ ...styles.helpText, marginTop: 8 }}>
               若工具提示「需要先绑定工作区」，请去场景页选文件夹，而不是开协议解锁或巡航。
             </div>
-          </div>
+          </div>}
 
           <div style={styles.divider} />
 
-          {approvalPolicy ? <p style={styles.helpText}>
+          {native ? <p style={styles.helpText}>
             独立版仅提供 community 档。可在「场景与专家 → 本机能力」停用已分享的工作区，或申请在桌面恢复。
           </p> : <CapabilityProfileSection />}
           </SettingsPage>
 
           <SettingsPage id="tools-network" active={activeDestination === "tools-network"}>
-          {approvalPolicy ? <p style={styles.helpText}>独立版未提供网络扫描，无法设置扫描目标或申请任务授权。</p>
+          {native ? <p style={styles.helpText}>独立版未提供网络扫描，无法设置扫描目标或申请任务授权。</p>
             : <NetSecSettingsSection />}
           </SettingsPage>
 
@@ -4485,7 +4486,7 @@ export function SettingsSlideout() {
           <SettingsPage id="tools-desktop" active={activeDestination === "tools-desktop"}>
           <section style={styles.field} aria-label="原生桌面操作">
             <strong>原生桌面操作 · macOS / Windows</strong>
-            {approvalPolicy ? (
+            {native ? (
               <p style={styles.helpText}>{launchOnly
                 ? "扩展仅可申请启动桌面端已批准的应用，无法批量授权截图或坐标操作。"
                 : "此平台不提供扩展桌面控制。Windows 可手动核查应用指纹，登记不会授予启动权限。"}</p>

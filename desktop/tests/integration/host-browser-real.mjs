@@ -644,6 +644,12 @@ async function exerciseOutbound(records, executable) {
       await wait("MCP session closed", () => !children.has(child))
       assert.equal(child.exitCode, 0)
     }
+    const crash = async () => {
+      // Do not close stdin or run the normal MCP shutdown handler.
+      assert(child.kill("SIGKILL"))
+      await wait("MCP forced termination", () => !children.has(child))
+      assert(child.signalCode === "SIGKILL" || (process.platform === "win32" && child.exitCode !== 0))
+    }
     const hello = await reply(request("initialize", { protocolVersion:"2025-06-18",
       clientInfo:{name:"untrusted-test-client",version:"1"}, capabilities:{} }))
     assert.equal(hello.result?.serverInfo?.name, "cmspark")
@@ -656,7 +662,7 @@ async function exerciseOutbound(records, executable) {
       ["get_interactive_snapshot",{tabId:1}],["get_page_text",{tabId:1,review_comparison:true}]]) {
       assert.equal((await reply(tool(name,args))).error?.code,-32602)
     }
-    return {tool, request, reply, result, refused, close}
+    return {tool, request, reply, result, refused, close, crash}
   }
   const share = async ({tool,result}) => {
     const listing = tool("list_tabs")
@@ -697,9 +703,33 @@ async function exerciseOutbound(records, executable) {
   try {
     const readerAccount = await hostAction("outbound-issue-read")
     const writerAccount = await hostAction("outbound-issue")
-    const reader = await session(readerAccount, false)
     const writer = await session(writerAccount, true)
+    const owner = await session(readerAccount, false)
+    await share(owner)
+    const previousTab = tabId
+    await writer.refused(writer.tool("get_page_text",{tabId:previousTab}),"PAGE_BUSY")
+    const killedAt = performance.now()
+    await owner.crash()
+    const reader = await session(readerAccount, false)
+    // Never retry an approval or action. A fresh process must fail closed
+    // on the old page both while it is busy and after the owner is reaped.
+    await wait("orphaned MCP page released", async () => {
+      const probe = await reader.reply(reader.tool("get_page_text",{tabId:previousTab}))
+      assert.equal(probe.result?.isError,true)
+      const reason = probe.result.content[0].text
+      if (reason === "PAGE_BUSY") {
+        await sleep(180)
+        return false
+      }
+      assert.equal(reason,"CALL_LIST_TABS_AND_SELECT_PAGE")
+      return true
+    })
+    const elapsed = Math.ceil(performance.now() - killedAt)
+    assert(elapsed <= 8000, "Orphaned MCP page remained reserved for more than 8 seconds")
     await share(reader)
+    assert.equal(tabId,previousTab)
+    assert.deepEqual(pageEvents,[])
+    console.log("PASS MCP idle owner killed, page released in",elapsed,"ms and new process approved independently")
     // Both mcp-check and EOF on another server use close. Neither may
     // release this process's selected page, even with the identical grant.
     await check(readerAccount,false)

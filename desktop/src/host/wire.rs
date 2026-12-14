@@ -67,6 +67,7 @@ struct Shared {
     tx: Sender<Event>,
     closing: AtomicBool,
     peers: Mutex<HashMap<u64, Peer>>,
+    auth_epoch: AtomicU64,
     key: Mutex<Arc<Zeroizing<String>>>,
 }
 
@@ -239,6 +240,7 @@ impl Server {
             tx,
             closing: AtomicBool::new(false),
             peers: Mutex::default(),
+            auth_epoch: AtomicU64::new(0),
             key: Mutex::new(key.clone()),
         });
         let service = shared.clone();
@@ -317,6 +319,15 @@ impl Server {
             .unwrap()
             .get(&peer)
             .is_some_and(|p| p.authenticated)
+    }
+
+    /// Read both facts under the handshake lock. A short second connection
+    /// can disappear before its Connect event reaches the UI.
+    pub(super) fn exclusive_epoch(&self, peer: u64) -> Option<u64> {
+        let peers = self.shared.peers.lock().unwrap();
+        let mut authenticated = peers.iter().filter(|(_, p)| p.authenticated);
+        (authenticated.next()?.0 == &peer && authenticated.next().is_none())
+            .then(|| self.shared.auth_epoch.load(Ordering::Relaxed))
     }
 
     /// No socket I/O on the UI thread. Disconnect slow consumers rather than

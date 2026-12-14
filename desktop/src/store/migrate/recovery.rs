@@ -267,15 +267,18 @@ impl Record {
     }
 }
 
-pub(in crate::store) fn recover(store: &Store) -> Result<()> {
-    store
-        .db
-        .execute_batch(
-            "CREATE TABLE IF NOT EXISTS archive_recovery(
+// Only the durable schema belongs in the startup transaction. Recover
+// files only after it commits and while the directory lock is still held.
+pub(in crate::store) fn init(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS archive_recovery(
           id INTEGER PRIMARY KEY CHECK(id=1), secret BLOB NOT NULL CHECK(length(secret)=32));
          INSERT OR IGNORE INTO archive_recovery VALUES(1,randomblob(32));",
-        )
-        .map_err(|_| WRITE)?;
+    )
+    .map_err(|_| WRITE.to_owned())
+}
+
+pub(in crate::store) fn recover(store: &Store) -> Result<()> {
     let mut log = &store._lock.as_ref().ok_or(WRITE)?.0;
     let len = log.metadata().map_err(|_| WRITE)?.len();
     if !(TAG as u64..=TAG as u64 + 100_000 * PAIR).contains(&len) {

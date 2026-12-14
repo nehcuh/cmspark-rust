@@ -13,6 +13,7 @@ const FAILED: &str = "未能确认写入结果，请检查原文件及同目录�
 pub(crate) struct Snapshot {
     change: Change,
     original: File,
+    home: PathBuf,
 }
 
 impl Drop for Snapshot {
@@ -90,6 +91,17 @@ fn owned(dir: &Root) -> bool {
         .is_ok_and(|m| m.uid() == user && m.mode() & 0o022 == 0)
 }
 
+// Creation of our staging file changes the parent directory's timestamps.
+// During commit re-open the same directory by its full path and check the
+// pinned identity, owner, permissions and ACL rather than ignoring metadata.
+fn trusted(home: &Path, dir: &Path, parent: &Root) -> bool {
+    owned(parent)
+        && Root::open(dir)
+            .and_then(|live| Ok(id(&live)? == id(parent)?))
+            .unwrap_or(false)
+        && (home == dir || Root::open(home).is_ok_and(|root| owned(&root)))
+}
+
 impl Snapshot {
     pub(crate) fn open(home: &Path, path: &Path) -> Result<Self> {
         #[cfg(not(test))]
@@ -104,7 +116,7 @@ impl Snapshot {
         }
         let dir = path.parent().ok_or(PRIVATE)?;
         let parent = Root::open(dir).map_err(|_| PRIVATE)?;
-        if !owned(&parent) || (home != dir && !owned(&Root::open(home).map_err(|_| PRIVATE)?)) {
+        if !trusted(home, dir, &parent) {
             return Err(PRIVATE.into());
         }
         let (original, proof) = platform::existing(&parent, path).map_err(|_| PRIVATE)?;
@@ -119,6 +131,7 @@ impl Snapshot {
         }
         Ok(Self {
             original,
+            home: home.to_owned(),
             change: Change {
                 parent,
                 path: path.to_owned(),
@@ -162,10 +175,14 @@ impl Snapshot {
         // for applications that do not participate in an advisory lock.
         self.original.try_lock().map_err(|_| STALE)?;
         let dir = self.path().parent().ok_or(STALE)?;
-        if !self.change.parent.unchanged(dir) || !self.change.current().unwrap_or(false) {
+        let safe = || trusted(&self.home, dir, &self.change.parent) && private(&self.original);
+        if !safe() || !self.change.parent.unchanged(dir) || !self.change.current().unwrap_or(false)
+        {
             return Err(STALE.into());
         }
-        platform::commit_checked(&self.change, &AtomicBool::new(false), private)
-            .map_err(|_| FAILED.into())
+        platform::commit_checked(&self.change, &AtomicBool::new(false), |file| {
+            safe() && private(file)
+        })
+        .map_err(|_| FAILED.into())
     }
 }

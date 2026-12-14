@@ -1,5 +1,5 @@
 use super::Read;
-use crate::{execution::patch::workspace_id, store::private_test_dir};
+use crate::execution::{fixture_project, patch::workspace_id};
 use serde_json::json;
 use std::fs;
 use std::sync::atomic::AtomicBool;
@@ -30,7 +30,7 @@ fn relative_operations_reject_scope_overrides_and_non_text() {
 
 #[test]
 fn bounded_preview_reuses_document_checks_and_never_returns_an_absolute_path() {
-    let dir = private_test_dir();
+    let dir = fixture_project();
     let root = dir.path().canonicalize().unwrap();
     let id = workspace_id(&root).unwrap();
     let folder = root.join("docs");
@@ -109,7 +109,7 @@ fn bound_turn_needs_two_desktop_approvals_and_loses_access_on_revocation(
         time::{Duration, Instant},
     };
 
-    let dir = private_test_dir();
+    let dir = fixture_project();
     let root = dir.path().canonicalize().unwrap();
     let agent = root.join("fixture-agent");
     fs::write(&agent, "#!/bin/sh\ntouch launched\n").unwrap();

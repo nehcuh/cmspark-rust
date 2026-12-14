@@ -67,19 +67,40 @@ fn parse_sites(raw: Option<&Value>) -> Result<Vec<String>> {
     Ok(sites)
 }
 
-struct Review {
-    sites: Vec<String>,
+/// Identity approved by the desktop. Only the live workspace can construct
+/// it, never a browser frame or a model-supplied argument.
+#[derive(PartialEq, Eq)]
+pub(super) struct Binding {
     peer: u64,
-    tier: Tier,
-    until: Instant,
     model: String,
     endpoint: String,
+    epoch: u64,
+}
+impl Binding {
+    pub(super) fn still_exclusive(&self, host: &Host) -> bool {
+        host.tools
+            && host.peers.len() == 1
+            && host.peers.contains(&self.peer)
+            && host.browser.unique_panel(self.peer)
+            && host
+                .server
+                .as_ref()
+                .and_then(|s| s.exclusive_epoch(self.peer))
+                == Some(self.epoch)
+    }
+}
+
+struct Review {
+    sites: Vec<String>,
+    binding: Binding,
+    tier: Tier,
+    until: Instant,
 }
 
 struct Grant {
     sites: Vec<String>,
     id: Uuid,
-    peer: u64,
+    binding: Binding,
     tier: Tier,
     until: Instant,
     wall_deadline: i64,
@@ -96,6 +117,7 @@ impl Grant {
 
 pub(super) struct Authority<'a> {
     pub ticket: Uuid,
+    pub live: Binding,
     pub state: &'a mut State,
     pub db: &'a Store,
 }
@@ -137,11 +159,25 @@ impl State {
     pub(crate) fn review(&self) -> Option<(Uuid, Tier)> {
         self.review.as_ref().map(|r| (self.revision, r.tier))
     }
-    pub(super) fn ticket(&self, peer: u64) -> Option<Uuid> {
+    fn ticket(&self, live: &Binding) -> Option<Uuid> {
         self.active
             .as_ref()
-            .filter(|g| g.peer == peer && g.current())
+            .filter(|g| g.binding == *live && g.current())
             .map(|g| g.id)
+    }
+    fn reconcile(&mut self, live: Option<&Binding>, tools: bool) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|g| !tools || Some(&g.binding) != live)
+            || self
+                .review
+                .as_ref()
+                .is_some_and(|r| Some(&r.binding) != live)
+        {
+            self.reset();
+            self.usage_changed = true;
+        }
     }
     pub(crate) fn review_scope(&self) -> String {
         self.review
@@ -167,13 +203,20 @@ impl State {
                         .is_ok_and(|url| sites.contains(&url.origin().ascii_serialization()))
                 }))
     }
-    pub(super) fn consume(&mut self, peer: u64, ticket: Option<Uuid>, need: Tier) -> bool {
+    pub(super) fn consume(
+        &mut self,
+        peer: u64,
+        ticket: Option<Uuid>,
+        need: Tier,
+        live: &Binding,
+    ) -> bool {
         let Some(grant) = &mut self.active else {
             return false;
         };
         if need == Tier::Off
             || grant.tier < need
-            || grant.peer != peer
+            || live.peer != peer
+            || grant.binding != *live
             || Some(grant.id) != ticket
             || !grant.current()
         {
@@ -203,7 +246,7 @@ impl State {
             false
         }
     }
-    fn request(&mut self, peer: u64, m: &Value, model: &str, endpoint: &str) -> Result<()> {
+    fn request(&mut self, binding: Binding, m: &Value) -> Result<()> {
         let tier = Tier::parse(&m["tier"])?;
         let up = tier > self.tier();
         if m["user_gesture"] != true
@@ -230,11 +273,9 @@ impl State {
             }
             self.review = Some(Review {
                 sites: parse_sites(m.get("sites"))?,
-                peer,
+                binding,
                 tier,
                 until: Instant::now() + REVIEW,
-                model: model.to_owned(),
-                endpoint: endpoint.to_owned(),
             });
             self.changed("请在 90 秒内到桌面端确认。");
         } else {
@@ -248,32 +289,21 @@ impl State {
         }
         Ok(())
     }
-    fn review_decision(
-        &mut self,
-        id: Uuid,
-        allow: bool,
-        peer: Option<u64>,
-        model: &str,
-        endpoint: &str,
-    ) -> bool {
+    fn review_decision(&mut self, id: Uuid, allow: bool, live: Option<&Binding>) -> bool {
         if self.reap() || id != self.revision {
             return false;
         }
         let Some(request) = self.review.take() else {
             return false;
         };
-        if !allow
-            || peer != Some(request.peer)
-            || request.model != model
-            || request.endpoint != endpoint
-        {
+        if !allow || Some(&request.binding) != live {
             self.changed("未批准本次申请。");
             return false;
         }
         self.active = Some(Grant {
             sites: request.sites,
             id: Uuid::new_v4(),
-            peer: request.peer,
+            binding: request.binding,
             tier: request.tier,
             remaining: LIMIT,
             until: Instant::now() + LEASE,
@@ -285,7 +315,7 @@ impl State {
 }
 
 impl Workspace {
-    fn cruise_peer(&self) -> Option<u64> {
+    fn cruise_binding(&self) -> Option<Binding> {
         if !self.local_host_tools()
             || self.chosen.is_empty()
             || self.active_endpoint().is_err()
@@ -299,22 +329,48 @@ impl Workspace {
             return None;
         }
         let peer = *self.host.peers.iter().next()?;
-        (self.host.active(peer) && self.host.browser.unique_panel(peer)).then_some(peer)
+        if !self.host.browser.unique_panel(peer) {
+            return None;
+        }
+        Some(Binding {
+            peer,
+            epoch: self.host.server.as_ref()?.exclusive_epoch(peer)?,
+            model: self.chosen.clone(),
+            endpoint: self.endpoint.clone(),
+        })
+    }
+
+    /// Revalidate at the point where a tool request leaves the UI thread,
+    /// independently of the connection/model change notifications.
+    pub(super) fn validate_cruise(&mut self) -> Option<Binding> {
+        if self.host.cruise.active.is_none() && self.host.cruise.review.is_none() {
+            return None;
+        }
+        let live = self.cruise_binding();
+        self.host.cruise.reconcile(live.as_ref(), self.host.tools);
+        live.filter(|_| self.host.tools)
+    }
+    pub(super) fn current_cruise_ticket(&self, peer: u64) -> Option<Uuid> {
+        if !self.host.tools || self.host.cruise.active.is_none() {
+            return None;
+        }
+        let live = self.cruise_binding().filter(|l| l.peer == peer)?;
+        self.host.cruise.ticket(&live)
     }
     pub(super) fn cruise_snapshot(&self) -> Value {
         let state = &self.host.cruise;
-        let peer = self.cruise_peer();
+        let live = self.cruise_binding();
         let grant = state
             .active
             .as_ref()
-            .filter(|g| self.host.tools && g.current() && Some(g.peer) == peer);
+            .filter(|g| self.host.tools && g.current() && Some(&g.binding) == live.as_ref());
         let pending = state
             .review
             .as_ref()
-            .filter(|r| Some(r.peer) == peer && r.until > Instant::now());
+            .filter(|r| Some(&r.binding) == live.as_ref() && r.until > Instant::now());
         let reason = if !self.local_host_tools() || self.chosen.is_empty() {
             "请在桌面端启用支持工具调用的本机模型。"
-        } else if peer.is_none() {
+        } else if live.is_none() {
             "请只保留一个已配对的 Chrome 扩展连接。"
         } else {
             state.reason
@@ -322,7 +378,7 @@ impl Workspace {
         json!({"sites":grant.map_or(&[][..],|g|g.sites.as_slice()),"tier":grant.map_or("off",|g|g.tier.wire()),
             "pending":pending.map(|r|r.tier.wire()), "remaining":grant.map_or(0,|g|g.remaining),
             "expires_at":grant.map_or(0,|g|g.wall_deadline),"revision":state.revision.to_string(),
-            "available":peer.is_some(),"tools_enabled":self.host.tools,"reason":reason})
+            "available":live.is_some(),"tools_enabled":self.host.tools,"reason":reason})
     }
     fn cruise_message(&self) -> Value {
         let mut status = self.cruise_snapshot();
@@ -345,6 +401,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<Value> {
         self.host.cruise.reap();
+        self.validate_cruise();
         if !m["id"].as_str().is_some_and(|s| {
             (1..=100).contains(&s.len())
                 && s.bytes()
@@ -356,9 +413,12 @@ impl Workspace {
             self.host.cruise_watchers.insert(peer);
             return Ok(self.cruise_message());
         }
-        if m["type"] != "native.cruise.set" || self.cruise_peer() != Some(peer) {
+        let Some(binding) = self
+            .cruise_binding()
+            .filter(|b| b.peer == peer && m["type"] == "native.cruise.set")
+        else {
             return Err("请检查配对连接和本机模型。".into());
-        }
+        };
         self.host.cruise_watchers.insert(peer);
         let up = Tier::parse(&m["tier"])? > self.host.cruise.tier();
         if up
@@ -372,9 +432,7 @@ impl Workspace {
         {
             return Err("请先在桌面端完成当前操作并回到对话。".into());
         }
-        self.host
-            .cruise
-            .request(peer, m, &self.chosen, &self.endpoint)?;
+        self.host.cruise.request(binding, m)?;
         if up {
             if self.page != Page::Settings {
                 self.page(Page::Settings, w, cx);
@@ -386,12 +444,9 @@ impl Workspace {
         Ok(self.cruise_message())
     }
     pub(crate) fn review_cruise(&mut self, id: Uuid, allow: bool, cx: &mut Context<Self>) {
-        let peer = self.cruise_peer();
-        if self
-            .host
-            .cruise
-            .review_decision(id, allow, peer, &self.chosen, &self.endpoint)
-        {
+        let live = self.cruise_binding();
+        self.host.cruise.reconcile(live.as_ref(), self.host.tools);
+        if self.host.cruise.review_decision(id, allow, live.as_ref()) {
             self.host.tools = true;
         }
         self.broadcast_cruise();

@@ -226,7 +226,7 @@ export function ComposerCruisePicker() {
           style={{ ...popupMenuStyles.menu, ...styles.menu, ...(cruise ? styles.nativeMenu : null) }}
         >
           {native && ready ? <>
-            {cruise ? <NativeCruiseControls key={cruise.revision} status={cruise} compact /> :
+            {cruise ? <NativeCruiseControls key={cruise.revision} status={cruise} chat={state.nativeChat} compact /> :
               <div role="menuitem" aria-disabled="true" style={{ ...popupMenuStyles.menuItem, cursor: "default" }}>
                 网页操作 · 每次确认
               </div>}
@@ -293,7 +293,7 @@ export function ComposerCruisePicker() {
         overlayStyle={styles.overlay}
         panelStyle={styles.sheet}
       >
-        {pendingSlot != null && (
+        {canPickCruise && pendingSlot != null && (
           <div data-testid="composer-cruise-arm-sheet">
             <div style={styles.sheetTitle}>
               确认武装「{tierShortLabel(pendingSlot)}」— 请输入「

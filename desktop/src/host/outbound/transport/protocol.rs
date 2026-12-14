@@ -44,6 +44,56 @@ enum Stage {
 struct Pending {
     id: Value,
     cancel: Arc<AtomicBool>,
+    selecting: bool,
+}
+
+// While a browser call is pending its own socket detects disconnects.
+// Between calls the desktop needs a signal that the sharing process still
+// exists, even if stdin is blocked or the client was killed without EOF.
+// Never start a timer for idle, unshared MCP sessions.
+struct Presence {
+    paused: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    worker: thread::JoinHandle<()>,
+}
+
+impl Presence {
+    fn start(client: Arc<Client>) -> Option<Self> {
+        let paused = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let busy = paused.clone();
+        let closed = stop.clone();
+        let worker = thread::Builder::new()
+            .name("mcp-presence".into())
+            .spawn(move || {
+                loop {
+                    thread::park_timeout(Duration::from_secs(2));
+                    if closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if busy.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let status = client.request("status", json!({}), &closed);
+                    if !status.is_ok_and(|s| s["task_active"] == true) {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            paused,
+            stop,
+            worker,
+        })
+    }
+}
+
+impl Drop for Presence {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.worker.thread().unpark();
+    }
 }
 
 #[derive(Default)]
@@ -51,6 +101,7 @@ pub(super) struct Rpc {
     stage: Stage,
     seen: HashSet<String>,
     pending: Option<Pending>,
+    presence: Option<Presence>,
 }
 
 impl Rpc {
@@ -71,7 +122,13 @@ impl Rpc {
                         continue;
                     };
                     if p.id != id || p.cancel.load(Ordering::Acquire) {
+                        self.presence = None;
                         continue;
+                    }
+                    if p.selecting && answer.as_ref().is_ok_and(|v| v["isError"] == false) {
+                        self.presence = Presence::start(client.clone());
+                    } else if let Some(active) = &self.presence {
+                        active.paused.store(false, Ordering::Release);
                     }
                     Some(match answer {
                         Ok(result) => ack(&id, result),
@@ -90,6 +147,7 @@ impl Rpc {
     }
 
     pub(super) fn shutdown(&mut self, client: &Client) {
+        self.presence = None;
         if let Some(p) = self.pending.take() {
             p.cancel.store(true, Ordering::Release);
         }
@@ -204,6 +262,7 @@ impl Rpc {
                 let pending = Pending {
                     id: id.clone(),
                     cancel: cancel.clone(),
+                    selecting: params["name"] == "cmspark__list_tabs",
                 };
                 let tx = tx.clone();
                 let client = client.clone();
@@ -217,6 +276,9 @@ impl Rpc {
                     .is_err()
                 {
                     return Some(error(&id, -32603, OFFLINE));
+                }
+                if let Some(active) = &self.presence {
+                    active.paused.store(true, Ordering::Release);
                 }
                 self.pending = Some(pending);
                 return None;

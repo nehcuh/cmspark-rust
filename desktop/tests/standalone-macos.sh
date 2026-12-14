@@ -41,7 +41,7 @@ monotonic_ms() {
 run_workspace() {
   # Start the five-second budget before exec. Report which stage was reached
   # without exposing the private control record or its authentication key.
-  local i response action endpoint="${db%/*}/native-control-v1" start now elapsed
+  local i response action jobs_pid authenticated endpoint="${db%/*}/native-control-v1" start now elapsed
   local db_ms=-1 record_ms=-1 settled_ms=-1 response_ms=-1 ready_ms=-1 attempts=0
   start=$(monotonic_ms)
   # Even the old arguments cannot select the linked host in this package.
@@ -61,16 +61,36 @@ run_workspace() {
       if (( db_ms < 0 )); then db_ms=$elapsed; fi
       if [[ -s "$endpoint" && -f "$endpoint" && ! -L "$endpoint" ]]; then
         if (( record_ms < 0 )); then record_ms=$elapsed; fi
-        if [[ "$(sqlite3 -readonly "$db" "SELECT count(*) FROM native_jobs WHERE state='running'" 2>"$sandbox/sql.err" || true)" == 0 ]]; then
-          if (( settled_ms < 0 )); then settled_ms=$(($(monotonic_ms)-start)); fi
-          attempts=$((attempts+1))
-          if response="$(control status 2>"$sandbox/status.err")"; then
-            response_ms=$(($(monotonic_ms)-start))
-            [[ "$(plutil -extract pid raw -o - - <<< "$response")" == "$owned" ]]
-            [[ "$(plutil -extract method raw -o - - <<< "$response")" == status ]]
-            [[ "$(plutil -extract accepted raw -o - - <<< "$response")" == true ]]
-            [[ "$(plutil -extract status.connected_extensions raw -o - - <<< "$response")" == 0 ]]
-            ready_ms=$(($(monotonic_ms)-start))
+        # Both independent probes must succeed in the same iteration. Serial
+        # process launch overhead otherwise counts twice on cold macOS VMs.
+        (
+          jobs=$(sqlite3 -readonly "$db" "SELECT count(*) FROM native_jobs WHERE state='running'") || exit 1
+          [[ "$jobs" == 0 ]] || exit 1
+          echo "$(($(monotonic_ms)-start))"
+        ) >"$sandbox/jobs.ms" 2>"$sandbox/sql.err" &
+        jobs_pid=$!
+        attempts=$((attempts+1))
+        authenticated=0
+        if response="$(control status 2>"$sandbox/status.err")"; then
+          response_ms=$(($(monotonic_ms)-start))
+          authenticated=1
+        fi
+        if wait "$jobs_pid"; then
+          settled_ms=$(<"$sandbox/jobs.ms")
+          if (( authenticated )); then
+            # Parse once, including exact PID, status method, boolean receipt
+            # and extension count. Count verification time against the budget.
+            ready_ms=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -MJSON::PP -e '
+              my ($pid, $start) = @ARGV;
+              local $/;
+              my $r = decode_json(scalar <STDIN>);
+              die "invalid readiness status" unless
+                ($r->{pid} // "") eq $pid && ($r->{method} // "") eq "status" &&
+                JSON::PP::is_bool($r->{accepted}) && $r->{accepted} &&
+                !JSON::PP::is_bool($r->{status}{connected_extensions}) &&
+                ($r->{status}{connected_extensions} // "") eq "0";
+              printf "%.0f", clock_gettime(CLOCK_MONOTONIC)*1000 - $start
+            ' "$owned" "$start" <<< "$response")
             break
           fi
         fi

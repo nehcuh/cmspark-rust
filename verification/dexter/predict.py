@@ -43,7 +43,8 @@ def offline():
 
 
 def verify(root):
-    if not root.is_dir() or root.is_symlink():
+    if (not root.is_dir() or root.is_symlink() or
+            {p.name for p in root.iterdir()} != {"processor", "pretrained_model"}):
         raise ValueError("invalid model root")
     for name in ("processor", "pretrained_model"):
         directory = root / name

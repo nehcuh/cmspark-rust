@@ -1,5 +1,14 @@
 use super::LIMIT;
-use super::{Authority, State, Tier};
+use super::{Authority, Binding, State, Tier};
+mod boundaries;
+fn binding() -> Binding {
+    Binding {
+        peer: 1,
+        epoch: 1,
+        model: "model".into(),
+        endpoint: "local".into(),
+    }
+}
 use crate::host::browser;
 use crate::store::Store;
 use crate::{
@@ -21,11 +30,9 @@ fn request(state: &State, tier: Tier) -> Value {
 }
 
 fn arm(state: &mut State, tier: Tier) -> Uuid {
-    state
-        .request(1, &request(state, tier), "model", "local")
-        .unwrap();
-    assert!(state.review_decision(state.revision, true, Some(1), "model", "local"));
-    state.ticket(1).unwrap()
+    state.request(binding(), &request(state, tier)).unwrap();
+    assert!(state.review_decision(state.revision, true, Some(&binding())));
+    state.ticket(&binding()).unwrap()
 }
 
 #[test]
@@ -41,47 +48,61 @@ fn stale_grants_replayed_forms_and_cross_peer_requests_fail_closed() {
     ] {
         let mut bad = req.clone();
         bad[field] = value;
-        assert!(state.request(1, &bad, "model", "local").is_err());
+        assert!(state.request(binding(), &bad).is_err());
         assert!(state.review().is_none());
     }
-    state.request(1, &req, "model", "local").unwrap();
-    assert!(state.request(1, &req, "model", "local").is_err());
+    state.request(binding(), &req).unwrap();
+    assert!(state.request(binding(), &req).is_err());
     let id = state.revision;
-    assert!(!state.review_decision(id, true, Some(2), "model", "local"));
+    assert!(!state.review_decision(
+        id,
+        true,
+        Some(&Binding {
+            peer: 2,
+            ..binding()
+        })
+    ));
     assert_eq!(state.tier(), Tier::Off);
     state
-        .request(1, &request(&state, Tier::Full), "model", "local")
+        .request(binding(), &request(&state, Tier::Full))
         .unwrap();
-    assert!(!state.review_decision(state.revision, true, Some(1), "new", "local"));
+    assert!(!state.review_decision(
+        state.revision,
+        true,
+        Some(&Binding {
+            model: "new".into(),
+            ..binding()
+        })
+    ));
     state
-        .request(1, &request(&state, Tier::Full), "model", "local")
+        .request(binding(), &request(&state, Tier::Full))
         .unwrap();
     state.review.as_mut().unwrap().until = Instant::now();
-    assert!(!state.review_decision(state.revision, true, Some(1), "model", "local"));
+    assert!(!state.review_decision(state.revision, true, Some(&binding())));
     let first = arm(&mut state, Tier::Browser);
-    assert!(!state.consume(2, Some(first), Tier::Browser));
-    assert!(!state.consume(1, Some(first), Tier::Full));
-    assert!(state.consume(1, Some(first), Tier::Browser));
+    assert!(!state.consume(2, Some(first), Tier::Browser, &binding()));
+    assert!(!state.consume(1, Some(first), Tier::Full, &binding()));
+    assert!(state.consume(1, Some(first), Tier::Browser, &binding()));
     let second = arm(&mut state, Tier::Protocol);
-    assert!(!state.consume(1, Some(first), Tier::Browser));
-    assert!(state.consume(1, Some(second), Tier::Protocol));
+    assert!(!state.consume(1, Some(first), Tier::Browser, &binding()));
+    assert!(state.consume(1, Some(second), Tier::Protocol, &binding()));
     state
-        .request(1, &request(&state, Tier::Full), "model", "local")
+        .request(binding(), &request(&state, Tier::Full))
         .unwrap();
-    assert!(!state.consume(1, Some(second), Tier::Protocol));
+    assert!(!state.consume(1, Some(second), Tier::Protocol, &binding()));
     assert_eq!(state.active.as_ref().unwrap().remaining, LIMIT - 1);
     state.active.as_mut().unwrap().remaining = 1;
-    assert!(state.consume(1, Some(second), Tier::Full));
-    assert!(!state.consume(1, Some(second), Tier::Browser));
+    assert!(state.consume(1, Some(second), Tier::Full, &binding()));
+    assert!(!state.consume(1, Some(second), Tier::Browser, &binding()));
     assert!(state.reap());
     let third = arm(&mut state, Tier::Full);
     state.active.as_mut().unwrap().wall_deadline = 0;
-    assert!(!state.consume(1, Some(third), Tier::Browser));
+    assert!(!state.consume(1, Some(third), Tier::Browser, &binding()));
     assert!(state.reap());
     let fourth = arm(&mut state, Tier::Browser);
     state.active.as_mut().unwrap().until = Instant::now();
     assert!(state.reap());
-    assert!(!state.consume(1, Some(fourth), Tier::Browser));
+    assert!(!state.consume(1, Some(fourth), Tier::Browser, &binding()));
 }
 
 #[gpui_kit::test]
@@ -153,6 +174,7 @@ fn auto_dispatch_still_binds_receipt_peer_and_retains_manual_private_actions() {
             tool,
             args,
             Some(Authority {
+                live: binding(),
                 ticket,
                 state: &mut state,
                 db: &db,
@@ -214,6 +236,7 @@ fn protocol_requires_a_current_exact_visible_link_and_never_accepts_a_model_addr
                 name,
                 args,
                 Some(Authority {
+                    live: binding(),
                     ticket,
                     state: &mut state,
                     db: &db,
@@ -276,11 +299,11 @@ fn origin_allowlist_never_authorizes_unlisted_sites_or_all_tab_titles() {
         json!(["https://ex.test", "https://ex.test"]),
     ] {
         ask["sites"] = bad.clone();
-        assert!(state.request(1, &ask, "a", "b").is_err(), "{bad}");
+        assert!(state.request(binding(), &ask).is_err(), "{bad}");
     }
     ask["sites"] = json!(["https://example.com", "https://second.test:8443"]);
-    state.request(1, &ask, "a", "b").unwrap();
-    assert!(state.review_decision(state.revision, true, Some(1), "a", "b"));
+    state.request(binding(), &ask).unwrap();
+    assert!(state.review_decision(state.revision, true, Some(&binding())));
     assert!(!state.within_scope(None, None));
     assert!(state.within_scope(
         Some("https://example.com"),
@@ -299,14 +322,14 @@ fn origin_allowlist_never_authorizes_unlisted_sites_or_all_tab_titles() {
         assert!(!state.within_scope(Some(host), None));
     }
     state
-        .request(1, &request(&state, Tier::Browser), "a", "b")
+        .request(binding(), &request(&state, Tier::Browser))
         .unwrap();
     assert_eq!(state.active_sites().len(), 2);
     let root = private_test_dir();
     let db = Store::open(root.path()).unwrap();
     let mut b = browser::Browser::new();
     b.connect(1, "panel", "test");
-    let ticket = state.ticket(1).unwrap();
+    let ticket = state.ticket(&binding()).unwrap();
     let mut run = |b: &mut browser::Browser, name: &str, args: Value| {
         b.dispatch_scoped(
             1,
@@ -314,6 +337,7 @@ fn origin_allowlist_never_authorizes_unlisted_sites_or_all_tab_titles() {
             name,
             args,
             Some(Authority {
+                live: binding(),
                 ticket,
                 state: &mut state,
                 db: &db,
@@ -342,6 +366,7 @@ fn an_in_progress_turn_loses_permission_to_click_immediately_on_downgrade() {
                 name,
                 args,
                 Some(Authority {
+                    live: binding(),
                     ticket,
                     state,
                     db: &db,
@@ -363,9 +388,7 @@ fn an_in_progress_turn_loses_permission_to_click_immediately_on_downgrade() {
           "rows":[{"id":1,"role":"button","label":"Apply","state":"ready","can_click":true,"can_type":false,"ambiguous":false}]}}}));
         rx.try_recv().unwrap().unwrap();
         if tier != Tier::Full {
-            state
-                .request(1, &request(&state, tier), "model", "local")
-                .unwrap();
+            state.request(binding(), &request(&state, tier)).unwrap();
         }
         let (frames, _rx) = run(
             &mut b,

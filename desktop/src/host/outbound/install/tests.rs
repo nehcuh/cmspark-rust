@@ -239,3 +239,70 @@ fn darwin_acl_grants_override_private_mode_bits_and_are_rejected() {
         assert!(prepare_in(&home, &path, Claude).is_ok());
     }
 }
+
+#[test]
+fn confirmation_must_recheck_both_codex_directories() {
+    for parent in [false, true] {
+        let (_tmp, home, path) = sample(Codex, "# unchanged");
+        let dir = path.parent().unwrap();
+        let target = if parent { dir } else { &home };
+        let plan = prepare_in(&home, &path, Codex).unwrap();
+        set_mode(target, 0o770);
+        let result = plan.apply(&config(Codex));
+        set_mode(target, 0o700);
+        assert!(result.is_err());
+        assert!(fs::read(&path).unwrap() == b"# unchanged");
+        assert_eq!(dir.read_dir().unwrap().count(), 1);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_rechecks_directory_acls_while_allowing_only_directory_delete_guards() {
+    use std::process::Command;
+    for item in ["home", "codex", "file"] {
+        for deny in [false, true] {
+            let (_tmp, home, path) = sample(Codex, "# original");
+            let dir = path.parent().unwrap();
+            let target = match item {
+                "home" => &home,
+                "codex" => dir,
+                _ => &path,
+            };
+            let rule = if deny {
+                "everyone deny delete"
+            } else if item == "file" {
+                "everyone allow read"
+            } else {
+                "everyone allow add_file"
+            };
+            let allowed = deny && item != "file";
+            let prior = prepare_in(&home, &path, Codex).unwrap();
+            let fragment = config(Codex);
+            let chmod = |args: &[&str]| {
+                Command::new("/bin/chmod")
+                    .args(args)
+                    .arg(target)
+                    .status()
+                    .unwrap()
+                    .success()
+            };
+            assert!(chmod(&["+a", rule]));
+            let fresh = prepare_in(&home, &path, Codex);
+            let prepared = fresh.is_ok();
+            let written = if allowed {
+                fresh.and_then(|plan| plan.apply(&fragment))
+            } else {
+                prior.apply(&fragment)
+            };
+            // Remove the temporary deletion guard before any assertions.
+            assert!(chmod(&["-N"]));
+            assert_eq!(prepared, allowed, "{item} {rule}");
+            assert_eq!(written.is_ok(), allowed, "{item} {rule}");
+            if !allowed {
+                assert!(fs::read(&path).unwrap() == b"# original");
+            }
+            assert_eq!(dir.read_dir().unwrap().count(), 1);
+        }
+    }
+}

@@ -585,18 +585,35 @@ impl Host {
         self.tools = false;
         self.cruise.reset();
     }
+}
+
+impl Workspace {
     // Event::Tool and Event::ToolReceipt share a FIFO. Only calls from
     // run_with_tools have that lifecycle (including a final cancellation).
-    pub fn dispatch_event(&mut self, db: &Store, call: ToolRequest) {
+    pub(crate) fn dispatch_tool_event(&mut self, call: ToolRequest) {
+        let live = self.validate_cruise();
+        let Some(db) = &self.local else { return };
         if !progress::is_control(&call.name)
             && let Err(e) = db.start_operation(call.ticket, &call.name)
         {
             let _ = call.reply.try_send(Err(e));
             return;
         }
-        self.dispatch(db, call);
+        self.host.dispatch_checked(db, call, live);
     }
-    fn dispatch(&mut self, db: &Store, mut call: ToolRequest) {
+}
+
+impl Host {
+    #[cfg(test)]
+    fn dispatch(&mut self, db: &Store, call: ToolRequest) {
+        self.dispatch_checked(db, call, None);
+    }
+    fn dispatch_checked(
+        &mut self,
+        db: &Store,
+        mut call: ToolRequest,
+        live: Option<cruise::Binding>,
+    ) {
         let answer = (|| {
             let run = self.live.get(&call.ticket).ok_or("任务已结束")?;
             if run.board_closed {
@@ -659,11 +676,14 @@ impl Host {
                 .filter(|_| {
                     run.worker.is_none()
                         && !run.overlay
-                        && self.peers.len() == 1
+                        && run.remote_read.is_none()
                         && row["config_override"] == json!({})
                 })
-                .map(|ticket| cruise::Authority {
+                // A socket can connect while the database checks above run.
+                .zip(live.filter(|binding| binding.still_exclusive(self)))
+                .map(|(ticket, live)| cruise::Authority {
                     ticket,
+                    live,
                     state: &mut self.cruise,
                     db,
                 });
@@ -830,6 +850,7 @@ impl Workspace {
                         s.host.suggestions.retain(|_, proposal| proposal.active());
                         s.reap_loops();
                         s.reap_workers(None);
+                        s.validate_cruise();
                         if s.host.cruise.changed_since_tick() {
                             s.broadcast_cruise();
                             cx.notify();

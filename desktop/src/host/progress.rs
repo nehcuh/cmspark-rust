@@ -44,22 +44,24 @@ pub(super) fn definitions(row: &Value, shadow: bool) -> impl Iterator<Item = Val
         .filter(|v| v["function"]["name"].as_str().is_some_and(|name| store::packs::permits(row, name)))
 }
 
-impl Host {
+impl Workspace {
     pub(super) fn turn_cruise_ticket(
         &self,
         public: &str,
         peer: u64,
         queued: bool,
     ) -> Option<uuid::Uuid> {
-        let current = self.cruise.ticket(peer)?;
-        match self.loops.get(public) {
+        let current = self.current_cruise_ticket(peer)?;
+        match self.host.loops.get(public) {
             Some(permit) => (permit.peer == peer
                 && permit.cruise_ticket == Some(current)
-                && self.valid_permit(public, peer))
+                && self.host.valid_permit(public, peer))
             .then_some(current),
             None => (!queued).then_some(current),
         }
     }
+}
+impl Host {
     pub(super) fn contract_enabled(&self, public: &str, peer: u64) -> bool {
         self.browser.panel_surface(peer)
             && self
@@ -464,6 +466,7 @@ impl Workspace {
         task.arm(source, m["resume"] == true, Utc::now().timestamp_millis())?;
         let steer = task.kickoff();
         self.host.publish_progress(db, id, &task)?;
+        let cruise_ticket = self.current_cruise_ticket(peer);
         self.host.loops.insert(
             public.to_owned(),
             Permit {
@@ -471,7 +474,7 @@ impl Workspace {
                 revision,
                 shadow,
                 fingerprint: None,
-                cruise_ticket: self.host.cruise.ticket(peer),
+                cruise_ticket,
                 window: task.window()?,
             },
         );
@@ -532,10 +535,10 @@ mod tests {
                     let (id, _) = s.host.cruise.review().unwrap();
                     s.review_cruise(id, true, cx);
                     assert_eq!(read(&mut socket)["tier"], tier);
-                    let ticket = s.host.cruise.ticket(peer).unwrap();
+                    let ticket = s.current_cruise_ticket(peer).unwrap();
                     if tier == "browser" {
-                        assert_eq!(s.host.turn_cruise_ticket(public, peer, false), Some(ticket));
-                        assert!(s.host.turn_cruise_ticket(public, peer, true).is_none());
+                        assert_eq!(s.turn_cruise_ticket(public, peer, false), Some(ticket));
+                        assert!(s.turn_cruise_ticket(public, peer, true).is_none());
                         s.host.loops.insert(
                             public.into(),
                             super::Permit {
@@ -547,12 +550,12 @@ mod tests {
                                 cruise_ticket: Some(ticket),
                             },
                         );
-                        assert_eq!(s.host.turn_cruise_ticket(public, peer, true), Some(ticket));
-                        assert!(s.host.turn_cruise_ticket(public, peer + 1, true).is_none());
+                        assert_eq!(s.turn_cruise_ticket(public, peer, true), Some(ticket));
+                        assert!(s.turn_cruise_ticket(public, peer + 1, true).is_none());
                     } else {
-                        assert!(s.host.turn_cruise_ticket(public, peer, true).is_none());
+                        assert!(s.turn_cruise_ticket(public, peer, true).is_none());
                         s.host.loops.remove(public);
-                        assert_eq!(s.host.turn_cruise_ticket(public, peer, false), Some(ticket));
+                        assert_eq!(s.turn_cruise_ticket(public, peer, false), Some(ticket));
                     }
                 }
             });

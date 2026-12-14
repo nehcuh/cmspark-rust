@@ -39,7 +39,8 @@ impl Preview {
         }
     }
     fn invalidate(&mut self) {
-        if let Some(cancel) = self.cancel.take() {
+        // Keep the slot occupied until the worker has reaped the child.
+        if let Some(cancel) = self.cancel.as_ref() {
             cancel.store(true, Ordering::Release)
         }
         self.response = None;
@@ -73,8 +74,10 @@ fn marked(answer: dexter::Prediction) -> Result<(Vec<u8>, String)> {
     for y in answer.y.saturating_sub(r)..=(answer.y + r).min(answer.height - 1) {
         for x in answer.x.saturating_sub(r)..=(answer.x + r).min(answer.width - 1) {
             let d = x.abs_diff(answer.x).pow(2) + y.abs_diff(answer.y).pow(2);
-            if d <= r * r && (d >= (r - 9).pow(2) || d <= 8 * 8) {
-                let ink = if d > (r - 2).pow(2) || (d < (r - 7).pow(2) && d > 6 * 6) {
+            if d <= r * r && (d >= r.saturating_sub(9).pow(2) || d <= 8 * 8) {
+                let ink = if d > r.saturating_sub(2).pow(2)
+                    || (d < r.saturating_sub(7).pow(2) && d > 6 * 6)
+                {
                     [255, 255, 255, 255]
                 } else {
                     [222, 56, 85, 255]
@@ -143,9 +146,9 @@ impl Workspace {
         let Some(path) = state.source.clone() else {
             return;
         };
-        let prompt = state.prompt.read(cx).value().to_string();
-        if prompt.trim().is_empty() || prompt.len() > 512 {
-            state.notice = "请填写简短的单步指令，最多 512 字节。".into();
+        let prompt = state.prompt.read(cx).value().trim().to_string();
+        if let Err(error) = dexter::instruction(&prompt) {
+            state.notice = error;
             cx.notify();
             return;
         }
@@ -165,6 +168,14 @@ impl Workspace {
                     return;
                 }
                 state.cancel = None;
+                if flag.load(Ordering::Acquire)
+                    || !state.open
+                    || s.studio.quitting
+                    || s.page != Page::Settings
+                {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok((png, summary)) => {
                         if let Ok(bitmap) = Image::from_bytes(ImageFormat::Png, png)
@@ -186,6 +197,10 @@ impl Workspace {
     pub(super) fn visual_preview_card(&self, cx: &Context<Self>) -> Div {
         let state = &self.visual_preview;
         let busy = state.cancel.is_some();
+        let stopping = state
+            .cancel
+            .as_ref()
+            .is_some_and(|x| x.load(Ordering::Acquire));
         let mut card = studio::box_view(cx)
             .child(
                 h_flex()
@@ -234,9 +249,9 @@ impl Workspace {
             .child(Input::new(&state.prompt).disabled(busy))
             .child(h_flex().gap_2()
                 .child(Button::new("dexter-run").primary().small().disabled(busy||state.source.is_none()||state.prompt.read(cx).value().trim().is_empty())
-                    .label(if busy{"正在本机定位…"}else{"确认并预览位置"})
+                    .label(if stopping{"正在停止…"}else if busy{"正在本机定位…"}else{"确认并预览位置"})
                     .on_click(cx.listener(|s,_,_,cx|s.run_visual_preview(cx))))
-                .when(busy,|row|row.child(Button::new("dexter-stop").small().label("停止")
+                .when(busy && !stopping,|row|row.child(Button::new("dexter-stop").small().label("停止")
                     .on_click(cx.listener(|s,_,_,cx|{s.visual_preview.invalidate();cx.notify()})))));
         if let Some((bitmap, summary)) = &state.response {
             card = card
@@ -256,26 +271,51 @@ impl Workspace {
     }
 }
 
-#[::core::prelude::v1::test]
-fn marker_uses_original_pixel_geometry_even_at_an_edge() {
-    let mut png = Cursor::new(Vec::new());
-    ::image::DynamicImage::new_rgb8(1024, 768)
-        .write_to(&mut png, ::image::ImageFormat::Png)
+#[cfg(test)]
+mod tests {
+    use super::{Arc, AtomicBool, Cursor, Ordering, PathBuf, dexter, marked};
+    use gpui_kit::AppContext;
+    #[test]
+    fn marker_uses_original_pixel_geometry_even_at_an_edge() {
+        let mut png = Cursor::new(Vec::new());
+        ::image::DynamicImage::new_rgb8(1024, 768)
+            .write_to(&mut png, ::image::ImageFormat::Png)
+            .unwrap();
+        let frame = |x, width| dexter::Prediction {
+            x,
+            y: 0,
+            width,
+            height: 768,
+            intent: "点击".into(),
+            preview_png: png.get_ref().clone(),
+        };
+        assert!(marked(frame(1024, 1024)).is_err());
+        assert!(marked(frame(100, 1280)).is_err());
+        let (bytes, caption) = marked(frame(1023, 1024)).unwrap();
+        assert!(caption.contains("(1023, 0)"));
+        let marked = ::image::load_from_memory(&bytes).unwrap().to_rgba8();
+        assert_eq!(marked.dimensions(), (1024, 768));
+        assert_eq!(marked.get_pixel(1023, 0).0, [222, 56, 85, 255]);
+        assert_eq!(marked.get_pixel(0, 0).0, [0, 0, 0, 255]);
+    }
+
+    #[gpui_kit::test]
+    fn closing_and_reopening_does_not_free_a_running_preview(cx: &mut gpui_kit::TestAppContext) {
+        let (win, app) = crate::tests::fixture(cx, false);
+        cx.update_window(win, |_, _, cx| {
+            app.update(cx, |s, _| {
+                let p = &mut s.visual_preview;
+                let flag = Arc::new(AtomicBool::new(false));
+                p.open = true;
+                p.source = Some(PathBuf::from("screen.png"));
+                p.cancel = Some(flag.clone());
+                p.clear();
+                p.open = true;
+                assert!(flag.load(Ordering::Acquire));
+                assert!(p.source.is_none() && p.response.is_none());
+                assert!(p.cancel.as_ref().is_some_and(|v| Arc::ptr_eq(v, &flag)));
+            })
+        })
         .unwrap();
-    let frame = |x, width| dexter::Prediction {
-        x,
-        y: 0,
-        width,
-        height: 768,
-        intent: "点击".into(),
-        preview_png: png.get_ref().clone(),
-    };
-    assert!(marked(frame(1024, 1024)).is_err());
-    assert!(marked(frame(100, 1280)).is_err());
-    let (bytes, caption) = marked(frame(1023, 1024)).unwrap();
-    assert!(caption.contains("(1023, 0)"));
-    let marked = ::image::load_from_memory(&bytes).unwrap().to_rgba8();
-    assert_eq!(marked.dimensions(), (1024, 768));
-    assert_eq!(marked.get_pixel(1023, 0).0, [222, 56, 85, 255]);
-    assert_eq!(marked.get_pixel(0, 0).0, [0, 0, 0, 255]);
+    }
 }

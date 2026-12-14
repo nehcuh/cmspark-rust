@@ -52,7 +52,7 @@ impl Action {
                 "申请在已选页面的唯一文本框填写非敏感内容。禁止输入凭据。"
             }
             Self::Navigate => {
-                props["url"] = json!({"type":"string","maxLength":2048});
+                props["url"] = json!({"type":"string","minLength":1,"maxLength":2048});
                 "打开指定名称的同源链接。提供完整无参数网址，换页后需重新授权。"
             }
         };

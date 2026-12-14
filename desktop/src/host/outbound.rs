@@ -18,6 +18,9 @@ pub(crate) use transport::{Request, cli};
 #[cfg(test)]
 mod tests;
 
+// An idle stdio owner proves liveness via authenticated status every 2s.
+// During an RPC the open connection owns cancellation instead.
+const IDLE: Duration = Duration::from_secs(7);
 const LIMIT: Duration = Duration::from_secs(120);
 const CALL: Duration = Duration::from_secs(110);
 const CHANGED: &str = "PAGE_CHANGED_OR_EXPIRED";
@@ -41,15 +44,50 @@ pub(crate) struct State {
 
 struct Lease {
     peer: u64,
+    epoch: u64,
     client: ClientKind,
     session: Uuid,
     hash: String,
     thread: String,
     tab: Option<Value>,
     until: Instant,
+    last_seen: Instant,
     expires: i64,
     remaining: u32,
     job: Option<Job>,
+}
+
+impl Lease {
+    fn lost_owner(&self, now: Instant) -> bool {
+        self.job.is_none() && now.saturating_duration_since(self.last_seen) >= IDLE
+    }
+    fn owns(&self, req: &Request) -> bool {
+        self.hash == req.grant_hash && self.session == req.session
+    }
+    fn heartbeat(&mut self, req: &Request, now: Instant) -> bool {
+        if !self.owns(req) || self.lost_owner(now) || now >= self.until {
+            return false;
+        }
+        self.last_seen = now;
+        true
+    }
+
+    fn still_bound(&self, browser: &browser::Browser) -> bool {
+        // Only the receipt of an already dispatched, same-origin navigation
+        // may outlive the old document. Browser checks the exact destination.
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|j| j.op == Action::Navigate && j.pending_effect())
+        {
+            return true;
+        }
+        self.tab.as_ref().is_none_or(|tab| {
+            tab["id"]
+                .as_u64()
+                .is_some_and(|id| browser.outbound_bound(self.peer, &self.thread, id))
+        })
+    }
 }
 
 enum Phase {
@@ -94,12 +132,31 @@ impl State {
 }
 
 impl Host {
-    fn outbound_peer(&self) -> Option<u64> {
-        if self.peers.len() != 1 || self.server.as_ref()?.extension_id().is_none() {
+    fn outbound_peer(&self) -> Option<(u64, u64)> {
+        let server = self.server.as_ref()?;
+        if self.peers.len() != 1 || server.extension_id().is_none() {
             return None;
         }
         let &peer = self.peers.iter().next()?;
-        (self.active(peer) && self.browser.unique_panel(peer)).then_some(peer)
+        let epoch = server.exclusive_epoch(peer)?;
+        // A second authenticated socket may have come and gone even when
+        // the event loop still sees only the original side panel.
+        if !self.browser.unique_panel(peer)
+            || self
+                .outbound
+                .lease
+                .as_ref()
+                .is_some_and(|l| (l.peer, l.epoch) != (peer, epoch))
+        {
+            return None;
+        }
+        Some((peer, epoch))
+    }
+
+    pub(crate) fn shutdown_outbound(&mut self) {
+        self.outbound_abort("DESKTOP_OFFLINE");
+        self.outbound.reset_setup();
+        self.outbound.server = None;
     }
 
     pub(super) fn outbound_abort(&mut self, reason: &str) {
@@ -114,7 +171,14 @@ impl Host {
             } else if job.decision.get() == Some(&Decision::Denied) {
                 ("USER_DENIED", "用户已拒绝，已停止共享")
             } else {
-                (reason, "已停止请求，未共享后续内容")
+                let summary = match reason {
+                    "NO_ACTIVE_PAGE" => "没有可共享的活动页面，请打开普通网页并检查扩展版本。",
+                    "CONTROL_STALE_OR_AMBIGUOUS" => {
+                        "控件不存在、不可用或无法唯一定位，已停止共享。"
+                    }
+                    _ => "已停止请求，未共享后续内容",
+                };
+                (reason, summary)
             };
             let notice = format!("{} · {summary}", job.op.name());
             job.finish(Err(error.into()));
@@ -133,16 +197,15 @@ impl Host {
         };
         let cause = if self.outbound.registry.get(&l.hash).is_none() {
             REVOKED
-        } else if self.outbound_peer() != Some(l.peer) {
+        } else if self.outbound_peer().is_none() {
             OFFLINE
         } else if l.job.as_ref().is_some_and(Job::stopped) {
             "CANCELLED_OR_TIMED_OUT"
-        } else if l.until<=Instant::now()||l.expires<=chrono::Utc::now().timestamp_millis()
-            // A verified same-origin navigation consumes the old binding. Its
-            // pending browser operation still checks the expected destination;
-            // only the receipt may finish, never a subsequent operation.
-            || (!l.job.as_ref().is_some_and(|j|j.op==Action::Navigate && j.pending_effect())
-                && l.tab.as_ref().is_some_and(|t|!self.browser.outbound_bound(l.peer,&l.thread,t["id"].as_u64().unwrap_or(0))))
+        } else if l.lost_owner(Instant::now()) {
+            "CLIENT_CLOSED"
+        } else if l.until <= Instant::now()
+            || l.expires <= chrono::Utc::now().timestamp_millis()
+            || !l.still_bound(&self.browser)
         {
             CHANGED
         } else {
@@ -159,17 +222,18 @@ impl Host {
         self.outbound_reap();
         let grant = self.outbound.registry.get(&req.grant_hash).ok_or(REVOKED)?;
         let (client, interactive) = (grant.kind, grant.interactive);
-        let owner = self
-            .outbound
-            .lease
-            .as_ref()
-            .is_some_and(|l| l.hash == req.grant_hash && l.session == req.session);
+        let owner = self.outbound.lease.as_ref().is_some_and(|l| l.owns(req));
         let peer = self.outbound_peer();
         match req.method.as_str() {
             "status" => {
+                let active = self
+                    .outbound
+                    .lease
+                    .as_mut()
+                    .is_some_and(|l| l.heartbeat(req, Instant::now()));
                 return Ok(Started::Reply(
                     json!({"registered":true,"browser":peer.is_some(),
-                "assistant":client.label(),"interactive":interactive,"task_active":owner}),
+                "assistant":client.label(),"interactive":interactive,"task_active":active}),
                 ));
             }
             "close" => {
@@ -188,13 +252,16 @@ impl Host {
             "tools/call" => {}
             _ => return Err("UNSUPPORTED_METHOD".into()),
         }
-        let peer = peer.ok_or(OFFLINE)?;
+        let (peer, epoch) = peer.ok_or(OFFLINE)?;
         let (op, args) = catalog::parse(&req.params, interactive)?;
-        if let Some(l) = self.outbound.lease.as_ref() {
+        if let Some(l) = self.outbound.lease.as_mut() {
             if !owner || l.job.is_some() {
                 return Err("PAGE_BUSY".into());
             }
             if op == Action::List {
+                if !l.heartbeat(req, Instant::now()) {
+                    return Err(CHANGED.into());
+                }
                 let tab = l.tab.as_ref().ok_or(CHANGED)?;
                 return Ok(Started::Reply(catalog::result(json!([tab]))));
             }
@@ -225,12 +292,14 @@ impl Host {
             .map_err(|_| "BROWSER_BUSY_OR_STALE")?;
         let lease = self.outbound.lease.get_or_insert_with(|| Lease {
             peer,
+            epoch,
             client,
             session: req.session,
             hash: req.grant_hash.clone(),
             thread,
             tab: None,
             until: Instant::now() + CALL,
+            last_seen: Instant::now(),
             expires: chrono::Utc::now().timestamp_millis() + CALL.as_millis() as i64,
             remaining: 32,
             job: None,
@@ -347,10 +416,8 @@ impl Workspace {
                     .filter(|item|item["active"]==true && item["id"].as_u64().is_some() && item["origin"].as_str().is_some())
                     .map(|item|json!({"id":item["id"],"title":item["title"],"origin":item["origin"]})).collect::<Vec<_>>();
                 if candidates.is_empty() {
-                    job.finish(Err("NO_ACTIVE_PAGE".into()));
+                    l.job = Some(job);
                     self.host.outbound_abort("NO_ACTIVE_PAGE");
-                    self.host.outbound.notice =
-                        "没有可共享的活动页面，请打开普通网页并检查扩展版本。".into();
                 } else {
                     job.phase = Phase::Choose(candidates);
                     l.job = Some(job);
@@ -395,8 +462,8 @@ impl Workspace {
                     l.job = Some(job);
                     self.host.send_all(events);
                 } else {
-                    job.finish(Err("CONTROL_STALE_OR_AMBIGUOUS".into()));
-                    self.host.outbound_abort(CHANGED);
+                    l.job = Some(job);
+                    self.host.outbound_abort("CONTROL_STALE_OR_AMBIGUOUS");
                 }
             }
             Phase::Execute => {
@@ -407,6 +474,7 @@ impl Workspace {
                     l.job = Some(job);
                     self.host.outbound_abort("CANCELLED_OR_TIMED_OUT");
                 } else {
+                    l.last_seen = Instant::now();
                     job.finish(Ok(data));
                     self.host
                         .outbound
@@ -450,7 +518,8 @@ impl Workspace {
         }
         let kind = lease.client;
         lease.tab = Some(selected.clone());
-        lease.until = Instant::now() + LIMIT;
+        lease.last_seen = Instant::now();
+        lease.until = lease.last_seen + LIMIT;
         lease.expires = chrono::Utc::now().timestamp_millis() + LIMIT.as_millis() as i64;
         lease.job.take().unwrap().finish(Ok(json!([selected])));
         self.host.outbound.record(kind, "已分享一个页面");

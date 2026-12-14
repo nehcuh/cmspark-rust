@@ -73,13 +73,30 @@ impl Workspace {
         }
         Ok(())
     }
+    // Called from the existing desktop clock even when no Chrome panel
+    // is running. Authentication also checks expiry on every request.
+    pub(crate) fn expire_outbound(&mut self, cx: &mut Context<Self>) {
+        let grants = &mut self.host.outbound.registry.grants;
+        let count = grants.len();
+        grants.retain(|g| g.valid());
+        if grants.len() == count {
+            return;
+        }
+        self.host.outbound_reap();
+        if self.host.outbound.registry.grants.is_empty() {
+            self.host.outbound.server = None;
+        }
+        cx.notify();
+    }
+
     pub(crate) fn restore_outbound(&mut self) {
+        self.host.shutdown_outbound();
         let Some(db) = self.local.as_ref() else {
             return;
         };
         match Registry::load(db) {
             Ok(registry) => {
-                let ready = !registry.grants.is_empty() && !registry.paused;
+                let ready = !registry.paused && registry.grants.iter().any(|g| g.valid());
                 self.host.outbound.registry = registry;
                 if ready && let Err(e) = self.serve_outbound() {
                     self.host.outbound.notice = e
@@ -87,7 +104,10 @@ impl Workspace {
             }
             Err(e) => {
                 self.host.outbound.notice = e;
-                self.host.outbound.registry.paused = true;
+                self.host.outbound.registry = Registry {
+                    paused: true,
+                    ..Registry::default()
+                };
             }
         }
     }
@@ -108,6 +128,9 @@ impl Workspace {
         }
     }
     pub(crate) fn check_outbound(&mut self, cx: &mut Context<Self>) {
+        if self.studio.quitting {
+            return;
+        }
         let result = if !self.host.outbound.paused()
             && self.host.outbound.registry.grants.iter().any(|g| g.valid())
         {
@@ -202,7 +225,7 @@ impl Workspace {
                 );
             }
             Err(error) => {
-                if state.registry.grants.is_empty() {
+                if !state.registry.grants.iter().any(|g| g.valid()) {
                     state.server = None
                 }
                 state.notice = if written {
@@ -242,7 +265,7 @@ impl Workspace {
             }
             Err(error) => {
                 state.notice = error;
-                if state.registry.grants.is_empty() {
+                if !state.registry.grants.iter().any(|g| g.valid()) {
                     state.server = None
                 }
             }
@@ -256,10 +279,14 @@ impl Workspace {
     }
 
     pub(crate) fn change_outbound(&mut self, revoke: Option<ClientKind>, cx: &mut Context<Self>) {
+        if self.studio.quitting {
+            return;
+        }
         let Some(db) = self.local.as_ref() else {
             return;
         };
         let state = &mut self.host.outbound;
+        state.registry.grants.retain(|g| g.valid());
         let pause = if let Some(kind) = revoke {
             state.registry.grants.retain(|g| g.kind != kind);
             state.registry.paused
@@ -298,7 +325,7 @@ impl Workspace {
         } else {
             "已恢复服务，页面需要重新授权。".into()
         };
-        if state.paused() || state.registry.grants.is_empty() {
+        if state.paused() || !state.registry.grants.iter().any(|g| g.valid()) {
             state.server = None
         } else if let Err(e) = self.serve_outbound() {
             self.host.outbound.notice = e

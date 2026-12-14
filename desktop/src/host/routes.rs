@@ -1282,6 +1282,8 @@ impl Workspace {
             let shadow = local && self.host.contract_enabled(&public, peer);
             tools.extend(progress::definitions(&row, shadow));
         }
+        let cruise_ticket =
+            self.turn_cruise_ticket(&public, peer, m.get("native_expected_context").is_some());
         let db = self.local.as_mut().ok_or("offline")?;
         let request = if regen {
             db.host_regenerate(id, &required(m, "message_id")?, m.get("message"))?
@@ -1305,9 +1307,6 @@ impl Workspace {
         }
         let request = request.with_reference(Some(&background));
         self.host.track(db, request.ticket, Some(peer), regen);
-        let cruise_ticket =
-            self.host
-                .turn_cruise_ticket(&public, peer, m.get("native_expected_context").is_some());
         if let Some(run) = self.host.live.get_mut(&request.ticket) {
             if local
                 && model == self.chosen

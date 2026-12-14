@@ -342,6 +342,7 @@ impl Workspace {
                     if let Some(db) = &s.local {
                         s.host.stop_loops(db, None);
                     }
+                    s.host.shutdown_outbound();
                     s.host.close();
                 }
                 let _ = s.stash(cx);
@@ -671,11 +672,7 @@ impl Workspace {
                 }
             }
             #[cfg(feature = "native-runtime")]
-            Event::Tool(call) => {
-                if let Some(db) = &self.local {
-                    self.host.dispatch_event(db, call);
-                }
-            }
+            Event::Tool(call) => self.dispatch_tool_event(call),
             #[cfg(feature = "native-runtime")]
             Event::Work(e) => self.work_event(*e, w, cx),
             #[cfg(feature = "native-runtime")]

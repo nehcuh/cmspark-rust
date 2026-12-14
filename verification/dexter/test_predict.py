@@ -82,6 +82,11 @@ class Contract(unittest.TestCase):
                 dest.write_text("untrusted")
             with self.assertRaises(ValueError):
                 predict.verify(Path(root))
+            unexpected = Path(root) / "extra.json"
+            unexpected.touch()
+            with self.assertRaisesRegex(ValueError, "invalid model root"):
+                predict.verify(Path(root))
+            unexpected.unlink()
             (Path(root) / "processor" / "unexpected.py").touch()
             with self.assertRaises(ValueError):
                 predict.verify(Path(root))

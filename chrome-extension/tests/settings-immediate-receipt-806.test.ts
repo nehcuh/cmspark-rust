@@ -164,6 +164,7 @@ function harness(panelHost: { openPanelForce(panel: string): Promise<boolean> } 
     dispatch, messages, messageCallbacks, actions,
     state: () => state,
     renderSlideout, openAdvanced, checkbox, handoffUi, textOf, rows, find,
+    renderCruise: (node: any) => render("native-cruise", node.type, node.props),
     renderPicker: () => render("picker", load(at("components/ComposerCruisePicker.tsx")).ComposerCruisePicker),
     setLastError(error?: { message: string }) { lastError = error },
     configSetIndex() {
@@ -418,6 +419,62 @@ test("manual policy takes precedence over stale launch status and legacy cruise 
   const legacyMenu = permissionMenu(legacy)
   assert.match(textOf(legacyMenu), /桌面最大权限/)
   assert.ok(legacy.rows(legacyMenu).some(n => n.props["data-testid"]?.startsWith("composer-cruise-slot-")))
+})
+
+test("a launch-only native marker also hides legacy risk matrices and trust controls", () => {
+  const ui = harness()
+  ready(ui, { auto_approve_enterprise_tools: true, allow_all_schemes: true })
+  ui.dispatch({ type: "SET_DESKTOP_MAXIMUM", launchOnly: true })
+  const menu = permissionMenu(ui)
+  const settings = ui.renderSlideout()
+  assert.match(textOf(menu), /启动应用/)
+  assert.match(textOf(settings), /企业会话授权不可用/)
+  assert.doesNotMatch(textOf(settings) + textOf(menu), /对本机全部对话生效|无人值守|高级 · 独立闸门|武装…|协议解锁/)
+  assert.deepEqual(ui.configSets(), [])
+})
+
+test("both native permission surfaces review site changes before upgrading without exposing Companion trust", () => {
+  for (const compact of [false, true]) {
+    const ui = harness()
+    const config = { native_approval_policy: "manual_with_app_launch", auto_approve_dangerous: true,
+      auto_approve_enterprise_tools: true, allow_all_schemes: true }
+    ready(ui, config)
+    const status = { tier: "browser", pending: null, available: true, tools_enabled: true,
+      revision: crypto.randomUUID(), expires_at: Date.now() + 60000, reason: "", remaining: 251,
+      sites: ["https://old.test"] }
+    ui.dispatch({ type: "SET_CONFIG_SNAPSHOT", revision: "epoch:2", config, nativeCruise: status,
+      nativeChat: { ready: true, authorized: true, model_name: "local-fixture", protocol: "local" } })
+    ui.dispatch({ type: "OPEN_SETTINGS_SECTION", section: "privacy-autonomy" })
+    ui.renderSlideout()
+    ui.find(ui.renderPicker(), n => n.props?.["data-testid"] === "composer-cruise-chip", "chip").props.onClick()
+    const view = compact ? ui.renderPicker() : ui.renderSlideout()
+    const node = ui.find(view, n => n.type?.name === "NativeCruiseControls", "native permission controls")
+    const render = () => ui.renderCruise(node)
+    const control = (suffix: string) => ui.find(render(),
+      n => n.props?.["data-testid"] === (compact ? "composer" : "settings") + "-cruise-" + suffix, suffix).props
+    const forbidden = /对本机全部对话生效|无人值守|独立闸门|三旗|武装…|协议解锁|双写/
+    assert.doesNotMatch(textOf(view) + textOf(render()), forbidden)
+    assert.match(textOf(render()), /local-fixture.*https:\/\/old.test.*仅修改站点/)
+    control("slot-full_protocol").onClick({ isTrusted: true })
+    const review = textOf(render())
+    assert.doesNotMatch(review, forbidden)
+    assert.match(review, /同源导航.*提交表单.*纯收件人.*8 小时或 300 次.*新增连接.*清空名单/)
+    assert.equal(control("sites").value, "https://old.test")
+    control("phrase").onChange({ target: { value: "我了解风险" } })
+    assert.equal(control("arm-confirm").disabled, false)
+    control("sites").onChange({ target: { value: "https://new.test" } })
+    assert.equal(control("phrase").value, "")
+    assert.equal(control("arm-confirm").disabled, true)
+    control("phrase").onChange({ target: { value: "我了解风险" } })
+    control("arm-confirm").onClick({ isTrusted: true })
+    const request = ui.messages.find(m => m.type === "native.cruise.set")
+    assert.equal(request.expected_revision, status.revision)
+    assert.equal(request.tier, "full_protocol")
+    assert.equal(request.sites.join(" "), "https://new.test")
+    assert.equal(ui.state().nativeCruise.tier, "browser")
+    assert.equal(ui.state().nativeCruise.sites[0], "https://old.test")
+    assert.deepEqual(ui.configSets(), [])
+  }
 })
 
 test("output limit control keeps an explicit draft value when a bad number edit reads as empty", () => {

@@ -95,12 +95,14 @@ fn pending(decision: Option<Decision>) -> (Lease, mpsc::Receiver<crate::Result<V
     (
         Lease {
             peer: 1,
+            epoch: 1,
             client: ClientKind::Codex,
             session,
             hash: "hash".into(),
             thread: "mcp-test".into(),
             tab: None,
             until,
+            last_seen: Instant::now(),
             expires: i64::MAX,
             remaining: 10,
             job: Some(job),
@@ -153,9 +155,9 @@ fn setup_copy_pause_restart_and_revoke_do_not_grant_browser_access(cx: &mut Test
             s.page(crate::Page::Settings, w, cx);
             s.host.pair_settings = true;
             s.host.outbound.expanded = true;
-            s.host.outbound.adding = Some(ClientKind::Codex);
             s.restore_outbound();
             assert!(!s.host.outbound.available());
+            s.host.outbound.adding = Some(ClientKind::Codex);
         });
         w.render_frame(cx);
         assert!(w.find("outbound-issue").bounds().size.width > gpui_kit::px(0.));
@@ -176,6 +178,124 @@ fn setup_copy_pause_restart_and_revoke_do_not_grant_browser_access(cx: &mut Test
             s.restore_outbound();
             assert!(s.host.outbound.clients().is_empty() && !s.host.outbound.available());
         });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn accepting_quit_stops_pending_operations_before_other_jobs_drain(cx: &mut TestAppContext) {
+    let (win, app) = crate::tests::fixture(cx, false);
+    let home = crate::store::private_test_dir();
+    cx.update_window(win, |_, _, cx| {
+        app.update(cx, |s, cx| {
+            s.test_issue_assistant(home.path(), true);
+            let (lease, rx) = pending(Some(Decision::Dispatched));
+            s.host.outbound.lease = Some(lease);
+            s.host.outbound.adding = Some(ClientKind::Kimi);
+            let _ = s.try_close(cx);
+            assert!(s.studio.quitting);
+            assert_eq!(rx.try_recv().unwrap().unwrap_err(), UNKNOWN);
+            assert!(s.host.outbound.lease.is_none() && s.host.outbound.adding.is_none());
+            s.check_outbound(cx);
+            assert!(!s.host.outbound.available());
+            s.host.shutdown_outbound();
+            assert!(s.host.outbound.notice.contains(UNKNOWN));
+        })
+    })
+    .unwrap();
+}
+
+#[test]
+fn only_the_live_owner_may_renew_idle_time_and_never_the_document_deadline() {
+    let (mut lease, _rx) = pending(None);
+    let now = Instant::now();
+    lease.last_seen = now;
+    lease.until = now + super::LIMIT;
+    let deadline = lease.until;
+    assert!(!lease.lost_owner(now + super::IDLE));
+    let mut req = lease.job.take().unwrap().request;
+    req.method = "status".into();
+    req.session = Uuid::new_v4();
+    assert!(!lease.heartbeat(&req, now + Duration::from_secs(2)));
+    req.session = lease.session;
+    req.grant_hash = "else".into();
+    assert!(!lease.heartbeat(&req, now + Duration::from_secs(3)));
+    assert_eq!(lease.last_seen, now);
+    req.grant_hash = lease.hash.clone();
+    let seen = now + Duration::from_secs(4);
+    assert!(lease.heartbeat(&req, seen));
+    assert!(!lease.lost_owner(now + super::IDLE));
+    assert!(lease.lost_owner(seen + super::IDLE));
+    assert!(!lease.heartbeat(&req, seen + super::IDLE));
+    assert_eq!(lease.until, deadline);
+    lease.last_seen = deadline - Duration::from_secs(1);
+    assert!(!lease.heartbeat(&req, deadline));
+}
+
+#[gpui_kit::test]
+fn expired_last_grant_removes_the_endpoint_even_without_a_browser(cx: &mut TestAppContext) {
+    let (win, app) = crate::tests::fixture(cx, false);
+    let home = crate::store::private_test_dir();
+    cx.update_window(win, |_, _, cx| {
+        app.update(cx, |s, cx| {
+            s.local = Some(Store::open(home.path()).unwrap());
+            s.page = crate::Page::Settings;
+            let state = &mut s.host.outbound;
+            state.expanded = true;
+            state.adding = Some(ClientKind::Kimi);
+            s.copy_outbound(ClientKind::Kimi, cx);
+            assert!(s.host.outbound.available());
+            s.host.outbound.registry.grants[0].issued = 0;
+            s.host
+                .outbound
+                .registry
+                .save(s.local.as_ref().unwrap())
+                .unwrap();
+            s.expire_outbound(cx);
+            assert!(!s.host.outbound.available());
+            assert!(!home.path().join("native-outbound-v1").exists());
+            s.restore_outbound();
+            assert!(!s.host.outbound.available());
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn exclusive_peer_with_a_different_authentication_epoch_cannot_finish_a_write(
+    cx: &mut TestAppContext,
+) {
+    let dir = crate::store::private_test_dir();
+    let (server, _socket, peer, _rx) = crate::host::wire::fixture::paired(dir.path(), false);
+    let epoch = server.exclusive_epoch(peer).unwrap();
+    let (win, app) = crate::tests::fixture(cx, false);
+    cx.update_window(win, |_, _, cx| {
+        app.update(cx, |s, _| {
+            s.host.server = Some(server);
+            s.host.peers.insert(peer);
+            s.host.browser.connect(peer, "panel", "fixture");
+            assert_eq!(s.host.outbound_peer(), Some((peer, epoch)));
+            let db = s.local.as_ref().unwrap();
+            s.host
+                .outbound
+                .registry
+                .issue(
+                    db,
+                    ClientKind::Codex,
+                    true,
+                    &std::env::current_exe().unwrap(),
+                )
+                .unwrap();
+            let (mut lease, rx) = pending(Some(Decision::Dispatched));
+            lease.hash = s.host.outbound.registry.grants[0].hash.clone();
+            lease.peer = peer;
+            lease.epoch = epoch.wrapping_sub(1);
+            s.host.outbound.lease = Some(lease);
+            assert!(s.host.outbound_peer().is_none());
+            assert!(s.host.outbound_reap());
+            assert_eq!(rx.try_recv().unwrap().unwrap_err(), UNKNOWN);
+            assert_eq!(s.host.outbound_peer(), Some((peer, epoch)));
+        })
     })
     .unwrap();
 }

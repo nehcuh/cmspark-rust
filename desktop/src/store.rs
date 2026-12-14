@@ -271,19 +271,21 @@ impl Store {
             // These initializers do not manage transactions of their own.
             // Avoid a durable commit per schema statement on a fresh profile.
             let setup = db.unchecked_transaction().map_err(db_error)?;
+            host_threads::reviews::init(&setup)?;
             fleet::init(&setup)?;
             host_resources::init(&setup)?;
             projects::init(&setup)?;
             packs::init(&setup)?;
             diagnostics::init(&setup)?;
+            plans::init(&setup)?;
+            schedules::init(&setup)?;
+            if lock.is_some() {
+                migrate::recovery::init(&setup)?;
+            }
             setup.commit().map_err(db_error)?;
         }
         #[cfg(feature = "native-runtime")]
         host_activity::init(&db)?;
-        #[cfg(feature = "native-runtime")]
-        plans::init(&db)?;
-        #[cfg(feature = "native-runtime")]
-        schedules::init(&db)?;
         Ok(Self {
             db,
             _lock: lock,
@@ -1011,6 +1013,87 @@ mod tests {
         assert!(store.db.is_autocommit());
         assert_eq!(store.quick_projects().unwrap().0, 0);
     }
+    #[cfg(feature = "native-runtime")]
+    #[test]
+    fn locked_profile_rolls_back_schema_when_recovery_setup_fails() {
+        let dir = private_test_dir();
+        let path = dir.path().join("conversations.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE archive_recovery(incompatible INTEGER);
+                          INSERT INTO archive_recovery VALUES(88);",
+        )
+        .unwrap();
+        drop(db);
+        assert!(Store::open(dir.path()).is_err());
+        let db = Connection::open(&path).unwrap();
+        let retained: i64 = db
+            .query_row("SELECT incompatible FROM archive_recovery", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(retained, 88);
+        let partial: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN
+             ('external_reviews','native_plans','native_schedules')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(partial, 0);
+        db.execute_batch("DROP TABLE archive_recovery").unwrap();
+        drop(db);
+        let store = Store::open(dir.path()).unwrap();
+        let size: i64 = store
+            .db
+            .query_row(
+                "SELECT length(secret) FROM archive_recovery WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(size, 32);
+    }
+
+    #[cfg(feature = "native-runtime")]
+    #[test]
+    fn incompatible_schedule_rolls_back_the_entire_plan_schema() {
+        let dir = private_test_dir();
+        let path = dir.path().join("conversations.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE native_schedules(plan INTEGER PRIMARY KEY);
+             INSERT INTO native_schedules VALUES(77);",
+        )
+        .unwrap();
+        assert!(Store::init(db, None).is_err());
+        let db = Connection::open(&path).unwrap();
+        let retained: i64 = db
+            .query_row("SELECT plan FROM native_schedules", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(retained, 77);
+        let partial: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN
+             ('native_plans','native_plan_drafts','projects','panel_documents','external_reviews')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(partial, 0);
+        db.execute_batch("DROP TABLE native_schedules").unwrap();
+        let store = Store::init(db, None).unwrap();
+        assert!(store.db.is_autocommit());
+        let scheduled: i64 = store
+            .db
+            .query_row("SELECT count(*) FROM native_schedules", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(scheduled, 0);
+    }
+
     #[cfg(unix)]
     #[test]
     fn writable_by_others_is_rejected_before_any_store_file_is_created() {

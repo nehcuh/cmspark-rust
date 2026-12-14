@@ -145,6 +145,7 @@ impl Workspace {
                     if s.studio.quitting {
                         return None;
                     }
+                    s.expire_outbound(cx);
                     let db = s.local.as_ref()?;
                     let due = db
                         .claim_activity_reminder(checks == 0)

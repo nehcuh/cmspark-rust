@@ -226,3 +226,86 @@ fn expired_response_deadline_marks_the_queued_request_cancelled() {
     }
     assert!(rx.is_empty());
 }
+
+fn share(f: &Fixture) -> Uuid {
+    let session = f.initialize("2025-11-25", "2025-11-25");
+    f.send(request(
+        2,
+        "tools/call",
+        json!({"name":"cmspark__list_tabs"}),
+    ));
+    let call = queued(&f.events);
+    assert_eq!(call.method, "tools/call");
+    call.reply
+        .send(Ok(json!({"isError":false,"content":[]})))
+        .unwrap();
+    assert_eq!(f.receive(2)["result"]["isError"], false);
+    session
+}
+
+#[test]
+fn no_heartbeat_without_a_successful_page_selection() {
+    let f = Fixture::start();
+    let session = f.initialize("2025-11-25", "2025-11-25");
+    f.send(request(
+        2,
+        "tools/call",
+        json!({"name":"cmspark__list_tabs"}),
+    ));
+    queued(&f.events)
+        .reply
+        .send(Err("USER_DENIED".into()))
+        .unwrap();
+    assert_eq!(f.receive(2)["result"]["isError"], true);
+    thread::sleep(Duration::from_millis(2350));
+    assert!(f.events.is_empty());
+    f.finish(session);
+}
+
+#[test]
+fn authenticated_idle_heartbeat_pauses_during_calls_and_stops_after_release() {
+    let f = Fixture::start();
+    let session = share(&f);
+    let active = queued(&f.events);
+    assert_eq!(active.method, "status");
+    assert_eq!(active.session, session);
+    assert_eq!(active.params, json!({}));
+    active.reply.send(Ok(json!({"task_active":true}))).unwrap();
+    f.send(request(
+        3,
+        "tools/call",
+        json!({"name":"cmspark__wait_for","arguments":{"tabId":1}}),
+    ));
+    let call = queued(&f.events);
+    assert_eq!(call.method, "tools/call");
+    thread::sleep(Duration::from_millis(2350));
+    assert!(f.events.is_empty());
+    call.reply
+        .send(Ok(json!({"isError":false,"content":[]})))
+        .unwrap();
+    assert_eq!(f.receive(3)["result"]["isError"], false);
+    let ended = queued(&f.events);
+    assert_eq!(ended.method, "status");
+    assert_eq!(ended.session, session);
+    ended.reply.send(Ok(json!({"task_active":false}))).unwrap();
+    thread::sleep(Duration::from_millis(2350));
+    assert!(f.events.is_empty());
+    assert!(f.output.try_recv().is_err());
+    f.finish(session);
+}
+
+#[test]
+fn unresponsive_presence_does_not_block_ping_or_close() {
+    let f = Fixture::start();
+    let session = share(&f);
+    let heartbeat = queued(&f.events);
+    assert_eq!(heartbeat.method, "status");
+    f.send(request(3, "ping", json!({})));
+    assert_eq!(f.receive(3)["result"], json!({}));
+    f.finish(session);
+    let until = Instant::now() + Duration::from_secs(3);
+    while !heartbeat.cancel.load(Ordering::Acquire) {
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(10));
+    }
+}

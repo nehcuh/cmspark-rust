@@ -153,10 +153,12 @@ impl Calls {
                 .tab
                 .and_then(|id| catalog?.tabs.get(&id))
                 .map(|t| t.origin.as_str());
-            let target = if req.params["open_article"] == true {
-                req.params["target_url"].as_str()
-            } else {
-                None
+            // Repeat the origin check on the normalized destination, even
+            // when Request::new has already required a known HTTPS origin.
+            let target = match req.name {
+                "create_tab" => req.params["url"].as_str(),
+                "navigate" if !req.mailto() => req.params["target_url"].as_str(),
+                _ => None,
             };
             auth.state.within_scope(source, target)
         });
@@ -210,7 +212,9 @@ impl Calls {
             && req.outbound.is_none()
             && allowed_site
             && let Some(required) = automatic_tier(&req)
-            && auth.state.consume(peer, Some(auth.ticket), required)
+            && auth
+                .state
+                .consume(peer, Some(auth.ticket), required, &auth.live)
         {
             if let Some(read) = req.local {
                 let _ = tx.try_send(read.run(auth.db, thread, &req.params));

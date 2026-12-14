@@ -440,24 +440,56 @@ impl Program {
     target_os = "macos",
     target_arch = "aarch64"
 ))]
-pub(crate) fn dexter_preview(
-    root: &Path,
-    python: &Path,
-    input: Vec<u8>,
-    stop: &AtomicBool,
-) -> Result<String> {
-    use std::os::unix::process::CommandExt;
-    if stop.load(Ordering::Acquire) {
-        return Err("已停止预览。".into());
+pub(crate) mod dexter_job {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    pub(crate) struct Lease<'a>(MutexGuard<'a, Option<platform::Group>>);
+    const BUSY: &str = "上一次视觉预览仍在运行或回收进程，请稍后重试。";
+
+    fn gone(pid: platform::Group) -> bool {
+        // SAFETY: signal 0 only checks existence. Retain the fence on EPERM or
+        // any other uncertain result. No signal is sent to a recycled PID.
+        (unsafe { libc::kill(pid, 0) } == -1)
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
     }
-    let scratch = tempfile::Builder::new()
-        .prefix("cm-vision-")
-        .tempdir()
-        .map_err(|_| BROKEN)?;
-    // Use -D parameters rather than interpolating paths into the profile.
-    // Deny reads of user documents outside the chosen runtime. Any cache
-    // writes are confined to a fresh directory for this single invocation.
-    const PROFILE: &str = r#"(version 1)
+
+    fn acquire(slot: &Mutex<Option<platform::Group>>) -> Result<Lease<'_>> {
+        let guard = slot.try_lock().map_err(|_| BUSY)?;
+        // Session can hand an uninterruptible wait to its async reaper.
+        // Keep the previous PID until both the leader and group disappear.
+        if let Some(id) = *guard
+            && (id <= 1 || !gone(id) || !gone(-id))
+        {
+            return Err(BUSY.into());
+        }
+        Ok(Lease(guard))
+    }
+
+    pub(crate) fn claim() -> Result<Lease<'static>> {
+        static ACTIVE: Mutex<Option<platform::Group>> = Mutex::new(None);
+        acquire(&ACTIVE)
+    }
+
+    pub(crate) fn preview(
+        lease: Lease<'_>,
+        root: &Path,
+        python: &Path,
+        input: Vec<u8>,
+        stop: &AtomicBool,
+    ) -> Result<String> {
+        use std::os::unix::process::CommandExt;
+        if stop.load(Ordering::Acquire) {
+            return Err("已停止预览。".into());
+        }
+        let scratch = tempfile::Builder::new()
+            .prefix("cm-vision-")
+            .tempdir()
+            .map_err(|_| BROKEN)?;
+        // Use -D parameters rather than interpolating paths into the profile.
+        // Deny reads of user documents outside the chosen runtime. Any cache
+        // writes are confined to a fresh directory for this single invocation.
+        const PROFILE: &str = r#"(version 1)
 (allow default)
 (deny network*)
 (deny file-write*)
@@ -467,43 +499,146 @@ pub(crate) fn dexter_preview(
 (allow file-read-data (subpath (param "MODEL")) (subpath (param "CACHE")))
 (deny process-exec)
 (allow process-exec (literal (param "PYTHON")))"#;
-    let cache = scratch.path().canonicalize().map_err(|_| BROKEN)?;
-    let mut cmd = Command::new("/usr/bin/sandbox-exec");
-    cmd.env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("LANG", "en_US.UTF-8")
-        .env("HOME", &cache)
-        .env("TMPDIR", &cache)
-        .env("XDG_CACHE_HOME", &cache)
-        .env("MPLCONFIGDIR", cache.join("mpl"))
-        .env("HF_HOME", cache.join("hf"))
-        .current_dir(&cache)
-        .process_group(0)
-        .arg("-D")
-        .arg(format!("CACHE={}", cache.to_str().ok_or(BROKEN)?))
-        .arg("-D")
-        .arg(format!("MODEL={}", root.to_str().ok_or(BROKEN)?))
-        .arg("-D")
-        .arg(format!("PYTHON={}", python.to_str().ok_or(BROKEN)?))
-        .args(["-p", PROFILE])
-        .arg(root.join(".venv/bin/python"))
-        .args([
-            "-I",
-            "-B",
-            "-c",
-            include_str!("../../verification/dexter/predict.py"),
-            "--until-intent",
-            "--model-dir",
-        ])
-        .arg(root.join("checkpoint"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut job = Session::launch(cmd, stop)?;
-    job.until = Instant::now() + Duration::from_secs(90);
-    job.write_frame(input)?;
-    drop(job.child.stdin.take());
-    job.terminal()
+        let cache = scratch.path().canonicalize().map_err(|_| BROKEN)?;
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LANG", "en_US.UTF-8")
+            .env("HOME", &cache)
+            .env("TMPDIR", &cache)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("MPLCONFIGDIR", cache.join("mpl"))
+            .env("HF_HOME", cache.join("hf"))
+            .current_dir(&cache)
+            .process_group(0)
+            .arg("-D")
+            .arg(format!("CACHE={}", cache.to_str().ok_or(BROKEN)?))
+            .arg("-D")
+            .arg(format!("MODEL={}", root.to_str().ok_or(BROKEN)?))
+            .arg("-D")
+            .arg(format!("PYTHON={}", python.to_str().ok_or(BROKEN)?))
+            .args(["-p", PROFILE])
+            .arg(root.join(".venv/bin/python"))
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                include_str!("../../verification/dexter/predict.py"),
+                "--until-intent",
+                "--model-dir",
+            ])
+            .arg(root.join("checkpoint"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        run(lease, cmd, input, stop, Duration::from_secs(90))
+    }
+
+    fn run(
+        mut lease: Lease<'_>,
+        cmd: Command,
+        input: Vec<u8>,
+        stop: &AtomicBool,
+        timeout: Duration,
+    ) -> Result<String> {
+        if stop.load(Ordering::Acquire) {
+            return Err("已停止预览。".into());
+        }
+        // The lease outlives the child even on write errors or cancellation.
+        let mut job = Session::launch(cmd, stop)?;
+        *lease.0 = Some(job.group());
+        job.until = Instant::now() + timeout;
+        job.write_frame(input)?;
+        drop(job.child.stdin.take());
+        job.terminal()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::unix::process::CommandExt;
+
+        fn child(script: &str) -> Command {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.env_clear()
+                .args(["-c", script])
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            cmd
+        }
+
+        #[test]
+        fn large_frame_early_exit_timeout_and_cancel_do_not_overlap_or_leak() {
+            let slot = Mutex::new(None);
+            let stop = AtomicBool::new(false);
+            let frame = || vec![b'x'; 6 * 1024 * 1024];
+            let start = Instant::now();
+            let result = run(
+                acquire(&slot).unwrap(),
+                child("exit 3"),
+                frame(),
+                &stop,
+                Duration::from_secs(5),
+            );
+            assert!(result.is_err());
+            assert!(start.elapsed() < Duration::from_secs(5));
+            let result = run(
+                acquire(&slot).unwrap(),
+                child("exec /bin/sleep 30"),
+                frame(),
+                &stop,
+                Duration::from_millis(100),
+            );
+            assert!(result.unwrap_err().contains("超时"));
+
+            // Even after releasing a lock, an unreaped leader still bars the
+            // next launch. The check does not send any terminating signal.
+            let mut idle = child("exec /bin/sleep 30").spawn().unwrap();
+            *slot.lock().unwrap() = Some(idle.id() as platform::Group);
+            let refused = acquire(&slot).is_err();
+            idle.kill().unwrap();
+            idle.wait().unwrap();
+            assert!(refused);
+
+            let tmp = crate::store::private_test_dir();
+            let ready = tmp.path().join("ready");
+            let mut cmd = child("trap '' TERM; echo ready > ready; exec /bin/sleep 30");
+            cmd.current_dir(tmp.path());
+            thread::scope(|scope| {
+                let handle = scope.spawn(|| {
+                    run(
+                        acquire(&slot).unwrap(),
+                        cmd,
+                        frame(),
+                        &stop,
+                        Duration::from_secs(5),
+                    )
+                });
+                let until = Instant::now() + Duration::from_secs(4);
+                while !ready.exists() && Instant::now() < until {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(ready.exists());
+                stop.store(true, Ordering::Release);
+                assert!(acquire(&slot).is_err());
+                assert!(handle.join().unwrap().unwrap_err().contains("停止"));
+            });
+            let pid = slot.lock().unwrap().unwrap();
+            assert!(gone(pid) && gone(-pid));
+            stop.store(false, Ordering::Release);
+            let reply = run(
+                acquire(&slot).unwrap(),
+                child("/usr/bin/wc -c"),
+                frame(),
+                &stop,
+                Duration::from_secs(15),
+            )
+            .unwrap();
+            assert_eq!(reply.trim(), (6 * 1024 * 1024).to_string());
+        }
+    }
 }
 
 struct Session<'a> {

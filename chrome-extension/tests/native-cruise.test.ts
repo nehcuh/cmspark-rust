@@ -56,7 +56,8 @@ test("both menus offer four modes, distinguish the pending tier and retain immed
     }
     assert.match(html,/等待桌面批准「全自动\+协议」/)
     assert.match(html,/取消申请/)
-    assert.doesNotMatch(html,/无人值守|启动应用|企业/)
+    assert.match(html,/90 秒.*模型、地址、权限和站点.*原档位和原范围/)
+    assert.doesNotMatch(html,/无人值守|启动应用|对本机全部对话生效|企业|武装|shell|netsec|osascript|host_computer/)
     assert.match(render(active,compact),/剩余 297 次/)
   }
   assert.match(render(off),/空白邮件草稿.*不会发送邮件/)
@@ -162,6 +163,16 @@ test("only a matching worker receipt acknowledges a request, permission changes 
     const staleReceipt=requestCruise(active,"off","",ctrl.signal)
     emit({...off,revision:active.revision,type:receipt.type,id:sent[5].id})
     await rejected(staleReceipt,/未确认/)
+    const scoped = {...active, sites:["https://original.test"]}
+    for (const replacement of ["https://new.test", ""]) {
+      const upgrade = requestCruise(scoped,"full","我了解风险",ctrl.signal,replacement)
+      const frame = sent.at(-1)
+      assert.deepEqual(frame.sites, replacement ? [replacement] : undefined)
+      const review = {...scoped, pending:"full", revision:crypto.randomUUID()}
+      emit({...review, type:receipt.type, id:frame.id})
+      assert.deepEqual(await upgrade,review)
+      assert.deepEqual(scoped.sites, ["https://original.test"])
+    }
     const unload=requestCruise(active,"off","",ctrl.signal)
     ctrl.abort()
     await rejected(unload,/取消/)

@@ -253,6 +253,7 @@ fn authenticate(raw: TcpStream, shared: &Shared, id: u64) -> Option<WebSocket<St
             }
         }
         peer.authenticated = true;
+        shared.auth_epoch.fetch_add(1, Ordering::Relaxed);
         hex::encode(hmac::sign(&mac, transcript("desktop").as_bytes()))
     };
     send(

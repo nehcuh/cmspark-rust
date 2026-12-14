@@ -49,6 +49,8 @@ test("model page offers five protocols, distinguishes an active connection from 
     for (const label of Object.values(nativeChatLabels)) assert.ok(html.includes(label))
     assert.match(html, new RegExp('value="' + protocol + '" selected'))
     assert.match(html, /测试当前连接/)
+    assert.match(html, /选择协议不会切换当前连接.*在桌面端配置/)
+    if (protocol !== "local") assert.match(html, /远程网页阅读需另行授权并逐次确认.*自动操作仅限本机模型/)
     assert.doesNotMatch(html, /type="password"|api_key|base_url/)
   }
   const pending = render({ ...remote, authorized: false })

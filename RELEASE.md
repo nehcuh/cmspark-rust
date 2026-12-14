@@ -1,6 +1,6 @@
 ## CMspark Native 2.2.0
 
-这个版本让你能在外部 AI 助手中使用已配对的 Chrome 页面，在侧栏切换更多模型协议，还可以在 Apple Silicon Mac 上试用本机视觉定位。
+这个版本让你能在外部 AI 助手中使用已配对的 Chrome 页面，从侧栏选择模型协议并在桌面确认切换，还可以在 Apple Silicon Mac 上试用本机视觉定位。
 
 ### 从其他助手使用一个网页
 
@@ -12,7 +12,7 @@
 
 ### Chrome 侧栏
 
-- 对话模型支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 和 Google Gemini，可在侧栏查看当前协议。
+- 对话模型支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 和 Google Gemini，可在侧栏查看当前协议。切换协议需要在桌面配置和授权。
 - 网页权限分为「每次确认」「网页巡航」「全自动巡航」「全自动+协议」。默认每次确认。提升权限需要本机模型和桌面授权，外部助手无法继承这些权限。
 - 扩展不再申请 Cookie 管理权限。浏览已登录的网站仍使用 Chrome 自己的会话。
 

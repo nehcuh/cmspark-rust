@@ -75,16 +75,48 @@ fn owned_private(path: &Path, file: bool) -> bool {
 
 pub(crate) fn root() -> Option<PathBuf> {
     if let Some(configured) = std::env::var_os("CMSPARK_DEXTER_HOME") {
-        return Some(PathBuf::from(configured));
+        return (!configured.is_empty()).then(|| PathBuf::from(configured));
     }
     let path = std::env::home_dir()?.join("CMsparkModels/Dexter-1");
     path.is_dir().then_some(path)
 }
 
+fn canonical_root(selected: &Path, data: &Path) -> Result<PathBuf> {
+    // Walk with O_NOFOLLOW before canonicalization. Otherwise a symlinked
+    // ancestor would silently turn into a different trusted model directory.
+    policy::root(selected).ok_or(CONFIG)?;
+    directory::Root::open(selected).map_err(|_| CONFIG)?;
+    let root = selected.canonicalize().map_err(|_| CONFIG)?;
+    if root != selected || policy::root(&root).is_none() {
+        return Err(CONFIG.into());
+    }
+    // In snapshot mode the data directory may not yet exist. Resolve existing
+    // ancestors too, so an alias in HOME cannot hide an overlap.
+    let intersects = |p: &Path| p.starts_with(&root) || root.starts_with(p);
+    if intersects(data) {
+        return Err(CONFIG.into());
+    }
+    for parent in data.ancestors() {
+        match parent.symlink_metadata() {
+            Ok(_) => {
+                let actual = parent
+                    .canonicalize()
+                    .map_err(|_| CONFIG)?
+                    .join(data.strip_prefix(parent).map_err(|_| CONFIG)?);
+                if intersects(&actual) {
+                    return Err(CONFIG.into());
+                }
+                return Ok(root);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(CONFIG.into()),
+        }
+    }
+    Err(CONFIG.into())
+}
+
 fn installation(root: &Path) -> Result<PathBuf> {
-    if policy::root(root).is_none()
-        || directory::Root::open(root).is_err()
-        || !owned_private(root, false)
+    if !owned_private(root, false)
         || root.metadata().map_err(|_| CONFIG)?.mode() & 0o077 != 0
         || ![
             ".venv",
@@ -248,17 +280,25 @@ fn check(cancel: &AtomicBool) -> Result<()> {
     }
 }
 
-pub(crate) fn predict(image: &Path, instruction: &str, cancel: &AtomicBool) -> Result<Prediction> {
-    check(cancel)?;
+pub(crate) fn instruction(instruction: &str) -> Result<&str> {
     let instruction = instruction.trim();
     let hidden = |c: char| {
         c.is_control()
+            || (c.is_whitespace() && c != ' ')
             || matches!(c, '\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')
     };
     if instruction.is_empty() || instruction.len() > 512 || instruction.chars().any(hidden) {
         return Err("请用一句简短的单步指令，最多 512 字节。".into());
     }
-    let root = root().ok_or(CONFIG)?;
+    Ok(instruction)
+}
+
+pub(crate) fn predict(image: &Path, prompt: &str, cancel: &AtomicBool) -> Result<Prediction> {
+    check(cancel)?;
+    let instruction = instruction(prompt)?;
+    let lease = crate::execution::dexter_job::claim()?;
+    let data = crate::data_path(|name| std::env::var_os(name).map(PathBuf::from)).ok_or(CONFIG)?;
+    let root = canonical_root(&root().ok_or(CONFIG)?, &data)?;
     let python = installation(&root)?;
     let (stamp, width, height, mut preview) = read_frame(image)?;
     let encoded = Zeroizing::new(STANDARD.encode(&*preview));
@@ -273,7 +313,7 @@ pub(crate) fn predict(image: &Path, instruction: &str, cancel: &AtomicBool) -> R
     })
     .map_err(|_| FILE)?;
     payload.push(b'\n');
-    let result = crate::execution::dexter_preview(&root, &python, payload, cancel);
+    let result = crate::execution::dexter_job::preview(lease, &root, &python, payload, cancel);
     check(cancel)?;
     let (x, y, intent) = suggestion(&result.map_err(|_| FAILED)?, width, height)?;
     unchanged(image, &stamp)?;
@@ -454,6 +494,32 @@ mod tests {
     }
 
     #[test]
+    fn canonical_home_trims_slashes_and_excludes_aliases_and_data() {
+        let tmp = crate::store::private_test_dir();
+        let dir = tmp.path().canonicalize().unwrap();
+        let root = dir.join("Models");
+        let data = dir.join("Data");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir(&data).unwrap();
+        let with_slash = PathBuf::from(format!("{}/", root.display()));
+        assert_eq!(
+            canonical_root(&with_slash, &data).unwrap().as_os_str(),
+            root.as_os_str()
+        );
+        assert!(canonical_root(&root, &root).is_err());
+        assert!(canonical_root(&root, &root.join("private")).is_err());
+        assert!(canonical_root(&root.join("sub"), &root).is_err());
+        let alias = dir.join("Alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        assert!(canonical_root(&alias.join("sub"), &data).is_err());
+        assert!(canonical_root(&root, &alias.join("private")).is_err());
+        assert_eq!(instruction("  Click  ").unwrap(), "Click");
+        for prompt in ["Click\u{a0}Save", "Click\u{3000}Save", "Click\u{200b}Save"] {
+            assert!(instruction(prompt).is_err());
+        }
+    }
+
+    #[test]
     fn reject_shared_installation_or_interpreter_outside_managed_root() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = crate::store::private_test_dir();
@@ -499,8 +565,10 @@ mod tests {
         std::thread::scope(|scope| {
             let task = scope.spawn(|| predict(&image, instruction, &stop));
             std::thread::sleep(std::time::Duration::from_secs(1));
+            assert!(crate::execution::dexter_job::claim().is_err());
             stop.store(true, Ordering::Release);
             assert_eq!(task.join().unwrap().unwrap_err(), STOPPED);
+            assert!(crate::execution::dexter_job::claim().is_ok());
         });
     }
 }

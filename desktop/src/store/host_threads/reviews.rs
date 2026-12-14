@@ -90,7 +90,7 @@ pub(super) fn fork_exclusions(db: &Connection, thread: i64, last: i64) -> Result
     Ok(json!(skipped).to_string())
 }
 
-pub(super) fn init(db: &Connection) -> Result<()> {
+pub(in crate::store) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS external_reviews(
         review TEXT PRIMARY KEY, thread INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
