@@ -11,11 +11,23 @@ pub(super) enum Read {
     Threads,
     Knowledge,
     Skill,
+    Install,
+    Experience,
     Sources,
     Evidence(catalog::Operation),
 }
 const INVALID: &str = "本机查询参数不正确。";
-const ALL: [(Read, &str, &str); 5] = [
+const ALL: [(Read, &str, &str); 7] = [
+    (
+        Read::Install,
+        "skill_install",
+        "仅当用户要求保存时，提交含名称和说明的完整 SKILL.md 文字模板，待逐次人工核对。不接受路径、压缩包或脚本，不自动启用。",
+    ),
+    (
+        Read::Experience,
+        "record_experience",
+        "经用户逐次确认，保存已核实的经验到本机知识库。站点经验须提供 domain 纯域名，不含网址路径。禁止保存凭证或个人隐私。",
+    ),
     (
         Read::Sources,
         "browser_sources",
@@ -24,7 +36,7 @@ const ALL: [(Read, &str, &str); 5] = [
     (
         Read::Current,
         "thread_recall",
-        "用简短关键词检索本次对话已完成的历史，仅读取匹配的脱敏短摘录。",
+        "用关键词检索当前对话历史的脱敏短摘录。若有 next_before_message_id，可将其作为 before_message_id 继续查找更早的消息。",
     ),
     (
         Read::Threads,
@@ -46,6 +58,9 @@ impl Read {
     pub(super) fn definitions() -> Vec<Value> {
         ALL.iter().map(|(kind,name,desc)|{
             let (required, mut properties) = match kind {
+                Self::Install=>("content",json!({"content":{"type":"string","maxLength":4000}})),
+                Self::Experience=>("content",json!({"content":{"type":"string","maxLength":4000},"target":{"type":"string","enum":["site","domain"]},"skill_name":{"type":"string","maxLength":200},"category":{"type":"string","maxLength":32},"domain":{"type":"string","maxLength":253},"tags":{"type":"array","items":{"type":"string","maxLength":32},"maxItems":8}})),
+                Self::Current=>("query",json!({"query":{"type":"string","minLength":1,"maxLength":120},"before_message_id":{"type":"string","minLength":1,"maxLength":128}})),
                 Self::Sources=>("",json!({"observation_id":{"type":"string","format":"uuid"}})),
                 Self::Skill=>("name",json!({"name":{"type":"string","minLength":1,"maxLength":200}})),
                 _=>("query",json!({"query":{"type":"string","minLength":1,"maxLength":120}})),
@@ -61,7 +76,12 @@ impl Read {
         match self {
             Self::Current => Some(("max_hits", 12)),
             Self::Threads | Self::Knowledge => Some(("limit", 10)),
-            Self::Skill | Self::Sources | Self::Fleet | Self::Evidence(_) => None,
+            Self::Skill
+            | Self::Install
+            | Self::Experience
+            | Self::Sources
+            | Self::Fleet
+            | Self::Evidence(_) => None,
         }
     }
     pub(super) fn parse(
@@ -77,6 +97,11 @@ impl Read {
         let Some((kind, name, desc)) = ALL.into_iter().find(|(_, name, _)| *name == tool) else {
             return Ok(None);
         };
+        if matches!(kind, Self::Install | Self::Experience) {
+            let preview =
+                crate::store::host_resources::learn::preview(matches!(kind, Self::Install), args)?;
+            return Ok(Some((kind, name, preview)));
+        }
         if matches!(kind, Self::Sources) {
             let scope = match args.get("observation_id") {
                 None if args == &json!({}) => "来源清单及短摘要",
@@ -106,6 +131,14 @@ impl Read {
             .ok_or(INVALID)?;
         if args.as_object().ok_or(INVALID)?.iter().any(|(k, v)| {
             k != field
+                && !(matches!(kind, Self::Current)
+                    && k == "before_message_id"
+                    && v.as_str().is_some_and(|s| {
+                        !s.is_empty()
+                            && s.len() <= 128
+                            && s.bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+                    }))
                 && !kind.limit().is_some_and(|(key, m)| {
                     k == key && v.as_u64().is_some_and(|n| (1..=m).contains(&n))
                 })
@@ -115,8 +148,13 @@ impl Read {
         let count = kind.limit().map_or(String::new(), |(key, _)| {
             format!("最多 {} 项。", args[key].as_u64().unwrap_or(5))
         });
+        let earlier = if args.get("before_message_id").is_some() {
+            "仅查找更早的一页。"
+        } else {
+            ""
+        };
         let preview = format!(
-            "{desc}\n查询内容 {}。{count}\n仅本次将结果交给当前本机模型。其回答可能包含查询结果。",
+            "{desc}\n{earlier}查询内容 {}。{count}\n仅本次将结果交给当前本机模型。其回答可能包含查询结果。",
             json!(value)
         );
         Ok(Some((kind, name, preview)))
@@ -126,10 +164,7 @@ impl Read {
         let data = match self {
             Self::Fleet => return Err("invalid_command".into()),
             Self::Evidence(op) => op.run(db, thread, args)?,
-            Self::Current => {
-                let history = db.host_history(id)?;
-                recall::recall(history["messages"].as_array().ok_or(INVALID)?, args)?
-            }
+            Self::Current => db.recall_page(id, args)?,
             Self::Threads => {
                 // Workers never appear in host_search_rows. A delegated read also
                 // excludes the requesting parent's index entry.
@@ -141,6 +176,9 @@ impl Read {
                 recall::knowledge(list["docs"].as_array().ok_or(INVALID)?, args)?
             }
             Self::Sources => db.browser_sources(thread, args["observation_id"].as_str())?,
+            Self::Install | Self::Experience => {
+                db.save_reviewed_learning(matches!(self, Self::Install), args)?
+            }
             Self::Skill => db.approved_skill(args["name"].as_str().ok_or(INVALID)?)?,
         };
         let limit = if matches!(self, Self::Evidence(_)) {

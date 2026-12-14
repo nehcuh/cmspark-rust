@@ -65,6 +65,15 @@ impl Workspace {
         self.cache = CacheStats::default();
     }
     pub(super) fn invalidate_approval(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "native-runtime")]
+        let changed = !self.chosen.is_empty();
+        self.clear_connection(cx);
+        #[cfg(feature = "native-runtime")]
+        if changed {
+            self.host_config_changed();
+        }
+    }
+    pub(super) fn clear_connection(&mut self, cx: &mut Context<Self>) {
         self.connection_state.revoke();
         self.stop_model_requests(cx);
         self.chosen.clear();
@@ -136,10 +145,16 @@ impl Workspace {
         if self.connection_state.provider == provider {
             return;
         }
+        #[cfg(feature = "native-runtime")]
+        let was_empty = self.chosen.is_empty();
         self.connection_state.provider = provider;
         self.base
             .update(cx, |v, cx| v.set_value(provider.default_base(), w, cx));
         self.reset_address(w, cx);
+        #[cfg(feature = "native-runtime")]
+        if was_empty {
+            self.host_config_changed();
+        }
     }
     pub fn approved(&self, cx: &App) -> bool {
         self.connection_state
@@ -297,8 +312,21 @@ impl Workspace {
             self.endpoint = base;
             self.secret = if local { key } else { Default::default() };
             #[cfg(feature = "native-runtime")]
-            if let Some(db) = self.local.as_ref() {
-                self.host.config_changed(db);
+            {
+                self.host_config_changed();
+                if !local
+                    && self
+                        .host
+                        .chat_setup
+                        .take()
+                        .is_some_and(|(_, requested)| requested == provider)
+                {
+                    // Saving enables the desktop connection only. Show the
+                    // existing separate permission for the paired extension.
+                    self.host.pair_settings = true;
+                    cx.notify();
+                    return;
+                }
             }
             self.page(Page::Chat, w, cx);
         } else if self.connection_state.request.is_none() {

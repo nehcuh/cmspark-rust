@@ -79,6 +79,12 @@ fn summary(counts: &Counts) -> String {
             counts.limited_threads
         ));
     }
+    if counts.indexed_threads > 0 {
+        summary.push_str(&format!(
+            "\n{} 个对话可补入标签、分组或旧摘要。保留本机修改，旧摘要标记为待核对。",
+            counts.indexed_threads
+        ));
+    }
     if counts.missing_files > 0 {
         summary.push_str(&format!(
             "\n{} 轮对话的附件未复制，重发需重新附上文件。",
@@ -218,7 +224,7 @@ impl Workspace {
                         {
                             match db.imported_config() {
                                 Ok(config) => {
-                                    s.host.config_changed(db);
+                                    s.host_config_changed();
                                     s.apply_composer_settings(&config, cx);
                                 }
                                 Err(e) => s.notice = e,
@@ -295,6 +301,7 @@ impl Workspace {
         let mini = c.preferences.mini_visible.is_some() && plan.include_mini;
         let recover = c.recoverable_frames > 0 && plan.include_recovered;
         let empty = c.projects == 0
+            && c.indexed_threads == 0
             && c.memberships == 0
             && c.threads == 0
             && c.repaired_threads == 0
@@ -314,7 +321,7 @@ impl Workspace {
                             cx.notify();
                         }
                     }))))
-            .child(muted("只复制用户与助手正文、转写原稿与校订稿、纪要、画面识别文字与说明和正式录制文件。排除截图、回收站、工具记录、附件、临时音频、参考笔记及密钥配置。文本和媒体可能含私人信息，将以明文保存在本机。继续对话时历史内容可能发送给你选择的模型。",cx));
+            .child(muted("只复制用户与助手正文、会话标签及分组、核对过来源的旧摘要、转写原稿与校订稿、纪要、画面识别文字与说明和正式录制文件。排除截图、回收站、工具记录、附件、临时音频、参考笔记及密钥配置。文本和媒体可能含私人信息，将以明文保存在本机。继续对话时历史内容可能发送给你选择的模型。",cx));
         if c.preferences.available() {
             area = area
                 .child(muted(
@@ -530,7 +537,7 @@ mod tests {
         fs::create_dir_all(&threads).unwrap();
         fs::write(
             archive.join("config.json"),
-            r#"{"summoner":{"conversation_font_size":"large","send_shortcut":"Cmd+Enter"}}"#,
+            r#"{"summoner":{"conversation_font_size":"large","send_shortcut":"Cmd+Enter"},"llm":{"reasoning_effort":"high","auxiliary_reasoning_effort":"none"}}"#,
         )
         .unwrap();
         fs::write(threads.join("index.json"), r#"{"threads":[{"id":"fixture","alias":"演示对话","created_at":"2026-10-12T10:00:00Z","updated_at":"2026-10-12T10:00:01Z"}]}"#).unwrap();
@@ -602,6 +609,20 @@ mod tests {
                     s.client.conversation_font_size == "large",
                     action == "migration-confirm"
                 );
+                assert_eq!(
+                    s.local.as_ref().unwrap().reasoning_efforts().unwrap(),
+                    if action == "migration-confirm" {
+                        (
+                            crate::inference::Effort::High,
+                            crate::inference::Effort::None,
+                        )
+                    } else {
+                        (
+                            crate::inference::Effort::Medium,
+                            crate::inference::Effort::Low,
+                        )
+                    }
+                );
                 let count = s.local.as_ref().unwrap().list("", false).unwrap().len();
                 assert_eq!(
                     count,
@@ -611,5 +632,25 @@ mod tests {
                 );
             });
         }
+        // A previous release may already have imported the conversation.
+        // The button must be usable for missing metadata alone.
+        fs::write(threads.join("index.json"), r#"{"threads":[{"id":"fixture","alias":"演示对话","created_at":"2026-10-12T10:00:00Z","updated_at":"2026-10-12T10:00:01Z","user_tags":["我的标签"]}]}"#).unwrap();
+        cx.update_window(window, |_, w, cx| click(w, cx, "migration-pick"))
+            .unwrap();
+        cx.simulate_path_prompt_response(|_| Some(vec![archive]));
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            let plan = app.read(cx).studio.migration.preview.as_ref().unwrap();
+            assert_eq!(plan.counts.indexed_threads, 1);
+            assert_eq!(plan.counts.threads, 0);
+            click(w, cx, "migration-confirm");
+        })
+        .unwrap();
+        cx.run_until_parked();
+        app.read_with(cx, |s, _| {
+            let db = s.local.as_ref().unwrap();
+            assert_eq!(db.list("我的标签", false).unwrap().len(), 1);
+            assert_eq!(db.list("", false).unwrap().len(), 1);
+        });
     }
 }

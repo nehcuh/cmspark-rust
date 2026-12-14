@@ -190,10 +190,30 @@ pub(super) fn queue(
         "thread2:{}",
         hash(&serde_json::to_vec(&(&prior, &data.access, stamps)).map_err(|_| INVALID)?)
     );
+    let needs_index = index::missing(scan, &key, &data.index)?;
+    if !needs_index {
+        data.index.clear();
+    }
     let counts = &mut scan.batch.counts;
     if let Some(previous) = scan.known.get(&key) {
         if previous == &revision {
             counts.duplicates += 1;
+            // Previous builds retained the transcript but not its search
+            // fields. Never repair a retired or locally replaced transcript.
+            if needs_index
+                && save::read(db, scan.stop, || {
+                    original(db, &key, previous, &data, scan.stop)
+                })?
+                .is_some()
+            {
+                counts.indexed_threads += 1;
+                data.previous = Some(previous.clone());
+                scan.batch.dialogs.push(Item {
+                    key,
+                    revision: revision.clone(),
+                    data,
+                });
+            }
             return Ok(Some(revision));
         }
         if previous.strip_prefix("pending:") != Some(prior.as_str())
@@ -212,6 +232,7 @@ pub(super) fn queue(
         counts.messages += visible;
     }
     counts.limited_threads += usize::from(data.access.readonly || data.access.limit.is_some());
+    counts.indexed_threads += usize::from(needs_index);
     counts.missing_files += data.turns.iter().filter(|t| t.stamp.missing).count();
     scan.batch.dialogs.push(Item {
         key,
@@ -227,6 +248,9 @@ pub(super) fn save(tx: &Transaction<'_>, item: Item<Dialog>, stop: &AtomicBool) 
         let (id, ids) = original(tx, &item.key, old, &d, stop)
             .map_err(|_| WRITE)?
             .ok_or(CHANGED)?;
+        if *old == item.revision {
+            return index::save(tx, &item.key, id, ids.len(), d.index);
+        }
         tx.execute(
             "UPDATE archive_imports SET revision=? WHERE origin=? AND revision=?",
             params![item.revision, item.key, old],
@@ -300,5 +324,5 @@ pub(super) fn save(tx: &Transaction<'_>, item: Item<Dialog>, stop: &AtomicBool) 
             .map_err(|_| WRITE)?;
         }
     }
-    Ok(())
+    index::save(tx, &item.key, id, ids.len(), d.index)
 }

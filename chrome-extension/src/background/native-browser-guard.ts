@@ -2,6 +2,7 @@ import { nativeDownload, discardDownloads, directCapable } from "./native-downlo
 import { nativePicture, reviewCapable, discardPictures } from "./native-picture"
 import { browserSiteTarget } from "./browser-site-target"
 import { articleOrigin } from "./native-article"
+import { mailtoSource, plainMailto } from "./native-mailto"
 
 type Result = { success: boolean; error?: string; data?: any }
 type Client = {
@@ -9,7 +10,7 @@ type Client = {
   isNativeDesktop(): boolean
   send(data: object): boolean
 }
-export type ToolConnection = { current(): boolean; native: boolean; navigationKey?: unknown }
+export type ToolConnection = { current(): boolean; native: boolean; navigationKey?: unknown; outbound?: boolean }
 type Bridge = { execute(name: string, params: Record<string, any>, scope: unknown, context: unknown, connection: ToolConnection): Promise<Result> }
 
 const changed = {success:false, error:"SITE_TARGET_UNAVAILABLE"}
@@ -19,6 +20,41 @@ const actions = new Set(["press_key","scroll","scroll_to","close_tab", ...number
 
 type ExpectedDestination = {tabId?: number; url:string; current:() => boolean}
 const destinations = new Set<ExpectedDestination>()
+
+// A normal panel may read a background page. An external assistant must
+// re-request access after the user switches away, even to a same-origin tab.
+// Keep this state in the authenticated worker and never expose its keys.
+const outboundTools = new Set(["get_page_text","get_interactive_snapshot","wait_for","click","type","navigate"])
+type SharedTab = { windowId: number; key: string; until: number; current: () => boolean }
+const shared = new Map<number,SharedTab>()
+let selectionEpoch = 0
+
+export function outboundSelectionChanged(info: chrome.tabs.TabActiveInfo) {
+  selectionEpoch++
+  const revoke: number[] = []
+  for (const [id,selection] of shared) {
+    if (!selection.current() || selection.until <= Date.now()) shared.delete(id)
+    else if (selection.windowId === info.windowId && id !== info.tabId) {
+      shared.delete(id)
+      revoke.push(id)
+    }
+  }
+  return revoke
+}
+
+function sharedTarget(tabId: number, key: unknown) {
+  const s = shared.get(tabId)
+  return !!s && s.current() && s.until > Date.now() && s.key === key
+}
+
+async function activeShare(tabId: number, key: unknown) {
+  if (!sharedTarget(tabId,key)) return false
+  try {
+    const tab = await chrome.tabs.get(tabId)
+    return tab.id === tabId && tab.active && !tab.discarded && !tab.incognito && !tab.pendingUrl &&
+      tab.windowId === shared.get(tabId)?.windowId && sharedTarget(tabId,key)
+  } catch { return false }
+}
 
 async function expecting(connection:ToolConnection, tabId:number|undefined, url:string, run:()=>Promise<Result>) {
   let parsed:URL
@@ -33,6 +69,7 @@ async function expecting(connection:ToolConnection, tabId:number|undefined, url:
 // The desktop needs only the tab ID to revoke a grant. Echo the already
 // reviewed URL solely when matching an in-flight navigation receipt.
 export function nativeNavigationSignal(tabId:number, url?:string) {
+  shared.delete(tabId)
   discardPictures(tabId)
   discardDownloads(tabId)
   for (const dest of destinations) {
@@ -55,7 +92,7 @@ export async function runConnectedTool(client: Client, bridge: Bridge, msg: any,
   log("info","extension.tool.start",meta)
   try {
     const result = await bridge.execute(msg.tool_name,msg.params,msg.locator_scope,msg.task_context,
-      {current, native, navigationKey:msg.navigation_key})
+      {current, native, navigationKey:msg.navigation_key, ...(native && msg.outbound === true ? {outbound:true} : {})})
     if (!current()) return
     log(result?.success === true ? "info" : "warn","extension.tool.finish",{...meta, success:result?.success === true})
     if (current()) client.send({...frame,result})
@@ -161,21 +198,38 @@ export async function withToolConnection(connection: ToolConnection | undefined,
   if (tool === "list_tabs" && params.__site_context_tab_id === undefined) {
     if (Object.keys(params).length !== 0) return changed
     const data = []
-    for (const tab of await chrome.tabs.query({})) {
+    const observed = selectionEpoch
+    const candidates = new Map<number,SharedTab>()
+    for (const tab of await chrome.tabs.query(connection.outbound ? {active:true} : {})) {
+      if (connection.outbound && (!tab.active || tab.discarded || !Number.isInteger(tab.windowId) || tab.windowId < 0)) continue
       const site = await target(tab)
       if (!connection.current()) return changed
       if (!site) continue
       // The keyed fingerprint covers query and fragment. Neither leaves
       // the worker. Rust retains the fingerprint locally, outside the model.
+      if (connection.outbound) {
+        candidates.set(site.tab_id,{windowId:tab.windowId,key:site.navigation_key,until:Date.now()+180000,current:connection.current})
+      }
       data.push({id:tab.id, url:site.url, title:tab.title, active:tab.active, navigation_key:site.navigation_key,
+        ...(connection.outbound ? {outbound_ready:true} : {}),
+        ...(mailtoSource(tab) ? {mailto_links:true} : {}),
         ...(tab.active && !tab.discarded && articleOrigin(tab.url) ? {article_source:true} : {}),
         ...(directCapable(tab) ? { direct_text: true } : {}),
         ...(reviewCapable(tab) ? { picture_review:true } : {}),
         horizontal_scroll:typeof chrome.scripting?.executeScript === "function"})
       if (data.length === 64) break
     }
+    if (connection.outbound) {
+      if (observed !== selectionEpoch || !connection.current()) return changed
+      for (const [id,s] of shared) if (!s.current() || s.until <= Date.now()) shared.delete(id)
+      if (shared.size + candidates.size > 256) return changed
+      for (const [id,s] of candidates) shared.set(id,s)
+    }
     return {success:true,data}
   }
+  if (connection.outbound && (!outboundTools.has(tool) || params.review_comparison !== undefined ||
+      params.open_article !== undefined || params.mailto_links !== undefined || params.article_links !== undefined ||
+      plainMailto(params.target_url) || !sharedTarget(params.tabId,connection.navigationKey))) return changed
   if (params.__enterprise_guard !== undefined) return changed
   if (tool === "list_tabs") return run()
   if (tool==="browser_download" || tool==="downloads_find") {
@@ -221,8 +275,21 @@ export async function withToolConnection(connection: ToolConnection | undefined,
   }
   if ((!reads.has(tool) && !actions.has(tool)) || !await matches(params.tabId,connection.navigationKey) ||
       !connection.current()) return changed
+  if (connection.outbound && (!await activeShare(params.tabId,connection.navigationKey) || !connection.current())) return changed
   if (tool === "navigate" && Object.hasOwn(params, "open_article")) {
     return openArticle(connection, params, run, createArticle)
+  }
+  if (tool === "navigate" && plainMailto(params.target_url)) {
+    // A draft request never changes the expected destination of this tab.
+    // No tab.navigated signal may include its address.
+    if (Object.keys(params).length !== 4 || !Object.hasOwn(params, "element_id") ||
+        !mailtoSource(await chrome.tabs.get(params.tabId)) || !connection.current()) return changed
+    const result = await run()
+    if (!connection.current() || !result.success) return connection.current() ? result : changed
+    const data = result.data
+    if (data?.dispatched !== "navigate" || data.target_url !== params.target_url ||
+        data.locator_kind !== "snapshot" || data.effect_verified !== false) return changed
+    return {success:true,data:{dispatched:"navigate",target_url:params.target_url,locator_kind:"snapshot",effect_verified:false}}
   }
   const comparison=tool==="get_page_text" && params.review_comparison===true
   if (comparison && (Object.keys(params).some(k=>!["tabId","review_comparison","__thread_id"].includes(k)) ||
@@ -231,6 +298,7 @@ export async function withToolConnection(connection: ToolConnection | undefined,
     ? await expecting(connection,params.tabId,params.target_url,run)
     : await run()
   if (!connection.current() || ((reads.has(tool) || horizontal) && !await matches(params.tabId,connection.navigationKey))) return changed
+  if (connection.outbound && reads.has(tool) && (!await activeShare(params.tabId,connection.navigationKey) || !connection.current())) return changed
   if (tool==="get_page_text" && result.success && result.data && typeof result.data==="object") {
     // The ordinary text approval never carries the optional comparison.
     const {codeComparison,review_comparison,...plain}=result.data

@@ -79,7 +79,7 @@ impl Schedules {
 }
 
 impl Workspace {
-    fn plan_schedule(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn plan_schedule(&mut self, prior: Option<Schedule>, w: &mut Window, cx: &mut Context<Self>) {
         let Some(saved) = self.studio.plans.active.as_ref() else {
             return;
         };
@@ -87,6 +87,16 @@ impl Workspace {
             return;
         }
         let (id, revision) = (saved.id, saved.revision);
+        if let Some(row) = &prior
+            && ((row.plan, row.revision) != (id, revision)
+                || row.uncertain()
+                || self.studio.schedules.armed.contains_key(&id)
+                || !self.studio.schedules.rows.contains(row))
+        {
+            self.studio.schedules.note = "预约信息有变化，请重新核对。".into();
+            cx.notify();
+            return;
+        }
         let Ok(batch) = saved.draft_batch() else {
             return;
         };
@@ -104,13 +114,19 @@ impl Workspace {
             }
         };
         let consent = Consent { batch, model };
-        let detail = format!(
+        let mut detail = format!(
             "{} 将向 {} · {} 发送清单目标和 {} 个步骤标题，每步请求一次，可能产生费用。仅生成草稿，结果需你核对。\n\n需保持应用运行。若重启、任务或模型变更，或错过 5 分钟，将暂停等待确认。",
             local_time(due),
             consent.model.name,
             consent.model.endpoint.base(),
             consent.batch.1.len()
         );
+        if let Some(row) = &prior {
+            detail = format!(
+                "原预约 {} 已暂停。本次确认将替换旧预约。\n\n{detail}",
+                local_time(row.due)
+            );
+        }
         let token = uuid::Uuid::new_v4();
         self.studio.schedules.confirming = Some(token);
         let start = std::time::Instant::now();
@@ -151,7 +167,13 @@ impl Workspace {
                 let Some(db) = &s.local else {
                     return;
                 };
-                match db.schedule(id, revision, &consent.batch, due, Local::now().timestamp()) {
+                let now = Local::now().timestamp();
+                let result = if let Some(row) = &prior {
+                    db.reschedule(row, &consent.batch, due, now)
+                } else {
+                    db.schedule(id, revision, &consent.batch, due, now)
+                };
+                match result {
                     Ok(row) => {
                         let schedules = &mut s.studio.schedules;
                         schedules.armed.insert(id, (row, consent));
@@ -264,8 +286,21 @@ impl Workspace {
 
     pub(super) fn schedules_view(&self, cx: &Context<Self>) -> Div {
         let state = &self.studio.schedules;
+        let prior = self.studio.plans.active.as_ref().and_then(|saved| {
+            state
+                .rows
+                .iter()
+                .find(|row| {
+                    row.plan == saved.id
+                        && row.revision == saved.revision
+                        && !row.uncertain()
+                        && !state.armed.contains_key(&saved.id)
+                })
+                .cloned()
+        });
         let active = self.studio.plans.active.as_ref().filter(|saved| {
-            saved.draft_batch().is_ok() && !state.rows.iter().any(|r| r.plan == saved.id)
+            saved.draft_batch().is_ok()
+                && (prior.is_some() || !state.rows.iter().any(|r| r.plan == saved.id))
         });
         if state.rows.is_empty() && active.is_none() {
             return div();
@@ -305,16 +340,37 @@ impl Workspace {
                                     });
                                 })),
                         )
+                        .when_some(
+                            prior.as_ref().filter(|r| r.due > Local::now().timestamp()),
+                            |line, row| {
+                                let due = row.due;
+                                line.child(
+                                    Button::new("schedule-same-time")
+                                        .small()
+                                        .ghost()
+                                        .label("沿用原时间")
+                                        .on_click(cx.listener(move |s, _, w, cx| {
+                                            s.studio.schedules.at.update(cx, |input, cx| {
+                                                input.set_value(local_time(due), w, cx)
+                                            });
+                                        })),
+                                )
+                            },
+                        )
                         .child(
                             Button::new("schedule-draft")
                                 .small()
                                 .label(if self.chosen.is_empty() {
                                     "设置模型".to_owned()
+                                } else if prior.is_some() {
+                                    format!("重新预约 #{}", saved.id)
                                 } else {
                                     format!("预约清单 #{}", saved.id)
                                 })
                                 .disabled(running || state.confirming.is_some())
-                                .on_click(cx.listener(|s, _, w, cx| s.plan_schedule(w, cx))),
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.plan_schedule(prior.clone(), w, cx)
+                                })),
                         ),
                 )
             })
@@ -329,8 +385,10 @@ impl Workspace {
                     "已预约"
                 } else if row.uncertain() {
                     "可能已启动，请核对任务记录"
+                } else if row.expired(Local::now().timestamp()) {
+                    "已错过，不会补跑。打开清单后可另选时间"
                 } else {
-                    "已暂停，移除后可重新预约"
+                    "已暂停，打开清单并核对后重新预约"
                 };
                 h_flex()
                     .gap_2()

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react"
 import { useAgentStore } from "../store/agentStore"
 import {
+  hasNativeTaskProfiles,
+  isNativeModelEndpoint,
   requestLocalTranslationModels,
   requestModelCenter,
   type EffectiveTranslationWireParams,
@@ -13,6 +15,7 @@ import {
   type TranslationLayoutReceiver,
   type TranslationModelView,
 } from "../utils/model-center"
+import { nativeChatLabels } from "../utils/native-chat"
 import {
   effortLevels,
   likelyMultimodal,
@@ -338,6 +341,7 @@ export function TranslationModelControls({ active, onFooterSave, syncedModelCent
   const probedKeyRef = useRef<string | null>(null)
   const request = useRef<AbortController | null>(null)
   const view = snapshot?.model_center
+  const native = !!state.config.native_approval_policy || hasNativeTaskProfiles(view)
   const saved = fromView(view?.translation)
   const dirty = !!view && !sameDraft(draft, saved)
 
@@ -346,6 +350,10 @@ export function TranslationModelControls({ active, onFooterSave, syncedModelCent
   const localAddress = draft.mode === "local" ? draft.base_url.trim() : null
   const localModelName = draft.mode === "local" ? draft.model_name.trim() : null
   const sameSavedLocal = sameLocalIdentity(draft, view?.translation)
+  const localStart = native && view?.main_model?.base_url ? view.main_model.base_url : localDefault
+  const canLoadLocal = !native || !!localAddress && isNativeModelEndpoint(localAddress) &&
+    (view?.main_model?.base_url === localAddress || view?.translation?.local?.base_url === localAddress ||
+      view?.profiles.some(profile => profile.base_url === localAddress))
   const visible = state.settingsOpen && active
 
   const updateDraft = (next: Draft, nextStatus = "") => {
@@ -367,7 +375,8 @@ export function TranslationModelControls({ active, onFooterSave, syncedModelCent
   // Auto-probe the exact selected local model's verifiable capabilities from the loopback server.
   // Fires immediately (0ms) for the saved local target on open/reopen, and debounces (220ms) while editing.
   useEffect(() => {
-    if (!visible || !connected || draft.mode !== "local" || !localAddress || !localModelName) return
+    // The desktop returns model names only, and permits explicit listing of saved receivers.
+    if (native || !visible || !connected || draft.mode !== "local" || !localAddress || !localModelName) return
     const key = `${localAddress}\0${localModelName}`
     if (probedKeyRef.current === key) return
     probedKeyRef.current = key
@@ -407,7 +416,7 @@ export function TranslationModelControls({ active, onFooterSave, syncedModelCent
         probedKeyRef.current = null
       }
     }
-  }, [visible, connected, draft.mode, localAddress, localModelName, sameSavedLocal])
+  }, [native, visible, connected, draft.mode, localAddress, localModelName, sameSavedLocal])
 
   useEffect(() => {
     if (!syncedModelCenter || !snapshotRef.current) return
@@ -439,6 +448,9 @@ export function TranslationModelControls({ active, onFooterSave, syncedModelCent
       let next = await requestModelCenter(controller.signal)
       if (controller.signal.aborted) return
       if (action) {
+        if (hasNativeTaskProfiles(next.model_center) && action.kind === "set_translation" && action.mode === "custom") {
+          throw new Error("独立翻译仅支持本机服务。使用远程模型时请选择跟随主对话模型。")
+        }
         const followsOwnSave = receipt && receipt.baseRevision === base && receipt.appliedRevision === next.config_revision
         if (base !== next.config_revision && !followsOwnSave) {
           snapshotRef.current = next
@@ -507,6 +519,10 @@ export function TranslationModelControls({ active, onFooterSave, syncedModelCent
     : undefined
 
   const submit = async (receipt?: ConfigSaveReceipt): Promise<ModelCenterState | false> => {
+    if (native && (draft.mode === "custom" || (draft.mode === "local" && !isNativeModelEndpoint(draft.base_url.trim())))) {
+      setError("独立翻译请使用带端口的本机地址，例如 http://127.0.0.1:8000/v1。")
+      return false
+    }
     const profiles = snapshotRef.current?.model_center.profiles ?? []
     const built = toAction(draft, profiles, snapshotRef.current?.model_center.translation, activeLocalCap, localProbeState)
     if ("error" in built || !connected || busy || !snapshotRef.current) {
@@ -520,10 +536,10 @@ export function TranslationModelControls({ active, onFooterSave, syncedModelCent
     if (!onFooterSave) return
     onFooterSave(dirty ? { dirty: true, busy: busy || !connected || !snapshot, error, save: submit } : null)
     return () => onFooterSave(null)
-  }, [onFooterSave, dirty, busy, connected, snapshot, error, draft, activeLocalCap, localProbeState])
+  }, [onFooterSave, dirty, busy, connected, snapshot, error, draft, activeLocalCap, localProbeState, native])
 
   const loadLocal = async (targetModel?: string) => {
-    if (localAddress === null) return
+    if (localAddress === null || !canLoadLocal) return
     discoveryRequest.current?.abort()
     const controller = new AbortController()
     discoveryRequest.current = controller
@@ -554,7 +570,10 @@ export function TranslationModelControls({ active, onFooterSave, syncedModelCent
 
   const mainModel = view?.main_model
   const mainFallbackName = state.companionConfig?.model_name || state.config.model_name
-  const mainDisplay = mainModel
+  const chat = connected && state.nativeChat
+  const mainDisplay = native
+    ? chat && chat.ready ? `${chat.model_name} · ${nativeChatLabels[chat.protocol]}` : "请在桌面端核对当前模型"
+    : mainModel
     ? (mainModel.has_key
         ? [mainModel.profile_name, mainModel.model_name, mainModel.base_url].filter(Boolean).join(" · ")
         : "主对话模型未就绪")
@@ -571,7 +590,8 @@ export function TranslationModelControls({ active, onFooterSave, syncedModelCent
     ? view.profiles.find(profile => profile.id === view.translation?.profile_id)
     : undefined
   const summary = view?.translation?.mode === "profile"
-    ? (savedProfile?.has_key ? savedProfile.name : "所选配置未就绪")
+    ? (savedProfile && (native ? !!savedProfile.model_name && isNativeModelEndpoint(savedProfile.base_url) : savedProfile.has_key)
+      ? savedProfile.name : "所选配置未就绪")
     : view?.translation?.mode === "local"
       ? (view.translation.local?.base_url && view.translation.local?.model_name ? `本地模型 · ${view.translation.local.model_name}` : "本地模型未就绪")
     : view?.translation?.mode === "custom"
@@ -607,12 +627,12 @@ export function TranslationModelControls({ active, onFooterSave, syncedModelCent
       return
     }
     // Switching to dedicated restores the previously saved dedicated mode if any, otherwise starts with local.
-    if (saved.mode !== "inherit") {
+    if (saved.mode !== "inherit" && (!native || saved.mode !== "custom")) {
       updateDraft({ ...saved, layout_timeout_sec: draft.layout_timeout_sec })
     } else {
       updateDraft({
         mode: "local",
-        base_url: view?.translation?.local?.base_url || localDefault,
+        base_url: view?.translation?.local?.base_url || localStart,
         model_name: view?.translation?.local?.model_name || "",
         temperature_mode: "default",
         temperature_text: "0",
@@ -636,7 +656,7 @@ export function TranslationModelControls({ active, onFooterSave, syncedModelCent
       } else {
         updateDraft({
           mode: "local",
-          base_url: view?.translation?.local?.base_url || localDefault,
+          base_url: view?.translation?.local?.base_url || localStart,
           model_name: view?.translation?.local?.model_name || "",
           temperature_mode: "default",
           temperature_text: "0",
@@ -645,7 +665,7 @@ export function TranslationModelControls({ active, onFooterSave, syncedModelCent
           ...common,
         })
       }
-    } else {
+    } else if (!native) {
       if (saved.mode === "custom") {
         updateDraft({ ...saved, layout_timeout_sec: draft.layout_timeout_sec })
       } else {
@@ -875,7 +895,8 @@ export function TranslationModelControls({ active, onFooterSave, syncedModelCent
   }
 
   return <div style={styles.root} data-model-center="translation">
-    <p style={styles.note}>配置快速翻译、截图翻译与会议分段翻译使用的模型、参数及截图「保留版式」设置。</p>
+    <p style={styles.note}>{native ? "桌面翻译可跟随主对话模型，也可指定本机服务。扩展截图翻译需本机模型，请在桌面端「任务模型」选择。"
+      : "配置快速翻译、截图翻译与会议分段翻译使用的模型、参数及截图「保留版式」设置。"}</p>
     <p style={styles.note}>当前 {summary}</p>
     {!connected && <p role="status">连接 Companion 后可配置翻译模型。</p>}
     {connected && <button type="button" onClick={() => void run()} disabled={busy}>刷新配置</button>}
@@ -956,7 +977,7 @@ export function TranslationModelControls({ active, onFooterSave, syncedModelCent
             onChange={event => switchDedicatedMode(event.target.value as DedicatedMode)}
           >
             <option value="local">本地模型</option>
-            <option value="custom">远程模型</option>
+            {!native && <option value="custom">远程模型</option>}
             <option value="profile">从已保存的配置中选择</option>
           </select>
         </div>
@@ -999,9 +1020,10 @@ export function TranslationModelControls({ active, onFooterSave, syncedModelCent
           </label>
           <datalist id="translation-local-models">{discovery?.models.map(name => <option key={name} value={name} />)}</datalist>
           <div style={styles.buttonRow}>
-            <button type="button" onClick={() => void loadLocal(draft.model_name.trim() || undefined)}>读取本机模型</button>
+            <button type="button" disabled={!canLoadLocal} onClick={() => void loadLocal(draft.model_name.trim() || undefined)}>读取本机模型</button>
           </div>
           {discovery?.message && <p role={discovery.failed ? "alert" : "status"}>{discovery.message}</p>}
+          {native ? <p style={styles.note}>仅支持免密的本机服务。新地址请先手动填写模型名称并保存，再读取模型列表。</p> : <>
           {activeLocalCap && (
             <p style={styles.note} data-local-vision-capability={activeLocalCap.vision}>
               图像输入能力：
@@ -1033,9 +1055,10 @@ export function TranslationModelControls({ active, onFooterSave, syncedModelCent
             true,
           )}
           <p style={styles.note}>只接受本机地址，例如 Ollama、LM Studio 或本机 OpenAI 兼容服务。密钥留在本机，不会写成云端密钥。</p>
+          </>}
         </>}
 
-        {draft.mode === "custom" && <>
+        {!native && draft.mode === "custom" && <>
           <div style={styles.field}>
             <label htmlFor="translation-custom-protocol">协议</label>
             <select
@@ -1101,7 +1124,8 @@ export function TranslationModelControls({ active, onFooterSave, syncedModelCent
       </>}
     </fieldset>}
 
-    {view && <fieldset style={styles.group} disabled={busy || !connected}>
+    {native && view && <button type="button" disabled={!connected || busy || !dirty} onClick={() => void submit()}>保存翻译模型</button>}
+    {!native && view && <fieldset style={styles.group} disabled={busy || !connected}>
       <legend>截图「保留版式」与超时</legend>
       {(() => {
         const savedLocalLayout = draft.mode === "local" && draft.layout_receiver === "local"

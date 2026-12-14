@@ -57,6 +57,15 @@ fn restart_never_rearms_queued_or_uncertain_work() {
         assert!(db.claim_schedule(row, &batch, 12).is_err());
     }
     assert_eq!(db.job(run.id).unwrap().state, "interrupted");
+    assert!(db.reschedule(&rows[1], &batch, 999, 15).is_err());
+    assert!(db.reschedule(&rows[0], &batch, 15, 15).is_err());
+    let replacement = db.reschedule(&rows[0], &batch, 999, 15).unwrap();
+    assert!(replacement.waiting());
+    assert!(db.reschedule(&rows[0], &batch, 1000, 15).is_err());
+    assert!(db.cancel_schedule(&first).is_err());
+    assert!(db.claim_schedule(&first, &batch, 15).is_err());
+    db.claim_schedule(&replacement, &batch, 999).unwrap();
+    assert!(db.reschedule(&replacement, &batch, 2000, 1000).is_err());
     db.delete_plan(a, 0).unwrap();
     assert_eq!(db.schedules().unwrap().len(), 1);
     db.delete_plan(b, 0).unwrap();
@@ -72,6 +81,7 @@ fn plan_edit_or_intervening_manual_attempt_invalidates_approval() {
     assert!(db.claim_schedule(&row, &batch, 11).is_err());
     db.finish_job(run.id, "stopped", "用户已停止").unwrap();
     assert!(db.claim_schedule(&row, &batch, 11).is_err());
+    assert!(db.reschedule(&row, &batch, 20, 11).is_err());
     assert!(db.schedules().unwrap()[0] != row);
     db.cancel_schedule(&row).unwrap();
     let row = db.schedule(id, 0, &batch, 10, 0).unwrap();

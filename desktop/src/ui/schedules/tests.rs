@@ -198,3 +198,52 @@ fn cancel_stale_prompt_late_resume_and_revocation_do_not_start_work(cx: &mut Tes
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[gpui_kit::test]
+fn paused_appointment_reuses_a_future_time_only_after_new_consent(cx: &mut TestAppContext) {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (win, app) = fixture(cx, true);
+    let id = cx
+        .update_window(win, |_, w, cx| {
+            let id = app.update(cx, |s, cx| configure(s, &base, w, cx));
+            prompt(w, cx);
+            id
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("确认预约");
+    cx.run_until_parked();
+    let old = app.update(cx, |s, cx| {
+        let old = s.studio.schedules.rows[0].clone();
+        s.studio.schedules.armed.clear();
+        s.schedule_tick(old.due, cx);
+        assert!(!s.studio.runtime.busy(Service::Goals));
+        old
+    });
+    for accept in [false, true] {
+        cx.update_window(win, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("schedule-same-time", cx);
+            w.render_frame(cx);
+            w.click("schedule-draft", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer(if accept { "确认预约" } else { "取消" });
+        cx.run_until_parked();
+        app.read_with(cx, |s, _| {
+            let state = &s.studio.schedules;
+            assert_eq!(state.rows.len(), 1);
+            assert_eq!(state.rows[0].due, old.due);
+            assert_eq!(state.rows[0] != old, accept);
+            assert_eq!(state.armed.contains_key(&id), accept);
+        });
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

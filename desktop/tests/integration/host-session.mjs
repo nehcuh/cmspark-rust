@@ -106,6 +106,38 @@ const model = createServer(async(req,res)=>{
       return
     }
     const receipt=input.role==="tool" ? JSON.parse(input.content) : null
+    if (r.messages.findLast(m=>m.role==="user")?.content==="loop-shadow") {
+      assert(r.tools.some(t=>t.function.name==="execution_contract_propose"))
+      assert(!r.tools.some(t=>t.function.name==="shell_exec"))
+      const args={tool:"shell_exec",expect:{exit:0,net:false,writes_prefix:["private-path"]}}
+      const action={name:"execution_contract_propose",arguments:JSON.stringify(args)}
+      if(receipt)assert.deepEqual(receipt.data,{registered:true,tool:"shell_exec",shadow:true,execution_granted:false,observed:false})
+      const message=receipt ? {role:"assistant",content:"只是建议"} :
+        {role:"assistant",content:null,tool_calls:[{index:0,id:"shadow",type:"function",function:action}]}
+      res.writeHead(200,{"Content-Type":"application/json"})
+      return res.end(JSON.stringify({choices:[{index:0,message,finish_reason:receipt?"stop":"tool_calls"}],usage}))
+    }
+    assert(!r.tools?.some(t=>t.function.name==="execution_contract_propose"))
+    if (r.messages.findLast(m=>m.role==="user")?.content==="loop-needs-user") {
+      const invoke=(id,name,args)=>({id,type:"function",function:{name,arguments:JSON.stringify(args)}})
+      const finish=receipt?.error_code==="skipped_after_blocker"
+      if(finish){
+        assert.equal(r.tools,undefined)
+        assert.deepEqual(JSON.parse(r.messages.at(-2).content).data,{status:"paused",item_id:"live:0"})
+      } else {
+        assert(r.tools.some(t=>t.function.name==="loop_declare_blocked"))
+        if(receipt)assert.equal(receipt.data.items[0].done,false)
+      }
+      const tool_calls=receipt ? [
+        invoke("block","loop_declare_blocked",{item_id:"live:0",reason:"请确认目标工作区"}),
+        invoke("must-not-execute","list_tabs",{}),
+      ] : [
+        invoke("plan","run_progress_propose",{items:[{text:"核对工作区",tool:"list_tabs",done:true}]}),
+      ]
+      const message=finish ? {role:"assistant",content:"请确认目标工作区"} : {role:"assistant",content:null,tool_calls}
+      res.writeHead(200,{"Content-Type":"application/json"})
+      return res.end(JSON.stringify({choices:[{index:0,message,finish_reason:finish?"stop":"tool_calls"}],usage}))
+    }
     if(input.content==="whitelist-only"){
       res.writeHead(200,{"Content-Type":"application/json"})
       return res.end(JSON.stringify({choices:[{index:0,message:{role:"assistant",content:"核对完成"},finish_reason:"stop"}],usage}))
@@ -552,9 +584,18 @@ try{
   assert(!calls.some(r=>r.messages.at(-1).content?.startsWith?.("skip-")))
   await a.rpc("thread.restore",{thread_id:"docs"},"thread.restored")
   console.log("PASS invalidated first queue item closes later items with original request IDs")
+  if(process.platform==="darwin"){
+    const disabled=await a.rpc("computer.maximum.review",{},"computer.maximum.reviewed")
+    assert.deepEqual(disabled.launch_blockers,["tools_disabled","no_apps"])
+    assert.deepEqual(disabled.apps,[])
+    assert.equal(disabled.receiver,null)
+  }
   await command("toggle")
   if(process.platform==="darwin"){
+    const empty=await a.rpc("computer.maximum.review",{},"computer.maximum.reviewed")
+    assert.deepEqual(empty.launch_blockers,["no_apps"])
     await command("select-calculator")
+    await a.rpc("computer.maximum.arm",{review_id:empty.review_id,images:false,confirmation_phrase:"我了解风险"},"computer.maximum.error")
     const list=await a.rpc("apps.list",{},"apps.list")
     assert.equal(list.entries[0].token,"mac.app.calculator")
     assert.equal(list.entries[0].coordinateAllowed,false)
@@ -584,6 +625,8 @@ try{
     console.log("PASS fixed native targets, rejected paths, no Python installation, owner-only window cancellation and receipt")
     const review=await a.rpc("computer.maximum.review",{},"computer.maximum.reviewed")
     assert.equal(review.scope,"launch_only")
+    assert.deepEqual(review.launch_blockers,[])
+    assert.deepEqual(review.apps.map(app=>app.token),["mac.app.calculator"])
     const grant={review_id:review.review_id,images:false,confirmation_phrase:"我了解风险"}
     await b.rpc("computer.maximum.arm",grant,"computer.maximum.error")
     await a.rpc("computer.maximum.arm",grant,"native.approval.pending")
@@ -804,6 +847,40 @@ try{
   const copy=await a.rpc("thread.fork",{thread_id:"loop",message_id:(await a.rpc("thread.select",{thread_id:"loop"})).messages.at(-1).id},"thread.forked")
   assert(!copy.thread.loop_state&&!copy.thread.run_progress)
   console.log("PASS read-only policy, no model self-grading, lease, two approved receipts, bounded continuation and fork isolation")
+  await a.rpc("thread.create",{id:"needs-user"},"thread.created")
+  const blockedTurn={thread_id:"needs-user",user_gesture:true}
+  await a.rpc("task_loop.arm",blockedTurn,"task_loop.armed")
+  a.send({type:"chat.create",thread_id:"needs-user",message:"loop-needs-user"})
+  const paused=await a.next("task_loop.status","needs-user",m=>m.phase==="blocked")
+  assert.equal(paused.status,"paused")
+  assert.equal(paused.done,0)
+  assert.match(paused.detail,/请确认目标工作区/)
+  await a.next("chat.done","needs-user")
+  const savedBlocker=(await a.rpc("thread.list",{},"thread.list")).threads.find(t=>t.id==="needs-user")
+  assert.deepEqual(savedBlocker.loop_state.blocked,{item_id:"live:0",reason:"请确认目标工作区"})
+  assert.equal(savedBlocker.run_progress.items[0].done,false)
+  assert(!a.queue.some(m=>m.thread_id==="needs-user" && ["tool.execute","security.confirmation.request"].includes(m.type)))
+  await a.rpc("thread.run_progress.toggle",{thread_id:"needs-user",item_id:"live:0"},"error")
+  await a.rpc("task_loop.arm",blockedTurn,"error")
+  assert.equal((await a.rpc("task_loop.arm",{...blockedTurn,resume:true},"task_loop.armed")).started,true)
+  const resumePrompt=await a.next("security.confirmation.request","needs-user")
+  await b.rpc("thread.run_progress.toggle",{...blockedTurn,item_id:"live:0"},"error")
+  a.send({...approve,confirmation_id:resumePrompt.confirmation_id,nonce_response:resumePrompt.nonce_challenge})
+  const resumed=await a.next("tool.execute")
+  a.send({type:"tool.result",tool_call_id:resumed.tool_call_id,result:{success:true,data:[]}})
+  await a.next("chat.done","needs-user")
+  assert.equal((await a.next("task_loop.status","needs-user",v=>v.status==="completed")).done,1)
+  console.log("PASS blocker persists without progress, skips batched tools and restores only after explicit resume and new receipt")
+  await a.rpc("thread.create",{id:"shadow"},"thread.created")
+  await a.rpc("task_loop.arm",{thread_id:"shadow",user_gesture:true,execution_contract_shadow:true},"task_loop.armed")
+  a.send({type:"chat.create",thread_id:"shadow",message:"loop-shadow"})
+  await a.next("chat.done","shadow")
+  const summaryRow=(await a.rpc("thread.list",{},"thread.list")).threads.find(t=>t.id==="shadow")
+  assert.deepEqual(summaryRow.loop_state.contract,{exit:0,net:false,writes_prefix_count:1,hwnd_stable:null})
+  assert(!JSON.stringify(summaryRow).includes("private-path"))
+  assert.equal(summaryRow.loop_state.status,"stopped_no_checklist")
+  assert(!a.queue.some(m=>m.thread_id==="shadow" && ["tool.execute","security.confirmation.request"].includes(m.type)))
+  console.log("PASS opt-in contract metadata only, no execution, no private paths, no progress inferred")
   a.send({type:"chat.create",thread_id:"second",message:"stop tool"})
   const late=await a.next("security.confirmation.request","second")
   await command("toggle")

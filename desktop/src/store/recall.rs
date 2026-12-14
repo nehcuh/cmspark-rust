@@ -107,20 +107,83 @@ pub(crate) fn knowledge(rows: &[Value], args: &Value) -> Result<Value> {
     Ok(json!({"ok": true, "query": query, "hits": hits}))
 }
 
-pub(crate) fn recall(messages: &[Value], args: &Value) -> Result<Value> {
-    let query = query_text(args.get("query"));
-    let terms = tokenize_query(utf16_prefix(&query, RECALL_QUERY_MAX_LEN));
-    if terms.is_empty() {
-        return Ok(json!({"hits": [], "total_scanned": 0, "scan_limited": false}));
+// Index by immutable line order, not imported timestamps. No full history
+// response is built, so a large transcript cannot exhaust the wire budget.
+impl super::Store {
+    pub(crate) fn recall_page(&self, id: i64, args: &Value) -> Result<Value> {
+        use super::{db_error, params};
+        let current = self
+            .db
+            .query_row(
+                "SELECT max(id) FROM lines WHERE thread=? AND user=1",
+                [id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .map_err(db_error)?
+            .ok_or("没有可检索的对话。")?;
+        let end = match args.get("before_message_id") {
+            None => current,
+            Some(value) => {
+                let token = value.as_str().ok_or("检索位置无效。")?;
+                self.db
+                    .query_row(
+                        "SELECT line FROM host_messages WHERE thread=? AND public_id=? AND line<?",
+                        params![id, token, current],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .map_err(|_| "检索位置已失效，请从最近消息开始。")?
+            }
+        };
+        let mut query=self.db.prepare(
+            "SELECT m.public_id,l.user,l.body,l.state FROM lines l JOIN host_messages m ON m.line=l.id AND m.thread=l.thread
+             WHERE l.thread=? AND l.id<? ORDER BY l.id DESC LIMIT 513"
+        ).map_err(db_error)?;
+        let mut rows = query.query(params![id, end]).map_err(db_error)?;
+        let mut messages = vec![];
+        let mut budget = 0;
+        let mut more = false;
+        while let Some(row) = rows.next().map_err(db_error)? {
+            let body: String = row.get(2).map_err(db_error)?;
+            if messages.len() >= 512
+                || (!messages.is_empty() && budget + body.len() > RECALL_SCAN_TOTAL)
+            {
+                more = true;
+                break;
+            }
+            budget += body.len();
+            messages.push(json!({"id":row.get::<_,String>(0).map_err(db_error)?,
+                "role":if row.get::<_,bool>(1).map_err(db_error)?{"user"}else{"assistant"},
+                "content":body,"interrupted":!row.get::<_,String>(3).map_err(db_error)?.is_empty()}));
+        }
+        messages.reverse();
+        let archive = messages.iter().collect::<Vec<_>>();
+        let mut result = scan_archive(&archive, args)?;
+        if more && let Some(first) = archive.first() {
+            result["next_before_message_id"] = first["id"].clone();
+            result["scan_limited"] = json!(true);
+        }
+        Ok(result)
     }
-    let max_hits = recall_max_hits(args.get("max_hits"));
+}
+
+#[cfg(test)]
+fn recall(messages: &[Value], args: &Value) -> Result<Value> {
     let mut ordered = messages.iter().collect::<Vec<_>>();
     ordered.sort_by(|a, b| created_at(a).cmp(created_at(b)));
     let end = ordered
         .iter()
         .rposition(|message| message["role"].as_str() == Some("user"))
         .unwrap_or(ordered.len());
-    let archive = &ordered[..end];
+    scan_archive(&ordered[..end], args)
+}
+
+fn scan_archive(archive: &[&Value], args: &Value) -> Result<Value> {
+    let query = query_text(args.get("query"));
+    let terms = tokenize_query(utf16_prefix(&query, RECALL_QUERY_MAX_LEN));
+    if terms.is_empty() {
+        return Ok(json!({"hits": [], "total_scanned": 0, "scan_limited": false}));
+    }
+    let max_hits = recall_max_hits(args.get("max_hits"));
     let mut scanned = 0;
     let mut total_scanned = 0;
     let mut limited = false;
@@ -192,6 +255,7 @@ pub(crate) fn recall(messages: &[Value], args: &Value) -> Result<Value> {
     }))
 }
 
+#[cfg(test)]
 fn created_at(message: &Value) -> &str {
     message["created_at"].as_str().unwrap_or("")
 }
@@ -699,6 +763,51 @@ mod tests {
         );
         assert_eq!(data["hits"][0]["score"], 3);
         assert!(!data.to_string().contains("abc"));
+    }
+
+    #[test]
+    fn recall_pages_through_old_turns_without_accepting_a_foreign_cursor_or_live_input() {
+        use crate::store::Store;
+        let db = Store::memory();
+        let make = || {
+            let t = db.host_create(&json!({"type":"thread.create"})).unwrap();
+            db.host_id(t["thread"]["id"].as_str().unwrap(), false)
+                .unwrap()
+        };
+        let id = make();
+        let other = make();
+        for n in 0..=514 {
+            let body = match n {
+                0 => "needle oldest",
+                514 => "needle current",
+                _ => "ignored",
+            };
+            db.db
+                .execute(
+                    "INSERT INTO lines(thread,user,body,state) VALUES(?,?,?,'')",
+                    rusqlite::params![id, n % 2 == 0, body],
+                )
+                .unwrap();
+        }
+        db.db
+            .execute(
+                "INSERT INTO lines(thread,user,body,state) VALUES(?,1,'other','')",
+                [other],
+            )
+            .unwrap();
+        let page = db.recall_page(id, &json!({"query":"needle"})).unwrap();
+        assert_eq!(page["total_scanned"], 512);
+        assert_eq!(page["hits"], json!([]));
+        let next = json!({"query":"needle","before_message_id":page["next_before_message_id"]});
+        let result = db.recall_page(id, &next).unwrap();
+        assert_eq!(result["total_scanned"], 2);
+        assert_eq!(result["hits"][0]["excerpt"], "needle oldest");
+        assert!(result.get("next_before_message_id").is_none());
+        assert!(db.recall_page(other, &next).is_err());
+        assert!(
+            db.recall_page(id, &json!({"before_message_id":"unknown","query":"needle"}))
+                .is_err()
+        );
     }
 
     #[test]

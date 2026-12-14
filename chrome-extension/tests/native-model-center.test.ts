@@ -5,6 +5,8 @@ import vm from "node:vm"
 import ts from "typescript"
 import * as jsx from "react/jsx-runtime"
 import * as center from "../src/sidepanel/utils/model-center"
+import * as chat from "../src/sidepanel/utils/native-chat"
+import * as reasoning from "../src/sidepanel/utils/reasoning-effort"
 import { modelEndpointLabel } from "../src/sidepanel/utils/settings-navigation"
 
 const local = { base_url: "http://127.0.0.1:8000/v1", model_name: "chat", has_key: false }
@@ -30,16 +32,20 @@ test("native features require both task fields and a local service with an expli
 
 // Execute the actual component with the model-center snapshot already loaded.
 // No DOM, extension connection, model request or saved credential is used.
-function fixture(component: "ModelCenterControls" | "SettingsModelUses", view: center.ModelCenterView, mode = "profiles") {
+function fixture(component: "ModelCenterControls" | "SettingsModelUses" | "TranslationModelControls", view: center.ModelCenterView, mode = "profiles", nativeChat?: chat.NativeChatState) {
   const snapshot = { model_center: view, config_revision: "current" }
-  const state = { connectionState: "connected", configRevision: "current", config: local }
+  const state = { connectionState: "connected", configRevision: "current", config: local, nativeChat }
   const calls: any[] = []
+  let loaded = false
   const modules: Record<string, any> = {
     "react/jsx-runtime": jsx,
     react: {
       useEffect() {}, useRef: (current: unknown) => ({ current }), useCallback: (fn: unknown) => fn,
       useState(value: unknown) {
-        if (value === null) value = snapshot
+        if (!loaded && value === null) { value = snapshot; loaded = true }
+        if (component === "TranslationModelControls" && mode === "local" && value && typeof value === "object" && "inherit_target" in value) {
+          value = { ...value, ...local, mode: "local", temperature_mode: "default", temperature_text: "0", reasoning_effort: "", reasoning_wire: "" }
+        }
         if (value && typeof value === "object" && "api_key" in value) {
           value = { ...local, name: "fixture", protocol: "anthropic", api_key: "stale-secret" }
         }
@@ -48,6 +54,8 @@ function fixture(component: "ModelCenterControls" | "SettingsModelUses", view: c
     },
     "../store/agentStore": { useAgentStore: () => ({ state }) },
     "../ui/tokens": { tokens: {} },
+    "../utils/native-chat": chat,
+    "../utils/reasoning-effort": reasoning,
     "../utils/model-center": { ...center, requestModelCenter: async (_: unknown, save: unknown) => {
       if (save) calls.push(save)
       return snapshot
@@ -104,4 +112,34 @@ test("uses show the named native OCR, minutes and translation receivers, without
   assert.equal(old("model-meeting-visual").current, "已关闭")
   assert.equal(old("model-meeting-minutes").current, "独立纪要模型未就绪")
   assert.equal(old("model-translation").current, "所选翻译配置未就绪")
+})
+
+test("remote chat only affects inherited tasks and cannot substitute for a required local model", () => {
+  const remote: chat.NativeChatState = { protocol: "gemini", model_name: "flash", ready: true, authorized: false }
+  const { row } = fixture("SettingsModelUses", native, "profiles", remote)
+  assert.equal(row("model-chat").current, "flash · Google Gemini · 待授权")
+  assert.match(row("model-meeting-minutes").current, /vision/)
+  assert.doesNotMatch(row("model-meeting-minutes").current, /flash|Gemini/)
+  assert.match(row("model-activity").current, /vision/)
+  const unbound = fixture("SettingsModelUses", {
+    ...native, meeting_minutes_profile_id: null, screenshot_todo_profile_id: null, translation: undefined,
+  }, "profiles", remote).row
+  assert.match(unbound("model-meeting-minutes").current, /flash · Google Gemini/)
+  assert.match(unbound("model-translation").current, /flash · Google Gemini/)
+  assert.match(unbound("model-activity").current, /需选择本机模型/)
+  assert.match(unbound("model-background").current, /需切换到本机模型/)
+})
+
+test("native translation shows the real receiver and only offers accepted dedicated bindings", () => {
+  const remote: chat.NativeChatState = { protocol: "responses", model_name: "gpt-demo", ready: true, authorized: true }
+  const app = fixture("TranslationModelControls", native, "local", remote)
+  assert.match(app.text, /当前 审阅/)
+  assert.match(app.text, /读取本机模型/)
+  assert.match(app.text, /保存翻译模型/)
+  assert.doesNotMatch(app.text, /远程模型|自定义温度|截图翻译超时/)
+  const inherited = fixture("TranslationModelControls", { ...native, translation: undefined }, "inherit", remote)
+  assert.match(inherited.text, /gpt-demo · OpenAI Responses/)
+  const old = fixture("TranslationModelControls", legacy, "local")
+  assert.match(old.text, /远程模型/)
+  assert.match(old.text, /截图翻译超时/)
 })

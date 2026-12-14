@@ -145,6 +145,12 @@ impl Host {
             .find(|&p| self.browser.unique_panel(p) && self.active(p))
     }
     pub(crate) fn request_view(&mut self, view: Destination) {
+        self.open_view(view, None);
+    }
+    pub(crate) fn request_visual_retry(&mut self, meeting: &str) {
+        self.open_view(Destination::Meeting, Some(meeting));
+    }
+    fn open_view(&mut self, view: Destination, retry: Option<&str>) {
         #[cfg(target_os = "macos")]
         if view.image_action().is_some() || self.mini.transfer.busy() {
             return;
@@ -158,9 +164,30 @@ impl Host {
                 "请在设置中连接一个 Chrome 扩展。若同时连接多个浏览器，请先断开其他连接。".into();
             return;
         };
-        self.post_view(peer, view, None)
+        if let Some(id) = retry {
+            if !self
+                .meetings
+                .visual_retry()
+                .is_some_and(|(owner, current, _)| owner == peer && id == current)
+            {
+                self.handoff_status = "画面任务或连接已变化，请重新核对。".into();
+                return;
+            }
+            self.post_scoped_view(peer, view, None, Some(id));
+        } else {
+            self.post_view(peer, view, None)
+        }
     }
     pub(super) fn post_view(&mut self, peer: u64, view: Destination, ticket: Option<String>) {
+        self.post_scoped_view(peer, view, ticket, None)
+    }
+    fn post_scoped_view(
+        &mut self,
+        peer: u64,
+        view: Destination,
+        ticket: Option<String>,
+        meeting: Option<&str>,
+    ) {
         let pending = Pending {
             peer,
             ticket,
@@ -168,7 +195,11 @@ impl Host {
             until: Instant::now() + Duration::from_secs(8),
             view,
         };
-        self.send(peer, pending.frame());
+        let mut frame = pending.frame();
+        if let Some(id) = meeting {
+            frame["meeting_id"] = json!(id);
+        }
+        self.send(peer, frame);
         self.handoff = Some(pending);
         self.handoff_status = format!("正在打开「{}」…", view.label());
     }

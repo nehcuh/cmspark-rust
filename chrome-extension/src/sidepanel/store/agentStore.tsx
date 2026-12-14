@@ -21,6 +21,8 @@ import { isImmediateSaveInFlight } from "../utils/settings-save-guard"
 import { pruneCodingSessionCache, codingSessionMembership } from "../utils/coding-session-cache"
 import { parseCodingHistory, type CodingHistory } from "../coding-handoff/history"
 import type { ConversationFontSize } from "../utils/conversation-font"
+import type { NativeCruise } from "../utils/native-cruise"
+import type { NativeChatState } from "../utils/native-chat"
 
 /** S20: Side Panel composer is read-only while overlay holds the lease. */
 export type OverlayStandbyFromError = { standby: boolean; label: string }
@@ -225,6 +227,9 @@ export interface AgentState {
   historyRead: { operations: HistoryReadState; events: HistoryReadState }
   config: LLMConfig
   configRevision: string | null
+  /** Ephemeral desktop route. Authorization may change without a config revision bump. */
+  nativeChat?: NativeChatState
+  nativeCruise?: NativeCruise
   configEpochInvalid: boolean
   settingsDraft: SettingsDraft<LLMConfig> | null
   settingsSave: { status: "idle" | "pending" | "unknown" | "conflict" | "review" | "saved"; pending: SettingsSubmission<LLMConfig> | null }
@@ -570,7 +575,9 @@ export type AgentAction =
   | { type: "SET_FAILURE_EVENTS"; events: FailureEvent[]; read?: HistoryReadState }
   | { type: "SET_HISTORY_READ"; section: "operations" | "events"; read: HistoryReadState }
   | { type: "SET_CONFIG"; config: Partial<LLMConfig> }
-  | { type: "SET_CONFIG_SNAPSHOT"; config: Partial<LLMConfig>; revision: string | null; id?: string; conflict?: boolean; appliedRevision?: string; confirmedSecrets?: Array<"api_key" | "vision_api_key">; conversationFontSize?: ConversationFontSize; sendShortcut?: SendShortcut }
+  | { type: "SET_NATIVE_CRUISE"; status: NativeCruise }
+  | { type: "EXPIRE_NATIVE_CRUISE"; revision: string }
+  | { type: "SET_CONFIG_SNAPSHOT"; config: Partial<LLMConfig>; revision: string | null; nativeChat?: NativeChatState; nativeCruise?: NativeCruise; id?: string; conflict?: boolean; appliedRevision?: string; confirmedSecrets?: Array<"api_key" | "vision_api_key">; conversationFontSize?: ConversationFontSize; sendShortcut?: SendShortcut }
   | { type: "BEGIN_SETTINGS_SAVE"; submission: SettingsSubmission<LLMConfig> }
   | { type: "SETTINGS_SAVE_UNKNOWN"; id: string; error?: string }
   | { type: "BEGIN_IMMEDIATE_SAVE"; id: string; revision: string; patch: Partial<LLMConfig>; audit?: SecurityAuditEntry | null }
@@ -1020,6 +1027,8 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
           appCandidates: null,
           appRegistrySummary: null,
           configRevision: null,
+          nativeChat: undefined,
+          nativeCruise: undefined,
           configEpochInvalid: false,
           ...savesAfterConnectionDrop(state),
           codingHistoryConnectionRevision,
@@ -1027,6 +1036,8 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
           isProcessing: false,
           processingStatus: null,
           threadBusyById: {},
+          loopStatusByThreadId: {},
+          loopSuggest: null,
           streamingContent: "",
           streamingReasoning: "",
           overlayStandby: null,
@@ -1040,7 +1051,8 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
       // or the restarted Companion's first snapshot reads as a foreign epoch.
       return { ...state, connectionState: action.state, codingHistoryConnectionRevision,
         ...(action.state !== "connected" ? {
-          configRevision: null, configEpochInvalid: false,
+          configRevision: null, configEpochInvalid: false, nativeChat: undefined, nativeCruise: undefined,
+          loopStatusByThreadId: {}, loopSuggest: null,
           ...savesAfterConnectionDrop(state),
         } : {}),
         codingHistory: action.state === "connected" ? state.codingHistory : null,
@@ -1238,6 +1250,12 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
       return { ...state, historyRead: { ...state.historyRead, [action.section]: action.read } }
     case "SET_CONFIG":
       return { ...state, config: { ...state.config, ...action.config } }
+    case "SET_NATIVE_CRUISE":
+      if (state.connectionState !== "connected" || !state.configRevision || state.configEpochInvalid ||
+          !state.config.native_approval_policy) return state
+      return { ...state, nativeCruise: action.status }
+    case "EXPIRE_NATIVE_CRUISE":
+      return state.nativeCruise?.revision === action.revision ? { ...state, nativeCruise: undefined } : state
     case "SET_CONFIG_SNAPSHOT": {
       const pending = state.settingsSave.pending
       const matched = !!pending && !!action.id && action.id === pending.id
@@ -1248,6 +1266,8 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
           return { ...state,
             // An unorderable epoch needs a fresh connection/snapshot before saving.
             configRevision: order === "unordered" ? null : state.configRevision,
+            nativeChat: order === "unordered" ? undefined : state.nativeChat,
+            nativeCruise: order === "unordered" ? undefined : state.nativeCruise,
             configEpochInvalid: order === "unordered",
             settingsSave: matched || (order === "unordered" && pending)
               ? { status: "unknown", pending: null } : state.settingsSave,
@@ -1278,6 +1298,9 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
           : { ...immediateSave, matchedRevision: revision ?? immediateSave.matchedRevision }
       }
       return { ...state, config, configRevision: revision, settingsDraft, settingsSave, immediateSave,
+        nativeChat: revision && action.config.native_approval_policy ? action.nativeChat : undefined,
+        nativeCruise: revision && action.config.native_approval_policy && state.connectionState === "connected"
+          ? action.nativeCruise : undefined,
         sendShortcut: action.sendShortcut ?? state.sendShortcut,
         conversationFontSize: action.conversationFontSize ?? state.conversationFontSize }
     }

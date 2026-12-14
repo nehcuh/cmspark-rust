@@ -59,7 +59,9 @@ import { previewImageSafe } from "../utils/computer-utils"
 import type { MessageAttachment } from "../types"
 import { FleetFollowupChoice } from "./FleetFollowupChoice"
 import {
-  CompanionMark,
+  IconChevronRight,
+  IconNotebook,
+  IconApps,
   IconBranch,
   IconChat,
   IconChevronDown,
@@ -72,12 +74,17 @@ import {
   IconRefresh,
   type IconProps,
 } from "../ui/icons"
+import { chatSurface, type ChatSurfaceMode } from "../utils/chat-surface"
+import { Mascot } from "../ui/Mascot"
 import { emptyStateCopy, type EmptyInvite } from "../empty-state-copy"
 import { compactBannerKind } from "../utils/context-window-copy"
 import { truncationHonestyChip } from "../chat-shell-copy"
 import { RunProgress } from "./RunProgress"
 import {
   LoopStatusRow,
+  LoopAction,
+  loopAction,
+  contractSummary,
   LoopSuggestCard,
   FleetSuggestCard,
   RoundLimitHint,
@@ -315,6 +322,9 @@ export function ChatView() {
     : null
   const runTerminal = activeThreadId ? runTerminalByThreadId[activeThreadId] ?? null : null
   const loopSuggestVisible = Boolean(loopSuggest && loopSuggest.threadId === activeThreadId)
+  const action = loopAction(activeThread, loopView, chatSurface(state, activeThread?.config_override).mode,
+    state.nativeCruise?.tools_enabled === true && !state.overlayStandby && !hydrating &&
+    !threadBusy && !runBusy && !loopSuggestVisible && pendingConfirmToolNames.size === 0)
   const showRoundLimitHint = shouldShowRoundLimitHint(loopView, runTerminal, loopSuggestVisible)
   // #513: per-thread map — only the active thread's card renders.
   const fleetSuggest = activeThreadId ? fleetSuggestByThreadId[activeThreadId] ?? null : null
@@ -534,7 +544,7 @@ export function ChatView() {
           !hydrating &&
           !streamingContent &&
           !streamingReasoning &&
-          !processingLabel && <EmptyState level={level} includePage={chatContext?.include_page !== false} />}
+          !processingLabel && <EmptyState level={level} mode={chatSurface(state, activeThread?.config_override).mode} includePage={chatContext?.include_page !== false} />}
         {transcriptItems.map((item, i) => {
           const itemIsLast = i === transcriptItems.length - 1
           const liveFrontier = i === liveFrontierIdx
@@ -621,6 +631,7 @@ export function ChatView() {
           <div style={styles.agentMsg}>
             <LoopStatusRow
               view={loopView}
+              contract={contractSummary(activeThread)}
               threadId={activeThreadId}
               pendingConfirms={pendingConfirmToolNames.size}
             />
@@ -628,6 +639,11 @@ export function ChatView() {
         ) : showRoundLimitHint ? (
           <div style={styles.agentMsg}>
             <RoundLimitHint />
+          </div>
+        ) : null}
+        {action && activeThreadId ? (
+          <div style={styles.agentMsg}>
+            <LoopAction key={activeThreadId} threadId={activeThreadId} action={action} thread={activeThread} />
           </div>
         ) : null}
         {loopSuggest && loopSuggest.threadId === activeThreadId && activeThreadId ? (
@@ -666,7 +682,7 @@ export function ChatView() {
 }
 
 function ReplyAuthor() {
-  return <span className="cm-speaker"><CompanionMark size={16} />CMspark</span>
+  return <span className="cm-speaker"><Mascot size={20} />CMspark</span>
 }
 
 /** 48px transcript thumb — preview JPEG or empty tile + name. No lightbox. */
@@ -1163,15 +1179,7 @@ function toolResultUserHint(result: any): string | null {
     /COOKIE_TRUST|Cookie 信任域|not in the trusted_domains|Access to cookie for domain/i.test(err) ||
     result.data?.error_code === "COOKIE_TRUST_DENIED"
   ) {
-    const dom =
-      typeof result.data?.target_domain === "string" && result.data.target_domain
-        ? result.data.target_domain
-        : "该域名"
-    return (
-      `Cookie 被拦：「${dom}」不在信任名单。` +
-      `设置 → 安全设置 → Cookie 信任域 → 管理信任域，添加域名后重试。` +
-      `全自动巡航不会自动放行 Cookie。`
-    )
+    return "本扩展不提供 Cookie 读写工具。请在 Chrome 完成登录后，直接使用对应标签页。"
   }
   // First line of multi-line Chinese errors (skip English "Security Block:" title line)
   const first = err
@@ -2045,7 +2053,12 @@ type SuggestItem =
   | { label: string; action: "compose" | "packs" | "cockpit"; Icon: (p: IconProps) => JSX.Element }
 
 const inviteRowCSS = `
-  .invite-row { color: ${tokens.text}; }
+  .invite-row { color: ${tokens.text}; background: ${tokens.bgElevated}; }
+  .invite-row:hover, .invite-row:focus-visible { background: ${tokens.accentSoft}; border-color: ${tokens.userBubbleBorder}; }
+  .cm-invite-icon { color: ${tokens.accent}; display: inline-flex; }
+  [data-coding-entry-hints] summary { list-style: none; padding: 6px; }
+  [data-coding-entry-hints] summary::before { content: "›"; display: inline-block; margin-right: 6px; }
+  [data-coding-entry-hints][open] summary::before { transform: rotate(90deg); }
   .invite-row:hover,
   .invite-row:focus-visible { color: ${tokens.accentText}; }
   .invite-row:focus-visible {
@@ -2112,8 +2125,9 @@ function InvitationRows({ items }: { items: SuggestItem[] }) {
               fillComposer(it.fill)
             }}
           >
-            <Icon size={16} />
-            {it.label}
+            <span className="cm-invite-icon"><Icon size={17} /></span>
+            <span style={{ flex: 1 }}>{it.label}</span>
+            <IconChevronRight size={15} style={{ color: tokens.textMuted }} />
           </button>
         )
       })}
@@ -2124,19 +2138,22 @@ function InvitationRows({ items }: { items: SuggestItem[] }) {
 function inviteIcon(it: EmptyInvite): (p: IconProps) => JSX.Element {
   if (it.kind === "action" && it.action === "cockpit") return IconMonitor
   if (it.kind === "action") return IconList
-  if (it.label.includes("起草")) return IconChat
-  return IconGlobe
+  if (it.label.includes("总结")) return IconNotebook
+  if (it.label.includes("操作") || it.label.includes("待办")) return IconApps
+  return IconChat
 }
 
-export function EmptyState({ level, includePage = true }: {
+export function EmptyState({ level, mode = "legacy", includePage = true }: {
+  mode?: ChatSurfaceMode
   level: "chat" | "browser" | "computer"
   includePage?: boolean
 }) {
   const [pageTitle, setPageTitle] = useState<string | null>(null)
   const [omitPage, setOmitPage] = useState(false)
+  const promptForPage = includePage && (mode === "local" || mode === "profile" || mode === "legacy")
 
   useEffect(() => {
-    if (!includePage) return
+    if (!promptForPage) return
     const refresh = () => {
       chrome.tabs.query({ active: true, lastFocusedWindow: true }, (tabs) => {
         if (chrome.runtime.lastError) {
@@ -2159,9 +2176,9 @@ export function EmptyState({ level, includePage = true }: {
       chrome.tabs.onActivated.removeListener(onActivated)
       chrome.tabs.onUpdated.removeListener(onUpdated)
     }
-  }, [includePage])
+  }, [promptForPage])
 
-  const { title, hint, items, pageChip } = emptyStateCopy(level, !includePage || omitPage ? null : pageTitle)
+  const { title, hint, items, pageChip } = emptyStateCopy(level, !promptForPage || omitPage ? null : pageTitle, mode)
   const rows: SuggestItem[] = items.map((it) =>
     it.kind === "fill"
       ? { label: it.label, fill: it.fill, Icon: inviteIcon(it) }
@@ -2172,27 +2189,23 @@ export function EmptyState({ level, includePage = true }: {
 
   return (
     <div style={styles.empty} data-testid={testId}>
-      <CompanionMark size={36} />
-      <div style={styles.emptyTitle}>{title}</div>
+      <Mascot size={62} />
+      <h2 style={styles.emptyTitle}>{title}</h2>
       {hint ? <div style={styles.emptyHint}>{hint}</div> : null}
-      {rows.length > 0 ? <InvitationRows items={rows} /> : null}
-      <div style={styles.codingEntryHints} data-coding-entry-hints>
-        <div>{codingHandoffCopy.emptyCodeHint}</div>
-        <div>{codingHandoffCopy.emptyMessageCodeHint}</div>
-      </div>
       {pageChip ? (
         <div style={styles.pageChip} data-testid="empty-page-chip">
-          <span style={styles.pageChipText}>{pageChip}</span>
-          <button
-            type="button"
-            style={styles.pageChipHide}
-            aria-label="隐藏当前页"
-            onClick={() => setOmitPage(true)}
-          >
-            ×
-          </button>
+          <IconGlobe size={14} />
+          <span style={styles.pageChipText} title={pageChip}>{pageChip}</span>
+          <button type="button" style={styles.pageChipHide} aria-label="隐藏当前页"
+            title="隐藏当前页提示" onClick={() => setOmitPage(true)}>×</button>
         </div>
       ) : null}
+      {rows.length > 0 ? <InvitationRows items={rows} /> : null}
+      {promptForPage && <details style={styles.codingEntryHints} data-coding-entry-hints>
+        <summary style={{ cursor: "pointer" }}>编程快捷指令</summary>
+        <div>{codingHandoffCopy.emptyCodeHint}</div>
+        <div>{codingHandoffCopy.emptyMessageCodeHint}</div>
+      </details>}
     </div>
   )
 }
@@ -2312,100 +2325,38 @@ const styles: Record<string, React.CSSProperties> = {
     flexDirection: "column",
   },
   empty: {
-    width: "100%",
-    maxWidth: 470,
-    marginInline: "auto",
-    boxSizing: "border-box",
-    flex: 1,
-    display: "flex",
-    flexDirection: "column",
-    alignItems: "flex-start",
-    justifyContent: "safe center",
-    color: tokens.text,
-    textAlign: "left",
-    padding: "clamp(16px, 6vh, 56px) 8px 16px",
-    fontFamily: tokens.font,
+    width: "100%", maxWidth: 376, marginInline: "auto", boxSizing: "border-box",
+    flex: 1, display: "flex", flexDirection: "column", alignItems: "center",
+    justifyContent: "safe center", textAlign: "center", color: tokens.text,
+    padding: "16px 8px", fontFamily: tokens.font,
   },
   emptyTitle: {
-    fontSize: `clamp(${tokens.emptyTitle}px, 4vw, 32px)`,
-    fontFamily: "Songti SC, Noto Serif CJK SC, SimSun, serif",
-    fontWeight: 600,
-    color: tokens.text,
-    margin: "12px 0 8px",
-    letterSpacing: "-0.035em",
-    lineHeight: 1.25,
+    fontSize: "clamp(20px, 4vw, 26px)", fontWeight: 600, color: tokens.text,
+    margin: "10px 0 6px", letterSpacing: "-0.025em", lineHeight: 1.4,
   },
   emptyHint: {
-    fontSize: 13,
-    color: tokens.textSecondary,
-    lineHeight: 1.5,
-    maxWidth: 260,
-    margin: "0 0 16px",
+    fontSize: 13, color: tokens.textSecondary, lineHeight: 1.5, maxWidth: 260, margin: "0 0 16px",
   },
   codingEntryHints: {
-    fontSize: 11,
-    color: tokens.textSecondary,
-    lineHeight: 1.35,
-    maxWidth: 260,
-    margin: "8px 0 0",
+    fontSize: 12, color: tokens.textMuted, lineHeight: 1.6, maxWidth: 300, marginTop: 10,
   },
   pageChip: {
-    display: "flex",
-    alignItems: "center",
-    gap: 6,
-    marginTop: 12,
-    maxWidth: 260,
-    width: "100%",
-    padding: "6px 8px 6px 12px",
-    border: `1px solid ${tokens.border}`,
-    borderRadius: tokens.radiusPill,
-    background: tokens.bgMuted,
-    color: tokens.textSecondary,
-    fontSize: 12,
-    fontFamily: tokens.font,
-    boxSizing: "border-box" as const,
+    display: "flex", alignItems: "center", gap: 6, maxWidth: "100%", color: tokens.textMuted, fontSize: 12,
   },
   pageChipText: {
-    overflow: "hidden",
-    textOverflow: "ellipsis",
-    whiteSpace: "nowrap" as const,
-    flex: 1,
-    textAlign: "left" as const,
+    overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0,
   },
   pageChipHide: {
-    flexShrink: 0,
-    border: "none",
-    background: "transparent",
-    cursor: "pointer",
-    color: tokens.textMuted,
-    fontSize: 14,
-    lineHeight: 1,
-    padding: "0 4px",
-    fontFamily: tokens.font,
+    flexShrink: 0, border: "none", background: "transparent", cursor: "pointer",
+    color: tokens.textMuted, fontSize: 15, width: 24, height: 24, padding: 0,
   },
   inviteCol: {
-    display: "flex",
-    flexDirection: "column",
-    gap: 4,
-    width: "100%",
-    maxWidth: 340,
-    alignItems: "flex-start",
+    display: "grid", gap: 8, width: "100%", maxWidth: 320, marginTop: 22,
   },
   inviteRow: {
-    display: "flex",
-    alignItems: "center",
-    gap: 10,
-    width: "100%",
-    padding: "10px 12px",
-    border: `1px solid ${tokens.border}`,
-    background: "transparent",
-    fontSize: 14,
-    fontWeight: 400,
-    borderRadius: tokens.radiusLg,
-    lineHeight: 1.4,
-    cursor: "pointer",
-    fontFamily: tokens.font,
-    textAlign: "left" as const,
+    display: "flex", alignItems: "center", gap: 12, width: "100%", padding: "13px 15px",
+    border: `1px solid ${tokens.border}`, fontSize: 14, fontWeight: 500, borderRadius: 12,
+    lineHeight: 1.4, cursor: "pointer", fontFamily: tokens.font, textAlign: "left",
   },
   userMsg: {
     display: "flex",

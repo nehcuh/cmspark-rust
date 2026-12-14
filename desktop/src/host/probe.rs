@@ -89,8 +89,8 @@ impl Request {
         } else {
             let fields = &m["llm_override"];
             if !fields.is_null() {
-                let protocol = if endpoint.provider() == Provider::Anthropic {
-                    "anthropic"
+                let protocol = if remote {
+                    endpoint.provider().protocol()
                 } else {
                     "openai"
                 };
@@ -111,7 +111,7 @@ impl Request {
             }
             vec![json!({"role":"user","content":"连接测试。请只回复 OK。"})]
         };
-        if !store::host_config::valid_model(&model) {
+        if !store::host_config::valid_model(&model) || endpoint.mentions_credential(&model) {
             return Err(INVALID.into());
         }
         Ok(Self {
@@ -178,7 +178,10 @@ impl Request {
             return reply;
         }
         let mut reply = json!({"type":self.task.kind(),"ok":true,"model_name":self.model,
-            "base_url":self.endpoint.base(),"native_vision":image});
+            "native_vision":image});
+        if self.endpoint.provider() == Provider::Local {
+            reply["base_url"] = json!(self.endpoint.base());
+        }
         if self.fallback && !image {
             reply["vision_fallback"] = json!({"ok":false,"error":"尚未启用独立视觉模型。"});
         }

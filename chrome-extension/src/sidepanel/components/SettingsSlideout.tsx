@@ -1,5 +1,8 @@
 import { QWEN_VL_DEFAULT_VARIANT, QWEN_VL_VARIANTS, type QwenVlVariant } from "../../shared/computer/qwen-vl-catalog"
 import { PairingCode } from "./PairingCode"
+import { NativeCruiseControls } from "./NativeCruiseControls"
+import { refreshCruise } from "../utils/native-cruise"
+import { desktopPermissionView } from "./ComposerCruisePicker"
 import { DesktopMaximumDialog } from "./DesktopMaximumDialog"
 // Settings slideout panel for LLM configuration + NetSec (migrated from 场景 panel)
 
@@ -36,7 +39,8 @@ import {
 import { Modal } from "./ui/Modal"
 import { isVisibleFocusTarget, restoreFocusReturn } from "../navigation/focus-return"
 import { connectionLabel, tokens } from "../ui/tokens"
-import { effortLevels, modelSpec, modelSuggestions, reasoningWireEffort, type ReasoningEffort } from "../utils/reasoning-effort"
+import { effortLevels, modelSpec, modelSuggestions, orderedEfforts, reasoningWireEffort, type ReasoningEffort } from "../utils/reasoning-effort"
+import { NativeChatConnection } from "./NativeChatConnection"
 import { CHAT_OUTPUT_LIMIT_MAX, calculateChatOutputBudget, effectiveContextWindow, isChatOutputLimit } from "../utils/chat-output-policy"
 import { UserEnvSection } from "./UserEnvSection"
 import { SiteCounterSettingsSection } from "./SiteCounterSettingsSection"
@@ -46,7 +50,7 @@ import { OutboundMcpSettingsSection } from "./OutboundMcpSettingsSection"
 import { CodingHandoffSettingsSection } from "./CodingHandoffSettingsSection"
 import { NativeObsidianSettings } from "./NativeObsidianSettings"
 import { ProjectDirectorySettingsSection } from "./ProjectDirectorySettingsSection"
-import { SettingsNavRow, SettingsPage } from "./SettingsPage"
+import { SettingsNavRow, SettingsPage, SettingsCategoryIcon, SettingsShortcuts } from "./SettingsPage"
 import { EnterpriseSessionSettings } from "./EnterpriseSession"
 import { SettingsModelUses } from "./SettingsModelUses"
 import { ModelCenterControls, type ModelCenterSyncReceipt } from "./ModelCenterControls"
@@ -180,7 +184,7 @@ const BROWSER_STT_SUPPORT = detectSpeechRecognition(
 type SettingsRoute =
   | { view: "home" }
   | { view: "category"; category: SettingsCategoryId }
-  | { view: "destination"; category: SettingsCategoryId; destination: SettingsDestinationId }
+  | { view: "destination"; category: SettingsCategoryId; destination: SettingsDestinationId; fromHome?: "search" | "shortcut" }
 
 const settingsCategories = Object.keys(SETTINGS_CATEGORIES) as SettingsCategoryId[]
 const settingsDestinations = Object.keys(SETTINGS_DESTINATIONS) as SettingsDestinationId[]
@@ -194,12 +198,10 @@ function revealSettingsPanel() {
 
 export function SettingsSlideout() {
   const { state, dispatch } = useAgentStore()
-  const approvalPolicy = state.config.native_approval_policy
-  const launchOnly = approvalPolicy === "manual_with_app_launch" || state.desktopLaunchOnly
+  const { native, launchOnly, ready: permissionsReady, maximum, unattendedLaunch, launchActive, cruise } = desktopPermissionView(state)
   const host = useContextPanelHostOptional()
   const [showKey, setShowKey] = useState(false)
   const [showAuditLog, setShowAuditLog] = useState(false)
-  const [trustedDomainsConfirm, setTrustedDomainsConfirm] = useState(false)
   const [autoApprovedConfirm, setAutoApprovedConfirm] = useState(false)
   const [wsPaired, setWsPaired] = useState<boolean | null>(null)
   const [wsDesktop, setWsDesktop] = useState("")
@@ -232,7 +234,7 @@ export function SettingsSlideout() {
   const [unattendedAckSession, setUnattendedAckSession] = useState(false)
   const [unattendedIncludeProtocol, setUnattendedIncludeProtocol] = useState(false)
   useEffect(() => {
-    if (!approvalPolicy && state.connectionState === "connected") return
+    if (!native && state.connectionState === "connected") return
     setEntBConfirm(false)
     setEntBPhrase("")
     setEntBMsg(null)
@@ -246,7 +248,7 @@ export function SettingsSlideout() {
     setUnattendedAckSession(false)
     setUnattendedIncludeProtocol(false)
     setDesktopMaximumDialog(false)
-  }, [approvalPolicy, state.connectionState])
+  }, [native, state.connectionState])
   // WP5-I4 实验区:删除模型两步确认按钮的待命态(非 store——纯组件内 UI 态)。
   const modelChecksHeading = useRef<HTMLDivElement>(null)
   const modelStorageHeading = useRef<HTMLDivElement>(null)
@@ -354,18 +356,23 @@ export function SettingsSlideout() {
     const frame = requestAnimationFrame(() => lastSettingsFocus.current?.focus())
     return () => cancelAnimationFrame(frame)
   }, [state.computerModelLicenseDoor, state.settingsOpen, state.settingsFocusSection])
-  const selectSettingsPage = useCallback((id: string, category?: SettingsCategoryId) => {
+  const selectSettingsPage = useCallback((id: string, category?: SettingsCategoryId, fromHome?: "search" | "shortcut") => {
     const destination = resolveSettingsDestination(id)
     if (!destination) return
     focusTarget.current = `[data-settings-destination="${destination}"] h3`
-    setSettingsRoute({ view: "destination", category: category ?? SETTINGS_DESTINATIONS[destination].category, destination })
+    setSettingsRoute({ view: "destination", category: category ?? SETTINGS_DESTINATIONS[destination].category, destination, fromHome })
   }, [])
   const selectSettingsCategory = (category: SettingsCategoryId) => {
     focusTarget.current = "#settings-category-heading"
     setSettingsRoute({ view: "category", category })
   }
   const goBackInSettings = () => {
-    if (settingsRoute.view === "destination") {
+    if (settingsRoute.view === "destination" && settingsRoute.fromHome) {
+      focusTarget.current = settingsRoute.fromHome === "search"
+        ? '.cm-settings-home [role="search"] input'
+        : `[data-settings-shortcut="${settingsRoute.destination}"]`
+      setSettingsRoute({ view: "home" })
+    } else if (settingsRoute.view === "destination") {
       focusTarget.current = `[data-settings-open-destination="${settingsRoute.destination}"]`
       setSettingsRoute({ view: "category", category: settingsRoute.category })
     } else if (settingsRoute.view === "category") {
@@ -397,12 +404,19 @@ export function SettingsSlideout() {
     window.dispatchEvent(new CustomEvent("cmspark:open-workspace-destination", { detail: destination }))
   }
 
-  const elevatedTrust = isElevatedTrust({
+  const showingCruise = settingsInteractive && activeDestination === "privacy-autonomy" && !!cruise
+  useEffect(() => { if (showingCruise) refreshCruise() }, [showingCruise])
+  const activeCruise = !!cruise && cruise.tier !== "off"
+  const elevatedTrust = native ? activeCruise || launchActive : isElevatedTrust({
     auto_approve_dangerous: state.config.auto_approve_dangerous,
     auto_approve_enterprise_tools: state.config.auto_approve_enterprise_tools,
     allow_all_schemes: state.config.allow_all_schemes,
     unattendedArmed: state.unattended?.armed === true,
   })
+
+  const permissionStatus = native
+    ? [activeCruise && "网页巡航已开启", launchActive && "启动应用已授权"].filter(Boolean).join("、")
+    : "有高权限开关已开启"
 
   // P0-2B: check on open whether a WS pairing secret is already stored, so the
   // status badge reflects the real pairing state (not just connection state).
@@ -943,9 +957,10 @@ export function SettingsSlideout() {
       Object.assign(config, { [key]: draft.value[key] })
     }
   }
-  const spec = modelSpec(config.protocol, config.base_url, config.model_name, config.reasoning_effort)
+  // Native config.llm describes the local task default, not necessarily the active chat endpoint.
+  const spec = native ? undefined : modelSpec(config.protocol, config.base_url, config.model_name, config.reasoning_effort)
   const support = spec?.support ?? "unsupported"
-  const wireEffort = reasoningWireEffort(support, config.reasoning_effort)
+  const wireEffort = native ? config.reasoning_effort ?? "low" : reasoningWireEffort(support, config.reasoning_effort)
   const toggleOnly = support === "switch" || support === "adaptive-switch"
   const budget = calculateChatOutputBudget(effectiveContextWindow(config.context_window).effective, spec, config.max_tokens, config.reasoning_effort)
   const saveBlocked = settingsSaveDisabled(state.configHydratedFromCompanion) || !draft ||
@@ -1533,14 +1548,6 @@ export function SettingsSlideout() {
     })
   }
 
-  const handleTrustedDomainsChange = (value: string) => {
-    const trusted_domains = value
-      .split(/\n|,/)
-      .map(domain => domain.trim())
-      .filter(Boolean)
-    dispatch({ type: "EDIT_SETTINGS_DRAFT", config: { trusted_domains } })
-  }
-
   const handleAutoApprovedDomainsChange = (value: string) => {
     const auto_approved_domains = value
       .split(/\n|,/)
@@ -1578,7 +1585,7 @@ export function SettingsSlideout() {
   }
 
   const handleEnterpriseAutoApproveToggle = (checked: boolean) => {
-    if (approvalPolicy) return
+    if (native) return
     if (!checked) {
       submitImmediate({ auto_approve_enterprise_tools: false })
       setEntBConfirm(false)
@@ -1592,7 +1599,7 @@ export function SettingsSlideout() {
   }
 
   const handleEnterpriseAutoApproveConfirm = () => {
-    if (approvalPolicy) return
+    if (native) return
     if (entBPhrase.trim() !== ENT_B_PHRASE) {
       setEntBMsg(`请输入「${ENT_B_PHRASE}」`)
       return
@@ -1835,10 +1842,13 @@ export function SettingsSlideout() {
     })
   }
 
-  const openSettingsPanel = async (panel: "apps" | "knowledge") => {
-    const destination = panel === "apps" ? "tools-desktop" : "data-knowledge"
-    if (!host || activeDestination !== destination || panelRoute.current !== settingsRoute || !canOpenPanel()) return
-    const label = panel === "apps" ? "应用" : "知识"
+  const openSettingsPanel = async (panel: "apps" | "knowledge" | "mcp") => {
+    const allowedPage = panel === "apps"
+      ? activeDestination === "tools-desktop" || (activeDestination === "privacy-autonomy" && launchOnly && permissionsReady)
+      : panel === "mcp" ? activeDestination === "tools-mcp" && native && permissionsReady
+      : activeDestination === "data-knowledge"
+    if (!host || !allowedPage || panelRoute.current !== settingsRoute || !canOpenPanel()) return
+    const label = panel === "apps" ? "应用" : panel === "mcp" ? "MCP 服务" : "知识"
     try {
       const opened = await host.openPanelForce(panel)
       if (panelRoute.current !== settingsRoute) return
@@ -1848,8 +1858,9 @@ export function SettingsSlideout() {
     }
   }
 
+  const chatSynced = state.connectionState === "connected" && !!state.configRevision && !state.configEpochInvalid
   const pairingLabel = wsPaired === null ? "正在检测连接" : wsPaired === false ? "尚未配对 · 前往连接设置"
-    : state.connectionState !== "connected" ? "Companion 未连接 · 前往连接设置" : null
+    : state.connectionState !== "connected" ? "桌面端未连接 · 前往连接设置" : null
   const pairingControl = pairingLabel && (wsPaired === null
     ? <span className="cm-settings-connection-status">{pairingLabel}</span>
     : <button type="button" onClick={() => selectSettingsPage("connection-pairing")}>{pairingLabel}</button>)
@@ -1865,33 +1876,35 @@ export function SettingsSlideout() {
     >
         <div className="cm-settings-content" onFocusCapture={event => { lastSettingsFocus.current = event.target as HTMLElement }} {...(licenseDoorShouldOpen(state.computerModelLicenseDoor) ? { inert: "" } : {})}>
         <div className="cm-settings-header" style={styles.header}>
-          <h3 style={{ margin: 0, fontSize: 15 }}>设置</h3>
+          {settingsRoute.view === "home" ? <h2 id="settings-home-heading">设置</h2> :
+            <button type="button" className="cm-settings-back" onClick={goBackInSettings} disabled={footerBusy}>
+              <span aria-hidden="true">‹</span>{settingsRoute.view === "destination" && !settingsRoute.fromHome ? `返回${SETTINGS_CATEGORIES[settingsRoute.category].title}` : "返回设置首页"}
+            </button>}
+          {wsPaired && state.connectionState === "connected" && <span className="cm-synced">已连接桌面端</span>}
           <button type="button" aria-label="关闭设置" className="cm-icon-button" style={styles.closeBtn} disabled={footerBusy} onClick={() => dispatch({ type: "TOGGLE_SETTINGS" })}>✕</button>
         </div>
 
         <div className="cm-settings-status">
-          <span className="cm-sr-only" role="status" aria-live="polite">{[wsPaired === null ? "正在检测连接" : wsPaired === false ? "尚未配对" : "", elevatedTrust ? "有高权限开关已开启" : "", state.immediateSave?.status === "unknown" ? state.immediateSave.error : "", immediateNotice].filter(Boolean).join("；")}</span>
+          <span className="cm-sr-only" role="status" aria-live="polite">{[wsPaired === null ? "正在检测连接" : wsPaired === false ? "尚未配对" : "", elevatedTrust ? permissionStatus : "", state.immediateSave?.status === "unknown" ? state.immediateSave.error : "", immediateNotice].filter(Boolean).join("；")}</span>
           {(state.immediateSave?.status === "unknown" && state.immediateSave.error) || immediateNotice ? <div role="status">{state.immediateSave?.status === "unknown" && state.immediateSave.error ? state.immediateSave.error : immediateNotice}</div> : null}
           {settingsRoute.view !== "home" && activeDestination !== "connection-pairing" && pairingControl}
-          {elevatedTrust && <button type="button" onClick={() => selectSettingsPage("privacy-autonomy")}>有高权限开关已开启 · 查看安全设置</button>}
+          {elevatedTrust && activeDestination !== "privacy-autonomy" && <button type="button" onClick={() => selectSettingsPage("privacy-autonomy")}>{permissionStatus} · 查看安全设置</button>}
         </div>
         <div className="cm-settings-layout">
           <nav aria-label="设置分类" className="cm-settings-nav" hidden={!activeCategory}>
             {settingsCategories.map(category => <button type="button" key={category} aria-current={activeCategory === category ? "page" : undefined}
-              onClick={() => selectSettingsCategory(category)}>{SETTINGS_CATEGORIES[category].title}</button>)}
+              disabled={footerBusy} onClick={() => selectSettingsCategory(category)}><SettingsCategoryIcon category={category} />{SETTINGS_CATEGORIES[category].title}</button>)}
           </nav>
           <div ref={settingsBody} className="cm-settings-body" style={styles.body} {...(footerBusy ? { inert: "" } : {})}>
-            {settingsRoute.view !== "home" && <button type="button" className="cm-settings-back" onClick={goBackInSettings}>
-              <span aria-hidden="true">‹</span> {settingsRoute.view === "category" ? "返回设置首页" : `返回${SETTINGS_CATEGORIES[settingsRoute.category].title}`}
-            </button>}
             <section hidden={settingsRoute.view !== "home"} className="cm-settings-home" aria-labelledby="settings-home-heading">
-              <h3 id="settings-home-heading">设置首页</h3>
               {pairingControl && <div className="cm-settings-status cm-settings-home-status">{pairingControl}</div>}
-              <SettingsIntentBar onIntent={applySettingsIntent} onOpenSection={selectSettingsPage} onOpenDestination={openWorkspaceDestination}
+              <SettingsIntentBar onIntent={applySettingsIntent} onOpenSection={id => selectSettingsPage(id, undefined, "search")} onOpenDestination={openWorkspaceDestination}
                 nativeData={nativeData}
                 active={settingsRoute.view === "home" && settingsInteractive} connected={state.connectionState === "connected" && wsPaired === true}
                 knowledgeScope={state.activeThreadId ? { id: state.activeThreadId, mode: state.knowledgeSelectionMode, selected: state.activeKnowledgeIds } : undefined}
                 reasoningDisplay={state.showReasoningMode} onReasoningDisplay={mode => dispatch({ type: "SET_SHOW_REASONING_MODE", mode, persist: false })} />
+              <SettingsShortcuts chat={state.nativeChat} connected={chatSynced} onOpen={id => selectSettingsPage(id, undefined, "shortcut")} />
+              <h3 className="cm-settings-group">全部设置</h3>
               <div className="cm-settings-categories">
                 {settingsCategories.map(category => <SettingsNavRow key={category} {...SETTINGS_CATEGORIES[category]}
                   category={category} onClick={() => selectSettingsCategory(category)} />)}
@@ -1970,6 +1983,12 @@ export function SettingsSlideout() {
 
           <SettingsPage id="model-chat" active={activeDestination === "model-chat"}>
           {/* --- LLM Settings --- */}
+          {!native && !chatSynced ? <p className="cm-settings-note" role="status">连接桌面端并同步设置后，即可选择协议。</p>
+          : native ? <NativeChatConnection
+            active={activeDestination === "model-chat" && settingsInteractive}
+            connected={permissionsReady}
+            chat={state.nativeChat}
+          /> : <>
           <p className="cm-settings-note">默认连接适用于对话、听写纠错、继承默认模型的会议纪要、使用主模型的活动提取和后台任务。启用主模型看图时，附图也使用该连接。</p>
 
           <div style={styles.field}>
@@ -2151,17 +2170,19 @@ export function SettingsSlideout() {
             )}
           </div>
 
+          </>}
           <div style={styles.field}>
             <label htmlFor="reasoning-effort" style={styles.label}>思考强度</label>
             <select id="reasoning-effort" style={styles.input} value={wireEffort ?? ""} disabled={!wireEffort}
               onChange={e => dispatch({ type: "EDIT_SETTINGS_DRAFT", config: { reasoning_effort: e.target.value as ReasoningEffort } })}>
               {!wireEffort && <option value="">由服务决定</option>}
-              {effortLevels[support].map(level => <option key={level} value={level}>
+              {(native ? orderedEfforts : effortLevels[support]).map(level => <option key={level} value={level}>
                 {toggleOnly && level === "high" ? "开启" : { none: "关闭", minimal: "最低", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最高" }[level]}
               </option>)}
             </select>
             <div style={styles.helpText}>
-              {!wireEffort ? "当前服务或模型暂未确认支持可调档位。"
+              {native ? "桌面端会按当前模型支持的档位调整。不支持时由服务决定。"
+                : !wireEffort ? "当前服务或模型暂未确认支持可调档位。"
                 : toggleOnly ? "该型号支持开启或关闭思考。" : `实际发送 ${wireEffort}。思考和正文共用单次输出预算。`}
             </div>
           </div>
@@ -2179,6 +2200,7 @@ export function SettingsSlideout() {
             </div>
           </div>
 
+          {!native && <>
           <div style={styles.field}>
             <label style={styles.label}>主模型看图</label>
             <select
@@ -2219,6 +2241,7 @@ export function SettingsSlideout() {
             />
           </div>
 
+          </>}
           <div style={styles.field}>
             <label htmlFor="chat-output-limit" style={styles.label}>单次输出上限（Token）</label>
             <input
@@ -2238,12 +2261,15 @@ export function SettingsSlideout() {
               }}
             />
             <div style={styles.helpText}>
+              {native ? "留空使用自动预算。实际输出受服务和模型上限限制。" : <>
               {spec?.output && spec.contextWindow ? <>{spec.provider} 公布的单次输出上限为 {spec.output.toLocaleString("zh-CN")} Token，上下文窗口为 {spec.contextWindow.toLocaleString("zh-CN")} Token。 <a href={spec.source} target="_blank" rel="noreferrer">官方规格</a></>
                 : "当前服务与模型组合尚未收录。对话使用最多 32,768 Token 的兼容预算。"}
               {" "}按当前设置，首次请求预算为 {budget.preferred.toLocaleString("zh-CN")} Token，恢复截断回复时最多可请求 {budget.ceiling.toLocaleString("zh-CN")} Token。留空使用自动预算，思考强度不会改变厂商上限。
+              </>}
             </div>
           </div>
 
+          {!native && <>
           <div style={styles.field}>
             <label style={styles.label}>上下文窗口（Token）</label>
             <input
@@ -2313,6 +2339,7 @@ export function SettingsSlideout() {
               </div>
             </div>
           )}
+          </>}
           </SettingsPage>
 
           <SettingsPage id="model-vision" active={activeDestination === "model-vision"}>
@@ -3792,10 +3819,10 @@ export function SettingsSlideout() {
                   borderRadius: 8,
                   color: tokens.danger,
                   background: tokens.dangerSoft,
-                }}>有开关已开</span>
+                }}>{native ? "授权中" : "有开关已开"}</span>
               ) : null}>
-          {approvalPolicy !== "manual" && <button type="button" onClick={() => setDesktopMaximumDialog(true)}>{launchOnly ? "启动应用" : "桌面最大权限"}{state.desktopMaximumExpiresAt ? "（已开启）" : ""}</button>}
-          {approvalPolicy !== "manual" && desktopMaximumDialog && <DesktopMaximumDialog onClose={() => setDesktopMaximumDialog(false)} />}
+          {!native && <button type="button" onClick={() => setDesktopMaximumDialog(true)}>桌面最大权限{maximum ? "（已开启）" : ""}</button>}
+          {(!native || (launchOnly && permissionsReady && !unattendedLaunch)) && desktopMaximumDialog && <DesktopMaximumDialog onClose={() => setDesktopMaximumDialog(false)} />}
           {/* --- 运行自主度 (Trust packaging / Autopilot + ADR-021 unattended) --- */}
           {(() => {
             const armFlags = {
@@ -3804,14 +3831,29 @@ export function SettingsSlideout() {
               allow_all_schemes: config.allow_all_schemes === true,
             }
             const unattendedArmed = state.unattended?.armed === true
-            if (approvalPolicy === "manual") {
-              return <div style={styles.helpText}>独立版未开放无人值守和自动批准。网页交互仍需逐项确认。</div>
-            }
-            if (launchOnly) {
-              return <div style={styles.helpText}>
-                在独立版的浏览器扩展设置里启用工具并选择应用，然后在这里申请启动权限。授权仅对当前连接生效，网页操作仍逐项确认。
-                {unattendedArmed && <button type="button" onClick={() => chrome.runtime.sendMessage({type:"security.unattended.disarm",clear_cruise:false})}>撤销启动权限</button>}
-              </div>
+            if (native) {
+              return <>
+                <section style={styles.field}>
+                  {cruise ? showingCruise && <NativeCruiseControls key={cruise.revision} status={cruise} chat={state.nativeChat} /> : <>
+                    <strong>网页操作 · 每次确认</strong>
+                    <div style={styles.helpText}>{permissionsReady ? "当前桌面端未提供巡航状态。更新或重新连接桌面端后可查看支持的档位。" : "连接桌面端后可查看支持的档位。"}</div>
+                  </>}
+                </section>
+                {launchOnly && <section style={styles.field}>
+                  <strong>启动应用 · {!permissionsReady ? "待连接" : launchActive ? "已授权" : "未授权"}</strong>
+                  <div style={styles.helpText}>单独授权本机模型启动所选应用。授权只对本次连接生效，不改变网页操作权限。</div>
+                  {!launchActive && <div style={styles.helpText}>
+                    {cruise?.tools_enabled ? "在桌面端「设置 → 浏览器扩展」选择允许启动的应用。" : "CMspark 桌面端 → 设置 → 浏览器扩展 → 启用逐次确认。选择允许启动的应用，"}回到这里提交申请，再到桌面端确认。
+                  </div>}
+                  <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 10, marginTop: 8 }}>
+                    {unattendedLaunch
+                      ? <button type="button" style={styles.toggleBtn} onClick={() => chrome.runtime.sendMessage({ type: "security.unattended.disarm", clear_cruise: false })}>撤销启动权限</button>
+                      : <button type="button" style={styles.toggleBtn} disabled={!permissionsReady} onClick={() => setDesktopMaximumDialog(true)}>{launchActive ? "管理启动授权" : "启动应用"}</button>}
+                    <button type="button" className="cm-settings-text-link" disabled={!host || !permissionsReady} onClick={() => void openSettingsPanel("apps")}>管理应用清单</button>
+                  </div>
+                  {!launchActive && <div style={styles.helpText}>遇到「仅手动」或「已停用」时，在应用清单中启用该应用并选择「允许模型申请启动」。</div>}
+                </section>}
+              </>
             }
             const tier = deriveDisplayTier(armFlags, unattendedArmed)
             const chip = trustStatusChip(armFlags, unattendedArmed)
@@ -4054,48 +4096,16 @@ export function SettingsSlideout() {
             </div>
           </div>
 
-          {approvalPolicy ? (
+          {native ? (
             <div style={styles.field}>
               <div style={styles.label}>企业会话授权不可用</div>
               <div style={styles.helpText}>
-                独立版未接入企业信任策略，不继承旧版会话授权。网页交互仍需逐项确认。
-                此处无法配置 Cookie 信任域、自动批准白名单或协议解锁。
+                独立版未接入企业信任策略，不继承旧版会话授权。网页操作权限可在「网页操作与应用授权」中查看。
+                使用已登录的网站时，请直接选择相应标签页。本扩展不提供 Cookie 读写工具。
               </div>
             </div>
           ) : <>
           {activeDestination === "privacy-trust" && <EnterpriseSessionSettings active={settingsInteractive} />}
-          <div style={styles.field}>
-            <label style={styles.label}>Cookie 信任域</label>
-            {trustedDomainsConfirm ? (
-              <>
-                <textarea
-                  style={{ ...styles.input, minHeight: 72, resize: "vertical" }}
-                  value={(config.trusted_domains || []).join("\n")}
-                  onChange={e => handleTrustedDomainsChange(e.target.value)}
-                  placeholder={"example.com\n*.company.com"}
-                />
-                <div style={styles.helpText}>
-                  每行一个域名；支持 <code>*.company.com</code> 通配子域。仅调试环境建议使用 <code>*</code>。
-                  <br />
-                  <b>与「全自动巡航」无关：</b>巡航只少弹确认；读写 Cookie（登录态）必须把目标站写在这里。
-                </div>
-              </>
-            ) : (
-              <div>
-                <button
-                  style={styles.secondaryBtn}
-                  onClick={() => setTrustedDomainsConfirm(true)}
-                >
-                  管理信任域（需二次确认）
-                </button>
-                <div style={styles.helpText}>
-                  当前已配置 {(config.trusted_domains || []).length} 个信任域。
-                  渗透/需登录态时请把目标站加到此处；全自动巡航不会自动放行 Cookie。
-                </div>
-              </div>
-            )}
-          </div>
-
           <div style={styles.field}>
             <label style={styles.label}>自动批准域名白名单</label>
             {autoApprovedConfirm ? (
@@ -4419,7 +4429,9 @@ export function SettingsSlideout() {
 
           <SettingsPage id="tools-capabilities" active={activeDestination === "tools-capabilities"}>
           {/* --- How permissions work --- */}
-          <div style={styles.field}>
+          {native ? <div style={styles.helpText}>
+            在「隐私与权限 → 网页操作与应用授权」管理网页巡航。巡航不会授权访问工作区、运行系统命令或启动应用。
+          </div> : <div style={styles.field}>
             <div style={styles.helpText}>三道门互不替代，请勿混淆：</div>
             <ul
               style={{
@@ -4437,36 +4449,44 @@ export function SettingsSlideout() {
                 <strong>本机能力</strong>（场景页）：工作区 / 扫描等电源是否启用（shell 随下方 enterprise 能力档提供，无单独电源）。
               </li>
               <li>
-                <strong>运行自主度</strong>（隐私与权限 → 运行自主度）：危险操作要不要每次确认；
+                <strong>网页操作与应用授权</strong>（隐私与权限）决定哪些操作需要你确认。
                 <em>不会</em>放开场景已关掉的工具，也<strong>不能</strong>代替选工作区。
               </li>
             </ul>
             <div style={{ ...styles.helpText, marginTop: 8 }}>
               若工具提示「需要先绑定工作区」，请去场景页选文件夹，而不是开协议解锁或巡航。
             </div>
-          </div>
+          </div>}
 
           <div style={styles.divider} />
 
-          {approvalPolicy ? <p style={styles.helpText}>
+          {native ? <p style={styles.helpText}>
             独立版仅提供 community 档。可在「场景与专家 → 本机能力」停用已分享的工作区，或申请在桌面恢复。
           </p> : <CapabilityProfileSection />}
           </SettingsPage>
 
           <SettingsPage id="tools-network" active={activeDestination === "tools-network"}>
-          {approvalPolicy ? <p style={styles.helpText}>独立版未提供网络扫描，无法设置扫描目标或申请任务授权。</p>
+          {native ? <p style={styles.helpText}>独立版未提供网络扫描，无法设置扫描目标或申请任务授权。</p>
             : <NetSecSettingsSection />}
           </SettingsPage>
 
           <SettingsPage id="tools-mcp" active={activeDestination === "tools-mcp"}>
-                    {/* --- Outbound MCP L4+ grants --- */}
-          <OutboundMcpSettingsSection />
+            {!permissionsReady ? (
+              <p style={styles.helpText}>请先连接桌面端并完成配置同步，再查看 MCP 服务与授权。</p>
+            ) : native ? (
+              <section style={styles.field} aria-label="MCP 服务">
+                <strong>使用桌面端共享的 MCP 服务</strong>
+                <p style={styles.helpText}>在桌面端「工作资源 → 程序与工具」分享连接，再到 MCP 面板为当前对话选择服务。调用工具和将结果发给模型需分别确认。</p>
+                <button type="button" className="cm-settings-text-link" disabled={!host} onClick={() => void openSettingsPanel("mcp")}>打开 MCP 面板</button>
+                <p style={styles.helpText}>独立版不提供出站 MCP 授权，无法向其他程序签发访问 CMspark 的令牌。</p>
+              </section>
+            ) : <OutboundMcpSettingsSection />}
           </SettingsPage>
 
           <SettingsPage id="tools-desktop" active={activeDestination === "tools-desktop"}>
           <section style={styles.field} aria-label="原生桌面操作">
             <strong>原生桌面操作 · macOS / Windows</strong>
-            {approvalPolicy ? (
+            {native ? (
               <p style={styles.helpText}>{launchOnly
                 ? "扩展仅可申请启动桌面端已批准的应用，无法批量授权截图或坐标操作。"
                 : "此平台不提供扩展桌面控制。Windows 可手动核查应用指纹，登记不会授予启动权限。"}</p>
@@ -5376,9 +5396,9 @@ export function SettingsSlideout() {
           </div>
         </div>
 
-        <div className="cm-settings-footer" style={styles.footer}>
+        <div className="cm-settings-footer" style={styles.footer} data-busy={footerBusy}>
           <div style={{ display: "flex", flexDirection: "column", gap: 2, marginRight: "auto", textAlign: "left" }}>
-            <span className="cm-settings-save-scope">保存当前设置草稿。授权与独立表单需要各自确认。</span>
+            <span className="cm-settings-save-scope">授权与独立表单需分别确认。</span>
             {(hasEdits || computerHasEdits || localHasEdits || externalHasEdits || voicePrefsHasEdits || engineHasEdits || meetingFooter?.dirty || profileFooter?.dirty || minutesFooter?.dirty || translationFooter?.dirty || visualFooter?.dirty || envFooter?.dirty || microphoneFooter?.dirty) && <span role="status">有未保存的修改</span>}
             {[meetingFooter, profileFooter, minutesFooter, translationFooter, visualFooter, envFooter, microphoneFooter].some(control => control?.dirty && control.busy) && <span role="status">部分设置仍在等待连接或回执，草稿已保留。</span>}
             {engineHasEdits && (engineSelection === "local" || engineSelection === "system") && !enginePrivacyAck && <span role="status">启用听写引擎前，请先勾选音频处理说明。</span>}
@@ -5476,7 +5496,7 @@ export function SettingsSlideout() {
             {state.settingsSave.status === "conflict" && <span role="alert">配置已在别处更改，请核对草稿后再保存。</span>}
             {state.settingsSave.status === "review" && <span role="status">部分草稿仍需确认。</span>}
             {draft && Object.keys(draft.conflicts).map(key => <span role="alert" key={key}>字段 {key} 已变化，选择保留哪一份： <button type="button" onClick={() => dispatch({ type: "RESOLVE_SETTINGS_CONFLICT", key: key as keyof LLMConfig, choice: "mine" })}>保留我的编辑</button> <button type="button" onClick={() => dispatch({ type: "RESOLVE_SETTINGS_CONFLICT", key: key as keyof LLMConfig, choice: "remote" })}>使用当前配置</button></span>)}
-            {state.testResult && (
+            {!native && state.testResult && (
               <span style={{
                 fontSize: 12,
                 color: state.testResult.includes("成功") ? tokens.success : tokens.danger,
@@ -5489,7 +5509,7 @@ export function SettingsSlideout() {
               }}>{state.testVisionResult}</span>
             )}
           </div>
-          <button style={styles.testBtn} onClick={handleTest}>测试模型连接</button>
+          {!native && chatSynced && activeDestination === "model-chat" && <button style={styles.testBtn} onClick={handleTest}>测试模型连接</button>}
           <button
             style={{
               ...styles.saveBtn,
@@ -5504,7 +5524,7 @@ export function SettingsSlideout() {
           >保存</button>
         </div>
 
-        {state.companionConfig && (
+        {!native && chatSynced && activeDestination === "model-chat" && state.companionConfig && (
           <div style={{
             fontSize: 11,
             color: tokens.textMuted,
@@ -5576,7 +5596,7 @@ const styles: Record<string, React.CSSProperties> = {
   panel: {
     width: "100%",
     maxHeight: "80vh",
-    background: tokens.bgElevated,
+    background: tokens.bg,
     borderRadius: "12px 12px 0 0",
     overflow: "hidden",
     display: "flex",

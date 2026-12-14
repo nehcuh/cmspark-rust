@@ -47,6 +47,88 @@ fn imported_meeting(db: &Store, source: &str) -> Meeting {
 }
 
 #[test]
+fn recovering_an_interrupted_batch_requires_exact_frames_and_new_consent() {
+    let root = crate::store::private_test_dir();
+    let db = Store::open(root.path()).unwrap();
+    let sink = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    sink.set_nonblocking(true).unwrap();
+    let local = receiver("test", sink.local_addr().unwrap().port(), "");
+    let mut a = Assistant::default();
+    a.model = Some(local.clone());
+    a.visual = Some(local);
+    let mut meeting = imported_meeting(&db, "测试转写");
+    let mut capture = crate::host::meetings::capture::Capture::new(uid(), None);
+    capture.request_stop();
+    let meta = json!({"frameId":"frame","meetingId":meeting.id,"recordingId":capture.id,
+        "timeMs":0,"width":1,"height":1,"mime":"image/png","byteLength":1,"sha256":"0".repeat(64)});
+    meeting.capture = Some(capture);
+    let list = json!({"type":"meeting.visual.list","id":"list","v":1,
+        "meeting_id":meeting.id,"owner_id":"panel"});
+    let mut prepare = list.clone();
+    prepare["type"] = json!("meeting.visual.prepare");
+    prepare["frames"] = json!([meta]);
+    let first = a.visual(&mut meeting, &prepare, &db).unwrap().unwrap();
+    let mut execute = list.clone();
+    execute["type"] = json!(vision::LANE);
+    execute["consent_token"] = first["consent_token"].clone();
+    // Deliberate digest mismatch. No valid pixel can reach a receiver.
+    execute["frames"] = json!([{"frameId":"frame","base64":"AQ=="}]);
+    assert!(a.visual(&mut meeting, &execute, &db).unwrap().is_none());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let error = loop {
+        if let Some((_, reply)) = a.poll(Some(&mut meeting), Some(&db)) {
+            break reply;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    };
+    assert_eq!(error["code"], STALE);
+    assert!(a.visual(&mut meeting, &execute, &db).is_err());
+    let listed = a.visual(&mut meeting, &list, &db).unwrap().unwrap();
+    assert_eq!(listed["retry"]["frames"][0]["frameId"], "frame");
+    for secret in ["base64", "nearbyTranscript", "consent_token"] {
+        assert!(!listed["retry"].to_string().contains(secret));
+    }
+    let mut retry = prepare;
+    retry["type"] = json!("meeting.visual.recover");
+    retry["acknowledge"] = json!(true);
+    retry["retry_id"] = listed["retry"]["retry_id"].clone();
+    retry["owner_id"] = json!("new_page");
+    assert!(handles(&retry));
+    for (key, value) in [
+        ("acknowledge", json!(false)),
+        ("retry_id", json!("stale")),
+        ("corrupt_sha256", json!("0".repeat(64))),
+        ("base64", json!("AQ==")),
+    ] {
+        let mut bad = retry.clone();
+        bad[key] = value;
+        assert!(a.visual(&mut meeting, &bad, &db).is_err(), "{key}");
+    }
+    let mut changed = retry.clone();
+    changed["frames"][0]["timeMs"] = json!(1);
+    assert_eq!(a.visual(&mut meeting, &changed, &db).unwrap_err(), STALE);
+    let second = a.visual(&mut meeting, &retry, &db).unwrap().unwrap();
+    assert_eq!(second["type"], "meeting.visual.prepared");
+    assert_ne!(first["consent_token"], second["consent_token"]);
+    assert_ne!(listed["retry"]["retry_id"], second["retry"]["retry_id"]);
+    assert_eq!(a.visual(&mut meeting, &retry, &db).unwrap_err(), STALE);
+    execute["consent_token"] = second["consent_token"].clone();
+    assert_eq!(a.visual(&mut meeting, &execute, &db).unwrap_err(), STALE);
+    assert!(!a.busy());
+    a.revoke();
+    assert_eq!(a.review.pending_count(), 0);
+    assert_eq!(
+        a.visual(&mut meeting, &retry, &db).unwrap_err(),
+        "vision_not_approved"
+    );
+    assert_eq!(
+        sink.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn minutes_and_visual_previews_match_their_workers_without_redirecting_other_calls() {
     let root = crate::store::private_test_dir();
     let db = Store::open(root.path()).unwrap();

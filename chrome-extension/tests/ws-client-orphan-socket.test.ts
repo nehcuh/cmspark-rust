@@ -111,6 +111,50 @@ test("paired desktop approvals, meeting edits and model requests cannot queue du
   assert.deepEqual(socket.sent.map(data => JSON.parse(data)), requests)
 })
 
+test("cruise never queues, crosses an authentication change or appears on a legacy connection", async () => {
+  installGlobals()
+  const incoming: any[] = []
+  const client = new WSClient({ url:"ws://127.0.0.1:8787/ws", onMessage: m => incoming.push(m), onStateChange() {} })
+  client.connect()
+  const socket = MockWebSocket.instances[0]
+  socket.simulateOpen()
+  const frames = ["native.cruise.get","native.cruise.set"].map(type => ({ type, id:"request" }))
+  for (const frame of frames) assert.equal(client.send(frame), false)
+  await socket.authenticate()
+  for (const frame of frames) assert.equal(client.send(frame), false)
+  socket.simulateMessage({ type:"native.cruise.status", tier:"full" })
+  socket.simulateMessage({ type:"config.updated", config:{ keep:1, native_cruise:{tier:"full"} } })
+  assert.deepEqual(incoming, [{ type:"config.updated", config:{keep:1} }])
+  ;(client as any).native = true
+  for (const frame of frames) assert.equal(client.send(frame), true)
+  assert.equal(client.send({ ...frames[1], toJSON() { client.forceReconnect(); return frames[1] } }), false)
+  assert.deepEqual(socket.sent.map(s => JSON.parse(s)), frames)
+  assert.equal(client.getDiag().pending, 0)
+  const next = MockWebSocket.instances[1]
+  next.simulateOpen()
+  await next.authenticate()
+  assert.equal(next.sent.length, 0)
+})
+
+test("an approval or denial cannot enter a handshake queue or cross a replaced socket", async () => {
+  installGlobals()
+  const {client}=makeClient()
+  client.connect()
+  const first=MockWebSocket.instances[0]
+  first.simulateOpen()
+  const response={type:"security.confirmation.response",confirmation_id:"pending", approved:true}
+  assert.equal(client.send(response),false)
+  assert.equal(client.getDiag().pending,0)
+  await first.authenticate()
+  assert.equal(client.send({...response,toJSON(){client.forceReconnect();return response}}),false)
+  const second=MockWebSocket.instances[1]
+  second.simulateOpen()
+  await second.authenticate()
+  assert.deepEqual(first.sent,[])
+  assert.deepEqual(second.sent,[])
+  assert.equal(client.send({...response,approved:false}),true)
+})
+
 test("socket replacement ends the old terminal even on silent wake/reconnect paths", async () => {
   for (const cause of ["close", "wake", "send", "force", "pairing"] as const) {
     installGlobals()

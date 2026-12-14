@@ -13,6 +13,12 @@ pub mod companion;
 mod connection;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod desktop;
+#[cfg(all(
+    feature = "native-runtime",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+mod dexter;
 #[cfg(feature = "native-runtime")]
 mod execution;
 #[cfg(feature = "native-runtime")]
@@ -93,6 +99,8 @@ enum Event {
     #[cfg(feature = "native-runtime")]
     Control(host::control::Request),
     #[cfg(feature = "native-runtime")]
+    Outbound(Box<host::outbound::Request>),
+    #[cfg(feature = "native-runtime")]
     Tool(host::ToolRequest),
     #[cfg(feature = "native-runtime")]
     ToolReceipt(u64, String, store::diagnostics::Outcome),
@@ -154,6 +162,12 @@ impl CacheStats {
 struct Workspace {
     #[cfg(feature = "native-runtime")]
     host: host::Host,
+    #[cfg(all(
+        feature = "native-runtime",
+        target_os = "macos",
+        target_arch = "aarch64"
+    ))]
+    visual_preview: ui::visual_preview::Preview,
     #[cfg(feature = "native-runtime")]
     tabs: tabs::State,
     #[cfg(feature = "native-runtime")]
@@ -328,6 +342,7 @@ impl Workspace {
                     if let Some(db) = &s.local {
                         s.host.stop_loops(db, None);
                     }
+                    s.host.shutdown_outbound();
                     s.host.close();
                 }
                 let _ = s.stash(cx);
@@ -395,6 +410,12 @@ impl Workspace {
         let mut app = Self {
             #[cfg(feature = "native-runtime")]
             host: host::Host::new(local.as_ref(), w, cx),
+            #[cfg(all(
+                feature = "native-runtime",
+                target_os = "macos",
+                target_arch = "aarch64"
+            ))]
+            visual_preview: ui::visual_preview::Preview::new(w, cx),
             #[cfg(feature = "native-runtime")]
             tabs: Default::default(),
             #[cfg(feature = "native-runtime")]
@@ -611,6 +632,8 @@ impl Workspace {
     fn receive(&mut self, e: Event, w: &mut Window, cx: &mut Context<Self>) {
         match e {
             #[cfg(feature = "native-runtime")]
+            Event::Outbound(request) => self.outbound_request(*request, w, cx),
+            #[cfg(feature = "native-runtime")]
             Event::Control(request) => {
                 use host::control::Action;
                 match request.action() {
@@ -649,11 +672,7 @@ impl Workspace {
                 }
             }
             #[cfg(feature = "native-runtime")]
-            Event::Tool(call) => {
-                if let Some(db) = &self.local {
-                    self.host.dispatch_event(db, call);
-                }
-            }
+            Event::Tool(call) => self.dispatch_tool_event(call),
             #[cfg(feature = "native-runtime")]
             Event::Work(e) => self.work_event(*e, w, cx),
             #[cfg(feature = "native-runtime")]
@@ -861,7 +880,15 @@ impl Workspace {
         #[cfg(feature = "native-runtime")]
         if self.page != p {
             self.studio.cancel_approvals();
+            #[cfg(all(
+                feature = "native-runtime",
+                target_os = "macos",
+                target_arch = "aarch64"
+            ))]
+            self.visual_preview.clear();
+            self.host.outbound.reset_setup();
             self.host.pair_settings = false;
+            self.host.chat_setup = None;
             self.task_models = None;
         }
         if self.page == Page::Resources {
@@ -1331,6 +1358,7 @@ fn main() {
             return;
         }
         host::uploads::worker_entry();
+        host::outbound::cli();
         host::control::cli();
     }
     #[cfg(feature = "native-runtime")]

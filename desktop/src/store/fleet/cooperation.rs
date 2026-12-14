@@ -127,11 +127,78 @@ impl Store {
                     if self.ticket_for(child).is_none() {
                         t["runtime_status"] = json!("awaiting_collection");
                         t["next_action"] = json!("collect_handback");
+                        t["renewal_required"] = json!(false);
+                    } else if t["renewal_required"] == true {
+                        t["next_action"] = json!("renew_after_confirmation");
                     }
                 }
             }
         }
         Ok(status)
+    }
+
+    // A native claim consumes an immutable plan attempt and creates its
+    // worker in the same transaction. Never reserve a task for a future run.
+    pub(crate) fn claim_selection(&self, owner: i64, intent: &str) -> Result<Value> {
+        self.check_board_open(owner)?;
+        let plan = self.cooperation_status(owner)?;
+        let task = plan["tasks"]
+            .as_array()
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|r| r["id"] == intent && r["ready"] == true)
+            })
+            .ok_or("INTENT_NOT_READY")?;
+        Ok(
+            json!({"plan_id":plan["id"],"plan_task_id":intent,"plan_task_attempt":task["next_attempt"]}),
+        )
+    }
+
+    pub(crate) fn heartbeat_target(&self, owner: i64, intent: &str) -> Result<Value> {
+        self.check_board_open(owner)?;
+        let plan = self.cooperation_status(owner)?;
+        let task = plan["tasks"]
+            .as_array()
+            .and_then(|rows| {
+                rows.iter().find(|r| {
+                    r["id"] == intent
+                        && r["runtime_status"] == "running"
+                        && r["blocked_by"] == json!([])
+                })
+            })
+            .ok_or("INTENT_NOT_RUNNING")?;
+        let attempt = task["attempts"]
+            .as_array()
+            .and_then(|items| items.last())
+            .ok_or("INTENT_CHANGED")?;
+        let worker = attempt["worker_id"].as_str().ok_or("INTENT_CHANGED")?;
+        if !self
+            .workers(Some(owner))?
+            .iter()
+            .any(|r| r["id"] == worker && r["llm_active"] == true && r["paused"] == false)
+        {
+            return Err("INTENT_NOT_RUNNING".into());
+        }
+        Ok(
+            json!({"plan_id":plan["id"],"intent_id":intent,"worker_id":worker,"attempt":attempt["number"],
+           "heartbeat_at":task["heartbeat_at"],"renewal_required":task["renewal_required"]}),
+        )
+    }
+
+    pub(crate) fn renew_intent(&self, owner: i64, expected: &Value) -> Result<Value> {
+        let intent = expected["intent_id"].as_str().ok_or("INTENT_CHANGED")?;
+        let worker = expected["worker_id"].as_str().ok_or("INTENT_CHANGED")?;
+        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        if self.heartbeat_target(owner, intent)? != *expected {
+            return Err("INTENT_CHANGED".into());
+        }
+        let mut plan = self.current_plan(owner)?;
+        let at = plan.renew(intent, worker)?;
+        self.save_cooperation(owner, &plan)?;
+        tx.commit().map_err(db_error)?;
+        Ok(
+            json!({"intent_id":intent,"worker_id":worker,"heartbeat_at":at,"status":"claimed","completed":false}),
+        )
     }
 
     pub(crate) fn plan_index(&self, owner: i64, args: &Value) -> Result<Option<&'static str>> {
@@ -212,11 +279,13 @@ impl Store {
         let provenance = json!({"actor_type":"orchestrator","thread_id":row["id"],"worker_id":null,
             "orchestrator_run_id":row["orchestrator_run_id"],"message_id":null,"tool_name":"cooperation_plan","at":at});
         let intents=tasks.iter().map(|task|{
-            let status=if task["accepted"]==true {"done"} else if board["status"]=="abandoned" {"abandoned"} else if task["runtime_status"]=="running" {"claimed"} else {"open"};
+            let live = task["runtime_status"]=="running";
+            let status=if task["accepted"]==true {"done"} else if board["status"]=="abandoned" {"abandoned"} else if live && task["renewal_required"]!=true {"claimed"} else {"open"};
             let worker=task["attempts"].as_array().and_then(|a|a.last()).filter(|_|status=="claimed").map(|a|&a["worker_id"]);
             json!({"id":task["id"],"description":task["goal"],"status":status,"priority":"normal",
                 "claimed_by_worker_id":worker,"runtime_status":task["runtime_status"],"next_action":task["next_action"],
-                "heartbeat_at":null,"parent_fact_ids":[],"result_fact_ids":[],
+                "heartbeat_at":live.then_some(&task["heartbeat_at"]),"claim_expires_at":live.then_some(&task["claim_expires_at"]),
+                "renewal_required":live && task["renewal_required"]==true,"parent_fact_ids":[],"result_fact_ids":[],
                 "depends_on_intent_ids":task["depends_on"],"created_at":at,"updated_at":at,"provenance":provenance})
         }).collect::<Vec<_>>();
         board["intents"] = json!(intents);

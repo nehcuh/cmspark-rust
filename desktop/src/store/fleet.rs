@@ -521,6 +521,66 @@ mod tests {
         row
     }
     #[test]
+    fn intent_claim_and_heartbeat_require_a_live_owned_attempt_and_fresh_review() {
+        let dir = private_test_dir();
+        let mut db = Store::open(dir.path()).unwrap();
+        let owner = parent(&mut db, "owner");
+        let other = parent(&mut db, "other");
+        let plan = json!({"tasks":[
+            {"id":"one","goal":"check","criteria":[{"id":"c","description":"test"}]},
+            {"id":"two","goal":"review","depends_on":["one"],"criteria":[{"id":"d","description":"verify"}]}
+        ]});
+        db.create_cooperation(owner, &plan).unwrap();
+        db.create_cooperation(other, &plan).unwrap();
+        let mut args = db.claim_selection(owner, "one").unwrap();
+        let brief = db.plan_brief(owner, &args).unwrap();
+        args["approved_brief"] = json!(brief);
+        assert!(db.claim_selection(owner, "two").is_err());
+        assert!(db.heartbeat_target(owner, "one").is_err());
+        let worker = db
+            .dispatch_worker(owner, "audit", "check", &brief, &brief, Some(&args))
+            .unwrap();
+        let child = db.owned_worker(owner, &worker.id).unwrap();
+        assert!(db.claim_selection(owner, "one").is_err());
+        assert!(
+            db.dispatch_worker(owner, "again", "check", &brief, &brief, Some(&args))
+                .is_err()
+        );
+        let intent = db.board(owner).unwrap()["intents"][0].clone();
+        assert_eq!(intent["status"], "claimed");
+        assert_eq!(intent["claimed_by_worker_id"], worker.id);
+        assert!(intent["heartbeat_at"].is_string());
+        let before = db.heartbeat_target(owner, "one").unwrap();
+        assert!(db.renew_intent(other, &before).is_err());
+        db.pause_worker(child, true).unwrap();
+        assert!(db.renew_intent(owner, &before).is_err());
+        db.pause_worker(child, false).unwrap();
+        db.db.execute("UPDATE native_cooperation SET data=json_set(data,'$.tasks[0].attempts[0].heartbeat_at','2001-01-01T00:00:00Z') WHERE owner=?", [owner]).unwrap();
+        let stale = db.board(owner).unwrap()["intents"][0].clone();
+        assert_eq!(stale["renewal_required"], true);
+        assert!(stale["claimed_by_worker_id"].is_null());
+        assert!(db.claim_selection(owner, "one").is_err());
+        assert!(db.renew_intent(owner, &before).is_err());
+        let checked = db.heartbeat_target(owner, "one").unwrap();
+        assert_eq!(checked["renewal_required"], true);
+        let renewed = db.renew_intent(owner, &checked).unwrap();
+        assert_eq!(renewed["completed"], false);
+        assert_eq!(
+            db.board(owner).unwrap()["intents"][0]["heartbeat_at"],
+            renewed["heartbeat_at"]
+        );
+        assert!(db.renew_intent(owner, &checked).is_err());
+        let last = db.heartbeat_target(owner, "one").unwrap();
+        db.delta(worker.request.ticket, "needs review");
+        db.finish(worker.request.ticket, Ok(())).unwrap();
+        assert!(db.renew_intent(owner, &last).is_err());
+        assert!(db.claim_selection(owner, "two").is_err());
+        let collected = db.board(owner).unwrap()["intents"][0].clone();
+        assert_eq!(collected["runtime_status"], "awaiting_collection");
+        assert!(collected["heartbeat_at"].is_null());
+    }
+
+    #[test]
     fn worker_brief_redacts_before_clipping_at_the_preview_boundary() {
         let mut db = Store::memory();
         let owner = parent(&mut db, "owner");

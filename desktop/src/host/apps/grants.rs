@@ -83,7 +83,6 @@ impl Grants {
                 status
             }
             Some("computer.maximum.get") => self.status(Kind::Maximum, peer),
-            Some("computer.maximum.review") => self.review(peer, scope),
             Some("computer.maximum.arm") => self.arm_maximum(peer, m, scope),
             Some("computer.maximum.revoke") => {
                 self.cancel(peer, Kind::Maximum);
@@ -178,7 +177,10 @@ impl Grants {
     }
 
     pub fn idle(&self) -> bool {
-        self.pending.is_none() && self.active.is_none() && self.offers.is_empty()
+        !self.occupied() && self.offers.is_empty()
+    }
+    pub(super) fn occupied(&self) -> bool {
+        self.pending.is_some() || self.active.is_some()
     }
     pub fn available(&self) -> bool {
         self.active
@@ -263,26 +265,46 @@ impl Grants {
         status_for(kind, peer, self.active.as_ref())
     }
 
-    fn review(&mut self, peer: u64, scope: &Scope) -> Value {
+    pub(super) fn discard_review(&mut self, peer: u64) {
+        self.offers.remove(&peer);
+    }
+
+    // A blocked review is informational. It must invalidate the preceding
+    // ticket and never become usable when the blocker later disappears.
+    pub(super) fn review(
+        &mut self,
+        peer: u64,
+        scope: &Scope,
+        blockers: &[super::LaunchBlocker],
+    ) -> Value {
         let id = Uuid::new_v4();
-        self.offers.insert(
-            peer,
-            Offer {
-                id,
-                scope: scope.clone(),
-                deadline: Instant::now() + REVIEW_TTL,
-            },
-        );
+        self.discard_review(peer);
+        let ready = blockers.is_empty()
+            && !self.occupied()
+            && !scope.model.is_empty()
+            && has_launch_app(scope);
+        if ready {
+            self.offers.insert(
+                peer,
+                Offer {
+                    id,
+                    scope: scope.clone(),
+                    deadline: Instant::now() + REVIEW_TTL,
+                },
+            );
+        }
         let apps: Vec<Value> = scope
             .apps
             .iter()
-            .filter(|(token, _)| launch_token(token))
+            // Older clients gate submission solely on a nonempty app list.
+            .filter(|(token, _)| ready && launch_token(token))
             .map(|(token, name)| json!({"token": token, "name": name}))
             .collect();
         json!({
             "type": "computer.maximum.reviewed",
             "review_id": id.to_string(),
             "apps": apps,
+            "launch_blockers": blockers,
             "receiver": null,
             "retention_disclosure": "只支持无参数启动。不会截取或上传屏幕。",
             "scope": "launch_only"
@@ -318,7 +340,7 @@ impl Grants {
     fn arm_maximum(&mut self, peer: u64, m: &Value, scope: &Scope) -> Value {
         let offer = self.offers.remove(&peer);
         let Some(offer) = offer else {
-            return rejection(Kind::Maximum);
+            return json!({"type":"computer.maximum.error","error":"启动范围已失效，请重新检查并核对应用。"});
         };
         let review_id = m.get("review_id").and_then(Value::as_str);
         if self.pending.is_some()
@@ -328,6 +350,7 @@ impl Grants {
             || !valid_phrase(m)
             || forbidden_capability(m)
             || m.get("images").and_then(Value::as_bool) != Some(false)
+            || scope.model.is_empty()
             || !has_launch_app(&offer.scope)
             || offer.scope != *scope
         {
@@ -461,7 +484,7 @@ mod tests {
     }
 
     fn maximum_review(grants: &mut Grants, peer: u64, scope: &Scope) -> Value {
-        grants.request(peer, &json!({"type": "computer.maximum.review"}), scope)
+        grants.review(peer, scope, &[])
     }
 
     fn maximum_arm(review: &Value) -> Value {
@@ -563,6 +586,35 @@ mod tests {
             grants.request(4, &maximum_arm(&review), &scope)["type"],
             "computer.maximum.error"
         );
+    }
+
+    #[test]
+    fn blocked_review_retires_peer_offer_and_cannot_be_armed_after_approval_ends() {
+        let mut grants = Grants::default();
+        let scope = scope();
+        let earlier = maximum_review(&mut grants, 7, &scope);
+        let request = arm_unattended(&mut grants, 8, &scope);
+        grants.confirm(request, &scope, true).unwrap();
+        let blocked = grants.review(7, &scope, &[super::super::LaunchBlocker::Busy]);
+        assert_eq!(blocked["launch_blockers"], json!(["busy"]));
+        assert_eq!(blocked["apps"], json!([]));
+        assert!(grants.permits(8, &scope, "mac.app.one"));
+        grants.disconnect(8);
+        assert!(grants.idle());
+        for stale in [earlier, blocked] {
+            assert_eq!(
+                grants.request(7, &maximum_arm(&stale), &scope)["type"],
+                "computer.maximum.error"
+            );
+            assert!(grants.idle());
+        }
+        let fresh = maximum_review(&mut grants, 7, &scope);
+        assert_eq!(fresh["launch_blockers"], json!([]));
+        assert_eq!(
+            grants.request(7, &maximum_arm(&fresh), &scope)["type"],
+            "native.approval.pending"
+        );
+        assert!(grants.owner().is_none());
     }
 
     #[test]

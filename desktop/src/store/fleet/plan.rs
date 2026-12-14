@@ -58,6 +58,8 @@ struct Attempt {
     number: usize,
     worker_id: String,
     status: AttemptStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    heartbeat_at: Option<String>,
     source_version: Option<String>,
     refs: Vec<String>,
     message: String,
@@ -380,6 +382,14 @@ impl Plan {
                 });
                 let running =
                     latest.is_some_and(|attempt| attempt.status == AttemptStatus::Running);
+                let heartbeat = latest
+                    .filter(|_| running)
+                    .and_then(|a| a.heartbeat_at.as_deref());
+                let expires = heartbeat
+                    .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                    .and_then(|at| at.checked_add_signed(chrono::Duration::seconds(90)));
+                let stale =
+                    running && expires.is_none_or(|deadline| deadline <= chrono::Utc::now());
                 let ready = !accepted
                     && blocked_by.is_empty()
                     && task.attempts.len() < MAX_ATTEMPTS
@@ -396,6 +406,14 @@ impl Plan {
                 };
                 let mut value = serde_json::to_value(task).unwrap_or_else(|_| json!({}));
                 if let Some(object) = value.as_object_mut() {
+                    if running {
+                        object.insert("heartbeat_at".into(), json!(heartbeat));
+                        object.insert(
+                            "claim_expires_at".into(),
+                            json!(expires.map(|at| at.to_rfc3339())),
+                        );
+                        object.insert("renewal_required".into(), json!(stale));
+                    }
                     object.insert("runtime_status".into(), json!(runtime_status));
                     object.insert("accepted".into(), json!(accepted));
                     object.insert("missing".into(), json!(missing));
@@ -504,12 +522,37 @@ impl Plan {
             number,
             worker_id: worker.into(),
             status: AttemptStatus::Running,
+            heartbeat_at: Some(chrono::Utc::now().to_rfc3339()),
             source_version: None,
             refs: Vec::new(),
             message: String::new(),
             report: None,
         });
         Ok(())
+    }
+
+    pub(super) fn renew(&mut self, intent: &str, worker: &str) -> Result<String, String> {
+        let current = self
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == intent)
+            .and_then(|t| t.attempts.last_mut())
+            .filter(|attempt| {
+                attempt.worker_id == worker && attempt.status == AttemptStatus::Running
+            })
+            .ok_or("INTENT_CHANGED")?;
+        let now = chrono::Utc::now();
+        if current
+            .heartbeat_at
+            .as_deref()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .is_some_and(|at| at >= now)
+        {
+            return Err("INTENT_CHANGED".into());
+        }
+        let now = now.to_rfc3339();
+        current.heartbeat_at = Some(now.clone());
+        Ok(now)
     }
 
     pub(crate) fn finish(

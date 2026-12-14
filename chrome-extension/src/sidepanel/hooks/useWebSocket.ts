@@ -8,6 +8,9 @@ import { codingManualEntryAction } from "../utils/coding-manual-entry-message"
 
 import { useEffect, useRef } from "react"
 import { normalizeChatDictationLanguage } from "../voice/detect"
+import { isDesktopBroadcast } from "../../shared/desktop-broadcast"
+import { readNativeCruise, refreshCruise } from "../utils/native-cruise"
+import { readNativeChat, isNativeChatTestId } from "../utils/native-chat"
 import {
   boundedVoiceLabel,
   parseMetalCandidate,
@@ -254,6 +257,25 @@ export function useWebSocket() {
   workspaceHintSelectionRef.current = state.activeThreadSelectionRevision
   workspaceHintsRef.current.select(state.activeThreadId, state.activeThreadSelectionRevision)
 
+  // The deadline is a display fence. Only an authenticated update can
+  // restore a grant. A suspended panel must refresh on return as well.
+  const cruise = state.nativeCruise
+  // A config snapshot advertises support. Subscribe once per connection,
+  // including a panel opened after a grant was made in another window.
+  const supportsCruise = !!cruise
+  useEffect(() => { if (supportsCruise) refreshCruise() }, [supportsCruise])
+  useEffect(() => {
+    if (!cruise) return
+    const refresh = () => { if (!document.hidden) refreshCruise() }
+    const due = cruise.tier !== "off" ? cruise.expires_at - Date.now() : null
+    const timer = due == null ? undefined : setTimeout(() => {
+      dispatch({ type: "EXPIRE_NATIVE_CRUISE", revision: cruise.revision })
+      refreshCruise()
+    }, Math.max(0, due) + 20)
+    document.addEventListener("visibilitychange", refresh)
+    return () => { clearTimeout(timer); document.removeEventListener("visibilitychange", refresh) }
+  }, [cruise?.revision, cruise?.expires_at, cruise?.tier, dispatch])
+
   // Keep refs in sync (listener is mount-once — never close over render state)
   activeThreadRef.current = state.activeThreadId
   const codingSelectionRef = useRef(state.codingSessionIdByThread)
@@ -385,15 +407,30 @@ export function useWebSocket() {
     // Note: when another extension page (e.g. Cockpit) is open, chrome.runtime.sendMessage
     // from Side Panel also delivers to that page. Only handle inbound companion/SW
     // broadcasts here — never claim the response channel (do not return true).
-    const messageListener = (msg: any) => {
+    const messageListener = (msg: any, sender?: chrome.runtime.MessageSender) => {
       if (!msg || typeof msg.type !== "string") return false
+      // UI-originated echoes and content scripts are never authoritative.
+      if (msg.type.startsWith("native.cruise.")) {
+        if (msg.type === "native.cruise.status" && isDesktopBroadcast(sender)) {
+          const status = readNativeCruise(msg)
+          if (status) dispatch({ type: "SET_NATIVE_CRUISE", status })
+        }
+        return false
+      }
+      if ((msg.type === "thread.mutation.connection" || msg.type === "connected" || msg.type.startsWith("security.confirmation.")) &&
+          sender && !isDesktopBroadcast(sender)) return false
       if (msg.type === "thread.mutation.connection") {
         if (msg.state !== "connected" && msg.state !== "connecting" && msg.state !== "disconnected") return false
         dispatch({ type: "OBSERVE_CODING_HISTORY_CONNECTION", state: msg.state })
         workspaceHintsRef.current.select(activeThreadRef.current, workspaceHintSelectionRef.current)
         workspaceHintsRef.current.observe(msg)
         dispatch({ type: "SET_WORKSPACE_HINTS", view: workspaceHintsRef.current.view() })
-        if (msg.state === "disconnected" || msg.state === "connecting") clearCodingOperationFeedback()
+        if (msg.state !== "connected") {
+          // A reconnect can finish between getStatus polls. Require a fresh
+          // config snapshot before resuming the new socket's permission UI.
+          initializedRef.current = false
+          clearCodingOperationFeedback()
+        }
         return false
       }
       const codingFeedback = takeCodingOperationReply(msg)
@@ -629,6 +666,9 @@ export function useWebSocket() {
           break
 
         case "config.testResult": {
+          // The native connection panel owns these correlated results. Never cache
+          // the remote model's probe against the local config.llm endpoint.
+          if (isNativeChatTestId(msg.id)) break
           const vision = msg.vision_fallback
           dispatch({
             type: "SET_TEST_VISION_RESULT",
@@ -670,8 +710,11 @@ export function useWebSocket() {
 
         case "config.updated":
         case "config.conflict":
+          if (sender && !isDesktopBroadcast(sender)) return false
           if (msg.config?.acp?.enabled === false) dispatch({ type: "ACP_HISTORY_INVALIDATE" })
           dispatch({ type: "SET_CONFIG_SNAPSHOT", config: normalizeConfig(msg.config),
+            nativeChat: readNativeChat(msg.config?.native_chat),
+            nativeCruise: sender ? readNativeCruise(msg.config?.native_cruise) : undefined,
             conversationFontSize: conversationFontSizeFromConfig(msg.config),
             ...(msg.config?.native_approval_policy && msg.config?.summoner && msg.config_revision
               ? { sendShortcut: projectSummonerConversationSettings(msg.config).send_shortcut } : {}),
@@ -687,10 +730,14 @@ export function useWebSocket() {
           break
 
         case "security.confirmation.request":
+          // The Cockpit retrieves the complete challenge via its private
+          // hydration response. Never turn a redacted notice into an approval.
+          if (msg.cockpit_only === true && window.location?.pathname === "/tabs/cockpit.html") break
           dispatch({
             type: "ADD_SECURITY_CONFIRMATION",
             request: {
               confirmation_id: msg.confirmation_id,
+              cockpit_only: msg.cockpit_only === true,
               atomic_stop: msg.atomic_stop === true,
               tool_name: msg.tool_name,
               dangerous_apis: Array.isArray(msg.dangerous_apis) ? msg.dangerous_apis : [],
@@ -2078,6 +2125,7 @@ export function useWebSocket() {
           break
 
         case "error": {
+          if (msg.family === "native.chat" || msg.family === "native.cruise" || isNativeChatTestId(msg.id)) break
           if (msg.request_type === "thread.fork" && typeof msg.operation_id === "string") {
             dispatch({ type: "FAIL_THREAD_FORK", operationId: msg.operation_id, message: {
               id: `error_${msg.operation_id}`, thread_id: "", role: "assistant",

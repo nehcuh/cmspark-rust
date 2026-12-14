@@ -23,6 +23,7 @@ mod legacy;
 pub(crate) mod policy;
 #[cfg(all(test, unix))]
 mod tests;
+pub(crate) mod workspace;
 
 const MAX_FILE: usize = 512 * 1024;
 const MAX_DOCUMENTS: usize = 500;
@@ -83,20 +84,7 @@ impl Library {
         expected: Option<(u64, u64)>,
         stop: &AtomicBool,
     ) -> Result<Self, String> {
-        let root = directory::Root::open(path).map_err(|_| UNAVAILABLE)?;
-        if let Some(id) = expected {
-            #[cfg(unix)]
-            let actual = {
-                use std::os::unix::fs::MetadataExt;
-                let info = root.directory.metadata().map_err(|_| CHANGED)?;
-                (info.dev(), info.ino())
-            };
-            #[cfg(windows)]
-            let actual = root.id();
-            if actual != id {
-                return Err(CHANGED.into());
-            }
-        }
+        let root = pinned_root(path, expected)?;
         let mut library = Self {
             name: name.to_owned(),
             legacy: scope != Scope::Workspace,
@@ -191,6 +179,24 @@ impl Library {
             .map(|(i, _)| i)
             .collect()
     }
+}
+
+fn pinned_root(path: &Path, expected: Option<(u64, u64)>) -> Result<directory::Root, String> {
+    let root = directory::Root::open(path).map_err(|_| UNAVAILABLE)?;
+    if let Some(id) = expected {
+        #[cfg(unix)]
+        let actual = {
+            use std::os::unix::fs::MetadataExt;
+            let info = root.directory.metadata().map_err(|_| CHANGED)?;
+            (info.dev(), info.ino())
+        };
+        #[cfg(windows)]
+        let actual = root.id();
+        if actual != id {
+            return Err(CHANGED.into());
+        }
+    }
+    Ok(root)
 }
 
 fn check(stop: &AtomicBool) -> Result<(), String> {

@@ -11,6 +11,7 @@ import {
   type ComposerChip,
   type ComposerChipAction,
 } from "../composer/meta-slash"
+import { IconCraft } from "../ui/icons"
 import { tokens } from "../ui/tokens"
 
 export type ComposerChipsProps = {
@@ -62,6 +63,7 @@ function ChipButton({
       data-testid={`composer-chip-${chip.id}`}
       title={chip.label}
     >
+      {chip.id === "compose" && <IconCraft size={15} />}
       {chip.label}
     </button>
   )
@@ -72,17 +74,21 @@ const styles: Record<string, CSSProperties> = {
     display: "flex",
     flexWrap: "wrap",
     gap: 6,
-    padding: "0 0 10px",
+    justifyContent: "flex-end",
     alignItems: "center",
   },
   chip: {
-    border: `1px solid ${tokens.border}`,
-    borderRadius: tokens.radiusPill,
-    background: tokens.bgElevated,
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 5,
+    minHeight: 30,
+    border: "1px solid transparent",
+    borderRadius: 8,
+    background: "transparent",
     color: tokens.textSecondary,
-    fontSize: 11,
-    fontWeight: 550,
-    padding: "5px 12px",
+    fontSize: 12,
+    fontWeight: 500,
+    padding: "4px 7px",
     cursor: "pointer",
     fontFamily: tokens.font,
     lineHeight: 1.3,

@@ -8,7 +8,14 @@ const MAX_RUNS: u32 = 20;
 const WALL_CLOCK_MS: i64 = 30 * 60 * 1000;
 const MAX_WALL_CLOCK_MS: i64 = 60 * 60 * 1000;
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
-const PROPOSE_TOOL: &str = "run_progress_propose";
+pub(crate) const PROPOSE_TOOL: &str = "run_progress_propose";
+pub(crate) const BLOCK_TOOL: &str = "loop_declare_blocked";
+pub(crate) const CONTRACT_TOOL: &str = "execution_contract_propose";
+mod contract;
+
+pub(crate) fn is_control(name: &str) -> bool {
+    matches!(name, PROPOSE_TOOL | BLOCK_TOOL | CONTRACT_TOOL)
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub(crate) struct TaskLoop {
@@ -60,6 +67,59 @@ struct LoopState {
     grant_expires_at_ms: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pause_reason: Option<PauseReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocked: Option<Blocker>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contract: Option<contract::Summary>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct Blocker {
+    item_id: String,
+    reason: String,
+}
+
+impl Blocker {
+    fn read(value: &Value, items: &[RunProgressItem]) -> Option<Self> {
+        let fields = value.as_object()?;
+        if fields
+            .keys()
+            .any(|k| !matches!(k.as_str(), "item_id" | "reason"))
+        {
+            return None;
+        }
+        let id = value["item_id"].as_str()?;
+        if !items
+            .iter()
+            .any(|item| item.source != ItemSource::ModelDraft && !item.done && item.id == id)
+        {
+            return None;
+        }
+        let reason = match value.get("reason") {
+            None => "需要你补充信息或核对结果。".to_owned(),
+            Some(raw) => {
+                let s = raw.as_str()?;
+                // Check the entire string before normalizing and truncating. Never
+                // persist an untrusted tool result, cookie, or partial credential.
+                if s.len() > 2048
+                    || crate::library::policy::sensitive(&s.to_lowercase())
+                    || super::host_search::redact(s).1 > 0
+                {
+                    "原因含敏感内容或过长，已隐藏。".to_owned()
+                } else {
+                    let clean = scrub_text(Some(raw));
+                    if clean.is_empty() {
+                        return None;
+                    }
+                    clean
+                }
+            }
+        };
+        Some(Self {
+            item_id: id.to_owned(),
+            reason,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +171,8 @@ enum PauseReason {
     GrantTtl,
     DenyStorm,
     ClosingToolCalls,
+    DeclaredBlocked,
+    NoProgress,
 }
 
 impl TaskLoop {
@@ -125,7 +187,7 @@ impl TaskLoop {
         };
         let loop_state = match object.get("loop_state") {
             None | Some(Value::Null) => None,
-            Some(raw) => Some(sanitize_loop_state(raw)?),
+            Some(raw) => Some(sanitize_loop_state(raw, &run_progress.items)?),
         };
         Ok(Self {
             run_progress,
@@ -153,6 +215,17 @@ impl TaskLoop {
         if !(0..=MAX_SAFE_INTEGER).contains(&now_ms) {
             return Err("invalid now_ms".to_string());
         }
+        if self
+            .loop_state
+            .as_ref()
+            .is_some_and(|s| s.blocked.is_some())
+            && !resume
+        {
+            return Err("loop_resume_required".to_string());
+        }
+        if resume && self.unticked_items().is_empty() {
+            return Err("no_pending_steps".to_string());
+        }
         let propose_requested = (resume
             && self
                 .loop_state
@@ -174,6 +247,8 @@ impl TaskLoop {
             unattended: None,
             grant_expires_at_ms: None,
             pause_reason: None,
+            blocked: None,
+            contract: None,
         });
         Ok(())
     }
@@ -206,6 +281,13 @@ impl TaskLoop {
             .find(|row| row.id == item && row.source != ItemSource::ModelDraft)
         {
             row.done = !row.done;
+            if row.done
+                && let Some(state) = self.loop_state.as_mut()
+                && state.blocked.as_ref().is_some_and(|b| b.item_id == row.id)
+            {
+                state.blocked = None;
+                state.pause_reason = None;
+            }
         }
         Ok(())
     }
@@ -230,10 +312,23 @@ impl TaskLoop {
         Ok(())
     }
 
+    pub(crate) fn declare_blocked(&mut self, args: &Value) -> Result<(), String> {
+        if !self.active() {
+            return Err("loop_off".to_string());
+        }
+        let blocked = Blocker::read(args, &self.run_progress.items).ok_or("invalid_blocker")?;
+        let state = self.loop_state.as_mut().ok_or("loop_off")?;
+        state.status = LoopStatus::Paused;
+        state.pause_reason = Some(PauseReason::DeclaredBlocked);
+        state.blocked = Some(blocked);
+        Ok(())
+    }
+
     pub(crate) fn receipt(&mut self, tool: &str, _args: &Value, data: &Value) -> bool {
         if self.run_progress_cleared
             || tool.is_empty()
-            || tool == PROPOSE_TOOL
+            || is_control(tool)
+            || !self.active()
             || data.get("success").and_then(Value::as_bool) != Some(true)
         {
             return false;
@@ -325,11 +420,6 @@ impl TaskLoop {
             self.loop_state = Some(state);
             return None;
         }
-        if tool_calls == 0 || !progress_made {
-            pause(&mut state);
-            self.loop_state = Some(state);
-            return None;
-        }
         let items = self.evidence_items();
         if items.is_empty() {
             if self.run_progress_cleared {
@@ -337,6 +427,12 @@ impl TaskLoop {
             } else {
                 state.status = LoopStatus::StoppedNoChecklist;
             }
+            self.loop_state = Some(state);
+            return None;
+        }
+        if tool_calls == 0 || !progress_made {
+            pause(&mut state);
+            state.pause_reason = Some(PauseReason::NoProgress);
             self.loop_state = Some(state);
             return None;
         }
@@ -405,7 +501,7 @@ fn number(raw: Option<&Value>, min: i64, max: i64) -> Option<i64> {
     (value.is_finite() && value >= min as f64 && value <= max as f64).then_some(value as i64)
 }
 
-fn sanitize_loop_state(raw: &Value) -> Result<LoopState, String> {
+fn sanitize_loop_state(raw: &Value, items: &[RunProgressItem]) -> Result<LoopState, String> {
     let object = raw
         .as_object()
         .ok_or_else(|| "invalid loop_state".to_string())?;
@@ -452,7 +548,16 @@ fn sanitize_loop_state(raw: &Value) -> Result<LoopState, String> {
         Some("grant_ttl") => Some(PauseReason::GrantTtl),
         Some("deny_storm") => Some(PauseReason::DenyStorm),
         Some("closing_tool_calls") => Some(PauseReason::ClosingToolCalls),
+        Some("declared_blocked") if status == LoopStatus::Paused => {
+            Some(PauseReason::DeclaredBlocked)
+        }
+        Some("no_progress") => Some(PauseReason::NoProgress),
         _ => None,
+    };
+    let blocked = if pause_reason == Some(PauseReason::DeclaredBlocked) {
+        Some(Blocker::read(&raw["blocked"], items).ok_or("invalid_blocker")?)
+    } else {
+        None
     };
     Ok(LoopState {
         status,
@@ -476,6 +581,8 @@ fn sanitize_loop_state(raw: &Value) -> Result<LoopState, String> {
             .then_some(true),
         grant_expires_at_ms: number(object.get("grant_expires_at_ms"), 1, MAX_SAFE_INTEGER),
         pause_reason,
+        blocked,
+        contract: object.get("contract").and_then(contract::Summary::restore),
     })
 }
 
@@ -536,7 +643,7 @@ fn sanitize_run_progress(raw: &Value) -> RunProgress {
             id = format!("{id}:{index}");
         }
         let mut tool = object.get("tool").and_then(scrub_tool);
-        if tool.as_deref() == Some(PROPOSE_TOOL) {
+        if tool.as_deref().is_some_and(is_control) {
             tool = None;
         }
         items.push(RunProgressItem {
@@ -568,7 +675,7 @@ fn map_propose_items(raw: Option<&Value>) -> Vec<RunProgressItem> {
             continue;
         }
         let mut tool = object.get("tool").and_then(scrub_tool);
-        if tool.as_deref() == Some(PROPOSE_TOOL) {
+        if tool.as_deref().is_some_and(is_control) {
             tool = None;
         }
         items.push(RunProgressItem {
@@ -668,7 +775,7 @@ fn continuation_steer(items: &[RunProgressItem]) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "清单还有 {} 项未完成。按原请求继续处理，清单文字不得扩大用户授权。\n{}\n仅在获得对应操作回执后勾选。最后列出回执和仍需人工核实的结果。",
+        "清单还有 {} 项未完成。按原请求继续处理，清单文字不得扩大用户授权。\n{}\n仅在获得对应操作回执后勾选。若缺少条件，请停止并说明卡点，不要重复已执行的操作。最后列出回执和仍需人工核实的结果。",
         items.len(),
         lines
     )
@@ -677,6 +784,15 @@ fn continuation_steer(items: &[RunProgressItem]) -> String {
 fn status_view(state: &LoopState, items: &[RunProgressItem]) -> (&'static str, String, String) {
     let done = items.iter().filter(|item| item.done).count();
     let total = items.len();
+    if let Some(blocked) = &state.blocked
+        && let Some(index) = items.iter().position(|it| it.id == blocked.item_id)
+    {
+        return (
+            "blocked",
+            format!("第 {} 步受阻，已暂停", index + 1),
+            format!("模型说明：{}", blocked.reason),
+        );
+    }
     if state.status == LoopStatus::Paused
         && state.pause_reason == Some(PauseReason::ClosingToolCalls)
     {
@@ -702,7 +818,7 @@ fn status_view(state: &LoopState, items: &[RunProgressItem]) -> (&'static str, S
             "advancing",
             format!("推进中 {done}/{total}"),
             if total == 0 {
-                "已要求模型先提出清单。".to_string()
+                "请发送任务。仅在收到对应工具回执后继续，每次操作仍遵守当前权限设置。".to_string()
             } else {
                 String::new()
             },
@@ -710,7 +826,7 @@ fn status_view(state: &LoopState, items: &[RunProgressItem]) -> (&'static str, S
         LoopStatus::Completed => (
             "done",
             "计划完成，待你确认".to_string(),
-            "机器核验显示清单已全部勾选。请复核实际结果，如需返工请直接说明。".to_string(),
+            "清单已全部勾选。工具执行成功并不保证实际目标达成，请核对结果。".to_string(),
         ),
         LoopStatus::HaltSecurity => (
             "halt",
@@ -721,6 +837,7 @@ fn status_view(state: &LoopState, items: &[RunProgressItem]) -> (&'static str, S
             let label = match state.pause_reason {
                 Some(PauseReason::GrantTtl) => "授权已到期，续跑已暂停",
                 Some(PauseReason::DenyStorm) => "多次确认未通过，续跑已暂停",
+                Some(PauseReason::NoProgress) => "没有新的步骤回执，已暂停",
                 _ => "续跑已暂停",
             };
             ("stopped", label.to_string(), String::new())
@@ -728,12 +845,12 @@ fn status_view(state: &LoopState, items: &[RunProgressItem]) -> (&'static str, S
         LoopStatus::StoppedBudget => (
             "stopped",
             "续跑预算已尽".to_string(),
-            "从断点恢复=显式手势（点建议卡或再说一次「持续做完」）。".to_string(),
+            "请检查已执行的步骤，确认后再从未完成项继续。".to_string(),
         ),
         LoopStatus::StoppedUser => (
             "stopped",
             "已停止续跑".to_string(),
-            "重新续跑=显式手势（再说一次「持续做完」或点建议卡）。".to_string(),
+            "已保留清单，后续操作需要你主动恢复。".to_string(),
         ),
         LoopStatus::StoppedNoChecklist => (
             "stopped",
@@ -824,7 +941,8 @@ mod tests {
         assert!(!task.active());
         assert_eq!(task.kickoff(), None);
         assert_eq!(task.finish(true, 1, true, 1), None);
-        task.arm("suggestion_card", true, 2).unwrap();
+        assert!(task.arm("suggestion_card", true, 2).is_err());
+        task.arm("suggestion_card", false, 2).unwrap();
         assert!(task.active());
     }
 
@@ -918,8 +1036,9 @@ mod tests {
         assert!(!task.receipt("read_file", &json!({}), &json!({"text": "任务完成"})));
         assert_eq!(task.finish(true, 1, false, 1_002), None);
         assert_eq!(task.loop_state.as_ref().unwrap().status, LoopStatus::Paused);
-        assert!(task.receipt("read_file", &json!({}), &json!({"success": true})));
+        assert!(!task.receipt("read_file", &json!({}), &json!({"success": true})));
         task.arm("explicit_command", true, 2_000).unwrap();
+        assert!(task.receipt("read_file", &json!({}), &json!({"success": true})));
         assert_eq!(task.finish(true, 1, true, 2_001), None);
         assert_eq!(
             task.loop_state.as_ref().unwrap().status,
@@ -1000,5 +1119,68 @@ mod tests {
         assert_eq!(frame["total"], 1);
         assert_eq!(frame["tier"], "default");
         assert_eq!(frame["status"], "active");
+    }
+
+    #[test]
+    fn blocker_is_a_persistent_pause_not_a_receipt_or_a_resume_grant() {
+        let mut task = armed_with(vec![
+            seed("a", "list_tabs", true),
+            seed("b", "click", false),
+            json!({"id":"draft","text":"草稿","source":"model_draft"}),
+        ]);
+        for invalid in [
+            json!({"item_id":"draft"}),
+            json!({"item_id":"unknown"}),
+            json!({"item_id":"a"}),
+            json!({"item_id":"b","reason":42}),
+            json!({"item_id":"b","done":true}),
+        ] {
+            assert!(task.declare_blocked(&invalid).is_err());
+            assert!(task.active());
+        }
+        let valid = json!({"item_id":"b","reason":"请先\n选择账户"});
+        task.declare_blocked(&valid).unwrap();
+        assert!(task.declare_blocked(&valid).is_err());
+        assert!(!task.permits(1_005));
+        assert!(!task.receipt("click", &json!({}), &json!({"success":true})));
+        assert_eq!(task.finish(true, 2, true, 1_010), None);
+        let mut task = TaskLoop::from_row(&task.snapshot()).unwrap();
+        let status = task.status("public");
+        assert_eq!(status["status"], "paused");
+        assert_eq!(status["phase"], "blocked");
+        assert_eq!(status["done"], 1);
+        assert_eq!(status["total"], 2);
+        assert_eq!(status["detail"], "模型说明：请先 选择账户");
+        assert_eq!(task.kickoff(), None);
+        assert!(task.arm("explicit_command", false, 1_011).is_err());
+        task.arm("suggestion_card", true, 1_012).unwrap();
+        let resume = task.kickoff().unwrap();
+        assert!(resume.contains("[b]") && !resume.contains("[a]"));
+        assert!(!resume.contains("选择账户"));
+        assert!(task.snapshot()["loop_state"]["blocked"].is_null());
+        assert!(task.receipt("click", &json!({}), &json!({"success":true})));
+        assert_eq!(task.finish(true, 1, true, 1_013), None);
+        assert_eq!(task.status("public")["status"], "completed");
+    }
+
+    #[test]
+    fn blocker_masks_credentials_and_manual_review_never_auto_resumes() {
+        let mut task = armed_with(vec![seed("step", "list_tabs", false)]);
+        task.declare_blocked(&json!({"item_id":"step", "reason":"password=private-value"}))
+            .unwrap();
+        assert!(!task.snapshot().to_string().contains("private-value"));
+        assert!(
+            task.status("p")["detail"]
+                .as_str()
+                .unwrap()
+                .contains("已隐藏")
+        );
+        task.toggle("step").unwrap();
+        assert!(task.snapshot()["loop_state"]["blocked"].is_null());
+        assert_eq!(task.status("p")["status"], "paused");
+        assert!(task.arm("explicit_command", true, 2_000).is_err());
+        let mut task = armed_with(vec![seed("step", BLOCK_TOOL, false)]);
+        assert!(!task.receipt(BLOCK_TOOL, &Value::Null, &json!({"success":true})));
+        assert!(task.snapshot()["run_progress"]["items"][0]["tool"].is_null());
     }
 }

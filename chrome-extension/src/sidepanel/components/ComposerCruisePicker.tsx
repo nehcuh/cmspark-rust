@@ -1,10 +1,10 @@
-// Composer cruise-tier picker (#325). Display is live deriveDisplayTier
-// (flags + unattended grant). Writes reuse config.set + confirmation_phrase;
-// 值守 is not a composer slot. Any slot apply clears leftover process grant
-// first (Settings lock-step: security.unattended.disarm, clear_cruise:false).
+// Native permissions are connection-scoped desktop grants. Legacy Companion
+// continues to use security flags and its distinct unattended process grant.
 
 import { useEffect, useRef, useState, type CSSProperties, type RefObject } from "react"
-import { useAgentStore } from "../store/agentStore"
+import { useAgentStore, type AgentState } from "../store/agentStore"
+import { refreshCruise } from "../utils/native-cruise"
+import { NativeCruiseControls, StopCruise, cruiseSummary } from "./NativeCruiseControls"
 import { DesktopMaximumDialog } from "./DesktopMaximumDialog"
 import { Modal } from "./ui/Modal"
 import { AutopilotConsequenceMatrix } from "./AutopilotConsequenceMatrix"
@@ -48,23 +48,39 @@ function sendSecurityFlagConfig(
   })
 }
 
+// Settings and the composer must agree about the current connection's grant.
+export function desktopPermissionView(state: AgentState) {
+  const policy = state.config.native_approval_policy
+  const ready = state.connectionState === "connected" && !!state.configRevision && !state.configEpochInvalid
+  const launchOnly = policy === "manual_with_app_launch" || (!policy && state.desktopLaunchOnly === true)
+  const native = !!policy || launchOnly
+  const now = Date.now()
+  const maximum = (state.desktopMaximumExpiresAt ?? 0) > now
+  // Older clients could obtain a separate launch-only grant. Keep its own revoke action.
+  const unattendedLaunch = launchOnly && ready && state.unattended?.armed === true &&
+    (state.unattended.expiresAt == null || state.unattended.expiresAt > now)
+  const launchActive = launchOnly && ready && (maximum || unattendedLaunch)
+  const cruise = ready && native && state.nativeCruise &&
+    (state.nativeCruise.tier === "off" || state.nativeCruise.expires_at > now) ? state.nativeCruise : undefined
+  return { ready, native, launchOnly, maximum, unattendedLaunch, launchActive, cruise }
+}
+
 export function ComposerCruisePicker() {
   const { state, dispatch } = useAgentStore()
   const flags = liveFlags(state.config)
   const unattendedArmed = state.unattended?.armed === true
-  const maximum = (state.desktopMaximumExpiresAt ?? 0) > Date.now()
-  const policy = state.config.native_approval_policy
-  const ready = state.connectionState === "connected" && !!state.configRevision && !state.configEpochInvalid
-  const launchOnly = policy === "manual_with_app_launch" || state.desktopLaunchOnly === true
-  const canPickCruise = ready && !launchOnly && !policy
-  const canLaunch = ready && policy !== "manual"
-  const permission = launchOnly ? "启动应用" : "桌面最大权限"
+  const { ready, native, launchOnly, maximum, unattendedLaunch, launchActive, cruise } = desktopPermissionView(state)
+  const canRevoke = cruise && (cruise.tier !== "off" || !!cruise.pending)
+  const canPickCruise = ready && !native
+  const canLaunch = ready && (!native || launchOnly)
   const scopeNote = !ready ? "连接后将显示桌面端允许的操作。"
-    : policy === "manual" ? "独立版未提供自动批准权限。网页交互仍需逐项确认。"
-    : launchOnly ? "仅启动桌面端批准的应用。网页操作仍逐项确认。" : COMPOSER_CRUISE_SCOPE_NOTE
-  const chipLabel = !ready ? "待连接" : maximum && canLaunch ? permission
-    : canPickCruise ? composerCruiseChipLabel(flags, unattendedArmed)
-    : launchOnly && unattendedArmed && canLaunch ? "启动应用" : "每次确认"
+    : cruise ? cruiseSummary(cruise)
+    : launchOnly ? "仅启动所选应用可单独授权，网页操作仍需每次确认。"
+    : native ? "网页操作每次确认，当前平台不支持从扩展启动应用。" : COMPOSER_CRUISE_SCOPE_NOTE
+  const chipLabel = !ready ? "待连接"
+    : cruise ? tierShortLabel(cruise.tier)
+    : native ? (launchActive ? "启动已授权" : "权限设置")
+    : maximum ? "桌面最大权限" : composerCruiseChipLabel(flags, unattendedArmed)
   const [desktopDialog, setDesktopDialog] = useState(false)
   useEffect(() => {
     if (state.connectionState !== "connected") return
@@ -82,6 +98,10 @@ export function ComposerCruisePicker() {
   const [msg, setMsg] = useState<string | null>(null)
   const wrapRef = useRef<HTMLDivElement>(null)
   const phraseRef = useRef<HTMLInputElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    if (menuOpen && cruise) refreshCruise()
+  }, [menuOpen, !!cruise])
 
   useEffect(() => {
     if (!menuOpen) return
@@ -89,7 +109,10 @@ export function ComposerCruisePicker() {
       if (!wrapRef.current?.contains(ev.target as Node)) setMenuOpen(false)
     }
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") setMenuOpen(false)
+      if (ev.key === "Escape") {
+        setMenuOpen(false)
+        triggerRef.current?.focus()
+      }
     }
     document.addEventListener("mousedown", onDoc)
     document.addEventListener("keydown", onKey)
@@ -175,32 +198,59 @@ export function ComposerCruisePicker() {
 
   return (
     <div ref={wrapRef} style={styles.wrap}>
+      {canRevoke && <StopCruise key={cruise.revision} status={cruise} />}
       <button
         type="button"
+        ref={triggerRef}
         data-testid="composer-cruise-chip"
-        aria-haspopup="menu"
+        aria-haspopup={cruise ? "dialog" : "menu"}
         aria-expanded={menuOpen}
-        aria-label={`巡航档位 ${chipLabel}，${scopeNote}`}
-        title={`${chipLabel} · ${scopeNote}`}
+        aria-label={cruise ? `网页权限，${scopeNote}` : `${native ? "" : "巡航档位 "}${chipLabel}，${scopeNote}`}
+        title={cruise ? scopeNote : `${chipLabel} · ${scopeNote}`}
         style={{
           ...styles.chip,
-          ...(ready && chipLabel !== "每次确认" ? styles.chipArmed : null),
+          ...((cruise ? cruise.tier !== "off" : native ? launchActive : ready && chipLabel !== "每次确认") ? styles.chipArmed : null),
+          ...(cruise?.pending ? { color: tokens.warningText, background: tokens.warningSoft } : null),
         }}
         onClick={() => setMenuOpen((o) => !o)}
       >
         {chipLabel}
+        {native && ready && <span aria-hidden>{cruise?.pending ? " …" : " ▾"}</span>}
       </button>
 
       {menuOpen && (
         <div
-          role="menu"
+          role={cruise ? "dialog" : "menu"}
+          aria-label={cruise ? "网页操作与应用授权" : undefined}
           data-testid="composer-cruise-menu"
-          style={{ ...popupMenuStyles.menu, ...styles.menu }}
+          style={{ ...popupMenuStyles.menu, ...styles.menu, ...(cruise ? styles.nativeMenu : null) }}
         >
-          <div style={styles.scope}>{scopeNote}</div>
-          {canLaunch && <button type="button" role="menuitem" style={popupMenuStyles.menuItem} onClick={() => { setMenuOpen(false); setDesktopDialog(true) }}>
-            {permission}{maximum ? " ✓" : ""}
-          </button>}
+          {native && ready ? <>
+            {cruise ? <NativeCruiseControls key={cruise.revision} status={cruise} chat={state.nativeChat} compact /> :
+              <div role="menuitem" aria-disabled="true" style={{ ...popupMenuStyles.menuItem, cursor: "default" }}>
+                网页操作 · 每次确认
+              </div>}
+            {launchOnly && <>
+              <div role="separator" style={popupMenuStyles.menuDivider} />
+              <button type="button" role={cruise ? undefined : "menuitem"} style={{ ...popupMenuStyles.menuItem, ...styles.launchItem }}
+                onClick={() => {
+                  setMenuOpen(false)
+                  if (unattendedLaunch) chrome.runtime.sendMessage({ type: "security.unattended.disarm", clear_cruise: false })
+                  else setDesktopDialog(true)
+                }}>
+                <span>启动应用</span>
+                <span style={{ color: tokens.accentText }}>
+                  {unattendedLaunch ? "撤销授权" : launchActive ? "管理授权" : "未授权"}<span aria-hidden> ›</span>
+                </span>
+              </button>
+            </>}
+            {!cruise && <div style={styles.nativeScope}>{scopeNote}</div>}
+          </> : <>
+            <div style={styles.scope}>{scopeNote}</div>
+            {canLaunch && <button type="button" role="menuitem" style={popupMenuStyles.menuItem} onClick={() => { setMenuOpen(false); setDesktopDialog(true) }}>
+              桌面最大权限{maximum ? " ✓" : ""}
+            </button>}
+          </>}
           {canPickCruise && COMPOSER_CRUISE_SLOTS.map((slot) => {
             const label = tierShortLabel(slot)
             const selected = label === chipLabel
@@ -243,7 +293,7 @@ export function ComposerCruisePicker() {
         overlayStyle={styles.overlay}
         panelStyle={styles.sheet}
       >
-        {pendingSlot != null && (
+        {canPickCruise && pendingSlot != null && (
           <div data-testid="composer-cruise-arm-sheet">
             <div style={styles.sheetTitle}>
               确认武装「{tierShortLabel(pendingSlot)}」— 请输入「
@@ -298,6 +348,9 @@ export function ComposerCruisePicker() {
 
 const styles: Record<string, CSSProperties> = {
   wrap: {
+    display: "flex",
+    gap: 4,
+    alignItems: "center",
     position: "relative",
     flexShrink: 0,
     alignSelf: "flex-end",
@@ -332,11 +385,30 @@ const styles: Record<string, CSSProperties> = {
     minWidth: 168,
     maxWidth: 240,
   },
+  nativeMenu: {
+    width: "min(302px, 100vw - 86px)",
+    maxWidth: "none",
+    maxHeight: "min(540px, 100dvh - 120px)",
+    boxSizing: "border-box",
+    overflowY: "auto",
+    display: "block",
+  },
   scope: {
     fontSize: 10,
     color: tokens.textMuted,
     padding: "4px 11px 6px",
     lineHeight: 1.4,
+  },
+  launchItem: {
+    justifyContent: "space-between",
+    background: tokens.accentSoft,
+    whiteSpace: "nowrap",
+  },
+  nativeScope: {
+    fontSize: 11,
+    color: tokens.textSecondary,
+    padding: "6px 11px",
+    lineHeight: 1.5,
   },
   menuItemSelected: {
     background: tokens.accentSoft,

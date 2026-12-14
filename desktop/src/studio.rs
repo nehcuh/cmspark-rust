@@ -632,6 +632,9 @@ impl Workspace {
                 return false;
             }
             self.studio.quitting = true;
+            self.host.shutdown_outbound();
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            self.visual_preview.clear();
             self.studio.plans.cancel_deletion();
             cx.spawn(async move |this, cx| {
                 cx.background_executor()

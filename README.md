@@ -19,6 +19,9 @@
 - **使用已登录的 Chrome**　另外下载同版本扩展，在 Chrome 加载解压目录。桌面点「配对」，将配对码粘贴到扩展。临时浏览器和本机会议均可独立使用。
 - **生成会议纪要**　打开「会议记录」，在「最近的会议文件」中找到已保存的转写。点击「生成纪要」，核对文字模型、接口和发送内容，再选择「仅本次发送」。网关可能把内容转交外部服务。生成后请对照原文核查引用。
 
+- **让其他助手使用 Chrome**　在「设置 → 浏览器扩展 → 授权外部助手」为每个客户端单独登记，按次选择要共享的页面。[配置与撤销](desktop/README.md#授权外部助手)
+- **本机视觉定位**　Apple Silicon Mac 可用 Dexter-1 在自选 PNG 上预览建议位置。[准备可选环境](verification/dexter/README.md)
+
 ## 桌面开发
 
 使用 Rust 2024、Cargo、libclang 与 CMake 3.25–3.x。macOS 需要 Xcode 工具，Linux 和 Windows 的系统依赖见[桌面 CI](.github/workflows/desktop.yml)。在仓库根目录执行以下命令。
@@ -34,7 +37,7 @@ macOS 可以直接执行 `bash desktop/package-macos.sh --dmg`，生成带权限
 
 ## 维护边界
 
-待评估的功能记录在[产品待办](docs/backlog.md)。
+查看[迁移清单与独立复核](docs/parity/checklist.md)、[逐项证据](docs/parity/coverage.md)和[产品待办](docs/backlog.md)。
 
 - [Cargo.toml](Cargo.toml) 的 `workspace.package.version` 是桌面版本来源。更新检查只读取本仓库的正式发行包。两个 Rust crate 共享根目录锁文件。
 - [desktop](desktop) 存放界面、后台、内置模板与资源。[lease](lease) 管理输入权。[verification](verification) 保留 Anneal 对单个版本比较函数的证明、反例和回执。

@@ -87,8 +87,11 @@ impl Catalog {
     }
 }
 impl Apps {
-    pub(super) fn allowed(&self, t: Target) -> bool {
-        self.selected(t) && self.catalog.enabled(t) && !self.catalog.manual(t)
+    pub(crate) fn enabled(&self, t: Target) -> bool {
+        self.selected(t) && self.catalog.enabled(t)
+    }
+    pub(crate) fn allowed(&self, t: Target) -> bool {
+        self.enabled(t) && !self.catalog.manual(t)
     }
     fn parse_change(&self, m: &Value) -> Option<(Target, Operation)> {
         let only = |keys: &[&str]| {
@@ -227,7 +230,121 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{Apps, Scope, Target, json};
+    use super::{Apps, Scope, Target, Workspace, json};
+    use gpui_kit::{AppContext, Context, TestAppContext};
+
+    #[gpui_kit::test]
+    fn launch_review_guides_setup_without_authorizing_or_disclosing_the_model(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, app) = crate::tests::fixture(cx, false);
+        cx.update_window(window, |_, w, cx| {
+            app.update(cx, |s, cx| exercise_review(s, w, cx))
+        })
+        .unwrap();
+    }
+
+    fn exercise_review(s: &mut Workspace, w: &mut gpui_kit::Window, cx: &mut Context<Workspace>) {
+        let review = |s: &mut Workspace, cx: &mut Context<Workspace>| {
+            let reply = s.app_request(11, &json!({"type":"computer.maximum.review"}), cx);
+            assert_eq!(reply["type"], "computer.maximum.reviewed");
+            assert_eq!(reply["scope"], "launch_only");
+            assert!(reply["receiver"].is_null());
+            assert!(!reply.to_string().contains("private-model"));
+            assert!(!reply.to_string().contains("127.0.0.1"));
+            reply
+        };
+        let arm = |ticket: &serde_json::Value| {
+            json!({
+                "type":"computer.maximum.arm", "review_id": ticket["review_id"],
+                "images":false, "confirmation_phrase":"我了解风险", "launch_blockers":[]
+            })
+        };
+        let empty = review(s, cx);
+        assert_eq!(
+            empty["launch_blockers"],
+            json!(["local_model_required", "tools_disabled", "no_apps"])
+        );
+        assert_eq!(empty["apps"], json!([]));
+        let error = s.app_request(11, &arm(&empty), cx);
+        assert_eq!(error["type"], "computer.maximum.error");
+        assert!(error["error"].as_str().unwrap().contains("本机"));
+        assert!(s.host.apps.grants.idle());
+
+        s.model
+            .update(cx, |v, cx| v.set_value("private-model", w, cx));
+        s.settings(true, w, cx);
+        assert!(s.launch_model_ready());
+        assert_eq!(
+            review(s, cx)["launch_blockers"],
+            json!(["tools_disabled", "no_apps"])
+        );
+        s.host.tools = true;
+        assert_eq!(review(s, cx)["launch_blockers"], json!(["no_apps"]));
+        let target = Target::Calculator;
+        for (msg, enabled) in [
+            (
+                json!({
+                    "type":"apps.add", "kind":"gui", "origin":"enumerate",
+                    "display_name":target.label(), "bundleId":target.bundle(), "policy":"manual"
+                }),
+                true,
+            ),
+            (
+                json!({
+                    "type":"apps.set_enabled", "token":target.token(), "enabled":false
+                }),
+                false,
+            ),
+        ] {
+            let scope = s.app_scope();
+            assert_eq!(
+                s.host.apps.propose(11, &msg, scope)["type"],
+                "native.approval.pending"
+            );
+            let blocked = review(s, cx);
+            assert_eq!(
+                blocked["launch_blockers"].as_array().unwrap().last(),
+                Some(&json!("busy"))
+            );
+            let operation = s.host.apps.catalog.pending.take().unwrap();
+            s.host.apps.apply(operation);
+            assert!(s.host.apps.selected(target));
+            assert_eq!(s.host.apps.enabled(target), enabled);
+            assert!(!s.host.apps.allowed(target));
+            let reply = review(s, cx);
+            assert_eq!(reply["launch_blockers"], json!(["apps_ineligible"]));
+            assert_eq!(reply["apps"], json!([]));
+            assert!(s.host.apps.grants.idle());
+        }
+
+        s.host.apps.catalog.clear(target);
+        s.host.tools = false;
+        let disabled = review(s, cx);
+        assert_eq!(disabled["launch_blockers"], json!(["tools_disabled"]));
+        assert_eq!(disabled["apps"], json!([]));
+        s.host.tools = true;
+        assert_eq!(
+            s.app_request(11, &arm(&disabled), cx)["type"],
+            "computer.maximum.error"
+        );
+        let ready = review(s, cx);
+        assert_eq!(ready["launch_blockers"], json!([]));
+        assert_eq!(ready["apps"][0]["token"], target.token());
+        assert!(s.host.apps.grants.pending().is_none());
+        assert_eq!(
+            s.app_request(11, &arm(&ready), cx)["type"],
+            "native.approval.pending"
+        );
+        assert_eq!(review(s, cx)["launch_blockers"], json!(["busy"]));
+        assert!(s.host.apps.grants.owner().is_none());
+        s.select_provider(crate::inference::Provider::OpenAi, w, cx);
+        let remote = review(s, cx);
+        assert_eq!(remote["launch_blockers"][0], "local_model_required");
+        assert_eq!(remote["apps"], json!([]));
+        assert!(s.host.apps.grants.idle());
+    }
+
     #[test]
     fn picker_is_fixed_private_and_never_implicitly_authorizes_launch() {
         let app = Target::Calculator;

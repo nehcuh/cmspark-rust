@@ -1,11 +1,12 @@
 import { SnapshotRefusal, type SnapshotRow } from "./interactive-snapshot-cache"
 import { articleOrigin } from "./native-article"
+import { plainMailto } from "./native-mailto"
 
 /** Fixed isolated-world function. All helpers are lexical: its serialized source
  * accepts data only, never model code, CSS or an arbitrary function argument. */
 export function interactiveSnapshotInWorld(this: Element | undefined, request: {
   mode: "collect" | "act" | "structure"; origin?: string; action?: "get_element_info" | "click" | "type" | "hover" | "dblclick" | "select_option" | "fill_form" | "drag_and_drop" | "navigate" | "review_article"; value?: string;
-  articlePattern?: string;
+  articlePattern?: string; mailtoPattern?: string; expectedSource?: string;
   fields?: Array<{element_id: number; value: string}>; destination?: number; url?: string;
   expected?: { index: number; signature: string }
 }, expectedDocument?: Document, ...siblings: Element[]): any {
@@ -112,6 +113,10 @@ export function interactiveSnapshotInWorld(this: Element | undefined, request: {
   const gather = () => {
     const documents = request.articlePattern ? new RegExp(request.articlePattern) : undefined
     const source = documents && window === top && location.href.length <= 192 && documents.test(location.href)
+    const page = request.mailtoPattern && window === top && document.visibilityState === "visible" &&
+      location.href === request.expectedSource ? new URL(location.href) : undefined
+    const mail = request.mailtoPattern && page?.protocol === "https:" && !page.username && !page.password
+      ? new RegExp(request.mailtoPattern) : undefined
     const rows: SnapshotRow[] = [], nodes: Element[] = [], rects: number[][] = []
     const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT)
     for (let node = walker.currentNode as Element | null; node; node = walker.nextNode() as Element | null) {
@@ -137,6 +142,19 @@ export function interactiveSnapshotInWorld(this: Element | undefined, request: {
     const counts = new Map<string, number>()
     for (const row of rows) if (row.label) counts.set(row.label, (counts.get(row.label) || 0) + 1)
     for (const row of rows) row.ambiguous = !!row.label && (counts.get(row.label) || 0) > 1
+    if (complete && mail) {
+      for (const [i, row] of rows.entries()) {
+        const a = nodes[i]
+        if (!(a instanceof HTMLAnchorElement) || a.protocol !== "mailto:" || row.role !== "link" ||
+            !row.exact_label || row.ambiguous || row.state !== "ready" || !hit(a, rects[i]) ||
+            a.closest("form,[contenteditable],[aria-hidden=true],[hidden]") || a.parentElement?.closest("a[href]") ||
+            a.getAttributeNames().some(name => /^(?:on|download$|ping$|attributionsrc$|target$)/i.test(name))) continue
+        const raw = attr(a, "href")
+        if (raw.length > 192 || !mail.test(raw) || raw !== a.href) continue
+        row.mailto_url = raw
+        row.can_click = true
+      }
+    }
     if (complete && source && documents) {
       for (const [i, row] of rows.entries()) {
         const a = nodes[i]
@@ -183,6 +201,13 @@ export function interactiveSnapshotInWorld(this: Element | undefined, request: {
     if (current.nodes[expected.index] !== target || current.signature !== expected.signature) return { refused: "SNAPSHOT_STALE" }
     const row = current.rows[expected.index]
     if (row.ambiguous) return { refused: "ELEMENT_AMBIGUOUS" }
+    if (row.mailto_url) {
+      // Never click, follow an event handler or accept free-form mail content.
+      if (request.action !== "navigate" || row.mailto_url !== request.url ||
+          !(target instanceof HTMLAnchorElement) || target.href !== row.mailto_url) return { refused: "SNAPSHOT_STALE" }
+      location.assign(row.mailto_url)
+      return { dispatched: "navigate", target_url: row.mailto_url, locator_kind: "snapshot", effect_verified: false }
+    }
     if (request.action === "get_element_info") {
       const select = target instanceof HTMLSelectElement && !target.multiple && row.state === "ready"
       const standard = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement ||
@@ -231,7 +256,7 @@ export function interactiveSnapshotInWorld(this: Element | undefined, request: {
     if (request.action === "drag_and_drop") {
       const dest = request.destination, drop = siblings[0]
       if (dest === undefined || !drop || siblings.length !== 1 || drop === target || current.nodes[dest] !== drop ||
-          !current.rows[dest]?.can_click || current.rows[dest].ambiguous || current.rows[dest].state !== "ready" ||
+          !current.rows[dest]?.can_click || current.rows[dest].mailto_url || current.rows[dest].ambiguous || current.rows[dest].state !== "ready" ||
           !row.can_click || row.state !== "ready" || attr(target, "draggable") !== "true") return { refused: "SNAPSHOT_UNSUPPORTED_CONTROL" }
       const transfer = new DataTransfer()
       const fire = (el: Element, type: string) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer }))
@@ -301,11 +326,14 @@ export function interactiveSnapshotInWorld(this: Element | undefined, request: {
 
 const roles = new Set(["button", "link", "textbox", "combobox", "checkbox", "radio", "menuitem", "tab", "option", "summary"])
 const states = new Set(["empty", "filled", "unchecked", "checked", "disabled", "readonly", "ready"])
-export function snapshotMetadata(raw: any, native = false): { rows: SnapshotRow[]; rects: number[][]; complete: boolean; signature: string } {
+export function snapshotMetadata(raw: any, native = false, mail = false): { rows: SnapshotRow[]; rects: number[][]; complete: boolean; signature: string } {
   if (!raw || typeof raw.complete !== "boolean" || typeof raw.signature !== "string" || raw.signature.length > 65536 || !Array.isArray(raw.rows) || raw.rows.length > 64 || !Array.isArray(raw.rects) || raw.rects.length !== raw.rows.length) throw new SnapshotRefusal("SNAPSHOT_FAILED")
   const rows = raw.rows.map((v: any, i: number) => {
     if (!v || v.id !== i + 1 || !roles.has(v.role) || !states.has(v.state) || typeof v.label !== "string" || Array.from(v.label).length > 64 || new TextEncoder().encode(v.label).length > 128 || [v.can_click, v.can_type, v.ambiguous].some(x => typeof x !== "boolean")) throw new SnapshotRefusal("SNAPSHOT_FAILED")
-    return { id: v.id, role: v.role, label: v.label, state: v.state, can_click: v.can_click, can_type: v.can_type, ambiguous: v.ambiguous,
+    const draft = native && mail && raw.complete && plainMailto(v.mailto_url) && v.role === "link" &&
+      v.label && v.exact_label === true && !v.ambiguous && v.can_click && !v.can_type && v.state === "ready" && !v.article_url
+    return { id: v.id, role: v.role, label: v.label, state: v.state, can_click: v.can_click && (!v.mailto_url || !!draft), can_type: v.can_type, ambiguous: v.ambiguous,
+      ...(draft ? { mailto_url: v.mailto_url } : {}),
       ...(native && v.exact_label === true ? { exact_label: true } : {}),
       ...(native && raw.complete && articleOrigin(v.article_url) ? { article_url:v.article_url } : {}) }
   })
@@ -320,6 +348,6 @@ export function snapshotOutput(id: string, ttl: number, rows: SnapshotRow[], com
     if (data.rows.length === 0) throw new SnapshotRefusal("SNAPSHOT_FAILED")
     data.complete = false; data.rows.pop(); data.table = table()
   }
-  if (!data.complete) data.rows = data.rows.map(({article_url, ...row}) => row)
+  if (!data.complete) data.rows = data.rows.map(({article_url, mailto_url, ...row}) => mailto_url ? { ...row, can_click: false } : row)
   return { success: true as const, data }
 }

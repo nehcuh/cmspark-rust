@@ -110,7 +110,15 @@ impl Owner {
             && host.browser.revision(&self.parent) == Some(self.revision)
     }
 }
-const COMMANDS: [(&str, &str); 16] = [
+const COMMANDS: [(&str, &str); 18] = [
+    (
+        "board_claim_intent",
+        "按 intent_id 领取一项已就绪的计划步骤。确认后立即启动该步骤唯一的新执行者，不可代其他执行者预占。与 spawn_worker 共享次数和权限限制。",
+    ),
+    (
+        "board_heartbeat_intent",
+        "按 intent_id 复核当前执行者仍在运行，确认后续期 90 秒。不重启、不增加执行预算、不标记完成。",
+    ),
     (
         "ask_user",
         "提出一个是非问题。批准表示肯定。若 record_fact 为真，请用一条明确的陈述句，用户批准后会作为事实保存在当前任务板。回答不授予工具权限。",
@@ -174,6 +182,7 @@ pub(super) fn definitions() -> Vec<Value> {
             "fleet_suggest_propose"=>(json!({"reason":{"type":"string","maxLength":300},"subtasks":{"type":"array","minItems":2,"maxItems":5,"items":{"type":"string","maxLength":160}}}),json!(["reason","subtasks"])),
             "ask_user"=>(json!({"question":{"type":"string","maxLength":2000},"record_fact":{"type":"boolean"}}),json!(["question"])),
             "list_tab_locks"=>(json!({}),json!([])),
+            "board_claim_intent"|"board_heartbeat_intent"=>(json!({"intent_id":{"type":"string","minLength":1,"maxLength":128}}),json!(["intent_id"])),
             "board_complete"=>(json!({"supporting_fact_ids":{"type":"array","items":{"type":"string"},"maxItems":16},
                 "residual_risks":{"type":"array","items":{"type":"string"},"maxItems":16},"goal_summary":{"type":"string"},
                 "empty_complete":{"type":"boolean"},"empty_complete_reason":{"type":"string"}}),json!([])),
@@ -218,7 +227,22 @@ fn label<'a>(args: &'a Value, key: &str, max: usize) -> Result<&'a str> {
 }
 pub(super) fn prepare(db: &Store, parent: i64, call: &mut ToolRequest) -> Result<()> {
     let args = &mut call.args;
-    if call.name == "spawn_worker" && args.get("plan_id").is_some() {
+    let claim = call.name == "board_claim_intent";
+    if claim || call.name == "board_heartbeat_intent" {
+        if args.as_object().is_none_or(|m| m.len() != 1) {
+            return Err(INVALID.into());
+        }
+        let intent = label(args, "intent_id", 128)?;
+        if !claim {
+            *args = db.heartbeat_target(parent, intent)?;
+            return Ok(());
+        }
+        if !store::packs::permits(&db.host_row(parent)?, "spawn_worker") {
+            return Err("WORKER_SCOPE_CHANGED".into());
+        }
+        *args = db.claim_selection(parent, intent)?;
+    }
+    if (claim || call.name == "spawn_worker") && args.get("plan_id").is_some() {
         let fields = args.as_object().ok_or(INVALID)?;
         if fields.len() != 3
             || !["plan_id", "plan_task_id", "plan_task_attempt"]
@@ -234,7 +258,7 @@ pub(super) fn prepare(db: &Store, parent: i64, call: &mut ToolRequest) -> Result
         }
         args["approved_brief"] = json!(db.plan_brief(parent, args)?);
     }
-    if matches!(call.name.as_str(), "spawn_worker" | "spawn_expert_team") {
+    if claim || matches!(call.name.as_str(), "spawn_worker" | "spawn_expert_team") {
         db.check_board_open(parent)?;
         if let Some(read) = index_read(args)? {
             let row = db.host_row(parent)?;
@@ -304,7 +328,15 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
             "criteria",
             "conflicts",
         ],
-        "spawn_worker" if obj.contains_key("plan_id") => &[
+        "board_heartbeat_intent" => &[
+            "intent_id",
+            "worker_id",
+            "plan_id",
+            "attempt",
+            "heartbeat_at",
+            "renewal_required",
+        ],
+        "spawn_worker" | "board_claim_intent" if obj.contains_key("plan_id") => &[
             "plan_id",
             "plan_task_id",
             "plan_task_attempt",
@@ -401,13 +433,37 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
         lines.push("确认仅用于结束本次任务，不授予新的操作权限。".into());
         return Ok(Some((name, lines.join("\n"))));
     }
-    if name == "spawn_worker" && obj.contains_key("plan_id") {
+    if name == "board_heartbeat_intent" {
+        let intent = label(args, "intent_id", 128)?;
+        let worker = label(args, "worker_id", 128)?;
+        let freshness = if args["renewal_required"] == true {
+            "上次领取已过期，请重新核对执行者。"
+        } else {
+            "当前执行者仍在运行。"
+        };
+        return Ok(Some((
+            name,
+            format!(
+                "{freshness}\n步骤 {intent} · 第 {} 次\n执行者 {worker}\n仅续期 90 秒，不会重试、扩大权限或标记完成。",
+                args["attempt"]
+            ),
+        )));
+    }
+    if matches!(name, "spawn_worker" | "board_claim_intent") && obj.contains_key("plan_id") {
         let brief = label(args, "approved_brief", 64000)?;
+        let action = if name == "board_claim_intent" {
+            "领取并立即启动此步骤，首次领取有效期 90 秒。\n"
+        } else {
+            ""
+        };
         return Ok(Some((
             name,
             match read {
-                Some(index) => format!("{}\n本次批准的计划内容如下\n{brief}", read_notice(index)),
-                None => format!("仅限本次计划中的文字任务，不使用工具。\n{brief}"),
+                Some(index) => format!(
+                    "{action}{}\n本次批准的计划内容如下\n{brief}",
+                    read_notice(index)
+                ),
+                None => format!("{action}仅限本次计划中的文字任务，不使用工具。\n{brief}"),
             },
         )));
     }
@@ -500,6 +556,7 @@ impl Workspace {
             } else if matches!(
                 command.tool,
                 "spawn_worker" | "spawn_expert_team" | "cooperation_plan" | "cooperation_review"
+                    | "board_claim_intent" | "board_heartbeat_intent"
             ) || (command.tool == "ask_user" && command.args["record_fact"] == true)
             {
                 self.host.claim_board(&command.thread, command.peer);
@@ -534,11 +591,41 @@ impl Workspace {
             return Err("WORKER_SCOPE_CHANGED".into());
         }
         let worker = args["worker_id"].as_str().unwrap_or_default();
+        if matches!(
+            command.tool,
+            "board_claim_intent" | "board_heartbeat_intent"
+        ) {
+            let row = db.host_row(parent)?;
+            if row["execution_policy"] == "plan_readonly"
+                || !store::packs::permits(&row, command.tool)
+                || (command.tool == "board_claim_intent"
+                    && (!store::packs::permits(&row, "spawn_worker")
+                        || args.get("plan_id").is_none()))
+            {
+                return Err("WORKER_SCOPE_CHANGED".into());
+            }
+        }
         match command.tool {
+            "board_heartbeat_intent" => {
+                let child = db.owned_worker(parent, worker)?;
+                let live = db
+                    .ticket_for(child)
+                    .and_then(|id| self.host.live.get(&id))
+                    .ok_or("INTENT_NOT_RUNNING")?;
+                if live.peer != Some(peer)
+                    || live.turn.thread != worker
+                    || !live.worker.as_ref().is_some_and(|owner| {
+                        owner.parent == *public && owner.authorized(&self.host, peer, worker)
+                    })
+                {
+                    return Err("WORKER_SCOPE_CHANGED".into());
+                }
+                db.renew_intent(parent, args)
+            }
             "propose_expert_team" => {
                 db.propose_experts(label(args, "task", 2000)?, team::proposed(args)?)
             }
-            "spawn_expert_team" | "spawn_worker" => {
+            "spawn_expert_team" | "spawn_worker" | "board_claim_intent" => {
                 let endpoint = self.active_endpoint()?;
                 if endpoint.provider() != inference::Provider::Local || self.chosen.is_empty() {
                     return Err("local_required".into());
@@ -559,7 +646,8 @@ impl Workspace {
                     d
                 }).collect::<Vec<_>>();
                 if index.is_some()
-                    && (command.tool != "spawn_worker" || reads.len() != granted.len())
+                    && (!matches!(command.tool, "spawn_worker" | "board_claim_intent")
+                        || reads.len() != granted.len())
                 {
                     return Err(INVALID.into());
                 }
@@ -601,7 +689,7 @@ impl Workspace {
                 };
                 let launches = db.dispatch_batch(parent, &members)?;
                 let first = launches.first().ok_or("EMPTY_WORKER")?;
-                let result = if command.tool == "spawn_expert_team" {
+                let mut result = if command.tool == "spawn_expert_team" {
                     json!({"worker_ids":launches.iter().map(|v|&v.id).collect::<Vec<_>>(),"orchestrator_run_id":first.run,
                         "truncated":false,"invented_filtered":[],"board_mode":true})
                 } else {
@@ -609,6 +697,10 @@ impl Workspace {
                         "parent_thread_id":public,"tool_whitelist":granted,"started":true})
                 };
                 // Never start inference for a partial team.
+                if command.tool == "board_claim_intent" {
+                    result["intent_id"] = args["plan_task_id"].clone();
+                    result["status"] = json!("claimed");
+                }
                 for launch in &launches {
                     self.host
                         .track(db, launch.request.ticket, Some(peer), false);
@@ -974,6 +1066,52 @@ impl Workspace {
 #[cfg(test)]
 mod worker_scope_tests {
     use super::{json, preview};
+    #[test]
+    fn intent_tools_bind_server_plan_and_do_not_preclaim_during_preview() {
+        use crate::{
+            host::{
+                ToolRequest,
+                fleet::{prepare, preview},
+            },
+            store::{Store, private_test_dir},
+        };
+        let dir = private_test_dir();
+        let mut db = Store::open(dir.path()).unwrap();
+        db.host_create(&json!({"id":"parent"})).unwrap();
+        let parent = db.host_id("parent", false).unwrap();
+        let ticket = db.host_begin(parent, "Review", None, None).unwrap().ticket;
+        db.create_cooperation(parent,&json!({"tasks":[{"id":"task","goal":"inspect original","criteria":[{"id":"c","description":"quote"}]}]})).unwrap();
+        let proposal = |name: &str, args| ToolRequest {
+            ticket,
+            name: name.into(),
+            args,
+            reply: async_channel::bounded(1).0,
+        };
+        for name in ["board_claim_intent", "board_heartbeat_intent"] {
+            for bad in [
+                json!({}),
+                json!({"intent_id":"no-task"}),
+                json!({"intent_id":"task","worker_id":"unrelated"}),
+                json!({"intent_id":"task","approved_brief":"override"}),
+            ] {
+                assert!(prepare(&db, parent, &mut proposal(name, bad)).is_err());
+            }
+        }
+        let mut claim = proposal("board_claim_intent", json!({"intent_id":"task"}));
+        prepare(&db, parent, &mut claim).unwrap();
+        let (_, notice) = preview(&claim.name, &claim.args).unwrap().unwrap();
+        assert!(notice.contains("领取并立即启动") && notice.contains("inspect original"));
+        assert!(db.child_ids(parent).unwrap().is_empty());
+        assert!(db.claim_selection(parent, "task").is_ok());
+        assert!(
+            prepare(
+                &db,
+                parent,
+                &mut proposal("board_heartbeat_intent", json!({"intent_id":"task"}))
+            )
+            .is_err()
+        );
+    }
     #[test]
     fn page_read_requires_a_new_ticket_for_another_list_or_document() {
         let read = super::PageRead::default();

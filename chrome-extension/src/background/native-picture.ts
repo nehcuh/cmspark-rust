@@ -1,6 +1,6 @@
 // No bytes in a confirmation, shared UI message, title, URL or disk cache.
 // Only the top-level Cockpit that reviewed this particular ticket may consent.
-import { COCKPIT_PATH } from "./cockpit-window"
+import { isCockpitSender as cockpit } from "./cockpit-window"
 
 type Scope = {
   current(): boolean
@@ -25,11 +25,6 @@ function valid(ticket: string) {
 export function discardPictures(tabId?:number, windowId?:number) {
   for (const [id,stage] of staged) if ((tabId == null || tabId === stage.tabId) &&
     (windowId == null || stage.windowId===windowId)) staged.delete(id)
-}
-
-function cockpit(sender?:chrome.runtime.MessageSender) {
-  return !!sender && sender.id === chrome.runtime.id && sender.frameId === 0 &&
-    !!sender.documentId && sender.url === chrome.runtime.getURL(COCKPIT_PATH)
 }
 
 export async function readPicture(request:any, sender?:chrome.runtime.MessageSender) {

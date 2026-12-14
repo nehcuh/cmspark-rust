@@ -265,6 +265,12 @@ export class WSClient {
         socket.close()
         return
       }
+      if (!this.native) {
+        if (msg.type.startsWith("native.cruise.") || (msg.type === "error" && msg.family === "native.cruise")) return
+        if ((msg.type === "config.updated" || msg.type === "config.conflict") && msg.config && typeof msg.config === "object") {
+          delete msg.config.native_cruise
+        }
+      }
       if (msg.type === "security.confirmation.request" || msg.type === "security.confirmation.resolved" ||
           msg.type === "security.confirmation.expired" || msg.type === "computer.task.event") this.invalidateCockpitIdle()
       if (msg.type === "error" && this.cockpitIdle?.id === msg.id) this.invalidateCockpitIdle()
@@ -487,6 +493,16 @@ export class WSClient {
     if ((data as any)?.queue_contract !== undefined) return this.sendMeetingPcm(data)
     if ((data as { chat_context?: unknown }).chat_context !== undefined && !this.supportsChatContext()) return false
     const type = (data as { type?: unknown }).type
+    // Do not buffer authorization across pairing, socket replacement or a
+    // switch back to the legacy companion, even during frame preparation.
+    const cruise = typeof type === "string" && type.startsWith("native.cruise.")
+    if (cruise || type === "security.confirmation.response") {
+      if ((cruise && !this.isNativeDesktop()) || !this.ws) return false
+      const current = this.desktopBrowserConnectionCurrent()
+      const wire = JSON.stringify(data)
+      if (!current()) return false
+      try { this.ws.send(wire); return true } catch { return false }
+    }
     // Legacy programmatic hints have no receipt ID (#660). The side panel
     // always supplies one. Never buffer a current UI operation or approval.
     const legacyHint = type === "board.add_hint" && !("id" in data) && !("require_connected" in data)

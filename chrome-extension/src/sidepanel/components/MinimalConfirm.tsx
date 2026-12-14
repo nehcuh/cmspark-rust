@@ -75,7 +75,7 @@ export function MinimalConfirm({ compact = false }: { compact?: boolean } = {}) 
 
   const respond = useCallback(
     (approved: boolean, stopThread = false) => {
-      if (!request) return
+      if (!request || request.cockpit_only) return
       if (respondingIds.has(request.confirmation_id)) return
       const needsNonce = !!request.nonce_challenge
       if (approved && (needsNonce || request.require_image_review || request.expert_team || guiTemplateNeedsFullPreview(request))) return
@@ -157,7 +157,7 @@ export function MinimalConfirm({ compact = false }: { compact?: boolean } = {}) 
 
   // R2: Escape → deny current head
   useEffect(() => {
-    if (!request) return
+    if (!request || request.cockpit_only) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault()
@@ -169,6 +169,13 @@ export function MinimalConfirm({ compact = false }: { compact?: boolean } = {}) 
   }, [request?.confirmation_id, respond])
 
   if (!request) return null
+  if (request.cockpit_only) return (
+    <div role="status" data-minimal-confirm="" style={{display:"flex", gap:8, alignItems:"center", padding:"6px 10px"}}>
+      <span style={{flex:1, minWidth:0, fontSize:12, color:tokens.text, overflowWrap:"anywhere"}}>{request.tool_name} 等待核对</span>
+      <button type="button" ref={denyBtnRef} style={{...btnCompact, color:tokens.actionInk, background:tokens.actionPrimary}}
+        onClick={() => chrome.runtime.sendMessage({ type:"cockpit.open" })}>前往确认台</button>
+    </div>
+  )
 
   const color = riskColorDark(request.risk_level)
   const label = riskLabel(request.risk_level)

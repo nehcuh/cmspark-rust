@@ -1,5 +1,5 @@
-//! ACP only. A picker shares the selected, already-enrolled directory with
-//! this one panel and thread. No path hints, history, scans or durable grants.
+//! A picker binds a shared ACP directory to one panel and thread. Requests
+//! to read that directory still require separate local approval.
 use super::*;
 use std::path::PathBuf;
 
@@ -8,13 +8,13 @@ pub(super) struct Selections {
     prompt: Option<(Uuid, u64, String)>,
     bound: HashMap<u64, Selection>,
 }
-struct Selection {
-    ticket: Uuid,
+pub(super) struct Selection {
+    pub(super) ticket: Uuid,
     thread: String,
     row: i64,
     revision: u64,
-    path: PathBuf,
-    identity: (u64, u64),
+    pub(super) path: PathBuf,
+    pub(super) identity: (u64, u64),
 }
 
 pub(super) fn allowed(db: &Store, row: i64) -> bool {
@@ -25,6 +25,11 @@ pub(super) fn allowed(db: &Store, row: i64) -> bool {
 }
 
 impl Selections {
+    pub(super) fn for_read(&self, peer: u64, thread: &str, grant: Uuid) -> Option<&Selection> {
+        self.bound
+            .get(&peer)
+            .filter(|s| s.ticket == grant && s.thread == thread)
+    }
     pub(super) fn selecting(&self, thread: &str) -> bool {
         self.prompt.as_ref().is_some_and(|(_, _, t)| t == thread)
     }
@@ -78,14 +83,18 @@ impl Workspace {
     /// Only the peer and conversation that received this picker grant may
     /// ask about the directory. A caller-supplied path is never opened.
     pub(crate) fn panel_directory(&self, peer: u64, thread: &str) -> Option<(Uuid, PathBuf)> {
-        let grant = self.panel_grant(peer, thread)?;
+        let selected = self.checked_selection(peer, thread)?;
+        Some((selected.ticket, selected.path.clone()))
+    }
+    pub(super) fn checked_selection(&self, peer: u64, thread: &str) -> Option<&Selection> {
+        self.panel_grant(peer, thread)?;
         let db = self.local.as_ref()?;
         let selected = self.host.plugins.workspaces.bound.get(&peer)?;
         (db.host_id(thread, false).ok() == Some(selected.row)
             && allowed(db, selected.row)
             && panel::shared_workspace(db, &selected.path).unwrap_or(false)
             && crate::execution::patch::workspace_id(&selected.path) == Some(selected.identity))
-        .then(|| (grant, selected.path.clone()))
+        .then_some(selected)
     }
 
     pub(super) fn panel_git_status(&self, peer: u64, m: &Value) -> Result<Value> {
@@ -253,7 +262,7 @@ impl Workspace {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("向 Chrome 分享此 ACP 工作目录路径".into()),
+            prompt: Some("向当前对话分享 ACP 目录路径，读取需另行确认".into()),
         });
         cx.spawn(async move |this, cx| {
             let result = choice.await;

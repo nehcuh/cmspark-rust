@@ -649,7 +649,7 @@ fn compact(text: &str, units: usize) -> String {
     utf16_prefix(&redact(&text).0, units).to_owned()
 }
 
-fn parse_digest(raw: &str) -> Result<Value> {
+pub(in crate::store) fn parse_digest(raw: &str) -> Result<Value> {
     if raw.len() > 8192 {
         return Err("invalid_digest".into());
     }

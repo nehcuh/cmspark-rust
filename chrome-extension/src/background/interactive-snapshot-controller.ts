@@ -1,6 +1,7 @@
 import { InteractiveSnapshotCache, SnapshotRefusal, type SnapshotOwner, type SnapshotSlot, type SnapshotBinding, type SnapshotRecord, type SnapshotCode, SnapshotCleanup } from "./interactive-snapshot-cache"
 import { interactiveSnapshotInWorld, snapshotMetadata, snapshotOutput } from "./interactive-snapshot"
 import { articlePattern } from "./native-article"
+import { mailtoPattern, plainMailto } from "./native-mailto"
 
 type Cdp = (tabId: number, method: string, params?: any) => Promise<any>
 const refused = new Set<SnapshotCode>(["SNAPSHOT_SCOPE_REQUIRED", "SNAPSHOT_STALE", "SNAPSHOT_INCOMPLETE", "SNAPSHOT_CAPACITY", "SNAPSHOT_UNSUPPORTED_DOCUMENT", "SNAPSHOT_UNSUPPORTED_CONTROL", "ELEMENT_OCCLUDED", "SNAPSHOT_FAILED", "ELEMENT_AMBIGUOUS"])
@@ -29,13 +30,14 @@ export class InteractiveSnapshotController {
     if (!Number.isSafeInteger(root?.backendNodeId) || root.backendNodeId <= 0) throw new SnapshotRefusal("SNAPSHOT_STALE")
     const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(tab.url)); guard()
     const urlHash = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("")
-    return { frameId: f.id as string, loaderId: f.loaderId as string, documentId: root.backendNodeId as number, urlHash }
+    return { frameId: f.id as string, loaderId: f.loaderId as string, documentId: root.backendNodeId as number, urlHash, url: tab.url }
   }
   private async verify(s: SnapshotSlot, binding: SnapshotBinding) {
     this.cache.check(s)
     const current = await this.view(s.tabId, () => this.cache.check(s))
     this.cache.check(s)
     if (current.frameId !== binding.frameId || current.loaderId !== binding.loaderId || current.documentId !== binding.documentId || current.urlHash !== binding.urlHash) throw new SnapshotRefusal("SNAPSHOT_STALE")
+    return current.url
   }
   private value(reply: any): any {
     if (reply?.exceptionDetails || !reply?.result || !Object.hasOwn(reply.result, "value")) throw new SnapshotRefusal("SNAPSHOT_FAILED")
@@ -48,7 +50,7 @@ export class InteractiveSnapshotController {
     try { await this.cdp(s.tabId, "Runtime.releaseObjectGroup", { objectGroup: group }); return true }
     catch { this.cache.holdFailedCleanup(s); return false }
   }
-  async collect(owner: SnapshotOwner, tabId: number, existing?: SnapshotSlot, native = false, articles = false) {
+  async collect(owner: SnapshotOwner, tabId: number, existing?: SnapshotSlot, native = false, articles = false, mailtoCurrent?: () => boolean) {
     const s = existing ?? await this.cache.begin(owner, tabId), group = s.claim.group
     this.cache.check(s)
     if (s.owner.scope_id !== owner.scope_id || s.owner.thread_id !== owner.thread_id || s.tabId !== tabId) throw new SnapshotRefusal("SNAPSHOT_STALE")
@@ -56,21 +58,24 @@ export class InteractiveSnapshotController {
     let binding!: SnapshotBinding, records!: SnapshotRecord[], output!: ReturnType<typeof snapshotOutput>
     try {
       for (const method of ["Page.enable", "Runtime.enable", "DOM.enable"]) { await this.cdp(tabId, method); this.cache.check(s) }
-      const first = await this.view(tabId, () => this.cache.check(s)); this.cache.check(s)
+      const { url, ...first } = await this.view(tabId, () => this.cache.check(s)); this.cache.check(s)
       const world = await this.cdp(tabId, "Page.createIsolatedWorld", { frameId: first.frameId, worldName: "cmspark-numbered-controls-v1" }); this.cache.check(s)
       if (!Number.isSafeInteger(world?.executionContextId) || world.executionContextId <= 0) throw new SnapshotRefusal("SNAPSHOT_FAILED")
       s.initializing = false
-      binding = { ...first, contextId: world.executionContextId, signature: "", articles: native && articles }
+      binding = { ...first, contextId: world.executionContextId, signature: "", articles: native && articles,
+        ...(native && mailtoCurrent && url.startsWith("https://") ? { mailtoCurrent } : {}) }
       s.binding = binding
       await this.verify(s, binding); this.cache.check(s)
+      if (binding.mailtoCurrent && !binding.mailtoCurrent()) throw new SnapshotRefusal("SNAPSHOT_STALE")
+      const mail = binding.mailtoCurrent ? { mailtoPattern, expectedSource: url } : {}
       groupStarted = true
-      const collect = await this.cdp(tabId, "Runtime.callFunctionOn", { functionDeclaration: interactiveSnapshotInWorld.toString(), executionContextId: binding.contextId, arguments: [{ value: { mode: "collect", ...(binding.articles ? {articlePattern} : {}) } }], objectGroup: group, returnByValue: false, awaitPromise: false })
+      const collect = await this.cdp(tabId, "Runtime.callFunctionOn", { functionDeclaration: interactiveSnapshotInWorld.toString(), executionContextId: binding.contextId, arguments: [{ value: { mode: "collect", ...mail, ...(binding.articles ? {articlePattern} : {}) } }], objectGroup: group, returnByValue: false, awaitPromise: false })
       this.cache.check(s)
       if (collect?.exceptionDetails || typeof collect?.result?.objectId !== "string") throw new SnapshotRefusal("SNAPSHOT_FAILED")
       const objectId = collect.result.objectId
       const raw = this.value(await this.cdp(tabId, "Runtime.callFunctionOn", { objectId, functionDeclaration: "function(){return {refused:this.refused,rows:this.rows,rects:this.rects,complete:this.complete,signature:this.signature}}", returnByValue: true }))
       this.cache.check(s)
-      const meta = snapshotMetadata(raw, native); binding.signature = meta.signature
+      const meta = snapshotMetadata(raw, native, !!binding.mailtoCurrent); binding.signature = meta.signature
       const array = await this.cdp(tabId, "Runtime.callFunctionOn", { objectId, functionDeclaration: "function(){return this.nodes}", objectGroup: group, returnByValue: false }); this.cache.check(s)
       if (typeof array?.result?.objectId !== "string") throw new SnapshotRefusal("SNAPSHOT_FAILED")
       const props = await this.cdp(tabId, "Runtime.getProperties", { objectId: array.result.objectId, ownProperties: true, generatePreview: false }); this.cache.check(s)
@@ -97,7 +102,7 @@ export class InteractiveSnapshotController {
     catch (e) { await this.cache.finish(s); throw e }
     return output
   }
-  async act(owner: SnapshotOwner, tabId: number, action: "get_element_info" | "click" | "type" | "hover" | "dblclick" | "select_option" | "fill_form" | "drag_and_drop" | "navigate" | "review_article", params: Record<string, any>) {
+  async act(owner: SnapshotOwner, tabId: number, action: "get_element_info" | "click" | "type" | "hover" | "dblclick" | "select_option" | "fill_form" | "drag_and_drop" | "navigate" | "review_article", params: Record<string, any>, nativeCurrent?: () => boolean) {
     const validId = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 64
     const bindingIds: number[] = []
     const extra: Record<string, unknown> = {}
@@ -138,6 +143,13 @@ export class InteractiveSnapshotController {
       const binding = s.binding, record = s.records[element - 1]
       if (!binding || !record) throw new SnapshotRefusal("SNAPSHOT_STALE")
       if (binding.articles) extra.articlePattern = articlePattern
+      const isMail = action === "navigate" && plainMailto(params.target_url)
+      if (isMail && (!binding.mailtoCurrent?.() || !nativeCurrent?.() || record.row.mailto_url !== params.target_url)) {
+        throw new SnapshotRefusal("SNAPSHOT_STALE")
+      }
+      if (!isMail && (record.row.mailto_url || bindingIds.some(id => s.records[id - 1]?.row.mailto_url))) {
+        throw new SnapshotRefusal("SNAPSHOT_UNSUPPORTED_CONTROL")
+      }
       if (action === "review_article" && (!binding.articles || record.row.article_url !== params.target_url)) {
         throw new SnapshotRefusal("SNAPSHOT_STALE")
       }
@@ -155,7 +167,12 @@ export class InteractiveSnapshotController {
       }
       const doc = await this.cdp(tabId, "DOM.resolveNode", { backendNodeId: binding.documentId, executionContextId: binding.contextId, objectGroup: group }); this.cache.check(s)
       if (typeof target?.object?.objectId !== "string" || typeof doc?.object?.objectId !== "string") throw new SnapshotRefusal("SNAPSHOT_STALE")
-      await this.verify(s, binding); this.cache.check(s)
+      const source = await this.verify(s, binding); this.cache.check(s)
+      if (binding.mailtoCurrent) {
+        if (!nativeCurrent?.() || !binding.mailtoCurrent()) throw new SnapshotRefusal("SNAPSHOT_STALE")
+        extra.mailtoPattern = mailtoPattern
+        extra.expectedSource = source
+      }
       const reply = await this.cdp(tabId, "Runtime.callFunctionOn", { objectId: target.object.objectId, functionDeclaration: interactiveSnapshotInWorld.toString(), arguments: [{ value: { mode: "act", action, ...extra, ...(action === "type" || action === "select_option" ? { value: params.value } : {}), expected: { index: element - 1, signature: binding.signature } } }, { objectId: doc.object.objectId }, ...siblings], returnByValue: true, awaitPromise: false })
       const data = this.value(reply)
       if (action === "review_article") {

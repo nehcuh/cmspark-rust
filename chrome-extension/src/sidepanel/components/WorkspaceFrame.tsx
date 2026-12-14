@@ -8,7 +8,8 @@ import {
   threadRecency,
   workerBelongTitle,
 } from "../utils/thread-timeline"
-import { CompanionMark, IconApps, IconChat, IconChevronDown, IconHistory, IconKnowledge, IconList, IconMic, IconNewChat, IconSearch, IconSettings } from "../ui/icons"
+import { Mascot } from "../ui/Mascot"
+import { IconApps, IconChat, IconChevronDown, IconHistory, IconKnowledge, IconList, IconMic, IconNewChat, IconSearch, IconSettings } from "../ui/icons"
 import { CONTEXT_PANEL_TABS, useContextPanelHost } from "./ContextPanelHost"
 import { createBlankThread } from "./ThreadList"
 import { ProjectPanel } from "./ProjectPanel"
@@ -342,7 +343,7 @@ function WorkspaceNavigation({ onNavigate, onClose, full, destination, onView, o
       value={query} onChange={event => { setQuery(event.target.value); setConversationsOpen(true) }} />
   )
   return <nav className="cm-navigation" aria-label="工作区" data-destination={full ? destination : undefined}>
-    <div className="cm-nav-brand"><CompanionMark size={26} /><strong>CMspark</strong>
+    <div className="cm-nav-brand"><Mascot size={26} /><strong>CMspark</strong>
       {onClose && <button type="button" className="cm-icon-button" aria-label="关闭导航" onClick={onClose}>×</button>}
     </div>
     {full && <nav className="cm-workspace-destinations" aria-label="主要功能">{WORKSPACE_DESTINATIONS.map(item => {

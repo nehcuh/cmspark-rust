@@ -5,6 +5,7 @@ import path from "node:path"
 import vm from "node:vm"
 import ts from "typescript"
 import * as jsxRuntime from "react/jsx-runtime"
+import * as icons from "../src/sidepanel/ui/icons"
 import { requestSemanticSettings } from "../src/sidepanel/utils/semantic-settings"
 import * as settingsIntent from "../src/sidepanel/utils/settings-intent"
 import { localSettingsIntent } from "../src/sidepanel/utils/settings-intent"
@@ -45,6 +46,7 @@ function harness() {
       if (id === "../utils/settings-intent") return settingsIntent
       if (id === "../utils/semantic-settings") return { semanticValue: String, requestSemanticSettings: async (type: string, fields: any) => { calls.push({ type, fields }); return type.endsWith("propose") ? { proposal } : { items: [] } } }
       if (id === "../voice/detect") return { getSpeechRecognitionCtor: () => Recognition, VOICE_DEFAULT_LANG: "zh-CN" }
+      if (id === "../ui/icons") return icons
       if (id === "../ui/tokens") return { tokens: {} }
       throw Error(id)
     },
@@ -53,6 +55,42 @@ function harness() {
   const rows = (node: any): any[] => !node || typeof node !== "object" ? [] : Array.isArray(node) ? node.flatMap(rows) : [node, ...rows(node.props?.children)]
   return { calls, intents, recognizers, render, rows, find: (ui: any, predicate: (node: any) => boolean) => { const found = rows(ui).filter(predicate); assert.equal(found.length, 1); return found[0] } }
 }
+test("settings search stays compact until typing and only offers model suggestions for unmatched goals", () => {
+  const f = harness()
+  const fill = (value: string) => f.find(f.render(), n => n.type === "input").props.onChange({ target: { value } })
+  f.find(f.render(), n => n.type === icons.IconSearch)
+  assert.equal(f.find(f.render(), n => n.type === "button").props.children.type, icons.IconMic)
+  fill("少打扰我")
+  assert.match(navigationText(f.render()), /生成候选.*当前模型.*请勿输入密钥/)
+  fill("Gemini")
+  assert.match(navigationText(f.render()), /本地匹配/)
+  assert.doesNotMatch(navigationText(f.render()), /生成候选/)
+  fill("   ")
+  assert.equal(f.rows(f.render()).filter(n => n.type === "button").length, 1)
+  assert.equal(f.calls.length, 0)
+})
+test("protocols, permissions, pairing and task aliases navigate directly without invoking AI", () => {
+  const f = harness()
+  const field = () => f.find(f.render(), n => n.type === "input" && n.props.type === "text").props
+  const groups = {
+    "model-chat": ["打开 Gemini", "google gemini", "Responses", "OpenAI Responses API", "Chat Completions", "Anthropic Messages", "本机服务", "API Key", "服务地址"],
+    "privacy-autonomy": ["启动应用", "逐次确认", "每次确认", "应用授权", "运行自主度", "操作权限"],
+    "input-dictation": ["语音输入"],
+    "tools-desktop": ["管理应用清单"],
+    "tools-mcp": ["MCP 服务", "MCP 连接", "出站 MCP 授权"],
+    "connection-pairing": ["配对码", "配对 Companion"],
+    "model-translation": ["截图翻译"],
+    "model-activity": ["截图抽取待办", "截图提取待办"],
+  }
+  for (const [page, queries] of Object.entries(groups)) {
+    for (const query of queries) {
+      field().onChange({ target: { value: query } })
+      field().onKeyDown({ key: "Enter", nativeEvent: {}, preventDefault() {} })
+      assert.deepEqual(f.intents.splice(0), [page], query)
+    }
+  }
+  assert.equal(f.calls.length, 0)
+})
 test("#1092 local suggestions, IME and Enter never request semantic changes", () => {
   const f = harness()
   const field = () => f.find(f.render(), n => n.type === "input" && n.props.type === "text").props
@@ -88,7 +126,8 @@ test("#1092 local matches are inert after leaving settings", () => {
 })
 test("actual voice result/end only fill draft, never generate/apply/invoke mutating intent", () => {
   const f = harness()
-  f.find(f.render(), n => n.type === "button" && n.props.children === "语音").props.onClick()
+  f.find(f.render(), n => n.type === "button" && n.props["aria-label"] === "语音输入").props.onClick()
+  assert.equal(f.find(f.render(), n => n.type === "button" && n.props["aria-label"] === "停止语音输入").props.children.type, icons.IconStop)
   assert.equal(f.recognizers.length, 1)
   f.recognizers[0].onresult({ results: [[{ transcript: "开启连续听写" }]] }); f.recognizers[0].onend()
   assert.equal(f.find(f.render(), n => n.type === "input" && n.props.type === "text").props.value, "开启连续听写")
@@ -112,7 +151,7 @@ test("actual candidate and item selection have no effects; explicit confirm only
 })
 test("actual recognizer late callbacks after inactive are ignored", () => {
   const f = harness()
-  f.find(f.render(), n => n.type === "button" && n.props.children === "语音").props.onClick()
+  f.find(f.render(), n => n.type === "button" && n.props["aria-label"] === "语音输入").props.onClick()
   f.render(false); f.recognizers[0].onresult({ results: [[{ transcript: "late" }]] }); f.recognizers[0].onend()
   assert.equal(f.find(f.render(false), n => n.type === "input" && n.props.type === "text").props.value, "")
   assert.equal(f.calls.length, 0)
@@ -247,6 +286,11 @@ function settingsNavigationHarness(full = true, sourceOverrides: Record<string, 
       if (id === "react") return react
       if (id === "react/jsx-runtime") return runtime
       if (id === "react-dom") return { createPortal: () => assert.fail("unrelated floating window opened") }
+      if (filename === at("ui/Mascot.tsx") && id === "data-base64:../../../../desktop/assets/mini.svg") {
+        // Match Plasmo's data-base64 transform for the bundled desktop asset.
+        const svg = fs.readFileSync(path.resolve(path.dirname(filename), id.slice("data-base64:".length)), "utf8")
+        return { __esModule: true, default: "data:image/svg+xml;base64," + btoa(svg) }
+      }
       assert.ok(id.startsWith("."), `unexpected nonlocal component dependency ${id}`)
       const target = path.resolve(path.dirname(filename), id)
       if (target === at("store/agentStore") && store) return { ...store, useAgentStore: () => ({ state, dispatch }) }

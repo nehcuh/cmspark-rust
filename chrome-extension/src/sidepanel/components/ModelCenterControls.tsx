@@ -82,12 +82,16 @@ export function ModelCenterControls({ active, mode = "profiles", onFooterSave, o
 
   const view = snapshot?.model_center
   const native = hasNativeTaskProfiles(view)
-  const visualDefault = native ? "跟随本机主模型，仍需逐次授权" : "关闭画面理解"
+  const activeChat = native && connected ? state.nativeChat : undefined
+  const visualDefault = native
+    ? activeChat && (!activeChat.ready || activeChat.protocol !== "local") ? "需选择本机模型" : "跟随本机主模型，仍需逐次授权"
+    : "关闭画面理解"
   const boundId = mode === "meeting" ? view?.meeting_minutes_profile_id : mode === "visual" ? view?.meeting_visual_profile_id : view?.chat_profile_id
   const legacy = view?.configured_vision && { ...view.configured_vision, name: "已配置的视觉服务" }
   const bound = boundId === "configured_vision" ? legacy : view?.profiles.find(p => p.id === boundId)
   const target = selected === "configured_vision" ? legacy : view?.profiles.find(p => p.id === selected)
-  const customCurrent = (native ? view?.main_model?.model_name : state.companionConfig?.model_name) || "未配置"
+  const customCurrent = (mode === "meeting" && activeChat ? activeChat.model_name :
+    native ? view?.main_model?.model_name : state.companionConfig?.model_name) || "未配置"
   const selectedScope = mode === "meeting" ? "meeting_minutes" : mode === "visual" ? "meeting_visual" : "chat"
   const submit = (action: ModelCenterAction, known?: ModelCenterState): Promise<ModelCenterState | false> => {
     if (!connected || busy || !snapshotRef.current) return Promise.resolve(false)
@@ -146,7 +150,9 @@ export function ModelCenterControls({ active, mode = "profiles", onFooterSave, o
     {error && <p role="alert">{error}</p>}
     {status && <p role="status">{status}</p>}
     {view && <fieldset style={styles.group} disabled={busy || !connected}>
-      <legend>{mode === "meeting" ? "会议纪要用什么模型" : mode === "visual" ? "会议画面理解" : native ? "本机主对话模型" : "默认对话模型"}</legend>
+      <legend>{mode === "meeting" ? "会议纪要用什么模型" : mode === "visual" ? "会议画面理解" : native ? "本机默认模型" : "默认对话模型"}</legend>
+      {native && mode === "profiles" && <p style={styles.note}>更改本机默认地址或模型会切换当前对话连接，并清除本次密钥和授权。</p>}
+      {native && mode !== "profiles" && <p style={styles.note}>扩展会议助手需要本机主模型和单独授权。</p>}
       <p style={styles.note}>当前 {bound ? bound.name + " · " + bound.model_name : mode === "visual" ? boundId ? "所选服务未就绪" : native ? visualDefault : "关闭" : (mode === "meeting" ? "继承默认对话 · " : "当前配置 · ") + customCurrent}</p>
       {bound && <p style={styles.note}>{bound.base_url}</p>}
       <label style={styles.field}>选择模型

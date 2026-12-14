@@ -41,12 +41,14 @@ import {
   type ComposerChipAction,
 } from "./composer/meta-slash"
 import { tokens } from "./ui/tokens"
+import { chatSurface } from "./utils/chat-surface"
 import { PanelBanner, panelBannerBtnStyles } from "./ui/PanelBanner"
 import {
+  IconBrain,
+  IconChevronDown,
   IconSend,
   IconStop,
   IconAttach,
-  IconAlert,
 } from "./ui/icons"
 import { VoiceMicButton } from "./components/VoiceMicButton"
 import { VoiceStatusCapsule } from "./components/VoiceStatusCapsule"
@@ -526,6 +528,10 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
   const effectiveModel =
     (activeThread?.config_override?.model_name || "").trim() ||
     state.config.model_name
+  // Text chat and the local model used for image preflight can be different.
+  const surface = chatSurface(state, activeThread?.config_override)
+  const modelLabel = surface.mode === "legacy" ? effectiveModel || "选择模型" : surface.label
+  const modelDetail = "detail" in surface ? surface.detail : modelLabel
   const effectiveLlmBase =
     (typeof activeThread?.config_override?.base_url === "string" &&
       activeThread.config_override.base_url.trim()) ||
@@ -544,7 +550,7 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
   )
   const getPlaceholder = () => {
     if (overlayStandby) return overlayStandby.label
-    if (needsConnection) return "等待 companion 连接..."
+    if (needsConnection) return "等待连接桌面端…"
     if (needsThread) return "输入第一条消息…"
     if (voice.processing) {
       if (sttEngine === "local") return "正在本机识别…"
@@ -972,9 +978,19 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
         extraHint={voiceCapsuleHint}
         badge={postprocessedBadge ? POSTPROCESS_BADGE_LABEL : null}
       />
-      {/* PR4: ComposerDock chips + capsule; 装配 lives on the chip, not in the field */}
       <ComposerDock
-        chips={<ComposerChips capabilityLevel={capabilityLevel} onAction={handleChipAction} />}
+        chips={<div className="cm-chat-toolbar" data-idle-offline={state.connectionState === "disconnected" && needsThread && !hasContent && !voice.listening && !firstThreadError}>
+          <button type="button" className="cm-chat-model"
+            title={modelDetail}
+            aria-label={needsConnection ? modelLabel : `设置对话模型，${modelDetail}`}
+            onClick={() => dispatch({ type: "OPEN_SETTINGS_SECTION", section: needsConnection ? "connection-pairing" : surface.mode === "profile" ? "model-profiles" : "model-chat" })}>
+            <IconBrain size={16} />
+            <span>{modelLabel}</span>
+            {"attention" in surface && surface.attention && <small>{surface.attention}</small>}
+            <IconChevronDown size={14} />
+          </button>
+          <ComposerChips capabilityLevel={capabilityLevel} onAction={handleChipAction} />
+        </div>}
       >
         {needsThread && !needsConnection && !overlayStandby && <button type="button" className="cm-icon-button cm-first-conversation" onClick={() => void startFirstThread()}>{firstThreadId && firstThreadError ? "查询创建结果" : "开始第一则对话"}</button>}
         {needsThread && firstThreadError && <div role="alert">{firstThreadError}</div>}
@@ -1024,7 +1040,7 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
           style={{
             ...styles.composerCapsule,
             opacity: needsThread || needsConnection ? 0.85 : 1,
-            background: needsThread || needsConnection ? tokens.bgMuted : tokens.bgElevated,
+            background: needsConnection ? tokens.bgMuted : tokens.bgElevated,
             borderColor: dragOver ? tokens.accent : tokens.borderStrong,
             boxShadow: dragOver ? `0 0 0 1px ${tokens.accent}` : tokens.shadowSm,
           }}
@@ -1145,7 +1161,7 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
                 overlayStandby
                   ? overlayStandby.label
                   : needsConnection
-                      ? "Companion 未连接"
+                      ? "桌面端未连接"
                       : taskActive
                         ? "任务进行中，请在确认台发送"
                         : threadBusy
@@ -1202,8 +1218,12 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
           onSelect={handleSlashSelect}
           onDismiss={() => setSlashVisible(false)}
         />
-        {state.messages.length === 0 && !isStreaming && (
-          <div style={styles.legal}>本地 Companion · 确认后才会执行危险操作</div>
+        {state.messages.length === 0 && !isStreaming && !needsConnection && (
+          <div style={styles.legal}>{surface.mode === "remote" ? "对话、附件和所选资料将发送给远程模型"
+            : surface.mode === "grant" || surface.mode === "setup" ? "点击模型名称，在桌面端完成配置与授权"
+            : state.nativeCruise && state.nativeCruise.tier !== "off" && surface.mode === "local"
+              ? "已开启巡航，授权范围内的网页操作会自动执行"
+            : state.config.native_approval_policy ? "网页操作会先征求你的确认" : "请在发送前核对模型与操作权限"}</div>
         )}
       </ComposerDock>
       <ComposeDrawer
@@ -1257,9 +1277,9 @@ function DisconnectedBanner({ visible, onRetry, onOpenTab }: { visible: boolean;
 
   return (
     <PanelBanner
-      tone="warning"
+      tone="neutral"
       title="连接 CMspark 桌面端"
-      icon={<IconAlert size={22} style={{ color: tokens.warning }} />}
+      role="status"
       actions={
         <>
           {onOpenTab && <button type="button" disabled={pairing} style={panelBannerBtnStyles.secondary} onClick={onOpenTab}>仅连接当前页</button>}
@@ -1273,7 +1293,7 @@ function DisconnectedBanner({ visible, onRetry, onOpenTab }: { visible: boolean;
       }
     >
       <p style={{ margin: 0 }}>
-        在本机桌面端点「配对」，粘贴配对码后自动验证。旧版密钥请按回车或点「连接」。
+        在桌面端点「配对」，将配对码粘贴到这里。
       </p>
       <PairingCode place="banner" onBusy={setPairing} />
       {hint ? (
@@ -1308,7 +1328,11 @@ const globalCSS = `
     0%, 100% { box-shadow: 0 0 0 0 ${tokens.dangerPulse}; }
     50% { box-shadow: 0 0 0 6px ${tokens.dangerPulseFade}; }
   }
-  html, body, #root {
+  html, body, #root, #__plasmo {
+    margin: 0;
+    height: 100%;
+    font-family: ${tokens.font};
+    color: ${tokens.text};
     background: ${tokens.bg};
   }
   ::selection {
@@ -1364,7 +1388,7 @@ const styles: Record<string, React.CSSProperties> = {
     alignItems: "stretch",
     gap: 8,
     border: `1px solid ${tokens.border}`,
-    borderRadius: tokens.radiusComposer,
+    borderRadius: 16,
     padding: "10px 12px 10px 14px",
     background: tokens.bgElevated,
     minHeight: 52,
@@ -1405,7 +1429,7 @@ const styles: Record<string, React.CSSProperties> = {
   sendBtn: {
     width: 32,
     height: 32,
-    borderRadius: 11,
+    borderRadius: "50%",
     border: "none",
     background: tokens.sendDisabledBg,
     color: tokens.userBubbleText,
@@ -1434,7 +1458,7 @@ const styles: Record<string, React.CSSProperties> = {
     textAlign: "center" as const,
     fontSize: 11,
     color: tokens.textMuted,
-    padding: "8px 4px 0",
+    padding: "9px 4px 0",
     lineHeight: 1.4,
   },
 }

@@ -28,6 +28,16 @@ pub(crate) fn paired(
         }
     }
     let server = wire::Server::start(dir, 0, extension, tx).unwrap();
+    let (socket, peer) = connect(&server, &rx, saturated);
+    (server, socket, peer, rx)
+}
+
+pub(in crate::host) fn connect(
+    server: &wire::Server,
+    rx: &async_channel::Receiver<Event>,
+    saturated: bool,
+) -> (WebSocket<TcpStream>, u64) {
+    let extension = server.extension_id().unwrap();
     let port = server.port();
     let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
     tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -64,5 +74,5 @@ pub(crate) fn paired(
     let Event::Host(wire::Update::Connect { peer, .. }) = rx.recv_blocking().unwrap() else {
         panic!()
     };
-    (server, socket, peer, rx)
+    (socket, peer)
 }

@@ -13,6 +13,9 @@ use std::{
     sync::atomic::Ordering,
     thread,
 };
+#[cfg(feature = "native-runtime")]
+mod tool_calls;
+
 const KEY: &str = "test-only-fake-key";
 const MODEL: &str = "demo-4";
 const HOSTNAME: &str = "provider.test";
@@ -57,33 +60,38 @@ fn serve_at(
     respond: impl FnOnce(&mut Server, Vec<u8>) + Send + 'static,
 ) -> (Endpoint, thread::JoinHandle<()>) {
     tls(provider, host, host, move |mut socket| {
-        let mut reader = BufReader::new(&mut socket);
-        let mut headers = String::new();
-        while !headers.ends_with("\r\n\r\n") {
-            assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
-        }
-        assert!(headers.starts_with(&format!("{path} HTTP/1.1\r\n")));
-        let headers = headers.to_ascii_lowercase();
-        assert!(headers.contains(&format!("host: {host}\r\n")));
-        assert_eq!(headers.matches(KEY).count(), 1);
-        match provider {
-            Provider::Anthropic => {
-                assert!(headers.contains("x-api-key: test-only-fake-key\r\n"));
-                assert!(headers.contains("anthropic-version: 2023-06-01\r\n"));
-            }
-            Provider::Gemini => assert!(headers.contains("x-goog-api-key: test-only-fake-key\r\n")),
-            _ => assert!(headers.contains("authorization: bearer test-only-fake-key\r\n")),
-        }
-        let len = headers
-            .lines()
-            .find_map(|s| s.strip_prefix("content-length: "))
-            .map_or(0, |len| len.parse().unwrap());
-        let mut body = vec![0; len];
-        reader.read_exact(&mut body).unwrap();
-        assert!(!String::from_utf8_lossy(&body).contains(KEY));
-        assert_eq!(socket.conn.server_name(), Some(host));
+        let body = read_request(&mut socket, provider, host, path);
         respond(&mut socket, body);
     })
+}
+
+fn read_request(socket: &mut Server, provider: Provider, host: &str, path: &str) -> Vec<u8> {
+    let mut reader = BufReader::new(&mut *socket);
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+    }
+    assert!(headers.starts_with(&format!("{path} HTTP/1.1\r\n")));
+    let headers = headers.to_ascii_lowercase();
+    assert!(headers.contains(&format!("host: {host}\r\n")));
+    assert_eq!(headers.matches(KEY).count(), 1);
+    match provider {
+        Provider::Anthropic => {
+            assert!(headers.contains("x-api-key: test-only-fake-key\r\n"));
+            assert!(headers.contains("anthropic-version: 2023-06-01\r\n"));
+        }
+        Provider::Gemini => assert!(headers.contains("x-goog-api-key: test-only-fake-key\r\n")),
+        _ => assert!(headers.contains("authorization: bearer test-only-fake-key\r\n")),
+    }
+    let len = headers
+        .lines()
+        .find_map(|s| s.strip_prefix("content-length: "))
+        .map_or(0, |len| len.parse().unwrap());
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body).unwrap();
+    assert!(!String::from_utf8_lossy(&body).contains(KEY));
+    assert_eq!(socket.conn.server_name(), Some(host));
+    body
 }
 
 fn send(socket: &mut Server, content: &str) {
@@ -252,7 +260,7 @@ fn versions_prefixes_and_model_ids_cannot_override_recipient_or_query() {
         ),
     ] {
         let endpoint = Endpoint::confirm_remote(provider, base, KEY).unwrap();
-        let req = endpoint.build_request(Some((MODEL, vec![]))).unwrap();
+        let req = endpoint.build_request(Some((MODEL, vec![])), true).unwrap();
         assert_eq!(req.uri().to_string(), path);
         assert_eq!(endpoint.base(), base);
         let sensitive: Vec<_> = req

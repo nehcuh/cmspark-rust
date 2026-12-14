@@ -50,7 +50,7 @@ impl Workspace {
         }
         self.notice = match name(&reply.response["type"]) {
             "config.updated" if reply.response["config"]["llm"][key] == json!(effort) => {
-                self.host.config_changed(db);
+                self.host_config_changed();
                 format!(
                     "{}思考强度已保存为「{}」，下一次请求生效。",
                     if auxiliary {

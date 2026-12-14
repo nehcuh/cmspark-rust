@@ -11,6 +11,7 @@ use std::{
 };
 use uuid::Uuid;
 
+mod outbound;
 const MAX_ACTIVE: usize = 32;
 const EXECUTE: Duration = Duration::from_secs(15);
 const DRAIN: Duration = Duration::from_secs(30);
@@ -75,7 +76,38 @@ pub(super) struct Calls {
     catalogs: BTreeMap<String, Catalog>,
 }
 
+fn automatic_tier(req: &Request) -> Option<crate::host::cruise::Tier> {
+    use crate::host::cruise::Tier::{Browser, Full, Protocol};
+    if req.capture.is_some() {
+        return None;
+    }
+    if let Some(read) = req.local {
+        return matches!(read, super::library::Read::Current).then_some(Full);
+    }
+    match req.name {
+        "get_page_text" if req.params.get("review_comparison").is_none() => Some(Browser),
+        "list_tabs"
+        | "get_visible_page_structure"
+        | "get_interactive_snapshot"
+        | "get_element_info"
+        | "wait_for"
+        | "scroll"
+        | "scroll_to"
+        | "press_key"
+        | "create_tab"
+        | "close_tab"
+        | "hover" => Some(Browser),
+        "navigate" if req.params["open_article"] == true || req.mailto() => Some(Protocol),
+        "navigate" => Some(Browser),
+        "click" | "dblclick" | "select_option" | "drag_and_drop" | "type" | "fill_form" => {
+            Some(Full)
+        }
+        _ => None,
+    }
+}
+
 impl Calls {
+    #[cfg(test)]
     pub fn dispatch(
         &mut self,
         peer: u64,
@@ -83,11 +115,53 @@ impl Calls {
         tool: &str,
         args: Value,
     ) -> Result<Dispatch, String> {
+        self.dispatch_scoped(peer, thread, tool, args, None)
+    }
+    pub fn dispatch_scoped(
+        &mut self,
+        peer: u64,
+        thread: &str,
+        tool: &str,
+        args: Value,
+        authority: Option<crate::host::cruise::Authority<'_>>,
+    ) -> Result<Dispatch, String> {
+        if self
+            .catalogs
+            .get(thread)
+            .is_some_and(|c| c.outbound.is_some())
+        {
+            return Err("此页面属于外部助手任务，请重新选择。".into());
+        }
+        let catalog = self.catalogs.get(thread).filter(|c| c.peer == peer);
+        let req = Request::new(catalog, tool, args)?;
+        self.enqueue(peer, thread, req, authority)
+    }
+
+    fn enqueue(
+        &mut self,
+        peer: u64,
+        thread: &str,
+        req: Request,
+        authority: Option<crate::host::cruise::Authority<'_>>,
+    ) -> Result<Dispatch, String> {
         if self.pending.values().any(|p| p.thread == thread) {
             return Err("本对话已有操作等待处理，请先完成或停止。".into());
         }
         let catalog = self.catalogs.get(thread).filter(|c| c.peer == peer);
-        let req = Request::new(catalog, tool, args)?;
+        let allowed_site = authority.as_ref().is_some_and(|auth| {
+            let source = req
+                .tab
+                .and_then(|id| catalog?.tabs.get(&id))
+                .map(|t| t.origin.as_str());
+            // Repeat the origin check on the normalized destination, even
+            // when Request::new has already required a known HTTPS origin.
+            let target = match req.name {
+                "create_tab" => req.params["url"].as_str(),
+                "navigate" if !req.mailto() => req.params["target_url"].as_str(),
+                _ => None,
+            };
+            auth.state.within_scope(source, target)
+        });
         let local = req.local.is_some();
         if self.pending.values().filter(|p| p.local() == local).count() >= MAX_ACTIVE {
             return Err(if local {
@@ -132,7 +206,69 @@ impl Calls {
             return Err("确认已超时，请重新观察页面。".into());
         }
         let (tx, rx) = bounded(1);
+        // Classify only the validated request. Explicit approvals keep their
+        // one-shot nonce and all responses use the same tab/receipt checks.
+        if let Some(auth) = authority
+            && req.outbound.is_none()
+            && allowed_site
+            && let Some(required) = automatic_tier(&req)
+            && auth
+                .state
+                .consume(peer, Some(auth.ticket), required, &auth.live)
+        {
+            if let Some(read) = req.local {
+                let _ = tx.try_send(read.run(auth.db, thread, &req.params));
+                return Ok((vec![], rx));
+            }
+            let p = Pending {
+                peer,
+                thread: thread.into(),
+                tab: req.tab,
+                invalidated: Default::default(),
+                phase: Phase::Execute,
+                start: now,
+                deadline: req.deadline,
+                work: None,
+            };
+            return Ok((vec![self.issue(p, req, tx, now)], rx));
+        }
+        if req.mailto() {
+            return Err("仅在桌面端批准「全自动+协议」后可使用邮件链接。".into());
+        }
         Ok((self.confirm(peer, thread, req, tx, now, timeout), rx))
+    }
+
+    fn issue(
+        &mut self,
+        mut p: Pending,
+        req: Request,
+        tx: Sender<Reply>,
+        now: Instant,
+    ) -> (u64, Value) {
+        let peer = p.peer;
+        // Never reuse the confirmation id or any id supplied by the model.
+        let call = Uuid::new_v4().to_string();
+        let mut execute = json!({"type":"tool.execute","tool_call_id":call,
+                        "tool_name":req.name,"params":req.params});
+        if let Some(outbound) = &req.outbound {
+            let _ = outbound.decision.set(super::Decision::Dispatched);
+            execute["outbound"] = json!(true);
+        }
+        if let Some(key) = &req.navigation_key {
+            execute["navigation_key"] = json!(key);
+        }
+        if let Some(scope) = &req.scope {
+            execute["locator_scope"] = json!({"scope_id":scope,"thread_id":p.thread});
+        }
+        if let Some(execution) = &req.execution {
+            execute["task_context"] = json!({"execution_id":execution,"thread_id":p.thread});
+        }
+        p.start = now;
+        p.deadline = now + EXECUTE;
+        p.phase = Phase::Execute;
+        p.work = Some((req, tx));
+        self.pending.insert(call, p);
+        (peer, execute)
     }
 
     fn confirm(
@@ -159,12 +295,22 @@ impl Calls {
             "risk_category":"browser", "auto_confirm_eligible":false,
             "code_preview":req.preview, "full_preview":req.preview
         });
+        if let Some(assistant) = &req.outbound {
+            msg["worker_role_label"] = json!(format!("外部助手 · {}", assistant.name));
+        }
         if req.local.is_some() {
             msg["worker_role_label"] = json!("本机资料");
             msg["risk_category"] = json!("local_read");
         }
         if matches!(req.local, Some(super::library::Read::Evidence(op)) if op.writes()) {
             msg["worker_role_label"] = json!("记录材料或评语");
+            msg["risk_category"] = json!("local_write");
+        }
+        if matches!(
+            req.local,
+            Some(super::library::Read::Install | super::library::Read::Experience)
+        ) {
+            msg["worker_role_label"] = json!("保存到本机资料库");
             msg["risk_category"] = json!("local_write");
         }
         if matches!(req.local, Some(super::library::Read::Fleet)) {
@@ -267,6 +413,9 @@ impl Calls {
                         // Only an explicit single refusal may produce a final
                         // tool-free response. Stops and malformed frames fail.
                         let reply = if current && msg["approved"] == false {
+                            if let Some(outbound) = &req.outbound {
+                                let _ = outbound.decision.set(super::Decision::Denied);
+                            }
                             Ok(json!({"success":false,"error_code":"user_denied"}))
                         } else {
                             Err("本次确认未通过，已取消操作。".into())
@@ -288,6 +437,16 @@ impl Calls {
                         let reply = db
                             .ok_or_else(|| "本机资料不可用。".to_string())
                             .and_then(|db| read.run(db, &p.thread, &req.params));
+                        if matches!(
+                            read,
+                            super::library::Read::Install | super::library::Read::Experience
+                        ) && reply.is_ok()
+                            && let Some(db) = db
+                            && let Ok(list) =
+                                db.panel_list(matches!(read, super::library::Read::Install))
+                        {
+                            out.push((peer, list));
+                        }
                         // The panel needs a handle to launch the dedicated report tab.
                         // Never broadcast a report or re-send the original arguments.
                         if matches!(read,super::library::Read::Evidence(op) if op.shows_handle())
@@ -307,26 +466,7 @@ impl Calls {
                         let _ = tx.try_send(reply);
                         return out;
                     }
-                    // Never reuse the confirmation id or any id supplied by the model.
-                    let call = Uuid::new_v4().to_string();
-                    let mut execute = json!({"type":"tool.execute","tool_call_id":call,
-                        "tool_name":req.name,"params":req.params});
-                    if let Some(key) = &req.navigation_key {
-                        execute["navigation_key"] = json!(key);
-                    }
-                    if let Some(scope) = &req.scope {
-                        execute["locator_scope"] = json!({"scope_id":scope,"thread_id":p.thread});
-                    }
-                    if let Some(execution) = &req.execution {
-                        execute["task_context"] =
-                            json!({"execution_id":execution,"thread_id":p.thread});
-                    }
-                    p.start = now;
-                    p.deadline = now + EXECUTE;
-                    p.phase = Phase::Execute;
-                    p.work = Some((req, tx));
-                    self.pending.insert(call, p);
-                    out.push((peer, execute));
+                    out.push(self.issue(p, req, tx, now));
                     out
                 } else {
                     if !tx.is_closed() && now < p.deadline {
@@ -353,7 +493,7 @@ impl Calls {
                             if result.is_ok() {
                                 self.memory.thaw(&p.thread, id);
                             }
-                            self.revoke(id, None, None);
+                            self.revoke(id, None, None, false);
                         }
                         if (req
                             .capture
@@ -382,7 +522,8 @@ impl Calls {
                             }
                             return self.confirm(peer, &p.thread, req, tx, now, timeout);
                         }
-                        if matches!(req.name, "create_tab" | "close_tab" | "get_page_text")
+                        if req.outbound.is_none()
+                            && matches!(req.name, "create_tab" | "close_tab" | "get_page_text")
                             && let (Ok(value), Some(db), Some(execution)) =
                                 (&mut result, db, req.execution.as_deref())
                             && let Err(e) = db.note_page(
@@ -416,7 +557,7 @@ impl Calls {
                 let Some(tab) = tab_id(&msg["tab_id"]) else {
                     return vec![(peer, error("INVALID_TAB_ID"))];
                 };
-                let (mut out, count, draining) = self.revoke(tab, Some(peer), None);
+                let (mut out, count, draining) = self.revoke(tab, Some(peer), None, false);
                 out.push((
                     peer,
                     json!({"type":"tab.force_release_result", "tab_id":tab,
@@ -425,8 +566,12 @@ impl Calls {
                 out
             }
             "tab.navigated" => tab_id(&msg["tabId"]).map_or_else(Vec::new, |id| {
-                self.revoke(id, None, msg["url"].as_str().map(|url| (peer, url)))
-                    .0
+                if msg["outbound_only"] == true {
+                    self.revoke(id, Some(peer), None, true).0
+                } else {
+                    self.revoke(id, None, msg["url"].as_str().map(|url| (peer, url)), false)
+                        .0
+                }
             }),
             _ => vec![],
         }
@@ -452,15 +597,21 @@ impl Calls {
         tab: u64,
         owner: Option<u64>,
         opening: Option<(u64, &str)>,
+        outbound_only: bool,
     ) -> (Events, usize, bool) {
-        let applies = |peer| owner.is_none_or(|id| id == peer);
-        for c in self.catalogs.values_mut().filter(|c| applies(c.peer)) {
+        let applies =
+            |peer, outbound| owner.is_none_or(|id| id == peer) && (!outbound_only || outbound);
+        for c in self
+            .catalogs
+            .values_mut()
+            .filter(|c| applies(c.peer, c.outbound.is_some()))
+        {
             c.tabs.remove(&tab);
         }
         for p in self
             .pending
             .values_mut()
-            .filter(|p| applies(p.peer) && matches!(p.phase, Phase::Execute))
+            .filter(|p| applies(p.peer, p.outbound()) && matches!(p.phase, Phase::Execute))
         {
             // The browser announces a freshly created tab's first URL before
             // the task claim is returned. Only that exact URL is expected.
@@ -479,7 +630,7 @@ impl Calls {
         let mut count = 0;
         let mut draining = false;
         let events = self.cancel(|p| {
-            if !applies(p.peer) {
+            if !applies(p.peer, p.outbound()) {
                 return false;
             }
             if p.tab == Some(tab) {

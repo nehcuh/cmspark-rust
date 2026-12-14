@@ -8,6 +8,7 @@ use super::{
 use crate::library::policy::sensitive;
 use serde::Deserialize;
 use std::collections::HashSet;
+pub(super) mod transcript;
 mod visual;
 
 pub(super) fn date(iso: &str) -> Result<i64> {
@@ -83,6 +84,10 @@ struct Local {
     protocol: Option<String>,
     #[serde(default)]
     max_tokens: serde_json::Value,
+    #[serde(default)]
+    reasoning_effort: serde_json::Value,
+    #[serde(default)]
+    auxiliary_reasoning_effort: serde_json::Value,
 }
 
 pub(super) fn settings(scan: &mut Scan<'_>, dir: &Folder<'_>, db: &Connection) -> Result<()> {
@@ -93,9 +98,13 @@ pub(super) fn settings(scan: &mut Scan<'_>, dir: &Folder<'_>, db: &Connection) -
             &cfg.summoner,
             &cfg.file_upload,
             &cfg.thread_digest,
-            cfg.llm
-                .as_ref()
-                .map_or(&serde_json::Value::Null, |l| &l.max_tokens),
+            cfg.llm.as_ref().map_or([&serde_json::Value::Null; 3], |l| {
+                [
+                    &l.max_tokens,
+                    &l.reasoning_effort,
+                    &l.auxiliary_reasoning_effort,
+                ]
+            }),
         )
     })?;
     if save::read(db, scan.stop, || save::can_import_connection(db))? {
@@ -142,98 +151,13 @@ struct Header {
     agent_role: Option<String>,
     execution_policy: Option<String>,
     tool_whitelist: Option<Vec<String>>,
+    #[serde(default)]
+    user_tags: serde_json::Value,
+    #[serde(default)]
+    topic_folder: serde_json::Value,
+    #[serde(default)]
+    digest: serde_json::Value,
 }
-#[derive(Deserialize)]
-struct Messages {
-    messages: Vec<Message>,
-}
-#[derive(Deserialize)]
-struct Message {
-    id: String,
-    thread_id: String,
-    role: String,
-    content: String,
-    created_at: String,
-    truncated: Option<bool>,
-    incomplete_tools: Option<bool>,
-    attachments: Option<Vec<serde::de::IgnoredAny>>,
-    files: Option<Vec<serde::de::IgnoredAny>>,
-}
-
-fn turns(messages: Messages, thread: &str, counts: &mut Counts) -> Result<(Vec<Turn>, usize)> {
-    if messages.messages.len() > 1000 {
-        return Err(LIMIT.into());
-    }
-    let mut ids = HashSet::new();
-    let mut turns: Vec<Turn> = vec![];
-    let mut visible = 0;
-    for message in messages.messages {
-        if !valid_id(&message.id, 128) || !ids.insert(message.id) || message.thread_id != thread {
-            return Err(INVALID.into());
-        }
-        let at = date(&message.created_at)?;
-        if matches!(message.role.as_str(), "tool" | "system") {
-            counts.skipped += 1;
-            continue;
-        }
-        if !matches!(message.role.as_str(), "user" | "assistant") {
-            return Err(INVALID.into());
-        }
-        let missing = message.attachments.is_some_and(|v| !v.is_empty())
-            || message.files.is_some_and(|v| !v.is_empty());
-        if message.content.trim().is_empty() && !missing {
-            counts.skipped += 1;
-            continue;
-        }
-        let masked = counts.masked;
-        let text = if message.content.trim().is_empty() {
-            "〔旧版附件未迁移〕".to_owned()
-        } else {
-            clean(message.content, counts)
-        };
-        visible += 1;
-        if message.role == "user" {
-            turns.push(Turn {
-                stamp: dialog::Stamp::new(at, missing),
-                user: text,
-                answer: String::new(),
-                state: if counts.masked > masked {
-                    "旧版内容已隐藏"
-                } else {
-                    "旧版未保存回复"
-                },
-            });
-        } else {
-            // Store::begin requires complete pairs. Consecutive assistant rows
-            // around tool calls stay in their original order in one answer.
-            if turns.is_empty() {
-                turns.push(Turn {
-                    stamp: dialog::Stamp::new(at, missing),
-                    user: "〔原版缺少对应提问〕".into(),
-                    answer: String::new(),
-                    state: "旧版记录不完整",
-                });
-            }
-            let turn = turns.last_mut().ok_or(INVALID)?;
-            turn.stamp.answered = at;
-            turn.stamp.missing |= missing;
-            if !turn.answer.is_empty() {
-                turn.answer.push_str("\n\n");
-            }
-            turn.answer.push_str(&text);
-            if message.truncated == Some(true)
-                || message.incomplete_tools == Some(true)
-                || counts.masked > masked
-            {
-                turn.state = "旧版记录不完整";
-            } else if turn.state == "旧版未保存回复" {
-                turn.state = "";
-            }
-        }
-    }
-    Ok((turns, visible))
-}
-
 pub(super) fn dialogs(scan: &mut Scan<'_>, dir: &Folder<'_>, db: &Connection) -> Result<()> {
     // Finder can leave this metadata file in an otherwise empty backup.
     // Do not follow/open it. An unindexed chat still fails closed.
@@ -269,8 +193,18 @@ pub(super) fn dialogs(scan: &mut Scan<'_>, dir: &Folder<'_>, db: &Connection) ->
             .map(date)
             .transpose()?
             .is_some();
-        let messages = scan.json(dir, &format!("{}.json", thread.id))?;
-        let (turns, visible) = turns(messages, &thread.id, &mut scan.batch.counts)?;
+        let input = scan.json_bytes(dir, &format!("{}.json", thread.id))?;
+        let transcript::Projection {
+            turns,
+            visible,
+            fingerprint,
+        } = transcript::read(
+            &input,
+            &thread.id,
+            &mut scan.batch.counts,
+            &mut scan.remaining_messages,
+            scan.stop,
+        )?;
         if turns.is_empty() {
             scan.batch.counts.skipped += 1;
             continue;
@@ -282,6 +216,13 @@ pub(super) fn dialogs(scan: &mut Scan<'_>, dir: &Folder<'_>, db: &Connection) ->
             turns,
             access,
             previous: None,
+            index: index::read(
+                &thread.user_tags,
+                &thread.topic_folder,
+                &thread.digest,
+                fingerprint.as_deref(),
+                &mut scan.batch.counts,
+            ),
         };
         if let Some(revision) = dialog::queue(scan, db, key("thread", &thread.id), data, visible)? {
             scan.batch.incarnations.insert(

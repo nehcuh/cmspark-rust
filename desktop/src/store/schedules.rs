@@ -97,7 +97,8 @@ impl Store {
             .map_err(db_error)
     }
 
-    /// One row per plan. Explicit cancellation is required before replacement.
+    /// One row per plan. An existing appointment can only be replaced through
+    /// a separate, explicitly reviewed, compare-and-swap operation.
     pub(crate) fn schedule(
         &self,
         plan: u64,
@@ -131,6 +132,50 @@ impl Store {
             last_run,
             token,
             state: "waiting".to_owned(),
+        })
+    }
+
+    pub(crate) fn reschedule(
+        &self,
+        prior: &Schedule,
+        batch: &Batch,
+        due: i64,
+        now: i64,
+    ) -> Result<Schedule> {
+        if due <= now || prior.uncertain() {
+            return Err("请先核对任务记录，并另选未来时间。".into());
+        }
+        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        self.check_batch(prior.plan, prior.revision, batch)?;
+        if self.draft_history(prior.plan)? != prior.last_run {
+            return Err(CHANGED.into());
+        }
+        let token = uuid::Uuid::new_v4().to_string();
+        let changed = tx
+            .execute(
+                "UPDATE native_schedules SET due=?1, token=?2, state='waiting'
+             WHERE plan=?3 AND revision=?4 AND due=?5 AND token=?6 AND state=?7
+             AND state IN ('waiting','review')",
+                params![
+                    due,
+                    token,
+                    prior.plan,
+                    prior.revision,
+                    prior.due,
+                    prior.token,
+                    prior.state
+                ],
+            )
+            .map_err(db_error)?;
+        if changed != 1 {
+            return Err(CHANGED.into());
+        }
+        tx.commit().map_err(db_error)?;
+        Ok(Schedule {
+            due,
+            token,
+            state: "waiting".into(),
+            ..prior.clone()
         })
     }
 

@@ -32,6 +32,19 @@ export function noteSecurityConfirmationRequest(msg: Record<string, unknown>): v
   pendingConfirms.set(id, msg as unknown as SecurityConfirmationRequest)
 }
 
+/** Nonce challenges and image reviews require the full Cockpit surface.
+ * Give other pages only queue metadata, never the preview or challenge. */
+export function cockpitOnly(request: Partial<SecurityConfirmationRequest>) {
+  return !!request.nonce_challenge || request.require_image_review === true || !!request.native_preview
+}
+
+export function confirmationNotice(request: SecurityConfirmationRequest) {
+  if (!cockpitOnly(request)) return request
+  const { confirmation_id, tool_name, thread_id, worker_id, risk_level, requested_at, timeout_ms } = request
+  return { type:"security.confirmation.request", cockpit_only:true, confirmation_id, tool_name,
+    thread_id, worker_id, risk_level, requested_at, timeout_ms }
+}
+
 export function noteSecurityConfirmationGone(confirmationId: unknown): void {
   if (typeof confirmationId === "string") {
     pendingConfirms.delete(confirmationId)

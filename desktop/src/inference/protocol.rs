@@ -135,7 +135,7 @@ impl CacheRead {
         (cached <= input && input < (1 << 53)).then_some(Self { input, cached })
     }
 
-    fn responses(usage: &Value) -> Option<Self> {
+    pub(super) fn responses(usage: &Value) -> Option<Self> {
         if usage["magpie_cache_unknown"] == true {
             return None;
         }
@@ -145,7 +145,7 @@ impl CacheRead {
         )
     }
 
-    fn gemini(usage: &Value, google_usage: bool) -> Option<Self> {
+    pub(super) fn gemini(usage: &Value, google_usage: bool) -> Option<Self> {
         if usage["magpie_cache_unknown"] == true {
             return None;
         }
@@ -161,7 +161,7 @@ impl CacheRead {
 
     // Anthropic reports uncached, newly written and previously read tokens
     // separately. Only reads belong in the numerator. Never guess missing reads.
-    fn anthropic(usage: &Value) -> Option<Self> {
+    pub(super) fn anthropic(usage: &Value) -> Option<Self> {
         if usage["magpie_cache_unknown"] == true {
             return None;
         }

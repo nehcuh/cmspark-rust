@@ -106,6 +106,7 @@ pub(super) fn normalize(
     let legacy = match name {
         "fill_form" => params.get("snapshot_id").is_none(),
         "drag_and_drop" => params.get("from_text").is_some() || params.get("to_text").is_some(),
+        "navigate" => catalog.is_some_and(|c| c.outbound.is_some()) && params.get("text").is_some(),
         _ => single(name) && params.get("text").is_some(),
     };
     if !legacy {
