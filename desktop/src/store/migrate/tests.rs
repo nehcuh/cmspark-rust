@@ -1322,4 +1322,5 @@ fn unsafe_or_malformed_archive_settings_never_become_defaults() {
 }
 
 mod dialog;
+mod history;
 mod ownership;

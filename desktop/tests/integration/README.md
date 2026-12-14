@@ -19,6 +19,6 @@ Linux 无图形桌面时使用 `xvfb-run -a npm test`。默认依次验证设置
 ## 可选的完整场景
 
 - 在 `chrome-extension` 目录运行 `npm run build`，再设置 `CMSPARK_TEST_CHROME` 为 Chrome for Testing 的可执行文件绝对路径。测试使用临时浏览器资料，默认加载 `chrome-extension/build/chrome-mv3-prod`。可用 `CMSPARK_TEST_EXTENSION` 指向另一份测试构建。
-- macOS 可同时设置 `CMSPARK_SYNTHETIC_WAV` 和 `CMSPARK_TEST_WHISPER_GGML`，分别指向 16 kHz 单声道 16 位、时长不足 10 秒的合成 WAV 和测试用 Whisper 权重。另设 `CMSPARK_SYNTHETIC_WEBM` 会验证视频流程。请使用测试素材。
+- macOS 可同时设置 `CMSPARK_SYNTHETIC_WAV` 和 `CMSPARK_TEST_WHISPER_GGML`，分别指向 16 kHz 单声道 16 位、时长不足 10 秒的合成 WAV 和测试用 Whisper 权重。另设 `CMSPARK_SYNTHETIC_WEBM` 验证视频流程，音视频轨需要对齐。设置 `CMSPARK_TEST_SPEAKER_ONNX`、`CMSPARK_GROUP_SMOKE=1`、`CMSPARK_GROUP_NEURAL=1` 和另一种合成语音 `CMSPARK_SYNTHETIC_WAV_SECOND`，可核对两组声音、手工改名和重复回执。仅使用合成测试素材。
 
 `fixtures/` 保留自 `nehcuh/cmspark@bb8e5318` 提取的协议对照函数。旧版配对只引用 `issueChallenge` 和 `verifyProof`，会议只引用消息与回执校验逻辑。它们在本目录加载，无需检出旧仓库或启动其他服务。

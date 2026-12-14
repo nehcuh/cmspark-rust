@@ -79,6 +79,7 @@ export function RunProgress({
     if (source === "model_draft") return
     chrome.runtime.sendMessage({
       type: "thread.run_progress.toggle",
+      user_gesture: true,
       thread_id: threadId,
       item_id: itemId,
     })

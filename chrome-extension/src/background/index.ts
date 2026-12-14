@@ -11,6 +11,8 @@ import { consentPicture, readPicture, discardPictures } from "./native-picture"
 import { nativeNavigationSignal, runConnectedTool } from "./native-browser-guard"
 import { forgetBrowserDocument } from "./browser-site-target"
 import { forwardConfigGet } from "./config-get-forward"
+import { forwardNativeCruise } from "./native-cruise"
+import { forwardNativeChat } from "./native-chat"
 import { normalizeSavedChatOutputLimit } from "../sidepanel/utils/chat-output-policy"
 import { createCockpitNativeRelay, COCKPIT_NATIVE_PORT } from "./cockpit-native-bridge"
 import { projectMetadataSenderAllowed } from "./project-metadata"
@@ -44,6 +46,7 @@ import {
   closeCockpit,
   collapseCockpitIfIdle,
   cockpitStatus,
+  isCockpitSender,
   focusCockpit,
   openOrFocusCockpit,
 } from "./cockpit-window"
@@ -66,6 +69,8 @@ import { parseKnowledgeGraphPayload, buildKnowledgeGraphRequest } from "../knowl
 import { parseLlmLabelsPref, KNOWLEDGE_GRAPH_LLM_LABELS_KEY } from "../knowledge-graph/llm-pref"
 import {
   clearMirrorOnDisconnect,
+  confirmationNotice,
+  cockpitOnly,
   getHydrateSnapshot,
   noteComputerTaskEvent,
   noteSecurityConfirmationGone,
@@ -754,7 +759,8 @@ async function handleCompanionMessage(msg: any) {
   // CRITICAL: on failure do NOT logToCompanion — that + companion log.event
   // echo-to-sender formed a tight localhost WS loop when no UI listeners
   // (Side Panel/Cockpit closed). See dual-review log-event-echo-loop-rca.
-  chrome.runtime.sendMessage(msg).catch((e: any) => {
+  const notice = msg.type === "security.confirmation.request" ? confirmationNotice(msg) : msg
+  chrome.runtime.sendMessage(notice).catch((e: any) => {
     const type = typeof msg?.type === "string" ? msg.type : "unknown"
     if (shouldReportForwardFailureToCompanion(type)) {
       // Intentionally unreachable today (policy always false). Kept so a
@@ -1272,7 +1278,18 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
         return true
       }
 
+      case "native.cruise.get":
+      case "native.cruise.set":
+        sendResponse(forwardNativeCruise(message, sender, chrome.runtime.id, wsClient))
+        return false
+      case "native.chat.configure":
+        sendResponse(forwardNativeChat(message, sender, chrome.runtime.id, wsClient))
+        return false
       case "config.test": {
+        if (message.id !== undefined || message.user_gesture !== undefined) {
+          sendResponse(forwardNativeChat(message, sender, chrome.runtime.id, wsClient))
+          return false
+        }
         // message.llmOverride: unsaved UI fields (protocol/profile/url/key) for the probe.
         // Always forward object when present so protocol is tested before Save;
         // companion merges api_key only when non-masked.
@@ -1329,23 +1346,28 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
         readPicture(request, sender).then(value=>sendResponse(value || {ok:false})).catch(()=>sendResponse({ok:false}))
         return true
       }
-      case "security.confirmation.response":
-        if (message.image_reviewed === true) {
-          const pending = getHydrateSnapshot().pendingConfirmations.find(p => p.confirmation_id===message.confirmation_id)
-          if (!consentPicture(pending, message, sender)) {
-            sendResponse({ok:false})
-            return true
-          }
+      case "security.confirmation.response": {
+        const pending = getHydrateSnapshot().pendingConfirmations.find(p => p.confirmation_id === message.confirmation_id)
+        const trusted = isCockpitSender(sender)
+        // History export and ordinary legacy prompts can also be answered by
+        // the workspace. A challenge always belongs to the top-level Cockpit.
+        if (!pending || typeof message.approved !== "boolean" || !wsClient?.desktopBrowserConnectionCurrent()() ||
+            (!trusted && (cockpitOnly(pending) || !workspaceSenderAllowed(sender, chrome.runtime.id))) ||
+            (message.approved && pending.nonce_challenge && message.nonce_response !== pending.nonce_challenge.toUpperCase()) ||
+            (pending.native_preview && !consentPicture(pending, message, sender))) {
+          sendResponse({ok:false})
+          return false
         }
         wsClient.invalidateCockpitIdle()
         // Forward full Side Panel fields: add_to_whitelist, nonce_response,
         // add_to_thread_whitelist, stop_thread. Companion handleSecurityConfirmationResponse
         // already consumes these (server.ts ~1481-1515). Dropping them silently
         // breaks whitelist persistence, nonce challenge, and thread trust.
-        noteSecurityConfirmationGone(message.confirmation_id)
-        wsClient.send(buildSecurityConfirmationWsPayload(message))
-        sendResponse({ ok: true })
-        return true
+        const ok = wsClient.send(buildSecurityConfirmationWsPayload(message))
+        if (ok) noteSecurityConfirmationGone(message.confirmation_id)
+        sendResponse({ ok })
+        return false
+      }
 
       case "mcp.toggle_enabled":
       case "mcp.add":
@@ -1417,13 +1439,18 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
       }
 
       case "thread.run_progress.toggle":
-        wsClient.send({
+        sendResponse(forwardWorkspaceRequest({
           type: "thread.run_progress.toggle",
           thread_id: message.thread_id || message.threadId,
           item_id: message.item_id,
-        })
-        sendResponse({ ok: true })
-        return true
+          user_gesture: message.user_gesture === true,
+        }, sender, chrome.runtime.id, wsClient))
+        return false
+
+      case "task_loop.arm":
+      case "task_loop.stop":
+        sendResponse(forwardWorkspaceRequest(message, sender, chrome.runtime.id, wsClient))
+        return false
 
       case "thread.delete": {
         if (wsClient.getState() !== "connected") {
@@ -2089,11 +2116,6 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
       case "meeting.export_knowledge":
       case "meeting.set_status":
       case "overlay.shell.open":
-      // L-4 (#390) loop activation/stop — both are explicit user gestures from
-      // the sidepanel (suggestion-card click / 停止续跑 button); companion
-      // re-validates user_gesture.
-      case "task_loop.arm":
-      case "task_loop.stop":
       // #513 fleet suggestion dismissal — card click (accept or 不用), records
       // the companion-side silence window. Fail-closed default deny below means
       // this frame MUST be listed here to reach the companion.
@@ -2350,8 +2372,8 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
 
       case "cockpit.hydrate":
         // Cockpit boot: return mirrored computer task + pending confirms
-        sendResponse({ ok: true, ...getHydrateSnapshot() })
-        return true
+        sendResponse(isCockpitSender(sender) ? { ok: true, ...getHydrateSnapshot() } : { ok:false })
+        return false
 
       default:
         // Always answer when the sender used a callback; silent return false

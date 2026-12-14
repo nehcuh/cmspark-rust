@@ -78,6 +78,7 @@ pub(super) fn handles(m: &Value) -> bool {
                     | "meeting.translation.cancel"
                     | "meeting.visual.list"
                     | "meeting.visual.prepare"
+                    | "meeting.visual.recover"
                     | vision::LANE
                     | "meeting.visual.cancel"
                     | "meeting.visual.remove"
@@ -95,6 +96,7 @@ fn fault(kind: &str, code: &str) -> Value {
         }
         DENY => "请先在桌面会议页为当前配对连接单独允许本机翻译与会议助手。",
         "vision_not_approved" => "请先在桌面会议页为本次已完成的录屏允许本机画面复核。",
+        "legacy_visual_archive" => "旧版画面文件请从桌面设置导入，仅恢复完整文字，原件不会被改写。",
         STALE | "minutes_consent_changed" | "assist_context_expired" => {
             "本次确认已失效，内容、模型或会话可能已变化，请重新核对。"
         }
@@ -397,6 +399,20 @@ impl Assistant {
     }
 }
 impl Meetings {
+    pub(crate) fn visual_retry(&self) -> Option<(u64, &str, usize)> {
+        let grant = self.grant.as_ref().filter(|p| p.ready && !p.expired())?;
+        let meeting = grant.meeting.as_ref()?;
+        let count = self.assistant.review.pending_count();
+        (count > 0
+            && meeting.retained
+            && !meeting.recording()
+            && !self.assistant.busy()
+            && self.vision_allowed()
+            && self.assistant_enabled()
+            && !self.exiting)
+            .then_some((grant.peer, &meeting.id, count))
+    }
+
     pub(crate) fn assistant_enabled(&self) -> bool {
         self.assistant.model.is_some()
     }

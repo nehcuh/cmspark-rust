@@ -34,7 +34,7 @@ macOS 可以直接执行 `bash desktop/package-macos.sh --dmg`，生成带权限
 
 ## 维护边界
 
-待评估的功能记录在[产品待办](docs/backlog.md)。
+查看[迁移清单与独立复核](docs/parity/checklist.md)、[逐项证据](docs/parity/coverage.md)和[产品待办](docs/backlog.md)。
 
 - [Cargo.toml](Cargo.toml) 的 `workspace.package.version` 是桌面版本来源。更新检查只读取本仓库的正式发行包。两个 Rust crate 共享根目录锁文件。
 - [desktop](desktop) 存放界面、后台、内置模板与资源。[lease](lease) 管理输入权。[verification](verification) 保留 Anneal 对单个版本比较函数的证明、反例和回执。

@@ -14,6 +14,45 @@ pub(super) const LANE: &str = "meeting.visual.execute";
 pub(super) struct Review {
     pub(super) evidence: Vec<Value>,
     plan: Option<Plan>,
+    retry: Option<Retry>,
+}
+
+// Only the active meeting grant owns this checkpoint. Store the frame IDs and
+// digests, never the pixels, transcript text, previous consent or receiver.
+struct Retry {
+    id: String,
+    pending: Vec<(Value, String)>,
+}
+
+impl Retry {
+    fn new(frames: &[Value]) -> Self {
+        Self {
+            id: uid(),
+            pending: sources(frames)
+                .into_iter()
+                .zip(frames.iter().map(|frame| hash(&frame.to_string())))
+                .collect(),
+        }
+    }
+
+    fn matches(&self, id: &Value, frames: &[Value]) -> bool {
+        *id == self.id
+            && self.pending.len() == frames.len()
+            && self
+                .pending
+                .iter()
+                .zip(frames)
+                .all(|((_, proof), frame)| *proof == hash(&frame.to_string()))
+    }
+
+    fn summary(&self) -> Value {
+        json!({"retry_id":self.id, "frames":self.pending.iter().map(|(source,_)|source).collect::<Vec<_>>()})
+    }
+
+    fn retain_failures(&mut self, failed: &[Value]) {
+        self.pending
+            .retain(|(source, _)| failed.contains(&source["frameId"]));
+    }
 }
 
 struct Plan {
@@ -114,6 +153,9 @@ fn prepare(s: &Meeting, m: &Value, saved: &[Value]) -> Api<Vec<Value>> {
 }
 
 impl Review {
+    pub(super) fn pending_count(&self) -> usize {
+        self.retry.as_ref().map_or(0, |retry| retry.pending.len())
+    }
     pub(super) fn clear_plan(&mut self) {
         self.plan = None
     }
@@ -144,6 +186,12 @@ impl Review {
         }
         merged.sort_by_key(|v| v["timeMs"].as_u64().unwrap_or_default());
         self.update(s, merged)?;
+        if let Some(retry) = &mut self.retry {
+            retry.retain_failures(&failed);
+            if retry.pending.is_empty() {
+                self.retry = None;
+            }
+        }
         Ok(
             json!({"type":"meeting.visual.finished","v":1,"meeting_id":s.id,
             "completed":completed,"failed":failed,"cancelled":false}),
@@ -161,9 +209,21 @@ impl Assistant {
         let mine = plan.filter(|p| p.owner == owner);
         if kind == "meeting.visual.list" {
             only(m, &["owner_id"])?;
+            let retry = self
+                .review
+                .retry
+                .as_ref()
+                .filter(|_| {
+                    !running
+                        && self.visual.is_some()
+                        && self.model.is_some()
+                        && s.retained
+                        && !s.recording()
+                })
+                .map(Retry::summary);
             let progress=mine.filter(|_|running).map(|p|json!({"consent_token":p.token,"total":p.frames.len(),"completed":[],"failed":[]}));
             return Ok(Some(
-                json!({"v":1,"type":"meeting.visual.listed","meeting_id":s.id,"progress":progress,"evidence":self.review.evidence}),
+                json!({"v":1,"type":"meeting.visual.listed","meeting_id":s.id,"progress":progress,"evidence":self.review.evidence,"retry":retry}),
             ));
         }
         if self.visual.is_none() || self.model.is_none() || !s.retained || s.recording() {
@@ -194,16 +254,41 @@ impl Assistant {
                     json!({"v":1,"type":"meeting.visual.removed","meeting_id":s.id,"frameId":frame}),
                 ))
             }
-            "meeting.visual.prepare" => {
-                only(m, &["owner_id", "frames"])?;
+            "meeting.visual.prepare" | "meeting.visual.recover" => {
+                let recover = kind == "meeting.visual.recover";
+                if recover {
+                    // Legacy on-disk corruption recovery belongs to the
+                    // non-destructive archive importer, never to this RPC.
+                    if m.get("corrupt_sha256").is_some() {
+                        return Err("legacy_visual_archive");
+                    }
+                    only(m, &["owner_id", "frames", "retry_id", "acknowledge"])?;
+                    if m["acknowledge"] != true {
+                        return Err(BAD);
+                    }
+                } else {
+                    only(m, &["owner_id", "frames"])?;
+                }
                 if plan.is_some_and(|p| p.until > Instant::now() && p.owner != owner) {
                     return Err(BUSY);
                 }
-                let model = self.lane_model(LANE).ok_or(DENY)?;
+                let model = self.lane_model(LANE).cloned().ok_or(DENY)?;
                 let frames = prepare(s, m, &self.review.evidence)?;
+                if recover {
+                    let retry = self
+                        .review
+                        .retry
+                        .as_mut()
+                        .filter(|r| r.matches(&m["retry_id"], &frames))
+                        .ok_or(STALE)?;
+                    // A preview is not a model request. Its new owner still
+                    // has to approve the exact receiver and image bytes.
+                    retry.id = uid();
+                }
                 let token = uid();
                 let reply = json!({"v":1,"type":"meeting.visual.prepared","meeting_id":s.id,"consent_token":token,
-                    "frames":frames,"profileName":"本次桌面授权 · 结果仅在授权期间可用","model":model.name,"endpoint":model.endpoint.base()});
+                    "frames":frames,"profileName":"本次桌面授权 · 结果仅在授权期间可用","model":model.name,"endpoint":model.endpoint.base(),
+                    "retry":self.review.retry.as_ref().map(Retry::summary)});
                 self.review.plan = Some(Plan {
                     owner: owner.to_owned(),
                     token,
@@ -233,9 +318,12 @@ impl Assistant {
                         .ok_or(BAD)?;
                     inputs.push((frame.clone(), data.to_owned()));
                 }
-                self.launch(LANE, &s.id, m, db, move |model, _, cancel| {
+                let retry = Retry::new(&plan.frames);
+                let launched = self.launch(LANE, &s.id, m, db, move |model, _, cancel| {
                     run(model, inputs, cancel)
-                })
+                })?;
+                self.review.retry = Some(retry);
+                Ok(launched)
             }
             _ => Err("unsupported"),
         }
@@ -363,6 +451,28 @@ fn run(model: &Model, inputs: Vec<(Value, String)>, stop: Arc<AtomicBool>) -> Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interrupted_preview_binds_order_and_context_and_excludes_successes() {
+        let frames = ["first", "second"].map(|id| {
+            json!({"frameId":id,"recordingId":"source",
+            "timeMs":1,"sha256":"b".repeat(64),"nearbyTranscript":"private-transcript"})
+        });
+        let mut retry = Retry::new(&frames);
+        let id = retry.summary()["retry_id"].clone();
+        assert!(retry.matches(&id, &frames));
+        let mut reversed = frames.clone();
+        reversed.reverse();
+        assert!(!retry.matches(&id, &reversed));
+        assert!(!retry.summary().to_string().contains("private-transcript"));
+        retry.retain_failures(&[json!("second")]);
+        assert!(!retry.matches(&id, &frames));
+        assert!(retry.matches(&id, &frames[1..]));
+        let mut changed = frames[1].clone();
+        changed["nearbyTranscript"] = json!("changed");
+        assert!(!retry.matches(&id, &[changed]));
+        retry.retain_failures(&[]);
+        assert!(retry.pending.is_empty());
+    }
     #[test]
     fn frame_payload_checks_all_claims_and_strips_unneeded_fields() {
         let mut target = Cursor::new(Vec::new());

@@ -35,7 +35,9 @@ pub(crate) mod apps;
 mod attachment;
 pub(crate) mod book;
 mod browser;
+mod chat_config;
 pub(crate) mod control;
+pub(crate) mod cruise;
 mod desktop_input;
 pub(crate) mod env;
 mod fleet;
@@ -45,6 +47,7 @@ mod history;
 #[path = "host/apps/windows/mod.rs"]
 mod identities;
 mod import;
+mod remote_read;
 pub(crate) use import::read_minutes_file;
 #[cfg(target_os = "macos")]
 pub(crate) mod listener;
@@ -81,6 +84,9 @@ struct Live {
     worker: Option<fleet::Owner>,
     overlay: bool,
     tools_offered: bool,
+    cruise_ticket: Option<uuid::Uuid>,
+    workspace_read: Option<uuid::Uuid>,
+    remote_read: Option<remote_read::Grant>,
     #[cfg(target_os = "macos")]
     launch: Option<(uuid::Uuid, apps::Scope)>,
     pending: String,
@@ -98,16 +104,20 @@ pub struct Host {
     pub extension: Entity<InputState>,
     pub pair_advanced: bool,
     pub pair_settings: bool,
+    pub(crate) chat_setup: Option<(u64, inference::Provider)>,
     pairing_notice: Option<String>,
     pub server: Option<wire::Server>,
     pub status: String,
     pub tools: bool,
+    pub(crate) cruise: cruise::State,
     pub(crate) digests: manage::Digests,
     probes: HashMap<u64, probe::Running>,
     suggestions: HashMap<u64, probe::semantic::Proposal>,
     context_reviews: HashMap<u64, routes::ContextReview>,
-    remote: Option<(inference::Endpoint, String)>,
+    remote: Option<(inference::Endpoint, String, u64)>,
+    cruise_watchers: HashSet<u64>,
     remote_epoch: u64,
+    remote_read: Option<remote_read::Grant>,
     pub peers: HashSet<u64>,
     handoff: Option<handoff::Pending>,
     pub(crate) handoff_status: String,
@@ -171,16 +181,20 @@ impl Host {
             }),
             pair_advanced: false,
             pair_settings: false,
+            chat_setup: None,
             pairing_notice: None,
             server: None,
             status: String::new(),
             tools: false,
+            cruise: Default::default(),
             digests: Default::default(),
             probes: Default::default(),
             suggestions: Default::default(),
             context_reviews: Default::default(),
             remote: None,
+            cruise_watchers: HashSet::new(),
             remote_epoch: 0,
+            remote_read: None,
             peers: HashSet::new(),
             handoff: None,
             handoff_status: String::new(),
@@ -243,11 +257,6 @@ impl Host {
             reply["id"] = json!(id);
         }
         self.send(peer, reply);
-    }
-    pub fn config_changed(&self, db: &Store) {
-        if !self.peers.is_empty() {
-            self.broadcast(db.host_config(&json!({"type":"config.get"})).response);
-        }
     }
     pub fn updated(&self, db: &Store, id: i64) {
         if !self.peers.is_empty()
@@ -407,6 +416,9 @@ impl Host {
                     worker: None,
                     overlay: false,
                     tools_offered: false,
+                    cruise_ticket: None,
+                    workspace_read: None,
+                    remote_read: None,
                     #[cfg(target_os = "macos")]
                     launch: None,
                     pending: String::new(),
@@ -537,6 +549,8 @@ impl Host {
         self.env.revoke(None);
         self.digests.revoke();
         self.remote = None;
+        self.remote_read = None;
+        self.cruise_watchers.clear();
         self.cancel_upload();
 
         self.activity.stop();
@@ -565,11 +579,12 @@ impl Host {
         self.loops.clear();
         self.ticker = None;
         self.tools = false;
+        self.cruise.reset();
     }
     // Event::Tool and Event::ToolReceipt share a FIFO. Only calls from
     // run_with_tools have that lifecycle (including a final cancellation).
     pub fn dispatch_event(&mut self, db: &Store, call: ToolRequest) {
-        if call.name != "run_progress_propose"
+        if !progress::is_control(&call.name)
             && let Err(e) = db.start_operation(call.ticket, &call.name)
         {
             let _ = call.reply.try_send(Err(e));
@@ -585,8 +600,12 @@ impl Host {
             }
             let peer = run
                 .peer
-                .filter(|p| self.active(*p) && self.tools)
+                .filter(|p| self.active(*p) && (self.tools || run.remote_read.is_some()))
                 .ok_or("浏览器连接或授权已失效")?;
+            let remote_notice = run
+                .remote_read
+                .map(|grant| self.remote_preview(grant, peer, &call.name, &call.args))
+                .transpose()?;
             let row = db.host_row(run.turn.row)?;
             if let Some(owner) = &run.worker {
                 if call.args.get("review_comparison").is_some()
@@ -604,11 +623,17 @@ impl Host {
             if call.name == "fleet_suggest_propose" {
                 return self.propose_parallel(db, &call, peer);
             }
-            if call.name == "run_progress_propose" {
-                return self.propose(db, &call);
+            if progress::is_control(&call.name) {
+                return self.progress_control(db, &call);
             }
             if run.feedback.next.is_some() && !self.valid_permit(&run.turn.thread, peer) {
                 return Err("loop_off".into());
+            }
+            if matches!(
+                call.name.as_str(),
+                "workspace_list_dir" | "workspace_read_file"
+            ) {
+                return self.dispatch_workspace_read(db, &call);
             }
             if call.name.starts_with("mcp_") {
                 return self.dispatch_mcp(db, &call);
@@ -624,9 +649,40 @@ impl Host {
                     .dispatch(call.ticket, peer, *grant, scope, &call.args);
             }
             fleet::prepare(db, run.turn.row, &mut call)?;
-            let (mut frames, rx) =
-                self.browser
-                    .dispatch(peer, &run.turn.thread, &call.name, call.args.take())?;
+            // No delegated, transferred or separately bound turn inherits a grant.
+            let authority = run
+                .cruise_ticket
+                .filter(|_| {
+                    run.worker.is_none()
+                        && !run.overlay
+                        && self.peers.len() == 1
+                        && row["config_override"] == json!({})
+                })
+                .map(|ticket| cruise::Authority {
+                    ticket,
+                    state: &mut self.cruise,
+                    db,
+                });
+            let (mut frames, rx) = self.browser.dispatch_scoped(
+                peer,
+                &run.turn.thread,
+                &call.name,
+                call.args.take(),
+                authority,
+            )?;
+            if let Some(notice) = remote_notice {
+                for (_, frame) in &mut frames {
+                    if frame["type"] == "security.confirmation.request" {
+                        let text = format!(
+                            "{notice}\n{}",
+                            frame["full_preview"].as_str().unwrap_or_default()
+                        );
+                        frame["worker_role_label"] = json!("发送到远程模型");
+                        frame["full_preview"] = json!(text);
+                        frame["code_preview"] = json!(text);
+                    }
+                }
+            }
             if let Some(owner) = &run.worker {
                 for (_, frame) in &mut frames {
                     if frame["type"] == "security.confirmation.request" {
@@ -769,6 +825,10 @@ impl Workspace {
                         s.host.suggestions.retain(|_, proposal| proposal.active());
                         s.reap_loops();
                         s.reap_workers(None);
+                        if s.host.cruise.changed_since_tick() {
+                            s.broadcast_cruise();
+                            cx.notify();
+                        }
                         let frames = s.host.browser.tick();
                         s.host.send_all(frames);
                         let gone = s
@@ -800,6 +860,10 @@ impl Workspace {
             .board_editors
             .retain(|_, (owner, _, _)| *owner != peer);
         self.host.probes.remove(&peer);
+        self.host.cruise_watchers.remove(&peer);
+        self.host.chat_setup.take_if(|(owner, _)| *owner == peer);
+        self.host.cruise.reset();
+        self.revoke_remote_read();
         self.host.expire_handoff();
         self.host.activity.disconnect(peer);
         self.host.mini.disconnect(peer);
@@ -836,6 +900,7 @@ impl Workspace {
         }
         let events = self.host.browser.disconnect(peer);
         self.host.send_all(events);
+        self.publish_cruise_to_watchers();
         self.host.queued.retain(|_, q| {
             q.retain(|(p, _)| *p != peer);
             !q.is_empty()
@@ -986,6 +1051,16 @@ impl Workspace {
                 client_instance_id,
             } if self.host.active(peer) => {
                 self.host.peers.insert(peer);
+                let lost_remote = self.host.peers.len() > 1 && self.host.remote.is_some();
+                if self.host.peers.len() > 1 {
+                    if lost_remote {
+                        self.reset_host_remote();
+                    } else {
+                        self.host.cruise.reset();
+                        self.revoke_remote_read();
+                    }
+                    self.publish_cruise_to_watchers();
+                }
                 self.host
                     .browser
                     .connect(peer, surface, &client_instance_id);
@@ -1000,6 +1075,9 @@ impl Workspace {
                     peer,
                     json!({"type":"computer.state","coordinateEnabled":false}),
                 );
+                if lost_remote {
+                    self.host_config_changed();
+                }
                 let status = if self.sync_pairing_id(w, cx).is_ok() {
                     "Chrome 扩展已连接。"
                 } else {
@@ -1067,6 +1145,7 @@ impl Workspace {
         // No authorization may survive an error while saving the interruption.
         // Closing a tool turn is narrower than a user stopping a whole board.
         self.host.tools = false;
+        self.host.cruise.reset();
         #[cfg(target_os = "macos")]
         self.revoke_launch_grant();
         let mut failed = if let Some(db) = self.local.as_ref() {
@@ -1095,6 +1174,7 @@ impl Workspace {
         }
     }
     fn stop_extension_turns(&mut self) {
+        self.host.remote_read = None;
         for (peer, id) in self.host.mini.cancel() {
             self.host
                 .mini_result(peer, &id, Err("快速操作已停止。".into()));
@@ -1173,7 +1253,7 @@ impl Workspace {
                         let result = rx.recv_blocking().map_err(|_| "工具请求已停止")??;
                         result.recv_blocking().map_err(|_| "工具已停止")?
                     })();
-                    if name != "run_progress_propose" {
+                    if !progress::is_control(name) {
                         use store::diagnostics::Outcome;
                         let outcome = match &value {
                             Ok(v) if v["success"] == true => Outcome::Ok,
@@ -1195,15 +1275,27 @@ impl Workspace {
 }
 
 impl Workspace {
+    fn single_remote_peer(&self) -> Option<u64> {
+        let &peer = self.host.peers.iter().next()?;
+        (self.host.peers.len() == 1
+            && self.host.active(peer)
+            && self.host.browser.unique_panel(peer))
+        .then_some(peer)
+    }
     pub fn host_remote(&self) -> bool {
-        self.host.remote.as_ref().is_some_and(|(endpoint, model)| {
-            model == &self.chosen
-                && self
-                    .active_endpoint()
-                    .is_ok_and(|current| current.same_connection(endpoint))
-        })
+        self.host
+            .remote
+            .as_ref()
+            .is_some_and(|(endpoint, model, peer)| {
+                Some(*peer) == self.single_remote_peer()
+                    && model == &self.chosen
+                    && self
+                        .active_endpoint()
+                        .is_ok_and(|current| current.same_connection(endpoint))
+            })
     }
     pub fn reset_host_remote(&mut self) {
+        self.host.cruise.reset();
         // Changing to a remote provider also retires the local tool grant.
         if !self.local_host_tools() {
             self.host.tools = false;
@@ -1219,17 +1311,18 @@ impl Workspace {
             self.host.remote = None;
             self.stop_extension_turns();
             self.host.status = "已撤销扩展联网权限，扩展任务已停止。".into();
-        } else if self.host.server.is_some()
+        } else if let Some(peer) = self.single_remote_peer()
             && self.approved(cx)
             && !self.chosen.is_empty()
             && let Ok(endpoint) = self.active_endpoint()
             && endpoint.provider() != inference::Provider::Local
         {
-            self.host.remote = Some((endpoint, self.chosen.clone()));
+            self.host.remote = Some((endpoint, self.chosen.clone(), peer));
             self.host.status = "仅本次连接允许发送到已确认的模型。".into();
         } else {
-            self.host.status = "请先在桌面确认并启用这个远程模型。".into();
+            self.host.status = "请先启用这个远程模型，并只保留一个配对侧栏。".into();
         }
+        self.host_config_changed();
         cx.notify();
     }
 }

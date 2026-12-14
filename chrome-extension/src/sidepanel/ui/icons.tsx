@@ -172,9 +172,16 @@ export function IconSettings(p: IconProps) {
   return (
     <Svg {...p}>
       <circle cx="12" cy="12" r="3" />
-      <path d="M12 3v2M12 19v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M3 12h2M19 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" />
+      <path d="M9.7 3 10 2h4l.7 2.6 2.2 1.3 2.6-.7 2 3.5-1.9 1.9v2.8l1.9 1.9-2 3.5-2.6-.7-2.2 1.3L14 22h-4l-.7-2.6-2.2-1.3-2.6.7-2-3.5 1.9-1.9v-2.8L2.5 8.7l2-3.5 2.6.7 2.2-1.3Z" />
     </Svg>
   )
+}
+
+export function IconShield(p: IconProps) {
+  return <Svg {...p}>
+    <path d="M12 2.5 20 6v5c0 5.1-3.6 8.5-8 10.5C7.6 19.5 4 16.1 4 11V6Z" />
+    <path d="m8.5 11.8 2.3 2.3 4.7-4.7" />
+  </Svg>
 }
 
 /** 看山-style new conversation: bubble + plus. */

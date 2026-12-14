@@ -1837,3 +1837,41 @@ fn only_current_reconnect_can_settle_even_if_a_window_was_closed(cx: &mut TestAp
     assert_eq!(frame["type"], "worker.updated");
 }
 mod comparison;
+
+#[test]
+fn learning_needs_a_bound_nonce_and_saves_only_the_reviewed_entry() {
+    let db = crate::store::Store::memory();
+    let made = db.host_create(&json!({"type":"thread.create"})).unwrap();
+    let thread = made["thread"]["id"].as_str().unwrap();
+    let mut b = fixture();
+    let args = json!({"skill_name":"核对","content":"请先列出依据。"});
+    let (request, rx) = prepare(&mut b, thread, "record_experience", args.clone());
+    assert_eq!(request["risk_category"], "local_write");
+    assert!(
+        request["full_preview"]
+            .as_str()
+            .unwrap()
+            .contains("请先列出依据。")
+    );
+    b.handle_with_store(2, &approve(&request), Some(&db));
+    assert!(rx.is_empty());
+    let mut no = approve(&request);
+    no["approved"] = json!(false);
+    b.handle_with_store(1, &no, Some(&db));
+    assert_eq!(rx.try_recv().unwrap().unwrap()["success"], false);
+    b.handle_with_store(1, &approve(&request), Some(&db));
+    assert_eq!(db.panel_list(false).unwrap()["docs"], json!([]));
+    let (request, rx) = prepare(&mut b, thread, "record_experience", args);
+    let events = b.handle_with_store(1, &approve(&request), Some(&db));
+    assert!(
+        events
+            .iter()
+            .any(|(peer, m)| *peer == 1 && m["type"] == "knowledge.list")
+    );
+    let ack = rx.try_recv().unwrap().unwrap();
+    assert_eq!(ack["data"]["saved"], true);
+    assert_eq!(
+        db.panel_list(false).unwrap()["docs"][0]["id"],
+        ack["data"]["entry_id"]
+    );
+}

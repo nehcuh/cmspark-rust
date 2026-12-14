@@ -75,6 +75,25 @@ impl Workspace {
             );
             return;
         }
+        if matches!(
+            m["type"].as_str(),
+            Some("native.cruise.get" | "native.cruise.set")
+        ) {
+            let answer = self.cruise_rpc(peer, &m, w, cx).unwrap_or_else(|error| {
+                json!({
+                    "type":"error","family":"native.cruise","request_type":m["type"],"error":error
+                })
+            });
+            self.host.response(peer, &m, answer);
+            return;
+        }
+        if m["type"] == "native.chat.configure" {
+            let reply = self.open_panel_chat_settings(peer, &m, w, cx).unwrap_or_else(|error| {
+                json!({"type":"error","family":"native.chat","request_type":"native.chat.configure","error":error})
+            });
+            self.host.response(peer, &m, reply);
+            return;
+        }
         if m["type"] == "mini.request" {
             self.handle_mini(peer, m, cx);
             return;
@@ -161,11 +180,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<store::host_config::Reply> {
         let db = self.local.as_ref().ok_or("standalone_required")?;
-        let reply = db.host_config(m);
+        let mut reply = db.host_config(m);
         if reply.model_changed {
             let base = db.get("base")?.unwrap_or_else(|| DEFAULT_BASE.into());
             let model = db.get("model")?.unwrap_or_default();
-            self.invalidate_approval(cx);
+            // The committed settings are broadcast once below. Never send an
+            // intermediate empty model while switching the active connection.
+            self.clear_connection(cx);
             self.key.update(cx, |v, cx| v.set_value("", w, cx));
             self.base
                 .update(cx, |v, cx| v.set_value(base.clone(), w, cx));
@@ -176,7 +197,9 @@ impl Workspace {
             self.chosen = model;
             self.connection = "扩展已更新本机模型，已清除本次密钥和授权。".into();
         }
-        if let Some(data) = &reply.broadcast {
+        self.project_chat_config(&mut reply.response);
+        if let Some(data) = &mut reply.broadcast {
+            self.project_chat_config(data);
             self.apply_composer_settings(&data["config"], cx);
         }
         Ok(reply)
@@ -1151,7 +1174,24 @@ impl Workspace {
         if db.ticket_for(id).is_some() {
             return Err("run_active".into());
         }
-        let mut tools = if self.host.tools
+        let remote_read = if !local
+            && self.host_remote()
+            && files.is_none()
+            && !regen
+            && row["execution_policy"] != "plan_readonly"
+            && row["config_override"] == json!({})
+            && m.get("native_expected_context").is_none()
+            && m.get("llm_override").is_none_or(Value::is_null)
+            && db.worker_parent(id)?.is_none()
+            && !self.host.loops.contains_key(&public)
+        {
+            self.host.reader(peer)
+        } else {
+            None
+        };
+        let mut tools = if remote_read.is_some() {
+            remote_read::definitions()
+        } else if self.host.tools
             && self.local_host_tools()
             && local
             && files.is_none()
@@ -1164,7 +1204,8 @@ impl Workspace {
             vec![]
         };
         #[cfg(target_os = "macos")]
-        let launch = if !tools.is_empty()
+        let launch = if local
+            && !tools.is_empty()
             && model == self.chosen
             && endpoint.base() == self.endpoint
             && !self.host.loops.contains_key(&public)
@@ -1189,11 +1230,13 @@ impl Workspace {
         {
             let can_spawn =
                 store::packs::permits(&row, "spawn_worker") && db.check_board_open(id).is_ok();
-            tools.extend(
-                fleet::definitions()
-                    .into_iter()
-                    .filter(|t| can_spawn || t["function"]["name"] != "fleet_suggest_propose"),
-            );
+            tools.extend(fleet::definitions().into_iter().filter(|t| {
+                can_spawn
+                    || !matches!(
+                        t["function"]["name"].as_str(),
+                        Some("fleet_suggest_propose" | "board_claim_intent")
+                    )
+            }));
             self.host.browser.revision(&public)
         } else {
             None
@@ -1213,6 +1256,14 @@ impl Workspace {
         } else {
             None
         };
+        let workspace_read = if fleet_revision.is_some()
+            && row["config_override"] == json!({})
+            && m.get("llm_override").is_none_or(Value::is_null)
+        {
+            self.workspace_read_tools(peer, &public, &mut tools)
+        } else {
+            None
+        };
         tools.retain(|v| {
             v["function"]["name"]
                 .as_str()
@@ -1226,7 +1277,8 @@ impl Workspace {
         }
         let next = self.host.bind_loop(db, &row, peer, &fingerprint, m)?;
         if next.is_some() {
-            tools.push(progress::definition());
+            let shadow = local && self.host.contract_enabled(&public, peer);
+            tools.extend(progress::definitions(&row, shadow));
         }
         let db = self.local.as_mut().ok_or("offline")?;
         let request = if regen {
@@ -1251,9 +1303,24 @@ impl Workspace {
         }
         let request = request.with_reference(Some(&background));
         self.host.track(db, request.ticket, Some(peer), regen);
+        let cruise_ticket =
+            self.host
+                .turn_cruise_ticket(&public, peer, m.get("native_expected_context").is_some());
         if let Some(run) = self.host.live.get_mut(&request.ticket) {
+            if local
+                && model == self.chosen
+                && endpoint.base() == self.endpoint
+                && !regen
+                && !tools.is_empty()
+                && row["config_override"] == json!({})
+                && m.get("llm_override").is_none_or(Value::is_null)
+            {
+                run.cruise_ticket = cruise_ticket;
+            }
             run.files = names;
             run.mcp = mcp;
+            run.workspace_read = workspace_read;
+            run.remote_read = remote_read;
             run.fleet_revision = fleet_revision;
             run.feedback.next = next;
             #[cfg(target_os = "macos")]

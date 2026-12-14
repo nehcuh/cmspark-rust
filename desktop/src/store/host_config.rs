@@ -426,8 +426,9 @@ impl Snapshot {
         let current = self.settings();
         let mut needs_model = false;
         for (key, value) in fields {
-            // A standalone task may have a bound receiver before chat is set.
-            needs_model |= !matches!(key.as_str(), CHAT_EFFORT | AUX_EFFORT);
+            // Output limits and effort also apply to an approved remote session
+            // or a standalone task before any loopback default has been saved.
+            needs_model |= !matches!(key.as_str(), CHAT_EFFORT | AUX_EFFORT | "max_tokens");
             match key.as_str() {
                 CHAT_EFFORT => self.chat_effort = parse_effort(key, value)?,
                 AUX_EFFORT => self.auxiliary_effort = parse_effort(key, value)?,

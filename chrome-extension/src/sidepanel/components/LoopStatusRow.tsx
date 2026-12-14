@@ -7,7 +7,7 @@
 // #397 MAJOR-2: `done` shows companion copy「计划完成，待你确认」— never
 // 「任务已完成」(machine-tier completion needs the user's eye, not a trophy).
 
-import type { CSSProperties } from "react"
+import { useState, type CSSProperties } from "react"
 import type { LoopStatusView, Thread } from "../types"
 import { tokens } from "../ui/tokens"
 import { countNM } from "./run-progress-view"
@@ -29,6 +29,8 @@ const PAUSE_LABEL = {
   grant_ttl: "授权已到期，续跑已暂停",
   deny_storm: "多次确认未通过，续跑已暂停",
   closing_tool_calls: "已暂停，待你复核",
+  declared_blocked: "有步骤受阻，已暂停",
+  no_progress: "没有新的步骤回执，已暂停",
 }
 
 /** Unarmed 100-round cap — honest, non-tombstone (#505). Armed threads use the loop status row instead. */
@@ -65,9 +67,20 @@ export function backfillLoopView(thread: Thread | undefined): LoopStatusView | n
       status: "active",
     }
   }
-  // The route report is live only. Without it we can show missing evidence,
-  // but cannot infer a blocker or claim a partial plan was fully executed.
   const { n: done, m: total } = countNM(thread?.run_progress?.items ?? [])
+  if (ls.status === "paused" && ls.pause_reason === "declared_blocked") {
+    const pendingIndex = thread?.run_progress?.items
+      .filter(item => item.source !== "model_draft")
+      .findIndex(item => !item.done && item.id === ls.blocked?.item_id) ?? -1
+    const reason = ls.blocked?.reason
+    if (pendingIndex >= 0 && typeof reason === "string" && reason.trim()) {
+      return {
+        phase: "blocked", status: ls.status, done, total, tier: "",
+        label: `第 ${pendingIndex + 1} 步受阻，已暂停`,
+        detail: `模型说明：${reason.slice(0, 120)}`,
+      }
+    }
+  }
   if (ls.status === "completed" && (total === 0 || done < total)) {
     return {
       phase: "stopped",
@@ -163,14 +176,73 @@ export function loopStopMessage(threadId: string) {
 }
 
 /** Suggestion-card arm payload — the click IS the explicit activation gesture. */
-export function loopArmMessage(threadId: string, budgetStopped: boolean) {
+export function loopArmMessage(threadId: string, resume: boolean, shadow = false) {
   return {
     type: "task_loop.arm" as const,
     thread_id: threadId,
     source: "suggestion_card" as const,
     user_gesture: true,
-    ...(budgetStopped ? { resume: true } : {}),
+    ...(resume ? { resume: true } : {}),
+    ...(shadow ? { execution_contract_shadow: true } : {}),
   }
+}
+
+// No countdown or implicit consent. A fresh arm waits for the user's next
+// message. Resuming a checklist starts immediately, under the current policy.
+export function loopAction(
+  thread: Thread | undefined,
+  view: LoopStatusView | null,
+  mode: string,
+  enabled: boolean,
+): "start" | "resume" | null {
+  if (!thread || !enabled || !["local", "profile"].includes(mode)
+      || thread.agent_role === "worker" || thread.execution_policy === "plan_readonly"
+      || [view?.status, thread.loop_state?.status].some(status => status === "active" || status === "halt_security")
+      || (thread.tool_whitelist && !thread.tool_whitelist.includes("run_progress_propose"))
+      || thread.pack_denied_tools?.includes("run_progress_propose")) return null
+  return thread.run_progress?.items.some(it => !it.done && it.source !== "model_draft") ? "resume" : "start"
+}
+
+export function LoopAction({ threadId, action, thread }: { threadId: string; action: "start" | "resume"; thread?: Thread }) {
+  const resume = action === "resume"
+  const [shadow, setShadow] = useState(false)
+  const allowed = !!thread && (!thread.tool_whitelist || thread.tool_whitelist.includes("execution_contract_propose"))
+    && !thread.pack_denied_tools?.includes("execution_contract_propose")
+  return (
+    <div style={{ ...styles.cardFoot, marginTop: 6 }}>
+      <span style={styles.cardHint}>{resume ? "核对后从未完成步骤继续" : "下一条任务按清单推进"} · 沿用当前权限</span>
+      <button
+        type="button"
+        style={styles.stopBtn}
+        onClick={() => {
+          chrome.runtime.sendMessage(loopArmMessage(threadId, resume, allowed && shadow))
+          setShadow(false)
+        }}
+      >
+        {resume ? "恢复续跑" : "持续做完"}
+      </button>
+      {allowed && <details style={{ ...styles.cardHint, width: "100%" }}>
+        <summary style={{ cursor: "pointer" }}>{shadow ? "本轮已选执行契约建议" : "续跑选项"}</summary>
+        <label>
+          <input type="checkbox" checked={shadow} onChange={e => setShadow(e.currentTarget.checked)} />
+          执行契约建议（实验）
+        </label>
+        <div>仅在本轮记录模型对命令结果的预期。不会运行命令、授予权限或勾选步骤。</div>
+      </details>}
+    </div>
+  )
+}
+
+export function contractSummary(thread: Thread | undefined): string {
+  const c = thread?.loop_state?.contract
+  if (!c) return ""
+  const fields = [
+    typeof c.exit === "number" && `退出码 ${c.exit}`,
+    typeof c.net === "boolean" && (c.net ? "需要联网" : "不联网"),
+    typeof c.hwnd_stable === "boolean" && (c.hwnd_stable ? "窗口保持稳定" : "窗口可能变化"),
+    typeof c.writes_prefix_count === "number" && `${c.writes_prefix_count} 个写入路径前缀`,
+  ].filter(Boolean)
+  return fields.length ? `执行契约建议 · ${fields.join("、")}。仅为预期，未执行或验证命令。` : ""
 }
 
 // --- #513 fleet suggestion card builders (pure, test-first) ---
@@ -316,10 +388,12 @@ export function LoopStatusRow({
   view,
   threadId,
   pendingConfirms,
+  contract,
 }: {
   view: LoopStatusView
   threadId: string
   pendingConfirms: number
+  contract?: string
 }) {
   const elevated =
     pendingConfirms > 0 && (view.phase === "advancing" || view.phase === "rerouting")
@@ -343,9 +417,10 @@ export function LoopStatusRow({
     >
       <div style={styles.rowMain}>
         <span style={styles.label}>{shown.label}</span>
-        {shown.tier ? <span style={styles.tierChip}>{shown.tier}</span> : null}
+        {shown.tier && shown.tier !== "default" ? <span style={styles.tierChip}>{shown.tier}</span> : null}
       </div>
       {shown.detail ? <div style={styles.detail}>{shown.detail}</div> : null}
+      {contract && <div style={styles.detail}>{contract}</div>}
       {showStop ? (
         <button type="button" style={styles.stopBtn} onClick={onStop}>
           停止续跑

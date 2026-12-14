@@ -30,8 +30,9 @@ export function SafetyStrip({ compact = false }: { compact?: boolean } = {}) {
     return () => clearTimeout(t)
   }, [abortSentAt, task, task?.abortAcked])
 
-  const unattendedArmed = state.unattended?.armed === true
-  const cruiseLabel = trustStatusChip(
+  const native = !!state.config.native_approval_policy || state.desktopLaunchOnly === true
+  const unattendedArmed = !native && state.unattended?.armed === true
+  const cruiseLabel = native ? null : trustStatusChip(
     {
       auto_approve_dangerous: state.config.auto_approve_dangerous === true,
       auto_approve_enterprise_tools: state.config.auto_approve_enterprise_tools === true,

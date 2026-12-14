@@ -20,6 +20,19 @@ test("board steps distinguish dependencies, receipt, review and final human sign
   assert.deepEqual(final?.risks, ["未收到附件三"])
 })
 
+test("a stale claim does not present an active worker as completed or ready for a duplicate", () => {
+  const step = { description: "核对原稿", runtime_status: "running", heartbeat_at: "2026-01-01T00:00:10Z" }
+  const items = readBoardView({ status: "open", intents: [
+    { ...step, id: "a", status: "claimed" },
+    { ...step, id: "b", status: "open", renewal_required: true },
+    { ...step, id: "c", status: "claimed", heartbeat_at: "invalid" },
+  ] })!.tasks
+  assert.match(items[0].label, /^进行中 · 上次核对 /)
+  assert.match(items[1].label, /领取已过期，需重新核对/)
+  assert.equal(items[2].label, "进行中")
+  assert.ok(items.every(item => !item.done))
+})
+
 test("empty and corrupt board replies cannot be confused with a writable snapshot", () => {
   assert.equal(readBoardView(null), null)
   for (const raw of [{}, { status: "wrong" }, { status: "open", facts: {} },

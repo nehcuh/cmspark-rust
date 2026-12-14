@@ -29,6 +29,7 @@ mod archive;
 mod dialog;
 pub(super) use dialog::protect_legacy_imports;
 mod groups;
+mod index;
 mod ownership;
 pub(super) mod recovery;
 pub(super) mod save;
@@ -70,6 +71,7 @@ fn key(ty: &str, id: &str) -> String {
 pub struct Counts {
     pub threads: usize,
     pub repaired_threads: usize,
+    pub indexed_threads: usize,
     pub limited_threads: usize,
     pub missing_files: usize,
     pub projects: usize,
@@ -124,6 +126,8 @@ struct Dialog {
     access: dialog::Access,
     #[serde(skip)]
     previous: Option<String>,
+    #[serde(skip)]
+    index: index::Projection,
 }
 
 #[derive(Serialize)]

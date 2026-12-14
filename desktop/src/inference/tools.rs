@@ -10,10 +10,12 @@ use std::{
 };
 use tokio::time::timeout;
 
+mod provider;
+
 const MAX_ROUNDS: usize = 8;
-// Browser actions, 5 library tools, 14 collaboration
-// commands, desktop launch and selected MCP operations.
-pub(crate) const MAX_TOOLS: usize = 64;
+// Browser, workspace, library, collaboration, desktop launch and selected MCP
+// operations share this declaration budget. Request bytes and calls stay bounded.
+pub(crate) const MAX_TOOLS: usize = 72;
 const MAX_TOOL_CALLS: usize = 16;
 const MAX_TOOL_NAME: usize = 64;
 const MAX_TOOL_ID: usize = 256;
@@ -36,12 +38,13 @@ fn article_failure(article: bool, error: &str) -> &'static str {
 }
 
 struct ToolCall {
-    id: String,
+    id: Option<String>,
     name: String,
     arguments: String,
     parsed: Value,
 }
 
+#[derive(Default)]
 struct Reply {
     content: Option<String>,
     calls: Vec<ToolCall>,
@@ -59,15 +62,12 @@ impl Endpoint {
     ) -> Result<Option<CacheRead>, String> {
         let cancel = self.cancellation(&cancel);
         run(|| cancel.check(), async {
-            if !matches!(self.provider(), Provider::Local | Provider::OpenAi) {
-                return Err("当前模型服务不支持工具调用".into());
-            }
             if !valid_model(model) {
                 return Err("请先选择模型".into());
             }
             validate_messages(&messages)?;
             let allowed = validate_tools(&tools)?;
-            let mut messages = messages;
+            let mut session = provider::Session::new(self, model, messages, tools)?;
             let mut answer = Answer::default();
             let mut cache = Some(CacheRead {
                 input: 0,
@@ -77,24 +77,16 @@ impl Endpoint {
             let mut final_only = false;
             for round in 1..=MAX_ROUNDS {
                 cancel.check()?;
-                let mut payload = json!({
-                    "model": model,
-                    "messages": messages,
-                    "tools": tools,
-                    "stream": false,
-                });
-                self.apply_chat_limit(&mut payload);
-                self.apply_effort(model, &mut payload);
-                if final_only {
-                    payload.as_object_mut().ok_or(BAD_RESPONSE)?.remove("tools");
-                }
-                let bytes = serde_json::to_vec(&payload).map_err(|_| "无法编码对话")?;
+                let bytes = session.encode(final_only)?;
                 if bytes.len() > MAX_REQUEST {
                     return Err("对话过长，请精简内容或新建对话".into());
                 }
-                let response = timeout(IDLE_TIMEOUT, self.request(Some((model, bytes)), cancel))
-                    .await
-                    .map_err(|_| TIMED_OUT)??;
+                let response = timeout(
+                    IDLE_TIMEOUT,
+                    self.request_mode(Some((model, bytes)), cancel, false),
+                )
+                .await
+                .map_err(|_| TIMED_OUT)??;
                 let bytes = timeout(
                     IDLE_TIMEOUT,
                     Limited::new(response.into_body(), MAX_REPLY).collect(),
@@ -104,10 +96,18 @@ impl Endpoint {
                 .map_err(body_error)?
                 .to_bytes();
                 let value = parse(&bytes)?;
-                accumulate_usage(&mut cache, &value["usage"]);
-                let reply = parse_reply(&value, &allowed)?;
+                cancel.check()?;
+                let reply = session.proposal(&value, &allowed)?;
+                accumulate_usage(&mut cache, session.usage(&value));
                 if final_only && !reply.calls.is_empty() {
                     return Err("本次操作未获许可，已停止继续调用工具。".into());
+                }
+                // Answer counts bytes across the whole exchange. A preamble
+                // before a tool call cannot stand in for its final response.
+                if reply.calls.is_empty()
+                    && reply.content.as_deref().is_none_or(|s| s.trim().is_empty())
+                {
+                    return Err("模型没有返回文本，请检查所选模型".into());
                 }
                 let mut visible = |text: String| {
                     if !cancel.stopped() {
@@ -119,23 +119,22 @@ impl Endpoint {
                 }
                 cancel.check()?;
                 if reply.calls.is_empty() {
-                    return if answer.bytes == 0 {
-                        Err("模型没有返回文本，请检查所选模型".into())
-                    } else {
-                        Ok(cache)
-                    };
+                    return Ok(cache);
                 }
                 if round == MAX_ROUNDS {
                     return Err("工具调用轮次过多".into());
                 }
 
-                messages.push(assistant_message(reply.content.as_deref(), &reply.calls));
-                for tool_call in reply.calls {
+                let mut calls = reply.calls.into_iter();
+                let mut results = Vec::with_capacity(calls.len());
+                let mut reviewed = None;
+                while let Some(mut tool_call) = calls.next() {
                     cancel.check()?;
                     let article =
                         tool_call.name == "navigate" && tool_call.parsed["open_article"] == true;
-                    let mut result = call(&tool_call.name, tool_call.parsed)
-                        .map_err(|error| article_failure(article, &error).to_owned())?;
+                    let mut result =
+                        call(&tool_call.name, std::mem::take(&mut tool_call.parsed))
+                            .map_err(|error| article_failure(article, &error).to_owned())?;
                     cancel.check()?;
                     let completed = tool_call.name == "board_complete" && result["success"] == true;
                     // A reviewed frame may accompany exactly one final, tool-free
@@ -169,51 +168,39 @@ impl Endpoint {
                             result["error_code"].as_str(),
                             Some("WAIT_TIMEOUT" | "WAIT_PROBE_FAILED")
                         );
+                    let blocked = tool_call.name == crate::store::task_loop::BLOCK_TOOL
+                        && result["success"] == true;
                     final_only = completed
+                        || blocked
                         || failed_wait
                         || image.is_some()
                         || (result["error_code"] == "user_denied" && result["success"] == false);
-                    let content =
-                        serde_json::to_string(&result).map_err(|_| TOOL_FAILED.to_owned())?;
-                    if content.len() > MAX_REPLY {
-                        return Err("工具返回的数据过大".into());
-                    }
-                    messages.push(json!({
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "content": content,
-                    }));
+                    results.push(session.result(tool_call, result)?);
                     if final_only {
                         // End this batch. Every other proposed operation is
                         // explicitly skipped to keep the protocol well-formed.
-                        let proposal = messages
-                            .iter()
-                            .rposition(|m| m["role"] == "assistant")
-                            .ok_or(BAD_RESPONSE)?;
-                        let done = messages.len() - proposal - 1;
-                        let remaining = messages[proposal]["tool_calls"]
-                            .as_array()
-                            .ok_or(BAD_RESPONSE)?
-                            .iter()
-                            .skip(done)
-                            .map(|v| v["id"].clone())
-                            .collect::<Vec<_>>();
                         let skipped = if completed {
                             "board_complete"
+                        } else if blocked {
+                            "skipped_after_blocker"
                         } else if failed_wait {
                             "skipped_after_failed_wait"
                         } else {
                             "skipped_after_denial"
                         };
-                        for id in remaining {
-                            messages.push(json!({"role":"tool","tool_call_id":id,"content":json!({"success":false, "error_code":skipped}).to_string()}));
+                        for pending in calls {
+                            results.push(
+                                session.result(
+                                    pending,
+                                    json!({"success":false, "error_code":skipped}),
+                                )?,
+                            );
                         }
-                        if let Some(frame) = image {
-                            messages.push(frame);
-                        }
+                        reviewed = image;
                         break;
                     }
                 }
+                session.append_results(results, reviewed)?;
             }
             Err("工具调用轮次过多".into())
         })
@@ -326,7 +313,6 @@ fn parse_reply(value: &Value, allowed: &HashSet<String>) -> Result<Reply, String
     {
         return Err(BAD_RESPONSE.into());
     }
-    let mut ids = HashSet::new();
     let mut parsed = Vec::with_capacity(calls.len());
     for (index, call) in calls.iter().enumerate() {
         let object = call.as_object().ok_or(BAD_RESPONSE)?;
@@ -341,40 +327,56 @@ fn parse_reply(value: &Value, allowed: &HashSet<String>) -> Result<Reply, String
             return Err(BAD_RESPONSE.into());
         }
         let id = call["id"].as_str().ok_or(BAD_RESPONSE)?;
-        if id.is_empty()
-            || id.len() > MAX_TOOL_ID
-            || id.contains(char::is_control)
-            || !ids.insert(id.to_owned())
-        {
-            return Err(BAD_RESPONSE.into());
-        }
         let function = call["function"].as_object().ok_or(BAD_RESPONSE)?;
         if function.len() != 2 {
             return Err(BAD_RESPONSE.into());
         }
         let name = function["name"].as_str().ok_or(BAD_RESPONSE)?;
-        if !allowed.contains(name) {
-            return Err("模型请求了未授权的工具".into());
-        }
         let arguments = function["arguments"].as_str().ok_or(BAD_RESPONSE)?;
-        if arguments.len() > MAX_ARGUMENTS {
-            return Err("工具参数过大".into());
-        }
-        let parsed_arguments: Value = serde_json::from_str(arguments).map_err(|_| BAD_RESPONSE)?;
-        if !parsed_arguments.is_object() {
-            return Err(BAD_RESPONSE.into());
-        }
-        parsed.push(ToolCall {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            arguments: arguments.to_owned(),
-            parsed: parsed_arguments,
-        });
+        add_call(&mut parsed, Some(id), name, arguments, allowed)?;
     }
     Ok(Reply {
         content,
         calls: parsed,
     })
+}
+
+// All providers must validate the entire batch before the first callback.
+// Only Gemini may omit a call ID. Its results then retain the original order.
+fn add_call(
+    calls: &mut Vec<ToolCall>,
+    id: Option<&str>,
+    name: &str,
+    arguments: &str,
+    allowed: &HashSet<String>,
+) -> Result<(), String> {
+    if calls.len() >= MAX_TOOL_CALLS
+        || id.is_some_and(|id| {
+            id.is_empty()
+                || id.len() > MAX_TOOL_ID
+                || id.contains(char::is_control)
+                || calls.iter().any(|other| other.id.as_deref() == Some(id))
+        })
+    {
+        return Err(BAD_RESPONSE.into());
+    }
+    if !allowed.contains(name) {
+        return Err("模型请求了未授权的工具".into());
+    }
+    if arguments.len() > MAX_ARGUMENTS {
+        return Err("工具参数过大".into());
+    }
+    let parsed: Value = serde_json::from_str(arguments).map_err(|_| BAD_RESPONSE)?;
+    if !parsed.is_object() {
+        return Err(BAD_RESPONSE.into());
+    }
+    calls.push(ToolCall {
+        id: id.map(str::to_owned),
+        name: name.to_owned(),
+        arguments: arguments.to_owned(),
+        parsed,
+    });
+    Ok(())
 }
 
 fn assistant_message(content: Option<&str>, calls: &[ToolCall]) -> Value {
@@ -398,8 +400,8 @@ fn assistant_message(content: Option<&str>, calls: &[ToolCall]) -> Value {
     })
 }
 
-fn accumulate_usage(total: &mut Option<CacheRead>, usage: &Value) {
-    *total = match (*total, CacheRead::parse(usage)) {
+fn accumulate_usage(total: &mut Option<CacheRead>, usage: Option<CacheRead>) {
+    *total = match (*total, usage) {
         (Some(total), Some(current)) => total.input.checked_add(current.input).and_then(|input| {
             total
                 .cached
@@ -595,6 +597,56 @@ mod tests {
                 cached: 90
             })
         );
+    }
+
+    #[test]
+    fn tool_turn_text_cannot_substitute_for_a_final_answer() {
+        for (denied, closing) in [
+            (true, None),
+            (true, Some("")),
+            (true, Some(" \n\t　")),
+            (false, Some("  ")),
+            (true, Some("操作已取消。")),
+        ] {
+            let (base, server) = serve(2, move |round, request| {
+                if round == 1 {
+                    return response(
+                        Some("先核对。"),
+                        vec![call("check", "add", json!({"x":1}))],
+                        5,
+                        1,
+                    );
+                }
+                assert_eq!(request.get("tools").is_none(), denied);
+                response(closing, vec![], 6, 1)
+            });
+            let mut count = 0;
+            let mut output = String::new();
+            let result = Endpoint::local(&base, "").unwrap().with_tools(
+                MODEL,
+                messages(),
+                Arc::default(),
+                tools(),
+                |_, _| {
+                    count += 1;
+                    if denied {
+                        Ok(json!({"success":false,"error_code":"user_denied"}))
+                    } else {
+                        Ok(json!({"success":true}))
+                    }
+                },
+                |text| output.push_str(&text),
+            );
+            server.join().unwrap();
+            assert_eq!(count, 1);
+            if closing == Some("操作已取消。") {
+                assert!(result.is_ok());
+                assert_eq!(output, "先核对。操作已取消。");
+            } else {
+                assert_eq!(result.unwrap_err(), "模型没有返回文本，请检查所选模型");
+                assert_eq!(output, "先核对。");
+            }
+        }
     }
 
     #[test]
@@ -848,6 +900,31 @@ mod tests {
         server.join().unwrap();
         assert_eq!(callback_count, MAX_ROUNDS - 1);
         assert!(error.contains("轮次过多"));
+    }
+
+    #[test]
+    fn large_tool_descriptions_cannot_exceed_the_request_byte_budget() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let endpoint = Endpoint::local(&base, "").unwrap();
+        let mut definitions = tools();
+        definitions[0]["function"]["description"] = json!("x".repeat(MAX_REQUEST));
+        let error = endpoint
+            .with_tools(
+                MODEL,
+                messages(),
+                Arc::default(),
+                definitions,
+                |_, _| panic!(),
+                |_| panic!(),
+            )
+            .unwrap_err();
+        assert!(error.contains("过长"));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]

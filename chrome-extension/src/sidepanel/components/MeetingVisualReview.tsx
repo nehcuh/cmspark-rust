@@ -4,7 +4,7 @@ import { RecordingDownload, recordingFilename } from "./RecordingDownload"
 import { listMeetingFrames, readMeetingFrame, recordingStore, RECORDING_REMOVALS, type MeetingFrame, type ScreenRecording } from "../voice/workbench-recording-store"
 import {
   encodeMeetingFrame, frameMetadata, representativeFrameIds, sameFrame, visualRequest, VisualRequestError,
-  type FrameSource, type PreparedVisual, type VisualEvidence, type VisualList,
+  retryFrames, type FrameSource, type PreparedVisual, type VisualEvidence, type VisualList, type VisualRetry,
 } from "../voice/meeting-visual-client"
 
 function FrameImage({ frame, large = false }: { frame: MeetingFrame; large?: boolean }) {
@@ -51,6 +51,7 @@ export function MeetingVisualReview({ meetingId, connected, focus, onChange, ope
   const [selected, setSelected] = useState<string[]>([])
   const [evidence, setEvidence] = useState<VisualEvidence[]>([])
   const [prepared, setPrepared] = useState<PreparedVisual | null>(null)
+  const [retry, setRetry] = useState<VisualRetry | null>(null)
   const [busy, setBusy] = useState(false)
   const [progress, setProgress] = useState("")
   const [error, setError] = useState("")
@@ -83,13 +84,15 @@ export function MeetingVisualReview({ meetingId, connected, focus, onChange, ope
     const controller = new AbortController()
     lifetime.current = controller
     setPrepared(null); setBusy(false); setError(""); setProgress(""); setCorruptHash(null); setConfirmRecovery(false)
+    setRetry(null); setFrames([]); setRows([]); setSelected([]); setEvidence([])
+    setOutcomes({ completed: [], failed: [] })
     void Promise.all([listMeetingFrames(meetingId), recordingStore.list()]).then(([local, recordings]) => {
       if (controller.signal.aborted) return
       setFrames(local); setRows(recordings.filter(row => row.meetingId === meetingId))
       setSelected(representativeFrameIds(local))
     }).catch(() => { if (!controller.signal.aborted) setError("本地画面库无法读取。") })
     if (connected) void visualRequest<VisualList>(meetingId, "list", "listed", {}, controller.signal).then(reply => {
-      if (!controller.signal.aborted) setEvidence(reply.evidence)
+      if (!controller.signal.aborted) { setEvidence(reply.evidence); setRetry(reply.retry ?? null) }
     }).catch(e => {
       if (controller.signal.aborted) return
       setError(e.message)
@@ -141,14 +144,21 @@ export function MeetingVisualReview({ meetingId, connected, focus, onChange, ope
     setError(""); setProgress(""); setBusy(true)
     return work
   }
-  async function prepare() {
+  async function prepare(checkpoint?: VisualRetry) {
     const work = begin()
     if (!work) return
     try {
-      const reply = await visualRequest<PreparedVisual>(meetingId, "prepare", "prepared", { frames: chosen.map(frameMetadata) }, work.controller.signal)
+      const target = checkpoint ? retryFrames(meetingId, checkpoint, frames) : chosen
+      if (!target) throw new Error("原画面已删除或改变，请重新选择本机原帧。")
+      const reply = await visualRequest<PreparedVisual>(meetingId, checkpoint ? "recover" : "prepare", "prepared", {
+        frames: target.map(frameMetadata),
+        ...(checkpoint ? { retry_id: checkpoint.retry_id, acknowledge: true } : {}),
+      }, work.controller.signal)
       if (task.current !== work) return
-      if (!reply.consent_token || !reply.endpoint || !reply.model || reply.frames?.length !== chosen.length ||
-        !chosen.every((f, i) => sameFrame(f, reply.frames[i]) && typeof reply.frames[i].nearbyTranscript === "string")) throw new Error("模型或画面清单未核对成功。")
+      if (!reply.consent_token || !reply.endpoint || !reply.model || reply.frames?.length !== target.length ||
+        !target.every((f, i) => sameFrame(f, reply.frames[i]) && typeof reply.frames[i].nearbyTranscript === "string")) throw new Error("模型或画面清单未核对成功。")
+      if (checkpoint) setSelected(target.map(f => f.frameId))
+      setRetry(reply.retry ?? null)
       preparedToken.current = reply.consent_token
       setPrepared(reply)
     } catch (e) { if (!work.controller.signal.aborted) setError((e as Error).message) }
@@ -201,7 +211,11 @@ export function MeetingVisualReview({ meetingId, connected, focus, onChange, ope
         const signal = lifetime.current?.signal
         if (!signal?.aborted) try {
           const result = await visualRequest<VisualList>(meetingId, "list", "listed", {}, signal)
-          if (!signal?.aborted) { setEvidence(result.evidence); if (before !== JSON.stringify(result.evidence)) change.current() }
+          if (!signal?.aborted && !task.current) {
+            setRetry(result.retry ?? null)
+            setEvidence(result.evidence)
+            if (before !== JSON.stringify(result.evidence)) change.current()
+          }
         } catch { if (!signal?.aborted) setError("结果未核对，请刷新画面。") }
       }
     }
@@ -213,7 +227,7 @@ export function MeetingVisualReview({ meetingId, connected, focus, onChange, ope
     // Leave the execute receipt alive to reconcile partial successes.
     try {
       await visualRequest(meetingId, "cancel", "cancelled", { consent_token: work.token }, work.controller.signal)
-      if (task.current === work) setProgress("正在停止，已完成的画面将保留。")
+      if (task.current === work) setProgress("正在停止。请核对已保存的结果后再重试。")
     } catch (e) { if (task.current === work) setError((e as Error).message) }
   }
   async function remove(frameId: string) {
@@ -235,9 +249,15 @@ export function MeetingVisualReview({ meetingId, connected, focus, onChange, ope
     } catch (e) { if (!work.controller.signal.aborted) setError((e as Error).message) }
     finally { if (task.current === work) { task.current = null; setBusy(false) } }
   }
-  if (!frames.length && !evidence.length && !error && !preview && !rows.some(r => r.frameStatus)) return null
+  if (!frames.length && !evidence.length && !error && !preview && !retry && !rows.some(r => r.frameStatus)) return null
   return <section aria-label="会议画面要点">
     <h3>会议画面要点</h3>
+    {retry && !prepared && !busy && <div role="status">
+      {retryFrames(meetingId, retry, frames) ? <>
+        有 {retry.frames.length} 张画面未取得结果。之前的请求可能已送达。请先核对原帧和接收模型，确认后才会再次发送。
+        <button type="button" disabled={!connected} onClick={() => prepare(retry)}>核对待重试画面</button>
+      </> : "未找到完整的原画面，无法恢复这批任务。可重新选择本机留存的画面。"}
+    </div>}
     {rows.filter(r => r.frameStatus).map(r => <p key={r.id}>{new Date(r.started).toLocaleString()} · 留存 {r.frameStatus!.saved} 张
       {r.frameStatus!.lastTimeMs != null && ` · 最后一张 ${time(r.frameStatus!.lastTimeMs!)}`}{r.frameStatus!.state === "limit" && " · 已达留存上限"}
       {r.frameStatus!.state === "unavailable" && " · 采样不可用"}
@@ -257,7 +277,7 @@ export function MeetingVisualReview({ meetingId, connected, focus, onChange, ope
           {outcomes.completed.includes(f.frameId) ? " · 已识别" : outcomes.failed.includes(f.frameId) ? " · 识别失败" : ""}
         </div>)}
       </div>
-      <button type="button" disabled={!connected || busy || !chosen.length || !!prepared} onClick={prepare}>理解所选画面</button>
+      <button type="button" disabled={!connected || busy || !chosen.length || !!prepared} onClick={() => prepare()}>理解所选画面</button>
       <button type="button" onClick={openSettings}>会议画面模型设置</button>
     </>}
     {prepared && <section aria-label="确认画面接收方">

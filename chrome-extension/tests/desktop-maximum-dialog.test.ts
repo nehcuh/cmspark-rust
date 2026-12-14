@@ -12,6 +12,7 @@ const store = storeModule as any
 
 type Offer = {
   scope?: "launch_only"
+  launch_blockers?: string[]
   review_id: string
   apps: { token: string; name: string }[]
   receiver: { model: string; endpoint: string } | null
@@ -24,6 +25,7 @@ const VALID_OFFER: Offer = {
 }
 
 type DialogOptions = {
+  native?: boolean
   offer?: Offer
   phrase?: string
   images?: boolean
@@ -63,6 +65,8 @@ function renderDialog(options: DialogOptions = {}) {
   const writes: { stateIndex: number; value: unknown }[] = []
   const effects: Array<() => any> = []
   const originalUseState = react.useState
+  const originalRef = react.useRef
+  react.useRef = (current: unknown) => ({ current })
   const originalUseEffect = react.useEffect
   const originalUseAgentStore = store.useAgentStore
   let stateIndex = 0
@@ -80,6 +84,7 @@ function renderDialog(options: DialogOptions = {}) {
   store.useAgentStore = () => ({
     state: {
       ...store.initialState,
+      config: options.native ? {native_approval_policy:"manual_with_app_launch"} : store.initialState.config,
       desktopMaximumExpiresAt: options.desktopMaximumExpiresAt ?? null,
       unattended: options.unattendedArmed == null ? store.initialState.unattended : {
         armed: options.unattendedArmed,
@@ -100,6 +105,7 @@ function renderDialog(options: DialogOptions = {}) {
     return { tree, button, confirm, phraseInput, writes, effects, text: () => textContent(tree) }
   } finally {
     react.useState = originalUseState
+    react.useRef = originalRef
     react.useEffect = originalUseEffect
     store.useAgentStore = originalUseAgentStore
   }
@@ -227,8 +233,8 @@ test("a backend rejection keeps its reason and explains how to refresh an expire
   }
   let cleanup: any
   try {
-    assert.equal(dialog.effects.length, 1)
-    cleanup = dialog.effects[0]()
+    const cleanups = dialog.effects.map(effect => effect())
+    cleanup = () => cleanups.forEach(dispose => dispose?.())
     assert.equal(listeners.size, 1)
     assert.deepEqual(messages, [{ type: "computer.maximum.get" }, { type: "computer.maximum.review" }])
     const reason = "授权未生效，请重新查看并确认范围。"
@@ -263,6 +269,73 @@ test("native approval only describes launching the selected programs", () => {
   assert.doesNotMatch(limited.text(),/自动启动、查看、点击和键入|文字识别|接收模型/)
   assert.equal(limited.button("提交桌面确认").props.disabled,false)
   const empty = renderDialog({offer:{...VALID_OFFER, apps:[],receiver:null,scope:"launch_only"}})
-  assert.match(empty.text(),/独立版的浏览器扩展设置/)
-  assert.equal(empty.button("提交桌面确认").props.disabled,true)
+  assert.match(empty.text(),/设置 → 浏览器扩展/)
+  assert.match(empty.text(),/启用逐次确认/)
+  assert.ok(empty.button("重新检查"))
+  assert.equal(empty.button("提交桌面确认"), undefined)
+  assert.equal(empty.phraseInput(), undefined)
+})
+
+test("native launch requires every desktop prerequisite before exposing a phrase or submit", async () => {
+  const hints: Record<string, RegExp> = {
+    local_model_required: /保存.*本机模型/,
+    tools_disabled: /启用逐次确认/,
+    no_apps: /选择至少一个应用/,
+    apps_ineligible: /允许模型申请启动/,
+    busy: /待确认的请求/,
+  }
+  for (const [blocker, hint] of Object.entries(hints)) {
+    const dialog = renderDialog({ native:true, offer: { ...VALID_OFFER, scope:"launch_only", launch_blockers:[blocker] } })
+    assert.match(dialog.text(), hint)
+    assert.doesNotMatch(dialog.text(), /每次确认.*自动|全局 App|允许坐标操作|桌面最大权限/)
+    assert.equal(dialog.phraseInput(), undefined)
+    assert.equal(dialog.button("提交桌面确认"), undefined)
+    assert.deepEqual(await clickAndCaptureRequest(dialog,"重新检查"), [])
+    assert.ok(dialog.writes.some(w => w.stateIndex === 0 && w.value === undefined))
+    assert.ok(dialog.writes.some(w => w.stateIndex === 2 && w.value === ""))
+  }
+  const notScoped = renderDialog({native:true})
+  assert.equal(notScoped.button("提交桌面确认"),undefined)
+})
+
+test("native launch offers never send image permission or accept an incomplete phrase", async () => {
+  const offer:Offer = {...VALID_OFFER, scope:"launch_only",launch_blockers:[]}
+  const bad = renderDialog({native:true,offer,phrase:"我知道风险"})
+  assert.equal(bad.button("提交桌面确认").props.disabled, true)
+  assert.deepEqual(await clickAndCaptureRequest(bad,"提交桌面确认"),[])
+  const ready = renderDialog({native:true, offer, images:true,phrase:"  我了解风险 "})
+  assert.equal(ready.button("提交桌面确认").props.disabled,false)
+  assert.equal(findElements(ready.tree,node => node.type === "input" && node.props.type === "checkbox").length,0)
+  assert.deepEqual(await clickAndCaptureRequest(ready,"提交桌面确认"),[
+    {type:"computer.maximum.arm", review_id:offer.review_id, images:false, confirmation_phrase:"我了解风险"}
+  ])
+  assert.deepEqual(await clickAndCaptureRequest(ready,"提交桌面确认"),[])
+})
+
+test("a native catalog change discards the review and phrase without granting access", async () => {
+  const dialog = renderDialog({native:true, offer:{...VALID_OFFER,scope:"launch_only",receiver:null}})
+  const old = (globalThis as any).chrome
+  const sent: any[] = []
+  let receive: any, cleanup: any
+  try {
+    ;(globalThis as any).chrome={runtime:{
+      id:"test-panel",
+      onMessage:{ addListener:(f:any)=>{receive=f},removeListener:()=>{receive=undefined} },
+      sendMessage:async (m:unknown)=>{sent.push(m);return {ok:true}}
+    }}
+    cleanup=dialog.effects[0]()
+    dialog.writes.length=0
+    receive({type:"apps.updated",scope:"launch_only"},{id:"other"})
+    receive({type:"native.approval.pending",scope:"application_catalog"},{id:"test-panel"})
+    assert.deepEqual(dialog.writes,[])
+    receive({type:"apps.updated",scope:"launch_only"},{id:"test-panel"})
+    assert.ok(dialog.writes.some(w=>w.stateIndex===0 && w.value===undefined))
+    assert.ok(dialog.writes.some(w=>w.stateIndex===2 && w.value===""))
+    assert.ok(dialog.writes.some(w=>w.stateIndex===6 && w.value===1))
+    assert.deepEqual(sent,[{type:"computer.maximum.get"},{type:"computer.maximum.review"}])
+  }finally{
+    cleanup?.()
+    if(old===undefined) delete (globalThis as any).chrome
+    else (globalThis as any).chrome=old
+  }
 })

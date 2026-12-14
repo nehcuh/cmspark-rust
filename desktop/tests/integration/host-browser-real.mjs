@@ -107,6 +107,7 @@ const allowed = ["list_tabs","browser_download","downloads_find","screenshot","a
   "get_element_info","click","type","scroll","scroll_to","press_key","wait_for","hover","dblclick","select_option","navigate","fill_form","drag_and_drop"]
 const desktopTools = ["code_review_create","code_review_read","code_review_assess","code_review_render",
   "draft_create","draft_update","draft_read","draft_render","search_threads","thread_recall","use_skill","search_knowledge","browser_sources",
+  "record_experience","skill_install","board_claim_intent","board_heartbeat_intent",
   "fleet_suggest_propose","spawn_worker","propose_expert_team","spawn_expert_team","list_workers","wait_workers","get_worker_status","worker_cancel","worker_release","collect_handback","board_read","cooperation_plan","cooperation_review","cooperation_status","ask_user","list_tab_locks","board_complete"]
 const excluded = [
   // These can include hidden content, other sites, files or unrelated downloads.

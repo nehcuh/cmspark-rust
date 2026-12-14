@@ -1293,6 +1293,10 @@ impl Workspace {
                 provider,
                 inference::Provider::Local | inference::Provider::OpenAi
             );
+            #[cfg(feature = "native-runtime")]
+            if let Some((_, requested)) = self.host.chat_setup {
+                form = form.child(self.extension_chat_setup(requested, cx));
+            }
             form = form
                 .child(self.provider_selector(cx))
                 .child(field("服务地址", &self.base))
@@ -1736,6 +1740,14 @@ impl Render for Workspace {
                                     Page::Tasks => "tasks-scroll",
                                     Page::Resources => "resources-scroll",
                                     Page::Library => "library-scroll",
+                                    #[cfg(feature = "native-runtime")]
+                                    Page::Settings if self.host.pair_settings => {
+                                        "extension-settings-scroll"
+                                    }
+                                    #[cfg(feature = "native-runtime")]
+                                    Page::Settings if self.host.chat_setup.is_some() => {
+                                        "extension-chat-scroll"
+                                    }
                                     _ => "settings-scroll",
                                 }
                             })
@@ -1809,6 +1821,64 @@ impl Render for Workspace {
 }
 
 impl Workspace {
+    #[cfg(feature = "native-runtime")]
+    fn extension_chat_setup(&self, requested: inference::Provider, cx: &Context<Self>) -> Div {
+        let switch = requested != self.connection_state.provider;
+        let remote = requested != inference::Provider::Local;
+        let hint = if switch {
+            "切换会清空当前连接表单，停止使用原模型并撤销原授权。"
+        } else if remote {
+            "核对服务地址和密钥，确认联网后获取或填写模型。启用后再单独授权扩展。"
+        } else {
+            "填写本机地址，获取或填写模型并保存。扩展会使用此连接。"
+        };
+        studio::box_view(cx)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("Chrome 扩展 · {}", requested.label())),
+                    )
+                    .when(switch, |row| {
+                        row.child(
+                            Button::new("extension-select-provider")
+                                .small()
+                                .primary()
+                                .label(format!("切换到 {}", requested.label()))
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.select_provider(requested, w, cx)
+                                })),
+                        )
+                    })
+                    .when(!switch && self.connection_state.remote.is_some(), |row| {
+                        row.child(
+                            Button::new("extension-model-access")
+                                .small()
+                                .label("查看扩展授权")
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.host.pair_settings = true;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new("extension-close-setup")
+                            .small()
+                            .ghost()
+                            .label("关闭提示")
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.host.chat_setup = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(muted(hint, cx))
+    }
+
     fn provider_selector(&self, cx: &Context<Self>) -> Div {
         let current = self.connection_state.provider;
         v_flex().gap_2().child(h_flex().gap_1().flex_wrap().children(inference::Provider::ALL.into_iter().enumerate().map(|(i,provider)|{

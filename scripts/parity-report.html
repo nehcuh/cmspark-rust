@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'">
+<title>CMspark · Rust 迁移清单</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6fa;color:#182038;font:15px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+main{width:min(1040px,94vw);margin:36px auto 64px}
+header{background:#17243e;color:white;padding:28px 32px 32px;border-radius:24px}
+.logo{display:flex;align-items:center;gap:10px;font-weight:620;font-size:15px;letter-spacing:.035em;color:#b5f0df}
+svg{width:30px;height:30px}
+h1{font-size:clamp(26px,4vw,38px);margin:20px 0 4px;letter-spacing:-.025em}
+header p{margin:0;color:#c8d3e3;font-size:14px}
+#strip{height:9px;margin:24px 0 0;display:flex;overflow:hidden;border-radius:12px;gap:3px}
+#stats{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin:18px 0}
+button,input,select{font:inherit;color:inherit;background:white;border:1px solid #dbe1eb;border-radius:12px;padding:9px 13px;min-width:0}
+button,select,summary{cursor:pointer}
+button:hover,summary:hover{background:#f8fafc}button[aria-pressed=true]{border-color:#37587b;box-shadow:inset 0 0 0 1px #37587b}
+#stats button{text-align:left;font-size:14px;padding:10px 16px}
+b{display:block;font-size:27px;font-variant-numeric:tabular-nums;font-weight:630}
+#bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+#bar input{flex:1 1 205px}#bar select{max-width:100%}
+#count,footer{font-size:13px;color:#5a667a}
+#count{margin:18px 0 10px}
+details{background:white;border:1px solid #e1e6ef;margin:8px 0;border-radius:15px;overflow:hidden}
+summary{display:grid;align-items:center;grid-template-columns:47px minmax(0,1fr) 90px 18px;gap:10px;padding:16px 20px;font-weight:560}
+summary::-webkit-details-marker{display:none}summary::after{content:"+";font-size:19px;color:#64748b;text-align:right}details[open] summary::after{content:"−"}
+code{font:14px ui-monospace,monospace;color:#637188}
+em{text-align:center;font-style:normal;border-radius:7px;padding:4px;font-size:13px}
+section{padding:0 24px 20px 77px;color:#34465e;font-size:14px;overflow-wrap:anywhere}
+section p{margin:8px 0}section strong{display:block;color:#17243e;margin-top:12px}
+small{display:block;background:#f5f7fa;color:#536682;border-radius:10px;padding:12px;margin:10px 0 0;font-size:13px}
+footer{margin-top:20px}
+@media(max-width:620px){main{margin:14px auto}header{padding:20px}#stats{gap:5px}#stats button{font-size:12px;padding:8px 2px;text-align:center}b{font-size:21px}summary{padding:12px 10px;grid-template-columns:34px minmax(0,1fr) 64px 12px;gap:6px;font-size:14px}em{font-size:12px}section{padding:0 14px 14px}#bar input{flex-basis:100%}#bar select{flex:auto}}
+@media print{#bar{display:none}details{break-inside:avoid}header{background:white;color:black}header p,.logo{color:#455}details:not([open]) section{display:block}}
+</style>
+<main>
+<header>
+<div class="logo"><svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 20 7 5l9 7q4-1 8 0l9-7 2 15q4 14-15 14T5 20Z"/><path d="M13 21v2m14-2v2m-9 3 2 2 2-2"/></svg>CMspark　/　Rust</div>
+<h1>迁移与验收清单</h1>
+<p id="intro"></p><div id="strip" aria-hidden="true"></div>
+</header>
+<div id="stats" role="group" aria-label="按状态筛选"></div>
+<div id="bar">
+<input type="search" id="search" aria-label="搜索" placeholder="搜索任务、证据或验收步骤">
+<select id="group" aria-label="按模块筛选"><option value="">所有模块</option></select>
+<button id="expand">全部展开</button>
+<button id="reset">重置</button>
+</div>
+<div role="status" id="count"></div><div id="rows"></div>
+<footer>“已实现”表示在注明的范围内找到了可执行路径。真实设备、第三方账号和其他系统仍需分别验收。单击任务可查看依据、验收步骤和对应的 agy 复核意见。页面不访问网络。</footer>
+</main>
+<script id="snapshot" type="application/json">__AUDIT_JSON__</script>
+<script>
+const {tasks,groups,review}=JSON.parse(document.querySelector('#snapshot').textContent)
+const colors={"全部":["#233554","#dce7f3"],"未实现":["#a23345","#ffe3e5","#ef8794"],"部分实现":["#965004","#fff0d9","#f5bd64"],"待验收":["#3d51ad","#e7ecff","#9fb4ff"],"已实现":["#166852","#dcf4eb","#68d8ba"]}
+const get=id=>document.getElementById(id)
+const add=(box,tag,text='')=>{const child=document.createElement(tag);child.textContent=text;box.append(child);return child}
+const items=Object.entries(tasks)
+let status='全部',expanded=false
+const stats=get('stats'),group=get('group'),search=get('search')
+get('intro').textContent=items.length+' 个用户任务　·　'+review.length+' 组独立复核　·　'+Object.keys(groups).length+' 个模块'
+for(const [key,label] of Object.entries(groups)) add(group,'option',key+' · '+label).value=key
+for(const [key,[ink,,color]] of Object.entries(colors)){
+ const btn=add(stats,'button',key)
+ const count=key==='全部'?items.length:items.filter(([,r])=>r.status===key).length
+ btn.dataset.status=key
+ add(btn,'b',String(count)).style.color=ink
+ btn.onclick=()=>{status=key;render()}
+ if(color){const seg=add(get('strip'),'span');seg.style.background=color;seg.style.flex=count}
+}
+const clean=s=>s.replace(/\[([^\]]+)\]\(([^)]+)\)/g,'$1（$2）').replaceAll('../../','').replaceAll('`','')
+function render(){
+ for(const btn of stats.children)btn.setAttribute('aria-pressed',String(btn.dataset.status===status))
+ const rows=get('rows'),q=search.value.trim().toLowerCase()
+ rows.replaceChildren()
+ const shown=items.filter(([id,r])=>(status==='全部'||r.status===status)&&(!group.value||id.startsWith(group.value))&&[id,r.task,r.check,r.evidence].join(' ').toLowerCase().includes(q))
+ shown.sort((a,b)=>Object.keys(colors).indexOf(a[1].status)-Object.keys(colors).indexOf(b[1].status))
+ get('count').textContent='显示 '+shown.length+' / '+items.length+' 项'
+ get('expand').textContent=expanded?'全部收起':'全部展开'
+ for(const [id,r] of shown){
+  const item=add(rows,'details'),title=add(item,'summary')
+  item.open=expanded
+  add(title,'code',id);add(title,'span',r.task)
+  const tag=add(title,'em',r.status)
+  ;[tag.style.color,tag.style.background]=colors[r.status]
+  const box=add(item,'section')
+  add(box,'strong',groups[id[0]]+' · 实现依据');add(box,'p',clean(r.evidence))
+  add(box,'strong','如何验收');add(box,'p',clean(r.check))
+  for(const [num,refs,verdict,note] of review)if(refs.includes(id))add(box,'small','agy '+num+'　'+verdict+'　'+clean(note))
+ }
+ if(!shown.length)add(rows,'p','没有匹配的任务，请更换关键词或重置筛选。')
+}
+group.onchange=search.oninput=render
+get('expand').onclick=()=>{expanded=!expanded;render()}
+get('reset').onclick=()=>{status='全部';group.value=search.value='';expanded=false;render()}
+render()
+</script>
+</html>

@@ -19,16 +19,21 @@ import { fileURLToPath } from "node:url"
 
 const { CMSPARK_TEST_WHISPER_GGML, CMSPARK_SYNTHETIC_WAV } = process.env
 assert(CMSPARK_SYNTHETIC_WAV && CMSPARK_TEST_WHISPER_GGML && process.argv[2])
-const wav = readFileSync(CMSPARK_SYNTHETIC_WAV)
-assert.equal(wav.readUInt32LE(24), 16000)
-assert.equal(wav.readUInt16LE(22), 1)
-assert.equal(wav.readUInt16LE(34), 16)
-const start = wav.indexOf("data") + 8
-assert(start > 8)
-const frames = wav.readUInt32LE(start - 4) / 2
-assert(frames && frames < 160000)
-const samples = new Float32Array(Math.max(frames, 128000) + 117)
-for (let n = 0; n < frames; n++) samples[n] = wav.readInt16LE(start + n * 2) / 32768
+function syntheticSpeech(path) {
+  const wav = readFileSync(path)
+  assert.equal(wav.readUInt32LE(24), 16000)
+  assert.equal(wav.readUInt16LE(22), 1)
+  assert.equal(wav.readUInt16LE(34), 16)
+  const start = wav.indexOf("data") + 8
+  assert(start > 8)
+  const frames = wav.readUInt32LE(start - 4) / 2
+  assert(frames && frames < 160000)
+  const samples = new Float32Array(Math.max(frames, 128000) + 117)
+  for (let n = 0; n < frames; n++) samples[n] = wav.readInt16LE(start + n * 2) / 32768
+  return {frames, samples}
+}
+const {frames,samples}=syntheticSpeech(CMSPARK_SYNTHETIC_WAV)
+const otherVoice=process.env.CMSPARK_SYNTHETIC_WAV_SECOND && syntheticSpeech(process.env.CMSPARK_SYNTHETIC_WAV_SECOND).samples
 const id = "abcdefghijklmnopabcdefghijklmnop"
 const req = createRequire(import.meta.url)
 const { WebSocket } = req("ws")
@@ -54,7 +59,17 @@ function hookVisual(client) {
   }
   const checked={ getState:()=>client.getState(),
     desktopBrowserConnectionCurrent:()=>client.desktopBrowserConnectionCurrent(),
-    send:m=>{ assert(validVisualMessage(m));return client.send(m) }}
+    send:m=>{
+      if(m.type==="meeting.visual.recover" && m.retry_id!==undefined){
+        // Native retry is an extension of the archived visual.prepare schema.
+        // The legacy corrupt-file quarantine fixture remains immutable.
+        const {retry_id,acknowledge,...preview}=m
+        assert.equal(acknowledge,true)
+        assert.match(retry_id,/^[a-f\d-]{36}$/)
+        assert(validVisualMessage({...preview,type:"meeting.visual.prepare"}))
+      } else assert(validVisualMessage(m))
+      return client.send(m)
+    }}
   chrome.runtime.connect=({name})=>{
     assert.equal(name,"cmspark-meeting-visual")
     const rx=channel(), tx=channel(), onDisconnect=channel(), disconnect=()=>onDisconnect.emit()
@@ -293,7 +308,7 @@ try {
     assert.equal((await fileRead()).desktop_file_nonce,target.desktop_file_nonce)
     assert.equal((await command(neural?"approve-embedding":"approve-meeting-grouping")).allowed,true)
     const combined=new Float32Array(45*16000+samples.length)
-    if(neural) combined.set(samples,0)
+    if(neural) combined.set(otherVoice || samples,0)
     combined.set(samples,45*16000)
     const fileData=await fileToWavSegments(new Blob([combined]),{
       encodeOnDemand:true,
@@ -828,12 +843,22 @@ try {
     await assert.rejects(execute(batch,[frame,second]),e=>e.code==="consent_changed")
     visualSender.documentId=owner
     await assert.rejects(execute(batch,[frame,{...second,blob:new Blob([Buffer.alloc(image.length)])}]),e=>e.code==="consent_changed")
+    const {retry}=await visual("list","listed")
+    assert.deepEqual(retry.frames.map(f=>f.frameId),[frame.frameId,second.frameId])
+    const recover=(rows)=>visual("recover","prepared",{retry_id:retry.retry_id,acknowledge:true,frames:rows.map(frameMetadata)})
+    await assert.rejects(recover([frame]),e=>e.code==="consent_changed")
+    const fresh=await recover([frame,second])
+    assert.notEqual(fresh.consent_token,batch.consent_token)
+    await assert.rejects(recover([frame,second]),e=>e.code==="consent_changed")
+    await visual("cancel","cancelled",{consent_token:fresh.consent_token})
+    assert.equal(imageCalls.length,0)
     const cancelled=await prepare()
     await visual("cancel","cancelled",{consent_token:cancelled.consent_token})
     await assert.rejects(execute(cancelled))
     assert.equal(imageCalls.length,0)
     const ready=await prepare()
     assert.deepEqual((await execute(ready)).completed,[frame.frameId])
+    assert.equal((await visual("list","listed")).retry,null)
     await assert.rejects(execute(ready))
     assert.equal(imageCalls.length,1)
     assert.equal((await visual("list","listed")).evidence[0].description,"Synthetic frame")
@@ -1032,7 +1057,7 @@ try {
     const session=await capture(task.meeting,task.model,false,null)
     assert(session.state.started)
     const source=new Float32Array(128000*4)
-    for(let i=0;i<4;i++)for(let f=0;f<128000;f++)source[i*128000+f]=samples[Math.floor(f*(i<2?1:1.35))]||0
+    for(let i=0;i<4;i++)for(let f=0;f<128000;f++)source[i*128000+f]=i>=2 && otherVoice ? otherVoice[f]||0 : samples[Math.floor(f*(i<2?1:1.35))]||0
     for(let at=0;at<source.length;at+=640) {
       processor.onaudioprocess({currentFrame:at,inputBuffer:{getChannelData:()=>source.subarray(at,at+640)}})
       await wait("speech window credit",()=>session.state.status.server_received_end>=at+640)

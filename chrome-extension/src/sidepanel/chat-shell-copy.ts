@@ -30,13 +30,13 @@ export function truncationHonestyChip(msg: {
   return null
 }
 
-export const CHAT_SHELL_TITLE_PAGE = "要对这页做什么？"
-export const CHAT_SHELL_TITLE_NONE = "要我帮你做什么？"
+export const CHAT_SHELL_TITLE_PAGE = "想了解这页的什么？"
+export const CHAT_SHELL_TITLE_NONE = "今天想聊点什么？"
 export const CHAT_SHELL_PAGE_CHIP_PREFIX = "当前页："
 export const CHAT_SHELL_CHIPS = [
-  { label: "总结这一页", fill: "请总结当前页面的要点" },
-  { label: "用更简单的话讲这一页", fill: "用更简单的话讲这一页在干什么" },
-  { label: "列出我能在这页替你做的操作", fill: "列出当前页我可以替你执行的操作" },
+  { label: "总结页面要点", fill: "请总结当前页面的要点" },
+  { label: "用通俗的话解释", fill: "用更简单的话讲这一页在干什么" },
+  { label: "看看有哪些可执行的操作", fill: "列出当前页我可以替你执行的操作" },
 ] as const
 
 export function chatShellEmpty(pageTitle: string | null): {

@@ -457,12 +457,23 @@ impl Browser {
         events
     }
 
+    #[cfg(test)]
     pub(super) fn dispatch(
         &mut self,
         peer: u64,
         thread: &str,
         tool_name: &str,
         args: Value,
+    ) -> Result<calls::Dispatch, String> {
+        self.dispatch_scoped(peer, thread, tool_name, args, None)
+    }
+    pub(super) fn dispatch_scoped(
+        &mut self,
+        peer: u64,
+        thread: &str,
+        tool_name: &str,
+        args: Value,
+        authority: Option<super::cruise::Authority<'_>>,
     ) -> Result<calls::Dispatch, String> {
         if self
             .peers
@@ -472,6 +483,7 @@ impl Browser {
         {
             return Err("请从持有当前对话编辑权的已配对 Chrome 侧栏发起浏览器任务。".into());
         }
-        self.calls.dispatch(peer, thread, tool_name, args)
+        self.calls
+            .dispatch_scoped(peer, thread, tool_name, args, authority)
     }
 }

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState, type CSSProperties } from "re
 import { localSettingsIntent, parseSettingsIntent, searchSettings, REASONING_DISPLAY_NAMES, REASONING_DISPLAY_STORAGE_KEY, type ReasoningDisplay, type SettingsIntent } from "../utils/settings-intent"
 import { applyManualKnowledge, requestSemanticSettings, sameKnowledgeScope, semanticValue, type KnowledgeScopePreview, type SemanticProposal, type SemanticReceiptItem } from "../utils/semantic-settings"
 import { getSpeechRecognitionCtor, VOICE_DEFAULT_LANG } from "../voice/detect"
+import { IconChevronRight, IconMic, IconSearch, IconStop } from "../ui/icons"
 import { tokens } from "../ui/tokens"
 
 export type SettingsIntentBarProps = {
@@ -92,7 +93,7 @@ export function SettingsIntentBar({ onIntent, onOpenSection, onOpenDestination, 
       return
     }
     if (!connected) {
-      setError("尚未连接 Companion。可搜索设置名或手动浏览。")
+      setError("尚未连接桌面端。可在本机搜索设置或手动浏览。")
       return
     }
     const controller = new AbortController(); requestRef.current?.abort(); requestRef.current = controller
@@ -205,9 +206,19 @@ export function SettingsIntentBar({ onIntent, onOpenSection, onOpenDestination, 
     finally { if (isCurrent()) setBusy(null) }
   }
   const candidate = proposal?.candidates.find(item => item.id === candidateId)
-  return <div style={styles.wrap} data-testid="settings-intent-bar" aria-busy={!!busy}>
-    <div style={styles.row}>
-      <input aria-label="描述设置目标" type="text" maxLength={2000} value={text} disabled={disabled || !!busy} placeholder="搜索设置或描述目标"
+  const showActions = !!text.trim() && !composing && !listening
+  const needsProposal = !showMatches && !local && !canNavigateRule
+  const hint = showMatches
+    ? `本地匹配 ${matches.length} 项${canNavigateRule ? "，也可以从下方选择。" : "，回车打开第一项。"}`
+    : !needsProposal ? "在本机打开或预览，不会修改设置。"
+    : !connected ? "本机未找到匹配项。连接桌面端后可生成候选。"
+    : nativeData ? "点「生成候选」后先在本机匹配，必要时交给本机模型。请勿输入密钥。"
+    : "点「生成候选」才会将描述发给当前模型。请勿输入密钥。"
+  return <div style={styles.wrap} data-testid="settings-intent-bar" data-results={showMatches} aria-busy={!!busy}>
+    <div style={styles.search} role="search" aria-label="设置">
+      <IconSearch size={17} style={styles.searchIcon} />
+      <input aria-label="搜索设置或描述目标" type="text" autoComplete="off" spellCheck={false} maxLength={2000}
+        value={text} disabled={disabled || !!busy} placeholder="搜索设置或描述目标"
         onChange={e => { setText(e.target.value); setDisplayChange(null); setKnowledgeChange(null); setProposal(null); setReceipt(null); setStatus(null); setError("") }}
         onCompositionStart={() => setComposing(true)} onCompositionEnd={() => setComposing(false)}
         onKeyDownCapture={e => {
@@ -220,21 +231,25 @@ export function SettingsIntentBar({ onIntent, onOpenSection, onOpenDestination, 
           if (canNavigateRule) void navigateRule()
           else if (local || showMatches) void propose()
         }} style={styles.input} />
-      {canNavigateRule
-        ? <button type="button" data-settings-rule={rule.type} style={styles.btn} disabled={unavailable} onClick={() => void navigateRule()}>{navigationLabel}</button>
-        : <button type="button" disabled={unavailable || !text.trim()} style={styles.btn} onClick={() => void propose()}>{busy === "propose" ? "理解中…" : showMatches ? "打开设置" : local ? "预览变更" : "生成候选"}</button>}
-      <button type="button" disabled={disabled || !!busy} style={{ ...styles.btn, ...(listening ? styles.btnLive : {}) }} onClick={() => listening ? stopVoice() : startVoice()} title="语音只填写描述，不自动修改设置">{listening ? "停止" : "语音"}</button>
+      <button type="button" className="cm-icon-button" disabled={disabled || !!busy}
+        style={listening ? { ...styles.mic, ...styles.micLive } : styles.mic}
+        aria-label={listening ? "停止语音输入" : "语音输入"}
+        title={listening ? "停止语音输入" : "语音只填写描述。浏览器可能使用在线语音识别服务。"}
+        onClick={() => listening ? stopVoice() : startVoice()}>
+        {listening ? <IconStop size={20} /> : <IconMic size={18} />}
+      </button>
     </div>
-    <p style={styles.hint} role="status">{showMatches
-      ? "本地匹配 " + matches.length + " 项" + (canNavigateRule ? "，也可以直接打开下方设置。" : "，按回车打开第一项。")
-      : local || canNavigateRule ? "在本机处理，打开页面或预览不会修改设置。"
-      : nativeData ? "点「生成候选」后，明确的设置指令在本机匹配，其他描述只交给选定的本机模型。请勿输入密钥。"
-      : "在本机查找。点「生成候选」才会将描述发给当前模型，请勿输入密钥。"}</p>
+    {showActions && <div style={styles.actions}>
+      <p style={styles.searchHint} role="status">{hint}</p>
+      {canNavigateRule
+        ? <button type="button" data-settings-rule={rule.type} style={styles.action} disabled={unavailable} onClick={() => void navigateRule()}>{navigationLabel}</button>
+        : <button type="button" disabled={unavailable || (needsProposal && !connected)} style={styles.action} onClick={() => void propose()}>{busy === "propose" ? "理解中…" : showMatches ? "打开设置" : local ? "预览变更" : "生成候选"}</button>}
+    </div>}
     {showMatches && <div role="group" aria-label="匹配的设置" style={styles.matches}>
       {matches.map(match => <button type="button" key={match.destination} data-settings-match={match.destination}
         disabled={unavailable} style={styles.match} className="cm-settings-nav-row" onClick={() => openMatch(match.destination)}>
         <strong>{match.title}</strong>
-        <span style={styles.category}>{match.category} <span aria-hidden="true">›</span></span>
+        <span style={styles.category}>{match.category}<IconChevronRight size={14} /></span>
       </button>)}
     </div>}
     {displayChange && <div style={styles.change}>
@@ -246,7 +261,7 @@ export function SettingsIntentBar({ onIntent, onOpenSection, onOpenDestination, 
       <strong>当前对话的知识范围</strong>
       <p style={styles.hint}>{knowledgeChange.mode === "all" ? "在全库检索" : "自动匹配"} → 仅使用勾选知识</p>
       <p style={styles.hint}>已勾选 {knowledgeChange.selected.length} 项。只修改当前对话。</p>
-      {!connected && <p style={styles.hint}>连接 Companion 后可保存。</p>}
+      {!connected && <p style={styles.hint}>连接桌面端后可保存。</p>}
       <button type="button" style={styles.btn} disabled={disabled || !connected || !!busy} onClick={() => void confirmKnowledge()}>确认更改知识范围</button>
     </div>}
     {status && <p role="status" style={styles.status}>{status}</p>}
@@ -279,11 +294,17 @@ const styles: Record<string, CSSProperties> = {
   hint: { fontSize: 12, color: tokens.textMuted, lineHeight: 1.5, margin: "6px 0", overflowWrap: "anywhere" },
   matches: { display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(min(100%, 290px),1fr))", gap: 6, padding: 5, maxHeight: 240, overflowY: "auto" },
   match: { border: 0, padding: "6px 12px" },
-  category: { fontSize: 11, color: tokens.textSecondary, flexShrink: 0 },
+  category: { display: "inline-flex", alignItems: "center", gap: 4, fontSize: 12, color: tokens.textSecondary, flexShrink: 0 },
   row: { display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" },
-  input: { flex: "1 1 148px", minWidth: 0, fontSize: 13, padding: "8px 11px", borderRadius: 8, border: `1px solid ${tokens.borderStrong}`, background: tokens.bgElevated, color: tokens.text },
+  search: { display: "flex", alignItems: "center", position: "relative" },
+  searchIcon: { position: "absolute", left: 12, color: tokens.textMuted, pointerEvents: "none" },
+  input: { width: "100%", minWidth: 0, height: 44, padding: "0 44px 0 38px", boxSizing: "border-box", font: "inherit", fontSize: 14, borderRadius: tokens.radiusLg, border: `1px solid ${tokens.border}`, background: tokens.bgMuted, color: tokens.text },
+  mic: { position: "absolute", right: 4, width: 36, height: 36 },
+  micLive: { background: tokens.warningSoft, color: tokens.warningText },
+  actions: { display: "flex", alignItems: "center", gap: 8, marginTop: 8 },
+  searchHint: { flex: 1, minWidth: 0, margin: 0, fontSize: 12, lineHeight: 1.5, color: tokens.textSecondary },
+  action: { flexShrink: 0, font: "inherit", fontSize: 12, fontWeight: 600, padding: "6px 10px", color: tokens.accentText, background: tokens.accentSoft, border: 0, borderRadius: tokens.radiusMd, cursor: "pointer" },
   btn: { fontSize: 12, padding: "7px 9px", borderRadius: 8, border: `1px solid ${tokens.border}`, background: tokens.bgMuted, color: tokens.text, cursor: "pointer", whiteSpace: "normal" },
-  btnLive: { background: tokens.warningSoft, borderColor: tokens.warning },
   status: { marginTop: 6, fontSize: 11, color: tokens.accent, lineHeight: 1.5 },
   error: { marginTop: 6, fontSize: 11, color: tokens.danger, lineHeight: 1.5, overflowWrap: "anywhere" },
   proposal: { marginTop: 10 },

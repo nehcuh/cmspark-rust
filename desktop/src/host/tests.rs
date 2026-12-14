@@ -437,6 +437,14 @@ fn paired_workspace(cx: &mut TestAppContext) {
                                 s.confirm_launch(id, true, cx);
                             }
                             "enable-vars" => s.toggle_variable_edits(),
+                            "approve-cruise" => {
+                                let (id, _) = s
+                                    .host
+                                    .cruise
+                                    .review()
+                                    .expect("request for desktop approval");
+                                s.review_cruise(id, true, cx);
+                            }
                             "toggle" => s.toggle_host_tools(),
                             "loopback-certificate" => {
                                 // One synthetic keypair for the isolated HTTPS fixture.

@@ -1,14 +1,17 @@
 import type { MeetingFrame } from "./workbench-recording-store"
 
 export type FrameSource = Pick<MeetingFrame, "frameId" | "recordingId" | "timeMs" | "sha256">
+export type VisualRetry = { retry_id: string; frames: FrameSource[] }
 export type VisualEvidence = FrameSource & {
   meetingId: string; recognizedText: string; description: string; uncertainties: string[]; model: string
 }
 export type PreparedVisual = {
+  retry?: VisualRetry | null
   consent_token: string; model: string; endpoint: string; profileName: string
   frames: (FrameSource & { nearbyTranscript: string })[]
 }
 export type VisualList = {
+  retry?: VisualRetry | null
   evidence: VisualEvidence[]
   progress: { consent_token: string; completed: string[]; failed: string[]; total: number } | null
 }
@@ -24,6 +27,20 @@ export function representativeFrameIds(frames: MeetingFrame[]): string[] {
 
 export function sameFrame(a: FrameSource, b: FrameSource): boolean {
   return a.frameId === b.frameId && a.recordingId === b.recordingId && a.timeMs === b.timeMs && a.sha256 === b.sha256
+}
+
+/** Do not substitute a similar frame or silently shrink the approved batch. */
+export function retryFrames(meetingId: string, retry: VisualRetry, local: MeetingFrame[]): MeetingFrame[] | null {
+  if (!retry || typeof retry.retry_id !== "string" || !/^[a-f\d-]{36}$/.test(retry.retry_id)
+    || !Array.isArray(retry.frames) || retry.frames.length < 1 || retry.frames.length > 12) return null
+  const selected: MeetingFrame[] = []
+  for (const source of retry.frames) {
+    if (!source || selected.some(frame => frame.frameId === source.frameId)) return null
+    const match = local.find(frame => frame.meetingId === meetingId && sameFrame(frame, source))
+    if (!match) return null
+    selected.push(match)
+  }
+  return selected
 }
 
 export function frameMetadata(frame: MeetingFrame) {

@@ -345,10 +345,21 @@ impl Store {
         let mut stmt = self
             .db
             .prepare(
-                "SELECT id,title,updated,pinned FROM threads t WHERE archived=?1 AND NOT EXISTS(SELECT 1 FROM native_workers w WHERE w.child=t.id) AND NOT EXISTS (SELECT 1 FROM host_threads h WHERE h.thread=t.id AND h.trashed IS NOT NULL) AND
-          (?2='' OR instr(lower(title),lower(?2))>0 OR EXISTS
-            (SELECT 1 FROM lines WHERE thread=t.id AND instr(lower(body),lower(?2))>0))
-          ORDER BY pinned DESC, updated DESC, id DESC",
+                "SELECT t.id,t.title,t.updated,t.pinned FROM threads t
+                 JOIN host_threads h ON h.thread=t.id
+                 WHERE t.archived=?1 AND h.trashed IS NULL
+                   AND NOT EXISTS(SELECT 1 FROM native_workers w WHERE w.child=t.id)
+                   AND (?2='' OR instr(lower(t.title), lower(?2))>0
+                     OR instr(lower(json_extract(h.metadata,'$.topic_folder')), lower(?2))>0
+                     OR instr(lower(json_extract(h.metadata,'$.digest.tldr')), lower(?2))>0
+                     OR EXISTS(SELECT 1 FROM json_each(h.metadata,'$.user_tags')
+                               WHERE type='text' AND instr(lower(value), lower(?2))>0)
+                     OR EXISTS(SELECT 1 FROM json_each(h.metadata,'$.digest.tags')
+                               WHERE type='text' AND instr(lower(value), lower(?2))>0)
+                     OR EXISTS(SELECT 1 FROM json_each(h.metadata,'$.digest.bullets')
+                               WHERE type='text' AND instr(lower(value), lower(?2))>0)
+                     OR EXISTS(SELECT 1 FROM lines WHERE thread=t.id AND instr(lower(body), lower(?2))>0))
+                 ORDER BY t.pinned DESC, t.updated DESC, t.id DESC",
             )
             .map_err(db_error)?;
         stmt.query_map(params![archived, query.trim()], |r| {

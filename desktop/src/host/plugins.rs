@@ -23,6 +23,7 @@ mod reviews;
 mod tests;
 mod turns;
 mod workspace;
+mod workspace_read;
 pub(super) use mcp::{McpGrant, mcp_tools};
 
 const EXPIRED: &str = "本次请求已失效，请重新提交。";
@@ -52,6 +53,7 @@ enum Action {
     Manage(Box<panel::Change>),
     Agent(Session, Box<Prepared>),
     Mcp(Box<mcp::Prompt>),
+    WorkspaceRead(Box<workspace_read::Prompt>),
     Handoff(Box<handoff::Handoff>),
     Report(Box<reviews::Report>),
 }
@@ -87,6 +89,7 @@ impl State {
             || self.pending.as_ref().is_some_and(|p| {
                 matches!(&p.action,Action::Agent(session,_) if session.thread==thread)
                     || matches!(&p.action,Action::Mcp(q) if q.thread==thread)
+                    || matches!(&p.action,Action::WorkspaceRead(q) if q.thread==thread)
                     || matches!(&p.action,Action::Handoff(q) if q.thread==thread)
                     || matches!(&p.action,Action::Report(q) if q.thread()==thread)
             })
@@ -112,6 +115,13 @@ impl State {
             p.revoked = true;
         }
         self.workspaces.revoke(thread);
+        if let Some(p) = self
+            .pending
+            .take_if(|p| matches!(&p.action, Action::WorkspaceRead(q) if q.thread == thread))
+            && let Action::WorkspaceRead(q) = p.action
+        {
+            q.deny();
+        }
         self.revoke_previous(None, thread);
         if let Some(p) = self.pending.as_mut()
             && let Action::Handoff(q) = &p.action
@@ -139,17 +149,17 @@ impl State {
         }
     }
 }
-impl Host {
+impl Workspace {
     pub(crate) fn profiles_changed(&self, db: &Store) {
-        if self.peers.is_empty() {
+        if self.host.peers.is_empty() {
             return;
         }
         for kind in ["mcp.list", "acp.list"] {
             if let Ok(reply) = profile::public_list(db, kind) {
-                self.broadcast(reply);
+                self.host.broadcast(reply);
             }
         }
-        self.config_changed(db);
+        self.host_config_changed();
     }
 }
 
@@ -206,6 +216,7 @@ impl Pending {
     fn allow(&self, ticket: Uuid, clicks: usize) -> bool {
         self.ticket == ticket
             && !matches!(&self.action,Action::Mcp(q) if q.working())
+            && !matches!(&self.action,Action::WorkspaceRead(q) if q.working())
             && !matches!(&self.action,Action::Handoff(q) if q.working())
             && self.ready
             && !self.revoked
@@ -217,6 +228,7 @@ impl Pending {
             Action::Handoff(q)=>q.deny(host,reason),
             Action::Report(q)=>q.deny(host,reason),
             Action::Mcp(q)=>q.deny(),
+            Action::WorkspaceRead(q)=>q.deny(),
             Action::Agent(session,_)=>session.deny(host,&self.request,reason),
             Action::Manage(_)=>host.response(self.peer,&self.request,json!({
                 "type":"error","family":if self.request["type"]=="modules.set_enabled"{"modules"}else if self.request["type"].as_str().is_some_and(|k|k.starts_with("acp.")){"acp"}else{"mcp"},
@@ -253,7 +265,7 @@ impl Workspace {
                                 }
                             }
                             if let Some(db) = self.local.as_ref() {
-                                self.host.profiles_changed(db);
+                                self.profiles_changed(db);
                             }
                         }
                         return Ok(Some(reply));
@@ -429,6 +441,7 @@ impl Workspace {
                 || p.request["type"] == "acp.toggle_enabled"
                 || matches!(&p.action, Action::Handoff(q) if !q.working())
                 || matches!(&p.action, Action::Report(_))
+                || matches!(&p.action, Action::WorkspaceRead(_))
         });
         if let Some(p) = reject {
             p.reject(&self.host, EXPIRED);
@@ -446,6 +459,7 @@ impl Workspace {
         self.expire_agent(cx);
         self.expire_reviews();
         self.poll_mcp(cx);
+        self.poll_workspace_read(cx);
         self.poll_handoff(cx);
         let state = &mut self.host.plugins;
         if let Some(p) = state
@@ -500,6 +514,7 @@ impl Workspace {
             Action::Manage(change) => (change.summary.as_str(), false),
             Action::Agent(_, prep) => (prep.preview.as_str(), true),
             Action::Mcp(q) => (q.preview.as_str(), true),
+            Action::WorkspaceRead(q) => (q.preview.as_str(), false),
             Action::Handoff(q) => (q.preview.as_str(), false),
             Action::Report(q) => (q.preview.as_str(), false),
         };
@@ -568,6 +583,7 @@ impl Workspace {
                     self.notice = e;
                 }
             }
+            Action::WorkspaceRead(q) => (*q).approve(self),
             Action::Manage(change) => match change.approve(db) {
                 Ok(reply) => {
                     if p.request["type"] == "acp.toggle_enabled" && reply["enabled"] == false {
@@ -586,9 +602,9 @@ impl Workspace {
                         }
                     }
                     if p.request["type"] == "modules.set_enabled" {
-                        self.host.profiles_changed(db);
+                        self.profiles_changed(db);
                     } else {
-                        self.host.config_changed(db);
+                        self.host_config_changed();
                     }
                     self.load_profiles();
                     self.notice = "已更新本机连接。".into();

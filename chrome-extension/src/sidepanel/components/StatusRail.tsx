@@ -207,14 +207,15 @@ export function StatusRail({
 
   const closeMenu = () => setMenuOpen(false)
   const connLabel = connectionLabel(connectionState)
-  const unattendedArmed = state.unattended?.armed === true
+  const native = !!state.config.native_approval_policy || state.desktopLaunchOnly === true
+  const unattendedArmed = !native && state.unattended?.armed === true
   const armFlags = {
     auto_approve_dangerous: state.config.auto_approve_dangerous === true,
     auto_approve_enterprise_tools: state.config.auto_approve_enterprise_tools === true,
     allow_all_schemes: state.config.allow_all_schemes === true,
   }
-  const cruiseDetail = trustStatusChip(armFlags, unattendedArmed)
-  const cruiseLabel = trustStatusChipShort(armFlags, unattendedArmed)
+  const cruiseDetail = native ? null : trustStatusChip(armFlags, unattendedArmed)
+  const cruiseLabel = native ? null : trustStatusChipShort(armFlags, unattendedArmed)
   const disarmCruise = () => {
     // Full disarm: unattended grant + cruise flags (clear_cruise on companion)
     chrome.runtime.sendMessage({ type: "security.unattended.disarm", clear_cruise: true })
@@ -294,7 +295,7 @@ export function StatusRail({
       )}
       {connectionState === "connected" ? (
         <span
-          role="status"
+          className="cm-rail-connected" role="status"
           aria-label={connLabel}
           title={connLabel}
           style={railStyles.connDot}
@@ -313,7 +314,7 @@ export function StatusRail({
         <button
           type="button"
           aria-label={connLabel}
-          title="正在连接 Companion… 点击打开连接与配对设置"
+          title="正在连接桌面端… 点击打开连接与配对设置"
           style={{
             ...railStyles.connPill,
             cursor: "pointer",
@@ -338,7 +339,7 @@ export function StatusRail({
         <span
           role="status"
           aria-label={connLabel}
-          title="Companion 未连接 — 在底部横幅中重新连接或查看日志"
+          title="桌面端未连接，可在底部重新连接或查看日志"
           style={railStyles.connPill}
         >
           <span
@@ -351,7 +352,11 @@ export function StatusRail({
           <span style={railStyles.connLabel}>{connLabel}</span>
         </span>
       )}
-      {inConversation && <ChatContextControls compact={compact} />}
+      {inConversation && state.activeThreadId && <ChatContextControls compact={compact} />}
+      <button type="button" className="cm-icon-button cm-open-settings" title="设置" aria-label="设置"
+        onClick={() => dispatch({ type: "SET_SETTINGS_OPEN", open: true })}>
+        <IconSettings size={17} />
+      </button>
       <div ref={menuRef} style={{ position: "relative", flexShrink: 0 }}
         onBlur={event => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node)) closeMenu() }}>
         <button
@@ -588,8 +593,9 @@ const railStyles: Record<string, CSSProperties> = {
     justifyContent: "flex-start",
     gap: 2,
     padding: "6px 10px",
-    borderBottom: "none",
-    background: tokens.bgElevated,
+    boxSizing: "border-box",
+    borderBottom: `1px solid ${tokens.border}`,
+    background: tokens.bg,
     flexShrink: 0,
     minHeight: 48,
   },

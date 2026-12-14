@@ -19,7 +19,7 @@ function textOf(node: any): string {
   return ""
 }
 
-function harness() {
+function harness(panelHost: { openPanelForce(panel: string): Promise<boolean> } | null = null) {
   const root = path.resolve(process.cwd(), "src/sidepanel")
   const at = (relative: string) => path.resolve(root, relative)
   const modules = new Map<string, any>()
@@ -67,6 +67,7 @@ function harness() {
   }
   const runtime = { jsx: (type: any, props: any) => ({ type, props }), jsxs: (type: any, props: any) => ({ type, props }), Fragment: "fragment" }
   const chromeValue = { runtime: {
+    id: "owned",
     get lastError() { return lastError },
     getURL: (value: string) => "chrome-extension://owned/" + value,
     sendMessage: (message: any, callback?: (response?: any) => void) => {
@@ -106,7 +107,7 @@ function harness() {
       const target = path.resolve(path.dirname(filename), id)
       if (target === at("store/agentStore") && store) return { ...store, useAgentStore: () => ({ state, dispatch }) }
       if (target === at("components/ContextPanelHost") && path.basename(filename) === "SettingsSlideout.tsx") {
-        return { ...load(target + ".tsx"), useContextPanelHostOptional: () => null }
+        return { ...load(target + ".tsx"), useContextPanelHostOptional: () => panelHost }
       }
       if (target === at("components/personal-workspace/useActivity")) return { useActivity: () => ({ snapshot: null }) }
       if (target === at("components/ThreadList")) return { createBlankThread: () => assert.fail("unrelated thread creation") }
@@ -118,7 +119,7 @@ function harness() {
     }
     vm.runInNewContext(code, {
       exports: output, require: loadDependency, chrome: chromeValue, window: { setTimeout: () => 1, clearTimeout() {}, location: { pathname: "/sidepanel.html", search: "" }, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }), addEventListener() {}, removeEventListener() {}, dispatchEvent: () => true },
-      document: { querySelector: () => null }, localStorage: { getItem: () => null, setItem() {} },
+      document: { querySelector: () => null, addEventListener() {}, removeEventListener() {} }, localStorage: { getItem: () => null, setItem() {} },
       CustomEvent: class { type: string; detail: any; constructor(type: string, options?: any) { this.type = type; this.detail = options?.detail } },
       URL, URLSearchParams, AbortController, TextEncoder, TextDecoder, crypto: { randomUUID: () => { uuidCount += 1; return uuidCount === 1 ? "owned-uuid" : `owned-uuid-${uuidCount}` } },
       requestAnimationFrame: () => 1, cancelAnimationFrame() {}, setTimeout: () => 1, clearTimeout() {}, console,
@@ -163,6 +164,7 @@ function harness() {
     dispatch, messages, messageCallbacks, actions,
     state: () => state,
     renderSlideout, openAdvanced, checkbox, handoffUi, textOf, rows, find,
+    renderPicker: () => render("picker", load(at("components/ComposerCruisePicker.tsx")).ComposerCruisePicker),
     setLastError(error?: { message: string }) { lastError = error },
     configSetIndex() {
       for (let index = messages.length - 1; index >= 0; index -= 1) if (messages[index]?.type === "config.set") return index
@@ -181,12 +183,13 @@ function harness() {
       const effects: Array<() => void> = []
       const refs: any[] = []
       let cursor = 0
-      let listener: ((message: any) => void) | undefined
+      let listener: ((message: any, sender?: object) => void) | undefined
       const react = {
         useRef(value: any) { const owned = refs[cursor] || { current: value }; refs[cursor] = owned; cursor += 1; return owned },
         useEffect(effect: () => void) { effects.push(effect) },
       }
-      const chrome = { runtime: { lastError: null, onMessage: { addListener(fn: any) { listener = fn }, removeListener() {} }, sendMessage() {}, connect: () => ({ disconnect() {} }) }, storage: { local: { get() {}, remove() {} } } }
+      const startup: any[] = []
+      const chrome = { runtime: { lastError: null, onMessage: { addListener(fn: any) { listener = fn }, removeListener() {} }, sendMessage(message:any) { startup.push(message) }, connect: () => ({ disconnect() {} }) }, storage: { local: { get() {}, remove() {} } } }
       const output: any = {}
       const code = ts.transpileModule(fs.readFileSync(at("hooks/useWebSocket.ts"), "utf8"), {
         compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
@@ -197,6 +200,10 @@ function harness() {
           if (id === "react") return react
           if (id === "../store/agentStore") return { useAgentStore: () => ({ state, dispatch }), overlayStandbyFromError: () => null }
           if (id === "../utils/settings-draft") return load(at("utils/settings-draft.ts"))
+          if (id === "../utils/native-chat") return load(at("utils/native-chat.ts"))
+          if (id === "../../shared/desktop-broadcast") return load(at("../shared/desktop-broadcast.ts"))
+          if (id === "../utils/native-cruise") return load(at("utils/native-cruise.ts"))
+          if (id === "../utils/normalize-config") return load(at("utils/normalize-config.ts"))
           if (id === "../coding-handoff/workspace-hints") return load(at("coding-handoff/workspace-hints.ts"))
           const Stub = function Stub() {}
           const fn: any = new Proxy(Stub, { get: () => fn, apply: () => undefined })
@@ -209,7 +216,7 @@ function harness() {
       output.useWebSocket()
       for (const effect of effects) effect()
       assert.equal(typeof listener, "function", "settings error listener")
-      return { send: (message: any) => listener!(message) }
+      return { startup, send: (message: any, sender?: object) => listener!(message, sender) }
     },
     designedAudit(message: string) {
       const armed = { status: "accepted" as "accepted" | "confirmed" }
@@ -287,11 +294,130 @@ test("manual desktop policies hide unsupported enterprise and cruise controls bu
     const text = textOf(view)
     assert.match(text, /企业会话授权不可用/)
     assert.match(text, /安全审计日志/)
+    assert.match(text, /网页操作 · 每次确认/)
     assert.doesNotMatch(text, /高级 · 独立闸门|全局自动批准企业高危工具|桌面最大权限/)
     const buttons = ui.rows(view).filter((node: any) => node.type === "button" && textOf(node) === "启动应用")
     assert.equal(buttons.length, policy === "manual_with_app_launch" ? 1 : 0)
+    if (policy === "manual_with_app_launch") {
+      assert.match(text, /启动应用 · 未授权/)
+      assert.match(text, /CMspark 桌面端 → 设置 → 浏览器扩展 → 启用逐次确认/)
+      assert.match(text, /允许模型申请启动/)
+      assert.equal(buttons[0].props.disabled, false)
+      const manager = ui.find(view, node => node.type === "button" && textOf(node) === "管理应用清单", "app manager link")
+      assert.equal(manager.props.disabled, true, "no workspace host in the harness")
+    } else {
+      assert.doesNotMatch(text, /管理应用清单|允许模型申请启动/)
+    }
     assert.deepEqual(ui.configSets(), [])
   }
+})
+
+function permissionMenu(ui: ReturnType<typeof harness>) {
+  const picker = ui.renderPicker()
+  const trigger = ui.find(picker, node => node.props["data-testid"] === "composer-cruise-chip", "permission trigger")
+  if (!trigger.props["aria-expanded"]) trigger.props.onClick()
+  return ui.find(ui.renderPicker(), node => node.props.role === "menu", "permission menu")
+}
+
+test("launch settings use the existing apps panel and respect pending confirmations", async () => {
+  const opened: string[] = []
+  const ui = harness({ async openPanelForce(panel) { opened.push(panel); return true } })
+  ready(ui, { native_approval_policy: "manual_with_app_launch" })
+  ui.dispatch({ type: "OPEN_SETTINGS_SECTION", section: "privacy-autonomy" })
+  ui.renderSlideout()
+  const link = ui.find(ui.renderSlideout(), n => n.type === "button" && textOf(n) === "管理应用清单", "apps handoff")
+  assert.equal(link.props.disabled, false)
+  ui.dispatch({ type: "ADD_SECURITY_CONFIRMATION", request: { confirmation_id: "in-progress" } })
+  ui.renderSlideout()
+  link.props.onClick()
+  assert.deepEqual(opened, [])
+  ui.dispatch({ type: "REMOVE_SECURITY_CONFIRMATION", confirmationId: "in-progress" })
+  ui.renderSlideout()
+  link.props.onClick()
+  await Promise.resolve()
+  assert.deepEqual(opened, ["apps"])
+  assert.deepEqual(ui.configSets(), [])
+})
+
+test("native MCP opens shared services, keeps pending approvals and never mounts legacy grants", async () => {
+  const opened: string[] = []
+  const ui = harness({ async openPanelForce(panel) { opened.push(panel); return true } })
+  const page = (view: any) => ui.find(view, n => n.props?.id === "tools-mcp", "MCP settings")
+  const legacyLeaf = page(ready(ui, {})).props.children.type
+  assert.equal(typeof legacyLeaf, "function", "legacy connections still render the grant component")
+  ready(ui, { native_approval_policy: "manual" }, "epoch:2")
+  ui.dispatch({ type: "OPEN_SETTINGS_SECTION", section: "tools-mcp" })
+  ui.renderSlideout()
+  const current = page(ui.renderSlideout())
+  assert.equal(current.props.active, true)
+  assert.match(textOf(current), /独立版不提供出站 MCP 授权/)
+  assert.ok(!ui.rows(current).some(n => n.type === legacyLeaf))
+  const link = ui.find(current, n => n.type === "button" && textOf(n) === "打开 MCP 面板", "MCP handoff")
+  ui.dispatch({ type: "ADD_SECURITY_CONFIRMATION", request: { confirmation_id: "pending" } })
+  ui.renderSlideout()
+  link.props.onClick()
+  assert.deepEqual(opened, [])
+  ui.dispatch({ type: "REMOVE_SECURITY_CONFIRMATION", confirmationId: "pending" })
+  ui.renderSlideout()
+  link.props.onClick()
+  await Promise.resolve()
+  assert.deepEqual(opened, ["mcp"])
+  ui.dispatch({ type: "SET_CONNECTION", state: "disconnected" })
+  const offline = page(ui.renderSlideout())
+  assert.match(textOf(offline), /先连接桌面端/)
+  assert.ok(!ui.rows(offline).some(n => n.type === legacyLeaf || n.type === "button"))
+  assert.deepEqual(ui.configSets(), [])
+})
+
+test("the launch-only picker opens a separate dialog without changing the web policy", () => {
+  const ui = harness()
+  ready(ui, { native_approval_policy: "manual_with_app_launch" })
+  assert.match(textOf(ui.renderPicker()), /权限设置/)
+  const menu = permissionMenu(ui)
+  const web = ui.find(menu, n => n.props.role === "menuitem" && textOf(n) === "网页操作 · 每次确认", "fixed web policy")
+  assert.equal(web.props["aria-disabled"], "true")
+  assert.equal(web.props.onClick, undefined)
+  const launch = ui.find(menu, n => n.type === "button" && textOf(n).includes("启动应用"), "app launch action")
+  assert.match(textOf(launch), /未授权/)
+  assert.doesNotMatch(textOf(menu), /巡航|桌面最大权限/)
+  launch.props.onClick()
+  ui.find(ui.renderPicker(), n => n.type?.name === "DesktopMaximumDialog", "review dialog")
+  assert.deepEqual(ui.configSets(), [])
+  assert.ok(!ui.messages.some(m => m.type.endsWith(".arm") || m.type.endsWith(".disarm")))
+})
+
+test("app launch management in the picker and settings follows expiration and connection state", () => {
+  const ui = harness()
+  ready(ui, { native_approval_policy: "manual_with_app_launch" })
+  ui.dispatch({ type: "SET_DESKTOP_MAXIMUM", launchOnly: true, expiresAt: Date.now() + 60000 })
+  assert.match(textOf(permissionMenu(ui)), /管理授权/)
+  assert.match(textOf(ui.renderSlideout()), /管理启动授权/)
+  ui.dispatch({ type: "SET_DESKTOP_MAXIMUM", launchOnly: true, expiresAt: Date.now() - 1 })
+  assert.match(textOf(permissionMenu(ui)), /未授权/)
+  assert.match(textOf(ui.renderSlideout()), /启动应用 · 未授权/)
+  ui.dispatch({ type: "SET_UNATTENDED_STATUS", unattended: { armed: true, expiresAt: Date.now() + 60000 } })
+  assert.match(textOf(permissionMenu(ui)), /撤销授权/)
+  assert.match(textOf(ui.renderSlideout()), /撤销启动权限/)
+  ui.dispatch({ type: "SET_CONNECTION", state: "disconnected" })
+  assert.doesNotMatch(textOf(permissionMenu(ui)), /启动应用|管理授权|撤销授权|巡航/)
+  const disabled = ui.find(ui.renderSlideout(), n => n.type === "button" && textOf(n) === "启动应用", "offline launch")
+  assert.equal(disabled.props.disabled, true)
+  assert.deepEqual(ui.configSets(), [])
+})
+
+test("manual policy takes precedence over stale launch status and legacy cruise slots remain available on older hosts", () => {
+  const ui = harness()
+  ready(ui, { native_approval_policy: "manual" })
+  ui.dispatch({ type: "SET_DESKTOP_MAXIMUM", launchOnly: true, expiresAt: Date.now() + 60000 })
+  const menu = permissionMenu(ui)
+  assert.match(textOf(menu), /网页操作 · 每次确认/)
+  assert.equal(ui.rows(menu).filter(n => n.type === "button").length, 0)
+  assert.doesNotMatch(textOf(ui.renderSlideout()), /管理应用清单|管理启动授权/)
+  const legacy = harness()
+  ready(legacy, {})
+  const legacyMenu = permissionMenu(legacy)
+  assert.match(textOf(legacyMenu), /桌面最大权限/)
+  assert.ok(legacy.rows(legacyMenu).some(n => n.props["data-testid"]?.startsWith("composer-cruise-slot-")))
 })
 
 test("output limit control keeps an explicit draft value when a bad number edit reads as empty", () => {
@@ -783,9 +909,98 @@ test("a confirmed main save keeps settings open for another save", () => {
   assert.equal(ui.state().settingsSave.pending?.patch.model_name, "next")
 })
 
+test("cruise status in composer and settings follows worker snapshots without changing launch access", () => {
+  const ui = harness()
+  const policy = "manual_with_app_launch"
+  ready(ui, { native_approval_policy: policy })
+  const socket = ui.errorSocket()
+  const worker = { id: "owned" }, other = { ...worker, tab: {} }
+  const off = {tier:"off", pending:null, expires_at:0, revision:crypto.randomUUID(), remaining:0,
+    tools_enabled:false, available:true, reason:""}
+  const frame = { type:"config.updated", config_revision:"epoch:2",
+    config:{native_approval_policy:policy, native_cruise:off} }
+  socket.send(frame, other)
+  assert.equal(ui.state().nativeCruise, undefined)
+  socket.send(frame, worker)
+  assert.equal(ui.state().nativeCruise.tier, "off")
+  const chip = () => ui.find(ui.renderPicker(), n => n.props?.["data-testid"] === "composer-cruise-chip", "permissions")
+  chip().props.onClick()
+  const picker = () => ui.find(ui.renderPicker(), n => n.type?.name === "NativeCruiseControls", "composer cruise")
+  assert.equal(picker().props.compact, true)
+  const status = { ...off, type:"native.cruise.status", pending:"full", revision:crypto.randomUUID() }
+  socket.send(status, other)
+  assert.equal(picker().props.status.pending, null)
+  socket.send(status, worker)
+  assert.equal(picker().props.status.pending,"full")
+  assert.match(textOf(chip()), /每次确认/)
+  ui.find(ui.renderPicker(), n => n.type?.name === "StopCruise", "cancel or revoke")
+  socket.send({ ...status, tier:"full",pending:null, tools_enabled:true, remaining:297,
+    expires_at:Date.now()+60000,revision:crypto.randomUUID() }, worker)
+  assert.match(textOf(chip()), /全自动巡航/)
+  ui.dispatch({ type:"OPEN_SETTINGS_SECTION",section:"privacy-autonomy" })
+  ui.renderSlideout()
+  const view = ui.renderSlideout()
+  const controls = ui.find(view, n => n.type?.name === "NativeCruiseControls", "settings cruise")
+  assert.equal(controls.props.status, picker().props.status)
+  assert.match(textOf(view),/启动应用 · 未授权/)
+  assert.doesNotMatch(textOf(view), /未提供巡航状态/)
+  assert.ok(ui.messages.some(m => m.type === "native.cruise.get"))
+  assert.equal(ui.configSets().length,0)
+  socket.send({type:"connected"},worker)
+  const configs = () => socket.startup.filter(m => m.type === "config.get").length
+  assert.equal(configs(),1)
+  socket.send({type:"thread.mutation.connection",state:"disconnected"},other)
+  assert.equal(ui.state().nativeCruise.tier,"full")
+  socket.send({type:"thread.mutation.connection",state:"disconnected"},worker)
+  socket.send(status, worker)
+  assert.equal(ui.state().nativeCruise, undefined)
+  assert.match(textOf(chip()),/待连接/)
+  socket.send({type:"connected"},worker)
+  assert.equal(configs(),2,"fast reconnect must fetch a new desktop snapshot")
+  socket.send(status, worker)
+  assert.equal(ui.state().nativeCruise, undefined)
+  socket.send(frame,worker)
+  assert.equal(ui.state().nativeCruise.tier,"off")
+})
+
+test("native chat snapshots update the active route independently of the local model and preference draft", () => {
+  const ui = harness()
+  const home = ready(ui, { native_approval_policy: "manual" })
+  ui.find(home, node => node.type?.name === "SettingsShortcuts", "settings shortcuts").props.onOpen("model-chat")
+  const socket = ui.errorSocket()
+  const update = (authorized: boolean) => socket.send({
+    type: "config.updated", source: "companion", config_revision: "epoch:1",
+    config: {
+      native_approval_policy: "manual",
+      native_chat: { protocol: "responses", model_name: "demo-remote", ready: true, authorized },
+      llm: { model_name: "task-default", protocol: "openai", reasoning_effort: "low" },
+    },
+  })
+  update(false)
+  const connection = () => ui.find(ui.renderSlideout(), n => n.type?.name === "NativeChatConnection", "native chat").props
+  assert.equal(connection().chat.protocol, "responses")
+  assert.equal(connection().active, true)
+  assert.equal(connection().chat.authorized, false)
+  ui.find(ui.renderSlideout(), n => n.props?.id === "reasoning-effort", "reasoning").props.onChange({ target: { value: "high" } })
+  update(true)
+  assert.equal(connection().chat.authorized, true)
+  assert.equal(ui.state().settingsDraft.value.reasoning_effort, "high")
+  assert.equal(ui.state().config.model_name, "task-default")
+  assert.equal(ui.rows(ui.renderSlideout()).some((n: any) => n.props?.children === "测试模型连接"), false)
+  const prior = ui.state().testResult
+  socket.send({ type: "config.testResult", id: "native-chat-test-abc", ok: true, model_name: "demo-remote" })
+  assert.equal(ui.state().testResult, prior)
+  assert.equal(ui.configSets().length, 0)
+  ui.dispatch({ type: "SET_CONNECTION", state: "disconnected" })
+  assert.equal(connection().chat, undefined)
+  assert.equal(connection().connected, false)
+})
+
 test("the model test clears an earlier fallback error and submits one sequential probe", () => {
   const ui = harness()
-  ready(ui, { vision_enabled: true })
+  const home = ready(ui, { vision_enabled: true })
+  assert.equal(ui.rows(home).some((n: any) => n.props?.children === "测试模型连接"), false)
+  ui.find(home, node => node.type?.name === "SettingsShortcuts", "settings shortcuts").props.onOpen("model-chat")
   const socket = ui.errorSocket()
   socket.send({ type: "config.testResult", ok: true, native_vision: false, vision_fallback: { ok: false, error: "旧结果" } })
   assert.match(ui.state().testVisionResult, /旧结果/)

@@ -54,10 +54,25 @@ block.listen(0,'127.0.0.1');await once(block,'listening')
 const localEnv={HOME:profile,TMPDIR:profile,PATH:'/usr/bin:/bin:/usr/sbin:/sbin'}
 
 const calls=[]
+const cruiseCalls=[]
 const model=http.createServer(async(req,res)=>{
  let body=""
  for await(const buf of req)body+=buf
  const request=JSON.parse(body)
+ if(request.stream===false && request.messages.some(m=>m.role==="user" && m.content==="巡航测试")){
+   const results=request.messages.filter(m=>m.role==="tool").map(m=>JSON.parse(m.content))
+   const first=results[0]?.data
+   const source=Array.isArray(first) && first.find(t=>t.origin===origin)
+   const name=results.length===0?"list_tabs":results.length===1 && source?"get_page_text":""
+   const args=name==="get_page_text"?{tabId:source.id}:{}
+   if(name)cruiseCalls.push(name)
+   const complete=JSON.stringify(results.at(-1)?.data||{}).includes("LOOPBACK_VISIBLE_TEXT")
+   const message=name?{role:"assistant",content:null,tool_calls:[{id:"c-"+results.length,type:"function",function:{name,arguments:JSON.stringify(args)}}]}:
+       {role:"assistant",content:complete?"巡航已读取合成页":"巡航未读取合成页"}
+   res.writeHead(200,{"Content-Type":"application/json"})
+   res.end(JSON.stringify({choices:[{index:0,finish_reason:name?"tool_calls":"stop",message}]}))
+   return
+ }
  calls.push(request.messages.at(-1).content)
  res.writeHead(200,{"Content-Type":"text/event-stream"})
  res.end('data: {"choices":[{"delta":{"content":"真实侧栏应答"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
@@ -106,7 +121,7 @@ async function read(s,expr){
  if(r.exceptionDetails)throw new Error('read DOM '+r.exceptionDetails.exception?.description)
  return r.result.value
 }
-const inspect=s=>read(s,'({path:location.pathname,visible:!document.hidden,focus:document.hasFocus(),state:document.readyState,title:document.title,buttons:[...document.querySelectorAll("button")].filter(b=>b.offsetWidth).map(b=>b.textContent.trim()||b.title||b.ariaLabel).slice(0,35)})')
+const inspect=s=>read(s,'({path:location.pathname,alert:document.querySelector("[role=alert]")?.textContent,visible:!document.hidden,focus:document.hasFocus(),state:document.readyState,title:document.title,buttons:[...document.querySelectorAll("button")].filter(b=>b.offsetWidth).map(b=>b.textContent.trim()||b.title||b.ariaLabel).slice(0,35)})')
 const buttons=(s,text)=>read(s,'[...document.querySelectorAll("button")].some(b=>b.offsetWidth && b.textContent.trim()==='+JSON.stringify(text)+')')
 async function click(s,name){
  let point=await wait('visible button '+name,()=>read(s, `(()=>{const e=${name.startsWith('#')?'document.querySelector('+JSON.stringify(name)+')':'[...document.querySelectorAll("button")].find(b=>b.textContent.trim()==='+JSON.stringify(name)+'&&b.offsetWidth&&!b.disabled&&b.getAttribute("aria-disabled")!=="true")'};if(!e)return null;e.scrollIntoView({block:"center",behavior:"instant"});const r=e.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;return e.contains(document.elementFromPoint(x,y))?{x,y}:null})()`))
@@ -130,7 +145,10 @@ async function setup(){
  await wait('popup rendered',()=>buttons(popup,'打开侧边栏'))
  console.log('Popup',await inspect(popup))
  await click(popup,'打开侧边栏')
- const target=await wait('real sidepanel',()=>findTarget(extBase+'sidepanel.html'))
+ const target=await wait('real sidepanel',()=>findTarget(extBase+'sidepanel.html')).catch(async error=>{
+    console.error('Popup after click',await inspect(popup).catch(()=>null))
+    throw error
+ })
  panel=await attach(target.targetId)
  await wait('side panel rendered',async()=>(await pageText(panel)).length>6,9000)
  await delay(1250)
@@ -177,6 +195,79 @@ try{
  await wait("desktop history",()=>read(panel,'window.frameTypes.some(v=>v[0]==="thread.messages"&&v[1]==='+JSON.stringify(thread)+')'))
  assert.equal(await read(panel,'document.querySelector(".cm-chat-content").innerText.includes("desktop")'),false)
  pass("desktop commit visible over authenticated MV3, stale selection cannot replace current thread")
+
+ // History replaces the composer. Its menu must still have room to render.
+ await read(panel,'document.querySelector(".cm-thread-manager-trigger").id="show-history"')
+ await click(panel,"#show-history")
+ await read(panel,'document.querySelector(".cm-thread-management-title [aria-haspopup=menu]").id="manage-history"')
+ await click(panel,"#manage-history")
+ await wait("visible management menu",()=>read(panel,'document.querySelector(".cm-history-menu")?.clientHeight>120'))
+ await send("Input.dispatchKeyEvent",{type:"rawKeyDown",key:"Escape",code:"Escape",windowsVirtualKeyCode:27},panel)
+ await send("Input.dispatchKeyEvent",{type:"keyUp",key:"Escape",code:"Escape",windowsVirtualKeyCode:27},panel)
+ await wait("menu returns focus",()=>read(panel,'document.activeElement?.id==="manage-history" && !document.querySelector(".cm-history-menu")'))
+ await read(panel,'document.querySelector(".cm-thread-management-title [aria-label=关闭历史对话]").id="close-history"')
+ await click(panel,"#close-history")
+ pass("history menu remains usable with the composer hidden and restores focus")
+
+ const byId=id=>'[data-testid="'+id+'"]'
+ const cruise=id=>'composer-cruise-'+id
+ const visibleControl=async id=>{
+   const selector=JSON.stringify(byId(id))
+   await wait("control "+id,()=>read(panel,`(()=>{const b=document.querySelector(${selector});if(!b?.offsetWidth)return false;b.id=${JSON.stringify(id)};return true})()`))
+   await click(panel,"#"+id)
+ }
+ await visibleControl(cruise("chip"))
+ for(const slot of ["off","browser","full","full_protocol"]){
+   assert(await read(panel,`!!document.querySelector('${byId(cruise("slot-"+slot))}')?.offsetWidth`))
+ }
+ await visibleControl(cruise("slot-browser"))
+ await visibleControl(cruise("phrase"))
+ assert(await read(panel,`document.querySelector('${byId(cruise("arm-confirm"))}').disabled`))
+ await send("Input.insertText",{text:"我了解风险"},panel)
+ await visibleControl(cruise("arm-confirm"))
+ const chipTitle=()=>read(panel,`document.querySelector('${byId(cruise("chip"))}').title`)
+ await wait("desktop approval pending",async()=>(await chipTitle()).includes("等待桌面"))
+ assert((await chipTitle()).includes("每次确认"))
+ rust.stdin.write("approve-cruise\n")
+ await wait("desktop grant",async()=>(await chipTitle()).includes("300 次"))
+ if(await read(panel,`!!document.querySelector('${byId(cruise("menu"))}')?.offsetWidth`))await visibleControl(cruise("chip"))
+ const confirmations=()=>read(panel,'window.frameTypes.filter(m=>m[0]==="security.confirmation.request").length')
+ const before=await confirmations()
+ await click(panel,"#real-composer")
+ await send("Input.insertText",{text:"巡航测试"},panel)
+ await send("Input.dispatchKeyEvent",{type:"rawKeyDown",key:"Enter",code:"Enter",windowsVirtualKeyCode:13},panel)
+ await send("Input.dispatchKeyEvent",{type:"keyUp",key:"Enter",code:"Enter",windowsVirtualKeyCode:13},panel)
+ await wait("two autonomous calls",async()=>(await pageText(panel)).includes("巡航已读取合成页"))
+ assert.deepEqual(cruiseCalls,["list_tabs","get_page_text"])
+ assert.equal(await confirmations(),before)
+ await wait("usage",async()=>(await chipTitle()).includes("298 次"))
+ await visibleControl("native-cruise-revoke")
+ await wait("downgrade",async()=>(await chipTitle()).includes("每次确认"))
+ pass("opt-in browser cruise executes two page tools without confirmation and revokes from the composer")
+
+ // The model shortcut must reflect the paired desktop, even when the user
+ // prepares another connection. A protocol choice cannot change live routing.
+ await read(panel,'document.querySelector(".cm-chat-model").id="chat-settings"')
+ await click(panel,"#chat-settings")
+ await wait("live desktop chat model",()=>read(panel,'document.querySelector(".cm-native-chat-current strong")?.textContent==="fixture"'))
+ const protocolSelect='document.querySelector(".cm-native-chat-protocol select")'
+ assert.deepEqual(await read(panel,`Array.from(${protocolSelect}.options,o=>o.value)`),["local","openai","responses","anthropic","gemini"])
+ assert.equal(await read(panel,`${protocolSelect}.value`),"local")
+ await click(panel,"测试当前连接")
+ await wait("current model probe",()=>read(panel,'document.querySelector(".cm-native-chat [role=status]")?.textContent.includes("当前模型连接成功")'))
+ assert.match(calls[2],/连接测试/)
+ const afterProbe = calls.length
+ for(const protocol of ["responses","gemini"]){
+   await read(panel,`(()=>{const select=${protocolSelect};select.value=${JSON.stringify(protocol)};select.dispatchEvent(new Event('change',{bubbles:true}))})()`)
+   assert.equal(await read(panel,`${protocolSelect}.value`),protocol)
+   assert.equal(await read(panel,'document.querySelector(".cm-native-chat-current strong").textContent'),"fixture")
+   assert.equal(await read(panel,'!!document.querySelector(".cm-native-chat input[type=password]")'),false)
+ }
+ await click(panel,"在桌面端配置")
+ await wait("desktop acknowledged model setup",()=>read(panel,'document.querySelector(".cm-native-chat [role=status]")?.textContent.includes("已打开")'))
+ assert.equal(await read(panel,'document.querySelector(".cm-native-chat-current strong").textContent'),"fixture")
+ assert.equal(calls.length,afterProbe)
+ pass("five chat protocols and an acknowledged Gemini handoff, with no model switch or inference")
 }catch(e){
  console.error("FAIL",e.stack)
  if(panel)console.log("events",calls.length,JSON.stringify(await read(panel,"window.frameTypes")).slice(-1200))

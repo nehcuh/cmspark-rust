@@ -24,20 +24,8 @@ pub(crate) struct Label {
     model: String,
 }
 impl Label {
-    fn protocol(p: Provider) -> &'static str {
-        match p {
-            Provider::Local => "local",
-            Provider::OpenAi => "openai",
-            Provider::Responses => "responses",
-            Provider::Anthropic => "anthropic",
-            Provider::Gemini => "gemini",
-        }
-    }
     fn provider(&self) -> Result<Provider> {
-        Provider::ALL
-            .into_iter()
-            .find(|p| Self::protocol(*p) == self.protocol)
-            .ok_or_else(|| INVALID.into())
+        Provider::from_protocol(&self.protocol).ok_or_else(|| INVALID.into())
     }
     pub(crate) fn summary(&self) -> String {
         format!(
@@ -165,7 +153,7 @@ impl Workspace {
         Record {
             label: Label {
                 id: uuid::Uuid::new_v4().to_string(),
-                protocol: Label::protocol(self.connection_state.provider).to_owned(),
+                protocol: self.connection_state.provider.protocol().to_owned(),
                 base: self.base.read(cx).value().to_string(),
                 model: self.model.read(cx).value().trim().to_owned(),
             },

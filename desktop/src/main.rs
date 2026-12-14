@@ -862,6 +862,7 @@ impl Workspace {
         if self.page != p {
             self.studio.cancel_approvals();
             self.host.pair_settings = false;
+            self.host.chat_setup = None;
             self.task_models = None;
         }
         if self.page == Page::Resources {

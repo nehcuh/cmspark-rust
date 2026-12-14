@@ -8,6 +8,7 @@ mod document;
 mod folders;
 pub(crate) mod graph;
 pub(crate) mod import;
+pub(crate) mod learn;
 pub(crate) mod matched;
 mod minutes;
 pub(crate) use minutes::{MinutesEntry, minutes_text};

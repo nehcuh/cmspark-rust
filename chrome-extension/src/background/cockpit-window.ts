@@ -17,6 +17,12 @@ let persistence: Promise<void> = Promise.resolve()
 
 export function getCockpitWindowId(): number | null { return owner.id }
 export function cockpitUrl(): string { return chrome.runtime.getURL(COCKPIT_PATH) }
+/** Runtime sender metadata comes from Chrome, never from the request body. */
+export function isCockpitSender(sender?: chrome.runtime.MessageSender): boolean {
+  return !!sender?.id && sender.id === chrome.runtime.id && sender.frameId === 0 &&
+    !!sender.documentId && sender.url === cockpitUrl() &&
+    (sender.documentLifecycle == null || sender.documentLifecycle === "active")
+}
 export function isCockpitTabUrl(tabUrl: string | undefined, expectedBase: string): boolean {
   if (!tabUrl) return false
   try {

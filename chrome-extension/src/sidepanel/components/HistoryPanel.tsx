@@ -58,7 +58,7 @@ export function HistoryPanel() {
   // 导出确认（tool_name = history.export）没有 thread_id，聊天流里的确认卡按线程过滤，
   // 面板打开时没有任何可见表面——用户点导出只会等到 45 秒后端超时。这里就地给出可信表面。
   const pendingExportConfirm = (state.pendingSecurityConfirmations ?? []).find(
-    request => request.tool_name === "history.export",
+    request => request.tool_name === "history.export" && !request.cockpit_only,
   )
 
   const request = (next: HistoryFilters) => {

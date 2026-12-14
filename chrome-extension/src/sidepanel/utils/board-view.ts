@@ -39,9 +39,14 @@ export function readBoardView(raw: unknown) {
         return intents[index].status === "done" ? [] : [`第 ${index + 1} 步`]
       })
       const done = i.status === "done"
+      const heartbeat = Date.parse(text(i.heartbeat_at))
+      const checked = Number.isFinite(heartbeat)
+        ? " · 上次核对 " + new Date(heartbeat).toLocaleTimeString("zh-CN", { hour12: false })
+        : ""
       const label = done ? "已完成"
         : i.status === "abandoned" ? "已取消"
-        : i.status === "claimed" ? "进行中"
+        : i.runtime_status === "running" && i.renewal_required === true ? "运行中，领取已过期，需重新核对" + checked
+        : i.status === "claimed" ? "进行中" + checked
         : i.runtime_status === "awaiting_collection" ? "待读取结果"
         : i.next_action === "review_result" ? "待复核"
         : waiting.length ? "等待" + waiting.join("、")

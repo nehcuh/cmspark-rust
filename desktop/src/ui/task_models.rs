@@ -173,7 +173,7 @@ impl Workspace {
                     "任务模型已更新，主对话连接保持不变。".into()
                 }
             };
-            self.host.config_changed(db);
+            self.host_config_changed();
         } else {
             self.notice = match name(&reply.response["error"]) {
                 "CONFIG_REVISION_CONFLICT" => {

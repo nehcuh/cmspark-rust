@@ -10,6 +10,31 @@ use grants::{Grants, Kind};
 use uuid::Uuid;
 
 const DENIED: &str = "请先在桌面设置中核对应用并授权本次连接。";
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum LaunchBlocker {
+    LocalModelRequired,
+    ToolsDisabled,
+    NoApps,
+    AppsIneligible,
+    Busy,
+}
+
+impl LaunchBlocker {
+    fn guidance(self) -> &'static str {
+        match self {
+            Self::LocalModelRequired => "请在桌面「设置」选择本机服务，保存主对话模型后再检查。",
+            Self::ToolsDisabled => "请在桌面「设置 → 浏览器扩展」启用浏览器工具，再重新检查。",
+            Self::NoApps => "请在桌面「设置 → 浏览器扩展」选择至少一个允许申请启动的应用。",
+            Self::AppsIneligible => {
+                "请在「应用」面板启用应用，选择「允许模型申请启动」，并在桌面确认清单变更。"
+            }
+            Self::Busy => "请先在桌面处理待确认的应用请求或撤销已有启动授权，再重新检查。",
+        }
+    }
+}
+
 pub(crate) struct LaunchPermit(Target);
 impl LaunchPermit {
     pub(crate) fn target(self) -> Target {
@@ -140,13 +165,14 @@ impl Apps {
 }
 
 impl Workspace {
-    pub(super) fn app_scope(&self) -> Scope {
-        let model = if self.host.tools
-            && !self.chosen.is_empty()
+    pub(crate) fn launch_model_ready(&self) -> bool {
+        !self.chosen.is_empty()
             && self
                 .active_endpoint()
                 .is_ok_and(|e| e.provider() == crate::inference::Provider::Local)
-        {
+    }
+    pub(super) fn app_scope(&self) -> Scope {
+        let model = if self.host.tools && self.launch_model_ready() {
             format!("{}\n{}", self.chosen, self.endpoint)
         } else {
             String::new()
@@ -160,6 +186,26 @@ impl Workspace {
             .map(|(t, _)| (t.token().to_owned(), t.label().to_owned()))
             .collect();
         Scope { model, apps }
+    }
+    // Only enum values cross the wire. The model and address remain on the desktop.
+    fn launch_blockers(&self, scope: &Scope) -> Vec<LaunchBlocker> {
+        let apps = &self.host.apps;
+        let mut blockers = vec![];
+        if !self.launch_model_ready() {
+            blockers.push(LaunchBlocker::LocalModelRequired);
+        }
+        if !self.host.tools {
+            blockers.push(LaunchBlocker::ToolsDisabled);
+        }
+        if apps.chosen.is_empty() {
+            blockers.push(LaunchBlocker::NoApps);
+        } else if scope.apps.is_empty() {
+            blockers.push(LaunchBlocker::AppsIneligible);
+        }
+        if apps.catalog.busy() || apps.windows.busy() || apps.grants.occupied() {
+            blockers.push(LaunchBlocker::Busy);
+        }
+        blockers
     }
     pub(crate) fn select_launch_target(&mut self, t: Target, cx: &mut Context<Self>) {
         self.revoke_launch_grant();
@@ -227,14 +273,24 @@ impl Workspace {
         }
         let scope = self.app_scope();
         let frames = self.host.apps.grants.tick(&scope);
-        self.host.send_all(frames);
-        if kind.ends_with(".arm")
-            && (scope.model.is_empty()
-                || scope.apps.is_empty()
-                || self.host.apps.catalog.busy()
-                || self.host.apps.windows.busy())
-        {
-            return json!({"type":if kind.starts_with("computer."){"computer.maximum.error"}else{"security.unattended.error"},"error":DENIED});
+        if !frames.is_empty() {
+            self.host.send_all(frames);
+            cx.notify();
+        }
+        if kind == "computer.maximum.review" || kind.ends_with(".arm") {
+            let blockers = self.launch_blockers(&scope);
+            if kind == "computer.maximum.review" {
+                return self.host.apps.grants.review(peer, &scope, &blockers);
+            }
+            if let Some(reason) = blockers.first() {
+                if kind == "computer.maximum.arm" {
+                    self.host.apps.grants.discard_review(peer);
+                }
+                return json!({
+                    "type": if kind.starts_with("computer.") { "computer.maximum.error" } else { "security.unattended.error" },
+                    "error": reason.guidance()
+                });
+            }
         }
         let frame = self.host.apps.grants.request(peer, m, &scope);
         if frame["type"] == "native.approval.pending" {

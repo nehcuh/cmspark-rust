@@ -2,6 +2,7 @@ import { nativeDownload, discardDownloads, directCapable } from "./native-downlo
 import { nativePicture, reviewCapable, discardPictures } from "./native-picture"
 import { browserSiteTarget } from "./browser-site-target"
 import { articleOrigin } from "./native-article"
+import { mailtoSource, plainMailto } from "./native-mailto"
 
 type Result = { success: boolean; error?: string; data?: any }
 type Client = {
@@ -168,6 +169,7 @@ export async function withToolConnection(connection: ToolConnection | undefined,
       // The keyed fingerprint covers query and fragment. Neither leaves
       // the worker. Rust retains the fingerprint locally, outside the model.
       data.push({id:tab.id, url:site.url, title:tab.title, active:tab.active, navigation_key:site.navigation_key,
+        ...(mailtoSource(tab) ? {mailto_links:true} : {}),
         ...(tab.active && !tab.discarded && articleOrigin(tab.url) ? {article_source:true} : {}),
         ...(directCapable(tab) ? { direct_text: true } : {}),
         ...(reviewCapable(tab) ? { picture_review:true } : {}),
@@ -223,6 +225,18 @@ export async function withToolConnection(connection: ToolConnection | undefined,
       !connection.current()) return changed
   if (tool === "navigate" && Object.hasOwn(params, "open_article")) {
     return openArticle(connection, params, run, createArticle)
+  }
+  if (tool === "navigate" && plainMailto(params.target_url)) {
+    // A draft request never changes the expected destination of this tab.
+    // No tab.navigated signal may include its address.
+    if (Object.keys(params).length !== 4 || !Object.hasOwn(params, "element_id") ||
+        !mailtoSource(await chrome.tabs.get(params.tabId)) || !connection.current()) return changed
+    const result = await run()
+    if (!connection.current() || !result.success) return connection.current() ? result : changed
+    const data = result.data
+    if (data?.dispatched !== "navigate" || data.target_url !== params.target_url ||
+        data.locator_kind !== "snapshot" || data.effect_verified !== false) return changed
+    return {success:true,data:{dispatched:"navigate",target_url:params.target_url,locator_kind:"snapshot",effect_verified:false}}
   }
   const comparison=tool==="get_page_text" && params.review_comparison===true
   if (comparison && (Object.keys(params).some(k=>!["tabId","review_comparison","__thread_id"].includes(k)) ||

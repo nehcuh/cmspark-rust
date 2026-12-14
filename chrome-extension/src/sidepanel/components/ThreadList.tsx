@@ -2,7 +2,7 @@ import { exportObsidian } from "../utils/obsidian-export"
 // Thread list — Timeline IA: today/yesterday + month→day, multi-select, tags view (P1).
 // Wave A: untagged batch extract, tldr row, portal menu, tag cloud fold, N/M progress.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { useAgentStore } from "../store/agentStore"
 import { threadHistoryRequestId } from "../../utils/thread-history"
@@ -10,7 +10,7 @@ import { tokens } from "../ui/tokens"
 import { ThreadMetadataEditor } from "./ThreadMetadataEditor"
 import { aiThreadGroup, threadTags } from "../utils/thread-management"
 import { mutateThreads } from "../utils/thread-mutations"
-import { IconHistory } from "../ui/icons"
+import { IconHistory, IconMore, IconSearch } from "../ui/icons"
 import { popupMenuStyles } from "../ui/popupMenuStyles"
 import type { Thread } from "../types"
 import { projectCopy } from "../navigation/project-copy"
@@ -133,7 +133,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
   function closeExtractConfirmation() {
     setConfirmExtract(false)
     const trigger = extractTrigger.current
-    const target = trigger?.isConnected ? trigger : historyRef.current?.querySelector<HTMLElement>("[data-extract-untagged]")
+    const target = trigger?.isConnected ? trigger : menuBtnRef.current
     target?.focus()
   }
   function returnManagerFocus() {
@@ -168,6 +168,8 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
   const [expandState, setExpandState] = useState<ThreadListExpandState>(loadExpandState)
   const [expandedDays, setExpandedDays] = useState<Set<string>>(() => new Set())
   const [menuOpen, setMenuOpen] = useState(false)
+  const [actionsThreadId, setActionsThreadId] = useState<string | null>(null)
+  const rowActionsId = useId()
   const menuOpenRef = useRef(menuOpen)
   useEffect(() => { menuOpenRef.current = menuOpen }, [menuOpen])
   const [menuPos, setMenuPos] = useState<{ top: number; right: number } | null>(null)
@@ -568,6 +570,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
     })
   }, [selectableIds])
   useEffect(() => { setPendingDelete(null) }, [view, activeTag, query, trashView])
+  useEffect(() => { setActionsThreadId(null) }, [open, view, activeTag, query, projectFilter, trashView, selectMode])
 
   const cleanupSelectableIds = useMemo(() => new Set(cleanupSuggestions
     .map(s => s.thread_id)
@@ -928,6 +931,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
   }
 
   const closeTrashView = () => {
+    setMenuOpen(false)
     setTrashView(false)
     chrome.runtime.sendMessage({ type: "thread.list" })
   }
@@ -972,9 +976,11 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
     const place = () => {
       const r = document.querySelector(".cm-status-rail")?.getBoundingClientRect() || triggerRef.current?.getBoundingClientRect()
       const top = Math.round((r?.bottom ?? 48) + 6)
+      const dock = document.querySelector<HTMLElement>(".cm-composer-dock")?.getBoundingClientRect()
+      const bottom = dock?.height ? dock.top - 8 : window.innerHeight - 12
       setPanelBox({
         top,
-        maxHeight: Math.max(0, Math.min(window.innerHeight - top - 12, (document.querySelector<HTMLElement>(".cm-composer-dock")?.getBoundingClientRect().top ?? window.innerHeight) - top - 8)),
+        maxHeight: Math.max(0, Math.min(window.innerHeight - 12, bottom) - top),
       })
     }
     place()
@@ -987,13 +993,18 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
     return () => { window.removeEventListener("resize", place); observer.disconnect() }
   }, [open, selectMode, view])
 
+  useEffect(() => {
+    if (menuOpen && menuPos) historyMenuRef.current?.querySelector<HTMLButtonElement>("button:enabled")?.focus({ preventScroll: true })
+  }, [menuOpen, !!menuPos])
+
   // Outside actions remain directly usable (not intercepted by a transparent backdrop).
   useEffect(() => {
     if (!open) return
     const outside = (event: MouseEvent) => {
       const target = event.target as Node
+      if (!menuBtnRef.current?.contains(target) && !historyMenuRef.current?.contains(target)) setMenuOpen(false)
       if (!historyRef.current?.contains(target) && !triggerRef.current?.contains(target) && !historyMenuRef.current?.contains(target)) {
-        setOpen(false); setMenuOpen(false); exitSelectMode()
+        setOpen(false); exitSelectMode()
       }
     }
     document.addEventListener("mousedown", outside)
@@ -1021,13 +1032,20 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
     return () => document.removeEventListener("keydown", key)
   }, [open, !!panelBox, confirmExtract])
 
-  const closeMetadataEditor = (threadId = editingThread?.id) => {
-    setEditingThread(null)
+  const returnRowFocus = (threadId: string | undefined, selector: string) => {
     requestAnimationFrame(() => {
       const row = threadId ? historyRef.current?.querySelector(`[data-thread-id="${CSS.escape(threadId)}"]`) : null
-      const target = row?.querySelector<HTMLElement>('button[title="编辑标签与分组"]') || historyRef.current?.querySelector<HTMLElement>('input[type="search"]')
+      const target = row?.querySelector<HTMLElement>(selector) || row?.querySelector<HTMLElement>(".cm-thread-more") || historyRef.current?.querySelector<HTMLElement>('input[type="search"]')
       target?.focus()
     })
+  }
+  const closeMetadataEditor = (threadId = editingThread?.id) => {
+    setEditingThread(null)
+    returnRowFocus(threadId, 'button[title="编辑标签与分组"]')
+  }
+  const cancelDelete = () => {
+    setPendingDelete(null)
+    if (pendingDelete?.source === "row") returnRowFocus(pendingDelete.ids[0], "[data-thread-delete]:enabled")
   }
 
   const renderThreadRow = (t: Thread) => {
@@ -1051,6 +1069,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
     const evidence = displayThreadEvidence(t)
     const chip = acpOutcomeChip(t)
     const justCopied = copiedId === t.id
+    const actionsOpen = !selectMode && actionsThreadId === t.id
 
     return (
       <div
@@ -1059,10 +1078,18 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
         data-thread-id={t.id}
         style={{
           ...styles.threadItem,
-          background: isActive ? tokens.bgHover : "transparent",
+          gridTemplateColumns: selectMode ? "auto minmax(0, 1fr)" : "minmax(0, 1fr) auto",
+          background: isActive ? tokens.navSelected : "transparent",
           opacity: selectMode && busy ? 0.45 : 1,
         }}
         aria-label={accessibleName}
+        onKeyDown={event => {
+          if (!actionsOpen || event.key !== "Escape") return
+          event.preventDefault()
+          event.stopPropagation()
+          setActionsThreadId(null)
+          event.currentTarget.querySelector<HTMLButtonElement>(".cm-thread-more")?.focus()
+        }}
       >
         {selectMode && (
           <input
@@ -1076,9 +1103,12 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
             aria-label={`选择 ${accessibleName}`}
           />
         )}
-        <div className="cm-thread-row-content" style={{ flex: 1, minWidth: 0 }}>
+        <div className="cm-thread-row-content" style={{ minWidth: 0 }}>
           <div style={styles.threadAliasRow}>
-            <button type="button" className="cm-thread-open" style={{ ...styles.threadAlias, border: 0, background: "transparent", color: "inherit", font: "inherit", textAlign: "left", cursor: "pointer", padding: "6px 0", minHeight: 32 }} disabled={trashView} aria-label={`${selectMode ? "选择" : trashView ? "已删除" : "打开"} ${accessibleName}`} onClick={e => { e.stopPropagation(); handleSelect(t.id) }}>{title}</button>
+            <button type="button" className="cm-thread-open" style={styles.threadAlias} disabled={trashView}
+              title={title} aria-current={isActive ? "page" : undefined}
+              aria-label={`${selectMode ? "选择" : trashView ? "已删除" : "打开"} ${accessibleName}`}
+              onClick={e => { e.stopPropagation(); handleSelect(t.id) }}>{title}</button>
             {chip ? <span style={styles.badge}>{chip}</span> : null}
             {idBadge ? (
               <button
@@ -1131,6 +1161,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
                 过期
               </span>
             )}
+            {rel && <span style={styles.relTime}>{rel}</span>}
           </div>
           {evidence && (
             <div style={styles.tldr} title={evidence}>
@@ -1155,7 +1186,6 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
               ))}
             </div>
           )}
-          {rel && <div style={styles.relTime}>{rel}</div>}
           {t.topic_folder ? (
             <div style={styles.relTime} title="话题夹">
               分组 · {t.topic_folder}
@@ -1163,9 +1193,21 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
           ) : null}
         </div>
         {!selectMode && (
-          <>
+          <button type="button" className="cm-icon-button cm-thread-more"
+            title="更多操作" aria-label={`${accessibleName} 的更多操作`}
+            aria-expanded={actionsOpen} aria-controls={actionsOpen ? rowActionsId : undefined}
+            style={actionsOpen ? styles.moreActive : styles.more}
+            onClick={() => setActionsThreadId(actionsOpen ? null : t.id)}>
+            <IconMore size={19} />
+          </button>
+        )}
+        {actionsOpen && (
+          <div className="cm-thread-row-actions" role="group" id={rowActionsId}
+            aria-label={`${accessibleName} 的对话操作`} style={styles.rowActions}>
             <button
               type="button"
+              className="cm-icon-button"
+              aria-pressed={relatedSeedId === t.id}
               style={styles.iconBtn}
               onClick={(e) => {
                 e.stopPropagation()
@@ -1177,6 +1219,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
             </button>
             <button
               type="button"
+              className="cm-icon-button"
               style={styles.iconBtn}
               onClick={(e) => {
                 e.stopPropagation()
@@ -1188,6 +1231,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
             </button>
             <button
               type="button"
+              className="cm-icon-button"
               style={styles.iconBtn}
               onClick={(e) => {
                 e.stopPropagation()
@@ -1200,6 +1244,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
             </button>
             <button
               type="button"
+              className="cm-icon-button"
               style={styles.iconBtn}
               onClick={(e) => {
                 e.stopPropagation()
@@ -1212,6 +1257,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
             </button>
             <button
               type="button"
+              className="cm-icon-button"
               style={styles.iconBtn}
               onClick={(e) => {
                 e.stopPropagation()
@@ -1231,7 +1277,9 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
             </button>
             <button
               type="button"
-              style={styles.iconBtn}
+              className="cm-icon-button"
+              data-thread-delete
+              style={{ ...styles.iconBtn, color: tokens.danger }}
               onClick={(e) => handleDeleteOne(t.id, e)}
               disabled={mutating || busy}
               title="删除线程"
@@ -1239,7 +1287,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
             >
               删除
             </button>
-          </>
+          </div>
         )}
       </div>
     )
@@ -1506,7 +1554,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
         ))}
         {keys.length === 1 && keys[0] === "未分组" && filtered.length > 0 && (
           <div style={{ color: tokens.textMuted, fontSize: 11, padding: "8px 12px" }}>
-            点对话右侧「分类」编辑标签、选择或新建分组
+            在对话右侧的「更多操作」中选择「分类」，即可编辑标签和分组。
           </div>
         )}
         {filtered.length === 0 && (
@@ -1558,7 +1606,156 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
               zIndex: 10050,
             }}
           >
-            <div className="cm-thread-management-title" style={{ display: "flex", alignItems: "center", padding: "8px 12px", borderBottom: `1px solid ${tokens.border}` }}><strong style={{ flex: 1, fontSize: 14 }}>对话管理</strong><button type="button" className="cm-icon-button" aria-label="关闭历史对话" onClick={() => { setOpen(false); returnManagerFocus() }}>×</button></div>
+            <div className="cm-thread-management-title" style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", padding: "8px 12px" }}>
+              <strong style={{ flex: 1, fontSize: 15 }}>对话管理</strong>
+              <div style={{ display: "flex", gap: 6, flexShrink: 0, alignItems: "center" }}>
+                <button
+                  type="button"
+                  style={selectMode ? styles.selectBtnActive : styles.selectBtn}
+                  onClick={() => {
+                    if (selectMode) exitSelectMode()
+                    else {
+                      setSelectMode(true)
+                      setSelected(new Set())
+                    }
+                  }}
+                  title="多选"
+                >
+                  {selectMode ? "取消选择" : "选择"}
+                </button>
+                {selectMode && <button
+                  type="button"
+                  style={styles.selectBtn}
+                  disabled={selectableIds.size === 0}
+                  onClick={() =>
+                    allSelectableSelected(selected, selectableIds)
+                      ? handleClearVisibleSelection()
+                      : handleSelectAllVisible()
+                  }
+                  title="全选当前列表中可删除的会话"
+                >
+                  {allSelectableSelected(selected, selectableIds) ? "取消全选" : "全选"}
+                </button>}
+                {!selectMode && !trashView && <button style={styles.newBtn} onClick={handleNewThread} title="新建对话">
+                  + 新建
+                </button>}
+                <div style={{ position: "relative" }}>
+                  <button
+                    ref={menuBtnRef}
+                    type="button"
+                    style={styles.menuBtn}
+                    onClick={() => setMenuOpen((v) => !v)}
+                    title="整理对话与回收站" aria-label="整理对话与回收站"
+                    aria-haspopup="menu"
+                    aria-expanded={menuOpen}
+                  >
+                    ⋯
+                  </button>
+                  {menuOpen &&
+                    menuPos &&
+                    typeof document !== "undefined" &&
+                    createPortal(
+                      <div
+                        style={{
+                          ...styles.menuPortal,
+                          top: menuPos.top,
+                          right: menuPos.right,
+                          // This portal is mounted on body. The history view hides
+                          // the composer, so its bounding rect can have zero height.
+                          maxHeight: Math.max(0, window.innerHeight - menuPos.top - 8),
+                          boxSizing: "border-box",
+                          overflowY: "auto",
+                        }}
+                        ref={historyMenuRef} role="menu" className="cm-history-menu" aria-label="整理对话与回收站"
+                        onKeyDown={event => {
+                          if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return
+                          event.preventDefault()
+                          const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled"))
+                          const index = items.indexOf(document.activeElement as HTMLButtonElement)
+                          const step = event.key === "ArrowUp" ? -1 : 1
+                          const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : (index + step + items.length) % items.length
+                          items[next]?.focus()
+                        }}
+                        onBlur={event => {
+                          if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node) && event.relatedTarget !== menuBtnRef.current) setMenuOpen(false)
+                        }}
+                      >
+                        <button
+                          type="button" role="menuitem"
+                          style={styles.menuItem}
+                          onClick={handleGenerateTitle}
+                        >
+                          AI 生成标题
+                        </button>
+                        <button
+                          type="button" role="menuitem"
+                          style={styles.menuItem}
+                          onClick={() => handleBatchAutoTitle()}
+                        >
+                          用首条消息为未命名对话起名
+                        </button>
+                        <button
+                          type="button" role="menuitem"
+                          style={styles.menuItem}
+                          onClick={handleCleanupEmpty}
+                        >
+                          清理空白对话
+                        </button>
+                        <button
+                          type="button" role="menuitem"
+                          style={styles.menuItem}
+                          onClick={() => {
+                            setCleanupOpen(true)
+                            setMenuOpen(false)
+                            runCleanupScan()
+                          }}
+                        >
+                          整理助手
+                        </button>
+                        <button
+                          type="button" role="menuitem"
+                          style={{
+                            ...styles.menuItem,
+                            opacity: untaggedExtract.ids.length === 0 ? 0.45 : 1,
+                            cursor:
+                              untaggedExtract.ids.length === 0
+                                ? "not-allowed"
+                                : "pointer",
+                          }}
+                          disabled={untaggedExtract.ids.length === 0 || !!extractProgress}
+                          onClick={requestExtractUntagged}
+                          title={
+                            untaggedExtract.ids.length === 0
+                              ? "没有可提取的未标注会话"
+                              : `为最多 ${untaggedExtract.ids.length} 个未标注会话提取要点`
+                          }
+                        >
+                          AI 提取标签与要点
+                        </button>
+                        <button
+                          type="button" role="menuitem"
+                          style={styles.menuItem}
+                          onClick={openThreadGraph}
+                          title="在新标签页打开会话关系图"
+                        >
+                          会话关系图
+                        </button>
+                        <button
+                          type="button" role="menuitem"
+                          style={styles.menuItem}
+                          onClick={() =>
+                            trashView ? closeTrashView() : openTrashView()
+                          }
+                        >
+                          {trashView ? "返回对话" : "回收站"}
+                        </button>
+                      </div>,
+                      document.body,
+                    )}
+                </div>
+              </div>
+              <button type="button" className="cm-icon-button" aria-label="关闭历史对话" onClick={() => { setOpen(false); returnManagerFocus() }}>×</button>
+            </div>
             {confirmExtract && <div role="alertdialog" aria-label="确认提取标签" style={styles.pendingDelete}>
               <p>最多处理 20 条还没有要点的对话，写入要点和标签，保留手动分组和原有对话。</p>
               <button type="button" data-extract-cancel onClick={closeExtractConfirmation}>取消</button>
@@ -1569,6 +1766,12 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
                 role="alertdialog"
                 aria-label="确认删除会话"
                 aria-describedby="cm-delete-description"
+                onKeyDown={event => {
+                  if (pendingDelete.source !== "row" || event.key !== "Escape") return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  cancelDelete()
+                }}
                 style={styles.pendingDelete}
               >
                 <div id="cm-delete-description"><p style={{ margin: 0, fontSize: 12, lineHeight: 1.5 }}>
@@ -1589,7 +1792,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
                   <button type="button" style={styles.dangerBtn} disabled={mutating} onClick={executePendingDelete}>
                     {pendingDelete.hard ? "永久删除" : "移入回收站"}
                   </button>
-                  <button type="button" data-delete-cancel style={styles.selectBtn} onClick={() => setPendingDelete(null)}>
+                  <button type="button" data-delete-cancel style={styles.selectBtn} onClick={cancelDelete}>
                     取消
                   </button>
                 </div>
@@ -1624,145 +1827,10 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
                 </button>
                 <button type="button" aria-pressed={view === "ai"} style={view === "ai" ? styles.viewBtnActive : styles.viewBtn} onClick={() => setView("ai")}>AI 分组</button>
               </div>
-              <div style={{ display: "flex", gap: 6, flexShrink: 0, alignItems: "center" }}>
-                <button
-                  type="button"
-                  style={selectMode ? styles.selectBtnActive : styles.selectBtn}
-                  onClick={() => {
-                    if (selectMode) exitSelectMode()
-                    else {
-                      setSelectMode(true)
-                      setSelected(new Set())
-                    }
-                  }}
-                  title="多选"
-                >
-                  {selectMode ? "取消选择" : "选择"}
-                </button>
-                <button
-                  type="button"
-                  style={styles.selectBtn}
-                  disabled={selectableIds.size === 0}
-                  onClick={() =>
-                    allSelectableSelected(selected, selectableIds)
-                      ? handleClearVisibleSelection()
-                      : handleSelectAllVisible()
-                  }
-                  title="全选当前列表中可删除的会话"
-                >
-                  {allSelectableSelected(selected, selectableIds) ? "取消全选" : "全选"}
-                </button>
-                <button style={styles.newBtn} onClick={handleNewThread} title="新建线程">
-                  + 新建
-                </button>
-                <div style={{ position: "relative" }}>
-                  <button
-                    ref={menuBtnRef}
-                    type="button"
-                    style={styles.menuBtn}
-                    onClick={() => setMenuOpen((v) => !v)}
-                    title="更多"
-                    aria-haspopup="menu"
-                    aria-expanded={menuOpen}
-                  >
-                    ⋯
-                  </button>
-                  {menuOpen &&
-                    menuPos &&
-                    typeof document !== "undefined" &&
-                    createPortal(
-                      <div
-                        style={{
-                          ...styles.menuPortal,
-                          top: menuPos.top,
-                          right: menuPos.right,
-                          maxHeight: Math.max(0, panelBox.top + panelBox.maxHeight - menuPos.top),
-                          overflowY: "auto",
-                        }}
-                        ref={historyMenuRef} role="menu"
-                      >
-                        <button
-                          type="button"
-                          style={styles.menuItem}
-                          onClick={handleGenerateTitle}
-                        >
-                          ✨ AI 生成标题
-                        </button>
-                        <button
-                          type="button"
-                          style={styles.menuItem}
-                          onClick={() => handleBatchAutoTitle()}
-                        >
-                          📝 未命名→首条起名
-                        </button>
-                        <button
-                          type="button"
-                          style={styles.menuItem}
-                          onClick={handleCleanupEmpty}
-                        >
-                          🧹 清理空白
-                        </button>
-                        <button
-                          type="button"
-                          style={styles.menuItem}
-                          onClick={() => {
-                            setCleanupOpen(true)
-                            setMenuOpen(false)
-                            runCleanupScan()
-                          }}
-                        >
-                          🗂 整理助手
-                        </button>
-                        <button
-                          type="button"
-                          style={{
-                            ...styles.menuItem,
-                            opacity: untaggedExtract.ids.length === 0 ? 0.45 : 1,
-                            cursor:
-                              untaggedExtract.ids.length === 0
-                                ? "not-allowed"
-                                : "pointer",
-                          }}
-                          disabled={untaggedExtract.ids.length === 0}
-                          onClick={requestExtractUntagged}
-                          title={
-                            untaggedExtract.ids.length === 0
-                              ? "没有可提取的未标注会话"
-                              : `为最多 ${untaggedExtract.ids.length} 个未标注会话提取要点`
-                          }
-                        >
-                          🏷 为未标注提取要点
-                        </button>
-                        <button
-                          type="button"
-                          style={styles.menuItem}
-                          onClick={openThreadGraph}
-                          title="在新标签页打开会话关系图"
-                        >
-                          会话关系图
-                        </button>
-                        <button
-                          type="button"
-                          style={styles.menuItem}
-                          onClick={() =>
-                            trashView ? closeTrashView() : openTrashView()
-                          }
-                        >
-                          {trashView ? "← 返回列表" : "🗑 回收站"}
-                        </button>
-                      </div>,
-                      document.body,
-                    )}
-                </div>
-              </div>
+
             </div>
 
-            <div className="cm-thread-management-actions" aria-label="对话整理工具">
-              <button type="button" data-extract-untagged onClick={requestExtractUntagged} disabled={untaggedExtract.ids.length === 0 || !!extractProgress}>AI 提取标签</button>
-              <button type="button" onClick={() => { setCleanupOpen(true); runCleanupScan() }}>整理助手</button>
-              <button type="button" onClick={openThreadGraph}>关系图谱</button>
-              <button type="button" onClick={() => trashView ? closeTrashView() : openTrashView()}>{trashView ? "返回对话" : "回收站"}</button>
-              {trashView ? (
+            {trashView && <div className="cm-thread-management-actions" aria-label="回收站操作">
                 <button
                   type="button"
                   onClick={handleEmptyTrash}
@@ -1771,8 +1839,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
                 >
                   清空回收站
                 </button>
-              ) : null}
-            </div>
+            </div>}
             {cleanupOpen && (
                 <div className="cm-thread-cleanup" style={styles.cleanupPanel} role="region" aria-label="整理建议">
                 <div style={{ fontWeight: 600, fontSize: 12, marginBottom: 8 }}>整理助手（规则）</div>
@@ -1905,8 +1972,8 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
                 )}
               </div>
             )}
-            {view === "ai" && <p className="cm-thread-management-help">按 AI 提取的首个主题标签自动分组；重新提取可能调整 AI 分组，不改变手动分组。点击“AI 提取标签”为最多20个未标注对话提取标签。</p>}
-            {view === "tags" && <p className="cm-thread-management-help">汇总人工与 AI 标签；点对话右侧“分类”管理人工标签。</p>}
+            {view === "ai" && <p className="cm-thread-management-help">按 AI 提取的首个主题标签自动分组；重新提取可能调整 AI 分组，不改变手动分组。打开上方的「⋯」菜单，可为最多 20 个未标注对话提取标签。</p>}
+            {view === "tags" && <p className="cm-thread-management-help">这里汇总人工和 AI 标签。打开对话的「更多操作」，选择「分类」管理人工标签。</p>}
             {metadataNotice && <p className="cm-thread-management-help" role="status">{metadataNotice}</p>}
             {editingThread && <ThreadMetadataEditor key={editingThread.id} thread={editingThread} folders={[...new Set(threads.map(t => t.topic_folder).filter((name): name is string => !!name))]} onClose={() => closeMetadataEditor()} onSaved={thread => { dispatch({ type: "UPSERT_THREAD", thread }); closeMetadataEditor(thread.id); setMetadataNotice("分类已保存") }} />}
             {extractProgress && extractProgress.total > 0 && (
@@ -1999,14 +2066,17 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
                 <button type="button" aria-pressed={projectFilter === PROJECT_FILTER_OUTSIDE} onClick={() => setProjectFilter(PROJECT_FILTER_OUTSIDE)}>{projectCopy.outside}</button>
               </div>
               {projectFilter === PROJECT_FILTER_OUTSIDE && <p role="status">{projectCopy.outsideOnly}</p>}
-              <input
-                type="search"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索标题 / 编号 / 消息 / 要点 / 标签…"
-                style={styles.searchInput}
-                aria-label="搜索线程"
-              />
+              <div style={styles.searchField}>
+                <IconSearch size={16} style={{ position: "absolute", left: 10, color: tokens.textMuted, pointerEvents: "none" }} />
+                <input
+                  type="search"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="搜索标题、编号、消息、要点或标签"
+                  style={styles.searchInput}
+                  aria-label="搜索线程"
+                />
+              </div>
             </div>
 
             <div className="cm-thread-management-list" style={styles.list}>
@@ -2147,18 +2217,26 @@ const styles: Record<string, React.CSSProperties> = {
     boxShadow: tokens.shadowSm,
   },
   searchRow: {
-    padding: "6px 10px",
+    padding: "6px 12px 10px",
     borderBottom: `1px solid ${tokens.border}`,
+  },
+  searchField: {
+    position: "relative",
+    display: "flex",
+    alignItems: "center",
   },
   searchInput: {
     width: "100%",
+    minWidth: 0,
+    height: 36,
     boxSizing: "border-box",
     border: `1px solid ${tokens.border}`,
-    borderRadius: 6,
-    padding: "6px 8px",
-    fontSize: 12,
+    borderRadius: tokens.radiusMd,
+    padding: "0 10px 0 34px",
+    background: tokens.bgMuted,
+    color: tokens.text,
+    fontSize: 13,
     fontFamily: tokens.font,
-    outline: "none",
   },
   newBtn: {
     background: tokens.accent,
@@ -2298,12 +2376,11 @@ const styles: Record<string, React.CSSProperties> = {
     color: tokens.textSecondary,
   },
   threadItem: {
-    padding: "8px 12px",
+    padding: "5px 12px",
     borderBottom: `1px solid ${tokens.border}`,
-    cursor: "pointer",
-    display: "flex",
+    display: "grid",
     alignItems: "center",
-    gap: 8,
+    gap: 6,
     userSelect: "text",
     WebkitUserSelect: "text",
   },
@@ -2313,24 +2390,44 @@ const styles: Record<string, React.CSSProperties> = {
     height: 14,
     cursor: "pointer",
   },
+  more: { alignSelf: "start" },
+  moreActive: { alignSelf: "start", background: tokens.accentSoft, color: tokens.accentText },
+  rowActions: {
+    gridColumn: "1 / -1",
+    display: "flex",
+    gap: 4,
+    flexWrap: "wrap",
+    marginBottom: 3,
+    padding: 3,
+    borderRadius: tokens.radiusMd,
+    background: tokens.bgMuted,
+  },
   iconBtn: {
-    background: "none",
-    border: "none",
+    flex: "1 0 auto",
     fontSize: 12,
-    cursor: "pointer",
+    fontFamily: tokens.font,
     padding: "2px 4px",
-    color: tokens.textSecondary,
     whiteSpace: "nowrap",
-    flexShrink: 0,
   },
   threadAliasRow: {
     display: "flex",
     alignItems: "center",
-    gap: 6,
+    flexWrap: "wrap",
+    gap: "2px 6px",
     minWidth: 0,
   },
   threadAlias: {
-    fontSize: 13,
+    flex: "1 1 90px",
+    minWidth: 0,
+    minHeight: 32,
+    padding: "4px 0",
+    border: 0,
+    background: "transparent",
+    color: tokens.text,
+    textAlign: "left",
+    cursor: "pointer",
+    fontFamily: tokens.font,
+    fontSize: 14,
     fontWeight: 500,
     overflow: "hidden",
     textOverflow: "ellipsis",
@@ -2339,13 +2436,13 @@ const styles: Record<string, React.CSSProperties> = {
   /** Always-visible short id; click copies bare id for search. */
   threadIdBadge: {
     flexShrink: 0,
-    border: `1px solid ${tokens.border}`,
-    background: tokens.bgMuted,
-    padding: "1px 5px",
+    border: 0,
+    background: "transparent",
+    padding: "1px 3px",
     margin: 0,
-    fontSize: 10,
-    fontWeight: 600,
-    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+    fontSize: 11,
+    fontWeight: 500,
+    fontFamily: tokens.fontMono,
     color: tokens.textSecondary,
     cursor: "pointer",
     lineHeight: 1.2,
@@ -2417,9 +2514,11 @@ const styles: Record<string, React.CSSProperties> = {
     marginTop: 2,
   },
   relTime: {
-    fontSize: 10,
+    fontSize: 11,
+    fontWeight: 400,
+    fontFamily: tokens.font,
     color: tokens.textMuted,
-    marginTop: 2,
+    overflowWrap: "anywhere",
   },
   pendingDelete: {
     display: "flex",

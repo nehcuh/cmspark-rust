@@ -45,6 +45,23 @@ impl Provider {
         Self::Gemini,
     ];
 
+    // Shared wire identifiers for the encrypted desktop book and paired panel.
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn protocol(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::OpenAi => "openai",
+            Self::Responses => "responses",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn from_protocol(protocol: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.protocol() == protocol)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Local => "本机",
@@ -227,7 +244,11 @@ impl Endpoint {
             && matches!(r.prefix.as_str(), "/v1" | "/v1beta"))
     }
 
-    fn build_request(&self, post: Option<(&str, Vec<u8>)>) -> Result<Request<Full<Bytes>>, String> {
+    fn build_request(
+        &self,
+        post: Option<(&str, Vec<u8>)>,
+        streaming: bool,
+    ) -> Result<Request<Full<Bytes>>, String> {
         let (authority, prefix) = match &self.route {
             Route::Local(addr) => (addr.to_string(), "/v1"),
             Route::Remote(r) => (r.authority.clone(), r.prefix.as_str()),
@@ -265,14 +286,25 @@ impl Endpoint {
                     Provider::Anthropic => format!("{prefix}/messages"),
                     Provider::Gemini => {
                         let id = super::protocol::gemini_id(model)?;
-                        format!("{prefix}/models/{id}:streamGenerateContent?alt=sse")
+                        if streaming {
+                            format!("{prefix}/models/{id}:streamGenerateContent?alt=sse")
+                        } else {
+                            format!("{prefix}/models/{id}:generateContent")
+                        }
                     }
                 };
                 request
                     .method("POST")
                     .uri(path)
                     .header(CONTENT_TYPE, "application/json")
-                    .header(ACCEPT, "text/event-stream, application/json")
+                    .header(
+                        ACCEPT,
+                        if streaming {
+                            "text/event-stream, application/json"
+                        } else {
+                            "application/json"
+                        },
+                    )
                     .body(Full::new(Bytes::from(bytes)))
             }
             None => {
@@ -295,8 +327,19 @@ impl Endpoint {
         post: Option<(&str, Vec<u8>)>,
         cancel: Cancellation<'_>,
     ) -> Result<Response<Incoming>, String> {
+        self.request_mode(post, cancel, true).await
+    }
+
+    // Tool proposals need a complete response before any callback is eligible.
+    // Both modes share the same approved endpoint, credentials and HTTP policy.
+    pub(super) async fn request_mode(
+        &self,
+        post: Option<(&str, Vec<u8>)>,
+        cancel: Cancellation<'_>,
+        streaming: bool,
+    ) -> Result<Response<Incoming>, String> {
         cancel.check()?;
-        let request = self.build_request(post)?;
+        let request = self.build_request(post, streaming)?;
         let response = match &self.route {
             Route::Local(addr) => {
                 let socket = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))

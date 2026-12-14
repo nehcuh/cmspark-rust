@@ -1,6 +1,9 @@
 //! Only reviewed passive preferences. The archive never sets a grant, provider,
 //! background model use, vision, API key, or application/file-system access.
-use super::{Connection, Store, Value, data::Data, json, valid_font, valid_shortcut};
+use super::{
+    AUX_EFFORT, CHAT_EFFORT, Connection, Store, Value, data::Data, json, parse_effort, valid_font,
+    valid_shortcut,
+};
 use rusqlite::params;
 pub(crate) const QUICK_IDLE: &str = "quick_resume_idle_minutes";
 pub(crate) const IDLE_OPTIONS: [(i64, &str); 5] = [
@@ -70,7 +73,7 @@ impl Preferences {
         summoner: &Value,
         upload: &Value,
         digest: &Value,
-        output: &Value,
+        [output, chat, auxiliary]: [&Value; 3],
     ) -> rusqlite::Result<Self> {
         let mut rows = vec![];
         let empty = |key: &str| missing(db, key);
@@ -141,6 +144,19 @@ impl Preferences {
                 format!("输出上限 {n} Token")
             };
             rows.push(("chat_output_limit", n.to_string(), label));
+        }
+        // Check each setting independently with the same allowlist as config.set.
+        // Source provider, authentication, wire parameters and tools are ignored.
+        for (key, value, label) in [
+            (CHAT_EFFORT, chat, "对话思考强度"),
+            (AUX_EFFORT, auxiliary, "普通任务思考强度"),
+        ] {
+            if let Some(raw) = value.as_str()
+                && parse_effort(key, value).is_ok()
+                && empty(key)?
+            {
+                rows.push((key, raw.to_owned(), format!("{label} {raw}")));
+            }
         }
         if empty("host_data")? {
             let mut data = Data::default();

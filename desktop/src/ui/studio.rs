@@ -500,6 +500,17 @@ impl Workspace {
                         }))))
             })
             .when(state.vision_allowed(),|card|card.child(muted("已允许本次画面复核，撤销助手授权可停止。",cx)))
+            .when_some(state.visual_retry(), |card, (_, meeting, count)| {
+                let meeting = meeting.to_owned();
+                card.child(muted(format!("有 {count} 张画面未取得结果。原请求可能已送达，请核对后再发送。仅本次授权期间可恢复。"),cx))
+                    .child(h_flex().child(Button::new("resume-panel-vision").small()
+                        .label("打开原会议核对画面").disabled(self.host.opening_view())
+                        .on_click(cx.listener(move |s,_,_,cx| {
+                            s.host.request_visual_retry(&meeting);
+                            cx.notify();
+                        }))))
+                    .when(!self.host.handoff_status.is_empty(), |v|v.child(muted(self.host.handoff_status.clone(),cx)))
+            })
     }
     #[cfg(target_os = "macos")]
     pub(crate) fn capture_card(&self, narrow: bool, cx: &Context<Self>) -> Div {

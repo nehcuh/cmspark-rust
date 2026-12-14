@@ -7,6 +7,7 @@ import { fetchImageAsBase64, promoteFetchSrc, sanitizeImageDim } from "./image-e
 import { selectorJsLiteral } from "./selector-js-literal"
 import { browserSiteTarget } from "./browser-site-target"
 import { articleOrigin } from "./native-article"
+import { mailtoSource } from "./native-mailto"
 import { nativeHorizontalScroll, withToolConnection, type ArticleReview, type ToolConnection } from "./native-browser-guard"
 import { readDesktopCaptureGuard } from "../sidepanel/voice/desktop-capture-guard"
 import { TaskTabs, taskTabOwner, taskTabHasEdits, type TaskTabOwner } from "./task-tabs"
@@ -209,12 +210,13 @@ export class BrowserBridge {
         if (!Number.isSafeInteger(params.tabId) || params.tabId <= 0) throw new SnapshotRefusal("SNAPSHOT_STALE")
         if (numbered && toolName === "navigate" && connection?.native && params.open_article === true) {
           const {open_article, ...request} = params
-          return await this.snapshots.act(owner, params.tabId, "review_article", request)
+          return await this.snapshots.act(owner, params.tabId, "review_article", request, connection.current)
         }
-        if (numbered) return await this.snapshots.act(owner, params.tabId, toolName as Parameters<InteractiveSnapshotController["act"]>[2], params)
+        if (numbered) return await this.snapshots.act(owner, params.tabId, toolName as Parameters<InteractiveSnapshotController["act"]>[2], params, connection?.native ? connection.current : undefined)
         const requested = connection?.native && params.article_links === true
+        const mailto = connection?.native && params.mailto_links === true
         if (!this.snapshotEventsReady || Object.keys(params).some(k => !["tabId", "__thread_id"].includes(k)
-            && !(requested && k === "article_links"))) throw new SnapshotRefusal("SNAPSHOT_FAILED")
+            && !(requested && k === "article_links") && !(mailto && k === "mailto_links"))) throw new SnapshotRefusal("SNAPSHOT_FAILED")
         if (!observation) throw new SnapshotRefusal("SNAPSHOT_FAILED")
         this.snapshots.cache.check(observation)
         const target = await chrome.tabs.get(params.tabId)
@@ -223,7 +225,8 @@ export class BrowserBridge {
         await this.ensureAttached(params.tabId)
         this.snapshots.cache.check(observation)
         const articles = requested && target.active && !target.discarded && !!articleOrigin(target.url)
-        return await this.snapshots.collect(owner, params.tabId, observation, connection?.native === true, articles)
+        return await this.snapshots.collect(owner, params.tabId, observation, connection?.native === true, articles,
+          mailto && mailtoSource(target) ? connection.current : undefined)
       } catch (e) {
         if (e instanceof SnapshotRefusal) return codedToolError(e.code, "Numbered control request was refused.", { suggested_action: e.code === "SNAPSHOT_CAPACITY" ? "wait_or_independently_use_legacy_locator_no_automatic_reset" : "refresh_snapshot_or_use_legacy_locator" })
         const channel = classifyAttachFailure(await this.getTabUrl(params.tabId))

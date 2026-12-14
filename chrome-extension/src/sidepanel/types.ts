@@ -43,6 +43,7 @@ export interface Thread {
   last_message_at?: string | null
   config_override: LLMConfig
   tool_whitelist: string[] | null
+  pack_denied_tools?: string[]
   pinned_tabs: number[]
   active_skill_ids: string[]
   /** Knowledge docs selected for this thread (manual / pack apply). */
@@ -117,7 +118,14 @@ export interface Thread {
       | "stopped_user"
       | "halt_security"
       | "stopped_no_checklist"
-    pause_reason?: "grant_ttl" | "deny_storm" | "closing_tool_calls"
+    pause_reason?: "grant_ttl" | "deny_storm" | "closing_tool_calls" | "declared_blocked" | "no_progress"
+    blocked?: { item_id: string; reason: string }
+    contract?: {
+      exit: number | null
+      net: boolean | null
+      hwnd_stable: boolean | null
+      writes_prefix_count: number | null
+    }
     runs_used?: number
     budget_stop?: "runs" | "wall_clock" | "tokens"
   } | null
@@ -378,6 +386,8 @@ export interface Message {
 }
 
 export interface SecurityConfirmationRequest {
+  /** Only queue metadata is available outside the top-level Cockpit. */
+  cockpit_only?: boolean
   atomic_stop?: boolean
   confirmation_id: string
   tool_name: string

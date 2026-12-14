@@ -961,6 +961,7 @@ export function CodingAgentPanel({
               {wsBase ? "更换" : "选择…"}
             </button>
           </div>
+          {state.acpNative && <p style={styles.footnote}>选择桌面端已共享的编程目录后，可在当前对话请本机模型列出文件或预览文本。每次都需在桌面核对路径，再确认发送内容。</p>}
           {!effectiveWorkspace && state.workspaceHints && state.workspaceHints.threadId === threadId && state.workspaceHints.revision === state.activeThreadSelectionRevision && state.connectionState === "connected" && state.workspaceHints.rows.length > 0 ? (
             <div data-workspace-hints style={styles.ctxItem}>
               <span>本对话完成操作中提到的目录（未绑定，仍需原生选择确认）</span>

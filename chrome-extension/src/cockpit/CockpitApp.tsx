@@ -27,6 +27,7 @@ import { cockpitModeBadgeLabel } from "./cockpit-status"
 import { ConfirmationPreview } from "./ConfirmationPreview"
 import { resolveStopTargetId } from "../sidepanel/utils/thread-busy"
 import { attachCockpitNativeBridge } from "./native-bridge"
+import { observeCockpit } from "./hydration"
 import { COCKPIT_NATIVE_PORT } from "../shared/cockpit-native-bridge"
 import { disarmAllFlags } from "../sidepanel/components/autopilot-tier"
 import { newTempUserMessageId } from "../utils/temp-message-id"
@@ -54,20 +55,9 @@ function CockpitBoot() {
       try { nativeRuntimePort?.disconnect() } catch { /* unavailable */ }
       nativeRuntimePort = null
     }
-    // Hydrate mid-task open: SW mirror of computerTask + pending confirms
-    chrome.runtime.sendMessage({ type: "cockpit.hydrate" }, (res) => {
-      if (chrome.runtime.lastError || !res?.ok) return
-      if (res.computerTask !== undefined) {
-        dispatch({ type: "HYDRATE_COMPUTER_TASK", task: res.computerTask })
-      }
-      if (Array.isArray(res.pendingConfirmations)) {
-        dispatch({
-          type: "HYDRATE_SECURITY_CONFIRMATIONS",
-          requests: res.pendingConfirmations,
-        })
-      }
-    })
+    const stopHydration = observeCockpit(dispatch)
     return () => {
+      stopHydration()
       try { stopNativeBridge() } catch { /* optional bridge is unavailable */ }
       try { nativeRuntimePort?.disconnect() } catch { /* already retired */ }
       try {
@@ -572,7 +562,7 @@ export function ConfirmElevated({
     (request.worker_id ? `worker ${request.worker_id.slice(0, 8)}` : null)
 
   const respond = (approved: boolean, stopThread = false) => {
-    if (approved && (imagePending || (nonceChallenge && !nonceMatches))) return
+    if (request.cockpit_only || (approved && (imagePending || (nonceChallenge && !nonceMatches)))) return
     const addToWhitelist: string[] = []
     if (approved && domain && whitelistMode !== "none") {
       addToWhitelist.push(whitelistMode === "wildcard" ? `*.${domain}` : domain)

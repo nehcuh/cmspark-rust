@@ -110,7 +110,7 @@ export function ProjectNavigationRoot({ surface, mode, shellClass, children, top
     <div className="cm-workspace-main cm-shell-column">
       {top}
       <div className="cm-shell-layers">
-        {!active && state.navigationHomeCopy && <p role="status">{state.navigationHomeCopy}</p>}
+        {!active && state.navigationHomeCopy && state.navigationHomeCopy !== projectCopy.restoreNone && <p className="cm-recovery-note" role="status">{state.navigationHomeCopy}</p>}
         {layer === "project" ? detail : mode === "resident" && sessionDetails}
         <div className="cm-chat-mount" hidden={layer === "project"}>{children}</div>
       </div>
