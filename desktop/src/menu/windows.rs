@@ -250,7 +250,7 @@ unsafe extern "system" fn callback(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 }
 
 fn icon_png() -> Option<&'static [u8]> {
-    let ico = include_bytes!("../../../../companion/assets/cmspark.ico");
+    let ico = include_bytes!("../../assets/cmspark.ico");
     let count = u16::from_le_bytes(ico.get(4..6)?.try_into().ok()?) as usize;
     let i = ico
         .get(6..)?

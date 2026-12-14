@@ -139,12 +139,35 @@ fn listing(s: &mut Session, path: &str, entries: Value) {
 
 #[test]
 fn supported_requests_are_a_subset_of_the_issued_renderer_methods() {
-    let source = include_str!("../../../../companion/src/desktop/capabilities.ts");
-    let version = format!("export const DESKTOP_METHOD_SET_VERSION = {METHOD_VERSION}");
-    assert!(source.lines().any(|line| line == version));
-    let (renderer, _) = source
-        .split_once("export const DESKTOP_NATIVE_METHODS")
-        .unwrap();
+    // The fixture expands the issuer's read methods into the renderer set.
+    // It is test data only. Session::submit still enforces its own narrower policy.
+    let contract: Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/desktop-capabilities.json"
+    ))
+    .unwrap();
+    assert_eq!(contract["method_set_version"], METHOD_VERSION);
+    let issued = contract["renderer_methods"].as_array().unwrap();
+    let renderer: std::collections::HashSet<_> = issued
+        .iter()
+        .map(|method| method.as_str().unwrap())
+        .collect();
+    assert_eq!(renderer.len(), issued.len(), "duplicate renderer method");
+    assert_eq!(renderer.len(), 41);
+    let native_only = [
+        "desktop.confirmation.decision",
+        "desktop.workspace.picker.result",
+        "desktop.browser.retire",
+    ];
+    assert_eq!(contract["native_only_methods"], json!(native_only));
+    for method in native_only {
+        assert!(!renderer.contains(method), "{method} is controller-only");
+        assert!(
+            Session::default()
+                .submit(json!({"type":method,"id":"view"}))
+                .is_none(),
+            "renderer submitted {method}"
+        );
+    }
     let thread = json!({"thread_id":"fixture"});
     let samples = [
         ("system.ping", json!({})),
@@ -192,7 +215,7 @@ fn supported_requests_are_a_subset_of_the_issued_renderer_methods() {
         ),
     ];
     for (method, mut frame) in samples {
-        assert!(renderer.contains(&format!("\"{method}\"")));
+        assert!(renderer.contains(method), "unissued method {method}");
         let mut session = Session::default();
         if method == "desktop.resource.read" {
             catalog(&mut session, "knowledge");
@@ -228,6 +251,10 @@ fn supported_requests_are_a_subset_of_the_issued_renderer_methods() {
 fn renderer_cannot_impersonate_controller_or_send_invalid_frames() {
     let mut s = Session::default();
     for frame in [
+        json!({"type":"desktop.confirmation.decision","confirmation_id":"a".repeat(32),
+            "action_digest":"b".repeat(64),"thread_id":"fixture","approved":true}),
+        json!({"type":"desktop.workspace.picker.result","request_id":"a","thread_id":"fixture",
+            "revision":"b".repeat(64),"pick_id":"c".repeat(32),"outcome":"selected","path":"/"}),
         json!({"type":"desktop.confirmation.decision","id":"a","approved":true}),
         json!({"type":"desktop.workspace.picker.result","id":"a","path":"/"}),
         json!({"type":"desktop.browser.retire","context_request_id":"a","scope":"all"}),
@@ -341,11 +368,11 @@ fn browser_retirement_is_generated_by_the_host_and_precedes_thread_switch() {
     );
 }
 
-/// Started only by host-smoke.mjs --dialog with the synthetic TS issuer's pipe.
+/// Requires a synthetic issuer that provides a private bootstrap pipe.
 /// No renderer automation or diagnostic command enters the production binary.
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "requires the isolated Companion fixture in tests/host-smoke.mjs --dialog"]
+#[ignore = "requires an isolated desktop issuer and a private stdin pipe"]
 fn companion_dialog() {
     use crate::companion::Companion;
     use std::time::Duration;

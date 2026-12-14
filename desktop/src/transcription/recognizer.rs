@@ -41,8 +41,7 @@ pub(crate) fn decode(
     wave::decode(media, stop, emit)
 }
 
-pub(super) const MANIFEST: &str =
-    include_str!("../../../../companion/assets/whisper-models.manifest.json");
+pub(super) const MANIFEST: &str = include_str!("../../assets/whisper-models.manifest.json");
 pub(super) const MODEL_IDS: [&str; 3] = ["medium", "small", "large-v3-turbo"];
 const RATE: usize = 16_000;
 const WINDOW: usize = RATE * 120;

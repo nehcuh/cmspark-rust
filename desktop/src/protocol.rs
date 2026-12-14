@@ -153,7 +153,7 @@ impl<T: Transport> Client<'_, T> {
     }
 }
 fn version() -> &'static str {
-    option_env!("CMSPARK_NATIVE_VERSION").unwrap_or("dev")
+    env!("CARGO_PKG_VERSION")
 }
 pub fn run(op: Operation, link: &mut impl Transport) -> Result<String> {
     Context::default().run(op, link)

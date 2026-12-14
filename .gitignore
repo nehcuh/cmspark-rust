@@ -1,0 +1,6 @@
+/target/
+/dist-package/
+/dist-release/
+/artifacts/
+.DS_Store
+*.swp

@@ -79,7 +79,7 @@ mod tests {
     fn picture() -> Picture {
         Picture {
             mime: "image/png".into(),
-            data: STANDARD.encode(include_bytes!("../../../../companion/assets/cmspark.png")),
+            data: STANDARD.encode(include_bytes!("../../assets/cmspark.png")),
         }
     }
     #[test]

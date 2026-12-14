@@ -13,7 +13,7 @@ use serde::Deserialize;
 use std::{
     fmt,
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -21,13 +21,14 @@ use std::{
 use tokio::time::timeout;
 
 const HOSTNAME: &str = "api.github.com";
-const API_PATH: &str = "/repos/nehcuh/cmspark/releases/latest";
-const API_RELEASES: &str = "https://api.github.com/repos/nehcuh/cmspark/releases";
-const RELEASES: &str = "https://github.com/nehcuh/cmspark/releases";
+pub(crate) const REPOSITORY: &str = "nehcuh/cmspark-rust";
 const INVALID: &str = "无法核对正式发布信息，请到 GitHub 发布页确认。";
 const CANCELLED: &str = "已取消检查。";
 const MAX_METADATA: usize = 1024 * 1024;
-const BUILD: Option<&str> = option_env!("CMSPARK_NATIVE_VERSION");
+
+fn releases_page() -> String {
+    format!("https://github.com/{REPOSITORY}/releases")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Version(u32, u32, u32);
@@ -47,7 +48,11 @@ impl Version {
     }
 
     fn page(self) -> String {
-        format!("{RELEASES}/tag/v{self}")
+        format!("{}/tag/v{self}", releases_page())
+    }
+
+    fn download_path(self, name: &str) -> String {
+        format!("/{REPOSITORY}/releases/download/v{self}/{name}")
     }
 }
 
@@ -58,27 +63,15 @@ impl fmt::Display for Version {
 }
 
 pub(crate) fn installed() -> Option<Version> {
-    // package-macos.sh exports the lockstep version. Unpackaged builds get the
-    // same source-of-truth at compile time without invoking Node at startup.
-    static VERSION: OnceLock<Option<Version>> = OnceLock::new();
-    *VERSION.get_or_init(|| {
-        if let Some(build) = BUILD {
-            return Version::parse(build);
-        }
-        #[derive(Deserialize)]
-        struct Source {
-            version: String,
-        }
-        let source: Source =
-            serde_json::from_str(include_str!("../../../companion/package.json")).ok()?;
-        Version::parse(&source.version)
-    })
+    Version::parse(env!("CARGO_PKG_VERSION"))
 }
 
 pub fn build_label() -> String {
     match installed() {
-        Some(v) if BUILD.is_some() => format!("CMspark Native {v}"),
-        Some(v) => format!("CMspark Native {v} · 开发构建"),
+        Some(v) if cfg!(any(debug_assertions, feature = "snapshot")) => {
+            format!("CMspark Native {v} · 开发构建")
+        }
+        Some(v) => format!("CMspark Native {v}"),
         None => "CMspark Native · 版本未知".into(),
     }
 }
@@ -143,11 +136,12 @@ impl Release {
             .strip_prefix('v')
             .and_then(Version::parse)
             .ok_or(INVALID)?;
+        let api = format!("https://{HOSTNAME}/repos/{REPOSITORY}/releases");
         if meta.draft
             || meta.prerelease
             || meta.id == 0
             || chrono::DateTime::parse_from_rfc3339(&meta.published_at).is_err()
-            || meta.url != format!("{API_RELEASES}/{}", meta.id)
+            || meta.url != format!("{api}/{}", meta.id)
             || meta.html_url != version.page()
         {
             return Err(INVALID.into());
@@ -172,9 +166,9 @@ impl Release {
                     || meta.assets.iter().filter(|a| a.id == asset.id).count() != 1
                     || asset.size == 0
                     || asset.state != "uploaded"
-                    || asset.url != format!("{API_RELEASES}/assets/{}", asset.id)
+                    || asset.url != format!("{api}/assets/{}", asset.id)
                     || asset.browser_download_url
-                        != format!("{RELEASES}/download/v{version}/{name}")
+                        != format!("https://github.com{}", version.download_path(&name))
                 {
                     return Err(INVALID.into());
                 }
@@ -295,7 +289,7 @@ impl State {
         self.last
             .as_ref()
             .filter(|_| self.error.is_none() && !self.busy())
-            .map_or_else(|| RELEASES.to_owned(), |release| release.version.page())
+            .map_or_else(releases_page, |release| release.version.page())
     }
 }
 
@@ -323,7 +317,7 @@ fn fetch(target: TlsTarget, cancel: &AtomicBool, arch: Option<&str>) -> Result<R
     };
     transport::run(active, async {
         timeout(Duration::from_secs(12), async {
-            let request = Request::get(API_PATH)
+            let request = Request::get(format!("/repos/{REPOSITORY}/releases/latest"))
                 .header(HOST, HOSTNAME)
                 .header(USER_AGENT, "CMspark-Native-Release-Check")
                 .header(ACCEPT, "application/vnd.github+json")

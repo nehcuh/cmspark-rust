@@ -1,0 +1,9 @@
+node_modules/
+.plasmo/
+.test-dist/
+build/
+*.tsbuildinfo
+.env
+.env.*
+.DS_Store
+npm-debug.log*

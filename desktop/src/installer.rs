@@ -34,32 +34,11 @@ enum Action {
 // Keep the release label contiguous so the cross-platform packager can
 // reject a different or unstamped binary without executing foreign code.
 fn version() {
-    const LABEL: [u8; 64] = {
-        let mut buf = [0; 64];
-        let prefix = b"CMspark Native ";
-        if !cfg!(any(debug_assertions, feature = "snapshot"))
-            && let Some(v) = option_env!("CMSPARK_NATIVE_VERSION")
-        {
-            let mut i = 0;
-            while i < prefix.len() {
-                buf[i] = prefix[i];
-                i += 1;
-            }
-            let mut j = 0;
-            while j < v.len() && i < buf.len() - 1 {
-                buf[i] = v.as_bytes()[j];
-                j += 1;
-                i += 1;
-            }
-            buf[i] = b'\n';
-        }
-        buf
-    };
-    if let Some(n) = LABEL.iter().position(|&n| n == b'\n') {
-        let _ = std::io::stdout().write_all(&LABEL[..=n]);
-    } else {
-        println!("{}", crate::updates::build_label());
-    }
+    #[cfg(not(any(debug_assertions, feature = "snapshot")))]
+    let _ = std::io::stdout()
+        .write_all(concat!("CMspark Native ", env!("CARGO_PKG_VERSION"), "\n").as_bytes());
+    #[cfg(any(debug_assertions, feature = "snapshot"))]
+    println!("{}", crate::updates::build_label());
 }
 
 pub(crate) fn command() {

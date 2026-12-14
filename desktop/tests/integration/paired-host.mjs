@@ -1,0 +1,30 @@
+// Run from the workspace with the pinned Node version. Node and the TS
+// packages are test clients only, never dependencies of the app bundle.
+import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import { join } from "node:path"
+import { buildTestHost, fixtures, workspace as cwd } from "./test-host.mjs"
+
+const bin = buildTestHost()
+const stdio = "inherit"
+function fixture(name) {
+  console.log("Testing", name)
+  execFileSync(process.execPath, [join(fixtures, "host-" + name + ".mjs"), bin], { cwd, stdio })
+}
+function ignored(name) {
+  // libtest reports success when nothing matched, so check the selected count.
+  const result = execFileSync(bin, ["--ignored", "--exact", name, "--nocapture"], {
+    cwd, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
+    env: { ...process.env, CMSPARK_FIXTURE_NODE: process.execPath, CMSPARK_COMPAT_FIXTURES: fixtures }
+  })
+  process.stdout.write(result)
+  assert.match(result, /test result: ok\. 1 passed;/)
+}
+for (const name of ["config", "resources", "activity", "wire", "session"]) fixture(name)
+ignored("host::browser::tests::two_ws_clients")
+ignored("execution::profile::tests::live_sdks")
+if (process.platform === "darwin" && process.env.CMSPARK_SYNTHETIC_WAV && process.env.CMSPARK_TEST_WHISPER_GGML) fixture("meetings")
+if (process.env.CMSPARK_TEST_CHROME) {
+  fixture("chrome")
+  fixture("browser-real")
+}

@@ -7,8 +7,7 @@ pub(crate) const ID: &str = "3dspeaker_speech_eres2net_sv_en_voxceleb_16k";
 pub(crate) const NAME: &str = "speaker.onnx";
 pub(crate) const SIZE: usize = 26_485_264;
 pub(crate) const SHA256: &str = "c4947caf150b8502fdd75bbe4089b971ab1ec42e90ee3ba547faca2cde44d9ee";
-pub(super) const MANIFEST: &str =
-    include_str!("../../../../../companion/assets/diarize-models.manifest.json");
+pub(super) const MANIFEST: &str = include_str!("../../../assets/diarize-models.manifest.json");
 const KEY: &str = "native.speaker.catalog.1";
 const ERROR: &str = "无法校验 3D-Speaker。请选择清单中的完整 speaker.onnx 文件。";
 

@@ -3,6 +3,10 @@ use crate::transport::fixture;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 
+// Keep expected URLs independent of the repository selected by the updater.
+pub(super) const API_RELEASES: &str = "https://api.github.com/repos/nehcuh/cmspark-rust/releases";
+pub(super) const RELEASES: &str = "https://github.com/nehcuh/cmspark-rust/releases";
+
 fn asset(name: &str) -> Value {
     json!({
         "id":81,"url":format!("{API_RELEASES}/assets/81"),
@@ -47,10 +51,36 @@ fn numeric_stable_version_only_and_development_builds_identify_themselves() {
     ] {
         assert!(Version::parse(raw).is_none(), "{raw}");
     }
-    let source: Value =
-        serde_json::from_str(include_str!("../../../../companion/package.json")).unwrap();
-    assert_eq!(installed().unwrap().to_string(), source["version"]);
-    assert_eq!(build_label().contains("开发构建"), BUILD.is_none());
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(installed().unwrap().to_string(), version);
+    let suffix = if cfg!(any(debug_assertions, feature = "snapshot")) {
+        " · 开发构建"
+    } else {
+        ""
+    };
+    assert_eq!(build_label(), format!("CMspark Native {version}{suffix}"));
+}
+
+#[test]
+fn reject_every_link_to_the_old_repository_even_if_the_other_fields_match() {
+    let release = metadata(vec![asset("CMspark-Native-v2.10.0-arm64.zip")]);
+    assert!(decode(&release).is_ok());
+    for path in [
+        "/url",
+        "/html_url",
+        "/assets/0/url",
+        "/assets/0/browser_download_url",
+    ] {
+        let mut mixed = release.clone();
+        let field = mixed.pointer_mut(path).unwrap();
+        *field = json!(
+            field
+                .as_str()
+                .unwrap()
+                .replace("nehcuh/cmspark-rust/", "nehcuh/cmspark/")
+        );
+        assert!(decode(&mixed).is_err(), "{path}");
+    }
 }
 
 #[test]
@@ -103,7 +133,7 @@ fn reject_draft_forged_repository_or_asset_identity_and_untrusted_digest() {
         ),
         (
             "html_url",
-            json!("https://github.com.example.test/nehcuh/cmspark/releases/tag/v2.10.0"),
+            json!("https://github.com.example.test/nehcuh/cmspark-rust/releases/tag/v2.10.0"),
         ),
         ("tag_name", json!("v2.10.1")),
         ("tag_name", json!("v2.10.0-rc")),
@@ -172,7 +202,9 @@ fn real_tls_request_is_manual_anonymous_bounded_and_never_follows_redirects() {
             while !headers.ends_with("\r\n\r\n") {
                 assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
             }
-            assert!(headers.starts_with("GET /repos/nehcuh/cmspark/releases/latest HTTP/1.1\r\n"));
+            assert!(
+                headers.starts_with("GET /repos/nehcuh/cmspark-rust/releases/latest HTTP/1.1\r\n")
+            );
             let headers = headers.to_ascii_lowercase();
             assert!(headers.contains("host: api.github.com\r\n"));
             for forbidden in [

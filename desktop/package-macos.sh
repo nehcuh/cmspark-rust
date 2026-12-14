@@ -1,14 +1,13 @@
 #!/bin/bash
 # Standalone build, deliberately independent of the Companion installation.
 set -euo pipefail
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/.."
 [[ "$(uname -s)" == Darwin ]] || { echo "Requires macOS" >&2; exit 1; }
 if [[ $# -gt 1 || ($# == 1 && "$1" != --dmg) ]]; then
-  echo "Usage: bash rust/desktop/package-macos.sh [--dmg]" >&2
+  echo "Usage: bash desktop/package-macos.sh [--dmg]" >&2
   exit 2
 fi
-node scripts/version-lockstep.mjs --check
-version="$(node -p "require('./companion/package.json').version")"
+version="$(bash scripts/version.sh)"
 arch="$(uname -m)"
 # whisper-rs-sys builds whisper.cpp, ggml and its embedded Metal library
 # from the locked crate. CMake is only needed on the build machine.
@@ -21,14 +20,14 @@ if ! "${CMAKE:-cmake}" --version 2>/dev/null | awk '
   export PATH="$cmake_bin:$PATH"
   export CMAKE="$cmake_bin/cmake"
 fi
-CMSPARK_NATIVE_VERSION="$version" cargo build --locked --release --features standalone --manifest-path rust/desktop/Cargo.toml --bin cmspark-native --target-dir rust/desktop/target
+cargo build --locked --release --features standalone --manifest-path desktop/Cargo.toml --bin cmspark-native --target-dir target
 mkdir -p dist-package
 out="$(mktemp -d "$PWD/dist-package/Native-$version-$arch.XXXXXX")"
 app="$out/CMspark Native.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-install -m 755 rust/desktop/target/release/cmspark-native "$app/Contents/MacOS/CMsparkNative"
-install -m 644 rust/desktop/whisper-licenses.txt "$app/Contents/Resources/whisper-licenses.txt"
-iconutil -c icns chrome-extension/assets/CMspark.iconset -o "$app/Contents/Resources/CMspark.icns"
+install -m 755 target/release/cmspark-native "$app/Contents/MacOS/CMsparkNative"
+install -m 644 desktop/whisper-licenses.txt "$app/Contents/Resources/whisper-licenses.txt"
+iconutil -c icns desktop/assets/CMspark.iconset -o "$app/Contents/Resources/CMspark.icns"
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -49,14 +48,14 @@ cat > "$app/Contents/Info.plist" <<EOF
 <key>NSScreenCaptureUsageDescription</key><string>CMspark 录制你为视频会议选择的窗口或屏幕。</string>
 </dict></plist>
 EOF
-plutil -lint "$app/Contents/Info.plist" rust/desktop/macos.entitlements
+plutil -lint "$app/Contents/Info.plist" desktop/macos.entitlements
 lipo "$app/Contents/MacOS/CMsparkNative" -verify_arch "$arch"
 libraries="$(otool -L "$app/Contents/MacOS/CMsparkNative")"
 if ! awk 'NR > 1 { n++; if ($1 !~ /^\/(System\/Library|usr\/lib)\// || $1 ~ /\/\.\.\//) { print "Unexpected library: " $1; bad=1 } } END { exit (bad || !n) }' <<< "$libraries" >&2; then
   echo "The standalone binary must link only macOS system libraries" >&2
   exit 1
 fi
-codesign --force --sign - --options runtime --entitlements rust/desktop/macos.entitlements "$app"
+codesign --force --sign - --options runtime --entitlements desktop/macos.entitlements "$app"
 codesign --verify --strict --deep "$app"
 if [[ "$(codesign -d --entitlements - --xml "$app" | plutil -extract 'com\.apple\.security\.device\.audio-input' raw -expect bool -)" != true ]]; then
   echo "Signed app is missing the audio input entitlement" >&2

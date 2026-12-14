@@ -582,7 +582,7 @@ fn macos_bundle_requires_signature_resources_unambiguous_names_and_sole_executab
 #[test]
 #[ignore = "Explicitly supply the locally built release ZIP"]
 fn verify_locally_packaged_release_layout() {
-    use crate::updates::{API_RELEASES, RELEASES};
+    use crate::updates::tests::{API_RELEASES, RELEASES};
     let path = PathBuf::from(std::env::var_os("CMSPARK_TEST_NATIVE_ARCHIVE").unwrap());
     let name = path.file_name().unwrap().to_str().unwrap();
     assert!(path.symlink_metadata().unwrap().is_file());
@@ -605,6 +605,10 @@ fn verify_locally_packaged_release_layout() {
     });
     let remote = Release::parse(&serde_json::to_vec(&release).unwrap(), Some(platform)).unwrap();
     let package = remote.package_for(Version(0, 0, 0), platform).unwrap();
+    assert_eq!(
+        format!("https://github.com{}", package.path()),
+        release["assets"][0]["browser_download_url"]
+    );
     assert_eq!(checksum, format!("{}\n", remote.checksum().unwrap()));
     verify_file(&mut file, &package, &Job::default()).unwrap();
     archive::verify_layout(&mut file, package.size).unwrap();

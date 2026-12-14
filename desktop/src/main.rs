@@ -371,7 +371,7 @@ impl Workspace {
         });
         let brand = Image::from_bytes(
             ImageFormat::Png,
-            include_bytes!("../../../companion/assets/cmspark.png").to_vec(),
+            include_bytes!("../assets/cmspark.png").to_vec(),
         )
         .to_image_data(cx.svg_renderer())
         .expect("品牌图标");
@@ -1379,7 +1379,7 @@ fn main() {
                 #[cfg(feature = "snapshot")]
                 {
                     use gpui_kit::test::TestWindowExt;
-                    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+                    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target");
                     std::fs::create_dir_all(&path).unwrap();
                     let file = path.join(format!(
                         "native{}.png",

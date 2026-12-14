@@ -382,7 +382,7 @@ fn synthetic_vision() {
 }
 
 #[test]
-#[ignore = "test peer for tests/host-activity.mjs"]
+#[ignore = "test peer for external rust/desktop/tests/host-activity.mjs"]
 fn sidepanel() {
     use std::io::{self, Write};
     if std::env::var_os("CMSPARK_HOST_CONFIG_FIXTURE").is_none() {

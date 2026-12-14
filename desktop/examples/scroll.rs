@@ -86,7 +86,7 @@ impl Preview {
             input,
             brand: Image::from_bytes(
                 ImageFormat::Png,
-                include_bytes!("../../../companion/assets/cmspark.png").to_vec(),
+                include_bytes!("../assets/cmspark.png").to_vec(),
             )
             .to_image_data(cx.svg_renderer())
             .expect("无法解码 CMspark 品牌图标"),

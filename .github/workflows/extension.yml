@@ -1,0 +1,82 @@
+name: Optional Chrome client
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extension:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: chrome-extension/.nvmrc
+      - name: Test and build the optional client
+        working-directory: chrome-extension
+        run: |
+          npm ci
+          npm audit --omit=dev
+          npm test
+          npm run build
+      - name: Check version and AAC source revision
+        id: aac
+        run: |
+          set -euo pipefail
+          version=$(bash scripts/version.sh)
+          out=chrome-extension/build/chrome-mv3-prod
+          jq -e --arg version "$version" '.version == $version and .manifest_version == 3 and .name == "CMspark Browser Agent"' "$out/manifest.json"
+          revision=$(cat chrome-extension/scripts/aac-ffmpeg-revision.txt)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          grep -F "https://github.com/nehcuh/cmspark-rust/releases/download/v$version/ffmpeg-$revision.tar.gz" "$out/licenses/aac-encoder/SOURCE.txt"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: FFmpeg/FFmpeg
+          ref: ${{ steps.aac.outputs.revision }}
+          path: ffmpeg-source
+          persist-credentials: false
+      - name: Package the browser client and corresponding source
+        env:
+          REVISION: ${{ steps.aac.outputs.revision }}
+        run: |
+          set -euo pipefail
+          version=$(bash scripts/version.sh)
+          test "$(git -C ffmpeg-source rev-parse HEAD)" = "$REVISION"
+          mkdir bundles
+          git -C ffmpeg-source archive --format=tar.gz --prefix="ffmpeg-$REVISION/" HEAD >"bundles/ffmpeg-$REVISION.tar.gz"
+          name="CMspark-Chrome-Extension-v$version.zip"
+          (cd chrome-extension/build/chrome-mv3-prod && zip -qr "$GITHUB_WORKSPACE/bundles/$name" .)
+          (cd bundles && unzip -tq "$name" && sha256sum "$name" > "$name.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-extension
+          path: bundles/*
+          if-no-files-found: error
+          compression-level: 0
+
+
+  protocol:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: desktop/tests/integration/.nvmrc
+      - name: Install libraries for the real Rust host
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld pkg-config libxkbcommon-x11-dev libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxi-dev libxrandr-dev libvulkan-dev libssl-dev libasound2-dev xvfb xauth mesa-vulkan-drivers xdotool sqlite3 procps util-linux x11-apps dbus-daemon dbus-bin libegl1 libgles2 libegl-mesa0 libgl1-mesa-dri fonts-noto-cjk
+      - run: npm ci --prefix chrome-extension
+      - name: Check pairing against the actual Rust host
+        working-directory: desktop/tests/integration
+        run: |
+          npm ci
+          xvfb-run -a npm test

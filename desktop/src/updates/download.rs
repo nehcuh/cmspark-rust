@@ -137,10 +137,7 @@ impl Drop for Cleanup<'_> {
 
 impl Package {
     fn path(&self) -> String {
-        format!(
-            "/nehcuh/cmspark/releases/download/v{}/{}",
-            self.version, self.name
-        )
+        self.version.download_path(&self.name)
     }
 
     pub fn save(

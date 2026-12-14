@@ -18,11 +18,10 @@ binary="$app/Contents/MacOS/CMsparkNative"
 codesign --verify --strict --deep "$app"
 [[ -x "$binary" && -s "$app/Contents/Resources/whisper-licenses.txt" ]]
 [[ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = io.cmspark.native ]]
-if [[ -n "${CMSPARK_NATIVE_VERSION:-}" ]]; then
-  for key in CFBundleVersion CFBundleShortVersionString; do
-    [[ "$(plutil -extract "$key" raw "$app/Contents/Info.plist")" = "$CMSPARK_NATIVE_VERSION" ]]
-  done
-fi
+version=$(bash "$(dirname "$0")/../../scripts/version.sh")
+for key in CFBundleVersion CFBundleShortVersionString; do
+  [[ "$(plutil -extract "$key" raw "$app/Contents/Info.plist")" = "$version" ]]
+done
 for key in NSSpeechRecognitionUsageDescription NSMicrophoneUsageDescription NSAudioCaptureUsageDescription NSScreenCaptureUsageDescription; do
   plutil -extract "$key" raw -expect string "$app/Contents/Info.plist" >/dev/null
 done

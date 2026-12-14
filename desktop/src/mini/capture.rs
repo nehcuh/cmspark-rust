@@ -284,7 +284,7 @@ mod tests {
     #[gpui_kit::test]
     fn only_an_accepted_copy_updates_the_test_clipboard_once(cx: &mut TestAppContext) {
         // GPUI's test platform stores the clipboard in a test-local Mutex.
-        let sample = include_bytes!("../../../../companion/assets/cmspark.png");
+        let sample = include_bytes!("../../assets/cmspark.png");
         let png = || Ok(Some(Zeroizing::new(sample.to_vec())));
         let (events, received) = async_channel::bounded(2);
         cx.update(gpui_kit::init);

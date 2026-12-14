@@ -1,14 +1,8 @@
-# CMspark Native
+# CMspark Native 使用指南
 
-GitHub: [#1094](https://github.com/nehcuh/cmspark/issues/1094) · [迁移计划](../../docs/superpowers/plans/2026-12-12-rust-native.md) · [#1095 独立运行时与验收边界](../../docs/superpowers/plans/2026-12-12-rust-runtime.md)
+[主页](../README.md) · [独立发行包](https://github.com/nehcuh/cmspark-rust/releases) · [原始迁移记录](../docs/history/migration.md)
 
-同一份 Rust / GPUI Kit 应用提供两种启动方式。以下交付在 Apple Silicon 本机测试。未签发 Developer ID 或做公证，适合本机试装。
-
-| 怎么用 | 功能 | 数据归属 |
-| --- | --- | --- |
-| 双击 CMspark Native.app | 会议录制与转写、临时 Chrome、后台任务、目录检索、菜单栏、Mini、本机模型、流式问答、停止和失败重试、标题与内容搜索、改名、置顶、归档恢复、确认删除、复制、常用指令、明暗主题 | SQLite 位于 `~/Library/Application Support/CMspark Native/conversations.sqlite3`，仅独立版使用。会话、草稿和设置为本地明文，API 密钥只在进程内输入和使用 |
-| Rust 集成包中点击「原生工作台」 | 宽窗查看真实历史，发送、取消、搜索标题、改名和归档。可查看知识和技能正文、MCP 服务、浏览器状态、已授权工作区目录及可读文件 | 通过现有桌面启动器与 Companion 认证。已有模型和数据仍由 Companion 管理。该窗口草稿仅在内存中，正式退出前请保留需要的文字 |
-| 同一集成包的「快速对话」、Mini 小猫聊天和已启用的快捷键 | 打开同一个原生客户端的紧凑视图，左上角展开历史 | 复用同一个桌面连接，原有快速对话指定会话、会议、截图和扩展功能仍走各自入口 |
+本仓库交付 Rust 独立工作台。使用历史 Rust 预览版的用户可沿用原生版目录。首次从另一条产品线迁入时请先阅读下方「从旧版迁入」。指南里提到的集成版由原项目维护，功能和数据范围与独立版不同。
 
 ## 独立版怎么用
 
@@ -25,7 +19,7 @@ GitHub: [#1094](https://github.com/nehcuh/cmspark/issues/1094) · [迁移计划]
 
 ### 在 Chrome 使用独立版工作区
 
-1. 安装与此版本一起构建的扩展。点桌面对话页右上角的「配对」，程序会把配对码复制到剪贴板，自动选择本机端口 23401 或 23402。首次配对请在 5 分钟内完成。
+1. 解压发行页的 Chrome 扩展 ZIP，在 Chrome 扩展管理页加载解压目录。点桌面对话页右上角的「配对」，程序会把配对码复制到剪贴板，自动选择本机端口 23401 或 23402。首次配对请在 5 分钟内完成。
 2. 在 Chrome 的 CMspark 侧栏粘贴，验证通过后自动连接并绑定扩展。如果已连接其他桌面端，请先结束任务和录制，在扩展设置里粘贴后选择「验证并切换」。后续点「配对」会复制已绑定的配对码。「连接已配对扩展」只恢复已有连接，不写剪贴板。首次配对会在本机自动完成双方确认，中途掉线可重贴同一码。只有更换扩展 ID 或手选端口时才需打开桌面「设置 → 浏览器扩展 → 高级设置」。配对码可以读写本机对话和资料，请勿分享。扩展只记住一个配对码，回到旧版需要重新输入旧版配对码。独立版不会读取旧服务的密钥。更换配对时会先验证新端点。验证失败时保留原有连接。启动时若凭证不可用，请检查端口和配对状态，恢复连接不会自行换码。
 3. 可选「启动时自动连接」。该设置绑定当前扩展与端口。关闭连接会取消启动时自动连接。「撤销并换码」会中断扩展任务并使旧码失效。模型联网、浏览器工具和程序执行分别授权。重新启动不会自动重复之前的操作。
 4. 发送附件时，可解析文本、部分文档及图片。文本合计上限 128 KiB。图片最多四张，单张 4 MiB，合计 6 MiB。原始文件不写入对话库，历史中留有文件名、摘要和模型回答，重试时需重新附上文件。若启用远程模型，附件会连同本次上下文一起发送。
@@ -175,7 +169,7 @@ macOS 15.2 及以上系统可在桌面确认后选择一个窗口。截图待办
 
 独立版在「设置 → 输入缓存」显示当前连接已保存回复的读数。服务主动返回的用量会自动统计。本机及 OpenAI 兼容协议可选择「开启用量请求」，后续流式调用会附带 `stream_options.include_usage`。开关默认关闭并立即保存。服务不支持时请关闭，客户端不会自动重发。读取 [oMLX 的用量结构](https://github.com/jundot/omlx/blob/main/omlx/server.py) 和兼容的 `prompt_cache_hit_tokens` 字段。命中率按有报告的输入 token 加权，未报告和异常值单独计数。更换模型、服务地址、密钥或退出后统计重置。已取消、未保存或过期回复不计入。该视图不能作为账单。
 
-集成版的模型统计通过 [Companion 报表](../../docs/superpowers/specs/2026-11-24-prompt-cache.md) 查看。对话页会在当次执行结束后保留轮次上限、回复截断和缺少确认等提示。提示不写回历史，不会触发自动重试。集成版的持续执行由 Companion 与扩展管理。独立版在「后台任务」核对自己的工作清单。
+集成版的模型统计通过 [Companion 报表](https://github.com/nehcuh/cmspark/blob/1e082a5012800d0dc8b70ba080c572bf6ea4e1df/docs/superpowers/specs/2026-11-24-prompt-cache.md) 查看。对话页会在当次执行结束后保留轮次上限、回复截断和缺少确认等提示。提示不写回历史，不会触发自动重试。集成版的持续执行由 Companion 与扩展管理。独立版在「后台任务」核对自己的工作清单。
 
 ## 独立版第一次使用
 
@@ -193,7 +187,7 @@ Linux 和 Windows 使用同一个 Rust 独立后台。快捷键中的 ⌘ 换成
 
 - 在「后台任务」点「转入后台」，再从应用菜单或托盘返回。点 Mini 展开快捷操作，长按返回主窗口，拖动移位，右键收起。按 Ctrl+Q 可完全退出。Linux 托盘依赖桌面支持 StatusNotifierItem，若没有托盘，可重新打开应用或执行 `--show`。Wayland 的置顶、位置和唤起由合成器决定。
 - 「设置 → 登录时启动」只登记当前用户安装的程序。Linux 写入 XDG 配置目录下的 `autostart/io.cmspark.Native.desktop`，Windows 在当前用户的启动文件夹生成 `CMspark Native.lnk`。关闭开关或卸载会核对并清理本程序登记的文件。启动文件经外部修改后请先手动核对。升级不会自动补回已删除的启动项。
-- Linux ARM64 在隔离的 X11 会话验证了真实画面、拖动、隐藏、再次启动、托盘回调和退出。可用 `bash tests/lifecycle-linux.sh target/release/cmspark-native` 在专用的 Xvfb 与 D-Bus 会话中复测。脚本使用 Mesa EGL。Debian 12 的 Vulkan 软件驱动在测试虚拟机中曾输出黑屏。Wayland 和原生 Windows 的 Mini、系统托盘及真实登录过程尚未验收。
+- Linux ARM64 在隔离的 X11 会话验证了真实画面、拖动、隐藏、再次启动、托盘回调和退出。可用 `bash desktop/tests/lifecycle-linux.sh target/release/cmspark-native` 在专用的 Xvfb 与 D-Bus 会话中复测。脚本使用 Mesa EGL。Debian 12 的 Vulkan 软件驱动在测试虚拟机中曾输出黑屏。Wayland 和原生 Windows 的 Mini、系统托盘及真实登录过程尚未验收。
 
 ### 独立临时浏览器
 
@@ -218,93 +212,34 @@ Linux 和 Windows 使用同一个 Rust 独立后台。快捷键中的 ⌘ 换成
 
 ### 构建和验收
 
-在仓库根目录执行以下命令。Windows 使用 Git Bash 和 Windows SDK 的 `fxc.exe`，通过 `GPUI_FXC_PATH` 指定编译器。空着色器无法通过打包检查。
+请在仓库根目录运行。Windows 使用 Git Bash，并将 Windows SDK 的 `fxc.exe` 绝对路径写入 `GPUI_FXC_PATH`。平台依赖和完整验收命令见[桌面工作流](../.github/workflows/desktop.yml)。
 
 ```bash
-nvm use
-node scripts/version-lockstep.mjs --check
-export CMSPARK_NATIVE_VERSION="$(node -p "require('./companion/package.json').version")"
-cd rust/desktop
+cargo build --release --locked --bin cmspark-native
 bin=target/release/cmspark-native
-if [[ "$(node -p process.platform)" == win32 ]]; then bin="$bin.exe"; fi
-cargo build --locked --release --features standalone --bin cmspark-native
-archive=$(cargo run --quiet --release --locked --features standalone --example package-native -- "$bin")
-archive="${archive%$'\r'}"
-CMSPARK_TEST_NATIVE_ARCHIVE="$archive" cargo test --locked --features standalone --bin cmspark-native -- --ignored --exact updates::download::tests::verify_locally_packaged_release_layout
-node tests/package-native.mjs "$bin" "$archive"
+if [[ -f "$bin.exe" ]]; then bin="$bin.exe"; fi
+cargo run --release --locked --example package-native -- "$bin"
 ```
 
-打包器在仓库 `dist-package` 新目录中生成 ZIP 和校验文件。最后一条命令依赖 Companion 的开发依赖，在临时用户目录内测试解压、菜单注册、重装、冲突拒绝和保留数据。Linux ARM64 已在隔离虚拟机验证窗口、安装和回退。Windows x64 仅完成交叉构建和 Wine 功能验证，原生窗口、系统权限和音频设备仍需在真实 Windows 环境验收。平台门禁见 [Rust desktop platform checks](../../.github/workflows/rust-desktop.yml)。
+macOS 使用 `bash desktop/package-macos.sh --dmg` 生成 APP、ZIP 和拖放安装镜像，保存在 `dist-package/Native-*`。回退前请退出程序，保留用户目录和兼容的旧版本安装包。应用回退不会回滚数据库。
 
-## 构建与回退
-
-进入仓库根目录，使用仓库固定的 Node、已安装的 Companion 和扩展依赖、Xcode 工具、Rust 与 Cargo。安装 [GPUI Kit 所需平台工具](https://gpui-kit.com/docs/installation/)。锁文件固定 GPUI Kit 0.13.0。独立运行时还需要 CMake 3.25–3.x 和 libclang。打包脚本可用 uv 补齐 CMake，构建工具不会进入应用。
+## 开发验收
 
 ```sh
-nvm use
-node scripts/version-lockstep.mjs --check
-bash rust/desktop/package-macos.sh --dmg
-```
-
-脚本在 `dist-package/Native-*` 生成独立 .app 和 ZIP，带 `--dmg` 同时生成拖放安装镜像。对本次输出的 ZIP 执行 `bash rust/desktop/tests/standalone-macos.sh <ZIP路径>` 可验证签名、依赖、空工作区和重启恢复。使用独立 Bundle ID，退出后删除这个应用即可回退。删除应用不会删除上述 SQLite 数据。独立版可用 `--jobs` 打开后台任务，macOS 另可用 `--meeting` 进入会议页。进入页面不会启动任务或录制。
-
-集成版在仓库根目录执行以下命令，沿用项目版本与发布守卫。构建普通包时取消 `CMSPARK_RUST_DESKTOP` 并从第一步重新构建。不要在已签名的包内替换单个文件。两个变体输出路径相同，本地试装前先保留原包。回退时退出集成版，换回原包，不删除配置和会话。
-
-```sh
-nvm use
-export CMSPARK_RUST_DESKTOP=1 CMSPARK_MACOS_PLATFORM=macos-arm64
-bash scripts/package.sh macos-arm64
-bash scripts/create-dmg.sh
-```
-
-集成包中的 `bin/desktop-native/cmspark-desktop` 由既有 launcher 调用。只接收继承的私有管道，身份错误立即退出，不提供跨服务降级。签名后固定宿主与 launcher 哈希。协议方法与版本以 [capabilities.ts](../../companion/src/desktop/capabilities.ts) 为准，Rust 只允许已实现的子集。授权和运行终态继续由原控制器决定。没有授予编辑资源、修改 MCP、浏览器选中、终端、外部代理写入或代替用户确认的权限。集成包仍包含 Node、Swift 托盘与录音组件、扩展和模型依赖。
-
-## 验证
-
-配对链路使用临时目录、真实 WebSocket 客户端和回环模型。在仓库根目录完成下文的依赖配置后运行 `node rust/desktop/tests/paired-host.mjs`。如要验证真实侧栏和网页控件，先构建扩展，再把 `CMSPARK_TEST_CHROME` 指向本机 Chrome for Testing 可执行文件。测试使用隔离浏览器资料。
-
-单独验收浏览器和文件下载时，可在仓库根目录运行 `CMSPARK_TEST_CHROME="/绝对路径/Chrome for Testing" node rust/desktop/tests/host-browser-real.mjs "/绝对路径/独立版测试程序"`。测试程序由 `rust/desktop` 下的 `cargo test --locked --features standalone --bin cmspark-native --no-run` 生成。测试在新建的临时 Chrome 资料目录中启动生产扩展，只访问回环 HTTPS 页面和模拟模型，退出时移除该目录。
-
-- 检查粘贴配对、双次截图确认与图片字节一致，拒绝、重载和包含输入框的页面不能把图送给模型。
-- 检查同站文本直链的两次确认，拒绝保存或遇到重定向时下载目录应为空。批准两次同名文件时，原件和 Chrome 改名后的副本都要逐字节匹配。
-- 检查 `downloads_find` 只返回该页的文件名和大小。清理标签、切换页面或断开授权后不再查询。其他下载、带登录态的文件、任意路径写入和上传不在此功能范围内。
-
-
-```sh
-nvm use
-node scripts/version-lockstep.mjs --check
-bash rust/verification/check.sh --check-receipts
-cd rust/desktop
-# 如果开发机未安装可用的 CMake
-export PATH="$(uv run --no-project --with 'cmake>=3.25,<4' python -c 'import cmake;print(cmake.CMAKE_BIN_DIR)'):$PATH"
-cargo fmt --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-targets
-# 仅在已安装受支持浏览器的独立测试环境中执行
-cargo test --locked --features standalone --bin cmspark-native -- browser::tests::chrome_pipe browser::tests::private_chrome runtime::tests::web_advice tests::browser_reviewed_address tests::web_prompt --include-ignored --test-threads=1
-# macOS 和 Linux 可测试隔离浏览器的真实窗口，只访问本机合成页面
-cargo run --locked --release --features standalone --example headed-chrome
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-targets
+bash verification/check.sh --check-receipts
+# 仅在已安装受支持浏览器的独立环境中运行
+cargo run --locked --release --example headed-chrome
 cargo test --locked --bin cmspark-native three_hour_opus_clock -- --ignored
-# 为合成语音指定 CMSPARK_SYNTHETIC_WAV 和 CMSPARK_TEST_WHISPER_GGML 环境变量后运行
+# 先配置 CMSPARK_SYNTHETIC_WAV 和 CMSPARK_TEST_WHISPER_GGML
 cargo test --locked --bin cmspark-native runtime::tests::synthetic_speech -- --ignored
-cargo build --release --locked --no-default-features
-node tests/host-smoke.mjs --dialog
-node tests/host-smoke.mjs
-# 已在 companion/dist 生成并签名桌面宿主后执行
-node tests/host-smoke.mjs --launcher
-cargo run --locked --features snapshot -- --empty
-cargo run --locked --features snapshot -- --chat --dark
-cargo run --locked --features snapshot -- --narrow --chat
-cargo run --locked --features snapshot -- --settings
 cargo run --locked --features snapshot -- --meeting
-cargo run --locked --features snapshot -- --browser --dark --narrow
-cargo run --locked --features snapshot -- --jobs
-cargo run --locked --features snapshot -- --files
-cargo run --locked --features snapshot -- --mini
 cargo run --locked --example scroll
 ```
 
-- 普通测试覆盖 GPUI 真实控件、回环 HTTP 模型夹具、SQLite、认证和协议状态。GPUI 测试调度器限定唤醒线程，回环测试由测试线程转发网络事件。手动启用的 `--dialog` 补跑默认忽略的桌面对话用例，测试真实 TS 服务端和合成运行事件。另两种 smoke 启动真实 release 进程，需图形登录会话。
+- GPUI 控件、回环模型和 SQLite 通过独立测试验证。带有外部服务、音频、真实窗口或系统权限要求的测试需单独运行。
 - `snapshot` 只读内存夹具，导出实际渲染画面到 `target/native*.png`。不要分发开启此特性的二进制。旧的万行离线样机仅保留为 [scroll 压力夹具](examples/scroll.rs)，组件测试覆盖滚动跟随、复制、停止与窄窗。
 - 本地状态机核对聊天回执、后台任务就绪、停止及完成编号时复用 [matches_revision](../lease/src/revision.rs)。[Anneal 回执](../verification/README.md)只证明被选函数的等值比较和终止。调用位置、会话归属、状态机、图形和最终二进制仍靠实际测试与审查。
 

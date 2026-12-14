@@ -8,13 +8,13 @@ pub(super) const EXE: &str = "CMsparkNative.exe";
 #[cfg(windows)]
 pub(super) const ICON: &str = "CMspark.ico";
 #[cfg(windows)]
-pub(super) const IMAGE: &[u8] = include_bytes!("../../../../companion/assets/cmspark.ico");
+pub(super) const IMAGE: &[u8] = include_bytes!("../../assets/cmspark.ico");
 #[cfg(target_os = "linux")]
 pub(super) const EXE: &str = "cmspark-native";
 #[cfg(target_os = "linux")]
 pub(super) const ICON: &str = "cmspark.png";
 #[cfg(target_os = "linux")]
-pub(super) const IMAGE: &[u8] = include_bytes!("../../../../companion/assets/cmspark.png");
+pub(super) const IMAGE: &[u8] = include_bytes!("../../assets/cmspark.png");
 
 pub(super) fn image() -> Result<Vec<u8>> {
     // Copy the image we are running. Never accept another input filename.

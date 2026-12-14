@@ -45,7 +45,7 @@ pub(crate) mod schedules;
 pub mod speakers;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod task_loop;
-// Same predicate and source bytes as the selected Anneal unit in rust/verification.
+// Same predicate and source bytes as the selected Anneal unit in verification/.
 #[path = "../../lease/src/revision.rs"]
 pub(crate) mod revision;
 

@@ -34,7 +34,7 @@ if [[ $# == 1 && $1 == --check-receipts ]]; then
   exit 0
 fi
 if [[ $# != 0 || "$(cargo anneal --version)" != 'cargo-anneal 0.2.0-alpha.18' ]]; then
-  echo 'Expected cargo-anneal 0.2.0-alpha.18. See rust/verification/README.md.' >&2
+  echo 'Expected cargo-anneal 0.2.0-alpha.18. See verification/README.md.' >&2
   exit 2
 fi
 out=$(mktemp -d "${TMPDIR:-/tmp}/cmspark-anneal.XXXXXXXX")

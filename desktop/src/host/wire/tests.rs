@@ -196,7 +196,7 @@ fn bounded_queue_does_not_move_frames_between_peers_or_reuse_ids() {
     assert!(rate.allow(1));
 }
 
-/// Run by tests/host-wire.mjs. No production control messages, files, user
+/// Run by external rust/desktop/tests/host-wire.mjs. No production control messages, files, user
 /// profiles or listening ports. The throwaway pairing code travels exclusively
 /// through the runner's private pipe, never an argument, env var or test log.
 #[test]

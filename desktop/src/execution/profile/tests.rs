@@ -169,10 +169,13 @@ echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
 }
 
 #[test]
-#[ignore = "after nvm use, set CMSPARK_FIXTURE_NODE to the absolute Node executable"]
+#[ignore = "run scripts/check-extension.sh with the optional SDK test clients"]
 fn live_sdks() {
     let node = PathBuf::from(std::env::var_os("CMSPARK_FIXTURE_NODE").unwrap());
-    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/host-profile.mjs");
+    let fixture = PathBuf::from(
+        std::env::var_os("CMSPARK_COMPAT_FIXTURES").expect("run scripts/check-extension.sh"),
+    )
+    .join("host-profile.mjs");
     #[cfg(windows)]
     let root = crate::execution::fixture_project();
     #[cfg(unix)]

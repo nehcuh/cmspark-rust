@@ -1,0 +1,164 @@
+name: Native desktop
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sources:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate workspace, lease and archived proof receipts
+        run: |
+          cargo fmt --all -- --check
+          bash scripts/version.sh
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then bash scripts/version.sh "$GITHUB_REF_NAME"; fi
+          cargo clippy --locked -p cmspark-lease --all-targets -- -D warnings
+          cargo test --locked -p cmspark-lease
+          bash verification/check.sh --check-receipts
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run --no-project python scripts/test-stage-release.py
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify workspace version
+        shell: bash
+        run: |
+          rustc --version
+          version=$(bash scripts/version.sh)
+          echo "APP_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Install GPUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld pkg-config libxkbcommon-x11-dev libxkbcommon-dev libfontconfig1-dev libfreetype6-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxi-dev libxrandr-dev libvulkan-dev libssl-dev libasound2-dev xvfb xauth mesa-vulkan-drivers xdotool sqlite3 procps util-linux x11-apps dbus-daemon dbus-bin libegl1 libgles2 libegl-mesa0 libgl1-mesa-dri fonts-noto-cjk
+      - name: Run portable tests
+        if: runner.os == 'Linux'
+        run: xvfb-run -a cargo test --locked --all-targets --features standalone
+      - name: Locate the actual Windows SDK shader compiler
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $compiler = Get-ChildItem -Path "$sdk\*\x64\fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $compiler) { throw 'Missing fxc.exe in the Windows SDK' }
+          Add-Content -Path $env:GITHUB_ENV -Value "GPUI_FXC_PATH=$($compiler.FullName)"
+      - name: Configure CMake for local transcription
+        if: runner.os == 'macOS'
+        run: |
+          brew list uv >/dev/null 2>&1 || brew install uv
+          uv run --no-project --with 'cmake>=3.25,<4' python -c 'import cmake; print(cmake.CMAKE_BIN_DIR)' >> "$GITHUB_PATH"
+      - name: Run native host tests
+        if: runner.os != 'Linux'
+        run: cargo test --locked --all-targets --features standalone
+      - name: Check desktop lints
+        if: runner.os == 'macOS'
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Build the standalone application
+        run: cargo build --locked --release --features standalone --bin cmspark-native
+      - name: Check embedded audio license notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary=target/release/cmspark-native
+          if [[ "$RUNNER_OS" == Windows ]]; then binary="$binary.exe"; fi
+          (
+            cd desktop
+            cat whisper-licenses.txt
+            if [[ "$RUNNER_OS" != macOS ]]; then
+              printf '\nopus-pure\n\n'
+              cat licenses/opus-pure/LICENSE
+              printf '\n'
+              cat licenses/opus-pure/ATTRIBUTION.md
+              printf '\ncpal and dasp_sample\n\n'
+              cat licenses/cpal/LICENSE
+              printf '\nalsa (Linux only)\n\n'
+              cat licenses/alsa/LICENSE-MIT
+              printf '\nalsa-sys (Linux only)\n\n'
+              cat licenses/alsa-sys/LICENSE
+            fi
+          ) > "$RUNNER_TEMP/notices"
+          "$binary" --licenses > "$RUNNER_TEMP/actual"
+          cmp "$RUNNER_TEMP/notices" "$RUNNER_TEMP/actual"
+      - name: Verify Windows shader output
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $shaders = @(Get-ChildItem -Path target/release/build -Filter '*.cso' -Recurse |
+              Where-Object { $_.FullName -like '*gpui-pre-d3d11*' -and $_.Length -gt 0 })
+          if ($shaders.Count -lt 16) { throw 'Missing compiled GPUI shader variants' }
+          Get-FileHash target/release/cmspark-native.exe
+      - name: Verify the standalone ZIP with the updater and an isolated profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" = macOS ]]; then
+            [[ "$(uname -m)" = arm64 ]]
+            out=$(bash desktop/package-macos.sh | tee /dev/stderr | tail -1)
+            archive="$out/CMspark-Native-v$APP_VERSION-arm64.zip"
+          else
+            bin=target/release/cmspark-native
+            if [[ "$RUNNER_OS" = Windows ]]; then bin="$bin.exe"; fi
+            archive=$(cargo run --quiet --release --locked --features standalone --example package-native -- "$bin")
+            archive="${archive%$'\r'}"
+          fi
+          CMSPARK_TEST_NATIVE_ARCHIVE="$archive" cargo test --locked --features standalone --bin cmspark-native -- --ignored --exact updates::download::tests::verify_locally_packaged_release_layout | tee "$RUNNER_TEMP/native-check.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/native-check.log"
+          if [[ "$RUNNER_OS" = macOS ]]; then
+            bash desktop/tests/standalone-macos.sh "$archive"
+          else
+            absolute="$PWD/$bin"
+            if [[ "$RUNNER_OS" == Windows ]]; then absolute=$(cygpath -w "$absolute"); fi
+            CMSPARK_TEST_NATIVE_ARCHIVE="$archive" CMSPARK_TEST_NATIVE_BINARY="$absolute" cargo test --locked -p cmspark-native --test package_native -- --ignored --exact verify_portable_installer | tee "$RUNNER_TEMP/install.log"
+            grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/install.log"
+          fi
+      - name: Start the Linux release under Xvfb
+        if: runner.os == 'Linux'
+        run: xvfb-run -a bash desktop/tests/standalone-linux.sh target/release/cmspark-native
+      - name: Exercise Mini, tray activation and a second launch on a private Linux desktop
+        if: runner.os == 'Linux'
+        run: bash desktop/tests/lifecycle-linux.sh target/release/cmspark-native
+      - name: Start the Windows release and close its main window
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./desktop/tests/standalone-windows.ps1 -Binary ./target/release/cmspark-native.exe
+      - name: Upload verified standalone ZIP and its build digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ runner.os }}
+          path: dist-package/Native-*/CMspark-Native-v*.zip*
+          if-no-files-found: error
+          compression-level: 0
+
+  collect:
+    needs: [sources, desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: native-*
+      - name: Stage only the tested ZIP files
+        run: |
+          mkdir dist-release
+          bash scripts/stage-native-release.sh "v$(bash scripts/version.sh)"
+          (cd dist-release && sha256sum *.zip > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-desktops
+          path: dist-release/*
+          if-no-files-found: error
+          compression-level: 0

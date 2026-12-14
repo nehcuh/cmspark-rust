@@ -84,7 +84,7 @@ struct Item {
 impl Item {
     fn new(actions: Actions) -> Option<Self> {
         let mut image = image::load_from_memory_with_format(
-            include_bytes!("../../../../companion/assets/cmspark.png"),
+            include_bytes!("../../assets/cmspark.png"),
             image::ImageFormat::Png,
         )
         .ok()?

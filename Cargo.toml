@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = ["desktop", "lease"]
+default-members = ["desktop"]
+
+[workspace.package]
+version = "2.0.0"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "symbols"
+opt-level = "s"

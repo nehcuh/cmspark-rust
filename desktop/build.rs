@@ -1,4 +1,4 @@
-//! Build the native catalog from the same reviewed manifests as Companion.
+//! Build the native catalog from the checked-in pack manifests.
 //! YAML is a compile-time input. Runtime never discovers or executes pack files.
 use serde_json::{Value, json};
 use std::{
@@ -12,7 +12,7 @@ fn read(path: &Path) -> String {
 }
 
 fn main() {
-    let root = Path::new("../../companion/src/packs/builtin");
+    let root = Path::new("assets/packs");
     println!("cargo:rerun-if-changed={}", root.display());
     let mut catalog = Vec::new();
     let mut dirs = fs::read_dir(root)

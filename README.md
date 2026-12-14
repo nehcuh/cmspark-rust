@@ -1,0 +1,40 @@
+# CMspark Native
+
+用一只常驻桌面的小猫进入对话、会议记录和截图。桌面应用由 Rust 和 GPUI Kit 实现，独立管理模型连接、本地历史与后台任务。
+
+[下载发行包](https://github.com/nehcuh/cmspark-rust/releases/latest) · [使用指南](desktop/README.md) · [可选 Chrome 扩展](chrome-extension/README.md)
+
+## 选择安装包
+
+| 系统 | 独立桌面 ZIP |
+| --- | --- |
+| macOS · Apple Silicon | `CMspark-Native-v<版本>-arm64.zip` |
+| Windows · x64 | `CMspark-Native-v<版本>-windows-x64.zip` |
+| Linux · x64 | `CMspark-Native-v<版本>-linux-x64.zip` |
+
+下载后对照发布页的 `SHA256SUMS`。macOS 应用使用本机签名，尚未经过 Apple 公证。Windows 和 Linux 压缩包未签名。请在可信环境中使用，并保留需要的资料。
+
+- **从 Rust 预览版升级**　退出旧进程后换用新应用。保留应用数据目录，原生版可以继续读取其中的会议和对话。在 macOS 上该目录为 `~/Library/Application Support/CMspark Native/`。首次换到本仓库的版本需手动下载。
+- **从集成版迁入**　两个版本使用独立数据库。请先预检会话和附件，核对模型、知识和权限。原有身份、完整远程工具、无人值守任务等仍需使用[集成版](https://github.com/nehcuh/cmspark)。
+- **使用已登录的 Chrome**　另外下载同版本扩展，在 Chrome 加载解压目录。桌面点「配对」，将配对码粘贴到扩展。临时浏览器和本机会议均可独立使用。
+- **生成会议纪要**　打开「会议记录」，在「最近的会议文件」中找到已保存的转写。点击「生成纪要」，核对文字模型、接口和发送内容，再选择「仅本次发送」。网关可能把内容转交外部服务。生成后请对照原文核查引用。
+
+## 桌面开发
+
+使用 Rust 2024、Cargo、libclang 与 CMake 3.25–3.x。macOS 需要 Xcode 工具，Linux 和 Windows 的系统依赖见[桌面 CI](.github/workflows/desktop.yml)。在仓库根目录执行以下命令。
+
+```sh
+cargo build --locked --release
+cargo test --workspace --locked --all-targets
+cargo fmt --all -- --check
+cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+```
+
+macOS 可以直接执行 `bash desktop/package-macos.sh --dmg`，生成带权限说明的应用、ZIP 与拖放安装镜像。若缺少兼容的 CMake，脚本可用 uv 临时提供。其他平台的打包步骤见[使用指南](desktop/README.md#构建和验收)。
+
+## 维护边界
+
+- [Cargo.toml](Cargo.toml) 的 `workspace.package.version` 是桌面版本来源。更新检查只读取本仓库的正式发行包。两个 Rust crate 共享根目录锁文件。
+- [desktop](desktop) 存放界面、后台、内置模板与资源。[lease](lease) 管理输入权。[verification](verification) 保留 Anneal 对单个版本比较函数的证明、反例和回执。
+- [chrome-extension](chrome-extension) 是独立可选的浏览器客户端。只有构建扩展和运行[配对验收](desktop/tests/integration)时才需要 Node。单独编译桌面无需安装扩展或检出其他仓库。
+- [拆分记录](docs/history/README.md) 说明源码来源与历史验收范围。请在本仓库提交原生桌面相关修改。

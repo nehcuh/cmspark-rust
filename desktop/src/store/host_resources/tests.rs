@@ -346,9 +346,9 @@ fn folder_mutations_are_scoped_by_bucket_and_roll_back_rejections() {
     assert_eq!(deleted["docs"][0]["folder"], "文档");
 }
 
-// JSON lines from tests/host-resources.mjs. The fixture owns one in-memory store.
+// JSON lines from external rust/desktop/tests/host-resources.mjs. The fixture owns one in-memory store.
 #[test]
-#[ignore = "run via tests/host-resources.mjs"]
+#[ignore = "run via external rust/desktop/tests/host-resources.mjs"]
 fn sidepanel() {
     use std::io::{self, Write};
     if std::env::var_os("CMSPARK_HOST_CONFIG_FIXTURE").is_none() {

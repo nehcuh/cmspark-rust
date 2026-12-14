@@ -667,7 +667,7 @@ fn changed_target_or_malformed_ack_never_reaches_the_model() {
 /// Run after nvm use via cargo test --locked --features standalone --bin
 /// cmspark-native -- --ignored --exact host::browser::tests::two_ws_clients
 #[test]
-#[ignore = "requires the repository Node and TypeScript dependencies"]
+#[ignore = "run scripts/check-extension.sh with the optional extension test clients"]
 fn two_ws_clients() {
     use crate::{
         Event,
@@ -695,11 +695,10 @@ fn two_ws_clients() {
     let (tx, rx) = async_channel::bounded(128);
     let extension = "abcdefghijklmnopabcdefghijklmnop";
     let server = Server::start(dir.path(), 0, extension, tx).unwrap();
-    let mut node = Command::new("node")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/host-browser.mjs"
-        ))
+    let fixtures =
+        std::env::var_os("CMSPARK_COMPAT_FIXTURES").expect("run scripts/check-extension.sh");
+    let mut node = Command::new(std::env::var_os("CMSPARK_FIXTURE_NODE").unwrap())
+        .arg(std::path::PathBuf::from(fixtures).join("host-browser.mjs"))
         .current_dir(dir.path())
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())

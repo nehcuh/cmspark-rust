@@ -11,7 +11,6 @@ use std::{
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const MANIFEST: &str = include_str!("../../../companion/package.json");
 const MAX: u64 = 256 * 1024 * 1024;
 
 fn platform(bytes: &[u8]) -> Option<&'static str> {
@@ -53,10 +52,7 @@ fn sha(data: &[u8]) -> String {
 }
 
 fn pack(binary: &Path, output: &Path) -> Result<PathBuf> {
-    let source: serde_json::Value = serde_json::from_str(MANIFEST)?;
-    let version = source["version"]
-        .as_str()
-        .ok_or("Missing product version")?;
+    let version = env!("CARGO_PKG_VERSION");
     if version.split('.').count() != 3
         || !version
             .split('.')
@@ -74,7 +70,9 @@ fn pack(binary: &Path, output: &Path) -> Result<PathBuf> {
     let label = format!("CMspark Native {version}\n");
     for needle in [label.as_bytes(), b"io.cmspark.Native/user/1"] {
         if !bytes.windows(needle.len()).any(|part| part == needle) {
-            return Err("Expected a standalone release built with CMSPARK_NATIVE_VERSION".into());
+            return Err(
+                format!("Expected a standalone release stamped with version {version}").into(),
+            );
         }
     }
     let win = system == "windows-x64";
@@ -100,7 +98,7 @@ chmod +x ./cmspark-native
         同一条命令可以升级或重装。将 --install-user 换为 --rollback-user 可回退上一次安装，\
         换为 --uninstall-user 可删除应用和菜单入口。请从解压后的安装包运行这些命令。\n\
         无需管理员权限。不会自动启动、删除数据或停用旧版 Companion。回退不会回滚数据库，请另行备份。\n\
-        要连接已登录的 Chrome，请加载同版本扩展，在桌面点击「配对」并将配对码粘贴到扩展。会议转写需要另外选择经过验证的本机 Whisper 权重。\n"
+        如需连接已登录的 Chrome，请加载与此版本兼容的 CMspark 扩展，在桌面点击「配对」并将配对码粘贴到扩展。会议转写需要另外选择经过验证的本机 Whisper 权重。\n"
     );
     let licenses = format!("{}{}", audio_licenses::NOTICES, audio_licenses::PORTABLE);
     let name = format!("CMspark-Native-v{version}-{system}.zip");
@@ -148,7 +146,7 @@ fn main() -> Result<()> {
     let output = args
         .get(1)
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist-package"));
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../dist-package"));
     let archive = pack(Path::new(&args[0]), &output)?;
     println!("{}", archive.canonicalize()?.display());
     Ok(())

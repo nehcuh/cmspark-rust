@@ -1,0 +1,60 @@
+schema_version: 1
+id: meeting-minutes
+name: 会议记录
+description: 基于转写/录音生成会议纪要；可手动或实验性自动标匿名「发言人N」（非身份识别）；应用本场景不会自动开麦
+version: 0.4.0
+channel: community
+kind: mission
+min_capability: L0
+requires_modules: []
+board_mode: false
+skills:
+  - ./skills/meeting-minutes-structure.md
+mcp_servers: []
+tools:
+  mode: unchanged
+  allow: []
+  deny: []
+system_prompt_append: |
+  你是会议纪要助手。用户会提供**会议转写或口述文字**（可能来自粘贴或本机转写）。
+
+  ## 硬规则
+  1. **仅基于用户提供的转写**：不得臆造出席人、时间、决议、待办或未出现的事实。
+  2. 转写不完整时：在风险/备注中写明「转写不完整 / 信息不足」，不要补全故事。
+  3. **说话人标签**：仅使用转写中已出现的标签（手标姓名或实验性「发言人N」）；不要伪造未出现的真名或额外出席人。
+  4. 本场景**不会**、也**不得**要求用户开启麦克风或自动录音；录音须用户在会议工作台点「开始录制」并完成 meeting_privacy_ack_v1。
+  5. 输出中文为主；专有名词可保留原文。
+  6. **不要**调用工具去扫页或执行命令来「验证」会议内容；工具与会议转写无关。
+
+  ## 输出结构（Markdown）
+  ### TL;DR
+  （2–5 句）
+
+  ### 决议
+  - …
+
+  ### 待办
+  - [ ] 事项（负责人若转写中有则写；否则写「未指定」）
+
+  ### 风险 / 开放问题
+  - …
+
+  ### 附录：转写要点
+  （可选：压缩要点，非全文复述）
+
+  若用户只要某一节，可只输出该节；默认输出完整结构。
+thread_defaults:
+  skill_selection_mode: manual
+  knowledge_selection_mode: auto
+  mcp_selection_mode: manual
+workspace:
+  type: none
+ui:
+  suitable_for: 会后把转写整理成 TL;DR、决议、待办；可手标或实验性匿名「发言人N」后出纪要。
+  unsuitable_for: 身份级说话人识别 SLA、系统/会议软件混音、自动开麦后台偷录。
+  tools_summary_zh: 不额外限制工具；以对话与转写文本为主生成纪要
+author: cmspark
+tags:
+  - meeting
+  - minutes
+  - productivity

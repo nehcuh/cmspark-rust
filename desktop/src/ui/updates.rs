@@ -133,7 +133,8 @@ impl Workspace {
                 .justify_between()
                 .child(muted(
                     format!(
-                        "GitHub · nehcuh/cmspark · {} · {:.1} MiB",
+                        "GitHub · {} · {} · {:.1} MiB",
+                        releases::REPOSITORY,
                         package.name,
                         package.size as f64 / 1048576.0
                     ),
