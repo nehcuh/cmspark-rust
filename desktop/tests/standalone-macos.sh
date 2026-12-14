@@ -36,6 +36,9 @@ control() {
   env HOME="$sandbox" CFFIXED_USER_HOME="$sandbox" TMPDIR="$sandbox" PATH=/usr/bin:/bin "$binary" "--$1"
 }
 if control status 2>/dev/null; then echo "stale control endpoint" >&2; exit 1; else [[ $? == 1 ]]; fi
+monotonic_ms() {
+  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.0f",clock_gettime(CLOCK_MONOTONIC)*1000'
+}
 run_workspace() {
   # Even the old arguments cannot select the linked host in this package.
   env HOME="$sandbox" CFFIXED_USER_HOME="$sandbox" TMPDIR="$sandbox" PATH=/usr/bin:/bin "$binary" --companion "$1" >"$sandbox/app.log" 2>&1 &
@@ -45,8 +48,10 @@ run_workspace() {
   # Publication alone doesn't prove the UI event loop is pumping. Use
   # read-only status for readiness within the original 5-second budget,
   # then require every lifecycle command below to succeed on its first call.
-  local i response action endpoint="${db%/*}/native-control-v1" start=$SECONDS
-  for ((i=0;i<100 && SECONDS-start<5;i++)); do
+  local i response action endpoint="${db%/*}/native-control-v1" start ready=0
+  start=$(monotonic_ms)
+  for ((i=0;i<100;i++)); do
+    (( $(monotonic_ms) - start < 5000 )) || break
     kill -0 "$owned"
     if [[ -s "$db" && -f "$endpoint" && -s "$endpoint" && ! -L "$endpoint" ]] &&
        [[ "$(sqlite3 -readonly "$db" "SELECT count(*) FROM native_jobs WHERE state='running'" 2>/dev/null || true)" == 0 ]] &&
@@ -55,11 +60,12 @@ run_workspace() {
       [[ "$(plutil -extract method raw -o - - <<< "$response")" == status ]]
       [[ "$(plutil -extract accepted raw -o - - <<< "$response")" == true ]]
       [[ "$(plutil -extract status.connected_extensions raw -o - - <<< "$response")" == 0 ]]
+      if (( $(monotonic_ms) - start < 5000 )); then ready=1; fi
       break
     fi
     sleep 0.05
   done
-  if ((i == 100 || SECONDS-start >= 5)); then
+  if (( !ready )); then
     echo "$1 workspace did not return authenticated status and settle jobs within 5 seconds" >&2
     exit 1
   fi
