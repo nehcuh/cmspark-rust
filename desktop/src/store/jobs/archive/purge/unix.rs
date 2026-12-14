@@ -8,7 +8,7 @@ use std::{
 
 pub(super) fn current(root: &Root, path: &Path) -> Result<()> {
     let opened = root.directory.metadata().map_err(|_| CHANGED)?;
-    let actual = Root::open(path)
+    let actual = Root::open_store(path)
         .and_then(|r| r.directory.metadata())
         .map_err(|_| CHANGED)?;
     // SAFETY: geteuid has no preconditions.

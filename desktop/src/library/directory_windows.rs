@@ -177,6 +177,10 @@ pub(crate) struct Root {
 }
 
 impl Root {
+    pub(crate) fn open_store(path: &Path) -> io::Result<Self> {
+        Self::open(path)
+    }
+
     pub fn open(path: &Path) -> io::Result<Self> {
         let mut it = path.components();
         let Some(Component::Prefix(prefix)) = it.next() else {

@@ -28,7 +28,12 @@ pub(crate) fn read(path: &Path, stop: &AtomicBool) -> Result<Vec<u8>> {
         return Err(ERROR.into());
     }
     let open = || {
-        let f = crate::library::directory::selected(path, false).map_err(|_| ERROR)?;
+        #[cfg(target_os = "macos")]
+        let private = crate::data_path(|k| std::env::var_os(k).map(PathBuf::from))
+            .is_some_and(|base| path == base.join("SpeechModels").join(NAME));
+        #[cfg(not(target_os = "macos"))]
+        let private = false;
+        let f = crate::library::directory::selected(path, private).map_err(|_| ERROR)?;
         if f.metadata().map_err(|_| ERROR)?.len() != SIZE as u64 {
             return Err(ERROR);
         }

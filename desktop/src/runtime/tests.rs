@@ -290,6 +290,123 @@ fn invalid_imports_never_publish_a_copy_or_leave_a_temporary_file() {
     assert!(input.is_file());
 }
 
+// Finder hides ~/Library on a regular Mac. Running under the usual visible
+// temporary test directory misses this private-store read failure.
+#[cfg(target_os = "macos")]
+#[test]
+fn minutes_from_private_store_under_finder_hidden_library() {
+    use crate::library::directory::{Root, selected};
+    use std::{os::fd::AsRawFd, process::Command};
+    const CHILD: &str = "CMSPARK_TEST_HIDDEN_LIBRARY_HOME";
+    let Some(home) = std::env::var_os(CHILD) else {
+        let root = crate::store::private_test_dir();
+        let home = root.path().canonicalize().unwrap();
+        let library = home.join("Library");
+        fs::create_dir(&library).unwrap();
+        let dir = File::open(&library).unwrap();
+        // SAFETY: only change the Finder flag on this disposable directory.
+        assert_eq!(
+            unsafe { libc::fchflags(dir.as_raw_fd(), libc::UF_HIDDEN) },
+            0
+        );
+        let thread = std::thread::current();
+        let name = thread.name().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, &home)
+            .env("HOME", &home)
+            .args(["--exact", name, "--color=never"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && log.contains("test result: ok. 1 passed;"),
+            "{log} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+    let home = PathBuf::from(home);
+    assert!(
+        home.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("cmspark-private-")
+    );
+    let base = crate::data_path(|k| std::env::var_os(k).map(PathBuf::from)).unwrap();
+    assert_eq!(
+        base,
+        home.join("Library/Application Support/CMspark Native")
+    );
+    assert!(!base.exists(), "expected an unused, isolated store");
+    let mut f = Fixture {
+        db: Store::open(&base).unwrap(),
+        ..Fixture::new()
+    };
+    let transcript = f.transcript();
+    let path = f.path(&transcript);
+    let dir = path.parent().unwrap();
+    assert!(Root::open(dir).is_err());
+    assert!(selected(&path, false).is_err());
+    assert_eq!(MinutesSource::read(&path).unwrap().count, 1);
+    let notes = f.minutes(transcript.id, 2, "周五交付");
+    assert!(notes.saved(), "{}", notes.detail);
+    assert!(
+        fs::read_to_string(f.path(&notes))
+            .unwrap()
+            .contains("周五交付")
+    );
+    assert!(f.db.weight_path("ggml-medium.bin").is_ok());
+    let foreign = home.join("Library/Application Support/Other/Meetings");
+    fs::create_dir_all(&foreign).unwrap();
+    let other = foreign.join("same.txt");
+    fs::copy(&path, &other).unwrap();
+    assert!(MinutesSource::read(&other).is_err());
+    for folder in [base.join("Other"), dir.join("sub")] {
+        fs::create_dir(&folder).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        let nested = folder.join("copy.txt");
+        fs::copy(&path, &nested).unwrap();
+        assert!(MinutesSource::read(&nested).is_err());
+    }
+    let hidden = dir.join("hidden.txt");
+    fs::copy(&path, &hidden).unwrap();
+    let leaf = File::open(&hidden).unwrap();
+    // SAFETY: only hide the disposable copy in the isolated profile.
+    assert_eq!(
+        unsafe { libc::fchflags(leaf.as_raw_fd(), libc::UF_HIDDEN) },
+        0
+    );
+    assert!(MinutesSource::read(&hidden).is_err());
+    let alias = dir.join("alias.txt");
+    symlink(&path, &alias).unwrap();
+    assert!(MinutesSource::read(&alias).is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(MinutesSource::read(&path).is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let hard = dir.join("second.txt");
+    fs::hard_link(&path, &hard).unwrap();
+    assert!(MinutesSource::read(&path).is_err());
+    fs::remove_file(hard).unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(MinutesSource::read(&path).is_err());
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let parent = File::open(&base).unwrap();
+    // SAFETY: a second hidden component inside our sandbox must still fail.
+    assert_eq!(
+        unsafe { libc::fchflags(parent.as_raw_fd(), libc::UF_HIDDEN) },
+        0
+    );
+    assert!(MinutesSource::read(&path).is_err());
+    // SAFETY: restore the original flag on the same disposable directory.
+    assert_eq!(unsafe { libc::fchflags(parent.as_raw_fd(), 0) }, 0);
+    let stop = AtomicBool::new(false);
+    let archive = f.db.plan_archive(transcript.id, false).unwrap();
+    assert_eq!(f.db.move_archive(&archive, &stop).unwrap(), 3);
+    let purge = f.db.plan_purge(transcript.id, &stop).unwrap();
+    assert_eq!(f.db.purge_meeting(&purge, &stop).unwrap(), 3);
+    assert!(!path.exists() && hidden.exists() && other.exists());
+}
+
 #[test]
 fn minutes_publish_only_when_the_selected_row_supports_the_quote() {
     let mut f = Fixture::new();

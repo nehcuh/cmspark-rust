@@ -3,6 +3,7 @@ use crate::browser::Action;
 use crate::meeting::Source;
 use crate::runtime::Request;
 use crate::store::jobs::{Job, Kind, Service};
+use crate::studio::MinutesPhase;
 
 mod captions;
 #[cfg(not(target_os = "macos"))]
@@ -1018,22 +1019,23 @@ impl Workspace {
                         })),
                 )
             });
-        let buttons = buttons.when(
-            meetings && job.saved() && job.kind == Kind::Transcribe,
-            |d| {
-                d.child(
-                    Button::new(("minutes", key))
-                        .small()
-                        .label(if self.chosen.is_empty() {
-                            "设置模型"
-                        } else {
-                            "生成纪要"
-                        })
-                        .disabled(busy)
-                        .on_click(cx.listener(move |s, _, w, cx| s.ask_model(Some(id), w, cx))),
-                )
-            },
-        );
+        let can_summarize =
+            meetings && job.saved() && job.kind == Kind::Transcribe && !job.archive_only();
+        let phase = self.studio.minutes_phase(id).filter(|_| can_summarize);
+        let buttons = buttons.when(can_summarize, |d| {
+            d.child(
+                Button::new(("minutes", key))
+                    .small()
+                    .label(match phase {
+                        Some(MinutesPhase::Reading) => "读取中…",
+                        Some(MinutesPhase::Confirm) => "等待确认",
+                        _ if self.chosen.is_empty() => "设置模型",
+                        _ => "生成纪要",
+                    })
+                    .disabled(busy || self.studio.model_pending())
+                    .on_click(cx.listener(move |s, _, w, cx| s.ask_model(Some(id), w, cx))),
+            )
+        });
         v_flex()
             .gap_2()
             .border_b_1()
@@ -1048,6 +1050,9 @@ impl Workspace {
                 .child(summary)
                 .child(buttons),
             )
+            .when_some(phase, |row, phase| {
+                row.child(self.minutes_feedback(id, phase, cx))
+            })
             .when(meetings && job.kind == Kind::Visual && job.saved(), |d| {
                 d.child(muted(job.detail.clone(), cx))
                     .children(self.visual_body(id, cx))
@@ -1055,18 +1060,90 @@ impl Workspace {
             .when(!job.active() && (!job.saved() || !media), |d| {
                 d.child(muted(job.detail.clone(), cx))
             })
-            .when(
-                meetings && job.saved() && job.kind == Kind::Transcribe && !self.chosen.is_empty(),
-                |d| {
-                    d.child(muted(
-                        format!(
-                            "生成纪要会把这份转写发送给 {}。网关可能转发内容。",
-                            self.destination()
-                        ),
-                        cx,
-                    ))
-                },
-            )
+            .when(can_summarize && !self.chosen.is_empty(), |d| {
+                d.child(muted(
+                    format!(
+                        "生成纪要会把这份转写发送给 {}。网关可能转发内容。",
+                        self.destination()
+                    ),
+                    cx,
+                ))
+            })
+    }
+    fn minutes_feedback(&self, transcript: u64, phase: MinutesPhase, cx: &Context<Self>) -> Div {
+        use MinutesPhase::*;
+        let mut saved = None;
+        let (symbol, color, text) = match phase {
+            Reading => ("file-text", 0x6058cc, "正在本机核对转写文件…".to_owned()),
+            Confirm => (
+                "file-text",
+                0x6058cc,
+                "请在弹窗中核对模型和发送范围。确认前不会发送。".into(),
+            ),
+            Cancelled => ("x", 0x718096, "已取消生成纪要，未发送转写。".into()),
+            Blocked(reason) => ("x", 0xb64a3c, reason.into()),
+            Submitted(run) => {
+                // Render only this submission. A previous result or an unrelated
+                // service error must never stand in for the current request.
+                let result = self.studio.meetings.iter().find(|job| {
+                    job.id == run && job.kind == Kind::Minutes && job.parent == Some(transcript)
+                });
+                if let Some(active) = self
+                    .studio
+                    .runtime
+                    .running()
+                    .iter()
+                    .find(|r| r.id == run && r.kind == Kind::Minutes)
+                {
+                    (
+                        "sparkles",
+                        0x6058cc,
+                        if active.stopping() {
+                            "正在停止生成纪要…"
+                        } else {
+                            "正在生成纪要…"
+                        }
+                        .into(),
+                    )
+                } else if result.is_some_and(Job::saved) {
+                    saved = Some(run);
+                    (
+                        "circle-check",
+                        0x17837c,
+                        format!("纪要 #{run} 已保存到本机。"),
+                    )
+                } else if result.is_some_and(|job| job.state == "stopped") {
+                    (
+                        "x",
+                        0x718096,
+                        "已停止生成纪要，已发送的转写无法撤回。".into(),
+                    )
+                } else {
+                    (
+                        "x",
+                        0xb64a3c,
+                        "纪要未完成，请检查转写文件和模型连接后重试。".into(),
+                    )
+                }
+            }
+        };
+        h_flex()
+            .gap_2()
+            .rounded(px(8.))
+            .bg(Hsla::from(rgb(color)).opacity(if cx.theme().is_dark() { 0.16 } else { 0.07 }))
+            .px_2()
+            .py_1()
+            .child(badge(symbol, color, cx).size(px(24.)).rounded(px(6.)))
+            .child(div().flex_1().min_w_0().text_size(px(13.)).child(text))
+            .when_some(saved, |row, id| {
+                row.child(
+                    Button::new(("open-minutes", id as usize))
+                        .small()
+                        .ghost()
+                        .label("打开纪要")
+                        .on_click(cx.listener(move |s, _, _, cx| s.inspect_file(id, false, cx))),
+                )
+            })
     }
     fn web_card(&self, cx: &Context<Self>) -> Div {
         let rt = &self.studio.runtime;

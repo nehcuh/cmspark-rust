@@ -20,7 +20,7 @@ impl Store {
             return Err(WRITE.into());
         }
         let base = self.directory()?;
-        let root = Root::open(base).map_err(|_| INVALID)?;
+        let root = Root::open_store(base).map_err(|_| INVALID)?;
         let path = base.join("SpeechModels");
         if !path.try_exists().map_err(|_| WRITE)? {
             #[cfg(unix)]
@@ -45,7 +45,7 @@ impl Store {
         #[cfg(target_os = "macos")]
         if identity(&root.directory.metadata().map_err(|_| CHANGED)?)
             != identity(
-                &Root::open(base)
+                &Root::open_store(base)
                     .map_err(|_| CHANGED)?
                     .directory
                     .metadata()
@@ -54,7 +54,7 @@ impl Store {
         {
             return Err(CHANGED.into());
         }
-        Root::open(&path).map_err(|_| CHANGED)?;
+        Root::open_store(&path).map_err(|_| CHANGED)?;
         Output::private(path.clone())?.check()?;
         Ok(path.join(name))
     }

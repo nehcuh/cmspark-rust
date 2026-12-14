@@ -168,10 +168,33 @@ pub(crate) struct Root {
     pub directory: File,
     chain: Vec<Identity>,
     selected: Stamp,
+    store: bool,
+}
+
+// Only private application storage may cross Finder's normally hidden
+// ~/Library. Never infer this permission from a directory name or prefix.
+#[cfg(target_os = "macos")]
+fn store_library_depth(path: &Path) -> Option<usize> {
+    let base = crate::data_path(|key| std::env::var_os(key).map(std::path::PathBuf::from))?;
+    if path != base && path != base.join("Meetings") && path != base.join("SpeechModels") {
+        return None;
+    }
+    let home = base.ancestors().nth(3)?;
+    Some(home.components().count())
 }
 
 impl Root {
     pub fn open(path: &Path) -> io::Result<Self> {
+        Self::walk(path, false)
+    }
+
+    pub(crate) fn open_store(path: &Path) -> io::Result<Self> {
+        Self::walk(path, true)
+    }
+
+    fn walk(path: &Path, store: bool) -> io::Result<Self> {
+        #[cfg(target_os = "macos")]
+        let library = store.then(|| store_library_depth(path)).flatten();
         let mut components = path.components();
         if components.next() != Some(Component::RootDir) {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -191,6 +214,9 @@ impl Root {
             let system_parent = components.peek().is_some()
                 && chain.len() == 1
                 && matches!(name.to_bytes(), b"private" | b"Volumes");
+            #[cfg(target_os = "macos")]
+            let system_parent =
+                system_parent || (library == Some(chain.len()) && name.to_bytes() == b"Library");
             if before.id.mode & libc::S_IFMT != libc::S_IFDIR
                 || forbidden(&before.id, system_parent)
             {
@@ -206,6 +232,22 @@ impl Root {
             if !local(&directory) || selected.id != before.id {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
+            #[cfg(target_os = "macos")]
+            if let Some(depth) = library {
+                // Check the Library owner and require the application folder
+                // and the selected store subdirectory to remain user-private.
+                let index = chain.len();
+                if index == depth || index >= depth + 2 {
+                    use std::os::unix::fs::MetadataExt;
+                    let meta = directory.metadata()?;
+                    // SAFETY: geteuid has no preconditions.
+                    if meta.uid() != unsafe { libc::geteuid() }
+                        || (index >= depth + 2 && meta.mode() & 0o077 != 0)
+                    {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                }
+            }
             chain.push(selected.id);
         }
         if chain.len() < 2
@@ -218,6 +260,7 @@ impl Root {
             directory,
             chain,
             selected,
+            store,
         })
     }
 
@@ -229,7 +272,7 @@ impl Root {
     }
 
     pub fn unchanged(&self, path: &Path) -> bool {
-        Self::open(path)
+        Self::walk(path, self.store)
             .is_ok_and(|other| self.chain == other.chain && self.selected == other.selected)
     }
 }
@@ -355,10 +398,18 @@ impl Child<'_> {
 pub(crate) fn selected(path: &Path, private: bool) -> io::Result<File> {
     use std::os::unix::fs::MetadataExt;
     let invalid = io::ErrorKind::InvalidInput;
-    let root = Root::open(path.parent().ok_or(invalid)?)?;
+    let parent = path.parent().ok_or(invalid)?;
+    let root = if private && (parent.ends_with("Meetings") || parent.ends_with("SpeechModels")) {
+        Root::open_store(parent)?
+    } else {
+        Root::open(parent)?
+    };
     let name = CString::new(path.file_name().ok_or(invalid)?.as_encoded_bytes())?;
     let before = stamp(&root.directory, Some(&name))?;
-    if before.id.mode & libc::S_IFMT != libc::S_IFREG || before.links != 1 {
+    if before.id.mode & libc::S_IFMT != libc::S_IFREG
+        || before.links != 1
+        || forbidden(&before.id, false)
+    {
         return Err(invalid.into());
     }
     let file = open_at(&root.directory, &name, false)?;

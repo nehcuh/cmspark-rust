@@ -190,7 +190,7 @@ impl Store {
             return Err(CHANGED.into());
         }
         let path = self.meeting_dir()?;
-        let root = Root::open(&path).map_err(|_| UNSAFE)?;
+        let root = Root::open_store(&path).map_err(|_| UNSAFE)?;
         let mut items = vec![];
         for job in jobs {
             if stop.load(Ordering::Acquire) {
