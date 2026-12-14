@@ -267,15 +267,17 @@ impl Store {
         #[cfg(feature = "native-runtime")]
         host_config::init(&db)?;
         #[cfg(feature = "native-runtime")]
-        fleet::init(&db)?;
-        #[cfg(feature = "native-runtime")]
-        host_resources::init(&db)?;
-        #[cfg(feature = "native-runtime")]
-        projects::init(&db)?;
-        #[cfg(feature = "native-runtime")]
-        packs::init(&db)?;
-        #[cfg(feature = "native-runtime")]
-        diagnostics::init(&db)?;
+        {
+            // These initializers do not manage transactions of their own.
+            // Avoid a durable commit per schema statement on a fresh profile.
+            let setup = db.unchecked_transaction().map_err(db_error)?;
+            fleet::init(&setup)?;
+            host_resources::init(&setup)?;
+            projects::init(&setup)?;
+            packs::init(&setup)?;
+            diagnostics::init(&setup)?;
+            setup.commit().map_err(db_error)?;
+        }
         #[cfg(feature = "native-runtime")]
         host_activity::init(&db)?;
         #[cfg(feature = "native-runtime")]
@@ -973,6 +975,31 @@ pub(crate) fn private_test_dir() -> tempfile::TempDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "native-runtime")]
+    #[test]
+    fn startup_schema_batch_rolls_back_on_incompatible_project_table() {
+        let dir = private_test_dir();
+        let path = dir.path().join("conversations.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE project_bindings(thread INTEGER PRIMARY KEY);")
+            .unwrap();
+        assert!(Store::init(db, None).is_err());
+        let db = Connection::open(&path).unwrap();
+        let registered = |name: &str| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+                [name],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+        };
+        assert!(registered("threads") && registered("project_bindings"));
+        assert!(!registered("panel_documents") && !registered("projects"));
+        db.execute_batch("DROP TABLE project_bindings;").unwrap();
+        let store = Store::init(db, None).unwrap();
+        assert!(store.db.is_autocommit());
+        assert_eq!(store.quick_projects().unwrap().0, 0);
+    }
     #[cfg(unix)]
     #[test]
     fn writable_by_others_is_rejected_before_any_store_file_is_created() {

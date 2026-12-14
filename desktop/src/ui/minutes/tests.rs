@@ -1,5 +1,7 @@
 //! Desktop approvals and material isolation.
-use crate::{Page, Store, store::jobs::Kind, tests::fixture};
+use crate::{
+    Page, Store, runtime::MinutesSource, store::jobs::Kind, studio::MinutesPhase, tests::fixture,
+};
 use gpui_kit::{AppContext, TestAppContext, px, size, test::TestWindowExt};
 use serde_json::json;
 
@@ -9,14 +11,14 @@ fn meeting(db: &Store) -> u64 {
     let transcript = db
         .start_job(Kind::Transcribe, Some(audio.id), "txt")
         .unwrap();
-    let path = transcript.path(&db.meeting_dir().unwrap()).unwrap();
-    std::fs::write(&path, "[00:00:00.000–00:00:01.000] 周五交付").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    db.finish_job(transcript.id, "done", "").unwrap();
+    let directory = db.meeting_dir().unwrap();
+    let path = transcript.path(&directory).unwrap();
+    // Use the runtime's private publisher, including its explicit Windows owner and ACL.
+    crate::store::speakers::synthetic_file(&path, "[00:00:00.000–00:00:01.000] 周五交付");
+    assert!(db.finish_job(transcript.id, "done", "").unwrap());
+    let saved = db.job(transcript.id).unwrap();
+    assert_eq!(saved.existing(&directory).unwrap(), path);
+    assert_eq!(MinutesSource::read(&path).unwrap().count, 1);
     transcript.id
 }
 
@@ -102,7 +104,15 @@ fn minutes_picker_carries_only_explicitly_attached_material_to_consent(cx: &mut 
     })
     .unwrap();
     cx.run_until_parked();
-    let detail = cx.pending_prompt().unwrap().1;
+    app.read_with(cx, |s, _| {
+        assert_eq!(
+            s.studio.minutes_phase(first),
+            Some(MinutesPhase::Confirm),
+            "{}",
+            s.notice
+        );
+    });
+    let detail = cx.pending_prompt().expect("missing minutes consent").1;
     for label in [
         "自定义模板",
         "参考笔记",

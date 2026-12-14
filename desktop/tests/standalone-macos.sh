@@ -39,6 +39,11 @@ monotonic_ms() {
   /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'printf "%.0f",clock_gettime(CLOCK_MONOTONIC)*1000'
 }
 run_workspace() {
+  # Start the five-second budget before exec. Report which stage was reached
+  # without exposing the private control record or its authentication key.
+  local i response action endpoint="${db%/*}/native-control-v1" start now elapsed
+  local db_ms=-1 record_ms=-1 settled_ms=-1 response_ms=-1 ready_ms=-1 attempts=0
+  start=$(monotonic_ms)
   # Even the old arguments cannot select the linked host in this package.
   env HOME="$sandbox" CFFIXED_USER_HOME="$sandbox" TMPDIR="$sandbox" PATH=/usr/bin:/bin "$binary" --companion "$1" >"$sandbox/app.log" 2>&1 &
   owned=$!
@@ -47,25 +52,42 @@ run_workspace() {
   # Publication alone doesn't prove the UI event loop is pumping. Use
   # read-only status for readiness within the original 5-second budget,
   # then require every lifecycle command below to succeed on its first call.
-  local i response action endpoint="${db%/*}/native-control-v1" start ready=0
-  start=$(monotonic_ms)
   for ((i=0;i<100;i++)); do
-    (( $(monotonic_ms) - start < 5000 )) || break
-    kill -0 "$owned"
-    if [[ -s "$db" && -f "$endpoint" && -s "$endpoint" && ! -L "$endpoint" ]] &&
-       [[ "$(sqlite3 -readonly "$db" "SELECT count(*) FROM native_jobs WHERE state='running'" 2>/dev/null || true)" == 0 ]] &&
-       response="$(control status 2>/dev/null)"; then
-      [[ "$(plutil -extract pid raw -o - - <<< "$response")" == "$owned" ]]
-      [[ "$(plutil -extract method raw -o - - <<< "$response")" == status ]]
-      [[ "$(plutil -extract accepted raw -o - - <<< "$response")" == true ]]
-      [[ "$(plutil -extract status.connected_extensions raw -o - - <<< "$response")" == 0 ]]
-      if (( $(monotonic_ms) - start < 5000 )); then ready=1; fi
-      break
+    now=$(monotonic_ms)
+    elapsed=$((now-start))
+    (( elapsed < 5000 )) || break
+    kill -0 "$owned" || break
+    if [[ -s "$db" ]]; then
+      if (( db_ms < 0 )); then db_ms=$elapsed; fi
+      if [[ -s "$endpoint" && -f "$endpoint" && ! -L "$endpoint" ]]; then
+        if (( record_ms < 0 )); then record_ms=$elapsed; fi
+        if [[ "$(sqlite3 -readonly "$db" "SELECT count(*) FROM native_jobs WHERE state='running'" 2>"$sandbox/sql.err" || true)" == 0 ]]; then
+          if (( settled_ms < 0 )); then settled_ms=$(($(monotonic_ms)-start)); fi
+          attempts=$((attempts+1))
+          if response="$(control status 2>"$sandbox/status.err")"; then
+            response_ms=$(($(monotonic_ms)-start))
+            [[ "$(plutil -extract pid raw -o - - <<< "$response")" == "$owned" ]]
+            [[ "$(plutil -extract method raw -o - - <<< "$response")" == status ]]
+            [[ "$(plutil -extract accepted raw -o - - <<< "$response")" == true ]]
+            [[ "$(plutil -extract status.connected_extensions raw -o - - <<< "$response")" == 0 ]]
+            ready_ms=$(($(monotonic_ms)-start))
+            break
+          fi
+        fi
+      fi
     fi
     sleep 0.05
   done
-  if (( !ready )); then
+  echo "$1 readiness (ms): database=$db_ms control=$record_ms jobs=$settled_ms status=$response_ms verified=$ready_ms attempts=$attempts"
+  if (( ready_ms < 0 || ready_ms >= 5000 )); then
     echo "$1 workspace did not return authenticated status and settle jobs within 5 seconds" >&2
+    for log in app.log sql.err status.err; do
+      if [[ -s "$sandbox/$log" ]]; then tail -15 "$sandbox/$log" >&2; fi
+    done
+    if kill -0 "$owned" 2>/dev/null; then
+      sample "$owned" 1 10 -file "$sandbox/sample" >/dev/null 2>&1 || true
+      if [[ -s "$sandbox/sample" ]]; then head -64 "$sandbox/sample" >&2; fi
+    fi
     exit 1
   fi
   sleep 0.6
