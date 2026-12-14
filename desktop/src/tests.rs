@@ -1101,6 +1101,7 @@ fn minutes_prompt_binds_destination_and_requires_separate_approval(cx: &mut Test
     db.finish_job(transcript.id, "done", "").unwrap();
     let (win, app) = fixture(cx, false);
     cx.update_window(win, |_, w, cx| {
+        w.activate_window();
         app.update(cx, |s, cx| {
             s.local = Some(db);
             s.chosen = "demo".to_owned();

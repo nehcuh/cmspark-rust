@@ -1123,12 +1123,18 @@ impl Workspace {
                     model.name,
                     model.endpoint.base()
                 );
-                s.studio.set_minutes(transcript, MinutesPhase::Confirm);
-                cx.notify();
                 #[cfg(target_os = "macos")]
                 if transcript.is_some() && !w.is_window_active() {
-                    menu::raise(w, cx);
+                    s.studio.web.model_review = None;
+                    s.minutes_blocked(
+                        transcript,
+                        "已切换窗口，转写未发送。请回到这里重新生成纪要。",
+                        cx,
+                    );
+                    return None;
                 }
+                s.studio.set_minutes(transcript, MinutesPhase::Confirm);
+                cx.notify();
                 let answer = w.prompt(
                     PromptLevel::Warning,
                     title,
@@ -1441,6 +1447,7 @@ mod tests {
         db.finish_job(id, "done", "").unwrap();
         let (window, app) = fixture(cx, true);
         cx.update_window(window, |_, w, cx| {
+            w.activate_window();
             app.update(cx, |s, cx| {
                 s.local = Some(db);
                 s.chosen = "demo".into();
@@ -1480,10 +1487,38 @@ mod tests {
         });
         cx.simulate_prompt_answer("仅本次发送");
         cx.run_until_parked();
+        app.read_with(cx, |s, _| {
+            assert_eq!(s.studio.minutes_phase(id), None);
+            assert!(s.studio.runtime.running().is_empty());
+        });
+        // A background read finishing after a switch must not pull the sheet
+        // in front of the window in which the user is now typing.
+        let other = cx.open_window(
+            gpui_kit::size(gpui_kit::px(400.), gpui_kit::px(300.)),
+            |_, _| gpui_kit::Empty,
+        );
+        other.update(cx, |_, w, _| w.activate_window()).unwrap();
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            assert!(!w.is_window_active());
+            app.update(cx, |s, cx| s.ask_model(Some(id), w, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(cx.read(|cx| cx.active_window()), Some(other.into()));
+        app.read_with(cx, |s, _| {
+            assert!(matches!(
+                s.studio.minutes_phase(id),
+                Some(MinutesPhase::Blocked(_))
+            ));
+            assert!(!s.studio.model_pending());
+            assert!(s.studio.runtime.running().is_empty());
+        });
         fs::remove_file(file).unwrap();
         cx.update_window(window, |_, w, cx| {
             app.update(cx, |s, cx| {
-                assert_eq!(s.studio.minutes_phase(id), None);
+                w.activate_window();
                 s.ask_model(Some(id), w, cx);
             })
         })
