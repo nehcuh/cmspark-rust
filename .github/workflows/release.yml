@@ -1,0 +1,68 @@
+name: Publish verified native release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  publish:
+    if: github.repository == 'nehcuh/cmspark-rust'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select successful main builds for this exact commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash scripts/version.sh "$GITHUB_REF_NAME"
+          commit=$(git rev-parse HEAD)
+          api="repos/$GITHUB_REPOSITORY"
+          [[ "$(gh api "$api/commits/main" --jq .sha)" == "$commit" ]]
+          [[ "$(gh api "$api/commits/$GITHUB_REF_NAME" --jq .sha)" == "$commit" ]]
+          fetch_artifact() {
+            local workflow=$1 name=$2 folder=$3 run
+            run=$(gh api "$api/actions/workflows/$workflow.yml/runs?branch=main&head_sha=$commit&event=push" |
+              jq -er --arg sha "$commit" --arg repo "$GITHUB_REPOSITORY" '
+                .workflow_runs | max_by(.run_number) |
+                select(.head_sha == $sha and .head_repository.full_name == $repo and
+                  .event == "push" and .head_branch == "main" and
+                  .status == "completed" and .conclusion == "success") | .id')
+            [[ "$run" =~ ^[0-9]+$ ]]
+            echo "Using $name from run $run"
+            gh run download "$run" -n "$name" -D "$RUNNER_TEMP/$folder"
+          }
+          fetch_artifact desktop verified-desktops desktops
+          fetch_artifact extension verified-extension extension
+      - name: Verify and assemble a complete release
+        run: bash scripts/prepare-release.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP"
+      - name: Check all seven uploaded digests before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          tag="$GITHUB_REF_NAME"
+          api="repos/$GITHUB_REPOSITORY/releases"
+          gh release create "$tag" --verify-tag --draft --title "CMspark Native $tag" \
+            --notes-file RELEASE.md "$RUNNER_TEMP"/release/*
+          gh api "$api?per_page=100" | jq -e --arg tag "$tag" '
+            map(select(.tag_name == $tag)) | select(length == 1) | .[0]
+          ' >"$RUNNER_TEMP/draft.json"
+          id=$(jq -er --arg tag "$tag" '
+            select(.draft == true and .prerelease == false and .tag_name == $tag and
+              (.assets | length == 7 and all(.state == "uploaded" and .size > 0))) | .id
+          ' "$RUNNER_TEMP/draft.json")
+          [[ "$id" =~ ^[0-9]+$ ]]
+          jq -r '.assets[] | [(.digest | sub("^sha256:"; "")), .name] | join("  ")' "$RUNNER_TEMP/draft.json" | sort >"$RUNNER_TEMP/uploaded"
+          (cd "$RUNNER_TEMP/release" && sha256sum *) | sort | diff -u - "$RUNNER_TEMP/uploaded"
+          gh api --method PATCH "$api/$id" -F draft=false -f make_latest=true --jq .html_url

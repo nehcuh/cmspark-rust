@@ -133,7 +133,7 @@ fn publish(frame: Value) {
 // The production event channel, SQLite file, provider HTTP client and extension
 // sockets all run unmodified. Only GPUI's deterministic scheduler needs driving.
 #[gpui_kit::test]
-#[ignore = "run via external rust/desktop/tests/host-session.mjs with temporary HOME and local provider"]
+#[ignore = "run via desktop/tests/integration/host-session.mjs with temporary HOME and local provider"]
 fn paired_workspace(cx: &mut TestAppContext) {
     assert_eq!(
         std::env::var("CMSPARK_HOST_FIXTURE").as_deref(),

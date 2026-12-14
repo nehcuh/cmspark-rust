@@ -411,10 +411,10 @@ fn profiles_reject_secrets_remote_unsupported_bindings_and_extra_fields() {
     assert!(store.get("local_profiles").unwrap().is_none());
 }
 
-// Stdin/stdout peer for external rust/desktop/tests/host-config.mjs. No socket, user preferences,
+// Stdin/stdout peer for desktop/tests/integration/host-config.mjs. No socket, user preferences,
 // model probing or credential services are involved.
 #[test]
-#[ignore = "run via external rust/desktop/tests/host-config.mjs"]
+#[ignore = "run via desktop/tests/integration/host-config.mjs"]
 fn sidepanel() {
     use std::io::{self, Write};
     if std::env::var_os("CMSPARK_HOST_CONFIG_FIXTURE").is_none() {

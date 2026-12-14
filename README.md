@@ -38,3 +38,7 @@ macOS 可以直接执行 `bash desktop/package-macos.sh --dmg`，生成带权限
 - [desktop](desktop) 存放界面、后台、内置模板与资源。[lease](lease) 管理输入权。[verification](verification) 保留 Anneal 对单个版本比较函数的证明、反例和回执。
 - [chrome-extension](chrome-extension) 是独立可选的浏览器客户端。只有构建扩展和运行[配对验收](desktop/tests/integration)时才需要 Node。单独编译桌面无需安装扩展或检出其他仓库。
 - [拆分记录](docs/history/README.md) 说明源码来源与历史验收范围。请在本仓库提交原生桌面相关修改。
+
+## 发布
+
+先更新桌面工作区版本、扩展清单与锁、发行说明，再推送到 main。等待同一提交的桌面、扩展与配对检查完成。核对提交和版本后推送对应的 `vX.Y.Z` 标签。[发布工作流](.github/workflows/release.yml) 只取该提交在 main 上验证过的制品，复核 ZIP、FFmpeg 来源和草稿附件摘要后才公开。测试提交、分支和手动构建不会直接发版。

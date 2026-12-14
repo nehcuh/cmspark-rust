@@ -67,6 +67,12 @@ await_window() {
   done
   return 1
 }
+assert_hidden() {
+  if visible "$1" >/dev/null; then
+    echo "Unexpected visible window: $1" >&2
+    exit 1
+  fi
+}
 await_hidden() {
   local n
   for ((n=0;n<50;n++)); do
@@ -124,10 +130,10 @@ timeout 6 "$binary"
 hide
 click "$mini" 24 24 1
 actions=$(await_window 'CMspark Actions')
-! visible CMspark >/dev/null
+assert_hidden CMspark
 click "$actions" 66 79 1
 quick=$(await_window 'CMspark · 快速对话')
-! visible CMspark >/dev/null
+assert_hidden CMspark
 xdotool windowfocus "$quick"
 sleep .25
 click "$quick" 387 33 1
@@ -135,7 +141,7 @@ await_hidden 'CMspark · 快速对话'
 # Closing a utility while the editor is hidden must not stop the main event
 # pump. Check both the authenticated control socket and the next Mini action.
 [[ $(timeout 6 "$binary" --status) == *"\"pid\":$owner,"* ]]
-! visible CMspark >/dev/null
+assert_hidden CMspark
 click "$mini" 24 24 1
 actions=$(await_window 'CMspark Actions')
 # Only an explicit entry or a hold should raise the workspace.
@@ -146,7 +152,7 @@ xdotool mousemove --window "$mini" 24 24 mousedown 1
 sleep .6
 xdotool mouseup 1
 [[ $(await_window CMspark) == "$main" ]]
-! visible 'CMspark Actions' >/dev/null
+assert_hidden 'CMspark Actions'
 click "$mini" 24 24 3
 await_hidden 'CMspark Mini'
 # Real session-bus SNI, even without a desktop shell hosting the tray.

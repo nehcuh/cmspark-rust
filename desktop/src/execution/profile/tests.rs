@@ -169,11 +169,12 @@ echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
 }
 
 #[test]
-#[ignore = "run scripts/check-extension.sh with the optional SDK test clients"]
+#[ignore = "run npm test in desktop/tests/integration with the optional SDK test clients"]
 fn live_sdks() {
     let node = PathBuf::from(std::env::var_os("CMSPARK_FIXTURE_NODE").unwrap());
     let fixture = PathBuf::from(
-        std::env::var_os("CMSPARK_COMPAT_FIXTURES").expect("run scripts/check-extension.sh"),
+        std::env::var_os("CMSPARK_COMPAT_FIXTURES")
+            .expect("run npm test in desktop/tests/integration"),
     )
     .join("host-profile.mjs");
     #[cfg(windows)]
