@@ -35,7 +35,7 @@ export const SETTINGS_DESTINATIONS = {
   "data-notes": { category: "data", section: "export", title: "笔记导出", description: "Markdown 导出、思考过程与笔记库" },
   "data-project-directory": { category: "data", section: "export", title: "默认工作目录", description: "选择工作目录并查看迁移进度" },
   "privacy-autonomy": { category: "privacy", section: "security", title: "网页操作与应用授权", description: "管理网页巡航、操作确认和启动应用的权限" },
-  "privacy-trust": { category: "privacy", section: "security", title: "信任规则与审计", description: "信任域、自动批准、协议解锁与日志" },
+  "privacy-trust": { category: "privacy", section: "security", title: "信任规则与审计", description: "会话授权、自动批准、协议解锁与日志" },
   "privacy-activity": { category: "privacy", section: "security", title: "活动与站点统计", description: "活动采集范围、站点统计与保留规则" },
   "privacy-secrets": { category: "privacy", section: "secrets", title: "密钥与环境", description: "管理工具使用的密钥和环境变量" },
   "tools-capabilities": { category: "tools", section: "integrations", title: "本机能力", description: "本机工具开关与工作区限制" },

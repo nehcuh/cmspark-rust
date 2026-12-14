@@ -315,16 +315,6 @@ export class BrowserBridge {
         case "downloads.find": // alias
           return await this.downloadsFind(params)
 
-        // Cookie tools
-        case "get_cookies":
-          return await this.getCookies(params)
-        case "set_cookie":
-          return await this.setCookie(params)
-        case "delete_cookie":
-          return await this.deleteCookie(params)
-        case "list_all_cookies":
-          return await this.listAllCookies()
-
         default:
           return { success: false, error: `Unknown tool: ${toolName}` }
       }
@@ -2219,42 +2209,6 @@ export class BrowserBridge {
   /** @deprecated D18 — use browser_download */
   private async download(params: Record<string, any>): Promise<ToolResult> {
     return this.browserDownload(params)
-  }
-
-  // --- Cookie tools ---
-
-  private async getCookies(params: Record<string, any>): Promise<ToolResult> {
-    if (!params.domain) throw new Error("domain is required")
-    const cookies = await chrome.cookies.getAll({ domain: params.domain })
-    return { success: true, data: cookies }
-  }
-
-  private async setCookie(params: Record<string, any>): Promise<ToolResult> {
-    if (!params.url || !params.name || params.value === undefined) {
-      throw new Error("url, name, and value are required")
-    }
-    const cookie = await chrome.cookies.set({
-      url: params.url,
-      name: params.name,
-      value: params.value,
-      domain: params.domain,
-      path: params.path,
-      secure: params.secure,
-      httpOnly: params.httpOnly,
-      expirationDate: params.expirationDate,
-    })
-    return { success: true, data: cookie }
-  }
-
-  private async deleteCookie(params: Record<string, any>): Promise<ToolResult> {
-    if (!params.url || !params.name) throw new Error("url and name are required")
-    await chrome.cookies.remove({ url: params.url, name: params.name })
-    return { success: true }
-  }
-
-  private async listAllCookies(): Promise<ToolResult> {
-    const cookies = await chrome.cookies.getAll({})
-    return { success: true, data: cookies }
   }
 
   // --- Geom helpers ---

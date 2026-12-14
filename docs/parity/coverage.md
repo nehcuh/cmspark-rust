@@ -17,7 +17,7 @@ uv run --no-project python scripts/parity-audit.py --legacy ../cmspark --html > 
 
 <!-- audit:start -->
 
-按用户任务共 **69 项**，已实现 29 项，部分实现 27 项，未实现 4 项，待验收 9 项。其中有实现差异 31 项，待验收另列。
+按用户任务共 **69 项**，已实现 30 项，部分实现 28 项，未实现 0 项，待验收 9 项，不再迁移 2 项。当前仍有实现差异 28 项，待验收与不再迁移的任务单列。
 
 | 核查对象 | TypeScript | Rust 仓库 | 同名 | 仅旧版 | 仅新版 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -36,7 +36,9 @@ uv run --no-project python scripts/parity-audit.py --legacy ../cmspark --html > 
 - 老版的模型工具取自 companion/src/llm/adapter.ts 调用的 getToolDefinitions，包含四个注入来源，扣除禁止的 osascript_eval。execution_contract_propose 仅在实验开关开启时出现。连接后才枚举的服务器工具不在旧版静态表内。新表取自 [Rust 工具装配](../../desktop/src/host/routes.rs) 的注册来源，包含可选的 MCP 代理、应用启动等。每次对话的实际工具还要按模型、连接和权限过滤。
 - 两端都保留 TypeScript Chrome 前端。消息数字来自 chrome-extension/src/background/index.ts 中 handleRuntimeMessage 的 case 名。getStatus 在浏览器内处理，chat.send 可转为 chat.create 或 chat.steer，自动命名可转为 llm.oneshot。未发现同名字符串只用于初筛。动态生成的消息、状态占位和同名但行为不同的项需手工验证。
 - scroll_to 是滚动入口的别名，get_visible_page_structure 只给可见结构。旧版按服务器能力动态添加 mcp_list_resources、mcp_read_resource 与 mcp_get_prompt。它们出现在新版注册表差集里，不能算成三个全新功能。相反，七个 ACP 工具名对应同一条编程助手工作流，见 D03。computer.model 开头的多条管理消息共用 A13 的运行条件。
-- 已实现表示在给定范围找到可执行路径和回执。部分实现表示可完成子集。未实现表示指定动作没有可用的执行路径。待验收表示有实现、仍依赖真机、外部服务或多端联调。**已实现不代表本次跑过端到端测试**。每行末列给出复查方法或尚缺的动作。限制涉及敏感数据或主机控制时，保留现有审批边界，单独评审需求。原始附件重取与外部同步仍在[后续需求](../backlog.md)，不计入旧版迁移差异。
+- 已实现表示在给定范围找到可执行路径和回执。部分实现表示可完成子集。未实现表示指定动作没有可用的执行路径。待验收表示有实现、仍依赖真机、外部服务或多端联调。不再迁移表示已明确退出当前目标，保留原任务和原因，不计入已实现或剩余实现差异。**已实现不代表本次跑过端到端测试**。每行末列给出复查方法或尚缺的动作。限制涉及敏感数据或主机控制时，保留现有审批边界，单独评审需求。原始附件重取与外部同步仍在[后续需求](../backlog.md)，不计入旧版迁移差异。
+
+[独立版第 1 号需求](https://github.com/nehcuh/cmspark-rust/issues/1)将外部助手的访问范围限定为 D09 的六个浏览器工具。它们通过独立的 MCP 服务提供，不加入对话模型的静态工具统计。旧扩展的 `outbound_mcp.*` 消息不会直接签发授权。A10、A14 按[本轮范围](../superpowers/specs/native-assistants.md)退出迁移，旧版工具名仍留在原始差集。A13 仅完成本机图片上的定位预览。
 
 ## A · 配对、网页执行和应用权限
 
@@ -53,11 +55,11 @@ uv run --no-project python scripts/parity-audit.py --legacy ../cmspark --html > 
 | A07 | 点击、等待、表单填写、拖放及按键 | 部分实现 | [交互定义](../../desktop/src/host/browser/tools.rs)、[控件定位](../../desktop/src/host/browser/tools/locator.rs)有控件、字段数和按键限制 | 验证多字段、过期控件、旧按键工作流及无法操作的原因 |
 | A08 | 截图并分析当前页面 | 部分实现 | [图片请求](../../desktop/src/host/browser/tools/picture.rs)只处理可见视口，发送另需确认 | 分别拒绝采集和发送，长页面检查覆盖范围 |
 | A09 | 下载网页文件并查找结果 | 部分实现 | [下载策略](../../desktop/src/host/browser/tools/download.rs)限定同源、大小和文本类型 | 在测试页区分支持的直链、登录下载和二进制下载，历史范围可解释 |
-| A10 | 让模型管理网站 Cookie | 未实现 | [可用工具](../../desktop/src/host/browser/tools.rs)未提供旧版四个 Cookie 读写入口 | 确认功能取舍，避免将网站配对视为凭据读取授权 |
+| A10 | 让模型管理网站 Cookie | 不再迁移 | 已登录网页继续使用 Chrome 自身的会话。[扩展权限](../../chrome-extension/package.json)移除 cookies，[执行桥](../../chrome-extension/src/background/browser-bridge.ts)删除四个旧读写入口 | [权限回归](../../chrome-extension/tests/outbound-browser.test.ts)检查清单及执行桥，确认配对后不能导出、设置或删除 Cookie |
 | A11 | 在独立临时浏览器操作，或只分享一个标签页 | 已实现 | [独立窗口](../../desktop/src/headed_chrome.rs)、[指定页](../../desktop/src/tabs.rs) | 使用测试页确认两种入口范围独立、关闭后停止读取 |
 | A12 | 在侧栏申请启动选中的应用 | 部分实现 | [启动范围](../../desktop/src/host/apps.rs)限 macOS 无参数启动，允许列表与桌面审批分离 | 无应用时提示选取，应用变化需复核，旧授权不能复用 |
-| A13 | 配置本机视觉控制模型并操作应用窗口 | 未实现 | [路由](../../desktop/src/host/routes.rs)的 computer.model.get_state 只返回不可用状态，[启动授权](../../desktop/src/host/apps.rs)不含坐标操作 | 旧模型安装管理和坐标开关不能由启动按钮代替，核对不可用提示 |
-| A14 | 在任务中申请网络扫描权限 | 未实现 | [侧栏设置](../../chrome-extension/src/sidepanel/components/SettingsSlideout.tsx)提示此版本不支持，旧授权没有执行路径 | 保留限制，确认未显示虚假授权回执 |
+| A13 | 配置本机视觉控制模型并操作应用窗口 | 部分实现 | Apple Silicon 上另装 Dexter-1 后，[桌面视觉定位](../../desktop/src/ui/visual_preview.rs)可在用户选定的 PNG 上预览点击或滚动位置。[Rust 校验](../../desktop/src/dexter.rs)拒绝不明确的动作 | [四种尺寸回放](../../verification/dexter/proposals.json)中点击命中 14/16，另 2 次未给建议，滚动方向正确 4/4。检查停止与清空。未开放截屏、拖放、键鼠执行或连续控制 |
+| A14 | 在任务中申请网络扫描权限 | 不再迁移 | 取消专用网络扫描工具及授权入口。保留[程序与工具](../../desktop/src/ui/tools.rs)的手动流程，[企业路由](../../desktop/src/host/routes/enterprise.rs)不签发旧授权 | 检查模型目录未暴露 netsec_port_scan，手动运行程序和交互终端均不使任务获得扫描权限 |
 | A15 | 使用工作台桥接和原有企业授权 | 部分实现 | [路由](../../desktop/src/host/routes.rs)对 cockpit.bridge.state 返回不可用，[企业路由](../../desktop/src/host/routes/enterprise.rs)未发放旧企业授权 | 核对旧 cockpit.self_rect 的消费者，分开验证普通配对和企业状态 |
 
 ## B · 聊天、设置、资料和历史
@@ -114,7 +116,7 @@ uv run --no-project python scripts/parity-audit.py --legacy ../cmspark --html > 
 | D06 | 管理外部程序环境变量 | 已实现 | [变量检查及保存](../../desktop/src/host/env.rs)、[连接配置](../../desktop/src/execution/profile/panel.rs) | 使用临时变量核对指定连接生效、撤销和不回传值 |
 | D07 | 在对话中选用已共享的 MCP 连接并调用工具、资源与提示词 | 部分实现 | [模型代理](../../desktop/src/host/plugins/mcp/catalog.rs)、[连接](../../desktop/src/host/plugins/mcp.rs)使用受限代理而非旧版各服务器动态函数 | 检查目录、参数、批准执行及批准返回，切换模型后权限失效 |
 | D08 | 从桌面使用 HTTP MCP 服务 | 部分实现 | [HTTP](../../desktop/src/protocol/http.rs)、[MCP](../../desktop/src/protocol/mcp.rs)支持单次匿名请求和流式回复 | 测试 JSON、SSE 及需身份认证的服务，确认取消后不自动重发 |
-| D09 | 为外部程序签发、查看和撤销 CMspark 出站授权 | 未实现 | [原生设置分流](../../chrome-extension/src/sidepanel/components/SettingsSlideout.tsx)、[现有服务](../../chrome-extension/src/sidepanel/components/McpPanel.tsx)只支持调用外部 MCP 服务 | 原生入口带到 MCP 面板，断线或待审批时阻止切换。旧后台连接仍显示原有令牌管理 |
+| D09 | 为外部助手签发、查看、暂停和撤销 CMspark 出站授权 | 已实现 | [桌面登记](../../desktop/src/ui/host/outbound.rs)、[授权生命周期](../../desktop/src/host/outbound/registry.rs)、[本机服务](../../desktop/src/host/outbound.rs)与[工具目录](../../desktop/src/host/outbound/catalog.rs)支持只读、逐次交互两档 | [隔离 Chrome 联调](../../desktop/tests/integration/host-browser-real.mjs)核对选页、读正文、等待加载及交互档的点击、填写、同源导航。拒绝不执行，切页和撤销后旧请求不可用 |
 | D10 | 查看工具历史和任务回执 | 部分实现 | [本机历史](../../desktop/src/host/history.rs)限摘要信息 | 确认可核对运行结果，敏感参数和原始输出不写入共享历史 |
 
 ## E · 会议记录、纪要和音视频

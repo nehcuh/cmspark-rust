@@ -54,6 +54,7 @@ pub(crate) mod listener;
 mod manage;
 mod meetings;
 pub(crate) mod mini;
+pub(crate) mod outbound;
 mod overlay;
 mod plugins;
 mod probe;
@@ -144,6 +145,7 @@ pub struct Host {
     pub resume: bool,
     pub(crate) keep_running: bool,
     pub(crate) controller: Option<control::Server>,
+    pub(crate) outbound: outbound::State,
     uploads: uploads::Uploads,
     parsing: HashMap<String, attachment::Pending>,
     overlay: Option<(uuid::Uuid, String)>,
@@ -221,6 +223,7 @@ impl Host {
             resume: false,
             keep_running: false,
             controller: None,
+            outbound: Default::default(),
             plugins: Default::default(),
             import: None,
             notes: None,
@@ -544,6 +547,7 @@ impl Host {
         }
     }
     pub fn close(&mut self) {
+        self.outbound_abort("BROWSER_DISCONNECTED");
         self.suggestions.clear();
         self.probes.clear();
         self.env.revoke(None);
@@ -810,6 +814,7 @@ impl Workspace {
                             s.host.flush(t);
                         }
                         s.poll_meetings(cx);
+                        s.poll_outbound(None, cx);
                         #[cfg(target_os = "macos")]
                         s.app_tick(cx);
                         #[cfg(windows)]
@@ -860,6 +865,7 @@ impl Workspace {
             .board_editors
             .retain(|_, (owner, _, _)| *owner != peer);
         self.host.probes.remove(&peer);
+        self.host.outbound_abort("BROWSER_DISCONNECTED");
         self.host.cruise_watchers.remove(&peer);
         self.host.chat_setup.take_if(|(owner, _)| *owner == peer);
         self.host.cruise.reset();
@@ -1053,6 +1059,7 @@ impl Workspace {
                 self.host.peers.insert(peer);
                 let lost_remote = self.host.peers.len() > 1 && self.host.remote.is_some();
                 if self.host.peers.len() > 1 {
+                    self.host.outbound_abort("AMBIGUOUS_BROWSER");
                     if lost_remote {
                         self.reset_host_remote();
                     } else {
@@ -1098,7 +1105,8 @@ impl Workspace {
                         .response(p, &m, json!({"type":"error","error":"reserved_field"}));
                     return;
                 }
-                self.handle_host(p, m, w, cx)
+                self.handle_host(p, m, w, cx);
+                self.poll_outbound(Some(w), cx);
             }
             _ => {}
         }

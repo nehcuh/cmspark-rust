@@ -8,7 +8,7 @@ import { forwardSiteCounterSettings, noteSiteCounterUiSelection } from "./site-c
 import { WSClient } from "./ws-client"
 import { discardDownloads } from "./native-download"
 import { consentPicture, readPicture, discardPictures } from "./native-picture"
-import { nativeNavigationSignal, runConnectedTool } from "./native-browser-guard"
+import { nativeNavigationSignal, outboundSelectionChanged, runConnectedTool } from "./native-browser-guard"
 import { forgetBrowserDocument } from "./browser-site-target"
 import { forwardConfigGet } from "./config-get-forward"
 import { forwardNativeCruise } from "./native-cruise"
@@ -2424,6 +2424,16 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 chrome.tabs.onActivated?.addListener(info => {
   discardPictures(undefined,info.windowId)
   discardDownloads(undefined,info.windowId)
+  for (const tabId of outboundSelectionChanged(info)) {
+    if (wsClient?.isNativeDesktop() && wsClient.desktopBrowserConnectionCurrent()()) {
+      wsClient.send({type:"tab.navigated",tabId,outbound_only:true})
+    }
+  }
+})
+chrome.tabs.onDetached?.addListener(tabId => {
+  if (wsClient?.isNativeDesktop() && wsClient.desktopBrowserConnectionCurrent()()) {
+    wsClient.send(nativeNavigationSignal(tabId))
+  }
 })
 chrome.tabs.onRemoved?.addListener(tabId => {
   forgetBrowserDocument(tabId)

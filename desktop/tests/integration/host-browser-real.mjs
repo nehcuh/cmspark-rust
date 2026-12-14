@@ -22,6 +22,7 @@ const extension = realpathSync(process.env.CMSPARK_TEST_EXTENSION ||
   fileURLToPath(new URL("../../../chrome-extension/build/chrome-mv3-prod", import.meta.url)))
 const extensionId = createHash("sha256").update(extension).digest("hex").slice(0, 32)
   .replace(/./g, x => String.fromCharCode(97 + parseInt(x, 16)))
+// Set CMSPARK_TEST_MCP_BIN to the standalone app binary to run only the outbound MCP flow.
 const browser = process.env.CMSPARK_TEST_CHROME
 assert(browser && process.argv[2], "Supply Chrome for Testing and the standalone test executable")
 const bin = resolve(process.argv[2])
@@ -113,10 +114,13 @@ const excluded = [
   // These can include hidden content, other sites, files or unrelated downloads.
   "analyze_image_fetch","get_page_html","upload_file",
   "download","downloads.find",
-  // No arbitrary scripts or credential APIs.
-  "evaluate","get_cookies","set_cookie","delete_cookie","list_all_cookies",
+  // No arbitrary scripts.
+  "evaluate",
 ]
 const source = readFileSync(new URL("../../../chrome-extension/src/background/browser-bridge.ts", import.meta.url), "utf8")
+const manifest = JSON.parse(readFileSync(join(extension, "manifest.json"), "utf8"))
+for(const grants of [manifest.permissions,manifest.optional_permissions]) assert(!(grants||[]).includes("cookies"))
+assert(!source.includes("chrome.cookies"))
 const bridge = source.slice(source.indexOf("switch (toolName)"), source.indexOf("Unknown tool:"))
 const legacy = Array.from(bridge.matchAll(/case\s+"([^"]+)":/g), m => m[1])
 assert.deepEqual([...legacy,"get_interactive_snapshot"].sort(), [...allowed,...excluded].sort())
@@ -469,10 +473,20 @@ async function attach(path) {
   }
   return { read, call, id: page.targetId }
 }
-let cockpit, picture
+let cockpit, picture, outboundPrompts = 0
 async function confirm(name, action = "allow", stage) {
-  await wait("model tool " + name, () => issued.length)
-  assert.equal(issued.shift(), name)
+  if (flow === "outbound") {
+    // Stdio requests are asynchronous. Wait for this prompt's actual
+    // arrival before looking for the popup, as the previous one may
+    // still be closing after a refusal, tab change or completed request.
+    const seen = await wait("external approval " + name, () =>
+      panel.read("events.filter(([k,t])=>k==='security.confirmation.request' && t?.startsWith('mcp-'))["+outboundPrompts+"]?.[5]"))
+    assert.equal(seen,name)
+    outboundPrompts++
+  } else {
+    await wait("model tool " + name, () => issued.length)
+    assert.equal(issued.shift(), name)
+  }
   if (!cockpit || !(await send("Target.getTargets")).targetInfos.some(t => t.targetId === cockpit.id)) {
     cockpit = await attach("tabs/cockpit.html")
   }
@@ -481,6 +495,10 @@ async function confirm(name, action = "allow", stage) {
   if(stage===2) await wait("second review",()=>read('document.querySelector("section pre")?.innerText.includes("第 2 步")'))
   const code = await wait("review " + name, () => read('(()=>{const s=document.querySelector("input[maxlength=\\"6\\"]")?.closest("section");return s?.innerText.includes("确认抬升 · ' + name + '") && s.innerText.match(/不可粘贴）：([A-F0-9]{6})/)?.[1]})()'))
   const preview = await read('document.querySelector("input[maxlength=\\"6\\"]").closest("section").querySelector("pre").innerText')
+  if (flow === "outbound") {
+    assert(preview.includes("外部助手") && preview.includes("对方服务"))
+    assert(!preview.includes("untrusted-test-client"))
+  }
   if (name === "code_review_create") assert(preview.includes("https://fixture.invalid/example/demo") && preview.includes("不会读取仓库"))
   else if (flow.startsWith("article-") && name !== "list_tabs") {
     const readArticle=name==="get_page_text"
@@ -515,6 +533,7 @@ async function confirm(name, action = "allow", stage) {
       assert.equal(bytes.readUInt32BE(20),80)
     }else assert(bytes.readUInt32BE(16)>140)
   }
+  if (action === "hold") return
   if (action==="reload" || action==="switch") {
     // Deliberately leave the old prompt open while our test tab changes.
     await panel.read(action==="reload" ? "chrome.tabs.reload("+tabId+")" :
@@ -552,8 +571,243 @@ async function confirm(name, action = "allow", stage) {
   console.log("Reviewed", name, action)
 }
 
+// The desktop fixture owns a throwaway account and its grant. Keep both out
+// of argv, the real browser environment, terminal output and test artifacts.
+async function exerciseOutbound(records, executable) {
+  flow = "outbound"
+  const hostAction = async action => {
+    const start = records.length
+    rust.stdin.write(action + "\n")
+    return wait(action, () => records.slice(start).find(r => r.action === action))
+  }
+  const children = new Set()
+  const spawnAssistant = (account, mode) => {
+    assert(typeof account.grant === "string" && account.grant.startsWith("cmg_") && account.dir)
+    const child = spawn(resolve(executable), [mode], {
+      env: { PATH: env.PATH, SystemRoot: env.SystemRoot, HOME: account.dir,
+        LOCALAPPDATA: account.dir, CMSPARK_OUTBOUND_GRANT: account.grant },
+      cwd: profile, stdio: ["pipe", "pipe", "ignore"]
+    })
+    children.add(child)
+    child.on("error", () => { failure = Error("Cannot start MCP client") })
+    child.stdin.on("error", () => { failure = Error("MCP input closed unexpectedly") })
+    child.once("close", () => children.delete(child))
+    return child
+  }
+  const check = async (account, interactive) => {
+    const child = spawnAssistant(account, "mcp-check")
+    let output = ""
+    child.stdout.setEncoding("utf8").on("data", chunk => { output += chunk })
+    await wait("MCP status", () => !children.has(child))
+    assert.equal(child.exitCode, 0)
+    assert(!output.includes("cmg_"))
+    let state
+    try { state = JSON.parse(output) } catch { throw Error("Invalid MCP status") }
+    assert(state.registered && state.browser && !state.task_active && state.interactive === interactive)
+    assert.equal(state.assistant, interactive ? "其他 MCP 客户端" : "Kimi Code")
+  }
+  const session = async (account, interactive) => {
+    const child = spawnAssistant(account, "mcp-serve")
+    const responses = new Map()
+    createInterface({ input: child.stdout }).on("line", line => {
+      try {
+        if (line.includes("cmg_")) throw Error()
+        const response = JSON.parse(line)
+        if (!Number.isSafeInteger(response.id) || responses.has(response.id)) throw Error()
+        responses.set(response.id, response)
+      } catch { failure = Error("Unexpected MCP stdout frame") }
+    })
+    let next = 0
+    const request = (method, params) => {
+      const id = ++next
+      child.stdin.write(JSON.stringify({ jsonrpc:"2.0", id, method, params }) + "\n")
+      return id
+    }
+    const reply = id => wait("MCP response #" + id, () => {
+      if (child.exitCode != null) throw Error("MCP exited before its response")
+      return responses.get(id)
+    })
+    const tool = (name, args = {}) => request("tools/call", {name:"cmspark__" + name, arguments:args})
+    const result = async id => {
+      const response = await reply(id)
+      assert(response.result?.isError === false, "MCP call #" + id + " failed")
+      try { return JSON.parse(response.result.content[0].text) }
+      catch { throw Error("Malformed MCP result") }
+    }
+    const refused = async (id, reason) => {
+      const response = await reply(id)
+      assert.equal(response.result?.isError, true)
+      if (reason) assert.equal(response.result.content[0].text, reason)
+    }
+    const close = async () => {
+      child.stdin.end()
+      await wait("MCP session closed", () => !children.has(child))
+      assert.equal(child.exitCode, 0)
+    }
+    const hello = await reply(request("initialize", { protocolVersion:"2025-06-18",
+      clientInfo:{name:"untrusted-test-client",version:"1"}, capabilities:{} }))
+    assert.equal(hello.result?.serverInfo?.name, "cmspark")
+    child.stdin.write(JSON.stringify({jsonrpc:"2.0", method:"notifications/initialized"}) + "\n")
+    const list = await reply(request("tools/list", {}))
+    const names = ["get_page_text","list_tabs","wait_for"]
+    if (interactive) names.push("click","navigate","type")
+    assert.deepEqual(list.result.tools.map(t => t.name).sort(), names.sort().map(t => "cmspark__" + t))
+    for (const [name,args] of [["get_cookies",{}],["screenshot",{tabId:1}],
+      ["get_interactive_snapshot",{tabId:1}],["get_page_text",{tabId:1,review_comparison:true}]]) {
+      assert.equal((await reply(tool(name,args))).error?.code,-32602)
+    }
+    return {tool, request, reply, result, refused, close}
+  }
+  const share = async ({tool,result}) => {
+    const listing = tool("list_tabs")
+    await confirm("list_tabs")
+    await wait("desktop selected page", async () => (await hostAction("outbound-select")).selected)
+    const items = await result(listing)
+    assert.equal(items.length, 1)
+    assert.deepEqual(Object.keys(items[0]).sort(), ["id", "origin", "title"])
+    assert.equal(items[0].origin, origin)
+    tabId = items[0].id
+    assert(Number.isSafeInteger(tabId))
+  }
+  const readAndWait = async ({tool,result,refused}) => {
+    await refused(tool("get_page_text", {tabId:tabId+1}),"PAGE_NOT_SHARED")
+    const read = tool("get_page_text", {tabId})
+    await confirm("get_page_text")
+    const excerpt = await result(read)
+    assert(excerpt.text.includes("VISIBLE_TEXT") && !excerpt.text.includes("HIDDEN_"))
+    assert(!("observation_id" in excerpt) && !("provenance" in excerpt))
+    const idle = tool("wait_for", {tabId})
+    await confirm("wait_for")
+    assert.equal((await result(idle)).waited, true)
+  }
+  const switchAway = async (client, id, choosing = false) => {
+    const temp = await panel.read("chrome.tabs.get(" + tabId + ").then(t=>chrome.tabs.create({active:true,windowId:t.windowId,url:'about:blank'})).then(t=>t.id)")
+    assert(Number.isSafeInteger(temp))
+    if (choosing) {
+      // The desktop still displays its candidate. A late click on that row
+      // must fail even though the toolbar can still see the original tab.
+      await wait("new tab activated", () => panel.read("chrome.tabs.get("+temp+").then(t=>t.active&&t.status==='complete')"))
+      await hostAction("outbound-select")
+    }
+    await client.refused(id, "PAGE_CHANGED_OR_EXPIRED")
+    await panel.read("chrome.tabs.remove("+temp+")")
+    await panel.read("chrome.tabs.update("+tabId+",{active:true})")
+    await client.refused(client.tool("get_page_text",{tabId}),"CALL_LIST_TABS_AND_SELECT_PAGE")
+  }
+  try {
+    const readerAccount = await hostAction("outbound-issue-read")
+    const writerAccount = await hostAction("outbound-issue")
+    const reader = await session(readerAccount, false)
+    const writer = await session(writerAccount, true)
+    await share(reader)
+    // Both mcp-check and EOF on another server use close. Neither may
+    // release this process's selected page, even with the identical grant.
+    await check(readerAccount,false)
+    const other = await session(readerAccount, false)
+    for (const client of [other,writer]) {
+      await client.refused(client.tool("list_tabs"),"PAGE_BUSY")
+      await client.refused(client.tool("get_page_text",{tabId}),"PAGE_BUSY")
+    }
+    await other.close()
+    for (const [name,args] of [["click",{tabId,text:"Apply"}],["type",{tabId,text:"Search",value:phrase}],
+      ["navigate",{tabId,text:"More",url:origin+"/next"}]]) {
+      await reader.refused(reader.tool(name,args),"PROFILE_FORBIDDEN")
+    }
+    await readAndWait(reader)
+    assert.deepEqual(pageEvents,[])
+    await hostAction("outbound-revoke-read")
+    await reader.refused(reader.tool("list_tabs"))
+    await reader.close()
+    console.log("PASS MCP read-only profile, mcp-check, cross-client and same-grant process isolation")
+    const {request, reply, tool, result} = writer
+    const staleChoice = tool("list_tabs")
+    await confirm("list_tabs")
+    await wait("user is choosing page", async () => (await hostAction("outbound-ready")).ready)
+    await switchAway(writer, staleChoice, true)
+    const original = tabId
+    const duplicate = await panel.read("chrome.tabs.get("+original+").then(t=>chrome.tabs.create({active:true,windowId:t.windowId,url:"+JSON.stringify(origin+"/")+"})).then(t=>t.id)")
+    assert(Number.isSafeInteger(duplicate) && duplicate!==original)
+    for (const action of ["reload","remove"]) {
+      await wait("duplicate page ready", () => panel.read("chrome.tabs.get("+duplicate+").then(t=>t.active&&t.status==='complete')"))
+      await share(writer)
+      assert.equal(tabId, duplicate)
+      const outstanding = tool("get_page_text", {tabId})
+      await confirm("get_page_text","hold")
+      await panel.read("chrome.tabs."+action+"("+duplicate+")")
+      await writer.refused(outstanding, "PAGE_CHANGED_OR_EXPIRED")
+      await writer.refused(tool("get_page_text",{tabId}),"CALL_LIST_TABS_AND_SELECT_PAGE")
+    }
+    await panel.read("chrome.tabs.update("+original+",{active:true})")
+    console.log("PASS MCP stale picker, same-URL reload and tab closure retire the reviewed page")
+    await share(writer)
+    assert.equal(tabId,original)
+    await check(writerAccount,true)
+    await readAndWait(writer)
+    const write = tool("type", {tabId, text:"Search", value:phrase})
+    await confirm("get_interactive_snapshot")
+    await confirm("type")
+    assert.deepEqual(await result(write), {typed:true, chars:3, locator_kind:"snapshot"})
+    await wait("MCP input", () => pageEvents.includes("/typed"))
+    const click = tool("click", {tabId, text:"Apply"})
+    await confirm("get_interactive_snapshot")
+    await confirm("click")
+    assert.deepEqual(await result(click), {clicked:true, locator_kind:"snapshot"})
+    await wait("MCP click", () => pageEvents.includes("/clicked"))
+    assert.deepEqual(pageEvents.splice(0), ["/typed","/clicked"])
+    console.log("PASS MCP approved current page only, read, wait, type and click with local snapshots")
+    const refused = tool("click", {tabId, text:"Apply"})
+    await confirm("get_interactive_snapshot")
+    await confirm("click", "deny")
+    const refusal = await reply(refused)
+    assert.equal(refusal.result?.isError, true)
+    assert.equal(refusal.result.content[0].text, "USER_DENIED")
+    assert.equal((await reply(tool("get_page_text",{tabId}))).result?.isError,true)
+    assert.deepEqual(pageEvents, [])
+    const navigate = () => tool("navigate", {tabId, text:"More", url:origin+"/next"})
+    await share(writer)
+    const denied = navigate()
+    await confirm("get_interactive_snapshot")
+    await confirm("navigate","deny")
+    await writer.refused(denied, "USER_DENIED")
+    await writer.refused(tool("get_page_text",{tabId}),"CALL_LIST_TABS_AND_SELECT_PAGE")
+    await share(writer)
+    const stale = navigate()
+    await confirm("get_interactive_snapshot")
+    await confirm("navigate","hold")
+    await switchAway(writer, stale)
+    assert.deepEqual(pageEvents, [])
+    console.log("PASS MCP navigation refused or invalidated before the second approval never runs")
+    await share(writer)
+    const open = navigate()
+    await confirm("get_interactive_snapshot")
+    await confirm("navigate")
+    assert.equal((await result(open)).refresh_required, true)
+    await wait("MCP same-site navigation", () => pageEvents.includes("/next"))
+    assert.equal((await reply(tool("get_page_text",{tabId}))).result?.isError,true)
+    assert.deepEqual(pageEvents.splice(0), ["/next"])
+    console.log("PASS MCP refused click has no side effects, navigation retires the page grant")
+    await share(writer)
+    const switching = tool("get_page_text", {tabId})
+    await confirm("get_page_text", "hold")
+    await switchAway(writer, switching)
+    console.log("PASS MCP pending read stays revoked after switching away and back")
+    await share(writer)
+    const pending = tool("get_page_text", {tabId})
+    await confirm("get_page_text", "hold")
+    await hostAction("outbound-revoke")
+    assert.equal((await reply(pending)).result?.isError,true)
+    assert.equal((await reply(tool("list_tabs"))).result?.isError,true)
+    const revoked = await reply(request("tools/list", {}))
+    assert(revoked.error || revoked.result?.tools.length===0)
+    console.log("PASS MCP revocation cancels pending access and revokes the same stdio session")
+    await writer.close()
+  } finally {
+    for (const child of children) child.kill()
+  }
+}
+
 let panel
-try {
+async function exerciseBrowser() {
   const servePage = (req, res) => {
     if(articleHosts.includes(req.headers.host)) {
       const address = "https://"+req.headers.host+req.url
@@ -691,6 +945,7 @@ try {
     window.events=[]
     chrome.runtime.onMessage.addListener(m=>{
       let stage
+      if(m.type==="security.confirmation.request" && m.thread_id?.startsWith("mcp-")) stage=m.tool_name
       if(m.type==="security.confirmation.request" && m.tool_name==="browser_download" && typeof m.code_preview==="string")
         stage=m.code_preview.includes("第 2 步")?"save_review":m.code_preview.includes("第 1 步")?"fetch_review":"unknown_review"
       if(m.type==="chat.error"){
@@ -728,6 +983,9 @@ try {
   // scroll event delivery while the extension UI covers a background tab.
   const page = (await send("Target.getTargets")).targetInfos.find(t => t.url === origin + "/")
   await send("Target.activateTarget", { targetId: page.targetId })
+  if (process.env.CMSPARK_TEST_MCP_BIN) {
+    return exerciseOutbound(records, process.env.CMSPARK_TEST_MCP_BIN)
+  }
   const received = kind => wait(kind, () => panel.read("events.some(([k,t])=>k===" + JSON.stringify(kind) + " && t===" + JSON.stringify(flow) + ")"))
   const start = async () => {
     round = 0
@@ -1161,6 +1419,9 @@ try {
   assert.equal((await moduleCall({...select,active_mcp_server_ids:[]})).type,"error")
   console.log("PASS manual selection receipt, no HTTP exposure or stale cross-window override")
   await exerciseMiniWindows({send,attach,base,wait})
+}
+try {
+  await exerciseBrowser()
 } catch (e) {
   console.error("FAIL", e.message, "model rounds", round, "page events", pageEvents)
   if(panel && downloadCases.includes(flow)){

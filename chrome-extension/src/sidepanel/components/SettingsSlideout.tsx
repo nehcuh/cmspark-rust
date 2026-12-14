@@ -203,7 +203,6 @@ export function SettingsSlideout() {
   const host = useContextPanelHostOptional()
   const [showKey, setShowKey] = useState(false)
   const [showAuditLog, setShowAuditLog] = useState(false)
-  const [trustedDomainsConfirm, setTrustedDomainsConfirm] = useState(false)
   const [autoApprovedConfirm, setAutoApprovedConfirm] = useState(false)
   const [wsPaired, setWsPaired] = useState<boolean | null>(null)
   const [wsDesktop, setWsDesktop] = useState("")
@@ -1548,14 +1547,6 @@ export function SettingsSlideout() {
       dispatch,
       onNotice: setImmediateNotice,
     })
-  }
-
-  const handleTrustedDomainsChange = (value: string) => {
-    const trusted_domains = value
-      .split(/\n|,/)
-      .map(domain => domain.trim())
-      .filter(Boolean)
-    dispatch({ type: "EDIT_SETTINGS_DRAFT", config: { trusted_domains } })
   }
 
   const handleAutoApprovedDomainsChange = (value: string) => {
@@ -4111,43 +4102,11 @@ export function SettingsSlideout() {
               <div style={styles.label}>企业会话授权不可用</div>
               <div style={styles.helpText}>
                 独立版未接入企业信任策略，不继承旧版会话授权。网页操作权限可在「网页操作与应用授权」中查看。
-                此处无法配置 Cookie 信任域、自动批准白名单或协议解锁。
+                使用已登录的网站时，请直接选择相应标签页。本扩展不提供 Cookie 读写工具。
               </div>
             </div>
           ) : <>
           {activeDestination === "privacy-trust" && <EnterpriseSessionSettings active={settingsInteractive} />}
-          <div style={styles.field}>
-            <label style={styles.label}>Cookie 信任域</label>
-            {trustedDomainsConfirm ? (
-              <>
-                <textarea
-                  style={{ ...styles.input, minHeight: 72, resize: "vertical" }}
-                  value={(config.trusted_domains || []).join("\n")}
-                  onChange={e => handleTrustedDomainsChange(e.target.value)}
-                  placeholder={"example.com\n*.company.com"}
-                />
-                <div style={styles.helpText}>
-                  每行一个域名；支持 <code>*.company.com</code> 通配子域。仅调试环境建议使用 <code>*</code>。
-                  <br />
-                  <b>与「全自动巡航」无关：</b>巡航只少弹确认；读写 Cookie（登录态）必须把目标站写在这里。
-                </div>
-              </>
-            ) : (
-              <div>
-                <button
-                  style={styles.secondaryBtn}
-                  onClick={() => setTrustedDomainsConfirm(true)}
-                >
-                  管理信任域（需二次确认）
-                </button>
-                <div style={styles.helpText}>
-                  当前已配置 {(config.trusted_domains || []).length} 个信任域。
-                  渗透/需登录态时请把目标站加到此处；全自动巡航不会自动放行 Cookie。
-                </div>
-              </div>
-            )}
-          </div>
-
           <div style={styles.field}>
             <label style={styles.label}>自动批准域名白名单</label>
             {autoApprovedConfirm ? (

@@ -2,6 +2,7 @@ mod article;
 #[path = "site/tests.rs"]
 mod counter;
 mod download;
+mod outbound;
 mod picture;
 mod wait;
 use super::*;

@@ -1179,15 +1179,7 @@ function toolResultUserHint(result: any): string | null {
     /COOKIE_TRUST|Cookie 信任域|not in the trusted_domains|Access to cookie for domain/i.test(err) ||
     result.data?.error_code === "COOKIE_TRUST_DENIED"
   ) {
-    const dom =
-      typeof result.data?.target_domain === "string" && result.data.target_domain
-        ? result.data.target_domain
-        : "该域名"
-    return (
-      `Cookie 被拦：「${dom}」不在信任名单。` +
-      `设置 → 安全设置 → Cookie 信任域 → 管理信任域，添加域名后重试。` +
-      `全自动巡航不会自动放行 Cookie。`
-    )
+    return "本扩展不提供 Cookie 读写工具。请在 Chrome 完成登录后，直接使用对应标签页。"
   }
   // First line of multi-line Chinese errors (skip English "Security Block:" title line)
   const first = err

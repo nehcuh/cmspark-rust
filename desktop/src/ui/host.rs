@@ -1,4 +1,5 @@
 use super::*;
+mod outbound;
 use crate::host::wire::PORT;
 #[cfg(test)]
 mod tests;
@@ -264,6 +265,9 @@ impl Workspace {
                         .child(muted(description, cx)),
                 ),
             )
+            .when(host.outbound.task().is_some(), |form| {
+                form.child(self.outbound_panel(cx))
+            })
             .child(self.extension_permissions(bound, cx));
         if bound && self.connection_state.remote.is_some() {
             form=form.child(muted(format!("{} · 允许联网后，扩展发起的消息、附件、会话历史与所选资料会发到此模型。仅限一个在线侧栏。更换模型、换码、断开或增加连接即撤销。",self.destination()),cx))
@@ -440,6 +444,9 @@ impl Workspace {
                     ),
             );
         }
+        let form = form.when(host.outbound.task().is_none(), |f| {
+            f.child(self.outbound_panel(cx))
+        });
         form.when(!host.status.is_empty(), |f| {
             f.child(muted(host.status.clone(), cx))
         })

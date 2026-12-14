@@ -436,6 +436,30 @@ fn paired_workspace(cx: &mut TestAppContext) {
                                 let (id, _) = s.app_review().unwrap();
                                 s.confirm_launch(id, true, cx);
                             }
+                            "outbound-issue" | "outbound-issue-read" => {
+                                let token =
+                                    s.test_issue_assistant(dir.path(), line == "outbound-issue");
+                                status["grant"] = json!(token);
+                                status["dir"] = json!(dir.path());
+                            }
+                            "outbound-ready" => {
+                                status["ready"] = json!(s.host.outbound.choices().is_some());
+                            }
+                            "outbound-select" => {
+                                let choice = s.host.outbound.choices().and_then(|(id, options)| {
+                                    Some((id.to_owned(), options.first()?["id"].as_u64()?))
+                                });
+                                status["selected"] = json!(choice.is_some());
+                                if let Some((id, tab)) = choice {
+                                    s.choose_outbound(&id, tab, cx)
+                                }
+                            }
+                            "outbound-revoke" => {
+                                s.change_outbound(Some(super::outbound::ClientKind::Other), cx)
+                            }
+                            "outbound-revoke-read" => {
+                                s.change_outbound(Some(super::outbound::ClientKind::Kimi), cx)
+                            }
                             "enable-vars" => s.toggle_variable_edits(),
                             "approve-cruise" => {
                                 let (id, _) = s

@@ -15,7 +15,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 REPORT = ROOT / "docs/parity/coverage.md"
 START, END = "<!-- audit:start -->", "<!-- audit:end -->"
-STATUSES = ("已实现", "部分实现", "未实现", "待验收")
+STATUSES = ("已实现", "部分实现", "未实现", "待验收", "不再迁移")
 STRINGS = re.compile(r"""["']([a-zA-Z_][\w.-]{1,80})["']""")
 
 
@@ -149,9 +149,16 @@ def tasks(content):
     return rows
 
 
+def progress(rows):
+    """Keep retired work in the historical total, outside implementation gaps."""
+    statuses = Counter(row["status"] for row in rows.values())
+    counts = {name: statuses[name] for name in STATUSES}
+    return {"counts": counts, "gaps": counts["部分实现"] + counts["未实现"]}
+
+
 def render(data):
     tool, msg = data["tools"], data["messages"]
-    counts = Counter(row["status"] for row in data["tasks"].values())
+    counts = data["progress"]["counts"]
     digest = hashlib.sha256(json.dumps([tool, msg], sort_keys=True).encode()).hexdigest()
 
     def names(values):
@@ -161,7 +168,7 @@ def render(data):
         START,
         "",
         f"按用户任务共 **{sum(counts.values())} 项**，" + "，".join(f"{s} {counts[s]} 项" for s in STATUSES)
-        + f"。其中有实现差异 {counts['部分实现'] + counts['未实现']} 项，待验收另列。",
+        + f"。当前仍有实现差异 {data['progress']['gaps']} 项，待验收与不再迁移的任务单列。",
         "",
         "| 核查对象 | TypeScript | Rust 仓库 | 同名 | 仅旧版 | 仅新版 |",
         "| --- | ---: | ---: | ---: | ---: | ---: |",
@@ -183,7 +190,14 @@ def render(data):
 
 def self_test():
     row = "| A01 | 示例 | 已实现 | [参考](../../desktop/README.md) | 检查回执 |"
-    tasks(row)
+    example = "\n".join(row.replace("A01", f"A{i:02}").replace("已实现", label)
+                        for i, label in enumerate(STATUSES, 1))
+    mixed = progress(tasks(example))
+    require(mixed["counts"]["不再迁移"] == 1 and sum(mixed["counts"].values()) == 5,
+            "历史任务遗漏或重复")
+    require(mixed["gaps"] == 2 and progress(tasks(row.replace("已实现", "不再迁移")))["gaps"] == 0,
+            "验收和退出范围的任务不应计入实现差异")
+    require(progress(tasks(row))["counts"]["未实现"] == 0, "零值分组缺失")
     require(delta({"a", "b"}, {"a", "c"})["legacy_only"] == ["b"], "差集有误")
     for invalid in ("", row + "\n" + row, row.replace("已实现", "猜测"),
                     row.replace("README.md", "_missing_"), row.replace("A01", "A0"),
@@ -229,6 +243,7 @@ def main():
     data = compare(args.legacy)
     content = read(REPORT)
     data["tasks"] = tasks(content)
+    data["progress"] = progress(data["tasks"])
     check_crosswalk(read(REPORT.with_name("agy.md")),
                     read(REPORT.with_name("checklist.md")), data["tasks"])
     summary = render(data)
@@ -238,7 +253,7 @@ def main():
                   if re.match(r"^\| [0-9]{2} \|", line)]
         groups = dict(re.findall(r"^## ([A-Z]) · (.+)$", content, re.M))
         require(all(k[0] in groups for k in data["tasks"]), "未命名的模块")
-        export = {"tasks": data["tasks"], "groups": groups, "review": review}
+        export = {"tasks": data["tasks"], "groups": groups, "review": review, "progress": data["progress"]}
         payload = json.dumps(export, ensure_ascii=False).replace("<", "\\u003c")
         template = read(Path(__file__).with_name("parity-report.html"))
         require(template.count("__AUDIT_JSON__") == 1, "报告模板不完整")

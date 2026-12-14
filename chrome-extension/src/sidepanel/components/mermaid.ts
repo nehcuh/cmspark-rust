@@ -5,7 +5,7 @@
 //      foreignObject / HTML labels → output is pure SVG shapes + <text>.
 //   2. We then run OUR DOMPurify over the SVG output a second time using the
 //      curated SVG profile (USE_PROFILES svg + svgFilters) before injecting.
-//   The side panel is a privileged extension page (cookies/tabs/debugger/
+//   The side panel is a privileged extension page (tabs/debugger/
 //   <all_urls>), so SVG produced from untrusted (LLM / prompt-injected) input
 //   must never bypass sanitization — an SVG XSS here = full extension takeover.
 //

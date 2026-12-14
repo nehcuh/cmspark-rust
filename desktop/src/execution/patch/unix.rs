@@ -69,6 +69,12 @@ fn open(root: &Root, name: &CStr, create: bool) -> io::Result<File> {
     }
 }
 
+pub(super) fn existing(root: &Root, path: &Path) -> io::Result<(File, Stamp)> {
+    let file = open(root, &name(path)?, false)?;
+    let proof = stamp(&file)?;
+    Ok((file, proof))
+}
+
 pub(super) fn snapshot(root: &Root, path: &Path) -> io::Result<Option<(Stamp, String)>> {
     let leaf = name(path)?;
     let mut file = match open(root, &leaf, false) {
@@ -140,18 +146,30 @@ fn remove(root: &Root, path: &CStr, expected: Id) -> io::Result<()> {
 }
 
 pub(super) fn commit(change: &Change, stop: &AtomicBool) -> io::Result<()> {
+    commit_checked(change, stop, |_| true)
+}
+
+pub(super) fn commit_checked(
+    change: &Change,
+    stop: &AtomicBool,
+    check_stage: impl Fn(&File) -> bool,
+) -> io::Result<()> {
     let parent = &change.parent;
     let dest = name(&change.path)?;
     let stage = CString::new(format!(".cmspark-review-{}", uuid::Uuid::new_v4()))?;
     let mut file = open(parent, &stage, true)?;
     let new = stamp(&file)?.id;
     let result = (|| {
+        if !check_stage(&file) {
+            return Err(INVALID.into());
+        }
         file.write_all(change.after.as_bytes())?;
         if let Some((before, _)) = &change.before {
             file.set_permissions(std::fs::Permissions::from_mode(before.mode))?;
         }
         file.sync_all()?;
-        if stamp(&file)? != stamp(&open(parent, &stage, false)?)?
+        if !check_stage(&file)
+            || stamp(&file)? != stamp(&open(parent, &stage, false)?)?
             || !change.current()?
             || stop.load(Ordering::Acquire)
         {

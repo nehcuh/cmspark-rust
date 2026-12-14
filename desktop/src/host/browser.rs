@@ -1,7 +1,22 @@
 //! Composer CAS and one-shot browser calls for authenticated extension sockets.
-//! All transitions run on the host's event loop. Only dispatch (from the model
-//! worker) can start an operation. Socket frames can only answer an existing one.
+//! All transitions run on the host's event loop. Only the model dispatcher or
+//! a separately authorized external task can start an operation. Socket frames
+//! can only answer an existing one.
 mod calls;
+
+// A browser result can never manufacture the user's decision. Only the
+// confirmation handler and local dispatch can settle this per-call latch.
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub(in crate::host) enum Decision {
+    Denied,
+    Dispatched,
+}
+pub(in crate::host) type DecisionLatch = std::sync::Arc<std::sync::OnceLock<Decision>>;
+
+struct External {
+    name: String,
+    decision: DecisionLatch,
+}
 mod library;
 mod site;
 pub(super) fn local_tools() -> Vec<Value> {
@@ -390,6 +405,9 @@ impl Browser {
             return events;
         }
         let mut events = self.calls.tick();
+        if client.surface == Surface::Panel && !self.unique_panel(peer) {
+            events.extend(self.calls.cancel_outbound());
+        }
         if kind.starts_with("composer.lease.") {
             let mut reply = self
                 .composer(peer, kind, msg, &mut events)
@@ -400,6 +418,7 @@ impl Browser {
             events.push((peer, reply));
         } else if client.surface == Surface::Panel {
             if kind == "tab.navigated"
+                && msg["outbound_only"] != true
                 && let Some(tab) = msg["tabId"].as_u64()
             {
                 events.extend(self.site.navigated(peer, tab));

@@ -823,6 +823,8 @@ impl Workspace {
                 if kind.starts_with("composer.lease.") && kind != "composer.lease.release_overlay" {
                     db.host_id(public, false)?;
                 }
+                // A delayed approval must never execute after cancellation or expiry.
+                self.host.outbound_reap();
                 let stop = self.host.browser.stop_target(peer, m).map(str::to_owned);
                 if let Some(target) = stop
                     && let Ok(id) = db.host_id(&target, false)

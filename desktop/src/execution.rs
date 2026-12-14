@@ -432,6 +432,80 @@ impl Program {
     }
 }
 
+// The Dexter experiment uses the same non-blocking pipes, cancellation and
+// process-group teardown as other reviewed programs. Its only executable,
+// sandbox and helper source are fixed by the build.
+#[cfg(all(
+    feature = "native-runtime",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+pub(crate) fn dexter_preview(
+    root: &Path,
+    python: &Path,
+    input: Vec<u8>,
+    stop: &AtomicBool,
+) -> Result<String> {
+    use std::os::unix::process::CommandExt;
+    if stop.load(Ordering::Acquire) {
+        return Err("已停止预览。".into());
+    }
+    let scratch = tempfile::Builder::new()
+        .prefix("cm-vision-")
+        .tempdir()
+        .map_err(|_| BROKEN)?;
+    // Use -D parameters rather than interpolating paths into the profile.
+    // Deny reads of user documents outside the chosen runtime. Any cache
+    // writes are confined to a fresh directory for this single invocation.
+    const PROFILE: &str = r#"(version 1)
+(allow default)
+(deny network*)
+(deny file-write*)
+(allow file-write* (subpath (param "CACHE")) (literal "/dev/null"))
+(deny file-read-data)
+(allow file-read-data (literal "/") (subpath "/Library/Apple") (subpath "/System") (subpath "/usr") (literal "/dev/null" "/dev/random" "/dev/urandom" "/dev/zero") (subpath "/private/etc"))
+(allow file-read-data (subpath (param "MODEL")) (subpath (param "CACHE")))
+(deny process-exec)
+(allow process-exec (literal (param "PYTHON")))"#;
+    let cache = scratch.path().canonicalize().map_err(|_| BROKEN)?;
+    let mut cmd = Command::new("/usr/bin/sandbox-exec");
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LANG", "en_US.UTF-8")
+        .env("HOME", &cache)
+        .env("TMPDIR", &cache)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("MPLCONFIGDIR", cache.join("mpl"))
+        .env("HF_HOME", cache.join("hf"))
+        .current_dir(&cache)
+        .process_group(0)
+        .arg("-D")
+        .arg(format!("CACHE={}", cache.to_str().ok_or(BROKEN)?))
+        .arg("-D")
+        .arg(format!("MODEL={}", root.to_str().ok_or(BROKEN)?))
+        .arg("-D")
+        .arg(format!("PYTHON={}", python.to_str().ok_or(BROKEN)?))
+        .args(["-p", PROFILE])
+        .arg(root.join(".venv/bin/python"))
+        .args([
+            "-I",
+            "-B",
+            "-c",
+            include_str!("../../verification/dexter/predict.py"),
+            "--until-intent",
+            "--model-dir",
+        ])
+        .arg(root.join("checkpoint"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut job = Session::launch(cmd, stop)?;
+    job.until = Instant::now() + Duration::from_secs(90);
+    job.write_frame(input)?;
+    drop(job.child.stdin.take());
+    job.terminal()
+}
+
 struct Session<'a> {
     #[cfg(windows)]
     job: platform::Group,

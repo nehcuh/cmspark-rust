@@ -140,7 +140,13 @@ pub(super) fn tab_id(value: &Value) -> Option<u64> {
     value.as_u64().filter(|n| (1..=i32::MAX as u64).contains(n))
 }
 
+pub(super) struct OutboundTarget {
+    pub assistant: String,
+    pub selected: Option<u64>,
+}
+
 pub(super) struct Catalog {
+    pub outbound: Option<OutboundTarget>,
     pub peer: u64,
     pub deadline: Instant,
     pub tabs: BTreeMap<u64, Tab>,
@@ -202,6 +208,7 @@ struct Row {
 }
 
 pub(super) struct Request {
+    pub outbound: Option<super::External>,
     pub(super) local: Option<super::library::Read>,
     pub name: &'static str,
     pub params: Value,
@@ -226,6 +233,7 @@ impl Request {
         let mut deadline = Instant::now() + Duration::from_secs(45);
         if let Some((read, name, preview)) = super::library::Read::parse(tool, &params)? {
             return Ok(Self {
+                outbound: None,
                 local: Some(read),
                 name,
                 params,
@@ -296,6 +304,7 @@ impl Request {
         }
         if name == "list_tabs" {
             return Ok(Self {
+                outbound: None,
                 local: None,
                 name,
                 params,
@@ -565,6 +574,7 @@ impl Request {
             }
         }
         Ok(Self {
+            outbound: None,
             local: None,
             name,
             params,
@@ -685,7 +695,7 @@ impl Request {
                 }
                 "get_visible_page_structure" => visible_structure(data, id, tab)?,
                 "get_page_text" => {
-                    let mut page = read_page(data, id, tab)?;
+                    let mut page = read_page(data, id, tab, self.outbound.is_some())?;
                     if self.params["review_comparison"] == true {
                         page["approved_comparison"] =
                             comparison::capture(data, &format!("{}{}", tab.origin, tab.path))?;
@@ -693,7 +703,16 @@ impl Request {
                     page
                 }
                 "get_interactive_snapshot" => {
-                    observe(data, tab, self.scope.as_deref().ok_or(STALE)?, start)?
+                    let observation =
+                        observe(data, tab, self.scope.as_deref().ok_or(STALE)?, start)?;
+                    if self.outbound.is_some() {
+                        if !observation["complete"].as_bool().unwrap_or(false) {
+                            return Err(STALE.into());
+                        }
+                        json!({"complete":true})
+                    } else {
+                        observation
+                    }
                 }
                 "select_option"
                     if data["selected"] == true && data["locator_kind"] == "snapshot" =>
@@ -732,7 +751,12 @@ impl Request {
                 _ => return Err(BAD_RECEIPT.into()),
             }
         } else {
-            let (clean, catalog) = list(data, peer, invalidated)?;
+            let (clean, catalog) = list(
+                data,
+                peer,
+                invalidated,
+                self.outbound.as_ref().map(|o| o.name.as_str()),
+            )?;
             catalogs.insert(thread.into(), catalog);
             clean
         };
@@ -744,6 +768,7 @@ fn list(
     data: &Value,
     peer: u64,
     invalidated: &HashSet<u64>,
+    assistant: Option<&str>,
 ) -> Result<(Value, Catalog), &'static str> {
     let mut tabs = BTreeMap::new();
     let mut shown = vec![];
@@ -757,6 +782,13 @@ fn list(
         };
         // Remove the row before producing either the model-facing response
         // or the local catalog. A stale title alone is a disclosure.
+        if assistant.is_some()
+            && (item["outbound_ready"] != true
+                || item["active"] != true
+                || !item["navigation_key"].as_str().is_some_and(valid_key))
+        {
+            continue;
+        }
         if invalidated.contains(&id) {
             continue;
         }
@@ -778,6 +810,13 @@ fn list(
             .as_str()
             .filter(|s| s.len() <= 512 && safe_text(s) && !s.contains("://"))
             .unwrap_or("");
+        let clean;
+        let title = if assistant.is_some() {
+            clean = crate::store::host_search::redact(title).0;
+            &clean
+        } else {
+            title
+        };
         shown.push(json!({"id":id, "origin":origin, "title":title.chars().take(100).collect::<String>(), "active":item["active"] == true}));
         if tabs
             .insert(
@@ -790,10 +829,12 @@ fn list(
                         .filter(|s| valid_key(s))
                         .map(str::to_owned),
                     horizontal_scroll: item["horizontal_scroll"] == true,
-                    mailto: item["mailto_links"] == true
+                    mailto: assistant.is_none()
+                        && item["mailto_links"] == true
                         && item["active"] == true
                         && url.scheme() == "https",
-                    articles: item["article_source"] == true
+                    articles: assistant.is_none()
+                        && item["article_source"] == true
                         && item["active"] == true
                         && article::document(raw),
                     saved: None,
@@ -822,6 +863,10 @@ fn list(
     Ok((
         Value::Array(shown),
         Catalog {
+            outbound: assistant.map(|name| OutboundTarget {
+                assistant: name.to_owned(),
+                selected: None,
+            }),
             peer,
             deadline: Instant::now() + Duration::from_secs(180),
             tabs,
@@ -958,7 +1003,7 @@ fn visible_structure(data: &Value, id: u64, tab: &Tab) -> Result<Value, &'static
     )
 }
 
-fn read_page(data: &Value, id: u64, tab: &Tab) -> Result<Value, &'static str> {
+fn read_page(data: &Value, id: u64, tab: &Tab, outbound: bool) -> Result<Value, &'static str> {
     let p = &data["provenance"];
     let target = &p["target"];
     if p["capture_status"] != "eligible"
@@ -972,9 +1017,21 @@ fn read_page(data: &Value, id: u64, tab: &Tab) -> Result<Value, &'static str> {
         return Err("页面来源与已确认的标签不一致，请重新选择页面。");
     }
     let text = data["text"].as_str().ok_or(BAD_RECEIPT)?;
-    let limit = text.floor_char_boundary(24 * 1024);
+    const MAX: usize = 24 * 1024;
+    let clean;
+    let excerpt = if outbound {
+        // No note_page for external reads. Scrub the bounded prefix here.
+        // Look ahead past the cut so a grant or pairing code straddling
+        // the 24 KiB boundary cannot be returned as a partial credential.
+        let end = text.floor_char_boundary(MAX + 128);
+        clean = crate::store::host_search::redact(&text[..end]).0;
+        clean.as_str()
+    } else {
+        text
+    };
+    let limit = excerpt.floor_char_boundary(MAX);
     Ok(
-        json!({"text": &text[..limit],"truncated":limit < text.len() || p["truncated"] != false,
+        json!({"text": &excerpt[..limit],"truncated":text.len()>MAX || limit < excerpt.len() || p["truncated"] != false,
         "origin":tab.origin,"tab_id":id,"complete_for_scope":false}),
     )
 }

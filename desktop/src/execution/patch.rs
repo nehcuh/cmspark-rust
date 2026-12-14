@@ -12,6 +12,8 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 mod parse;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod private_config;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]

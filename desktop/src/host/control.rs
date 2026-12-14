@@ -489,6 +489,7 @@ impl Workspace {
         if cfg!(feature = "snapshot") {
             return;
         }
+        self.restore_outbound();
         let Some(db) = &self.local else { return };
         // Only an explicit choice should change the default. In particular,
         // loading a fresh notebook must not persist a preference on its own.

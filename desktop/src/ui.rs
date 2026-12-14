@@ -29,6 +29,12 @@ pub(crate) mod templates;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod tools;
 mod updates;
+#[cfg(all(
+    feature = "native-runtime",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+pub(super) mod visual_preview;
 #[cfg(not(feature = "native-runtime"))]
 impl Workspace {
     fn studio_view(&self, _: bool, cx: &Context<Self>) -> Div {
@@ -618,6 +624,7 @@ impl Workspace {
                                     "浏览器扩展"
                                 })
                                 .on_click(cx.listener(|s, _, _, cx| {
+                                    s.host.outbound.reset_setup();
                                     s.host.pair_settings = !s.host.pair_settings;
                                     cx.notify();
                                 })),
@@ -1423,6 +1430,14 @@ impl Workspace {
                 form = form
                     .child(self.host_view(cx))
                     .child(self.migration_view(cx));
+                #[cfg(all(
+                    feature = "native-runtime",
+                    target_os = "macos",
+                    target_arch = "aarch64"
+                ))]
+                {
+                    form = form.child(self.visual_preview_card(cx));
+                }
             }
             #[cfg(all(
                 any(target_os = "macos", feature = "standalone"),
