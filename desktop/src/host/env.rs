@@ -420,9 +420,9 @@ mod tests {
         let dir = root.path();
         patch(dir, json!({"TOKEN":"original"})).unwrap();
         let before = std::fs::read(dir.join(DATA)).unwrap();
-        let mut changed = before.clone();
-        changed[10] ^= 1;
-        std::fs::write(dir.join(DATA), &changed).unwrap();
+        Vault::Variables.corrupt_record(dir, 10);
+        let changed = std::fs::read(dir.join(DATA)).unwrap();
+        assert_ne!(changed, before);
         assert_eq!(patch(dir, json!({"TOKEN":"change"})), Err(IO));
         assert_eq!(std::fs::read(dir.join(DATA)).unwrap(), changed);
         std::fs::write(dir.join(DATA), &before).unwrap();

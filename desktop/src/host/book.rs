@@ -412,12 +412,11 @@ mod tests {
                 &Mutex::new(true),
             )
             .unwrap();
-        let mut swap = std::fs::read(dir.join("models-v1")).unwrap();
+        let swap = std::fs::read(dir.join("models-v1")).unwrap();
         std::fs::write(dir.join("environment-v1"), &swap).unwrap();
         let invalid: std::result::Result<Vec<Record>, _> = Vault::Variables.read(dir);
         assert!(invalid.is_err());
-        swap[13] ^= 1;
-        std::fs::write(dir.join("models-v1"), &swap).unwrap();
+        Vault::Models.corrupt_record(dir, 13);
         assert!(execute(dir, Task::List).is_err());
     }
 }

@@ -203,8 +203,9 @@ impl Store {
     }
 
     pub(crate) fn has_pinned_text(row: &Value) -> bool {
-        ["active_skill_ids","active_knowledge_ids"].iter()
-            .any(|k|row[*k].as_array().is_none_or(|a| !a.is_empty()))
+        ["active_skill_ids", "active_knowledge_ids"]
+            .iter()
+            .any(|k| row[*k].as_array().is_none_or(|a| !a.is_empty()))
     }
     pub(crate) fn needs_panel(&self, id: i64, row: &Value) -> Result<bool> {
         Ok(!row["project_id"].is_null()

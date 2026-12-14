@@ -13,6 +13,13 @@ public static class StandaloneSmoke {
     static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string className, string title);
     [DllImport("user32.dll")]
     static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")]
+    public static extern bool IsIconic(IntPtr window);
+    public static bool OwnsWindow(IntPtr window, uint owner) {
+        return GetWindowThreadProcessId(window, out uint pid) != 0 && pid == owner;
+    }
     public static bool HasTrayPump(uint owner) {
         IntPtr window = IntPtr.Zero;
         while ((window = FindWindowExW(IntPtr.Zero, window, "CMspark.Native.Tray", null)) != IntPtr.Zero) {
@@ -49,6 +56,51 @@ public static class StandaloneSmoke {
 }
 '@
 
+function Invoke-CMsparkClient {
+    param([Diagnostics.ProcessStartInfo] $StartInfo, [int] $OwnerId, [string] $Argument)
+    $StartInfo.Arguments = $Argument
+    $StartInfo.RedirectStandardOutput = $true
+    $client = [Diagnostics.Process]::Start($StartInfo)
+    try {
+        if (-not $client.WaitForExit(8000) -or $client.ExitCode -ne 0) {
+            throw "Client failed to reach the running workspace ($Argument)"
+        }
+        $result = $client.StandardOutput.ReadToEnd()
+        if ($Argument) {
+            $reply = $result | ConvertFrom-Json
+            if ($reply.accepted -isnot [bool] -or -not $reply.accepted -or
+                $reply.pid -ne $OwnerId -or $reply.method -cne $Argument.Substring(2)) {
+                throw 'Control receipt has the wrong action or owner'
+            }
+        }
+    } finally {
+        if (-not $client.HasExited) { $client.Kill($true) }
+        $client.Dispose()
+    }
+}
+
+function Wait-CMsparkWindow {
+    param([Diagnostics.Process] $Owner, [IntPtr] $Window, [bool] $Visible)
+    # ShowWindowAsync queues both transitions. A hidden window disappears
+    # from Process.MainWindowHandle, so verify ownership on the saved HWND.
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $Owner.Refresh()
+        if ($Owner.HasExited -or -not [StandaloneSmoke]::OwnsWindow($Window, $Owner.Id)) {
+            throw 'Closing the workspace destroyed or replaced the original window'
+        }
+        if ([StandaloneSmoke]::IsWindowVisible($Window) -eq $Visible -and
+            -not [StandaloneSmoke]::IsIconic($Window)) { break }
+        if ($timer.ElapsedMilliseconds -ge 5000) { throw "Workspace did not change visibility to $Visible" }
+        Start-Sleep -Milliseconds 50
+    }
+    if (-not [StandaloneSmoke]::HasTrayPump($Owner.Id)) { throw 'Tray pump disappeared' }
+    if ($Visible -and ($Owner.MainWindowHandle -ne $Window -or
+        $Owner.MainWindowTitle -cne 'CMspark' -or -not $Owner.Responding)) {
+        throw 'Restored window is no longer the responsive main workspace'
+    }
+}
+
 $sandbox = [IO.Directory]::CreateTempSubdirectory('cmspark-native-').FullName
 $app = $null
 try {
@@ -81,24 +133,7 @@ try {
     # None of these invocations should create another window or touch the
     # actual user profile. The control receipt must belong to this process.
     foreach ($arg in '--status', '', '--show') {
-        $start.Arguments = $arg
-        $start.RedirectStandardOutput = $true
-        $client = [Diagnostics.Process]::Start($start)
-        try {
-            if (-not $client.WaitForExit(8000) -or $client.ExitCode -ne 0) {
-                throw "Second launch failed to reach the running workspace ($arg)"
-            }
-            $result = $client.StandardOutput.ReadToEnd()
-            if ($arg) {
-                $reply = $result | ConvertFrom-Json
-                if (-not $reply.accepted -or $reply.pid -ne $app.Id -or $reply.method -ne $arg.Substring(2)) {
-                    throw 'Control receipt has the wrong action or owner'
-                }
-            }
-        } finally {
-            if (-not $client.HasExited) { $client.Kill($true) }
-            $client.Dispose()
-        }
+        Invoke-CMsparkClient $start $app.Id $arg
         $app.Refresh()
         if ($app.HasExited -or $app.MainWindowHandle -ne $hwnd) { throw 'Original window was replaced' }
     }
@@ -113,8 +148,15 @@ try {
         if (-not $install.HasExited) { $install.Kill($true) }
         $install.Dispose()
     }
-    if (-not $app.CloseMainWindow() -or -not $app.WaitForExit(5000) -or $app.ExitCode -ne 0) {
-        throw 'Closing the release window did not exit cleanly'
+    if (-not $app.CloseMainWindow()) { throw 'Could not request main-window close' }
+    Wait-CMsparkWindow $app $hwnd $false
+    Invoke-CMsparkClient $start $app.Id '--status'
+    Wait-CMsparkWindow $app $hwnd $false
+    Invoke-CMsparkClient $start $app.Id '--show'
+    Wait-CMsparkWindow $app $hwnd $true
+    Invoke-CMsparkClient $start $app.Id '--stop'
+    if (-not $app.WaitForExit(5000) -or $app.ExitCode -ne 0) {
+        throw 'Authenticated stop did not exit cleanly'
     }
     if ([StandaloneSmoke]::HasTrayPump($app.Id)) { throw 'Notification-area pump was not released' }
     if ([IO.File]::Exists((Join-Path ([IO.Path]::GetDirectoryName($db)) 'native-control-v1'))) {
@@ -135,4 +177,4 @@ try {
         Remove-Item -LiteralPath $sandbox -Recurse -Force
     }
 }
-Write-Output 'PASS  standalone release, visible Windows window, tray pump, authenticated second launch, clean exit and isolated SQLite database'
+Write-Output 'PASS  standalone release, Windows tray, authenticated relaunch, close to background, same-window restore, clean stop and isolated SQLite database'

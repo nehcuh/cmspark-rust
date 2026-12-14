@@ -35,25 +35,41 @@ db="$sandbox/Library/Application Support/CMspark Native/conversations.sqlite3"
 control() {
   env HOME="$sandbox" CFFIXED_USER_HOME="$sandbox" TMPDIR="$sandbox" PATH=/usr/bin:/bin "$binary" "--$1"
 }
-if control status 2>/dev/null; then echo "stale control endpoint" >&2; exit 1; fi
+if control status 2>/dev/null; then echo "stale control endpoint" >&2; exit 1; else [[ $? == 1 ]]; fi
 run_workspace() {
   # Even the old arguments cannot select the linked host in this package.
   env HOME="$sandbox" CFFIXED_USER_HOME="$sandbox" TMPDIR="$sandbox" PATH=/usr/bin:/bin "$binary" --companion "$1" >"$sandbox/app.log" 2>&1 &
   owned=$!
-  local i
-  for ((i=0;i<100;i++)); do
+  # Store::open precedes creation of the GPUI window. The SQLite file can
+  # already be readable before Workspace::start_control publishes its record.
+  # Publication alone doesn't prove the UI event loop is pumping. Use
+  # read-only status for readiness within the original 5-second budget,
+  # then require every lifecycle command below to succeed on its first call.
+  local i response action endpoint="${db%/*}/native-control-v1" start=$SECONDS
+  for ((i=0;i<100 && SECONDS-start<5;i++)); do
     kill -0 "$owned"
-    if [[ -s "$db" ]] && [[ "$(sqlite3 -readonly "$db" "SELECT count(*) FROM native_jobs WHERE state='running'" 2>/dev/null || true)" == 0 ]]; then break; fi
+    if [[ -s "$db" && -f "$endpoint" && -s "$endpoint" && ! -L "$endpoint" ]] &&
+       [[ "$(sqlite3 -readonly "$db" "SELECT count(*) FROM native_jobs WHERE state='running'" 2>/dev/null || true)" == 0 ]] &&
+       response="$(control status 2>/dev/null)"; then
+      [[ "$(plutil -extract pid raw -o - - <<< "$response")" == "$owned" ]]
+      [[ "$(plutil -extract method raw -o - - <<< "$response")" == status ]]
+      [[ "$(plutil -extract accepted raw -o - - <<< "$response")" == true ]]
+      [[ "$(plutil -extract status.connected_extensions raw -o - - <<< "$response")" == 0 ]]
+      break
+    fi
     sleep 0.05
   done
+  if ((i == 100 || SECONDS-start >= 5)); then
+    echo "$1 workspace did not return authenticated status and settle jobs within 5 seconds" >&2
+    exit 1
+  fi
   sleep 0.6
   kill -0 "$owned"
   if pgrep -P "$owned"; then echo "Unexpected child process" >&2; exit 1; fi
   [[ "$(sqlite3 -readonly "$db" 'PRAGMA integrity_check')" == ok ]]
   [[ "$(sqlite3 -readonly "$db" 'SELECT count(*) FROM threads')" == 0 ]]
-  local action response
   for action in status show settings stop; do
-    response="$(control "$action")"
+    response="$(control "$action")" || { echo "$1 rejected control action $action" >&2; exit 1; }
     [[ "$(plutil -extract pid raw -o - - <<< "$response")" == "$owned" ]]
     [[ "$(plutil -extract method raw -o - - <<< "$response")" == "$action" ]]
     [[ "$(plutil -extract accepted raw -o - - <<< "$response")" == true ]]
@@ -66,7 +82,7 @@ run_workspace() {
   wait "$owned"
   owned=""
   [[ ! -e "$(dirname "$db")/native-control-v1" ]]
-  if control status 2>/dev/null; then echo "control endpoint survived quit" >&2; exit 1; fi
+  if control status 2>/dev/null; then echo "control endpoint survived quit" >&2; exit 1; else [[ $? == 1 ]]; fi
 }
 run_workspace --meeting
 [[ "$(sqlite3 "$db" 'SELECT count(*) FROM native_jobs')" == 0 ]]

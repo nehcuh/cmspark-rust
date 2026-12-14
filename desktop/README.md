@@ -204,7 +204,7 @@ Linux 和 Windows 使用同一个 Rust 独立后台。快捷键中的 ⌘ 换成
 
 ### 安装、升级与卸载
 
-1. 在可信发布页核对架构和 ZIP 的 SHA-256。解压后阅读 `README.txt`。可直接运行其中的应用。当前预览包未签名，适合隔离测试。Linux 图形桌面需可用的 Vulkan 或 EGL 图形驱动、系统字体和 ALSA，凭据保存需 Secret Service 密钥环。Windows x64 预览包需支持 AVX2、FMA、F16C、BMI2 的 CPU 和带系统 ICU 的 Windows 10 或 11。
+1. 在可信发布页核对架构和 ZIP 的 SHA-256。解压后阅读 `README.txt`。可直接运行其中的应用。Linux 和 Windows 独立包未签名，请在受控环境中测试。Linux 图形桌面需可用的 Vulkan 或 EGL 图形驱动、系统字体和 ALSA，凭据保存需 Secret Service 密钥环。Windows x64 独立包需支持 AVX2、FMA、F16C、BMI2 的 CPU 和带系统 ICU 的 Windows 10 或 11。
 2. 备份独立工作区并退出原生版。Linux 数据位于 `$XDG_DATA_HOME/cmspark-native` 或 `~/.local/share/cmspark-native`，Windows 优先使用 `%LOCALAPPDATA%\CMspark Native`。在解压目录执行下列命令，安装到当前用户，升级时也使用同一命令。
 
 | 系统 | 命令 | 安装位置 |

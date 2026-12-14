@@ -102,6 +102,17 @@ impl Vault {
         key::save_named(dir, file, secret.clone(), false).map_err(|_| IO)?;
         Ok(secret)
     }
+    // Windows wraps the entire AES-GCM record in DPAPI. A fixed offset in
+    // that outer file may only change metadata, leaving the record intact.
+    // Exercise the same authenticated bytes on every platform.
+    #[cfg(test)]
+    pub(super) fn corrupt_record(self, dir: &Path, offset: usize) {
+        let name = self.data();
+        let mut record = key::read_limited(dir, name, LIMIT).unwrap().unwrap();
+        record[offset] ^= 1;
+        key::save_named(dir, name, record.clone(), true).unwrap();
+        assert!(key::read_limited(dir, name, LIMIT).unwrap().unwrap() == record);
+    }
     fn fresh<const N: usize>() -> Checked<Zeroizing<[u8; N]>> {
         let mut bytes = Zeroizing::new([0u8; N]);
         SystemRandom::new().fill(bytes.as_mut()).map_err(|_| IO)?;
@@ -193,6 +204,22 @@ mod tests {
     use super::*;
     use crate::store::private_test_dir;
     use std::fs;
+
+    #[test]
+    fn damaged_dpapi_envelope_cannot_be_opened() {
+        let root = private_test_dir();
+        let dir = root.path();
+        for vault in [Vault::Variables, Vault::Models] {
+            vault.persist(dir, &"fixture", &Mutex::new(true)).unwrap();
+            let file = dir.join(vault.data());
+            let mut bytes = fs::read(&file).unwrap();
+            *bytes.last_mut().unwrap() ^= 1;
+            fs::write(&file, &bytes).unwrap();
+            assert!(key::read_limited(dir, vault.data(), LIMIT).is_err());
+            assert_eq!(vault.read::<String>(dir), Err(IO));
+            assert_eq!(fs::read(file).unwrap(), bytes);
+        }
+    }
 
     #[test]
     fn copying_both_dpapi_files_cannot_transfer_or_reset_the_vault() {

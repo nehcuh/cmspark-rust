@@ -92,15 +92,15 @@ $p.ExitCode
         r#"在解压目录打开终端
 chmod +x ./cmspark-native
 ./cmspark-native --install-user
-安装后可从应用菜单打开。图形桌面需要可用的 Vulkan 驱动、系统字体和 ALSA。保存凭据需要 Secret Service 密钥环。"#
+安装后可从应用菜单打开。图形桌面需要可用的 Vulkan 或 EGL 图形驱动、系统字体和 ALSA。保存凭据需要 Secret Service 密钥环。"#
     };
     let guide = format!(
-        "{label}{system}\n\n请通过可信发布页核对 ZIP 的 SHA-256，解压后再操作。未签名的预览包仅供受控测试。\n\
+        "{label}{system}\n\n此包未签名，仅供受控环境测试。请在可信发布页核对架构和 ZIP 的 SHA-256，再解压运行。\n\
         直接打开 {file} 即可试用。安装或升级前请先完全退出原生版，保留原安装包。\n\n{command}\n\n\
         同一条命令可以升级或重装。将 --install-user 换为 --rollback-user 可回退上一次安装，\
         换为 --uninstall-user 可删除应用和菜单入口。请从解压后的安装包运行这些命令。\n\
         无需管理员权限。不会自动启动、删除数据或停用旧版 Companion。回退不会回滚数据库，请另行备份。\n\
-        在独立版设置中手动开启 Chrome 连接。会议转写需要另外选择经过验证的本机 Whisper 权重。\n"
+        要连接已登录的 Chrome，请加载同版本扩展，在桌面点击「配对」并将配对码粘贴到扩展。会议转写需要另外选择经过验证的本机 Whisper 权重。\n"
     );
     let licenses = format!("{}{}", audio_licenses::NOTICES, audio_licenses::PORTABLE);
     let name = format!("CMspark-Native-v{version}-{system}.zip");
