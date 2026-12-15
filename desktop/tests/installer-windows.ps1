@@ -166,7 +166,13 @@ try {
                 if ($owned) {
                     $owned.Refresh()
                     if ($owned.HasExited) { throw 'Installed application exited early' }
-                    if ($owned.MainWindowTitle -ceq 'CMspark' -and [IO.File]::Exists($db)) { break }
+                    if ($owned.MainWindowTitle -ceq 'CMspark' -and [IO.File]::Exists($db)) {
+                        # Get-Process does not own a retained kernel handle like
+                        # Process.Start does. Pin it while our child is still alive
+                        # so ExitCode remains queryable after the last thread exits.
+                        if ($owned.Handle -eq [IntPtr]::Zero) { throw 'Missing installed process handle' }
+                        break
+                    }
                 }
                 if ($timer.Elapsed.TotalSeconds -gt 15) { throw 'Installed desktop failed to open' }
                 Start-Sleep -Milliseconds 100
@@ -176,13 +182,21 @@ try {
         if ($step -eq 'locked') {
             $clientInfo = [Diagnostics.ProcessStartInfo]::new($program,'--stop')
             $clientInfo.UseShellExecute = $false
+            $clientInfo.RedirectStandardOutput = $true
             foreach ($key in 'USERPROFILE','HOME','APPDATA','LOCALAPPDATA','TEMP','TMP') {
                 $clientInfo.Environment[$key] = $info.Environment[$key]
             }
             $client = [Diagnostics.Process]::Start($clientInfo)
             try {
-                if (-not $client.WaitForExit(8000) -or $client.ExitCode -ne 0 -or
-                    -not $owned.WaitForExit(5000) -or $owned.ExitCode -ne 0) { throw 'Failed to stop installed desktop' }
+                if (-not $client.WaitForExit(8000)) { throw 'Installed stop client timed out' }
+                if ($client.ExitCode -ne 0) { throw "Stop client exited with $($client.ExitCode)" }
+                $receipt = $client.StandardOutput.ReadToEnd() | ConvertFrom-Json
+                if ($receipt.pid -ne $owned.Id -or $receipt.method -cne 'stop' -or
+                    $receipt.accepted -isnot [bool] -or -not $receipt.accepted) {
+                    throw 'Installed stop receipt did not match the launched application'
+                }
+                if (-not $owned.WaitForExit(5000)) { throw 'Installed application failed to stop' }
+                if ($owned.ExitCode -ne 0) { throw "Installed application exited with $($owned.ExitCode)" }
             } finally {
                 if (-not $client.HasExited) { $client.Kill($true) }
                 $client.Dispose()

@@ -2,6 +2,7 @@
 
 ## 2.2.1
 
+- [x] [能力中心](https://github.com/nehcuh/cmspark-rust/issues/6)提供推荐目录、按需更新、本机个人配置发现和安装管理，接入现有 MCP 连接与文本技能。
 - [x] [Windows 首次使用](https://github.com/nehcuh/cmspark-rust/issues/3)补充窗口控制、图形安装向导和对话模型选择，保留便携版和原有数据。
 - [x] [外部视觉定位](https://github.com/nehcuh/cmspark-rust/issues/4)可连接用户部署的服务。未配置时使用主模型。专用服务失败时停止发送，不自动换接收方。
 - [ ] 连续桌面控制仍待验收。现阶段只返回单张图片的位置建议。

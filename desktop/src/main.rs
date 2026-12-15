@@ -19,6 +19,8 @@ mod dexter;
 mod execution;
 #[cfg(feature = "native-runtime")]
 mod host;
+#[cfg(feature = "native-runtime")]
+mod hub;
 pub mod inference;
 #[cfg(all(feature = "standalone", any(target_os = "linux", windows)))]
 mod installer;
@@ -482,6 +484,7 @@ impl Workspace {
         {
             app.start_activity_watch(cx);
             app.start_control();
+            launch_mark("workspace");
         }
         #[cfg(all(feature = "native-runtime", not(feature = "snapshot")))]
         {
@@ -1346,7 +1349,21 @@ actions!(
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 actions!(native, [CloseWorkspace]);
 
+// Optional CI diagnostics only. Never emit paths, user settings or request data.
+fn launch_mark(stage: &'static str) {
+    if std::env::var_os("CMSPARK_LAUNCH_TRACE").is_some_and(|v| v == "1") {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        eprintln!(
+            "desktop init {stage} {}ms",
+            START
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_millis()
+        );
+    }
+}
 fn main() {
+    launch_mark("entry");
     #[cfg(all(feature = "standalone", any(target_os = "linux", windows)))]
     installer::command();
     #[cfg(feature = "native-runtime")]
@@ -1368,6 +1385,7 @@ fn main() {
     #[cfg(feature = "native-runtime")]
     browser::run_worker_if_requested();
     let mode = setup();
+    launch_mark("storage");
     #[cfg(all(target_os = "macos", feature = "native-runtime"))]
     if matches!(&mode, Mode::Local(_)) {
         menu::termination::install();
@@ -1378,7 +1396,9 @@ fn main() {
     application
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
+            launch_mark("application");
             gpui_kit::init(cx);
+            launch_mark("components");
             component::set_locale("zh-CN");
             #[cfg(not(feature = "native-runtime"))]
             cx.on_action(|_: &Quit, cx| cx.quit());
@@ -1427,7 +1447,9 @@ fn main() {
                 window_min_size: Some(size(px(440.), px(460.))),
                 ..Default::default()
             };
+            launch_mark("window-request");
             let opened = gpui_kit::open_window(options, cx, move |w, cx| {
+                launch_mark("window");
                 let main = w.window_handle().window_id();
                 cx.on_window_closed(move |cx, closed| {
                     if closed == main {
@@ -1439,6 +1461,7 @@ fn main() {
             });
             cx.spawn(async move |cx| {
                 let (_window, _view) = opened.await.expect("无法打开 CMspark");
+                launch_mark("ready");
                 #[cfg(not(feature = "snapshot"))]
                 cx.update(|cx| cx.activate(true));
                 #[cfg(feature = "snapshot")]

@@ -13,6 +13,7 @@ pub(super) struct Profiles {
 }
 
 struct Editor {
+    require_key: bool,
     target: Target,
     description: String,
     binding: Option<String>,
@@ -29,6 +30,7 @@ impl Tools {
             return false;
         }
         self.pending.is_none()
+            && self.hub.is_none()
             && self.conversation.is_none()
             && self.profiles.editor.is_none()
             && self.profiles.removing.is_none()
@@ -36,6 +38,7 @@ impl Tools {
     }
 
     pub(crate) fn cancel(&mut self) {
+        self.hub = None;
         self.pending = None;
         #[cfg(target_os = "macos")]
         {
@@ -73,7 +76,12 @@ impl Tools {
         }
     }
 
-    fn select(&mut self, entry: Option<Profile>, w: &mut Window, cx: &mut Context<Workspace>) {
+    pub(super) fn select(
+        &mut self,
+        entry: Option<Profile>,
+        w: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
         self.cancel();
         if let Some(p) = &entry {
             self.mode = p.mode();
@@ -200,12 +208,13 @@ impl Workspace {
         }
     }
 
-    fn edit_profile(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn edit_profile(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.notice.clear();
         let tools = &mut self.studio.tools;
         let result = tools.destination(cx).and_then(|target| {
             let (description, binding) = target.review()?;
             Ok(Editor {
+                require_key: false,
                 target,
                 description,
                 binding,
@@ -228,6 +237,15 @@ impl Workspace {
             Err(e) => self.notice = e,
         }
         cx.notify();
+    }
+
+    pub(super) fn hub_profile_name(&mut self, name: &str, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self.studio.tools.profiles.editor.as_mut() {
+            editor.require_key = true;
+            editor
+                .name
+                .update(cx, |i, cx| i.set_value(name.to_owned(), w, cx));
+        }
     }
 
     fn save_from_env(&mut self, cx: &mut Context<Self>) {
@@ -295,6 +313,11 @@ impl Workspace {
             return;
         };
         let value = Zeroizing::new(editor.secret.read(cx).value().to_string());
+        if editor.require_key && value.is_empty() {
+            self.notice = "这个来源需要单独填写凭据，原来的密钥不会被复制。".into();
+            cx.notify();
+            return;
+        }
         match Profile::new(
             editor.name.read(cx).value().trim(),
             editor.target.clone(),
@@ -526,6 +549,7 @@ impl Workspace {
             .child(div().font_weight(FontWeight::SEMIBOLD).child("保存本机连接"))
             .child(div().id("profile-review").max_h(px(128.)).overflow_y_scroll().child(editor.description.clone()))
             .child(muted("名称、地址和启动参数存入本机数据库，请勿在这些位置填写密钥。分享名称后，扩展可发起审批请求。每次运行仍需单独批准。",cx))
+            .when(editor.require_key,|panel|panel.child(muted("此连接需要独立凭据，请在下方填写。原服务的密钥不会被复制。",cx)))
             .child(Input::new(&editor.name).aria_label("连接名称"))
             .when(env,|v|v.child(Input::new(&editor.variable).aria_label("凭据变量名")))
             .when(secure,|v|v.child(Input::new(&editor.secret).aria_label("连接密钥"))

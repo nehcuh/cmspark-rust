@@ -93,7 +93,7 @@ pub(crate) fn identity(invocation: &Prepared) -> Result<String> {
     fingerprint(&(&program.exe, &program.root, &program.before))
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 40
         && name
@@ -116,6 +116,9 @@ fn env_name(name: &str) -> bool {
 }
 
 impl Profile {
+    pub(crate) fn targets(&self, target: &Target) -> bool {
+        self.target == *target
+    }
     pub(crate) fn agent_root(&self) -> Option<&str> {
         match &self.target {
             Target::Program {
