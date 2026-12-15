@@ -113,8 +113,11 @@ fn manifest(source: &'static str, folder: &File, remaining: &mut usize) -> Optio
 // Public documentation references remain literal text. Only check syntax;
 // no network calls, URL launching, Markdown rendering or link expansion.
 pub(super) fn passive(text: &str) -> bool {
-    static LINKS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"https://[^\s<>"'\x60\[\]()，。；、！？]+"#).unwrap());
+    // Identify boundaries in the original text: NFKC would turn Chinese
+    // punctuation into ASCII URL characters such as '?' or ':'.
+    static LINKS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)https://[^\s<>"'\x60\[\]()，。；、！？：（）“”‘’《》「」【】]*"#).unwrap()
+    });
     static BLOCKED: LazyLock<RegexSet> = LazyLock::new(|| {
         RegexSet::new([
         r"\p{Cf}|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]|\r[^\n]|\r$",
@@ -124,7 +127,7 @@ pub(super) fn passive(text: &str) -> bool {
         r"\.(?:ssh|aws|gnupg|env|netrc|npmrc|claude|codex|agents)\b|%userprofile%|\$[{]?home\b",
         r"[\w.%+-]+@[\w.-]+\.[a-z]{2,}|\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b",
         r"[a-z0-9_]{40,}|aiza[a-z0-9_-]{30,}|eyj[a-z0-9_-]{6,}\.[a-z0-9_-]+\.|(?:api[-_ ]?key|access[-_ ]?token|password|secret)\s+\S{6,}",
-        r"(?m)^\s*(?:hooks|allowed-tools|command|scripts?|mcpservers|context|agent)\s*:|#!|\$\(|!\x60",
+        r"#!|\$\(|!\x60",
         r"(?m)^\s*(?:\x60{3,}|~{3,})\s*(?:bash|sh|zsh|fish|shell|py(?:thon)?[0-9.]*|js|javascript|ps1|powershell|cmd|node|php|ruby|perl)\b",
         r"\.(?:py|sh|zsh|bash|ps1|bat|cmd|exe|js|mjs|cjs|vbs|rb|pl)\b|(?:^|[\s\x60])(?:curl|wget|sudo|npx|bash|zsh|powershell)\s",
     ]).unwrap()
@@ -136,16 +139,28 @@ pub(super) fn passive(text: &str) -> bool {
     if policy::sensitive(&normalized) || BLOCKED.is_match(&normalized.replace("https://", "")) {
         return false;
     }
-    LINKS.find_iter(&normalized).all(|item| {
-        let href = item.as_str().trim_end_matches(['.', ',', ';', '!', '*']);
+    let mut checked_links = 0;
+    for item in LINKS.find_iter(text) {
+        let link = item.as_str().to_ascii_lowercase();
+        let href = link.trim_end_matches(['.', ',', ';', '!', '*']);
         let (base, fragment) = href.split_once('#').unwrap_or((href, ""));
-        fragment
+        if !fragment
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-            && crate::transport::https_destination(base).is_some_and(|(_, host, _)| {
+            || !crate::transport::https_destination(base).is_some_and(|(_, host, _)| {
                 !host.contains(':') && !host.ends_with(".internal") && !host.ends_with(".lan")
             })
-    })
+        {
+            return false;
+        }
+        checked_links += 1;
+    }
+    // Never exempt a second URL or a disguised scheme from the global checks.
+    checked_links == normalized.matches("https://").count()
+}
+
+fn visible_name(name: &str) -> bool {
+    policy::visible(name) && passive(name)
 }
 
 pub(super) fn checked(raw: &str) -> Option<(Prepared, String, String)> {
@@ -156,15 +171,21 @@ pub(super) fn checked(raw: &str) -> Option<(Prepared, String, String)> {
     let Prepared::Skill(doc) = &prepared else {
         return None;
     };
+    static ACTIVE_FIELDS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?im)^\s*(?:hooks|allowed-tools|command|scripts?|mcpservers|context|agent)\s*:",
+        )
+        .unwrap()
+    });
     let meta = &doc.meta;
     let name = meta["name"].as_str()?;
     let description = meta["description"].as_str()?;
     // Validate decoded scalars as well as the full text, e.g. JSON escapes
     // in a quoted YAML label. Only passive prompts can enter via the hub.
     if meta["type"] != "prompt_template"
-        || !policy::visible(name)
+        || !visible_name(name)
+        || ACTIVE_FIELDS.is_match(&doc.front.nfkc().collect::<String>())
         || ![
-            name,
             description,
             meta["title"].as_str()?,
             meta["site"].as_str().unwrap_or(""),
@@ -185,28 +206,41 @@ pub(super) fn checked(raw: &str) -> Option<(Prepared, String, String)> {
 
 pub(super) fn install(db: &Store, body: &str) -> Result<()> {
     let (prepared, name, _) = checked(body).ok_or("仅支持安全、完整的纯文本 SKILL.md。")?;
-    if installed(db)?
-        .iter()
-        .any(|(saved, _)| saved.eq_ignore_ascii_case(&name))
-    {
+    // Use all stored identities, independent of which labels are displayable.
+    if skill_list(db)?.iter().any(|meta| {
+        meta["name"]
+            .as_str()
+            .is_some_and(|saved| saved.eq_ignore_ascii_case(&name))
+    }) {
         return Err("工作区已存在同名技能。".into());
     }
     db.import_reviewed(prepared)?;
     Ok(())
 }
 
+fn skill_list(db: &Store) -> Result<Vec<serde_json::Value>> {
+    let mut reply = db.host_resources(&serde_json::json!({"type":"skill.list"}))?;
+    reply
+        .response
+        .get_mut("skills")
+        .and_then(serde_json::Value::as_array_mut)
+        .map(std::mem::take)
+        .ok_or_else(|| "无法读取技能列表。".into())
+}
+
 pub(super) fn installed(db: &Store) -> Result<Vec<(String, String)>> {
-    let reply = db.host_resources(&serde_json::json!({"type":"skill.list"}))?;
-    let rows = reply.response["skills"]
-        .as_array()
-        .ok_or("无法读取技能列表。")?;
-    Ok(rows
+    Ok(skill_list(db)?
         .iter()
         .filter_map(|meta| {
-            let name = meta["name"].as_str()?;
-            let description = meta["description"].as_str()?;
-            (policy::visible(name) && passive(name) && passive(description))
-                .then(|| (name.to_owned(), description.to_owned()))
+            // The same name gate is applied to every candidate in checked().
+            // Never lose an eligible collision just because the original skill
+            // has a description that should stay out of the hub.
+            let name = meta["name"].as_str().filter(|name| visible_name(name))?;
+            let description = meta["description"]
+                .as_str()
+                .filter(|text| passive(text))
+                .unwrap_or("已隐藏原说明");
+            Some((name.to_owned(), description.to_owned()))
         })
         .collect())
 }
@@ -269,6 +303,65 @@ mod tests {
             db.approved_skill("weekly").unwrap()["content"],
             crate::markdown::split(SAMPLE).unwrap().1
         );
+    }
+
+    #[test]
+    fn existing_private_descriptions_never_hide_a_conflict_or_leak_the_original() {
+        for detail in [
+            "run.py",
+            "bash example",
+            "/Users/local/private",
+            "alice@example.org",
+        ] {
+            let db = Store::memory();
+            let original = format!("---\nname: WEEKLY\ndescription: {detail}\n---\nOriginal");
+            db.host_resources(&serde_json::json!({"type":"skill.import","content":original}))
+                .unwrap();
+            let item = Entry::skill("Codex", "weekly".into(), "本周小结".into(), SAMPLE.into());
+            assert!(item.conflicts(&crate::hub::installed(&db).unwrap()));
+            assert_eq!(
+                installed(&db).unwrap(),
+                [("WEEKLY".into(), "已隐藏原说明".into())]
+            );
+            assert!(install(&db, SAMPLE).is_err());
+            assert_eq!(skill_list(&db).unwrap().len(), 1);
+            assert_eq!(db.approved_skill("WEEKLY").unwrap()["content"], "Original");
+        }
+    }
+
+    #[test]
+    fn chinese_url_boundaries_preserve_public_references_and_reject_private_ones() {
+        let temp = crate::store::private_test_dir();
+        let home = temp.path().canonicalize().unwrap();
+        let db = Store::memory();
+        for (i, mark) in "、，。；！？：（）".chars().enumerate() {
+            let raw = format!(
+                "---\nname: guide-{i}\ndescription: 参见 https://docs.example.org/guide{mark}说明\nuser-invocable: true\nargument-hint: [topic]\nmodel: inherit\nlicense: MIT\nmetadata:\n  version: 1\n---\nContext: 核对\n参考 https://docs.example.org/guide{mark}按步骤核对"
+            );
+            write(&home, &format!(".claude/skills/guide-{i}"), raw);
+        }
+        let found = discover(&home);
+        assert_eq!(found.len(), 9);
+        for entry in found {
+            let Kind::Skill(body) = entry.kind else {
+                panic!()
+            };
+            install(&db, &body).unwrap();
+            assert_eq!(
+                db.approved_skill(&entry.name).unwrap()["content"],
+                crate::markdown::split(&body).unwrap().1
+            );
+        }
+        for bad in [
+            "参考 https://docs.example.org/guide?access=private，说明",
+            "参考 https://docs.example.org:9443/guide：说明",
+            "参考 https://docs.example.org/guide，https://private.local/guide",
+            "参考 https://docs.example.org/guide；api_key：hidden",
+            "参考 https：//private.local/guide。",
+            "参考 https://。",
+        ] {
+            assert!(!passive(bad));
+        }
     }
 
     #[test]

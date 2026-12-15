@@ -153,6 +153,12 @@ impl Workspace {
         let h = self.studio.tools.hub.as_mut().ok_or("页面已关闭。")?;
         match &item.kind {
             Kind::Skill(_) | Kind::Mcp(Target::Program { .. }, _) if !detail => {
+                h.program_review = if let Kind::Mcp(target, _) = &item.kind {
+                    let (summary, binding) = target.review()?;
+                    Some((summary, binding.ok_or("未能确认本机程序，请重新选择。")?))
+                } else {
+                    None
+                };
                 h.review = Some(Arc::new(item.clone()));
                 Ok(String::new())
             }
@@ -207,8 +213,10 @@ impl Workspace {
             }
             Kind::Mcp(target, false) => {
                 let p = Profile::new(&item.name, target.clone(), false, "", "")?;
+                p.check_review(h.program_review.as_ref().map(|(_, id)| id.as_str()))?;
                 profile::change(db, &p, false)?;
                 h.review = None;
+                h.program_review = None;
                 self.load_profiles();
                 Ok(format!(
                     "已添加 {}。连接保存在本机，运行前仍需批准。",
@@ -223,6 +231,7 @@ impl Workspace {
                 if !url.starts_with("https://") {
                     return Err("凭据仅可用于 HTTPS 服务。".into());
                 }
+                self.load_profiles();
                 let tools = &mut self.studio.tools;
                 tools.select(None, w, cx);
                 tools.show = true;
@@ -236,6 +245,7 @@ impl Workspace {
                 Ok(String::new())
             }
             Kind::Restricted(_) => {
+                self.load_profiles();
                 let tools = &mut self.studio.tools;
                 tools.select(None, w, cx);
                 tools.show = true;
@@ -291,12 +301,12 @@ impl Workspace {
                     "仅保存下方文本。配对面板可以查看和选用，不自动激活或执行脚本。",
                     "安装技能",
                 ),
-                Kind::Mcp(target, _) => {
-                    let Ok((summary, _)) = target.review() else {
+                Kind::Mcp(_, _) => {
+                    let Some((summary, _)) = &h.program_review else {
                         return view.child(muted("程序或路径已变化，请重新扫描。", cx));
                     };
                     (
-                        summary,
+                        summary.clone(),
                         "只保存本机连接。不会启动程序或导入环境变量。",
                         "保存连接",
                     )
@@ -361,7 +371,7 @@ impl Workspace {
             ),
             Tab::Local => (
                 "从其他助手复用",
-                "只读检查当前用户的 Claude Code、Codex 等标准目录。不会复制密钥、执行脚本或修改原配置。",
+                "只读检查 Claude Code、Codex 等个人目录。过大的配置、脚本和敏感内容可能被跳过。不会复制密钥或修改原文件。",
                 h.found.as_ref().unwrap_or(&h.featured),
             ),
             Tab::Installed => (
@@ -523,6 +533,133 @@ mod tests {
         tests::fixture,
     };
     use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn leaving_center_revokes_pending_read_and_unlocks_both_resources_tabs(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let (win, app) = fixture(cx, false);
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| s.page(Page::Resources, w, cx));
+            for i in [0usize, 1] {
+                w.render_frame(cx);
+                w.click("capability-center", cx);
+                let pending = Arc::new(AtomicBool::new(false));
+                app.update(cx, |s, cx| {
+                    s.studio.tools.hub.as_mut().unwrap().pending = Some(pending.clone());
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                w.click(("resource-section", i), cx);
+                w.render_frame(cx);
+                let t = &app.read(cx).studio.tools;
+                assert!(t.hub.is_none() && pending.load(Ordering::Acquire));
+                assert_eq!(t.show, i == 1);
+                assert!(w.try_find(("hub-tab", 0usize)).is_none());
+            }
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn program_review_is_pinned_until_explicit_confirmation(cx: &mut TestAppContext) {
+        use std::{fs, sync::Arc};
+        let tmp = crate::execution::fixture_project();
+        let root = tmp.path().canonicalize().unwrap();
+        let exe = root.join(format!("demo-mcp{}", std::env::consts::EXE_SUFFIX));
+        let create = |bytes: &[u8]| {
+            fs::write(&exe, bytes).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        };
+        create(b"inert fixture");
+        let item = Arc::new(hub::Entry {
+            source: "Codex",
+            name: "demo".into(),
+            description: "".into(),
+            kind: Kind::Mcp(
+                profile::Target::Program {
+                    agent: false,
+                    program: exe.clone(),
+                    root: root.clone(),
+                    args: "[]".into(),
+                },
+                false,
+            ),
+        });
+        let (win, app) = fixture(cx, false);
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.page(Page::Resources, w, cx);
+                s.open_hub(w, cx);
+                s.studio.tools.hub.as_mut().unwrap().featured = vec![item];
+                cx.notify();
+            });
+            w.render_frame(cx);
+            w.click(("hub-action", 0usize), cx);
+            w.render_frame(cx);
+            let old = app
+                .read(cx)
+                .studio
+                .tools
+                .hub
+                .as_ref()
+                .unwrap()
+                .program_review
+                .clone()
+                .unwrap();
+            fs::rename(&exe, root.join("original")).unwrap();
+            create(b"different file after review");
+            w.render_frame(cx);
+            assert_eq!(
+                old,
+                app.read(cx)
+                    .studio
+                    .tools
+                    .hub
+                    .as_ref()
+                    .unwrap()
+                    .program_review
+                    .clone()
+                    .unwrap()
+            );
+            w.click("hub-install", cx);
+            w.render_frame(cx);
+            assert!(
+                profile::list(app.read(cx).local.as_ref().unwrap())
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                !app.read(cx)
+                    .studio
+                    .tools
+                    .hub
+                    .as_ref()
+                    .unwrap()
+                    .message
+                    .is_empty()
+            );
+            w.click("hub-back", cx);
+            w.render_frame(cx);
+            w.click(("hub-action", 0usize), cx);
+            w.render_frame(cx);
+            w.click("hub-install", cx);
+            let s = app.read(cx);
+            let rows = profile::list(s.local.as_ref().unwrap()).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(!rows[0].shared && !rows[0].authenticated());
+            assert!(s.studio.tools.pending.is_none());
+        })
+        .unwrap();
+    }
 
     #[gpui_kit::test]
     fn recommended_connections_are_private_and_never_auto_run(cx: &mut TestAppContext) {

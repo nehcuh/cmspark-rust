@@ -249,8 +249,9 @@ impl Workspace {
                             } else {
                                 "配置与预览"
                             })
-                            .on_click(cx.listener(|s, _, _, cx| {
+                            .on_click(cx.listener(|s, _, w, cx| {
                                 if s.visual_preview.open {
+                                    s.visual_preview.receiver.reset_editor(w,cx);
                                     s.visual_preview.clear()
                                 } else {
                                     s.visual_preview.open = true

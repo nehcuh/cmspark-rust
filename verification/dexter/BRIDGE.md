@@ -25,7 +25,7 @@
 
    默认权重目录为 `~/.omlx/models/OsaurusAI/Dexter-1-0.8B-MXFP8`。如有不同，在命令末尾加 `--model-dir "/实际绝对路径"`，选择包含 `pretrained_model` 和 `processor` 的目录。用 `--port` 可更换本机端口。自动化场景可通过进程环境变量 `CMSPARK_DEXTER_BRIDGE_KEY` 提供 24–128 位专用令牌，避免把密钥写入命令行、脚本或日志。
 
-3. 等待终端显示 `Dexter preview ready`。在 CMspark 的「桌面视觉定位」中打开服务配置，填入 `http://127.0.0.1:18083/v1` 和这次的专用密钥，选择或输入 `Dexter-1-0.8B-MXFP8`，点「使用此服务」。选择不含隐私的 PNG 并填写一句明确的单步指令，例如 `Click the Save button.`。退出时在桥接终端按 Control+C。
+3. 等待终端显示 `Dexter preview ready`。在 CMspark 的「设置 → Computer Use · 视觉定位 → 配置与预览 → 配置服务」中填入 `http://127.0.0.1:18083/v1` 和这次的专用密钥，选择或输入 `Dexter-1-0.8B-MXFP8`，点「使用此服务」。选择不含隐私的 PNG 并填写一句明确的单步指令，例如 `Click the Save button.`。退出时在桥接终端按 Control+C。
 
 服务只监听 IPv4 环回地址，两个接口都校验 Bearer 令牌，拒绝浏览器跨域请求，不记录请求内容。请勿设置公网转发。它无法截取桌面或执行输入，输出仅供预览。请在发送前自行遮盖图片中的隐私信息。
 

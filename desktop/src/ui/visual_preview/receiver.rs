@@ -129,7 +129,7 @@ impl Receiver {
         self.editing = false;
         self.models.clear();
     }
-    fn reset_editor(&mut self, w: &mut Window, cx: &mut Context<Workspace>) {
+    pub(super) fn reset_editor(&mut self, w: &mut Window, cx: &mut Context<Workspace>) {
         self.close();
         let saved = self.saved.as_ref().ok().and_then(Option::as_ref);
         self.address = saved.map_or(DEFAULT_BASE, |b| &b.base).to_owned();

@@ -128,8 +128,12 @@ impl Profile {
         }
     }
     pub(crate) fn check_review(&self, binding: Option<&str>) -> Result<()> {
-        if let Auth::Environment { identity, .. } = &self.auth
-            && binding != Some(identity)
+        // Anonymous stdio profiles still refer to an executable and working
+        // directory. Recheck their identity just like credentialed profiles.
+        if matches!(self.target, Target::Program { .. })
+            && (binding.is_none()
+                || self.target.review()?.1.as_deref() != binding
+                || matches!(&self.auth,Auth::Environment{identity,..} if binding!=Some(identity)))
         {
             return Err("程序或工作目录已变化，请重新核对后再保存。".into());
         }

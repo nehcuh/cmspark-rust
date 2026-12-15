@@ -134,6 +134,7 @@ pub(crate) struct Hub {
     pub(crate) featured: Vec<Arc<Entry>>,
     pub(crate) found: Option<Vec<Arc<Entry>>>,
     pub(crate) review: Option<Arc<Entry>>,
+    pub(crate) program_review: Option<(String, String)>,
     pub(crate) pending: Option<Arc<AtomicBool>>,
     pub(crate) message: String,
     pub(crate) revision: uuid::Uuid,
@@ -151,12 +152,14 @@ impl Hub {
             featured: catalog::bundled().into_iter().map(Arc::new).collect(),
             found: None,
             review: None,
+            program_review: None,
             pending: None,
             message: String::new(),
             revision: uuid::Uuid::new_v4(),
         }
     }
     pub(crate) fn stop(&mut self) {
+        self.program_review = None;
         if let Some(flag) = self.pending.take() {
             flag.store(true, Ordering::Release);
         }
