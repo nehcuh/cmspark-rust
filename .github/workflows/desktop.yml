@@ -115,9 +115,7 @@ jobs:
           fi
           CMSPARK_TEST_NATIVE_ARCHIVE="$archive" cargo test --locked --features standalone --bin cmspark-native -- --ignored --exact updates::download::tests::verify_locally_packaged_release_layout | tee "$RUNNER_TEMP/native-check.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/native-check.log"
-          if [[ "$RUNNER_OS" = macOS ]]; then
-            bash desktop/tests/standalone-macos.sh "$archive"
-          else
+          if [[ "$RUNNER_OS" != macOS ]]; then
             absolute="$PWD/$bin"
             if [[ "$RUNNER_OS" == Windows ]]; then absolute=$(cygpath -w "$absolute"); fi
             CMSPARK_TEST_NATIVE_ARCHIVE="$archive" CMSPARK_TEST_NATIVE_BINARY="$absolute" cargo test --locked -p cmspark-native --test package_native -- --ignored --exact verify_portable_installer | tee "$RUNNER_TEMP/install.log"
@@ -159,8 +157,33 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  # Measure cold startup on a clean runner. The compilation VM may still
+  # be paging under memory pressure after building and linking the app.
+  macos-launch:
+    needs: desktop
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-macOS
+          path: artifacts/native-macOS
+      - name: Verify signed macOS package and cold launch within five seconds
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == arm64 ]]
+          shopt -s nullglob
+          name="CMspark-Native-v$(bash scripts/version.sh)-arm64.zip"
+          files=(artifacts/native-macOS/*/"$name")
+          if [[ -f "artifacts/native-macOS/$name" ]]; then files+=("artifacts/native-macOS/$name"); fi
+          [[ "${#files[@]}" == 1 && -f "${files[0]}" && ! -L "${files[0]}" && ! -L "${files[0]}.sha256" ]]
+          (cd "$(dirname "${files[0]}")" && shasum -a 256 "$name" | cmp - "$name.sha256")
+          bash desktop/tests/standalone-macos.sh "${files[0]}"
+          bash desktop/tests/readiness-negative.sh
+
   collect:
-    needs: [sources, desktop]
+    needs: [sources, desktop, macos-launch]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
