@@ -870,7 +870,7 @@ impl Workspace {
 
     fn clear_removed_thread(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         self.local.as_mut().ok_or("offline")?.select(0)?;
-        self.panel = Panel::None;
+        self.close_panel();
         self.load_draft(w, cx);
         self.sync_list(true, cx);
         Ok(())

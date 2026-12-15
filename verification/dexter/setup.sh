@@ -1,5 +1,5 @@
 #!/bin/bash
-# Usage: bash verification/dexter/setup.sh "$HOME/CMsparkModels/Dexter-1"
+# Usage: bash verification/dexter/setup.sh [--runtime-only] "$HOME/CMsparkModels/Dexter-1"
 set -euo pipefail
 umask 077
 if [[ $(uname -s) != Darwin || $(uname -m) != arm64 ]]; then
@@ -7,6 +7,11 @@ if [[ $(uname -s) != Darwin || $(uname -m) != arm64 ]]; then
     exit 2
 fi
 base=$(cd "$(dirname "$0")" && pwd)
+runtime_only=0
+if [[ ${1-} == --runtime-only ]]; then
+    runtime_only=1
+    shift
+fi
 test "$#" -eq 1 && [[ "$1" == /* ]] && test ! -e "$1" && test ! -L "$1" || {
     echo "Pass an absolute path for a new, private directory." >&2
     exit 2
@@ -25,6 +30,10 @@ git -C upstream fetch --depth 1 origin "$source_id"
 git -C upstream checkout --quiet --detach FETCH_HEAD
 test "$(git -C upstream rev-parse HEAD)" = "$source_id"
 (cd upstream/server && uv sync --locked --no-dev --managed-python --python 3.13.18)
+if [[ $runtime_only == 1 ]]; then
+    echo "Pinned Dexter runtime ready. No model was downloaded."
+    exit 0
+fi
 uv run --offline --no-project --python "$PWD/.venv/bin/python" python -B - "$base" <<'PY'
 import sys
 import subprocess

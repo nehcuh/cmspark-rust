@@ -57,6 +57,7 @@ impl Workspace {
     fn stop_model_requests(&mut self, cx: &mut Context<Self>) {
         #[cfg(feature = "native-runtime")]
         {
+            self.visual_preview.clear();
             self.studio.text_review = None;
             self.reset_host_remote();
         }

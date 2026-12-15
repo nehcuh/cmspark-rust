@@ -1440,3 +1440,34 @@ fn picker_discards_late_results_and_requires_exact_remote_approval(cx: &mut Test
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn remote_model_save_remains_visible_with_large_catalog_and_caption(cx: &mut TestAppContext) {
+    use crate::inference::Provider;
+    let (win, app) = fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.page(Page::Settings, w, cx);
+            s.select_provider(Provider::Responses, w, cx);
+            s.key
+                .update(cx, |v, cx| v.set_value("fixture-only-key", w, cx));
+            s.model
+                .update(cx, |v, cx| v.set_value("selected-model", w, cx));
+            s.models = (0..1000).map(|n| format!("id-{n}")).collect();
+        });
+        w.render_frame(cx);
+        w.click("authorize-model", cx);
+        w.render_frame(cx);
+        let save = w.find("save");
+        let bottom = if cfg!(windows) { px(760.) } else { px(726.) };
+        assert!(
+            save.visible() && save.bounds().bottom() <= bottom,
+            "{:?}",
+            save.bounds()
+        );
+        w.click("save", cx);
+        assert_eq!(app.read(cx).chosen, "selected-model");
+        assert!(app.read(cx).page == Page::Chat);
+    })
+    .unwrap();
+}

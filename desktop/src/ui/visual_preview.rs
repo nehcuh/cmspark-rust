@@ -1,6 +1,8 @@
 //! A single user-chosen frame, never a live screen or an input event.
 use super::*;
-use crate::dexter;
+use crate::{dexter, runtime::Model};
+mod receiver;
+use receiver::Receiver;
 use std::{
     io::Cursor,
     path::PathBuf,
@@ -11,7 +13,8 @@ pub(crate) struct Preview {
     prompt: Entity<InputState>,
     open: bool,
     picker: Option<uuid::Uuid>,
-    source: Option<PathBuf>,
+    source: Option<(PathBuf, dexter::ImageId)>,
+    receiver: Receiver,
     response: Option<(Arc<RenderImage>, String)>,
     notice: String,
     cancel: Option<Arc<AtomicBool>>,
@@ -19,7 +22,7 @@ pub(crate) struct Preview {
 }
 
 impl Preview {
-    pub(crate) fn new(w: &mut Window, cx: &mut Context<Workspace>) -> Self {
+    pub(crate) fn new(db: Option<&Store>, w: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let prompt = cx.new(|cx| InputState::new(w, cx).placeholder("例如 Click the Save button"));
         let change = cx.subscribe(&prompt, |s, _, e, cx| {
             if matches!(e, InputEvent::Change) {
@@ -28,6 +31,7 @@ impl Preview {
             }
         });
         Self {
+            receiver: Receiver::new(db, w, cx),
             prompt,
             open: false,
             picker: None,
@@ -39,7 +43,7 @@ impl Preview {
         }
     }
     fn invalidate(&mut self) {
-        // Keep the slot occupied until the worker has reaped the child.
+        // Do not overlap a cancelled in-flight request with its replacement.
         if let Some(cancel) = self.cancel.as_ref() {
             cancel.store(true, Ordering::Release)
         }
@@ -48,6 +52,7 @@ impl Preview {
     }
     pub(crate) fn clear(&mut self) {
         self.invalidate();
+        self.receiver.close();
         self.picker = None;
         self.open = false;
         self.source = None;
@@ -70,7 +75,7 @@ fn marked(answer: dexter::Prediction) -> Result<(Vec<u8>, String)> {
     {
         return Err("图像坐标已失效。".into());
     }
-    let r = answer.width / 42;
+    let r = (answer.width.min(answer.height) / 32).clamp(10, 48);
     for y in answer.y.saturating_sub(r)..=(answer.y + r).min(answer.height - 1) {
         for x in answer.x.saturating_sub(r)..=(answer.x + r).min(answer.width - 1) {
             let d = x.abs_diff(answer.x).pow(2) + y.abs_diff(answer.y).pow(2);
@@ -123,7 +128,14 @@ impl Workspace {
                 }
                 state.picker = None;
                 match selected {
-                    Ok(Ok(Some(mut paths))) if paths.len() == 1 => state.source = paths.pop(),
+                    Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                        if let Some(path) = paths.pop() {
+                            match dexter::selected(&path) {
+                                Ok(identity) => state.source = Some((path, identity)),
+                                Err(e) => state.notice = e,
+                            }
+                        }
+                    }
                     Ok(Ok(None)) => {}
                     _ => state.notice = "没有选中可用的图片。".into(),
                 }
@@ -134,7 +146,21 @@ impl Workspace {
         cx.notify();
     }
 
-    fn run_visual_preview(&mut self, cx: &mut Context<Self>) {
+    fn run_visual_preview(&mut self, shown: &Model, cx: &mut Context<Self>) {
+        if !self
+            .visual_target(cx)
+            .is_ok_and(|now| now.same_target(shown))
+            || self.studio.migration.busy()
+            || self.host.pair_settings
+            || self.task_models.is_some()
+        {
+            self.visual_preview.invalidate();
+            self.visual_preview.notice = "接收方已变更，请重新核对本次发送。".into();
+            cx.notify();
+            return;
+        }
+        let endpoint = shown.endpoint.clone();
+        let model = shown.name.clone();
         let state = &mut self.visual_preview;
         if self.page != Page::Settings
             || self.studio.quitting
@@ -143,7 +169,7 @@ impl Workspace {
         {
             return;
         }
-        let Some(path) = state.source.clone() else {
+        let Some((path, identity)) = state.source.clone() else {
             return;
         };
         let prompt = state.prompt.read(cx).value().trim().to_string();
@@ -160,7 +186,10 @@ impl Workspace {
             let stop = flag.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { dexter::predict(&path, &prompt, &stop).and_then(marked) })
+                .spawn(async move {
+                    dexter::predict(&path, identity, &prompt, stop, endpoint, &model)
+                        .and_then(marked)
+                })
                 .await;
             let _ = this.update(cx, |s, cx| {
                 let state = &mut s.visual_preview;
@@ -210,7 +239,7 @@ impl Workspace {
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("桌面视觉定位 · 实验"),
+                            .child("Computer Use · 视觉定位"),
                     )
                     .child(
                         Button::new("dexter-open")
@@ -218,7 +247,7 @@ impl Workspace {
                             .label(if state.open {
                                 "关闭并清空图片"
                             } else {
-                                "Dexter-1 预览"
+                                "配置与预览"
                             })
                             .on_click(cx.listener(|s, _, _, cx| {
                                 if s.visual_preview.open {
@@ -231,28 +260,101 @@ impl Workspace {
                     ),
             )
             .child(muted(
-                "在你选择的 PNG 上标出建议点击或滚动的位置。只在本机预览，不捕获屏幕、不控制鼠标。",
+                "默认使用主对话模型，也可接入已部署的视觉服务。仅标注自选图片上的点击或滚动位置，不截屏、不执行操作。",
                 cx,
             ));
         if !state.open {
             return card;
         }
-        let Some(root) = dexter::root() else {
-            return card.child(muted("请按项目使用指南的「桌面视觉定位」安装本机环境。默认目录 ~/CMsparkModels/Dexter-1，权重约 4.43 GB。",cx));
-        };
-        card=card.child(muted(format!("仅使用你信任的本机环境。确认预览后将在以下目录启动模型程序。\n{}",root.display()),cx))
-            .child(muted("选择不含敏感信息的不透明 PNG，最多 6 MiB。支持 1024×768、1366×768、1280×800 或 1512×982。",cx))
-            .child(h_flex().gap_2().flex_wrap()
-                .child(Button::new("dexter-file").small().disabled(busy||state.picker.is_some()).label("选择图片")
-                    .on_click(cx.listener(|s,_,_,cx|s.choose_visual_preview(cx))))
-                .child(muted(state.source.as_ref().and_then(|p|p.file_name()).map(|p|p.to_string_lossy().chars().take(48).collect::<String>()).unwrap_or_else(||"尚未选择".into()),cx)))
-            .child(Input::new(&state.prompt).disabled(busy))
-            .child(h_flex().gap_2()
-                .child(Button::new("dexter-run").primary().small().disabled(busy||state.source.is_none()||state.prompt.read(cx).value().trim().is_empty())
-                    .label(if stopping{"正在停止…"}else if busy{"正在本机定位…"}else{"确认并预览位置"})
-                    .on_click(cx.listener(|s,_,_,cx|s.run_visual_preview(cx))))
-                .when(busy && !stopping,|row|row.child(Button::new("dexter-stop").small().label("停止")
-                    .on_click(cx.listener(|s,_,_,cx|{s.visual_preview.invalidate();cx.notify()})))));
+        card = card.child(self.visual_receiver(cx));
+        match self.visual_target(cx) {
+            Err(e) => card = card.child(muted(e, cx)),
+            Ok(shown) => {
+                let local = shown.endpoint.provider() == inference::Provider::Local;
+                let route = if state.receiver.is_main() {
+                    "主模型"
+                } else {
+                    "专用模型"
+                };
+                card = card
+                    .child(div().font_weight(FontWeight::MEDIUM).child(format!(
+                        "{route} · {} · {}",
+                        shown.endpoint.provider().label(),
+                        shown.name
+                    )))
+                    .child(muted(shown.endpoint.base().to_string(), cx))
+                    .child(muted(
+                        if local {
+                            "将发送所选图片和指令。本机服务也可能向外转发，请先核对。"
+                        } else {
+                            "将把所选图片和指令发给上述远程服务，不附带对话历史。"
+                        },
+                        cx,
+                    ))
+                    .child(muted("请选择不含敏感信息的不透明 PNG，最大 4 MiB。", cx))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                Button::new("dexter-file")
+                                    .small()
+                                    .disabled(busy || state.picker.is_some())
+                                    .label("选择图片")
+                                    .on_click(
+                                        cx.listener(|s, _, _, cx| s.choose_visual_preview(cx)),
+                                    ),
+                            )
+                            .child(muted(
+                                state
+                                    .source
+                                    .as_ref()
+                                    .and_then(|(p, _)| p.file_name())
+                                    .map(|p| {
+                                        p.to_string_lossy().chars().take(48).collect::<String>()
+                                    })
+                                    .unwrap_or_else(|| "尚未选择".into()),
+                                cx,
+                            )),
+                    )
+                    .child(Input::new(&state.prompt).disabled(busy))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("dexter-run")
+                                    .primary()
+                                    .small()
+                                    .disabled(
+                                        busy || state.source.is_none()
+                                            || state.prompt.read(cx).value().trim().is_empty(),
+                                    )
+                                    .label(if stopping {
+                                        "正在停止…"
+                                    } else if busy {
+                                        "正在定位…"
+                                    } else if local {
+                                        "本次发送并预览"
+                                    } else {
+                                        "本次发送至远程服务"
+                                    })
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.run_visual_preview(&shown, cx)
+                                    })),
+                            )
+                            .when(busy && !stopping, |row| {
+                                row.child(
+                                    Button::new("dexter-stop").small().label("停止").on_click(
+                                        cx.listener(|s, _, _, cx| {
+                                            s.visual_preview.invalidate();
+                                            cx.notify()
+                                        }),
+                                    ),
+                                )
+                            }),
+                    );
+            }
+        }
         if let Some((bitmap, summary)) = &state.response {
             card = card
                 .child(
@@ -273,7 +375,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, AtomicBool, Cursor, Ordering, PathBuf, dexter, marked};
+    use super::{Arc, AtomicBool, Cursor, Ordering, dexter, marked};
     use gpui_kit::AppContext;
     #[test]
     fn marker_uses_original_pixel_geometry_even_at_an_edge() {
@@ -307,12 +409,12 @@ mod tests {
                 let p = &mut s.visual_preview;
                 let flag = Arc::new(AtomicBool::new(false));
                 p.open = true;
-                p.source = Some(PathBuf::from("screen.png"));
+                p.picker = Some(uuid::Uuid::new_v4());
                 p.cancel = Some(flag.clone());
                 p.clear();
                 p.open = true;
                 assert!(flag.load(Ordering::Acquire));
-                assert!(p.source.is_none() && p.response.is_none());
+                assert!(p.source.is_none() && p.response.is_none() && p.picker.is_none());
                 assert!(p.cancel.as_ref().is_some_and(|v| Arc::ptr_eq(v, &flag)));
             })
         })

@@ -13,11 +13,7 @@ pub mod companion;
 mod connection;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod desktop;
-#[cfg(all(
-    feature = "native-runtime",
-    target_os = "macos",
-    target_arch = "aarch64"
-))]
+#[cfg(feature = "native-runtime")]
 mod dexter;
 #[cfg(feature = "native-runtime")]
 mod execution;
@@ -163,11 +159,7 @@ impl CacheStats {
 struct Workspace {
     #[cfg(feature = "native-runtime")]
     host: host::Host,
-    #[cfg(all(
-        feature = "native-runtime",
-        target_os = "macos",
-        target_arch = "aarch64"
-    ))]
+    #[cfg(feature = "native-runtime")]
     visual_preview: ui::visual_preview::Preview,
     #[cfg(feature = "native-runtime")]
     tabs: tabs::State,
@@ -419,12 +411,8 @@ impl Workspace {
         let mut app = Self {
             #[cfg(feature = "native-runtime")]
             host: host::Host::new(local.as_ref(), w, cx),
-            #[cfg(all(
-                feature = "native-runtime",
-                target_os = "macos",
-                target_arch = "aarch64"
-            ))]
-            visual_preview: ui::visual_preview::Preview::new(w, cx),
+            #[cfg(feature = "native-runtime")]
+            visual_preview: ui::visual_preview::Preview::new(local.as_ref(), w, cx),
             #[cfg(feature = "native-runtime")]
             tabs: Default::default(),
             #[cfg(feature = "native-runtime")]
@@ -852,7 +840,7 @@ impl Workspace {
             let out = self.client.open(id);
             self.dispatch(out);
         }
-        self.panel = Panel::None;
+        self.close_panel();
         #[cfg(feature = "native-runtime")]
         {
             self.studio.cancel_approvals();
@@ -886,6 +874,14 @@ impl Workspace {
         self.drawer = self.collapsed || w.viewport_size().width < px(820.);
         cx.notify()
     }
+    fn close_panel(&mut self) {
+        if self.panel == Panel::Models && self.connection_state.request.is_some() {
+            self.connection_state.cancel_list();
+            self.connection.clear();
+        }
+        self.panel = Panel::None;
+    }
+
     fn page(&mut self, p: Page, w: &mut Window, cx: &mut Context<Self>) {
         if self.disconnected || self.local.is_none() && !self.linked() {
             return;
@@ -893,20 +889,11 @@ impl Workspace {
         #[cfg(feature = "native-runtime")]
         if self.page != p {
             self.studio.cancel_approvals();
-            #[cfg(all(
-                feature = "native-runtime",
-                target_os = "macos",
-                target_arch = "aarch64"
-            ))]
             self.visual_preview.clear();
             self.host.outbound.reset_setup();
             self.host.pair_settings = false;
             self.host.chat_setup = None;
             self.task_models = None;
-        }
-        if self.panel == Panel::Models && self.connection_state.request.is_some() {
-            self.connection_state.cancel_list();
-            self.connection.clear();
         }
         if self.page == Page::Resources {
             self.client.close_reader();
@@ -916,7 +903,7 @@ impl Workspace {
             self.studio.plans.cancel_deletion();
         }
         self.page = p;
-        self.panel = Panel::None;
+        self.close_panel();
         self.drawer = false;
         self.notice.clear();
         if p == Page::Chat {
@@ -1189,7 +1176,7 @@ impl Workspace {
             let out = self.client.rename(&title);
             self.dispatch(out);
         }
-        self.panel = Panel::None;
+        self.close_panel();
         cx.notify();
     }
     fn remove(&mut self, delete: bool, w: &mut Window, cx: &mut Context<Self>) {
@@ -1197,7 +1184,7 @@ impl Workspace {
             self.notice = e;
             return;
         }
-        self.panel = Panel::None;
+        self.close_panel();
         if let Some(db) = &mut self.local {
             #[cfg(feature = "native-runtime")]
             let (prior, children) = match db.public_id(db.selected).and_then(|id| {

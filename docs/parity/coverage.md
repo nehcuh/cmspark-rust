@@ -58,7 +58,7 @@ uv run --no-project python scripts/parity-audit.py --legacy ../cmspark --html > 
 | A10 | 让模型管理网站 Cookie | 不再迁移 | 已登录网页继续使用 Chrome 自身的会话。[扩展权限](../../chrome-extension/package.json)移除 cookies，[执行桥](../../chrome-extension/src/background/browser-bridge.ts)删除四个旧读写入口 | [权限回归](../../chrome-extension/tests/outbound-browser.test.ts)检查清单及执行桥，确认配对后不能导出、设置或删除 Cookie |
 | A11 | 在独立临时浏览器操作，或只分享一个标签页 | 已实现 | [独立窗口](../../desktop/src/headed_chrome.rs)、[指定页](../../desktop/src/tabs.rs) | 使用测试页确认两种入口范围独立、关闭后停止读取 |
 | A12 | 在侧栏申请启动选中的应用 | 部分实现 | [启动范围](../../desktop/src/host/apps.rs)限 macOS 无参数启动，允许列表与桌面审批分离 | 无应用时提示选取，应用变化需复核，旧授权不能复用 |
-| A13 | 配置本机视觉控制模型并操作应用窗口 | 部分实现 | Apple Silicon 上另装 Dexter-1 后，[桌面视觉定位](../../desktop/src/ui/visual_preview.rs)可在用户选定的 PNG 上预览点击或滚动位置。[Rust 校验](../../desktop/src/dexter.rs)拒绝不明确的动作 | [四种尺寸回放](../../verification/dexter/proposals.json)中点击命中 14/16，另 2 次未给建议，滚动方向正确 4/4。检查停止与清空。未开放截屏、拖放、键鼠执行或连续控制 |
+| A13 | 配置本机视觉控制模型并操作应用窗口 | 部分实现 | 接入本机外部模型或沿用已授权主模型后，[桌面视觉定位](../../desktop/src/ui/visual_preview.rs)可在用户选定的 PNG 上预览点击或滚动位置。[Rust 校验](../../desktop/src/dexter.rs)拒绝不明确的动作 | 2.2.0 [四种尺寸回放](../../verification/dexter/proposals.json)中点击命中 14/16，另 2 次未给建议，滚动方向正确 4/4。检查停止与清空。未开放截屏、拖放、键鼠执行或连续控制 |
 | A14 | 在任务中申请网络扫描权限 | 不再迁移 | 取消专用网络扫描工具及授权入口。保留[程序与工具](../../desktop/src/ui/tools.rs)的手动流程，[企业路由](../../desktop/src/host/routes/enterprise.rs)不签发旧授权 | 检查模型目录未暴露 netsec_port_scan，手动运行程序和交互终端均不使任务获得扫描权限 |
 | A15 | 使用工作台桥接和原有企业授权 | 部分实现 | [路由](../../desktop/src/host/routes.rs)对 cockpit.bridge.state 返回不可用，[企业路由](../../desktop/src/host/routes/enterprise.rs)未发放旧企业授权 | 核对旧 cockpit.self_rect 的消费者，分开验证普通配对和企业状态 |
 

@@ -1,29 +1,23 @@
-## CMspark Native 2.2.0
+## CMspark Native 2.2.1
 
-这个版本让你能在外部 AI 助手中使用已配对的 Chrome 页面，从侧栏选择模型协议并在桌面确认切换，还可以在 Apple Silicon Mac 上试用本机视觉定位。
+### Windows 安装与退出
 
-### 从其他助手使用一个网页
+- 推荐下载 `CMspark-Native-v2.2.1-windows-x64-Setup.exe`，保留文件名并双击。安装到当前账户，无需管理员权限，可从开始菜单打开。再次运行安装程序可更新或卸载，保留配置、对话、会议和模型。
+- 便携版仍可解压后直接打开 `CMsparkNative.exe`。标题栏可以最小化、最大化和还原。点 × 默认收到托盘，再次启动可恢复。更新前点「完全退出」或按 Ctrl+Q。
+- 需要带系统 ICU 的 Windows 10 或 11 x64，CPU 需支持 AVX2、FMA、F16C 和 BMI2。
 
-1. 在桌面打开「设置 → 浏览器扩展 → 授权外部助手」，选择 Codex、Claude Code、Kimi Code 或其他 MCP 客户端，建议先用只读范围。
-2. 复制该助手的专用配置。macOS 和 Linux 上也可以检查并确认写入已有的 Codex 或 Claude Code 私人配置文件。配置包含密钥，请勿分享。
-3. 在 Chrome 打开一个已配对的侧栏。让助手列出可共享页面，确认后回到桌面选择一页。只有选中的页面会交给助手。助手可能将内容发往其使用的模型服务。
+### 在对话中切换模型
 
-只读范围包括选页、读取可见文字和等待。逐次交互另支持点击、填写普通文本和打开同源链接。读取与交互都会申请确认。一次只共享一页，最长两分钟。可随时停止、暂停全部或单独撤销。已下发的操作无法撤回，回执缺失时请先核对页面。
+点输入框下的「选择模型」或当前模型名，获取列表后搜索并点选，也可输入完整 ID。更换接口或载入已有连接时，点「配置服务」或「已存连接」。切换保留草稿。远程服务仍需本次授权。
 
-### Chrome 侧栏
+### Computer Use 视觉定位
 
-- 对话模型支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 和 Google Gemini，可在侧栏查看当前协议。切换协议需要在桌面配置和授权。
-- 网页权限分为「每次确认」「网页巡航」「全自动巡航」「全自动+协议」。默认每次确认。提升权限需要本机模型和桌面授权，外部助手无法继承这些权限。
-- 扩展不再申请 Cookie 管理权限。浏览已登录的网站仍使用 Chrome 自己的会话。
+默认使用支持图片输入的主对话模型。也可在「设置 → Computer Use · 视觉定位」选择自己部署的本机视觉服务，确认后只发送选中的 PNG 和单步指令。专用服务失败不会把图片转发给主模型。仅提供点击或滚动建议，不采集实时屏幕或执行操作。
 
-### Dexter-1 本机定位预览
+桌面应用不安装或启动视觉模型。已部署 Dexter MXFP8 权重的用户可参考[独立适配器](https://github.com/nehcuh/cmspark-rust/blob/v2.2.1/verification/dexter/BRIDGE.md)。只登记模型名的聊天服务可能不支持 Dexter 的动作输出。
 
-在 Apple Silicon Mac 的设置中选择一张支持尺寸的 PNG，输入英文单步指令，查看建议点击位置或滚动方向。实验仅标注自选图片，不捕获实时桌面或控制鼠标。合成图测试中有 14/16 个点击目标命中，2 个未给出建议。拖放与自动停止尚不可靠。
+### 升级提示
 
-模型需按[安装指南](https://github.com/nehcuh/cmspark-rust/blob/v2.2.0/verification/dexter/README.md)另外准备，约 4.43 GB 的权重和 Python、MLX 环境均未包含在安装包中。
+对照 `SHA256SUMS` 核验文件。退出旧进程并保留数据目录。使用 Chrome 的用户请同步更新同版本扩展并重新加载。macOS 使用本机签名，未经 Apple 公证。Windows 和 Linux 包未签名。
 
-### 安装与升级
-
-从下方选择当前系统的桌面 ZIP，对照 `SHA256SUMS` 核验。退出旧进程并替换应用，保留原有的应用数据目录。使用 Chrome 的用户请同时更新同版本扩展，重新加载后核对配对状态。macOS 包采用本机签名，未经 Apple 公证。Windows 和 Linux 包未签名。
-
-[使用与撤销授权](https://github.com/nehcuh/cmspark-rust/blob/v2.2.0/desktop/README.md#授权外部助手) · [迁移范围与待验收项](https://github.com/nehcuh/cmspark-rust/blob/v2.2.0/docs/parity/coverage.md)
+[使用指南](https://github.com/nehcuh/cmspark-rust/blob/v2.2.1/desktop/README.md) · [仍待验收的功能](https://github.com/nehcuh/cmspark-rust/blob/v2.2.1/docs/parity/coverage.md)
