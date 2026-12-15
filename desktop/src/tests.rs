@@ -1286,3 +1286,157 @@ fn configured_secondary_enter_preserves_normal_newlines(cx: &mut TestAppContext)
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn picker_manual_entry_and_cancel_preserve_draft_on_small_window(cx: &mut TestAppContext) {
+    let (win, app) = fixture(cx, true);
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("composer", cx);
+        w.input("今天的草稿", cx);
+        w.click("choose", cx);
+        w.render_frame(cx);
+        assert!(app.read(cx).panel == super::Panel::Models);
+        for id in [
+            "picker-refresh",
+            "picker-settings",
+            "picker-apply",
+            "model-picker-close",
+        ] {
+            let b = w.find(id).bounds();
+            assert!(
+                b.right() <= px(440.) && b.bottom() <= px(460.),
+                "{id} {b:?}"
+            );
+        }
+        w.click("model-filter", cx);
+        w.input("local-fast", cx);
+        w.render_frame(cx);
+        w.click("picker-apply", cx);
+        w.render_frame(cx);
+        let s = app.read(cx);
+        assert_eq!(s.chosen, "local-fast");
+        assert_eq!(
+            s.local.as_ref().unwrap().get("model").unwrap().as_deref(),
+            Some("local-fast")
+        );
+        assert_eq!(s.input.read(cx).value().as_ref(), "今天的草稿");
+        w.click("choose", cx);
+        w.render_frame(cx);
+        w.click("model-filter", cx);
+        w.input("not-selected", cx);
+        w.click("model-picker-close", cx);
+        let s = app.read(cx);
+        assert_eq!(s.chosen, "local-fast");
+        assert_eq!(s.count(), 0);
+        assert_eq!(s.input.read(cx).value().as_ref(), "今天的草稿");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn picker_fetch_search_and_use_one_model_from_loopback(cx: &mut TestAppContext) {
+    use std::io::Write;
+    let (win, app) = fixture(cx, false);
+    let (base, server) = super::inference::tests::serve(|socket, headers, body| {
+        assert!(headers.starts_with("GET /v1/models "));
+        assert!(body.is_empty());
+        let bytes = br#"{"data":[{"id":"alpha"},{"id":"Beta-Large"},{"id":"gamma"}]}"#;
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            bytes.len()
+        )
+        .unwrap();
+        socket.write_all(bytes).unwrap();
+    });
+    let (tx, rx) = async_channel::bounded(2);
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.tx = tx;
+            s.base.update(cx, |i, cx| i.set_value(base, w, cx));
+            s.address_changed(w, cx);
+        });
+        w.render_frame(cx);
+        w.click("choose", cx);
+        w.render_frame(cx);
+        w.click("picker-refresh", cx);
+        assert!(app.read(cx).connection_state.request.is_some());
+    })
+    .unwrap();
+    let result = rx.recv_blocking().unwrap();
+    server.join().unwrap();
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| s.receive(result, w, cx));
+        w.render_frame(cx);
+        assert!(app.read(cx).chosen.is_empty());
+        assert!(w.find(("chat-pick-model", 0usize)).visible());
+        w.click("model-filter", cx);
+        w.input("beta", cx);
+        w.render_frame(cx);
+        w.click(("chat-pick-model", 1usize), cx);
+        w.render_frame(cx);
+        let s = app.read(cx);
+        assert_eq!(s.chosen, "Beta-Large");
+        assert!(s.panel == super::Panel::None && s.page == Page::Chat);
+        assert_eq!(s.count(), 0);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn picker_discards_late_results_and_requires_exact_remote_approval(cx: &mut TestAppContext) {
+    use super::inference::Provider;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let (win, app) = fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("choose", cx);
+        let active = Arc::new(AtomicBool::new(false));
+        app.update(cx, |s, _| s.connection_state.request = Some(active.clone()));
+        w.render_frame(cx);
+        w.click("model-picker-close", cx);
+        assert!(active.load(Ordering::Acquire));
+        app.update(cx, |s, cx| {
+            s.receive(
+                super::Event::Models(active, Ok(vec!["stale".into()])),
+                w,
+                cx,
+            );
+            assert!(s.models.is_empty());
+            s.select_provider(Provider::Responses, w, cx);
+            s.key
+                .update(cx, |i, cx| i.set_value("fixture-test-secret", w, cx));
+        });
+        w.render_frame(cx);
+        w.click("choose", cx);
+        w.render_frame(cx);
+        w.click("model-filter", cx);
+        w.input("remote-id", cx);
+        w.render_frame(cx);
+        assert!(w.find("picker-apply").disabled().unwrap());
+        assert!(w.find("picker-refresh").disabled().unwrap());
+        w.click("picker-settings", cx);
+        assert!(app.read(cx).page == Page::Settings);
+        app.update(cx, |s, cx| {
+            s.toggle_approval(w, cx);
+            assert!(s.approved(cx));
+            s.page(Page::Chat, w, cx);
+        });
+        w.render_frame(cx);
+        w.click("choose", cx);
+        w.render_frame(cx);
+        w.click("model-filter", cx);
+        w.input("remote-id", cx);
+        w.render_frame(cx);
+        w.click("picker-apply", cx);
+        let s = app.read(cx);
+        assert_eq!(s.chosen, "remote-id");
+        assert!(s.connection_state.remote.is_some());
+        assert!(s.local.as_ref().unwrap().get("model").unwrap().is_none());
+    })
+    .unwrap();
+}

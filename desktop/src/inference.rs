@@ -111,7 +111,9 @@ impl Endpoint {
                     .await
                     .map_err(body_error)?
                     .to_bytes();
-                protocol::models(self.provider(), &parse(&bytes)?)
+                let mut models = protocol::models(self.provider(), &parse(&bytes)?)?;
+                models.retain(|id| !self.mentions_credential(id));
+                Ok(models)
             })
             .await
             .map_err(|_| TIMED_OUT)?

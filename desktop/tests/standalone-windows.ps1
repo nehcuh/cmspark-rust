@@ -1,7 +1,13 @@
 # Run the release executable directly. Only the test process reads the private database.
-param([Parameter(Mandatory)][string] $Binary)
+param(
+    [Parameter(Mandatory)][string] $Binary,
+    [string] $Installer
+)
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'Requires a Windows desktop session' }
+if ($Installer) {
+    & (Join-Path $PSScriptRoot 'installer-windows.ps1') -Binary $Binary -Installer $Installer
+}
 $exe = (Resolve-Path -LiteralPath $Binary).ProviderPath
 
 # Windows ships SQLite. A read-only query also rejects an empty file or missing schema.
@@ -166,6 +172,7 @@ try {
     if ([IO.File]::Exists((Join-Path ([IO.Path]::GetDirectoryName($db)) 'extension-pairing-v1'))) {
         throw 'Extension pairing must be off on first launch'
     }
+    & (Join-Path $PSScriptRoot 'window-controls.ps1') -Binary $exe -Sandbox $sandbox
 } finally {
     try {
         if ($app -and -not $app.HasExited) {

@@ -24,12 +24,22 @@ expected_entries() {
   esac
 }
 
-archives=()
+payloads=()
+check_payload() {
+  local dir=$1 name=$2 limit=$3
+  local file="$dir/$name"
+  [[ -s "$file" && -f "$file" && ! -L "$file" && -f "$file.sha256" && ! -L "$file.sha256" ]] || fail "expected exactly $name and its SHA-256"
+  (( $(wc -c < "$file") <= limit )) || fail "oversized $name"
+  (cd "$dir" && check_digest "$name" | cmp - "$name.sha256") || fail "digest mismatch for $name"
+  payloads+=("$file")
+}
+
 for os in macOS Linux Windows; do
+  count=2
   case "$os" in
     macOS) target=arm64 ;;
     Linux) target=linux-x64 ;;
-    Windows) target=windows-x64 ;;
+    Windows) target=windows-x64; count=4 ;;
   esac
   dir="artifacts/native-$os"
   [[ -d "$dir" && ! -L "$dir" ]] || fail "missing $os"
@@ -41,9 +51,8 @@ for os in macOS Linux Windows; do
   fi
   name="CMspark-Native-$1-$target.zip"
   file="$dir/$name"
-  [[ ${#entries[@]} == 2 && -s "$file" && -f "$file" && ! -L "$file" && -f "$file.sha256" && ! -L "$file.sha256" ]] || fail "expected exactly $name and its SHA-256"
-  (( $(wc -c < "$file") <= 536870912 )) || fail "oversized $name"
-  (cd "$dir" && check_digest "$name" | cmp - "$name.sha256") || fail "digest mismatch for $name"
+  [[ ${#entries[@]} == "$count" ]] || fail "expected exactly $count files for $os"
+  check_payload "$dir" "$name" 536870912
   listing=$(unzip -Z1 "$file" | LC_ALL=C sort) || fail "cannot list $name"
   [[ "$listing" = "$(expected_entries "$os" | LC_ALL=C sort)" ]] || fail "wrong platform or contents in $name"
   if [[ "$os" != macOS ]]; then
@@ -51,11 +60,15 @@ for os in macOS Linux Windows; do
     [[ "$label" = "$(printf 'CMspark Native %s\n%s' "${1#v}" "$target")" ]] || fail "wrong build for $name"
   fi
   unzip -tq "$file" || fail "invalid ZIP for $name"
-  archives+=("$file")
+  if [[ "$os" == Windows ]]; then
+    setup="${name%.zip}-Setup.exe"
+    check_payload "$dir" "$setup" 268435456
+    unzip -p "$file" CMsparkNative.exe | cmp - "$dir/$setup" || fail "installer differs from portable executable"
+  fi
 done
 
 set -C
-for file in "${archives[@]}"; do
+for file in "${payloads[@]}"; do
   name="${file##*/}"
   cat "$file" > "dist-release/$name"
   (cd dist-release && check_digest "$name") | cmp - "$file.sha256" || fail "staging changed $name"

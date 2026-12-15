@@ -14,8 +14,12 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+#[cfg(windows)]
+mod dialog;
 pub(crate) mod login;
 mod platform;
+#[cfg(any(windows, test))]
+mod setup;
 use platform::{EXE, ICON, IMAGE};
 
 const INVALID: &str = "安装路径或文件已变化，请核对本机目录。未识别的文件不会被替换。";
@@ -24,7 +28,7 @@ const FAILED: &str = "无法保存原生应用，请检查可用空间和当前�
 const FORMAT: &str = "io.cmspark.Native/user/1";
 const LIMIT: u64 = 256 * 1024 * 1024;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Install,
     Rollback,
@@ -43,7 +47,17 @@ fn version() {
 
 pub(crate) fn command() {
     let mut args = std::env::args_os().skip(1);
-    let action = match args.next().and_then(|s| s.into_string().ok()).as_deref() {
+    let first = args.next();
+    #[cfg(windows)]
+    if first.as_deref() == Some(std::ffi::OsStr::new("--setup"))
+        || (first.is_none() && std::env::current_exe().is_ok_and(|path| setup::is_setup(&path)))
+    {
+        if args.next().is_some() || cfg!(feature = "snapshot") {
+            std::process::exit(2);
+        }
+        std::process::exit(dialog::run(paths()));
+    }
+    let action = match first.and_then(|s| s.into_string().ok()).as_deref() {
         Some("--version") => {
             if args.next().is_some() {
                 std::process::exit(2);
@@ -59,24 +73,8 @@ pub(crate) fn command() {
     if args.next().is_some() || cfg!(feature = "snapshot") {
         std::process::exit(2);
     }
-    let result = Paths::new(|k| std::env::var_os(k).map(PathBuf::from)).and_then(|p| {
-        if action != Action::Install
-            && let Ok(target) = p.program().canonicalize()
-            && std::env::current_exe()
-                .and_then(|file| file.canonicalize())
-                .ok()
-                .as_ref()
-                == Some(&target)
-        {
-            return Err("请从解压后的安装包中执行回退或卸载。".into());
-        }
-        let source = if action == Action::Install {
-            let version = crate::updates::installed().ok_or(INVALID)?;
-            Some((version, platform::image()?))
-        } else {
-            None
-        };
-        apply(action, &p, source)?;
+    let result = paths().and_then(|p| {
+        execute(action, &p)?;
         println!(
             "{}",
             serde_json::json!({"ok":true,"program":p.program(),"menu":p.link,"data":p.data})
@@ -90,6 +88,32 @@ pub(crate) fn command() {
             std::process::exit(1)
         }
     }
+}
+
+fn paths() -> Result<Paths> {
+    Paths::new(|k| std::env::var_os(k).map(PathBuf::from))
+}
+
+/// The interactive and unattended entry points use the exact same source,
+/// locks, receipts, upgrade rules and ownership checks.
+fn execute(action: Action, p: &Paths) -> Result<()> {
+    if action != Action::Install
+        && let Ok(target) = p.program().canonicalize()
+        && std::env::current_exe()
+            .and_then(|file| file.canonicalize())
+            .ok()
+            .as_ref()
+            == Some(&target)
+    {
+        return Err("请从下载的安装程序或解压后的安装包执行回退或卸载。".into());
+    }
+    let source = if action == Action::Install {
+        let version = crate::updates::installed().ok_or(INVALID)?;
+        Some((version, platform::image()?))
+    } else {
+        None
+    };
+    apply(action, p, source)
 }
 
 struct Paths {
@@ -134,7 +158,9 @@ impl Paths {
             .or_else(|| get("HOME").map(|p| p.join(".config")))
             .map(|p| p.join("autostart/io.cmspark.Native.desktop"));
         #[cfg(windows)]
-        let startup = link.parent().map(|p| p.join("Startup/CMspark Native.lnk"));
+        let startup = link
+            .parent()
+            .map(|p| p.join("Startup").join("CMspark Native.lnk"));
         Ok(Self {
             root,
             link,

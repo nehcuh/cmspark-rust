@@ -45,7 +45,7 @@ jobs:
           fetch_artifact extension verified-extension extension
       - name: Verify and assemble a complete release
         run: bash scripts/prepare-release.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP"
-      - name: Check all seven uploaded digests before publication
+      - name: Check all eight uploaded digests before publication
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -58,11 +58,5 @@ jobs:
           gh api "$api?per_page=100" | jq -e --arg tag "$tag" '
             map(select(.tag_name == $tag)) | select(length == 1) | .[0]
           ' >"$RUNNER_TEMP/draft.json"
-          id=$(jq -er --arg tag "$tag" '
-            select(.draft == true and .prerelease == false and .tag_name == $tag and
-              (.assets | length == 7 and all(.state == "uploaded" and .size > 0))) | .id
-          ' "$RUNNER_TEMP/draft.json")
-          [[ "$id" =~ ^[0-9]+$ ]]
-          jq -r '.assets[] | [(.digest | sub("^sha256:"; "")), .name] | join("  ")' "$RUNNER_TEMP/draft.json" | sort >"$RUNNER_TEMP/uploaded"
-          (cd "$RUNNER_TEMP/release" && sha256sum *) | sort | diff -u - "$RUNNER_TEMP/uploaded"
+          id=$(bash scripts/verify-release-draft.sh "$tag" "$RUNNER_TEMP")
           gh api --method PATCH "$api/$id" -F draft=false -f make_latest=true --jq .html_url

@@ -23,13 +23,16 @@ check_set() {
   done
 }
 archives=("CMspark-Native-$tag-"{arm64,linux-x64,windows-x64}.zip)
+windows="CMspark-Native-$tag-windows-x64"
+installer="$windows-Setup.exe"
 client="CMspark-Chrome-Extension-$tag.zip"
 source="ffmpeg-$rev.tar.gz"
-check_set desktops "${archives[@]}" SHA256SUMS
+check_set desktops "${archives[@]}" "$installer" SHA256SUMS
 check_set extension "$client" "$client.sha256" "$source"
-(cd desktops && sha256sum "${archives[@]}" | cmp - SHA256SUMS)
+(cd desktops && sha256sum "${archives[@]}" "$installer" | cmp - SHA256SUMS)
 (cd extension && sha256sum "$client" | cmp - "$client.sha256")
 for item in "${archives[@]}"; do unzip -tqq "desktops/$item"; done
+unzip -p "desktops/$windows.zip" CMsparkNative.exe | cmp - "desktops/$installer" || fail "installer differs from portable executable"
 unzip -tqq "extension/$client"
 unzip -p "extension/$client" manifest.json | jq -e --arg v "$version" '
   .version == $v and .manifest_version == 3 and .name == "CMspark Browser Agent"
@@ -40,8 +43,8 @@ id=$(gzip -dc "extension/$source" | { git get-tar-commit-id; cat >/dev/null; })
 [[ "$id" == "$rev" ]] || fail "wrong FFmpeg source commit"
 stage=$(mktemp -d .assemble.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
-for item in "${archives[@]}"; do cp "desktops/$item" "$stage/"; done
+for item in "${archives[@]}" "$installer"; do cp "desktops/$item" "$stage/"; done
 cp "extension/$client" "extension/$client.sha256" "extension/$source" "$stage/"
 (cd "$stage" && sha256sum * > SHA256SUMS && sha256sum -c SHA256SUMS)
 mv "$stage" release
-echo "Verified $tag with three desktop ZIPs, the Chrome client and corresponding FFmpeg source."
+echo "Verified $tag with three desktop ZIPs, Windows Setup, the Chrome client and corresponding FFmpeg source."

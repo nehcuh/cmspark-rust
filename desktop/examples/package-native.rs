@@ -12,6 +12,8 @@ use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const MAX: u64 = 256 * 1024 * 1024;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const LABEL: &str = concat!("CMspark Native ", env!("CARGO_PKG_VERSION"), "\n");
 
 fn platform(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x7fELF\x02\x01\x01") {
@@ -47,12 +49,16 @@ fn platform(bytes: &[u8]) -> Option<&'static str> {
     (distinct.len() >= 15).then_some("windows-x64")
 }
 
-fn sha(data: &[u8]) -> String {
-    hex::encode(digest(&SHA256, data).as_ref())
+fn write_checksum(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
+    let sha = hex::encode(digest(&SHA256, data).as_ref());
+    let mut file = fs::File::create_new(dir.join(format!("{name}.sha256")))?;
+    writeln!(file, "{sha}  {name}")?;
+    file.sync_all()?;
+    Ok(())
 }
 
 fn pack(binary: &Path, output: &Path) -> Result<PathBuf> {
-    let version = env!("CARGO_PKG_VERSION");
+    let version = VERSION;
     if version.split('.').count() != 3
         || !version
             .split('.')
@@ -67,14 +73,18 @@ fn pack(binary: &Path, output: &Path) -> Result<PathBuf> {
     let bytes = fs::read(binary)?;
     let system =
         platform(&bytes).ok_or("Unsupported ELF or PE release, or missing Windows shaders")?;
-    let label = format!("CMspark Native {version}\n");
-    for needle in [label.as_bytes(), b"io.cmspark.Native/user/1"] {
+    for needle in [LABEL.as_bytes(), b"io.cmspark.Native/user/1"] {
         if !bytes.windows(needle.len()).any(|part| part == needle) {
             return Err(
                 format!("Expected a standalone release stamped with version {version}").into(),
             );
         }
     }
+    stage_package(&bytes, output, system)
+}
+
+fn stage_package(bytes: &[u8], output: &Path, system: &str) -> Result<PathBuf> {
+    let version = VERSION;
     let win = system == "windows-x64";
     let file = if win {
         "CMsparkNative.exe"
@@ -82,7 +92,7 @@ fn pack(binary: &Path, output: &Path) -> Result<PathBuf> {
         "cmspark-native"
     };
     let command = if win {
-        r#"PowerShell 中运行
+        r#"如需图形安装，请从同一版本的发布页下载 windows-x64-Setup.exe 结尾的文件，核对 SHA-256，保留原文件名并双击。也可在 PowerShell 中运行
 $p = Start-Process -Wait -PassThru -FilePath '.\CMsparkNative.exe' -ArgumentList '--install-user'
 $p.ExitCode
 退出码为 0 表示成功。安装后可从开始菜单打开。请使用带系统 ICU 的 Windows 10 或 11 x64 和支持 AVX2、FMA、F16C、BMI2 的 CPU。"#
@@ -93,7 +103,7 @@ chmod +x ./cmspark-native
 安装后可从应用菜单打开。图形桌面需要可用的 Vulkan 或 EGL 图形驱动、系统字体和 ALSA。保存凭据需要 Secret Service 密钥环。"#
     };
     let guide = format!(
-        "{label}{system}\n\n此包未签名，仅供受控环境测试。请在可信发布页核对架构和 ZIP 的 SHA-256，再解压运行。\n\
+        "{LABEL}{system}\n\n此包未签名，仅供受控环境测试。请在可信发布页核对架构和 ZIP 的 SHA-256，再解压运行。\n\
         直接打开 {file} 即可试用。安装或升级前请先完全退出原生版，保留原安装包。\n\n{command}\n\n\
         同一条命令可以升级或重装。将 --install-user 换为 --rollback-user 可回退上一次安装，\
         换为 --uninstall-user 可删除应用和菜单入口。请从解压后的安装包运行这些命令。\n\
@@ -109,7 +119,7 @@ chmod +x ./cmspark-native
     let path = stage.path().join(&name);
     let mut zip = ZipWriter::new(fs::File::create_new(&path)?);
     let files = [
-        (file, bytes.as_slice(), 0o755),
+        (file, bytes, 0o755),
         ("README.txt", guide.as_bytes(), 0o644),
         ("audio-licenses.txt", licenses.as_bytes(), 0o644),
     ];
@@ -133,8 +143,16 @@ chmod +x ./cmspark-native
             }
         }
     }
-    let checksum = format!("{}  {name}\n", sha(&compressed));
-    fs::write(stage.path().join(format!("{name}.sha256")), checksum)?;
+    write_checksum(stage.path(), &name, &compressed)?;
+    if win {
+        // The Windows install wizard is a launch mode of the reviewed program.
+        // Use the same buffer that was compared with the portable ZIP entry.
+        let setup = format!("CMspark-Native-v{version}-{system}-Setup.exe");
+        let mut exe = fs::File::create_new(stage.path().join(&setup))?;
+        exe.write_all(bytes)?;
+        exe.sync_all()?;
+        write_checksum(stage.path(), &setup, bytes)?;
+    }
     Ok(stage.keep().join(name))
 }
 
@@ -155,6 +173,43 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_windows_stages_a_matching_setup_beside_the_portable_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let version = env!("CARGO_PKG_VERSION");
+        let input = b"inert fixture\x00\xff\r\n";
+        for (system, executable, count) in [
+            ("windows-x64", "CMsparkNative.exe", 4),
+            ("linux-x64", "cmspark-native", 2),
+        ] {
+            let path = stage_package(input, dir.path(), system).unwrap();
+            let base = format!("CMspark-Native-v{version}-{system}");
+            let parent = path.parent().unwrap();
+            assert_eq!(path, parent.join(format!("{base}.zip")));
+            assert_eq!(fs::read_dir(parent).unwrap().count(), count);
+            let mut zip = ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
+            assert_eq!(zip.len(), 3);
+            let mut payload = Vec::new();
+            zip.by_name(executable)
+                .unwrap()
+                .read_to_end(&mut payload)
+                .unwrap();
+            assert_eq!(payload, input);
+            let setup = format!("{base}-Setup.exe");
+            if system == "windows-x64" {
+                assert_eq!(fs::read(parent.join(&setup)).unwrap(), payload);
+                let sha = hex::encode(digest(&SHA256, input).as_ref());
+                assert_eq!(
+                    fs::read_to_string(parent.join(format!("{setup}.sha256"))).unwrap(),
+                    format!("{sha}  {setup}\n")
+                );
+            } else {
+                assert!(!parent.join(setup).exists());
+            }
+        }
+    }
+
     #[test]
     fn reject_non_native_files_missing_stamps_and_empty_shader_placeholders() {
         assert_eq!(platform(&[0; 256]), None);

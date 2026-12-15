@@ -142,3 +142,122 @@ fn busy_shortcut_blocks_removal_of_every_file() {
     drop(held);
     apply(Action::Uninstall, &p, None).unwrap();
 }
+
+/// Only a byte-verified copy of the release image is ever executed.
+/// Cargo's own target can be hard-linked to a build artifact.
+#[test]
+#[ignore = "requires CMSPARK_TEST_NATIVE_BINARY from the verified release build"]
+fn verified_release_upgrades_and_rolls_back_distinct_images() {
+    use std::{
+        env,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    const OLD: &[u8] = b"\0CMspark inert previous image\0";
+    const PREVIOUS: &str = "0.0.1";
+    let release = PathBuf::from(env::var_os("CMSPARK_TEST_NATIVE_BINARY").expect("release binary"));
+    assert!(release.is_absolute() && release.is_file());
+    let released = sha(&read(File::open(&release).unwrap(), LIMIT).unwrap());
+    let previous = sha(OLD);
+    assert_ne!(released, previous);
+
+    let (temp, paths) = fixture();
+    let binary = temp.path().join(EXE);
+    fs::copy(&release, &binary).unwrap();
+    assert_eq!(sha(&bytes(&binary, LIMIT).unwrap()), released);
+    let profile = temp.path().join("User Profile");
+    install(&paths, PREVIOUS, OLD).unwrap();
+    assert_eq!(fs::read(paths.program()).unwrap(), OLD);
+    let db = crate::Store::open(&paths.data).unwrap();
+    db.set("thread-label", "upgrade fixture").unwrap();
+    drop(db);
+    let database = paths.data.join("conversations.sqlite3");
+    let original = fs::read(&database).unwrap();
+    let shortcut = fs::read(&paths.link).unwrap();
+
+    let invoke = |flag: &str| {
+        let mut command = Command::new(&binary);
+        command
+            .arg(flag)
+            .current_dir(&profile)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        for key in ["PATH", "SystemRoot", "WINDIR", "LD_LIBRARY_PATH"] {
+            if let Some(value) = env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        for key in [
+            "USERPROFILE",
+            "HOME",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TMP",
+            "TEMP",
+            "TMPDIR",
+            "XDG_DATA_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_STATE_HOME",
+        ] {
+            let path = profile.join(key);
+            fs::create_dir_all(&path).unwrap();
+            command.env(key, path);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut child = command.spawn().unwrap();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if Instant::now() <= deadline => {
+                    assert!(status.success(), "{flag} failed with {status}");
+                    break;
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                result => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("{flag} did not finish within 15 seconds: {result:?}");
+                }
+            }
+        }
+        assert!(fs::read(&database).unwrap() == original);
+        assert!(fs::read(&paths.link).unwrap() == shortcut);
+        let (state, _) = Receipt::load(&paths).unwrap();
+        assert!(state.next.is_none());
+        assert_eq!(
+            sha(&bytes(&paths.program(), LIMIT).unwrap()),
+            state.current.sha
+        );
+        let backup = state.prior.as_ref().expect("previous image");
+        assert_eq!(
+            sha(&bytes(&paths.backup(backup), LIMIT).unwrap()),
+            backup.sha
+        );
+        state
+    };
+
+    let upgraded = invoke("--install-user");
+    assert_eq!(upgraded.current.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(upgraded.current.sha, released);
+    let prior = upgraded.prior.unwrap();
+    assert_eq!(prior.version, PREVIOUS);
+    assert_eq!(prior.sha, previous);
+    assert_eq!(fs::read(paths.backup(&prior)).unwrap(), OLD);
+
+    let reverted = invoke("--rollback-user");
+    assert_eq!(reverted.current.version, PREVIOUS);
+    assert_eq!(reverted.current.sha, previous);
+    assert_eq!(fs::read(paths.program()).unwrap(), OLD);
+    let saved = reverted.prior.unwrap();
+    assert_eq!(saved.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(saved.sha, released);
+    assert!(!paths.backup(&prior).exists());
+}

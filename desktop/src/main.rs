@@ -89,6 +89,7 @@ enum Page {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
     None,
+    Models,
     More,
     Rename,
     Delete,
@@ -193,6 +194,7 @@ struct Workspace {
     base: Entity<InputState>,
     key: Entity<InputState>,
     model: Entity<InputState>,
+    model_query: Entity<InputState>,
     endpoint: String,
     secret: Zeroizing<String>,
     chosen: String,
@@ -281,6 +283,8 @@ impl Workspace {
                 .placeholder("输入模型名称，或从下方选择")
                 .default_value(chosen.clone())
         });
+        let model_query =
+            cx.new(|cx| InputState::new(w, cx).placeholder("搜索列表，或输入完整模型 ID"));
         let editor = cx.weak_entity();
         let settings = cx.weak_entity();
         #[allow(unused_mut)]
@@ -324,6 +328,11 @@ impl Workspace {
             cx.observe(&key, |s, _, cx| s.check_key_change(cx)),
             w.observe(&base, cx, move |_, w, cx| {
                 let _ = settings.update(cx, |s, cx| s.address_changed(w, cx));
+            }),
+            cx.subscribe(&model_query, |s, _, e, cx| {
+                if s.panel == Panel::Models && matches!(e, InputEvent::Change) {
+                    cx.notify();
+                }
             }),
             cx.subscribe(&title, |s, _, e, cx| {
                 if matches!(e, InputEvent::PressEnter { .. }) {
@@ -455,6 +464,7 @@ impl Workspace {
             base,
             key,
             model,
+            model_query,
             endpoint,
             chosen,
             request_usage,
@@ -732,7 +742,10 @@ impl Workspace {
                 match result {
                     Ok(models) => {
                         self.connection = format!("已连接，找到 {} 个模型", models.len());
-                        if !models.is_empty() && self.model.read(cx).value().trim().is_empty() {
+                        if self.panel != Panel::Models
+                            && !models.is_empty()
+                            && self.model.read(cx).value().trim().is_empty()
+                        {
                             self.model
                                 .update(cx, |i, cx| i.set_value(models[0].clone(), w, cx));
                         }
@@ -890,6 +903,10 @@ impl Workspace {
             self.host.pair_settings = false;
             self.host.chat_setup = None;
             self.task_models = None;
+        }
+        if self.panel == Panel::Models && self.connection_state.request.is_some() {
+            self.connection_state.cancel_list();
+            self.connection.clear();
         }
         if self.page == Page::Resources {
             self.client.close_reader();

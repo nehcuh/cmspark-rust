@@ -122,6 +122,8 @@ jobs:
             if [[ "$RUNNER_OS" == Windows ]]; then absolute=$(cygpath -w "$absolute"); fi
             CMSPARK_TEST_NATIVE_ARCHIVE="$archive" CMSPARK_TEST_NATIVE_BINARY="$absolute" cargo test --locked -p cmspark-native --test package_native -- --ignored --exact verify_portable_installer | tee "$RUNNER_TEMP/install.log"
             grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/install.log"
+            CMSPARK_TEST_NATIVE_BINARY="$absolute" cargo test --locked --features standalone --bin cmspark-native -- --ignored --exact installer::tests::verified_release_upgrades_and_rolls_back_distinct_images | tee "$RUNNER_TEMP/upgrade.log"
+            grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/upgrade.log"
           fi
       - name: Start the Linux release under Xvfb
         if: runner.os == 'Linux'
@@ -129,15 +131,31 @@ jobs:
       - name: Exercise Mini, tray activation and a second launch on a private Linux desktop
         if: runner.os == 'Linux'
         run: bash desktop/tests/lifecycle-linux.sh target/release/cmspark-native
-      - name: Start the Windows release and close its main window
+      - name: Exercise the portable Windows desktop and the packaged Setup wizard
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./desktop/tests/standalone-windows.ps1 -Binary ./target/release/cmspark-native.exe
-      - name: Upload verified standalone ZIP and its build digest
+        run: |
+          $binary = './target/release/cmspark-native.exe'
+          $name = "CMspark-Native-v${env:APP_VERSION}-windows-x64-Setup.exe"
+          $folders = @(Get-ChildItem -LiteralPath dist-package -Directory -Filter "Native-${env:APP_VERSION}-windows-x64.*")
+          if ($folders.Count -ne 1) { throw 'Expected one current Windows package directory' }
+          $setup = Get-Item -LiteralPath (Join-Path $folders[0].FullName $name)
+          if ($setup.Name -cne $name -or $setup.PSIsContainer -or ($setup.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Invalid Windows installer'
+          }
+          $hash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash -ne $hash -or
+              [IO.File]::ReadAllText($setup.FullName + '.sha256') -cne "$hash  $name`n") {
+            throw 'Installer must match the verified release executable and its digest'
+          }
+          ./desktop/tests/standalone-windows.ps1 -Binary $binary -Installer $setup.FullName
+      - name: Upload verified standalone packages with their build digests
         uses: actions/upload-artifact@v4
         with:
           name: native-${{ runner.os }}
-          path: dist-package/Native-*/CMspark-Native-v*.zip*
+          path: |
+            dist-package/Native-*/CMspark-Native-v*.zip*
+            dist-package/Native-*/CMspark-Native-v*-windows-x64-Setup.exe*
           if-no-files-found: error
           compression-level: 0
 
@@ -150,11 +168,13 @@ jobs:
         with:
           path: artifacts
           pattern: native-*
-      - name: Stage only the tested ZIP files
+      - name: Stage the three tested ZIP files and the matching Windows installer
         run: |
+          set -euo pipefail
+          export LC_ALL=C
           mkdir dist-release
           bash scripts/stage-native-release.sh "v$(bash scripts/version.sh)"
-          (cd dist-release && sha256sum *.zip > SHA256SUMS)
+          (cd dist-release && sha256sum *.zip *.exe > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
           name: verified-desktops

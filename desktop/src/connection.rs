@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct State {
     pub provider: Provider,
+    pub(crate) generation: Arc<()>,
     pub request: Option<Arc<AtomicBool>>,
     address: String,
     approval: Option<(Provider, String, Zeroizing<String>)>,
@@ -16,6 +17,7 @@ pub struct State {
 impl State {
     pub fn new(address: SharedString) -> Self {
         Self {
+            generation: Arc::new(()),
             local: Endpoint::local(&address, "").ok(),
             address: address.trim().to_owned(),
             provider: Provider::Local,
@@ -24,7 +26,7 @@ impl State {
             remote: None,
         }
     }
-    fn cancel_list(&mut self) {
+    pub(crate) fn cancel_list(&mut self) {
         if let Some(request) = self.request.take() {
             request.store(true, Ordering::Release)
         }
@@ -38,6 +40,7 @@ impl State {
         }
     }
     pub(super) fn revoke(&mut self) {
+        self.generation = Arc::new(());
         self.cancel_list();
         self.approval = None;
         self.revoke_active();
@@ -286,6 +289,11 @@ impl Workspace {
             let name = self.model.read(cx).value().trim().to_string();
             if name.is_empty() || name.len() > 512 || name.chars().any(char::is_control) {
                 self.connection = "请填写有效的模型名称".into();
+                cx.notify();
+                return;
+            }
+            if !key.is_empty() && name.contains(key.as_str()) {
+                self.connection = "模型名称不能包含 API 密钥。".into();
                 cx.notify();
                 return;
             }

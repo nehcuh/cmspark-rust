@@ -14,6 +14,7 @@ mod login;
 pub(crate) mod migrate;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod minutes;
+mod model_picker;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod schedules;
 #[cfg(feature = "native-runtime")]
@@ -35,6 +36,8 @@ mod updates;
     target_arch = "aarch64"
 ))]
 pub(super) mod visual_preview;
+#[cfg(any(windows, all(test, feature = "native-runtime")))]
+mod windows_chrome;
 #[cfg(not(feature = "native-runtime"))]
 impl Workspace {
     fn studio_view(&self, _: bool, cx: &Context<Self>) -> Div {
@@ -384,7 +387,9 @@ impl Workspace {
                     .h(px(55.))
                     .flex_none()
                     .justify_end()
-                    .window_control_area(WindowControlArea::Drag)
+                    .when(!cfg!(windows), |v| {
+                        v.window_control_area(WindowControlArea::Drag)
+                    })
                     .child(
                         tool(
                             "collapse",
@@ -532,9 +537,11 @@ impl Workspace {
             .px_5()
             .flex_none()
             .gap_2()
-            .window_control_area(WindowControlArea::Drag)
+            .when(!cfg!(windows), |v| {
+                v.window_control_area(WindowControlArea::Drag)
+            })
             .when(!side, |r| {
-                r.pl(px(86.))
+                r.when(!cfg!(windows), |r| r.pl(px(86.)))
                     .child(
                         tool(
                             "expand",
@@ -1095,20 +1102,20 @@ impl Workspace {
                         h_flex()
                             .gap_2()
                             .child(
-                                h_flex()
-                                    .id("choose")
-                                    .test_support()
-                                    .cursor_pointer()
+                                Button::new("choose")
+                                    .small()
+                                    .accessibility_label(if self.linked() {
+                                        "Companion 连接"
+                                    } else {
+                                        "选择对话模型"
+                                    })
+                                    .tooltip(name.clone())
                                     .min_w_0()
                                     .max_w(relative(if narrow { 0.64 } else { 0.56 }))
                                     .h(px(33.))
-                                    .px_2p5()
-                                    .gap_2()
                                     .rounded(px(10.))
-                                    .bg(t.muted)
-                                    .hover(|d| d.bg(t.accent))
-                                    .text_color(t.secondary_foreground)
-                                    .child(
+                                    .disabled(unavailable)
+                                    .icon(
                                         icon(if self.linked() { "link" } else { "cpu" })
                                             .size(px(16.)),
                                     )
@@ -1117,7 +1124,7 @@ impl Workspace {
                                     )
                                     .child(icon("chevron-down").size(px(14.)))
                                     .on_click(
-                                        cx.listener(|s, _, w, cx| s.page(Page::Settings, w, cx)),
+                                        cx.listener(|s, _, w, cx| s.open_model_picker(w, cx)),
                                     ),
                             )
                             .child(
@@ -1335,28 +1342,6 @@ impl Workspace {
                         .child(muted(self.connection.clone(), cx).flex_1()),
                 )
                 .child(field("模型名称", &self.model))
-                .children(self.models.iter().map(|name| {
-                    let value = name.clone();
-                    h_flex()
-                        .id(SharedString::from(format!("model-{name}")))
-                        .test_support()
-                        .gap_3()
-                        .p_3()
-                        .rounded(px(10.))
-                        .bg(t.muted)
-                        .hover(|d| d.bg(t.accent))
-                        .cursor_pointer()
-                        .child(icon("box"))
-                        .child(div().flex_1().min_w_0().child(name.clone()))
-                        .when(self.model.read(cx).value().as_ref() == name, |r| {
-                            r.child(icon("check").text_color(t.primary))
-                        })
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            s.model
-                                .update(cx, |m, cx| m.set_value(value.clone(), w, cx));
-                            cx.notify()
-                        }))
-                }))
                 .child(
                     h_flex()
                         .justify_end()
@@ -1385,6 +1370,9 @@ impl Workspace {
                                 .on_click(cx.listener(|s, _, w, cx| s.settings(true, w, cx))),
                         ),
                 )
+                .when(!self.models.is_empty(), |form| {
+                    form.child(self.settings_model_list(cx))
+                })
                 .child(div().bg(t.border).h_px().my_1())
                 .child(
                     v_flex()
@@ -1603,6 +1591,19 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(windows)]
+        {
+            self.windows_frame(w, cx)
+        }
+        #[cfg(not(windows))]
+        {
+            self.workspace_content(w, cx)
+        }
+    }
+}
+
+impl Workspace {
+    fn workspace_content(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = cx.theme();
         #[cfg(feature = "native-runtime")]
         if self.studio.quitting {
@@ -1702,7 +1703,9 @@ impl Render for Workspace {
             )
         });
         let main = main
-            .when(self.panel != Panel::None, |v| v.child(self.manage(w, cx)))
+            .when(!matches!(self.panel, Panel::None | Panel::Models), |v| {
+                v.child(self.manage(w, cx))
+            })
             .when(self.busy() && !self.sending(), |v| {
                 v.child(
                     h_flex()
@@ -1738,7 +1741,13 @@ impl Render for Workspace {
             })
             .when_else(
                 self.page == Page::Chat,
-                |v| v.child(self.chat(narrow, w, cx)),
+                |v| {
+                    v.when_else(
+                        self.panel == Panel::Models,
+                        |v| v.child(self.model_picker(narrow, cx)),
+                        |v| v.child(self.chat(narrow, w, cx)),
+                    )
+                },
                 |v| {
                     v.child(
                         div()
