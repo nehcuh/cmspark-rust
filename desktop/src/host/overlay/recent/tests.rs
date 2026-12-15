@@ -10,6 +10,61 @@ fn plain(db: &mut Store, text: &str) -> Turn {
 }
 
 #[gpui_kit::test]
+fn public_id_badges_copy_without_navigation_in_sidebar_and_quick_history(cx: &mut TestAppContext) {
+    let (main, app) = crate::tests::fixture(cx, false);
+    let id = cx
+        .update_window(main, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                let db = s.local.as_mut().unwrap();
+                let item = plain(db, &"同名标题".repeat(40));
+                db.select(0).unwrap();
+                s.set_input("工作区草稿".into(), w, cx);
+                s.refresh(cx);
+                cx.notify();
+                item.thread
+            })
+        })
+        .unwrap();
+    let badge = gpui_kit::SharedString::from(format!("thread-id-{id}"));
+    cx.update_window(main, |_, w, cx| {
+        w.render_frame(cx);
+        let row = w.find("thread-1").bounds();
+        let button = w.find(badge.clone()).bounds();
+        assert!(
+            button.left() > row.center().x && button.right() <= row.right(),
+            "{button:?} {row:?}"
+        );
+        w.click(badge.clone(), cx);
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), id);
+        w.render_frame(cx);
+        w.click(badge.clone(), cx);
+        assert!(!app.read(cx).active());
+        assert_eq!(app.read(cx).input.read(cx).value().as_ref(), "工作区草稿");
+        app.update(cx, open);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let quick = app.read_with(cx, |s, _| s.studio.quick.window.unwrap());
+    cx.update_window(quick, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("quick-recent", cx);
+        w.render_frame(cx);
+        let row = w.find("quick-history-0").bounds();
+        let button = w.find(badge.clone()).bounds();
+        assert!(
+            button.left() > row.center().x && button.right() <= row.right(),
+            "{button:?} {row:?}"
+        );
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("test".into()));
+        w.click(badge, cx);
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), id);
+        assert!(app.read(cx).studio.quick.thread.is_empty());
+        assert!(!app.read(cx).active());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn a_result_moving_under_a_held_pointer_does_not_open_another_thread(cx: &mut TestAppContext) {
     use gpui_kit::{MouseButton, VisualTestContext};
     let (_, app) = crate::tests::fixture(cx, false);

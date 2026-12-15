@@ -8,6 +8,7 @@ use crate::{
     store::jobs::Service,
 };
 use std::path::PathBuf;
+mod agents;
 mod center;
 mod conversation;
 mod profiles;
@@ -15,9 +16,12 @@ mod profiles;
 mod terminal;
 
 pub struct Tools {
+    agents: agents::Discovery,
     pub(crate) hub: Option<crate::hub::Hub>,
     pub show: bool,
     mode: Mode,
+    advanced: bool,
+    picker: Option<uuid::Uuid>,
     http: bool,
     endpoint: Entity<TextareaState>,
     program: Option<PathBuf>,
@@ -32,11 +36,17 @@ pub struct Tools {
     conversation: Option<conversation::Selection>,
 }
 impl Tools {
+    pub(in crate::ui) fn mode(&self) -> Mode {
+        self.mode
+    }
     pub fn new(w: &mut Window, cx: &mut Context<Workspace>) -> Self {
         Self {
+            agents: Default::default(),
             hub: None,
             show: !cfg!(target_os = "macos"),
             mode: Mode::Terminal,
+            advanced: false,
+            picker: None,
             http: false,
             endpoint: cx.new(|cx| {
                 TextareaState::new(w, cx)
@@ -55,11 +65,7 @@ impl Tools {
                     .auto_grow(1, 4)
                     .placeholder(r#"启动参数数组，如 ["--version"]"#)
             }),
-            target: cx.new(|cx| {
-                TextareaState::new(w, cx)
-                    .auto_grow(1, 4)
-                    .placeholder("工具名、资源 URI、提示词名或智能体任务")
-            }),
+            target: cx.new(|cx| TextareaState::new(w, cx).auto_grow(1, 4)),
             content: cx.new(|cx| {
                 TextareaState::new(w, cx)
                     .auto_grow(1, 4)
@@ -67,6 +73,14 @@ impl Tools {
             }),
         }
     }
+    fn change_operation(&mut self, mode: Mode, w: &mut Window, cx: &mut Context<Workspace>) {
+        self.picker = None;
+        self.mode = mode;
+        for field in [&self.target, &self.content] {
+            field.update(cx, |input, cx| input.set_value("", w, cx));
+        }
+    }
+
     fn prepare(&self, cx: &App) -> Result<Prepared> {
         if let Some(entry) = &self.profiles.selected {
             let mut p = entry.prepare(
@@ -98,7 +112,72 @@ impl Tools {
     }
 }
 impl Workspace {
+    fn tool_controls_available(&self) -> bool {
+        self.local.is_some()
+            && !self.disconnected
+            && !self.studio.quitting
+            && !self.studio.migration.busy()
+            && !self.studio.runtime.busy(Service::Tools)
+            && self.held_agent().is_none()
+            && self.plugin_review().is_none()
+            && self.studio.tools.form_available()
+    }
+
+    fn can_switch_tool_mode(&self) -> bool {
+        self.page == Page::Resources && self.can_open_tool_settings()
+    }
+
+    pub(in crate::ui) fn can_open_tool_settings(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.studio.mac.desktop.busy() || self.studio.mac.desktop.review().is_some() {
+            return false;
+        }
+        self.tool_controls_available() && self.studio.tools.conversation.is_none()
+    }
+
+    pub(in crate::ui) fn open_tool_mode(
+        &mut self,
+        mode: Mode,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page != Page::Resources || self.local.is_none() || self.studio.quitting {
+            return;
+        }
+        if !self.can_switch_tool_mode() {
+            if self.plugin_review().is_some() && self.studio.tools.hub.is_none() {
+                self.studio.tools.show = true;
+            }
+            self.notice = "请先完成或取消当前操作，再切换工具。".into();
+            cx.notify();
+            return;
+        }
+        self.notice.clear();
+        self.studio.cancel_approvals();
+        let tools = &mut self.studio.tools;
+        tools.show = true;
+        tools.select(None, w, cx);
+        tools.mode = mode;
+        tools.advanced = mode.mcp() && mode != Mode::List;
+        self.load_profiles();
+        if mode == Mode::Agent {
+            self.discover_agents(cx);
+        }
+        cx.notify();
+    }
+
+    fn can_choose_tool_path(&self) -> bool {
+        let t = &self.studio.tools;
+        self.tool_form_current() && t.profiles.selected.is_none() && !(t.mode.mcp() && t.http)
+    }
+
     fn choose_tool_path(&mut self, folder: bool, cx: &mut Context<Self>) {
+        if !self.can_choose_tool_path() {
+            return;
+        }
+        // Navigation, changing connection and a newer picker all retire the old dialog.
+        let ticket = uuid::Uuid::new_v4();
+        self.studio.tools.picker = Some(ticket);
         let pick = cx.prompt_for_paths(PathPromptOptions {
             files: !folder,
             directories: folder,
@@ -115,10 +194,14 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let selected = pick.await;
             let _ = this.update(cx, |s, cx| {
-                let tools = &mut s.studio.tools;
-                if s.page != Page::Resources || !tools.show || tools.pending.is_some() {
+                if s.studio.tools.picker != Some(ticket) {
                     return;
                 }
+                s.studio.tools.picker = None;
+                if !s.can_choose_tool_path() {
+                    return;
+                }
+                let tools = &mut s.studio.tools;
                 match selected {
                     Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
                         if folder {
@@ -176,16 +259,196 @@ impl Workspace {
                     .on_click(cx.listener(|s, _, w, cx| s.open_hub(w, cx))),
             )
     }
+    fn tool_tabs(&self, cx: &Context<Self>) -> Div {
+        let current = self.studio.tools.mode;
+        h_flex().gap_1().flex_wrap().children(
+            [
+                (Mode::Terminal, "命令行"),
+                (Mode::List, "MCP"),
+                (Mode::Agent, "ACP 智能体"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (mode, label))| {
+                let active = current == mode || (mode.mcp() && current.mcp());
+                Button::new(("tool-mode", i))
+                    .small()
+                    .label(label)
+                    .when_else(active, |b| b.primary(), |b| b.ghost())
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        if !active && s.studio.tools.show && s.studio.tools.hub.is_none() {
+                            s.open_tool_mode(mode, w, cx);
+                        }
+                    }))
+            }),
+        )
+    }
+
+    fn tool_form_current(&self) -> bool {
+        self.page == Page::Resources
+            && self.tool_controls_available()
+            && self.studio.tools.show
+            && self.studio.tools.hub.is_none()
+    }
+
+    fn mcp_connection(&self, cx: &Context<Self>) -> Div {
+        let t = &self.studio.tools;
+        h_flex()
+            .gap_2()
+            .flex_wrap()
+            .justify_between()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("连接 MCP 服务"),
+            )
+            .child(
+                Button::new("mcp-discover")
+                    .small()
+                    .icon(icon("grid-2x2"))
+                    .label("发现与安装")
+                    .disabled(!t.plugin_idle())
+                    .on_click(cx.listener(|s, _, w, cx| s.open_hub_kind(false, w, cx))),
+            )
+    }
+
+    fn mcp_transport(&self, cx: &Context<Self>) -> Div {
+        let t = &self.studio.tools;
+        h_flex().gap_1().flex_wrap().children(
+            [(false, "本机程序"), (true, "HTTP 服务")]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (remote, label))| {
+                    Button::new(("mcp-transport", i))
+                        .small()
+                        .label(label)
+                        .when_else(remote == t.http, |b| b.primary(), |b| b.ghost())
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            let t = &s.studio.tools;
+                            if !s.tool_form_current()
+                                || !t.mode.mcp()
+                                || t.http == remote
+                                || t.profiles.selected.is_some()
+                            {
+                                return;
+                            }
+                            s.studio.tools.select(None, w, cx);
+                            s.studio.tools.http = remote;
+                            s.notice.clear();
+                            cx.notify();
+                        }))
+                }),
+        )
+    }
+
+    fn mcp_operations(&self, cx: &Context<Self>) -> Div {
+        let t = &self.studio.tools;
+        v_flex()
+            .gap_2()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .pt_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .justify_between()
+                    .flex_wrap()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("使用此连接"))
+                    .child(
+                        Button::new("mcp-advanced")
+                            .small()
+                            .ghost()
+                            .icon(icon(if t.advanced {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            }))
+                            .label(if t.advanced {
+                                "收起高级操作"
+                            } else {
+                                "高级操作"
+                            })
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                if !s.tool_form_current() || !s.studio.tools.mode.mcp() {
+                                    return;
+                                }
+                                let t = &mut s.studio.tools;
+                                t.advanced = !t.advanced;
+                                if !t.advanced {
+                                    t.change_operation(Mode::List, w, cx);
+                                }
+                                s.notice.clear();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(t.advanced, |v| {
+                v.child(
+                    h_flex().gap_1().flex_wrap().children(
+                        Mode::ALL
+                            .into_iter()
+                            .filter_map(|mode| {
+                                let label = match mode {
+                                    Mode::List => "查询能力",
+                                    Mode::Call => "调用工具",
+                                    Mode::Read => "读取资源",
+                                    Mode::Prompt => "获取提示词",
+                                    Mode::Terminal | Mode::Agent => return None,
+                                };
+                                Some((mode, label))
+                            })
+                            .enumerate()
+                            .map(|(i, (mode, label))| {
+                                Button::new(("mcp-operation", i))
+                                    .small()
+                                    .label(label)
+                                    .when_else(mode == t.mode, |b| b.primary(), |b| b.ghost())
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        let t = &s.studio.tools;
+                                        if !s.tool_form_current()
+                                            || !t.advanced
+                                            || !t.mode.mcp()
+                                            || t.mode == mode
+                                        {
+                                            return;
+                                        }
+                                        s.studio.tools.change_operation(mode, w, cx);
+                                        s.notice.clear();
+                                        cx.notify();
+                                    }))
+                            }),
+                    ),
+                )
+            })
+            .when(t.mode == Mode::List && !t.advanced, |v| {
+                v.child(muted(
+                    "先查询可用的工具、资源和提示词。需要手动调用时，展开高级操作。",
+                    cx,
+                ))
+            })
+    }
+
     pub(super) fn tools_view(&self, cx: &Context<Self>) -> Div {
         let rt = &self.studio.runtime;
         let t = &self.studio.tools;
-        let mut panel = box_view(cx).child(heading(
-            "terminal",
-            0x247b72,
-            "程序与工具",
-            "选择本机程序或 MCP 服务。运行前逐次核对，模型无法自行执行。",
-            cx,
-        ));
+        let (glyph, title, sub) = match (self.studio.tool_settings, t.mode) {
+            (true, Mode::Agent) => (
+                "terminal",
+                "ACP 智能体",
+                "选择已安装的智能体和项目目录。保存为连接后，可在下次任务中复用。",
+            ),
+            (true, mode) if mode.mcp() => (
+                "plug",
+                "MCP 连接",
+                "添加服务或选择已保存的连接。需要查询或调用时再核对并运行。",
+            ),
+            _ => (
+                "terminal",
+                "程序与工具",
+                "每次运行前请核对程序、目标和参数。批准仅对本次操作有效。",
+            ),
+        };
+        let mut panel = box_view(cx).child(heading(glyph, 0x247b72, title, sub, cx));
         if rt.busy(Service::Tools) {
             return panel.child(self.progress(Service::Tools, cx));
         }
@@ -267,84 +530,108 @@ impl Workspace {
                     .truncate(),
                 )
         };
-        panel = panel
-            .child(self.profiles_view(cx))
-            .when_some(self.conversation_controls(cx), |v, controls|v.child(controls))
-            .child(
+        if !self.studio.tool_settings {
+            panel = panel.child(self.tool_tabs(cx));
+        }
+        #[cfg(target_os = "macos")]
+        if t.mode == Mode::Terminal {
+            panel = panel.child(
                 h_flex()
-                    .gap_1()
+                    .gap_2()
                     .flex_wrap()
-                    .children(Mode::ALL.into_iter().enumerate().map(|(i, mode)| {
-                        Button::new(("tool-mode", i))
-                            .small()
-                            .label(mode.label())
-                            .when_else(t.mode == mode, |b| b.primary(), |b| b.ghost())
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                let tools = &mut s.studio.tools;
-                                if tools.mode != mode {
-                                    if mode==Mode::Terminal||mode.mcp()!=tools.mode.mcp(){
-                                        tools.conversation=None;
-                                        tools.profiles.selected=None;
-                                    }
-                                    tools.mode = mode;
-                                    tools.target.update(cx, |v, cx| v.set_value("", w, cx));
-                                    tools.content.update(cx, |v, cx| v.set_value("", w, cx));
-                                }
-                                cx.notify()
-                            }))
-                    })),
-            )
-            .map(|v|{
-                #[cfg(target_os="macos")]
-                let v=v.when(t.mode == Mode::Terminal, |v|v.child(
-                    h_flex().gap_2().flex_wrap().child(self.terminal_button(cx))
-                        .child(muted("单独选择目录，只接受本机键入。",cx))
-                ));
-                v
-            })
-            .when(t.profiles.selected.is_none(),|v|v
-            .when(t.mode.mcp(),|v|v.child(h_flex().gap_2().children([(false,"本机程序"),(true,"HTTP 服务")].into_iter().enumerate().map(|(i,(remote,label))|{
-                Button::new(("mcp-transport",i)).small().label(label)
-                .when_else(remote==t.http,|b|b.primary(),|b|b.ghost())
-                .on_click(cx.listener(move|s,_,w,cx|{
-                    let t=&mut s.studio.tools;
-                    if t.http!=remote{
-                       t.http=remote;
-                       for f in [&t.target,&t.content]{f.update(cx,|v,cx|v.set_value("",w,cx));}
-                       s.notice.clear();
-                       cx.notify()
-                    }
-                }))
-            }))))
-            .when_else(t.mode.mcp() && t.http, |v|v.child(Textarea::new(&t.endpoint)), |v|v
-                .child(choice(false, "选择程序", &t.program))
-                .child(choice(true, "选择目录", &t.directory))
-                .child(Textarea::new(&t.arguments))))
-            .when(!matches!(t.mode, Mode::List | Mode::Terminal), |v| {
-                v.child(Textarea::new(&t.target))
+                    .child(self.terminal_button(cx))
+                    .child(muted("单独选择工作目录，只接受本机键入。", cx)),
+            );
+        }
+        if t.mode.mcp() {
+            panel = panel.child(self.mcp_connection(cx));
+        }
+        if t.mode != Mode::Terminal {
+            panel = panel
+                .child(self.profiles_view(cx))
+                .when_some(self.conversation_controls(cx), |v, controls| {
+                    v.child(controls)
+                });
+        }
+        if t.profiles.selected.is_none() {
+            if t.mode == Mode::Agent {
+                panel = panel.child(self.agent_choices(cx));
+            }
+            if t.mode.mcp() {
+                panel = panel.child(self.mcp_transport(cx));
+            }
+            if t.mode.mcp() && t.http {
+                panel = panel
+                    .child(Textarea::new(&t.endpoint).aria_label("MCP 服务地址"))
+                    .child(muted("支持公网 HTTPS 和本机回环 HTTP，不跟随跳转。需要 Bearer 凭据时，请先将 HTTPS 地址保存为连接。", cx));
+            } else {
+                panel = panel
+                    .child(choice(false, "选择程序", &t.program))
+                    .child(choice(true, "工作目录", &t.directory))
+                    .child(muted("工作目录是程序启动时所在的文件夹。程序可使用你的账户权限访问其他文件或联网。", cx))
+                    .child(Textarea::new(&t.arguments).aria_label("启动参数"));
+            }
+            if t.mode != Mode::Terminal {
+                panel = panel.child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(self.profile_button(cx))
+                        .child(muted("只保存连接，暂不运行。", cx)),
+                );
+            }
+        }
+        if t.mode.mcp() {
+            panel = panel.child(self.mcp_operations(cx));
+        }
+        let target = match t.mode {
+            Mode::Call => Some("工具名称"),
+            Mode::Read => Some("资源 URI"),
+            Mode::Prompt => Some("提示词名称"),
+            Mode::Agent => Some("智能体任务"),
+            Mode::Terminal | Mode::List => None,
+        };
+        panel = panel
+            .when_some(target, |v, label| {
+                v.child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                        .child(Textarea::new(&t.target).aria_label(label)),
+                )
             })
             .when(matches!(t.mode, Mode::Call | Mode::Prompt), |v| {
-                v.child(Textarea::new(&t.content))
+                v.child(Textarea::new(&t.content).aria_label("JSON 参数"))
             })
             .child(muted(
                 match t.mode {
                     Mode::Agent => "仅接收文本答复。智能体的权限申请、文件和终端反向请求会被拒绝。",
                     Mode::Terminal => "逐个传递参数。仅显示标准输出，超时 3 分钟。请勿填写凭据。",
-                    _ if t.conversation.is_some() => "沿用已确认的服务进程，每次调用前重新核对目录、参数和凭据。",
-                    _ if t.http => "支持公网 HTTPS 和本机回环 HTTP，不跟随跳转。需要 Bearer 凭据时，请先将 HTTPS 地址保存为连接。",
-                    _ => "每次新建 MCP 会话。运行目录查询也会启动所选服务，请勿在启动参数中填写凭据。",
+                    _ if t.conversation.is_some() => {
+                        "沿用已确认的服务进程，每次调用前重新核对目录、参数和凭据。"
+                    }
+                    _ if t.http => "批准后会向服务发送本次请求，服务可能更改外部数据。",
+                    _ => "每次新建 MCP 会话。查询服务能力也会启动程序，请勿在启动参数中填写凭据。",
                 },
                 cx,
             ))
             .child(
                 h_flex().gap_2().flex_wrap().child(
                     Button::new("prepare-process")
-                        .label("核对本次运行")
+                        .label(if t.mode == Mode::List {
+                            "核对并查询能力"
+                        } else {
+                            "核对本次运行"
+                        })
                         .disabled(t.profiles.selected.is_some() && !t.current(self.local.as_ref()))
                         .primary()
                         .on_click(cx.listener(|s, _, _, cx| {
+                            if !s.tool_form_current() {
+                                return;
+                            }
                             s.notice.clear();
-                            #[cfg(target_os="macos")]
+                            s.studio.tools.picker = None;
+                            #[cfg(target_os = "macos")]
                             s.studio.mac.desktop.clear();
                             match s.studio.tools.prepare(cx) {
                                 Ok(p) => {
@@ -392,7 +679,7 @@ impl Workspace {
                             }
                             cx.notify()
                         })),
-                ).when(t.mode!=Mode::Terminal && t.profiles.selected.is_none(), |v|v.child(self.profile_button(cx))),
+                ),
             );
         panel
             .when(!rt.tool_status.is_empty(), |v| {
@@ -400,7 +687,7 @@ impl Workspace {
             })
             .when_some(rt.tool_output.as_ref(), |v, text| {
                 v.child(
-                    h_flex().justify_between().child("程序返回内容").child(
+                    h_flex().justify_between().child("上次运行结果").child(
                         Button::new("clear-output")
                             .small()
                             .ghost()

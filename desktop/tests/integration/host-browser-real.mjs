@@ -102,6 +102,7 @@ const articleRequests=[]
 let articleTab, changeLink, linkChanged=false
 let flow = "deny"
 const issued = []
+const desktopItems = ["ITEM_PLUM", "ITEM_MAPLE", "ITEM_OAK"]
 // Keep an explicit decision for every legacy BrowserBridge operation. Newly
 // added names must be reviewed before the integration fixture accepts them.
 const allowed = ["list_tabs","browser_download","downloads_find","screenshot","analyze_image","create_tab","close_tab","get_page_text","get_visible_page_structure","get_interactive_snapshot",
@@ -186,7 +187,8 @@ function decide(request) {
     round++
     return []
   }
-  assert.deepEqual(request.tools.map(t => t.function.name).sort(), [...allowed,...desktopTools].sort())
+  const expected = flow === "desktop-web" ? [...allowed] : [...allowed,...desktopTools]
+  assert.deepEqual(request.tools.map(t => t.function.name).sort(), expected.sort())
   assert(!JSON.stringify(request.messages).includes("HIDDEN_"))
   const results = request.messages.filter(m => m.role === "tool").map(m => JSON.parse(m.content))
   assert(results.every(x => x.success))
@@ -197,6 +199,25 @@ function decide(request) {
     const args = name === "list_tabs" || name === "create_tab" ? extra : { tabId, ...extra }
     issued.push(name)
     return { id: "call-" + issued.length, type: "function", function: { name, arguments: JSON.stringify(args) } }
+  }
+  if (flow === "desktop-web") {
+    assert.equal(request.messages[0].role, "system")
+    assert.deepEqual(request.messages.filter(m => m.role === "user"), [
+      { role: "user", content: "使用 Computer Use 查看前三项" },
+    ])
+    switch (round++) {
+      case 0: return [tool("list_tabs")]
+      case 1:
+        assert.equal(data.find(t => t.id === tabId)?.origin, origin)
+        return [tool("get_page_text")]
+      case 2:
+        assert.equal(data.tab_id, tabId)
+        assert.equal(data.origin, origin)
+        assert.match(data.observation_id, /^[a-f0-9-]{36}$/)
+        assert.deepEqual(data.text.match(/ITEM_[A-Z]+/g), desktopItems)
+        return []
+      default: throw Error("Unexpected desktop web tool request")
+    }
   }
   if(flow.startsWith("article-")){
     const targetOrigin=new URL(articleTarget).origin
@@ -876,6 +897,11 @@ async function exerciseBrowser() {
     }
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" })
     if (req.url === "/") return res.end(fixture)
+    if (req.url === "/desktop-items") {
+      return res.end("<!doctype html><title>Saved items</title><main>" +
+        desktopItems.map(item => "<p>" + item + "</p>").join("") +
+        "<p hidden>HIDDEN_ITEM_SECRET</p></main>")
+    }
     if(req.url==="/files")return res.end('<!doctype html><title>Text links</title>'+Object.values(directFiles)
       .map(file=>'<a href="'+file.path+'" download>'+file.label+'</a>').join("<br>"))
     if(req.url==="/picture") return res.end('<!doctype html><title>Review</title><h1>Fixture pictures</h1><img style="position:absolute;left:12px;top:105px" class="chart" src="/chart.svg">')
@@ -900,7 +926,8 @@ async function exerciseBrowser() {
       const request = JSON.parse(body)
       if (request.stream === true) return answerMini(request,res)
       const tool_calls = decide(request)
-      const message = tool_calls.length ? { role: "assistant", content: null, tool_calls } : { role: "assistant", content: "Fixture complete" }
+      const answer = flow === "desktop-web" ? desktopItems.join(", ") : "Fixture complete"
+      const message = tool_calls.length ? { role: "assistant", content: null, tool_calls } : { role: "assistant", content: answer }
       res.writeHead(200, { "Content-Type": "application/json" })
       res.end(JSON.stringify({ choices: [{ index: 0, finish_reason: tool_calls.length ? "tool_calls" : "stop", message }] }))
     } catch (e) {
@@ -975,6 +1002,7 @@ async function exerciseBrowser() {
     window.events=[]
     chrome.runtime.onMessage.addListener(m=>{
       let stage
+      if (m.type === "chat.done" && m.content?.includes(${JSON.stringify(desktopItems.join(", "))})) stage = "three_items"
       if(m.type==="security.confirmation.request" && m.thread_id?.startsWith("mcp-")) stage=m.tool_name
       if(m.type==="security.confirmation.request" && m.tool_name==="browser_download" && typeof m.code_preview==="string")
         stage=m.code_preview.includes("第 2 步")?"save_review":m.code_preview.includes("第 1 步")?"fetch_review":"unknown_review"
@@ -1096,6 +1124,28 @@ async function exerciseBrowser() {
     await sleep(850)
   }
   console.log("PASS document link reviewed once, denial, changed href and redirected receipt refused, background tab read only after fresh approvals")
+  // Submit through the desktop composer while Chrome is on another thread.
+  // Two independent Cockpit prompts are required even with a panel cruise grant.
+  await visit("/desktop-items")
+  flow = "desktop-web"
+  round = 0
+  rust.stdin.write("desktop-web\n")
+  const web = await wait("desktop web submission", () => records.find(r => r.action === "desktop-web"))
+  assert(web.busy && web.tools && web.peers === 1 && web.remaining > 0)
+  assert.match(web.thread, /^[0-9a-f]{24}$/)
+  await confirm("list_tabs")
+  await confirm("get_page_text")
+  await wait("desktop web reply on the originating thread", () => panel.read(
+    'events.some(([k,t,,,,stage])=>k==="chat.done"&&t===' + JSON.stringify(web.thread) + '&&stage==="three_items")'))
+  assert.equal(round, 3)
+  assert.equal(issued.length, 0)
+  rust.stdin.write("desktop-web-receipts\n")
+  const receipts = await wait("desktop web receipts", () => records.find(r => r.action === "desktop-web-receipts"))
+  assert.equal(receipts.thread, web.thread)
+  assert.equal(receipts.remaining, web.remaining)
+  assert.equal(receipts.busy, false)
+  console.log("PASS desktop web task, two manual approvals despite panel cruise, three visible items and matching history receipts")
+  await sleep(850)
   await visit("/files")
   for(const kind of downloadCases){
     flow=kind

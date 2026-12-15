@@ -43,7 +43,12 @@ ${workspaceThemeCSS}
 .cm-nav-conversation-body{display:flex;flex-direction:column;flex:1;min-height:0;overflow-y:auto}.cm-nav-conversation-body[hidden]{display:none}
 .cm-nav-search{box-sizing:border-box;width:100%;border:1px solid ${tokens.border};border-radius:${tokens.radiusMd}px;padding:9px 10px;font:inherit;font-size:12px;background:${tokens.bgElevated};color:${tokens.text}}
 .cm-nav-threads{flex:1;min-height:80px;overflow-y:auto;margin-top:4px}
-.cm-nav-thread{min-height:38px;color:${tokens.textSecondary}}
+.cm-nav-thread-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;min-width:0}
+.cm-nav-thread{min-width:0;min-height:38px;color:${tokens.textSecondary};gap:4px;padding-inline-end:4px}
+.cm-thread-id{flex-shrink:0;cursor:copy;font:500 11px/1.3 ${tokens.fontMono};min-height:28px;box-sizing:content-box;width:9ch;padding:0 5px;border:0;border-radius:${tokens.radiusMd}px;color:${tokens.textMuted};background:transparent;white-space:nowrap}
+.cm-thread-id:is(:hover,:focus-visible,[data-copied="true"]){color:${tokens.accentText};background:${tokens.accentSoft}}
+.cm-thread-id[data-copied="false"]{color:${tokens.danger}}
+.cm-nav-thread-row button:focus-visible{outline-offset:-2px}
 .cm-nav-thread>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
 .cm-nav-item[aria-current="true"],.cm-nav-thread[aria-current="page"]{background:${tokens.navSelected};color:${tokens.text};font-weight:500}
 .cm-nav-running{color:${tokens.success};font-size:20px}

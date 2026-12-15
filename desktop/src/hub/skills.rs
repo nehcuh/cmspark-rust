@@ -21,6 +21,24 @@ const SOURCES: [(&str, &str); 3] = [
     ("Agents", ".agents/skills"),
 ];
 
+/// Only inspect the selected manifest. Never scan siblings, read supporting
+/// files, or follow links. The confirmation uses this exact text snapshot.
+pub(crate) fn selected(path: &Path) -> Result<Entry> {
+    if path.file_name().and_then(|n| n.to_str()) != Some("SKILL.md") {
+        return Err("请选择名为 SKILL.md 的技能文件。".into());
+    }
+    let text = super::local::read(path, MAX_BYTES as u64)
+        .ok_or("无法读取文件。请选取本机的 UTF-8 纯文本 SKILL.md，最大 32 KiB。")?;
+    let (_, name, description) = checked(&text)
+        .ok_or("需要包含 name、description 和正文的纯文本技能，不支持脚本或敏感内容。")?;
+    Ok(Entry::skill(
+        "手动导入",
+        name,
+        description,
+        text.to_string(),
+    ))
+}
+
 pub(super) fn discover(home: &Path) -> Vec<Entry> {
     let mut found = Vec::new();
     for (source, relative) in SOURCES {
@@ -267,6 +285,24 @@ mod tests {
     }
 
     #[test]
+    fn manual_file_accepts_only_the_selected_passive_manifest() {
+        let temp = crate::store::private_test_dir();
+        let home = temp.path().canonicalize().unwrap();
+        let path = write(&home, "manual", SAMPLE);
+        assert_eq!(selected(&path).unwrap().name, "weekly");
+        let other = path.with_file_name("README.md");
+        fs::write(&other, SAMPLE).unwrap();
+        assert!(selected(&other).is_err());
+        fs::write(&path, format!("{SAMPLE}\n```bash\necho neither\n```")).unwrap();
+        assert!(selected(&path).is_err());
+        fs::write(&path, format!("{SAMPLE}{}", " ".repeat(MAX_BYTES))).unwrap();
+        assert!(selected(&path).is_err());
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&other, &path).unwrap();
+        assert!(selected(&path).is_err());
+    }
+
+    #[test]
     fn three_sources_preview_entire_reviewed_snapshot_and_never_replace() {
         let temp = crate::store::private_test_dir();
         let home = temp.path().canonicalize().unwrap();
@@ -318,7 +354,7 @@ mod tests {
             db.host_resources(&serde_json::json!({"type":"skill.import","content":original}))
                 .unwrap();
             let item = Entry::skill("Codex", "weekly".into(), "本周小结".into(), SAMPLE.into());
-            assert!(item.conflicts(&crate::hub::installed(&db).unwrap()));
+            assert!(item.conflicts(&crate::hub::installed(&db, true).unwrap()));
             assert_eq!(
                 installed(&db).unwrap(),
                 [("WEEKLY".into(), "已隐藏原说明".into())]

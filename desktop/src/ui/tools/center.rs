@@ -5,28 +5,71 @@ use crate::{
     execution::profile::{self, Profile, Target},
     hub::{self, Entry, Hub, Kind, Tab},
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use uuid::Uuid;
+
+fn subtitle(entry: &Entry) -> String {
+    let note = match &entry.kind {
+        Kind::Mcp(Target::HttpsOrLoopback { .. }, false) => "免密钥",
+        Kind::Mcp(Target::HttpsOrLoopback { .. }, true) => "需要密钥",
+        Kind::Mcp(Target::Program { .. }, _) => "本机程序",
+        Kind::SavedMcp(p) => {
+            let service = if p.http() {
+                "HTTP 服务"
+            } else {
+                "本机程序"
+            };
+            let auth = if p.authenticated() {
+                "系统凭据"
+            } else {
+                "免密钥"
+            };
+            return format!("{service} · {auth}");
+        }
+        _ => return entry.source.to_owned(),
+    };
+    format!("{} · {note}", entry.source)
+}
 
 impl Workspace {
     pub(super) fn open_hub(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.studio.tools.hub.is_none() {
+            self.open_hub_kind(false, w, cx);
+        }
+    }
+
+    pub(in crate::ui) fn open_hub_kind(
+        &mut self,
+        skill: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.page != Page::Resources || self.local.is_none() || self.studio.quitting {
             return;
         }
-        if self.studio.tools.hub.is_some() {
+        if self
+            .studio
+            .tools
+            .hub
+            .as_ref()
+            .is_some_and(|h| h.skill == skill)
+        {
             return;
         }
-        if !self.studio.tools.plugin_idle()
-            || self.studio.runtime.busy(Service::Tools)
-            || self.held_agent().is_some()
-        {
+        if !self.can_switch_tool_mode() {
             self.notice = "请先结束当前工具操作或关闭连接编辑器。".into();
             cx.notify();
             return;
         }
         self.studio.cancel_approvals();
         self.notice.clear();
-        let query = cx.new(|cx| InputState::new(w, cx).placeholder("搜索名称、功能或来源"));
+        let query = cx.new(|cx| {
+            InputState::new(w, cx).placeholder(if skill {
+                "搜索技能名称、用途或来源"
+            } else {
+                "搜索 MCP 名称、用途或来源"
+            })
+        });
         let sub = cx.subscribe(&query, |s, _, e, cx| {
             if matches!(e, InputEvent::Change) {
                 if let Some(h) = s.studio.tools.hub.as_mut() {
@@ -35,7 +78,7 @@ impl Workspace {
                 cx.notify();
             }
         });
-        self.studio.tools.hub = Some(Hub::new(query, sub));
+        self.studio.tools.hub = Some(Hub::new(query, sub, skill));
         cx.notify()
     }
 
@@ -44,9 +87,7 @@ impl Workspace {
             return;
         };
         h.stop();
-        h.review = None;
         h.tab = tab;
-        h.filter = None;
         h.message.clear();
         h.query.update(cx, |i, cx| i.set_value("", w, cx));
         if tab == Tab::Local && h.found.is_none() {
@@ -68,26 +109,19 @@ impl Workspace {
         {
             return;
         }
-        h.stop();
-        let flag = Arc::new(AtomicBool::new(false));
-        h.pending = Some(flag.clone());
-        h.message.clear();
+        let skill = h.skill;
+        let flag = h.begin_read();
         let cancel = flag.clone();
-        let work = cx.background_spawn(async move { hub::fetch(tab, &cancel) });
+        let work = cx.background_spawn(async move { hub::fetch(tab, skill, &cancel) });
         cx.spawn(async move |this, cx| {
             let response = work.await;
             let _ = this.update(cx, |s, cx| {
                 let Some(h) = &mut s.studio.tools.hub else {
                     return;
                 };
-                if flag.load(Ordering::Acquire)
-                    || !h.pending.as_ref().is_some_and(|p| Arc::ptr_eq(p, &flag))
-                    || h.tab != tab
-                {
+                if h.tab != tab || !h.finish_read(&flag) {
                     return;
                 }
-                h.pending = None;
-                h.revision = Uuid::new_v4();
                 match response {
                     Ok(list) if tab == Tab::Local => {
                         h.message = format!("发现 {} 项。只读查看，尚未导入。", list.len());
@@ -98,6 +132,62 @@ impl Workspace {
                         h.featured = list;
                     }
                     Err(e) => h.message = e,
+                }
+                cx.notify()
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn hub_manual(&mut self, revision: Uuid, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_switch_tool_mode() {
+            return;
+        }
+        let Some(h) = self.studio.tools.hub.as_mut() else {
+            return;
+        };
+        if h.review.is_some() || h.pending.is_some() || h.revision != revision {
+            return;
+        }
+        if !h.skill {
+            self.open_tool_mode(Mode::List, w, cx);
+            return;
+        }
+        let flag = h.begin_read();
+        h.message = "请选择纯文本 SKILL.md，最大 32 KiB。确认前不会保存。".into();
+        let pick = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("预览 SKILL.md".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let selected = pick.await;
+            if flag.load(Ordering::Acquire) {
+                return;
+            }
+            let result = match selected {
+                Ok(Ok(Some(paths))) if paths.len() == 1 => {
+                    cx.background_executor()
+                        .spawn(async move { hub::selected_skill(&paths[0]).map(Some) })
+                        .await
+                }
+                Ok(Ok(None)) => Ok(None),
+                _ => Err("未能读取所选文件。".to_owned()),
+            };
+            let _ = this.update(cx, |s, cx| {
+                let Some(h) = &mut s.studio.tools.hub else {
+                    return;
+                };
+                if !h.skill || !h.finish_read(&flag) {
+                    return;
+                }
+                h.message.clear();
+                match result {
+                    Ok(Some(item)) => h.review = Some(Arc::new(item)),
+                    Ok(None) => {}
+                    Err(reason) => h.message = reason,
                 }
                 cx.notify()
             });
@@ -117,10 +207,9 @@ impl Workspace {
         let Some(h) = self.studio.tools.hub.as_ref() else {
             return;
         };
-        if self.page != Page::Resources
-            || self.studio.quitting
-            || self.studio.migration.busy()
+        if !self.can_switch_tool_mode()
             || h.revision != revision
+            || h.skill != item.is_skill()
             || h.pending.is_some()
             || detail != h.review.is_some()
             || h.review.as_deref().is_some_and(|shown| shown != item)
@@ -146,12 +235,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Result<String> {
         let db = self.local.as_ref().ok_or("工作区不可用。")?;
-        let saved = hub::installed(db)?;
+        let saved = hub::installed(db, item.is_skill())?;
         if !matches!(item.kind, Kind::SavedMcp(_) | Kind::SavedSkill) && item.conflicts(&saved) {
             return Err("同名项目或相同服务已存在，未覆盖原配置。".into());
         }
         let h = self.studio.tools.hub.as_mut().ok_or("页面已关闭。")?;
         match &item.kind {
+            Kind::Mcp(Target::Program { agent: true, .. }, _) => {
+                Err("请在 ACP 智能体中配置。".into())
+            }
             Kind::Skill(_) | Kind::Mcp(Target::Program { .. }, _) if !detail => {
                 h.program_review = if let Kind::Mcp(target, _) = &item.kind {
                     let (summary, binding) = target.review()?;
@@ -219,7 +311,7 @@ impl Workspace {
                 h.program_review = None;
                 self.load_profiles();
                 Ok(format!(
-                    "已添加 {}。连接保存在本机，运行前仍需批准。",
+                    "已添加 {}。在「已安装」中使用，运行前仍需批准。",
                     item.name
                 ))
             }
@@ -245,16 +337,10 @@ impl Workspace {
                 Ok(String::new())
             }
             Kind::Restricted(_) => {
-                self.load_profiles();
-                let tools = &mut self.studio.tools;
-                tools.select(None, w, cx);
-                tools.show = true;
-                tools.mode = Mode::List;
-                tools.http = false;
-                tools.program = None;
-                tools.directory = None;
-                tools.arguments.update(cx, |i, cx| i.set_value("", w, cx));
-                self.notice = "请自行选择 MCP 程序与工作目录。未导入原有参数或密钥。".into();
+                self.open_tool_mode(Mode::List, w, cx);
+                if self.studio.tools.hub.is_none() {
+                    self.notice = "请手动填写服务地址或选择本机程序。未导入原有参数或密钥。".into();
+                }
                 Ok(String::new())
             }
         }
@@ -264,13 +350,87 @@ impl Workspace {
         let Some(h) = self.studio.tools.hub.as_ref() else {
             return div();
         };
+        let rev = h.revision;
+        let loading = h.pending.is_some();
         let mut view = v_flex()
             .gap_3()
             .w_full()
             .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .when_else(
+                        self.studio.tool_settings,
+                        |row| {
+                            row.child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        icon(if h.skill { "book-open" } else { "plug" })
+                                            .text_color(cx.theme().primary),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(17.))
+                                            .child(if h.skill {
+                                                "管理技能"
+                                            } else {
+                                                "管理 MCP 连接"
+                                            }),
+                                    ),
+                            )
+                        },
+                        |row| {
+                            row.child(
+                                h_flex().flex_wrap().gap_1().children(
+                                    [
+                                        (false, "MCP 连接", "plug"),
+                                        (true, "Skill 技能", "book-open"),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(
+                                        |(i, (skill, title, glyph))| {
+                                            Button::new(("hub-kind", i))
+                                                .label(title)
+                                                .icon(icon(glyph))
+                                                .when_else(
+                                                    h.skill == skill,
+                                                    |b| b.primary(),
+                                                    |b| b.ghost(),
+                                                )
+                                                .on_click(cx.listener(move |s, _, w, cx| {
+                                                    s.open_hub_kind(skill, w, cx)
+                                                }))
+                                        },
+                                    ),
+                                ),
+                            )
+                        },
+                    )
+                    .when(h.review.is_none(), |row| {
+                        row.child(
+                            Button::new("hub-manual")
+                                .small()
+                                .icon(icon("plus"))
+                                .label(if h.skill {
+                                    "导入 SKILL.md"
+                                } else {
+                                    "手动添加 MCP"
+                                })
+                                .disabled(loading)
+                                .on_click(cx.listener(move |s, _, w, cx| s.hub_manual(rev, w, cx))),
+                        )
+                    }),
+            )
+            .child(
                 h_flex().flex_wrap().gap_1().children(
                     [
-                        (Tab::Discover, "发现"),
+                        (Tab::Discover, "推荐"),
                         (Tab::Local, "本机已有"),
                         (Tab::Installed, "已安装"),
                     ]
@@ -280,7 +440,7 @@ impl Workspace {
                         Button::new(("hub-tab", i))
                             .small()
                             .label(text)
-                            .when_else(h.tab == tab, |b| b.primary(), |b| b.ghost())
+                            .when(h.tab != tab, |b| b.ghost())
                             .on_click(cx.listener(move |s, _, w, cx| s.switch_hub(tab, w, cx)))
                     }),
                 ),
@@ -288,12 +448,11 @@ impl Workspace {
             .when(!h.message.is_empty(), |v| {
                 v.child(muted(h.message.clone(), cx))
             });
-        let rev = h.revision;
         if let Some(entry) = h.review.clone() {
             let (body, warning, action) = match &entry.kind {
                 Kind::SavedSkill => (
                     entry.description.clone(),
-                    "加入对话草稿后可编辑，点击发送前不会提交给模型。",
+                    "加入草稿后可编辑，发送前不会提交给模型。删除可前往 Chrome 侧栏的「技能」菜单。",
                     "加入草稿",
                 ),
                 Kind::Skill(text) => (
@@ -318,7 +477,7 @@ impl Workspace {
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(entry.name.clone()),
+                            .child(format!("{} · {}", entry.name, entry.source)),
                     )
                     .child(muted(warning, cx))
                     .child(
@@ -335,7 +494,6 @@ impl Workspace {
                             .child(Button::new("hub-back").small().label("返回").on_click(
                                 cx.listener(|s, _, _, cx| {
                                     if let Some(h) = &mut s.studio.tools.hub {
-                                        h.review = None;
                                         h.stop();
                                         h.message.clear()
                                     }
@@ -347,8 +505,10 @@ impl Workspace {
                                     .small()
                                     .primary()
                                     .label(action)
-                                    .on_click(cx.listener(move |s, _, w, cx| {
-                                        s.hub_action(&entry, rev, true, w, cx)
+                                    .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                                        if e.click_count() == 1 {
+                                            s.hub_action(&entry, rev, true, w, cx)
+                                        }
                                     })),
                             ),
                     ),
@@ -358,86 +518,70 @@ impl Workspace {
             .local
             .as_ref()
             .ok_or_else(|| "工作区不可用。".to_owned())
-            .and_then(hub::installed)
+            .and_then(|db| hub::installed(db, h.skill))
         {
             Ok(v) => v,
             Err(_) => return view.child(muted("无法读取已安装的内容。", cx)),
         };
-        let (title, sub, rows) = match h.tab {
-            Tab::Discover => (
-                "推荐工具与技能",
-                "推荐随应用提供，点更新才访问 GitHub。添加连接不会运行程序或访问 MCP 服务。",
-                &h.featured,
-            ),
-            Tab::Local => (
-                "从其他助手复用",
-                "只读检查 Claude Code、Codex 等个人目录。过大的配置、脚本和敏感内容可能被跳过。不会复制密钥或修改原文件。",
-                h.found.as_ref().unwrap_or(&h.featured),
-            ),
-            Tab::Installed => (
-                "我的工具与技能",
-                "工具连接由你批准后运行。技能可先查看正文，再加入对话草稿。",
-                &saved,
-            ),
+        let sub = match (h.skill, h.tab) {
+            (true, Tab::Discover) => {
+                "技能是可复用的文字步骤。先看全文，再安装。仅更新目录时访问 GitHub。"
+            }
+            (false, Tab::Discover) => {
+                "免密钥的服务可直接添加。仅更新目录时访问 GitHub。使用连接需单独批准。"
+            }
+            (true, Tab::Local) => {
+                "只读查找 Claude Code、Codex 和 Agents 的个人技能。仅复用纯文本 SKILL.md。"
+            }
+            (false, Tab::Local) => {
+                "只读查找 Claude Code、Codex 和 Cursor 的个人配置。不复制密钥，不启动程序。"
+            }
+            (true, Tab::Installed) => "查看完整步骤，按需加入对话草稿。也可在生成会议纪要时选择。",
+            (false, Tab::Installed) => {
+                "选择连接后，可查询目录、调用工具、读取资源和获取提示词，或删除连接。"
+            }
         };
-        let loading = h.pending.is_some();
-        view = view
-            .child(
-                h_flex()
-                    .gap_2()
-                    .justify_between()
-                    .flex_wrap()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(18.))
-                            .child(title),
+        let rows = match h.tab {
+            Tab::Discover => h.featured.as_slice(),
+            Tab::Local => h.found.as_deref().unwrap_or_default(),
+            Tab::Installed => saved.as_slice(),
+        };
+        view = view.child(muted(sub, cx)).child(
+            h_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&h.query).aria_label(if h.skill {
+                            "搜索技能"
+                        } else {
+                            "搜索 MCP"
+                        })),
+                )
+                .when(h.tab != Tab::Installed, |row| {
+                    row.child(
+                        Button::new("hub-refresh")
+                            .small()
+                            .disabled(loading)
+                            .label(if loading {
+                                "读取中…"
+                            } else if h.tab == Tab::Local {
+                                "重新发现"
+                            } else {
+                                "更新目录"
+                            })
+                            .on_click(cx.listener(|s, _, _, cx| s.fetch_hub(cx))),
                     )
-                    .when(h.tab != Tab::Installed, |row| {
-                        row.child(
-                            Button::new("hub-refresh")
-                                .small()
-                                .disabled(loading)
-                                .label(if loading {
-                                    "读取中…"
-                                } else if h.tab == Tab::Local {
-                                    "重新发现"
-                                } else {
-                                    "更新目录"
-                                })
-                                .on_click(cx.listener(|s, _, _, cx| s.fetch_hub(cx))),
-                        )
-                    }),
-            )
-            .child(muted(sub, cx))
-            .child(Input::new(&h.query).aria_label("搜索工具与技能"))
-            .child(
-                h_flex().gap_1().children(
-                    [(None, "全部"), (Some(false), "MCP"), (Some(true), "Skill")]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(idx, (filter, title))| {
-                            Button::new(("hub-filter", idx))
-                                .small()
-                                .label(title)
-                                .when_else(filter == h.filter, |b| b.primary(), |b| b.ghost())
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    if let Some(h) = &mut s.studio.tools.hub {
-                                        h.filter = filter;
-                                        h.revision = Uuid::new_v4();
-                                        cx.notify();
-                                    }
-                                }))
-                        }),
-                ),
-            );
+                }),
+        );
         if h.tab == Tab::Local && h.found.is_none() {
             return view;
         }
         let query = h.query.read(cx).value().trim().to_lowercase();
         let mut count = 0;
         for (i, entry) in rows.iter().enumerate() {
-            if h.filter.is_some_and(|f| f != entry.is_skill())
+            if h.skill != entry.is_skill()
                 || ![
                     entry.name.as_str(),
                     entry.description.as_str(),
@@ -457,8 +601,8 @@ impl Workspace {
                     Kind::Skill(_) => "查看并安装",
                     Kind::Mcp(_, true) => "填写密钥",
                     Kind::Mcp(Target::Program { .. }, _) => "核对程序",
-                    Kind::Mcp(_, _) => "添加连接",
-                    Kind::SavedMcp(_) => "管理",
+                    Kind::Mcp(_, _) => "一键添加",
+                    Kind::SavedMcp(_) => "使用与管理",
                     Kind::SavedSkill => "查看",
                     Kind::Restricted(_) => "手动配置",
                 }
@@ -489,14 +633,7 @@ impl Workspace {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(entry.name.clone()),
                                     )
-                                    .child(muted(
-                                        format!(
-                                            "{} · {}",
-                                            if entry.is_skill() { "Skill" } else { "MCP" },
-                                            entry.source
-                                        ),
-                                        cx,
-                                    )),
+                                    .child(muted(subtitle(entry), cx)),
                             )
                             .child(
                                 Button::new(("hub-action", i))
@@ -520,7 +657,21 @@ impl Workspace {
                     ),
             );
         }
-        view.when(count == 0, |v| v.child(muted("这里还没有匹配的项目。", cx)))
+        view.when(count == 0 && !loading, |v| {
+            let text = match (h.tab, h.skill) {
+                _ if !query.is_empty() => "没有匹配项，试试其他关键词。",
+                (Tab::Local, true) => "未找到可复用技能。可手动导入 SKILL.md，或前往「推荐」挑选。",
+                (Tab::Local, false) => {
+                    "未找到可复用的 MCP 服务。可手动添加连接，或前往「推荐」挑选。"
+                }
+                (Tab::Installed, true) => "还没有安装技能。可从「推荐」或「本机已有」预览并安装。",
+                (Tab::Installed, false) => {
+                    "还没有添加 MCP 连接。可从「推荐」一键添加，或复用本机配置。"
+                }
+                (Tab::Discover, _) => "暂时没有可用推荐。可更新目录或从「本机已有」添加。",
+            };
+            v.child(studio::box_view(cx).child(muted(text, cx)))
+        })
     }
 }
 
@@ -563,6 +714,137 @@ mod tests {
             }
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn narrow_hub_keeps_the_selected_kind_and_revokes_old_actions(cx: &mut TestAppContext) {
+        use gpui_kit::px;
+        let (win, app) = fixture(cx, true);
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.page(Page::Resources, w, cx);
+                s.open_hub_kind(true, w, cx);
+                let h = s.studio.tools.hub.as_mut().unwrap();
+                assert!(
+                    h.skill && !h.featured.is_empty() && h.featured.iter().all(|e| e.is_skill())
+                );
+                // Empty discovery results must never fall back to bundled recommendations.
+                h.found = Some(vec![]);
+            });
+            w.render_frame(cx);
+            for i in [0usize, 1] {
+                let b = w.find(("hub-kind", i)).bounds();
+                assert!(
+                    b.left() >= px(0.) && b.right() <= px(440.) && b.bottom() <= px(460.),
+                    "{b:?}"
+                );
+            }
+            let manual = w.find("hub-manual");
+            assert!(manual.visible() && manual.bounds().right() <= px(440.));
+            w.click(("hub-tab", 1usize), cx);
+            w.render_frame(cx);
+            assert!(w.try_find(("hub-action", 0usize)).is_none());
+            w.click(("hub-tab", 2usize), cx);
+            w.render_frame(cx);
+            let (skill, previous) = app.update(cx, |s, cx| {
+                let h = s.studio.tools.hub.as_ref().unwrap();
+                assert!(h.skill && h.tab == Tab::Installed);
+                s.switch_hub(Tab::Discover, w, cx);
+                let h = s.studio.tools.hub.as_ref().unwrap();
+                let skill = h.featured[0].clone();
+                s.hub_action(&skill, h.revision, false, w, cx);
+                let h = s.studio.tools.hub.as_ref().unwrap();
+                assert!(h.review.is_some());
+                (skill, h.revision)
+            });
+            w.render_frame(cx);
+            w.click(("hub-kind", 0usize), cx);
+            w.render_frame(cx);
+            app.update(cx, |s, cx| {
+                let h = s.studio.tools.hub.as_ref().unwrap();
+                let new = h.revision;
+                assert!(!h.skill && h.review.is_none() && h.tab == Tab::Discover);
+                assert!(!h.featured.is_empty() && h.featured.iter().all(|e| !e.is_skill()));
+                s.hub_action(&skill, previous, true, w, cx);
+                s.hub_action(&skill, new, false, w, cx);
+                assert!(s.studio.tools.hub.as_ref().unwrap().review.is_none());
+                assert!(
+                    hub::installed(s.local.as_ref().unwrap(), true)
+                        .unwrap()
+                        .is_empty()
+                );
+            });
+            w.render_frame(cx);
+            w.click("hub-manual", cx);
+            let t = &app.read(cx).studio.tools;
+            assert!(t.show && t.hub.is_none() && t.pending.is_none());
+            assert!(t.profiles.selected.is_none());
+            assert_eq!(t.mode, crate::execution::Mode::List);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn manual_skill_selection_is_cancelable_and_installs_only_the_preview(cx: &mut TestAppContext) {
+        use std::fs;
+        let dir = crate::store::private_test_dir();
+        let path = dir.path().canonicalize().unwrap().join("SKILL.md");
+        let body = "---\nname: review-one\ndescription: 方案比较\n---\n仅供核对的原文";
+        fs::write(&path, body).unwrap();
+        let (win, app) = fixture(cx, false);
+        for leave in [true, false] {
+            cx.update_window(win, |_, w, cx| {
+                app.update(cx, |s, cx| {
+                    s.page(Page::Resources, w, cx);
+                    s.open_hub_kind(true, w, cx);
+                });
+                w.render_frame(cx);
+                w.click("hub-manual", cx);
+                if leave {
+                    app.update(cx, |s, cx| {
+                        s.open_hub_kind(false, w, cx);
+                        s.open_hub_kind(true, w, cx);
+                    });
+                }
+            })
+            .unwrap();
+            cx.run_until_parked();
+            assert!(cx.did_prompt_for_paths());
+            cx.simulate_path_prompt_response(|opts| {
+                assert!(opts.files && !opts.directories && !opts.multiple);
+                Some(vec![path.clone()])
+            });
+            cx.run_until_parked();
+            cx.update_window(win, |_, w, cx| {
+                w.render_frame(cx);
+                let s = app.read(cx);
+                let h = s.studio.tools.hub.as_ref().unwrap();
+                assert!(
+                    h.pending.is_none() && h.review.is_some() != leave,
+                    "{}",
+                    h.message
+                );
+                assert!(
+                    hub::installed(s.local.as_ref().unwrap(), true)
+                        .unwrap()
+                        .is_empty()
+                );
+                if leave {
+                    return;
+                }
+                assert!(w.find("hub-install").visible());
+                fs::write(&path, body.replace("原文", "替换内容")).unwrap();
+                w.click("hub-install", cx);
+                let db = app.read(cx).local.as_ref().unwrap();
+                assert_eq!(
+                    db.approved_skill("review-one").unwrap()["content"],
+                    "仅供核对的原文"
+                );
+                assert!(hub::installed(db, false).unwrap().is_empty());
+                assert_eq!(app.read(cx).count(), 0);
+            })
+            .unwrap();
+        }
     }
 
     #[gpui_kit::test]
@@ -657,6 +939,25 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert!(!rows[0].shared && !rows[0].authenticated());
             assert!(s.studio.tools.pending.is_none());
+            let db = s.local.as_ref().unwrap();
+            let agent = profile::Profile::new(
+                "demo-agent",
+                profile::Target::Program {
+                    agent: true,
+                    program: exe.clone(),
+                    root: root.clone(),
+                    args: "[]".into(),
+                },
+                false,
+                "",
+                "",
+            )
+            .unwrap();
+            profile::change(db, &agent, false).unwrap();
+            assert_eq!(profile::list(db).unwrap().len(), 2);
+            let shown = hub::installed(db, false).unwrap();
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0].name, "demo");
         })
         .unwrap();
     }
@@ -696,8 +997,10 @@ mod tests {
             w.render_frame(cx);
             assert!(w.find(("hub-action", 0usize)).visible());
             w.click(("hub-action", 0usize), cx);
-            assert!(app.read(cx).studio.tools.hub.is_none());
-            assert!(app.read(cx).studio.tools.pending.is_none());
+            let tools = &app.read(cx).studio.tools;
+            assert!(tools.hub.is_none() && tools.pending.is_none() && tools.show);
+            assert_eq!(tools.mode, crate::execution::Mode::List);
+            assert!(tools.profiles.selected.as_ref() == Some(&rows[0]));
         })
         .unwrap();
     }
@@ -709,27 +1012,27 @@ mod tests {
             app.update(cx, |s, cx| {
                 s.set_input("草稿正文".into(), w, cx);
                 s.page(Page::Resources, w, cx);
-                s.open_hub(w, cx);
+                s.open_hub_kind(true, w, cx);
                 let h = s.studio.tools.hub.as_ref().unwrap();
                 let entry = h.featured.iter().find(|e| e.is_skill()).unwrap().clone();
                 let old = h.revision;
                 s.hub_action(&entry, old, true, w, cx);
                 s.hub_action(&entry, old, false, w, cx);
                 assert!(
-                    hub::installed(s.local.as_ref().unwrap())
+                    hub::installed(s.local.as_ref().unwrap(), true)
                         .unwrap()
                         .is_empty()
                 );
                 assert!(s.studio.tools.hub.as_ref().unwrap().review.is_some());
                 s.hub_action(&entry, old, true, w, cx);
                 assert!(
-                    hub::installed(s.local.as_ref().unwrap())
+                    hub::installed(s.local.as_ref().unwrap(), true)
                         .unwrap()
                         .is_empty()
                 );
                 let rev = s.studio.tools.hub.as_ref().unwrap().revision;
                 s.hub_action(&entry, rev, true, w, cx);
-                let installed = hub::installed(s.local.as_ref().unwrap()).unwrap();
+                let installed = hub::installed(s.local.as_ref().unwrap(), true).unwrap();
                 assert_eq!(
                     installed.len(),
                     1,

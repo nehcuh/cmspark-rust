@@ -231,15 +231,19 @@ impl Workspace {
                 .when(self.studio.runtime.snapshot.is_some(), |v| {
                     v.child(self.page_card(cx))
                 }),
-            Page::Resources if self.studio.tools.hub.is_some() => {
-                area.child(self.tool_switch(cx)).child(self.hub_view(cx))
-            }
-            Page::Resources => area.child(self.tool_switch(cx)).when_else(
+            Page::Resources if self.studio.tools.hub.is_some() => area
+                .child(self.resource_navigation(cx))
+                .child(self.hub_view(cx)),
+            Page::Resources => area.child(self.resource_navigation(cx)).when_else(
                 self.studio.tools.show,
                 |v| {
                     let tools = v.child(self.tools_view(cx));
                     #[cfg(target_os = "macos")]
-                    let tools = tools.child(self.desktop_card(cx));
+                    let tools = tools.when(
+                        !self.studio.tool_settings
+                            && self.studio.tools.mode() == crate::execution::Mode::Terminal,
+                        |v| v.child(self.desktop_card(cx)),
+                    );
                     tools
                 },
                 |v| v.child(self.files_view(cx)),

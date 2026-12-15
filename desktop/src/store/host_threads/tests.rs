@@ -7,6 +7,75 @@ fn created(db: &Store, name: &str) -> i64 {
 }
 
 #[test]
+fn public_id_lookup_matches_in_all_history_views_before_pagination() {
+    let mut db = Store::memory();
+    let exact = "Ax_-1234";
+    let lower = "ax_-1234";
+    let longer = "Ax_-1234_extra";
+    let shorter = "aa";
+    for id in [exact, lower, longer, shorter, "AxAZ1234", "hidden"] {
+        let row = created(&db, id);
+        let req = db.host_begin(row, "识别同名对话", None, None).unwrap();
+        db.delta(req.ticket, "测试");
+        db.finish(req.ticket, Ok(())).unwrap();
+        db.select(row).unwrap();
+        db.rename("同名记录").unwrap();
+    }
+    db.host_remove("hidden", "trash", false).unwrap();
+    for i in 0..6 {
+        let row = created(&db, &format!("other_{i}"));
+        let req = db.host_begin(row, "背景", None, None).unwrap();
+        db.delta(req.ticket, "测试");
+        db.finish(req.ticket, Ok(())).unwrap();
+        db.select(row).unwrap();
+        db.rename("Ax_-1234").unwrap();
+        db.pin().unwrap();
+    }
+    let projection = db.host_search_rows().unwrap();
+    for (query, expected) in [
+        ("#Ax_-1234", Some(exact)),
+        ("#ax_-1234", Some(lower)),
+        (" Ax_-1234 ", Some(exact)),
+        (" ax_-1234 ", Some(lower)),
+        ("#AX_-1234_extra", Some(longer)),
+        ("AX_-1234_EXTRA", Some(longer)),
+        ("aa", Some(shorter)),
+        ("#aA", Some(shorter)),
+        ("#hidden", None),
+    ] {
+        let rows = db.list(query, false).unwrap();
+        assert_eq!(rows.first().map(|r| r.public_id.as_str()), expected);
+        let (quick, _) = db.quick_recent(query, 0).unwrap();
+        assert_eq!(quick.first().map(|r| r.thread.as_str()), expected);
+        let wire = crate::store::host_search::search(
+            &projection,
+            &json!({"type":"thread.search", "id":"test", "query":query, "limit":1}),
+        )
+        .unwrap();
+        assert_eq!(wire["threads"][0]["id"].as_str(), expected);
+    }
+    // The punctuation is literal. Prefix collisions do not select a row.
+    let matches = db.list("#ax_-", false).unwrap();
+    assert_eq!(matches.len(), 3);
+    assert!(
+        matches
+            .iter()
+            .all(|r| r.public_id.to_ascii_lowercase().starts_with("ax_-"))
+    );
+    assert_eq!(db.quick_recent("#ax_-", 0).unwrap().0.len(), 3);
+    assert!(db.list("#ax%", false).unwrap().is_empty());
+    let list_ids = |q| {
+        db.list(q, false)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(list_ids(" # "), list_ids(""));
+    assert!(db.quick_recent(" # ", 0).unwrap() == db.quick_recent("", 0).unwrap());
+}
+
+#[test]
 fn shared_journal_preserves_draft_and_sibling_on_cancel_and_restart() {
     let dir = crate::store::private_test_dir();
     let mut db = Store::open(dir.path()).unwrap();

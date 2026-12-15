@@ -11,6 +11,7 @@ use std::sync::{
 mod catalog;
 mod local;
 mod skills;
+pub(crate) use skills::selected as selected_skill;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -67,7 +68,20 @@ impl Entry {
     }
 }
 
-pub(crate) fn installed(db: &Store) -> Result<Vec<Arc<Entry>>> {
+pub(crate) fn installed(db: &Store, skill: bool) -> Result<Vec<Arc<Entry>>> {
+    if skill {
+        return Ok(skills::installed(db)?
+            .into_iter()
+            .map(|(name, description)| {
+                Arc::new(Entry {
+                    source: "工作区",
+                    name,
+                    description,
+                    kind: Kind::SavedSkill,
+                })
+            })
+            .collect());
+    }
     let mut list = Vec::new();
     for p in crate::execution::profile::list(db)?
         .into_iter()
@@ -87,14 +101,6 @@ pub(crate) fn installed(db: &Store) -> Result<Vec<Arc<Entry>>> {
             kind: Kind::SavedMcp(p),
         }));
     }
-    for (name, description) in skills::installed(db)? {
-        list.push(Arc::new(Entry {
-            source: "工作区",
-            name,
-            description,
-            kind: Kind::SavedSkill,
-        }));
-    }
     Ok(list)
 }
 
@@ -109,28 +115,39 @@ pub(crate) enum Tab {
     Installed,
 }
 
-pub(crate) fn fetch(tab: Tab, stop: &AtomicBool) -> Result<Vec<Arc<Entry>>> {
+fn for_kind(items: Vec<Entry>, skill: bool) -> Vec<Arc<Entry>> {
+    items
+        .into_iter()
+        .filter(|entry| entry.is_skill() == skill)
+        .map(Arc::new)
+        .collect()
+}
+
+pub(crate) fn fetch(tab: Tab, skill: bool, stop: &AtomicBool) -> Result<Vec<Arc<Entry>>> {
+    if stop.load(Ordering::Acquire) {
+        return Err("已取消。".into());
+    }
     let items = match tab {
         Tab::Local => {
             let home = std::env::home_dir().ok_or("无法确定用户目录。")?;
-            let mut list = local::discover(&home);
-            if stop.load(Ordering::Acquire) {
-                return Err("已取消。".into());
+            // Opening one section never scans the other section's files.
+            if skill {
+                skills::discover(&home)
+            } else {
+                local::discover(&home)
             }
-            list.extend(skills::discover(&home));
-            list
         }
         Tab::Discover => catalog::online(stop)?,
         Tab::Installed => return Err("本机已安装列表无需联网。".into()),
     };
-    Ok(items.into_iter().map(Arc::new).collect())
+    Ok(for_kind(items, skill))
 }
 
 pub(crate) struct Hub {
     pub(crate) tab: Tab,
     pub(crate) query: crate::Entity<crate::InputState>,
     pub(crate) _change: crate::Subscription,
-    pub(crate) filter: Option<bool>,
+    pub(crate) skill: bool,
     pub(crate) featured: Vec<Arc<Entry>>,
     pub(crate) found: Option<Vec<Arc<Entry>>>,
     pub(crate) review: Option<Arc<Entry>>,
@@ -143,13 +160,14 @@ impl Hub {
     pub(crate) fn new(
         query: crate::Entity<crate::InputState>,
         change: crate::Subscription,
+        skill: bool,
     ) -> Self {
         Self {
             tab: Tab::Discover,
             query,
             _change: change,
-            filter: None,
-            featured: catalog::bundled().into_iter().map(Arc::new).collect(),
+            skill,
+            featured: for_kind(catalog::bundled(), skill),
             found: None,
             review: None,
             program_review: None,
@@ -158,7 +176,25 @@ impl Hub {
             revision: uuid::Uuid::new_v4(),
         }
     }
+    pub(crate) fn begin_read(&mut self) -> Arc<AtomicBool> {
+        self.stop();
+        let flag = Arc::new(AtomicBool::new(false));
+        self.pending = Some(flag.clone());
+        self.message.clear();
+        flag
+    }
+    pub(crate) fn finish_read(&mut self, flag: &Arc<AtomicBool>) -> bool {
+        if flag.load(Ordering::Acquire)
+            || !self.pending.as_ref().is_some_and(|p| Arc::ptr_eq(p, flag))
+        {
+            return false;
+        }
+        self.pending = None;
+        self.revision = uuid::Uuid::new_v4();
+        true
+    }
     pub(crate) fn stop(&mut self) {
+        self.review = None;
         self.program_review = None;
         if let Some(flag) = self.pending.take() {
             flag.store(true, Ordering::Release);

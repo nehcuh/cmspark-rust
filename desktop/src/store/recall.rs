@@ -1,5 +1,6 @@
 use super::host_search::{
-    Field, is_js_space, js_trim, normalize_query, redact, score, search, utf16_len, utf16_prefix,
+    Field, is_js_space, js_trim, normalize_query, redact, score, search_metadata, utf16_len,
+    utf16_prefix,
 };
 use crate::Result;
 use serde_json::{Value, json};
@@ -27,7 +28,7 @@ pub(crate) fn threads(rows: &[Value], current: &str, args: &Value) -> Result<Val
         .filter(|row| !same_id(row, current))
         .cloned()
         .collect::<Vec<_>>();
-    let frame = search(
+    let frame = search_metadata(
         &rows,
         &json!({"type": "thread.search", "id": "recall", "query": query, "limit": limit}),
     )?;

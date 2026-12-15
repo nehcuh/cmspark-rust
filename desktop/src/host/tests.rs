@@ -89,6 +89,8 @@ fn failed_restore_can_be_disabled_and_disconnect_clears_success(cx: &mut TestApp
             s.page(Page::Settings, w, cx);
         });
         w.render_frame(cx);
+        w.click("pair-settings", cx);
+        w.render_frame(cx);
         assert!(w.find("host-resume").bounds().size.width > px(0.));
         app.update(cx, |s, _| {
             s.set_host_resume(false).unwrap();
@@ -517,6 +519,53 @@ fn paired_workspace(cx: &mut TestAppContext) {
                                 s.fresh(w, cx);
                                 s.set_input("desktop".into(), w, cx);
                                 s.submit(false, w, cx);
+                            }
+                            "desktop-web" => {
+                                // Give the isolated extension a real browser cruise grant.
+                                // The desktop turn must still prompt for both reads.
+                                let peer = s.host.single_panel().unwrap();
+                                s.page(Page::Chat, w, cx);
+                                let request = json!({
+                                    "type":"native.cruise.set","id":"fixture-web","tier":"browser",
+                                    "confirmation_phrase":"我了解风险","user_gesture":true,
+                                    "expected_revision":s.cruise_snapshot()["revision"]
+                                });
+                                s.cruise_rpc(peer, &request, w, cx).unwrap();
+                                let (id, _) = s.host.cruise.review().unwrap();
+                                s.review_cruise(id, true, cx);
+                                assert!(s.current_cruise_ticket(peer).is_some());
+                                status["remaining"] = s.cruise_snapshot()["remaining"].clone();
+                                s.fresh(w, cx);
+                                s.set_input("使用 Computer Use 查看前三项".into(), w, cx);
+                                s.submit_web(w, cx);
+                                let db = s.local.as_ref().unwrap();
+                                let run = &s.host.live[&db.ticket_for(db.selected).unwrap()];
+                                assert!(run.desktop_web() && run.tools_offered);
+                                assert_eq!(run.peer, Some(peer));
+                                assert!(run.cruise_ticket.is_none() && run.remote_read.is_none());
+                                assert!(run.mcp.is_none() && run.workspace_read.is_none());
+                                assert!(run.fleet_revision.is_none());
+                                #[cfg(target_os = "macos")]
+                                assert!(run.launch.is_none());
+                                status["thread"] = json!(db.public_id(db.selected).unwrap());
+                            }
+                            "desktop-web-receipts" => {
+                                let db = s.local.as_ref().unwrap();
+                                let thread = db.public_id(db.selected).unwrap();
+                                let history = db.history_request(&json!({
+                                    "type":"history.query","thread_id":thread
+                                }));
+                                let operations = history["operations"].as_array().unwrap();
+                                assert_eq!(operations.len(), 2);
+                                assert_eq!(operations[0]["tool_name"], "get_page_text");
+                                assert_eq!(operations[1]["tool_name"], "list_tabs");
+                                for op in operations {
+                                    assert_eq!(op["thread_id"], thread);
+                                    assert_eq!(op["outcome"], "ok");
+                                }
+                                status["thread"] = json!(thread);
+                                status["remaining"] = s.cruise_snapshot()["remaining"].clone();
+                                s.stop_cruise(cx);
                             }
                             "approve-meeting-edits" => {
                                 s.page(Page::Meetings, w, cx);

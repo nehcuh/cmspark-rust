@@ -89,6 +89,38 @@ fn list_search_supersession_and_read_projections() {
     assert_eq!(one(c.search(""))["type"], LIST);
 }
 
+#[gpui_kit::test]
+fn legacy_linked_projection_does_not_advertise_local_id_search(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::{AppContext, test::TestWindowExt};
+    let (win, app) = crate::tests::fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.local = None;
+            s.socket = Some(std::sync::mpsc::channel().0);
+            s.client = ready();
+            let request = one(s.client.search("标题"));
+            s.client
+                .receive(json!({"type":"thread.search_result","id":request["id"],
+                "threads":[{"id":"legacy","title":"标题"}],"truncated":false}));
+            load(&mut s.client, "legacy");
+            #[cfg(feature = "native-runtime")]
+            {
+                crate::mini::chat::open(s, cx);
+                assert!(s.studio.quick.token.is_none());
+            }
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.find("thread-legacy").visible());
+        assert!(w.try_find("thread-id-legacy").is_none());
+        w.click("more", cx);
+        w.render_frame(cx);
+        assert!(w.find("copy-all").visible());
+        assert!(w.try_find("current-thread-id").is_none());
+    })
+    .unwrap();
+}
+
 #[test]
 fn snapshots_replace_and_only_persisted_events_clear_drafts() {
     let mut c = ready();

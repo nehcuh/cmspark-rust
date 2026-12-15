@@ -7,23 +7,13 @@ use gpui_kit::{
     App, AppContext, Entity, ScrollDelta, TestAppContext, Window, point, px, test::TestWindowExt,
 };
 
-fn open(app: &Entity<Workspace>, w: &mut Window, cx: &mut App) {
-    app.update(cx, |s, cx| {
-        s.page(Page::Resources, w, cx);
-        let t = &mut s.studio.tools;
-        t.show = true;
-        t.mode = Mode::List;
-        t.http = true;
-        t.endpoint
-            .update(cx, |v, cx| v.set_value("https://sdk.test/mcp", w, cx));
-        cx.notify();
-    });
+fn click(w: &mut Window, cx: &mut App, id: impl Into<gpui_kit::ElementId> + Copy) {
     w.render_frame(cx);
     // A partly clipped control may report visible while its click center is
     // outside the viewport. Scroll in the page, not over another clipped row.
     let page = w.find("resources-scroll").bounds();
-    let target = w.find("profile-new").bounds();
-    if !page.contains(&target.center()) || !w.find("profile-new").visible() {
+    let target = w.find(id).bounds();
+    if !page.contains(&target.center()) || !w.find(id).visible() {
         let delta = page.center().y - target.center().y;
         w.scroll(
             "resources-scroll",
@@ -32,13 +22,32 @@ fn open(app: &Entity<Workspace>, w: &mut Window, cx: &mut App) {
         );
         w.render_frame(cx);
     }
-    let button = w.find("profile-new");
+    let button = w.find(id);
     assert!(
         button.visible() && page.contains(&button.bounds().center()),
         "{page:?} {:?}",
         button.bounds()
     );
-    w.click("profile-new", cx);
+    w.click(id, cx);
+    w.render_frame(cx);
+}
+
+fn open(app: &Entity<Workspace>, w: &mut Window, cx: &mut App) {
+    app.update(cx, |s, cx| {
+        s.page(Page::Resources, w, cx);
+        s.open_tool_mode(Mode::Terminal, w, cx);
+    });
+    click(w, cx, ("tool-mode", 1usize));
+    click(w, cx, ("mcp-transport", 1usize));
+    app.update(cx, |s, cx| {
+        let t = &s.studio.tools;
+        assert_eq!(t.mode, Mode::List);
+        assert!(t.http);
+        t.endpoint
+            .update(cx, |v, cx| v.set_value("https://sdk.test/mcp", w, cx));
+        cx.notify();
+    });
+    click(w, cx, "profile-new");
     w.render_frame(cx);
     app.update(cx, |s, cx| {
         let edit = s.studio.tools.profiles.editor.as_ref().unwrap();
@@ -48,6 +57,108 @@ fn open(app: &Entity<Workspace>, w: &mut Window, cx: &mut App) {
         cx.notify();
     });
     w.render_frame(cx);
+}
+
+#[gpui_kit::test]
+fn mcp_actions_are_nested_and_changing_operation_preserves_only_the_connection(
+    cx: &mut TestAppContext,
+) {
+    for small in [false, true] {
+        let (win, app) = fixture(cx, small);
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.page(Page::Resources, w, cx);
+                s.open_tool_mode(Mode::Terminal, w, cx);
+            });
+            w.render_frame(cx);
+            for i in 0usize..3 {
+                assert!(w.find(("tool-mode", i)).bounds().right() <= w.viewport_size().width);
+            }
+            assert!(w.try_find(("tool-mode", 3usize)).is_none());
+            assert!(w.try_find("mcp-advanced").is_none());
+            click(w, cx, ("tool-mode", 1usize));
+            assert!(w.try_find("mcp-discover").is_some());
+            assert!(w.try_find(("mcp-operation", 0usize)).is_none());
+            click(w, cx, ("mcp-transport", 1usize));
+            let url = "https://sdk.test/mcp";
+            app.update(cx, |s, cx| {
+                s.studio
+                    .tools
+                    .endpoint
+                    .update(cx, |v, cx| v.set_value(url, w, cx));
+            });
+            click(w, cx, "mcp-advanced");
+            for (i, mode) in [Mode::List, Mode::Call, Mode::Read, Mode::Prompt]
+                .into_iter()
+                .enumerate()
+            {
+                click(w, cx, ("mcp-operation", i));
+                app.update(cx, |s, cx| {
+                    let t = &s.studio.tools;
+                    assert_eq!(t.mode, mode);
+                    assert_eq!(t.endpoint.read(cx).value().as_str(), url);
+                    assert!(
+                        t.target.read(cx).value().is_empty()
+                            && t.content.read(cx).value().is_empty()
+                    );
+                    t.target.update(cx, |v, cx| v.set_value("fixture", w, cx));
+                    t.content
+                        .update(cx, |v, cx| v.set_value(r#"{"key":"fixture"}"#, w, cx));
+                });
+            }
+            click(w, cx, "mcp-advanced");
+            let t = &app.read(cx).studio.tools;
+            assert_eq!(t.mode, Mode::List);
+            assert!(t.target.read(cx).value().is_empty() && t.content.read(cx).value().is_empty());
+            click(w, cx, "prepare-process");
+            app.update(cx, |s, cx| {
+                let p = s.studio.tools.pending.as_ref().unwrap();
+                assert_eq!(p.mode, Mode::List);
+                assert!(p.preview.contains(url) && !p.preview.contains("fixture"));
+                let ticket = p.ticket;
+                s.open_tool_mode(Mode::Terminal, w, cx);
+                assert_eq!(s.studio.tools.pending.as_ref().unwrap().ticket, ticket);
+                assert_eq!(s.studio.tools.mode, Mode::List);
+                assert!(s.studio.runtime.running().is_empty());
+            });
+            click(w, cx, "deny-process");
+            click(w, cx, ("tool-mode", 0usize));
+            let t = &app.read(cx).studio.tools;
+            assert_eq!(t.mode, Mode::Terminal);
+            assert!(t.endpoint.read(cx).value().is_empty() && !t.http);
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn navigating_away_and_back_cannot_accept_an_old_path_picker(cx: &mut TestAppContext) {
+    let (win, app) = fixture(cx, false);
+    let root = crate::execution::fixture_project();
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.page(Page::Resources, w, cx);
+            s.open_tool_mode(Mode::Terminal, w, cx);
+        });
+        click(w, cx, "pick-cwd");
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(cx.did_prompt_for_paths());
+    cx.update_window(win, |_, w, cx| {
+        click(w, cx, ("tool-mode", 1usize));
+        click(w, cx, ("tool-mode", 0usize));
+    })
+    .unwrap();
+    cx.simulate_path_prompt_response(|opts| {
+        assert!(!opts.files && opts.directories && !opts.multiple);
+        Some(vec![root.path().to_owned()])
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let t = &app.read(cx).studio.tools;
+        assert!(t.directory.is_none() && t.program.is_none() && t.picker.is_none());
+    });
 }
 
 #[gpui_kit::test]
@@ -151,6 +262,19 @@ fn continuing_a_stored_stdio_connection_does_not_start_it_or_share_an_approval(
     let program = dir.path().join("no-autostart");
     fs::write(&program, "#!/bin/sh\ntouch unexpected\n").unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let agent = profile::Profile::new(
+        "agent",
+        profile::Target::Program {
+            agent: true,
+            program: program.clone(),
+            root: dir.path().to_owned(),
+            args: r#"["acp"]"#.into(),
+        },
+        false,
+        "",
+        "",
+    )
+    .unwrap();
     let entry = profile::Profile::new(
         "fixture",
         profile::Target::Program {
@@ -168,18 +292,25 @@ fn continuing_a_stored_stdio_connection_does_not_start_it_or_share_an_approval(
     cx.update_window(win, |_, w, cx| {
         w.activate_window();
         app.update(cx, |s, cx| {
+            profile::change(s.local.as_ref().unwrap(), &agent, false).unwrap();
             profile::change(s.local.as_ref().unwrap(), &entry, false).unwrap();
             s.page(Page::Resources, w, cx);
-            s.studio.tools.show = true;
-            s.load_profiles();
+            s.open_tool_mode(Mode::List, w, cx);
             cx.notify();
         });
     })
     .unwrap();
     cx.run_until_parked();
     cx.update_window(win, |_, w, cx| {
-        w.render_frame(cx);
-        w.click(("profile-select", 0usize), cx);
+        for (tab, expected) in [(2usize, &agent), (1usize, &entry)] {
+            click(w, cx, ("tool-mode", tab));
+            assert!(w.try_find(("profile-select", 1usize)).is_none());
+            click(w, cx, ("profile-select", 0usize));
+            let t = &app.read(cx).studio.tools;
+            assert!(t.profiles.selected.as_ref() == Some(expected));
+            assert_eq!(t.mode, expected.mode());
+            assert!(t.pending.is_none() && t.conversation.is_none());
+        }
         for action in ["deny", "reset", "navigate"] {
             w.render_frame(cx);
             w.click("tool-conversation", cx);

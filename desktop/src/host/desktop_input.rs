@@ -49,8 +49,8 @@ impl Workspace {
                 ));
             }
         }
-        // The native text path always applies the stored prompt and never
-        // invokes tools. A missing snapshot is not a valid text-only pack.
+        // Both desktop paths apply the stored prompt. A missing snapshot
+        // must not remove the template's constraints.
         if !row["mission_pack_id"].is_null() && db.pack_prefix(db.selected)?.is_none() {
             return Err("此对话的模板无法恢复，请在原侧栏核对。草稿已保留。".into());
         }
@@ -182,7 +182,7 @@ impl Workspace {
                 }
                 s.studio.text_review = None;
                 if yes && when.elapsed() < Duration::from_secs(90) {
-                    s.submit_reviewed(retry, w, cx, Some(&stamp));
+                    s.submit_reviewed(retry, w, cx, Some(&stamp), false);
                 } else if yes {
                     s.notice = "本次确认已过期，请重新发送。草稿已保留。".into();
                 }

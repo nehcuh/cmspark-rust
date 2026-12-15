@@ -39,6 +39,7 @@ mod chat_config;
 pub(crate) mod control;
 pub(crate) mod cruise;
 mod desktop_input;
+pub(crate) mod desktop_web;
 pub(crate) mod env;
 mod fleet;
 pub(crate) mod handoff;
@@ -85,6 +86,7 @@ struct Live {
     worker: Option<fleet::Owner>,
     overlay: bool,
     tools_offered: bool,
+    desktop_web_epoch: Option<u64>,
     cruise_ticket: Option<uuid::Uuid>,
     workspace_read: Option<uuid::Uuid>,
     remote_read: Option<remote_read::Grant>,
@@ -96,8 +98,18 @@ struct Live {
 }
 
 impl Live {
-    fn extension_managed(&self) -> bool {
+    fn desktop_web(&self) -> bool {
+        self.desktop_web_epoch.is_some()
+    }
+
+    // A browser turn from the desktop depends on the extension for confirmations
+    // and cancellation, without transferring the right to edit or enqueue.
+    fn depends_on_extension(&self) -> bool {
         self.peer.is_some() || self.overlay
+    }
+
+    fn extension_managed(&self) -> bool {
+        !self.desktop_web() && self.depends_on_extension()
     }
 }
 
@@ -110,6 +122,7 @@ pub struct Host {
     pub server: Option<wire::Server>,
     pub status: String,
     pub tools: bool,
+    pub(crate) web_draft: Option<String>,
     pub(crate) cruise: cruise::State,
     pub(crate) digests: manage::Digests,
     probes: HashMap<u64, probe::Running>,
@@ -188,6 +201,7 @@ impl Host {
             server: None,
             status: String::new(),
             tools: false,
+            web_draft: None,
             cruise: Default::default(),
             digests: Default::default(),
             probes: Default::default(),
@@ -419,6 +433,7 @@ impl Host {
                     worker: None,
                     overlay: false,
                     tools_offered: false,
+                    desktop_web_epoch: None,
                     cruise_ticket: None,
                     workspace_read: None,
                     remote_read: None,
@@ -623,6 +638,14 @@ impl Host {
                 .peer
                 .filter(|p| self.active(*p) && (self.tools || run.remote_read.is_some()))
                 .ok_or("浏览器连接或授权已失效")?;
+            if let Some(epoch) = run.desktop_web_epoch
+                && (self.web_connection() != Some((peer, epoch))
+                    || !browser::tools()
+                        .iter()
+                        .any(|t| t["function"]["name"] == call.name))
+            {
+                return Err("网页任务的连接或工具范围已变化。".into());
+            }
             let remote_notice = run
                 .remote_read
                 .map(|grant| self.remote_preview(grant, peer, &call.name, &call.args))
@@ -676,6 +699,7 @@ impl Host {
                 .filter(|_| {
                     run.worker.is_none()
                         && !run.overlay
+                        && !run.desktop_web()
                         && run.remote_read.is_none()
                         && row["config_override"] == json!({})
                 })
@@ -830,6 +854,7 @@ impl Workspace {
                             cx.notify();
                             return;
                         }
+                        s.reap_web_connections(cx);
                         for t in s.host.live.keys().copied().collect::<Vec<_>>() {
                             s.host.flush(t);
                         }
@@ -1054,6 +1079,9 @@ impl Workspace {
         if self.studio.quitting {
             return;
         }
+        // The handshake lock is authoritative even when a confirmation frame
+        // beats a second socket's Connect to the UI queue.
+        self.reap_web_connections(cx);
         match update {
             wire::Update::Enrolled(id)
                 if self.host.peers.is_empty()
@@ -1221,7 +1249,7 @@ impl Workspace {
             .host
             .live
             .iter()
-            .filter(|(_, r)| r.extension_managed())
+            .filter(|(_, r)| r.depends_on_extension())
             .map(|(&ticket, r)| (ticket, r.turn.row))
             .collect::<Vec<_>>();
         for (ticket, row) in tickets {
@@ -1242,6 +1270,7 @@ impl Workspace {
         if model == self.chosen && endpoint.base() == self.endpoint {
             self.cache.pending.insert(ticket);
         }
+        let desktop_web = self.host.live.get(&ticket).is_some_and(Live::desktop_web);
         let chat_endpoint = self.chat_endpoint(endpoint);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -1253,6 +1282,7 @@ impl Workspace {
                     return;
                 }
             };
+            let receipts = desktop_web::Receipts::default();
             let result = endpoint.with_tools(
                 &model,
                 request.messages,
@@ -1292,12 +1322,22 @@ impl Workspace {
                         tx.send_blocking(Event::ToolReceipt(ticket, name.to_owned(), outcome))
                             .map_err(|_| "工作区已退出")?;
                     }
+                    if desktop_web {
+                        receipts.observe(&value);
+                    }
                     value
                 },
                 |chunk| {
-                    let _ = tx.send_blocking(Event::Chunk(ticket, chunk));
+                    if !desktop_web || receipts.has_success() {
+                        let _ = tx.send_blocking(Event::Chunk(ticket, chunk));
+                    }
                 },
             );
+            let result = if desktop_web {
+                receipts.finish(result)
+            } else {
+                result
+            };
             let _ = tx.send_blocking(Event::Done(ticket, result));
         });
     }

@@ -292,7 +292,7 @@ impl Workspace {
         let plain_enter = self.plain_enter;
         let opened = gpui_kit::open_window(opts, cx, move |w, cx| {
             let recent_filter =
-                cx.new(|cx| InputState::new(w, cx).placeholder("搜索标题、项目、分组或标签"));
+                cx.new(|cx| InputState::new(w, cx).placeholder("搜索 ID、标题、项目、分组或标签"));
             let input = cx.new(|cx| {
                 TextareaState::new(w, cx)
                     .auto_grow(2, 5)

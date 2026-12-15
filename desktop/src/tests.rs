@@ -92,6 +92,49 @@ fn narrow_draft_and_connection(cx: &mut TestAppContext) {
     .unwrap();
 }
 #[gpui_kit::test]
+fn current_public_id_available_even_when_filtered_out(cx: &mut TestAppContext) {
+    let (win, app) = fixture(cx, true);
+    cx.update_window(win, |_, w, cx| {
+        let id = app.update(cx, |s, cx| {
+            let db = s.local.as_mut().unwrap();
+            let task = db.begin("测试", false).unwrap();
+            db.delta(task.ticket, "已完成");
+            db.finish(task.ticket, Ok(())).unwrap();
+            let id = db.public_id(db.selected).unwrap();
+            s.search
+                .update(cx, |i, cx| i.set_value("无匹配结果", w, cx));
+            s.refresh(cx);
+            s.sync_list(true, cx);
+            assert!(s.rows.is_empty());
+            id
+        });
+        w.render_frame(cx);
+        w.click("more", cx);
+        w.render_frame(cx);
+        for name in [
+            "current-thread-id",
+            "rename",
+            "pin",
+            "archive",
+            "delete",
+            "copy-all",
+            "dismiss",
+        ] {
+            let item = w.find(name);
+            let b = item.bounds();
+            assert!(
+                item.visible() && b.left() >= px(0.) && b.right() <= px(440.),
+                "{name} {b:?}"
+            );
+        }
+        w.click("current-thread-id", cx);
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), id);
+        assert!(app.read(cx).active());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn starters_search_history_and_confirmation(cx: &mut TestAppContext) {
     let (win, app) = fixture(cx, false);
     cx.update_window(win, |_, w, cx| {
@@ -540,6 +583,11 @@ fn persisted_remote_strings_never_authorize_network_access(cx: &mut TestAppConte
         }
         app.update(cx, |s, cx| s.page(Page::Settings, w, cx));
         w.render_frame(cx);
+        #[cfg(feature = "native-runtime")]
+        {
+            w.click("settings-general", cx);
+            w.render_frame(cx);
+        }
         assert!(w.try_find("check-native-release").is_some());
         assert!(!app.read(cx).updates.busy());
         assert!(app.read(cx).updates.last.is_none());

@@ -33,7 +33,7 @@ pub(super) fn discover(home: &Path) -> Vec<Entry> {
         (CODEX, ".codex/config.toml"),
         (CURSOR, ".cursor/mcp.json"),
     ] {
-        if let Some(text) = read(&home.join(relative)) {
+        if let Some(text) = read(&home.join(relative), LIMIT) {
             entries.extend(parse(source, &text).unwrap_or_default());
         }
     }
@@ -42,10 +42,10 @@ pub(super) fn discover(home: &Path) -> Vec<Entry> {
 
 // Open a bounded, ordinary local file through the same no-link component
 // walk used by desktop imports. A changed snapshot contributes no results.
-fn read(path: &Path) -> Option<Zeroizing<String>> {
+pub(super) fn read(path: &Path, limit: u64) -> Option<Zeroizing<String>> {
     let file = directory::selected(path, false).ok()?;
     let meta = file.metadata().ok()?;
-    if !(1..=LIMIT).contains(&meta.len()) {
+    if !(1..=limit).contains(&meta.len()) {
         return None;
     }
     #[cfg(unix)]

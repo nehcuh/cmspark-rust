@@ -47,7 +47,7 @@ uv run --no-project python scripts/parity-audit.py --legacy ../cmspark --html > 
 | 编号 | 用户任务 | 进度 | 证据 | 验收 |
 | --- | --- | --- | --- | --- |
 | A01 | 复制配对码、连接侧栏、撤销并换码 | 已实现 | [配对测试](../../desktop/tests/integration/host-wire.mjs)、[连接处理](../../desktop/src/host/listener.rs) | 重连后新码有效，旧码被拒，断开不重放操作 |
-| A02 | 每次确认网页操作并在页面变化后作废 | 已实现 | [请求及回执](../../desktop/src/host/browser/calls.rs)、[浏览器测试](../../desktop/tests/integration/host-browser-real.mjs) | 拒绝不执行，导航后的旧控件需重新读取 |
+| A02 | 每次确认网页操作并在页面变化后作废 | 已实现 | [主窗口网页任务](../../desktop/src/host/desktop_web.rs)、[请求及回执](../../desktop/src/host/browser/calls.rs)、[浏览器测试](../../desktop/tests/integration/host-browser-real.mjs) | 拒绝不执行，导航后的旧控件需重新读取 |
 | A03 | 选择每次确认、网页巡航、全自动巡航、全自动加协议四档 | 已实现 | [权限与期限](../../desktop/src/host/cruise.rs)、[执行分类](../../desktop/src/host/browser/calls.rs)、[分档测试](../../desktop/src/host/cruise/tests.rs) | 验证按站点和模型生效，断连或降档及时终止，协议限核准的页面链接，敏感动作仍需独立确认 |
 | A04 | 让远端模型执行网页工具 | 部分实现 | [远程范围](../../desktop/src/host/remote_read.rs)提供五项只读操作，[请求条件](../../desktop/src/host/routes.rs)另行检查远端授权 | 验证切换模型后旧批准作废，远程请求不能继承本机巡航、工作目录或截图授权 |
 | A05 | 读取页面文字、来源、控件并管理标签页 | 已实现 | [浏览器工具](../../desktop/src/host/browser/tools.rs)、[网页测试](../../desktop/tests/integration/host-browser-real.mjs) | 打开新标签、读取、核对来源并关闭，失去回执不能显示成功 |
@@ -72,7 +72,7 @@ uv run --no-project python scripts/parity-audit.py --legacy ../cmspark --html > 
 | B02 | 分别为翻译、待办、纪要和画面选择独立模型 | 部分实现 | [任务绑定](../../desktop/src/store/host_config/tasks.rs)、[独立方案](../../desktop/src/store/host_config/profiles.rs)限制本机免密接口 | 切换和清除单项绑定后核对实际接收方，逐项复核旧远端配置 |
 | B03 | 设置任务思考强度 | 已实现 | [强度选择](../../desktop/src/ui/task_models/effort.rs)、[方案](../../desktop/src/store/host_config/profiles.rs) | 检查默认值和覆盖值，服务未上报时不推断实际强度 |
 | B04 | 查看模型输入缓存命中 | 已实现 | [用量解析](../../desktop/src/inference/protocol.rs)、[统计入口](../../desktop/src/main.rs) | 缺失用量与零命中分开计，异常字段不能产生虚假命中 |
-| B05 | 重命名、搜索、分叉、归档、继续及删除对话 | 已实现 | [管理](../../desktop/src/host/manage.rs)、[会话用例](../../desktop/tests/integration/host-session.mjs)、[管理用例](../../desktop/tests/integration/host-manage.mjs) | 从另一面板核对变化，进行中的请求不可被其他会话接管 |
+| B05 | 通过 ID 定位、重命名、搜索、分叉、归档、继续及删除对话 | 已实现 | [管理](../../desktop/src/host/manage.rs)、[会话用例](../../desktop/tests/integration/host-session.mjs)、[管理用例](../../desktop/tests/integration/host-manage.mjs) | 从另一面板核对变化，进行中的请求不可被其他会话接管 |
 | B06 | 管理长对话并沿用前文 | 部分实现 | [历史组装](../../desktop/src/store.rs)按轮次和字节数截断，[摘要](../../desktop/src/host/manage.rs)和[分批召回](../../desktop/src/store/recall.rs)可查更早的内容 | 以超 32 轮会话检验超限提示、旧内容召回与摘要继承 |
 | B07 | 从快速对话展开历史、添加附件、语音输入和选择项目 | 待验收 | [独立浮窗](../../desktop/src/mini/chat.rs)、[配对浮窗](../../desktop/src/host/overlay/composer.rs)、[语音](../../desktop/src/host/overlay/voice.rs)、[项目](../../desktop/src/host/overlay/projects.rs) | 两种入口分别验证切换、草稿、录音权限和交还侧栏 |
 | B08 | 上传文档和图片并发送给本轮模型 | 部分实现 | [文档](../../desktop/src/host/uploads/document.rs)、[图片](../../desktop/src/host/uploads/picture.rs)按格式、大小和接收方限制 | 验证多文件、过大文件、取消和重试，历史只留摘要 |
@@ -110,12 +110,12 @@ uv run --no-project python scripts/parity-audit.py --legacy ../cmspark --html > 
 | --- | --- | --- | --- | --- |
 | D01 | 桌面保存程序连接并按对话授权工作目录 | 已实现 | [连接共享](../../desktop/src/execution/profile/panel.rs)、[目录](../../desktop/src/host/plugins/workspace.rs)、[目录测试](../../desktop/tests/integration/host-directories.mjs) | 换目录或撤销共享后旧请求失效，其他对话不能继承 |
 | D02 | 让模型创建项目目录、列目录及读取工作区文件 | 部分实现 | [绑定和确认](../../desktop/src/host/plugins/workspace_read.rs)、[相对路径与文本](../../desktop/src/library/workspace.rs)、[测试](../../desktop/src/host/plugins/workspace_read/tests.rs) | 编程面板选当前对话的已共享 ACP 目录，先批准路径再确认发送，单层最多 64 项，文件最大 512 KiB、预览前 12 KiB。不自动回退到默认目录或创建新目录 |
-| D03 | 通过侧栏调用编程助手，追加会话并应用补丁 | 部分实现 | [ACP 分派](../../desktop/src/host/plugins.rs)、[手动交接与补丁](../../desktop/src/host/plugins/handoff.rs)、[多轮](../../desktop/src/host/plugins/turns.rs) | 验证开始、追加、取消、收取及补丁复核，区分操作面板与模型主动调用的七个旧工具 |
+| D03 | 通过侧栏调用编程助手，追加会话并应用补丁 | 部分实现 | [本机候选发现](../../desktop/src/ui/tools/agents.rs)、[ACP 分派](../../desktop/src/host/plugins.rs)、[手动交接与补丁](../../desktop/src/host/plugins/handoff.rs)、[多轮](../../desktop/src/host/plugins/turns.rs) | 验证开始、追加、取消、收取及补丁复核，区分操作面板与模型主动调用的七个旧工具 |
 | D04 | 在终端交互或将末尾输出交给模型 | 部分实现 | [终端](../../desktop/src/ui/tools/terminal/pty.rs)、[共享](../../desktop/src/ui/tools/terminal/panel.rs)限桌面输入，完整交互限 macOS | 侧栏只读，跨平台和模型末尾读取有差异，切换会话后核对关闭 |
 | D05 | 模型执行主机命令和任意文件读写并停止执行 | 部分实现 | [工具界面](../../desktop/src/ui/tools.rs)、[审批](../../desktop/src/host/plugins/reviews.rs)仅提供受控手动流程 | 复核旧 host_cli、host_read、host_write、shell_exec 与 shell.exec.abort 的范围，不能把手动启动视为模型权限 |
 | D06 | 管理外部程序环境变量 | 已实现 | [变量检查及保存](../../desktop/src/host/env.rs)、[连接配置](../../desktop/src/execution/profile/panel.rs) | 使用临时变量核对指定连接生效、撤销和不回传值 |
 | D07 | 在对话中选用已共享的 MCP 连接并调用工具、资源与提示词 | 部分实现 | [模型代理](../../desktop/src/host/plugins/mcp/catalog.rs)、[连接](../../desktop/src/host/plugins/mcp.rs)使用受限代理而非旧版各服务器动态函数 | 检查目录、参数、批准执行及批准返回，切换模型后权限失效 |
-| D08 | 从桌面使用 HTTP MCP 服务 | 部分实现 | [HTTP](../../desktop/src/protocol/http.rs)、[MCP](../../desktop/src/protocol/mcp.rs)支持单次匿名请求和流式回复 | 测试 JSON、SSE 及需身份认证的服务，确认取消后不自动重发 |
+| D08 | 从桌面使用 HTTP MCP 服务 | 部分实现 | [设置与连接](../../desktop/src/ui/tools/center.rs)、[HTTP](../../desktop/src/protocol/http.rs)、[MCP](../../desktop/src/protocol/mcp.rs)支持单次匿名请求和流式回复 | 测试 JSON、SSE 及需身份认证的服务，确认取消后不自动重发 |
 | D09 | 为外部助手签发、查看、暂停和撤销 CMspark 出站授权 | 已实现 | [桌面登记](../../desktop/src/ui/host/outbound.rs)、[授权生命周期](../../desktop/src/host/outbound/registry.rs)、[本机服务](../../desktop/src/host/outbound.rs)与[工具目录](../../desktop/src/host/outbound/catalog.rs)支持只读、逐次交互两档 | [隔离 Chrome 联调](../../desktop/tests/integration/host-browser-real.mjs)核对选页、读正文、等待加载及交互档的点击、填写、同源导航。拒绝不执行，切页和撤销后旧请求不可用 |
 | D10 | 查看工具历史和任务回执 | 部分实现 | [本机历史](../../desktop/src/host/history.rs)限摘要信息 | 确认可核对运行结果，敏感参数和原始输出不写入共享历史 |
 

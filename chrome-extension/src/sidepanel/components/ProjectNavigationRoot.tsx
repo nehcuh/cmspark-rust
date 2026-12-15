@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react"
 import { useAgentStore } from "../store/agentStore"
 import { threadHistoryRequestId } from "../../utils/thread-history"
+import { ThreadIdButton } from "./ThreadIdButton"
 import { displayThreadTitle } from "../utils/thread-timeline"
 import { requestProject, requestProjectThread } from "../utils/project-request"
 import { projectCopy } from "../navigation/project-copy"
@@ -74,7 +75,12 @@ export function ProjectNavigationRoot({ surface, mode, shellClass, children, top
   const detail = <section aria-label="项目详情" data-project-threads>
     <button type="button" onClick={() => dispatch({ type: "NAVIGATE", layer: "session", projectId: null })}>{projectCopy.back}</button>
     <h2>{project?.name || "项目"}</h2>
-    {projectThreads.map(thread => <button type="button" key={thread.id} data-thread-id={thread.id} onClick={() => selectThread(thread.id)}>{displayThreadTitle(thread)}</button>)}
+    {projectThreads.map(thread => <div className="cm-nav-thread-row" key={thread.id}>
+      <button type="button" className="cm-nav-thread" data-thread-id={thread.id} onClick={() => selectThread(thread.id)}>
+        <span>{displayThreadTitle(thread)}</span>
+      </button>
+      <ThreadIdButton id={thread.id} />
+    </div>)}
     {projectThreads.length === 0 && <p>{projectCopy.emptyProject}</p>}
     <button type="button" onClick={() => void bindNew()}>{projectCopy.inProject}</button>
     {localBind && <p role="status">{localBind}</p>}

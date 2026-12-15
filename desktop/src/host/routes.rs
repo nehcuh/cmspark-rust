@@ -777,7 +777,7 @@ impl Workspace {
                         .host
                         .live
                         .get(&ticket)
-                        .is_none_or(|run| !run.extension_managed())
+                        .is_none_or(|run| !run.depends_on_extension())
                     {
                         return Err("desktop_turn".into());
                     }

@@ -82,8 +82,8 @@ impl Workspace {
         let mut card = box_view(cx).child(heading(
             "app-window",
             0x5261bf,
-            "系统应用",
-            "仅执行你确认的一项窗口操作。不会读取窗口内容、输入文字或请求辅助功能权限。",
+            "macOS 窗口操作",
+            "手动打开、切换、隐藏或显示下方应用的窗口。一次只执行你确认的操作，模型不会获得键鼠或屏幕访问权。",
             cx,
         ));
         if !self.desktop_available() {
