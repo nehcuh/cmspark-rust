@@ -259,7 +259,7 @@ impl Workspace {
         });
         let search = cx.new(|cx| {
             InputState::new(w, cx).placeholder(if local.is_some() {
-                "搜索标题或内容"
+                "搜索标题、内容或 ID"
             } else {
                 "搜索对话标题"
             })
@@ -846,6 +846,7 @@ impl Workspace {
         self.close_panel();
         #[cfg(feature = "native-runtime")]
         {
+            self.host.web_draft = None;
             self.studio.cancel_approvals();
             self.studio.plans.cancel_deletion();
         }
@@ -890,7 +891,9 @@ impl Workspace {
             return;
         }
         #[cfg(feature = "native-runtime")]
-        if self.page != p {
+        if self.page != p || (p == Page::Resources && self.studio.tool_settings) {
+            self.studio.tool_settings = false;
+            self.studio.general_settings = false;
             self.studio.cancel_approvals();
             self.visual_preview.clear();
             self.host.outbound.reset_setup();
@@ -925,7 +928,20 @@ impl Workspace {
         cx.notify()
     }
     fn submit(&mut self, retry: bool, w: &mut Window, cx: &mut Context<Self>) {
-        self.submit_reviewed(retry, w, cx, None);
+        #[cfg(feature = "native-runtime")]
+        if !retry && self.local.is_some() && !self.linked() && !self.sending() {
+            if self.web_open() {
+                self.submit_web(w, cx);
+                return;
+            }
+            if host::desktop_web::suggests_web(&self.input.read(cx).value()) {
+                self.host.web_draft = Some(self.id());
+                self.notice.clear();
+                cx.notify();
+                return;
+            }
+        }
+        self.submit_reviewed(retry, w, cx, None, false);
     }
 
     fn submit_reviewed(
@@ -934,6 +950,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
         _approval: Option<&str>,
+        _web: bool,
     ) {
         #[cfg(feature = "native-runtime")]
         if self.studio.quitting || self.studio.text_review.is_some() {
@@ -976,10 +993,15 @@ impl Workspace {
             return;
         }
         #[cfg(feature = "native-runtime")]
-        let reference = match self
-            .check_desktop_input()
-            .and_then(|materials| self.review_text(materials, retry, _approval, w, cx))
-        {
+        let reference = match self.check_desktop_input().and_then(|materials| {
+            if _web && materials.is_some() {
+                return Err(
+                    "此对话绑定了待核对的资料，请在原侧栏使用工具，或新建网页任务。草稿已保留。"
+                        .into(),
+                );
+            }
+            self.review_text(materials, retry, _approval, w, cx)
+        }) {
             Ok(text) => text,
             Err(reason) => {
                 self.notice = reason;
@@ -1010,6 +1032,19 @@ impl Workspace {
                     return;
                 }
             };
+            #[cfg(feature = "native-runtime")]
+            let web_plan = if _web {
+                match self.web_plan(&destination) {
+                    Ok(plan) => Some(plan),
+                    Err(e) => {
+                        self.notice = e;
+                        cx.notify();
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             let Some(db) = &mut self.local else { return };
             let body = if retry {
                 db.lines
@@ -1021,7 +1056,15 @@ impl Workspace {
             } else {
                 value.to_string()
             };
-            let req = match db.begin(&body, retry) {
+            #[cfg(feature = "native-runtime")]
+            let started = if web_plan.is_some() {
+                db.begin_web(&body)
+            } else {
+                db.begin(&body, retry)
+            };
+            #[cfg(not(feature = "native-runtime"))]
+            let started = db.begin(&body, retry);
+            let req = match started {
                 Ok(req) => req,
                 Err(e) => {
                     self.notice = e;
@@ -1032,7 +1075,16 @@ impl Workspace {
             #[cfg(feature = "native-runtime")]
             let req = req.with_reference(reference.as_deref());
             #[cfg(feature = "native-runtime")]
-            self.host.track(db, req.ticket, None, retry);
+            {
+                self.host.web_draft = None;
+                if let Some(plan) = web_plan {
+                    self.start_web(req, destination, plan);
+                } else {
+                    self.host.track(db, req.ticket, None, retry);
+                    self.run_text(req, destination);
+                }
+            }
+            #[cfg(not(feature = "native-runtime"))]
             self.run_text(req, destination);
             if !retry {
                 self.set_input(String::new(), w, cx);

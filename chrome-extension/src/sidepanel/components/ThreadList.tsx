@@ -7,6 +7,7 @@ import { createPortal } from "react-dom"
 import { useAgentStore } from "../store/agentStore"
 import { threadHistoryRequestId } from "../../utils/thread-history"
 import { tokens } from "../ui/tokens"
+import { ThreadIdButton } from "./ThreadIdButton"
 import { ThreadMetadataEditor } from "./ThreadMetadataEditor"
 import { aiThreadGroup, threadTags } from "../utils/thread-management"
 import { mutateThreads } from "../utils/thread-mutations"
@@ -27,11 +28,11 @@ import {
   EXTRACT_DIGEST_MAX,
   threadAccessibleName,
   filterConversationEnum,
-  filterThreadsByQuery,
+  partitionThreadQuery,
+  threadListQuery,
   childWorkerCountsByParent,
   workerBelongTitle,
   isFleetWorkerThread,
-  formatThreadIdBadge,
   formatThreadListTime,
   groupThreadsByCalendar,
   isMonthGroupOpen,
@@ -161,6 +162,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
   }, [state.pendingSecurityConfirmations.length])
   useEffect(() => { if (state.pendingSecurityConfirmations.length) setOpen(false) }, [state.pendingSecurityConfirmations.length])
   const [query, setQuery] = useState("")
+  const searchTerm = threadListQuery(query)
   const [projectFilter, setProjectFilter] = useState(PROJECT_FILTER_ALL)
   const [view, setView] = useState<ListView>("time")
   const [selectMode, setSelectMode] = useState(false)
@@ -230,15 +232,6 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
   const [relatedFromServer, setRelatedFromServer] = useState<
     Array<{ thread_id: string; score: number; shared_tags?: string[] }> | null
   >(null)
-  /** Brief feedback after click-to-copy thread id badge. */
-  const [copiedId, setCopiedId] = useState<string | null>(null)
-  const copyIdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  useEffect(() => {
-    return () => {
-      if (copyIdTimerRef.current) clearTimeout(copyIdTimerRef.current)
-    }
-  }, [])
-
   const { threads, activeThreadId, threadBusyById, config } = state
   /** Graph tab → open session (TG-3): keep graph open, switch active thread here. */
   useEffect(() => {
@@ -421,7 +414,10 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
       )
   }, [scheduleProgressClear])
 
-  const filtered = useMemo(() => {
+  const threadsById = useMemo(() => new Map(threads.map(t => [t.id, t])), [threads])
+  // Both Chrome history views filter thread.list locally. Preserve all ID
+  // hits outside the calendar/topic sort, including older exact-case IDs.
+  const { idMatches, remaining } = useMemo(() => {
     const base = (threads as Thread[]).filter((t) =>
       trashView ? !!t.trashed_at : !t.trashed_at,
     )
@@ -430,10 +426,15 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
       ? base
       : filterConversationEnum(base, {
           activeThreadId,
-          query,
+          query: searchTerm,
         })
-    return filterThreadsByQuery(enumerated.filter(t => threadMatchesProjectFilter(t.project_id, projectFilter)), query)
-  }, [threads, query, trashView, activeThreadId, projectFilter])
+    const scoped = enumerated.filter(t => threadMatchesProjectFilter(t.project_id, projectFilter))
+    return partitionThreadQuery(scoped, searchTerm, threadsById)
+  }, [threads, searchTerm, trashView, activeThreadId, projectFilter, threadsById])
+  const filtered = useMemo(
+    () => idMatches.length ? idMatches.concat(remaining) : remaining,
+    [idMatches, remaining],
+  )
 
   const aliasDupCount = useMemo(() => countAliases(filtered as Thread[]), [filtered])
   const kidCounts = useMemo(
@@ -442,8 +443,8 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
   )
 
   const timeline = useMemo(
-    () => groupThreadsByCalendar(filtered as Thread[], now),
-    [filtered, now],
+    () => groupThreadsByCalendar(remaining, now),
+    [remaining, now],
   )
 
   const tagIndex = useMemo(() => buildTagIndex(filtered as Thread[]), [filtered])
@@ -582,7 +583,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
     })
   }, [cleanupSelectableIds])
 
-  const searchActive = query.trim().length > 0
+  const searchActive = Boolean(searchTerm)
 
   const toggleMonth = (monthKey: string) => {
     setExpandState((prev) => {
@@ -615,37 +616,6 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
   const exitSelectMode = useCallback(() => {
     setSelectMode(false)
     setSelected(new Set())
-  }, [])
-
-  /** Copy thread id (without #) for search / support; show brief “已复制” only on success. */
-  const copyThreadId = useCallback(async (threadId: string) => {
-    const text = String(threadId || "").trim()
-    if (!text) return
-    let ok = false
-    try {
-      await navigator.clipboard.writeText(text)
-      ok = true
-    } catch {
-      try {
-        const ta = document.createElement("textarea")
-        ta.value = text
-        ta.style.position = "fixed"
-        ta.style.left = "-9999px"
-        document.body.appendChild(ta)
-        ta.select()
-        ok = document.execCommand("copy")
-        document.body.removeChild(ta)
-      } catch {
-        ok = false
-      }
-    }
-    if (!ok) return
-    setCopiedId(threadId)
-    if (copyIdTimerRef.current) clearTimeout(copyIdTimerRef.current)
-    copyIdTimerRef.current = setTimeout(() => {
-      setCopiedId((cur) => (cur === threadId ? null : cur))
-      copyIdTimerRef.current = null
-    }, 1200)
   }, [])
 
   const handleNewThread = () => {
@@ -1052,23 +1022,18 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
     const busy = !!threadBusyById[t.id]
     const isActive = t.id === activeThreadId
     const badge = roleBadge(t.agent_role)
-    const parent = t.parent_thread_id
-      ? (threads as Thread[]).find((p) => p.id === t.parent_thread_id)
-      : undefined
-    const searching = Boolean(query.trim())
+    const parent = threadsById.get(t.parent_thread_id || "")
     const title =
-      searching && isFleetWorkerThread(t)
+      searchActive && isFleetWorkerThread(t)
         ? workerBelongTitle(t, parent)
         : displayThreadTitle(t)
     const kidCount = isFleetWorkerThread(t) ? 0 : kidCounts.get(t.id) || 0
     const accessibleName = threadAccessibleName(t)
-    const idBadge = formatThreadIdBadge(t.id)
     const rel = formatThreadListTime(t, now, aliasDupCount)
     const tags = threadTags(t)
     const extracting = extractingIds.has(t.id)
     const evidence = displayThreadEvidence(t)
     const chip = acpOutcomeChip(t)
-    const justCopied = copiedId === t.id
     const actionsOpen = !selectMode && actionsThreadId === t.id
 
     return (
@@ -1110,24 +1075,8 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
               aria-label={`${selectMode ? "选择" : trashView ? "已删除" : "打开"} ${accessibleName}`}
               onClick={e => { e.stopPropagation(); handleSelect(t.id) }}>{title}</button>
             {chip ? <span style={styles.badge}>{chip}</span> : null}
-            {idBadge ? (
-              <button
-                type="button"
-                style={{
-                  ...styles.threadIdBadge,
-                  color: justCopied ? tokens.accentText : tokens.textMuted,
-                }}
-                title={`复制编号 ${idBadge}（可在搜索框粘贴定位）`}
-                aria-label={`复制会话编号 ${idBadge}`}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  void copyThreadId(t.id)
-                }}
-              >
-                {justCopied ? "已复制" : idBadge}
-              </button>
-            ) : null}
-            {badge && !(searching && isFleetWorkerThread(t)) && (
+            <ThreadIdButton id={t.id} />
+            {badge && !(searchActive && isFleetWorkerThread(t)) && (
               <span style={styles.badge}>{badge}</span>
             )}
             {kidCount > 0 ? (
@@ -1527,7 +1476,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
 
   const renderTopicsView = (ai = false) => {
     const groups = new Map<string, Thread[]>()
-    for (const t of filtered as Thread[]) {
+    for (const t of remaining) {
       const key = ai ? aiThreadGroup(t) || "待 AI 整理" : t.topic_folder || "未分组"
       const arr = groups.get(key) || []
       arr.push(t)
@@ -2072,7 +2021,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
                   type="search"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
-                  placeholder="搜索标题、编号、消息、要点或标签"
+                  placeholder="搜索标题、#ID、消息、要点或标签"
                   style={styles.searchInput}
                   aria-label="搜索线程"
                 />
@@ -2080,7 +2029,17 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
             </div>
 
             <div className="cm-thread-management-list" style={styles.list}>
-              {view === "time" ? renderTimeline() : view === "tags" ? renderTagsView()  : renderTopicsView(view === "ai")}
+              {/* Tags already preserve input order and may restrict the visible set. */}
+              {view !== "tags" && idMatches.length > 0 && (
+                <div>
+                  <div style={styles.groupHeader}>
+                    {renderGroupCheckbox(idMatches.map(t => t.id), "ID 匹配")}
+                    <span style={styles.groupLabel}>ID 匹配 · {idMatches.length}</span>
+                  </div>
+                  {idMatches.map(renderThreadRow)}
+                </div>
+              )}
+              {view === "time" ? renderTimeline() : view === "tags" ? renderTagsView() : renderTopicsView(view === "ai")}
             </div>
 
             {selectMode && (
@@ -2432,25 +2391,6 @@ const styles: Record<string, React.CSSProperties> = {
     overflow: "hidden",
     textOverflow: "ellipsis",
     whiteSpace: "nowrap",
-  },
-  /** Always-visible short id; click copies bare id for search. */
-  threadIdBadge: {
-    flexShrink: 0,
-    border: 0,
-    background: "transparent",
-    padding: "1px 3px",
-    margin: 0,
-    fontSize: 11,
-    fontWeight: 500,
-    fontFamily: tokens.fontMono,
-    color: tokens.textSecondary,
-    cursor: "pointer",
-    lineHeight: 1.2,
-    maxWidth: 88,
-    overflow: "hidden",
-    textOverflow: "ellipsis",
-    whiteSpace: "nowrap" as const,
-    borderRadius: tokens.radiusPill,
   },
   badge: {
     fontSize: 10,

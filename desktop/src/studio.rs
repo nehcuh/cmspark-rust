@@ -113,6 +113,8 @@ pub struct Studio {
     #[cfg(not(target_os = "macos"))]
     pub(crate) playback: Option<crate::ui::speakers::replay::Playback>,
     pub tools: crate::ui::tools::Tools,
+    pub(crate) tool_settings: bool,
+    pub(crate) general_settings: bool,
     pub migration: crate::ui::migrate::Migration,
     pub plans: crate::ui::goals::Goals,
     pub schedules: crate::ui::schedules::Schedules,
@@ -326,6 +328,8 @@ impl Studio {
             tray_prompt: false,
             menu: db.and_then(|_| menu::Menu::new(tx.clone())),
             tools: crate::ui::tools::Tools::new(w, cx),
+            tool_settings: false,
+            general_settings: false,
             plans: crate::ui::goals::Goals::new(db, w, cx),
             schedules: crate::ui::schedules::Schedules::new(w, cx),
             files: FileWorkspace {

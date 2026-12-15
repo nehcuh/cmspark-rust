@@ -20,6 +20,10 @@ impl Migration {
     pub(crate) fn close_visual(&mut self) {
         self.visual = None;
     }
+    #[cfg(test)]
+    pub(super) fn simulate_active_import(&mut self) {
+        self.active = Some(Arc::new(AtomicBool::new(false)));
+    }
     pub fn busy(&self) -> bool {
         self.active.is_some()
     }
@@ -496,6 +500,7 @@ mod tests {
                 s.local = Some(Store::open(&root.path().join("native")).unwrap());
                 s.page(Page::Settings, w, cx);
             });
+            click(w, cx, "settings-general");
             click(w, cx, "migration-pick");
         })
         .unwrap();
@@ -548,6 +553,7 @@ mod tests {
                 s.local = Some(Store::open(&root.path().join("native")).unwrap());
                 s.page(Page::Settings, w, cx);
             });
+            click(w, cx, "settings-general");
         })
         .unwrap();
         for action in ["migration-cancel", "migration-confirm"] {

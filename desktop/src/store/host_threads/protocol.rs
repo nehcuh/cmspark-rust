@@ -1,12 +1,7 @@
 use super::*;
 
 fn check_id(id: &str) -> Result<()> {
-    if id.is_empty()
-        || id.len() > 64
-        || !id
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-    {
+    if !valid_thread_id(id) {
         return Err("invalid_thread_id".into());
     }
     Ok(())
@@ -103,13 +98,14 @@ impl Store {
             .checked_mul(PAGE)
             .and_then(|n| i64::try_from(n).ok())
             .ok_or("无效页码")?;
-        let query = query.trim();
+        let query = ThreadLookup::list_query(query);
         if query.len() > 512 || query.contains('\0') {
             return Err("请缩短搜索词".into());
         }
+        let lookup = ThreadLookup::new(query);
         let mut stmt = self
             .db
-            .prepare(
+            .prepare(&format!(
                 "WITH recent AS (
              SELECT h.public_id,t.title,t.updated,t.id,
                CASE WHEN p.archived_at IS NULL THEN p.name ELSE p.name || '（已归档）' END AS project,
@@ -124,33 +120,37 @@ impl Store {
              WHERE t.archived=0 AND h.trashed IS NULL
                AND NOT EXISTS(SELECT 1 FROM native_workers w WHERE w.child=t.id)
             )
-            SELECT recent.*, (SELECT metadata FROM host_threads WHERE thread=recent.id)
+            SELECT recent.*, (SELECT metadata FROM host_threads WHERE thread=recent.id), {} AS id_rank
             FROM recent WHERE last_line IS NOT NULL AND (
-                ?1='' OR instr(lower(title),lower(?1))>0 OR instr(lower(project),lower(?1))>0
+                ?1='' OR id_rank>0 OR instr(lower(title),lower(?1))>0 OR instr(lower(project),lower(?1))>0
                 OR instr(lower(folder),lower(?1))>0 OR tag IS NOT NULL)
-            ORDER BY updated DESC,id DESC LIMIT ?2 OFFSET ?3",
-            )
+            ORDER BY id_rank DESC,updated DESC,id DESC LIMIT ?2 OFFSET ?5",
+                ThreadLookup::SQL
+            ))
             .map_err(db_error)?;
         let mut rows: Vec<Recent> = stmt
-            .query_map(params![query, PAGE + 1, offset], |r| {
-                Ok(Recent {
-                    thread: r.get(0)?,
-                    title: r.get(1)?,
-                    updated: r.get(2)?,
-                    row: r.get(3)?,
-                    project: r.get(4)?,
-                    folder: r.get(5)?,
-                    tag: r.get(6)?,
-                    last_line: r.get(7)?,
-                    project_id: r.get(8)?,
-                    metadata_digest: ring::digest::digest(
-                        &ring::digest::SHA256,
-                        r.get::<_, String>(9)?.as_bytes(),
-                    )
-                    .as_ref()
-                    .to_vec(),
-                })
-            })
+            .query_map(
+                params![query, PAGE + 1, lookup.id, lookup.prefix, offset],
+                |r| {
+                    Ok(Recent {
+                        thread: r.get(0)?,
+                        title: r.get(1)?,
+                        updated: r.get(2)?,
+                        row: r.get(3)?,
+                        project: r.get(4)?,
+                        folder: r.get(5)?,
+                        tag: r.get(6)?,
+                        last_line: r.get(7)?,
+                        project_id: r.get(8)?,
+                        metadata_digest: ring::digest::digest(
+                            &ring::digest::SHA256,
+                            r.get::<_, String>(9)?.as_bytes(),
+                        )
+                        .as_ref()
+                        .to_vec(),
+                    })
+                },
+            )
             .map_err(db_error)?
             .collect::<rusqlite::Result<_>>()
             .map_err(db_error)?;
@@ -238,15 +238,6 @@ impl Store {
         check_id(id)?;
         self.db.query_row("SELECT h.thread FROM host_threads h JOIN threads t ON t.id=h.thread WHERE h.public_id=? AND archived=0 AND (? OR h.trashed IS NULL)
               AND NOT EXISTS(SELECT 1 FROM native_workers w JOIN threads a ON a.id=w.parent JOIN host_threads p ON p.thread=w.parent WHERE w.child=h.thread AND (w.released IS NOT NULL OR p.trashed IS NOT NULL OR a.archived<>0))",params![id,trash],|r|r.get(0)).optional().map_err(db_error)?.ok_or_else(||"thread_not_found".into())
-    }
-    pub fn public_id(&self, id: i64) -> Result<String> {
-        self.db
-            .query_row(
-                "SELECT public_id FROM host_threads WHERE thread=?",
-                [id],
-                |r| r.get(0),
-            )
-            .map_err(db_error)
     }
     pub fn host_row(&self, id: i64) -> Result<Value> {
         self.db

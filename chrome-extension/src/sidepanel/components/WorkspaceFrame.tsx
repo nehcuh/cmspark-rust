@@ -1,16 +1,17 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from "react"
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react"
 import { useAgentStore } from "../store/agentStore"
 import { threadHistoryRequestId } from "../../utils/thread-history"
 import {
-  displayThreadTitle,
   filterConversationEnum,
-  isFleetWorkerThread,
+  filterThreadsByQuery,
+  threadListQuery,
   threadRecency,
   workerBelongTitle,
 } from "../utils/thread-timeline"
 import { Mascot } from "../ui/Mascot"
 import { IconApps, IconChat, IconChevronDown, IconHistory, IconKnowledge, IconList, IconMic, IconNewChat, IconSearch, IconSettings } from "../ui/icons"
 import { CONTEXT_PANEL_TABS, useContextPanelHost } from "./ContextPanelHost"
+import { ThreadIdButton } from "./ThreadIdButton"
 import { createBlankThread } from "./ThreadList"
 import { ProjectPanel } from "./ProjectPanel"
 import { ProjectNavigationRoot } from "./ProjectNavigationRoot"
@@ -312,22 +313,20 @@ function WorkspaceNavigation({ onNavigate, onClose, full, destination, onView, o
   const { state, dispatch } = useAgentStore()
   const { activePanel, openPanelForce, closePanel } = useContextPanelHost()
   const [query, setQuery] = useState("")
+  const searchTerm = threadListQuery(query)
   const [projectFilter, setProjectFilter] = useState(PROJECT_FILTER_ALL)
   const [conversationsOpen, setConversationsOpen] = useState(true)
   const compact = !!onClose
   const conversationsId = useId()
-  const q = query.toLocaleLowerCase().trim()
-  const threadsById = new Map(state.threads.map(thread => [thread.id, thread]))
-  const recent = filterConversationEnum(
-    state.threads.filter(t => !t.trashed_at),
-    { activeThreadId: state.activeThreadId, query },
-  ).filter(t => {
-    if (!threadMatchesProjectFilter(t.project_id, projectFilter)) return false
-    if (!q) return true
-    const parent = t.parent_thread_id ? threadsById.get(t.parent_thread_id) : undefined
-    const hay = `${workerBelongTitle(t, parent)} ${t.id || ""} ${t.worker_role_label || ""}`.toLocaleLowerCase()
-    return hay.includes(q)
-  }).sort((a, b) => threadRecency(b).localeCompare(threadRecency(a))).slice(0, 30)
+  const threadsById = useMemo(() => new Map(state.threads.map(thread => [thread.id, thread])), [state.threads])
+  const recent = useMemo(() => {
+    const scoped = filterConversationEnum(
+      state.threads.filter(t => !t.trashed_at),
+      { activeThreadId: state.activeThreadId, query: searchTerm },
+    ).filter(t => threadMatchesProjectFilter(t.project_id, projectFilter))
+      .sort((a, b) => threadRecency(b).localeCompare(threadRecency(a)))
+    return filterThreadsByQuery(scoped, searchTerm, threadsById).slice(0, 30)
+  }, [state.threads, state.activeThreadId, searchTerm, projectFilter, threadsById])
   const expandTools = !compact && (!full || destination === "chat")
   const resources = <details key={expandTools ? "expanded-tools" : "compact-tools"} open={expandTools} className="cm-nav-tools"><summary>{full ? "快捷工具" : "资料与工具"}</summary><div className="cm-tool-groups cm-nav-resources">{toolGroups(level).map(group => <div role="group" aria-label={group.title} key={group.title}><div className="cm-resource-group">{group.ids.map(id => {
     const tab = CONTEXT_PANEL_TABS.find(item => item.id === id)
@@ -339,7 +338,7 @@ function WorkspaceNavigation({ onNavigate, onClose, full, destination, onView, o
     }}><Icon size={16} /><span>{label}</span></button>
   })}</div></div>)}</div></details>
   const search = (
-    <input className="cm-nav-search" aria-label="筛选最近对话" placeholder="查找对话…"
+    <input className="cm-nav-search" aria-label="筛选最近对话" placeholder="查找对话或 #ID"
       value={query} onChange={event => { setQuery(event.target.value); setConversationsOpen(true) }} />
   )
   return <nav className="cm-navigation" aria-label="工作区" data-destination={full ? destination : undefined}>
@@ -372,11 +371,26 @@ function WorkspaceNavigation({ onNavigate, onClose, full, destination, onView, o
     {projectFilter !== PROJECT_FILTER_ALL && projectFilter !== PROJECT_FILTER_OUTSIDE && <button type="button" className="cm-nav-manage" onClick={() => setProjectFilter(PROJECT_FILTER_ALL)}>显示全部项目的对话</button>}
     {projectFilter === PROJECT_FILTER_OUTSIDE && <p className="cm-nav-empty" role="status">{projectCopy.outsideOnly}</p>}
     <div className="cm-nav-threads">
-      {recent.map(thread => <button type="button" className="cm-nav-thread" key={thread.id} aria-current={thread.id === state.activeThreadId ? "page" : undefined}
-        title={isFleetWorkerThread(thread) ? workerBelongTitle(thread, state.threads.find(p => p.id === thread.parent_thread_id)) : displayThreadTitle(thread)} onClick={() => {
-          onView("chat"); const id = threadHistoryRequestId(thread.id); dispatch({ type: "SET_ACTIVE_THREAD", threadId: thread.id, historyRequestId: id }); chrome.runtime.sendMessage({ type: "thread.select", threadId: thread.id, id }); onNavigate(); focusComposer()
-        }}><span>{isFleetWorkerThread(thread) ? workerBelongTitle(thread, state.threads.find(p => p.id === thread.parent_thread_id)) : displayThreadTitle(thread)}</span>{state.threadBusyById[thread.id] && <span className="cm-nav-running" aria-label="运行中">·</span>}</button>)}
-      {!recent.length && <p className="cm-nav-empty">{query ? "没有匹配的对话" : "新对话会保存在这里"}</p>}
+      {recent.map(thread => {
+        const title = workerBelongTitle(thread, threadsById.get(thread.parent_thread_id || ""))
+        return <div key={thread.id} className="cm-nav-thread-row">
+          <button type="button" className="cm-nav-thread" title={title}
+            aria-current={thread.id === state.activeThreadId ? "page" : undefined}
+            onClick={() => {
+              onView("chat")
+              const id = threadHistoryRequestId(thread.id)
+              dispatch({ type: "SET_ACTIVE_THREAD", threadId: thread.id, historyRequestId: id })
+              chrome.runtime.sendMessage({ type: "thread.select", threadId: thread.id, id })
+              onNavigate()
+              focusComposer()
+            }}>
+            <span>{title}</span>
+            {state.threadBusyById[thread.id] && <span className="cm-nav-running" aria-label="运行中">·</span>}
+          </button>
+          <ThreadIdButton id={thread.id} />
+        </div>
+      })}
+      {!recent.length && <p className="cm-nav-empty">{searchTerm ? "没有匹配的对话" : "新对话会保存在这里"}</p>}
     </div>
     </div>
     </section>

@@ -1,12 +1,14 @@
 //! #433 P1 read path: `thread.search` and `thread.peek` for the native host.
 //! Ported from companion/src/summoner/read-search.ts and threads/distill.ts.
 //!
-//! Search scores the alias and the distilled digest (tldr, tags, bullets) only.
+//! Search scores the alias and the distilled digest (tldr, tags, bullets).
+//! Interactive history also prioritizes a public ID supplied by the user.
 //! No message body is an input, so none can be an output. Peek is the distilled
 //! preview: the same two redaction passes as Companion, at most eight excerpts
 //! of 400 UTF-16 units each and 2000 units in total. Pure functions over
 //! caller-supplied values: no storage, no file, no model, no network.
 
+use super::{ThreadLookup, valid_thread_id};
 use crate::Result;
 use serde_json::{Value, json};
 
@@ -22,7 +24,6 @@ const SNIPPET_CHARS: usize = 200;
 /// Request limits of bridge/protocol.rs: 120 units of query, 200 of request ID.
 const QUERY_MAX_CHARS: usize = 120;
 const REQUEST_ID_MAX_CHARS: usize = 200;
-const THREAD_ID_MAX_CHARS: usize = 64;
 /// `MAX_MSGS`, `PER_MSG`, and the 80 units of the title source.
 const DISTILL_MSGS: usize = 8;
 const DISTILL_PER_MSG: usize = 400;
@@ -40,8 +41,25 @@ const INVALID_PEEK_THREAD: &str = "INVALID_PEEK_THREAD";
 /// Rows the view could not address (worker subtasks, IDs outside the protocol)
 /// are left out, so that one bad row cannot fail the whole list.
 pub fn search(rows: &[Value], request: &Value) -> Result<Value> {
+    search_impl(rows, request, true)
+}
+
+/// The model's recall tool retains its title and digest search scope.
+pub(super) fn search_metadata(rows: &[Value], request: &Value) -> Result<Value> {
+    search_impl(rows, request, false)
+}
+
+fn search_impl(rows: &[Value], request: &Value, match_id: bool) -> Result<Value> {
     let (id, raw, limit) = search_request(request)?;
-    let (hits, truncated) = search_thread_rows(rows, &normalize_query(raw), limit);
+    let query = normalize_query(raw);
+    let lookup = if match_id {
+        // Retain the original spelling for case-distinct imported IDs.
+        // Tokenization and normalization belong to the text score only.
+        ThreadLookup::new(js_trim(raw))
+    } else {
+        ThreadLookup::default()
+    };
+    let (hits, truncated) = search_thread_rows(rows, &query, lookup, limit);
     let panel_hits=hits.iter().map(|h|json!({"thread_id":h.id,"alias":h.alias,"title":h.title,"updated_at":h.updated_at,"snippet":h.snippet,"score":h.score})).collect::<Vec<_>>();
     let threads = hits
         .into_iter()
@@ -58,7 +76,7 @@ pub fn search(rows: &[Value], request: &Value) -> Result<Value> {
         "type": SEARCH_RESULT,
         "id": id,
         "threads": threads,
-        "query":normalize_query(raw), "hits":panel_hits,
+        "query":query, "hits":panel_hits,
         "truncated": truncated,
     }))
 }
@@ -70,7 +88,7 @@ pub fn search(rows: &[Value], request: &Value) -> Result<Value> {
 /// it has already authorized.
 pub fn peek(thread: &Value, messages: &[Value]) -> Result<Value> {
     let id = id_text(&thread["id"])
-        .filter(|id| is_thread_id(id))
+        .filter(|id| valid_thread_id(id))
         .ok_or(INVALID_PEEK_THREAD)?;
     let distilled = distill(thread, messages);
     let truncated = utf16_len(&distilled.markdown) > PEEK_MAX_CHARS;
@@ -631,15 +649,6 @@ fn id_text(value: &Value) -> Option<String> {
     }
 }
 
-/// Same predicate as `thread_id` in bridge/protocol.rs and `valid_id(_, 64)`
-/// in companion.rs. The view cannot open or peek any other identifier.
-fn is_thread_id(id: &str) -> bool {
-    (1..=THREAD_ID_MAX_CHARS).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
 /// `last_message_at || updated_at || created_at || null`.
 fn stamp(row: &Value) -> Option<String> {
     ["last_message_at", "updated_at", "created_at"]
@@ -667,19 +676,27 @@ struct Hit {
 
 /// `searchThreadRows`, with the message-router's `isSearchableThreadRow` skip.
 /// Returns the first `limit` hits and whether matching rows were left out.
-fn search_thread_rows(rows: &[Value], query: &str, limit: usize) -> (Vec<Hit>, bool) {
+fn search_thread_rows(
+    rows: &[Value],
+    query: &str,
+    lookup: ThreadLookup<'_>,
+    limit: usize,
+) -> (Vec<Hit>, bool) {
     let mut hits = Vec::new();
     for row in rows {
         // Worker subtasks stay out; the parent, and an orchestrator, stay in.
         if row["agent_role"].as_str() == Some("worker") {
             continue;
         }
-        let Some(id) = id_text(&row["id"]).filter(|id| is_thread_id(id)) else {
+        let Some(id) = id_text(&row["id"]).filter(|id| valid_thread_id(id)) else {
             continue;
         };
         let digest = Digest::read(row);
         let alias = js_trim(row["alias"].as_str().unwrap_or(""));
-        let score = score(&search_fields(alias, &digest), query);
+        // All six text tokens together score at most 6 × 3.2. Keep ID
+        // hits ahead of text matches, including before the page limit.
+        let score =
+            score(&search_fields(alias, &digest), query) + f64::from(lookup.rank(&id)) * 32.0;
         if score <= 0.0 {
             continue;
         }
@@ -1539,8 +1556,16 @@ mod tests {
             ids(&search(&rows, &request("wb")).unwrap()),
             ["weibo", "mixed"]
         );
-        // Latin letters that are really in the alias still tokenize.
-        assert_eq!(ids(&search(&rows, &request("weibo")).unwrap()), ["mixed"]);
+        // The model still matches only actual letters in the alias. An
+        // interactive lookup also finds the literal ID before that alias.
+        assert_eq!(
+            ids(&search_metadata(&rows, &request("weibo")).unwrap()),
+            ["mixed"]
+        );
+        assert_eq!(
+            ids(&search(&rows, &request("weibo")).unwrap()),
+            ["weibo", "mixed"]
+        );
         assert_eq!(
             ids(&search(&rows, &request("微博")).unwrap()),
             ["weibo", "mixed"]

@@ -52,14 +52,72 @@ pub(crate) mod revision;
 #[derive(Debug)]
 pub struct Thread {
     pub id: i64,
+    pub public_id: String,
     pub title: String,
     pub date: String,
     pub pinned: bool,
 }
 
+/// Only the stable wire ID is searchable. A short word such as "a" should
+/// not match every sixteenth thread unless the user enters "#a".
+#[derive(Default)]
+struct ThreadLookup<'a> {
+    id: Option<&'a str>,
+    prefix: bool,
+}
+
+impl<'a> ThreadLookup<'a> {
+    /// A lone marker means the user has just started typing an ID. Keep the
+    /// same list (and archive scope) visible until a search term follows.
+    fn list_query(raw: &'a str) -> &'a str {
+        match raw.trim() {
+            "#" => "",
+            query => query,
+        }
+    }
+
+    fn new(query: &'a str) -> Self {
+        let id = query.strip_prefix('#').unwrap_or(query);
+        Self {
+            id: valid_thread_id(id).then_some(id),
+            prefix: query.starts_with('#') || id.len() >= 4,
+        }
+    }
+
+    // Used in both lists before sorting and paging. Bind the user's
+    // literal ID and prefix flag at ?3 and ?4 respectively.
+    const SQL: &str = "CASE WHEN ?3 IS NULL THEN 0
+        WHEN public_id=?3 THEN 3
+        WHEN public_id=?3 COLLATE NOCASE THEN 2
+        WHEN ?4 AND instr(lower(public_id),lower(?3))=1 THEN 1
+        ELSE 0 END";
+
+    #[cfg(feature = "native-runtime")]
+    fn rank(&self, id: &str) -> u8 {
+        match self.id {
+            Some(q) if id == q => 3,
+            Some(q) if id.eq_ignore_ascii_case(q) => 2,
+            Some(q)
+                if self.prefix && id.get(..q.len()).is_some_and(|s| s.eq_ignore_ascii_case(q)) =>
+            {
+                1
+            }
+            _ => 0,
+        }
+    }
+}
+
+pub(crate) fn valid_thread_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 #[derive(Debug)]
 pub struct Line {
     pub user: bool,
+    pub desktop_web: bool,
     pub body: String,
     pub state: String,
 }
@@ -74,6 +132,7 @@ pub struct Request {
 
 #[derive(Default)]
 struct Submission<'a> {
+    desktop_web: bool,
     client: Option<&'a str>,
     attachment: Option<&'a str>,
     #[cfg(feature = "native-runtime")]
@@ -343,15 +402,27 @@ impl Store {
         Ok(())
     }
 
+    pub fn public_id(&self, id: i64) -> Result<String> {
+        self.db
+            .query_row(
+                "SELECT public_id FROM host_threads WHERE thread=?",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(db_error)
+    }
+
     pub fn list(&self, query: &str, archived: bool) -> Result<Vec<Thread>> {
+        let query = ThreadLookup::list_query(query);
+        let lookup = ThreadLookup::new(query);
         let mut stmt = self
             .db
-            .prepare(
-                "SELECT t.id,t.title,t.updated,t.pinned FROM threads t
+            .prepare(&format!(
+                "SELECT t.id,t.title,t.updated,t.pinned,h.public_id,{} AS id_rank FROM threads t
                  JOIN host_threads h ON h.thread=t.id
                  WHERE t.archived=?1 AND h.trashed IS NULL
                    AND NOT EXISTS(SELECT 1 FROM native_workers w WHERE w.child=t.id)
-                   AND (?2='' OR instr(lower(t.title), lower(?2))>0
+                   AND (?2='' OR id_rank>0 OR instr(lower(t.title), lower(?2))>0
                      OR instr(lower(json_extract(h.metadata,'$.topic_folder')), lower(?2))>0
                      OR instr(lower(json_extract(h.metadata,'$.digest.tldr')), lower(?2))>0
                      OR EXISTS(SELECT 1 FROM json_each(h.metadata,'$.user_tags')
@@ -361,16 +432,18 @@ impl Store {
                      OR EXISTS(SELECT 1 FROM json_each(h.metadata,'$.digest.bullets')
                                WHERE type='text' AND instr(lower(value), lower(?2))>0)
                      OR EXISTS(SELECT 1 FROM lines WHERE thread=t.id AND instr(lower(body), lower(?2))>0))
-                 ORDER BY t.pinned DESC, t.updated DESC, t.id DESC",
-            )
+                 ORDER BY id_rank DESC, t.pinned DESC, t.updated DESC, t.id DESC",
+                ThreadLookup::SQL
+            ))
             .map_err(db_error)?;
-        stmt.query_map(params![archived, query.trim()], |r| {
+        stmt.query_map(params![archived, query, lookup.id, lookup.prefix], |r| {
             let stamp: i64 = r.get(2)?;
             let date = chrono::DateTime::from_timestamp_millis(stamp)
                 .map(|d| d.with_timezone(&Local).format("%Y-%m-%d").to_string())
                 .unwrap_or_default();
             Ok(Thread {
                 id: r.get(0)?,
+                public_id: r.get(4)?,
                 title: r.get(1)?,
                 date,
                 pinned: r.get(3)?,
@@ -389,7 +462,10 @@ impl Store {
     fn read_lines(&self, id: i64) -> Result<Vec<Line>> {
         let mut stmt = self
             .db
-            .prepare("SELECT user,body,state FROM lines WHERE thread=? ORDER BY id")
+            .prepare(
+                "SELECT user,body,state,EXISTS(SELECT 1 FROM desktop_web_turns WHERE line=lines.id)
+                      FROM lines WHERE thread=? ORDER BY id",
+            )
             .map_err(db_error)?;
         let mut lines: Vec<Line> = stmt
             .query_map([id], |r| {
@@ -397,6 +473,7 @@ impl Store {
                     user: r.get(0)?,
                     body: r.get(1)?,
                     state: r.get(2)?,
+                    desktop_web: r.get(3)?,
                 })
             })
             .map_err(db_error)?
@@ -507,7 +584,25 @@ impl Store {
     pub fn sending(&self) -> bool {
         self.runs.iter().any(|r| r.thread == self.selected)
     }
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn begin_web(&mut self, body: &str) -> Result<Request> {
+        self.begin_for(
+            self.selected,
+            body,
+            false,
+            Submission {
+                desktop_web: true,
+                ..Submission::default()
+            },
+            true,
+            None,
+        )
+    }
+
     pub fn begin(&mut self, body: &str, retry: bool) -> Result<Request> {
+        if retry && self.lines.last().is_some_and(|line| line.desktop_web) {
+            return Err("请重新编辑网页任务，核对后再发送。".into());
+        }
         self.begin_for(
             self.selected,
             body,
@@ -785,6 +880,12 @@ impl Store {
             Self::append_prompt(&tx, id, body, submission.client, submission.attachment)?;
         }
         let row = Self::append_pending(&tx, id)?;
+        // Persist the origin in the same transaction as the assistant line. A
+        // stop or crash can precede the first tool request and its journal.
+        if submission.desktop_web {
+            tx.execute("INSERT INTO desktop_web_turns(line) VALUES(?)", [row])
+                .map_err(db_error)?;
+        }
         tx.commit().map_err(db_error)?;
         if foreground {
             #[cfg(feature = "native-runtime")]
@@ -800,12 +901,14 @@ impl Store {
             } else {
                 self.lines.push(Line {
                     user: true,
+                    desktop_web: false,
                     body: body.into(),
                     state: String::new(),
                 });
             }
             self.lines.push(Line {
                 user: false,
+                desktop_web: submission.desktop_web,
                 body: String::new(),
                 state: "live".into(),
             });
@@ -1311,6 +1414,8 @@ mod tests {
         assert!(Store::open(dir.path()).is_err());
         let a = s.begin("标题", false).unwrap();
         let id = s.selected;
+        let public_id = s.list("", false).unwrap().remove(0).public_id;
+        let prefix = format!("#{}", public_id[..8].to_uppercase());
         s.select(0).unwrap();
         assert!(!s.delta(a.ticket, "关键字"));
         s.finish(a.ticket, Ok(())).unwrap();
@@ -1324,10 +1429,16 @@ mod tests {
         let rows = s.list("关键字", false).unwrap();
         assert!(rows[0].pinned);
         assert_eq!(rows[0].title, "重命名");
+        assert_eq!(rows[0].public_id, public_id);
+        for query in [&prefix, &public_id] {
+            assert_eq!(s.list(query, false).unwrap()[0].id, id);
+        }
         s.select(id).unwrap();
         assert_eq!(s.draft().unwrap(), "new");
         s.archive(true).unwrap();
         assert!(s.list("", false).unwrap().is_empty());
+        assert!(s.list(&prefix, false).unwrap().is_empty());
+        assert_eq!(s.list(&prefix, true).unwrap()[0].public_id, public_id);
         assert_eq!(s.list("", true).unwrap().len(), 1);
         s.select(id).unwrap();
         assert!(s.begin("test", false).is_err());

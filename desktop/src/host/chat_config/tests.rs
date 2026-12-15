@@ -59,6 +59,7 @@ fn paired_chat_handoff_preserves_drafts_and_requires_desktop_actions(cx: &mut Te
             );
         });
         w.render_frame(cx);
+        assert!(w.try_find("task-models").is_none());
         w.click("extension-select-provider", cx);
         w.render_frame(cx);
         assert_eq!(

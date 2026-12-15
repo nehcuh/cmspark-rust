@@ -4,7 +4,7 @@ members = ["desktop", "lease"]
 default-members = ["desktop"]
 
 [workspace.package]
-version = "2.2.1"
+version = "2.2.2"
 
 [profile.dev]
 debug = 0

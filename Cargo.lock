@@ -1183,14 +1183,14 @@ dependencies = [
 
 [[package]]
 name = "cmspark-lease"
-version = "2.2.1"
+version = "2.2.2"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "cmspark-native"
-version = "2.2.1"
+version = "2.2.2"
 dependencies = [
  "async-channel",
  "async-io",

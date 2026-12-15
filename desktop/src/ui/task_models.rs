@@ -101,6 +101,10 @@ fn name(v: &Value) -> &str {
 
 impl Workspace {
     pub(super) fn open_task_models(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.host.chat_setup.is_some() || self.host.pair_settings || self.studio.general_settings
+        {
+            return;
+        }
         let Some(db) = &self.local else { return };
         let state = db.host_config(&json!({"type":"model.center.get"})).response;
         if state["type"] != "model.center.state" {

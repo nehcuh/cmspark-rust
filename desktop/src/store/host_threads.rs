@@ -25,6 +25,9 @@ pub(super) fn init(db: &Connection) -> Result<()> {
       public_id TEXT NOT NULL UNIQUE DEFAULT(lower(hex(randomblob(16)))),
       created INTEGER NOT NULL, submission TEXT, UNIQUE(thread,submission)
     );
+    CREATE TABLE IF NOT EXISTS desktop_web_turns(
+      line INTEGER PRIMARY KEY REFERENCES lines(id) ON DELETE CASCADE
+    );
     CREATE TABLE IF NOT EXISTS host_files(
       line INTEGER PRIMARY KEY REFERENCES lines(id) ON DELETE CASCADE, digest TEXT NOT NULL
     );

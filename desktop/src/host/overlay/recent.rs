@@ -284,6 +284,7 @@ impl Overlay {
             // GPUI retains press state by element ID. A new result at the
             // same position must never inherit the previous mouse-down.
             let key = gpui_kit::hash(&(query.as_str(), page, i, &row, &tail));
+            let badge = crate::ui::thread_id_badge(&row.thread);
             let choice = tail.ok().map(|target| Choice {
                 page,
                 query: query.to_string(),
@@ -317,11 +318,18 @@ impl Overlay {
                                 }),
                         )
                         .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(t.muted_foreground)
-                                .truncate()
-                                .child(subtitle),
+                            h_flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .text_size(px(12.))
+                                        .text_color(t.muted_foreground)
+                                        .truncate()
+                                        .child(subtitle),
+                                )
+                                .child(badge),
                         ),
                 )
                 .when(current, |v| {

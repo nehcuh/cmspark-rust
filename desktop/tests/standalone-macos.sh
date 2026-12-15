@@ -41,8 +41,7 @@ monotonic_ms() {
 run_workspace() {
   # Start the five-second budget before exec. Report which stage was reached
   # without exposing the private control record or its authentication key.
-  local i response action jobs_pid authenticated endpoint="${db%/*}/native-control-v1" start now elapsed
-  local db_ms=-1 record_ms=-1 settled_ms=-1 response_ms=-1 ready_ms=-1 attempts=0
+  local i response action start
   start=$(monotonic_ms)
   # Even the old arguments cannot select the linked host in this package.
   env CMSPARK_LAUNCH_TRACE=1 HOME="$sandbox" CFFIXED_USER_HOME="$sandbox" TMPDIR="$sandbox" PATH=/usr/bin:/bin "$binary" --companion "$1" >"$sandbox/app.log" 2>&1 &
@@ -52,54 +51,7 @@ run_workspace() {
   # Publication alone doesn't prove the UI event loop is pumping. Use
   # read-only status for readiness within the original 5-second budget,
   # then require every lifecycle command below to succeed on its first call.
-  for ((i=0;i<100;i++)); do
-    now=$(monotonic_ms)
-    elapsed=$((now-start))
-    (( elapsed < 5000 )) || break
-    kill -0 "$owned" || break
-    if [[ -s "$db" ]]; then
-      if (( db_ms < 0 )); then db_ms=$elapsed; fi
-      if [[ -s "$endpoint" && -f "$endpoint" && ! -L "$endpoint" ]]; then
-        if (( record_ms < 0 )); then record_ms=$elapsed; fi
-        # Both independent probes must succeed in the same iteration. Serial
-        # process launch overhead otherwise counts twice on cold macOS VMs.
-        (
-          jobs=$(sqlite3 -readonly "$db" "SELECT count(*) FROM native_jobs WHERE state='running'") || exit 1
-          [[ "$jobs" == 0 ]] || exit 1
-          echo "$(($(monotonic_ms)-start))"
-        ) >"$sandbox/jobs.ms" 2>"$sandbox/sql.err" &
-        jobs_pid=$!
-        attempts=$((attempts+1))
-        authenticated=0
-        if response="$(control status 2>"$sandbox/status.err")"; then
-          response_ms=$(($(monotonic_ms)-start))
-          authenticated=1
-        fi
-        if wait "$jobs_pid"; then
-          settled_ms=$(<"$sandbox/jobs.ms")
-          if (( authenticated )); then
-            # Parse once, including exact PID, status method, boolean receipt
-            # and extension count. Count verification time against the budget.
-            ready_ms=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -MJSON::PP -e '
-              my ($pid, $start) = @ARGV;
-              local $/;
-              my $r = decode_json(scalar <STDIN>);
-              die "invalid readiness status" unless
-                ($r->{pid} // "") eq $pid && ($r->{method} // "") eq "status" &&
-                JSON::PP::is_bool($r->{accepted}) && $r->{accepted} &&
-                !JSON::PP::is_bool($r->{status}{connected_extensions}) &&
-                ($r->{status}{connected_extensions} // "") eq "0";
-              printf "%.0f", clock_gettime(CLOCK_MONOTONIC)*1000 - $start
-            ' "$owned" "$start" <<< "$response")
-            break
-          fi
-        fi
-      fi
-    fi
-    sleep 0.05
-  done
-  echo "$1 readiness (ms): database=$db_ms control=$record_ms jobs=$settled_ms status=$response_ms verified=$ready_ms attempts=$attempts"
-  if (( ready_ms < 0 || ready_ms >= 5000 )); then
+  if ! /usr/bin/perl "$(dirname "$0")/macos-readiness.pl" "$start" "$owned" "$sandbox" "$binary" "$db" "$1"; then
     echo "$1 workspace did not return authenticated status and settle jobs within 5 seconds" >&2
     for log in app.log sql.err status.err; do
       if [[ -s "$sandbox/$log" ]]; then tail -15 "$sandbox/$log" >&2; fi

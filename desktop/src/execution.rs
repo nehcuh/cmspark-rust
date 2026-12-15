@@ -85,6 +85,34 @@ struct Identity {
 fn unsafe_text(s: &str) -> bool {
     s.chars().any(char::is_control) || unsafe_body(s)
 }
+
+/// A discovery hint only. Never run, authorize, or save a program here.
+/// The actual invocation rechecks both paths and pins their identities.
+pub(crate) fn inspect_agent_path(path: &Path) -> Option<PathBuf> {
+    let visible = |p: &Path| {
+        p.to_str()
+            .is_some_and(|s| s.len() <= 8192 && !unsafe_text(s))
+    };
+    if !path.is_absolute() || !visible(path) {
+        return None;
+    }
+    #[cfg(windows)]
+    let resolved = {
+        // Validate each component and the .exe before resolving the path.
+        // Do not stat a UNC share, reparse point or batch wrapper.
+        identity(path, false).ok()?;
+        path.to_owned()
+    };
+    #[cfg(unix)]
+    let resolved = {
+        // Homebrew and npm publish aliases. Check the real target just as
+        // Prepared::inspect does, while preserving the caller's argv[0].
+        let real = path.canonicalize().ok()?;
+        identity(&real, false).ok()?;
+        real
+    };
+    visible(&resolved).then_some(resolved)
+}
 fn unsafe_body(s: &str) -> bool {
     s.chars().any(|ch|(ch.is_control()&&!matches!(ch,'\r'|'\n'|'\t'))||matches!(ch,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{feff}'))
 }

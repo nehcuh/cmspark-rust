@@ -24,20 +24,23 @@ struct Editor {
 }
 
 impl Tools {
-    pub(crate) fn plugin_idle(&self) -> bool {
+    pub(super) fn form_available(&self) -> bool {
         #[cfg(target_os = "macos")]
         if self.terminal.is_some() {
             return false;
         }
         self.pending.is_none()
-            && self.hub.is_none()
-            && self.conversation.is_none()
             && self.profiles.editor.is_none()
             && self.profiles.removing.is_none()
             && !self.profiles.saving
     }
 
+    pub(crate) fn plugin_idle(&self) -> bool {
+        self.form_available() && self.hub.is_none() && self.conversation.is_none()
+    }
+
     pub(crate) fn cancel(&mut self) {
+        self.picker = None;
         self.hub = None;
         self.pending = None;
         #[cfg(target_os = "macos")]
@@ -83,14 +86,25 @@ impl Tools {
         cx: &mut Context<Workspace>,
     ) {
         self.cancel();
-        if let Some(p) = &entry {
-            self.mode = p.mode();
-            self.http = p.http();
-        }
-        self.profiles.selected = entry;
-        for input in [&self.target, &self.content] {
+        self.program = None;
+        self.directory = None;
+        self.http = entry.as_ref().is_some_and(Profile::http);
+        self.advanced = false;
+        let mode = entry.as_ref().map_or_else(
+            || {
+                if self.mode.mcp() {
+                    Mode::List
+                } else {
+                    self.mode
+                }
+            },
+            Profile::mode,
+        );
+        self.change_operation(mode, w, cx);
+        for input in [&self.endpoint, &self.arguments] {
             input.update(cx, |v, cx| v.set_value("", w, cx));
         }
+        self.profiles.selected = entry;
         cx.notify();
     }
 }
@@ -459,7 +473,8 @@ impl Workspace {
         let t = &self.studio.tools;
         let state = &t.profiles;
         let mut card = v_flex().gap_2();
-        if !state.rows.is_empty() {
+        let rows = state.rows.iter().filter(|p| p.mode().mcp() == t.mode.mcp());
+        if rows.clone().next().is_some() {
             card = card.child(
                 h_flex()
                     .gap_1()
@@ -468,33 +483,41 @@ impl Workspace {
                         Button::new("profile-reset")
                             .small()
                             .ghost()
-                            .label("临时连接")
-                            .on_click(
-                                cx.listener(|s, _, w, cx| s.studio.tools.select(None, w, cx)),
-                            ),
+                            .label("手动配置")
+                            .when(state.selected.is_none(), |b| b.primary())
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                if s.tool_form_current()
+                                    && s.studio.tools.profiles.selected.is_some()
+                                {
+                                    s.notice.clear();
+                                    s.studio.tools.select(None, w, cx);
+                                    if s.studio.tools.mode == Mode::Agent {
+                                        s.discover_agents(cx);
+                                    }
+                                }
+                            })),
                     )
-                    .children(state.rows.iter().cloned().enumerate().map(|(i, entry)| {
+                    .children(rows.cloned().enumerate().map(|(i, entry)| {
                         let active = state.selected.as_ref() == Some(&entry);
-                        let label = format!(
-                            "{} · {}",
-                            if entry.mode() == Mode::Agent {
-                                "ACP"
-                            } else {
-                                "MCP"
-                            },
-                            entry.name
-                        );
+                        let label = entry.name.clone();
                         Button::new(("profile-select", i))
                             .small()
                             .label(if label.len() > 24 {
-                                format!("{}…", &label[..24])
+                                format!("{}…", label.chars().take(24).collect::<String>())
                             } else {
                                 label.clone()
                             })
                             .tooltip(label)
                             .when_else(active, |b| b.primary(), |b| b.ghost())
                             .on_click(cx.listener(move |s, _, w, cx| {
-                                s.studio.tools.select(Some(entry.clone()), w, cx)
+                                if s.tool_form_current()
+                                    && s.studio.tools.mode != Mode::Terminal
+                                    && s.studio.tools.mode.mcp() == entry.mode().mcp()
+                                    && s.studio.tools.profiles.selected.as_ref() != Some(&entry)
+                                {
+                                    s.notice.clear();
+                                    s.studio.tools.select(Some(entry.clone()), w, cx)
+                                }
                             }))
                     })),
             );
@@ -516,20 +539,31 @@ impl Workspace {
             } else {
                 "仅在本机显示"
             };
+            let transport = if p.mode() == Mode::Agent {
+                "ACP"
+            } else if p.http() {
+                "HTTP"
+            } else {
+                "本机程序"
+            };
             card = card.child(
                 h_flex()
                     .flex_wrap()
                     .justify_between()
                     .gap_2()
-                    .child(muted(format!("{auth} · {share}"), cx))
+                    .child(muted(format!("{transport} · {auth} · {share}"), cx))
                     .child(
                         Button::new("profile-remove")
                             .small()
                             .ghost()
                             .label("删除连接")
-                            .on_click(
-                                cx.listener(move |s, _, w, cx| s.remove_profile(p.clone(), w, cx)),
-                            ),
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                if s.tool_form_current()
+                                    && s.studio.tools.profiles.selected.as_ref() == Some(&p)
+                                {
+                                    s.remove_profile(p.clone(), w, cx);
+                                }
+                            })),
                     ),
             );
         }
@@ -577,6 +611,10 @@ impl Workspace {
         Button::new("profile-new")
             .ghost()
             .label("保存为连接")
-            .on_click(cx.listener(|s, _, w, cx| s.edit_profile(w, cx)))
+            .on_click(cx.listener(|s, _, w, cx| {
+                if s.tool_form_current() && s.studio.tools.profiles.selected.is_none() {
+                    s.edit_profile(w, cx);
+                }
+            }))
     }
 }

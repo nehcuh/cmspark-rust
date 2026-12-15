@@ -247,43 +247,63 @@ export function threadIdsInDay(day: DayGroup): string[] {
   return day.threads.map((t) => t.id)
 }
 
-/**
- * P0 local search: alias + id + first_user_preview + tags + digest tldr/bullets.
- * Empty query returns all. Leading `#` on id queries is stripped for convenience.
- */
-export function filterThreadsByQuery(
-  threads: TimelineThread[],
-  query: string,
-): TimelineThread[] {
-  const raw = query.trim().toLowerCase()
-  if (!raw) return threads
-  const q = raw.startsWith("#") ? raw.slice(1) : raw
-  if (!q) return threads
-  return threads.filter((t) => {
-    const alias = (t.alias || "").toLowerCase()
-    const id = (t.id || "").toLowerCase()
-    const preview = (t.first_user_preview || "").toLowerCase()
-    const tags = threadTags(t).join(" ").toLowerCase()
-    const tldr = (t.digest?.tldr || "").toLowerCase()
-    const bullets = (t.digest?.bullets || []).join(" ").toLowerCase()
-    const goal = (t.acp_list?.goal_preview || "").toLowerCase()
-    return (
-      alias.includes(q) ||
-      id.includes(q) ||
-      preview.includes(q) ||
-      tags.includes(q) ||
-      tldr.includes(q) ||
-      bullets.includes(q) ||
-      goal.includes(q)
-    )
-  })
+/** A lone marker must not expand folded calendar groups or hidden workers. */
+export function threadListQuery(input: string): string {
+  const value = input.trim()
+  return value === "#" ? "" : value
 }
 
-/** List / copy badge: always `#id` (empty id → empty string). */
+/**
+ * Keep caller scope (project / trash / worker visibility) and recency within
+ * each group. Prioritize ID hits before the recent list takes its first 30.
+ */
+export function filterThreadsByQuery<T extends TimelineThread>(
+  threads: T[],
+  query: string,
+  parents?: ReadonlyMap<string, TimelineThread>,
+): T[] {
+  const { idMatches, remaining } = partitionThreadQuery(threads, query, parents)
+  return idMatches.length ? idMatches.concat(remaining) : remaining
+}
+
+/** Calendar and topic grouping must never reorder ID hits with text references. */
+export function partitionThreadQuery<T extends TimelineThread>(
+  threads: T[],
+  query: string,
+  parents?: ReadonlyMap<string, TimelineThread>,
+): { idMatches: T[]; remaining: T[] } {
+  const raw = threadListQuery(query)
+  const key = raw.replace(/^#/, "")
+  if (!key) return { idMatches: [], remaining: threads }
+  const q = key.toLowerCase()
+  // Match desktop ThreadLookup, including case-distinct imported IDs.
+  const validId = /^[a-zA-Z0-9_-]{1,64}$/.test(key)
+  const allowPrefix = validId && (raw.startsWith("#") || key.length >= 4)
+  const exact: T[] = [], folded: T[] = [], prefixes: T[] = [], text: T[] = []
+  for (const t of threads) {
+    const id = (t.id || "").toLowerCase()
+    if (validId && t.id === key) exact.push(t)
+    else if (validId && id === q) folded.push(t)
+    else if (allowPrefix && id.startsWith(q)) prefixes.push(t)
+    else if (
+      t.alias?.toLowerCase().includes(q) ||
+      t.first_user_preview?.toLowerCase().includes(q) ||
+      t.digest?.tldr?.toLowerCase().includes(q) ||
+      t.digest?.bullets?.join(" ").toLowerCase().includes(q) ||
+      t.acp_list?.goal_preview?.toLowerCase().includes(q) ||
+      threadTags(t).join(" ").includes(q) ||
+      (parents && workerBelongTitle(t, parents.get(t.parent_thread_id || "")).toLowerCase().includes(q))
+    ) text.push(t)
+  }
+  // The host may send pinned rows first. Break ID ties by the same activity date as Recent.
+  const newest = (a: T, b: T) => threadRecency(b).localeCompare(threadRecency(a))
+  return { idMatches: exact.concat(folded.sort(newest), prefixes.sort(newest)), remaining: text }
+}
+
+/** Display only. The server's original, case-sensitive id is used for copying and opening. */
 export function formatThreadIdBadge(id: string | null | undefined): string {
-  const s = String(id ?? "").trim()
-  if (!s) return ""
-  return s.startsWith("#") ? s : `#${s}`
+  const short = id?.trim().replace(/^#/, "").slice(0, 8)
+  return short ? `#${short}` : ""
 }
 
 /** Relative Chinese time for list rows. */

@@ -89,6 +89,7 @@ impl Workspace {
             self.page(Page::Settings, w, cx);
         }
         self.host.pair_settings = false;
+        self.studio.general_settings = false;
         self.host.chat_setup = Some((peer, provider));
         menu::raise(w, cx);
         cx.notify();

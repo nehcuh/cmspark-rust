@@ -233,12 +233,24 @@ impl Overlay {
         cx: &Context<Self>,
     ) -> Div {
         let t = cx.theme();
-        let input = div().id("overlay-input").test_support().w_full().child(
-            Textarea::new(&self.input)
-                .appearance(!self.quick)
-                .bordered(!self.quick)
-                .aria_label("输入消息"),
-        );
+        let input = v_flex()
+            .gap_1()
+            .when(
+                !running && super::super::desktop_web::suggests_web(&self.input.read(cx).value()),
+                |v| {
+                    v.child(div().text_size(px(12.)).text_color(t.primary).child(
+                        "这里仅发送对话。要操作网页，请在主窗口选「网页」或用 Chrome 侧栏。",
+                    ))
+                },
+            )
+            .child(
+                div().id("overlay-input").test_support().w_full().child(
+                    Textarea::new(&self.input)
+                        .appearance(!self.quick)
+                        .bordered(!self.quick)
+                        .aria_label("输入消息"),
+                ),
+            );
         let status = div()
             .flex_1()
             .min_w_0()
