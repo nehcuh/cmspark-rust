@@ -231,6 +231,9 @@ impl Workspace {
                 .when(self.studio.runtime.snapshot.is_some(), |v| {
                     v.child(self.page_card(cx))
                 }),
+            Page::Resources if self.studio.tools.hub.is_some() => {
+                area.child(self.tool_switch(cx)).child(self.hub_view(cx))
+            }
             Page::Resources => area.child(self.tool_switch(cx)).when_else(
                 self.studio.tools.show,
                 |v| {

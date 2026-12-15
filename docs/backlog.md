@@ -1,6 +1,13 @@
 # 产品待办
 
-## 本轮决策 · [#1](https://github.com/nehcuh/cmspark-rust/issues/1)
+## 2.2.1
+
+- [x] [能力中心](https://github.com/nehcuh/cmspark-rust/issues/6)提供推荐目录、按需更新、本机个人配置发现和安装管理，接入现有 MCP 连接与文本技能。
+- [x] [Windows 首次使用](https://github.com/nehcuh/cmspark-rust/issues/3)补充窗口控制、图形安装向导和对话模型选择，保留便携版和原有数据。
+- [x] [外部视觉定位](https://github.com/nehcuh/cmspark-rust/issues/4)可连接用户部署的服务。未配置时使用主模型。专用服务失败时停止发送，不自动换接收方。
+- [ ] 连续桌面控制仍待验收。现阶段只返回单张图片的位置建议。
+
+## 历史决策 · [#1](https://github.com/nehcuh/cmspark-rust/issues/1)
 
 - [x] 外部助手登记与撤销、页面选择、权限隔离、MCP 服务和联调。见[验收范围](superpowers/specs/native-assistants.md)。
 - [x] [Dexter-1 本地验证](../verification/dexter/README.md)在 16 项中命中 14 个点击目标，滚动方向 4/4。仅接入自选图片预览。空白画面未主动停止、拖动落点偏离，连续系统控制未通过。

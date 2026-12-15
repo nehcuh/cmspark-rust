@@ -93,7 +93,7 @@ pub(crate) fn identity(invocation: &Prepared) -> Result<String> {
     fingerprint(&(&program.exe, &program.root, &program.before))
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 40
         && name
@@ -116,6 +116,9 @@ fn env_name(name: &str) -> bool {
 }
 
 impl Profile {
+    pub(crate) fn targets(&self, target: &Target) -> bool {
+        self.target == *target
+    }
     pub(crate) fn agent_root(&self) -> Option<&str> {
         match &self.target {
             Target::Program {
@@ -125,8 +128,12 @@ impl Profile {
         }
     }
     pub(crate) fn check_review(&self, binding: Option<&str>) -> Result<()> {
-        if let Auth::Environment { identity, .. } = &self.auth
-            && binding != Some(identity)
+        // Anonymous stdio profiles still refer to an executable and working
+        // directory. Recheck their identity just like credentialed profiles.
+        if matches!(self.target, Target::Program { .. })
+            && (binding.is_none()
+                || self.target.review()?.1.as_deref() != binding
+                || matches!(&self.auth,Auth::Environment{identity,..} if binding!=Some(identity)))
         {
             return Err("程序或工作目录已变化，请重新核对后再保存。".into());
         }

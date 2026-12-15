@@ -1,4 +1,10 @@
-# Dexter-1 本地视觉定位
+# Dexter-1 本地视觉定位验证记录
+
+**当前版本**　[外部服务接入](../../desktop/README.md#桌面视觉定位) · [复用已部署的 Dexter MXFP8 权重](BRIDGE.md)
+
+从 2.2.1 开始，桌面端通过现有推理服务获得建议。下文记录 2.2.0 的离线实验、测试数据和历史复现步骤。旧版桌面入口及沙箱测试请在 [v2.2.0](https://github.com/nehcuh/cmspark-rust/tree/v2.2.0/verification/dexter) 对应代码中查看。
+
+## 2.2.0 离线实验
 
 [需求记录 #1](https://github.com/nehcuh/cmspark-rust/issues/1) · [官方推理代码](https://github.com/Steelman-Labs/dexter/tree/959f53a545d23359ad28ee374ba9b7fcd1718692) · [官方模型文件](https://huggingface.co/SteelmanLabs/Dexter-1-0.8B/tree/145b45ae6225c1623f0da38c93705b7cb0a6a4c6)
 

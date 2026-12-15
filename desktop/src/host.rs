@@ -250,7 +250,7 @@ impl Host {
             }
         }
     }
-    fn broadcast(&self, msg: Value) {
+    pub(crate) fn broadcast(&self, msg: Value) {
         for &peer in &self.peers {
             self.send(peer, msg.clone());
         }

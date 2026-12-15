@@ -210,7 +210,6 @@ impl Endpoint {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    #[cfg(feature = "native-runtime")]
     pub(crate) fn mentions_credential(&self, text: &str) -> bool {
         !self.key.is_empty() && text.contains(self.key.as_str())
     }

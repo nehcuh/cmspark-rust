@@ -14,6 +14,7 @@ mod login;
 pub(crate) mod migrate;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod minutes;
+mod model_picker;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod schedules;
 #[cfg(feature = "native-runtime")]
@@ -29,12 +30,10 @@ pub(crate) mod templates;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod tools;
 mod updates;
-#[cfg(all(
-    feature = "native-runtime",
-    target_os = "macos",
-    target_arch = "aarch64"
-))]
+#[cfg(feature = "native-runtime")]
 pub(super) mod visual_preview;
+#[cfg(any(windows, all(test, feature = "native-runtime")))]
+mod windows_chrome;
 #[cfg(not(feature = "native-runtime"))]
 impl Workspace {
     fn studio_view(&self, _: bool, cx: &Context<Self>) -> Div {
@@ -384,7 +383,9 @@ impl Workspace {
                     .h(px(55.))
                     .flex_none()
                     .justify_end()
-                    .window_control_area(WindowControlArea::Drag)
+                    .when(!cfg!(windows), |v| {
+                        v.window_control_area(WindowControlArea::Drag)
+                    })
                     .child(
                         tool(
                             "collapse",
@@ -532,9 +533,11 @@ impl Workspace {
             .px_5()
             .flex_none()
             .gap_2()
-            .window_control_area(WindowControlArea::Drag)
+            .when(!cfg!(windows), |v| {
+                v.window_control_area(WindowControlArea::Drag)
+            })
             .when(!side, |r| {
-                r.pl(px(86.))
+                r.when(!cfg!(windows), |r| r.pl(px(86.)))
                     .child(
                         tool(
                             "expand",
@@ -625,6 +628,7 @@ impl Workspace {
                                 })
                                 .on_click(cx.listener(|s, _, _, cx| {
                                     s.host.outbound.reset_setup();
+                                    s.visual_preview.clear();
                                     s.host.pair_settings = !s.host.pair_settings;
                                     cx.notify();
                                 })),
@@ -658,11 +662,11 @@ impl Workspace {
                 r.child(
                     tool("more", "ellipsis", "管理这段对话").on_click(cx.listener(
                         |s, _, _, cx| {
-                            s.panel = if s.panel == Panel::None {
-                                Panel::More
+                            if s.panel == Panel::None {
+                                s.panel = Panel::More;
                             } else {
-                                Panel::None
-                            };
+                                s.close_panel();
+                            }
                             cx.notify();
                         },
                     )),
@@ -1095,20 +1099,20 @@ impl Workspace {
                         h_flex()
                             .gap_2()
                             .child(
-                                h_flex()
-                                    .id("choose")
-                                    .test_support()
-                                    .cursor_pointer()
+                                Button::new("choose")
+                                    .small()
+                                    .accessibility_label(if self.linked() {
+                                        "Companion 连接"
+                                    } else {
+                                        "选择对话模型"
+                                    })
+                                    .tooltip(name.clone())
                                     .min_w_0()
                                     .max_w(relative(if narrow { 0.64 } else { 0.56 }))
                                     .h(px(33.))
-                                    .px_2p5()
-                                    .gap_2()
                                     .rounded(px(10.))
-                                    .bg(t.muted)
-                                    .hover(|d| d.bg(t.accent))
-                                    .text_color(t.secondary_foreground)
-                                    .child(
+                                    .disabled(unavailable)
+                                    .icon(
                                         icon(if self.linked() { "link" } else { "cpu" })
                                             .size(px(16.)),
                                     )
@@ -1117,7 +1121,7 @@ impl Workspace {
                                     )
                                     .child(icon("chevron-down").size(px(14.)))
                                     .on_click(
-                                        cx.listener(|s, _, w, cx| s.page(Page::Settings, w, cx)),
+                                        cx.listener(|s, _, w, cx| s.open_model_picker(w, cx)),
                                     ),
                             )
                             .child(
@@ -1236,12 +1240,12 @@ impl Workspace {
                 .child(Input::new(input).large())
         };
         let mut form = v_flex()
-            .gap_4()
+            .gap_3()
             .w_full()
             .max_w(px(638.))
             .mx_auto()
             .px_6()
-            .py_7()
+            .py_5()
             .text_size(px(14.));
         #[cfg(feature = "native-runtime")]
         if self.local.is_some() && !self.linked() && self.host.pair_settings {
@@ -1321,7 +1325,15 @@ impl Workspace {
                     h_flex()
                         .gap_3()
                         .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("模型名称"),
+                        )
+                        .child(
                             Button::new("models")
+                                .small()
                                 .label("获取模型")
                                 .icon(icon("refresh-cw"))
                                 .disabled(
@@ -1331,32 +1343,12 @@ impl Workspace {
                                             && !self.approved(cx)),
                                 )
                                 .on_click(cx.listener(|s, _, w, cx| s.settings(false, w, cx))),
-                        )
-                        .child(muted(self.connection.clone(), cx).flex_1()),
+                        ),
                 )
-                .child(field("模型名称", &self.model))
-                .children(self.models.iter().map(|name| {
-                    let value = name.clone();
-                    h_flex()
-                        .id(SharedString::from(format!("model-{name}")))
-                        .test_support()
-                        .gap_3()
-                        .p_3()
-                        .rounded(px(10.))
-                        .bg(t.muted)
-                        .hover(|d| d.bg(t.accent))
-                        .cursor_pointer()
-                        .child(icon("box"))
-                        .child(div().flex_1().min_w_0().child(name.clone()))
-                        .when(self.model.read(cx).value().as_ref() == name, |r| {
-                            r.child(icon("check").text_color(t.primary))
-                        })
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            s.model
-                                .update(cx, |m, cx| m.set_value(value.clone(), w, cx));
-                            cx.notify()
-                        }))
-                }))
+                .child(Input::new(&self.model).large())
+                .when(!self.connection.is_empty(), |form| {
+                    form.child(muted(self.connection.clone(), cx))
+                })
                 .child(
                     h_flex()
                         .justify_end()
@@ -1385,6 +1377,9 @@ impl Workspace {
                                 .on_click(cx.listener(|s, _, w, cx| s.settings(true, w, cx))),
                         ),
                 )
+                .when(!self.models.is_empty(), |form| {
+                    form.child(self.settings_model_list(cx))
+                })
                 .child(div().bg(t.border).h_px().my_1())
                 .child(
                     v_flex()
@@ -1428,16 +1423,9 @@ impl Workspace {
             #[cfg(feature = "native-runtime")]
             {
                 form = form
+                    .child(self.visual_preview_card(cx))
                     .child(self.host_view(cx))
                     .child(self.migration_view(cx));
-                #[cfg(all(
-                    feature = "native-runtime",
-                    target_os = "macos",
-                    target_arch = "aarch64"
-                ))]
-                {
-                    form = form.child(self.visual_preview_card(cx));
-                }
             }
             #[cfg(all(
                 any(target_os = "macos", feature = "standalone"),
@@ -1603,6 +1591,19 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(windows)]
+        {
+            self.windows_frame(w, cx)
+        }
+        #[cfg(not(windows))]
+        {
+            self.workspace_content(w, cx)
+        }
+    }
+}
+
+impl Workspace {
+    fn workspace_content(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = cx.theme();
         #[cfg(feature = "native-runtime")]
         if self.studio.quitting {
@@ -1702,7 +1703,9 @@ impl Render for Workspace {
             )
         });
         let main = main
-            .when(self.panel != Panel::None, |v| v.child(self.manage(w, cx)))
+            .when(!matches!(self.panel, Panel::None | Panel::Models), |v| {
+                v.child(self.manage(w, cx))
+            })
             .when(self.busy() && !self.sending(), |v| {
                 v.child(
                     h_flex()
@@ -1738,7 +1741,13 @@ impl Render for Workspace {
             })
             .when_else(
                 self.page == Page::Chat,
-                |v| v.child(self.chat(narrow, w, cx)),
+                |v| {
+                    v.when_else(
+                        self.panel == Panel::Models,
+                        |v| v.child(self.model_picker(narrow, cx)),
+                        |v| v.child(self.chat(narrow, w, cx)),
+                    )
+                },
                 |v| {
                     v.child(
                         div()
@@ -1766,6 +1775,7 @@ impl Render for Workspace {
                                     _ => "settings-scroll",
                                 }
                             })
+                            .test_support()
                             .overflow_y_scroll()
                             .flex_1()
                             .min_h_0()
@@ -1912,13 +1922,37 @@ impl Workspace {
     #[cfg(feature = "native-runtime")]
     fn saved_connections(&self, cx: &Context<Self>) -> Div {
         let book = &self.host.book;
-        let mut panel=v_flex().gap_2()
-            .child(muted("默认只在本次运行中使用。可选择将连接和密钥加密保存在这台电脑，重新打开时手动载入。",cx))
-            .child(h_flex().gap_2().flex_wrap()
-                .child(Button::new("model-book").small().label(if book.busy{"正在更新…"}else if book.loaded{"收起已存连接"}else{"载入本机连接"})
-                    .disabled(book.busy).on_click(cx.listener(|s,_,w,cx|s.model_book_list(w,cx))))
-                .child(Button::new("model-save").small().label("加密保存此连接").disabled(book.busy||self.key.read(cx).value().is_empty())
-                    .on_click(cx.listener(|s,_,w,cx|s.model_book_change(None,w,cx)))));
+        let mut panel = v_flex()
+            .gap_2()
+            .child(muted(
+                "密钥默认仅本次使用。加密保存在本机后，可手动载入。",
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("model-book")
+                            .small()
+                            .label(if book.busy {
+                                "正在更新…"
+                            } else if book.loaded {
+                                "收起已存连接"
+                            } else {
+                                "载入本机连接"
+                            })
+                            .disabled(book.busy)
+                            .on_click(cx.listener(|s, _, w, cx| s.model_book_list(w, cx))),
+                    )
+                    .child(
+                        Button::new("model-save")
+                            .small()
+                            .label("加密保存此连接")
+                            .disabled(book.busy || self.key.read(cx).value().is_empty())
+                            .on_click(cx.listener(|s, _, w, cx| s.model_book_change(None, w, cx))),
+                    ),
+            );
         if book.loaded {
             for (idx, label) in book.labels.iter().enumerate() {
                 let fill = label.clone();

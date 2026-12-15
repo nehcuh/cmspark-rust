@@ -45,7 +45,7 @@ run_workspace() {
   local db_ms=-1 record_ms=-1 settled_ms=-1 response_ms=-1 ready_ms=-1 attempts=0
   start=$(monotonic_ms)
   # Even the old arguments cannot select the linked host in this package.
-  env HOME="$sandbox" CFFIXED_USER_HOME="$sandbox" TMPDIR="$sandbox" PATH=/usr/bin:/bin "$binary" --companion "$1" >"$sandbox/app.log" 2>&1 &
+  env CMSPARK_LAUNCH_TRACE=1 HOME="$sandbox" CFFIXED_USER_HOME="$sandbox" TMPDIR="$sandbox" PATH=/usr/bin:/bin "$binary" --companion "$1" >"$sandbox/app.log" 2>&1 &
   owned=$!
   # Store::open precedes creation of the GPUI window. The SQLite file can
   # already be readable before Workspace::start_control publishes its record.
@@ -111,6 +111,7 @@ run_workspace() {
     exit 1
   fi
   sleep 0.6
+  grep -E '^desktop init [a-z-]+ [0-9]+ms$' "$sandbox/app.log" || true
   kill -0 "$owned"
   if pgrep -P "$owned"; then echo "Unexpected child process" >&2; exit 1; fi
   [[ "$(sqlite3 -readonly "$db" 'PRAGMA integrity_check')" == ok ]]

@@ -19,15 +19,25 @@ fn open(app: &Entity<Workspace>, w: &mut Window, cx: &mut App) {
         cx.notify();
     });
     w.render_frame(cx);
-    if !w.find("profile-new").visible() {
-        let delta = px(260.) - w.find("profile-new").bounds().top();
+    // A partly clipped control may report visible while its click center is
+    // outside the viewport. Scroll in the page, not over another clipped row.
+    let page = w.find("resources-scroll").bounds();
+    let target = w.find("profile-new").bounds();
+    if !page.contains(&target.center()) || !w.find("profile-new").visible() {
+        let delta = page.center().y - target.center().y;
         w.scroll(
-            ("tool-mode", 1usize),
+            "resources-scroll",
             ScrollDelta::Pixels(point(px(0.), delta)),
             cx,
         );
         w.render_frame(cx);
     }
+    let button = w.find("profile-new");
+    assert!(
+        button.visible() && page.contains(&button.bounds().center()),
+        "{page:?} {:?}",
+        button.bounds()
+    );
     w.click("profile-new", cx);
     w.render_frame(cx);
     app.update(cx, |s, cx| {

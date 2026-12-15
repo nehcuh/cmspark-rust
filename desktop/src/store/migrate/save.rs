@@ -66,6 +66,8 @@ fn wait<T>(
                 if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
                     && Instant::now() < deadline =>
             {
+                #[cfg(test)]
+                tests::observed_busy(db);
                 std::thread::sleep(SLICE.min(deadline.saturating_duration_since(Instant::now())))
             }
             Err(_) => return Err(error.into()),
@@ -370,7 +372,10 @@ pub(super) fn commit(
     };
     validate()?;
     #[cfg(test)]
-    tests::recovery::interrupt("staged");
+    {
+        tests::recovery::interrupt("staged");
+        tests::observed_staging();
+    }
     let mut meetings = transaction(
         db,
         stop,

@@ -13,16 +13,14 @@ pub mod companion;
 mod connection;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod desktop;
-#[cfg(all(
-    feature = "native-runtime",
-    target_os = "macos",
-    target_arch = "aarch64"
-))]
+#[cfg(feature = "native-runtime")]
 mod dexter;
 #[cfg(feature = "native-runtime")]
 mod execution;
 #[cfg(feature = "native-runtime")]
 mod host;
+#[cfg(feature = "native-runtime")]
+mod hub;
 pub mod inference;
 #[cfg(all(feature = "standalone", any(target_os = "linux", windows)))]
 mod installer;
@@ -89,6 +87,7 @@ enum Page {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
     None,
+    Models,
     More,
     Rename,
     Delete,
@@ -162,11 +161,7 @@ impl CacheStats {
 struct Workspace {
     #[cfg(feature = "native-runtime")]
     host: host::Host,
-    #[cfg(all(
-        feature = "native-runtime",
-        target_os = "macos",
-        target_arch = "aarch64"
-    ))]
+    #[cfg(feature = "native-runtime")]
     visual_preview: ui::visual_preview::Preview,
     #[cfg(feature = "native-runtime")]
     tabs: tabs::State,
@@ -193,6 +188,7 @@ struct Workspace {
     base: Entity<InputState>,
     key: Entity<InputState>,
     model: Entity<InputState>,
+    model_query: Entity<InputState>,
     endpoint: String,
     secret: Zeroizing<String>,
     chosen: String,
@@ -281,6 +277,8 @@ impl Workspace {
                 .placeholder("输入模型名称，或从下方选择")
                 .default_value(chosen.clone())
         });
+        let model_query =
+            cx.new(|cx| InputState::new(w, cx).placeholder("搜索列表，或输入完整模型 ID"));
         let editor = cx.weak_entity();
         let settings = cx.weak_entity();
         #[allow(unused_mut)]
@@ -324,6 +322,11 @@ impl Workspace {
             cx.observe(&key, |s, _, cx| s.check_key_change(cx)),
             w.observe(&base, cx, move |_, w, cx| {
                 let _ = settings.update(cx, |s, cx| s.address_changed(w, cx));
+            }),
+            cx.subscribe(&model_query, |s, _, e, cx| {
+                if s.panel == Panel::Models && matches!(e, InputEvent::Change) {
+                    cx.notify();
+                }
             }),
             cx.subscribe(&title, |s, _, e, cx| {
                 if matches!(e, InputEvent::PressEnter { .. }) {
@@ -410,12 +413,8 @@ impl Workspace {
         let mut app = Self {
             #[cfg(feature = "native-runtime")]
             host: host::Host::new(local.as_ref(), w, cx),
-            #[cfg(all(
-                feature = "native-runtime",
-                target_os = "macos",
-                target_arch = "aarch64"
-            ))]
-            visual_preview: ui::visual_preview::Preview::new(w, cx),
+            #[cfg(feature = "native-runtime")]
+            visual_preview: ui::visual_preview::Preview::new(local.as_ref(), w, cx),
             #[cfg(feature = "native-runtime")]
             tabs: Default::default(),
             #[cfg(feature = "native-runtime")]
@@ -455,6 +454,7 @@ impl Workspace {
             base,
             key,
             model,
+            model_query,
             endpoint,
             chosen,
             request_usage,
@@ -484,6 +484,7 @@ impl Workspace {
         {
             app.start_activity_watch(cx);
             app.start_control();
+            launch_mark("workspace");
         }
         #[cfg(all(feature = "native-runtime", not(feature = "snapshot")))]
         {
@@ -732,7 +733,10 @@ impl Workspace {
                 match result {
                     Ok(models) => {
                         self.connection = format!("已连接，找到 {} 个模型", models.len());
-                        if !models.is_empty() && self.model.read(cx).value().trim().is_empty() {
+                        if self.panel != Panel::Models
+                            && !models.is_empty()
+                            && self.model.read(cx).value().trim().is_empty()
+                        {
                             self.model
                                 .update(cx, |i, cx| i.set_value(models[0].clone(), w, cx));
                         }
@@ -839,7 +843,7 @@ impl Workspace {
             let out = self.client.open(id);
             self.dispatch(out);
         }
-        self.panel = Panel::None;
+        self.close_panel();
         #[cfg(feature = "native-runtime")]
         {
             self.studio.cancel_approvals();
@@ -873,6 +877,14 @@ impl Workspace {
         self.drawer = self.collapsed || w.viewport_size().width < px(820.);
         cx.notify()
     }
+    fn close_panel(&mut self) {
+        if self.panel == Panel::Models && self.connection_state.request.is_some() {
+            self.connection_state.cancel_list();
+            self.connection.clear();
+        }
+        self.panel = Panel::None;
+    }
+
     fn page(&mut self, p: Page, w: &mut Window, cx: &mut Context<Self>) {
         if self.disconnected || self.local.is_none() && !self.linked() {
             return;
@@ -880,11 +892,6 @@ impl Workspace {
         #[cfg(feature = "native-runtime")]
         if self.page != p {
             self.studio.cancel_approvals();
-            #[cfg(all(
-                feature = "native-runtime",
-                target_os = "macos",
-                target_arch = "aarch64"
-            ))]
             self.visual_preview.clear();
             self.host.outbound.reset_setup();
             self.host.pair_settings = false;
@@ -899,7 +906,7 @@ impl Workspace {
             self.studio.plans.cancel_deletion();
         }
         self.page = p;
-        self.panel = Panel::None;
+        self.close_panel();
         self.drawer = false;
         self.notice.clear();
         if p == Page::Chat {
@@ -1172,7 +1179,7 @@ impl Workspace {
             let out = self.client.rename(&title);
             self.dispatch(out);
         }
-        self.panel = Panel::None;
+        self.close_panel();
         cx.notify();
     }
     fn remove(&mut self, delete: bool, w: &mut Window, cx: &mut Context<Self>) {
@@ -1180,7 +1187,7 @@ impl Workspace {
             self.notice = e;
             return;
         }
-        self.panel = Panel::None;
+        self.close_panel();
         if let Some(db) = &mut self.local {
             #[cfg(feature = "native-runtime")]
             let (prior, children) = match db.public_id(db.selected).and_then(|id| {
@@ -1342,7 +1349,21 @@ actions!(
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 actions!(native, [CloseWorkspace]);
 
+// Optional CI diagnostics only. Never emit paths, user settings or request data.
+fn launch_mark(stage: &'static str) {
+    if std::env::var_os("CMSPARK_LAUNCH_TRACE").is_some_and(|v| v == "1") {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        eprintln!(
+            "desktop init {stage} {}ms",
+            START
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_millis()
+        );
+    }
+}
 fn main() {
+    launch_mark("entry");
     #[cfg(all(feature = "standalone", any(target_os = "linux", windows)))]
     installer::command();
     #[cfg(feature = "native-runtime")]
@@ -1364,6 +1385,7 @@ fn main() {
     #[cfg(feature = "native-runtime")]
     browser::run_worker_if_requested();
     let mode = setup();
+    launch_mark("storage");
     #[cfg(all(target_os = "macos", feature = "native-runtime"))]
     if matches!(&mode, Mode::Local(_)) {
         menu::termination::install();
@@ -1374,7 +1396,9 @@ fn main() {
     application
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
+            launch_mark("application");
             gpui_kit::init(cx);
+            launch_mark("components");
             component::set_locale("zh-CN");
             #[cfg(not(feature = "native-runtime"))]
             cx.on_action(|_: &Quit, cx| cx.quit());
@@ -1423,7 +1447,9 @@ fn main() {
                 window_min_size: Some(size(px(440.), px(460.))),
                 ..Default::default()
             };
+            launch_mark("window-request");
             let opened = gpui_kit::open_window(options, cx, move |w, cx| {
+                launch_mark("window");
                 let main = w.window_handle().window_id();
                 cx.on_window_closed(move |cx, closed| {
                     if closed == main {
@@ -1435,6 +1461,7 @@ fn main() {
             });
             cx.spawn(async move |cx| {
                 let (_window, _view) = opened.await.expect("无法打开 CMspark");
+                launch_mark("ready");
                 #[cfg(not(feature = "snapshot"))]
                 cx.update(|cx| cx.activate(true));
                 #[cfg(feature = "snapshot")]

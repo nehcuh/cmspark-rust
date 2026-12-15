@@ -411,29 +411,86 @@ fn confirmation_cannot_be_redirected_or_reopen_a_replaced_database() {
     assert!(!path.with_file_name("Meetings").exists());
 }
 
-fn await_files(path: &Path, partial: bool, count: usize) {
-    use std::time::{Duration, Instant};
-    let start = Instant::now();
-    loop {
-        let n = fs::read_dir(path)
-            .unwrap()
-            .flatten()
-            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part") == partial)
-            .count();
-        if n == count {
-            return;
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(3),
-            "expected {count} partial={partial} files, got {n}"
-        );
-        std::thread::sleep(Duration::from_millis(5));
+// Observe the actual archive worker without polling the directory while
+// files and their recovery records are still being written. The competing
+// connection must own its real SQLite lock throughout staging and retries.
+#[derive(Debug, PartialEq)]
+enum Progress {
+    Staged(std::time::Instant),
+    BusyBegin,
+    BusyCommit,
+}
+
+thread_local! {
+    static IMPORT_WATCH: std::cell::Cell<Option<std::sync::mpsc::Sender<Progress>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn observed_staging() {
+    if let Some(sender) = IMPORT_WATCH.take() {
+        let _ = sender.send(Progress::Staged(std::time::Instant::now()));
+        IMPORT_WATCH.set(Some(sender));
     }
+}
+
+pub(super) fn observed_busy(db: &Connection) {
+    if let Some(sender) = IMPORT_WATCH.take() {
+        // A failed BEGIN leaves autocommit enabled; a busy COMMIT leaves
+        // the current transaction open. A preflight read busy before the
+        // staging signal is a test failure rather than a passing sample.
+        let _ = sender.send(if db.is_autocommit() {
+            Progress::BusyBegin
+        } else {
+            Progress::BusyCommit
+        });
+    }
+}
+
+fn observed_import(
+    target: Target,
+    plan: Preview,
+    stop: &AtomicBool,
+    sender: std::sync::mpsc::Sender<Progress>,
+) -> Result<Counts> {
+    IMPORT_WATCH.set(Some(sender));
+    target.import(plan, true, stop)
+}
+
+fn await_contention(path: &Path, events: std::sync::mpsc::Receiver<Progress>, expected: Progress) {
+    use std::time::Duration;
+    // Archive preflight and durable staging are prerequisites for testing
+    // contention. Time the real blocked transaction from the worker's
+    // staged signal, including the checks of all three on-disk entries.
+    let Progress::Staged(start) = events.recv().expect("import failed before staging") else {
+        panic!("blocked before staging");
+    };
+    let limit = Duration::from_secs(3);
+    let busy = events
+        .recv_timeout(limit.saturating_sub(start.elapsed()))
+        .expect("no SQLite lock contention after staging");
+    assert_eq!(busy, expected);
+    let mut extensions: Vec<_> = fs::read_dir(path)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            assert!(entry.file_type().unwrap().is_file());
+            entry.path().extension().unwrap().to_owned()
+        })
+        .collect();
+    extensions.sort();
+    if expected == Progress::BusyBegin {
+        assert_eq!(extensions, ["part", "part", "part"]);
+    } else {
+        assert_eq!(extensions, ["md", "txt", "wav"]);
+    }
+    assert!(
+        start.elapsed() < limit,
+        "checking {expected:?} took too long"
+    );
 }
 
 #[test]
 fn competing_writer_can_release_after_every_file_has_been_staged() {
-    use std::time::Duration;
     let f = Fixture::new();
     let plan = f.plan().unwrap();
     let target = f.db.migration_target(true).unwrap();
@@ -441,11 +498,11 @@ fn competing_writer_can_release_after_every_file_has_been_staged() {
     let stop = &f.stop;
     f.db.db.execute_batch("BEGIN IMMEDIATE").unwrap();
     std::thread::scope(|scope| {
-        let worker = scope.spawn(move || target.import(plan, true, stop));
+        let (notify, events) = std::sync::mpsc::channel();
+        let worker = scope.spawn(move || observed_import(target, plan, stop, notify));
         // Seeing all three while the other writer owns the lock proves that
         // recording, transcript and minutes are staged outside BEGIN IMMEDIATE.
-        await_files(&dir, true, 3);
-        std::thread::sleep(Duration::from_millis(100));
+        await_contention(&dir, events, Progress::BusyBegin);
         assert!(!worker.is_finished());
         f.db.db.execute_batch("ROLLBACK").unwrap();
         let result = worker.join().unwrap().unwrap();
@@ -473,11 +530,19 @@ fn cancellation_during_begin_or_commit_releases_staged_and_published_files() {
         let stop = &f.stop;
         let (tx, rx) = mpsc::channel();
         std::thread::scope(|scope| {
-            scope.spawn(move || tx.send(target.import(plan, true, stop).err()).unwrap());
+            let (notify, events) = mpsc::channel();
+            scope.spawn(move || {
+                tx.send(observed_import(target, plan, stop, notify).err())
+                    .unwrap()
+            });
             // A reader allows the exclusive renames but prevents the SQLite
             // COMMIT. A competing writer prevents even BEGIN IMMEDIATE.
-            await_files(&dir, before_begin, 3);
-            std::thread::sleep(Duration::from_millis(80));
+            let blocked = if before_begin {
+                Progress::BusyBegin
+            } else {
+                Progress::BusyCommit
+            };
+            await_contention(&dir, events, blocked);
             stop.store(true, Ordering::Release);
             let done = rx.recv_timeout(Duration::from_secs(2));
             f.db.db.execute_batch("ROLLBACK").unwrap();
@@ -560,8 +625,9 @@ fn commit_retry_revalidates_publication_instead_of_adopting_a_replacement() {
         .execute_batch("BEGIN; SELECT * FROM threads")
         .unwrap();
     std::thread::scope(|scope| {
-        let worker = scope.spawn(move || target.import(plan, true, stop));
-        await_files(&dir, false, 3);
+        let (notify, events) = std::sync::mpsc::channel();
+        let worker = scope.spawn(move || observed_import(target, plan, stop, notify));
+        await_contention(&dir, events, Progress::BusyCommit);
         let notes = fs::read_dir(&dir)
             .unwrap()
             .flatten()

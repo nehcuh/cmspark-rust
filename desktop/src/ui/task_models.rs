@@ -128,6 +128,7 @@ impl Workspace {
                     }
                 }
             });
+            self.visual_preview.clear();
             self.task_models = Some(Editor {
                 state,
                 _base_change: change,

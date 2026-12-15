@@ -6,21 +6,25 @@
 
 ## 选择安装包
 
-| 系统 | 独立桌面 ZIP |
+| 系统 | 下载文件 |
 | --- | --- |
 | macOS · Apple Silicon | `CMspark-Native-v<版本>-arm64.zip` |
-| Windows · x64 | `CMspark-Native-v<版本>-windows-x64.zip` |
+| Windows · x64 安装向导 | `CMspark-Native-v<版本>-windows-x64-Setup.exe` |
+| Windows · x64 便携版 | `CMspark-Native-v<版本>-windows-x64.zip` |
 | Linux · x64 | `CMspark-Native-v<版本>-linux-x64.zip` |
 
-下载后对照发布页的 `SHA256SUMS`。macOS 应用使用本机签名，尚未经过 Apple 公证。Windows 和 Linux 压缩包未签名。请在可信环境中使用，并保留需要的资料。
+下载后对照发布页的 `SHA256SUMS`。macOS 应用使用本机签名，尚未经过 Apple 公证。Windows 安装程序、便携版和 Linux 压缩包未签名。请在可信环境中使用，并保留需要的资料。
 
+- **Windows 首次安装**　双击原名以 `-Setup.exe` 结尾的文件，在向导内选择安装。再次运行可更新或卸载。点标题栏的 × 默认保留后台，更新前请点「完全退出」。
+- **能力中心**　在「工作资源 → 能力中心」发现 MCP 和 Skill，也可从本机 Claude Code、Codex 等复用配置。[支持的目录与权限](desktop/README.md#能力中心)
+- **选择对话模型**　点输入框下方的「选择模型」或当前模型名，可搜索服务返回的模型或直接输入 ID。首次使用其他服务请点「配置服务」。
 - **从 Rust 预览版升级**　退出旧进程后换用新应用。保留应用数据目录，原生版可以继续读取其中的会议和对话。在 macOS 上该目录为 `~/Library/Application Support/CMspark Native/`。首次换到本仓库的版本需手动下载。
 - **从集成版迁入**　两个版本使用独立数据库。请先预检会话和附件，核对模型、知识和权限。原有身份、完整远程工具、无人值守任务等仍需使用[集成版](https://github.com/nehcuh/cmspark)。
 - **使用已登录的 Chrome**　另外下载同版本扩展，在 Chrome 加载解压目录。桌面点「配对」，将配对码粘贴到扩展。临时浏览器和本机会议均可独立使用。
 - **生成会议纪要**　打开「会议记录」，在「最近的会议文件」中找到已保存的转写。点击「生成纪要」，核对文字模型、接口和发送内容，再选择「仅本次发送」。网关可能把内容转交外部服务。生成后请对照原文核查引用。
 
 - **让其他助手使用 Chrome**　在「设置 → 浏览器扩展 → 授权外部助手」为每个客户端单独登记，按次选择要共享的页面。[配置与撤销](desktop/README.md#授权外部助手)
-- **本机视觉定位**　Apple Silicon Mac 可用 Dexter-1 在自选 PNG 上预览建议位置。[准备可选环境](verification/dexter/README.md)
+- **Computer Use 视觉定位**　在设置里用主模型，或连接已部署的本机视觉服务。确认后在自选 PNG 上预览点击或滚动位置。[复用 Dexter MXFP8 权重](verification/dexter/BRIDGE.md)
 
 ## 桌面开发
 

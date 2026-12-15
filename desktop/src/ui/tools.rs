@@ -8,12 +8,14 @@ use crate::{
     store::jobs::Service,
 };
 use std::path::PathBuf;
+mod center;
 mod conversation;
 mod profiles;
 #[cfg(target_os = "macos")]
 mod terminal;
 
 pub struct Tools {
+    pub(crate) hub: Option<crate::hub::Hub>,
     pub show: bool,
     mode: Mode,
     http: bool,
@@ -32,6 +34,7 @@ pub struct Tools {
 impl Tools {
     pub fn new(w: &mut Window, cx: &mut Context<Workspace>) -> Self {
         Self {
+            hub: None,
             show: !cfg!(target_os = "macos"),
             mode: Mode::Terminal,
             http: false,
@@ -133,30 +136,45 @@ impl Workspace {
         .detach()
     }
     pub(super) fn tool_switch(&self, cx: &Context<Self>) -> Div {
-        h_flex().gap_1().flex_wrap().children(
-            [(false, "本机资料"), (true, "程序与工具")]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (show, label))| {
-                    Button::new(("resource-section", i))
-                        .label(label)
-                        .small()
-                        .when_else(
-                            show == self.studio.tools.show,
-                            |b| b.primary(),
-                            |b| b.ghost(),
-                        )
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.studio.cancel_approvals();
-                            s.studio.tools.show = show;
-                            s.notice.clear();
-                            if show {
-                                s.load_profiles();
-                            }
-                            cx.notify()
-                        }))
-                }),
-        )
+        h_flex()
+            .gap_1()
+            .flex_wrap()
+            .children(
+                [(false, "本机资料"), (true, "程序与工具")]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (show, label))| {
+                        Button::new(("resource-section", i))
+                            .label(label)
+                            .small()
+                            .when_else(
+                                self.studio.tools.hub.is_none() && show == self.studio.tools.show,
+                                |b| b.primary(),
+                                |b| b.ghost(),
+                            )
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.studio.cancel_approvals();
+                                s.studio.tools.show = show;
+                                s.notice.clear();
+                                if show {
+                                    s.load_profiles();
+                                }
+                                cx.notify()
+                            }))
+                    }),
+            )
+            .child(
+                Button::new("capability-center")
+                    .small()
+                    .icon(icon("grid-2x2"))
+                    .label("能力中心")
+                    .when_else(
+                        self.studio.tools.hub.is_some(),
+                        |b| b.primary(),
+                        |b| b.ghost(),
+                    )
+                    .on_click(cx.listener(|s, _, w, cx| s.open_hub(w, cx))),
+            )
     }
     pub(super) fn tools_view(&self, cx: &Context<Self>) -> Div {
         let rt = &self.studio.runtime;
