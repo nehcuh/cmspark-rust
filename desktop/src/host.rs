@@ -1324,6 +1324,11 @@ impl Workspace {
                     }
                     if desktop_web {
                         receipts.observe(&value);
+                        // Unlike the panel's optional tool-free final round, a
+                        // desktop refusal ends the exchange at the receipt.
+                        if receipts.denied() {
+                            return Err("网页操作已拒绝".into());
+                        }
                     }
                     value
                 },

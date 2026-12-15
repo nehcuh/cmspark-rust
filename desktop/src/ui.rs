@@ -1172,7 +1172,7 @@ impl Workspace {
                             } else {
                                 "重试上一条"
                             })
-                            .disabled(retry_web && !text.is_empty())
+                            .disabled(retry_web && (!text.is_empty() || self.unread_draft))
                             .icon(icon("rotate-cw"))
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 #[cfg(feature = "native-runtime")]

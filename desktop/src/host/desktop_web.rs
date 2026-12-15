@@ -52,8 +52,11 @@ impl Receipts {
             _ => self.failed.set(true),
         }
     }
+    pub(super) fn denied(&self) -> bool {
+        self.denied.get()
+    }
     pub(super) fn has_success(&self) -> bool {
-        self.success.get() && !self.denied.get()
+        self.success.get() && !self.denied()
     }
     pub(super) fn finish<T>(&self, result: Result<T>) -> Result<T> {
         if self.denied.get() {

@@ -23,7 +23,13 @@ fn messages() -> Vec<Value> {
 pub(crate) fn serve(
     handler: impl FnOnce(&mut TcpStream, String, Vec<u8>) + Send + 'static,
 ) -> (String, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    serve_on(TcpListener::bind("127.0.0.1:0").unwrap(), handler)
+}
+
+pub(crate) fn serve_on(
+    listener: TcpListener,
+    handler: impl FnOnce(&mut TcpStream, String, Vec<u8>) + Send + 'static,
+) -> (String, thread::JoinHandle<()>) {
     let base = format!("http://{}/v1/", listener.local_addr().unwrap());
     let handle = thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();

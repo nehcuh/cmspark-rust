@@ -10,7 +10,7 @@ use crate::{
             fixture::{connect, paired, read},
         },
     },
-    inference::{Provider, tests::serve},
+    inference::{Provider, tests::serve_on},
     store::{Request, private_test_dir},
     tests::fixture,
 };
@@ -69,10 +69,18 @@ fn approve(frame: &Value) -> Value {
 fn losing_exclusivity_or_stopping_releases_the_blocked_worker_and_retry_only_edits(
     cx: &mut TestAppContext,
 ) {
-    for action in ["disconnect", "second", "transient", "stop", "disable"] {
+    for action in [
+        "disconnect",
+        "second",
+        "transient",
+        "stop",
+        "disable",
+        "deny-batch",
+    ] {
         let dir = private_test_dir();
         let (server, mut socket, peer, wire_events) = paired(dir.path(), false);
-        let (base, model) = serve(|socket, _, bytes| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (base, model) = serve_on(listener.try_clone().unwrap(), |socket, _, bytes| {
             let request: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(request["stream"], false);
             assert!(
@@ -84,6 +92,7 @@ fn losing_exclusivity_or_stopping_releases_the_blocked_worker_and_retry_only_edi
             );
             let answer = json!({"choices":[{"finish_reason":"tool_calls","message":{
                 "role":"assistant","content":null,"tool_calls":[{"id":"read","type":"function",
+                "function":{"name":"list_tabs","arguments":"{}"}},{"id":"second","type":"function",
                 "function":{"name":"list_tabs","arguments":"{}"}}]
             }}]})
             .to_string();
@@ -158,6 +167,19 @@ fn losing_exclusivity_or_stopping_releases_the_blocked_worker_and_retry_only_edi
                         );
                         drop(other);
                     }
+                    "deny-batch" => {
+                        let mut response=approve(&prompt);
+                        response["approved"]=json!(false);
+                        s.handle_host(peer,response,w,cx);
+                        let receipt = event(&events);
+                        assert!(matches!(receipt,Event::ToolReceipt(t,_,crate::store::diagnostics::Outcome::Denied) if t==ticket));
+                        s.receive(receipt,w,cx);
+                        // No second tool event or tool-free follow-up request before Done.
+                        let done=event(&events);
+                        assert!(matches!(&done,Event::Done(t,Err(e)) if *t==ticket && e.contains("网页任务已拒绝")));
+                        s.receive(done,w,cx);
+                        assert!(events.is_empty());
+                    }
                     "stop" => s.stop_selected(cx),
                     "disable" => s.toggle_host_tools(),
                     _ => unreachable!(),
@@ -171,12 +193,14 @@ fn losing_exclusivity_or_stopping_releases_the_blocked_worker_and_retry_only_edi
                         .is_none()
                 );
                 assert!(s.host.browser.handle(peer, &approve(&prompt)).is_empty());
-                let receipt = event(&events);
-                assert!(matches!(receipt,Event::ToolReceipt(t,_,_) if t==ticket));
-                s.receive(receipt, w, cx);
-                let done = event(&events);
-                assert!(matches!(done,Event::Done(t,Err(_)) if t==ticket));
-                s.receive(done, w, cx);
+                if action != "deny-batch" {
+                    let receipt = event(&events);
+                    assert!(matches!(receipt, Event::ToolReceipt(t, _, _) if t == ticket));
+                    s.receive(receipt, w, cx);
+                    let done = event(&events);
+                    assert!(matches!(done, Event::Done(t, Err(_)) if t == ticket));
+                    s.receive(done, w, cx);
+                }
                 s.tx = ui;
                 let db = s.local.as_mut().unwrap();
                 db.select(db.selected).unwrap();
@@ -194,6 +218,11 @@ fn losing_exclusivity_or_stopping_releases_the_blocked_worker_and_retry_only_edi
         })
         .unwrap();
         model.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 }
 
@@ -252,6 +281,10 @@ fn remote_read_grant_limits_schema_shows_recipient_and_revokes_pending_work(
 
             s.toggle_remote_read(cx);
             assert_eq!(s.web_ready(), Ready::Read);
+            let original = std::mem::replace(&mut s.chosen, "other-model".into());
+            assert!(!s.remote_read_enabled());
+            assert!(s.web_plan(&dest).is_err());
+            s.chosen = original;
             let plan = s.web_plan(&dest).unwrap();
             assert!(plan.remote.is_some());
             let mut names = plan
