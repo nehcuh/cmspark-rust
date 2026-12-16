@@ -212,7 +212,10 @@ impl Intent {
                 subject,
                 r"^(请|帮我|然后|再|并|并且)?(告诉我|说明|解释|说说|看看)?(怎么|如何|为什么|是什么意思)"
             ) {
-                s = task.to_owned();
+                s = match subject.split_once(['，', ',', '；', ';']) {
+                    Some((_, next)) => format!("{task}，{next}"),
+                    None => task.to_owned(),
+                };
             } else if has!(
                 subject,
                 r"^(请|再|然后|并)?(看看|查看|查找|读取|总结|列出|看下)"
@@ -246,7 +249,7 @@ impl Intent {
         );
         let read = has!(
             &s,
-            r"总结|读一下|读取|阅读|概括|摘要|查看|看下|看看|看一下|提取|分析|整理|翻译|内容|正文|前三|查一下|查找|搜索|有没有|是否有|说了什么|讲了什么|summari[sz]e|readthis|readthe|showme|extract|translate|whatson|findout"
+            r"对比|比较|总结|读一下|读取|阅读|概括|摘要|查看|看下|看看|看一下|提取|分析|整理|翻译|内容|正文|前三|查一下|查找|搜索|有没有|是否有|说了什么|讲了什么|summari[sz]e|readthis|readthe|showme|extract|translate|whatson|findout"
         );
         let open = has!(&s, r"打开|访问|进入|前往|跳转到|浏览网页|open|visit|goto");
         let list = has!(
@@ -287,7 +290,7 @@ impl Intent {
             && !url
             && !has!(
                 &s,
-                r"其他|多个|所有|截图|屏幕|对比|比较|全部|图片|链接|下载"
+                r"其他|多个|所有|几个网页|几个页面|哪一页|哪些页面|哪些网页|多页|各个|每个|截图|屏幕|对比|比较|全部|图片|链接|下载"
             )
         {
             Goal::Current
@@ -515,6 +518,14 @@ mod tests {
             ),
             ("帮我总结当前网页，告诉我怎么使用", Goal::Current),
             ("帮我阅读当前网页，不要点击", Goal::Current),
+            (
+                "总结当前网页，告诉我怎么使用，然后点击展开",
+                Goal::Act {
+                    click: true,
+                    readback: false,
+                },
+            ),
+            ("对比我当前打开的网页", Goal::Read),
             ("打开 GitHub，看看昨天的更新", Goal::Read),
             ("对比所有打开的网页，查看内容", Goal::Read),
             ("http://127.0.0.1:8123/ 这个啊", Goal::Read),

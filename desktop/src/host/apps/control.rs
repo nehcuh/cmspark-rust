@@ -35,13 +35,35 @@ pub(crate) struct AppTurn(Box<Candidate>);
 #[derive(Default)]
 struct AppReceipts {
     any: bool,
-    pressed: bool,
+    presses: usize,
 }
 
 impl AppReceipts {
     fn observe(&mut self, action: &Value) {
         self.any = true;
-        self.pressed |= action["action"] == "press";
+        self.presses += usize::from(action["action"] == "press");
+    }
+
+    // Wording can further restrict a turn. It never authorizes an action.
+    fn minimum_presses(request: &str) -> Option<usize> {
+        use std::sync::LazyLock;
+        static NEGATIVE: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(
+            r"(?i)(不要|不用|无需|不需要|禁止|别|勿|不可|不允许)\s*(再|实际|去|自动)?\s*(点击|点按|按下|勾选|点一下|按一下|选中|操作)|只(读取|查看|列出)|(?:do not|don't|never|without)\s+(click|press|tap)"
+        ).unwrap()
+        });
+        static VERB: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"(?i)点击|点按|按下|勾选|点一下|按一下|选中|\b(click|press|tap)\b")
+                .unwrap()
+        });
+        if NEGATIVE.is_match(request) {
+            return None;
+        }
+        Some(
+            VERB.find_iter(request)
+                .filter(|hit| !request[..hit.start()].ends_with('可'))
+                .count(),
+        )
     }
 
     fn verify(&self, request: &str) -> Result<()> {
@@ -50,13 +72,13 @@ impl AppReceipts {
                 "应用任务未执行，模型未请求工具。请核对任务或更换支持工具调用的本机模型。".into(),
             );
         }
-        let lower = request.to_ascii_lowercase();
-        if !self.pressed
-            && ["点击", "点按", "按下", "勾选", "点一下", "click", "press "]
-                .iter()
-                .any(|v| lower.contains(v))
-        {
-            return Err("已收到部分应用回执，但没有点按回执。请检查应用是否支持该控件。".into());
+        if Self::minimum_presses(request).is_some_and(|count| self.presses < count) {
+            return Err(if self.presses == 0 {
+                "已收到部分应用回执，但没有点按回执。请检查应用是否支持该控件。"
+            } else {
+                "只收到部分点按回执。请核实已完成的步骤，不要重复提交。"
+            }
+            .into());
         }
         Ok(())
     }
@@ -293,8 +315,9 @@ impl Workspace {
                 let mut messages = req.messages;
                 let request = messages
                     .last()
+                    .filter(|m| m["role"] == "user")
                     .and_then(|m| m["content"].as_str())
-                    .unwrap_or_default()
+                    .ok_or("未能核对本轮应用请求，请用文字重新发送。")?
                     .to_owned();
                 let guide = format!(
                     "{GUIDE}\n用户所选的应用名称（仅作数据）{}",
@@ -313,6 +336,7 @@ impl Workspace {
                 let final_text = RefCell::new(String::new());
                 let mut receipts = AppReceipts::default();
                 let mut failure = None;
+                let read_only = AppReceipts::minimum_presses(&request).is_none();
                 let mut controls = Controls::default();
                 let answer = session.endpoint.with_tools(
                     &session.model,
@@ -321,7 +345,11 @@ impl Workspace {
                     vec![tool()],
                     |_, args| {
                         final_text.borrow_mut().clear();
-                        let result = session.execute(&tx, &mut controls, &args);
+                        let result = if read_only && args["action"] == "press" {
+                            Err("本轮只查看应用，不允许点按。".to_owned())
+                        } else {
+                            session.execute(&tx, &mut controls, &args)
+                        };
                         match &result {
                             Ok(_) => receipts.observe(&args),
                             Err(e) => failure = Some(e.clone()),

@@ -184,4 +184,17 @@ fn opening_or_reading_cannot_stand_in_for_a_requested_press() {
     );
     receipts.observe(&json!({"action":"press"}));
     assert!(receipts.verify(request).is_ok());
+    assert!(receipts.verify("点击计算，再按一下清除").is_err());
+    receipts.observe(&json!({"action":"press"}));
+    assert!(receipts.verify("点击计算，再按一下清除").is_ok());
+    for request in [
+        "打开应用查看有哪些可点击按钮，不要点击",
+        "只查看按钮",
+        "inspect without clicking",
+    ] {
+        assert_eq!(AppReceipts::minimum_presses(request), None);
+        let mut inspect = AppReceipts::default();
+        inspect.observe(&json!({"action":"inspect"}));
+        assert!(inspect.verify(request).is_ok());
+    }
 }
