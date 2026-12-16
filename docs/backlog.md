@@ -1,5 +1,11 @@
 # 产品待办
 
+## 2.5.0 · [主窗口自动联网](https://github.com/nehcuh/cmspark-rust/issues/17)
+
+- [x] 模型按需检索公开网页、选择来源并阅读正文。主窗口提供设备本地日期和时区，保留显式 Chrome 任务和仅发文字入口。
+- [x] [MCP 商店](https://github.com/nehcuh/cmspark-rust/issues/11)支持按完整 npm 包名查找候选，区分公开目录、手动配置和已安装服务。
+- [ ] [标准版和清洁版](https://github.com/nehcuh/cmspark-rust/issues/16)的 Node 运行时与依赖管理仍在设计中。
+
 ## 2.4.0 · [可复用助手](https://github.com/nehcuh/cmspark-rust/issues/14)
 
 - [x] 当前网页目标核对、普通网页脚本操作、独立任务窗口、用户接手。
