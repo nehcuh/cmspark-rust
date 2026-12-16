@@ -7,6 +7,7 @@ use crate::{
 };
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
+mod market;
 
 fn subtitle(entry: &Entry) -> String {
     let note = match &entry.kind {
@@ -78,7 +79,8 @@ impl Workspace {
                 cx.notify();
             }
         });
-        self.studio.tools.hub = Some(Hub::new(query, sub, skill));
+        let market = self.new_market(skill, w, cx);
+        self.studio.tools.hub = Some(Hub::new(query, sub, skill, market));
         cx.notify()
     }
 
@@ -104,7 +106,7 @@ impl Workspace {
         if self.page != Page::Resources
             || self.studio.quitting
             || h.review.is_some()
-            || tab == Tab::Installed
+            || matches!(tab, Tab::Installed | Tab::Market)
             || h.pending.is_some()
         {
             return;
@@ -211,6 +213,7 @@ impl Workspace {
             || h.revision != revision
             || h.skill != item.is_skill()
             || h.pending.is_some()
+            || (h.tab == Tab::Market && !detail)
             || detail != h.review.is_some()
             || h.review.as_deref().is_some_and(|shown| shown != item)
         {
@@ -433,6 +436,7 @@ impl Workspace {
                         (Tab::Discover, "推荐"),
                         (Tab::Local, "本机已有"),
                         (Tab::Installed, "已安装"),
+                        (Tab::Market, "在线商店"),
                     ]
                     .into_iter()
                     .enumerate()
@@ -460,6 +464,11 @@ impl Workspace {
                     "仅保存下方文本。配对面板可以查看和选用，不自动激活或执行脚本。",
                     "安装技能",
                 ),
+                Kind::Mcp(Target::HttpsOrLoopback { url }, false) if h.tab == Tab::Market => (
+                    format!("服务地址\n{url}\n\n{}", entry.description),
+                    "第三方服务未经验证。请核对域名和发布者，只保存本机匿名连接。使用前仍需批准，服务可能另需认证。",
+                    "确认添加",
+                ),
                 Kind::Mcp(_, _) => {
                     let Some((summary, _)) = &h.program_review else {
                         return view.child(muted("程序或路径已变化，请重新扫描。", cx));
@@ -479,6 +488,9 @@ impl Workspace {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(format!("{} · {}", entry.name, entry.source)),
                     )
+                    .when_some(h.market.origin.as_ref(), |card, text| {
+                        card.child(muted(text.clone(), cx))
+                    })
                     .child(muted(warning, cx))
                     .child(
                         div()
@@ -523,7 +535,11 @@ impl Workspace {
             Ok(v) => v,
             Err(_) => return view.child(muted("无法读取已安装的内容。", cx)),
         };
+        if h.tab == Tab::Market {
+            return view.child(self.market_view(h, &saved, cx));
+        }
         let sub = match (h.skill, h.tab) {
+            (_, Tab::Market) => unreachable!(),
             (true, Tab::Discover) => {
                 "技能是可复用的文字步骤。先看全文，再安装。仅更新目录时访问 GitHub。"
             }
@@ -542,6 +558,7 @@ impl Workspace {
             }
         };
         let rows = match h.tab {
+            Tab::Market => unreachable!(),
             Tab::Discover => h.featured.as_slice(),
             Tab::Local => h.found.as_deref().unwrap_or_default(),
             Tab::Installed => saved.as_slice(),
@@ -668,6 +685,7 @@ impl Workspace {
                 (Tab::Installed, false) => {
                     "还没有添加 MCP 连接。可从「推荐」一键添加，或复用本机配置。"
                 }
+                (Tab::Market, _) => unreachable!(),
                 (Tab::Discover, _) => "暂时没有可用推荐。可更新目录或从「本机已有」添加。",
             };
             v.child(studio::box_view(cx).child(muted(text, cx)))

@@ -1,6 +1,7 @@
 //! The panel can review a desktop-selected scope but cannot enroll a
 //! program, decide an approval, or supply launch arguments or file paths.
 mod catalog;
+pub(crate) mod control;
 mod grants;
 mod window;
 use super::{Context, Outcome, Result, Value, Workspace, json};

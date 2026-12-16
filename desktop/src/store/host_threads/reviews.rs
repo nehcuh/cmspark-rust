@@ -78,6 +78,7 @@ pub(super) fn fork_exclusions(db: &Connection, thread: i64, last: i64) -> Result
             let line = Line {
                 user,
                 desktop_web: false,
+                desktop_app: false,
                 body: row.get(2).map_err(db_error)?,
                 state: row.get(3).map_err(db_error)?,
             };

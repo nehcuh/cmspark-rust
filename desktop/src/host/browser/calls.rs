@@ -115,7 +115,7 @@ impl Calls {
         tool: &str,
         args: Value,
     ) -> Result<Dispatch, String> {
-        self.dispatch_scoped(peer, thread, tool, args, None)
+        self.dispatch_scoped(peer, thread, tool, args, None, false)
     }
     pub fn dispatch_scoped(
         &mut self,
@@ -124,6 +124,7 @@ impl Calls {
         tool: &str,
         args: Value,
         authority: Option<crate::host::cruise::Authority<'_>>,
+        current: bool,
     ) -> Result<Dispatch, String> {
         if self
             .catalogs
@@ -133,8 +134,35 @@ impl Calls {
             return Err("此页面属于外部助手任务，请重新选择。".into());
         }
         let catalog = self.catalogs.get(thread).filter(|c| c.peer == peer);
-        let req = Request::new(catalog, tool, args)?;
+        let mut req = Request::new(catalog, tool, args)?;
+        if current {
+            match req.name {
+                "list_tabs" => {
+                    req.preview = "核对 Chrome 当前窗口的活动网页。仅使用标签编号与来源定位页面，不发送其他标签。".into();
+                }
+                "get_page_text" if req.params.get("review_comparison").is_none() => {}
+                _ => return Err("本次仅读取当前网页。".into()),
+            }
+            req.params["current_only"] = json!(true);
+        }
         self.enqueue(peer, thread, req, authority)
+    }
+
+    pub(super) fn open_requested(
+        &mut self,
+        peer: u64,
+        thread: &str,
+        target: &crate::host::web_intent::Target,
+    ) -> Result<Dispatch, String> {
+        if self
+            .catalogs
+            .get(thread)
+            .is_some_and(|c| c.outbound.is_some())
+        {
+            return Err("此页面属于外部助手任务，请重新选择。".into());
+        }
+        // Never consume a cruise ticket here, even for a previously seen site.
+        self.enqueue(peer, thread, Request::requested(target), None)
     }
 
     fn enqueue(
@@ -623,7 +651,11 @@ impl Calls {
                 };
                 !opening.is_some_and(|(peer, url)| peer == p.peer && expected == url)
             });
-            if (p.tab.is_none() || creating_other_url) && p.invalidated.len() < 128 {
+            let listing = p.tab.is_none()
+                && p.work
+                    .as_ref()
+                    .is_none_or(|(req, _)| req.name != "create_tab");
+            if (listing || creating_other_url) && p.invalidated.len() < 128 {
                 p.invalidated.insert(tab);
             }
         }

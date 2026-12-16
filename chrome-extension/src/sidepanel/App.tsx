@@ -1293,7 +1293,7 @@ function DisconnectedBanner({ visible, onRetry, onOpenTab }: { visible: boolean;
       }
     >
       <p style={{ margin: 0 }}>
-        在桌面端点「配对」，将配对码粘贴到这里。
+        已配对？在桌面端「设置 → 浏览器扩展」点「连接已配对扩展」。首次使用请点「配对」，将配对码粘贴到这里。
       </p>
       <PairingCode place="banner" onBusy={setPairing} />
       {hint ? (

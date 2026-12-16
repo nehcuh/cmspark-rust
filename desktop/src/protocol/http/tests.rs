@@ -392,3 +392,17 @@ fn bearer_bound_to_fresh_tls_session_and_never_replayed_after_redirect() {
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[test]
+#[ignore = "anonymous live MCP discovery with the two built-in HTTPS services"]
+fn builtin_service_catalogs_over_real_https() {
+    for url in [
+        "https://learn.microsoft.com/api/mcp",
+        "https://mcp.deepwiki.com/mcp",
+    ] {
+        let reply = Destination::parse(url)
+            .unwrap()
+            .execute(Operation::McpList, &AtomicBool::new(false));
+        assert!(!reply.unwrap_or_else(|e| panic!("{url} · {e}")).is_empty());
+    }
+}

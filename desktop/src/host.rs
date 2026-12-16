@@ -49,6 +49,7 @@ mod history;
 mod identities;
 mod import;
 mod remote_read;
+mod web_intent;
 pub(crate) use import::read_minutes_file;
 #[cfg(target_os = "macos")]
 pub(crate) mod listener;
@@ -87,6 +88,7 @@ struct Live {
     overlay: bool,
     tools_offered: bool,
     desktop_web_epoch: Option<u64>,
+    web_intent: Option<web_intent::Intent>,
     cruise_ticket: Option<uuid::Uuid>,
     workspace_read: Option<uuid::Uuid>,
     remote_read: Option<remote_read::Grant>,
@@ -434,6 +436,7 @@ impl Host {
                     overlay: false,
                     tools_offered: false,
                     desktop_web_epoch: None,
+                    web_intent: None,
                     cruise_ticket: None,
                     workspace_read: None,
                     remote_read: None,
@@ -664,6 +667,23 @@ impl Host {
             if !store::packs::permits(&row, &call.name) {
                 return Err("此对话没有授权该工具".into());
             }
+            if call.name == "create_tab"
+                && let Some(target) = run.web_intent.as_ref().and_then(|i| i.target.as_ref())
+            {
+                if run.remote_read.is_some()
+                    || run.worker.is_some()
+                    || run.overlay
+                    || run.feedback.started()
+                    || call.args != json!({"url":target.address()})
+                {
+                    return Err("请重新核对打开目标。".into());
+                }
+                let (frames, rx) = self
+                    .browser
+                    .open_requested(peer, &run.turn.thread, target)?;
+                self.send_all(frames);
+                return Ok(rx);
+            }
             if call.name == "fleet_suggest_propose" {
                 return self.propose_parallel(db, &call, peer);
             }
@@ -711,12 +731,17 @@ impl Host {
                     state: &mut self.cruise,
                     db,
                 });
-            let (mut frames, rx) = self.browser.dispatch_scoped(
+            let current = run
+                .web_intent
+                .as_ref()
+                .is_some_and(|i| i.goal == web_intent::Goal::Current);
+            let (mut frames, rx) = self.browser.dispatch_chat(
                 peer,
                 &run.turn.thread,
                 &call.name,
                 call.args.take(),
                 authority,
+                current,
             )?;
             if let Some(notice) = remote_notice {
                 for (_, frame) in &mut frames {
@@ -1270,7 +1295,19 @@ impl Workspace {
         if model == self.chosen && endpoint.base() == self.endpoint {
             self.cache.pending.insert(ticket);
         }
-        let desktop_web = self.host.live.get(&ticket).is_some_and(Live::desktop_web);
+        let intent = self
+            .host
+            .live
+            .get(&ticket)
+            .and_then(|run| run.web_intent.clone());
+        let guided = intent.is_some();
+        let chrome = tools.iter().any(|t| t["function"]["name"] == "list_tabs")
+            && self
+                .host
+                .live
+                .get(&ticket)
+                .is_some_and(|run| run.worker.is_none() && !run.overlay);
+        let request_usage = self.request_usage;
         let chat_endpoint = self.chat_endpoint(endpoint);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -1282,64 +1319,117 @@ impl Workspace {
                     return;
                 }
             };
-            let receipts = desktop_web::Receipts::default();
-            let result = endpoint.with_tools(
-                &model,
-                request.messages,
-                cancel.clone(),
-                tools,
-                |name, mut args| {
-                    if matches!(name, "screenshot" | "analyze_image") {
-                        // Pin the preview to this exact model invocation. A tool cannot
-                        // supply its own receiver or route a picture to a remote endpoint.
-                        if endpoint.provider() != inference::Provider::Local
-                            || !args.is_object()
-                            || args.get("__receiver").is_some()
-                        {
-                            return Err("仅可向当前本机模型提交已查看的截图。".into());
-                        }
-                        args["__receiver"] = json!([model, endpoint.base()]);
+            let receipts = desktop_web::Receipts::for_intent(intent.as_ref());
+            let final_text = std::cell::RefCell::new(String::new());
+            let dispatch = |name: &str, mut args: Value| -> Outcome {
+                final_text.borrow_mut().clear();
+                let tab = args["tabId"].as_u64();
+                if matches!(name, "screenshot" | "analyze_image") {
+                    // Pin the preview to this exact model invocation. A tool cannot
+                    // supply its own receiver or route a picture to a remote endpoint.
+                    if endpoint.provider() != inference::Provider::Local
+                        || !args.is_object()
+                        || args.get("__receiver").is_some()
+                    {
+                        return Err("仅可向当前本机模型提交已查看的截图。".into());
                     }
-                    let (reply, rx) = async_channel::bounded(1);
-                    tx.send_blocking(Event::Tool(ToolRequest {
-                        ticket,
-                        name: name.to_owned(),
-                        args,
-                        reply,
-                    }))
-                    .map_err(|_| "窗口已关闭")?;
-                    let value: Outcome = (|| {
-                        let result = rx.recv_blocking().map_err(|_| "工具请求已停止")??;
-                        result.recv_blocking().map_err(|_| "工具已停止")?
-                    })();
-                    if !progress::is_control(name) {
-                        use store::diagnostics::Outcome;
-                        let outcome = match &value {
-                            Ok(v) if v["success"] == true => Outcome::Ok,
-                            Ok(v) if v["error_code"] == "user_denied" => Outcome::Denied,
-                            _ => Outcome::Failed,
-                        };
-                        tx.send_blocking(Event::ToolReceipt(ticket, name.to_owned(), outcome))
-                            .map_err(|_| "工作区已退出")?;
+                    args["__receiver"] = json!([model, endpoint.base()]);
+                }
+                let (reply, rx) = async_channel::bounded(1);
+                tx.send_blocking(Event::Tool(ToolRequest {
+                    ticket,
+                    name: name.to_owned(),
+                    args,
+                    reply,
+                }))
+                .map_err(|_| "窗口已关闭")?;
+                let value: Outcome = (|| {
+                    let result = rx.recv_blocking().map_err(|_| "工具请求已停止")??;
+                    result.recv_blocking().map_err(|_| "工具已停止")?
+                })();
+                if !progress::is_control(name) {
+                    use store::diagnostics::Outcome;
+                    let outcome = match &value {
+                        Ok(v) if v["success"] == true => Outcome::Ok,
+                        Ok(v) if v["error_code"] == "user_denied" => Outcome::Denied,
+                        _ => Outcome::Failed,
+                    };
+                    tx.send_blocking(Event::ToolReceipt(ticket, name.to_owned(), outcome))
+                        .map_err(|_| "工作区已退出")?;
+                }
+                if guided {
+                    receipts.observe(name, tab, &value);
+                    // A refusal ends a routed web task at the receipt.
+                    if receipts.denied() {
+                        return Err("网页操作已拒绝".into());
                     }
-                    if desktop_web {
-                        receipts.observe(&value);
-                        // Unlike the panel's optional tool-free final round, a
-                        // desktop refusal ends the exchange at the receipt.
-                        if receipts.denied() {
-                            return Err("网页操作已拒绝".into());
-                        }
+                }
+                value
+            };
+            let result = (|| {
+                // This is a one-shot action bound to the typed destination.
+                // No model or page text can choose the new site's address.
+                let mut messages = request.messages;
+                let mut opened = None;
+                if let Some(target) = intent.as_ref().and_then(|i| i.target.as_ref()) {
+                    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err("已停止打开网页。".into());
                     }
-                    value
-                },
-                |chunk| {
-                    if !desktop_web || receipts.has_success() {
+                    let receipt = dispatch("create_tab", json!({"url":target.address()})).map_err(
+                        |_| "未确认打开网页。请核对 Chrome 后台标签和扩展版本，勿重复操作。",
+                    )?;
+                    let id = receipt["data"]["id"]
+                        .as_u64()
+                        .ok_or("未收到打开网页的回执。")?;
+                    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err("网页任务已停止。".into());
+                    }
+                    if intent
+                        .as_ref()
+                        .is_some_and(|i| i.goal == web_intent::Goal::Open)
+                    {
+                        let _ = tx.send_blocking(Event::Chunk(
+                            ticket,
+                            format!("Chrome 已在后台标签页 #{id} 打开 {}。", target.address()),
+                        ));
+                        return Ok(None);
+                    }
+                    opened = Some(id);
+                }
+                if intent.as_ref().is_some_and(|i| i.single_read()) {
+                    web_intent::prepare_read(&mut messages, opened, &cancel, dispatch)?;
+                    return endpoint.stream_measured(
+                        &model,
+                        messages,
+                        cancel.clone(),
+                        request_usage,
+                        |chunk| {
+                            let _ = tx.send_blocking(Event::Chunk(ticket, chunk));
+                        },
+                    );
+                }
+                if chrome {
+                    web_intent::guide(&mut messages, intent.as_ref(), opened);
+                }
+                endpoint.with_tools(&model, messages, cancel.clone(), tools, dispatch, |chunk| {
+                    if guided {
+                        final_text.borrow_mut().push_str(&chunk);
+                    } else {
                         let _ = tx.send_blocking(Event::Chunk(ticket, chunk));
                     }
-                },
-            );
-            let result = if desktop_web {
-                receipts.finish(result)
+                })
+            })();
+            let result = if guided {
+                let outcome = receipts.finish(result);
+                // Never show a model preamble that preceded an unapproved step.
+                let text = final_text.into_inner();
+                if outcome.is_ok()
+                    && !text.is_empty()
+                    && !cancel.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    let _ = tx.send_blocking(Event::Chunk(ticket, text));
+                }
+                outcome
             } else {
                 result
             };

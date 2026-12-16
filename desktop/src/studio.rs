@@ -37,6 +37,8 @@ pub(crate) fn reopen(cx: &mut App) {
 
 #[cfg(target_os = "macos")]
 pub struct MacWorkspace {
+    pub(crate) app_picker: Option<crate::ui::app_turn::Picker>,
+    pub(crate) app_review: Option<uuid::Uuid>,
     pub(crate) hotkey: menu::hotkey::Hotkey,
     pub desktop: crate::desktop::State,
     pub source: Source,
@@ -192,6 +194,11 @@ impl Studio {
     }
 
     pub(crate) fn cancel_approvals(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.mac.app_review = None;
+            self.mac.app_picker = None;
+        }
         self.text_review = None;
         self.tools.cancel();
         self.voice.cancel();
@@ -368,6 +375,8 @@ impl Studio {
             startup_error: None,
             #[cfg(target_os = "macos")]
             mac: MacWorkspace {
+                app_picker: None,
+                app_review: None,
                 desktop: Default::default(),
                 source: Source::Microphone,
                 model: if db.is_some() && !cfg!(any(test, feature = "snapshot")) {

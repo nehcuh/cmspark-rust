@@ -134,8 +134,9 @@ impl Workspace {
                 h_flex()
                     .gap_2()
                     .child(icon("app-window").text_color(cx.theme().primary))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("启动应用")),
-            );
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("允许扩展申请启动应用")),
+            )
+            .child(muted("这里管理 Chrome 侧栏可启动的应用。要选择其他 Mac 应用或点按控件，请回到主窗口，在输入框下点「应用」。",cx));
         if !connected || !self.host.tools {
             return area.child(muted(
                 "连接扩展并点击「启用逐次确认」后，可在这里选择应用和确认启动申请。",

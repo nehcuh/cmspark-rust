@@ -170,9 +170,7 @@ impl Link<'_> {
                 )
                 .await
             }
-            Route::Remote(target) => {
-                transport::exchange(target.connect().await?, req, || self.check()).await
-            }
+            Route::Remote(target) => target.mcp_exchange(req, || self.check()).await,
         }?;
         Ok(res)
     }

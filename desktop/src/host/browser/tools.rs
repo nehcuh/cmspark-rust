@@ -224,6 +224,28 @@ pub(super) struct Request {
 }
 
 impl Request {
+    // Only a typed destination from the current user message reaches here.
+    // Keep Request::new (the model and delegated entry point) unchanged.
+    pub(super) fn requested(target: &crate::host::web_intent::Target) -> Self {
+        let url = target.address();
+        Self {
+            local: None,
+            outbound: None,
+            name: "create_tab",
+            params: json!({"url":url,"active":false,"wait_for_load":true,"requested_url":true}),
+            tab: None,
+            scope: None,
+            execution: Some(Uuid::new_v4().to_string()),
+            expected_tag: None,
+            navigation_key: None,
+            capture: None,
+            preview: format!(
+                "在 Chrome 后台新标签页打开你指定的地址。\n{url}\n请核对完整地址。该网站可能使用浏览器的登录状态，或发生重定向。仅确认打开，后续操作按当前权限执行。"
+            ),
+            deadline: Instant::now() + Duration::from_secs(45),
+        }
+    }
+
     pub(super) fn mailto(&self) -> bool {
         self.name == "navigate" && self.params["target_url"].as_str().is_some_and(valid_mailto)
     }
@@ -750,6 +772,17 @@ impl Request {
                 }
                 _ => return Err(BAD_RECEIPT.into()),
             }
+        } else if self.name == "create_tab" {
+            let mut catalog = Catalog {
+                outbound: None,
+                peer,
+                deadline: Instant::now() + Duration::from_secs(180),
+                tabs: BTreeMap::new(),
+                execution: self.execution.clone().ok_or(BAD_RECEIPT)?,
+            };
+            let clean = created_tab(data, &self.params, &mut catalog, invalidated)?;
+            catalogs.insert(thread.into(), catalog);
+            clean
         } else {
             let (clean, catalog) = list(
                 data,
@@ -885,7 +918,9 @@ fn created_tab(
         "无法确认新标签页的地址或归属。浏览器可能已打开页面，请人工核对，勿自动重试。";
     let id = tab_id(&data["id"]).ok_or(UNVERIFIED)?;
     let raw = params["url"].as_str().ok_or(INVALID)?;
-    let origin = raw.strip_suffix('/').ok_or(INVALID)?;
+    let address = Url::parse(raw).map_err(|_| INVALID)?;
+    let origin = address.origin().ascii_serialization();
+    let path = address.path();
     let task = &data["task_tab"];
     let target = &task["target"];
     if invalidated.contains(&id)
@@ -895,7 +930,7 @@ fn created_tab(
         || target["tab_id"] != id
         || target["url"] != raw
         || target["origin"] != origin
-        || target["path"] != "/"
+        || target["path"] != path
     {
         return Err(UNVERIFIED);
     }
@@ -910,8 +945,8 @@ fn created_tab(
     catalog.tabs.insert(
         id,
         Tab {
-            origin: origin.into(),
-            path: "/".into(),
+            origin: origin.clone(),
+            path: path.into(),
             navigation_key: Some(navigation.into()),
             horizontal_scroll: false,
             articles: false,

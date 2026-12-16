@@ -218,7 +218,11 @@ impl Endpoint {
         self.provider == other.provider
             && self.base == other.base
             && self.key.as_str() == other.key.as_str()
-            && !self.revoked.load(std::sync::atomic::Ordering::Acquire)
+            && !self.is_revoked()
+    }
+
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.revoked.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(super) fn cancellation<'a>(&'a self, request: &'a AtomicBool) -> Cancellation<'a> {

@@ -92,7 +92,26 @@ enum Panel {
     Rename,
     Delete,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Text,
+    #[cfg(feature = "native-runtime")]
+    Chrome,
+    #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+    App,
+}
+
+enum Prepared {
+    Text,
+    #[cfg(feature = "native-runtime")]
+    Chrome(host::desktop_web::WebTurn),
+    #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+    App(host::apps::control::AppTurn),
+}
+
 enum Event {
+    #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+    App(Box<host::apps::control::Proposal>),
     #[cfg(feature = "native-runtime")]
     Host(host::wire::Update),
     #[cfg(feature = "native-runtime")]
@@ -632,6 +651,8 @@ impl Workspace {
     }
     fn receive(&mut self, e: Event, w: &mut Window, cx: &mut Context<Self>) {
         match e {
+            #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+            Event::App(proposal) => self.review_app(*proposal, w, cx),
             #[cfg(feature = "native-runtime")]
             Event::Outbound(request) => self.outbound_request(*request, w, cx),
             #[cfg(feature = "native-runtime")]
@@ -934,6 +955,17 @@ impl Workspace {
                 self.submit_web(w, cx);
                 return;
             }
+            #[cfg(target_os = "macos")]
+            {
+                if self.app_open() {
+                    self.submit_reviewed(false, w, cx, None, Delivery::App);
+                    return;
+                }
+                if host::desktop_web::suggests_app(&self.input.read(cx).value()) {
+                    self.open_app_picker(w, cx);
+                    return;
+                }
+            }
             if host::desktop_web::suggests_web(&self.input.read(cx).value()) {
                 self.host.web_draft = Some(self.id());
                 self.notice.clear();
@@ -941,7 +973,7 @@ impl Workspace {
                 return;
             }
         }
-        self.submit_reviewed(retry, w, cx, None, false);
+        self.submit_reviewed(retry, w, cx, None, Delivery::Text);
     }
 
     fn submit_reviewed(
@@ -950,7 +982,7 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
         _approval: Option<&str>,
-        _web: bool,
+        delivery: Delivery,
     ) {
         #[cfg(feature = "native-runtime")]
         if self.studio.quitting || self.studio.text_review.is_some() {
@@ -994,10 +1026,9 @@ impl Workspace {
         }
         #[cfg(feature = "native-runtime")]
         let reference = match self.check_desktop_input().and_then(|materials| {
-            if _web && materials.is_some() {
+            if delivery != Delivery::Text && materials.is_some() {
                 return Err(
-                    "此对话绑定了待核对的资料，请在原侧栏使用工具，或新建网页任务。草稿已保留。"
-                        .into(),
+                    "此对话绑定了待核对的资料，请在原侧栏使用工具，或新建对话。草稿已保留。".into(),
                 );
             }
             self.review_text(materials, retry, _approval, w, cx)
@@ -1032,18 +1063,24 @@ impl Workspace {
                     return;
                 }
             };
-            #[cfg(feature = "native-runtime")]
-            let web_plan = if _web {
-                match self.web_plan(&destination) {
-                    Ok(plan) => Some(plan),
-                    Err(e) => {
-                        self.notice = e;
-                        cx.notify();
-                        return;
-                    }
+            let plan: Result<Prepared> = match delivery {
+                Delivery::Text => Ok(Prepared::Text),
+                #[cfg(feature = "native-runtime")]
+                Delivery::Chrome => self.web_plan(&destination).map(Prepared::Chrome),
+                #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+                Delivery::App => self
+                    .selected_app()
+                    .ok_or_else(|| "请先选择本轮要操作的应用。".to_owned())
+                    .and_then(|app| self.app_plan(&destination, app))
+                    .map(Prepared::App),
+            };
+            let plan = match plan {
+                Ok(plan) => plan,
+                Err(reason) => {
+                    self.notice = reason;
+                    cx.notify();
+                    return;
                 }
-            } else {
-                None
             };
             let Some(db) = &mut self.local else { return };
             let body = if retry {
@@ -1056,14 +1093,13 @@ impl Workspace {
             } else {
                 value.to_string()
             };
-            #[cfg(feature = "native-runtime")]
-            let started = if web_plan.is_some() {
-                db.begin_web(&body)
-            } else {
-                db.begin(&body, retry)
+            let started = match &plan {
+                Prepared::Text => db.begin(&body, retry),
+                #[cfg(feature = "native-runtime")]
+                Prepared::Chrome(_) => db.begin_web(&body),
+                #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+                Prepared::App(_) => db.begin_app(&body),
             };
-            #[cfg(not(feature = "native-runtime"))]
-            let started = db.begin(&body, retry);
             let req = match started {
                 Ok(req) => req,
                 Err(e) => {
@@ -1077,11 +1113,18 @@ impl Workspace {
             #[cfg(feature = "native-runtime")]
             {
                 self.host.web_draft = None;
-                if let Some(plan) = web_plan {
-                    self.start_web(req, destination, plan);
-                } else {
-                    self.host.track(db, req.ticket, None, retry);
-                    self.run_text(req, destination);
+                #[cfg(target_os = "macos")]
+                {
+                    self.studio.mac.app_picker = None;
+                }
+                match plan {
+                    Prepared::Chrome(p) => self.start_web(req, destination, p),
+                    #[cfg(target_os = "macos")]
+                    Prepared::App(p) => self.start_app(req, destination, p),
+                    Prepared::Text => {
+                        self.host.track(db, req.ticket, None, retry);
+                        self.run_text(req, destination);
+                    }
                 }
             }
             #[cfg(not(feature = "native-runtime"))]

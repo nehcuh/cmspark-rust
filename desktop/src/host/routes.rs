@@ -1271,6 +1271,24 @@ impl Workspace {
                 .as_str()
                 .is_some_and(|name| store::packs::permits(&row, name))
         });
+        // Resolve only direct, fresh text. Never derive a new opening request
+        // from a queued replay, a task loop, a file name or injected context.
+        let web_intent = if self.host.browser.panel_surface(peer)
+            && !regen
+            && files.is_none()
+            && m.get("native_expected_context").is_none()
+            && !self.host.loops.contains_key(&public)
+            && row["execution_policy"] != "plan_readonly"
+        {
+            web_intent::Intent::panel(
+                body,
+                &tools,
+                local,
+                self.host.tools && self.local_host_tools(),
+            )?
+        } else {
+            None
+        };
         if self.host.loops.contains_key(&public)
             && (regen || tools.is_empty() || !store::packs::permits(&row, "run_progress_propose"))
         {
@@ -1318,6 +1336,7 @@ impl Workspace {
             {
                 run.cruise_ticket = cruise_ticket;
             }
+            run.web_intent = web_intent;
             run.files = names;
             run.mcp = mcp;
             run.workspace_read = workspace_read;

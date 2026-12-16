@@ -77,6 +77,130 @@ impl TlsTarget {
     pub async fn connect(
         &self,
     ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, ConnectError> {
+        self.open(false).await
+    }
+
+    // Only the two built-in anonymous MCP endpoints can opt into synthetic
+    // DNS once the caller has approved an operation. Match the actual request
+    // as well as the TLS authority. Registry entries cannot extend this set.
+    #[cfg(feature = "native-runtime")]
+    fn anonymous_builtin(&self, req: &Request<Full<Bytes>>) -> bool {
+        use hyper::header::{AUTHORIZATION, COOKIE, HOST, PROXY_AUTHORIZATION};
+        self.port == 443
+            && matches!(req.method().as_str(), "POST" | "DELETE")
+            && req.uri().authority().is_none()
+            && req.uri().scheme().is_none()
+            && req.uri().query().is_none()
+            && matches!(
+                (self.host.as_str(), req.uri().path()),
+                ("learn.microsoft.com", "/api/mcp") | ("mcp.deepwiki.com", "/mcp")
+            )
+            && ![AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION]
+                .iter()
+                .any(|k| req.headers().contains_key(k))
+            && req
+                .headers()
+                .get_all(HOST)
+                .iter()
+                .map(|h| h.as_bytes())
+                .eq([self.host.as_bytes()])
+    }
+
+    #[cfg(feature = "native-runtime")]
+    pub(crate) async fn mcp_exchange(
+        &self,
+        request: Request<Full<Bytes>>,
+        check: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Response<Incoming>, String> {
+        let socket = self.open(self.anonymous_builtin(&request)).await?;
+        exchange(socket, request, check).await
+    }
+
+    // Catalog traffic uses a distinct anonymous GET, never a general socket.
+    #[cfg(feature = "native-runtime")]
+    pub(crate) async fn catalog_get(
+        &self,
+        path: &str,
+        plain: bool,
+        check: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Response<Incoming>, String> {
+        use hyper::header::{ACCEPT, CONNECTION, HOST, USER_AGENT};
+        let request = Request::get(path)
+            .header(HOST, self.host.as_str())
+            .header(USER_AGENT, "CMspark-Native-Catalog")
+            .header(
+                ACCEPT,
+                if plain {
+                    "text/plain, application/json"
+                } else {
+                    "application/json"
+                },
+            )
+            .header(CONNECTION, "close")
+            .body(Full::new(Bytes::new()))
+            .map_err(|_| "目录路径无效。")?;
+        let uri = request.uri();
+        if uri.authority().is_some() || uri.scheme().is_some() || !uri.path().starts_with('/') {
+            return Err("目录路径无效。".into());
+        }
+        let socket = self.open(self.fixed_catalog(uri.path())).await?;
+        exchange(socket, request, check).await
+    }
+
+    #[cfg(feature = "native-runtime")]
+    fn fixed_catalog(&self, path: &str) -> bool {
+        if self.port != 443 {
+            return false;
+        }
+        match self.host.as_str() {
+            "registry.modelcontextprotocol.io" => path == "/v0.1/servers",
+            "skills.sh" => path == "/api/search",
+            "raw.githubusercontent.com" => {
+                path == format!(
+                    "/{}/main/desktop/assets/catalog/v1.json",
+                    crate::updates::REPOSITORY
+                )
+            }
+            "api.github.com" => {
+                let mut fields = path.split('/');
+                let [
+                    Some(""),
+                    Some("repos"),
+                    Some(owner),
+                    Some(repo),
+                    Some("git"),
+                    Some(kind),
+                    Some(id),
+                    None,
+                ] = std::array::from_fn(|_| fields.next())
+                else {
+                    return false;
+                };
+                !owner.is_empty()
+                    && owner.len() <= 39
+                    && owner
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && !repo.is_empty()
+                    && repo.len() <= 100
+                    && !repo.starts_with('.')
+                    && !repo.ends_with('.')
+                    && repo
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                    && (kind == "trees" && id == "HEAD"
+                        || kind == "blobs"
+                            && id.len() == 40
+                            && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            }
+            _ => false,
+        }
+    }
+
+    async fn open(
+        &self,
+        allow_synthetic: bool,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, ConnectError> {
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         #[cfg(test)]
         let (roots, addresses) = if let Some((socket, cert)) = &self.fixture {
@@ -86,10 +210,10 @@ impl TlsTarget {
                 .map_err(|_| ConnectError::Tls(ErrorKind::InvalidData))?;
             (roots, vec![*socket])
         } else {
-            (roots, self.resolve().await?)
+            (roots, self.resolve(allow_synthetic).await?)
         };
         #[cfg(not(test))]
-        let addresses = self.resolve().await?;
+        let addresses = self.resolve(allow_synthetic).await?;
         let key = ServerName::try_from(self.host.clone())
             .map_err(|_| ConnectError::Tls(ErrorKind::InvalidInput))?;
         let config = ClientConfig::builder()
@@ -105,14 +229,24 @@ impl TlsTarget {
             .map_err(|e| ConnectError::Tls(e.kind()))
     }
 
-    async fn resolve(&self) -> Result<Vec<SocketAddr>, ConnectError> {
+    async fn resolve(&self, allow_synthetic: bool) -> Result<Vec<SocketAddr>, ConnectError> {
         let addresses: Vec<_> = lookup_host((self.host.as_str(), self.port))
             .await
             .map_err(|e| ConnectError::Resolve(e.kind()))?
             .collect();
-        validate_addresses(&addresses)?;
+        if !allow_synthetic || !synthetic_answers(&addresses) {
+            validate_addresses(&addresses)?;
+        }
         Ok(addresses)
     }
+}
+
+fn synthetic_answers(addresses: &[SocketAddr]) -> bool {
+    !addresses.is_empty()
+        && addresses.iter().all(|addr| {
+            matches!(addr.ip(), IpAddr::V4(ip) if matches!(ip.octets(), [198,18|19,_,_]))
+                && addr.port() == 443
+        })
 }
 
 // A single parser for user-approved HTTPS destinations. Callers can decide
@@ -314,6 +448,57 @@ pub(crate) mod fixture {
         (peer, server)
     }
 
+    #[cfg(feature = "native-runtime")]
+    #[test]
+    fn only_the_fixed_public_catalogs_can_use_exclusively_synthetic_dns_answers() {
+        let registry = TlsTarget::new("registry.modelcontextprotocol.io".into(), 443);
+        assert!(registry.fixed_catalog("/v0.1/servers"));
+        assert!(!registry.fixed_catalog("/custom/v0.1/servers"));
+        assert!(
+            !TlsTarget::new("registry.modelcontextprotocol.io".into(), 8080)
+                .fixed_catalog("/v0.1/servers")
+        );
+        assert!(
+            !TlsTarget::new("registry.modelcontextprotocol.io.example.org".into(), 443)
+                .fixed_catalog("/v0.1/servers")
+        );
+        let skills = TlsTarget::new("skills.sh".into(), 443);
+        assert!(skills.fixed_catalog("/api/search"));
+        assert!(!skills.fixed_catalog("/api/v1/search"));
+        let github = TlsTarget::new("api.github.com".into(), 443);
+        assert!(github.fixed_catalog("/repos/example/skills/git/trees/HEAD"));
+        assert!(github.fixed_catalog(&format!("/repos/test/a/git/blobs/{}", "a".repeat(40))));
+        for path in [
+            "/repos/org/repo/git/trees/ref",
+            "/user",
+            "/repos/../repo/git/trees/HEAD",
+            "/repos/a/%2e%2e/git/trees/HEAD",
+            "/repos/a/../git/trees/HEAD",
+            "/repos/a/b/git/blobs/notasha",
+            "/repos/a/b/git/trees/HEAD/other",
+        ] {
+            assert!(!github.fixed_catalog(path), "{path}");
+        }
+        let proxy = "198.18.1.100:443".parse().unwrap();
+        assert!(synthetic_answers(&[
+            proxy,
+            "198.19.2.11:443".parse().unwrap()
+        ]));
+        assert!(!synthetic_answers(&[]));
+        assert_eq!(validate_addresses(&[proxy]), Err(ConnectError::NonPublic));
+        for other in [
+            "10.0.1.5:443",
+            "8.8.8.8:443",
+            "198.17.0.0:443",
+            "198.20.0.0:443",
+            "198.18.0.1:444",
+            "127.0.0.1:443",
+            "[::1]:443",
+        ] {
+            assert!(!synthetic_answers(&[proxy, other.parse().unwrap()]));
+        }
+    }
+
     #[test]
     fn dns_distinguishes_missing_answers_and_rejects_mixed_reserved_addresses() {
         let public = "8.8.8.8:443".parse().unwrap();
@@ -362,5 +547,52 @@ pub(crate) mod fixture {
         for ip in ["8.8.8.8", "2606:4700:4700::1111"] {
             assert!(public_ip(ip.parse().unwrap()));
         }
+    }
+}
+
+#[cfg(all(test, feature = "native-runtime"))]
+#[test]
+fn anonymous_mcp_proxy_scope_cannot_be_extended_by_a_listing_or_a_credential() {
+    use hyper::header::HOST;
+    for (host, path) in [
+        ("learn.microsoft.com", "/api/mcp"),
+        ("mcp.deepwiki.com", "/mcp"),
+    ] {
+        let target = TlsTarget::new(host.to_owned(), 443);
+        let request = || Request::post(path).header(HOST, host);
+        let body = || Full::new(Bytes::new());
+        let good = request().body(body()).unwrap();
+        assert!(target.anonymous_builtin(&good));
+        assert!(!TlsTarget::new(host.to_owned(), 8443).anonymous_builtin(&good));
+        assert!(!TlsTarget::new(format!("{host}.example.org"), 443).anonymous_builtin(&good));
+        for header in ["cookie", "authorization", "proxy-authorization", "host"] {
+            assert!(
+                !target.anonymous_builtin(
+                    &request().header(header, "forbidden").body(body()).unwrap()
+                )
+            );
+        }
+        for uri in [
+            format!("{path}?x=1"),
+            format!("https://{host}{path}"),
+            format!("{path}/extra"),
+        ] {
+            assert!(
+                !target.anonymous_builtin(
+                    &Request::post(uri).header(HOST, host).body(body()).unwrap()
+                )
+            );
+        }
+        assert!(
+            !target.anonymous_builtin(
+                &Request::post(path)
+                    .header(HOST, "unrelated.example")
+                    .body(body())
+                    .unwrap()
+            )
+        );
+        assert!(
+            !target.anonymous_builtin(&Request::get(path).header(HOST, host).body(body()).unwrap())
+        );
     }
 }

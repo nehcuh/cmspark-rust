@@ -7,11 +7,11 @@ use crate::{
     transport::{self, TlsTarget},
     updates::REPOSITORY,
 };
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Limited};
 use hyper::{
-    Request, StatusCode,
+    StatusCode,
     body::Bytes,
-    header::{ACCEPT, CONNECTION, CONTENT_ENCODING, CONTENT_TYPE, HOST, USER_AGENT},
+    header::{CONTENT_ENCODING, CONTENT_TYPE},
 };
 use serde::Deserialize;
 use serde_json::{json, value::RawValue};
@@ -38,25 +38,39 @@ pub(super) fn online(cancel: &AtomicBool) -> Result<Vec<Entry>> {
 }
 
 fn fetch(target: TlsTarget, cancel: &AtomicBool) -> Result<Vec<Entry>> {
+    let path = format!("/{REPOSITORY}/main/desktop/assets/catalog/v1.json");
+    let bytes = download(target, &path, LIMIT, true, cancel)?;
+    parse(&bytes, "在线推荐")
+}
+
+// Shared anonymous, size-limited, non-redirecting GET. Only the bundled-repository
+// catalog path needs GitHub's plain-text content type.
+pub(super) fn download(
+    target: TlsTarget,
+    path: &str,
+    limit: usize,
+    plain: bool,
+    cancel: &AtomicBool,
+) -> Result<Bytes> {
     let active = || {
         if cancel.load(Ordering::Acquire) {
-            return Err("已取消更新推荐目录。".to_owned());
+            return Err("已取消读取目录。".to_owned());
         }
         Ok(())
     };
     transport::run(active, async {
         timeout(Duration::from_secs(12), async {
-            let path = format!("/{REPOSITORY}/main/desktop/assets/catalog/v1.json");
-            let request = Request::get(path)
-                .header(HOST, HOSTNAME)
-                .header(USER_AGENT, "CMspark-Native-Catalog")
-                .header(ACCEPT, "text/plain, application/json")
-                .header(CONNECTION, "close")
-                .body(Full::new(Bytes::new()))
-                .map_err(|_| INVALID)?;
-            let response = transport::exchange(target.connect().await?, request, active).await?;
+            let response = target.catalog_get(path, plain, active).await?;
             if response.status() != StatusCode::OK {
-                return Err("无法读取 GitHub 推荐目录，已保留原列表。".into());
+                return Err(match response.status() {
+                    StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN => {
+                        "目录限流或拒绝访问，请稍后重试或更换来源。".into()
+                    }
+                    _ => format!(
+                        "无法读取目录（HTTP {}），请核对来源。",
+                        response.status().as_u16()
+                    ),
+                });
             }
             let mime = response
                 .headers()
@@ -64,20 +78,20 @@ fn fetch(target: TlsTarget, cancel: &AtomicBool) -> Result<Vec<Entry>> {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.split(';').next())
                 .map(str::trim);
-            if !matches!(mime, Some("text/plain" | "application/json"))
+            if !(mime == Some("application/json") || plain && mime == Some("text/plain"))
                 || response.headers().contains_key(CONTENT_ENCODING)
             {
-                return Err(INVALID.into());
+                return Err("目录响应类型不受支持。".into());
             }
-            let data = Limited::new(response.into_body(), LIMIT)
+            let data = Limited::new(response.into_body(), limit)
                 .collect()
                 .await
-                .map_err(|_| INVALID)?
+                .map_err(|_| "目录过大或响应不完整。")?
                 .to_bytes();
-            parse(&data, "在线推荐")
+            Ok(data)
         })
         .await
-        .map_err(|_| "访问 GitHub 推荐目录超时，请稍后再试。")?
+        .map_err(|_| "访问目录超时，请稍后再试。")?
     })
 }
 

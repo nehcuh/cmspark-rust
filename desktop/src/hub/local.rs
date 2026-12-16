@@ -170,6 +170,36 @@ impl<'a> Field<'a> {
     }
 }
 
+// Pasting a remote directory snippet must never reach the stdio discovery
+// path (which inspects the local filesystem). Require exactly one URL record.
+pub(super) fn pasted_remote(text: &str) -> Option<(String, String)> {
+    if text.len() > 4096 || !text.starts_with('{') {
+        return None;
+    }
+    let mut parser = serde_json::Deserializer::from_str(text);
+    let root = (&mut parser).deserialize_map(Object).ok()?;
+    parser.end().ok()?;
+    if root.len() != 1 {
+        return None;
+    }
+    let mut services = root.get("mcpServers")?.object()?;
+    if services.len() != 1 {
+        return None;
+    }
+    let (name, value) = services.pop_first()?;
+    let mut fields = value.object()?;
+    if !safe_name(&name) {
+        return None;
+    }
+    if let Some(kind) = fields.remove("type")
+        && !matches!(kind.text()?.as_ref(), "http" | "streamable-http")
+    {
+        return None;
+    }
+    let url = fields.remove("url")?.text()?.into_owned();
+    fields.is_empty().then_some((name, url))
+}
+
 fn parse(source: &'static str, text: &str) -> Option<Vec<Entry>> {
     // Claude Code's project-specific subtrees and other settings are not
     // candidates. In particular never infer a cwd from a project's path.

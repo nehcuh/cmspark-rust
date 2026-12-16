@@ -23,6 +23,12 @@ pub(super) struct Feedback {
     pub(super) next: Option<Value>,
 }
 
+impl Feedback {
+    pub(super) fn started(&self) -> bool {
+        self.calls > 0
+    }
+}
+
 pub(super) fn definitions(row: &Value, shadow: bool) -> impl Iterator<Item = Value> + '_ {
     [json!({"type":"function","function":{"name":PROPOSE,
     "description":"在操作页面前提出本轮具体步骤。每项绑定精确的工具名。只有用户授权并收到对应回执才能勾选。不要替换已有的未完成清单。",

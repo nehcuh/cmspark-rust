@@ -53,7 +53,7 @@ impl Workspace {
                             .label("仅发文字")
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 if s.web_open() && s.id() == input && !s.sending() {
-                                    s.submit_reviewed(false, w, cx, None, false);
+                                    s.submit_reviewed(false, w, cx, None, Delivery::Text);
                                 }
                             })),
                     )

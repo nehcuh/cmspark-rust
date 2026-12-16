@@ -1,6 +1,7 @@
 //! Explicit local application commands. A remote proposal carries no authority.
 //! An app selection never grants a later action. The confirmation owns the
 //! target, the operation, and the identity of the exact process previewed.
+pub(crate) mod control;
 mod macos;
 #[cfg(test)]
 mod tests;
@@ -278,28 +279,37 @@ fn dispatch<P: Platform>(
     })
 }
 
-impl<H: PartialEq> Check<H> {
-    fn verify<P: Platform<Handle = H>>(&mut self, host: &P) -> Result<Option<String>> {
-        if self.issued.elapsed() >= VERIFY {
-            return Err(UNKNOWN);
-        }
+impl<H: PartialEq> Expected<H> {
+    fn running<P: Platform<Handle = H>>(&mut self, host: &P) -> Result<Option<&Process<H>>> {
         // The launch callback fires once. AppKit can publish its date,
         // finished-launching state and workspace listing on separate turns.
-        if let Expected::Launching(rx) = &self.expected {
-            self.expected = match rx.try_recv() {
+        if let Expected::Launching(rx) = &*self {
+            *self = match rx.try_recv() {
                 Ok(Some(handle)) => Expected::Receipt(handle),
                 Err(TryRecvError::Empty) => return Ok(None),
                 _ => return Err(UNKNOWN),
             };
         }
-        if let Expected::Receipt(handle) = &self.expected {
+        if let Expected::Receipt(handle) = &*self {
             let Some(process) = host.resolve(handle).map_err(|_| UNKNOWN)? else {
                 return Ok(None);
             };
-            self.expected = Expected::Running(process);
+            *self = Expected::Running(process);
         }
-        let Expected::Running(expected) = &self.expected else {
+        let Expected::Running(expected) = &*self else {
             return Err(UNKNOWN);
+        };
+        Ok(Some(expected))
+    }
+}
+
+impl<H: PartialEq> Check<H> {
+    fn verify<P: Platform<Handle = H>>(&mut self, host: &P) -> Result<Option<String>> {
+        if self.issued.elapsed() >= VERIFY {
+            return Err(UNKNOWN);
+        }
+        let Some(expected) = self.expected.running(host)? else {
+            return Ok(None);
         };
         let current = match host.probe(self.app) {
             Ok(Some(p)) if expected.same(&p) && self.issued.elapsed() < VERIFY => p,

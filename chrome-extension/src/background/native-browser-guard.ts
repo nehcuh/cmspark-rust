@@ -56,6 +56,28 @@ async function activeShare(tabId: number, key: unknown) {
   } catch { return false }
 }
 
+function requestedAddress(raw: unknown): boolean {
+  if (typeof raw !== "string" || raw.length > 512 ||
+      !/^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?:\/[A-Za-z0-9._~-]+)*\/?$/.test(raw)) return false
+  try {
+    const url = new URL(raw)
+    return url.href === raw && url.hostname.length <= 253 &&
+      !url.hostname.split(".").some(label => label.startsWith("xn--")) &&
+      !/\.(localhost|internal|local|test|onion|invalid|home|lan|arpa|example)$/.test(url.hostname)
+  } catch { return false }
+}
+
+// The confirmation center may be the focused popup. Only the last
+// ordinary Chrome window can supply a current webpage.
+async function currentPage(): Promise<chrome.tabs.Tab[]> {
+  const window = await chrome.windows.getLastFocused({windowTypes:["normal"]})
+  if (window.type !== "normal" || window.incognito || window.state === "minimized" ||
+      typeof window.id !== "number" || window.id < 0) return []
+  const tabs = await chrome.tabs.query({active:true,windowId:window.id})
+  return tabs.length === 1 && tabs[0].windowId === window.id && tabs[0].active && !tabs[0].incognito &&
+    !tabs[0].discarded && !tabs[0].pendingUrl ? tabs : []
+}
+
 async function expecting(connection:ToolConnection, tabId:number|undefined, url:string, run:()=>Promise<Result>) {
   let parsed:URL
   try { parsed=new URL(url) } catch { return changed }
@@ -195,12 +217,15 @@ export async function withToolConnection(connection: ToolConnection | undefined,
   if (!connection) return run()
   if (!connection.current()) return changed
   if (!connection.native) return run()
+  const currentOnly = params.current_only === true
+  if (currentOnly && (connection.outbound || !["list_tabs","get_page_text"].includes(tool))) return changed
   if (tool === "list_tabs" && params.__site_context_tab_id === undefined) {
-    if (Object.keys(params).length !== 0) return changed
+    if (Object.keys(params).length !== (currentOnly ? 1 : 0)) return changed
     const data = []
     const observed = selectionEpoch
     const candidates = new Map<number,SharedTab>()
-    for (const tab of await chrome.tabs.query(connection.outbound ? {active:true} : {})) {
+    const source = currentOnly ? await currentPage() : await chrome.tabs.query(connection.outbound ? {active:true} : {})
+    for (const tab of source) {
       if (connection.outbound && (!tab.active || tab.discarded || !Number.isInteger(tab.windowId) || tab.windowId < 0)) continue
       const site = await target(tab)
       if (!connection.current()) return changed
@@ -210,7 +235,7 @@ export async function withToolConnection(connection: ToolConnection | undefined,
       if (connection.outbound) {
         candidates.set(site.tab_id,{windowId:tab.windowId,key:site.navigation_key,until:Date.now()+180000,current:connection.current})
       }
-      data.push({id:tab.id, url:site.url, title:tab.title, active:tab.active, navigation_key:site.navigation_key,
+      data.push({id:tab.id, url:site.url, title:currentOnly ? "" : tab.title, active:tab.active, navigation_key:site.navigation_key,
         ...(connection.outbound ? {outbound_ready:true} : {}),
         ...(mailtoSource(tab) ? {mailto_links:true} : {}),
         ...(tab.active && !tab.discarded && articleOrigin(tab.url) ? {article_source:true} : {}),
@@ -244,6 +269,15 @@ export async function withToolConnection(connection: ToolConnection | undefined,
     return nativePicture(connection,tool,params,()=>matches(params.tabId,connection.navigationKey),attach)
   }
   if (tool === "create_tab") {
+    // A fresh ticket from the native host for the exact user destination.
+    // This variant never carries a page grant or an outbound task. Old hosts
+    // and the model-facing path retain the reviewed homepage contract below.
+    if (Object.hasOwn(params, "requested_url")) {
+      if (connection.outbound || connection.navigationKey !== undefined || Object.keys(params).length !== 4 ||
+          params.requested_url !== true || params.active !== false || params.wait_for_load !== true ||
+          !requestedAddress(params.url)) return changed
+      return expecting(connection, undefined, params.url, run)
+    }
     // Only the homepage of the *reviewed* HTTPS source, never an arbitrary
     // URL (or another tab on the same site after the source navigated).
     if (Object.keys(params).length !== 3 || params.active !== false || params.wait_for_load !== true ||
@@ -291,6 +325,11 @@ export async function withToolConnection(connection: ToolConnection | undefined,
         data.locator_kind !== "snapshot" || data.effect_verified !== false) return changed
     return {success:true,data:{dispatched:"navigate",target_url:params.target_url,locator_kind:"snapshot",effect_verified:false}}
   }
+  const stillCurrent = async () => {
+    const [tab] = await currentPage()
+    return tab?.id === params.tabId && connection.current()
+  }
+  if (currentOnly && (params.review_comparison !== undefined || !await stillCurrent())) return changed
   const comparison=tool==="get_page_text" && params.review_comparison===true
   if (comparison && (Object.keys(params).some(k=>!["tabId","review_comparison","__thread_id"].includes(k)) ||
       !await activeComparison(params.tabId) || !connection.current())) return changed
@@ -298,6 +337,7 @@ export async function withToolConnection(connection: ToolConnection | undefined,
     ? await expecting(connection,params.tabId,params.target_url,run)
     : await run()
   if (!connection.current() || ((reads.has(tool) || horizontal) && !await matches(params.tabId,connection.navigationKey))) return changed
+  if (currentOnly && !await stillCurrent()) return changed
   if (connection.outbound && reads.has(tool) && (!await activeShare(params.tabId,connection.navigationKey) || !connection.current())) return changed
   if (tool==="get_page_text" && result.success && result.data && typeof result.data==="object") {
     // The ordinary text approval never carries the optional comparison.
