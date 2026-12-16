@@ -228,7 +228,8 @@ impl Calls {
                 return Err("该标签页正在确认、执行或等待已停止操作的回执，请稍后重试。".into());
             }
             if let Some(page) = catalog.and_then(|c| c.tabs.get(&tab)) {
-                self.memory.check(thread, &page.origin, &req)?;
+                self.memory
+                    .check(thread, &page.origin, &req, page.isolated_controls)?;
             }
             for c in self.catalogs.values_mut() {
                 if let Some(t) = c.tabs.get_mut(&tab) {

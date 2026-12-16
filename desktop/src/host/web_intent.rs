@@ -24,6 +24,7 @@ pub(super) enum Goal {
 pub(super) struct Intent {
     pub goal: Goal,
     pub target: Option<Target>,
+    require_pin: bool,
     /// Optional worker HMAC of the ordinary tab selected on Send. Never enters
     /// the model input, history, on-disk logs, or subsequent turns.
     pub source: Option<String>,
@@ -194,7 +195,7 @@ fn explicit_target(raw: &str) -> Option<Target> {
 
 impl Intent {
     pub fn bind_source(&mut self, source: &Value) -> Result<()> {
-        if source.is_null() || self.target.is_some() {
+        if self.target.is_some() || source.is_null() && !self.require_pin {
             return Ok(());
         }
         self.source = Some(
@@ -281,6 +282,13 @@ impl Intent {
             &s,
             r"当前页|当前网页|这页|该网页|这个页面|这个网页|这个标签|此网页|当前标签|当前打开的?网页|当前打开的?页面|当前tab|thispage|currentpage|currenttab|thistab"
         );
+        // A quantifier referring to links or prices does not widen the scope
+        // to all tabs. A missing browser binding must stop a single-page ask.
+        let require_pin = current
+            && !has!(
+                &s,
+                r"(?:其他|多个|所有|几个|哪些|各个|每个|全部|两个)(?:打开的?)?(?:网页|页面|标签页?|网站)|(?:对比|比较)(?:我)?当前打开的?(?:网页|页面|标签页?)[。！!？?]?$"
+            );
         let explicit = has!(
             &s,
             r"^((使用|用|通过|调用|请用|请打开|use)(computeruse|浏览器|chrome打开|chrometo)|computeruse(查看|打开|点击|读取|操作))"
@@ -295,7 +303,7 @@ impl Intent {
         );
         let read = has!(
             &s,
-            r"对比|比较|总结|读一下|读取|阅读|概括|摘要|查看|看下|看看|看一下|提取|分析|整理|翻译|内容|正文|前三|查一下|查找|搜索|有没有|是否有|说了什么|讲了什么|summari[sz]e|readthis|readthe|showme|extract|translate|whatson|findout"
+            r"对比|比较|总结|读一下|读取|阅读|概括|摘要|查看|看下|看看|看一下|提取|分析|整理|翻译|内容|正文|前三|查一下|查找|搜索|有没有|是否有|说了什么|讲了什么|summari[sz]e|readthis|readthe|showme|extract|translate|whatson|findout|compare"
         );
         let open = has!(&s, r"打开|访问|进入|前往|跳转到|浏览网页|open|visit|goto");
         let list = has!(
@@ -323,6 +331,8 @@ impl Intent {
                     r"结果|然后读|再读|后读|并读|读取|查看|看下|确认变化|summarize|verify|readthe"
                 ),
             }
+        } else if list && require_pin {
+            Goal::Read
         } else if list && !has!(&s, r"内容|正文|阅读|总结") {
             Goal::List
         } else if has!(&s, r"搜索|查找|在线搜|search") && target.is_some() {
@@ -350,6 +360,7 @@ impl Intent {
         Some(Self {
             goal,
             target,
+            require_pin,
             source: None,
         })
     }
@@ -361,6 +372,7 @@ impl Intent {
         Self::detect(raw).unwrap_or(Self {
             goal: Goal::Browse,
             target: None,
+            require_pin: false,
             source: None,
         })
     }
@@ -541,6 +553,24 @@ mod tests {
         cell::RefCell,
         sync::atomic::{AtomicBool, Ordering},
     };
+
+    #[test]
+    fn task_window_prefix_cannot_be_used_by_a_remote_model_on_either_surface() {
+        for ask in [
+            "在任务窗口打开 https://example.com/ 并总结",
+            "在任务窗口打开 GitHub，点击展开",
+        ] {
+            let intent = Intent::desktop(ask);
+            assert!(intent.task_window() && intent.target.is_some());
+            for tools in [browser::tools(), remote_read::definitions()] {
+                assert_eq!(intent.check(&tools, false).unwrap_err(), super::REMOTE);
+                assert_eq!(
+                    Intent::panel(ask, &tools, false, true).unwrap_err(),
+                    super::REMOTE
+                );
+            }
+        }
+    }
 
     #[test]
     fn ordinary_text_stays_text_while_native_and_browser_routes_are_distinct() {

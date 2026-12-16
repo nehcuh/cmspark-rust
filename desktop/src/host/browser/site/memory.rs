@@ -67,6 +67,7 @@ impl Memory {
         thread: &str,
         origin: &str,
         req: &Request,
+        isolated_controls: bool,
     ) -> Result<(), String> {
         if !measured(req) {
             return Ok(());
@@ -74,7 +75,18 @@ impl Memory {
         if let Some(reason) = self.frozen.get(&(thread.to_owned(), req.tab.unwrap())) {
             // An unavailable debugger says nothing about ordinary isolated
             // reads. Never retry the failed action or relax an origin failure.
-            if matches!(reason, Freeze::Origin) || req.outbound.is_some() || !observation(req.name)
+            let isolated = isolated_controls
+                && matches!(
+                    req.name,
+                    "get_interactive_snapshot"
+                        | "get_element_info"
+                        | "click"
+                        | "type"
+                        | "select_option"
+                );
+            if matches!(reason, Freeze::Origin)
+                || req.outbound.is_some()
+                || !(observation(req.name) || isolated)
             {
                 return Err("当前标签页连接已冻结，请手动检查连接或换一个标签页。".into());
             }

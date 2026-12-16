@@ -266,6 +266,7 @@ export async function withToolConnection(connection: ToolConnection | undefined,
         ...(tab.active && !tab.discarded && articleOrigin(tab.url) ? {article_source:true} : {}),
         ...(directCapable(tab) ? { direct_text: true } : {}),
         ...(reviewCapable(tab) ? { picture_review:true } : {}),
+        ...(!connection.outbound && typeof chrome.scripting?.executeScript==="function" ? {isolated_controls:true} : {}),
         horizontal_scroll:typeof chrome.scripting?.executeScript === "function"})
       if (data.length === 64) break
     }

@@ -93,7 +93,7 @@ export function TurnReferences({thread, includePage, close, docs, suggestion}: {
     {!suggestion && <button type="button" data-testid="context-match" disabled={matching} onClick={()=>void search()}>
       {matching?"正在本机查找…":includePage?"按问题和网站域名查找":"按当前问题查找"}
     </button>}
-    <div style={{color:tokens.textSecondary,marginTop:5}}>仅匹配本机标题、说明、标签{includePage?"和当前域名":""}，不读网页正文。</div>
+    <div style={{color:tokens.textSecondary,marginTop:5}}>仅匹配本机标题、说明、标签{includePage?"和所选站点域名":""}，不读网页正文。</div>
     {error && <div role="status">{error}</div>}
     {result && <>
       {result.hostname && <div style={{overflowWrap:"anywhere"}}>站点提示 · {result.hostname}</div>}

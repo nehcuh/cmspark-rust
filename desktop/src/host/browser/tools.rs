@@ -164,6 +164,7 @@ pub(super) struct Tab {
     // HMAC from the extension, never the route fragment, query or its plain hash.
     navigation_key: Option<String>,
     horizontal_scroll: bool,
+    pub(super) isolated_controls: bool,
     articles: bool,
     mailto: bool,
     picture: bool,
@@ -898,6 +899,7 @@ fn list(
                         .filter(|s| valid_key(s))
                         .map(str::to_owned),
                     horizontal_scroll: item["horizontal_scroll"] == true,
+                    isolated_controls: item["isolated_controls"] == true,
                     mailto: assistant.is_none()
                         && item["mailto_links"] == true
                         && item["active"] == true
@@ -986,6 +988,7 @@ fn created_tab(
             path: path.into(),
             navigation_key: Some(navigation.into()),
             horizontal_scroll: false,
+            isolated_controls: data["task_window"] == true,
             articles: false,
             mailto: false,
             picture: false,

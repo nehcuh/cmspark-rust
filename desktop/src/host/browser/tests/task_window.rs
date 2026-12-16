@@ -44,10 +44,16 @@ fn all_current_page_requests_preserve_the_pin_even_for_media_and_links() {
     let source = "f".repeat(64);
     for text in [
         "总结当前网页里的链接",
+        "列出当前网页所有链接",
+        "查看当前网页全部 GitHub 链接",
+        "对比当前网页每个商品的价格",
+        "点击当前网页的其他选项",
+        "总结当前网页各个分类",
         "列出当前网页中的链接",
         "查看当前网页图片",
     ] {
         let mut intent = Intent::detect(text).unwrap();
+        assert!(intent.bind_source(&json!(null)).is_err(), "{text}");
         intent.bind_source(&json!(source)).unwrap();
         let mut b = fixture();
         list(&mut b, "web");

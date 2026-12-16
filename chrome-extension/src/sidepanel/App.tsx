@@ -6,7 +6,7 @@ import { openWorkbench } from "./navigation/open-workbench"
 import { Component, useState, useRef, useCallback, useEffect, useContext, useLayoutEffect } from "react"
 import { ReviewComposer, TurnReferences, type CurrentComposer, type Matches, type Review } from "./components/TurnReferences"
 import { WebTarget } from "./components/WebTarget"
-import { canRequestWindow, refersToCurrentPage } from "../utils/web-request"
+import { adoptDraft, canRequestWindow, refersToCurrentPage, restoreDraft } from "../utils/web-request"
 import { useWebSocket } from "./hooks/useWebSocket"
 import { useCapabilityMode } from "./hooks/useCapabilityMode"
 import { ToastHost, useToastQueue } from "./components/ToastHost"
@@ -339,7 +339,7 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
   const { openPanelForce, closePanel, activePanel } = useContextPanelHost()
   const [drafts, setDrafts] = useState<Map<string | null, string>>(() => new Map())
   const [firstThreadId, setFirstThreadId] = useState<string | null>(null)
-  const draftOwner = state.activeThreadId === firstThreadId ? null : state.activeThreadId
+  const draftOwner = state.activeThreadId
   const text = drafts.get(draftOwner) || ""
   const [windowFor,setWindowFor] = useState<string|null>(null)
   const [supportsWindow,setSupportsWindow] = useState(false)
@@ -370,17 +370,11 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
   const firstThreadRequest = useRef<AbortController | null>(null)
   const [firstThreadError, setFirstThreadError] = useState("")
   useEffect(() => () => firstThreadRequest.current?.abort(), [])
-  const firstThreadSaved = firstThreadId !== null && state.threads.some(thread => thread.id === firstThreadId && !thread.trashed_at)
-  useEffect(() => {
+  const firstThreadSaved = firstThreadId !== null && (firstThreadId===draftOwner ||
+    state.threads.some(thread => thread.id === firstThreadId && !thread.trashed_at))
+  useLayoutEffect(() => {
     if (!firstThreadSaved || firstThreadId === null) return
-    setDrafts(previous => {
-      const draft = previous.get(null)
-      if (draft === undefined) return previous
-      const next = new Map(previous)
-      next.delete(null)
-      next.set(firstThreadId, draft)
-      return next
-    })
+    setDrafts(previous => adoptDraft(previous,firstThreadId))
     setFirstThreadId(null)
     setFirstThreadError("")
   }, [firstThreadId, firstThreadSaved])
@@ -938,10 +932,7 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
           dispatch({type:"SET_THREAD_BUSY",threadId:sentThread,busy:false})
           if (reply?.ok===false) {
             dispatch({type:"REMOVE_MESSAGE",id:clientMessageId})
-            setDrafts(previous=>{
-              if (previous.has(sentThread)) return previous
-              return new Map(previous).set(sentThread,trimmed)
-            })
+            setDrafts(previous=>restoreDraft(previous,sentThread,trimmed))
           }
           if (activeThreadIdRef.current!==sentThread) return
           dispatch({type:"SET_PROCESSING",isProcessing:false})

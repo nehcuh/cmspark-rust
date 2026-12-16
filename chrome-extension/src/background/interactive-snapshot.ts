@@ -355,7 +355,7 @@ export function interactiveSnapshotInWorld(this: Element | undefined, request: {
           const observer = new MutationObserver(() => finish(true))
           const timer = setTimeout(()=>finish(false), 1200)
           observer.observe(document.documentElement, {childList:true, subtree:true, characterData:true,
-            attributes:true,attributeFilter:["aria-expanded","aria-checked","open","hidden","disabled"]})
+            attributes:true,attributeFilter:["aria-expanded","aria-checked","aria-selected","aria-pressed","class","open","hidden","disabled"]})
           HTMLElement.prototype.click.call(node)
           if (node instanceof HTMLInputElement && checked!==node.checked) finish(true)
         })

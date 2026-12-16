@@ -34,7 +34,15 @@ export class TaskWindows {
     chrome.tabs.onDetached.addListener(tab => this.forget(tab))
     chrome.tabs.onRemoved.addListener(tab => this.forget(tab))
     chrome.tabs.onUpdated.addListener((tab, change) => {
-      if (change.status === "loading" || change.url || change.pinned || change.discarded) this.forget(tab)
+      if (change.pinned || change.discarded) return this.forget(tab)
+      const t = this.active.get(tab)
+      if (t?.running && (change.status === "loading" || change.url)) {
+        // Navigation may require sign-in. Revoke the original document and
+        // keep just the ability to bring its window forward for the user.
+        t.running = false
+        forgetBrowserDocument(tab)
+        this.notify(t,t.current())
+      }
     })
   }
   private find(thread: string) {
