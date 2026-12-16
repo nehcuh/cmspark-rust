@@ -73,6 +73,15 @@ pub(crate) struct Schedules {
 }
 
 impl Schedules {
+    pub(crate) fn revoke_model(&mut self) {
+        self.cancel_confirmation();
+        self.trial = None;
+        self.accepted = None;
+        if !self.armed.is_empty() {
+            self.armed.clear();
+            self.note = "模型连接已变化，原预约已暂停。".into();
+        }
+    }
     pub(crate) fn cancel_confirmation(&mut self) {
         self.confirming = None;
     }

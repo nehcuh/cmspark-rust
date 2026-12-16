@@ -183,6 +183,7 @@ fn cancel_stale_prompt_late_resume_and_revocation_do_not_start_work(cx: &mut Tes
             app.update(cx, |s, cx| {
                 if mode == "revoke" {
                     s.invalidate_approval(cx);
+                    assert!(s.studio.schedules.armed.is_empty());
                 }
                 s.schedule_tick(row.due + if mode == "late" { 301 } else { 0 }, cx);
                 assert!(s.studio.schedules.armed.is_empty());

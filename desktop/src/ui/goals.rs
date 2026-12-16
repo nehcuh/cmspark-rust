@@ -39,6 +39,7 @@ impl Goals {
 }
 impl Workspace {
     pub fn open_plan(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) {
+        self.studio.schedules.cancel_confirmation();
         let Some(db) = &self.local else { return };
         let plans = &mut self.studio.plans;
         self.delivery_editor.preview = None;
