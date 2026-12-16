@@ -295,6 +295,30 @@ fn paired_workspace(cx: &mut TestAppContext) {
                     .unwrap();
                 publish(json!({"action":line,"clicked":clicked}));
             }
+            Ok(line) if line == "desktop-market" => {
+                let thread = cx
+                    .update_window(win, |_, w, cx| {
+                        app.update(cx, |s, cx| {
+                            s.page(Page::Chat, w, cx);
+                            s.fresh(w, cx);
+                        });
+                        w.render_frame(cx);
+                        w.click("composer", cx);
+                        w.input("帮我查看下今天大盘运行情况", cx);
+                        w.click("submit", cx);
+                        w.render_frame(cx);
+                        assert_eq!(w.find("submit").disabled(), Some(true));
+                        w.click("web-market-current", cx);
+                        w.render_frame(cx);
+                        assert!(!app.read(cx).sending());
+                        w.click("submit", cx);
+                        let db = app.read(cx).local.as_ref().unwrap();
+                        assert!(db.busy());
+                        db.public_id(db.selected).unwrap()
+                    })
+                    .unwrap();
+                publish(json!({"action":line,"thread":thread}));
+            }
             Ok(line) if line == "pack-confirm-remove" => {
                 let pending = cx.pending_prompt().is_some_and(|(_, detail)| {
                     detail.contains("移除本机副本") && detail.contains("user-review")

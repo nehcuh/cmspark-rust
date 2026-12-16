@@ -316,7 +316,11 @@ impl Workspace {
                         {
                             s.submit(false, w, cx)
                         }
-                        InputEvent::Change => s.draft_later(cx),
+                        InputEvent::Change => {
+                            #[cfg(feature = "native-runtime")]
+                            s.reset_edited_web_draft(cx);
+                            s.draft_later(cx);
+                        }
                         _ => {}
                     }
                     cx.notify()
@@ -969,6 +973,7 @@ impl Workspace {
     fn submit(&mut self, retry: bool, w: &mut Window, cx: &mut Context<Self>) {
         #[cfg(feature = "native-runtime")]
         if !retry && self.local.is_some() && !self.linked() && !self.sending() {
+            self.reset_edited_web_draft(cx);
             if self.web_open() {
                 self.submit_web(w, cx);
                 return;
@@ -985,7 +990,10 @@ impl Workspace {
                 }
             }
             if host::desktop_web::suggests_web(&self.input.read(cx).value()) {
-                self.host.web_draft = Some(self.id());
+                self.host.web_draft = Some(host::desktop_web::Draft::new(
+                    self.id(),
+                    &self.input.read(cx).value(),
+                ));
                 self.notice.clear();
                 cx.notify();
                 return;
@@ -1084,7 +1092,9 @@ impl Workspace {
             let plan: Result<Prepared> = match delivery {
                 Delivery::Text => Ok(Prepared::Text),
                 #[cfg(feature = "native-runtime")]
-                Delivery::Chrome => self.web_plan(&destination).map(Prepared::Chrome),
+                Delivery::Chrome => self
+                    .plan_web_submission(&destination, &value)
+                    .map(Prepared::Chrome),
                 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
                 Delivery::App => self
                     .selected_app()
@@ -1111,10 +1121,13 @@ impl Workspace {
             } else {
                 value.to_string()
             };
+            // Only main-window chat gets the clock. Do not change shared
+            // inference, the approval fingerprint, or persisted turns.
+            let dated = |r: store::Request| r.with_local_date(chrono::Local::now().fixed_offset());
             let started = match &plan {
-                Prepared::Text => db.begin(&body, retry),
+                Prepared::Text => db.begin(&body, retry).map(dated),
                 #[cfg(feature = "native-runtime")]
-                Prepared::Chrome(_) => db.begin_web(&body),
+                Prepared::Chrome(_) => db.begin_web(&body).map(dated),
                 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
                 Prepared::App(_) => db.begin_app(&body),
             };

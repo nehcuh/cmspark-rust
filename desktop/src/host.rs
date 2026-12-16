@@ -124,7 +124,7 @@ pub struct Host {
     pub server: Option<wire::Server>,
     pub status: String,
     pub tools: bool,
-    pub(crate) web_draft: Option<String>,
+    pub(crate) web_draft: Option<desktop_web::Draft>,
     pub(crate) cruise: cruise::State,
     pub(crate) digests: manage::Digests,
     probes: HashMap<u64, probe::Running>,

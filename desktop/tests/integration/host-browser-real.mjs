@@ -108,6 +108,7 @@ let articleTab, changeLink, linkChanged=false
 let flow = "deny"
 const issued = []
 const desktopItems = ["ITEM_PLUM", "ITEM_MAPLE", "ITEM_OAK"]
+const localDate = /设备本地日期 \d{4}-\d{2}-\d{2}（星期[一二三四五六日]，UTC[+-]\d{2}:\d{2}）/u
 // Keep an explicit decision for every legacy BrowserBridge operation. Newly
 // added names must be reviewed before the integration fixture accepts them.
 const allowed = ["list_tabs","browser_download","downloads_find","screenshot","analyze_image","create_tab","close_tab","get_page_text","get_visible_page_structure","get_interactive_snapshot",
@@ -254,6 +255,7 @@ function decide(request) {
       assert(request.messages[0].content.includes("你正在执行 Chrome 网页任务。"))
       assert.equal(request.messages.filter(m=>m.role==="user").at(-1).content,onPage)
     } else {
+      assert.match(request.messages[0].content, localDate)
       assert.deepEqual(request.messages.filter(m => m.role === "user"), [
         { role: "user", content: "使用 Computer Use 查看前三项" },
       ])
@@ -959,6 +961,9 @@ async function exerciseBrowser() {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" })
     if (req.url === "/") return res.end(fixture)
     if (req.url === "/apply") return res.end('<!doctype html><title>Test form</title><main><button onclick="document.querySelector(\'p\').textContent=\'RESULT_APPLIED\'">Apply</button><p>Initial</p></main>')
+    if (req.url === "/desktop-market") {
+      return res.end("<!doctype html><title>Market fixture</title><main><p>DELAYED_QUOTE 2001-01-02 15:00</p><p hidden>HIDDEN_QUOTE</p></main>")
+    }
     if (req.url === "/desktop-items") {
       return res.end("<!doctype html><title>Saved items</title><main>" +
         desktopItems.map(item => "<p>" + item + "</p>").join("") +
@@ -986,6 +991,19 @@ async function exerciseBrowser() {
       let body = ""
       for await (const chunk of req) body += chunk
       const request = JSON.parse(body)
+      if (flow === "desktop-market") {
+        assert.equal(request.stream, true)
+        assert.equal(request.tools, undefined)
+        assert.equal(round++, 0)
+        assert.equal(request.messages[0].role, "system")
+        assert.match(request.messages[0].content, localDate)
+        const text = request.messages.at(-1).content
+        assert(text.startsWith("帮我查看下今天大盘运行情况\n"))
+        assert(text.includes("DELAYED_QUOTE 2001-01-02 15:00"))
+        assert.doesNotMatch(text,/HIDDEN_QUOTE|ITEM_MAPLE|navigation_key|127\.0\.0\.1/)
+        res.writeHead(200, {"Content-Type":"text/event-stream"})
+        return res.end("data: " + JSON.stringify({choices:[{delta:{content:"Fixture complete"},finish_reason:"stop"}]}) + "\n\ndata: [DONE]\n\n")
+      }
       if (flow === "panel-current") {
         assert.equal(request.stream, true)
         assert.equal(request.tools, undefined)
@@ -1369,6 +1387,22 @@ async function exerciseBrowser() {
   assert.equal(receipts.remaining, web.remaining)
   assert.equal(receipts.busy, false)
   console.log("PASS desktop web task, two manual approvals despite panel cruise, three visible items and matching history receipts")
+  await sleep(850)
+  await visit("/desktop-market")
+  flow = "desktop-market"
+  round = 0
+  issued.push("list_tabs", "get_page_text")
+  rust.stdin.write("desktop-market\n")
+  const market = await wait("desktop market draft and source", () => records.find(r => r.action === flow))
+  assert.match(market.thread, /^[0-9a-f]{24}$/)
+  await confirm("list_tabs")
+  assert.equal(round, 0)
+  await confirm("get_page_text")
+  await wait("market reply on the desktop thread", () => panel.read(
+    'events.some(([k,t])=>k==="chat.done"&&t===' + JSON.stringify(market.thread) + ')'))
+  assert.equal(round, 1)
+  assert.equal(issued.length, 0)
+  console.log("PASS desktop market question waits for a source, reads visible delayed quote after two approvals and sends local date once without model tools")
   await sleep(850)
   await visit("/files")
   for(const kind of downloadCases){

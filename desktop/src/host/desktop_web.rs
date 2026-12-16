@@ -7,6 +7,8 @@ use std::cell::Cell;
 #[cfg(target_os = "macos")]
 pub(crate) use super::web_intent::suggests_app;
 use super::web_intent::{Goal, Intent};
+pub(crate) mod market;
+use market::MarketSource;
 
 const NOT_CONNECTED: &str = "在「设置 → 浏览器扩展」连接已配对扩展，再打开一个 Chrome 侧栏。";
 const NO_MODEL: &str = "请先选择支持工具调用的模型。";
@@ -14,7 +16,25 @@ const TOOLS_OFF: &str = "启用后，主窗口和已配对侧栏可申请使用�
 const READ_OFF: &str = "远程模型仅支持阅读。请在浏览器扩展设置中授权远程网页阅读。";
 
 pub(crate) fn suggests_web(text: &str) -> bool {
-    Intent::detect(text).is_some()
+    market::source(text) != MarketSource::Other || Intent::detect(text).is_some()
+}
+
+/// A suggested source belongs only to this exact question. Selecting it
+/// must not rewrite the user's draft, text-only prompt, or saved history.
+pub(crate) struct Draft {
+    thread: String,
+    question: Option<String>,
+    current: bool,
+}
+
+impl Draft {
+    pub(crate) fn new(thread: String, text: &str) -> Self {
+        Self {
+            thread,
+            question: (market::source(text) != MarketSource::Other).then(|| text.to_owned()),
+            current: false,
+        }
+    }
 }
 
 pub(crate) fn switch_window(text: &str) -> Option<String> {
@@ -25,7 +45,13 @@ pub(crate) fn switch_window(text: &str) -> Option<String> {
     if text.is_empty() {
         return Some("在任务窗口打开 ".into());
     }
-    Intent::detect(text)?.target?;
+    match market::source(text) {
+        MarketSource::Address => (),
+        MarketSource::Other => {
+            Intent::detect(text)?.target?;
+        }
+        _ => return None,
+    }
     Some(format!("在任务窗口{text}"))
 }
 
@@ -168,6 +194,21 @@ pub(crate) struct WebTurn {
     epoch: u64,
     remote: Option<remote_read::Grant>,
     tools: Vec<Value>,
+    current_question: Option<String>,
+}
+
+impl WebTurn {
+    fn checked_intent(&self, body: &str) -> crate::Result<Intent> {
+        if self.current_question.as_deref().is_some_and(|q| q != body) {
+            return Err("问题已变化，请重新选择网页。".into());
+        }
+        let intent = market::intent(body, self.current_question.is_some())?;
+        if body.trim().starts_with("在任务窗口") && !intent.task_window() {
+            return Err("任务窗口需要明确的 HTTPS 地址或支持的站点名称。".into());
+        }
+        intent.check(&self.tools, self.remote.is_none())?;
+        Ok(intent)
+    }
 }
 
 impl Host {
@@ -188,11 +229,7 @@ impl Host {
         }
         let turn = db.host_turn(ticket)?;
         let body = turn.user["content"].as_str().unwrap_or_default();
-        let intent = Intent::desktop(body);
-        if body.trim().starts_with("在任务窗口") && !intent.task_window() {
-            return Err("任务窗口需要明确的 HTTPS 地址或支持的站点名称。".into());
-        }
-        intent.check(&plan.tools, plan.remote.is_none())?;
+        let intent = plan.checked_intent(body)?;
         self.track(db, ticket, Some(plan.peer), false);
         let run = self
             .live
@@ -304,7 +341,25 @@ impl Workspace {
             epoch,
             remote,
             tools,
+            current_question: self
+                .host
+                .web_draft
+                .as_ref()
+                .filter(|draft| draft.current && draft.thread == self.id())
+                .and_then(|draft| draft.question.clone()),
         })
+    }
+
+    pub(crate) fn plan_web_submission(
+        &self,
+        endpoint: &inference::Endpoint,
+        text: &str,
+    ) -> Result<WebTurn> {
+        let plan = self.web_plan(endpoint)?;
+        // Reject unavailable tools or destinations before creating a turn.
+        // bind_web checks again against the actual stored body and peer.
+        plan.checked_intent(text)?;
+        Ok(plan)
     }
 
     pub(crate) fn start_web(
@@ -337,13 +392,54 @@ impl Workspace {
     }
 
     pub(crate) fn web_open(&self) -> bool {
-        self.host.web_draft.as_deref() == Some(self.id().as_str())
+        self.host
+            .web_draft
+            .as_ref()
+            .is_some_and(|draft| draft.thread == self.id())
             && self.local.is_some()
             && !self.linked()
     }
 
+    pub(crate) fn reset_edited_web_draft(&mut self, cx: &App) {
+        if let Some(draft) = &self.host.web_draft
+            && let Some(question) = &draft.question
+            && self.input.read(cx).value().as_str() != question
+        {
+            self.host.web_draft = None;
+        }
+    }
+
+    pub(crate) fn market_current(&self, text: &str) -> bool {
+        self.host.web_draft.as_ref().is_some_and(|draft| {
+            draft.current && draft.thread == self.id() && draft.question.as_deref() == Some(text)
+        })
+    }
+
+    pub(crate) fn toggle_market_current(&mut self, text: &str) {
+        if market::source(text) == MarketSource::Missing {
+            let mut draft = Draft::new(self.id(), text);
+            draft.current = !self.market_current(text);
+            self.host.web_draft = Some(draft);
+        }
+    }
+
+    pub(crate) fn can_send_web(&self, text: &str) -> bool {
+        let ready = self.web_ready();
+        ready.ready()
+            && match market::source(text) {
+                MarketSource::Missing => self.market_current(text),
+                MarketSource::InvalidAddress => false,
+                MarketSource::Address => ready == Ready::Browser,
+                _ => true,
+            }
+    }
+
     pub(crate) fn submit_web(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.page == Page::Chat && self.local.is_some() && !self.linked() {
+            let text = self.input.read(cx).value();
+            if market::source(&text) != MarketSource::Other && !self.can_send_web(&text) {
+                return;
+            }
             self.submit_reviewed(false, w, cx, None, crate::Delivery::Chrome);
         }
     }
@@ -415,6 +511,95 @@ mod tests {
         );
         assert!(!r.has_success());
         assert!(r.finish(Ok(())).unwrap_err().contains("已拒绝"));
+    }
+
+    #[gpui_kit::test]
+    fn market_ask_waits_for_a_source_even_when_chrome_is_ready(cx: &mut TestAppContext) {
+        let (window, app) = fixture(cx, true);
+        let temp = private_test_dir();
+        let (server, _socket, peer, _rx) = wire::fixture::paired(temp.path(), false);
+        cx.update_window(window, |_, w, cx| {
+            let text = "帮我查看下今天大盘运行情况";
+            app.update(cx, |s, cx| {
+                s.page(Page::Settings, w, cx);
+                s.model.update(cx, |e, cx| e.set_value("mock-model", w, cx));
+                s.settings(true, w, cx);
+                s.page(Page::Chat, w, cx);
+                s.host.server = Some(server);
+                s.host.peers.insert(peer);
+                s.host.browser.connect(peer, "panel", "first");
+                s.toggle_host_tools();
+                assert_eq!(s.web_ready(), Ready::Browser);
+            });
+            w.render_frame(cx);
+            w.click("composer", cx);
+            w.input(text, cx);
+            w.click("submit", cx);
+            w.render_frame(cx);
+            assert!(app.read(cx).web_open());
+            assert_eq!(w.find("submit").disabled(), Some(true));
+            for id in [
+                "web-market-current",
+                "web-text-only",
+                "web-action",
+                "composer",
+                "submit",
+            ] {
+                let el = w.find(id);
+                let b = el.bounds();
+                assert!(
+                    el.visible()
+                        && b.top() >= px(0.)
+                        && b.bottom() <= px(460.)
+                        && b.right() <= px(440.),
+                    "{id} {b:?}"
+                );
+            }
+            app.update(cx, |s, cx| {
+                s.submit(false, w, cx);
+                assert_eq!(s.input.read(cx).value().as_str(), text);
+                assert!(!s.sending());
+                assert_eq!(s.count(), 0);
+            });
+            w.click("web-market-current", cx);
+            w.render_frame(cx);
+            assert!(!w.find("submit").disabled().unwrap_or(false));
+            app.update(cx, |s, cx| {
+                let draft = s.input.read(cx).value();
+                assert_eq!(draft.as_str(), text);
+                assert!(s.market_current(text));
+                let plan = s
+                    .plan_web_submission(&s.active_endpoint().unwrap(), text)
+                    .unwrap();
+                assert_eq!(
+                    plan.checked_intent(text).unwrap().goal,
+                    super::Goal::Current
+                );
+                assert!(plan.checked_intent("其他问题").is_err());
+                assert!(!s.sending());
+                assert_eq!(s.count(), 0);
+            });
+            w.click("web-market-current", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find("submit").disabled(), Some(true));
+            w.click("web-market-current", cx);
+            w.render_frame(cx);
+            w.click("composer", cx);
+            w.input("，不用联网", cx);
+            assert!(app.read(cx).input.read(cx).value().contains("不用联网"));
+        })
+        .unwrap();
+        // Deliver the input change subscription before the next frame.
+        cx.run_until_parked();
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(!app.read(cx).web_open());
+            app.update(cx, |s, cx| {
+                s.fresh(w, cx);
+                assert!(!s.web_open());
+            });
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

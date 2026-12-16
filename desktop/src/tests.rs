@@ -250,13 +250,38 @@ fn server_archive_ack_preserves_latest_drafts(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn keyboard_to_loopback_stream_and_saved_history(cx: &mut TestAppContext) {
+    check_loopback_text(cx, "测试输入", false);
+}
+
+#[cfg(feature = "native-runtime")]
+#[gpui_kit::test]
+fn market_text_only_sends_original_without_page_or_tools(cx: &mut TestAppContext) {
+    check_loopback_text(cx, "今天大盘怎么样？", true);
+}
+
+fn check_loopback_text(cx: &mut TestAppContext, prompt: &'static str, select_then_skip: bool) {
     use std::io::Write;
     use std::time::{Duration, Instant};
     let (win, app) = fixture(cx, false);
+    let before = chrono::Local::now().date_naive();
     let (base, server) = super::inference::tests::serve(move |socket, headers, body| {
         assert!(headers.starts_with("POST /v1/chat/completions "));
         let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(request["messages"][0]["content"], "测试输入");
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "system");
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(
+            [before, chrono::Local::now().date_naive()]
+                .iter()
+                .any(|date| system.starts_with(&format!("设备本地日期 {date}（星期")))
+        );
+        assert!(system.contains("UTC") && system.contains("实时"));
+        assert_eq!(
+            messages[1],
+            serde_json::json!({"role":"user","content":prompt})
+        );
+        assert!(request.get("tools").is_none());
         assert_eq!(request["model"], "local-test");
         assert_eq!(request["stream_options"]["include_usage"], true);
         socket.write_all("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"测试\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"完成\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":64,\"prompt_cache_hit_tokens\":12}}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"prompt_tokens_details\":{\"cached_tokens\":85}}}\n\ndata: [DONE]\n\n".as_bytes()).unwrap();
@@ -292,8 +317,42 @@ fn keyboard_to_loopback_stream_and_saved_history(cx: &mut TestAppContext) {
         });
         w.render_frame(cx);
         w.click("composer", cx);
-        w.input("测试输入", cx);
-        w.press("enter", cx);
+        w.input(prompt, cx);
+        if select_then_skip {
+            w.click("submit", cx);
+            w.render_frame(cx);
+            #[cfg(feature = "native-runtime")]
+            let _pair = {
+                use crate::host::wire;
+                assert_eq!(w.find("web-market-current").disabled(), Some(true));
+                let dir = crate::store::private_test_dir();
+                let (server, socket, peer, rx) = wire::fixture::paired(dir.path(), false);
+                app.update(cx, |s, cx| {
+                    s.host.server = Some(server);
+                    s.host_event(
+                        wire::Update::Connect {
+                            peer,
+                            surface: "panel",
+                            client_instance_id: "isolated".into(),
+                        },
+                        w,
+                        cx,
+                    );
+                    s.toggle_host_tools();
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                (socket, rx, dir)
+            };
+            w.click("web-market-current", cx);
+            w.render_frame(cx);
+            assert_eq!(w.find("web-market-current").label(), Some("取消当前页"));
+            assert!(!app.read(cx).busy());
+            w.click("web-text-only", cx);
+            assert!(app.read(cx).busy());
+        } else {
+            w.press("enter", cx);
+        }
     })
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -326,7 +385,10 @@ fn keyboard_to_loopback_stream_and_saved_history(cx: &mut TestAppContext) {
         assert!(app.read(cx).input.read(cx).value().is_empty());
         w.click("thread-1", cx);
         let s = app.read(cx);
-        assert_eq!(s.local.as_ref().unwrap().lines[1].body, "测试完成");
+        let lines = &s.local.as_ref().unwrap().lines;
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].body, prompt);
+        assert_eq!(lines[1].body, "测试完成");
     })
     .unwrap();
 }

@@ -1146,7 +1146,7 @@ impl Workspace {
         #[cfg(not(feature = "native-runtime"))]
         let web = false;
         #[cfg(feature = "native-runtime")]
-        let blocked = web && !self.web_ready().ready();
+        let blocked = web && !self.can_send_web(&text);
         #[cfg(not(feature = "native-runtime"))]
         let blocked = false;
         #[cfg(all(target_os = "macos", feature = "native-runtime"))]
@@ -1241,7 +1241,11 @@ impl Workspace {
                                     {
                                         s.set_input(line.body.clone(), w, cx);
                                         if retry_web {
-                                            s.host.web_draft = Some(s.id());
+                                            s.host.web_draft =
+                                                Some(crate::host::desktop_web::Draft::new(
+                                                    s.id(),
+                                                    &s.input.read(cx).value(),
+                                                ));
                                         } else {
                                             #[cfg(target_os = "macos")]
                                             s.open_app_picker(w, cx);
@@ -1325,7 +1329,12 @@ impl Workspace {
                                                 {
                                                     s.studio.mac.app_picker = None;
                                                 }
-                                                s.host.web_draft = (!s.web_open()).then(|| s.id());
+                                                s.host.web_draft = (!s.web_open()).then(|| {
+                                                    crate::host::desktop_web::Draft::new(
+                                                        s.id(),
+                                                        &s.input.read(cx).value(),
+                                                    )
+                                                });
                                                 s.notice.clear();
                                                 cx.notify();
                                             })),
