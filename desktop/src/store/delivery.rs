@@ -145,8 +145,8 @@ impl Store {
             }
         };
         let text = host_search::utf16_prefix(text.trim(), LIMIT).to_owned();
-        if text.is_empty() {
-            return Err("没有可用文字。".into());
+        if !evidence::quotable(&text) {
+            return Err("摘录中没有可核对的原话，请选择含有完整文字的材料。".into());
         }
         Ok(Material {
             link: Link { origin, seal, row },

@@ -129,3 +129,10 @@ fn a_model_digest_never_supplies_original_words() {
     let excerpt = db.material(origin).unwrap();
     assert!(excerpt.text.contains("发布日待确认") && !excerpt.text.contains("虚构发布日期"));
 }
+
+#[test]
+fn material_without_a_possible_citation_fails_before_billing() {
+    let mut db = Store::memory();
+    let origin = chat(&mut db, "嗯", "好！");
+    assert!(db.material(origin).is_err());
+}
