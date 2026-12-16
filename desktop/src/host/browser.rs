@@ -486,6 +486,18 @@ impl Browser {
     ) -> Result<calls::Dispatch, String> {
         self.dispatch_scoped(peer, thread, tool_name, args, None)
     }
+    pub(super) fn open_requested(
+        &mut self,
+        peer: u64,
+        thread: &str,
+        target: &super::web_intent::Target,
+    ) -> Result<calls::Dispatch, String> {
+        if !self.panel_surface(peer) || self.gate(peer, thread).is_err() {
+            return Err("请从持有当前对话编辑权的已配对 Chrome 侧栏发起浏览器任务。".into());
+        }
+        self.calls.open_requested(peer, thread, target)
+    }
+    #[cfg(test)]
     pub(super) fn dispatch_scoped(
         &mut self,
         peer: u64,
@@ -493,6 +505,17 @@ impl Browser {
         tool_name: &str,
         args: Value,
         authority: Option<super::cruise::Authority<'_>>,
+    ) -> Result<calls::Dispatch, String> {
+        self.dispatch_chat(peer, thread, tool_name, args, authority, false)
+    }
+    pub(super) fn dispatch_chat(
+        &mut self,
+        peer: u64,
+        thread: &str,
+        tool_name: &str,
+        args: Value,
+        authority: Option<super::cruise::Authority<'_>>,
+        current: bool,
     ) -> Result<calls::Dispatch, String> {
         if self
             .peers
@@ -503,6 +526,6 @@ impl Browser {
             return Err("请从持有当前对话编辑权的已配对 Chrome 侧栏发起浏览器任务。".into());
         }
         self.calls
-            .dispatch_scoped(peer, thread, tool_name, args, authority)
+            .dispatch_scoped(peer, thread, tool_name, args, authority, current)
     }
 }

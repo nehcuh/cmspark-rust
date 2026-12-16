@@ -118,6 +118,7 @@ pub(crate) fn valid_thread_id(id: &str) -> bool {
 pub struct Line {
     pub user: bool,
     pub desktop_web: bool,
+    pub desktop_app: bool,
     pub body: String,
     pub state: String,
 }
@@ -133,6 +134,7 @@ pub struct Request {
 #[derive(Default)]
 struct Submission<'a> {
     desktop_web: bool,
+    desktop_app: bool,
     client: Option<&'a str>,
     attachment: Option<&'a str>,
     #[cfg(feature = "native-runtime")]
@@ -463,7 +465,8 @@ impl Store {
         let mut stmt = self
             .db
             .prepare(
-                "SELECT user,body,state,EXISTS(SELECT 1 FROM desktop_web_turns WHERE line=lines.id)
+                "SELECT user,body,state,EXISTS(SELECT 1 FROM desktop_web_turns WHERE line=lines.id),
+                      EXISTS(SELECT 1 FROM desktop_app_turns WHERE line=lines.id)
                       FROM lines WHERE thread=? ORDER BY id",
             )
             .map_err(db_error)?;
@@ -474,6 +477,7 @@ impl Store {
                     body: r.get(1)?,
                     state: r.get(2)?,
                     desktop_web: r.get(3)?,
+                    desktop_app: r.get(4)?,
                 })
             })
             .map_err(db_error)?
@@ -599,7 +603,25 @@ impl Store {
         )
     }
 
+    #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+    pub(crate) fn begin_app(&mut self, body: &str) -> Result<Request> {
+        self.begin_for(
+            self.selected,
+            body,
+            false,
+            Submission {
+                desktop_app: true,
+                ..Submission::default()
+            },
+            true,
+            None,
+        )
+    }
+
     pub fn begin(&mut self, body: &str, retry: bool) -> Result<Request> {
+        if retry && self.lines.last().is_some_and(|line| line.desktop_app) {
+            return Err("请重新选择应用，核对任务后再发送。".into());
+        }
         if retry && self.lines.last().is_some_and(|line| line.desktop_web) {
             return Err("请重新编辑网页任务，核对后再发送。".into());
         }
@@ -882,6 +904,10 @@ impl Store {
         let row = Self::append_pending(&tx, id)?;
         // Persist the origin in the same transaction as the assistant line. A
         // stop or crash can precede the first tool request and its journal.
+        if submission.desktop_app {
+            tx.execute("INSERT INTO desktop_app_turns(line) VALUES(?)", [row])
+                .map_err(db_error)?;
+        }
         if submission.desktop_web {
             tx.execute("INSERT INTO desktop_web_turns(line) VALUES(?)", [row])
                 .map_err(db_error)?;
@@ -902,6 +928,7 @@ impl Store {
                 self.lines.push(Line {
                     user: true,
                     desktop_web: false,
+                    desktop_app: false,
                     body: body.into(),
                     state: String::new(),
                 });
@@ -909,6 +936,7 @@ impl Store {
             self.lines.push(Line {
                 user: false,
                 desktop_web: submission.desktop_web,
+                desktop_app: submission.desktop_app,
                 body: String::new(),
                 state: "live".into(),
             });

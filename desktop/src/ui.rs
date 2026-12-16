@@ -1,5 +1,7 @@
 use super::*;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+pub(crate) mod app_turn;
+#[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod desktop;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod goals;
@@ -1115,8 +1117,17 @@ impl Workspace {
         let blocked = web && !self.web_ready().ready();
         #[cfg(not(feature = "native-runtime"))]
         let blocked = false;
+        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        let app = self.app_open() && !running;
+        #[cfg(not(all(target_os = "macos", feature = "native-runtime")))]
+        let app = false;
+        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        let blocked =
+            blocked || (app && (self.selected_app().is_none() || !self.app_model_ready()));
         let send_label = if running {
             "停止"
+        } else if app {
+            "发送应用任务"
         } else if web {
             "用 Chrome 发送"
         } else {
@@ -1144,7 +1155,14 @@ impl Workspace {
         let composer = v_flex().flex_none().w_full().gap_2();
         #[cfg(feature = "native-runtime")]
         let composer = composer.children(self.web_strip(cx));
+        #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+        let composer = composer.children(self.app_strip(w, cx));
         let controls = h_flex().gap_2();
+        let retry_app = self
+            .local
+            .as_ref()
+            .and_then(|db| db.lines.last())
+            .is_some_and(|l| l.desktop_app);
         let retry_web = self
             .local
             .as_ref()
@@ -1161,22 +1179,26 @@ impl Workspace {
                     .truncate(),
                 )
             })
-            .when(retry && !web, |v| {
+            .when(retry && !web && !app, |v| {
                 v.child(
                     h_flex().justify_center().gap_2().child(
                         Button::new("retry")
                             .ghost()
                             .small()
-                            .label(if retry_web {
+                            .label(if retry_app {
+                                "重新编辑应用任务"
+                            } else if retry_web {
                                 "重新编辑网页任务"
                             } else {
                                 "重试上一条"
                             })
-                            .disabled(retry_web && (!text.is_empty() || self.unread_draft))
+                            .disabled(
+                                (retry_web || retry_app) && (!text.is_empty() || self.unread_draft),
+                            )
                             .icon(icon("rotate-cw"))
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 #[cfg(feature = "native-runtime")]
-                                if retry_web {
+                                if retry_web || retry_app {
                                     if s.input.read(cx).value().is_empty()
                                         && !s.unread_draft
                                         && let Some(line) = s
@@ -1186,7 +1208,17 @@ impl Workspace {
                                             .filter(|l| l.user)
                                     {
                                         s.set_input(line.body.clone(), w, cx);
-                                        s.host.web_draft = Some(s.id());
+                                        if retry_web {
+                                            s.host.web_draft = Some(s.id());
+                                        } else {
+                                            #[cfg(target_os = "macos")]
+                                            s.open_app_picker(w, cx);
+                                            #[cfg(not(target_os = "macos"))]
+                                            {
+                                                s.notice =
+                                                    "已恢复草稿。应用操作仅支持 macOS。".into();
+                                            }
+                                        }
                                         s.draft_later(cx);
                                         cx.notify();
                                     }
@@ -1226,7 +1258,7 @@ impl Workspace {
                                     })
                                     .tooltip(name.clone())
                                     .min_w_0()
-                                    .max_w(relative(0.46))
+                                    .max_w(relative(if narrow { 0.37 } else { 0.41 }))
                                     .h(px(33.))
                                     .rounded(px(10.))
                                     .disabled(unavailable)
@@ -1257,11 +1289,19 @@ impl Workspace {
                                             .when_else(web, |b| b.primary(), |b| b.ghost())
                                             .disabled(running || self.unread_draft)
                                             .on_click(cx.listener(|s, _, _, cx| {
+                                                #[cfg(target_os = "macos")]
+                                                {
+                                                    s.studio.mac.app_picker = None;
+                                                }
                                                 s.host.web_draft = (!s.web_open()).then(|| s.id());
                                                 s.notice.clear();
                                                 cx.notify();
                                             })),
                                     )
+                                });
+                                #[cfg(all(target_os = "macos", feature = "native-runtime"))]
+                                let row = row.when(self.local.is_some() && !self.linked(), |row| {
+                                    row.child(self.app_button(narrow, cx))
                                 });
                                 row
                             })
@@ -1274,7 +1314,9 @@ impl Workspace {
                             .when(!narrow, |r| {
                                 r.child(
                                     muted(
-                                        if web {
+                                        if app {
+                                            "仅本轮"
+                                        } else if web {
                                             "用 Chrome 发送"
                                         } else if running {
                                             "正在生成"

@@ -58,7 +58,7 @@ uv run --no-project python scripts/parity-audit.py --legacy ../cmspark --html > 
 | A10 | 让模型管理网站 Cookie | 不再迁移 | 已登录网页继续使用 Chrome 自身的会话。[扩展权限](../../chrome-extension/package.json)移除 cookies，[执行桥](../../chrome-extension/src/background/browser-bridge.ts)删除四个旧读写入口 | [权限回归](../../chrome-extension/tests/outbound-browser.test.ts)检查清单及执行桥，确认配对后不能导出、设置或删除 Cookie |
 | A11 | 在独立临时浏览器操作，或只分享一个标签页 | 已实现 | [独立窗口](../../desktop/src/headed_chrome.rs)、[指定页](../../desktop/src/tabs.rs) | 使用测试页确认两种入口范围独立、关闭后停止读取 |
 | A12 | 在侧栏申请启动选中的应用 | 部分实现 | [启动范围](../../desktop/src/host/apps.rs)限 macOS 无参数启动，允许列表与桌面审批分离 | 无应用时提示选取，应用变化需复核，旧授权不能复用 |
-| A13 | 配置本机视觉控制模型并操作应用窗口 | 部分实现 | 接入本机外部模型或沿用已授权主模型后，[桌面视觉定位](../../desktop/src/ui/visual_preview.rs)可在用户选定的 PNG 上预览点击或滚动位置。[Rust 校验](../../desktop/src/dexter.rs)拒绝不明确的动作 | 2.2.0 [四种尺寸回放](../../verification/dexter/proposals.json)中点击命中 14/16，另 2 次未给建议，滚动方向正确 4/4。检查停止与清空。未开放截屏、拖放、键鼠执行或连续控制 |
+| A13 | 配置本机视觉控制模型并操作应用窗口 | 部分实现 | 接入本机外部模型或沿用已授权主模型后，[桌面视觉定位](../../desktop/src/ui/visual_preview.rs)可在用户选定的 PNG 上预览点击或滚动位置。[主窗口应用任务](../../desktop/src/host/apps/control.rs)另可在 macOS 选定一个程序，逐次确认启动或用辅助功能点按具名控件。[Rust 校验](../../desktop/src/dexter.rs)拒绝不明确的动作 | 2.2.0 [四种尺寸回放](../../verification/dexter/proposals.json)中点击命中 14/16，另 2 次未给建议，滚动方向正确 4/4。检查停止与清空。视觉模型本身不执行截屏、拖放、键鼠输入或连续控制 |
 | A14 | 在任务中申请网络扫描权限 | 不再迁移 | 取消专用网络扫描工具及授权入口。保留[程序与工具](../../desktop/src/ui/tools.rs)的手动流程，[企业路由](../../desktop/src/host/routes/enterprise.rs)不签发旧授权 | 检查模型目录未暴露 netsec_port_scan，手动运行程序和交互终端均不使任务获得扫描权限 |
 | A15 | 使用工作台桥接和原有企业授权 | 部分实现 | [路由](../../desktop/src/host/routes.rs)对 cockpit.bridge.state 返回不可用，[企业路由](../../desktop/src/host/routes/enterprise.rs)未发放旧企业授权 | 核对旧 cockpit.self_rect 的消费者，分开验证普通配对和企业状态 |
 
@@ -80,7 +80,7 @@ uv run --no-project python scripts/parity-audit.py --legacy ../cmspark --html > 
 | B10 | 导入本机知识、分组、查看图谱和查找片段 | 已实现 | [导入](../../desktop/src/store/host_resources/import.rs)、[图谱](../../desktop/src/store/host_resources/graph.rs)、[资源测试](../../desktop/tests/integration/host-resources.mjs) | 更新文档后旧分组结果不得覆盖新图，删除后索引同步 |
 | B11 | 根据提问和站点匹配知识并送入对话 | 部分实现 | [匹配](../../desktop/src/store/host_resources/matched.rs)、[单次引用](../../desktop/src/host/routes/matched.rs)要求用户选择，最多八项 | 核对站点和模型，改变问题或超时后重新匹配。复核旧自动召回场景 |
 | B12 | 从对话召回历史、来源、知识索引与技能说明 | 已实现 | [本机模型目录](../../desktop/src/host/browser/library.rs)、[本机检索](../../desktop/src/store/recall.rs) | 区分索引、正文和当前会话短摘录，拒绝后不发送 |
-| B13 | 手动导入、让模型安装或使用技能 | 部分实现 | [本机导入](../../desktop/src/host/import/local.rs)读取 SKILL.md，[技能安装](../../desktop/src/store/host_resources/learn.rs)允许确认后保存纯文字模板 | 核对模型只可提交内容，不能代传文件路径、执行脚本或覆盖已安装的技能 |
+| B13 | 手动导入、让模型安装或使用技能 | 部分实现 | [本机导入](../../desktop/src/host/import/local.rs)及[公开目录](../../desktop/src/hub/market/repository.rs)读取 SKILL.md，[技能安装](../../desktop/src/store/host_resources/learn.rs)允许确认后保存纯文字模板 | 核对模型只可提交内容，不能代传文件路径、执行脚本或覆盖已安装的技能 |
 | B14 | 从对话整理可复用经验 | 已实现 | [草稿](../../desktop/src/host/manage/drafts.rs)、[模型经验](../../desktop/src/store/host_resources/learn.rs)支持站点及领域资料 | 核对预览、拒绝不写入、保存后可检索，敏感信息不入库 |
 | B15 | 使用内置场景、编辑个人模板及提炼专家 | 部分实现 | [安装](../../desktop/src/store/packs/install.rs)、[专家](../../desktop/src/store/packs/experts.rs)、[提炼](../../desktop/src/store/packs/distill.rs) | 逐项检查内置模板，有模块依赖的不可用模板需标明原因。会话保持原版本 |
 | B16 | 从 Obsidian 读取笔记 | 已实现 | [笔记库](../../desktop/src/host/manage/obsidian.rs)、[用例](../../desktop/tests/integration/host-obsidian.mjs) | 使用样例库测试取消、重复导入和未授权目录 |
@@ -115,7 +115,7 @@ uv run --no-project python scripts/parity-audit.py --legacy ../cmspark --html > 
 | D05 | 模型执行主机命令和任意文件读写并停止执行 | 部分实现 | [工具界面](../../desktop/src/ui/tools.rs)、[审批](../../desktop/src/host/plugins/reviews.rs)仅提供受控手动流程 | 复核旧 host_cli、host_read、host_write、shell_exec 与 shell.exec.abort 的范围，不能把手动启动视为模型权限 |
 | D06 | 管理外部程序环境变量 | 已实现 | [变量检查及保存](../../desktop/src/host/env.rs)、[连接配置](../../desktop/src/execution/profile/panel.rs) | 使用临时变量核对指定连接生效、撤销和不回传值 |
 | D07 | 在对话中选用已共享的 MCP 连接并调用工具、资源与提示词 | 部分实现 | [模型代理](../../desktop/src/host/plugins/mcp/catalog.rs)、[连接](../../desktop/src/host/plugins/mcp.rs)使用受限代理而非旧版各服务器动态函数 | 检查目录、参数、批准执行及批准返回，切换模型后权限失效 |
-| D08 | 从桌面使用 HTTP MCP 服务 | 部分实现 | [设置与连接](../../desktop/src/ui/tools/center.rs)、[HTTP](../../desktop/src/protocol/http.rs)、[MCP](../../desktop/src/protocol/mcp.rs)支持单次匿名请求和流式回复 | 测试 JSON、SSE 及需身份认证的服务，确认取消后不自动重发 |
+| D08 | 从桌面使用 HTTP MCP 服务 | 部分实现 | [在线商店](../../desktop/src/ui/tools/center/market.rs)、[设置与连接](../../desktop/src/ui/tools/center.rs)、[HTTP](../../desktop/src/protocol/http.rs)、[MCP](../../desktop/src/protocol/mcp.rs)支持单次匿名请求和流式回复 | 测试 JSON、SSE 及需身份认证的服务，确认取消后不自动重发 |
 | D09 | 为外部助手签发、查看、暂停和撤销 CMspark 出站授权 | 已实现 | [桌面登记](../../desktop/src/ui/host/outbound.rs)、[授权生命周期](../../desktop/src/host/outbound/registry.rs)、[本机服务](../../desktop/src/host/outbound.rs)与[工具目录](../../desktop/src/host/outbound/catalog.rs)支持只读、逐次交互两档 | [隔离 Chrome 联调](../../desktop/tests/integration/host-browser-real.mjs)核对选页、读正文、等待加载及交互档的点击、填写、同源导航。拒绝不执行，切页和撤销后旧请求不可用 |
 | D10 | 查看工具历史和任务回执 | 部分实现 | [本机历史](../../desktop/src/host/history.rs)限摘要信息 | 确认可核对运行结果，敏感参数和原始输出不写入共享历史 |
 

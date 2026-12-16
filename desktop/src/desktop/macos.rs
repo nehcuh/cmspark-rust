@@ -45,7 +45,7 @@ fn installed(app: Target) -> Result<()> {
     Ok(())
 }
 
-fn kernel_path(pid: i32) -> Result<String> {
+pub(super) fn kernel_path(pid: i32) -> Result<String> {
     let mut bytes = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: proc_pidpath writes at most the size of the supplied buffer.
     let n = unsafe { libc::proc_pidpath(pid, bytes.as_mut_ptr().cast(), bytes.len() as u32) };
@@ -59,8 +59,14 @@ fn kernel_path(pid: i32) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| STALE)
 }
 
-fn matching(app: Target, bundle: &str, path: &str, exe: &str, kernel: &str) -> bool {
-    app.bundle() == bundle && app.path() == path && app.executable() == exe && exe == kernel
+fn matching(
+    expected: (&str, &str, &str),
+    bundle: &str,
+    path: &str,
+    exe: &str,
+    kernel: &str,
+) -> bool {
+    expected == (bundle, path, exe) && exe == kernel
 }
 
 fn exact_path(url: Option<Retained<NSURL>>) -> Result<String> {
@@ -104,6 +110,68 @@ fn activate(app: &Handle, options: NSApplicationActivationOptions) -> bool {
     accepted
 }
 
+pub(super) fn running(expected: (&str, &str, &str)) -> Result<Option<Process<Handle>>> {
+    if !allowed() {
+        return Err(STALE);
+    }
+    let candidates = NSRunningApplication::runningApplicationsWithBundleIdentifier(
+        &NSString::from_str(expected.0),
+    );
+    if candidates.count() == 0 {
+        return Ok(None);
+    }
+    if candidates.count() != 1 {
+        return Err("发现多个同名应用实例，无法确定目标。");
+    }
+    let handle = candidates.firstObject().ok_or(STALE)?;
+    let process = instance(handle).ok_or(STALE)?;
+    let handle = &process.handle;
+    if !handle.isFinishedLaunching()
+        || !matching(
+            expected,
+            &handle.bundleIdentifier().ok_or(STALE)?.to_string(),
+            &exact_path(handle.bundleURL())?,
+            &exact_path(handle.executableURL())?,
+            &kernel_path(process.pid)?,
+        )
+    {
+        return Err(STALE);
+    }
+    Ok(Some(process))
+}
+
+pub(super) fn launch_path(path: &str) -> Result<Launch<Handle>> {
+    if !allowed() {
+        return Err(DENIED);
+    }
+    let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+    let config = NSWorkspaceOpenConfiguration::configuration();
+    config.setPromptsUserIfNeeded(false);
+    config.setAllowsRunningApplicationSubstitution(false);
+    config.setCreatesNewApplicationInstance(false);
+    config.setAddsToRecentItems(false);
+    config.setActivates(true);
+    let (tx, rx) = mpsc::channel();
+    let done = RcBlock::new(move |app: *mut NSRunningApplication, error: *mut NSError| {
+        let observed = if error.is_null() {
+            // SAFETY: AppKit passes the nullable NSRunningApplication for
+            // this request, valid throughout the callback. Retain to move
+            // it to the UI thread; never dereference the error pointer.
+            unsafe { Retained::retain(app) }
+        } else {
+            None
+        };
+        // Defer all process metadata reads to the main run loop.
+        let _ = tx.send(observed);
+    });
+    NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(
+        &url,
+        &config,
+        Some(&done),
+    );
+    Ok(rx)
+}
+
 impl Platform for AppKit {
     type Handle = Handle;
     fn foreground(&self) -> bool {
@@ -119,62 +187,11 @@ impl Platform for AppKit {
     }
     fn probe(&self, target: Target) -> Result<Option<Process<Handle>>> {
         installed(target)?;
-        let candidates = NSRunningApplication::runningApplicationsWithBundleIdentifier(
-            &NSString::from_str(target.bundle()),
-        );
-        if candidates.count() == 0 {
-            return Ok(None);
-        }
-        if candidates.count() != 1 {
-            return Err("发现多个同名应用实例，无法确定目标。");
-        }
-        let handle = candidates.firstObject().ok_or(STALE)?;
-        let process = instance(handle).ok_or(STALE)?;
-        let handle = &process.handle;
-        if !handle.isFinishedLaunching()
-            || !matching(
-                target,
-                &handle.bundleIdentifier().ok_or(STALE)?.to_string(),
-                &exact_path(handle.bundleURL())?,
-                &exact_path(handle.executableURL())?,
-                &kernel_path(process.pid)?,
-            )
-        {
-            return Err(STALE);
-        }
-        Ok(Some(process))
+        running((target.bundle(), target.path(), &target.executable()))
     }
 
     fn launch(&self, target: Target) -> Result<Launch<Handle>> {
-        if !allowed() {
-            return Err(DENIED);
-        }
-        let url = NSURL::fileURLWithPath(&NSString::from_str(target.path()));
-        let config = NSWorkspaceOpenConfiguration::configuration();
-        config.setPromptsUserIfNeeded(false);
-        config.setAllowsRunningApplicationSubstitution(false);
-        config.setCreatesNewApplicationInstance(false);
-        config.setAddsToRecentItems(false);
-        config.setActivates(true);
-        let (tx, rx) = mpsc::channel();
-        let done = RcBlock::new(move |app: *mut NSRunningApplication, error: *mut NSError| {
-            let observed = if error.is_null() {
-                // SAFETY: AppKit passes the nullable NSRunningApplication for
-                // this request, valid throughout the callback. Retain to move
-                // it to the UI thread; never dereference the error pointer.
-                unsafe { Retained::retain(app) }
-            } else {
-                None
-            };
-            // Defer all process metadata reads to the main run loop.
-            let _ = tx.send(observed);
-        });
-        NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(
-            &url,
-            &config,
-            Some(&done),
-        );
-        Ok(rx)
+        launch_path(target.path())
     }
 
     fn resolve(&self, receipt: &Handle) -> Result<Option<Process<Handle>>> {
@@ -206,7 +223,14 @@ impl Platform for AppKit {
 fn exact_bundle_and_kernel_path_are_both_required() {
     let target = Target::TextEdit;
     let exe = target.executable();
-    assert!(matching(target, target.bundle(), target.path(), &exe, &exe));
+    let expected = (target.bundle(), target.path(), exe.as_str());
+    assert!(matching(
+        expected,
+        target.bundle(),
+        target.path(),
+        &exe,
+        &exe
+    ));
     for (id, path, binary, kernel) in [
         (
             "com.apple.Terminal",
@@ -218,7 +242,7 @@ fn exact_bundle_and_kernel_path_are_both_required() {
         (target.bundle(), target.path(), "/tmp/TextEdit", &exe),
         (target.bundle(), target.path(), &exe, "/tmp/TextEdit"),
     ] {
-        assert!(!matching(target, id, path, binary, kernel));
+        assert!(!matching(expected, id, path, binary, kernel));
     }
     assert!(!allowed());
 }

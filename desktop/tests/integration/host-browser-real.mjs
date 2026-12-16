@@ -99,6 +99,10 @@ const articleRedirect="https://doc.rust-lang.org/book/ch01-02-hello-world.html"
 const articleFinal="https://doc.rust-lang.org/book/ch01-03-hello-cargo.html"
 const articleHosts = [articleSource,articleTarget].map(url=>new URL(url).hostname)
 const articleRequests=[]
+const onPage = "顺便帮我看下，我当前打开网页中是否有三条收藏"
+const currentPage = "帮我总结当前网页"
+const actOnPage = "点击当前网页里的 Apply 按钮，然后读取结果"
+const openPage = "帮我打开 " + articleTarget + "，读取正文"
 let articleTab, changeLink, linkChanged=false
 let flow = "deny"
 const issued = []
@@ -200,11 +204,37 @@ function decide(request) {
     issued.push(name)
     return { id: "call-" + issued.length, type: "function", function: { name, arguments: JSON.stringify(args) } }
   }
-  if (flow === "desktop-web") {
+  if (flow === "panel-click") {
+    assert.match(request.messages[0].content, /你正在执行 Chrome 网页任务/)
+    assert.equal(request.messages.filter(m=>m.role==="user").at(-1).content,actOnPage)
+    switch (round++) {
+      case 0: return [tool("list_tabs")]
+      case 1:
+        assert.equal(data.find(t=>t.id===tabId)?.active,true)
+        return [tool("get_interactive_snapshot")]
+      case 2: {
+        const button=data.rows.find(r=>r.label==="Apply")
+        assert(button && !button.ambiguous && button.exact_label)
+        return [tool("click",{snapshot_id:data.snapshot_id,element_id:button.id})]
+      }
+      case 3: return [tool("get_page_text")]
+      case 4:
+        assert.equal(data.tab_id,tabId)
+        assert.match(data.text,/RESULT_APPLIED/)
+        return []
+      default: throw Error("Unexpected extra action on the fixture")
+    }
+  }
+  if (flow === "panel-read" || flow === "desktop-web") {
     assert.equal(request.messages[0].role, "system")
-    assert.deepEqual(request.messages.filter(m => m.role === "user"), [
-      { role: "user", content: "使用 Computer Use 查看前三项" },
-    ])
+    if (flow === "panel-read") {
+      assert(request.messages[0].content.includes("你正在执行 Chrome 网页任务。"))
+      assert.equal(request.messages.filter(m=>m.role==="user").at(-1).content,onPage)
+    } else {
+      assert.deepEqual(request.messages.filter(m => m.role === "user"), [
+        { role: "user", content: "使用 Computer Use 查看前三项" },
+      ])
+    }
     switch (round++) {
       case 0: return [tool("list_tabs")]
       case 1:
@@ -521,6 +551,10 @@ async function confirm(name, action = "allow", stage) {
     assert(!preview.includes("untrusted-test-client"))
   }
   if (name === "code_review_create") assert(preview.includes("https://fixture.invalid/example/demo") && preview.includes("不会读取仓库"))
+  else if (flow === "panel-open" || flow === "panel-refuse") {
+    if (name === "create_tab") assert(preview.includes(articleTarget))
+    else assert(preview.includes("#" + articleTab) && preview.includes(new URL(articleTarget).origin))
+  }
   else if (flow.startsWith("article-") && name !== "list_tabs") {
     const readArticle=name==="get_page_text"
     assert(preview.includes(new URL(readArticle ? articleTarget : articleSource).origin))
@@ -897,6 +931,7 @@ async function exerciseBrowser() {
     }
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" })
     if (req.url === "/") return res.end(fixture)
+    if (req.url === "/apply") return res.end('<!doctype html><title>Test form</title><main><button onclick="document.querySelector(\'p\').textContent=\'RESULT_APPLIED\'">Apply</button><p>Initial</p></main>')
     if (req.url === "/desktop-items") {
       return res.end("<!doctype html><title>Saved items</title><main>" +
         desktopItems.map(item => "<p>" + item + "</p>").join("") +
@@ -924,9 +959,32 @@ async function exerciseBrowser() {
       let body = ""
       for await (const chunk of req) body += chunk
       const request = JSON.parse(body)
+      if (flow === "panel-current") {
+        assert.equal(request.stream, true)
+        assert.equal(request.tools, undefined)
+        assert.equal(round++, 0)
+        const text = request.messages.at(-1).content
+        assert(text.includes(currentPage))
+        assert.deepEqual(text.match(/ITEM_[A-Z]+/g),desktopItems)
+        assert.doesNotMatch(text,/navigation_key|HIDDEN_|task_tab|Saved items|127\.0\.0\.1/)
+        res.writeHead(200, {"Content-Type":"text/event-stream"})
+        return res.end("data: " + JSON.stringify({choices:[{delta:{content:"Fixture complete"},finish_reason:"stop"}]}) + "\n\ndata: [DONE]\n\n")
+      }
+      if (flow === "panel-open") {
+        assert.equal(request.stream, true)
+        assert.equal(request.tools, undefined)
+        assert.equal(round++, 0)
+        assert.match(request.messages[0].content, /你正在执行 Chrome 网页任务/)
+        const user = request.messages.at(-1)
+        assert.equal(user.role, "user")
+        assert(user.content.includes(openPage) && user.content.includes("SYNTHETIC_ARTICLE"))
+        assert.doesNotMatch(JSON.stringify(request.messages), /navigation_key|HIDDEN_|task_tab|ITEM_MAPLE/)
+        res.writeHead(200, {"Content-Type":"text/event-stream"})
+        return res.end("data: " + JSON.stringify({choices:[{delta:{content:"Fixture complete"},finish_reason:"stop"}]}) + "\n\ndata: [DONE]\n\n")
+      }
       if (request.stream === true) return answerMini(request,res)
       const tool_calls = decide(request)
-      const answer = flow === "desktop-web" ? desktopItems.join(", ") : "Fixture complete"
+      const answer = flow === "desktop-web" || flow === "panel-read" ? desktopItems.join(", ") : "Fixture complete"
       const message = tool_calls.length ? { role: "assistant", content: null, tool_calls } : { role: "assistant", content: answer }
       res.writeHead(200, { "Content-Type": "application/json" })
       res.end(JSON.stringify({ choices: [{ index: 0, finish_reason: tool_calls.length ? "tool_calls" : "stop", message }] }))
@@ -1095,6 +1153,74 @@ async function exerciseBrowser() {
     await panel.read("chrome.tabs.update("+tabId+",{url:"+url+"})")
     await wait("download fixture",()=>panel.read("chrome.tabs.get("+tabId+").then(t=>t.url==="+url+"&&t.status==='complete')"))
   }
+  // Use the actual composer. There is no pre-selected skill, page text,
+  // fake Chrome tab API or pre-existing destination grant.
+  await visit("/desktop-items")
+  flow = "panel-read"
+  round = 0
+  await writeQuestion(onPage)
+  await clickUI('button[title="发送"]')
+  await confirm("list_tabs")
+  await confirm("get_page_text")
+  await contextDone(4)
+  assert.equal(round, 3)
+  assert.equal(issued.length, 0)
+  console.log("PASS ordinary Chinese question in extension selects the current loopback page, returns only visible items")
+  await sleep(850)
+  flow = "panel-current"
+  round = 0
+  await message({type:"thread.create",alias:"Fixture "+flow,id:flow})
+  await received("thread.created")
+  issued.push("list_tabs","get_page_text")
+  await message({type:"chat.send",threadId:flow,message:currentPage})
+  await confirm("list_tabs")
+  assert.equal(round,0)
+  await confirm("get_page_text")
+  await received("chat.done")
+  assert.equal(round,1)
+  console.log("PASS current-page request reviews only the active page before a single tool-free model call")
+  await sleep(850)
+  flow = "panel-click"
+  round = 0
+  await visit("/apply")
+  await message({type:"thread.create",alias:"Fixture "+flow,id:flow})
+  await received("thread.created")
+  await message({type:"chat.send",threadId:flow,message:actOnPage})
+  for(const name of ["list_tabs","get_interactive_snapshot","click","get_page_text"]) await confirm(name)
+  await received("chat.done")
+  assert.equal(round,5)
+  console.log("PASS natural action request inspects controls, presses the reviewed button and observes changed text")
+  await sleep(850)
+  // Opening must be tied to this turn's typed URL, before any model request.
+  // The fixture proxy maps this hostname to the isolated TLS listener.
+  for (const allowed of [false,true]) {
+    flow = allowed ? "panel-open" : "panel-refuse"
+    round = 0
+    await message({type:"thread.create",alias:"Fixture "+flow,id:flow})
+    await received("thread.created")
+    issued.push("create_tab")
+    await message({type:"chat.send",threadId:flow,message:openPage})
+    await confirm("create_tab",allowed ? "allow" : "deny")
+    if (allowed) {
+      articleTab = await wait("independent tab",()=>panel.read("chrome.tabs.query({}).then(t=>t.find(v=>v.url==="+JSON.stringify(articleTarget)+"&&v.status==='complete')?.id)"))
+      assert.notEqual(articleTab,tabId)
+      assert.equal(round,0)
+      issued.push("get_page_text")
+      await confirm("get_page_text")
+      await received("chat.done")
+      assert.equal(round,1)
+      assert.deepEqual(articleRequests.splice(0),[articleTarget])
+      const created = await panel.read("chrome.tabs.get("+articleTab+").then(t=>[t.url,t.active])")
+      assert.deepEqual(created,[articleTarget,false])
+      await panel.read("chrome.tabs.remove("+articleTab+")")
+    } else {
+      await received("chat.error")
+      assert.equal(round,0)
+      assert.deepEqual(articleRequests,[])
+    }
+    await sleep(850)
+  }
+  console.log("PASS explicit HTTPS request refused without network access, then opened in a new tab and read after separate approval")
   await panel.read("chrome.tabs.update("+tabId+",{url:"+JSON.stringify(articleSource)+"})")
   await wait("local documentation fixture",()=>panel.read("chrome.tabs.get("+tabId+").then(t=>t.url==="+JSON.stringify(articleSource)+"&&t.status==='complete')"))
   await panel.read('(()=>{window.articleWarning=false;chrome.runtime.onMessage.addListener(m=>{if(m.type==="chat.error"&&m.thread_id==="article-redirect")window.articleWarning=String(m.error).includes("手动关闭不需要的页面")&&!String(m.error).includes("ch01-")})})()')

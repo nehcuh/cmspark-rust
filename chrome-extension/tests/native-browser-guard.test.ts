@@ -274,3 +274,89 @@ test("a native comparison requires separate approval on the active exact two-dot
     assert.equal(reads,0)
   } finally {(globalThis as any).chrome=previous}
 })
+
+test("native user destination is a separate, strict background request and cannot reuse a tab or outbound grant", async () => {
+  const previous = (globalThis as any).chrome
+  const url = "https://example.com/Guide"
+  const owner = {thread_id:"reviewed",execution_id:"11111111-1111-4111-8111-111111111111"}
+  const params = {url,active:false,wait_for_load:true,requested_url:true}
+  const page = {id:79,url,active:false,title:"private title",status:"complete"}
+  let created = 0, redirected = false
+  ;(globalThis as any).chrome = {
+    debugger:{onDetach:{addListener(){}}}, storage:{local:{get:async()=>({})}},
+    tabs:{
+      onActivated:{addListener(){}, removeListener(){}},
+      create:async (args:unknown) => {
+        assert.deepEqual(args,{url,active:false})
+        created++
+        assert.deepEqual(nativeNavigationSignal(79,url),{type:"tab.navigated",tabId:79,url})
+        return page
+      },
+      get:async()=>redirected ? {...page,url:url+"?secret"} : page,
+    },
+  }
+  try {
+    const bridge = new BrowserBridge()
+    ;(bridge as any).waitForTabLoad=async()=>{}
+    const open=(changes:object={},scope:object={},user:unknown=owner)=>bridge.execute("create_tab",{...params,...changes},
+      undefined,user,{...connection,...scope})
+    for (const destination of ["file:///tmp/a","chrome://extensions","http://example.com/","https://example.local/",
+      "https://user:pass@example.com/","https://localhost/","https://127.0.0.1/","https://example.com:443/",
+      "https://xn--p1ai.com/","https://example.com/path%20part",url+"?secret",url+"#secret",url+"/../x"]) {
+      assert.equal((await open({url:destination})).success,false,destination)
+    }
+    for(const changes of [{active:true},{wait_for_load:false},{requested_url:false},{extra:1}]) {
+      assert.equal((await open(changes)).success,false)
+    }
+    for(const scope of [{outbound:true},{current:()=>false},{navigationKey:"a".repeat(64)}]){
+      assert.equal((await open({},scope)).success,false)
+    }
+    assert.equal((await open({},{},null)).success,false)
+    assert.equal(created,0)
+    const reply = await open()
+    assert.equal(reply.success,true)
+    assert.equal(reply.data.task_tab.target.path,"/Guide")
+    assert.ok(!JSON.stringify(reply).includes("private title"))
+    redirected=true
+    const denied=await open()
+    assert.equal(denied.success,false)
+    assert.ok(!JSON.stringify(denied).includes("secret"))
+    assert.equal(created,2)
+  } finally { (globalThis as any).chrome=previous }
+})
+
+test("current page route ignores popups, shares no title and checks the active normal tab before and after reading", async()=>{
+  const previous=(globalThis as any).chrome
+  const front={...original,windowId:7}
+  let selected=front, reads=0
+  ;(globalThis as any).chrome={
+    windows:{getLastFocused:async(args:object)=>{
+      assert.deepEqual(args,{windowTypes:["normal"]})
+      return {id:7,type:"normal",state:"normal"}
+    }},
+    tabs:{get:async()=>front,query:async(args:object)=>{
+      assert.deepEqual(args,{active:true,windowId:7})
+      return [selected]
+    }},
+  }
+  try {
+    const fail=async()=>{throw Error("must not use generic list")}
+    const params={current_only:true}
+    const listing=await withToolConnection(connection,"list_tabs",params,fail)
+    assert.equal(listing.data.length,1)
+    assert.equal(listing.data[0].title,"")
+    assert.equal((await withToolConnection({...connection,outbound:true},"list_tabs",params,fail)).success,false)
+    const scope={...connection,navigationKey:listing.data[0].navigation_key}
+    const read=async(switchTab=false)=>withToolConnection(scope,"get_page_text",{...params,tabId:original.id},async()=>{
+      reads++
+      if(switchTab) selected={...front,id:80}
+      return {success:true,data:{text:"sensitive"}}
+    })
+    assert.equal((await read()).success,true)
+    const stale=await read(true)
+    assert.equal(stale.success,false)
+    assert.ok(!JSON.stringify(stale).includes("sensitive"))
+    assert.equal((await read()).success,false)
+    assert.equal(reads,2)
+  }finally{ (globalThis as any).chrome=previous }
+})

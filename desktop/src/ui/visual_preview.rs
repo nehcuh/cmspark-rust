@@ -251,7 +251,7 @@ impl Workspace {
                             })
                             .on_click(cx.listener(|s, _, w, cx| {
                                 if s.visual_preview.open {
-                                    s.visual_preview.receiver.reset_editor(w,cx);
+                                    s.visual_preview.receiver.reset_editor(w, cx);
                                     s.visual_preview.clear()
                                 } else {
                                     s.visual_preview.open = true
@@ -261,9 +261,39 @@ impl Workspace {
                     ),
             )
             .child(muted(
-                "默认使用主对话模型，也可接入已部署的视觉服务。仅标注自选图片上的点击或滚动位置，不截屏、不执行操作。",
+                "用主模型或已部署的视觉服务在自选图片上预览位置。操作网页请在对话中使用「网页」。",
                 cx,
             ));
+        #[cfg(target_os = "macos")]
+        {
+            card = card.child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(muted(
+                        "操作本机应用时，在对话中选定应用，逐步确认启动、查看控件和点按。",
+                        cx,
+                    ))
+                    .child(
+                        Button::new("settings-app-task")
+                            .small()
+                            .label("在对话中选择应用")
+                            .icon(icon("app-window"))
+                            .disabled(self.sending() || self.archived || self.unread_draft || busy)
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                if s.sending()
+                                    || s.archived
+                                    || s.unread_draft
+                                    || s.visual_preview.cancel.is_some()
+                                {
+                                    return;
+                                }
+                                s.page(Page::Chat, w, cx);
+                                s.open_app_picker(w, cx);
+                            })),
+                    ),
+            );
+        }
         if !state.open {
             return card;
         }

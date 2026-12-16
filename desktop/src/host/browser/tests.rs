@@ -1876,3 +1876,62 @@ fn learning_needs_a_bound_nonce_and_saves_only_the_reviewed_entry() {
         ack["data"]["entry_id"]
     );
 }
+
+#[test]
+fn user_requested_page_needs_a_manual_review_and_an_exact_navigation_receipt() {
+    let url = "https://example.com/Guide";
+    let intent = crate::host::web_intent::Intent::detect("打开 https://example.com/Guide").unwrap();
+    let target = intent.target.unwrap();
+    for case in ["ok", "redirect", "path", "revoked", "denied"] {
+        let mut b = fixture();
+        assert!(b.open_requested(3, "a", &target).is_err());
+        assert!(
+            b.dispatch(
+                1,
+                "a",
+                "create_tab",
+                json!({"url":url,"requested_url":true})
+            )
+            .is_err()
+        );
+        let (events, rx) = b.open_requested(1, "a", &target).unwrap();
+        let req = &events[0].1;
+        assert_eq!(req["auto_confirm_eligible"], false);
+        assert!(req["full_preview"].as_str().unwrap().contains(url));
+        if case == "denied" {
+            let mut response = approve(req);
+            response["approved"] = json!(false);
+            assert!(
+                b.handle(1, &response)
+                    .iter()
+                    .all(|(_, m)| m["type"] != "tool.execute")
+            );
+            assert_eq!(rx.try_recv().unwrap().unwrap()["error_code"], "user_denied");
+            continue;
+        }
+        let call = execute(&mut b, req);
+        assert_eq!(
+            call["params"],
+            json!({"url":url,"wait_for_load":true,"active":false,"requested_url":true})
+        );
+        assert!(call.get("navigation_key").is_none());
+        let mut data = created(5);
+        data["url"] = json!(url);
+        let t = &mut data["task_tab"]["target"];
+        t["origin"] = json!("https://example.com");
+        t["path"] = json!(if case == "path" { "/wrong" } else { "/Guide" });
+        t["url"] = json!(if case == "redirect" {
+            "https://example.com/other"
+        } else {
+            url
+        });
+        b.handle(1,&json!({"type":"tab.navigated","tabId":5,"url":if case=="revoked"{"https://other.com/"}else{url}}));
+        b.handle(1, &receipt(&call, data));
+        assert_eq!(rx.try_recv().unwrap().is_ok(), case == "ok", "{case}");
+        assert_eq!(
+            b.dispatch(1, "a", "get_page_text", json!({"tabId":5}))
+                .is_ok(),
+            case == "ok"
+        );
+    }
+}

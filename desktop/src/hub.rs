@@ -10,6 +10,7 @@ use std::sync::{
 };
 mod catalog;
 mod local;
+pub(crate) mod market;
 mod skills;
 pub(crate) use skills::selected as selected_skill;
 
@@ -113,6 +114,7 @@ pub(crate) enum Tab {
     Discover,
     Local,
     Installed,
+    Market,
 }
 
 fn for_kind(items: Vec<Entry>, skill: bool) -> Vec<Arc<Entry>> {
@@ -138,7 +140,7 @@ pub(crate) fn fetch(tab: Tab, skill: bool, stop: &AtomicBool) -> Result<Vec<Arc<
             }
         }
         Tab::Discover => catalog::online(stop)?,
-        Tab::Installed => return Err("本机已安装列表无需联网。".into()),
+        Tab::Installed | Tab::Market => return Err("请从对应的目录读取。".into()),
     };
     Ok(for_kind(items, skill))
 }
@@ -148,6 +150,7 @@ pub(crate) struct Hub {
     pub(crate) query: crate::Entity<crate::InputState>,
     pub(crate) _change: crate::Subscription,
     pub(crate) skill: bool,
+    pub(crate) market: market::Market,
     pub(crate) featured: Vec<Arc<Entry>>,
     pub(crate) found: Option<Vec<Arc<Entry>>>,
     pub(crate) review: Option<Arc<Entry>>,
@@ -161,9 +164,11 @@ impl Hub {
         query: crate::Entity<crate::InputState>,
         change: crate::Subscription,
         skill: bool,
+        market: market::Market,
     ) -> Self {
         Self {
             tab: Tab::Discover,
+            market,
             query,
             _change: change,
             skill,
@@ -195,6 +200,7 @@ impl Hub {
     }
     pub(crate) fn stop(&mut self) {
         self.review = None;
+        self.market.origin = None;
         self.program_review = None;
         if let Some(flag) = self.pending.take() {
             flag.store(true, Ordering::Release);

@@ -182,7 +182,7 @@ impl Workspace {
                 }
                 s.studio.text_review = None;
                 if yes && when.elapsed() < Duration::from_secs(90) {
-                    s.submit_reviewed(retry, w, cx, Some(&stamp), false);
+                    s.submit_reviewed(retry, w, cx, Some(&stamp), crate::Delivery::Text);
                 } else if yes {
                     s.notice = "本次确认已过期，请重新发送。草稿已保留。".into();
                 }
