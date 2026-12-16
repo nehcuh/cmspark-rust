@@ -281,9 +281,6 @@ fn remote_read_grant_limits_schema_shows_recipient_and_revokes_pending_work(
 
             s.toggle_remote_read(cx);
             assert_eq!(s.web_ready(), Ready::Read);
-            let address = "读取 https://example.com/market，今天大盘怎么样？";
-            assert!(!s.can_send_web(address));
-            assert!(s.plan_web_submission(&dest, address).is_err());
             let original = std::mem::replace(&mut s.chosen, "other-model".into());
             assert!(!s.remote_read_enabled());
             assert!(s.web_plan(&dest).is_err());

@@ -49,6 +49,7 @@ mod history;
 mod identities;
 mod import;
 mod remote_read;
+pub(crate) mod research;
 mod web_intent;
 pub(crate) use import::read_minutes_file;
 #[cfg(target_os = "macos")]
@@ -124,7 +125,10 @@ pub struct Host {
     pub server: Option<wire::Server>,
     pub status: String,
     pub tools: bool,
-    pub(crate) web_draft: Option<desktop_web::Draft>,
+    pub(crate) web_draft: Option<String>,
+    pub(crate) research_enabled: bool,
+    research_prompt: Option<uuid::Uuid>,
+    pub(crate) research_status: HashMap<u64, &'static str>,
     pub(crate) cruise: cruise::State,
     pub(crate) digests: manage::Digests,
     probes: HashMap<u64, probe::Running>,
@@ -204,6 +208,12 @@ impl Host {
             status: String::new(),
             tools: false,
             web_draft: None,
+            research_enabled: local
+                .and_then(|db| db.get(research::PREFERENCE).ok().flatten())
+                .as_deref()
+                == Some("on"),
+            research_prompt: None,
+            research_status: HashMap::new(),
             cruise: Default::default(),
             digests: Default::default(),
             probes: Default::default(),

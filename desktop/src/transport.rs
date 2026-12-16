@@ -65,6 +65,8 @@ enum DnsPolicy {
     AnonymousMcp,
     #[cfg(feature = "native-runtime")]
     FixedCatalog,
+    #[cfg(feature = "native-runtime")]
+    ResearchPage,
 }
 
 fn destinations(
@@ -75,7 +77,9 @@ fn destinations(
         return Ok(addresses);
     }
     #[cfg(feature = "native-runtime")]
-    if policy == DnsPolicy::FixedCatalog && addresses.iter().any(SocketAddr::is_ipv4) {
+    if matches!(policy, DnsPolicy::FixedCatalog | DnsPolicy::ResearchPage)
+        && addresses.iter().any(SocketAddr::is_ipv4)
+    {
         // A local proxy may advertise both a synthetic A record and its
         // ::ffff:0:a.b.c.d translation. Only use the original A records.
         // Reject the whole set if any translation lacks an exact counterpart.
@@ -125,6 +129,35 @@ impl TlsTarget {
         &self,
     ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, ConnectError> {
         self.open(DnsPolicy::Public).await
+    }
+
+    // A research page is constructed only by the anonymous public search
+    // client. Never expose a socket, caller headers, cookies or redirects.
+    #[cfg(feature = "native-runtime")]
+    pub(crate) async fn research_get(
+        &self,
+        page: &crate::host::research::Page,
+        check: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Response<Incoming>, String> {
+        use hyper::header::{ACCEPT, CONNECTION, HOST, USER_AGENT};
+        if self.host != page.host() || self.port != 443 {
+            return Err("来源与连接不匹配".into());
+        }
+        let request = Request::get(page.path())
+            .header(HOST, self.host.as_str())
+            .header(
+                USER_AGENT,
+                concat!("CMspark/", env!("CARGO_PKG_VERSION"), " (public search)"),
+            )
+            .header(ACCEPT, "text/html")
+            .header(CONNECTION, "close")
+            .body(Full::new(Bytes::new()))
+            .map_err(|_| "网页地址无效")?;
+        if request.uri().authority().is_some() || request.uri().scheme().is_some() {
+            return Err("网页地址无效".into());
+        }
+        let socket = self.open(DnsPolicy::ResearchPage).await?;
+        exchange(socket, request, check).await
     }
 
     // Only the two built-in anonymous MCP endpoints can opt into synthetic

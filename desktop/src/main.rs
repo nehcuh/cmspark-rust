@@ -96,6 +96,8 @@ enum Panel {
 enum Delivery {
     Text,
     #[cfg(feature = "native-runtime")]
+    Automatic,
+    #[cfg(feature = "native-runtime")]
     Chrome,
     #[cfg(all(target_os = "macos", feature = "native-runtime"))]
     App,
@@ -110,6 +112,8 @@ enum Prepared {
 }
 
 enum Event {
+    #[cfg(feature = "native-runtime")]
+    Research(u64, &'static str),
     #[cfg(all(target_os = "macos", feature = "native-runtime"))]
     App(Box<host::apps::control::Proposal>),
     #[cfg(feature = "native-runtime")]
@@ -316,11 +320,7 @@ impl Workspace {
                         {
                             s.submit(false, w, cx)
                         }
-                        InputEvent::Change => {
-                            #[cfg(feature = "native-runtime")]
-                            s.reset_edited_web_draft(cx);
-                            s.draft_later(cx);
-                        }
+                        InputEvent::Change => s.draft_later(cx),
                         _ => {}
                     }
                     cx.notify()
@@ -728,7 +728,15 @@ impl Workspace {
                     self.host.token(ticket, data);
                 }
             }
+            #[cfg(feature = "native-runtime")]
+            Event::Research(ticket, stage) => {
+                if let Some(status) = self.host.research_status.get_mut(&ticket) {
+                    *status = stage;
+                }
+            }
             Event::Done(ticket, result) => {
+                #[cfg(feature = "native-runtime")]
+                self.host.research_status.remove(&ticket);
                 #[cfg(feature = "native-runtime")]
                 let mut next = None;
                 if let Some(db) = &mut self.local {
@@ -973,7 +981,6 @@ impl Workspace {
     fn submit(&mut self, retry: bool, w: &mut Window, cx: &mut Context<Self>) {
         #[cfg(feature = "native-runtime")]
         if !retry && self.local.is_some() && !self.linked() && !self.sending() {
-            self.reset_edited_web_draft(cx);
             if self.web_open() {
                 self.submit_web(w, cx);
                 return;
@@ -989,13 +996,19 @@ impl Workspace {
                     return;
                 }
             }
-            if host::desktop_web::suggests_web(&self.input.read(cx).value()) {
-                self.host.web_draft = Some(host::desktop_web::Draft::new(
-                    self.id(),
-                    &self.input.read(cx).value(),
-                ));
+            let text = self.input.read(cx).value();
+            if self.host.research_enabled && host::research::offline(&text) {
+                self.submit_reviewed(false, w, cx, None, Delivery::Text);
+                return;
+            }
+            if host::desktop_web::needs_chrome(&text, self.host.research_enabled) {
+                self.host.web_draft = Some(self.id());
                 self.notice.clear();
                 cx.notify();
+                return;
+            }
+            if self.host.research_enabled {
+                self.submit_reviewed(false, w, cx, None, Delivery::Automatic);
                 return;
             }
         }
@@ -1052,7 +1065,7 @@ impl Workspace {
         }
         #[cfg(feature = "native-runtime")]
         let reference = match self.check_desktop_input().and_then(|materials| {
-            if delivery != Delivery::Text && materials.is_some() {
+            if !matches!(delivery, Delivery::Text | Delivery::Automatic) && materials.is_some() {
                 return Err(
                     "此对话绑定了待核对的资料，请在原侧栏使用工具，或新建对话。草稿已保留。".into(),
                 );
@@ -1092,6 +1105,8 @@ impl Workspace {
             let plan: Result<Prepared> = match delivery {
                 Delivery::Text => Ok(Prepared::Text),
                 #[cfg(feature = "native-runtime")]
+                Delivery::Automatic => Ok(Prepared::Text),
+                #[cfg(feature = "native-runtime")]
                 Delivery::Chrome => self
                     .plan_web_submission(&destination, &value)
                     .map(Prepared::Chrome),
@@ -1110,6 +1125,12 @@ impl Workspace {
                     return;
                 }
             };
+            #[cfg(feature = "native-runtime")]
+            let research = delivery == Delivery::Automatic
+                && !retry
+                && _approval.is_none()
+                && reference.is_none()
+                && self.research_permitted();
             let Some(db) = &mut self.local else { return };
             let body = if retry {
                 db.lines
@@ -1154,7 +1175,11 @@ impl Workspace {
                     Prepared::App(p) => self.start_app(req, destination, p),
                     Prepared::Text => {
                         self.host.track(db, req.ticket, None, retry);
-                        self.run_text(req, destination);
+                        if research {
+                            self.run_research(req, destination);
+                        } else {
+                            self.run_text(req, destination);
+                        }
                     }
                 }
             }

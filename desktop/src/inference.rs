@@ -10,6 +10,8 @@ pub(crate) use vision::Picture;
 mod tools;
 #[cfg(feature = "native-runtime")]
 pub(crate) use tools::MAX_TOOLS;
+#[cfg(all(test, feature = "native-runtime"))]
+pub(crate) use tools::tests as tool_fixture;
 
 use crate::transport::run;
 #[cfg(feature = "native-runtime")]

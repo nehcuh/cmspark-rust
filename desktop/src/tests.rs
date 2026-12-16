@@ -250,16 +250,6 @@ fn server_archive_ack_preserves_latest_drafts(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn keyboard_to_loopback_stream_and_saved_history(cx: &mut TestAppContext) {
-    check_loopback_text(cx, "测试输入", false);
-}
-
-#[cfg(feature = "native-runtime")]
-#[gpui_kit::test]
-fn market_text_only_sends_original_without_page_or_tools(cx: &mut TestAppContext) {
-    check_loopback_text(cx, "今天大盘怎么样？", true);
-}
-
-fn check_loopback_text(cx: &mut TestAppContext, prompt: &'static str, select_then_skip: bool) {
     use std::io::Write;
     use std::time::{Duration, Instant};
     let (win, app) = fixture(cx, false);
@@ -279,7 +269,7 @@ fn check_loopback_text(cx: &mut TestAppContext, prompt: &'static str, select_the
         assert!(system.contains("UTC") && system.contains("实时"));
         assert_eq!(
             messages[1],
-            serde_json::json!({"role":"user","content":prompt})
+            serde_json::json!({"role":"user","content":"测试输入"})
         );
         assert!(request.get("tools").is_none());
         assert_eq!(request["model"], "local-test");
@@ -317,42 +307,8 @@ fn check_loopback_text(cx: &mut TestAppContext, prompt: &'static str, select_the
         });
         w.render_frame(cx);
         w.click("composer", cx);
-        w.input(prompt, cx);
-        if select_then_skip {
-            w.click("submit", cx);
-            w.render_frame(cx);
-            #[cfg(feature = "native-runtime")]
-            let _pair = {
-                use crate::host::wire;
-                assert_eq!(w.find("web-market-current").disabled(), Some(true));
-                let dir = crate::store::private_test_dir();
-                let (server, socket, peer, rx) = wire::fixture::paired(dir.path(), false);
-                app.update(cx, |s, cx| {
-                    s.host.server = Some(server);
-                    s.host_event(
-                        wire::Update::Connect {
-                            peer,
-                            surface: "panel",
-                            client_instance_id: "isolated".into(),
-                        },
-                        w,
-                        cx,
-                    );
-                    s.toggle_host_tools();
-                    cx.notify();
-                });
-                w.render_frame(cx);
-                (socket, rx, dir)
-            };
-            w.click("web-market-current", cx);
-            w.render_frame(cx);
-            assert_eq!(w.find("web-market-current").label(), Some("取消当前页"));
-            assert!(!app.read(cx).busy());
-            w.click("web-text-only", cx);
-            assert!(app.read(cx).busy());
-        } else {
-            w.press("enter", cx);
-        }
+        w.input("测试输入", cx);
+        w.press("enter", cx);
     })
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -387,7 +343,7 @@ fn check_loopback_text(cx: &mut TestAppContext, prompt: &'static str, select_the
         let s = app.read(cx);
         let lines = &s.local.as_ref().unwrap().lines;
         assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].body, prompt);
+        assert_eq!(lines[0].body, "测试输入");
         assert_eq!(lines[1].body, "测试完成");
     })
     .unwrap();

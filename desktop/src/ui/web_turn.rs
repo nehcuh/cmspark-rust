@@ -1,13 +1,32 @@
 use super::*;
-use crate::host::{
-    desktop_web::{
-        Ready,
-        market::{self, MarketSource},
-    },
-    handoff::Destination,
-};
+use crate::host::{desktop_web::Ready, handoff::Destination};
+use component::switch::Switch;
 
 impl Workspace {
+    pub(super) fn research_toggle(&self, short: bool, cx: &Context<Self>) -> Switch {
+        let owner = self.id();
+        Switch::new("research-toggle")
+            .small()
+            .flex_none()
+            .label(if short { "联网" } else { "自动联网" })
+            .accessibility_label("自动联网")
+            .tooltip("普通对话中，模型自行判断是否搜索和阅读公开网页。无需预先打开网页，不读取 Chrome 登录页面。")
+            .checked(self.host.research_enabled)
+            .disabled(self.busy() || self.studio.quitting)
+            .on_change(cx.listener(move |s, enabled: &bool, w, cx| {
+                if s.page == Page::Chat
+                    && s.local.is_some()
+                    && !s.linked()
+                    && s.id() == owner
+                    && !s.busy()
+                    && !s.studio.quitting
+                    && s.host.research_enabled != *enabled
+                {
+                    s.toggle_research(w, cx);
+                }
+            }))
+    }
+
     pub(super) fn web_strip(&self, cx: &Context<Self>) -> Option<Div> {
         let live = self.web_active();
         if !live && !self.web_open() {
@@ -38,9 +57,6 @@ impl Workspace {
         let owner = self.id();
         let input = self.id();
         let draft = self.input.read(cx).value();
-        let source = market::source(&draft);
-        let needs_source = !live && source == MarketSource::Missing;
-        let current = self.market_current(&draft);
         let model = self.chosen.clone();
         let receiver = self.active_endpoint().ok();
         let dedicated = draft.trim().starts_with("在任务窗口");
@@ -59,38 +75,6 @@ impl Workspace {
                     .child(title),
             )
             .child(div().flex_1())
-            .when(needs_source, |row| {
-                let thread = self.id();
-                let before = draft.clone();
-                row.child(
-                    Button::new("web-market-current")
-                        .small()
-                        .disabled(!ready.ready())
-                        .label(if current {
-                            "取消当前页"
-                        } else {
-                            "用当前页"
-                        })
-                        .tooltip("发送后须在 Chrome 确认读取。此处只选择来源。")
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            if !s.web_open()
-                                || !s.web_ready().ready()
-                                || s.id() != thread
-                                || s.sending()
-                                || s.page != Page::Chat
-                                || s.unread_draft
-                                || s.archived
-                                || s.studio.quitting
-                                || s.input.read(cx).value() != before
-                            {
-                                return;
-                            }
-                            s.toggle_market_current(&before);
-                            s.notice.clear();
-                            cx.notify();
-                        })),
-                )
-            })
             .when(switch, |row| {
                 row.child(
                     Button::new("web-task-window")
@@ -179,30 +163,6 @@ impl Workspace {
             "请在 Chrome 确认中心核对操作。停止后，已执行的操作不会撤回。"
         } else if !ready.ready() {
             ready.hint()
-        } else if ready == Ready::Read
-            && matches!(source, MarketSource::Address | MarketSource::InvalidAddress)
-        {
-            "远程模型仅读取已打开的网页。请在 Chrome 打开行情页，删去网址指令后选择「用当前页」。"
-        } else if source == MarketSource::InvalidAddress {
-            "请用「读取 https://域名/路径，」指定公开行情页，或删去网址指令后选择「用当前页」。"
-        } else if current || source == MarketSource::Current {
-            match ready {
-                Ready::Read => {
-                    "请保持行情页为 Chrome 当前页，在确认中心核对站点。确认后正文会发给远程模型。"
-                }
-                _ => {
-                    "请保持行情页为 Chrome 当前页，在确认中心核对站点。确认后正文会发给当前模型，本机服务也可能转发。"
-                }
-            }
-        } else if needs_source {
-            match ready {
-                Ready::Read => {
-                    "请在 Chrome 打开行情页，点「用当前页」。远程模型仅读取已打开的网页。"
-                }
-                _ => {
-                    "请在 Chrome 打开行情页，点「用当前页」。也可在问题前加「读取 https://域名/路径，」。"
-                }
-            }
         } else if dedicated {
             "请指定 HTTPS 地址。任务窗口共享登录及站点数据，切入该窗口会停止后续操作。"
         } else {
@@ -225,7 +185,58 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use crate::{Store, store::private_test_dir, tests::fixture};
-    use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
+    use gpui_kit::{AppContext, TestAppContext, px, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    fn auto_web_control_fits_beside_send_and_locks_while_busy(cx: &mut TestAppContext) {
+        let (win, app) = fixture(cx, true);
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.chosen = "long-model-name-with-a-large-context-window".into();
+                s.host.research_enabled = true;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            let mut edge = px(0.);
+            for id in [
+                "choose",
+                "web-turn",
+                #[cfg(target_os = "macos")]
+                "application-turn",
+                "use-prompt",
+                "research-toggle",
+                "submit",
+            ] {
+                let el = w.find(id);
+                let b = el.bounds();
+                assert!(
+                    el.visible()
+                        && b.left() >= edge
+                        && b.right() <= px(440.)
+                        && b.top() >= px(0.)
+                        && b.bottom() <= px(460.),
+                    "{id} {b:?}"
+                );
+                edge = b.right();
+            }
+            assert_eq!(w.find("research-toggle").checked(), Some(true));
+            assert!(!w.find("research-toggle").disabled().unwrap_or(false));
+            w.click("web-turn", cx);
+            w.render_frame(cx);
+            assert!(app.read(cx).web_open() && app.read(cx).host.research_enabled);
+            w.click("web-turn", cx);
+            app.update(cx, |s, cx| {
+                assert!(!s.web_open());
+                s.local.as_mut().unwrap().begin("测试", false).unwrap();
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert_eq!(w.find("research-toggle").disabled(), Some(true));
+            w.click("research-toggle", cx);
+            assert!(app.read(cx).host.research_enabled);
+        })
+        .unwrap();
+    }
 
     #[gpui_kit::test]
     fn interrupted_web_tasks_reopen_as_drafts_even_after_restart(cx: &mut TestAppContext) {

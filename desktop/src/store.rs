@@ -152,7 +152,7 @@ impl Request {
             [now.weekday().num_days_from_monday() as usize];
         let reference = format!(
             "设备本地日期 {}（星期{weekday}，UTC{}）。以此理解本轮的今天、昨天等相对日期。\
-             本地日期和对话历史不能证明实时情况。涉及最新数据时，核对网页原文中的数据日期、时间和时区，区分今日与最近交易日。\
+             本地日期和对话历史不能证明实时情况。涉及最新信息时，核对来源的发布日期、数据对应时间和时区。\
              没有可核实的最新来源时，请明确说明，勿编造数据或声称已联网查询。",
             now.date_naive(),
             now.format("%:z")
@@ -1442,7 +1442,7 @@ mod tests {
         let first = send(&mut db, false, "2026-12-16T00:01:02+05:45");
         let reference = first.messages[0]["content"].as_str().unwrap();
         assert!(reference.contains("2026-12-16（星期三，UTC+05:45）"));
-        assert!(reference.contains("网页原文") && reference.contains("最近交易日"));
+        assert!(reference.contains("发布日期") && reference.contains("数据对应时间"));
         db.stop().unwrap();
         let same = send(&mut db, true, "2026-12-16T23:59:59+05:45");
         assert_eq!(same.messages, first.messages);

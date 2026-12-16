@@ -1119,7 +1119,17 @@ impl Workspace {
                         .when(!state.is_empty(), |v| {
                             v.child(muted(
                                 if state == "live" {
-                                    "正在生成…".to_string()
+                                    #[cfg(feature = "native-runtime")]
+                                    let progress = self
+                                        .local
+                                        .as_ref()
+                                        .and_then(|db| db.ticket_for(db.selected))
+                                        .and_then(|ticket| {
+                                            self.host.research_status.get(&ticket).copied()
+                                        });
+                                    #[cfg(not(feature = "native-runtime"))]
+                                    let progress: Option<&str> = None;
+                                    progress.unwrap_or("正在生成…").to_string()
                                 } else {
                                     state.to_string()
                                 },
@@ -1146,7 +1156,7 @@ impl Workspace {
         #[cfg(not(feature = "native-runtime"))]
         let web = false;
         #[cfg(feature = "native-runtime")]
-        let blocked = web && !self.can_send_web(&text);
+        let blocked = web && !self.web_ready().ready();
         #[cfg(not(feature = "native-runtime"))]
         let blocked = false;
         #[cfg(all(target_os = "macos", feature = "native-runtime"))]
@@ -1189,7 +1199,27 @@ impl Workspace {
         let composer = composer.children(self.web_strip(cx));
         #[cfg(all(target_os = "macos", feature = "native-runtime"))]
         let composer = composer.children(self.app_strip(w, cx));
-        let controls = h_flex().gap_2();
+        let local_controls =
+            cfg!(feature = "native-runtime") && self.local.is_some() && !self.linked();
+        // Just above the sidebar breakpoint the composer is narrower again.
+        let compact =
+            narrow || (local_controls && !self.collapsed && w.viewport_size().width < px(960.));
+        let controls = h_flex()
+            .gap_2()
+            .when(compact && local_controls, |row| row.gap_1());
+        let send_hint = if app {
+            "应用操作仅限本轮"
+        } else if web {
+            "用 Chrome 发送"
+        } else if running {
+            "正在生成"
+        } else if self.plain_enter {
+            "Enter 发送"
+        } else if cfg!(target_os = "macos") {
+            "⌘ Enter 发送"
+        } else {
+            "Ctrl Enter 发送"
+        };
         let retry_app = self
             .local
             .as_ref()
@@ -1241,11 +1271,7 @@ impl Workspace {
                                     {
                                         s.set_input(line.body.clone(), w, cx);
                                         if retry_web {
-                                            s.host.web_draft =
-                                                Some(crate::host::desktop_web::Draft::new(
-                                                    s.id(),
-                                                    &s.input.read(cx).value(),
-                                                ));
+                                            s.host.web_draft = Some(s.id());
                                         } else {
                                             #[cfg(target_os = "macos")]
                                             s.open_app_picker(w, cx);
@@ -1294,7 +1320,13 @@ impl Workspace {
                                     })
                                     .tooltip(name.clone())
                                     .min_w_0()
-                                    .max_w(relative(if narrow { 0.37 } else { 0.41 }))
+                                    .max_w(relative(if compact && local_controls {
+                                        0.34
+                                    } else if narrow {
+                                        0.37
+                                    } else {
+                                        0.41
+                                    }))
                                     .h(px(33.))
                                     .rounded(px(10.))
                                     .disabled(unavailable)
@@ -1312,7 +1344,7 @@ impl Workspace {
                             )
                             .map(|row| {
                                 #[cfg(feature = "native-runtime")]
-                                let row = row.when(self.local.is_some() && !self.linked(), |row| {
+                                let row = row.when(local_controls, |row| {
                                     row.child(
                                         Button::new("web-turn")
                                             .small()
@@ -1320,8 +1352,10 @@ impl Workspace {
                                             .h(px(33.))
                                             .icon(icon("globe").size(px(16.)))
                                             .accessibility_label("Computer Use · 网页任务")
-                                            .tooltip("Computer Use · 本轮使用 Chrome")
-                                            .when(!narrow, |b| b.label("网页"))
+                                            .tooltip(
+                                                "本轮使用 Chrome 读取或操作网页，需连接浏览器扩展",
+                                            )
+                                            .when(!compact, |b| b.label("网页"))
                                             .when_else(web, |b| b.primary(), |b| b.ghost())
                                             .disabled(running || self.unread_draft)
                                             .on_click(cx.listener(|s, _, _, cx| {
@@ -1329,20 +1363,15 @@ impl Workspace {
                                                 {
                                                     s.studio.mac.app_picker = None;
                                                 }
-                                                s.host.web_draft = (!s.web_open()).then(|| {
-                                                    crate::host::desktop_web::Draft::new(
-                                                        s.id(),
-                                                        &s.input.read(cx).value(),
-                                                    )
-                                                });
+                                                s.host.web_draft = (!s.web_open()).then(|| s.id());
                                                 s.notice.clear();
                                                 cx.notify();
                                             })),
                                     )
                                 });
                                 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
-                                let row = row.when(self.local.is_some() && !self.linked(), |row| {
-                                    row.child(self.app_button(narrow, cx))
+                                let row = row.when(local_controls, |row| {
+                                    row.child(self.app_button(compact, cx))
                                 });
                                 row
                             })
@@ -1352,28 +1381,19 @@ impl Workspace {
                                 ),
                             )
                             .child(div().flex_1())
-                            .when(!narrow, |r| {
-                                r.child(
-                                    muted(
-                                        if app {
-                                            "仅本轮"
-                                        } else if web {
-                                            "用 Chrome 发送"
-                                        } else if running {
-                                            "正在生成"
-                                        } else {
-                                            if self.plain_enter {
-                                                "Enter 发送"
-                                            } else if cfg!(target_os = "macos") {
-                                                "⌘ Enter 发送"
-                                            } else {
-                                                "Ctrl Enter 发送"
-                                            }
-                                        },
-                                        cx,
-                                    )
-                                    .text_size(px(12.)),
-                                )
+                            .map(|row| {
+                                #[cfg(feature = "native-runtime")]
+                                let row =
+                                    row.when(local_controls, |row| {
+                                        row.child(self.research_toggle(
+                                            w.viewport_size().width < px(540.),
+                                            cx,
+                                        ))
+                                    });
+                                row
+                            })
+                            .when(!narrow && !local_controls, |r| {
+                                r.child(muted(send_hint, cx).text_size(px(12.)))
                             })
                             .child(
                                 Button::new(if running { "stop" } else { "submit" })
@@ -1403,10 +1423,12 @@ impl Workspace {
             .when(!narrow, |v| {
                 v.child(
                     muted(
-                        if self.linked() {
-                            "由 Companion 处理对话，Shift + Enter 换行"
+                        if local_controls {
+                            format!("对话保存在本机，{send_hint}，Shift + Enter 换行")
+                        } else if self.linked() {
+                            "由 Companion 处理对话，Shift + Enter 换行".to_owned()
                         } else {
-                            "对话保存在本机，Shift + Enter 换行"
+                            "对话保存在本机，Shift + Enter 换行".to_owned()
                         },
                         cx,
                     )
