@@ -506,7 +506,7 @@ impl Browser {
         args: Value,
         authority: Option<super::cruise::Authority<'_>>,
     ) -> Result<calls::Dispatch, String> {
-        self.dispatch_chat(peer, thread, tool_name, args, authority, false)
+        self.dispatch_chat(peer, thread, tool_name, args, authority, None)
     }
     pub(super) fn dispatch_chat(
         &mut self,
@@ -515,7 +515,7 @@ impl Browser {
         tool_name: &str,
         args: Value,
         authority: Option<super::cruise::Authority<'_>>,
-        current: bool,
+        intent: Option<&super::web_intent::Intent>,
     ) -> Result<calls::Dispatch, String> {
         if self
             .peers
@@ -526,6 +526,6 @@ impl Browser {
             return Err("请从持有当前对话编辑权的已配对 Chrome 侧栏发起浏览器任务。".into());
         }
         self.calls
-            .dispatch_scoped(peer, thread, tool_name, args, authority, current)
+            .dispatch_scoped(peer, thread, tool_name, args, authority, intent)
     }
 }

@@ -2,7 +2,7 @@
 //! aggregated counts. Reopening the page cannot bypass a failed locator.
 use super::super::tools::Request;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub(super) const THRESHOLD: u8 = 4;
 const LOCATOR_LIMIT: u8 = 2;
@@ -12,7 +12,12 @@ const MAX_FROZEN: usize = 4096;
 #[derive(Default)]
 pub(in crate::host::browser) struct Memory {
     origins: BTreeMap<(String, String), Failures>,
-    frozen: BTreeSet<(String, u64)>,
+    frozen: BTreeMap<(String, u64), Freeze>,
+}
+
+enum Freeze {
+    Debugger,
+    Origin,
 }
 
 #[derive(Default)]
@@ -54,7 +59,7 @@ fn locator(req: &Request) -> Option<(&'static str, String)> {
 impl Memory {
     pub(in crate::host::browser) fn forget(&mut self, thread: &str) {
         self.origins.retain(|(id, _), _| id != thread);
-        self.frozen.retain(|(id, _)| id != thread);
+        self.frozen.retain(|(id, _), _| id != thread);
     }
 
     pub(in crate::host::browser) fn check(
@@ -66,8 +71,13 @@ impl Memory {
         if !measured(req) {
             return Ok(());
         }
-        if self.frozen.contains(&(thread.to_owned(), req.tab.unwrap())) {
-            return Err("当前标签页连接已冻结，请手动检查连接或换一个标签页。".into());
+        if let Some(reason) = self.frozen.get(&(thread.to_owned(), req.tab.unwrap())) {
+            // An unavailable debugger says nothing about ordinary isolated
+            // reads. Never retry the failed action or relax an origin failure.
+            if matches!(reason, Freeze::Origin) || req.outbound.is_some() || !observation(req.name)
+            {
+                return Err("当前标签页连接已冻结，请手动检查连接或换一个标签页。".into());
+            }
         }
         let state = self.origins.get(&(thread.to_owned(), origin.to_owned()));
         if (state.is_none() && self.origins.len() >= MAX_ORIGINS) || self.frozen.len() >= MAX_FROZEN
@@ -111,7 +121,12 @@ impl Memory {
         let code = reply["data"]["error_code"].as_str().unwrap_or("");
         match code {
             "CDP_ATTACH_FAILED" | "WRONG_ORIGIN" => {
-                self.frozen.insert((thread.to_owned(), req.tab.unwrap()));
+                let key = (thread.to_owned(), req.tab.unwrap());
+                if code == "WRONG_ORIGIN" {
+                    self.frozen.insert(key, Freeze::Origin);
+                } else {
+                    self.frozen.entry(key).or_insert(Freeze::Debugger);
+                }
                 return;
             }
             "TAB_ID_REQUIRED"
@@ -161,7 +176,7 @@ impl Memory {
         tab: u64,
         reset: bool,
     ) -> (u8, &str, bool, bool) {
-        let frozen = self.frozen.contains(&(thread.to_owned(), tab));
+        let frozen = self.frozen.contains_key(&(thread.to_owned(), tab));
         let Some(state) = self
             .origins
             .get_mut(&(thread.to_owned(), origin.to_owned()))

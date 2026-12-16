@@ -3,6 +3,7 @@ import { nativePicture, reviewCapable, discardPictures } from "./native-picture"
 import { browserSiteTarget } from "./browser-site-target"
 import { articleOrigin } from "./native-article"
 import { mailtoSource, plainMailto } from "./native-mailto"
+import { taskWindows } from "./task-windows"
 
 type Result = { success: boolean; error?: string; data?: any }
 type Client = {
@@ -10,7 +11,10 @@ type Client = {
   isNativeDesktop(): boolean
   send(data: object): boolean
 }
-export type ToolConnection = { current(): boolean; native: boolean; navigationKey?: unknown; outbound?: boolean }
+export type ToolConnection = {
+  current(): boolean; native: boolean; navigationKey?: unknown; outbound?: boolean
+  boundCurrent?: boolean; boundWindow?: boolean; background?: boolean
+}
 type Bridge = { execute(name: string, params: Record<string, any>, scope: unknown, context: unknown, connection: ToolConnection): Promise<Result> }
 
 const changed = {success:false, error:"SITE_TARGET_UNAVAILABLE"}
@@ -78,6 +82,20 @@ async function currentPage(): Promise<chrome.tabs.Tab[]> {
     !tabs[0].discarded && !tabs[0].pendingUrl ? tabs : []
 }
 
+/** The user's original current-page target must survive the time spent
+ * reviewing. An opaque keyed token covers window-independent tab id, route,
+ * query and document generation. No URL or page text is sent at this stage. */
+export async function pinCurrentPage(): Promise<string | undefined> {
+  return (await nativeSiteHint())?.pin
+}
+
+export async function nativeSiteHint() {
+  const [tab] = await currentPage()
+  if (!tab || !tab.id || taskWindows.busy(tab.id)) return
+  const site = await target(tab)
+  if (site) return { hostname: site.hostname, context_tab_id: tab.id, pin: site.navigation_key }
+}
+
 async function expecting(connection:ToolConnection, tabId:number|undefined, url:string, run:()=>Promise<Result>) {
   let parsed:URL
   try { parsed=new URL(url) } catch { return changed }
@@ -114,7 +132,10 @@ export async function runConnectedTool(client: Client, bridge: Bridge, msg: any,
   log("info","extension.tool.start",meta)
   try {
     const result = await bridge.execute(msg.tool_name,msg.params,msg.locator_scope,msg.task_context,
-      {current, native, navigationKey:msg.navigation_key, ...(native && msg.outbound === true ? {outbound:true} : {})})
+      {current, native, navigationKey:msg.navigation_key,
+        ...(native && msg.bound_current === true ? {boundCurrent:true} : {}),
+        ...(native && msg.bound_window === true ? {boundWindow:true} : {}),
+        ...(native && msg.outbound === true ? {outbound:true} : {})})
     if (!current()) return
     log(result?.success === true ? "info" : "warn","extension.tool.finish",{...meta, success:result?.success === true})
     if (current()) client.send({...frame,result})
@@ -217,6 +238,8 @@ export async function withToolConnection(connection: ToolConnection | undefined,
   if (!connection) return run()
   if (!connection.current()) return changed
   if (!connection.native) return run()
+  if (connection.boundWindow && !connection.background) return changed
+  if (connection.boundCurrent && ((await currentPage())[0]?.id !== params.tabId || !connection.current())) return changed
   const currentOnly = params.current_only === true
   if (currentOnly && (connection.outbound || !["list_tabs","get_page_text"].includes(tool))) return changed
   if (tool === "list_tabs" && params.__site_context_tab_id === undefined) {
@@ -226,9 +249,11 @@ export async function withToolConnection(connection: ToolConnection | undefined,
     const candidates = new Map<number,SharedTab>()
     const source = currentOnly ? await currentPage() : await chrome.tabs.query(connection.outbound ? {active:true} : {})
     for (const tab of source) {
+      if (tab.id && taskWindows.busy(tab.id)) continue
       if (connection.outbound && (!tab.active || tab.discarded || !Number.isInteger(tab.windowId) || tab.windowId < 0)) continue
       const site = await target(tab)
       if (!connection.current()) return changed
+      if (currentOnly && connection.navigationKey !== undefined && site?.navigation_key !== connection.navigationKey) return changed
       if (!site) continue
       // The keyed fingerprint covers query and fragment. Neither leaves
       // the worker. Rust retains the fingerprint locally, outside the model.
@@ -273,7 +298,7 @@ export async function withToolConnection(connection: ToolConnection | undefined,
     // This variant never carries a page grant or an outbound task. Old hosts
     // and the model-facing path retain the reviewed homepage contract below.
     if (Object.hasOwn(params, "requested_url")) {
-      if (connection.outbound || connection.navigationKey !== undefined || Object.keys(params).length !== 4 ||
+      if (connection.outbound || connection.navigationKey !== undefined || Object.keys(params).length !== (params.task_window === true ? 5 : 4) ||
           params.requested_url !== true || params.active !== false || params.wait_for_load !== true ||
           !requestedAddress(params.url)) return changed
       return expecting(connection, undefined, params.url, run)
@@ -337,7 +362,7 @@ export async function withToolConnection(connection: ToolConnection | undefined,
     ? await expecting(connection,params.tabId,params.target_url,run)
     : await run()
   if (!connection.current() || ((reads.has(tool) || horizontal) && !await matches(params.tabId,connection.navigationKey))) return changed
-  if (currentOnly && !await stillCurrent()) return changed
+  if ((currentOnly || connection.boundCurrent && reads.has(tool)) && !await stillCurrent()) return changed
   if (connection.outbound && reads.has(tool) && (!await activeShare(params.tabId,connection.navigationKey) || !connection.current())) return changed
   if (tool==="get_page_text" && result.success && result.data && typeof result.data==="object") {
     // The ordinary text approval never carries the optional comparison.

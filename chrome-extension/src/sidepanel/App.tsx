@@ -4,7 +4,9 @@ import { openWorkbench } from "./navigation/open-workbench"
 // CMspark Browser Agent — Root App Component
 
 import { Component, useState, useRef, useCallback, useEffect, useContext, useLayoutEffect } from "react"
-import { ReviewComposer, type CurrentComposer, type Review } from "./components/TurnReferences"
+import { ReviewComposer, TurnReferences, type CurrentComposer, type Matches, type Review } from "./components/TurnReferences"
+import { WebTarget } from "./components/WebTarget"
+import { canRequestWindow, refersToCurrentPage } from "../utils/web-request"
 import { useWebSocket } from "./hooks/useWebSocket"
 import { useCapabilityMode } from "./hooks/useCapabilityMode"
 import { ToastHost, useToastQueue } from "./components/ToastHost"
@@ -339,6 +341,21 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
   const [firstThreadId, setFirstThreadId] = useState<string | null>(null)
   const draftOwner = state.activeThreadId === firstThreadId ? null : state.activeThreadId
   const text = drafts.get(draftOwner) || ""
+  const [windowFor,setWindowFor] = useState<string|null>(null)
+  const [supportsWindow,setSupportsWindow] = useState(false)
+  useEffect(()=>{
+    let live = true
+    setSupportsWindow(false)
+    if (state.connectionState==="connected") void chrome.runtime.sendMessage({ type:"chat.context.support" })
+      .then(reply=>{ if (live) setSupportsWindow(reply?.taskWindows===true) }).catch(()=>{})
+    return ()=>{ live=false }
+  },[state.connectionState])
+  const [suggestion,setSuggestion] = useState<{thread:string;input:string;result:Matches}>()
+  const [matchPending,setMatchPending] = useState(false)
+  const candidate = supportsWindow && !!state.config.native_approval_policy && canRequestWindow(text)
+  const current = refersToCurrentPage(text)
+  useEffect(()=>{ if (!candidate || draftOwner!==windowFor) setWindowFor(null) },[candidate,draftOwner,windowFor])
+  useEffect(()=>{ setSuggestion(undefined) },[draftOwner,text])
   const setText = useCallback((change: string | ((previous: string) => string)) => {
     setDrafts(previous => {
       const before = previous.get(draftOwner) || ""
@@ -638,7 +655,7 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
     }
   }
 
-  const handleSend = (overrideFiles?: FileAttachment[], opts?: { enqueue?: boolean;review?: Review }) => {
+  const handleSend = (overrideFiles?: FileAttachment[], opts?: { enqueue?: boolean;review?: Review; siteReview?:string }) => {
     const files = Array.isArray(overrideFiles) ? overrideFiles : selectedFilesRef.current
     const trimmed = textRef.current.trim()
     const sendAllowed =
@@ -649,6 +666,29 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
     if (!sendAllowed || sendingRef.current) return
     if (!trimmed && files.length === 0) return
     if (!state.activeThreadId) { void startFirstThread(); return }
+    if (state.config.native_approval_policy && supportsWindow && (current || candidate) && chatContext?.include_page!==false &&
+        chatContext?.automatic_knowledge!==false && !chatContext?.knowledge_ids && !chatContext?.skill_ids &&
+        !opts?.review && !opts?.siteReview && !opts?.enqueue && !threadBusy && !files.length &&
+        !threadRefs.length && !isWorker && !taskActive && reviewer?.current &&
+        reviewer.current.thread===state.activeThreadId && reviewer.current.text===trimmed) {
+      if (suggestion?.thread===state.activeThreadId && suggestion.input===trimmed) return
+      const thread = state.activeThreadId
+      setMatchPending(true)
+      sendingRef.current = true
+      void chrome.runtime.sendMessage({type:"knowledge.match_context",thread_id:thread,message:trimmed,
+        include_page:current,requested_site:!current && candidate,user_gesture:true}).catch(()=>undefined).then(reply=>{
+          setMatchPending(false)
+          sendingRef.current = false
+          if (reviewer.current?.thread!==thread || reviewer.current.text!==trimmed) return
+          if (!reply?.native || !Array.isArray(reply.choices) || !reply.token) {
+            setFileError("本机资料匹配未完成，输入已保留。请重试或在对话上下文关闭「推荐时参考网站域名」。")
+            return
+          }
+          if (reply.choices.length) setSuggestion({thread,input:trimmed,result:reply})
+          else reviewer.current.submit(undefined,reply.token)
+        })
+      return
+    }
     if (threadBusy) {
       if (files.length > 0) return
       sendingRef.current = true
@@ -878,11 +918,14 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
             created_at: new Date().toISOString(),
           },
         })
-        chrome.runtime.sendMessage({
+        const sentThread = state.activeThreadId
+        const pending = chrome.runtime.sendMessage({
           type: "chat.send",
           threadId: state.activeThreadId,
           message: trimmed,
           ...(opts?.review ? {context_review:opts.review} : {skillIds,chat_context:chatContext}),
+          ...(opts?.siteReview ? {siteReview:opts.siteReview} : {}),
+          ...(candidate && surface.mode==="local" && windowFor===state.activeThreadId ? {taskWindow:true} : {}),
           clientMessageId,
           context_refs: context_refs.length ? context_refs : undefined,
         })
@@ -890,6 +933,20 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
         if (state.activeThreadId) {
           dispatch({ type: "SET_THREAD_BUSY", threadId: state.activeThreadId, busy: true })
         }
+        void pending.catch(()=>undefined).then(reply=>{
+          if (reply?.ok) return
+          dispatch({type:"SET_THREAD_BUSY",threadId:sentThread,busy:false})
+          if (reply?.ok===false) {
+            dispatch({type:"REMOVE_MESSAGE",id:clientMessageId})
+            setDrafts(previous=>{
+              if (previous.has(sentThread)) return previous
+              return new Map(previous).set(sentThread,trimmed)
+            })
+          }
+          if (activeThreadIdRef.current!==sentThread) return
+          dispatch({type:"SET_PROCESSING",isProcessing:false})
+          setFileError(reply?.ok===false ? reply.error || "未发送，请确认桌面连接。" : "发送结果未知，请先核对对话记录。")
+        })
       }
 
       setText("")
@@ -908,10 +965,10 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
     const input=text.trim()
     reviewer.current=canSend && thread && input && !threadBusy && !isWorker && !taskActive &&
         !threadRefs.length && !selectedFiles.length && voice.liveOverlay===null
-      ? {thread,text:input,submit(review) {
+      ? {thread,text:input,submit(review,siteReview) {
           if(sendingRef.current || selectedFilesRef.current.length || input!==textRef.current.trim() ||
              activeThreadIdRef.current!==thread) return false
-          handleSend(undefined,{review})
+          handleSend(undefined,{review,siteReview})
           return true
         }}
       : null
@@ -958,6 +1015,14 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
         onRemove={removeFile}
       />
       <ThreadRefChips threadRefs={threadRefs} onDismiss={dismissThreadRef} />
+      {state.config.native_approval_policy && state.activeThreadId && !isWorker && !needsConnection &&
+        <WebTarget key={state.activeThreadId} thread={state.activeThreadId} busy={threadBusy}
+          opening={candidate && !selectedFiles.length && surface.mode==="local"}
+          current={current && !selectedFiles.length} matching={matchPending} selected={windowFor===state.activeThreadId}
+          select={on=>setWindowFor(on ? state.activeThreadId : null)} />}
+      {suggestion && suggestion.thread===state.activeThreadId && suggestion.input===text.trim() &&
+        <TurnReferences key={suggestion.result.token} thread={suggestion.thread} includePage
+          docs={state.knowledgeDocs} close={()=>setSuggestion(undefined)} suggestion={suggestion} />}
       <AtThreadPopover
         threads={state.threads}
         excludeId={state.activeThreadId}

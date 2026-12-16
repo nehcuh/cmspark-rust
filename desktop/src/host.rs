@@ -731,17 +731,13 @@ impl Host {
                     state: &mut self.cruise,
                     db,
                 });
-            let current = run
-                .web_intent
-                .as_ref()
-                .is_some_and(|i| i.goal == web_intent::Goal::Current);
             let (mut frames, rx) = self.browser.dispatch_chat(
                 peer,
                 &run.turn.thread,
                 &call.name,
                 call.args.take(),
                 authority,
-                current,
+                run.web_intent.as_ref(),
             )?;
             if let Some(notice) = remote_notice {
                 for (_, frame) in &mut frames {
@@ -1375,9 +1371,13 @@ impl Workspace {
                     if cancel.load(std::sync::atomic::Ordering::Acquire) {
                         return Err("已停止打开网页。".into());
                     }
-                    let receipt = dispatch("create_tab", json!({"url":target.address()})).map_err(
-                        |_| "未确认打开网页。请核对 Chrome 后台标签和扩展版本，勿重复操作。",
-                    )?;
+                    let receipt = dispatch("create_tab", json!({"url":target.address()})).map_err(|_| {
+                        if target.task_window() {
+                            "无法确认任务窗口，目标可能重定向或已被接手。请在 Chrome 核对登录和地址，勿重复执行。"
+                        } else {
+                            "未确认打开网页。请核对 Chrome 后台标签和扩展版本，勿重复操作。"
+                        }
+                    })?;
                     let id = receipt["data"]["id"]
                         .as_u64()
                         .ok_or("未收到打开网页的回执。")?;
@@ -1388,9 +1388,14 @@ impl Workspace {
                         .as_ref()
                         .is_some_and(|i| i.goal == web_intent::Goal::Open)
                     {
+                        let place = if target.task_window() {
+                            "任务窗口"
+                        } else {
+                            "后台标签页"
+                        };
                         let _ = tx.send_blocking(Event::Chunk(
                             ticket,
-                            format!("Chrome 已在后台标签页 #{id} 打开 {}。", target.address()),
+                            format!("Chrome 已在{place} #{id} 打开 {}。", target.address()),
                         ));
                         return Ok(None);
                     }
@@ -1411,13 +1416,43 @@ impl Workspace {
                 if chrome {
                     web_intent::guide(&mut messages, intent.as_ref(), opened);
                 }
-                endpoint.with_tools(&model, messages, cancel.clone(), tools, dispatch, |chunk| {
-                    if guided {
-                        final_text.borrow_mut().push_str(&chunk);
-                    } else {
-                        let _ = tx.send_blocking(Event::Chunk(ticket, chunk));
+                let task = intent.as_ref().is_some_and(web_intent::Intent::task_window);
+                let mut tools = tools;
+                if task {
+                    tools.retain(|t| {
+                        t["function"]["name"]
+                            .as_str()
+                            .is_some_and(web_intent::window_tool)
+                    });
+                }
+                let scoped_dispatch = |name: &str, args: Value| {
+                    if task
+                        && (!web_intent::window_tool(name)
+                            || opened.is_none()
+                            || args["tabId"].as_u64() != opened)
+                    {
+                        return Err("任务窗口仅限操作已核对的网页。".into());
                     }
-                })
+                    dispatch(name, args)
+                };
+                let result = endpoint.with_tools(
+                    &model,
+                    messages,
+                    cancel.clone(),
+                    tools,
+                    scoped_dispatch,
+                    |chunk| {
+                        if guided {
+                            final_text.borrow_mut().push_str(&chunk);
+                        } else {
+                            let _ = tx.send_blocking(Event::Chunk(ticket, chunk));
+                        }
+                    },
+                );
+                if task && result.is_err() {
+                    return Err("任务窗口未取得完整回执。若页面未响应、需要登录或人工操作，请接手核对，勿重复提交。".into());
+                }
+                result
             })();
             let result = if guided {
                 let outcome = receipts.finish(result);

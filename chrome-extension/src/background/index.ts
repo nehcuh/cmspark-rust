@@ -8,7 +8,9 @@ import { forwardSiteCounterSettings, noteSiteCounterUiSelection } from "./site-c
 import { WSClient } from "./ws-client"
 import { discardDownloads } from "./native-download"
 import { consentPicture, readPicture, discardPictures } from "./native-picture"
-import { nativeNavigationSignal, outboundSelectionChanged, runConnectedTool } from "./native-browser-guard"
+import { nativeNavigationSignal, nativeSiteHint, outboundSelectionChanged, pinCurrentPage, runConnectedTool } from "./native-browser-guard"
+import { taskWindows } from "./task-windows"
+import { refersToCurrentPage } from "../utils/web-request"
 import { forgetBrowserDocument } from "./browser-site-target"
 import { forwardConfigGet } from "./config-get-forward"
 import { forwardNativeCruise } from "./native-cruise"
@@ -106,7 +108,7 @@ const recordingReader = createRecordingReader(frame => wsClient?.getState() === 
 registerMeetingPlayback(recordingReader.open)
 const meetingVisualRelay = createMeetingVisualRelay()
 const notesRelay = createObsidianRelay()
-const contextMatches = createContextMatchRelay()
+const contextMatches = createContextMatchRelay(nativeSiteHint)
 const enterpriseTrust = createEnterpriseTrustRelay()
 const cockpitNativeRelay = createCockpitNativeRelay(() => {
   const current = wsClient?.desktopBrowserConnectionCurrent() ?? (() => false)
@@ -330,6 +332,13 @@ function cancelDisconnectNotification() {
 function init() {
   loadExtensionConfig()
   browserBridge = new BrowserBridge(pageSanitizer)
+  taskWindows.listen((task, abort) => {
+    browserBridge.invalidateInteractiveSnapshots(task.tab)
+    if (abort) {
+      wsClient.send(nativeNavigationSignal(task.tab))
+      wsClient.send({ type:"chat.abort", thread_id:task.owner.thread_id })
+    }
+  })
   keepAlive = new KeepAlive()
 
   wsClient = new WSClient({
@@ -342,6 +351,7 @@ function init() {
       discardDownloads()
       notesRelay.disconnect()
       contextMatches.disconnect()
+      taskWindows.disconnect()
       recordingReader.disconnect()
       clearMirrorOnDisconnect()
       desktopBrowserPeer.reset()
@@ -676,6 +686,9 @@ async function handleCompanionMessage(msg: any) {
   }
 
   if ((msg.type === "chat.aborted" || msg.type === "thread.deleted") && typeof msg.thread_id === "string") browserBridge?.invalidateInteractiveSnapshotThread(msg.thread_id)
+  if (typeof msg.thread_id === "string" && ["chat.done","chat.error","chat.aborted","thread.deleted"].includes(msg.type)) {
+    taskWindows.finish(msg.thread_id)
+  }
 
   if (msg.type === "tool.execute") {
     await runConnectedTool(wsClient, browserBridge, msg, logToCompanion)
@@ -687,6 +700,8 @@ async function handleCompanionMessage(msg: any) {
     noteComputerTaskEvent(msg)
   }
   if (msg.type === "security.confirmation.request") {
+    if (msg.risk_category === "browser" && wsClient?.isNativeDesktop() &&
+        typeof msg.thread_id === "string" && taskWindows.state(msg.thread_id) === "running") msg.browser_task_window = true
     noteSecurityConfirmationRequest(msg)
   }
   if (
@@ -714,7 +729,9 @@ async function handleCompanionMessage(msg: any) {
   // security.confirmation.request，只是不再一律抢焦点。
   // Focus is background-driven — Cockpit must not self-focus on every confirm.
   const focusEvent = cockpitFocusEventFromMessage(msg)
-  if (focusEvent && decideCockpitFocus(focusEvent, cockpitArmState) === "open_focus") {
+  const manualOpen = msg.type === "security.confirmation.request" && msg.browser_task_window === true &&
+    wsClient?.isNativeDesktop() && msg.risk_category === "browser"
+  if (!manualOpen && focusEvent && decideCockpitFocus(focusEvent, cockpitArmState) === "open_focus") {
     const stillCurrent = () => {
       if (decideCockpitFocus(focusEvent, cockpitArmState) !== "open_focus") return false
       const snapshot = getHydrateSnapshot()
@@ -877,7 +894,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
     }
     switch (message?.type) {
       case "chat.context.support":
-        sendResponse({ supported: wsClient.supportsChatContext(), native:wsClient.isNativeDesktop() })
+        sendResponse({ supported: wsClient.supportsChatContext(), native:wsClient.isNativeDesktop(), taskWindows:wsClient.supportsTaskWindows() })
         return true
       case "knowledge.match_context":
         return contextMatches.forward(message,sender,wsClient,sendResponse)
@@ -960,9 +977,31 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
         return true
       }
 
+      case "browser.window.status":
+      case "browser.window.takeover": {
+        if (!workspaceSenderAllowed(sender,chrome.runtime.id) || !wsClient?.isNativeDesktop() ||
+            typeof message.threadId !== "string" || !message.threadId || message.threadId.length>128) {
+          sendResponse({ok:false})
+          return false
+        }
+        if (message.type === "browser.window.takeover" && message.user_gesture === true) {
+          taskWindows.takeover(message.threadId).then(ok=>sendResponse({ok})).catch(()=>sendResponse({ok:false}))
+          return true
+        }
+        sendResponse({ok:true,state:taskWindows.state(message.threadId)})
+        return false
+      }
+
       case "chat.send": {
-        if (message.context_review !== undefined && (!wsClient.isNativeDesktop() || message.enqueue || message.steer ||
-            !contextMatches.claim(message,sender))) {
+        if (message.taskWindow !== undefined && (message.taskWindow !== true || !wsClient.supportsTaskWindows() ||
+            !workspaceSenderAllowed(sender,chrome.runtime.id) || message.enqueue || message.steer)) {
+          sendResponse({ok:false,error:"请从已连接的普通对话中发送任务窗口请求。"})
+          return false
+        }
+        const source: {pin?:string} = {}
+        if ((message.context_review !== undefined || message.siteReview !== undefined) &&
+            (!wsClient.isNativeDesktop() || message.enqueue || message.steer ||
+            !contextMatches.claim(message,sender,source))) {
           const error="本次资料选择已失效，请在原对话重新核对。"
           if(workspaceSenderAllowed(sender,chrome.runtime.id))
             void chrome.runtime.sendMessage({type:"chat.error",thread_id:message.threadId,error}).catch(()=>{})
@@ -995,7 +1034,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
               /* panel/cockpit may be closed */
             })
         }
-        const sendCreate = (context?: ActiveTabContext) => {
+        const sendCreate = (context?: ActiveTabContext, pin?: string) => {
           const frame =
             message.steer === true
               ? {
@@ -1010,6 +1049,8 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
                   skill_ids: message.skillIds,
                   clientMessageId,
                   chat_context: message.chat_context,
+                  ...(message.taskWindow === true ? {browser_task_window:true} : {}),
+                  ...(pin !== undefined ? {browser_source:pin} : {}),
                   ...(message.context_review !== undefined ? {context_review:message.context_review} : {}),
                   ...(message.enqueue === true ? { enqueue: true } : {}),
                   ...(context || {}),
@@ -1023,6 +1064,19 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
             echoUser(true)
           }
           sendResponse({ ok: sent })
+        }
+        if (wsClient.isNativeDesktop() && !message.steer && !message.enqueue && !message.taskWindow &&
+            refersToCurrentPage(userText)) {
+          if (source.pin !== undefined) {
+            sendCreate(undefined, source.pin)
+            return true
+          }
+          const current = wsClient.desktopBrowserConnectionCurrent()
+          void withHostnameBudget(pinCurrentPage, 1200).then(pin => {
+            if (current()) sendCreate(undefined, pin ?? "")
+            else sendResponse({ok:false,error:"连接已变化，请重新发送。"})
+          })
+          return true
         }
         if (wsClient.isNativeDesktop() || message.steer === true || message.chat_context?.include_page === false) {
           sendCreate()
@@ -1170,6 +1224,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
       }
 
       case "chat.abort":
+        if (workspaceSenderAllowed(sender,chrome.runtime.id)) taskWindows.finish(message.threadId || message.thread_id)
         wsClient.send({
           type: "chat.abort",
           thread_id: message.threadId || message.thread_id,
@@ -2431,6 +2486,8 @@ chrome.tabs.onActivated?.addListener(info => {
   }
 })
 chrome.tabs.onDetached?.addListener(tabId => {
+  forgetBrowserDocument(tabId)
+  browserBridge?.invalidateInteractiveSnapshots(tabId)
   if (wsClient?.isNativeDesktop() && wsClient.desktopBrowserConnectionCurrent()()) {
     wsClient.send(nativeNavigationSignal(tabId))
   }

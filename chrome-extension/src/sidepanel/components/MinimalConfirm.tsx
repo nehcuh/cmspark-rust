@@ -133,7 +133,7 @@ export function MinimalConfirm({ compact = false }: { compact?: boolean } = {}) 
   // A newer head increments the generation and the stale cleanup does not steal
   // focus back. Mounting with an empty queue must not focus the composer.
   useEffect(() => {
-    if (!request) return
+    if (!request || request.browser_task_window) return
     const generation = ++focusGeneration.current
     const previous = document.activeElement
     if (
@@ -171,7 +171,7 @@ export function MinimalConfirm({ compact = false }: { compact?: boolean } = {}) 
   if (!request) return null
   if (request.cockpit_only) return (
     <div role="status" data-minimal-confirm="" style={{display:"flex", gap:8, alignItems:"center", padding:"6px 10px"}}>
-      <span style={{flex:1, minWidth:0, fontSize:12, color:tokens.text, overflowWrap:"anywhere"}}>{request.tool_name} 等待核对</span>
+      <span style={{flex:1, minWidth:0, fontSize:12, color:tokens.text, overflowWrap:"anywhere"}}>{request.browser_task_window ? "任务窗口等你核对" : request.tool_name+" 等待核对"}</span>
       <button type="button" ref={denyBtnRef} style={{...btnCompact, color:tokens.actionInk, background:tokens.actionPrimary}}
         onClick={() => chrome.runtime.sendMessage({ type:"cockpit.open" })}>前往确认台</button>
     </div>

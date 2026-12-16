@@ -260,7 +260,7 @@ fn authenticate(raw: TcpStream, shared: &Shared, id: u64) -> Option<WebSocket<St
         &mut socket,
         json!({"type":"auth.ok","protocol_version":1,"protocol_min":1,
         "protocol_max":1,"negotiated_protocol_version":1,"native_auth":1,"proof":proof,
-        "chat_context_controls":1,"file_upload_parts":1}),
+        "chat_context_controls":1,"file_upload_parts":1,"browser_task_windows":1}),
     )?;
     socket.set_config(|config| {
         config.max_write_buffer_size = MAX_MSG + 128 * 1024;

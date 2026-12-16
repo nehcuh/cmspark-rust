@@ -9,6 +9,7 @@ export function interactiveSnapshotInWorld(this: Element | undefined, request: {
   articlePattern?: string; mailtoPattern?: string; expectedSource?: string;
   fields?: Array<{element_id: number; value: string}>; destination?: number; url?: string;
   expected?: { index: number; signature: string }
+  isolated?: { key: string; route: string; siblings?: number[]; background?: boolean }
 }, expectedDocument?: Document, ...siblings: Element[]): any {
   const start = performance.now()
   let visits = 0, complete = true
@@ -135,7 +136,8 @@ export function interactiveSnapshotInWorld(this: Element | undefined, request: {
       let state = disabled ? "disabled" : readonly ? "readonly" : "ready"
       if (!disabled && !readonly && field) state = (node as HTMLInputElement).value.length === 0 ? "empty" : "filled"
       else if (!disabled && !readonly && node instanceof HTMLInputElement && ["checkbox", "radio"].includes(node.type)) state = node.checked ? "checked" : "unchecked"
-      const actionable = !!label && !disabled && !readonly && hit(node, rect)
+      const actionable = !!label && !disabled && !readonly && hit(node, rect) &&
+        !(request.isolated?.background && node instanceof HTMLAnchorElement)
       rows.push({ id: rows.length + 1, role, label, exact_label: exactLabel && !!label, state, can_click: actionable && clickable, can_type: actionable && field, ambiguous: false })
       nodes.push(node); rects.push(rect)
     }
@@ -190,13 +192,41 @@ export function interactiveSnapshotInWorld(this: Element | undefined, request: {
       }
       return { tags, truncated: !complete, url: url.href }
     }
-    if (request.mode === "collect") return gather()
-    const target = this, expected = request.expected
+    let target = this
+    const expected = request.expected
+    let verified: ReturnType<typeof gather> | undefined
+    if (request.isolated) {
+      // chrome.scripting cannot marshal a live node. Retain weak identities in
+      // the extension's isolated world only. Never resolve an element again
+      // by label, selector or ordinal if the original node was replaced.
+      type Handle = { expires: number; nodes: WeakMap<Element,number>; doc: Document }
+      const host = globalThis as typeof globalThis & { __cmLiveRows?: Map<string, Handle> }
+      const handles = host.__cmLiveRows ??= new Map<string, Handle>()
+      const { key, route, background } = request.isolated
+      if (window !== window.top || location.href !== route || (background && document.hasFocus())) return { refused: "SNAPSHOT_STALE" }
+      for (const [id, h] of handles) if (performance.now() >= h.expires || h.doc !== document) handles.delete(id)
+      if (request.mode === "collect") {
+        if (handles.size >= 32) handles.delete(handles.keys().next().value!)
+        const { rows, rects, complete, signature, nodes } = gather()
+        if (complete) handles.set(key, { doc: document, expires: performance.now() + 30000,
+          nodes: new WeakMap(nodes.map((n,i)=>[n,i] as const)) })
+        return { rows, rects, complete, signature }
+      }
+      const h = handles.get(key)
+      handles.delete(key)
+      if (!h || !expected) return { refused: "SNAPSHOT_STALE" }
+      expectedDocument = h.doc
+      verified = gather()
+      const others = request.isolated.siblings ?? []
+      if ([expected.index, ...others].some(i => h.nodes.get(verified!.nodes[i]) !== i)) return { refused: "SNAPSHOT_STALE" }
+      target = verified.nodes[expected.index]
+      siblings = others.map(i=>verified!.nodes[i])
+    } else if (request.mode === "collect") return gather()
     if (!target || !expected || target.ownerDocument !== document || expectedDocument !== document || !target.isConnected) return { refused: "SNAPSHOT_STALE" }
     const rect = visibleRect(target)
     if (!rect) return { refused: complete ? "SNAPSHOT_STALE" : "SNAPSHOT_INCOMPLETE" }
     if (!hit(target, rect)) return { refused: "ELEMENT_OCCLUDED" }
-    const current = gather()
+    const current = verified ?? gather()
     if (!current.complete) return { refused: "SNAPSHOT_INCOMPLETE" }
     if (current.nodes[expected.index] !== target || current.signature !== expected.signature) return { refused: "SNAPSHOT_STALE" }
     const row = current.rows[expected.index]
@@ -306,10 +336,30 @@ export function interactiveSnapshotInWorld(this: Element | undefined, request: {
     if (request.action === "click") {
       // A nested button cannot stand in for a URL or a form submission.
       if (!row.can_click || target.parentElement?.closest("a[href]") ||
+          (request.isolated?.background && target instanceof HTMLAnchorElement) ||
           (target instanceof HTMLButtonElement && target.form && target.type !== "button")) {
         return { refused: "SNAPSHOT_UNSUPPORTED_CONTROL" }
       }
-      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) HTMLElement.prototype.focus.call(target)
+      if (!request.isolated?.background && (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) HTMLElement.prototype.focus.call(target)
+      if (request.isolated?.background) {
+        // An untrusted click can be ignored. Wait briefly for an observable
+        // response without disclosing the page's text or attempting a replay.
+        const node = target
+        const checked = node instanceof HTMLInputElement && node.checked
+        return new Promise(resolve => {
+          const finish = (changed:boolean) => {
+            observer.disconnect()
+            clearTimeout(timer)
+            resolve({clicked:true, locator_kind:"snapshot", page_changed:changed, effect_verified:false})
+          }
+          const observer = new MutationObserver(() => finish(true))
+          const timer = setTimeout(()=>finish(false), 1200)
+          observer.observe(document.documentElement, {childList:true, subtree:true, characterData:true,
+            attributes:true,attributeFilter:["aria-expanded","aria-checked","open","hidden","disabled"]})
+          HTMLElement.prototype.click.call(node)
+          if (node instanceof HTMLInputElement && checked!==node.checked) finish(true)
+        })
+      }
       HTMLElement.prototype.click.call(target)
       return { clicked: true, locator_kind: "snapshot" }
     }
@@ -318,6 +368,7 @@ export function interactiveSnapshotInWorld(this: Element | undefined, request: {
       const prototype = target instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype
       Object.getOwnPropertyDescriptor(prototype, "value")!.set!.call(target, request.value)
       target.dispatchEvent(new Event("input", { bubbles: true })); target.dispatchEvent(new Event("change", { bubbles: true }))
+      if (!target.isConnected || sensitive(target) || (target as HTMLInputElement).value !== request.value) return { refused: "SNAPSHOT_STALE" }
       return { typed: true, locator_kind: "snapshot", chars: Array.from(request.value).length }
     }
     return { refused: "SNAPSHOT_UNSUPPORTED_CONTROL" }

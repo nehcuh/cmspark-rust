@@ -1273,7 +1273,7 @@ impl Workspace {
         });
         // Resolve only direct, fresh text. Never derive a new opening request
         // from a queued replay, a task loop, a file name or injected context.
-        let web_intent = if self.host.browser.panel_surface(peer)
+        let mut web_intent = if self.host.browser.panel_surface(peer)
             && !regen
             && files.is_none()
             && m.get("native_expected_context").is_none()
@@ -1289,6 +1289,21 @@ impl Workspace {
         } else {
             None
         };
+        if let Some(ref mut intent) = web_intent {
+            intent.bind_source(&m["browser_source"])?;
+        }
+        if m.get("browser_task_window").is_some() {
+            if m["browser_task_window"] != true || !local || m["type"] != "chat.create" {
+                return Err("请在普通对话中选择本机模型，明确指定要打开的网页。".into());
+            }
+            let intent = web_intent
+                .ok_or(
+                    "任务窗口需要本轮明确的打开指令，例如「打开 https://example.com/ 并总结」。",
+                )?
+                .in_task_window()?;
+            intent.check(&tools, local)?;
+            web_intent = Some(intent);
+        }
         if self.host.loops.contains_key(&public)
             && (regen || tools.is_empty() || !store::packs::permits(&row, "run_progress_propose"))
         {

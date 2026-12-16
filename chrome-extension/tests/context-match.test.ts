@@ -64,6 +64,14 @@ test("one-shot context review keeps questions on the paired desktop, with option
       assert.equal(relay.claim(request,sender),true)
       assert.equal(relay.claim(request,sender),false)
     }
+    assert.equal(relay.forward({...message,requested_site:true,include_page:true},sender,client,r=>replies.push(r)),true)
+    const opening=frames.shift()
+    assert.equal(lookups,1)
+    assert.equal(opening.requested_site,true)
+    assert.equal(opening.hostname,undefined)
+    relay.receive({id:opening.id,native:true,type:"knowledge.context_matches",thread_id:"thread",choices:[],token:"explicit"})
+    assert.equal(relay.claim({threadId:"thread",siteReview:"explicit"},sender),true)
+    replies.shift()
     relay.forward(message,sender,client,r=>replies.push(r))
     online=false
     relay.receive({id:frames.shift().id,native:true,type:"knowledge.context_matches",thread_id:"thread",choices:[{}],token:"confirmed"})

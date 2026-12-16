@@ -1,6 +1,7 @@
 // Browser Bridge — executes tool calls via Chrome APIs and CDP
 
 import { InteractiveSnapshotController } from "./interactive-snapshot-controller"
+import { taskWindows } from "./task-windows"
 import { SnapshotRefusal, hasSnapshotLocator, snapshotOwner, type SnapshotOwner, type SnapshotSlot } from "./interactive-snapshot-cache"
 import { PageSanitizer, pageSanitizer } from "./page-sanitizer"
 import { fetchImageAsBase64, promoteFetchSrc, sanitizeImageDim } from "./image-extract-utils"
@@ -142,14 +143,14 @@ export class BrowserBridge {
     // Local identity exists before an administrator registers the first grant.
     void enterpriseProfileId().catch(() => {})
     this.sanitizer = sanitizer || pageSanitizer
-    chrome.debugger.onDetach.addListener((source) => {
+    chrome.debugger?.onDetach?.addListener((source) => {
       if (source.tabId) {
         this.attachedTabs.delete(source.tabId)
         this.snapshots.cache.invalidateTab(source.tabId)
         console.log(`[BrowserBridge] Tab ${source.tabId} detached externally from debugger.`)
       }
     })
-    if (chrome.debugger.onEvent?.addListener && chrome.tabs.onRemoved?.addListener) {
+    if (chrome.debugger?.onEvent?.addListener && chrome.tabs.onRemoved?.addListener) {
       this.snapshotEventsReady = true
       chrome.debugger.onEvent.addListener((source, method) => {
         if (typeof source.tabId !== "number") return
@@ -194,11 +195,17 @@ export class BrowserBridge {
       tabId,
       downloadBusyTabs: this.downloadBusyTabs,
       tabQueueRun: (id, fn) => this.tabQueue.run(id, fn),
-      executeInner: (name, p) => withToolConnection(connection, name, p,
-        () => this.executeInner(name, p, owner, observation, taskOwner, connection),
-        () => this.ensureAttached(p.tabId),
-        (url, windowId, review) => this.createTab({url,active:false,wait_for_load:true},
-          taskOwner, connection, {windowId,review})),
+      executeInner: async (name, p) => {
+        const scope = connection && tabId && taskWindows.busy(tabId)
+          ? await taskWindows.bind(tabId,name,taskOwner,connection)
+          : connection
+        if (connection && !scope) return {success:false,error:"TASK_WINDOW_STOPPED"}
+        return withToolConnection(scope, name, p,
+          () => this.executeInner(name, p, owner, observation, taskOwner, scope),
+          () => this.ensureAttached(p.tabId),
+          (url, windowId, review) => this.createTab({url,active:false,wait_for_load:true},
+            taskOwner, scope, {windowId,review}))
+      },
     }) } finally { if (observation?.state === "capturing") await this.snapshots.cache.finish(observation) }
   }
 
@@ -215,16 +222,23 @@ export class BrowserBridge {
         if (numbered) return await this.snapshots.act(owner, params.tabId, toolName as Parameters<InteractiveSnapshotController["act"]>[2], params, connection?.native ? connection.current : undefined)
         const requested = connection?.native && params.article_links === true
         const mailto = connection?.native && params.mailto_links === true
-        if (!this.snapshotEventsReady || Object.keys(params).some(k => !["tabId", "__thread_id"].includes(k)
+        const isolated = connection?.native && !connection.outbound &&
+          (connection.background || typeof chrome.scripting?.executeScript === "function")
+        if ((!isolated && !this.snapshotEventsReady) || Object.keys(params).some(k => !["tabId", "__thread_id"].includes(k)
             && !(requested && k === "article_links") && !(mailto && k === "mailto_links"))) throw new SnapshotRefusal("SNAPSHOT_FAILED")
         if (!observation) throw new SnapshotRefusal("SNAPSHOT_FAILED")
         this.snapshots.cache.check(observation)
         const target = await chrome.tabs.get(params.tabId)
         this.snapshots.cache.check(observation)
         if (!target.url || !/^https?:\/\//.test(target.url)) throw new SnapshotRefusal("SNAPSHOT_UNSUPPORTED_DOCUMENT")
+        const articles = requested && target.active && !target.discarded && !!articleOrigin(target.url)
+        if (isolated) {
+          if (!connection.current()) throw new SnapshotRefusal("SNAPSHOT_STALE")
+          return await this.snapshots.collectIsolated(observation, target.url, connection.background === true,
+            !!articles, mailto && mailtoSource(target) ? connection.current : undefined)
+        }
         await this.ensureAttached(params.tabId)
         this.snapshots.cache.check(observation)
-        const articles = requested && target.active && !target.discarded && !!articleOrigin(target.url)
         return await this.snapshots.collect(owner, params.tabId, observation, connection?.native === true, articles,
           mailto && mailtoSource(target) ? connection.current : undefined)
       } catch (e) {
@@ -272,6 +286,10 @@ export class BrowserBridge {
           }
           return await visiblePageStructure(params.tabId, params.origin)
         case "get_page_text":
+          if (connection?.native) {
+            try { return await this.getPageText(params, true) }
+            catch { return {success:false,error:"PAGE_READ_UNAVAILABLE"} }
+          }
           return await this.getPageText(params)
         case "get_page_html":
           return await this.getPageHTML(params)
@@ -303,7 +321,7 @@ export class BrowserBridge {
 
         // Advanced tools
         case "wait_for":
-          return await this.waitFor(params)
+          return await this.waitFor(params, connection)
         case "evaluate":
           return await this.evaluate(params)
         case "upload_file":
@@ -797,6 +815,10 @@ export class BrowserBridge {
     const denied = { success:false, error:"TASK_TAB_UNVERIFIED" }
     const creating = !!owner && params.keep_open !== true
     if (connection?.native && (!creating || !connection.current() || !chrome.tabs.onActivated)) return denied
+    if (params.task_window === true) {
+      if (!connection?.native || connection.outbound || !owner || article || !params.requested_url) return denied
+      return taskWindows.open(params.url, owner, connection.current, id => this.waitForTabLoad(id,12_000))
+    }
     // Chrome can emit activation before the create callback. Keep only the
     // IDs seen during that callback, then let the normal adoption listener
     // protect the claim while waiting for navigation and fingerprinting.
@@ -1366,8 +1388,17 @@ export class BrowserBridge {
     }
   }
 
-  private async getPageText(params: Record<string, any>): Promise<ToolResult> {
-    return readPageText(this.getTabId(params), this.pageReadDependencies())
+  private async getPageText(params: Record<string, any>, isolated = false): Promise<ToolResult> {
+    const deps = this.pageReadDependencies()
+    if (isolated) deps.evaluate = async (tabId, _expression, request, report) => {
+      const rows = await chrome.scripting.executeScript({
+        target:{tabId,frameIds:[0]},world:"ISOLATED",func:pageReadSnapshot,args:[request],
+      })
+      if (rows.length !== 1 || rows[0].frameId !== 0 || !rows[0].documentId || !rows[0].result) throw new Error("PAGE_READ_INVALID_RESULT")
+      report("isolated")
+      return { result:{value:rows[0].result} }
+    }
+    return readPageText(this.getTabId(params), deps)
   }
 
   private async getPageHTML(params: Record<string, any>): Promise<ToolResult> {
@@ -1967,7 +1998,7 @@ export class BrowserBridge {
 
   // --- Advanced tools ---
 
-  private async waitFor(params: Record<string, any>): Promise<ToolResult> {
+  private async waitFor(params: Record<string, any>, connection?: ToolConnection): Promise<ToolResult> {
     const tabId = this.getTabId(params)
     const mode = resolveWaitForMode(params)
     if (mode.kind === "invalid") {
@@ -1989,7 +2020,8 @@ export class BrowserBridge {
       let channel: "cdp" | "scripting" = "cdp"
       while (Date.now() - start < timeout) {
         try {
-          const probe = await this.probeSelectorExists(tabId, mode.selector)
+          if (connection && !connection.current()) return {success:false,error:"SITE_TARGET_UNAVAILABLE"}
+          const probe = connection?.native ? await this.isolatedProbe(tabId,mode.selector) : await this.probeSelectorExists(tabId, mode.selector)
           channel = probe.channel
           anyProbeSucceeded = true
           probeError = null
@@ -2007,6 +2039,7 @@ export class BrowserBridge {
       // probe never once succeeded is not a slow page — it is a broken probe, and
       // saying "timed out" would repeat the misattribution this ticket is about.
       if (!anyProbeSucceeded && probeError) {
+        if (connection?.native) return codedToolError("WAIT_PROBE_FAILED", "Cannot inspect this page.", {suggested_action:"list_tabs"})
         // Not one single reading ever came back, so this is NOT a timeout on a
         // working probe: surface the real transport reason instead of pretending
         // the element is missing (#554; dual-review claude/pi/kimi all landed here).
@@ -2027,6 +2060,15 @@ export class BrowserBridge {
     await this.waitForTabLoad(tabId, mode.timeoutMs)
     await new Promise(r => setTimeout(r, mode.settleMs))
     return { success: true, data: { mode: "network_idle", settle_ms: mode.settleMs } }
+  }
+
+  private async isolatedProbe(tabId: number, selector: string) {
+    const rows = await chrome.scripting.executeScript({
+      target:{tabId,frameIds:[0]},world:"ISOLATED",func:(s:string)=>!!document.querySelector(s),args:[selector]
+    })
+    if (rows.length!==1 || rows[0].frameId!==0 || !rows[0].documentId ||
+        typeof rows[0].result!=="boolean") throw new Error("WAIT_PROBE_FAILED")
+    return { channel:"scripting" as const, exists:rows[0].result }
   }
 
   private async evaluate(params: Record<string, any>): Promise<ToolResult> {

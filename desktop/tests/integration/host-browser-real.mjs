@@ -103,6 +103,7 @@ const onPage = "帮我看看打开的网页里哪一页有三条收藏"
 const currentPage = "顺便帮我看下，我当前打开网页中是否有三条收藏"
 const actOnPage = "点击当前网页里的 Apply 按钮，然后读取结果"
 const openPage = "帮我打开 " + articleTarget + "，读取正文"
+const windowAction = "打开 " + articleTarget + "，点击 Apply，然后读取结果"
 let articleTab, changeLink, linkChanged=false
 let flow = "deny"
 const issued = []
@@ -191,7 +192,9 @@ function decide(request) {
     round++
     return []
   }
-  const expected = flow === "desktop-web" ? [...allowed] : [...allowed,...desktopTools]
+  const expected = flow.startsWith("window-")
+      ? ["get_page_text","get_visible_page_structure","get_interactive_snapshot","get_element_info","wait_for","click","select_option","type"]
+      : flow === "desktop-web" ? [...allowed] : [...allowed,...desktopTools]
   assert.deepEqual(request.tools.map(t => t.function.name).sort(), expected.sort())
   assert(!JSON.stringify(request.messages).includes("HIDDEN_"))
   const results = request.messages.filter(m => m.role === "tool").map(m => JSON.parse(m.content))
@@ -203,6 +206,26 @@ function decide(request) {
     const args = name === "list_tabs" || name === "create_tab" ? extra : { tabId, ...extra }
     issued.push(name)
     return { id: "call-" + issued.length, type: "function", function: { name, arguments: JSON.stringify(args) } }
+  }
+  if (flow.startsWith("window-")) {
+    const id = Number(request.messages[0].content.match(/标签编号 (\d+)/)?.[1])
+    assert(id > 0 && id !== tabId)
+    assert.match(request.messages[0].content, /仅使用该任务窗口/)
+    switch (round++) {
+      case 0: return [tool("get_interactive_snapshot",{tabId:id})]
+      case 1: {
+        const button = data.rows.find(r=>r.label==="Apply")
+        assert(button?.can_click && !button.ambiguous)
+        return [tool("click",{tabId:id,snapshot_id:data.snapshot_id,element_id:button.id})]
+      }
+      case 2: return [tool("wait_for",{tabId:id,selector:"main"})]
+      case 3: return [tool("get_page_text",{tabId:id})]
+      case 4:
+        assert.equal(data.tab_id,id)
+        assert.match(data.text,/WINDOW_RECEIPT/)
+        return []
+      default: throw Error("Unexpected extra call in task window")
+    }
   }
   if (flow === "panel-click") {
     assert.match(request.messages[0].content, /你正在执行 Chrome 网页任务/)
@@ -551,7 +574,7 @@ async function confirm(name, action = "allow", stage) {
     assert(!preview.includes("untrusted-test-client"))
   }
   if (name === "code_review_create") assert(preview.includes("https://fixture.invalid/example/demo") && preview.includes("不会读取仓库"))
-  else if (flow === "panel-open" || flow === "panel-refuse") {
+  else if (flow === "panel-open" || flow === "panel-refuse" || flow.startsWith("window-")) {
     if (name === "create_tab") assert(preview.includes(articleTarget))
     else assert(preview.includes("#" + articleTab) && preview.includes(new URL(articleTarget).origin))
   }
@@ -910,6 +933,10 @@ async function exerciseBrowser() {
         if(req.headers.referer) failure=Error("The new tab leaked the source referrer")
         if(address===articleRedirect) return res.writeHead(302,{"Location":articleFinal}).end()
         res.writeHead(200,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store"})
+        if(flow==="window-task") return res.end(`<!doctype html><title>Task</title><button type=button
+          onclick="setTimeout(()=>document.body.insertAdjacentHTML('beforeend','<main>WINDOW_RECEIPT</main>'),80)">Apply</button>`)
+        if(flow==="window-ignored" || flow==="window-takeover") return res.end(`<!doctype html><title>Task</title>
+          <button type=button onclick="if(event.isTrusted) document.body.append('TRUSTED')">Apply</button>`)
         return res.end('<!doctype html><title>Local docs</title><p>SYNTHETIC_ARTICLE</p>')
       }
       return res.writeHead(404).end()
@@ -1060,6 +1087,7 @@ async function exerciseBrowser() {
     window.events=[]
     chrome.runtime.onMessage.addListener(m=>{
       let stage
+      if (m.type === "security.confirmation.request" && m.browser_task_window) stage="window:"+m.tool_name
       if (m.type === "chat.done" && m.content?.includes(${JSON.stringify(desktopItems.join(", "))})) stage = "three_items"
       if(m.type==="security.confirmation.request" && m.thread_id?.startsWith("mcp-")) stage=m.tool_name
       if(m.type==="security.confirmation.request" && m.tool_name==="browser_download" && typeof m.code_preview==="string")
@@ -1166,6 +1194,76 @@ async function exerciseBrowser() {
   assert.equal(round, 3)
   assert.equal(issued.length, 0)
   console.log("PASS ordinary question in extension finds the right loopback page and returns only visible items")
+  await sleep(850)
+  await writeQuestion("查看当前网页，核对行程")
+  await clickUI('button[title="发送"]')
+  await wait("automatic passive matches on send",()=>panel.read('!!document.querySelector("[data-testid=context-skip]")'))
+  assert.equal(round,3)
+  assert(await panel.read('document.querySelector("[data-testid=context-submit]").closest("fieldset").innerText.includes("route-check")'))
+  await writeQuestion(windowAction)
+  assert(await panel.read('!document.querySelector("[data-testid=context-skip]")'))
+  console.log("PASS current-page question suggests local matches before sending and editing dismisses the choice")
+  flow = "window-task"
+  round = 0
+  await clickUI('[data-testid=browser-window]')
+  await wait("task window selected",()=>panel.read('document.querySelector("[data-testid=browser-window]")?.checked && document.body.innerText.includes("共享登录")'))
+  await send("Target.activateTarget",{targetId:page.targetId})
+  const originalWindow=await panel.read("chrome.tabs.get("+tabId+").then(t=>t.windowId)")
+  await panel.read("chrome.windows.update("+originalWindow+",{focused:true})")
+  const initialWindow=await panel.read("chrome.windows.getLastFocused().then(w=>w.id)")
+  issued.push("create_tab")
+  await clickUI('button[title="发送"]')
+  for (const tool of ["create_tab","get_interactive_snapshot","click","wait_for","get_page_text"]) {
+    await wait("task-window approval "+tool,()=>panel.read('events.some(e=>e[5]==='+JSON.stringify("window:"+tool)+')'))
+    if(tool==="create_tab") {
+      assert.equal(await panel.read("chrome.windows.getLastFocused().then(w=>w.id)"),initialWindow)
+    }
+    if (tool==="get_interactive_snapshot") {
+      articleTab = await wait("task tab",()=>panel.read("chrome.tabs.query({}).then(t=>t.find(v=>v.url==="+JSON.stringify(articleTarget)+")?.id)"))
+      const state=await panel.read(`Promise.all([chrome.tabs.get(${articleTab}),chrome.tabs.get(${tabId})]).then(async ([task,original])=>
+        [task.windowId!==original.windowId,task.active,original.active,(await chrome.windows.get(task.windowId)).focused])`)
+      assert.deepEqual(state,[true,true,true,false])
+    }
+    await clickUI('[data-minimal-confirm] button')
+    await confirm(tool)
+    await wait("approval cleared "+tool,()=>issued.length>0 || panel.read('!document.querySelector("[data-minimal-confirm]")'))
+  }
+  await contextDone(5)
+  assert.equal(round,5)
+  assert.deepEqual(articleRequests.splice(0),[articleTarget])
+  assert.equal(await panel.read(`chrome.debugger.getTargets().then(t=>t.some(v=>[${tabId},${articleTab}].includes(v.tabId)&&v.attached))`),false)
+  await panel.read("chrome.tabs.remove("+articleTab+")")
+  await send("Target.activateTarget",{targetId:page.targetId})
+  console.log("PASS explicit window stays unfocused, original active tab survives, no debugger, scoped controls and async readback")
+  for (const kind of ["window-ignored","window-takeover"]) {
+    await sleep(850)
+    flow=kind
+    round=0
+    await message({type:"thread.create",alias:"Fixture "+kind,id:kind})
+    await received("thread.created")
+    issued.push("create_tab")
+    await message({type:"chat.send",threadId:kind,taskWindow:true,message:windowAction})
+    for(const name of ["create_tab","get_interactive_snapshot","click"]) {
+      await wait("scoped approval "+name,()=>panel.read('events.some(e=>e[1]==='+JSON.stringify(kind)+'&&e[5]==='+JSON.stringify("window:"+name)+')'))
+      if(name==="get_interactive_snapshot")
+        articleTab=await wait("original working tab",()=>panel.read("chrome.tabs.query({}).then(t=>t.find(v=>v.url==="+JSON.stringify(articleTarget)+")?.id)"))
+      if(name==="click" && kind==="window-takeover") {
+        assert.equal(issued.shift(),"click")
+        await message({type:"browser.window.takeover",threadId:kind,user_gesture:true})
+        await received("chat.aborted")
+        break
+      }
+      await clickUI('[data-minimal-confirm] button')
+      await confirm(name)
+    }
+    if(kind==="window-ignored") await received("chat.error")
+    assert.equal(round,2)
+    assert.deepEqual(articleRequests.splice(0),[articleTarget])
+    assert.equal(await panel.read("chrome.tabs.get("+articleTab+").then(t=>t.url)"),articleTarget)
+    await panel.read("chrome.tabs.remove("+articleTab+")")
+    await panel.read("chrome.windows.update("+originalWindow+",{focused:true})")
+  }
+  console.log("PASS no-effect button fails without replay and takeover cancels pending click, retaining the page")
   await sleep(850)
   flow = "panel-current"
   round = 0
