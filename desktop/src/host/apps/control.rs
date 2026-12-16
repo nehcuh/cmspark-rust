@@ -85,16 +85,16 @@ impl AppReceipts {
         args: &Value,
         call: impl FnOnce() -> Result<Value>,
     ) -> Result<Value> {
-        if self.unavailable || self.pending_check && args != &json!({"action":"inspect"}) {
+        let args = &canonical(args)?;
+        let inspecting = args["action"] == "inspect";
+        if self.unavailable || self.pending_check && !inspecting {
             // Stop the tool loop here. There is a local, non-retryable
             // handoff to show instead of forwarding a speculative outcome.
             self.stopped_before_write = true;
             return Err(STOP.into());
         }
         if mode == Mode::Preview {
-            if args == &json!({"action":"inspect"})
-                && let Some(cached) = &self.preview_scan
-            {
+            if inspecting && let Some(cached) = &self.preview_scan {
                 return Ok(cached.clone());
             }
             if self.planned.contains(args) {
@@ -105,7 +105,7 @@ impl AppReceipts {
         if mode == Mode::Preview {
             if result["not_running"] == true {
                 self.unavailable = true;
-            } else if args["action"] == "inspect" {
+            } else if inspecting {
                 self.preview_scan = Some(result.clone());
             } else if result["preview_only"] == true {
                 self.planned.push(args.clone());
@@ -206,6 +206,31 @@ enum Action {
     },
 }
 
+// Some tool clients represent omitted optional fields as explicit nulls.
+// Normalize only documented fields. Reject unknown keys (even when null)
+// before consulting the preview cache, handoff guard or control resolver.
+fn canonical(raw: &Value) -> Result<Value> {
+    let mut map = raw.as_object().ok_or(INVALID)?.clone();
+    for key in ["control", "text", "expect"] {
+        if map.get(key).is_some_and(Value::is_null) {
+            map.remove(key);
+        }
+    }
+    let keys: &[&str] = match map.get("action").and_then(Value::as_str) {
+        Some("inspect" | "open") => &["action"],
+        Some("press") => &["action", "control", "expect"],
+        Some("fill") => &["action", "control", "text"],
+        _ => return Err(INVALID.into()),
+    };
+    if map
+        .iter()
+        .any(|(k, v)| !keys.contains(&k.as_str()) || !v.is_string())
+        || keys.iter().any(|&k| k != "expect" && !map.contains_key(k))
+    {
+        return Err(INVALID.into());
+    }
+    Ok(Value::Object(map))
+}
 fn literal(args: &Value, key: &str) -> Result<String> {
     let text = args[key].as_str().ok_or(INVALID)?;
     if text.trim() != text
@@ -218,6 +243,7 @@ fn literal(args: &Value, key: &str) -> Result<String> {
 }
 impl Action {
     fn parse(args: &Value, controls: &Controls) -> Result<Self> {
+        let args = &canonical(args)?;
         let count = args.as_object().ok_or(INVALID)?.len();
         let operation = match (args["action"].as_str(), count) {
             (Some("open"), 1) if !controls.bound() => return Ok(Self::Open),

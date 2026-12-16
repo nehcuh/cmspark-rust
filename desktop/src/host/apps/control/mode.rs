@@ -76,12 +76,19 @@ impl Mode {
     }
 }
 
-// A negative may precede a named target or prepositional phrase. Do not
-// treat it as a positive instruction merely because it includes an object.
+// A negative can precede an object. Keep that scope inside the same clause.
+// Bare 别 is an imperative only at a word break or after an imperative lead.
+// Otherwise 类别/识别/特别/区别/分别 would reject normal requests.
 fn prohibited(verbs: &str) -> Regex {
+    let negative = concat!(
+        r"(?:不要|不用|无需|不需要|禁止|严禁|不能|勿|不可|不允许|不准|不得|",
+        r"(?:^|[^\p{Han}]|请|也|先|暂时|千万|最好|务必|切记|你|还|再|但|并|就|一定|绝对|记得|然后)别|",
+        r"\b(?:do\s+not|don['’]t|never|without|cannot|can\s+not|can['’]t|must\s+not|mustn['’]t|should\s+not|shouldn['’]t)\b)"
+    );
     Regex::new(&format!(
-        r"(?i)(?:不要|不用|无需|不需要|禁止|别|勿|不可|不允许|不准|不得|\b(?:do not|don't|never|without)\b)[^。！？；;!?\n]*?(?:{verbs})"
-    )).unwrap()
+        r"(?i){negative}[^,，。！？；;.!?\r\n]*?(?:{verbs})"
+    ))
+    .unwrap()
 }
 static NO_OPEN: LazyLock<Regex> = LazyLock::new(|| {
     prohibited(r"打开|启动|切换|激活|切到前台|切至前台|调到前台|前台|open|launch|switch|activate")
@@ -212,5 +219,69 @@ mod limits {
         assert!(!expects(question, "保存"));
         assert!(!expects("搜索「周报」", "周报"));
         assert!(!expects("点击保存", "保存"));
+    }
+}
+
+#[cfg(test)]
+mod clause_tests {
+    use super::*;
+
+    #[test]
+    fn negative_ends_at_comma_and_bie_inside_noun_is_not_a_denial() {
+        for request in ["不要点击，输入「机票」", "do not click, type '机票'"] {
+            assert!(search_requested(request, "机票"), "{request}");
+            assert_eq!(AppReceipts::minimum_presses(request), None);
+        }
+        let request = "不要切到前台，点击「刷新」";
+        assert!(Mode::Assisted.allow(&Action::Open, request).is_err());
+        for text in [
+            request,
+            "识别控件并点击「保存」",
+            "特别注意：点击「确认」",
+            "分别点击「展开」",
+            "看出区别，再点击「保存」",
+        ] {
+            assert_eq!(AppReceipts::minimum_presses(text), Some(1), "{text}");
+        }
+        assert!(search_requested("按类别搜索「周报」", "周报"));
+        assert!(
+            Mode::Assisted
+                .allow(&Action::Open, "识别目标，打开应用")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn prohibitions_remain_binding_across_objects() {
+        for negative in ["不能", "严禁", "不得", "别", "请别", "千万别", "不要"] {
+            let text = format!("{negative}在搜索框中输入「周报」");
+            assert_eq!(search_count(&text), 0, "{text}");
+            assert!(!search_requested(&text, "周报"));
+            assert!(no_press(&format!("{negative}在应用中点击「确认」")));
+            assert!(
+                Mode::Assisted
+                    .allow(&Action::Open, &format!("{negative}把窗口切到前台"))
+                    .is_err()
+            );
+        }
+        for negative in [
+            "cannot",
+            "must not",
+            "can't",
+            "mustn’t",
+            "do not",
+            "can not",
+        ] {
+            assert!(no_press(&format!("You {negative} ever click this")));
+            assert!(!search_requested(
+                &format!("You {negative} type '周报'"),
+                "周报"
+            ));
+            assert!(
+                Mode::Assisted
+                    .allow(&Action::Open, &format!("You {negative} launch it"))
+                    .is_err()
+            );
+        }
     }
 }

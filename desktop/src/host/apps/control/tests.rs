@@ -465,3 +465,67 @@ fn deselection_does_not_make_emergency_stop_target_another_thread(cx: &mut TestA
     })
     .unwrap();
 }
+
+#[test]
+fn null_optionals_cannot_escape_snapshot_cache_or_block_read_only_handoff() {
+    let literal = json!({"action":"inspect"});
+    let nullable = json!({"action":"inspect","control":null,"text":null,"expect":null});
+    let frame = json!({"controls":[{"control":"id"}]});
+    let controls = Controls::default();
+    for (first, next) in [(&literal, &nullable), (&nullable, &literal)] {
+        assert!(matches!(
+            Action::parse(first, &controls),
+            Ok(Action::Inspect)
+        ));
+        let mut cache = AppReceipts::default();
+        cache
+            .invoke(Mode::Preview, first, || Ok(frame.clone()))
+            .unwrap();
+        assert_eq!(
+            cache
+                .invoke(Mode::Preview, next, || panic!("second inspection"))
+                .unwrap(),
+            frame
+        );
+    }
+    let mut pending = AppReceipts {
+        pending_check: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        pending
+            .invoke(Mode::Assisted, &nullable, || Ok(frame.clone()))
+            .unwrap(),
+        frame
+    );
+    assert!(!pending.stopped_before_write);
+    assert_eq!(
+        canonical(&json!({"action":"press","control":"button","expect":null,"text":null})).unwrap(),
+        json!({"action":"press","control":"button"})
+    );
+    for invalid in [
+        json!({"action":"inspect","control":"foo"}),
+        json!({"action":"inspect","screen":null}),
+        json!({"action":"inspect","text":false}),
+        json!({"action":"press","control":null}),
+        json!({"action":"fill","control":"id","text":null}),
+        json!({"action":"open","arguments":null}),
+        json!({"action":"inspect","path":"/tmp"}),
+    ] {
+        assert!(Action::parse(&invalid, &controls).is_err());
+        let mut cache = AppReceipts {
+            preview_scan: Some(frame.clone()),
+            ..Default::default()
+        };
+        assert!(
+            cache
+                .invoke(Mode::Preview, &invalid, || panic!("invalid tool"))
+                .is_err()
+        );
+        assert!(
+            pending
+                .invoke(Mode::Assisted, &invalid, || panic!("invalid handoff"))
+                .is_err()
+        );
+    }
+}
