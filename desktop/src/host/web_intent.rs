@@ -24,6 +24,7 @@ pub(super) enum Goal {
 pub(super) struct Intent {
     pub goal: Goal,
     pub target: Option<Target>,
+    browser_bound: bool,
     require_pin: bool,
     /// Optional worker HMAC of the ordinary tab selected on Send. Never enters
     /// the model input, history, on-disk logs, or subsequent turns.
@@ -194,6 +195,10 @@ fn explicit_target(raw: &str) -> Option<Target> {
 }
 
 impl Intent {
+    pub(super) fn browser_bound(&self) -> bool {
+        self.target.is_some() || self.browser_bound
+    }
+
     pub fn bind_source(&mut self, source: &Value) -> Result<()> {
         if self.target.is_some() || source.is_null() && !self.require_pin {
             return Ok(());
@@ -361,6 +366,16 @@ impl Intent {
             goal,
             target,
             require_pin,
+            // Public questions go to the model. Only an actual browser
+            // destination, UI action or reference to a tab needs Chrome.
+            browser_bound: explicit
+                || current
+                || url
+                || (act && page && !online)
+                || has!(
+                    &s,
+                    r"在浏览器[中里]|用浏览器|我的浏览器|已打开|打开的|这一页|这张网页|(?:我的|当前|所有|浏览器的?)(?:标签|书签)|列出(?:全部)?标签|opentabs|listtabs|listmytabs|mybookmarks|打开网页|打开网站|访问网页"
+                ),
             source: None,
         })
     }
@@ -368,11 +383,37 @@ impl Intent {
         self.goal == Goal::Current || self.goal == Goal::Read && self.target.is_some()
     }
 
+    pub(super) fn desktop_request(raw: &str) -> Option<Self> {
+        // Keep an explicit one-page read scoped to the user's destination
+        // even when the question is phrased as an explanation ("how ...?").
+        if raw.len() <= 2048
+            && !raw.contains(['\n', '\r'])
+            && let Some((command, question)) = raw.trim().split_once(['，', ','])
+            && let Some(target) = command
+                .strip_prefix("在任务窗口")
+                .unwrap_or(command)
+                .trim()
+                .strip_prefix("读取")
+            && (matches!(target.trim(), "当前页" | "当前网页")
+                || Target::parse(target.trim()).is_some())
+            && !has!(
+                &compact(question),
+                r"取消|算了|不要|不再|不用|别|不需要|无需|禁止|不联网|停止|仅讨论|示例|解释这句话|改为|其实|举例|点击|输入|打开|提交|填写|关闭|https?://|其他网页|其他标签"
+            )
+            && let Some(intent) = Self::detect(command)
+            && intent.single_read()
+        {
+            return Some(intent);
+        }
+        Self::detect(raw)
+    }
+
     pub fn desktop(raw: &str) -> Self {
-        Self::detect(raw).unwrap_or(Self {
+        Self::desktop_request(raw).unwrap_or(Self {
             goal: Goal::Browse,
             target: None,
             require_pin: false,
+            browser_bound: false,
             source: None,
         })
     }

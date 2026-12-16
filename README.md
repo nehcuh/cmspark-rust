@@ -4,6 +4,8 @@
 
 [下载发行包](https://github.com/nehcuh/cmspark-rust/releases/latest) · [使用指南](desktop/README.md) · [可选 Chrome 扩展](chrome-extension/README.md)
 
+主窗口提供可选的[自动联网](desktop/README.md#让模型自行查证公开资料)。开启后，支持工具调用的模型可以根据问题直接回答，或搜索并阅读公开网页，列出实际读取的来源。需要操作已登录的网页时，请使用配对的 Chrome 扩展。
+
 ## 选择安装包
 
 | 系统 | 下载文件 |

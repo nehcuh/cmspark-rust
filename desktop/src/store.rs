@@ -143,8 +143,36 @@ struct Submission<'a> {
     project: Option<(&'a str, i64)>,
 }
 
-#[cfg(feature = "native-runtime")]
 impl Request {
+    // Keep the existing template prefix stable and the time reference
+    // constant for the entire turn, including subsequent tool calls.
+    pub(crate) fn with_local_date(mut self, now: chrono::DateTime<chrono::FixedOffset>) -> Self {
+        use chrono::Datelike;
+        let weekday = ["一", "二", "三", "四", "五", "六", "日"]
+            [now.weekday().num_days_from_monday() as usize];
+        let reference = format!(
+            "设备本地日期 {}（星期{weekday}，UTC{}）。以此理解本轮的今天、昨天等相对日期。\
+             本地日期和对话历史不能证明实时情况。涉及最新信息时，核对来源的发布日期、数据对应时间和时区。\
+             没有可核实的最新来源时，请明确说明，勿编造数据或声称已联网查询。",
+            now.date_naive(),
+            now.format("%:z")
+        );
+        if let Some(Value::String(prefix)) = self
+            .messages
+            .first_mut()
+            .filter(|m| m["role"] == "system")
+            .and_then(|m| m.get_mut("content"))
+        {
+            prefix.push_str("\n\n");
+            prefix.push_str(&reference);
+        } else {
+            self.messages
+                .insert(0, json!({"role":"system", "content":reference}));
+        }
+        self
+    }
+
+    #[cfg(feature = "native-runtime")]
     // References are per request. Never persist the expanded text in the dialogue.
     pub(crate) fn with_reference(mut self, text: Option<&str>) -> Self {
         if let Some(background) = text.filter(|v| !v.is_empty())
@@ -1400,6 +1428,88 @@ mod tests {
             Some("http://127.0.0.1:5678")
         );
         assert_eq!(s.get("model").unwrap().as_deref(), Some("local-b"));
+    }
+
+    #[test]
+    fn desktop_date_is_stable_for_the_day_and_recomputed_on_retry() {
+        let mut db = Store::memory();
+        let prompt = "帮我查看下今天大盘运行情况";
+        let send = |db: &mut Store, retry, stamp: &str| {
+            db.begin(prompt, retry)
+                .unwrap()
+                .with_local_date(chrono::DateTime::parse_from_rfc3339(stamp).unwrap())
+        };
+        let first = send(&mut db, false, "2026-12-16T00:01:02+05:45");
+        let reference = first.messages[0]["content"].as_str().unwrap();
+        assert!(reference.contains("2026-12-16（星期三，UTC+05:45）"));
+        assert!(reference.contains("发布日期") && reference.contains("数据对应时间"));
+        db.stop().unwrap();
+        let same = send(&mut db, true, "2026-12-16T23:59:59+05:45");
+        assert_eq!(same.messages, first.messages);
+        db.stop().unwrap();
+        let later = send(&mut db, true, "2026-12-17T00:00:00+05:45");
+        let updated = later.messages[0]["content"].as_str().unwrap();
+        assert!(updated.contains("2026-12-17（星期四，UTC+05:45）"));
+        assert!(!updated.contains("2026-12-16"));
+        assert_eq!(later.messages.len(), 2);
+        assert_eq!(later.messages[1], json!({"role":"user","content":prompt}));
+        assert!(db.delta(later.ticket, "请核对来源"));
+        db.finish(later.ticket, Ok(())).unwrap();
+        let next = db.begin("继续", false).unwrap();
+        assert_eq!(
+            next.messages,
+            [
+                json!({"role":"user","content":prompt}),
+                json!({"role":"assistant","content":"请核对来源"}),
+                json!({"role":"user","content":"继续"}),
+            ]
+        );
+    }
+
+    #[cfg(feature = "native-runtime")]
+    #[test]
+    fn desktop_web_date_preserves_the_template_and_retry_guard() {
+        let mut db = Store::memory();
+        db.host_create(&json!({"id":"dated"})).unwrap();
+        let id = db.host_id("dated", false).unwrap();
+        db.pack_request(
+            &json!({"type":"pack.save_user","user_gesture":true,"name":"核验来源",
+                "system_prompt_append":"列出原始来源","apply_thread_id":"dated"}),
+            |_| false,
+        )
+        .unwrap();
+        db.select(id).unwrap();
+        let prefix = db.pack_prefix(id).unwrap().unwrap();
+        let prompt = "查看当前网页";
+        let req = db.begin_web(prompt).unwrap().with_local_date(
+            chrono::DateTime::parse_from_rfc3339("2026-12-20T23:59:59-03:30").unwrap(),
+        );
+        assert_eq!(req.messages.len(), 2);
+        assert_eq!(req.messages[0]["role"], "system");
+        assert!(
+            req.messages[0]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!(
+                    "{prefix}\n\n设备本地日期 2026-12-20（星期日，UTC-03:30）"
+                ))
+        );
+        assert_eq!(req.messages[1], json!({"role":"user","content":prompt}));
+        let req = req.with_reference(Some("已核对的参考材料"));
+        assert!(
+            req.messages[0]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with(&prefix)
+        );
+        assert_eq!(
+            req.messages[1]["content"],
+            format!("已核对的参考材料\n\n本轮用户请求\n{prompt}")
+        );
+        assert_eq!(db.pack_prefix(id).unwrap().unwrap(), prefix);
+        db.stop().unwrap();
+        assert!(db.begin(prompt, true).is_err());
+        assert_eq!(db.lines[0].body, prompt);
     }
 
     #[test]

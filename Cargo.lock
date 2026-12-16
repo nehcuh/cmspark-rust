@@ -1183,14 +1183,14 @@ dependencies = [
 
 [[package]]
 name = "cmspark-lease"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "cmspark-native"
-version = "2.4.0"
+version = "2.5.0"
 dependencies = [
  "async-channel",
  "async-io",
@@ -1202,12 +1202,14 @@ dependencies = [
  "dispatch2",
  "gpui-kit",
  "hex",
+ "html5ever",
  "http-body-util",
  "hyper",
  "hyper-util",
  "image",
  "ksni",
  "libc",
+ "markup5ever_rcdom",
  "notify-rust",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

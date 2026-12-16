@@ -68,7 +68,7 @@ impl Workspace {
             InputState::new(w, cx).placeholder(if skill {
                 "搜索技能名称、用途或来源"
             } else {
-                "搜索 MCP 名称、用途或来源"
+                "筛选本页 MCP，按名称、用途或来源"
             })
         });
         let sub = cx.subscribe(&query, |s, _, e, cx| {
@@ -675,6 +675,38 @@ impl Workspace {
             );
         }
         view.when(count == 0 && !loading, |v| {
+            if !h.skill && !query.is_empty() {
+                return v.child(
+                    studio::box_view(cx)
+                        .child(muted(
+                            "本页没有匹配项。可将关键词带到在线商店，点搜索后再联网。",
+                            cx,
+                        ))
+                        .child(
+                            Button::new("hub-find-online")
+                                .small()
+                                .label("转到在线商店")
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    let Some(h) = &s.studio.tools.hub else { return };
+                                    if h.skill
+                                        || h.tab == Tab::Market
+                                        || h.revision != rev
+                                        || h.pending.is_some()
+                                        || h.review.is_some()
+                                    {
+                                        return;
+                                    }
+                                    let term = h.query.read(cx).value().to_string();
+                                    let field = h.market.query.clone();
+                                    s.switch_hub(Tab::Market, w, cx);
+                                    field.update(cx, |i, cx| {
+                                        i.set_value(term, w, cx);
+                                        i.focus(w, cx);
+                                    });
+                                })),
+                        ),
+                );
+            }
             let text = match (h.tab, h.skill) {
                 _ if !query.is_empty() => "没有匹配项，试试其他关键词。",
                 (Tab::Local, true) => "未找到可复用技能。可手动导入 SKILL.md，或前往「推荐」挑选。",

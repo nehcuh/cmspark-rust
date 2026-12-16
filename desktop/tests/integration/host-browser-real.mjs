@@ -108,6 +108,7 @@ let articleTab, changeLink, linkChanged=false
 let flow = "deny"
 const issued = []
 const desktopItems = ["ITEM_PLUM", "ITEM_MAPLE", "ITEM_OAK"]
+const localDate = /设备本地日期 \d{4}-\d{2}-\d{2}（星期[一二三四五六日]，UTC[+-]\d{2}:\d{2}）/u
 // Keep an explicit decision for every legacy BrowserBridge operation. Newly
 // added names must be reviewed before the integration fixture accepts them.
 const allowed = ["list_tabs","browser_download","downloads_find","screenshot","analyze_image","create_tab","close_tab","get_page_text","get_visible_page_structure","get_interactive_snapshot",
@@ -254,6 +255,7 @@ function decide(request) {
       assert(request.messages[0].content.includes("你正在执行 Chrome 网页任务。"))
       assert.equal(request.messages.filter(m=>m.role==="user").at(-1).content,onPage)
     } else {
+      assert.match(request.messages[0].content, localDate)
       assert.deepEqual(request.messages.filter(m => m.role === "user"), [
         { role: "user", content: "使用 Computer Use 查看前三项" },
       ])

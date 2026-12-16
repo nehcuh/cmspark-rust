@@ -57,6 +57,32 @@ impl Endpoint {
         messages: Vec<Value>,
         cancel: Arc<AtomicBool>,
         tools: Vec<Value>,
+        call: impl FnMut(&str, Value) -> Result<Value, String>,
+        emit: impl FnMut(String),
+    ) -> Result<Option<CacheRead>, String> {
+        self.tool_exchange::<true>(model, messages, cancel, tools, call, emit)
+    }
+
+    /// Only expose a completed answer. Keep tool proposals in the provider's
+    /// turn history and count their text against the same response budget.
+    pub(crate) fn research_tools(
+        &self,
+        model: &str,
+        messages: Vec<Value>,
+        cancel: Arc<AtomicBool>,
+        tools: Vec<Value>,
+        call: impl FnMut(&str, Value) -> Result<Value, String>,
+        emit: impl FnMut(String),
+    ) -> Result<Option<CacheRead>, String> {
+        self.tool_exchange::<false>(model, messages, cancel, tools, call, emit)
+    }
+
+    fn tool_exchange<const SHOW_PREAMBLES: bool>(
+        &self,
+        model: &str,
+        messages: Vec<Value>,
+        cancel: Arc<AtomicBool>,
+        tools: Vec<Value>,
         mut call: impl FnMut(&str, Value) -> Result<Value, String>,
         mut emit: impl FnMut(String),
     ) -> Result<Option<CacheRead>, String> {
@@ -110,7 +136,7 @@ impl Endpoint {
                     return Err("模型没有返回文本，请检查所选模型".into());
                 }
                 let mut visible = |text: String| {
-                    if !cancel.stopped() {
+                    if !cancel.stopped() && (SHOW_PREAMBLES || reply.calls.is_empty()) {
                         emit(text);
                     }
                 };
@@ -413,7 +439,7 @@ fn accumulate_usage(total: &mut Option<CacheRead>, usage: Option<CacheRead>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use std::{
@@ -459,7 +485,7 @@ mod tests {
         vec![json!({"role": "user", "content": "请计算"})]
     }
 
-    fn call(id: &str, name: &str, arguments: Value) -> Value {
+    pub(crate) fn call(id: &str, name: &str, arguments: Value) -> Value {
         json!({
             "id": id,
             "type": "function",
@@ -467,7 +493,12 @@ mod tests {
         })
     }
 
-    fn response(content: Option<&str>, calls: Vec<Value>, input: u64, cached: u64) -> Value {
+    pub(crate) fn response(
+        content: Option<&str>,
+        calls: Vec<Value>,
+        input: u64,
+        cached: u64,
+    ) -> Value {
         let reason = if calls.is_empty() {
             "stop"
         } else {
@@ -490,7 +521,7 @@ mod tests {
         })
     }
 
-    fn serve(
+    pub(crate) fn serve(
         rounds: usize,
         mut handler: impl FnMut(usize, Value) -> Value + Send + 'static,
     ) -> (String, thread::JoinHandle<()>) {
@@ -597,6 +628,48 @@ mod tests {
                 cached: 90
             })
         );
+    }
+
+    #[test]
+    fn research_keeps_tool_preambles_out_of_the_answer_even_on_failure() {
+        for closing in [Some("核对结果"), None] {
+            let (base, server) = serve(2, move |round, request| {
+                if round == 1 {
+                    return response(
+                        Some("尚未核实的猜测"),
+                        vec![call("check", "add", json!({"x":1}))],
+                        5,
+                        1,
+                    );
+                }
+                assert_eq!(request["messages"][1]["content"], "尚未核实的猜测");
+                assert_eq!(request["messages"][2]["tool_call_id"], "check");
+                response(closing, vec![], 6, 1)
+            });
+            let mut output = Vec::new();
+            let result = Endpoint::local(&base, "").unwrap().research_tools(
+                MODEL,
+                messages(),
+                Arc::default(),
+                tools(),
+                |_, _| Ok(json!({"success":true})),
+                |text| output.push(text),
+            );
+            server.join().unwrap();
+            if let Some(text) = closing {
+                assert_eq!(output, [text]);
+                assert_eq!(
+                    result.unwrap(),
+                    Some(CacheRead {
+                        input: 11,
+                        cached: 2
+                    })
+                );
+            } else {
+                assert!(output.is_empty());
+                assert_eq!(result.unwrap_err(), "模型没有返回文本，请检查所选模型");
+            }
+        }
     }
 
     #[test]

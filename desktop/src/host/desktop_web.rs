@@ -17,6 +17,10 @@ pub(crate) fn suggests_web(text: &str) -> bool {
     Intent::detect(text).is_some()
 }
 
+pub(crate) fn needs_chrome(text: &str, automatic: bool) -> bool {
+    Intent::desktop_request(text).is_some_and(|intent| !automatic || intent.browser_bound())
+}
+
 pub(crate) fn switch_window(text: &str) -> Option<String> {
     let text = text.trim();
     if let Some(instruction) = text.strip_prefix("在任务窗口") {
@@ -25,7 +29,7 @@ pub(crate) fn switch_window(text: &str) -> Option<String> {
     if text.is_empty() {
         return Some("在任务窗口打开 ".into());
     }
-    Intent::detect(text)?.target?;
+    Intent::desktop_request(text)?.target?;
     Some(format!("在任务窗口{text}"))
 }
 
@@ -206,6 +210,18 @@ impl Host {
 }
 
 impl Workspace {
+    pub(crate) fn plan_web_submission(
+        &self,
+        endpoint: &inference::Endpoint,
+        text: &str,
+    ) -> Result<WebTurn> {
+        let plan = self.web_plan(endpoint)?;
+        // Reject unavailable actions while the user can still edit the draft.
+        // bind_web rechecks permissions against the stored turn and live peer.
+        Intent::desktop(text).check(&plan.tools, plan.remote.is_none())?;
+        Ok(plan)
+    }
+
     pub(super) fn reap_web_connections(&mut self, cx: &mut Context<Self>) {
         if !self.host.live.values().any(Live::desktop_web) {
             return;

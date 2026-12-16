@@ -95,7 +95,7 @@ fn registry_only_returns_compatible_current_destinations_without_auth_or_executi
         bad["server"]["remotes"][0][key] = value;
         values.push(bad);
     }
-    let offers = registry::parse(json!({"servers":values}).to_string().as_bytes()).unwrap();
+    let offers = registry::parse(json!({"servers":values}).to_string().as_bytes(), None).unwrap();
     assert_eq!(offers.len(), 1);
     assert_eq!(
         offers[0].card(),
@@ -118,7 +118,157 @@ fn registry_only_returns_compatible_current_destinations_without_auth_or_executi
             false
         )
     ));
-    assert!(registry::parse(br#"{"servers":[],"servers":[]}"#).is_err());
+    assert!(registry::parse(br#"{"servers":[],"servers":[]}"#, None).is_err());
+}
+
+const FILESYSTEM: &str = "@modelcontextprotocol/server-filesystem";
+
+fn filesystem_row() -> serde_json::Value {
+    json!({
+        "server": {
+            "name":"io.github.modelcontextprotocol/server-filesystem",
+            "version":"2.4.3",
+            "description":"Read, write, search and edit files, with access limited to allowed directories or client Roots",
+            "packages":[{
+                "registryType":"npm",
+                "identifier":FILESYSTEM,
+                "version":"2.4.3",
+                "transport":{"type":"stdio"},
+                "packageArguments":[{
+                    "description":"A directory the server may read and write. Repeat for each directory to allow.",
+                    "isRequired":true, "format":"filepath", "type":"positional",
+                    "isRepeated":true, "valueHint":"allowed_directory"
+                }]
+            }]
+        },
+        "_meta":{"io.modelcontextprotocol.registry/official":{"status":"active","isLatest":true}}
+    })
+}
+
+#[test]
+fn scoped_npm_query_sends_only_the_slug_to_the_selected_registry() {
+    assert_eq!(scoped_package(FILESYSTEM), Some("server-filesystem"));
+    assert_eq!(
+        keywords(false, FILESYSTEM).unwrap(),
+        ("server-filesystem", Some(FILESYSTEM))
+    );
+    assert_eq!(
+        keywords(false, "file search").unwrap(),
+        ("file search", None)
+    );
+    assert!(keywords(true, FILESYSTEM).is_err());
+    let stop = AtomicBool::new(true);
+    for source in [REGISTRY, "https://example.org/v0.1/servers"] {
+        assert!(matches!(search(false, source, FILESYSTEM, &stop), Err(e) if e.contains("取消")));
+    }
+    assert!(matches!(search(false, MCP_SO, FILESYSTEM, &stop), Err(e) if e.contains("mcp.so")));
+    for invalid in [
+        "@/pkg",
+        "@scope/",
+        "@scope//pkg",
+        "@scope/.hidden",
+        "@scope/../pkg",
+        "@scope/name@latest",
+        "@scope/--help",
+        "@scope/pkg /Users/example/Work",
+        "@scope/pkg?token=secret",
+        "@scope/pkg\u{202e}hidden",
+        "@scope/sk-12345678",
+        "npx -y @scope/pkg",
+        "npm install sample-mcp",
+        "pnpm add sample-mcp",
+        "bunx sample-mcp",
+        "/Users",
+        "name@example.org",
+    ] {
+        assert!(scoped_package(invalid).is_none(), "{invalid}");
+        assert!(keywords(false, invalid).is_err(), "{invalid}");
+    }
+    assert!(keywords(false, &format!("@scope/{}", "a-b-".repeat(19))).is_err());
+}
+
+#[test]
+fn exact_npm_results_exclude_similar_names_other_scopes_and_sibling_remotes() {
+    let mut row = filesystem_row();
+    let mut similar = row.clone();
+    similar["server"]["packages"][0]["identifier"] = json!("@agent-infra/mcp-server-filesystem");
+    let mut other = row.clone();
+    other["server"]["packages"][0]["identifier"] = json!("@different/server-filesystem");
+    row["server"]["remotes"] = json!([{"type":"streamable-http","url":"https://example.org/mcp"}]);
+    let data = json!({"servers":[similar, other, row, row]}).to_string();
+    let offers = registry::parse(data.as_bytes(), Some(FILESYSTEM)).unwrap();
+    assert_eq!(offers.len(), 1);
+    assert_eq!(
+        offers[0].card(),
+        (
+            FILESYSTEM,
+            "io.github.modelcontextprotocol/server-filesystem",
+            row["server"]["description"].as_str().unwrap()
+        )
+    );
+    assert!(matches!(&offers[0],Offer::Npm { version, .. } if version == "2.4.3"));
+    assert!(offers[0].clone().preview(&AtomicBool::new(false)).is_err());
+    assert_eq!(registry::parse(data.as_bytes(), None).unwrap().len(), 4);
+}
+
+#[test]
+fn packages_are_inert_even_when_the_registry_supplies_a_launcher_or_private_arguments() {
+    let mut row = filesystem_row();
+    row["server"]["description"] = json!("npx do-not-run");
+    let package = &mut row["server"]["packages"][0];
+    package["runtimeHint"] = json!("/tmp/unsafe");
+    package["runtimeArguments"] = json!([{"value":"--invoke"}]);
+    package["environmentVariables"] = json!([{"name":"TOKEN","value":"do-not-display"}]);
+    let data = json!({"servers":[row]}).to_string();
+    let offers = registry::parse(data.as_bytes(), None).unwrap();
+    assert_eq!(offers.len(), 1);
+    assert_eq!(
+        offers[0].card(),
+        (
+            FILESYSTEM,
+            "io.github.modelcontextprotocol/server-filesystem",
+            ""
+        )
+    );
+    assert!(offers[0].clone().preview(&AtomicBool::new(false)).is_err());
+}
+
+#[test]
+fn unrecognized_packages_do_not_discard_other_packages_or_web_services() {
+    let row = filesystem_row();
+    let mut web = row.clone();
+    web["server"]["packages"] = json!({"schema":"other"});
+    web["server"]["remotes"] = json!([{"type":"streamable-http","url":"https://example.org/mcp"}]);
+    let mut local = row.clone();
+    local["server"]["packages"] = json!([
+        null, {"registryType":"oci","transport":"other"},
+        {"registryType":"npm","identifier":"sample-mcp","version":"1.2.3-beta.1","transport":{"type":"stdio"}}
+    ]);
+    let mut rows = vec![web, local];
+    for (key, value) in [
+        ("/server/packages/0/registryType", json!("pypi")),
+        ("/server/packages/0/transport/type", json!("sse")),
+        ("/server/packages/0/version", json!("latest --shell")),
+        ("/server/packages/0/identifier", json!("@scope/file\ncmd")),
+        ("/server/name", json!("org/bad\u{202e}name")),
+        (
+            "/_meta/io.modelcontextprotocol.registry~1official/status",
+            json!("deprecated"),
+        ),
+        (
+            "/_meta/io.modelcontextprotocol.registry~1official/isLatest",
+            json!(false),
+        ),
+    ] {
+        let mut bad = row.clone();
+        *bad.pointer_mut(key).unwrap() = value;
+        rows.push(bad);
+    }
+    let data = json!({"servers":rows}).to_string();
+    let offers = registry::parse(data.as_bytes(), None).unwrap();
+    assert_eq!(offers.len(), 2);
+    assert!(matches!(&offers[0], Offer::Service { .. }));
+    assert_eq!(offers[1].card().0, "sample-mcp");
 }
 
 #[test]

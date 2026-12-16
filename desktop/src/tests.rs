@@ -253,10 +253,25 @@ fn keyboard_to_loopback_stream_and_saved_history(cx: &mut TestAppContext) {
     use std::io::Write;
     use std::time::{Duration, Instant};
     let (win, app) = fixture(cx, false);
+    let before = chrono::Local::now().date_naive();
     let (base, server) = super::inference::tests::serve(move |socket, headers, body| {
         assert!(headers.starts_with("POST /v1/chat/completions "));
         let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(request["messages"][0]["content"], "测试输入");
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "system");
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(
+            [before, chrono::Local::now().date_naive()]
+                .iter()
+                .any(|date| system.starts_with(&format!("设备本地日期 {date}（星期")))
+        );
+        assert!(system.contains("UTC") && system.contains("实时"));
+        assert_eq!(
+            messages[1],
+            serde_json::json!({"role":"user","content":"测试输入"})
+        );
+        assert!(request.get("tools").is_none());
         assert_eq!(request["model"], "local-test");
         assert_eq!(request["stream_options"]["include_usage"], true);
         socket.write_all("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"测试\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"完成\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":64,\"prompt_cache_hit_tokens\":12}}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"prompt_tokens_details\":{\"cached_tokens\":85}}}\n\ndata: [DONE]\n\n".as_bytes()).unwrap();
@@ -326,7 +341,10 @@ fn keyboard_to_loopback_stream_and_saved_history(cx: &mut TestAppContext) {
         assert!(app.read(cx).input.read(cx).value().is_empty());
         w.click("thread-1", cx);
         let s = app.read(cx);
-        assert_eq!(s.local.as_ref().unwrap().lines[1].body, "测试完成");
+        let lines = &s.local.as_ref().unwrap().lines;
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].body, "测试输入");
+        assert_eq!(lines[1].body, "测试完成");
     })
     .unwrap();
 }

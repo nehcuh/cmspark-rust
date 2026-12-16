@@ -58,6 +58,57 @@ fn validate_addresses(addresses: &[SocketAddr]) -> Result<(), ConnectError> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DnsPolicy {
+    Public,
+    #[cfg(feature = "native-runtime")]
+    AnonymousMcp,
+    #[cfg(feature = "native-runtime")]
+    FixedCatalog,
+    #[cfg(feature = "native-runtime")]
+    ResearchPage,
+}
+
+fn destinations(
+    addresses: Vec<SocketAddr>,
+    policy: DnsPolicy,
+) -> Result<Vec<SocketAddr>, ConnectError> {
+    if policy != DnsPolicy::Public && synthetic_answers(&addresses) {
+        return Ok(addresses);
+    }
+    #[cfg(feature = "native-runtime")]
+    if matches!(policy, DnsPolicy::FixedCatalog | DnsPolicy::ResearchPage)
+        && addresses.iter().any(SocketAddr::is_ipv4)
+    {
+        // A local proxy may advertise both a synthetic A record and its
+        // ::ffff:0:a.b.c.d translation. Only use the original A records.
+        // Reject the whole set if any translation lacks an exact counterpart.
+        let v4: Vec<_> = addresses
+            .iter()
+            .copied()
+            .filter(SocketAddr::is_ipv4)
+            .collect();
+        if synthetic_answers(&v4)
+            && addresses.iter().all(|addr| match addr {
+                SocketAddr::V4(_) => true,
+                SocketAddr::V6(v6) => {
+                    let [0, 0, 0, 0, 0xffff, 0, hi, lo] = v6.ip().segments() else {
+                        return false;
+                    };
+                    let ipv4 = std::net::Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo));
+                    v6.scope_id() == 0
+                        && v6.flowinfo() == 0
+                        && v4.contains(&SocketAddr::new(ipv4.into(), v6.port()))
+                }
+            })
+        {
+            return Ok(v4);
+        }
+    }
+    validate_addresses(&addresses)?;
+    Ok(addresses)
+}
+
 #[derive(Clone)]
 pub(crate) struct TlsTarget {
     host: String,
@@ -77,7 +128,36 @@ impl TlsTarget {
     pub async fn connect(
         &self,
     ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, ConnectError> {
-        self.open(false).await
+        self.open(DnsPolicy::Public).await
+    }
+
+    // A research page is constructed only by the anonymous public search
+    // client. Never expose a socket, caller headers, cookies or redirects.
+    #[cfg(feature = "native-runtime")]
+    pub(crate) async fn research_get(
+        &self,
+        page: &crate::host::research::Page,
+        check: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Response<Incoming>, String> {
+        use hyper::header::{ACCEPT, CONNECTION, HOST, USER_AGENT};
+        if self.host != page.host() || self.port != 443 {
+            return Err("来源与连接不匹配".into());
+        }
+        let request = Request::get(page.path())
+            .header(HOST, self.host.as_str())
+            .header(
+                USER_AGENT,
+                concat!("CMspark/", env!("CARGO_PKG_VERSION"), " (public search)"),
+            )
+            .header(ACCEPT, "text/html")
+            .header(CONNECTION, "close")
+            .body(Full::new(Bytes::new()))
+            .map_err(|_| "网页地址无效")?;
+        if request.uri().authority().is_some() || request.uri().scheme().is_some() {
+            return Err("网页地址无效".into());
+        }
+        let socket = self.open(DnsPolicy::ResearchPage).await?;
+        exchange(socket, request, check).await
     }
 
     // Only the two built-in anonymous MCP endpoints can opt into synthetic
@@ -112,7 +192,12 @@ impl TlsTarget {
         request: Request<Full<Bytes>>,
         check: impl FnOnce() -> Result<(), String>,
     ) -> Result<Response<Incoming>, String> {
-        let socket = self.open(self.anonymous_builtin(&request)).await?;
+        let policy = if self.anonymous_builtin(&request) {
+            DnsPolicy::AnonymousMcp
+        } else {
+            DnsPolicy::Public
+        };
+        let socket = self.open(policy).await?;
         exchange(socket, request, check).await
     }
 
@@ -143,7 +228,12 @@ impl TlsTarget {
         if uri.authority().is_some() || uri.scheme().is_some() || !uri.path().starts_with('/') {
             return Err("目录路径无效。".into());
         }
-        let socket = self.open(self.fixed_catalog(uri.path())).await?;
+        let policy = if self.fixed_catalog(uri.path()) {
+            DnsPolicy::FixedCatalog
+        } else {
+            DnsPolicy::Public
+        };
+        let socket = self.open(policy).await?;
         exchange(socket, request, check).await
     }
 
@@ -199,7 +289,7 @@ impl TlsTarget {
 
     async fn open(
         &self,
-        allow_synthetic: bool,
+        policy: DnsPolicy,
     ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, ConnectError> {
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         #[cfg(test)]
@@ -210,10 +300,10 @@ impl TlsTarget {
                 .map_err(|_| ConnectError::Tls(ErrorKind::InvalidData))?;
             (roots, vec![*socket])
         } else {
-            (roots, self.resolve(allow_synthetic).await?)
+            (roots, self.resolve(policy).await?)
         };
         #[cfg(not(test))]
-        let addresses = self.resolve(allow_synthetic).await?;
+        let addresses = self.resolve(policy).await?;
         let key = ServerName::try_from(self.host.clone())
             .map_err(|_| ConnectError::Tls(ErrorKind::InvalidInput))?;
         let config = ClientConfig::builder()
@@ -229,15 +319,12 @@ impl TlsTarget {
             .map_err(|e| ConnectError::Tls(e.kind()))
     }
 
-    async fn resolve(&self, allow_synthetic: bool) -> Result<Vec<SocketAddr>, ConnectError> {
+    async fn resolve(&self, policy: DnsPolicy) -> Result<Vec<SocketAddr>, ConnectError> {
         let addresses: Vec<_> = lookup_host((self.host.as_str(), self.port))
             .await
             .map_err(|e| ConnectError::Resolve(e.kind()))?
             .collect();
-        if !allow_synthetic || !synthetic_answers(&addresses) {
-            validate_addresses(&addresses)?;
-        }
-        Ok(addresses)
+        destinations(addresses, policy)
     }
 }
 
@@ -496,6 +583,40 @@ pub(crate) mod fixture {
             "[::1]:443",
         ] {
             assert!(!synthetic_answers(&[proxy, other.parse().unwrap()]));
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "native-runtime")]
+    fn catalog_drops_only_matching_translations_and_never_dials_them() {
+        let proxy = "198.18.1.166:443".parse().unwrap();
+        let mirror = "[::ffff:0:c612:1a6]:443".parse().unwrap();
+        let catalog = DnsPolicy::FixedCatalog;
+        assert_eq!(destinations(vec![mirror, proxy], catalog), Ok(vec![proxy]));
+        for policy in [DnsPolicy::AnonymousMcp, DnsPolicy::Public] {
+            assert_eq!(
+                destinations(vec![proxy, mirror], policy),
+                Err(ConnectError::NonPublic)
+            );
+        }
+        assert_eq!(
+            destinations(vec![mirror], catalog),
+            Err(ConnectError::NonPublic)
+        );
+        for extra in [
+            "[::ffff:0:c612:1a7]:443",
+            "[::ffff:0:c612:1a6]:8080",
+            "[::ffff:198.18.1.166]:443",
+            "[::1]:443",
+            "127.0.0.1:443",
+            "10.0.0.1:443",
+            "8.8.8.8:443",
+        ] {
+            assert_eq!(
+                destinations(vec![proxy, mirror, extra.parse().unwrap()], catalog),
+                Err(ConnectError::NonPublic),
+                "{extra}"
+            );
         }
     }
 
