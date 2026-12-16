@@ -1,6 +1,6 @@
 //! AX handles never leave their owning inference worker. Only the descriptions
-//! of labelled, enabled controls leave this module. AXValue is only compared
-//! locally for the approved search field or toggle. No global input or web view.
+//! of labelled, enabled controls leave this module. Compare AXValue locally
+//! for approved search, toggle or explicit static-label checks only.
 mod readback;
 use super::{Candidate, Identity, displayable};
 use crate::Result;
@@ -216,6 +216,14 @@ pub(crate) struct Controls {
     background: bool,
 }
 
+fn static_marker(marker: Option<&str>, mut read: impl FnMut(&str) -> Option<String>) -> bool {
+    marker.is_some_and(|expected| {
+        ["AXValue", "AXTitle", "AXDescription"]
+            .into_iter()
+            .any(|key| read(key).as_deref() == Some(expected))
+    })
+}
+
 // Compare only marker labels for explicitly approved outcomes. A scan cannot
 // supply static text, a field value or a different document to the model.
 fn scan(
@@ -224,7 +232,6 @@ fn scan(
     window: Node,
     background: bool,
     marker: Option<&str>,
-    strict: bool,
     alive: &impl Fn() -> bool,
 ) -> Result<(Vec<Control<Node>>, bool)> {
     let mut matched = false;
@@ -237,9 +244,6 @@ fn scan(
             return Err(CHANGED.into());
         }
         if start.elapsed() > Duration::from_secs(5) || remaining == 0 || choices.len() >= 48 {
-            if strict {
-                return Err("窗口内控件过多，无法安全核对结果。".into());
-            }
             break;
         }
         remaining -= 1;
@@ -258,10 +262,9 @@ fn scan(
             && marker.is_some()
             && element(&node, "AXWindow").as_ref() == Some(&window)
         {
-            matched |= string(&node, "AXTitle")
-                .or_else(|| string(&node, "AXDescription"))
-                .as_deref()
-                == marker;
+            // AppKit static labels normally carry text in AXValue. Compare
+            // an approved literal locally and never export unrelated text.
+            matched |= static_marker(marker, |attr| string(&node, attr));
         } else if let Some(label) = label(&node, &window, &role) {
             matched |= marker == Some(&label.title);
             choices.push(Control {
@@ -373,15 +376,7 @@ impl Controls {
         if self.bound.as_ref().is_some_and(|prior| prior != &window) {
             return Err(CHANGED.into());
         }
-        let (choices, _) = scan(
-            app,
-            owner,
-            window.clone(),
-            self.background,
-            None,
-            false,
-            alive,
-        )?;
+        let (choices, _) = scan(app, owner, window.clone(), self.background, None, alive)?;
         if choices.is_empty() {
             return Err(
                 "未找到带名称且可用的按钮、复选框、单选框或原生搜索框。应用可能未提供辅助功能控件。".into(),
@@ -456,15 +451,8 @@ impl Controls {
                     toggle_state(node)?
                 }
                 Operation::Press(_) => {
-                    let (list, found) = scan(
-                        app,
-                        owner,
-                        window.clone(),
-                        self.background,
-                        marker,
-                        true,
-                        alive,
-                    )?;
+                    let (list, found) =
+                        scan(app, owner, window.clone(), self.background, marker, alive)?;
                     if marker.is_some() {
                         State::Marker(found)
                     } else {
@@ -597,6 +585,16 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+    #[test]
+    fn explicit_marker_reads_static_value_locally_but_never_probes_for_a_missing_marker() {
+        assert!(!static_marker(None, |_| panic!("no approved outcome")));
+        assert!(static_marker(Some("已保存"), |key| (key == "AXValue")
+            .then(|| "已保存".to_owned())));
+        assert!(!static_marker(Some("保存"), |key| (key == "AXValue")
+            .then(|| "已保存".to_owned())));
+        assert!(static_marker(Some("成功"), |key| (key == "AXTitle")
+            .then(|| "成功".to_owned())));
     }
     #[test]
     fn controls_never_traverse_text_content_or_web_views() {

@@ -302,3 +302,166 @@ fn guidance_never_offers_tools_or_sends_the_selected_path(cx: &mut TestAppContex
     .unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn accepted_button_allows_readback_then_pauses_before_a_second_side_effect() {
+    for observed in ["press_accepted", "controls_changed"] {
+        let mut trail = AppReceipts::default();
+        let click = json!({"action":"press","control":"control-A"});
+        trail
+            .invoke(Mode::Background, &click, || {
+                Ok(json!({"observed":observed,"needs_user_check":true}))
+            })
+            .unwrap();
+        let peek = json!({"action":"inspect"});
+        assert!(
+            trail
+                .invoke(Mode::Background, &peek, || Ok(json!({"controls":[]})))
+                .is_ok()
+        );
+        assert!(
+            trail
+                .invoke(Mode::Background, &click, || panic!("cannot replay a write"))
+                .is_err()
+        );
+        assert!(trail.stopped_before_write);
+        let msg = trail
+            .summary(
+                Mode::Background,
+                "点击复制，再点击刷新",
+                "已成功复制并刷新".into(),
+            )
+            .unwrap();
+        assert!(msg.contains("未核实") && !msg.contains("成功复制"));
+    }
+}
+
+#[test]
+fn preview_caches_one_approved_inspection_and_counts_only_distinct_plans() {
+    let mut trail = AppReceipts::default();
+    let read = json!({"action":"inspect"});
+    let frame = json!({"controls":[{"control":"demo"}]});
+    trail
+        .invoke(Mode::Preview, &read, || Ok(frame.clone()))
+        .unwrap();
+    assert!(
+        trail
+            .summary(Mode::Preview, "点击按钮", "已预演".into())
+            .is_err()
+    );
+    let action = json!({"action":"press","control":"demo"});
+    trail
+        .invoke(Mode::Preview, &action, || {
+            Ok(json!({"preview_only":true,"executed":false}))
+        })
+        .unwrap();
+    assert_eq!(
+        trail
+            .invoke(Mode::Preview, &read, || panic!("extra inspection"))
+            .unwrap(),
+        frame
+    );
+    assert_eq!(
+        trail
+            .invoke(Mode::Preview, &action, || panic!("duplicate preview"))
+            .unwrap()["already_planned"],
+        true
+    );
+    assert!(
+        trail
+            .summary(Mode::Preview, "点击一次，再点击另一项", "已完成".into())
+            .unwrap()
+            .contains("部分")
+    );
+    assert_eq!(trail.planned.len(), 1);
+    assert_eq!(trail.presses, 0);
+}
+
+#[gpui_kit::test]
+fn preview_closed_app_retains_plan_and_never_prompts_to_open(cx: &mut TestAppContext) {
+    let (base, server) = crate::inference::tests::serve(|socket, _, _| {
+        let steps = [
+            json!({"action":"open"}),
+            json!({"action":"inspect"}),
+            json!({"action":"press","control":"guessed"}),
+        ];
+        let calls=steps.iter().enumerate().map(|(i,step)|json!({"id":format!("step{i}"),"type":"function","function":{"name":TOOL,"arguments":step.to_string()}})).collect::<Vec<_>>();
+        let payload=json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"虚假完成","tool_calls":calls}}]}).to_string();
+        write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",payload.len(),payload).unwrap();
+    });
+    let (win, ws) = fixture(cx, false);
+    let (tx, events) = async_channel::bounded(8);
+    cx.update_window(win, |_, w, cx| {
+        ws.update(cx, |s, cx| {
+            s.page(Page::Settings, w, cx);
+            s.base.update(cx, |v, cx| v.set_value(base, w, cx));
+            s.address_changed(w, cx);
+            s.model.update(cx, |v, cx| v.set_value("fixture", w, cx));
+            s.settings(true, w, cx);
+            s.page(Page::Chat, w, cx);
+            let req = s
+                .local
+                .as_mut()
+                .unwrap()
+                .begin_app("打开，查看并点击")
+                .unwrap();
+            let ep = s.active_endpoint().unwrap();
+            let old = std::mem::replace(&mut s.tx, tx);
+            s.start_app(
+                req,
+                ep,
+                AppTurn(Box::new(control::fixture()), Mode::Preview),
+            );
+            s.tx = old;
+            let mut text = String::new();
+            loop {
+                let event = read(&events);
+                match &event {
+                    Event::Chunk(_, chunk) => text.push_str(chunk),
+                    Event::App(p) => assert!(matches!(*p.action, Action::Inspect)),
+                    Event::ToolReceipt(..) => {}
+                    Event::Done(_, Ok(_)) => {
+                        s.receive(event, w, cx);
+                        break;
+                    }
+                    _ => panic!("preview must hand off to user"),
+                }
+                s.receive(event, w, cx);
+            }
+            assert!(
+                text.contains("预演") && text.contains("应用未运行") && !text.contains("虚假完成")
+            );
+            assert!(s.studio.mac.app_review.is_none() && !s.sending());
+        })
+    })
+    .unwrap();
+    assert!(!cx.has_pending_prompt());
+    server.join().unwrap();
+}
+
+#[gpui_kit::test]
+fn deselection_does_not_make_emergency_stop_target_another_thread(cx: &mut TestAppContext) {
+    let (win, ws) = fixture(cx, false);
+    cx.update_window(win, |_, _, cx| {
+        ws.update(cx, |s, cx| {
+            let db = s.local.as_mut().unwrap();
+            let first = db.begin_app("查看").unwrap();
+            s.studio.mac.active_app = Some(Active {
+                ticket: first.ticket,
+                name: "demo".into(),
+                mode: Mode::Background,
+                cancel: first.cancel.clone(),
+            });
+            db.select(0).unwrap();
+            let next = db.begin("其他任务", false).unwrap();
+            assert_eq!(s.live_app().unwrap().ticket, first.ticket);
+            s.stop_app(first.ticket, cx);
+            assert!(first.cancel.load(Ordering::Acquire));
+            assert!(!next.cancel.load(Ordering::Acquire));
+            let db = s.local.as_ref().unwrap();
+            assert_eq!(db.ticket_for(db.selected), Some(next.ticket));
+            assert!(s.live_app().is_none());
+        })
+    })
+    .unwrap();
+}

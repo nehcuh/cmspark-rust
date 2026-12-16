@@ -27,6 +27,7 @@ fn main() {
 
     struct Contents {
         field: Retained<NSControl>,
+        result: Retained<NSControl>,
         count: Cell<usize>,
     }
     define_class!(
@@ -43,7 +44,11 @@ fn main() {
                 let state=self.ivars();
                 state.count.set(state.count.get()+1);
                 if state.field.stringValue().to_string()=="周报"{
-                    sender.setTitle(ns_string!("找到两份周报"))
+                    if sender.title().to_string()=="搜索"{
+                        state.result.setStringValue(ns_string!("找到两份周报"))
+                    }else{
+                        sender.setTitle(ns_string!("查询完毕"))
+                    }
                 }
             }
         }
@@ -59,8 +64,12 @@ fn main() {
     let field: Retained<NSControl> = unsafe { msg_send![class!(NSSearchField), new] };
     let draft: Retained<NSControl> = unsafe { msg_send![class!(NSSearchField), new] };
     draft.setStringValue(ns_string!("external draft"));
+    // SAFETY: NSTextField.labelWithString creates an uneditable local field.
+    let result: Retained<NSControl> =
+        unsafe { msg_send![class!(NSTextField),labelWithString:ns_string!("等待搜索")] };
     let this = Receiver::alloc(mtm).set_ivars(Contents {
         field: field.clone(),
+        result: result.clone(),
         count: Cell::new(0),
     });
     // SAFETY: Receiver inherits NSObject.init and outlives the button's weak target.
@@ -76,6 +85,7 @@ fn main() {
     let root = window.contentView().expect("private fixture window");
     root.addSubview(&field);
     root.addSubview(&button);
+    root.addSubview(&result);
     assert!(!window.isVisible() && !app.isActive());
     // SAFETY: Cocoa controls in this fixture own their cell. AX metadata for
     // a field may be exposed by the cell instead of its NSControl container.
@@ -114,7 +124,15 @@ fn main() {
     .unwrap();
     assert_eq!(fill, Evidence::Input);
     assert!(verify_once(alive, inspect, || panic!("must not overwrite"), wait).is_err());
-    let read = || Ok(State::Marker(button.title().to_string() == "找到两份周报"));
+    // SAFETY: the static label cell exposes an NSString value. Its title
+    // is not the result, and the original search button does not change.
+    let output: Retained<objc2::runtime::AnyObject> = unsafe { msg_send![&result, cell] };
+    let output_role: Retained<NSString> = unsafe { msg_send![&output, accessibilityRole] };
+    assert_eq!(output_role.to_string(), "AXStaticText");
+    let read = || {
+        let shown: Retained<NSString> = unsafe { msg_send![&output, accessibilityValue] };
+        Ok(State::Marker(shown.to_string() == "找到两份周报"))
+    };
     let press = verify_once(
         alive,
         read,
@@ -127,6 +145,7 @@ fn main() {
     )
     .unwrap();
     assert_eq!(press, Evidence::Marker);
+    assert_eq!(button.title().to_string(), "搜索");
     assert_eq!(press.report()["business_result_verified"], false);
     assert!(verify_once(alive, read, || panic!("cannot double click"), wait).is_err());
     assert_eq!(receiver.ivars().count.get(), 1);
@@ -193,6 +212,6 @@ fn main() {
     assert!(receiver.ivars().count.get() <= 2);
     assert!(alive());
     println!(
-        "PASS · one private AppKit window, AX search value, single search click, result marker, toggle and unchanged draft"
+        "PASS · one private AppKit window, AX search value, single search click, static AXValue result, unchanged button, toggle and unchanged draft"
     );
 }

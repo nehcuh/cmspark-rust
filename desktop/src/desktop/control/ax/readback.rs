@@ -33,6 +33,7 @@ pub(super) enum Evidence {
     Toggle(bool),
     Marker,
     Changed,
+    Accepted,
 }
 
 impl Evidence {
@@ -42,13 +43,18 @@ impl Evidence {
             Self::Toggle(true) => ("selected", "已核对原控件变为选中"),
             Self::Toggle(false) => ("cleared", "已核对原控件取消选中"),
             Self::Marker => ("expected_label", "已在原窗口找到预期的新标记"),
+            Self::Accepted => (
+                "press_accepted",
+                "系统接受了点按，未观察到稳定的控件变化，请检查窗口",
+            ),
             Self::Changed => (
                 "controls_changed",
                 "原窗口的可用控件有变化，业务结果仍需核实",
             ),
         };
         json!({"success":true, "observed":kind, "receipt":receipt,
-            "business_result_verified":false, "controls_expired":true})
+            "business_result_verified":false, "controls_expired":true,
+            "needs_user_check":matches!(self, Self::Accepted|Self::Changed)})
     }
 }
 
@@ -105,6 +111,12 @@ pub(super) fn verify_once(
         }
         previous = Some(after);
     }
+    // A generic AXButton may produce an effect outside the control tree.
+    // Only an accepted dispatch with repeated, live, unchanged observations
+    // qualifies. A timeout, cancellation or failed explicit check cannot.
+    if matches!(before, State::Controls(_)) && previous.as_ref() == Some(&before) && alive() {
+        return Ok(Evidence::Accepted);
+    }
     Err(UNCERTAIN.into())
 }
 
@@ -158,6 +170,32 @@ mod tests {
         assert_eq!(receipt.report()["business_result_verified"], false);
     }
 
+    #[test]
+    fn unchanged_copy_button_is_a_manual_check_not_a_failure_or_business_success() {
+        let pressed = Cell::new(0);
+        let observe = || {
+            Ok(State::Controls(vec![Label {
+                role: "AXButton".into(),
+                title: "复制".into(),
+            }]))
+        };
+        let success = verify_once(
+            || true,
+            observe,
+            || {
+                pressed.set(pressed.get() + 1);
+                Ok(())
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(pressed.get(), 1);
+        assert_eq!(success, Evidence::Accepted);
+        assert_eq!(success.report()["needs_user_check"], true);
+        assert_eq!(success.report()["business_result_verified"], false);
+        assert!(verify_once(|| true, observe, || Err(UNCERTAIN.into()), || {}).is_err());
+        assert!(verify_once(|| true, || Ok(State::Marker(false)), || Ok(()), || {}).is_err());
+    }
     #[test]
     fn transient_results_do_not_unlock_follow_up_operations() {
         let frame = Cell::new(0);

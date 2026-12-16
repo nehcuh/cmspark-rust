@@ -35,7 +35,7 @@ impl Mode {
         match self {
             Self::Guide => "请直接给用户逐步操作指引。无法查看应用，也不能操作，严禁声称已执行。",
             Self::Preview => {
-                "本轮仅预演。inspect 可申请只读检查，其他动作只会产生预演记录。不要声称已经操作，不要为模拟结果重试。"
+                "本轮仅预演。仅可 inspect 一次，随后用同一批 control 规划每一步。其他动作只产生预演记录，不会真的启动应用或改变控件。缺少控件请停止预演，不要重复。"
             }
             Self::Background => "所选应用已在后台。禁止使用 open，仅可先 inspect 再逐步操作。",
             Self::Assisted => "仅当用户明确需要启动或切换时使用 open，已运行的应用直接 inspect。",
@@ -51,7 +51,8 @@ impl Mode {
                     "后台模式不启动或切换应用。请先打开应用，或重新选择「可切换」。".into(),
                 );
             }
-            if self == Self::Assisted && NO_OPEN.is_match(request) {
+            if self == Self::Assisted && (NO_OPEN.is_match(request) || request.contains("仅后台"))
+            {
                 return Err("本轮不允许启动或切换应用，请核对目标窗口。".into());
             }
         }
@@ -65,8 +66,8 @@ impl Mode {
                 Operation::Press(_) if AppReceipts::minimum_presses(request).is_none() => {
                     return Err("本轮不允许点按。".into());
                 }
-                Operation::Press(Some(expected)) if !request.contains(expected) => {
-                    return Err("要核对的新标记必须出自本轮用户消息。".into());
+                Operation::Press(Some(expected)) if !expects(request, expected) => {
+                    return Err("请明确写出预期出现的完整文字，例如“出现「已保存」”。".into());
                 }
                 _ => {}
             }
@@ -75,45 +76,56 @@ impl Mode {
     }
 }
 
+// A negative may precede a named target or prepositional phrase. Do not
+// treat it as a positive instruction merely because it includes an object.
+fn prohibited(verbs: &str) -> Regex {
+    Regex::new(&format!(
+        r"(?i)(?:不要|不用|无需|不需要|禁止|别|勿|不可|不允许|不准|不得|\b(?:do not|don't|never|without)\b)[^。！？；;!?\n]*?(?:{verbs})"
+    )).unwrap()
+}
 static NO_OPEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-    r"(?i)(?:不要|不用|无需|不需要|禁止|别|勿|不可|不允许)\s*(?:再|实际|去|自动)?\s*(?:打开|启动|切换|激活|切到前台)|仅后台|(?:do not|don't|never|without)\s+(?:open|launch|switch|activate)"
-).unwrap()
+    prohibited(r"打开|启动|切换|激活|切到前台|切至前台|调到前台|前台|open|launch|switch|activate")
 });
-
-static QUERY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-    r#"(?i)(?:输入|填入|填写|搜索|查找|\b(?:type|enter|fill|search(?: for)?)\b)\s*[:：]?\s*(?:「([^」]+)」|“([^”]+)”|"([^"]+)"|'([^']+)')"#
-).unwrap()
-});
-
 static NO_INPUT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-    r"(?i)(?:不要|不用|无需|不需要|禁止|别|勿|不可|不允许)\s*(?:再|实际|去|自动)?\s*(?:输入|填入|填写|搜索|查找|操作|更改)|(?:只|仅)(?:读取|查看|列出|看|读)|(?:do not|don't|never|without)\s+(?:type|typing|enter|fill|search)|\bread[ -]?only\b"
-).unwrap()
+    prohibited(r"输入|填入|填写|搜索|查找|操作|更改|\b(?:type|typing|enter|fill|search)")
 });
+static NO_PRESS: LazyLock<Regex> = LazyLock::new(|| {
+    prohibited(r"点击|点按|按下|勾选|点一下|按一下|选中|操作|更改|提交|\b(?:click|press|tap)")
+});
+static READ_ONLY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:只|仅)(?:读取|查看|列出|看|读)|\bread[ -]?only\b").unwrap()
+});
+pub(super) fn no_press(request: &str) -> bool {
+    READ_ONLY.is_match(request) || NO_PRESS.is_match(request)
+}
+
+fn quoted(verbs: &str) -> Regex {
+    Regex::new(&format!(
+        r#"(?i)(?:{verbs})\s*[:：]?\s*(?:「([^」]+)」|“([^”]+)”|"([^"]+)"|'([^']+)')"#
+    ))
+    .unwrap()
+}
+static QUERY: LazyLock<Regex> =
+    LazyLock::new(|| quoted(r"输入|填入|填写|搜索|查找|\b(?:type|enter|fill|search(?: for)?)\b"));
+static MARKER: LazyLock<Regex> = LazyLock::new(|| {
+    quoted(r"出现|显示|预期|新标记|预期标记|核实|确认出现|\b(?:expect|expected|appears?|shows?)\b")
+});
+fn mentions(pattern: &Regex, request: &str, text: &str) -> bool {
+    pattern
+        .captures_iter(request)
+        .any(|m| m.iter().skip(1).flatten().any(|v| v.as_str() == text))
+}
+fn expects(request: &str, expected: &str) -> bool {
+    mentions(&MARKER, request, expected)
+}
 fn search_requested(request: &str, text: &str) -> bool {
-    !NO_INPUT.is_match(request)
-        && QUERY.captures_iter(request).any(|m| {
-            m.iter()
-                .skip(1)
-                .flatten()
-                .any(|value| value.as_str() == text)
-        })
+    search_count(request) > 0 && mentions(&QUERY, request, text)
 }
 pub(super) fn search_count(request: &str) -> usize {
-    if NO_INPUT.is_match(request) {
+    if NO_INPUT.is_match(request) || READ_ONLY.is_match(request) {
         return 0;
     }
-    QUERY
-        .find_iter(request)
-        .filter(|m| {
-            let matched = m.as_str().to_lowercase();
-            ["输入", "填入", "填写", "type", "enter", "fill"]
-                .iter()
-                .any(|v| matched.starts_with(v))
-        })
-        .count()
+    QUERY.find_iter(request).count()
 }
 
 #[cfg(test)]
@@ -149,5 +161,56 @@ mod tests {
         assert!(search_requested("输入「机票」，不要点击", "机票"));
         assert_eq!(search_count("仅查看，不要输入「机票」"), 0);
         assert_eq!(search_count("请在搜索框中输入「机票」"), 1);
+    }
+}
+
+#[cfg(test)]
+mod limits {
+    use super::*;
+    #[test]
+    fn intervening_objects_never_turn_a_denial_into_a_required_action() {
+        for text in [
+            "请查看窗口，不要在搜索框中输入「周报」",
+            "不要向搜索框填写「周报」",
+            "do not under any circumstances type '周报'",
+        ] {
+            assert_eq!(search_count(text), 0);
+            assert!(!search_requested(text, "周报"));
+        }
+        assert_eq!(
+            AppReceipts::minimum_presses("不要在窗口里点击「删除」"),
+            None
+        );
+        assert_eq!(
+            AppReceipts::minimum_presses("don't ever click on this button"),
+            None
+        );
+        assert!(
+            Mode::Assisted
+                .allow(&Action::Open, "不要把应用切到前台")
+                .is_err()
+        );
+        assert!(
+            Mode::Assisted
+                .allow(&Action::Open, "请不要擅自在后台打开应用")
+                .is_err()
+        );
+        for text in ["搜索「机票」", "查找“机票”", "search for \"机票\""] {
+            assert_eq!(search_count(text), 1);
+            assert!(search_requested(text, "机票"));
+            let mut r = AppReceipts::default();
+            r.observe(&serde_json::json!({"action":"inspect"}));
+            assert!(r.verify(text).is_err());
+        }
+    }
+
+    #[test]
+    fn marker_requires_an_explicit_outcome_phrase_and_whole_text() {
+        let question = "点击「保存」，核对是否出现「已保存」";
+        assert!(expects(question, "已保存"));
+        assert!(!expects(question, "已"));
+        assert!(!expects(question, "保存"));
+        assert!(!expects("搜索「周报」", "周报"));
+        assert!(!expects("点击保存", "保存"));
     }
 }
