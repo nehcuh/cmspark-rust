@@ -32,19 +32,10 @@ fn configure(s: &mut Workspace, base: &str, w: &mut Window, cx: &mut Context<Wor
 }
 
 fn prompt(w: &mut Window, cx: &mut App) {
-    prompt_from(w, cx, "plan-manual")
-}
-
-fn prompt_from(w: &mut Window, cx: &mut App, anchor: &'static str) {
-    w.render_frame(cx);
-    if !w.find("schedule-later").visible() {
-        let delta = px(220.) - w.find("schedule-later").bounds().top();
-        w.scroll(anchor, ScrollDelta::Pixels(point(px(0.), delta)), cx);
-        w.render_frame(cx);
+    for id in ["schedule-later", "schedule-draft"] {
+        reveal(w, cx, id);
+        w.click(id, cx);
     }
-    w.click("schedule-later", cx);
-    w.render_frame(cx);
-    w.click("schedule-draft", cx);
 }
 
 #[gpui_kit::test]
@@ -285,12 +276,24 @@ fn selected_method(s: &mut Workspace, w: &mut Window, cx: &mut Context<Workspace
 
 fn reveal(w: &mut Window, cx: &mut App, id: &'static str) {
     w.render_frame(cx);
-    if !w.find(id).visible() {
-        let delta = px(220.) - w.find(id).bounds().top();
-        w.scroll("all-jobs", ScrollDelta::Pixels(point(px(0.), delta)), cx);
+    // GPUI reports even a sliver as visible, but clicks the full button's center.
+    let page = w.find("tasks-scroll").bounds();
+    let center = w.find(id).bounds().center();
+    if !w.find(id).visible() || !page.contains(&center) {
+        let delta = page.center().y - center.y;
+        w.scroll(
+            "tasks-scroll",
+            ScrollDelta::Pixels(point(px(0.), delta)),
+            cx,
+        );
         w.render_frame(cx);
     }
-    assert!(w.find(id).visible(), "{id}");
+    let target = w.find(id);
+    assert!(
+        target.visible() && page.contains(&target.bounds().center()),
+        "{id} {:?} in {page:?}",
+        target.bounds()
+    );
 }
 
 #[gpui_kit::test]
@@ -377,7 +380,7 @@ fn run_linked_schedule(cx: &mut TestAppContext, weekly: bool) {
             if weekly {
                 w.click(("schedule-period", 3usize), cx);
             }
-            prompt_from(w, cx, "all-jobs");
+            prompt(w, cx);
             pair
         })
         .unwrap();
@@ -429,7 +432,7 @@ fn run_linked_schedule(cx: &mut TestAppContext, weekly: bool) {
     cx.update_window(win, |_, w, cx| {
         reveal(w, cx, "schedule-accept");
         w.click("schedule-accept", cx);
-        prompt_from(w, cx, "all-jobs");
+        prompt(w, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -561,7 +564,8 @@ fn next_event(rx: &async_channel::Receiver<crate::Event>) -> crate::runtime::Upd
 #[gpui_kit::test]
 fn plain_once_keeps_stop_deadline_and_model_guard_until_settlement(cx: &mut TestAppContext) {
     use crate::runtime::Update;
-    for reason in ["user", "deadline", "model"] {
+    // At 795 px on macOS the buttons initially have just 3.5 px in view.
+    for (reason, height) in [("user", 760.), ("deadline", 795.), ("model", 840.)] {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let (base, server) = crate::inference::tests::serve_on(
             listener.try_clone().unwrap(),
@@ -571,6 +575,8 @@ fn plain_once_keeps_stop_deadline_and_model_guard_until_settlement(cx: &mut Test
             },
         );
         let (win, app) = fixture(cx, false);
+        cx.simulate_window_resize(win, gpui_kit::size(px(1110.), px(height)));
+        cx.run_until_parked();
         let (tx, rx) = async_channel::bounded(16);
         let id = cx
             .update_window(win, |_, w, cx| {
@@ -592,6 +598,10 @@ fn plain_once_keeps_stop_deadline_and_model_guard_until_settlement(cx: &mut Test
             })
             .unwrap();
         cx.run_until_parked();
+        assert!(
+            cx.has_pending_prompt(),
+            "missing approval prompt for {reason}"
+        );
         cx.simulate_prompt_answer("确认预约");
         cx.run_until_parked();
         let run = app.update(cx, |s, cx| {
