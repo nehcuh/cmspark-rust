@@ -42,6 +42,7 @@ impl Tools {
     pub(crate) fn cancel(&mut self) {
         self.picker = None;
         self.hub = None;
+        self.npm_hint = None;
         self.pending = None;
         #[cfg(target_os = "macos")]
         {

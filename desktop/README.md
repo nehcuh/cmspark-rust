@@ -53,7 +53,7 @@ Chrome 侧栏的启动应用白名单单独管理。设置中的视觉定位仍�
 在「设置」直接选「MCP」或「Skill 技能」。也可从「工作资源 → 能力中心」打开同一个管理页。按名称、功能或来源搜索。切换类别会撤销当前预览。
 
 - **推荐**　内置 [Microsoft Learn](https://learn.microsoft.com/en-us/training/support/mcp)、[DeepWiki](https://docs.devin.ai/work-with-devin/deepwiki-mcp)、[Context7](https://context7.com/docs/resources/all-clients) 连接，以及会议决议、截图翻译、方案比较和项目周报四项文本技能。点「更新目录」才从本仓库 GitHub 读取推荐，本机扫描结果不会上传。更新失败时保留原列表。
-- **在线商店**　分别为 MCP 和技能选择目录，点「记住来源」后下次沿用。打开商店不联网，点击搜索或按回车才查询。输入内容仅用于本次检索，请只填公开关键词。编辑来源或搜索词、切换页面会取消尚未完成的读取。
+- **在线商店**　在「设置 → MCP → 在线商店」最上方输入服务名或完整 npm 包名，例如 `@modelcontextprotocol/server-filesystem`，按回车或点搜索。推荐页的输入框只筛选当前页，无匹配时可以带着关键词转到商店。点「来源设置 → 记住来源」可保留自己的目录。MCP 与技能分别记忆来源。打开商店和转入关键词都不会自动联网。请只填公开名称，改词或切页会取消正在读取的结果。
 - **本机已有**　点开后自动发现个人目录中的下列条目。点「重新发现」可重新读取。只读检查，不修改来源文件。同名项和相同连接不会被自动覆盖。
 - **已安装**　已保存的 MCP 可进入连接管理，每次运行仍要批准。可查看已保存的文本技能，将其加入对话草稿，修改后再发送。配对面板也可查看和选用已保存的技能。
 
@@ -72,14 +72,22 @@ Chrome 侧栏的启动应用白名单单独管理。设置中的视觉定位仍�
 
 | 选择的来源 | 操作 | 核对内容 |
 | --- | --- | --- |
-| [MCP Registry](https://github.com/modelcontextprotocol/registry/blob/main/docs/reference/api/openapi.yaml) | 搜索服务名，如 `github`。也可填入自有兼容目录的完整 HTTPS 地址，以 `/v0.1/servers` 结尾。关键词发给所选目录 | 从前 50 条最新结果中过滤出活动的 Streamable HTTP 服务，跳过自定义请求头、变量和本地包。点「查看连接」，核对发布者与实际服务域名，再点「确认添加」 |
+| [MCP Registry](https://github.com/modelcontextprotocol/registry/blob/main/docs/reference/api/openapi.yaml) | 搜索服务名，如 `github` 或 `server-filesystem`。填写 `@组织/包名` 时只把斜杠后的包名发给所选目录，再在本机匹配完整标识。自定义目录需以 `/v0.1/servers` 结尾 | 在首批 50 个结果中查找活动的最新条目。远程服务支持无需自定义请求头或变量的 Streamable HTTP。点「查看远程连接」核对来源和地址。本机 npm 包仅展示 stdio 条目，可查看说明和手动配置。搜索结果受目录收录和匹配方式限制 |
 | [mcp.so](https://mcp.so/remote-servers) | 选「mcp.so → 打开网页」，在网站查找服务并复制远程端点，回到商店粘贴。也可粘贴仅含一个服务的 `mcpServers` JSON，该服务只允许 `url` 和可选的 `type`（`http` 或 `streamable-http`） | 点「核对端点」，仅在本机检查。请勿粘贴详情网页链接、密钥、命令或请求头 |
 | [skills.sh](https://github.com/vercel-labs/skills/blob/main/src/sources/search.ts) | 搜索至少两个字符，如 `brand-guidelines`。使用公开 CLI 的匿名搜索方式，接口变化或受限时可改用 GitHub 仓库 | 预览时从公开 GitHub 仓库查找同名目录，只读取一个匹配的 `SKILL.md`。请核对作者、路径和完整正文 |
 | [GitHub 公开仓库](https://docs.github.com/en/rest/git/trees) | 选择「GitHub · Anthropic」，或填写 `作者/仓库` 或 GitHub 仓库首页。可留空搜索框浏览，或在本机按路径过滤 | 读取默认分支目录，展示最多 50 个候选。预览按 [Git 文件标识](https://docs.github.com/en/rest/git/blobs) 取回并核对内容，再按本机相同的纯文本规则审核。点「安装技能」仅保存已预览文本 |
 
-目录条目由第三方提供。搜索过程不连接候选 MCP，添加只保存本机匿名配置，不授予运行权限。服务仍可能要求登录、密钥或收费。需要 Bearer 密钥时请核验服务商说明，再通过手动配置填写。
+目录条目由第三方提供。搜索不连接候选服务，也不下载 npm 包。添加连接与批准运行需要分别确认。服务仍可能要求登录、密钥或收费。需要 Bearer 密钥时请核验服务商说明，再通过手动配置填写。
 
-每次目录读取限 12 秒，拒绝重定向。部分本机网络代理会返回 `198.18.0.0/15` 合成地址。只有内置目录固定域名和路径的匿名读取，以及批准后对 `https://learn.microsoft.com/api/mcp` 和 `https://mcp.deepwiki.com/mcp` 的匿名请求兼容这类解析，仍核验 HTTPS 证书。其他远程连接均须使用真实公网 DNS 解析。若提示「远程地址须解析到公网」，请检查对应域名的 DNS 和网络路由。
+以 [Filesystem](https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem) 为例，核对发布者 `io.github.modelcontextprotocol/server-filesystem` 和完整包名。点「npm 说明」查看安装要求。若已自行安装该包的 2.4.3 版，点「配置本机程序」，选择 Node.js 24 或更高版本的 `node` 可执行文件，并选择工作目录。启动参数可按下例填写，替换脚本路径和目录后先在空的测试目录只读试用。
+
+```json
+["/安装目录/node_modules/@modelcontextprotocol/server-filesystem/dist/index.js", "--read-only", "/测试目录"]
+```
+
+工作目录只决定程序从哪里启动。最后一个参数指定 Filesystem 可访问的目录，`--read-only` 限制它提供的工具。请核对实际安装版本的说明，避免选择整个个人目录。点击「保存为连接」后命名，再选择「核对并查询能力」单独批准试运行。
+
+每次目录读取限 12 秒，拒绝重定向。部分本机网络代理会返回 `198.18.0.0/15` 合成地址。只有内置目录固定域名和路径的匿名读取，以及批准后对 `https://learn.microsoft.com/api/mcp` 和 `https://mcp.deepwiki.com/mcp` 的匿名请求兼容这类解析，仍核验 HTTPS 证书。内置目录还可忽略与同批合成 IPv4 地址逐一匹配的 `::ffff:0:a.b.c.d` 记录，只连接已核对的 IPv4 地址。其他远程连接均须使用真实公网 DNS 解析。若提示「远程地址须解析到公网」，请检查对应域名的 DNS 和网络路由。
 
 ### ACP 智能体与工作目录
 

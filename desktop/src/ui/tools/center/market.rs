@@ -13,6 +13,7 @@ impl Workspace {
             .as_ref()
             .map(|db| catalog::saved(db, skill))
             .unwrap_or_default();
+        let edit_source = !skill && value != catalog::REGISTRY && value != catalog::MCP_SO;
         let source = cx.new(|cx| {
             InputState::new(w, cx)
                 .default_value(value)
@@ -26,7 +27,7 @@ impl Workspace {
             InputState::new(w, cx).placeholder(if skill {
                 "搜索技能，如 brand-guidelines"
             } else {
-                "搜索 MCP 或粘贴服务端点 https://…"
+                "搜服务名、@组织/包名，或粘贴 HTTPS 端点"
             })
         });
         let changes = [&source, &query]
@@ -59,6 +60,7 @@ impl Workspace {
             })
             .collect();
         Market {
+            edit_source,
             source,
             query,
             _changes: changes,
@@ -86,6 +88,7 @@ impl Workspace {
         }
         if let Some(text) = preset {
             h.stop();
+            h.market.edit_source = false;
             h.message.clear();
             h.market.offers.clear();
             h.market
@@ -148,11 +151,28 @@ impl Workspace {
                 }
                 match response {
                     Ok(Reply::Results(items)) => {
+                        let npm = items
+                            .iter()
+                            .filter(|i| matches!(i, Offer::Npm { .. }))
+                            .count();
                         h.message = match (skill, items.len()) {
-                            (false, 0) => {
-                                "本页未找到兼容的 HTTPS 服务。请换用更具体的名称，或粘贴端点。"
+                            (false, 0)
+                                if catalog::scoped_package(
+                                    h.market.query.read(cx).value().trim(),
+                                )
+                                .is_some() =>
+                            {
+                                "当前目录首批结果里没有这个 npm 包。请核对包名，或改用服务名搜索。"
                                     .into()
                             }
+                            (false, 0) => {
+                                "当前目录首批结果里没有兼容的远程服务或本机 npm 包。请换个关键词。"
+                                    .into()
+                            }
+                            (false, n) if npm > 0 => format!(
+                                "找到 {npm} 个本机 npm 包，{} 个远程服务。请先核对来源。",
+                                n - npm
+                            ),
                             (true, 0) => {
                                 "没有找到可预览的技能，请更换关键词或 GitHub 仓库。".into()
                             }
@@ -182,6 +202,66 @@ impl Workspace {
         cx.notify()
     }
 
+    fn npm_action(
+        &mut self,
+        rev: Uuid,
+        index: usize,
+        docs: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(h) = self.studio.tools.hub.as_ref() else {
+            return;
+        };
+        if h.skill
+            || h.tab != Tab::Market
+            || h.revision != rev
+            || h.pending.is_some()
+            || h.review.is_some()
+            || !self.can_switch_tool_mode()
+        {
+            return;
+        }
+        let Some(Offer::Npm {
+            identifier,
+            version,
+            publisher,
+            ..
+        }) = h.market.offers.get(index)
+        else {
+            return;
+        };
+        if docs {
+            cx.open_url(&format!("https://www.npmjs.com/package/{identifier}"));
+            return;
+        }
+        let help = if h
+            .market
+            .source
+            .read(cx)
+            .value()
+            .trim()
+            .trim_end_matches('/')
+            == catalog::REGISTRY
+            && identifier == "@modelcontextprotocol/server-filesystem"
+            && publisher == "io.github.modelcontextprotocol/server-filesystem"
+            && version == "2.4.3"
+        {
+            "选择 Node 24 或更高版本和工作目录。建议先只读试用，将下面两个路径替换为实际路径。\n[\"/安装路径/dist/index.js\", \"--read-only\", \"/允许访问的目录\"]"
+        } else {
+            "请先查阅 npm 说明。选择已安装的程序、工作目录，按包说明填写 JSON 格式的启动参数。"
+        };
+        let hint = format!("{identifier} · {version}\n{help}");
+        self.hub_manual(rev, w, cx);
+        if self.tool_form_current()
+            && self.studio.tools.mode == Mode::List
+            && !self.studio.tools.http
+        {
+            self.studio.tools.npm_hint = Some(hint);
+            cx.notify();
+        }
+    }
+
     pub(super) fn market_view(&self, h: &Hub, saved: &[Arc<Entry>], cx: &Context<Self>) -> Div {
         let rev = h.revision;
         let loading = h.pending.is_some();
@@ -189,6 +269,9 @@ impl Workspace {
         let pasted = !skill && catalog::is_endpoint(&h.market.query.read(cx).value());
         let selected = catalog::source(skill, &h.market.source.read(cx).value()).ok();
         let web = !skill && selected.as_deref() == Some(catalog::MCP_SO);
+        let exact = !skill
+            && !web
+            && catalog::scoped_package(h.market.query.read(cx).value().trim()).is_some();
         let default = catalog::default_source(skill);
         let presets = h_flex()
             .gap_2()
@@ -198,7 +281,7 @@ impl Workspace {
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("目录来源"),
+                    .child("来源"),
             )
             .child(
                 Button::new("market-default")
@@ -229,7 +312,7 @@ impl Workspace {
                 .label(if skill {
                     "GitHub · Anthropic"
                 } else {
-                    "mcp.so"
+                    "mcp.so 网页"
                 })
                 .disabled(loading)
                 .on_click(cx.listener(move |s, _, w, cx| {
@@ -241,6 +324,28 @@ impl Workspace {
                     s.market_source(rev, Some(preset), w, cx)
                 })),
             )
+            .when(!skill, |row| {
+                row.child(
+                    Button::new("market-edit-source")
+                        .small()
+                        .ghost()
+                        .label(if h.market.edit_source {
+                            "收起来源设置"
+                        } else {
+                            "来源设置"
+                        })
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if let Some(h) = &mut s.studio.tools.hub
+                                && h.revision == rev
+                                && h.tab == Tab::Market
+                                && h.review.is_none()
+                            {
+                                h.market.edit_source = !h.market.edit_source;
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
             .when(web, |row| {
                 row.child(
                     Button::new("market-open")
@@ -271,13 +376,15 @@ impl Workspace {
         } else if web {
             "打开 mcp.so 查找服务，复制 HTTPS 端点或仅含一项的 mcpServers 配置，粘贴到下方核对。"
         } else {
-            "搜索官方目录或填写兼容 /v0.1/servers 的 HTTPS 目录地址。只显示首批兼容服务。"
+            "可使用自定义 HTTPS 目录，地址须以 /v0.1/servers 结尾。"
         };
         let sources = studio::box_view(cx)
             .gap_2()
             .child(presets)
-            .child(field)
-            .child(muted(hint, cx));
+            .when(skill || h.market.edit_source, |row| row.child(field))
+            .when(skill || web || h.market.edit_source, |row| {
+                row.child(muted(hint, cx))
+            });
         let search = h_flex()
             .gap_2()
             .child(
@@ -311,6 +418,8 @@ impl Workspace {
                             .small()
                             .label(if pasted || web {
                                 "核对端点"
+                            } else if exact {
+                                "搜包名"
                             } else {
                                 "搜索"
                             })
@@ -319,22 +428,86 @@ impl Workspace {
                 },
             );
         let disclosure = if pasted || web {
-            "粘贴内容仅在本机核对。请勿包含密钥、请求头或命令。"
+            "粘贴内容仅在本机核对。请勿包含密钥、请求头或命令。".to_owned()
         } else if skill && selected.as_deref() == Some(catalog::SKILLS) {
-            "关键词发给 skills.sh。搜索不可用时可切换到 GitHub 仓库。"
+            "关键词发给 skills.sh。搜索不可用时可切换到 GitHub 仓库。".into()
         } else if skill {
-            "仅向 GitHub 发送仓库名，在本机筛选路径。留空搜索框可浏览。"
+            "仅向 GitHub 发送仓库名，在本机筛选路径。留空搜索框可浏览。".into()
+        } else if let Some(source) = selected.as_deref() {
+            let dest = if source == catalog::REGISTRY {
+                "MCP Registry"
+            } else {
+                source
+            };
+            if exact {
+                format!("向 {dest} 搜索包名部分，再在本机核对完整 npm 包名。")
+            } else {
+                format!("关键词发给 {dest}。搜索不会安装包或连接候选服务。")
+            }
         } else {
-            "关键词会发给上方目录。搜索不会连接服务。"
+            "请在来源设置中检查目录地址，或选择 MCP Registry。".into()
         };
         let mut view = v_flex()
             .gap_3()
             .w_full()
-            .child(sources)
-            .child(search)
+            .child(if skill {
+                v_flex().gap_2().child(sources).child(search)
+            } else {
+                v_flex().gap_2().child(search).child(sources)
+            })
             .child(muted(disclosure, cx));
         for (i, offer) in h.market.offers.iter().enumerate() {
             let (name, location, description) = offer.card();
+            if let Offer::Npm { version, .. } = offer {
+                view = view.child(
+                    studio::box_view(cx)
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(name.to_owned()),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .child(format!("本机程序 · npm {version} · stdio")),
+                        )
+                        .child(muted(format!("目录条目  {location}"), cx))
+                        .when(!description.is_empty(), |card| {
+                            card.child(muted(description.to_owned(), cx))
+                        })
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    Button::new(("market-npm", i))
+                                        .small()
+                                        .primary()
+                                        .label("配置本机程序")
+                                        .disabled(loading)
+                                        .on_click(cx.listener(move |s, _, w, cx| {
+                                            s.npm_action(rev, i, false, w, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("market-npm-info", i))
+                                        .small()
+                                        .ghost()
+                                        .label("npm 说明 ↗")
+                                        .disabled(loading)
+                                        .on_click(cx.listener(move |s, _, w, cx| {
+                                            s.npm_action(rev, i, true, w, cx)
+                                        })),
+                                ),
+                        )
+                        .child(muted(
+                            "需要先在本机安装此包。配置时请自行选择程序和工作目录。",
+                            cx,
+                        )),
+                );
+                continue;
+            }
             let exists = matches!(offer, Offer::Service {entry,..} if entry.conflicts(saved));
             view = view.child(
                 studio::box_view(cx)
@@ -365,7 +538,7 @@ impl Workspace {
                                     } else if skill {
                                         "预览技能"
                                     } else {
-                                        "查看连接"
+                                        "查看远程连接"
                                     })
                                     .on_click(cx.listener(move |s, _, _, cx| {
                                         s.market_load(rev, Some(i), cx)
@@ -387,6 +560,136 @@ mod tests {
     use super::{Ordering, Page, Tab, catalog, profile};
     use crate::tests::fixture;
     use gpui_kit::{AppContext, TestAppContext, px, test::TestWindowExt};
+
+    #[gpui_kit::test]
+    #[ignore = "Uses the public MCP Registry via the production DNS and HTTPS path"]
+    fn live_registry_finds_filesystem_by_keyword_and_scoped_name(cx: &mut TestAppContext) {
+        let package = "@modelcontextprotocol/server-filesystem";
+        let (win, app) = fixture(cx, false);
+        for term in ["server-filesystem", package] {
+            cx.update_window(win, |_, w, cx| {
+                app.update(cx, |s, cx| {
+                    s.page(Page::Resources, w, cx);
+                    s.studio.tool_settings = true;
+                    s.open_hub_kind(false, w, cx);
+                    s.switch_hub(Tab::Market, w, cx);
+                    let h = s.studio.tools.hub.as_ref().unwrap();
+                    h.market.query.update(cx, |i, cx| {
+                        i.set_value(term, w, cx);
+                        i.focus(w, cx);
+                    });
+                });
+                w.render_frame(cx);
+                assert!(
+                    app.read(cx)
+                        .studio
+                        .tools
+                        .hub
+                        .as_ref()
+                        .unwrap()
+                        .pending
+                        .is_none()
+                );
+                if term == package {
+                    w.press("enter", cx);
+                } else {
+                    w.click("market-search", cx);
+                }
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(win, |_, w, cx| {
+                w.render_frame(cx);
+                let h = app.read(cx).studio.tools.hub.as_ref().unwrap();
+                let index = h
+                    .market
+                    .offers
+                    .iter()
+                    .position(|offer| {
+                        let (name, publisher, _) = offer.card();
+                        name == package
+                            && publisher == "io.github.modelcontextprotocol/server-filesystem"
+                    })
+                    .unwrap_or_else(|| panic!("{term}: {}", h.message));
+                if term == package {
+                    assert_eq!(h.market.offers.len(), 1);
+                    assert!(w.find(("market-npm", index)).visible());
+                    w.click(("market-npm", index), cx);
+                    let s = app.read(cx);
+                    assert!(
+                        s.studio
+                            .tools
+                            .npm_hint
+                            .as_ref()
+                            .is_some_and(|v| v.contains(package))
+                    );
+                    assert!(s.studio.tools.pending.is_none());
+                    assert!(profile::list(s.local.as_ref().unwrap()).unwrap().is_empty());
+                }
+            })
+            .unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn local_filter_handoff_preserves_package_and_stale_cards_cannot_configure(
+        cx: &mut TestAppContext,
+    ) {
+        let (win, app) = fixture(cx, true);
+        let id = "@modelcontextprotocol/server-filesystem";
+        cx.simulate_window_resize(win, gpui_kit::size(px(440.), px(960.)));
+        cx.run_until_parked();
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.page(Page::Resources, w, cx);
+                s.studio.tool_settings = true;
+                s.open_hub_kind(false, w, cx);
+                s.studio
+                    .tools
+                    .hub
+                    .as_ref()
+                    .unwrap()
+                    .query
+                    .update(cx, |i, cx| i.set_value(id, w, cx));
+            });
+            w.render_frame(cx);
+            w.click("hub-find-online", cx);
+            w.render_frame(cx);
+            app.update(cx, |s, cx| {
+                let h = s.studio.tools.hub.as_mut().unwrap();
+                assert!(h.tab == Tab::Market && !h.market.edit_source && h.pending.is_none());
+                assert_eq!(h.market.query.read(cx).value().as_ref(), id);
+                let revoked = h.revision;
+                h.stop();
+                h.market.offers.push(catalog::Offer::Npm {
+                    publisher: "io.github.modelcontextprotocol/server-filesystem".into(),
+                    identifier: id.into(),
+                    version: "2.4.3".into(),
+                    description: "Files".into(),
+                });
+                s.npm_action(revoked, 0, false, w, cx);
+                assert!(s.studio.tools.hub.is_some());
+                cx.notify();
+            });
+            w.render_frame(cx);
+            for button in ["market-npm", "market-npm-info"] {
+                let el = w.find((button, 0usize));
+                assert!(
+                    el.visible() && el.bounds().right() <= px(440.),
+                    "{button} {:?}",
+                    el.bounds()
+                );
+            }
+            w.click(("market-npm", 0usize), cx);
+            let s = app.read(cx);
+            let t = &s.studio.tools;
+            assert!(t.hub.is_none() && !t.http && t.program.is_none() && t.directory.is_none());
+            assert!(t.arguments.read(cx).value().is_empty());
+            assert!(t.npm_hint.as_ref().unwrap().contains("--read-only"));
+            assert!(profile::list(s.local.as_ref().unwrap()).unwrap().is_empty());
+        })
+        .unwrap();
+    }
 
     #[gpui_kit::test]
     fn marketplace_sources_are_independent_and_edits_revoke_pending_searches(
@@ -459,11 +762,14 @@ mod tests {
             w.click("market-mcp-so", cx);
             w.render_frame(cx);
             assert!(w.find("market-open").visible());
+            w.click("market-edit-source", cx);
+            w.render_frame(cx);
             w.click("market-save", cx);
             assert_eq!(
                 catalog::saved(app.read(cx).local.as_ref().unwrap(), false),
                 catalog::MCP_SO
             );
+            w.click("market-edit-source", cx);
             app.update(cx, |s, cx| {
                 let h = s.studio.tools.hub.as_mut().unwrap();
                 assert!(h.pending.is_none() && h.market.offers.is_empty());

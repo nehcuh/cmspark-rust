@@ -18,6 +18,7 @@ mod terminal;
 pub struct Tools {
     agents: agents::Discovery,
     pub(crate) hub: Option<crate::hub::Hub>,
+    npm_hint: Option<String>,
     pub show: bool,
     mode: Mode,
     advanced: bool,
@@ -43,6 +44,7 @@ impl Tools {
         Self {
             agents: Default::default(),
             hub: None,
+            npm_hint: None,
             show: !cfg!(target_os = "macos"),
             mode: Mode::Terminal,
             advanced: false,
@@ -559,6 +561,9 @@ impl Workspace {
             }
             if t.mode.mcp() {
                 panel = panel.child(self.mcp_transport(cx));
+                if let Some(hint) = &t.npm_hint {
+                    panel = panel.child(muted(hint.clone(), cx));
+                }
             }
             if t.mode.mcp() && t.http {
                 panel = panel
