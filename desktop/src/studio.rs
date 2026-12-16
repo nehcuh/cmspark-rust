@@ -36,9 +36,22 @@ pub(crate) fn reopen(cx: &mut App) {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn active_app(cx: &App) -> Option<(u64, String)> {
+    let owner = cx.try_global::<MainWindow>()?.1.upgrade()?;
+    let active = owner.read(cx).live_app()?;
+    Some((active.ticket, active.name.clone()))
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn stop_app(ticket: u64, cx: &mut App) {
+    if let Some(owner) = cx.try_global::<MainWindow>().and_then(|m| m.1.upgrade()) {
+        owner.update(cx, |s, cx| s.stop_app(ticket, cx));
+    }
+}
+#[cfg(target_os = "macos")]
 pub struct MacWorkspace {
     pub(crate) app_picker: Option<crate::ui::app_turn::Picker>,
     pub(crate) app_review: Option<uuid::Uuid>,
+    pub(crate) active_app: Option<crate::host::apps::control::Active>,
     pub(crate) hotkey: menu::hotkey::Hotkey,
     pub desktop: crate::desktop::State,
     pub source: Source,
@@ -197,6 +210,11 @@ impl Studio {
         #[cfg(target_os = "macos")]
         {
             self.mac.app_review = None;
+            if let Some(active) = self.mac.active_app.take() {
+                active
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             self.mac.app_picker = None;
         }
         self.text_review = None;
@@ -377,6 +395,7 @@ impl Studio {
             mac: MacWorkspace {
                 app_picker: None,
                 app_review: None,
+                active_app: None,
                 desktop: Default::default(),
                 source: Source::Microphone,
                 model: if db.is_some() && !cfg!(any(test, feature = "snapshot")) {

@@ -2,10 +2,12 @@
 //! selection can supply the candidate to the host's independent approval path.
 use super::*;
 use crate::desktop::control::{Candidate, discover};
+use crate::host::apps::control::Mode as AppMode;
 use uuid::Uuid;
 
 pub(crate) struct Picker {
     owner: String,
+    mode: AppMode,
     id: Uuid,
     query: Entity<InputState>,
     _edit: Subscription,
@@ -73,6 +75,10 @@ impl Workspace {
         self.picker().is_some()
     }
 
+    pub(crate) fn app_mode(&self) -> AppMode {
+        self.picker().map(|p| p.mode).unwrap_or_default()
+    }
+
     pub(crate) fn selected_app(&self) -> Option<&Candidate> {
         self.picker()?.selected.as_ref()
     }
@@ -104,6 +110,7 @@ impl Workspace {
         query.update(cx, |q, cx| q.focus(w, cx));
         self.studio.mac.app_picker = Some(Picker {
             owner: self.id(),
+            mode: AppMode::default(),
             id,
             query,
             _edit: edit,
@@ -179,11 +186,33 @@ impl Workspace {
             .bg(cx.theme().accent)
             .px_3()
             .py_2();
-        if self.app_active() {
-            return Some(area.child(muted(
-                "应用任务进行中 · 请在本机核对每个动作，停止不会撤回已执行的操作。",
-                cx,
-            )));
+        if let Some(active) = self.live_app() {
+            let ticket = active.ticket;
+            return Some(
+                area.child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            muted(
+                                format!("{} · {} · 主窗口", active.name, active.mode.tag()),
+                                cx,
+                            )
+                            .min_w_0()
+                            .flex_1()
+                            .truncate(),
+                        )
+                        .child(
+                            Button::new("app-stop-now")
+                                .small()
+                                .label("立即停止")
+                                .on_click(cx.listener(move |s, _, _, cx| s.stop_app(ticket, cx))),
+                        ),
+                )
+                .child(
+                    muted("停止不会撤回已执行的动作。也可从 Mini 菜单停止。", cx)
+                        .text_size(px(12.)),
+                ),
+            );
         }
         let picker = self.picker()?;
         let id = picker.id;
@@ -254,22 +283,58 @@ impl Workspace {
             );
         let area = area.child(header);
         if let Some(target) = selected {
-            return Some(
-                area.child(muted(target.path.clone(), cx).truncate().text_size(px(12.)))
-                    .child(
-                        muted(
-                            if !ready {
-                                "应用操作需要支持工具调用的本机模型。"
-                            } else if crate::desktop::control::accessibility_enabled() {
-                                "仅本轮允许申请启动、查看控件和点按。每一步都由你确认。"
-                            } else {
-                                "当前可启动或切换应用。要查看和点按控件，请在「系统设置 → 隐私与安全性 → 辅助功能」允许 CMspark Native。"
-                            },
-                            cx,
-                        )
-                        .text_size(px(12.)),
-                    ),
-            );
+            let mode = picker.mode;
+            let switches = h_flex()
+                .gap_1()
+                .flex_wrap()
+                .children(AppMode::ALL.into_iter().map(|choice| {
+                    Button::new(match choice {
+                        AppMode::Guide => "app-guide",
+                        AppMode::Preview => "app-preview",
+                        AppMode::Background => "app-background",
+                        AppMode::Assisted => "app-assisted",
+                    })
+                    .small()
+                    .label(choice.tag())
+                    .when(mode == choice, |b| b.primary())
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        if !s.sending()
+                            && s.picker().is_some_and(|p| p.id == id)
+                            && let Some(p) = &mut s.studio.mac.app_picker
+                        {
+                            p.mode = choice;
+                            s.input.update(cx, |i, cx| i.focus(w, cx));
+                            cx.notify();
+                        }
+                    }))
+                }))
+                .child(
+                    Button::new("app-visual-handoff")
+                        .small()
+                        .ghost()
+                        .label("看图定位")
+                        .tooltip("切换到视觉定位，仅预览你选择的图片")
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if s.picker().is_some_and(|p| p.id == id) {
+                                s.app_visual_handoff(w, cx);
+                            }
+                        })),
+                );
+            let ax = mode == AppMode::Guide || crate::desktop::control::accessibility_enabled();
+            let area = area
+                .child(muted(target.path.clone(), cx).truncate().text_size(px(12.)))
+                .child(switches)
+                .child(muted(mode.hint(), cx).text_size(px(12.)));
+            let hint = if !ready {
+                Some("请先选择本机模型。操作应用需要支持工具调用。")
+            } else if !ax {
+                Some(
+                    "读取或操作控件需在「系统设置 → 隐私与安全性 → 辅助功能」允许 CMspark Native。",
+                )
+            } else {
+                None
+            };
+            return Some(area.children(hint.map(|text| muted(text, cx).text_size(px(12.)))));
         }
         let area = area.child(
             Input::new(&picker.query)
@@ -405,6 +470,17 @@ mod tests {
                     cx.notify();
                 });
                 w.render_frame(cx);
+                for (id, mode) in [
+                    ("app-guide", super::AppMode::Guide),
+                    ("app-preview", super::AppMode::Preview),
+                    ("app-background", super::AppMode::Background),
+                    ("app-assisted", super::AppMode::Assisted),
+                ] {
+                    assert!(w.find(id).visible());
+                    w.click(id, cx);
+                    w.render_frame(cx);
+                    assert_eq!(app.read(cx).app_mode(), mode);
+                }
                 w.click("web-turn", cx);
                 assert!(app.read(cx).web_open());
                 assert!(!app.read(cx).app_open());
@@ -426,6 +502,29 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[gpui_kit::test]
+    fn app_visual_handoff_clears_control_selection_and_does_not_send_the_chat(
+        cx: &mut TestAppContext,
+    ) {
+        let (win, app) = fixture(cx, true);
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.set_input("仅原对话保留的文字".into(), w, cx);
+                s.open_app_picker(w, cx);
+                s.studio.mac.app_picker.as_mut().unwrap().selected =
+                    Some(crate::desktop::control::fixture());
+            });
+            w.render_frame(cx);
+            w.click("app-visual-handoff", cx);
+            w.render_frame(cx);
+            let s = app.read(cx);
+            assert!(s.page == crate::Page::Settings && !s.app_open() && !s.sending());
+            assert_eq!(s.input.read(cx).value().as_str(), "仅原对话保留的文字");
+            assert_eq!(w.find("dexter-open").label(), Some("关闭并清空图片"));
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

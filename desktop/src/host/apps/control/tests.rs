@@ -198,3 +198,107 @@ fn opening_or_reading_cannot_stand_in_for_a_requested_press() {
         assert!(inspect.verify(request).is_ok());
     }
 }
+
+#[test]
+fn literal_never_accepts_injected_controls_or_secrets() {
+    for value in [
+        "",
+        "  ",
+        "foo\nsubmit",
+        "x\u{2066}y",
+        " leading",
+        "sk-123456789012345678901234567890abcdef",
+    ] {
+        assert!(literal(&json!({"text":value}), "text").is_err());
+    }
+    assert!(literal(&json!({"text":"字".repeat(91)}), "text").is_err());
+    assert_eq!(
+        literal(&json!({"text":"Hello 会议"}), "text").unwrap(),
+        "Hello 会议"
+    );
+}
+
+#[test]
+fn preview_open_produces_a_plan_and_background_never_launches() {
+    for mode in [Mode::Guide, Mode::Preview, Mode::Background] {
+        let (tx, rx) = async_channel::bounded(4);
+        let session = Arc::new(Session {
+            app: Box::new(control::fixture()),
+            endpoint: Endpoint::local("http://127.0.0.1:1", "").unwrap(),
+            model: "mock".to_owned(),
+            ticket: 19,
+            mode,
+            cancel: Arc::default(),
+        });
+        let mut controls = Controls::new(mode == Mode::Background);
+        let action = json!({"action":"open"});
+        let outcome = session.execute(&tx, &mut controls, &action, "打开");
+        if mode == Mode::Preview {
+            assert_eq!(outcome.unwrap()["executed"], false);
+            let Event::Chunk(19, s) = rx.try_recv().unwrap() else {
+                panic!("unexpected approval or write")
+            };
+            assert!(s.contains("预演") && s.contains("未执行"));
+        } else {
+            assert!(outcome.is_err());
+        }
+        assert!(rx.is_empty());
+        session.cancel.store(true, Ordering::Release);
+        assert!(
+            session
+                .execute(&tx, &mut controls, &action, "打开")
+                .is_err()
+        );
+        assert!(rx.is_empty());
+    }
+}
+
+#[gpui_kit::test]
+fn guidance_never_offers_tools_or_sends_the_selected_path(cx: &mut TestAppContext) {
+    let (base, server) = crate::inference::tests::serve(|socket, _, body| {
+        let req: Value = serde_json::from_slice(&body).unwrap();
+        assert!(req.get("tools").is_none() && !req.to_string().contains("/fixture/"));
+        assert!(
+            req["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("操作指引")
+        );
+        write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {{\"choices\":[{{\"delta\":{{\"content\":\"请点按搜索\"}}}}]}}\n\ndata: [DONE]\n\n").unwrap()
+    });
+    let (win, ws) = fixture(cx, false);
+    let (tx, events) = async_channel::bounded(8);
+    cx.update_window(win, |_, w, cx| {
+        ws.update(cx, |s, cx| {
+            s.page(Page::Settings, w, cx);
+            s.base.update(cx, |v, cx| v.set_value(base, w, cx));
+            s.address_changed(w, cx);
+            s.model.update(cx, |v, cx| v.set_value("fixture", w, cx));
+            s.settings(true, w, cx);
+            s.page(Page::Chat, w, cx);
+            let db = s.local.as_mut().unwrap();
+            let req = db.begin_app("如何搜索").unwrap();
+            let ep = s.active_endpoint().unwrap();
+            let old = std::mem::replace(&mut s.tx, tx);
+            s.start_app(req, ep, AppTurn(Box::new(control::fixture()), Mode::Guide));
+            s.tx = old;
+            let mut text = String::new();
+            loop {
+                let event = read(&events);
+                match &event {
+                    Event::Chunk(_, s) => text.push_str(s),
+                    Event::Done(_, Ok(_)) => {
+                        s.receive(event, w, cx);
+                        break;
+                    }
+                    _ => panic!("guidance should not request tools"),
+                };
+                s.receive(event, w, cx)
+            }
+            assert!(text.contains("请点按搜索") && text.contains("未读取或操作应用"));
+            assert!(!s.sending() && s.live_app().is_none());
+        })
+    })
+    .unwrap();
+    server.join().unwrap();
+}

@@ -1,10 +1,12 @@
 //! AX handles never leave their owning inference worker. Only the descriptions
-//! of labelled, enabled controls leave this module. Never read AXValue, traverse
-//! a web/document/text area, use screen coordinates, or synthesize keystrokes.
+//! of labelled, enabled controls leave this module. AXValue is only compared
+//! locally for the approved search field or toggle. No global input or web view.
+mod readback;
 use super::{Candidate, Identity, displayable};
 use crate::Result;
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement};
-use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType};
+use readback::{State, UNCERTAIN};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -13,7 +15,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const CHANGED: &str = "主窗口或控件已变化，请重新读取控件。";
+use readback::CHANGED;
 const ACCESS: &str =
     "请在「系统设置 → 隐私与安全性 → 辅助功能」允许 CMspark Native，重新打开应用后再试。";
 const UNSUPPORTED: &str = "没有可核实的主窗口。请确认应用有打开的普通窗口并支持辅助功能。";
@@ -85,7 +87,7 @@ pub(crate) fn accessibility_enabled() -> bool {
     // SAFETY: no arguments, no trust prompt or changes to the system.
     !cfg!(any(test, feature = "snapshot")) && unsafe { AXIsProcessTrusted() }
 }
-fn main_window(pid: i32) -> Result<Node> {
+fn main_window(pid: i32, background: bool) -> Result<Node> {
     if !accessibility_enabled() {
         return Err(ACCESS.into());
     }
@@ -93,6 +95,13 @@ fn main_window(pid: i32) -> Result<Node> {
     let app = unsafe { AXUIElement::new_application(pid) };
     if !owned(&app, pid) {
         return Err(CHANGED.into());
+    }
+    if background
+        && !attr(&app, "AXFrontmost")
+            .and_then(|v| v.downcast::<CFBoolean>().ok())
+            .is_some_and(|b| !b.as_bool())
+    {
+        return Err("所选应用已进入前台或无法核实其状态。已暂停后台操作。".into());
     }
     element(&app, "AXMainWindow")
         .filter(|w| {
@@ -103,11 +112,7 @@ fn main_window(pid: i32) -> Result<Node> {
         .ok_or_else(|| UNSUPPORTED.into())
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct Label {
-    role: String,
-    title: String,
-}
+use readback::Label;
 fn allowed_role(role: &str) -> bool {
     matches!(role, "AXButton" | "AXCheckBox" | "AXRadioButton")
 }
@@ -124,8 +129,12 @@ fn container(role: &str) -> bool {
             | "AXList"
     )
 }
+fn native_search(role: &str, subrole: Option<&str>) -> bool {
+    role == "AXTextField" && subrole == Some("AXSearchField")
+}
 fn label(node: &AXUIElement, window: &AXUIElement, role: &str) -> Option<Label> {
-    if !allowed_role(role)
+    let search = role == "AXTextField" && native_search(role, string(node, "AXSubrole").as_deref());
+    if !(allowed_role(role) || search)
         || !attr(node, "AXEnabled")?
             .downcast::<CFBoolean>()
             .ok()?
@@ -134,7 +143,16 @@ fn label(node: &AXUIElement, window: &AXUIElement, role: &str) -> Option<Label> 
     {
         return None;
     }
-    let title = string(node, "AXTitle").or_else(|| string(node, "AXDescription"))?;
+    let title = string(node, "AXTitle")
+        .or_else(|| string(node, "AXDescription"))
+        .or_else(|| {
+            if search {
+                string(node, "AXPlaceholderValue")
+            } else {
+                None
+            }
+        })?;
+    let role = if search { "AXSearchField" } else { role };
     Some(Label {
         role: role.to_owned(),
         title,
@@ -191,12 +209,152 @@ impl<T: PartialEq> Snapshot<T> {
     }
 }
 #[derive(Default)]
-pub(crate) struct Controls(Option<Snapshot<Node>>);
+pub(crate) struct Controls {
+    snapshot: Option<Snapshot<Node>>,
+    process: Option<Identity>,
+    bound: Option<Node>,
+    background: bool,
+}
+
+// Compare only marker labels for explicitly approved outcomes. A scan cannot
+// supply static text, a field value or a different document to the model.
+fn scan(
+    app: &Candidate,
+    owner: Identity,
+    window: Node,
+    background: bool,
+    marker: Option<&str>,
+    strict: bool,
+    alive: &impl Fn() -> bool,
+) -> Result<(Vec<Control<Node>>, bool)> {
+    let mut matched = false;
+    let mut queue = VecDeque::from([window.clone()]);
+    let mut choices = vec![];
+    let start = Instant::now();
+    let mut remaining: usize = 256;
+    while let Some(node) = queue.pop_front() {
+        if !alive() {
+            return Err(CHANGED.into());
+        }
+        if start.elapsed() > Duration::from_secs(5) || remaining == 0 || choices.len() >= 48 {
+            if strict {
+                return Err("窗口内控件过多，无法安全核对结果。".into());
+            }
+            break;
+        }
+        remaining -= 1;
+        if !owned(&node, owner.pid) {
+            continue;
+        }
+        let Some(role) = string(&node, "AXRole") else {
+            continue;
+        };
+        if container(&role) {
+            let limit = remaining.saturating_sub(queue.len()).min(64);
+            if limit > 0 {
+                queue.extend(children(&node, limit));
+            }
+        } else if role == "AXStaticText"
+            && marker.is_some()
+            && element(&node, "AXWindow").as_ref() == Some(&window)
+        {
+            matched |= string(&node, "AXTitle")
+                .or_else(|| string(&node, "AXDescription"))
+                .as_deref()
+                == marker;
+        } else if let Some(label) = label(&node, &window, &role) {
+            matched |= marker == Some(&label.title);
+            choices.push(Control {
+                id: Uuid::new_v4().simple().to_string()[..12].to_owned(),
+                label,
+                node,
+            });
+        }
+    }
+    owner.verify(app)?;
+    if !alive() || main_window(owner.pid, background)? != window {
+        return Err(CHANGED.into());
+    }
+    Ok((choices, matched))
+}
+
+pub(crate) enum Operation {
+    Press(Option<String>),
+    Fill(String),
+}
+
+fn check_label(node: &Node, window: &Node, label_before: &Label, owner: Identity) -> Result<()> {
+    if !owned(node, owner.pid)
+        || string(node, "AXRole")
+            .and_then(|role| label(node, window, &role))
+            .as_ref()
+            != Some(label_before)
+    {
+        return Err(CHANGED.into());
+    }
+    Ok(())
+}
+
+fn search_value(node: &Node, text: &str) -> Result<State> {
+    let key = CFString::from_str("AXValue");
+    let mut writable = 0u8;
+    // SAFETY: the pointer refers to a live, writable Boolean. Check the AX
+    // status before interpreting it. Only an explicit AXSearchField reaches here.
+    if unsafe { node.is_attribute_settable(&key, NonNull::from(&mut writable)) } != AXError::Success
+        || writable != 1
+    {
+        return Err("搜索框不可写。".into());
+    }
+    let value = attr(node, "AXValue")
+        .and_then(|v| v.downcast::<CFString>().ok())
+        .ok_or("无法核实搜索框的内容，未输入。")?;
+    Ok(State::Search {
+        empty: value.length() == 0,
+        equal: value == CFString::from_str(text),
+    })
+}
+
+fn toggle_state(node: &Node) -> Result<State> {
+    let value = attr(node, "AXValue").ok_or(CHANGED)?;
+    if let Some(b) = value.downcast_ref::<CFBoolean>() {
+        return Ok(State::Toggle(b.as_bool()));
+    }
+    match value.downcast::<CFNumber>().ok().and_then(|v| v.as_i32()) {
+        Some(0) => Ok(State::Toggle(false)),
+        Some(1) => Ok(State::Toggle(true)),
+        _ => Err("控件状态无法核实。".into()),
+    }
+}
 
 impl Controls {
-    pub(crate) fn description(&self, id: &str) -> Result<(Identity, String)> {
-        let snap = self.0.as_ref().ok_or(CHANGED)?;
+    pub(crate) fn new(background: bool) -> Self {
+        Self {
+            background,
+            ..Default::default()
+        }
+    }
+    pub(crate) fn bound(&self) -> bool {
+        self.process.is_some()
+    }
+    pub(crate) fn opened(&mut self, owner: Identity) {
+        self.process = Some(owner);
+    }
+    fn check_process(&self, owner: Identity) -> Result<()> {
+        if self.process.is_some_and(|first| first != owner) {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+    pub(crate) fn description(
+        &self,
+        id: &str,
+        operation: &Operation,
+    ) -> Result<(Identity, String)> {
+        let snap = self.snapshot.as_ref().ok_or(CHANGED)?;
         let item = snap.resolve(id)?;
+        if (item.label.role == "AXSearchField") != matches!(operation, Operation::Fill(_)) {
+            return Err("输入只适用于有名称的原生搜索框。点按仅支持按钮、复选框或单选框。".into());
+        }
         Ok((
             snap.owner,
             format!("{}  ·  「{}」", item.label.role, item.label.title),
@@ -208,47 +366,25 @@ impl Controls {
         owner: Identity,
         alive: &impl Fn() -> bool,
     ) -> Result<Value> {
-        self.0 = None;
+        self.snapshot = None;
+        self.check_process(owner)?;
         owner.verify(app)?;
-        let window = main_window(owner.pid)?;
-        let mut queue = VecDeque::from([window.clone()]);
-        let mut choices = vec![];
-        let start = Instant::now();
-        let mut remaining: usize = 256;
-        while let Some(node) = queue.pop_front() {
-            if !alive() {
-                return Err(CHANGED.into());
-            }
-            if start.elapsed() > Duration::from_secs(5) || remaining == 0 || choices.len() >= 48 {
-                break;
-            }
-            remaining -= 1;
-            if !owned(&node, owner.pid) {
-                continue;
-            }
-            let Some(role) = string(&node, "AXRole") else {
-                continue;
-            };
-            if container(&role) {
-                let limit = remaining.saturating_sub(queue.len()).min(64);
-                if limit > 0 {
-                    queue.extend(children(&node, limit));
-                }
-            } else if let Some(label) = label(&node, &window, &role) {
-                choices.push(Control {
-                    id: Uuid::new_v4().simple().to_string()[..12].to_owned(),
-                    label,
-                    node,
-                });
-            }
-        }
-        owner.verify(app)?;
-        if !alive() || main_window(owner.pid)? != window {
+        let window = main_window(owner.pid, self.background)?;
+        if self.bound.as_ref().is_some_and(|prior| prior != &window) {
             return Err(CHANGED.into());
         }
+        let (choices, _) = scan(
+            app,
+            owner,
+            window.clone(),
+            self.background,
+            None,
+            false,
+            alive,
+        )?;
         if choices.is_empty() {
             return Err(
-                "未找到带名称且可用的按钮、复选框或单选框。应用可能未提供辅助功能控件。".into(),
+                "未找到带名称且可用的按钮、复选框、单选框或原生搜索框。应用可能未提供辅助功能控件。".into(),
             );
         }
         let rows: Vec<_> = choices
@@ -265,7 +401,9 @@ impl Controls {
         if rows.is_empty() {
             return Err("没有能唯一核对的控件，请在应用内手动操作。".into());
         }
-        self.0 = Some(Snapshot {
+        self.process = Some(owner);
+        self.bound = Some(window.clone());
+        self.snapshot = Some(Snapshot {
             window,
             owner,
             choices,
@@ -276,37 +414,102 @@ impl Controls {
             json!({"success":true,"controls":rows,"scope":"main_window_partial","expires_seconds":60}),
         )
     }
-    pub(crate) fn press(
+    pub(crate) fn operate(
         &mut self,
         app: &Candidate,
         owner: Identity,
         id: &str,
+        operation: &Operation,
         alive: &impl Fn() -> bool,
     ) -> Result<Value> {
-        // Consume the entire snapshot before any attempt, including failure.
-        let snapshot = self.0.take().ok_or(CHANGED)?;
-        let item = snapshot.resolve(id)?;
-        if snapshot.owner != owner || !alive() {
-            return Err(CHANGED.into());
-        }
-        owner.verify(app)?;
-        let window = main_window(owner.pid)?;
+        // Consume tokens before the attempt, even on error or timeout.
+        self.description(id, operation)?;
+        let snap = self.snapshot.take().ok_or(CHANGED)?;
+        let item = snap.resolve(id)?;
+        let window = &snap.window;
         let node = &item.node;
-        if snapshot.window != window || !owned(node, owner.pid) {
-            return Err(CHANGED.into());
-        }
-        let current = string(node, "AXRole").and_then(|role| label(node, &window, &role));
-        owner.verify(app)?;
-        snapshot.verify_target(id, owner, &window, current.as_ref())?;
-        if !alive() {
-            return Err(CHANGED.into());
-        }
-        // SAFETY: a retained AX object is invoked once with a fixed action.
-        // An AX timeout may still have dispatched. Never try a second time.
-        if unsafe { node.perform_action(&CFString::from_str("AXPress")) } != AXError::Success {
-            return Err("未核实按下结果，操作可能已发生。请先检查目标应用，不要重复提交。".into());
-        }
-        Ok(json!({"success":true,"status":"AXPress accepted","business_result_verified":false}))
+        let guard = || -> Result<()> {
+            if !alive() || snap.owner != owner {
+                return Err(CHANGED.into());
+            }
+            owner.verify(app)?;
+            if &main_window(owner.pid, self.background)? != window {
+                return Err(CHANGED.into());
+            }
+            Ok(())
+        };
+        let marker = match operation {
+            Operation::Press(marker) => marker.as_deref(),
+            _ => None,
+        };
+        let observe = || -> Result<State> {
+            guard()?;
+            let result = match operation {
+                Operation::Fill(text) => {
+                    check_label(node, window, &item.label, owner)?;
+                    search_value(node, text)?
+                }
+                Operation::Press(None)
+                    if matches!(item.label.role.as_str(), "AXCheckBox" | "AXRadioButton") =>
+                {
+                    check_label(node, window, &item.label, owner)?;
+                    toggle_state(node)?
+                }
+                Operation::Press(_) => {
+                    let (list, found) = scan(
+                        app,
+                        owner,
+                        window.clone(),
+                        self.background,
+                        marker,
+                        true,
+                        alive,
+                    )?;
+                    if marker.is_some() {
+                        State::Marker(found)
+                    } else {
+                        let mut names = list.into_iter().map(|c| c.label).collect::<Vec<_>>();
+                        names.sort();
+                        State::Controls(names)
+                    }
+                }
+            };
+            guard()?;
+            Ok(result)
+        };
+        let dispatch = || -> Result<()> {
+            guard()?;
+            if !owned(node, owner.pid) {
+                return Err(CHANGED.into());
+            }
+            let current = string(node, "AXRole").and_then(|role| label(node, window, &role));
+            snap.verify_target(id, owner, window, current.as_ref())?;
+            if let Operation::Fill(text) = operation
+                && !matches!(search_value(node, text)?, State::Search { empty: true, .. })
+            {
+                return Err("搜索框内容已变化，未输入。".into());
+            }
+            guard()?;
+            // SAFETY: retained node and CF strings outlive this synchronous
+            // call. No model-controlled attribute, PID, selector or key event.
+            let code = unsafe {
+                match operation {
+                    Operation::Press(_) => node.perform_action(&CFString::from_str("AXPress")),
+                    Operation::Fill(text) => node.set_attribute_value(
+                        &CFString::from_str("AXValue"),
+                        &CFString::from_str(text),
+                    ),
+                }
+            };
+            if code != AXError::Success {
+                return Err(UNCERTAIN.into());
+            }
+            Ok(())
+        };
+        readback::verify_once(alive, observe, dispatch, || {
+            std::thread::sleep(readback::INTERVAL)
+        })
+        .map(|e| e.report())
     }
 }
 
@@ -377,6 +580,25 @@ mod tests {
     }
 
     #[test]
+    fn after_open_neither_a_new_instance_nor_a_second_open_is_eligible() {
+        let mut state = Controls::new(false);
+        let original = Identity {
+            pid: 93,
+            started: (1, 2),
+        };
+        assert!(!state.bound());
+        state.opened(original);
+        assert!(state.bound() && state.check_process(original).is_ok());
+        assert!(
+            state
+                .check_process(Identity {
+                    started: (3, 4),
+                    ..original
+                })
+                .is_err()
+        );
+    }
+    #[test]
     fn controls_never_traverse_text_content_or_web_views() {
         for role in [
             "AXTextField",
@@ -395,6 +617,10 @@ mod tests {
             assert!(allowed_role(role) && !container(role));
         }
         assert!(container("AXToolbar"));
-        assert!(main_window(2).is_err_and(|e| e == ACCESS));
+        assert!(native_search("AXTextField", Some("AXSearchField")));
+        assert!(!native_search("AXTextField", None));
+        assert!(!native_search("AXTextField", Some("AXSecureTextField")));
+        assert!(!native_search("AXWebArea", Some("AXSearchField")));
+        assert!(main_window(2, false).is_err_and(|e| e == ACCESS));
     }
 }

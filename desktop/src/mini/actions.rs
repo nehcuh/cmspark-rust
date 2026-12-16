@@ -297,6 +297,28 @@ impl Palette {
         }
     }
 
+    fn normal_head(&self, head: gpui_kit::Div, cx: &Context<Self>) -> gpui_kit::Div {
+        let t = cx.theme();
+        head.child(div().flex_1().child(if self.screen {
+            "截图工具"
+        } else {
+            "CMspark"
+        }))
+        .child(
+            div()
+                .id("mini-tasks")
+                .test_support()
+                .cursor_pointer()
+                .rounded_md()
+                .px_2()
+                .py_1()
+                .text_size(px(12.))
+                .text_color(t.primary)
+                .hover(|s| s.bg(t.accent))
+                .child("我的待办")
+                .on_click(cx.listener(|s, _, w, cx| s.choose(Choice::Tasks, w, cx))),
+        )
+    }
     pub(super) fn blur(&mut self, w: &mut Window) {
         if !self.chosen && matches!(self.presence.get(), Presence::Open) {
             self.presence
@@ -428,37 +450,43 @@ impl Render for Palette {
                     )
                 },
                 |r| r.child(icon("paw-print").text_color(t.primary)),
-            )
-            .child(div().flex_1().child(if self.screen {
-                "截图工具"
-            } else {
-                "CMspark"
-            }))
-            .child(
-                div()
-                    .id("mini-tasks")
-                    .test_support()
-                    .cursor_pointer()
-                    .rounded_md()
-                    .px_2()
-                    .py_1()
-                    .text_size(px(12.))
-                    .text_color(t.primary)
-                    .hover(|s| s.bg(t.accent))
-                    .child("我的待办")
-                    .on_click(cx.listener(|s, _, w, cx| s.choose(Choice::Tasks, w, cx))),
-            )
-            .child(
-                div()
-                    .id("mini-close")
-                    .test_support()
-                    .p(px(4.))
-                    .cursor_pointer()
-                    .rounded_md()
-                    .hover(|s| s.bg(t.muted))
-                    .child(icon("x").size(px(15.)).text_color(t.muted_foreground))
-                    .on_click(cx.listener(|s, _, w, _| s.dismiss(w))),
             );
+        #[cfg(target_os = "macos")]
+        let head = if let Some((ticket, name)) = crate::studio::active_app(cx) {
+            head.child(div().flex_1().min_w_0().truncate().child(name))
+                .child(
+                    div()
+                        .id("mini-stop-app")
+                        .test_support()
+                        .cursor_pointer()
+                        .rounded_md()
+                        .px_2()
+                        .py_1()
+                        .text_size(px(12.))
+                        .text_color(t.danger)
+                        .hover(|s| s.bg(t.accent))
+                        .child("立即停止")
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            crate::studio::stop_app(ticket, cx);
+                            s.dismiss(w)
+                        })),
+                )
+        } else {
+            self.normal_head(head, cx)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let head = self.normal_head(head, cx);
+        let head = head.child(
+            div()
+                .id("mini-close")
+                .test_support()
+                .p(px(4.))
+                .cursor_pointer()
+                .rounded_md()
+                .hover(|s| s.bg(t.muted))
+                .child(icon("x").size(px(15.)).text_color(t.muted_foreground))
+                .on_click(cx.listener(|s, _, w, _| s.dismiss(w))),
+        );
         let base = base.child(head);
         let row = || h_flex().gap(px(8.)).w_full();
         let (a, b) = if self.screen {
@@ -724,4 +752,54 @@ mod tests {
             }
         }
     }
+}
+
+#[cfg(all(target_os = "macos", test))]
+#[gpui_kit::test]
+fn mini_stop_cancels_only_the_displayed_app(cx: &mut gpui_kit::TestAppContext) {
+    use crate::host::apps::control::{Active, Mode};
+    use gpui_kit::test::TestWindowExt;
+    use std::sync::atomic::Ordering;
+    let (win, app) = crate::tests::fixture(cx, false);
+    let (tx, _) = async_channel::bounded(1);
+    let mini = cx.open_window(size(px(EDGE), px(EDGE)), |w, cx| {
+        Mini::new(crate::ui::mascot(cx), tx, w, cx)
+    });
+    let request = win
+        .update(cx, |_, _, cx| {
+            app.update(cx, |s, cx| {
+                s.studio.mini = Some(mini.into());
+                let req = s.local.as_mut().unwrap().begin_app("查看按钮").unwrap();
+                s.studio.mac.active_app = Some(Active {
+                    ticket: req.ticket,
+                    name: "演示应用".into(),
+                    mode: Mode::Background,
+                    cancel: req.cancel.clone(),
+                });
+                s.stop_app(req.ticket + 1, cx);
+                assert!(!req.cancel.load(Ordering::Acquire));
+                assert!(s.live_app().is_some());
+                req
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let h: AnyWindowHandle = mini.into();
+    h.update(cx, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("mini", cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let menu = mini
+        .read_with(cx, |m, _| m.palette.handle.unwrap())
+        .unwrap();
+    menu.update(cx, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("mini-stop-app", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(request.cancel.load(Ordering::Acquire));
+    assert!(app.read_with(cx, |s, _| !s.sending() && s.live_app().is_none()));
 }

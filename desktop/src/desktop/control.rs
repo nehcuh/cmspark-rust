@@ -4,7 +4,7 @@ mod ax;
 
 use super::{Action, AppKit, Expected, Handle, Platform, STALE, UNKNOWN, VERIFY, macos};
 use crate::Result;
-pub(crate) use ax::{Controls, accessibility_enabled};
+pub(crate) use ax::{Controls, Operation, accessibility_enabled};
 use objc2_foundation::{NSBundle, NSString};
 use std::{
     fs,
@@ -49,7 +49,7 @@ pub(crate) struct Candidate {
     stamps: [Stamp; 3],
 }
 
-fn displayable(s: &str, limit: usize) -> bool {
+pub(crate) fn displayable(s: &str, limit: usize) -> bool {
     !s.trim().is_empty() && s.chars().count() <= limit &&
         !s.chars().any(|c| c.is_control() ||
             matches!(c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'))
