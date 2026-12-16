@@ -2,6 +2,7 @@
 use super::*;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tab {
+    Assistants,
     Prompts,
     Scenes,
     Experts,
@@ -93,6 +94,7 @@ impl Workspace {
         };
         let mut tabs = h_flex().gap_1().p_1().rounded(px(13.)).bg(t.muted);
         for (tab, id, text) in [
+            (Tab::Assistants, "tab-assistants", "助手"),
             (Tab::Prompts, "tab-prompts", "常用指令"),
             (Tab::Scenes, "tab-scenes", "场景"),
             (Tab::Experts, "tab-experts", "专家"),
@@ -119,6 +121,7 @@ impl Workspace {
                     )
                     .child(text)
                     .on_click(cx.listener(move |s, _, _, cx| {
+                        s.delivery_editor.cancel();
                         s.library_tab = tab;
                         s.notice.clear();
                         cx.notify();
@@ -126,6 +129,9 @@ impl Workspace {
             );
         }
         let mut view = area.child(tabs);
+        if self.library_tab == Tab::Assistants {
+            return self.assistants_view(view, cx);
+        }
         let active = match db.current_pack() {
             Ok(v) => v,
             Err(_) => return view.child(muted("无法读取对话模板，请重新打开本机工作区。", cx)),

@@ -79,8 +79,17 @@ impl Store {
         Ok(())
     }
     pub fn publish_plan(&self, id: u64, plan: &Plan) -> Result<()> {
-        let raw = encode(plan)?;
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        self.publish_plan_in(&tx, id, plan)?;
+        tx.commit().map_err(db_error)
+    }
+    pub(super) fn publish_plan_in(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        id: u64,
+        plan: &Plan,
+    ) -> Result<()> {
+        let raw = encode(plan)?;
         if tx.execute("UPDATE native_jobs SET state='done',detail='已保存计划，待逐项复核' WHERE id=? AND kind='Plan' AND state='running'",[id]).map_err(db_error)?!=1{
             return Err("已结束或找不到对应任务".into())
         }
@@ -89,7 +98,7 @@ impl Store {
             params![id, raw],
         )
         .map_err(db_error)?;
-        tx.commit().map_err(db_error)
+        Ok(())
     }
     pub fn update_plan(&self, id: u64, revision: u64, plan: &Plan) -> Result<()> {
         let raw = encode(plan)?;

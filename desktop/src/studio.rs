@@ -148,6 +148,7 @@ pub struct Studio {
     pub caption_prompt: Option<uuid::Uuid>,
     pub caption_languages: bool,
     pub history: Vec<Job>,
+    pub(crate) inbox: Vec<Job>,
     pub limit: usize,
     pub(crate) quitting: bool,
     pub(crate) exit_delayed: bool,
@@ -207,6 +208,7 @@ impl Studio {
     }
 
     pub(crate) fn cancel_approvals(&mut self) {
+        self.schedules.cancel_confirmation();
         #[cfg(target_os = "macos")]
         {
             self.mac.app_review = None;
@@ -335,6 +337,7 @@ impl Studio {
         subs.push(cx.on_app_quit(|s, _| {
             s.studio.migration.cancel();
             s.studio.cancel_approvals();
+            s.delivery_editor.cancel();
             s.cancel_review();
             s.host.meetings.reset();
             s.studio.runtime.stop_all();
@@ -387,6 +390,7 @@ impl Studio {
             caption_prompt: None,
             caption_languages: false,
             history: vec![],
+            inbox: vec![],
             limit: COUNT,
             quitting: false,
             exit_delayed: false,
@@ -432,6 +436,7 @@ impl Studio {
     pub(crate) fn refresh(&mut self, db: &Store) -> Result<()> {
         self.schedules.refresh(db)?;
         self.history = db.jobs(false, self.limit)?;
+        self.inbox = db.pending_deliveries()?;
         self.meetings = db.jobs_view(true, self.limit, self.archived_meetings)?;
         self.minutes_setup.refresh(db, &self.meetings)?;
         Ok(())
@@ -459,6 +464,7 @@ impl Workspace {
             return;
         }
         self.studio.cancel_approvals();
+        self.delivery_editor.cancel();
         self.host.cancel_reconnect();
         #[cfg(windows)]
         self.host.cancel_identity();
@@ -688,6 +694,7 @@ impl Workspace {
             self.studio.cancel_approvals();
             self.tabs.clear();
             self.studio.runtime.stop_all();
+            self.delivery_editor.cancel();
         }
         if self.release_on_exit(cx) {
             // Allow red close. main.rs registers on_window_closed for this

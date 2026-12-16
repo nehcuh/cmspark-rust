@@ -73,6 +73,9 @@ pub(crate) struct Schedules {
 }
 
 impl Schedules {
+    pub(crate) fn cancel_confirmation(&mut self) {
+        self.confirming = None;
+    }
     pub(crate) fn new(w: &mut Window, cx: &mut Context<Workspace>) -> Self {
         Self {
             at: cx.new(|cx| InputState::new(w, cx).placeholder("YYYY-MM-DD HH:mm")),
@@ -252,6 +255,18 @@ impl Workspace {
                 }
             }
         };
+        if let Some((_, items)) = self
+            .delivery_editor
+            .preview
+            .as_ref()
+            .filter(|(plan, _)| *plan == id)
+            && db.check_materials(items).is_err()
+        {
+            self.delivery_editor.preview = None;
+            self.studio.schedules.note = "上次预览的摘录有变化，请重新核对。".into();
+            cx.notify();
+            return;
+        }
         let snapshot = if trial {
             match db.delivery_batch(id, batch.clone()) {
                 Ok(payload) => Some(payload),

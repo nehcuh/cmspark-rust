@@ -367,6 +367,7 @@ impl Runtime {
             .transpose()?;
         let job = db.start_job(kind, parent, ext)?;
         let id = job.id;
+        let cited = matches!(&request, Request::ScheduledDraft(_,_,_, dispatch) if dispatch.scope.is_some());
         let separate = if let Request::ScheduledDraft(plan, revision, _, dispatch) = &request {
             if let Err(e) = db.register_dispatch(id, *plan, *revision, dispatch) {
                 db.finish_job(id, "error", "未发起，预约已变化")?;
@@ -457,7 +458,11 @@ impl Runtime {
                                     if signal.load(Ordering::Acquire) {
                                         return Err("已停止".into());
                                     }
-                                    let text = model.draft(&goal, &step, signal.clone())?;
+                                    let text = if cited {
+                                        model.cited_draft(&goal, &step, signal.clone())?
+                                    } else {
+                                        model.draft(&goal, &step, signal.clone())?
+                                    };
                                     let (ack, wait) = std::sync::mpsc::channel();
                                     publish(Event::Work(Box::new(Update::Step {
                                         run: id,

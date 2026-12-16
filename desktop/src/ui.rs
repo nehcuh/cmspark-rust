@@ -1,6 +1,8 @@
 use super::*;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub(crate) mod app_turn;
+#[cfg(feature = "native-runtime")]
+pub(crate) mod delivery;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 mod desktop;
 #[cfg(feature = "native-runtime")]
@@ -203,7 +205,7 @@ impl Workspace {
     fn library_title(&self) -> &'static str {
         #[cfg(feature = "native-runtime")]
         if self.local.is_some() {
-            return "指令与模板";
+            return "我的助手";
         }
         "常用指令"
     }
@@ -211,7 +213,7 @@ impl Workspace {
         match self.page {
             Page::Meetings => return "会议记录".into(),
             Page::Web => return "浏览器".into(),
-            Page::Tasks => return "后台任务".into(),
+            Page::Tasks => return "任务".into(),
             Page::Settings => return "设置".into(),
             #[cfg(feature = "native-runtime")]
             Page::Resources if self.studio.tool_settings => return "设置".into(),
@@ -525,13 +527,7 @@ impl Workspace {
                 self.local.is_some() && cfg!(feature = "native-runtime"),
                 |v| {
                     v.child(self.side_action("web", "globe", "浏览器", Page::Web, cx))
-                        .child(self.side_action(
-                            "tasks",
-                            "list-checks",
-                            "后台任务",
-                            Page::Tasks,
-                            cx,
-                        ))
+                        .child(self.side_action("tasks", "list-checks", "任务", Page::Tasks, cx))
                 },
             )
             .child(self.side_action(
@@ -758,6 +754,18 @@ impl Workspace {
                     .flex_wrap()
                     .when(w.viewport_size().width < px(540.), |v| v.gap_1());
                 if let Some(id) = public {
+                    #[cfg(feature = "native-runtime")]
+                    if !self.archived {
+                        let source = store::delivery::Origin::Conversation(id.clone());
+                        bar = bar.child(
+                            Button::new("learn-conversation")
+                                .small()
+                                .label("从对话创建助手")
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.add_material(source.clone(), w, cx)
+                                })),
+                        );
+                    }
                     bar = bar.child(
                         div()
                             .id("current-thread-id")
@@ -913,6 +921,15 @@ impl Workspace {
                     .text_color(t.muted_foreground),
             )
             .on_click(cx.listener(move |s, _, w, cx| {
+                #[cfg(feature = "native-runtime")]
+                if !detail
+                    && i == 0
+                    && !s.archived
+                    && s.studio.meetings.iter().any(|j| j.saved() && !j.archived())
+                {
+                    s.page(Page::Meetings, w, cx);
+                    return;
+                }
                 if s.archived {
                     s.fresh(w, cx);
                 }
@@ -930,6 +947,20 @@ impl Workspace {
     }
     fn home(&self, narrow: bool, short: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme();
+        let notice = div();
+        #[cfg(feature = "native-runtime")]
+        let notice = notice.when(
+            !short && !self.archived && !self.studio.inbox.is_empty(),
+            |v| {
+                v.mt_3().child(
+                    Button::new("today-review")
+                        .small()
+                        .label("有新的交付待核对")
+                        .icon(icon("inbox"))
+                        .on_click(cx.listener(|s, _, w, cx| s.page(Page::Tasks, w, cx))),
+                )
+            },
+        );
         v_flex()
             .w_full()
             .flex_1()
@@ -972,6 +1003,7 @@ impl Workspace {
                 .mt_2()
                 .text_size(px(15.)),
             )
+            .child(notice)
             .when(
                 self.chosen.is_empty() && self.local.is_some() && !self.archived && !short,
                 |v| {

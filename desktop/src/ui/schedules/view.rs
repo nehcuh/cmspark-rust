@@ -50,6 +50,7 @@ impl Workspace {
                         .child(
                             Button::new("schedule-trial")
                                 .small()
+                                .when(self.delivery_editor.focused == Some(id), |b| b.primary())
                                 .label("试跑一次")
                                 .disabled(disabled)
                                 .on_click(cx.listener(|s, _, w, cx| s.trial_schedule(w, cx))),
@@ -253,7 +254,13 @@ impl Workspace {
                             state.accepted = Some(run);
                             state.note =
                                 "已采用试跑结果。请选择频率和未来时间，确认预约后才会运行。".into();
-                            cx.notify();
+                            if let Some(db) = &s.local
+                                && let Ok(job) = db.job(run)
+                                && let Err(e) = db.acknowledge_delivery(&job)
+                            {
+                                s.notice = e
+                            }
+                            s.reload_jobs(cx);
                         }
                     }));
                 v.child(accept)
@@ -269,6 +276,37 @@ impl Workspace {
                     .gap_1()
                     .child(muted(format!("第 {} 步 · 仅草稿", i + 1), cx))
                     .child(Clipboard::new(("copy-schedule", *i)).value(text.clone()));
+                let (index, expected) = (*i, text.clone());
+                let bar = bar.when(receipt.job.saved(), |v| {
+                    v.child(
+                        Button::new(("continue-delivery", index))
+                            .small()
+                            .ghost()
+                            .label("在新对话跟进")
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                if s.local
+                                    .as_ref()
+                                    .and_then(|db| db.schedule_receipt(run).ok().flatten())
+                                    .is_some_and(|r| {
+                                        r.job.saved()
+                                            && r.drafts
+                                                .iter()
+                                                .any(|(i, t)| *i == index && *t == expected)
+                                    })
+                                {
+                                    s.discuss_material(
+                                        format!("任务 #{run} 第 {} 步\n{expected}", index + 1),
+                                        &[],
+                                        w,
+                                        cx,
+                                    );
+                                } else {
+                                    s.notice = "交付记录已变化，请重新打开。".into();
+                                    cx.notify()
+                                }
+                            })),
+                    )
+                });
                 v_flex().gap_1().child(bar).child(
                     div()
                         .id(("schedule-output", *i))

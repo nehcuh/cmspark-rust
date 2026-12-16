@@ -136,9 +136,15 @@ fn cancel_stale_prompt_late_resume_and_revocation_do_not_start_work(cx: &mut Tes
             app.update(cx, |s, cx| configure(s, &base, w, cx))
         })
         .unwrap();
-    for mode in ["cancel", "stale", "remove", "late", "revoke"] {
+    for mode in ["cancel", "stale", "left", "remove", "late", "revoke"] {
         cx.update_window(win, |_, w, cx| {
             prompt(w, cx);
+            if mode == "left" {
+                app.update(cx, |s, cx| {
+                    s.page(Page::Chat, w, cx);
+                    s.page(Page::Tasks, w, cx)
+                });
+            }
             if mode == "stale" {
                 app.update(cx, |s, cx| {
                     s.studio
@@ -158,7 +164,7 @@ fn cancel_stale_prompt_late_resume_and_revocation_do_not_start_work(cx: &mut Tes
         });
         cx.run_until_parked();
         cx.update_window(win, |_, w, cx| {
-            let scheduled = !matches!(mode, "cancel" | "stale");
+            let scheduled = !matches!(mode, "cancel" | "stale" | "left");
             assert_eq!(
                 app.read(cx).studio.schedules.armed.contains_key(&id),
                 scheduled
@@ -331,7 +337,8 @@ fn rolling_weekly_drafts_require_trial_then_use_only_current_selected_material(
         let goal=payload["goal"].as_str().unwrap();
         assert!(goal.contains("第一批记录"));
         assert_eq!(goal.contains("后续变化"),updated);
-        let chunk=serde_json::json!({"choices":[{"delta":{"content":if updated{"本周草稿"}else{"试跑草稿"}}}]});
+        let result=serde_json::json!({"items":[{"source":1,"quote":if updated{"后续变化"}else{"第一批记录"},"text":if updated{"本周草稿"}else{"试跑草稿"}}]});
+        let chunk=serde_json::json!({"choices":[{"delta":{"content":result.to_string()}}]});
         write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {chunk}\n\ndata: [DONE]\n\n").unwrap();
     }).1
     };
@@ -417,11 +424,11 @@ fn rolling_weekly_drafts_require_trial_then_use_only_current_selected_material(
         let db = s.local.as_ref().unwrap();
         assert_eq!(
             db.schedule_receipt(trial).unwrap().unwrap().drafts[0].1,
-            "试跑草稿"
+            "试跑草稿\n材料 1 · “第一批记录”"
         );
         assert_eq!(
             db.schedule_receipt(row.last_run).unwrap().unwrap().drafts[0].1,
-            "本周草稿"
+            "本周草稿\n材料 1 · “后续变化”"
         );
         assert!(db.plan(Some(id)).unwrap().unwrap().drafts.is_empty());
         s.local.as_mut().unwrap().archive(true).unwrap();

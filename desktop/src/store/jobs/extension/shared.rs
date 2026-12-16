@@ -129,6 +129,14 @@ impl Source {
 }
 
 impl Job {
+    /// Read just the selected document. Unlike a paired export, following up
+    /// on minutes does not also grant access to the underlying transcript.
+    pub(in crate::store) fn delivery_text(&self, db: &Store) -> Result<(String, String)> {
+        let (doc, text) = Source::read(db, self.id)?;
+        let seal = doc.text_hash(db, &text)?;
+        Ok((text, seal))
+    }
+
     pub(crate) fn shareable_text(&self) -> bool {
         self.saved()
             && !self.archive_only()
