@@ -1,6 +1,44 @@
 use super::*;
 use crate::{planner::Plan, store::jobs::Kind};
 
+impl Store {
+    fn schedule(
+        &self,
+        plan: u64,
+        revision: u64,
+        batch: &Batch,
+        due: i64,
+        now: i64,
+    ) -> Result<Schedule> {
+        self.book(
+            plan,
+            revision,
+            batch,
+            Appointment {
+                due,
+                now,
+                prior: None,
+                cadence: Cadence::Once,
+                trial: None,
+            },
+        )
+    }
+    fn reschedule(&self, prior: &Schedule, batch: &Batch, due: i64, now: i64) -> Result<Schedule> {
+        self.book(
+            prior.plan,
+            prior.revision,
+            batch,
+            Appointment {
+                due,
+                now,
+                prior: Some(prior),
+                cadence: Cadence::Once,
+                trial: None,
+            },
+        )
+    }
+}
+
 fn plan(db: &Store) -> (u64, Batch) {
     let id = db.start_job(Kind::Plan, None, "").unwrap().id;
     let mut plan = Plan::new("准备会议", r#"{"steps":["整理大纲","拟定问题"]}"#).unwrap();
@@ -91,4 +129,199 @@ fn plan_edit_or_intervening_manual_attempt_invalidates_approval() {
     assert!(db.claim_schedule(&row, &batch, 11).is_err());
     assert!(!db.schedules().unwrap()[0].waiting());
     assert!(db.plan(Some(id)).unwrap().unwrap().draft_batch().is_err());
+}
+
+fn register(db: &Store, id: u64, batch: &Batch, start: Start) -> u64 {
+    let run = db.start_job(Kind::Draft, Some(id), "").unwrap().id;
+    let dispatch = Dispatch {
+        batch: batch.clone(),
+        scope: None,
+        start,
+    };
+    db.register_dispatch(run, id, 0, &dispatch).unwrap();
+    assert!(db.register_dispatch(run, id, 0, &dispatch).is_err());
+    run
+}
+
+fn finish(db: &Store, id: u64, run: u64) {
+    assert!(
+        db.save_dispatch_step(run, id, 0, 0, "已核对步骤不能覆盖")
+            .is_err()
+    );
+    db.save_dispatch_step(run, id, 0, 1, "周报").unwrap();
+    assert!(db.save_dispatch_step(run, id, 0, 1, "重复").is_err());
+    db.finish_job(run, "done", "ok").unwrap();
+}
+
+fn due(text: &str) -> i64 {
+    resolve(chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").unwrap()).unwrap()
+}
+
+fn series(db: &Store, id: u64, batch: &Batch) -> Schedule {
+    let first = due("2030-05-03 16:00");
+    let book = |trial| {
+        db.book(
+            id,
+            0,
+            batch,
+            Appointment {
+                due: first,
+                now: first - 1,
+                prior: None,
+                cadence: Cadence::Weekdays,
+                trial,
+            },
+        )
+    };
+    assert!(book(None).is_err());
+    let run = register(db, id, batch, Start::Trial(batch.clone()));
+    assert!(book(Some(run)).is_err());
+    finish(db, id, run);
+    assert!(db.schedule_receipt(run).unwrap().unwrap().trial);
+    book(Some(run)).unwrap()
+}
+
+#[test]
+fn civil_weekdays_advance_only_on_full_receipt_then_rotate_ticket_and_stop_at_budget() {
+    let db = Store::memory();
+    let (id, batch) = plan(&db);
+    let friday = due("2030-05-03 16:00");
+    let saturday = due("2030-05-04 16:00");
+    assert!(Cadence::Weekdays.start(saturday).is_err());
+    assert_eq!(
+        Cadence::Weekdays.next(friday).unwrap(),
+        due("2030-05-06 16:00")
+    );
+    assert_eq!(Cadence::Daily.next(friday).unwrap(), saturday);
+    assert_eq!(
+        Cadence::Weekly.next(friday).unwrap(),
+        due("2030-05-10 16:00")
+    );
+    assert!(Cadence::Once.next(friday).is_err());
+    let mut row = series(&db, id, &batch);
+    let mut drift = row.clone();
+    drift.local_due = Some(friday + 100);
+    assert!(!drift.clock_matches());
+    assert!(db.claim_schedule(&drift, &batch, friday).is_err());
+    let trial = row.last_run;
+    for count in 0..MAX_CYCLES {
+        assert_eq!(row.remaining, MAX_CYCLES - count);
+        db.claim_schedule(&row, &batch, row.due).unwrap();
+        assert!(db.claim_schedule(&row, &batch, row.due).is_err());
+        let run = register(&db, id, &batch, Start::Scheduled(row.clone()));
+        assert!(db.advance(&row, run, &batch).is_err());
+        finish(&db, id, run);
+        let next = db.advance(&row, run, &batch).unwrap();
+        assert!(db.advance(&row, run, &batch).is_err());
+        assert!(db.cancel_schedule(&row).is_err());
+        let receipt = db.schedule_receipt(run).unwrap().unwrap();
+        assert!(!receipt.trial);
+        assert_eq!(receipt.drafts, vec![(1, "周报".into())]);
+        assert!(db.plan(Some(id)).unwrap().unwrap().drafts.is_empty());
+        if let Some(next) = next {
+            assert_ne!(next.token, row.token);
+            assert!(next.due > row.due);
+            assert_eq!(next.last_run, run);
+            assert!(db.schedules().unwrap()[0] == next);
+            row = next;
+        } else {
+            assert_eq!(count + 1, MAX_CYCLES);
+        }
+    }
+    assert!(db.schedules().unwrap().is_empty());
+    assert!(db.schedule_receipt(trial).unwrap().is_some());
+    db.delete_plan(id, 0).unwrap();
+    assert!(db.schedule_receipt(trial).unwrap().is_none());
+}
+
+#[test]
+fn interrupted_repeat_never_advances_and_cancellation_blocks_late_steps() {
+    let root = crate::store::private_test_dir();
+    let db = Store::open(root.path()).unwrap();
+    let (id, batch) = plan(&db);
+    let row = series(&db, id, &batch);
+    db.claim_schedule(&row, &batch, row.due).unwrap();
+    let run = register(&db, id, &batch, Start::Scheduled(row.clone()));
+    db.cancel_schedule(&row).unwrap();
+    assert!(db.save_dispatch_step(run, id, 0, 1, "停止后返回").is_err());
+    db.finish_job(run, "stopped", "已停止").unwrap();
+    assert!(db.advance(&row, run, &batch).is_err());
+
+    let (a, batch) = plan(&db);
+    let row = series(&db, a, &batch);
+    db.claim_schedule(&row, &batch, row.due).unwrap();
+    let run = register(&db, a, &batch, Start::Scheduled(row.clone()));
+    finish(&db, a, run);
+    drop(db); // crash between worker receipt and series advance
+    let db = Store::open(root.path()).unwrap();
+    let visible = &db.schedules().unwrap()[0];
+    assert!(visible.uncertain());
+    assert_eq!(visible.cadence, Cadence::Weekdays);
+    assert!(db.advance(&row, run, &batch).is_err());
+    assert!(db.claim_schedule(&row, &batch, row.due).is_err());
+    assert!(db.schedule_receipt(run).unwrap().unwrap().job.saved());
+}
+
+#[cfg(unix)]
+#[test]
+fn local_calendar_keeps_wall_clock_but_refuses_dst_gaps_and_folds() {
+    // Never mutate the parent process timezone while other tests are running.
+    const CHILD: &str = "CMSPARK_TEST_SCHEDULE_DST";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "true")
+            .env("TZ", "America/New_York")
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--color=never",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let spring = due("2024-03-09 09:00");
+    let fall = due("2024-11-02 09:00");
+    assert_eq!(Cadence::Daily.next(spring).unwrap() - spring, 23 * 3600);
+    assert_eq!(Cadence::Daily.next(fall).unwrap() - fall, 25 * 3600);
+    assert!(Cadence::Daily.next(due("2024-03-09 02:30")).is_err());
+    assert!(Cadence::Daily.next(due("2024-11-02 01:30")).is_err());
+}
+
+#[test]
+fn repeated_output_never_qualifies_as_new_progress_or_a_successful_trial() {
+    let db = Store::memory();
+    let id = db.start_job(Kind::Plan, None, "").unwrap().id;
+    let p = Plan::new("本周进展", r#"{"steps":["关键变化","相关方"]}"#).unwrap();
+    db.publish_plan(id, &p).unwrap();
+    let batch = db.plan(Some(id)).unwrap().unwrap().draft_batch().unwrap();
+    let run = register(&db, id, &batch, Start::Trial(batch.clone()));
+    db.save_dispatch_step(run, id, 0, 0, "尚未取得新材料")
+        .unwrap();
+    assert!(
+        db.save_dispatch_step(run, id, 0, 1, "  尚未取得新材料\n")
+            .is_err()
+    );
+    db.finish_job(run, "done", "模拟错误的完成声明").unwrap();
+    assert!(
+        db.book(
+            id,
+            0,
+            &batch,
+            Appointment {
+                due: due("2030-05-03 16:00"),
+                now: 0,
+                prior: None,
+                cadence: Cadence::Daily,
+                trial: Some(run),
+            }
+        )
+        .is_err()
+    );
 }

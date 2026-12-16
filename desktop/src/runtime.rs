@@ -3,7 +3,7 @@
 use crate::browser::{Action, Browser, Snapshot};
 use crate::library::Library;
 use crate::meeting::{self, Source};
-use crate::store::revision::matches_revision;
+use crate::store::{revision::matches_revision, schedules::Dispatch};
 use crate::transcription;
 use crate::{
     Event, Result, Store,
@@ -65,7 +65,7 @@ pub enum Request {
     Plan(String, Option<Model>),
     Draft(u64, u64, Model),
     /// Same worker as Draft. Check the exact payload approved before the delay.
-    ScheduledDraft(u64, u64, Model, crate::store::schedules::Batch),
+    ScheduledDraft(u64, u64, Model, Box<Dispatch>),
     Folder(PathBuf, Option<(u64, u64)>),
     LegacyFolder(PathBuf),
     Record(Source, Option<meeting::Live>),
@@ -204,6 +204,7 @@ pub enum Update {
         plan: u64,
         revision: u64,
         index: usize,
+        separate: bool,
         text: String,
         ack: std::sync::mpsc::Sender<Result<()>>,
     },
@@ -319,13 +320,17 @@ impl Runtime {
                     .plan(Some(*id))?
                     .filter(|p| p.revision == *rev)
                     .ok_or("任务清单已变化，请重新核对。")?;
+                db.validate_delivery_sources(*id)?;
                 let batch = saved.draft_batch()?;
-                if let Request::ScheduledDraft(_, _, _, approved) = &request
-                    && approved != &batch
-                {
-                    return Err("预约内容已变化，请重新核对。".into());
-                }
-                Some(batch)
+                Some(
+                    if let Request::ScheduledDraft(_, _, _, approved) = &request {
+                        db.resolve_dispatch(*id, approved, batch)?
+                    } else if db.delivery_scope(*id)?.is_some() {
+                        return Err("有关联材料，请先核对范围并试跑。".into());
+                    } else {
+                        batch
+                    },
+                )
             } else {
                 None
             };
@@ -362,6 +367,15 @@ impl Runtime {
             .transpose()?;
         let job = db.start_job(kind, parent, ext)?;
         let id = job.id;
+        let separate = if let Request::ScheduledDraft(plan, revision, _, dispatch) = &request {
+            if let Err(e) = db.register_dispatch(id, *plan, *revision, dispatch) {
+                db.finish_job(id, "error", "未发起，预约已变化")?;
+                return Err(e);
+            }
+            dispatch.separate()
+        } else {
+            false
+        };
         if kind.service() == Service::Tools {
             self.tool_output = None;
             self.tool_output_job = None;
@@ -435,7 +449,11 @@ impl Runtime {
                             Request::Draft(plan, revision, model)
                             | Request::ScheduledDraft(plan, revision, model, _) => {
                                 let (goal, steps) = batch.ok_or("未找到任务清单")?;
+                                let started = Instant::now();
                                 for (index, step) in steps {
+                                    if started.elapsed().as_secs() >= 30 * 60 {
+                                        return Err("单次运行达到 30 分钟，后续步骤已停止。".into());
+                                    }
                                     if signal.load(Ordering::Acquire) {
                                         return Err("已停止".into());
                                     }
@@ -446,6 +464,7 @@ impl Runtime {
                                         plan,
                                         revision,
                                         index,
+                                        separate,
                                         text,
                                         ack,
                                     })))
@@ -563,6 +582,7 @@ impl Runtime {
                 plan,
                 revision,
                 index,
+                separate,
                 text,
                 ack,
             } => {
@@ -570,10 +590,13 @@ impl Runtime {
                     .runs
                     .iter()
                     .any(|r| matches_revision(r.id, run) && r.kind == Kind::Draft && !r.stopping());
-                let result = if active {
-                    db.save_step(run, plan, revision, index, &text)
-                } else {
+                let result = if !active {
                     Err("已停止".into())
+                } else if separate {
+                    db.save_dispatch_step(run, plan, revision, index, &text)
+                } else {
+                    db.validate_delivery_sources(plan)
+                        .and_then(|()| db.save_step(run, plan, revision, index, &text))
                 };
                 if result.is_ok() {
                     self.plan_status = format!("第 {} 步草稿已保存", index + 1)
