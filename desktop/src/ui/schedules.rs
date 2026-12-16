@@ -133,6 +133,23 @@ impl Schedules {
     fn settle(&mut self, db: &Store, mut done: Flight) -> Result<()> {
         let run = done.run;
         self.receipt = db.schedule_receipt(run)?;
+        if let Some(row) = &done.cycle
+            && !row.repeats()
+        {
+            // Stopping from the appointment itself may already have removed it.
+            if db.schedules()?.iter().any(|r| r.same_lease(row)) {
+                db.cancel_schedule(row)?;
+            }
+            if done.consent.scope.is_none() {
+                // Ordinary one-offs save to the original checklist, not a receipt.
+                let job = db.job(run)?;
+                if !job.saved() || job.parent != Some(done.plan) {
+                    return Err(format!("运行 #{run} 未完整交付，请检查已保存的步骤。"));
+                }
+                self.note = format!("运行 #{run} 的草稿已保存到清单。");
+                return Ok(());
+            }
+        }
         if !self.receipt.as_ref().is_some_and(|r| {
             r.job.saved()
                 && r.job.parent == Some(done.plan)
@@ -147,7 +164,6 @@ impl Schedules {
         }
         if let Some(row) = done.cycle.take() {
             if !row.repeats() {
-                db.cancel_schedule(&row)?;
                 self.note = format!("运行 #{run} 的草稿已保存。");
             } else if let Some(next) = db.advance(&row, run, &done.consent.batch)? {
                 self.note = format!("运行 #{run} 已保存，等待下一次。");
@@ -157,7 +173,7 @@ impl Schedules {
             }
         } else {
             self.trial = Some(done);
-            self.note = format!("试跑 #{run} 已保存。核对下方结果后可开启周期执行。");
+            self.note = format!("试跑 #{run} 已保存。核对并采用下方结果后可预约。");
         }
         Ok(())
     }
@@ -237,11 +253,11 @@ impl Workspace {
         let Some(db) = &self.local else {
             return;
         };
-        let scope = match db
-            .validate_delivery_sources(id)
-            .and_then(|()| db.delivery_scope(id))
-        {
-            Ok(scope) => scope,
+        let (scope, payload) = match db.delivery_scope(id).and_then(|scope| {
+            db.delivery_batch(id, batch.clone())
+                .map(|payload| (scope, payload))
+        }) {
+            Ok(pair) => pair,
             Err(e) => {
                 self.studio.schedules.note = e;
                 cx.notify();
@@ -276,24 +292,14 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let snapshot = if trial {
-            match db.delivery_batch(id, batch.clone()) {
-                Ok(payload) => Some(payload),
-                Err(e) => {
-                    self.studio.schedules.note = e;
-                    cx.notify();
-                    return;
-                }
-            }
-        } else {
-            None
-        };
+        let snapshot = trial.then_some(payload);
         let consent = Consent {
             batch,
             model,
             scope,
         };
         let repeating = !trial && cadence != Cadence::Once;
+        let needs_trial = repeating || (!trial && consent.scope.is_some());
         let accepted = state
             .trial
             .as_ref()
@@ -305,7 +311,7 @@ impl Workspace {
                     && state.accepted == Some(tested.run)
             })
             .map(|t| t.run);
-        if repeating && accepted.is_none() {
+        if needs_trial && accepted.is_none() {
             self.studio.schedules.note = "请先用当前模型试跑，核对并采用试跑结果。".into();
             cx.notify();
             return;
@@ -372,7 +378,7 @@ impl Workspace {
                     || due.is_some_and(|due| {
                         instant(&s.studio.schedules.at.read(cx).value()).ok() != Some(due)
                     })
-                    || (repeating && s.studio.schedules.accepted != accepted)
+                    || (needs_trial && s.studio.schedules.accepted != accepted)
                     || s.studio.schedules.armed.contains_key(&id)
                     || !s
                         .studio
@@ -414,7 +420,7 @@ impl Workspace {
                 match result {
                     Ok(row) => {
                         let schedules = &mut s.studio.schedules;
-                        if repeating {
+                        if needs_trial {
                             schedules.accepted = None;
                             schedules.trial = None;
                         }
@@ -456,18 +462,23 @@ impl Workspace {
         .detach();
     }
 
+    // Check both on the timer and before acknowledging a billable step.
+    pub(crate) fn supervise_schedule(&self, now: std::time::Instant) {
+        if let Some(flight) = &self.studio.schedules.flight
+            && (now.saturating_duration_since(flight.started) >= Duration::from_secs(1800)
+                || !flight.consent.current(self))
+        {
+            self.studio.runtime.stop(flight.run);
+        }
+    }
+
     fn schedule_tick(&mut self, now: i64, cx: &mut Context<Self>) {
         if self.studio.quitting || self.local.is_none() {
             self.studio.schedules.armed.clear();
             return;
         }
+        self.supervise_schedule(std::time::Instant::now());
         let schedules = &self.studio.schedules;
-        if let Some(flight) = &schedules.flight
-            && (flight.started.elapsed() >= Duration::from_secs(1800)
-                || !flight.consent.current(self))
-        {
-            self.studio.runtime.stop(flight.run);
-        }
         let paused: Vec<_> = schedules
             .armed
             .iter()
@@ -504,13 +515,7 @@ impl Workspace {
         let Some((row, grant)) = schedules.armed.remove(&id) else {
             return;
         };
-        let Some(db) = &self.local else { return };
-        if let Err(e) = db.claim_schedule(&row, &grant.batch, now) {
-            schedules.note = e;
-            self.reload_jobs(cx);
-            return;
-        }
-        self.launch_schedule(id, row.revision, grant, Start::Scheduled(row), cx);
+        self.launch_schedule(id, row.revision, grant, Start::Scheduled(row, now), cx);
     }
 
     fn launch_schedule(
@@ -522,7 +527,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let cycle = match &start {
-            Start::Scheduled(row) => Some(row.clone()),
+            Start::Scheduled(row, _) => Some(row.clone()),
             _ => None,
         };
         let model = Model {
@@ -535,7 +540,6 @@ impl Workspace {
             scope: consent.scope.clone(),
             start,
         };
-        let separate = dispatch.separate();
         self.run_task(
             Request::ScheduledDraft(id, revision, model, Box::new(dispatch)),
             cx,
@@ -548,25 +552,19 @@ impl Workspace {
             .find(|r| r.kind.service() == Service::Goals)
             .map(|r| r.id)
         else {
+            self.studio.schedules.note = self.notice.clone();
             return;
         };
-        if separate {
-            self.studio.schedules.note = format!("正在生成运行 #{run} 的文字草稿…");
-            self.studio.schedules.flight = Some(Flight {
-                run,
-                plan: id,
-                revision,
-                consent,
-                cycle,
-                started: std::time::Instant::now(),
-            });
-            self.watch_schedules(cx);
-        } else if let Some(row) = cycle
-            && let Some(db) = &self.local
-            && let Err(e) = db.cancel_schedule(&row)
-        {
-            self.studio.schedules.note = e;
-        }
+        self.studio.schedules.note = format!("正在生成运行 #{run} 的文字草稿…");
+        self.studio.schedules.flight = Some(Flight {
+            run,
+            plan: id,
+            revision,
+            consent,
+            cycle,
+            started: std::time::Instant::now(),
+        });
+        self.watch_schedules(cx);
         self.reload_jobs(cx);
     }
 
@@ -577,10 +575,7 @@ impl Workspace {
             state.armed.remove(&row.plan);
         }
         if let Some(flight) = &state.flight
-            && flight
-                .cycle
-                .as_ref()
-                .is_some_and(|r| r.plan == row.plan && r.due == row.due)
+            && flight.cycle.as_ref().is_some_and(|r| r.same_lease(row))
         {
             self.studio.runtime.stop(flight.run);
         }

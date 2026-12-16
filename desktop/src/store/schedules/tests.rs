@@ -2,6 +2,18 @@ use super::*;
 use crate::{planner::Plan, store::jobs::Kind};
 
 impl Store {
+    fn claim_schedule(&self, row: &Schedule, batch: &Batch, now: i64) -> Result<u64> {
+        self.start_dispatch(
+            row.plan,
+            row.revision,
+            &Dispatch {
+                batch: batch.clone(),
+                scope: self.delivery_scope(row.plan)?,
+                start: Start::Scheduled(row.clone(), now),
+            },
+        )
+        .map(|(job, _)| job.id)
+    }
     fn schedule(
         &self,
         plan: u64,
@@ -50,6 +62,103 @@ fn plan(db: &Store) -> (u64, Batch) {
 }
 
 #[test]
+fn linked_once_requires_trial_and_growing_escaped_material_cannot_strand_a_claim() {
+    use crate::store::delivery::Origin;
+    let mut db = Store::memory();
+    let mut cards = vec![];
+    let mut ids = vec![];
+    for _ in 0..4 {
+        db.select(0).unwrap();
+        let r = db.begin("交付材料", false).unwrap();
+        db.delta(r.ticket, "确认到货");
+        db.finish(r.ticket, Ok(())).unwrap();
+        ids.push(db.selected);
+        cards.push(
+            db.material(Origin::Conversation(db.public_id(db.selected).unwrap()))
+                .unwrap(),
+        );
+    }
+    let id = db
+        .save_method(
+            "到货",
+            &format!("汇总{}", "\"".repeat(1590)),
+            &cards,
+            true,
+            &[],
+        )
+        .unwrap();
+    let batch = db.plan(Some(id)).unwrap().unwrap().draft_batch().unwrap();
+    assert!(db.schedule(id, 0, &batch, 900, 0).is_err());
+    let trial = register(
+        &db,
+        id,
+        &batch,
+        Start::Trial(db.delivery_batch(id, batch.clone()).unwrap()),
+    );
+    db.save_dispatch_step(trial, id, 0, 0, "试跑").unwrap();
+    db.finish_job(trial, "done", "完成").unwrap();
+    let book = |db: &Store, trial| {
+        db.book(
+            id,
+            0,
+            &batch,
+            Appointment {
+                due: 900,
+                now: 0,
+                prior: None,
+                cadence: Cadence::Once,
+                trial,
+            },
+        )
+    };
+    assert!(book(&db, None).is_err());
+    assert!(book(&db, Some(trial + 1)).is_err());
+    let row = book(&db, Some(trial)).unwrap();
+    let escaped = format!("材料{}", "\"".repeat(345));
+    for thread in ids {
+        db.select(thread).unwrap();
+        for _ in 0..3 {
+            let r = db.begin(&escaped, false).unwrap();
+            db.delta(r.ticket, &escaped);
+            db.finish(r.ticket, Ok(())).unwrap();
+        }
+    }
+    db.validate_delivery_sources(id).unwrap();
+    assert!(
+        db.claim_schedule(&row, &batch, 900)
+            .unwrap_err()
+            .contains("材料内容过长")
+    );
+    assert!(db.schedules().unwrap()[0] == row);
+    assert_eq!(db.draft_history(id).unwrap(), trial);
+    db.cancel_schedule(&row).unwrap();
+    assert!(
+        book(&db, Some(trial))
+            .err()
+            .unwrap()
+            .contains("材料内容过长")
+    );
+}
+
+#[test]
+fn failure_to_journal_the_run_rolls_back_both_claim_and_job() {
+    let db = Store::memory();
+    let (id, batch) = plan(&db);
+    let row = series(&db, id, &batch);
+    db.db
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_dispatch BEFORE INSERT ON native_schedule_runs
+         BEGIN SELECT RAISE(ABORT,'simulated journal failure'); END;",
+        )
+        .unwrap();
+    assert!(db.claim_schedule(&row, &batch, row.due).is_err());
+    assert!(db.schedules().unwrap()[0] == row);
+    assert_eq!(db.draft_history(id).unwrap(), row.last_run);
+    db.db.execute_batch("DROP TRIGGER reject_dispatch").unwrap();
+    db.claim_schedule(&row, &batch, row.due).unwrap();
+}
+
+#[test]
 fn exact_ticket_claims_only_once_in_its_window() {
     let db = Store::memory();
     let (id, batch) = plan(&db);
@@ -83,8 +192,7 @@ fn restart_never_rearms_queued_or_uncertain_work() {
     let (b, _) = plan(&db);
     let first = db.schedule(a, 0, &batch, 10, 0).unwrap();
     let second = db.schedule(b, 0, &batch, 11, 0).unwrap();
-    db.claim_schedule(&second, &batch, 11).unwrap();
-    let run = db.start_job(Kind::Draft, Some(b), "").unwrap();
+    let run = db.claim_schedule(&second, &batch, 11).unwrap();
     drop(db);
     let db = Store::open(root.path()).unwrap();
     let rows = db.schedules().unwrap();
@@ -94,7 +202,7 @@ fn restart_never_rearms_queued_or_uncertain_work() {
     for row in [&first, &second, &rows[0], &rows[1]] {
         assert!(db.claim_schedule(row, &batch, 12).is_err());
     }
-    assert_eq!(db.job(run.id).unwrap().state, "interrupted");
+    assert_eq!(db.job(run).unwrap().state, "interrupted");
     assert!(db.reschedule(&rows[1], &batch, 999, 15).is_err());
     assert!(db.reschedule(&rows[0], &batch, 15, 15).is_err());
     let replacement = db.reschedule(&rows[0], &batch, 999, 15).unwrap();
@@ -102,7 +210,8 @@ fn restart_never_rearms_queued_or_uncertain_work() {
     assert!(db.reschedule(&rows[0], &batch, 1000, 15).is_err());
     assert!(db.cancel_schedule(&first).is_err());
     assert!(db.claim_schedule(&first, &batch, 15).is_err());
-    db.claim_schedule(&replacement, &batch, 999).unwrap();
+    let run = db.claim_schedule(&replacement, &batch, 999).unwrap();
+    db.finish_job(run, "stopped", "已停止").unwrap();
     assert!(db.reschedule(&replacement, &batch, 2000, 1000).is_err());
     db.delete_plan(a, 0).unwrap();
     assert_eq!(db.schedules().unwrap().len(), 1);
@@ -132,15 +241,12 @@ fn plan_edit_or_intervening_manual_attempt_invalidates_approval() {
 }
 
 fn register(db: &Store, id: u64, batch: &Batch, start: Start) -> u64 {
-    let run = db.start_job(Kind::Draft, Some(id), "").unwrap().id;
     let dispatch = Dispatch {
         batch: batch.clone(),
-        scope: None,
+        scope: db.delivery_scope(id).unwrap(),
         start,
     };
-    db.register_dispatch(run, id, 0, &dispatch).unwrap();
-    assert!(db.register_dispatch(run, id, 0, &dispatch).is_err());
-    run
+    db.start_dispatch(id, 0, &dispatch).unwrap().0.id
 }
 
 fn finish(db: &Store, id: u64, run: u64) {
@@ -206,9 +312,8 @@ fn civil_weekdays_advance_only_on_full_receipt_then_rotate_ticket_and_stop_at_bu
     let trial = row.last_run;
     for count in 0..MAX_CYCLES {
         assert_eq!(row.remaining, MAX_CYCLES - count);
-        db.claim_schedule(&row, &batch, row.due).unwrap();
+        let run = db.claim_schedule(&row, &batch, row.due).unwrap();
         assert!(db.claim_schedule(&row, &batch, row.due).is_err());
-        let run = register(&db, id, &batch, Start::Scheduled(row.clone()));
         assert!(db.advance(&row, run, &batch).is_err());
         finish(&db, id, run);
         let next = db.advance(&row, run, &batch).unwrap();
@@ -240,8 +345,7 @@ fn interrupted_repeat_never_advances_and_cancellation_blocks_late_steps() {
     let db = Store::open(root.path()).unwrap();
     let (id, batch) = plan(&db);
     let row = series(&db, id, &batch);
-    db.claim_schedule(&row, &batch, row.due).unwrap();
-    let run = register(&db, id, &batch, Start::Scheduled(row.clone()));
+    let run = db.claim_schedule(&row, &batch, row.due).unwrap();
     db.cancel_schedule(&row).unwrap();
     assert!(db.save_dispatch_step(run, id, 0, 1, "停止后返回").is_err());
     db.finish_job(run, "stopped", "已停止").unwrap();
@@ -249,8 +353,7 @@ fn interrupted_repeat_never_advances_and_cancellation_blocks_late_steps() {
 
     let (a, batch) = plan(&db);
     let row = series(&db, a, &batch);
-    db.claim_schedule(&row, &batch, row.due).unwrap();
-    let run = register(&db, a, &batch, Start::Scheduled(row.clone()));
+    let run = db.claim_schedule(&row, &batch, row.due).unwrap();
     finish(&db, a, run);
     drop(db); // crash between worker receipt and series advance
     let db = Store::open(root.path()).unwrap();

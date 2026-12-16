@@ -88,7 +88,8 @@ fn approved_schedule_uses_existing_worker_once_and_cannot_check_off_evidence(
                 s.schedule_tick(due, cx);
                 assert!(s.studio.runtime.busy(Service::Goals));
                 assert!(s.studio.schedules.armed.is_empty());
-                assert!(s.local.as_ref().unwrap().schedules().unwrap().is_empty());
+                assert!(s.local.as_ref().unwrap().schedules().unwrap()[0].uncertain());
+                assert!(s.studio.schedules.flight.is_some());
                 due
             })
         })
@@ -111,6 +112,9 @@ fn approved_schedule_uses_existing_worker_once_and_cannot_check_off_evidence(
             s.schedule_tick(due + 2, cx);
             let db = s.local.as_ref().unwrap();
             let current = db.plan(Some(id)).unwrap().unwrap();
+            assert!(s.studio.schedules.flight.is_none());
+            assert!(db.schedules().unwrap().is_empty());
+            assert!(s.studio.schedules.note.contains("已保存到清单"));
             assert_eq!(current.drafts[&1], "已起草");
             assert!(current.plan.steps()[1].1.is_none() && !current.plan.finished());
             let runs: Vec<_> = db
@@ -301,6 +305,13 @@ fn trial_approval_rejects_a_new_snapshot_and_manual_dispatch_cannot_expand_scope
         app.update(cx, |s, cx| {
             configure(s, &base, w, cx);
             let id = selected_method(s, w, cx);
+            s.studio
+                .schedules
+                .at
+                .update(cx, |input, cx| input.set_value("2099-05-05 12:00", w, cx));
+            s.confirm_schedule(None, false, w, cx);
+            assert!(s.studio.schedules.confirming.is_none());
+            assert!(s.studio.schedules.note.contains("试跑"));
             let model = s.configured_model(w, cx).unwrap();
             s.run_task(crate::runtime::Request::Draft(id, 0, model), cx);
             assert!(!s.studio.runtime.busy(Service::Goals));
@@ -327,6 +338,15 @@ fn trial_approval_rejects_a_new_snapshot_and_manual_dispatch_cannot_expand_scope
 fn rolling_weekly_drafts_require_trial_then_use_only_current_selected_material(
     cx: &mut TestAppContext,
 ) {
+    run_linked_schedule(cx, true)
+}
+
+#[gpui_kit::test]
+fn linked_once_needs_adoption_and_keeps_the_cited_receipt_on_completion(cx: &mut TestAppContext) {
+    run_linked_schedule(cx, false)
+}
+
+fn run_linked_schedule(cx: &mut TestAppContext, weekly: bool) {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     let serve = |updated: bool| {
@@ -354,7 +374,9 @@ fn rolling_weekly_drafts_require_trial_then_use_only_current_selected_material(
                 (id, std::mem::replace(&mut s.tx, tx))
             });
             reveal(w, cx, "schedule-trial");
-            w.click(("schedule-period", 3usize), cx);
+            if weekly {
+                w.click(("schedule-period", 3usize), cx);
+            }
             prompt_from(w, cx, "all-jobs");
             pair
         })
@@ -397,6 +419,14 @@ fn rolling_weekly_drafts_require_trial_then_use_only_current_selected_material(
     assert!(app.read_with(cx, |s, _| s.studio.schedules.rows.is_empty()));
     let trial = app.read_with(cx, |s, _| s.studio.schedules.trial.as_ref().unwrap().run);
     cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.confirm_schedule(None, false, w, cx);
+            assert!(s.studio.schedules.confirming.is_none());
+            assert!(s.studio.schedules.note.contains("采用"));
+        });
+    })
+    .unwrap();
+    cx.update_window(win, |_, w, cx| {
         reveal(w, cx, "schedule-accept");
         w.click("schedule-accept", cx);
         prompt_from(w, cx, "all-jobs");
@@ -407,6 +437,7 @@ fn rolling_weekly_drafts_require_trial_then_use_only_current_selected_material(
     cx.run_until_parked();
     let next_server = serve(true);
     let due = app.update(cx, |s, cx| {
+        assert!(s.studio.schedules.trial.is_none() && s.studio.schedules.accepted.is_none());
         let due = s.studio.schedules.rows[0].due;
         add_update(s, "后续变化");
         s.schedule_tick(due, cx);
@@ -417,21 +448,29 @@ fn rolling_weekly_drafts_require_trial_then_use_only_current_selected_material(
     finish(cx, next_server);
     app.update(cx, |s, cx| {
         let state = &s.studio.schedules;
-        let row = state.rows[0].clone();
-        assert!(state.armed.contains_key(&id));
-        assert_eq!(row.remaining, super::MAX_CYCLES - 1);
-        assert_eq!(row.cadence, super::Cadence::Weekly);
-        assert!(row.due > due);
+        let run = state.receipt.as_ref().unwrap().job.id;
+        assert_ne!(run, trial);
         let db = s.local.as_ref().unwrap();
         assert_eq!(
             db.schedule_receipt(trial).unwrap().unwrap().drafts[0].1,
             "试跑草稿\n材料 1 · “第一批记录”"
         );
         assert_eq!(
-            db.schedule_receipt(row.last_run).unwrap().unwrap().drafts[0].1,
+            db.schedule_receipt(run).unwrap().unwrap().drafts[0].1,
             "本周草稿\n材料 1 · “后续变化”"
         );
         assert!(db.plan(Some(id)).unwrap().unwrap().drafts.is_empty());
+        if !weekly {
+            assert!(state.rows.is_empty() && state.armed.is_empty() && state.flight.is_none());
+            assert!(db.schedules().unwrap().is_empty());
+            return;
+        }
+        let row = state.rows[0].clone();
+        assert_eq!(row.last_run, run);
+        assert!(state.armed.contains_key(&id));
+        assert_eq!(row.remaining, super::MAX_CYCLES - 1);
+        assert_eq!(row.cadence, super::Cadence::Weekly);
+        assert!(row.due > due);
         s.local.as_mut().unwrap().archive(true).unwrap();
         s.schedule_tick(row.due, cx);
         assert!(!s.studio.runtime.busy(Service::Goals));
@@ -458,18 +497,19 @@ fn armed_pair(
         let plan = Plan::new(title, r#"{"steps":["确认范围","标出缺失信息"]}"#).unwrap();
         db.publish_plan(id, &plan).unwrap();
         let batch = db.plan(Some(id)).unwrap().unwrap().draft_batch().unwrap();
-        let trial = db.start_job(Kind::Draft, Some(id), "").unwrap().id;
-        db.register_dispatch(
-            trial,
-            id,
-            0,
-            &Dispatch {
-                batch: batch.clone(),
-                scope: None,
-                start: Start::Trial(batch.clone()),
-            },
-        )
-        .unwrap();
+        let trial = db
+            .start_dispatch(
+                id,
+                0,
+                &Dispatch {
+                    batch: batch.clone(),
+                    scope: None,
+                    start: Start::Trial(batch.clone()),
+                },
+            )
+            .unwrap()
+            .0
+            .id;
         for i in 0..2 {
             db.save_dispatch_step(trial, id, 0, i, &format!("已核对试跑 {i}"))
                 .unwrap();
@@ -507,11 +547,110 @@ fn armed_pair(
     ids
 }
 
+fn next_event(rx: &async_channel::Receiver<crate::Event>) -> crate::runtime::Update {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        if let Ok(crate::Event::Work(event)) = rx.try_recv() {
+            return *event;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
+
+#[gpui_kit::test]
+fn plain_once_keeps_stop_deadline_and_model_guard_until_settlement(cx: &mut TestAppContext) {
+    use crate::runtime::Update;
+    for reason in ["user", "deadline", "model"] {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let (base, server) = crate::inference::tests::serve_on(
+            listener.try_clone().unwrap(),
+            |socket, _, _| {
+                let chunk = serde_json::json!({"choices":[{"delta":{"content":"迟到的结果"}}]});
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {chunk}\n\ndata: [DONE]\n\n").unwrap();
+            },
+        );
+        let (win, app) = fixture(cx, false);
+        let (tx, rx) = async_channel::bounded(16);
+        let id = cx
+            .update_window(win, |_, w, cx| {
+                let id = app.update(cx, |s, cx| {
+                    configure(s, &base, w, cx);
+                    let db = s.local.as_ref().unwrap();
+                    let id = db.start_job(Kind::Plan, None, "").unwrap().id;
+                    db.publish_plan(
+                        id,
+                        &Plan::new("普通单次", r#"{"steps":["第一步","不得再收费"]}"#).unwrap(),
+                    )
+                    .unwrap();
+                    s.open_plan(id, w, cx);
+                    s.tx = tx;
+                    id
+                });
+                prompt(w, cx);
+                id
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("确认预约");
+        cx.run_until_parked();
+        let run = app.update(cx, |s, cx| {
+            let due = s.studio.schedules.rows[0].due;
+            s.schedule_tick(due, cx);
+            assert!(s.studio.schedules.ticking);
+            s.studio.schedules.flight.as_ref().unwrap().run
+        });
+        let step = next_event(&rx);
+        assert!(matches!(
+            step,
+            Update::Step {
+                index: 0,
+                separate: false,
+                ..
+            }
+        ));
+        server.join().unwrap();
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                let row = s.studio.schedules.rows[0].clone();
+                match reason {
+                    "deadline" => {
+                        let started = s.studio.schedules.flight.as_ref().unwrap().started;
+                        s.supervise_schedule(started + Duration::from_secs(1800));
+                    }
+                    "model" => s.chosen = "different-model".into(),
+                    _ => s.unschedule(&row, cx),
+                }
+                s.work_event(step, w, cx);
+            })
+        })
+        .unwrap();
+        let finish = next_event(&rx);
+        assert!(matches!(finish, Update::Finished { .. }));
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.work_event(finish, w, cx);
+                let db = s.local.as_ref().unwrap();
+                assert_eq!(db.job(run).unwrap().state, "stopped", "{reason}");
+                assert!(db.plan(Some(id)).unwrap().unwrap().drafts.is_empty());
+                assert!(db.schedules().unwrap().is_empty());
+                assert!(s.studio.schedules.flight.is_none());
+            })
+        })
+        .unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
 #[gpui_kit::test]
 fn cancelling_in_flight_aborts_before_next_charge_and_overdue_peer_is_never_replayed(
     cx: &mut TestAppContext,
 ) {
-    use crate::{Event, runtime::Update};
+    use crate::runtime::Update;
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let (base, server) = crate::inference::tests::serve_on(
         listener.try_clone().unwrap(),
@@ -545,17 +684,7 @@ fn cancelling_in_flight_aborts_before_next_charge_and_overdue_peer_is_never_repl
             })
         })
         .unwrap();
-    let next_event = || {
-        let deadline = Instant::now() + Duration::from_secs(6);
-        loop {
-            if let Ok(Event::Work(event)) = rx.try_recv() {
-                break *event;
-            }
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(3));
-        }
-    };
-    let step = next_event();
+    let step = next_event(&rx);
     assert!(matches!(step, Update::Step { index: 0, .. }));
     server.join().unwrap();
     cx.update_window(win, |_, w, cx| {
@@ -573,7 +702,7 @@ fn cancelling_in_flight_aborts_before_next_charge_and_overdue_peer_is_never_repl
         })
     })
     .unwrap();
-    let finished = next_event();
+    let finished = next_event(&rx);
     assert!(matches!(finished, Update::Finished { .. }));
     cx.update_window(win, |_, w, cx| {
         app.update(cx, |s, cx| {

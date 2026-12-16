@@ -797,6 +797,7 @@ impl Workspace {
     }
 
     pub fn work_event(&mut self, update: Update, w: &mut Window, cx: &mut Context<Self>) {
+        self.supervise_schedule(std::time::Instant::now());
         let Some(db) = &self.local else { return };
         let draft = matches!(&update, Update::Step { .. });
         match self.studio.runtime.apply(db, update) {

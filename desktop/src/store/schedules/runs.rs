@@ -3,13 +3,16 @@
 use super::{Batch, CHANGED, Schedule};
 use crate::{
     Result, Store,
-    store::{db_error, jobs::Job},
+    store::{
+        db_error,
+        jobs::{Job, Kind},
+    },
 };
 use rusqlite::{OptionalExtension, params};
 
 pub(crate) enum Start {
     Trial(Batch),
-    Scheduled(Schedule),
+    Scheduled(Schedule, i64),
 }
 
 pub(crate) struct Dispatch {
@@ -24,7 +27,7 @@ impl Dispatch {
     pub(crate) fn separate(&self) -> bool {
         match &self.start {
             Start::Trial(_) => true,
-            Start::Scheduled(row) => row.repeats() || self.scope.is_some(),
+            Start::Scheduled(row, _) => row.repeats() || self.scope.is_some(),
         }
     }
 }
@@ -36,27 +39,41 @@ pub(crate) struct Receipt {
 }
 
 impl Store {
-    pub(crate) fn resolve_dispatch(
+    /// Claim, create the job and register its output in one transaction.
+    /// On error no worker starts and no appointment can be left starting.
+    pub(crate) fn start_dispatch(
         &self,
         id: u64,
+        revision: u64,
         approved: &Dispatch,
-        batch: Batch,
-    ) -> Result<Batch> {
-        if batch != approved.batch || approved.scope != self.delivery_scope(id)? {
+    ) -> Result<(Job, Batch)> {
+        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        if approved.scope != self.delivery_scope(id)? {
             return Err(CHANGED.into());
         }
-        let resolved = self.delivery_batch(id, batch)?;
+        let resolved = self.check_batch(id, revision, &approved.batch)?;
         if resolved.1 != approved.batch.1
             || resolved.0.trim().is_empty()
             || matches!(&approved.start, Start::Trial(frozen) if frozen != &resolved)
         {
             return Err(CHANGED.into());
         }
-        Ok(resolved)
+        if let Start::Scheduled(row, now) = &approved.start {
+            if (row.plan, row.revision) != (id, revision) {
+                return Err(CHANGED.into());
+            }
+            self.claim_in(&tx, row, *now)?;
+        }
+        let job = self.start_job(Kind::Draft, Some(id), "")?;
+        if approved.separate() {
+            self.register_dispatch(job.id, id, revision, approved)?;
+        }
+        tx.commit().map_err(db_error)?;
+        Ok((job, resolved))
     }
 
     /// A closed or already-used occurrence cannot be re-opened after a crash.
-    pub(crate) fn register_dispatch(
+    fn register_dispatch(
         &self,
         run: u64,
         plan: u64,
@@ -65,24 +82,7 @@ impl Store {
     ) -> Result<()> {
         let due = match &dispatch.start {
             Start::Trial(_) => None,
-            Start::Scheduled(row) => {
-                let claimed = self
-                    .db
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM native_schedules
-                      WHERE plan=? AND revision=? AND token=? AND due=? AND state='starting')",
-                        params![plan, revision, row.token, row.due],
-                        |r| r.get::<_, bool>(0),
-                    )
-                    .map_err(db_error)?;
-                if (row.plan, row.revision) != (plan, revision) || !claimed {
-                    return Err(CHANGED.into());
-                }
-                if !dispatch.separate() {
-                    return Ok(());
-                }
-                Some(row.due)
-            }
+            Start::Scheduled(row, _) => Some(row.due),
         };
         let n = self
             .db

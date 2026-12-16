@@ -314,26 +314,18 @@ impl Runtime {
                 return Err("请先读取网页并填写任务目标（不超过 8 KB）".into());
             }
         }
-        let batch =
-            if let Request::Draft(id, rev, _) | Request::ScheduledDraft(id, rev, ..) = &request {
-                let saved = db
-                    .plan(Some(*id))?
-                    .filter(|p| p.revision == *rev)
-                    .ok_or("任务清单已变化，请重新核对。")?;
-                db.validate_delivery_sources(*id)?;
-                let batch = saved.draft_batch()?;
-                Some(
-                    if let Request::ScheduledDraft(_, _, _, approved) = &request {
-                        db.resolve_dispatch(*id, approved, batch)?
-                    } else if db.delivery_scope(*id)?.is_some() {
-                        return Err("有关联材料，请先核对范围并试跑。".into());
-                    } else {
-                        batch
-                    },
-                )
-            } else {
-                None
-            };
+        let batch = if let Request::Draft(id, rev, _) = &request {
+            let saved = db
+                .plan(Some(*id))?
+                .filter(|p| p.revision == *rev)
+                .ok_or("任务清单已变化，请重新核对。")?;
+            if db.delivery_scope(*id)?.is_some() {
+                return Err("有关联材料，请先核对范围并试跑。".into());
+            }
+            Some(saved.draft_batch()?)
+        } else {
+            None
+        };
         if kind.service() == Service::Goals {
             self.plan_status.clear();
         }
@@ -365,18 +357,19 @@ impl Runtime {
             .review_result()
             .then(|| db.archive_handle())
             .transpose()?;
-        let job = db.start_job(kind, parent, ext)?;
+        let (job, batch, separate, cited) =
+            if let Request::ScheduledDraft(plan, revision, _, dispatch) = &request {
+                let (job, resolved) = db.start_dispatch(*plan, *revision, dispatch)?;
+                (
+                    job,
+                    Some(resolved),
+                    dispatch.separate(),
+                    dispatch.scope.is_some(),
+                )
+            } else {
+                (db.start_job(kind, parent, ext)?, batch, false, false)
+            };
         let id = job.id;
-        let cited = matches!(&request, Request::ScheduledDraft(_,_,_, dispatch) if dispatch.scope.is_some());
-        let separate = if let Request::ScheduledDraft(plan, revision, _, dispatch) = &request {
-            if let Err(e) = db.register_dispatch(id, *plan, *revision, dispatch) {
-                db.finish_job(id, "error", "未发起，预约已变化")?;
-                return Err(e);
-            }
-            dispatch.separate()
-        } else {
-            false
-        };
         if kind.service() == Service::Tools {
             self.tool_output = None;
             self.tool_output_job = None;

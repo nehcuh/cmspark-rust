@@ -116,6 +116,10 @@ impl Schedule {
         self.cadence != Cadence::Once
     }
 
+    pub fn same_lease(&self, other: &Self) -> bool {
+        self.plan == other.plan && self.token == other.token
+    }
+
     pub fn clock_matches(&self) -> bool {
         self.local_due.is_none_or(|wall| {
             self.cadence
@@ -191,7 +195,7 @@ impl Store {
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
         self.check_batch(plan, revision, batch)?;
         let last_run = self.draft_history(plan)?;
-        let local_due = if cadence != Cadence::Once {
+        if cadence != Cadence::Once || self.delivery_scope(plan)?.is_some() {
             self.confirmed_run(
                 trial.ok_or("请先试跑并核对结果。")?,
                 plan,
@@ -199,6 +203,8 @@ impl Store {
                 None,
                 batch,
             )?;
+        }
+        let local_due = if cadence != Cadence::Once {
             Some(cadence.start(due)?.and_utc().timestamp())
         } else {
             None
@@ -304,23 +310,20 @@ impl Store {
         Ok(latest)
     }
 
-    fn check_batch(&self, plan: u64, revision: u64, expected: &Batch) -> Result<()> {
-        self.validate_delivery_sources(plan)?;
+    fn check_batch(&self, plan: u64, revision: u64, expected: &Batch) -> Result<Batch> {
         let current = self.plan(Some(plan))?.ok_or(CHANGED)?;
         if current.revision != revision || current.draft_batch()? != *expected {
             return Err(CHANGED.into());
         }
-        Ok(())
+        // Rolling excerpts can grow past the wire budget after a successful trial.
+        self.delivery_batch(plan, expected.clone())
     }
 
-    /// Commit the single-use claim before Runtime may submit a paid request.
-    /// A late callback cannot use a cancelled or re-created appointment.
-    pub(crate) fn claim_schedule(&self, row: &Schedule, batch: &Batch, now: i64) -> Result<()> {
+    /// Only called inside start_dispatch's transaction after payload validation.
+    fn claim_in(&self, tx: &rusqlite::Transaction<'_>, row: &Schedule, now: i64) -> Result<()> {
         if !row.waiting() || now < row.due || row.expired(now) || !row.clock_matches() {
             return Err("预约尚未到期或已错过时间，请核对。".into());
         }
-        let tx = self.db.unchecked_transaction().map_err(db_error)?;
-        self.check_batch(row.plan, row.revision, batch)?;
         if self.draft_history(row.plan)? != row.last_run || !self.schedules()?.contains(row) {
             return Err(CHANGED.into());
         }
@@ -334,7 +337,7 @@ impl Store {
         if changed != 1 {
             return Err(CHANGED.into());
         }
-        tx.commit().map_err(db_error)
+        Ok(())
     }
 
     pub(crate) fn cancel_schedule(&self, row: &Schedule) -> Result<()> {
