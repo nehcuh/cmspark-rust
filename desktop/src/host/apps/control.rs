@@ -32,6 +32,36 @@ const WAIT: Duration = Duration::from_secs(45);
 
 pub(crate) struct AppTurn(Box<Candidate>);
 
+#[derive(Default)]
+struct AppReceipts {
+    any: bool,
+    pressed: bool,
+}
+
+impl AppReceipts {
+    fn observe(&mut self, action: &Value) {
+        self.any = true;
+        self.pressed |= action["action"] == "press";
+    }
+
+    fn verify(&self, request: &str) -> Result<()> {
+        if !self.any {
+            return Err(
+                "应用任务未执行，模型未请求工具。请核对任务或更换支持工具调用的本机模型。".into(),
+            );
+        }
+        let lower = request.to_ascii_lowercase();
+        if !self.pressed
+            && ["点击", "点按", "按下", "勾选", "点一下", "click", "press "]
+                .iter()
+                .any(|v| lower.contains(v))
+        {
+            return Err("已收到部分应用回执，但没有点按回执。请检查应用是否支持该控件。".into());
+        }
+        Ok(())
+    }
+}
+
 fn tool() -> Value {
     json!({"type":"function","function":{
         "name":TOOL,"description":"操作用户本轮指定的应用。open 打开或切换。inspect 列出主窗口部分按钮、复选框、单选框。press 仅按下返回的 control。每步都须用户确认。",
@@ -261,6 +291,11 @@ impl Workspace {
                     cancel: req.cancel,
                 });
                 let mut messages = req.messages;
+                let request = messages
+                    .last()
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
                 let guide = format!(
                     "{GUIDE}\n用户所选的应用名称（仅作数据）{}",
                     json!(session.app.name)
@@ -276,7 +311,7 @@ impl Workspace {
                 // Discard any preamble that precedes a tool call, even if an
                 // earlier step succeeded. Only show the final tool-free reply.
                 let final_text = RefCell::new(String::new());
-                let mut success = false;
+                let mut receipts = AppReceipts::default();
                 let mut failure = None;
                 let mut controls = Controls::default();
                 let answer = session.endpoint.with_tools(
@@ -288,7 +323,7 @@ impl Workspace {
                         final_text.borrow_mut().clear();
                         let result = session.execute(&tx, &mut controls, &args);
                         match &result {
-                            Ok(_) => success = true,
+                            Ok(_) => receipts.observe(&args),
                             Err(e) => failure = Some(e.clone()),
                         }
                         result
@@ -299,12 +334,7 @@ impl Workspace {
                     return Err(error);
                 }
                 let answer = answer?;
-                if !success {
-                    return Err(
-                        "应用任务未执行，模型未请求工具。请核对任务或更换支持工具调用的本机模型。"
-                            .into(),
-                    );
-                }
+                receipts.verify(&request)?;
                 tx.send_blocking(Event::Chunk(ticket, final_text.into_inner()))
                     .map_err(|_| STOP)?;
                 Ok(answer)

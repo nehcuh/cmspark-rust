@@ -99,8 +99,8 @@ const articleRedirect="https://doc.rust-lang.org/book/ch01-02-hello-world.html"
 const articleFinal="https://doc.rust-lang.org/book/ch01-03-hello-cargo.html"
 const articleHosts = [articleSource,articleTarget].map(url=>new URL(url).hostname)
 const articleRequests=[]
-const onPage = "顺便帮我看下，我当前打开网页中是否有三条收藏"
-const currentPage = "帮我总结当前网页"
+const onPage = "帮我看看打开的网页里哪一页有三条收藏"
+const currentPage = "顺便帮我看下，我当前打开网页中是否有三条收藏"
 const actOnPage = "点击当前网页里的 Apply 按钮，然后读取结果"
 const openPage = "帮我打开 " + articleTarget + "，读取正文"
 let articleTab, changeLink, linkChanged=false
@@ -1165,7 +1165,7 @@ async function exerciseBrowser() {
   await contextDone(4)
   assert.equal(round, 3)
   assert.equal(issued.length, 0)
-  console.log("PASS ordinary Chinese question in extension selects the current loopback page, returns only visible items")
+  console.log("PASS ordinary question in extension finds the right loopback page and returns only visible items")
   await sleep(850)
   flow = "panel-current"
   round = 0

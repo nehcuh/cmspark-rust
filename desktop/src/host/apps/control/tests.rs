@@ -167,3 +167,21 @@ fn no_tool_no_receipt_and_denied_or_stale_approval_never_allow_a_second_call(
         );
     }
 }
+
+#[test]
+fn opening_or_reading_cannot_stand_in_for_a_requested_press() {
+    let mut receipts = AppReceipts::default();
+    let request = "请打开计算器，然后点击清除";
+    assert!(receipts.verify(request).is_err());
+    receipts.observe(&json!({"action":"open"}));
+    assert!(receipts.verify("打开计算器").is_ok());
+    receipts.observe(&json!({"action":"inspect"}));
+    assert!(
+        receipts
+            .verify(request)
+            .unwrap_err()
+            .contains("没有点按回执")
+    );
+    receipts.observe(&json!({"action":"press"}));
+    assert!(receipts.verify(request).is_ok());
+}

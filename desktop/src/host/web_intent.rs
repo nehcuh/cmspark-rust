@@ -192,7 +192,36 @@ impl Intent {
         static ADDRESS: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)https?://[^\s，。！；、]+").unwrap());
         let bounded = &raw[..raw.floor_char_boundary(2048)];
-        let s = compact(&ADDRESS.replace_all(bounded, " https:// "));
+        let text = compact(&ADDRESS.replace_all(bounded, " https:// "));
+        // A request can include both a task and a question about the result.
+        // A read-only postscript narrows the action, never grants a click.
+        static READ_ONLY: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?:，|,|。|；|但|并且)?(?:请)?(?:不要|不用|无需|别|禁止)(?:再)?(?:点击|点按|操作|滚动|填写|输入|提交)(?:任何)?(?:按钮|链接|表单|内容)?[。！!]*$").unwrap()
+        });
+        let mut s = READ_ONLY.replace(&text, "").into_owned();
+        if let Some((task, subject)) = s.split_once(['，', ',', '；', ';'])
+            && !explaining(task)
+            && has!(task, r"总结|概括|阅读|读取|查看|看下|打开|访问|翻译")
+            && !has!(
+                subject,
+                r"取消|算了|不要|不再|不用|别|不需要|无需|禁止|不联网|停止|仅讨论|示例|解释这句话|改为|其实|举例"
+            )
+        {
+            // “告诉我怎么使用” describes the answer, not another tool action.
+            if has!(
+                subject,
+                r"^(请|帮我|然后|再|并|并且)?(告诉我|说明|解释|说说|看看)?(怎么|如何|为什么|是什么意思)"
+            ) {
+                s = task.to_owned();
+            } else if has!(
+                subject,
+                r"^(请|再|然后|并)?(看看|查看|查找|读取|总结|列出|看下)"
+            ) {
+                static TIME: LazyLock<Regex> =
+                    LazyLock::new(|| Regex::new(r"昨天|昨晚|刚才|之前").unwrap());
+                s = format!("{task}，{}", TIME.replace_all(subject, ""));
+            }
+        }
         if explaining(&s) || suggests_app(raw) {
             return None;
         }
@@ -201,7 +230,7 @@ impl Intent {
 
         let current = has!(
             &s,
-            r"当前页|当前网页|这页|该网页|这个页面|这个网页|这个标签|此网页|当前标签|当前打开的网页|当前打开的页面|当前tab|thispage|currentpage|currenttab|thistab"
+            r"当前页|当前网页|这页|该网页|这个页面|这个网页|这个标签|此网页|当前标签|当前打开的?网页|当前打开的?页面|当前tab|thispage|currentpage|currenttab|thistab"
         );
         let explicit = has!(
             &s,
@@ -442,6 +471,9 @@ mod tests {
         for ask in [
             "帮我写一篇网页设计文章",
             "我昨天打开了网页，今天不需要联网",
+            "不要打开 GitHub，告诉我怎么使用",
+            "打开 GitHub，算了不用打开了",
+            "不要点击当前网页",
             "如何打开计算器？",
             "解释一下 browser skill 的工作原理",
             "请解释 computer use 的含义",
@@ -477,7 +509,14 @@ mod tests {
             ("帮我打开 https://example.com/click", Goal::Open),
             ("请读取当前页面", Goal::Current),
             ("Summarize this page", Goal::Current),
-            ("顺便帮我看下，我当前打开网页中是否有三条收藏", Goal::Read),
+            (
+                "顺便帮我看下，我当前打开网页中是否有三条收藏",
+                Goal::Current,
+            ),
+            ("帮我总结当前网页，告诉我怎么使用", Goal::Current),
+            ("帮我阅读当前网页，不要点击", Goal::Current),
+            ("打开 GitHub，看看昨天的更新", Goal::Read),
+            ("对比所有打开的网页，查看内容", Goal::Read),
             ("http://127.0.0.1:8123/ 这个啊", Goal::Read),
             (
                 "点击网页上的搜索按钮",

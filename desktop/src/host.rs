@@ -1320,7 +1320,9 @@ impl Workspace {
                 }
             };
             let receipts = desktop_web::Receipts::for_intent(intent.as_ref());
+            let final_text = std::cell::RefCell::new(String::new());
             let dispatch = |name: &str, mut args: Value| -> Outcome {
+                final_text.borrow_mut().clear();
                 let tab = args["tabId"].as_u64();
                 if matches!(name, "screenshot" | "analyze_image") {
                     // Pin the preview to this exact model invocation. A tool cannot
@@ -1410,13 +1412,24 @@ impl Workspace {
                     web_intent::guide(&mut messages, intent.as_ref(), opened);
                 }
                 endpoint.with_tools(&model, messages, cancel.clone(), tools, dispatch, |chunk| {
-                    if !guided || receipts.has_success() {
+                    if guided {
+                        final_text.borrow_mut().push_str(&chunk);
+                    } else {
                         let _ = tx.send_blocking(Event::Chunk(ticket, chunk));
                     }
                 })
             })();
             let result = if guided {
-                receipts.finish(result)
+                let outcome = receipts.finish(result);
+                // Never show a model preamble that preceded an unapproved step.
+                let text = final_text.into_inner();
+                if outcome.is_ok()
+                    && !text.is_empty()
+                    && !cancel.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    let _ = tx.send_blocking(Event::Chunk(ticket, text));
+                }
+                outcome
             } else {
                 result
             };
