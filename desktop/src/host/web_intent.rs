@@ -24,16 +24,23 @@ pub(super) enum Goal {
 pub(super) struct Intent {
     pub goal: Goal,
     pub target: Option<Target>,
+    require_pin: bool,
+    /// Optional worker HMAC of the ordinary tab selected on Send. Never enters
+    /// the model input, history, on-disk logs, or subsequent turns.
+    pub source: Option<String>,
 }
 
 /// Only constructed here from an explicit current-turn opening instruction.
 /// A list_tabs result, an MCP grant or a model proposal cannot create one.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Target(String);
+pub(super) struct Target(String, bool);
 
 impl Target {
     pub fn address(&self) -> &str {
         &self.0
+    }
+    pub fn task_window(&self) -> bool {
+        self.1
     }
 
     fn parse(raw: &str) -> Option<Self> {
@@ -66,7 +73,7 @@ impl Target {
         {
             return None;
         }
-        Some(Self(url.into()))
+        Some(Self(url.into(), false))
     }
 }
 
@@ -187,7 +194,47 @@ fn explicit_target(raw: &str) -> Option<Target> {
 }
 
 impl Intent {
+    pub fn bind_source(&mut self, source: &Value) -> Result<()> {
+        if self.target.is_some() || source.is_null() && !self.require_pin {
+            return Ok(());
+        }
+        self.source = Some(
+            source
+                .as_str()
+                .filter(|key| {
+                    key.len() == 64
+                        && key
+                            .bytes()
+                            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                })
+                .ok_or("请先在 Chrome 窗口打开要操作的普通网页，再重新发送。")?
+                .to_owned(),
+        );
+        Ok(())
+    }
+    /// An explicit destination is mandatory. Never switch to an arbitrary
+    /// existing tab when the request for a separate window cannot be met.
+    pub fn in_task_window(mut self) -> Result<Self> {
+        let target = self.target.as_mut().ok_or("请指定要打开的 HTTPS 地址。")?;
+        target.1 = true;
+        if let Goal::Act { readback, .. } = &mut self.goal {
+            *readback = true;
+        }
+        Ok(self)
+    }
+
+    pub fn task_window(&self) -> bool {
+        self.target.as_ref().is_some_and(Target::task_window)
+    }
+
     pub fn detect(raw: &str) -> Option<Self> {
+        if let Some(instruction) = raw.trim().strip_prefix("在任务窗口") {
+            return Self::direct(instruction)?.in_task_window().ok();
+        }
+        Self::direct(raw)
+    }
+
+    fn direct(raw: &str) -> Option<Self> {
         // A path named /click or /search is not a request to press a button.
         static ADDRESS: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)https?://[^\s，。！；、]+").unwrap());
@@ -235,6 +282,13 @@ impl Intent {
             &s,
             r"当前页|当前网页|这页|该网页|这个页面|这个网页|这个标签|此网页|当前标签|当前打开的?网页|当前打开的?页面|当前tab|thispage|currentpage|currenttab|thistab"
         );
+        // A quantifier referring to links or prices does not widen the scope
+        // to all tabs. A missing browser binding must stop a single-page ask.
+        let require_pin = current
+            && !has!(
+                &s,
+                r"(?:其他|多个|所有|几个|哪些|各个|每个|全部|两个)(?:打开的?)?(?:网页|页面|标签页?|网站)|(?:对比|比较)(?:我)?当前打开的?(?:网页|页面|标签页?)[。！!？?]?$"
+            );
         let explicit = has!(
             &s,
             r"^((使用|用|通过|调用|请用|请打开|use)(computeruse|浏览器|chrome打开|chrometo)|computeruse(查看|打开|点击|读取|操作))"
@@ -249,7 +303,7 @@ impl Intent {
         );
         let read = has!(
             &s,
-            r"对比|比较|总结|读一下|读取|阅读|概括|摘要|查看|看下|看看|看一下|提取|分析|整理|翻译|内容|正文|前三|查一下|查找|搜索|有没有|是否有|说了什么|讲了什么|summari[sz]e|readthis|readthe|showme|extract|translate|whatson|findout"
+            r"对比|比较|总结|读一下|读取|阅读|概括|摘要|查看|看下|看看|看一下|提取|分析|整理|翻译|内容|正文|前三|查一下|查找|搜索|有没有|是否有|说了什么|讲了什么|summari[sz]e|readthis|readthe|showme|extract|translate|whatson|findout|compare"
         );
         let open = has!(&s, r"打开|访问|进入|前往|跳转到|浏览网页|open|visit|goto");
         let list = has!(
@@ -277,6 +331,8 @@ impl Intent {
                     r"结果|然后读|再读|后读|并读|读取|查看|看下|确认变化|summarize|verify|readthe"
                 ),
             }
+        } else if list && require_pin {
+            Goal::Read
         } else if list && !has!(&s, r"内容|正文|阅读|总结") {
             Goal::List
         } else if has!(&s, r"搜索|查找|在线搜|search") && target.is_some() {
@@ -301,7 +357,12 @@ impl Intent {
         } else {
             Goal::Browse
         };
-        Some(Self { goal, target })
+        Some(Self {
+            goal,
+            target,
+            require_pin,
+            source: None,
+        })
     }
     pub fn single_read(&self) -> bool {
         self.goal == Goal::Current || self.goal == Goal::Read && self.target.is_some()
@@ -311,6 +372,8 @@ impl Intent {
         Self::detect(raw).unwrap_or(Self {
             goal: Goal::Browse,
             target: None,
+            require_pin: false,
+            source: None,
         })
     }
 
@@ -319,6 +382,9 @@ impl Intent {
             return Err(APP.into());
         }
         let Some(intent) = Self::detect(raw) else {
+            if raw.trim().starts_with("在任务窗口") {
+                return Err("请明确指定网址，例如「在任务窗口打开 https://example.com/」。".into());
+            }
             return Ok(None);
         };
         if local && !enabled {
@@ -350,7 +416,7 @@ impl Intent {
             || matches!(self.goal, Goal::Act { .. }) && !offered("get_interactive_snapshot")
             || matches!(self.goal, Goal::Act { click: true, .. })
                 && !offered("click")
-                && !offered("navigate")
+                && (self.task_window() || !offered("navigate"))
         {
             return Err(
                 "本轮没有所需的网页工具。请检查对话模板、执行策略和模型权限，或新建普通对话。"
@@ -373,10 +439,29 @@ impl Intent {
         } else {
             ""
         };
+        let scope = if self.task_window() {
+            "仅使用该任务窗口的网页。不能切换窗口、打开链接或提交表单。页面变化不代表业务成功，请引用读回的结果，无法证实时明确注明待核对。目标变化或需用户操作时请交还用户。"
+        } else {
+            "打开链接用 navigate。"
+        };
         format!(
-            "{GUIDE}{start}读取内容请实际调用 get_page_text，不能只看标题。点击或输入先获取 get_interactive_snapshot，再按最新编号调用 click、type 等。打开链接用 navigate。操作后重新观察确认结果。{action}"
+            "{GUIDE}{start}读取内容请实际调用 get_page_text，不能只看标题。点击或输入先获取 get_interactive_snapshot，再按最新编号调用 click、type 等。{scope}操作后重新观察确认结果。{action}"
         )
     }
+}
+
+pub(super) fn window_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "get_page_text"
+            | "get_visible_page_structure"
+            | "get_interactive_snapshot"
+            | "get_element_info"
+            | "wait_for"
+            | "click"
+            | "select_option"
+            | "type"
+    )
 }
 
 pub(super) fn guide(messages: &mut Vec<Value>, intent: Option<&Intent>, opened: Option<u64>) {
@@ -468,6 +553,24 @@ mod tests {
         cell::RefCell,
         sync::atomic::{AtomicBool, Ordering},
     };
+
+    #[test]
+    fn task_window_prefix_cannot_be_used_by_a_remote_model_on_either_surface() {
+        for ask in [
+            "在任务窗口打开 https://example.com/ 并总结",
+            "在任务窗口打开 GitHub，点击展开",
+        ] {
+            let intent = Intent::desktop(ask);
+            assert!(intent.task_window() && intent.target.is_some());
+            for tools in [browser::tools(), remote_read::definitions()] {
+                assert_eq!(intent.check(&tools, false).unwrap_err(), super::REMOTE);
+                assert_eq!(
+                    Intent::panel(ask, &tools, false, true).unwrap_err(),
+                    super::REMOTE
+                );
+            }
+        }
+    }
 
     #[test]
     fn ordinary_text_stays_text_while_native_and_browser_routes_are_distinct() {

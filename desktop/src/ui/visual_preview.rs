@@ -105,6 +105,26 @@ fn marked(answer: dexter::Prediction) -> Result<(Vec<u8>, String)> {
 }
 
 impl Workspace {
+    // A visual handoff deliberately leaves App Mode. No control token,
+    // application data or chat draft becomes part of the image request.
+    #[cfg(target_os = "macos")]
+    pub(super) fn app_visual_handoff(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.sending() || self.selected_app().is_none() || self.visual_preview.cancel.is_some() {
+            return;
+        }
+        self.page(Page::Settings, w, cx);
+        if self.page != Page::Settings {
+            return;
+        }
+        self.visual_preview.open = true;
+        self.visual_preview.prompt.update(cx, |p, cx| {
+            p.set_value("", w, cx);
+            p.focus(w, cx);
+        });
+        self.notice = "视觉定位只处理你选择的图片。请核对下方接收模型再发送。".into();
+        cx.notify()
+    }
+
     fn choose_visual_preview(&mut self, cx: &mut Context<Self>) {
         if self.visual_preview.picker.is_some() || self.visual_preview.cancel.is_some() {
             return;
@@ -271,7 +291,7 @@ impl Workspace {
                     .flex_wrap()
                     .gap_2()
                     .child(muted(
-                        "操作本机应用时，在对话中选定应用，逐步确认启动、查看控件和点按。",
+                        "在对话中选择应用，可先预演步骤，或逐步确认读取控件、点按和输入搜索词。图片上的标记不会自动点击。",
                         cx,
                     ))
                     .child(

@@ -1,6 +1,6 @@
 use super::{
     Events, error,
-    tools::{Catalog, Request, tab_id},
+    tools::{Catalog, PageScope, Request, tab_id},
 };
 use async_channel::{Receiver, Sender, bounded};
 use chrono::Utc;
@@ -115,7 +115,7 @@ impl Calls {
         tool: &str,
         args: Value,
     ) -> Result<Dispatch, String> {
-        self.dispatch_scoped(peer, thread, tool, args, None, false)
+        self.dispatch_scoped(peer, thread, tool, args, None, None)
     }
     pub fn dispatch_scoped(
         &mut self,
@@ -124,7 +124,7 @@ impl Calls {
         tool: &str,
         args: Value,
         authority: Option<crate::host::cruise::Authority<'_>>,
-        current: bool,
+        intent: Option<&crate::host::web_intent::Intent>,
     ) -> Result<Dispatch, String> {
         if self
             .catalogs
@@ -135,10 +135,31 @@ impl Calls {
         }
         let catalog = self.catalogs.get(thread).filter(|c| c.peer == peer);
         let mut req = Request::new(catalog, tool, args)?;
-        if current {
+        let pin = intent.and_then(|i| i.source.as_ref());
+        if let Some(source) = pin
+            && req.name != "list_tabs"
+            && req.local.is_none()
+        {
+            if req.navigation_key.as_ref() != Some(source) || req.name == "create_tab" {
+                return Err("请回到发送消息时的网页，重新核对目标。".into());
+            }
+            req.page_scope = PageScope::Current;
+        }
+        if intent.is_some_and(|i| i.task_window()) {
+            if !crate::host::web_intent::window_tool(req.name) || req.tab.is_none() {
+                return Err("任务窗口仅限操作已核对的网页。".into());
+            }
+            req.page_scope = PageScope::Task;
+            req.preview
+                .insert_str(0, "独立任务窗口 · 共用 Chrome 账号与站点数据\n");
+        }
+        if intent.is_some_and(|i| i.goal == crate::host::web_intent::Goal::Current)
+            || pin.is_some() && req.name == "list_tabs"
+        {
             match req.name {
                 "list_tabs" => {
                     req.preview = "核对 Chrome 当前窗口的活动网页。仅使用标签编号与来源定位页面，不发送其他标签。".into();
+                    req.navigation_key = pin.cloned();
                 }
                 "get_page_text" if req.params.get("review_comparison").is_none() => {}
                 _ => return Err("本次仅读取当前网页。".into()),
@@ -207,7 +228,8 @@ impl Calls {
                 return Err("该标签页正在确认、执行或等待已停止操作的回执，请稍后重试。".into());
             }
             if let Some(page) = catalog.and_then(|c| c.tabs.get(&tab)) {
-                self.memory.check(thread, &page.origin, &req)?;
+                self.memory
+                    .check(thread, &page.origin, &req, page.isolated_controls)?;
             }
             for c in self.catalogs.values_mut() {
                 if let Some(t) = c.tabs.get_mut(&tab) {
@@ -278,6 +300,11 @@ impl Calls {
         let call = Uuid::new_v4().to_string();
         let mut execute = json!({"type":"tool.execute","tool_call_id":call,
                         "tool_name":req.name,"params":req.params});
+        match req.page_scope {
+            PageScope::Current => execute["bound_current"] = json!(true),
+            PageScope::Task => execute["bound_window"] = json!(true),
+            PageScope::Standard => {}
+        }
         if let Some(outbound) = &req.outbound {
             let _ = outbound.decision.set(super::Decision::Dispatched);
             execute["outbound"] = json!(true);
@@ -323,6 +350,9 @@ impl Calls {
             "risk_category":"browser", "auto_confirm_eligible":false,
             "code_preview":req.preview, "full_preview":req.preview
         });
+        if req.params["task_window"] == true || req.page_scope == PageScope::Task {
+            msg["browser_task_window"] = json!(true);
+        }
         if let Some(assistant) = &req.outbound {
             msg["worker_role_label"] = json!(format!("外部助手 · {}", assistant.name));
         }

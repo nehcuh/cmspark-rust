@@ -738,6 +738,7 @@ export function useWebSocket() {
             request: {
               confirmation_id: msg.confirmation_id,
               cockpit_only: msg.cockpit_only === true,
+              browser_task_window: msg.browser_task_window === true,
               atomic_stop: msg.atomic_stop === true,
               tool_name: msg.tool_name,
               dangerous_apis: Array.isArray(msg.dangerous_apis) ? msg.dangerous_apis : [],

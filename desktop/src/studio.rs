@@ -36,9 +36,22 @@ pub(crate) fn reopen(cx: &mut App) {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn active_app(cx: &App) -> Option<(u64, String)> {
+    let owner = cx.try_global::<MainWindow>()?.1.upgrade()?;
+    let active = owner.read(cx).live_app()?;
+    Some((active.ticket, active.name.clone()))
+}
+#[cfg(target_os = "macos")]
+pub(crate) fn stop_app(ticket: u64, cx: &mut App) {
+    if let Some(owner) = cx.try_global::<MainWindow>().and_then(|m| m.1.upgrade()) {
+        owner.update(cx, |s, cx| s.stop_app(ticket, cx));
+    }
+}
+#[cfg(target_os = "macos")]
 pub struct MacWorkspace {
     pub(crate) app_picker: Option<crate::ui::app_turn::Picker>,
     pub(crate) app_review: Option<uuid::Uuid>,
+    pub(crate) active_app: Option<crate::host::apps::control::Active>,
     pub(crate) hotkey: menu::hotkey::Hotkey,
     pub desktop: crate::desktop::State,
     pub source: Source,
@@ -135,6 +148,7 @@ pub struct Studio {
     pub caption_prompt: Option<uuid::Uuid>,
     pub caption_languages: bool,
     pub history: Vec<Job>,
+    pub(crate) inbox: Vec<Job>,
     pub limit: usize,
     pub(crate) quitting: bool,
     pub(crate) exit_delayed: bool,
@@ -194,9 +208,15 @@ impl Studio {
     }
 
     pub(crate) fn cancel_approvals(&mut self) {
+        self.schedules.cancel_confirmation();
         #[cfg(target_os = "macos")]
         {
             self.mac.app_review = None;
+            if let Some(active) = self.mac.active_app.take() {
+                active
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
             self.mac.app_picker = None;
         }
         self.text_review = None;
@@ -317,6 +337,7 @@ impl Studio {
         subs.push(cx.on_app_quit(|s, _| {
             s.studio.migration.cancel();
             s.studio.cancel_approvals();
+            s.delivery_editor.cancel();
             s.cancel_review();
             s.host.meetings.reset();
             s.studio.runtime.stop_all();
@@ -369,6 +390,7 @@ impl Studio {
             caption_prompt: None,
             caption_languages: false,
             history: vec![],
+            inbox: vec![],
             limit: COUNT,
             quitting: false,
             exit_delayed: false,
@@ -377,6 +399,7 @@ impl Studio {
             mac: MacWorkspace {
                 app_picker: None,
                 app_review: None,
+                active_app: None,
                 desktop: Default::default(),
                 source: Source::Microphone,
                 model: if db.is_some() && !cfg!(any(test, feature = "snapshot")) {
@@ -413,6 +436,7 @@ impl Studio {
     pub(crate) fn refresh(&mut self, db: &Store) -> Result<()> {
         self.schedules.refresh(db)?;
         self.history = db.jobs(false, self.limit)?;
+        self.inbox = db.pending_deliveries()?;
         self.meetings = db.jobs_view(true, self.limit, self.archived_meetings)?;
         self.minutes_setup.refresh(db, &self.meetings)?;
         Ok(())
@@ -440,6 +464,7 @@ impl Workspace {
             return;
         }
         self.studio.cancel_approvals();
+        self.delivery_editor.cancel();
         self.host.cancel_reconnect();
         #[cfg(windows)]
         self.host.cancel_identity();
@@ -669,6 +694,7 @@ impl Workspace {
             self.studio.cancel_approvals();
             self.tabs.clear();
             self.studio.runtime.stop_all();
+            self.delivery_editor.cancel();
         }
         if self.release_on_exit(cx) {
             // Allow red close. main.rs registers on_window_closed for this
@@ -771,6 +797,7 @@ impl Workspace {
     }
 
     pub fn work_event(&mut self, update: Update, w: &mut Window, cx: &mut Context<Self>) {
+        self.supervise_schedule(std::time::Instant::now());
         let Some(db) = &self.local else { return };
         let draft = matches!(&update, Update::Step { .. });
         match self.studio.runtime.apply(db, update) {

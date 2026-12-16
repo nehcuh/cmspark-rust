@@ -164,6 +164,7 @@ pub(super) struct Tab {
     // HMAC from the extension, never the route fragment, query or its plain hash.
     navigation_key: Option<String>,
     horizontal_scroll: bool,
+    pub(super) isolated_controls: bool,
     articles: bool,
     mailto: bool,
     picture: bool,
@@ -207,7 +208,14 @@ struct Row {
     mailto: Option<bool>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum PageScope {
+    Standard,
+    Current,
+    Task,
+}
 pub(super) struct Request {
+    pub page_scope: PageScope,
     pub outbound: Option<super::External>,
     pub(super) local: Option<super::library::Read>,
     pub name: &'static str,
@@ -228,11 +236,20 @@ impl Request {
     // Keep Request::new (the model and delegated entry point) unchanged.
     pub(super) fn requested(target: &crate::host::web_intent::Target) -> Self {
         let url = target.address();
+        let mut params =
+            json!({"url":url,"active":false,"wait_for_load":true,"requested_url":true});
+        let destination = if target.task_window() {
+            params["task_window"] = json!(true);
+            "独立任务窗口（与日用 Chrome 共用账号与站点数据，接手会停止后续操作）"
+        } else {
+            "后台新标签页"
+        };
         Self {
+            page_scope: PageScope::Standard,
             local: None,
             outbound: None,
             name: "create_tab",
-            params: json!({"url":url,"active":false,"wait_for_load":true,"requested_url":true}),
+            params,
             tab: None,
             scope: None,
             execution: Some(Uuid::new_v4().to_string()),
@@ -240,7 +257,7 @@ impl Request {
             navigation_key: None,
             capture: None,
             preview: format!(
-                "在 Chrome 后台新标签页打开你指定的地址。\n{url}\n请核对完整地址。该网站可能使用浏览器的登录状态，或发生重定向。仅确认打开，后续操作按当前权限执行。"
+                "在 Chrome {destination}打开你指定的地址。\n{url}\n请核对完整地址。该网站可能使用浏览器的登录状态，或发生重定向。仅确认打开，后续操作按当前权限执行。"
             ),
             deadline: Instant::now() + Duration::from_secs(45),
         }
@@ -255,6 +272,7 @@ impl Request {
         let mut deadline = Instant::now() + Duration::from_secs(45);
         if let Some((read, name, preview)) = super::library::Read::parse(tool, &params)? {
             return Ok(Self {
+                page_scope: PageScope::Standard,
                 outbound: None,
                 local: Some(read),
                 name,
@@ -326,6 +344,7 @@ impl Request {
         }
         if name == "list_tabs" {
             return Ok(Self {
+                page_scope: PageScope::Standard,
                 outbound: None,
                 local: None,
                 name,
@@ -596,6 +615,7 @@ impl Request {
             }
         }
         Ok(Self {
+            page_scope: PageScope::Standard,
             outbound: None,
             local: None,
             name,
@@ -757,6 +777,15 @@ impl Request {
                     json!({"dispatched":self.name,"locator_kind":"snapshot","effect_verified":false})
                 }
                 "click" if data["clicked"] == true && data["locator_kind"] == "snapshot" => {
+                    if self.page_scope == PageScope::Task {
+                        if data["page_changed"] != true || data["effect_verified"] != false {
+                            return Err(BAD_RECEIPT.into());
+                        }
+                        return Ok(
+                            json!({"success":true,"data":{"clicked":true,"locator_kind":"snapshot",
+                            "page_changed":true,"effect_verified":false}}),
+                        );
+                    }
                     json!({"clicked":true,"locator_kind":"snapshot"})
                 }
                 "type" if data["typed"] == true && data["locator_kind"] == "snapshot" => {
@@ -784,6 +813,14 @@ impl Request {
             catalogs.insert(thread.into(), catalog);
             clean
         } else {
+            if self.params["current_only"] == true
+                && let Some(key) = &self.navigation_key
+                && (data.as_array().is_none_or(|rows| rows.len() != 1)
+                    || data[0]["navigation_key"] != *key
+                    || data[0]["active"] != true)
+            {
+                return Err("发送消息时的网页已变化，请重新核对。".into());
+            }
             let (clean, catalog) = list(
                 data,
                 peer,
@@ -862,6 +899,7 @@ fn list(
                         .filter(|s| valid_key(s))
                         .map(str::to_owned),
                     horizontal_scroll: item["horizontal_scroll"] == true,
+                    isolated_controls: item["isolated_controls"] == true,
                     mailto: assistant.is_none()
                         && item["mailto_links"] == true
                         && item["active"] == true
@@ -925,6 +963,7 @@ fn created_tab(
     let target = &task["target"];
     if invalidated.contains(&id)
         || catalog.tabs.contains_key(&id)
+        || params.get("task_window") != data.get("task_window")
         || data["url"] != raw
         || target["kind"] != "browser"
         || target["tab_id"] != id
@@ -949,6 +988,7 @@ fn created_tab(
             path: path.into(),
             navigation_key: Some(navigation.into()),
             horizontal_scroll: false,
+            isolated_controls: data["task_window"] == true,
             articles: false,
             mailto: false,
             picture: false,

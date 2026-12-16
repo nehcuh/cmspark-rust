@@ -65,6 +65,9 @@ jobs:
       - name: Check desktop lints
         if: runner.os == 'macOS'
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Check scoped AppKit control feedback in a private in-process window
+        if: runner.os == 'macOS'
+        run: cargo run --locked --features standalone --example window-readback
       - name: Build the standalone application
         run: cargo build --locked --release --features standalone --bin cmspark-native
       - name: Check embedded audio license notices

@@ -137,6 +137,57 @@ fn fail(b: &mut Browser, name: &str, args: Value, code: &str) {
 }
 
 #[test]
+fn unreachable_debugger_allows_fresh_approved_read_but_origin_change_stops_it() {
+    let mut b = fixture();
+    list(&mut b, "a");
+    let tab = json!({"tabId":4});
+    fail(
+        &mut b,
+        "scroll",
+        json!({"tabId":4,"deltaY":100}),
+        "CDP_ATTACH_FAILED",
+    );
+    assert!(
+        b.dispatch(1, "a", "scroll", json!({"tabId":4,"deltaY":100}))
+            .is_err()
+    );
+    fail(&mut b, "get_page_text", tab.clone(), "WRONG_ORIGIN");
+    assert!(b.dispatch(1, "a", "get_page_text", tab).is_err());
+}
+
+#[test]
+fn channel_failure_allows_a_fresh_snapshot_only_with_advertised_isolated_controls() {
+    let mut b = fixture();
+    let (req, rx) = prepare(&mut b, "a", "list_tabs", json!({}));
+    let call = execute(&mut b, &req);
+    b.handle(
+        1,
+        &receipt(
+            &call,
+            json!([{"id":4,"navigation_key":"d".repeat(64),
+        "url":"https://ex.test/p","isolated_controls":true}]),
+        ),
+    );
+    rx.try_recv().unwrap().unwrap();
+    fail(
+        &mut b,
+        "scroll",
+        json!({"tabId":4,"deltaY":100}),
+        "CDP_ATTACH_FAILED",
+    );
+    fail(
+        &mut b,
+        "get_interactive_snapshot",
+        json!({"tabId":4}),
+        "WRONG_ORIGIN",
+    );
+    assert!(
+        b.dispatch(1, "a", "get_interactive_snapshot", json!({"tabId":4}))
+            .is_err()
+    );
+}
+
+#[test]
 fn reset_is_count_only_and_requires_two_live_observations() {
     let mut b = fixture();
     b.select_site(1, "a", Some(11));

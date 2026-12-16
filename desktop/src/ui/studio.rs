@@ -249,6 +249,39 @@ impl Workspace {
                 |v| v.child(self.files_view(cx)),
             ),
             Page::Tasks => {
+                if let Some(id) = self.delivery_editor.focused
+                    && self
+                        .studio
+                        .plans
+                        .active
+                        .as_ref()
+                        .is_some_and(|p| p.id == id)
+                    && let Some(sources) = self.plan_sources(id, cx)
+                {
+                    return area
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("all-jobs")
+                                        .small()
+                                        .ghost()
+                                        .label("返回全部任务")
+                                        .icon(icon("arrow-left").size(px(14.)))
+                                        .on_click(
+                                            cx.listener(|s, _, w, cx| s.page(Page::Tasks, w, cx)),
+                                        ),
+                                )
+                                .child(muted(format!("助手 #{id}"), cx)),
+                        )
+                        .child(sources)
+                        .when(self.studio.runtime.busy(Service::Goals), |v| {
+                            v.child(self.progress(Service::Goals, cx))
+                        })
+                        .child(self.schedules_view(cx))
+                        .child(self.plans_view(cx));
+                }
+                let area = area.children(self.delivery_inbox(cx));
                 let n = self.studio.runtime.running().len() + usize::from(self.busy());
                 let area = area.child(heading(
                     "activity",
@@ -902,6 +935,34 @@ impl Workspace {
         let buttons = h_flex()
             .gap_1()
             .flex_wrap()
+            .when(job.shareable_text(), |d| {
+                d.child(
+                    Button::new(("follow-material", key))
+                        .small()
+                        .label(if job.kind == Kind::Minutes {
+                            "跟进纪要"
+                        } else {
+                            "用于助手"
+                        })
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            s.add_material(store::delivery::Origin::Meeting(id), w, cx)
+                        })),
+                )
+            })
+            .when_some(
+                job.parent
+                    .filter(|_| job.kind == Kind::Draft && !job.active()),
+                |d, plan| {
+                    d.child(
+                        Button::new(("draft-result", key))
+                            .small()
+                            .label("查看结果")
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.open_schedule_result(plan, id, w, cx)
+                            })),
+                    )
+                },
+            )
             .when(job.saved() && job.kind == Kind::Plan, |d| {
                 d.child(
                     Button::new(("open-plan", key))

@@ -388,6 +388,7 @@ export interface Message {
 export interface SecurityConfirmationRequest {
   /** Only queue metadata is available outside the top-level Cockpit. */
   cockpit_only?: boolean
+  browser_task_window?: boolean
   atomic_stop?: boolean
   confirmation_id: string
   tool_name: string

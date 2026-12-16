@@ -34,6 +34,16 @@ export class InteractiveSnapshotController {
   }
   private async verify(s: SnapshotSlot, binding: SnapshotBinding) {
     this.cache.check(s)
+    if (binding.isolated) {
+      const { route, document: id } = binding.isolated
+      const frames = await chrome.scripting.executeScript({
+        target: { tabId: s.tabId, documentIds: [id] }, world: "ISOLATED", func: () => location.href,
+      })
+      this.cache.check(s)
+      if (frames.length !== 1 || frames[0].frameId !== 0 || frames[0].documentId !== id ||
+          frames[0].result !== route) throw new SnapshotRefusal("SNAPSHOT_STALE")
+      return route
+    }
     const current = await this.view(s.tabId, () => this.cache.check(s))
     this.cache.check(s)
     if (current.frameId !== binding.frameId || current.loaderId !== binding.loaderId || current.documentId !== binding.documentId || current.urlHash !== binding.urlHash) throw new SnapshotRefusal("SNAPSHOT_STALE")
@@ -49,6 +59,30 @@ export class InteractiveSnapshotController {
     // Direct existing-session command: cleanup must NEVER ensureAttached/take over.
     try { await this.cdp(s.tabId, "Runtime.releaseObjectGroup", { objectGroup: group }); return true }
     catch { this.cache.holdFailedCleanup(s); return false }
+  }
+  // Same scoped, one-shot slot and sanitization as the debugger transport.
+  // A refusal by Chrome, stale node, or uncertain dispatch is terminal.
+  async collectIsolated(s: SnapshotSlot, route: string, background: boolean, articles: boolean, mailtoCurrent?: () => boolean) {
+    this.cache.check(s)
+    s.initializing = false
+    const key = crypto.randomUUID()
+    const frames = await chrome.scripting.executeScript({
+      target: { tabId: s.tabId, frameIds: [0] }, world: "ISOLATED", func: interactiveSnapshotInWorld,
+      args: [{ mode: "collect", isolated: { key, route, background },
+        ...(articles ? { articlePattern } : {}), ...(mailtoCurrent ? { mailtoPattern, expectedSource: route } : {}) }],
+    }).catch(() => { throw new SnapshotRefusal("SNAPSHOT_UNSUPPORTED_DOCUMENT") })
+    this.cache.check(s)
+    const frame = frames[0]
+    if (frames.length !== 1 || frame.frameId !== 0 || !frame.documentId || !frame.result ||
+        mailtoCurrent && !mailtoCurrent()) throw new SnapshotRefusal("SNAPSHOT_STALE")
+    const meta = snapshotMetadata(this.value({result:{value:frame.result}}), true, !!mailtoCurrent)
+    const output = snapshotOutput(s.id, this.cache.remaining(s), meta.rows, meta.complete)
+    // Debugger identifiers are never consulted for isolated slots.
+    this.cache.commit(s, {
+      isolated: { document: frame.documentId, route, key, background }, signature: meta.signature, articles, mailtoCurrent,
+      contextId: 0, documentId: 0, frameId: "", loaderId: "", urlHash: "",
+    }, meta.rows.map((row, i) => ({row, rect: meta.rects[i], backendId: 0})), output.data.complete)
+    return output
   }
   async collect(owner: SnapshotOwner, tabId: number, existing?: SnapshotSlot, native = false, articles = false, mailtoCurrent?: () => boolean) {
     const s = existing ?? await this.cache.begin(owner, tabId), group = s.claim.group
@@ -154,27 +188,44 @@ export class InteractiveSnapshotController {
         throw new SnapshotRefusal("SNAPSHOT_STALE")
       }
       await this.verify(s, binding); this.cache.check(s)
-      groupStarted = true
-      const target = await this.cdp(tabId, "DOM.resolveNode", { backendNodeId: record.backendId, executionContextId: binding.contextId, objectGroup: group }); this.cache.check(s)
-      const siblings = []
-      for (const index of bindingIds.slice(1)) {
-        const other = s.records[index - 1]
-        if (!other) throw new SnapshotRefusal("SNAPSHOT_STALE")
-        const resolved = await this.cdp(tabId, "DOM.resolveNode", { backendNodeId: other.backendId, executionContextId: binding.contextId, objectGroup: group })
-        this.cache.check(s)
-        if (typeof resolved?.object?.objectId !== "string") throw new SnapshotRefusal("SNAPSHOT_STALE")
-        siblings.push({ objectId: resolved.object.objectId })
+      let data
+      const options = action === "type" || action === "select_option" ? { value: params.value } : {}
+      const expected = { index: element - 1, signature: binding.signature }
+      if (binding.isolated) {
+        if (!nativeCurrent?.() || binding.mailtoCurrent && !binding.mailtoCurrent()) throw new SnapshotRefusal("SNAPSHOT_STALE")
+        const { document, route, key, background } = binding.isolated
+        const frames = await chrome.scripting.executeScript({
+          target: { tabId, documentIds: [document] }, world: "ISOLATED", func: interactiveSnapshotInWorld,
+          args: [{ mode: "act", action, expected, ...extra, ...options,
+            ...(binding.mailtoCurrent ? { mailtoPattern, expectedSource: route } : {}),
+            isolated: { key, route, background, siblings: bindingIds.slice(1).map(n => n - 1) } }],
+        })
+        if (frames.length !== 1 || frames[0].frameId !== 0 || frames[0].documentId !== document ||
+            !nativeCurrent()) throw new SnapshotRefusal("SNAPSHOT_STALE")
+        data = this.value({result:{value:frames[0].result}})
+      } else {
+        groupStarted = true
+        const target = await this.cdp(tabId, "DOM.resolveNode", { backendNodeId: record.backendId, executionContextId: binding.contextId, objectGroup: group }); this.cache.check(s)
+        const siblings = []
+        for (const index of bindingIds.slice(1)) {
+          const other = s.records[index - 1]
+          if (!other) throw new SnapshotRefusal("SNAPSHOT_STALE")
+          const resolved = await this.cdp(tabId, "DOM.resolveNode", { backendNodeId: other.backendId, executionContextId: binding.contextId, objectGroup: group })
+          this.cache.check(s)
+          if (typeof resolved?.object?.objectId !== "string") throw new SnapshotRefusal("SNAPSHOT_STALE")
+          siblings.push({ objectId: resolved.object.objectId })
+        }
+        const doc = await this.cdp(tabId, "DOM.resolveNode", { backendNodeId: binding.documentId, executionContextId: binding.contextId, objectGroup: group }); this.cache.check(s)
+        if (typeof target?.object?.objectId !== "string" || typeof doc?.object?.objectId !== "string") throw new SnapshotRefusal("SNAPSHOT_STALE")
+        const source = await this.verify(s, binding); this.cache.check(s)
+        if (binding.mailtoCurrent) {
+          if (!nativeCurrent?.() || !binding.mailtoCurrent()) throw new SnapshotRefusal("SNAPSHOT_STALE")
+          extra.mailtoPattern = mailtoPattern
+          extra.expectedSource = source
+        }
+        const reply = await this.cdp(tabId, "Runtime.callFunctionOn", { objectId: target.object.objectId, functionDeclaration: interactiveSnapshotInWorld.toString(), arguments: [{ value: { mode: "act", action, ...extra, ...options, expected } }, { objectId: doc.object.objectId }, ...siblings], returnByValue: true, awaitPromise: false })
+        data = this.value(reply)
       }
-      const doc = await this.cdp(tabId, "DOM.resolveNode", { backendNodeId: binding.documentId, executionContextId: binding.contextId, objectGroup: group }); this.cache.check(s)
-      if (typeof target?.object?.objectId !== "string" || typeof doc?.object?.objectId !== "string") throw new SnapshotRefusal("SNAPSHOT_STALE")
-      const source = await this.verify(s, binding); this.cache.check(s)
-      if (binding.mailtoCurrent) {
-        if (!nativeCurrent?.() || !binding.mailtoCurrent()) throw new SnapshotRefusal("SNAPSHOT_STALE")
-        extra.mailtoPattern = mailtoPattern
-        extra.expectedSource = source
-      }
-      const reply = await this.cdp(tabId, "Runtime.callFunctionOn", { objectId: target.object.objectId, functionDeclaration: interactiveSnapshotInWorld.toString(), arguments: [{ value: { mode: "act", action, ...extra, ...(action === "type" || action === "select_option" ? { value: params.value } : {}), expected: { index: element - 1, signature: binding.signature } } }, { objectId: doc.object.objectId }, ...siblings], returnByValue: true, awaitPromise: false })
-      const data = this.value(reply)
       if (action === "review_article") {
         if (data?.reviewed_article !== params.target_url || data?.locator_kind !== "snapshot") throw new SnapshotRefusal("SNAPSHOT_STALE")
         await this.verify(s, binding); this.cache.check(s)

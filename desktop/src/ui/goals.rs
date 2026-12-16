@@ -39,13 +39,16 @@ impl Goals {
 }
 impl Workspace {
     pub fn open_plan(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) {
+        self.studio.schedules.cancel_confirmation();
         let Some(db) = &self.local else { return };
         let plans = &mut self.studio.plans;
+        self.delivery_editor.preview = None;
         plans.deletion = None;
         plans.editing = None;
         plans.evidence.update(cx, |v, cx| v.set_value("", w, cx));
         match db.plan(Some(id)) {
             Ok(Some(plan)) => {
+                self.delivery_editor.focused = db.delivery_method(id).ok().flatten().map(|_| id);
                 plans.active = Some(plan);
                 plans.error.clear()
             }
@@ -193,6 +196,19 @@ impl Workspace {
                 v.child(muted(self.studio.runtime.plan_status.clone(), cx))
             });
         if let Some(saved) = &g.active {
+            let focused = self.delivery_editor.focused == Some(saved.id);
+            if focused {
+                view = box_view(cx).child(heading(
+                    "list-checks",
+                    0x168577,
+                    "完成核对",
+                    "确认每一项证据后，可以结束这份清单。",
+                    cx,
+                ));
+                if !g.error.is_empty() {
+                    view = view.child(muted(g.error.clone(), cx))
+                }
+            }
             let steps = saved.plan.steps();
             let count = steps.iter().filter(|(_, e)| e.is_some()).count();
             let finished = saved.plan.finished();
@@ -202,11 +218,20 @@ impl Workspace {
                 .filter(|(i, (_, proof))| proof.is_none() && !saved.drafts.contains_key(i))
                 .count();
             let (id, revision) = (saved.id, saved.revision);
+            let linked = self
+                .local
+                .as_ref()
+                .and_then(|db| db.delivery_scope(id).ok())
+                .flatten()
+                .is_some();
+            if !focused {
+                view = view.children(self.plan_sources(id, cx));
+            }
             view=view.child(h_flex().justify_between().gap_2()
-              .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(format!("#{}  {}",saved.id,saved.plan.goal())))
+              .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).child(if focused {format!("清单 #{}",saved.id)}else{format!("#{}  {}",saved.id,saved.plan.goal())}))
               .child(muted(format!("已核对 {count} / {}",steps.len()),cx)))
-              .when(running,|v|v.child(self.progress(Service::Goals,cx)))
-              .when(!running&&todo>0&&!self.chosen.is_empty(),|v|v.child(v_flex().gap_2()
+              .when(running&&!focused,|v|v.child(self.progress(Service::Goals,cx)))
+              .when(!running&&todo>0&&!self.chosen.is_empty()&&!linked&&!focused,|v|v.child(v_flex().gap_2()
                   .child(muted(format!("向 {} 分 {} 次发送目标和各步骤标题，生成文字草稿。不会发送核对记录或执行外部操作。",self.destination(),todo),cx))
                   .child(h_flex().child(Button::new("write-steps").small().label(format!("起草 {todo} 个步骤")).on_click(cx.listener(move|s,_,w,cx|{
                        if let Some(model)=s.configured_model(w,cx){s.run_task(Request::Draft(id,revision,model),cx)}

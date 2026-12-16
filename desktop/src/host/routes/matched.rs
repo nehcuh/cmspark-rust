@@ -79,7 +79,14 @@ impl Workspace {
         if m["user_gesture"] != true {
             return Err("请先点击查找资料。".into());
         }
-        let host = if let Some(raw) = m.get("hostname") {
+        let host = if m["requested_site"] == true {
+            // A hint for metadata matching only. Reuse the exact parser from
+            // the fresh opening route, never the current unrelated website.
+            web_intent::Intent::detect(m["message"].as_str().unwrap_or(""))
+                .and_then(|i| i.target)
+                .and_then(|target| url::Url::parse(target.address()).ok())
+                .and_then(|url| url.host_str().map(str::to_owned))
+        } else if let Some(raw) = m.get("hostname") {
             let name = raw
                 .as_str()
                 .filter(|s| {

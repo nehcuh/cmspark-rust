@@ -53,6 +53,15 @@ globalThis.chrome = {
   },
   scripting: {
     async executeScript(options) {
+      if (options.target.tabId === tab.id) {
+        assert.deepEqual(options.target, { tabId: tab.id, frameIds: [0] })
+        assert.equal(options.world, "ISOLATED")
+        assert.equal(options.func, pageReadSnapshot)
+        assert.deepEqual(options.args, [{kind:"text"}])
+        return [{frameId:0, documentId:"synthetic-top", result:{
+          url:tab.url, content:large ? "文".repeat(120000) : "本机合成正文",
+        }}]
+      }
       assert.deepEqual(options.target, { tabId: opened?.id, allFrames: true })
       return [{ frameId: 0, result: { edited, child_frames: 0 } }]
     },
@@ -74,13 +83,14 @@ globalThis.chrome = {
       if (params.expression.includes("deltaRequested")) {
         return { result: { value: { moved: true, deltaRequested: 420, warning: "synthetic metadata" } } }
       }
-      return { result: { value: { url: tab.url, content: large ? "文".repeat(120000) : "本机合成正文" } } }
+      assert.fail("An approved native text read must not evaluate code through the debugger")
     },
   },
 }
 
 const { WSClient } = load("ws-client.ts")
 const { BrowserBridge } = load("browser-bridge.ts")
+const { pageReadSnapshot } = load("page-read-snapshot.ts")
 const { buildSecurityConfirmationWsPayload: respond } = load("security-confirmation-payload.ts")
 const bridge = new BrowserBridge()
 async function client() {
@@ -158,6 +168,7 @@ try {
   assert.equal((await a.next("fixture.answer")).value.data.text, "本机合成正文")
   large = true
   const heavy = await receipt(await authorize(await begin("read")))
+  assert.equal(heavy.result.data.provenance.channel,"isolated")
   assert(Buffer.byteLength(JSON.stringify(heavy)) > 256 * 1024)
   a.send({ type: "fixture.pause" })
   const { slots } = await a.next("fixture.paused")
@@ -202,6 +213,7 @@ try {
   b.send(release)
   assert.equal((await b.next("tab.force_release_result")).rejected_pending, 0)
   const late = await receipt(await authorize(pending))
+  assert.equal(late.result.data.text, "本机合成正文")
   a.send(release)
   const revoked = await a.next("tab.force_release_result")
   assert.equal(revoked.fleet.locks[0].state, "FORCE_RELEASING")

@@ -42,6 +42,15 @@ fn context_matches_are_metadata_only_and_admit_one_selected_source_for_one_turn(
             search["user_gesture"] = json!(false);
             assert!(s.match_context(1, &search).is_err());
             search["user_gesture"] = json!(true);
+            let mut opening = search.clone();
+            opening["requested_site"] = json!(true);
+            opening["hostname"] = json!("docs.example");
+            opening["message"] = json!("打开 GitHub");
+            let response = s.match_context(1, &opening).unwrap();
+            assert_eq!(response["hostname"], "github.com");
+            assert!(!response.to_string().contains("PRIVATE"));
+            opening["message"] = json!("怎么打开 GitHub");
+            assert!(s.match_context(1, &opening).unwrap()["hostname"].is_null());
             for host in [
                 "docs.example.attacker",
                 "attacker.docs.example",

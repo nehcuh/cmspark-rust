@@ -17,6 +17,18 @@ pub(crate) fn suggests_web(text: &str) -> bool {
     Intent::detect(text).is_some()
 }
 
+pub(crate) fn switch_window(text: &str) -> Option<String> {
+    let text = text.trim();
+    if let Some(instruction) = text.strip_prefix("在任务窗口") {
+        return Some(instruction.trim_start().into());
+    }
+    if text.is_empty() {
+        return Some("在任务窗口打开 ".into());
+    }
+    Intent::detect(text)?.target?;
+    Some(format!("在任务窗口{text}"))
+}
+
 #[derive(Default)]
 pub(super) struct Receipts {
     success: Cell<bool>,
@@ -174,11 +186,12 @@ impl Host {
         {
             return Err("网页任务的连接或授权已变化。".into());
         }
-        let intent = Intent::desktop(
-            db.host_turn(ticket)?.user["content"]
-                .as_str()
-                .unwrap_or_default(),
-        );
+        let turn = db.host_turn(ticket)?;
+        let body = turn.user["content"].as_str().unwrap_or_default();
+        let intent = Intent::desktop(body);
+        if body.trim().starts_with("在任务窗口") && !intent.task_window() {
+            return Err("任务窗口需要明确的 HTTPS 地址或支持的站点名称。".into());
+        }
         intent.check(&plan.tools, plan.remote.is_none())?;
         self.track(db, ticket, Some(plan.peer), false);
         let run = self
@@ -346,6 +359,16 @@ mod tests {
     use crate::{Page, host::wire, store::private_test_dir, tests::fixture};
     use gpui_kit::{AppContext, TestAppContext, px, test::TestWindowExt};
     use serde_json::json;
+
+    #[test]
+    fn task_window_toggle_preserves_explicit_target_and_removes_no_other_text() {
+        let raw = "打开 GitHub，查看今日动态";
+        let selected = super::switch_window(raw).unwrap();
+        assert!(super::Intent::desktop(&selected).task_window());
+        assert_eq!(super::switch_window(&selected).as_deref(), Some(raw));
+        assert!(super::switch_window("总结当前网页").is_none());
+        assert!(super::Intent::panel("在任务窗口点击链接", &[], true, true).is_err());
+    }
 
     #[test]
     fn click_and_read_requires_the_right_action_then_nonempty_text_on_the_same_tab() {

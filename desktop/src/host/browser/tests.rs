@@ -4,6 +4,7 @@ mod counter;
 mod download;
 mod outbound;
 mod picture;
+mod task_window;
 mod wait;
 use super::*;
 use async_channel::Receiver;

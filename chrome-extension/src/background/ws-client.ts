@@ -59,7 +59,7 @@ async function hmacSha256Hex(secret: string, message: string): Promise<string> {
 }
 
 type NativeReceipt = { transcript: string; proof: string }
-type Auth = { fileUploadParts: boolean; chatContextControls: boolean; native: boolean; receipt?: NativeReceipt }
+type Auth = { fileUploadParts: boolean; chatContextControls: boolean; browserTaskWindows:boolean; native: boolean; receipt?: NativeReceipt }
 const HANDSHAKE_MS = 8000
 const legacyCode = (s: string) => s.length === 64 && /^[a-f0-9]+$/.test(s)
 
@@ -124,7 +124,8 @@ function authenticate(socket: WebSocket, url: string, load: () => Promise<string
     // Legacy Companion can omit the version. Newer peers negotiate v1.
     const version = msg.negotiated_protocol_version ?? msg.protocol_version
     if (version != null && version !== 1) return reject()
-    ready({ fileUploadParts: msg.file_upload_parts === 1, chatContextControls: msg.chat_context_controls === 1, native: expected !== null, receipt })
+    ready({ fileUploadParts: msg.file_upload_parts === 1, chatContextControls: msg.chat_context_controls === 1,
+      browserTaskWindows: msg.browser_task_windows === 1, native: expected !== null, receipt })
   }
 }
 
@@ -147,6 +148,7 @@ export class WSClient {
   private authenticated = false
   private fileUploadParts = false
   private chatContextControls = false
+  private browserTaskWindows = false
   private receipt?: NativeReceipt
   private native = false
   private meetingAuth: object = {}
@@ -361,6 +363,7 @@ export class WSClient {
       this.authenticated = true
       this.fileUploadParts = auth.fileUploadParts
       this.chatContextControls = auth.chatContextControls
+      this.browserTaskWindows = auth.browserTaskWindows
       this.native = auth.native
       this.receipt = auth.receipt
       this.reconnectAttempts = 0
@@ -490,6 +493,7 @@ export class WSClient {
   }
 
   send(data: object): boolean {
+    if (Object.hasOwn(data,"browser_task_window") && !this.supportsTaskWindows()) return false
     if ((data as any)?.queue_contract !== undefined) return this.sendMeetingPcm(data)
     if ((data as { chat_context?: unknown }).chat_context !== undefined && !this.supportsChatContext()) return false
     const type = (data as { type?: unknown }).type
@@ -597,6 +601,8 @@ export class WSClient {
   supportsChatContext() {
     return this.authenticated && this.chatContextControls && this.ws?.readyState === WebSocket.OPEN
   }
+
+  supportsTaskWindows() { return this.isNativeDesktop() && this.browserTaskWindows }
 
   supportsFileUploadParts(): boolean {
     return this.authenticated && this.fileUploadParts && this.ws?.readyState === WebSocket.OPEN

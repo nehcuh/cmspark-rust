@@ -22,15 +22,15 @@ uv run --no-project python scripts/parity-audit.py --legacy ../cmspark --html > 
 | 核查对象 | TypeScript | Rust 仓库 | 同名 | 仅旧版 | 仅新版 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 模型工具注册名 | 82 | 67 | 61 | 21 | 6 |
-| Chrome 后台消息分支 | 311 | 321 | 310 | 1 | 11 |
+| Chrome 后台消息分支 | 311 | 323 | 310 | 1 | 13 |
 
 - 仅旧版注册的工具有 `acp_apply_diff`、`acp_cancel_session`、`acp_collect_result`、`acp_get_status`、`acp_list_agents`、`acp_propose_session`、`acp_start_session`、`delete_cookie`、`ensure_project_dir`、`evaluate`、`get_cookies`、`get_page_html`、`host_cli`、`host_computer`、`host_read`、`host_write`、`list_all_cookies`、`netsec_port_scan`、`set_cookie`、`shell_exec`、`terminal_tail_read`。
 - 仅新版登记的名称有 `get_visible_page_structure`、`mcp_call_tool`、`mcp_get_prompt`、`mcp_list_resources`、`mcp_read_resource`、`scroll_to`。
 - 原有扩展后台分支中，新版缺少 `cockpit.self_rect`。
-- 新版扩展新增分支有 `acp.toggle_enabled`、`apps.window`、`board.release`、`board.stop`、`cockpit.picture`、`knowledge.match_context`、`native.chat.configure`、`native.cruise.get`、`native.cruise.set`、`pack.distill_cancel`、`pack.distill_page`。
+- 新版扩展新增分支有 `acp.toggle_enabled`、`apps.window`、`board.release`、`board.stop`、`browser.window.status`、`browser.window.takeover`、`cockpit.picture`、`knowledge.match_context`、`native.chat.configure`、`native.cruise.get`、`native.cruise.set`、`pack.distill_cancel`、`pack.distill_page`。
 - 原侧栏、旧后台和扩展分支共同出现，但 Rust 未找到同名字符串的有 22 条。候选为 `apps.set_coordinate_allowed`、`computer.model.delete`、`computer.model.download`、`computer.model.ensure_python_env`、`computer.model.get_license`、`computer.model.install_deps`、`computer.model.license_response`、`computer.model.pick_model_root`、`computer.model.pick_python_path`、`computer.model.reset_circuit_breaker`、`computer.model.set_download_source`、`computer.model.set_model_root`、`computer.model.set_python_mode`、`computer.model.set_variant`、`meeting.delete`、`netsec.authorize_task`、`outbound_mcp.grants.issue`、`outbound_mcp.grants.list`、`outbound_mcp.grants.revoke`、`outbound_mcp.grants.revoke_all`、`outbound_mcp.set_require_grant`、`shell.exec.abort`。
 
-<!-- inventory-sha256: 12e8718807e062094034e93fb701aa2a31e6eb9cedb4382f3f82aa73933c14cc -->
+<!-- inventory-sha256: 764f6044a809b19a2ba91f4e0e8d570ecfb03481af0223afc920849bd0527b40 -->
 <!-- audit:end -->
 
 - 老版的模型工具取自 companion/src/llm/adapter.ts 调用的 getToolDefinitions，包含四个注入来源，扣除禁止的 osascript_eval。execution_contract_propose 仅在实验开关开启时出现。连接后才枚举的服务器工具不在旧版静态表内。新表取自 [Rust 工具装配](../../desktop/src/host/routes.rs) 的注册来源，包含可选的 MCP 代理、应用启动等。每次对话的实际工具还要按模型、连接和权限过滤。
@@ -58,7 +58,7 @@ uv run --no-project python scripts/parity-audit.py --legacy ../cmspark --html > 
 | A10 | 让模型管理网站 Cookie | 不再迁移 | 已登录网页继续使用 Chrome 自身的会话。[扩展权限](../../chrome-extension/package.json)移除 cookies，[执行桥](../../chrome-extension/src/background/browser-bridge.ts)删除四个旧读写入口 | [权限回归](../../chrome-extension/tests/outbound-browser.test.ts)检查清单及执行桥，确认配对后不能导出、设置或删除 Cookie |
 | A11 | 在独立临时浏览器操作，或只分享一个标签页 | 已实现 | [独立窗口](../../desktop/src/headed_chrome.rs)、[指定页](../../desktop/src/tabs.rs) | 使用测试页确认两种入口范围独立、关闭后停止读取 |
 | A12 | 在侧栏申请启动选中的应用 | 部分实现 | [启动范围](../../desktop/src/host/apps.rs)限 macOS 无参数启动，允许列表与桌面审批分离 | 无应用时提示选取，应用变化需复核，旧授权不能复用 |
-| A13 | 配置本机视觉控制模型并操作应用窗口 | 部分实现 | 接入本机外部模型或沿用已授权主模型后，[桌面视觉定位](../../desktop/src/ui/visual_preview.rs)可在用户选定的 PNG 上预览点击或滚动位置。[主窗口应用任务](../../desktop/src/host/apps/control.rs)另可在 macOS 选定一个程序，逐次确认启动或用辅助功能点按具名控件。[Rust 校验](../../desktop/src/dexter.rs)拒绝不明确的动作 | 2.2.0 [四种尺寸回放](../../verification/dexter/proposals.json)中点击命中 14/16，另 2 次未给建议，滚动方向正确 4/4。检查停止与清空。视觉模型本身不执行截屏、拖放、键鼠输入或连续控制 |
+| A13 | 配置本机视觉控制模型并操作应用窗口 | 部分实现 | 接入本机外部模型或沿用已授权主模型后，[桌面视觉定位](../../desktop/src/ui/visual_preview.rs)可在用户选定的 PNG 上预览点击或滚动位置。[主窗口应用任务](../../desktop/src/host/apps/control.rs)另可在 macOS 选定一个程序，提供指导、预演、后台与可切换模式，核对受支持的原生控件操作和搜索框输入。[Rust 校验](../../desktop/src/dexter.rs)拒绝不明确的动作 | 2.2.0 [四种尺寸回放](../../verification/dexter/proposals.json)中点击命中 14/16，另 2 次未给建议，滚动方向正确 4/4。检查停止与清空。视觉模型本身不执行截屏、拖放、键鼠输入或连续控制 |
 | A14 | 在任务中申请网络扫描权限 | 不再迁移 | 取消专用网络扫描工具及授权入口。保留[程序与工具](../../desktop/src/ui/tools.rs)的手动流程，[企业路由](../../desktop/src/host/routes/enterprise.rs)不签发旧授权 | 检查模型目录未暴露 netsec_port_scan，手动运行程序和交互终端均不使任务获得扫描权限 |
 | A15 | 使用工作台桥接和原有企业授权 | 部分实现 | [路由](../../desktop/src/host/routes.rs)对 cockpit.bridge.state 返回不可用，[企业路由](../../desktop/src/host/routes/enterprise.rs)未发放旧企业授权 | 核对旧 cockpit.self_rect 的消费者，分开验证普通配对和企业状态 |
 
@@ -95,7 +95,7 @@ uv run --no-project python scripts/parity-audit.py --legacy ../cmspark --html > 
 | C01 | 将目标拆成清单、连续起草并记录核对依据 | 已实现 | [清单](../../desktop/src/store/plans.rs)、[入口](../../desktop/src/ui/goals.rs) | 中途停止后从未完成步骤恢复，重新核对会撤回完成状态 |
 | C02 | 根据已验证的进度持续执行 | 已实现 | [进度回执](../../desktop/src/host/progress.rs)、[执行状态](../../desktop/src/store/task_loop.rs) | 无有效回执不能自动完成，预算耗尽或断连需停止 |
 | C03 | 模型主动声明任务受阻、保存原因并交还用户 | 已实现 | [进度工具](../../desktop/src/host/progress.rs)、[任务状态](../../desktop/src/store/task_loop.rs)受阻后清除续跑授权 | 原步骤需仍未完成，声明不能当作执行回执，排队续跑停止 |
-| C04 | 预约任务并在重启后恢复状态 | 部分实现 | [预约](../../desktop/src/store/schedules.rs)限清单起草，允许重启或错过后重新确认时间，结果不明不能重约 | 检查取消、错过执行、重启和防重复执行 |
+| C04 | 预约任务并在重启后恢复状态 | 部分实现 | [预约](../../desktop/src/store/schedules.rs)支持单次起草与采用试跑后的周期文字交付。重启或错过后需重新确认时间，结果不明不能重约 | 检查取消、错过执行、重启和防重复执行 |
 | C05 | 推荐、启动、查看和取消专家任务 | 已实现 | [专家工具](../../desktop/src/host/fleet.rs)、[协作用例](../../desktop/tests/integration/host-fleet.mjs) | 同时启动多个专家后核对隔离、结果、取消和释放 |
 | C06 | 让子任务根据计划读取资料并交回复核 | 部分实现 | [协作计划](../../desktop/src/store/fleet/plan.rs)、[子任务读取](../../desktop/tests/integration/host-worker-read.mjs)使用指定范围 | 验证子任务不能继承未选择的资料和 MCP 授权，区分标题索引和全文 |
 | C07 | 多个执行者领取看板任务并维持领取状态 | 部分实现 | [确认和派发](../../desktop/src/host/fleet.rs)、[执行者归属](../../desktop/src/store/fleet/cooperation.rs)、[看板](../../chrome-extension/src/sidepanel/utils/board-view.ts)按步骤启动专属执行者 | 领取即派发，90 秒后需复核，暂停、结束、跨会话及重复续期被拒。旧版让已有执行者同时领取多项的方式未沿用 |

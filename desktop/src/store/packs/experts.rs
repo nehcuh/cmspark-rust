@@ -54,6 +54,9 @@ impl Store {
                     .collect::<Vec<_>>()
                     .join(" ");
                 let score = keys.intersection(&words(&blob)).count();
+                if score == 0 {
+                    continue;
+                }
                 ranked.push((std::cmp::Reverse(score), p["id"].as_str().ok_or(BAD)?, p));
             }
             ranked.sort_by_key(|t| (t.0, t.1));

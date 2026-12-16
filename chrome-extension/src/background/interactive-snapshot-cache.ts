@@ -14,7 +14,11 @@ export function hasSnapshotLocator(v: Record<string, unknown>): boolean {
 }
 export type SnapshotRow = { id: number; role: string; label: string; exact_label?: boolean; state: string; can_click: boolean; can_type: boolean; ambiguous: boolean; article_url?: string; mailto_url?: string }
 export type SnapshotRecord = { row: SnapshotRow; backendId: number; rect: number[] }
-export type SnapshotBinding = { frameId: string; loaderId: string; documentId: number; contextId: number; urlHash: string; signature: string; articles?: boolean; mailtoCurrent?: () => boolean }
+export type SnapshotBinding = {
+  frameId: string; loaderId: string; documentId: number; contextId: number
+  urlHash: string; signature: string; articles?: boolean; mailtoCurrent?: () => boolean
+  isolated?: { document: string; key: string; route: string; background: boolean }
+}
 export type SnapshotSlot = { readonly key: string; readonly owner: SnapshotOwner; readonly tabId: number; readonly id: string; readonly expires: number; state: "capturing" | "ready" | "reserved" | "retiring"; readonly claim: SnapshotClaim; retiring?: Promise<boolean>; invalid: boolean; initializing: boolean; complete: boolean; binding?: SnapshotBinding; records: SnapshotRecord[] }
 export class InteractiveSnapshotCache {
   private slots = new Map<string, SnapshotSlot>()

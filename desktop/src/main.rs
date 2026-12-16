@@ -200,6 +200,8 @@ struct Workspace {
     panel: Panel,
     #[cfg(feature = "native-runtime")]
     library_tab: ui::templates::Tab,
+    #[cfg(feature = "native-runtime")]
+    delivery_editor: ui::delivery::Editor,
     collapsed: bool,
     drawer: bool,
     search: Entity<InputState>,
@@ -464,7 +466,9 @@ impl Workspace {
             },
             panel: Panel::None,
             #[cfg(feature = "native-runtime")]
-            library_tab: ui::templates::Tab::Prompts,
+            library_tab: ui::templates::Tab::Assistants,
+            #[cfg(feature = "native-runtime")]
+            delivery_editor: ui::delivery::Editor::new(w, cx),
             archived: false,
             collapsed: false,
             drawer: false,
@@ -509,6 +513,13 @@ impl Workspace {
         {
             app.restore_host(cx);
             app.restore_mini(w, cx);
+        }
+        #[cfg(all(feature = "native-runtime", feature = "snapshot"))]
+        if flag("--assistant")
+            && app.page == Page::Tasks
+            && let Some(saved) = &app.studio.plans.active
+        {
+            app.open_plan(saved.id, w, cx);
         }
         app.load_draft(w, cx);
         app.sync_list(true, cx);
@@ -845,6 +856,8 @@ impl Workspace {
         }
     }
     fn choose(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(feature = "native-runtime")]
+        self.delivery_editor.cancel();
         if self.disconnected || self.local.is_none() && !self.linked() {
             return;
         }
@@ -912,6 +925,10 @@ impl Workspace {
             return;
         }
         #[cfg(feature = "native-runtime")]
+        if p == Page::Tasks {
+            self.delivery_editor.focused = None;
+        }
+        #[cfg(feature = "native-runtime")]
         if self.page != p || (p == Page::Resources && self.studio.tool_settings) {
             self.studio.tool_settings = false;
             self.studio.general_settings = false;
@@ -927,6 +944,7 @@ impl Workspace {
         }
         #[cfg(feature = "native-runtime")]
         if self.page != p {
+            self.delivery_editor.cancel();
             self.studio.plans.cancel_deletion();
         }
         self.page = p;
@@ -1391,6 +1409,19 @@ fn setup() -> Mode {
                 }
                 db.select(0).unwrap();
             }
+        }
+        #[cfg(feature = "native-runtime")]
+        if flag("--assistant") && !flag("--empty") {
+            let source = store::delivery::Origin::Conversation(db.public_id(1).unwrap());
+            let input = db.material(source).unwrap();
+            db.save_method(
+                "每周项目跟进",
+                "核对责任人、交付时间与遗漏事项。",
+                &[input],
+                false,
+                &[],
+            )
+            .unwrap();
         }
         #[cfg(feature = "native-runtime")]
         if !flag("--empty") && (flag("--recent") || flag("--projects")) {

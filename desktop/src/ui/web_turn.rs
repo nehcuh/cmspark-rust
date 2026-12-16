@@ -31,6 +31,11 @@ impl Workspace {
         };
         let owner = self.id();
         let input = self.id();
+        let draft = self.input.read(cx).value();
+        let dedicated = draft.trim().starts_with("在任务窗口");
+        let switch = !live
+            && ready == Ready::Browser
+            && crate::host::desktop_web::switch_window(&draft).is_some();
         let row = h_flex()
             .w_full()
             .gap_2()
@@ -43,6 +48,33 @@ impl Workspace {
                     .child(title),
             )
             .child(div().flex_1())
+            .when(switch, |row| {
+                row.child(
+                    Button::new("web-task-window")
+                        .small()
+                        .ghost()
+                        .label(if dedicated {
+                            "改用普通标签"
+                        } else {
+                            "独立任务窗口"
+                        })
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if !s.web_open() || s.sending() || s.web_ready() != Ready::Browser {
+                                return;
+                            }
+                            let text = s.input.read(cx).value();
+                            if text.trim().starts_with("在任务窗口") == dedicated
+                                && let Some(next) = crate::host::desktop_web::switch_window(&text)
+                            {
+                                s.input.update(cx, |q, cx| {
+                                    q.set_value(next, w, cx);
+                                    q.focus(w, cx)
+                                });
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
             .when(
                 !live && !self.input.read(cx).value().trim().is_empty(),
                 |r| {
@@ -91,6 +123,8 @@ impl Workspace {
             );
         let hint = if live {
             "请在 Chrome 确认中心核对操作。停止后，已执行的操作不会撤回。"
+        } else if dedicated {
+            "请指定 HTTPS 地址。任务窗口共享登录及站点数据，切入该窗口会停止后续操作。"
         } else {
             ready.hint()
         };

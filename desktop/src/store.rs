@@ -11,6 +11,8 @@ use std::sync::{
 type Result<T> = std::result::Result<T, String>;
 
 #[cfg(feature = "native-runtime")]
+pub(crate) mod delivery;
+#[cfg(feature = "native-runtime")]
 pub(crate) mod diagnostics;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod fleet;
@@ -339,6 +341,7 @@ impl Store {
             packs::init(&setup)?;
             diagnostics::init(&setup)?;
             plans::init(&setup)?;
+            delivery::init(&setup)?;
             schedules::init(&setup)?;
             if lock.is_some() {
                 migrate::recovery::init(&setup)?;

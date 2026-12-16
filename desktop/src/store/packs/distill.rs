@@ -29,6 +29,16 @@ fn include(row: &Value) -> bool {
 }
 impl Store {
     pub(crate) fn draft_source(&self, public: &str) -> Result<Source> {
+        self.source_for_draft(public, None)
+    }
+
+    /// A rolling delivery must include the newest available message excerpts,
+    /// even when a historical digest is available.
+    pub(in crate::store) fn source_for_draft(
+        &self,
+        public: &str,
+        recent: Option<usize>,
+    ) -> Result<Source> {
         let row = self.host_id(public, false)?;
         let state = self.host_row(row)?;
         if !include(&state) {
@@ -36,7 +46,8 @@ impl Store {
         }
         let source = self.digest_source(public)?;
         let digest = &state["digest"];
-        let indexed = source.indexed()
+        let indexed = recent.is_none()
+            && source.indexed()
             && digest["tldr"]
                 .as_str()
                 .is_some_and(|s| !s.trim().is_empty());
@@ -54,13 +65,25 @@ impl Store {
             lines.join("\n")
         } else {
             let parts: Value = serde_json::from_str(source.excerpts()).map_err(|_| BAD)?;
-            parts
+            let lines = parts
                 .as_array()
                 .ok_or(BAD)?
                 .iter()
                 .filter_map(|m| m["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
+                .collect::<Vec<_>>();
+            let mut start = 0;
+            if let Some(limit) = recent {
+                let mut remaining = limit;
+                for (i, line) in lines.iter().enumerate().rev() {
+                    let len = line.encode_utf16().count() + usize::from(i + 1 < lines.len());
+                    if len > remaining {
+                        start = i + 1;
+                        break;
+                    }
+                    remaining -= len;
+                }
+            }
+            lines[start..].join("\n")
         };
         let text = utf16_prefix(&text, 3200).to_owned();
         let seal = revision(&json!([

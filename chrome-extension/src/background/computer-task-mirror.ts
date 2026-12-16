@@ -42,6 +42,7 @@ export function confirmationNotice(request: SecurityConfirmationRequest) {
   if (!cockpitOnly(request)) return request
   const { confirmation_id, tool_name, thread_id, worker_id, risk_level, requested_at, timeout_ms } = request
   return { type:"security.confirmation.request", cockpit_only:true, confirmation_id, tool_name,
+    ...(request.browser_task_window === true ? {browser_task_window:true} : {}),
     thread_id, worker_id, risk_level, requested_at, timeout_ms }
 }
 
