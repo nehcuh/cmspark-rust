@@ -125,6 +125,18 @@ pub struct Line {
     pub state: String,
 }
 
+impl Line {
+    fn check_replay(&self) -> Result<()> {
+        if self.desktop_app {
+            return Err("请重新选择应用，核对任务后再发送。".into());
+        }
+        if self.desktop_web {
+            return Err("请重新编辑网页任务，核对后再发送。".into());
+        }
+        Ok(())
+    }
+}
+
 const UNSAVED_STOP: &str = "已中止，停止状态未能保存";
 
 pub struct Request {
@@ -141,6 +153,22 @@ struct Submission<'a> {
     attachment: Option<&'a str>,
     #[cfg(feature = "native-runtime")]
     project: Option<(&'a str, i64)>,
+}
+
+#[cfg(feature = "native-runtime")]
+impl Submission<'_> {
+    // The origin belongs to the pending reply, regardless of which editor
+    // owns the request. It must survive cancellation before the first call.
+    fn desktop(delivery: crate::Delivery) -> Self {
+        let mut submission = Self::default();
+        match delivery {
+            crate::Delivery::Text | crate::Delivery::Automatic => {}
+            crate::Delivery::Chrome => submission.desktop_web = true,
+            #[cfg(target_os = "macos")]
+            crate::Delivery::App => submission.desktop_app = true,
+        }
+        submission
+    }
 }
 
 impl Request {
@@ -451,7 +479,7 @@ impl Store {
         let mut stmt = self
             .db
             .prepare(&format!(
-                "SELECT t.id,t.title,t.updated,t.pinned,h.public_id,{} AS id_rank FROM threads t
+                "SELECT t.id,COALESCE(NULLIF(t.title,''),'新对话'),t.updated,t.pinned,h.public_id,{} AS id_rank FROM threads t
                  JOIN host_threads h ON h.thread=t.id
                  WHERE t.archived=?1 AND h.trashed IS NULL
                    AND NOT EXISTS(SELECT 1 FROM native_workers w WHERE w.child=t.id)
@@ -625,10 +653,7 @@ impl Store {
             self.selected,
             body,
             false,
-            Submission {
-                desktop_web: true,
-                ..Submission::default()
-            },
+            Submission::desktop(crate::Delivery::Chrome),
             true,
             None,
         )
@@ -640,21 +665,15 @@ impl Store {
             self.selected,
             body,
             false,
-            Submission {
-                desktop_app: true,
-                ..Submission::default()
-            },
+            Submission::desktop(crate::Delivery::App),
             true,
             None,
         )
     }
 
     pub fn begin(&mut self, body: &str, retry: bool) -> Result<Request> {
-        if retry && self.lines.last().is_some_and(|line| line.desktop_app) {
-            return Err("请重新选择应用，核对任务后再发送。".into());
-        }
-        if retry && self.lines.last().is_some_and(|line| line.desktop_web) {
-            return Err("请重新编辑网页任务，核对后再发送。".into());
+        if retry && let Some(reply) = self.lines.last() {
+            reply.check_replay()?;
         }
         self.begin_for(
             self.selected,
@@ -671,18 +690,30 @@ impl Store {
         thread: &str,
         body: &str,
     ) -> Result<(Request, host_threads::Turn)> {
-        self.begin_quick_turn(thread, body, Submission::default())
+        self.commit_quick(thread, body, Submission::default())
     }
 
-    /// Only the validated local file selection for this request is accepted.
-    /// The caller sends its pictures to inference directly, never to SQLite.
-    #[cfg(feature = "native-runtime")]
+    #[cfg(all(test, feature = "native-runtime"))]
     pub(crate) fn begin_quick_with(
         &mut self,
         thread: &str,
         body: &str,
         project: Option<(&str, i64)>,
         files: Option<(&[String], &str, &str)>,
+    ) -> Result<(Request, host_threads::Turn)> {
+        self.begin_quick_turn(thread, body, project, files, crate::Delivery::Text)
+    }
+
+    /// Only the validated local file selection for this request is accepted.
+    /// The caller sends its pictures to inference directly, never to SQLite.
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn begin_quick_turn(
+        &mut self,
+        thread: &str,
+        body: &str,
+        project: Option<(&str, i64)>,
+        files: Option<(&[String], &str, &str)>,
+        delivery: crate::Delivery,
     ) -> Result<(Request, host_threads::Turn)> {
         if !thread.is_empty() {
             if project.is_some() {
@@ -692,11 +723,14 @@ impl Store {
         }
         let mut submission = Submission {
             project,
-            ..Submission::default()
+            ..Submission::desktop(delivery)
         };
         let Some((names, reference, digest)) = files else {
-            return self.begin_quick_turn(thread, body, submission);
+            return self.commit_quick(thread, body, submission);
         };
+        if submission.desktop_web || submission.desktop_app {
+            return Err("操作网页或应用前请移除附件，或选择仅发送对话。".into());
+        }
         if body.len() > 128 * 1024
             || !(1..=10).contains(&names.len())
             || names.iter().any(|name| {
@@ -714,12 +748,12 @@ impl Store {
         let receipt = format!("quick:{digest}");
         submission.attachment = Some(&receipt);
         let display = format!("{}\n📎 {}", body, names.join(", "));
-        let (request, turn) = self.begin_quick_turn(thread, &display, submission)?;
+        let (request, turn) = self.commit_quick(thread, &display, submission)?;
         Ok((request.with_reference(Some(reference)), turn))
     }
 
     #[cfg(feature = "native-runtime")]
-    fn begin_quick_turn(
+    fn commit_quick(
         &mut self,
         thread: &str,
         body: &str,
@@ -745,6 +779,62 @@ impl Store {
             }
         }
     }
+
+    /// Hand off a draft without selecting it or starting a turn. The window
+    /// owner first stashes its own editor and verifies any live ticket.
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn expand_quick(
+        &self,
+        thread: &str,
+        project: Option<(&str, i64)>,
+        draft: &str,
+    ) -> Result<i64> {
+        if draft.len() > 128 * 1024 {
+            return Err("请将草稿缩短至 128 KB 以内再展开。".into());
+        }
+        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let id = if thread.is_empty() {
+            // Never copy unsent text into the title exposed to paired clients.
+            let id = Self::insert_thread(&tx, "", Local::now().timestamp_millis())?;
+            if let Some((project, expected)) = project {
+                projects::bind_new(&tx, id, project, expected)?;
+            }
+            id
+        } else {
+            if project.is_some() {
+                return Err("请先在项目菜单中调整当前对话的归属。".into());
+            }
+            let id = self.host_id(thread, false)?;
+            if self.ticket_for(id).is_some() && !draft.is_empty() {
+                return Err("请等待本轮结束后再展开草稿。".into());
+            }
+            if let Some(reason) = self.quick_restriction(id)? {
+                return Err(reason.into());
+            }
+            // An empty journal is valid. A nonempty one must still have a
+            // public message ID for its actual last line.
+            let _ = self.last_message_id(id)?;
+            id
+        };
+        if !draft.is_empty() {
+            changed_thread(tx.execute(
+                "INSERT INTO drafts(thread,body) VALUES(?,?)
+                 ON CONFLICT(thread) DO UPDATE SET body=excluded.body WHERE drafts.body=''",
+                params![id, draft],
+            ))?;
+        }
+        tx.commit().map_err(db_error)?;
+        Ok(id)
+    }
+
+    fn insert_thread(tx: &Connection, title: &str, now: i64) -> Result<i64> {
+        changed_thread(tx.execute(
+            "INSERT INTO threads(title,updated) VALUES (?,?)",
+            params![title, now],
+        ))?;
+        Ok(tx.last_insert_rowid())
+    }
+
     fn begin_for(
         &mut self,
         thread: i64,
@@ -799,12 +889,7 @@ impl Store {
         };
         let tx = self.db.transaction().map_err(db_error)?;
         if id == 0 {
-            tx.execute(
-                "INSERT INTO threads(title,updated) VALUES (?,?)",
-                params![title, now],
-            )
-            .map_err(db_error)?;
-            id = tx.last_insert_rowid();
+            id = Self::insert_thread(&tx, &title, now)?;
             #[cfg(feature = "native-runtime")]
             if let Some((project, expected)) = submission.project {
                 projects::bind_new(&tx, id, project, expected)?;
@@ -844,6 +929,11 @@ impl Store {
                 .map_err(db_error)?;
             if count >= lines.len() || !lines[count].user {
                 return Err("对话记录已变化".into());
+            }
+            // Panel edits and retries can address either side of a turn. Check
+            // the paired assistant before deleting its desktop origin marker.
+            if let Some(reply) = lines.get(count + 1) {
+                reply.check_replay()?;
             }
             // A later retry of an edited or pruned prompt must never run as a new instruction.
             tx.execute("INSERT OR IGNORE INTO retired_submissions(thread,submission)

@@ -10,7 +10,7 @@ use super::web_intent::{Goal, Intent};
 
 const NOT_CONNECTED: &str = "在「设置 → 浏览器扩展」连接已配对扩展，再打开一个 Chrome 侧栏。";
 const NO_MODEL: &str = "请先选择支持工具调用的模型。";
-const TOOLS_OFF: &str = "启用后，主窗口和已配对侧栏可申请使用浏览器工具。";
+const TOOLS_OFF: &str = "启用后，主窗口、快速对话和已配对侧栏可申请使用浏览器工具。";
 const READ_OFF: &str = "远程模型仅支持阅读。请在浏览器扩展设置中授权远程网页阅读。";
 
 pub(crate) fn suggests_web(text: &str) -> bool {
@@ -215,7 +215,19 @@ impl Workspace {
         endpoint: &inference::Endpoint,
         text: &str,
     ) -> Result<WebTurn> {
-        let plan = self.web_plan(endpoint)?;
+        self.validate_web_plan(self.web_plan(endpoint)?, text)
+    }
+
+    pub(super) fn quick_web_plan(
+        &self,
+        endpoint: &inference::Endpoint,
+        thread: &str,
+        text: &str,
+    ) -> Result<WebTurn> {
+        self.validate_web_plan(self.web_plan_for(endpoint, Some(thread))?, text)
+    }
+
+    fn validate_web_plan(&self, plan: WebTurn, text: &str) -> Result<WebTurn> {
         // Reject unavailable actions while the user can still edit the draft.
         // bind_web rechecks permissions against the stored turn and live peer.
         Intent::desktop(text).check(&plan.tools, plan.remote.is_none())?;
@@ -271,19 +283,30 @@ impl Workspace {
     }
 
     pub(crate) fn web_plan(&self, endpoint: &inference::Endpoint) -> Result<WebTurn> {
+        self.web_plan_for(endpoint, None)
+    }
+
+    fn web_plan_for(&self, endpoint: &inference::Endpoint, quick: Option<&str>) -> Result<WebTurn> {
         let state = self.web_ready();
         if !state.ready() {
             return Err(state.hint().into());
         }
         let (peer, epoch) = self.host.web_connection().ok_or(NOT_CONNECTED)?;
         let db = self.local.as_ref().ok_or("请先打开本机工作区。")?;
-        let row = if db.selected != 0 {
-            let id = db.public_id(db.selected)?;
+        let row_id = match quick {
+            Some("") => 0,
+            Some(thread) => db.host_id(thread, false)?,
+            None => db.selected,
+        };
+        let row = if row_id != 0 {
+            let id = db.public_id(row_id)?;
             self.host
                 .browser
                 .gate(peer, &id)
                 .map_err(|_| "请先将对话交还侧栏。")?;
-            db.host_row(db.selected)?
+            db.host_row(row_id)?
+        } else if quick.is_some() {
+            json!({})
         } else {
             db.draft_materials()?.unwrap_or_else(|| json!({}))
         };
@@ -364,6 +387,9 @@ impl Workspace {
         }
     }
 }
+
+#[cfg(test)]
+mod quick_tests;
 
 #[cfg(test)]
 #[path = "desktop_web/tests.rs"]

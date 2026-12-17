@@ -232,6 +232,22 @@ impl Endpoint {
         }
     }
 
+    pub(crate) fn with_screenshot_translation(self, model: &str) -> Self {
+        if self.provider() != Provider::Local {
+            return self;
+        }
+        // Magpie groups can route to a reasoning-only model (e.g. Kimi
+        // K3.1) that supports low but not none. Do not set a global override.
+        if matches!(&self.route, Route::Local(addr) if addr.port() == 3425)
+            && model
+                .strip_prefix("group/")
+                .is_some_and(|alias| !alias.trim().is_empty())
+        {
+            return self.with_effort(Low, true);
+        }
+        self.with_translation_effort(model, Off, true)
+    }
+
     pub(crate) fn same_generation(&self, other: &Self) -> bool {
         self.same_connection(other) && self.effort == other.effort
     }
@@ -290,6 +306,36 @@ impl Endpoint {
 mod tests {
     use super::*;
     use Provider::{Anthropic, Gemini, OpenAi};
+
+    #[test]
+    fn screenshot_effort_is_scoped_to_the_selected_route_and_model() {
+        // Inspect the actual wire fields without connecting to a live gateway.
+        let magpie = Endpoint::local("http://127.0.0.1:3425/v1", "").unwrap();
+        let other = Endpoint::local("http://127.0.0.1:8000/v1", "").unwrap();
+        let remote =
+            Endpoint::confirm_remote(OpenAi, "https://example.org:3425/v1", "fixture").unwrap();
+        let alias = "group/fast";
+        for (endpoint, model, expected) in [
+            (&magpie, alias, json!({"reasoning_effort":"low"})),
+            (&magpie, "grok/grok-4.7", json!({"reasoning_effort":"low"})),
+            (&magpie, "group/", json!({})),
+            (&magpie, "other/fast", json!({})),
+            (&other, alias, json!({})),
+            (&remote, alias, json!({})),
+        ] {
+            let selected = endpoint.clone().with_screenshot_translation(model);
+            let mut body = json!({});
+            selected.apply_effort(model, &mut body);
+            assert_eq!(body, expected, "{model} on {}", endpoint.base());
+        }
+        assert_eq!(magpie.wire_effort(alias), None);
+        assert_eq!(
+            magpie
+                .with_translation_effort(alias, Low, false)
+                .wire_effort(alias),
+            None
+        );
+    }
 
     #[test]
     fn native_effort_requires_the_expected_route_and_model() {

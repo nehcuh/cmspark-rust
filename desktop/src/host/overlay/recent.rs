@@ -161,6 +161,7 @@ impl Overlay {
                         .quick
                         .resume(choice.row.thread.clone(), expected.clone())
                 });
+                self.reset_agent();
                 self.thread.clone_from(&choice.row.thread);
                 self.last_size = 0;
                 self.history_limit = HISTORY_LIMIT;

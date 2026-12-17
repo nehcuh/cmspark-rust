@@ -6,6 +6,178 @@ fn complete(db: &mut Store, ticket: u64) {
 }
 
 #[test]
+fn expanding_a_fresh_draft_is_atomic_and_private_until_sent() {
+    let mut db = Store::memory();
+    let packs = db.packs().unwrap();
+    db.choose_pack(packs.iter().find(|p| p["id"] == "expert-architect"))
+        .unwrap();
+    assert!(db.current_pack().unwrap().is_some());
+    db.save_draft("主对话草稿").unwrap();
+    let project = db.quick_create_project("项目一", 0).unwrap();
+    let text = "这里是还未确认发送的消息";
+    assert!(db.expand_quick("", Some((&project.0, 0)), text).is_err());
+    db.db
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_handoff BEFORE INSERT ON drafts
+             BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+        )
+        .unwrap();
+    assert!(db.expand_quick("", Some((&project.0, 1)), text).is_err());
+    assert!(db.list("", false).unwrap().is_empty());
+    assert_eq!(db.quick_projects().unwrap().0, 1);
+    db.db.execute_batch("DROP TRIGGER reject_handoff").unwrap();
+    let row = db.expand_quick("", Some((&project.0, 1)), text).unwrap();
+    let public = db.public_id(row).unwrap();
+    assert_eq!(db.selected, 0);
+    assert_eq!(db.draft().unwrap(), "主对话草稿");
+    assert!(db.current_pack().unwrap().is_some());
+    assert_eq!(db.quick_project(&public).unwrap(), Some(project));
+    assert_eq!(db.quick_projects().unwrap().0, 2);
+    assert!(!db.busy());
+    assert!(db.quick_recent("", 0).unwrap().0.is_empty());
+    assert_eq!(db.list("", false).unwrap()[0].title, "新对话");
+    assert!(!db.host_list(&json!({})).unwrap().to_string().contains(text));
+    db.select(row).unwrap();
+    assert!(db.current_pack().unwrap().is_none());
+    assert_eq!(db.draft().unwrap(), text);
+    assert!(db.lines.is_empty());
+    let msg = db.begin("确认后的消息", false).unwrap();
+    assert_eq!(msg.messages.len(), 1);
+    assert_eq!(db.list("", false).unwrap()[0].title, "确认后的消息");
+    complete(&mut db, msg.ticket);
+    db.select(0).unwrap();
+    assert_eq!(db.draft().unwrap(), "主对话草稿");
+    assert!(db.current_pack().unwrap().is_some());
+}
+
+#[test]
+fn expanding_an_existing_chat_never_overwrites_or_rebinds_a_draft() {
+    let mut db = Store::memory();
+    let (request, turn) = db.begin_quick_with("", "原话题", None, None).unwrap();
+    complete(&mut db, request.ticket);
+    let before = db.host_history(turn.row).unwrap();
+    let project = db.quick_create_project("另一项目", 0).unwrap();
+    assert!(
+        db.expand_quick(&turn.thread, Some((&project.0, 1)), "重绑")
+            .is_err()
+    );
+    assert_eq!(
+        db.expand_quick(&turn.thread, None, "继续").unwrap(),
+        turn.row
+    );
+    assert!(db.expand_quick(&turn.thread, None, "覆盖").is_err());
+    db.select(turn.row).unwrap();
+    assert_eq!(db.draft().unwrap(), "继续");
+    assert_eq!(db.host_history(turn.row).unwrap(), before);
+    db.save_draft("").unwrap();
+    db.archive(true).unwrap();
+    assert!(db.expand_quick(&turn.thread, None, "归档").is_err());
+    assert!(db.list("", false).unwrap().is_empty());
+}
+
+#[test]
+fn quick_tool_turn_handoff_preserves_the_ticket_stop_and_retry_boundaries() {
+    use crate::Delivery;
+    use std::sync::atomic::Ordering;
+    for (delivery, web) in [
+        (Delivery::Chrome, true),
+        #[cfg(target_os = "macos")]
+        (Delivery::App, false),
+    ] {
+        let mut db = Store::memory();
+        let other = db.begin("另一个任务", false).unwrap();
+        let sibling = db.selected;
+        let (request, turn) = db
+            .begin_quick_turn("", "执行操作", None, None, delivery)
+            .unwrap();
+        assert!(!db.delta(request.ticket, "处理中"));
+        assert!(db.expand_quick(&turn.thread, None, "未发送").is_err());
+        assert!(
+            db.begin_quick_turn(&turn.thread, "重复", None, None, delivery)
+                .is_err()
+        );
+        let id = db.expand_quick(&turn.thread, None, "").unwrap();
+        assert_eq!(db.selected, sibling);
+        assert_eq!(id, turn.row);
+        db.select(id).unwrap();
+        assert_eq!(db.ticket_for(id), Some(request.ticket));
+        assert_eq!(db.lines[1].body, "处理中");
+        assert_eq!(db.lines[1].desktop_web, web);
+        assert_eq!(db.lines[1].desktop_app, !web);
+        assert!(db.stop_thread(id).unwrap());
+        assert!(request.cancel.load(Ordering::Acquire));
+        assert!(!other.cancel.load(Ordering::Acquire));
+        assert_eq!(db.ticket_for(sibling), Some(other.ticket));
+        assert!(db.begin("执行操作", true).is_err());
+        assert!(!db.delta(request.ticket, "迟到"));
+        let (next, resumed) = db
+            .begin_quick_turn(&turn.thread, "继续", None, None, Delivery::Text)
+            .unwrap();
+        assert_eq!(resumed.row, turn.row);
+        assert!(db.lines[1].desktop_web == web && db.lines[1].desktop_app != web);
+        assert!(!db.lines[3].desktop_web && !db.lines[3].desktop_app);
+        complete(&mut db, next.ticket);
+        complete(&mut db, other.ticket);
+    }
+}
+
+#[test]
+fn quick_tool_receipt_survives_interruption_before_first_action() {
+    let dir = crate::store::private_test_dir();
+    let mut db = Store::open(dir.path()).unwrap();
+    let (request, turn) = db
+        .begin_quick_turn("", "打开网页", None, None, crate::Delivery::Chrome)
+        .unwrap();
+    db.signal_stop(turn.row);
+    db.discard_cancelled_ticket(request.ticket);
+    drop(db);
+    let mut db = Store::open(dir.path()).unwrap();
+    db.select(turn.row).unwrap();
+    assert!(db.lines[1].desktop_web);
+    assert_eq!(db.lines[1].state, "上次生成意外中断");
+    assert!(db.begin("打开网页", true).is_err());
+    assert_eq!(db.quick_tail(&turn.thread).unwrap(), turn.reply);
+    assert!(!db.busy());
+}
+
+#[test]
+fn tool_turns_cannot_take_a_quick_attachment() {
+    use crate::Delivery;
+    let mut db = Store::memory();
+    let names = ["报告.txt".to_owned()];
+    let digest = "a".repeat(64);
+    let attachment = Some((names.as_slice(), "仅限本轮的内容", digest.as_str()));
+    for delivery in [
+        Delivery::Chrome,
+        #[cfg(target_os = "macos")]
+        Delivery::App,
+    ] {
+        assert!(
+            db.begin_quick_turn("", "查看", None, attachment, delivery)
+                .is_err()
+        );
+    }
+    assert!(!db.busy());
+    assert!(db.list("", false).unwrap().is_empty());
+    let (request, turn) = db
+        .begin_quick_turn("", "整理", None, attachment, Delivery::Automatic)
+        .unwrap();
+    assert!(
+        request.messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("仅限本轮的内容")
+    );
+    complete(&mut db, request.ticket);
+    assert!(
+        !db.host_history(turn.row)
+            .unwrap()
+            .to_string()
+            .contains("仅限本轮的内容")
+    );
+}
+
+#[test]
 fn quick_project_is_only_a_group_and_can_be_changed_or_removed() {
     let mut db = Store::memory();
     db.save_draft("主窗口草稿").unwrap();

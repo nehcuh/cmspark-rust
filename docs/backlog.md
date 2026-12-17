@@ -1,5 +1,11 @@
 # 产品待办
 
+## 2.6.0 · [快速对话与主窗口协作](https://github.com/nehcuh/cmspark-rust/issues/21)
+
+- [x] 小猫快速对话支持自动联网、Chrome 网页任务、Mac 应用操作、MCP 和技能。两个窗口共用对话模型与思考强度，普通会话可带草稿或进行中的回复展开。
+- [x] [Mac 截图快译](https://github.com/nehcuh/cmspark-rust/issues/19)先在本机识字，核对后可只发文字。提供翻译进度、停止和超时提示。
+- [x] [桌面端与 Chrome 扩展图标](https://github.com/nehcuh/cmspark-rust/issues/20)统一使用 Mini 小猫。
+
 ## 2.5.0 · [主窗口自动联网](https://github.com/nehcuh/cmspark-rust/issues/17)
 
 - [x] 模型按需检索公开网页、选择来源并阅读正文。主窗口提供设备本地日期和时区，保留显式 Chrome 任务和仅发文字入口。

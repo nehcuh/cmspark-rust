@@ -83,13 +83,10 @@ struct Item {
 }
 impl Item {
     fn new(actions: Actions) -> Option<Self> {
-        let mut image = image::load_from_memory_with_format(
-            include_bytes!("../../assets/cmspark.png"),
-            image::ImageFormat::Png,
-        )
-        .ok()?
-        .thumbnail(32, 32)
-        .into_rgba8();
+        let mut image =
+            image::load_from_memory_with_format(super::tray_png(), image::ImageFormat::Png)
+                .ok()?
+                .into_rgba8();
         for px in image.pixels_mut() {
             px.0.rotate_right(1);
         }

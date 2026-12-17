@@ -450,8 +450,15 @@ fn recent_plain_chat_resumes_only_the_chosen_turn_and_rechecks_before_sending(
     let (main, app) = crate::tests::fixture(cx, false);
     let (base, server) = crate::inference::tests::serve(|socket, _, bytes| {
         let req: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(req["messages"][0]["role"], "system");
+        assert!(
+            req["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("设备本地日期")
+        );
         assert_eq!(
-            req["messages"],
+            json!(&req["messages"].as_array().unwrap()[1..]),
             json!([
                 {"role":"user","content":"核对行程"},
                 {"role":"assistant","content":"已核对"},

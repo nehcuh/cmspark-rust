@@ -8,6 +8,8 @@ use std::{
 const MODEL: &str = "example:q4";
 const HEADERS: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
 const DELTA: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n";
+const STOP: &str =
+    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
 const DONE: &str = "data: [DONE]\n\n";
 
 fn messages() -> Vec<Value> {
@@ -93,6 +95,105 @@ fn auxiliary_effort_and_translation_overrides_do_not_leak_into_chat() {
         server.join().unwrap();
         result.unwrap();
     }
+}
+
+#[cfg(feature = "native-runtime")]
+#[test]
+fn screenshot_closes_on_stop_without_waiting_for_done_or_eof() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    for (model, image) in [("group/fast", false), ("oMLX/Qwen4-35B", true)] {
+        let (base, server) = serve(move |socket, _, body| {
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(request["model"], model);
+            assert_eq!(request["messages"][3]["content"].is_array(), image);
+            if image {
+                assert_eq!(request["reasoning_effort"], "none");
+            } else {
+                // A group alias on a random loopback port is not Magpie.
+                assert!(request.get("reasoning_effort").is_none());
+            }
+            let wire = format!("{HEADERS}{DELTA}{STOP}: keep-alive\n\n");
+            socket.write_all(wire.as_bytes()).unwrap();
+            check_closed(socket);
+        });
+        let pictures = if image {
+            vec![Picture {
+                mime: "image/png".into(),
+                data: STANDARD.encode(include_bytes!("../../assets/cmspark.png")),
+            }]
+        } else {
+            vec![]
+        };
+        let mut output = String::new();
+        Endpoint::local(&base, "")
+            .unwrap()
+            .with_screenshot_translation(model)
+            .stream_screenshot(
+                model,
+                (messages(), pictures),
+                Arc::default(),
+                false,
+                None,
+                |text| output.push_str(&text),
+            )
+            .unwrap();
+        assert_eq!(output, "你好");
+        server.join().unwrap();
+    }
+}
+
+#[cfg(feature = "native-runtime")]
+#[test]
+fn screenshot_rejects_remote_incomplete_empty_and_invalid_stops() {
+    let run = |endpoint: Endpoint| {
+        endpoint.stream_screenshot(
+            MODEL,
+            (messages(), vec![]),
+            Arc::default(),
+            false,
+            None,
+            |_| {},
+        )
+    };
+    let remote =
+        Endpoint::confirm_remote(Provider::OpenAi, "https://example.org", "fixture").unwrap();
+    remote.revoke();
+    assert_eq!(run(remote).unwrap_err(), "截图翻译仅支持本机模型。");
+    let after_text = |choices: Value| {
+        let frame = json!({"choices":choices});
+        format!("{DELTA}data: {frame}\n\n")
+    };
+    for body in [
+        STOP.to_owned(),
+        DELTA.to_owned(),
+        after_text(json!([{"finish_reason":"length"}])),
+        after_text(json!([{"index":1,"finish_reason":"stop"}])),
+        after_text(json!([{"finish_reason":"stop"}, {"finish_reason":"length"}])),
+        after_text(json!([{"delta":{"refusal":"blocked"},"finish_reason":"stop"}])),
+    ] {
+        let (base, server) = serve(move |socket, _, _| {
+            write!(socket, "{HEADERS}{body}").unwrap();
+        });
+        assert!(run(Endpoint::local(&base, "").unwrap()).is_err());
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn ordinary_chat_reads_usage_after_stop() {
+    let (base, server) = serve(|socket, _, _| {
+        let usage = json!({"choices":[], "usage":{"prompt_tokens":10,"prompt_cache_hit_tokens":4}});
+        write!(socket, "{HEADERS}{DELTA}{STOP}data: {usage}\n\n{DONE}").unwrap();
+    });
+    let result = stream_measured(&base, "", MODEL, messages(), Arc::default(), true, |_| {});
+    server.join().unwrap();
+    assert_eq!(
+        result.unwrap(),
+        Some(CacheRead {
+            input: 10,
+            cached: 4
+        })
+    );
 }
 
 fn chat(response: String) -> (Vec<String>, Result<(), String>) {

@@ -1,7 +1,7 @@
 {
   "name": "cmspark-browser-agent",
   "displayName": "CMspark Browser Agent",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "description": "AI-powered browser agent — read and operate tabs, configure LLM, support skills",
   "author": "cmspark",
   "scripts": {
@@ -9,7 +9,8 @@
     "postinstall": "node scripts/patch-vfile.mjs",
     "test": "node scripts/check-sidepanel-raw-colors.mjs && node -e \"require('fs').rmSync('.test-dist',{recursive:true,force:true})\" && tsc -p tsconfig.test.json && node scripts/run-tests.mjs",
     "check:ui-hygiene": "node scripts/check-sidepanel-raw-colors.mjs",
-    "prebuild": "node scripts/generate-icons.mjs",
+    "icons": "node scripts/generate-icons.mjs",
+    "prebuild": "node scripts/generate-icons.mjs --extension-only",
     "build": "tsc --noEmit && plasmo build",
     "postbuild": "node scripts/write-media-notice.mjs",
     "package": "plasmo package"
@@ -34,6 +35,7 @@
     "@types/react": "^18.3.3",
     "@types/react-dom": "^18.3.0",
     "plasmo": "^0.90.5",
+    "sharp": "0.33.5",
     "svgo": "^3.3.3",
     "typescript": "^5.4.5"
   },

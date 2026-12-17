@@ -1,7 +1,7 @@
 //! A native view of the same versioned model center used by the paired
 //! panel. Editing a task never edits the main connection or its credentials.
 use super::*;
-mod effort;
+pub(crate) mod effort;
 use crate::store::host_config::ModelTask;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +27,9 @@ impl ModelTask {
 
     fn detail(self) -> &'static str {
         match self {
+            Self::ImageTranslation if cfg!(target_os = "macos") => {
+                "文字快译仅发送本机识别的文字。保留版式会发送截图，需要模型支持图片输入。"
+            }
             Self::ImageTranslation => "翻译选中的截图并保留版式。请选择支持图片输入的模型。",
             Self::Todo => "从识别文字中提取待办，核对后再保存。不会将截图交给模型。",
             Self::Minutes => "用确认过的转写生成纪要。语音转写仍由会议页的语音模型负责。",

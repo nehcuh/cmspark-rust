@@ -103,6 +103,27 @@ enum Delivery {
     App,
 }
 
+#[cfg(feature = "native-runtime")]
+impl Delivery {
+    /// Both desktop composers classify a draft before committing a turn.
+    /// A match for an action opens its review controls, never executes it.
+    fn suggested(text: &str, automatic: bool) -> Self {
+        #[cfg(target_os = "macos")]
+        if host::desktop_web::suggests_app(text) {
+            return Self::App;
+        }
+        if automatic && host::research::offline(text) {
+            Self::Text
+        } else if host::desktop_web::needs_chrome(text, automatic) {
+            Self::Chrome
+        } else if automatic {
+            Self::Automatic
+        } else {
+            Self::Text
+        }
+    }
+}
+
 enum Prepared {
     Text,
     #[cfg(feature = "native-runtime")]
@@ -225,7 +246,6 @@ struct Workspace {
     connection: String,
     input: Entity<TextareaState>,
     list: Entity<MessageScrollerState>,
-    brand: Arc<RenderImage>,
     cat: Arc<RenderImage>,
     notice: String,
     _subs: Vec<Subscription>,
@@ -414,12 +434,6 @@ impl Workspace {
                 }
             }
         });
-        let brand = Image::from_bytes(
-            ImageFormat::Png,
-            include_bytes!("../assets/cmspark.png").to_vec(),
-        )
-        .to_image_data(cx.svg_renderer())
-        .expect("品牌图标");
         let cat = ui::mascot(cx);
         let rows = local.as_ref().map(|s| s.list("", false)).transpose();
         let notice = match &rows {
@@ -493,7 +507,6 @@ impl Workspace {
             connection: String::new(),
             input,
             list: cx.new(|cx| MessageScrollerState::new(0, cx).with_uniform_item_height(px(116.))),
-            brand,
             cat,
             notice,
             _subs: subs,
@@ -777,7 +790,9 @@ impl Workspace {
                 match result {
                     Ok(models) => {
                         self.connection = format!("已连接，找到 {} 个模型", models.len());
-                        if self.panel != Panel::Models
+                        if self.connection_state.prefill_settings
+                            && self.page == Page::Settings
+                            && self.panel != Panel::Models
                             && !models.is_empty()
                             && self.model.read(cx).value().trim().is_empty()
                         {
@@ -878,6 +893,10 @@ impl Workspace {
             self.notice = e;
             return;
         }
+        self.choose_stashed(id, w, cx);
+    }
+
+    fn choose_stashed(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(db) = &mut self.local {
             if let Err(e) = db.select(id.parse().unwrap_or_default()) {
                 self.notice = e;
@@ -986,31 +1005,21 @@ impl Workspace {
                 return;
             }
             #[cfg(target_os = "macos")]
-            {
-                if self.app_open() {
-                    self.submit_reviewed(false, w, cx, None, Delivery::App);
-                    return;
+            if self.app_open() {
+                self.submit_reviewed(false, w, cx, None, Delivery::App);
+                return;
+            }
+            match Delivery::suggested(&self.input.read(cx).value(), self.host.research_enabled) {
+                #[cfg(target_os = "macos")]
+                Delivery::App => self.open_app_picker(w, cx),
+                Delivery::Chrome => {
+                    self.host.web_draft = Some(self.id());
+                    self.notice.clear();
+                    cx.notify();
                 }
-                if host::desktop_web::suggests_app(&self.input.read(cx).value()) {
-                    self.open_app_picker(w, cx);
-                    return;
-                }
+                delivery => self.submit_reviewed(false, w, cx, None, delivery),
             }
-            let text = self.input.read(cx).value();
-            if self.host.research_enabled && host::research::offline(&text) {
-                self.submit_reviewed(false, w, cx, None, Delivery::Text);
-                return;
-            }
-            if host::desktop_web::needs_chrome(&text, self.host.research_enabled) {
-                self.host.web_draft = Some(self.id());
-                self.notice.clear();
-                cx.notify();
-                return;
-            }
-            if self.host.research_enabled {
-                self.submit_reviewed(false, w, cx, None, Delivery::Automatic);
-                return;
-            }
+            return;
         }
         self.submit_reviewed(retry, w, cx, None, Delivery::Text);
     }
@@ -1142,13 +1151,10 @@ impl Workspace {
             } else {
                 value.to_string()
             };
-            // Only main-window chat gets the clock. Do not change shared
-            // inference, the approval fingerprint, or persisted turns.
-            let dated = |r: store::Request| r.with_local_date(chrono::Local::now().fixed_offset());
             let started = match &plan {
-                Prepared::Text => db.begin(&body, retry).map(dated),
+                Prepared::Text => db.begin(&body, retry),
                 #[cfg(feature = "native-runtime")]
-                Prepared::Chrome(_) => db.begin_web(&body).map(dated),
+                Prepared::Chrome(_) => db.begin_web(&body),
                 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
                 Prepared::App(_) => db.begin_app(&body),
             };
@@ -1169,22 +1175,13 @@ impl Workspace {
                 {
                     self.studio.mac.app_picker = None;
                 }
-                match plan {
-                    Prepared::Chrome(p) => self.start_web(req, destination, p),
-                    #[cfg(target_os = "macos")]
-                    Prepared::App(p) => self.start_app(req, destination, p),
-                    Prepared::Text => {
-                        self.host.track(db, req.ticket, None, retry);
-                        if research {
-                            self.run_research(req, destination);
-                        } else {
-                            self.run_text(req, destination);
-                        }
-                    }
-                }
+                self.dispatch_desktop_turn(req, destination, plan, research, retry, Vec::new());
             }
             #[cfg(not(feature = "native-runtime"))]
-            self.run_text(req, destination);
+            self.run_text(
+                req.with_local_date(chrono::Local::now().fixed_offset()),
+                destination,
+            );
             if !retry {
                 self.set_input(String::new(), w, cx);
             }
@@ -1196,6 +1193,39 @@ impl Workspace {
         #[cfg(feature = "native-runtime")]
         self.update_menu();
         cx.notify();
+    }
+    /// Called after the originating editor has bound the ticket to its own row.
+    /// Never resolve a destination or conversation from the foreground selection here.
+    #[cfg(feature = "native-runtime")]
+    fn dispatch_desktop_turn(
+        &mut self,
+        req: store::Request,
+        destination: inference::Endpoint,
+        plan: Prepared,
+        research: bool,
+        retry: bool,
+        pictures: Vec<inference::Picture>,
+    ) {
+        #[cfg(target_os = "macos")]
+        if let Prepared::App(p) = plan {
+            self.start_app(req, destination, p);
+            return;
+        }
+        let req = req.with_local_date(chrono::Local::now().fixed_offset());
+        if let Prepared::Chrome(p) = plan {
+            self.start_web(req, destination, p);
+            return;
+        }
+        if let Some(db) = &self.local {
+            self.host.track(db, req.ticket, None, retry);
+        }
+        if research {
+            self.run_research(req, destination);
+        } else if pictures.is_empty() {
+            self.run_text(req, destination);
+        } else {
+            self.run_text_as(req, destination, self.chosen.clone(), pictures);
+        }
     }
     fn run_text(&mut self, req: store::Request, destination: inference::Endpoint) {
         self.run_text_as(req, destination, self.chosen.clone(), vec![]);
@@ -1602,6 +1632,9 @@ fn main() {
             let options = WindowOptions {
                 focus: !snapshot,
                 show: !snapshot,
+                // Match the Linux launcher's io.cmspark.Native.desktop icon.
+                #[cfg(target_os = "linux")]
+                app_id: Some("io.cmspark.Native".into()),
                 titlebar: Some(TitlebarOptions {
                     title: Some("CMspark".into()),
                     appears_transparent: true,

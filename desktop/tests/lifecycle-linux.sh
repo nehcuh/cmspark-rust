@@ -136,7 +136,11 @@ quick=$(await_window 'CMspark · 快速对话')
 assert_hidden CMspark
 xdotool windowfocus "$quick"
 sleep .25
-click "$quick" 387 33 1
+# The collapse button is at the right edge. A fixed x can hit the
+# neighboring "continue in main window" button on a wider chat.
+quick_width=$(xdotool getwindowgeometry --shell "$quick" | sed -n 's/^WIDTH=//p')
+[[ $quick_width =~ ^[0-9]+$ && $quick_width -gt 45 ]]
+click "$quick" "$((quick_width - 45))" 33 1
 await_hidden 'CMspark · 快速对话'
 # Closing a utility while the editor is hidden must not stop the main event
 # pump. Check both the authenticated control socket and the next Mini action.

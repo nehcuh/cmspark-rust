@@ -130,6 +130,8 @@ impl Workspace {
         &mut self,
         body: &str,
         endpoint: inference::Endpoint,
+        delivery: crate::Delivery,
+        plan: crate::Prepared,
         cx: &mut Context<Self>,
     ) -> crate::Result<()> {
         let db = self.local.as_mut().ok_or("对话不可用")?;
@@ -139,18 +141,24 @@ impl Workspace {
             .files
             .as_ref()
             .map(|f| (f.names.as_slice(), f.background.as_str(), f.digest.as_str()));
-        let (req, turn) = db.begin_quick_with(&chat.thread, body, project, files)?;
+        let (req, turn) = db.begin_quick_turn(&chat.thread, body, project, files, delivery)?;
         let pictures = chat.files.take().map(|f| f.pictures).unwrap_or_default();
         let assigned = chat.project.take().is_some();
         chat.thread = turn.thread;
         chat.last_reply = Some(turn.reply);
         chat.ticket = Some(req.ticket);
         chat.draft.clear();
-        self.host.track(db, req.ticket, None, false);
         if assigned {
             self.host.quick_projects_changed(db);
         }
-        self.run_text_as(req, endpoint, self.chosen.clone(), pictures);
+        self.dispatch_desktop_turn(
+            req,
+            endpoint,
+            plan,
+            delivery == crate::Delivery::Automatic,
+            false,
+            pictures,
+        );
         self.refresh(cx);
         self.update_menu();
         cx.notify();
@@ -303,10 +311,18 @@ mod tests {
         let (main, app) = crate::tests::fixture(cx, false);
         let (base, server) = crate::inference::tests::serve(|socket, _, bytes| {
             let request: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(
-                request["messages"],
-                json!([{"role":"user","content":"快速提问"}])
+            assert_eq!(request["messages"][0]["role"], "system");
+            assert!(
+                request["messages"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("设备本地日期")
             );
+            assert_eq!(
+                request["messages"][1],
+                json!({"role":"user","content":"快速提问"})
+            );
+            assert!(request.get("tools").is_none());
             assert_eq!(request["model"], "local-test");
             socket.write_all("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"真实回复\"}}]}\n\ndata: [DONE]\n\n".as_bytes()).unwrap();
         });

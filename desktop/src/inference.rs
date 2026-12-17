@@ -229,6 +229,36 @@ impl Endpoint {
         cancel: Arc<AtomicBool>,
         request_usage: bool,
         text_limit: Option<(usize, &'static str)>,
+        on_delta: impl FnMut(String),
+    ) -> Result<Option<CacheRead>, String> {
+        self.stream_response::<false>(model, content, cancel, request_usage, text_limit, on_delta)
+    }
+
+    /// A local screenshot translation can finish on a validated stop event.
+    /// Regular chat still reads trailing usage before [DONE] or EOF.
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn stream_screenshot(
+        &self,
+        model: &str,
+        content: (Vec<Value>, Vec<Picture>),
+        cancel: Arc<AtomicBool>,
+        request_usage: bool,
+        text_limit: Option<(usize, &'static str)>,
+        on_delta: impl FnMut(String),
+    ) -> Result<Option<CacheRead>, String> {
+        if self.provider() != Provider::Local {
+            return Err("截图翻译仅支持本机模型。".into());
+        }
+        self.stream_response::<true>(model, content, cancel, request_usage, text_limit, on_delta)
+    }
+
+    fn stream_response<const FINISH_ON_STOP: bool>(
+        &self,
+        model: &str,
+        content: (Vec<Value>, Vec<Picture>),
+        cancel: Arc<AtomicBool>,
+        request_usage: bool,
+        text_limit: Option<(usize, &'static str)>,
         mut on_delta: impl FnMut(String),
     ) -> Result<Option<CacheRead>, String> {
         let (messages, pictures) = content;
@@ -260,6 +290,7 @@ impl Endpoint {
             let mut answer = Answer {
                 provider: self.provider(),
                 google_usage: self.google_usage(),
+                finish_on_stop: FINISH_ON_STOP,
                 text_limit,
                 ..Answer::default()
             };
@@ -317,6 +348,7 @@ struct Answer {
     claude: protocol::Claude,
     bytes: usize,
     text_limit: Option<(usize, &'static str)>,
+    finish_on_stop: bool,
     stopped: bool,
     cache: Option<CacheRead>,
 }
@@ -340,7 +372,7 @@ impl Answer {
             Provider::Responses => return self.responses_event(&value, on_delta),
             Provider::Gemini => self.gemini(&value, on_delta)?,
         }
-        Ok(false)
+        Ok(self.finish_on_stop && self.stopped)
     }
 
     fn append(&mut self, value: &Value, on_delta: &mut impl FnMut(String)) -> Result<(), String> {
@@ -352,7 +384,7 @@ impl Answer {
         let Some(choice) = choices.first() else {
             return Ok(()); // usage-only chunk
         };
-        if self.provider == Provider::OpenAi
+        if (self.provider == Provider::OpenAi || self.finish_on_stop)
             && (choices.len() != 1 || choice.get("index").is_some_and(|index| index != 0))
         {
             return Err(BAD_RESPONSE.into());

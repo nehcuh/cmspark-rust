@@ -9,7 +9,17 @@ use component::{
     v_flex,
 };
 use uuid::Uuid;
+mod agent;
+#[cfg(test)]
+mod agent_tests;
+#[cfg(target_os = "macos")]
+mod apps;
 mod composer;
+mod expand;
+mod models;
+mod tools;
+use crate::{Delivery, Prepared};
+use agent::{QuickIntent, WebReview};
 mod files;
 mod projects;
 mod recent;
@@ -26,6 +36,7 @@ use gpui_kit::{
 #[derive(PartialEq)]
 enum Source {
     Desktop {
+        delivery: Delivery,
         thread: String,
         files: Option<Uuid>,
         project: Option<(String, Option<i64>)>,
@@ -79,6 +90,11 @@ impl Consent {
 }
 struct Overlay {
     quick: bool,
+    web: Option<WebReview>,
+    models: Option<models::Picker>,
+    tools: Option<tools::Picker>,
+    #[cfg(target_os = "macos")]
+    app_picker: Option<crate::ui::app_turn::Picker>,
     recent: bool,
     compact_size: Option<Size<Pixels>>,
     import: Option<files::Import>,
@@ -183,23 +199,29 @@ impl Workspace {
 
     fn submit_quick(
         &mut self,
-        token: Uuid,
-        thread: &str,
+        editor: &Overlay,
         body: &str,
-        stop: bool,
+        intent: QuickIntent,
         approved: Option<Consent>,
         cx: &mut Context<Self>,
     ) -> Result<Option<Consent>> {
+        let (thread, token) = (editor.thread.as_str(), editor.token);
         let quick = &self.studio.quick;
         if self.studio.quitting || quick.token != Some(token) || quick.thread != thread {
             return Err("快速对话已切换。".into());
         }
-        if stop {
+        if intent == QuickIntent::Stop {
             let db = self.local.as_ref().ok_or("对话不可用")?;
             if quick.running(db) {
                 let id = db.host_id(thread, false)?;
                 let ticket = db.ticket_for(id).ok_or("本轮已结束")?;
+                #[cfg(target_os = "macos")]
+                if self.live_app().is_some_and(|a| a.ticket == ticket) {
+                    self.stop_app(ticket, cx);
+                    return Ok(None);
+                }
                 self.abort_host_turn(ticket, id, None, false)?;
+                self.host.research_status.remove(&ticket);
                 self.update_menu();
                 cx.notify();
             }
@@ -236,7 +258,38 @@ impl Workspace {
         } else {
             None
         };
+        let QuickIntent::Send(delivery) = intent else {
+            return Err("请重新选择操作。".into());
+        };
+        if quick.files.is_some() && delivery != Delivery::Text {
+            return Err("请先移除附件，或选择仅发送对话。".into());
+        }
+        let plan = match delivery {
+            Delivery::Text => Prepared::Text,
+            Delivery::Automatic
+                if self.research_allowed_for(Some(thread)) && !super::research::offline(body) =>
+            {
+                Prepared::Text
+            }
+            Delivery::Automatic => return Err("联网权限已变化，请重新核对本轮发送方式。".into()),
+            Delivery::Chrome => {
+                if !editor
+                    .web
+                    .as_ref()
+                    .is_some_and(|web| web.current(self, thread))
+                {
+                    return Err("浏览器或模型已变化，请重新选择「网页」。".into());
+                }
+                Prepared::Chrome(self.quick_web_plan(&endpoint, thread, body)?)
+            }
+            #[cfg(target_os = "macos")]
+            Delivery::App => Prepared::App(self.quick_app_plan(
+                &endpoint,
+                editor.app_picker.as_ref().ok_or("请先选择应用。")?,
+            )?),
+        };
         let source = Source::Desktop {
+            delivery,
             thread: thread.into(),
             files: quick.files.as_ref().map(|f| f.selection),
             project,
@@ -246,7 +299,7 @@ impl Workspace {
         {
             return Ok(Some(prompt));
         }
-        self.send_quick(body, endpoint, cx)?;
+        self.send_quick(body, endpoint, delivery, plan, cx)?;
         Ok(None)
     }
     pub(super) fn open_overlay(&mut self, thread: &str, cx: &mut Context<Self>) -> Result<()> {
@@ -283,7 +336,11 @@ impl Workspace {
             }),
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(432.), px(518.)),
+                if quick {
+                    size(px(490.), px(574.))
+                } else {
+                    size(px(432.), px(518.))
+                },
                 cx,
             ))),
             window_min_size: Some(size(px(345.), px(332.))),
@@ -314,9 +371,7 @@ impl Workspace {
                                 s.studio.quick.draft = overlay.input.read(cx).value().to_string();
                             }
                         });
-                        if overlay.recent {
-                            cx.notify();
-                        }
+                        cx.notify();
                     }
                     if matches!(
                         e,
@@ -363,6 +418,16 @@ impl Workspace {
                     cx.defer(move |cx| {
                         let _ = owner.update(cx, |app, cx| {
                             if quick {
+                                #[cfg(target_os = "macos")]
+                                if app.studio.quick.token == Some(token)
+                                    && let Some(db) = app.local.as_ref()
+                                    && app.studio.quick.running(db)
+                                    && let Ok(row) = db.host_id(&app.studio.quick.thread, false)
+                                    && let Some(ticket) = db.ticket_for(row)
+                                    && app.live_app().is_some_and(|active| active.ticket == ticket)
+                                {
+                                    app.stop_app(ticket, cx);
+                                }
                                 app.studio.quick.release(token);
                             } else {
                                 app.release_overlay(token, cx);
@@ -373,6 +438,11 @@ impl Workspace {
                 input.update(cx, |i, cx| i.focus(w, cx));
                 Overlay {
                     quick,
+                    web: None,
+                    models: None,
+                    tools: None,
+                    #[cfg(target_os = "macos")]
+                    app_picker: None,
                     recent: false,
                     compact_size: None,
                     import: None,
@@ -490,9 +560,22 @@ impl Overlay {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.send_as(stop, approved, false, w, cx);
+    }
+
+    fn send_as(
+        &mut self,
+        stop: bool,
+        approved: Option<Consent>,
+        text_only: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.waiting
+            || self.models.is_some()
+            || self.tools.is_some()
             || !self.owns(cx)
-            || (!stop && (self.input_busy() || self.projects.is_some()))
+            || (!stop && (self.input_busy() || self.projects.is_some() || self.running(cx)))
         {
             return;
         }
@@ -500,10 +583,19 @@ impl Overlay {
         let Some(owner) = self.workspace.upgrade() else {
             return;
         };
+        let intent = if !self.quick || stop {
+            QuickIntent::Stop
+        } else if text_only {
+            QuickIntent::Send(Delivery::Text)
+        } else {
+            let Some(delivery) = self.quick_delivery(&body, w, cx) else {
+                return;
+            };
+            QuickIntent::Send(delivery)
+        };
         let result = owner.update(cx, |app, cx| {
             if self.quick {
-                let result =
-                    app.submit_quick(self.token, &self.thread, body.as_str(), stop, approved, cx);
+                let result = app.submit_quick(self, body.as_str(), intent, approved, cx);
                 self.thread.clone_from(&app.studio.quick.thread);
                 result
             } else {
@@ -537,7 +629,11 @@ impl Overlay {
                     "发送给远程模型？",
                     Some(&format!(
                         "{}将发送至 {} · {}。{files}",
-                        if self.quick {
+                        if intent == QuickIntent::Send(Delivery::Chrome) {
+                            "本条消息、历史和经确认的已打开网页内容"
+                        } else if intent == QuickIntent::Send(Delivery::Automatic) {
+                            "本条消息、历史和按需检索的公开网页摘录"
+                        } else if self.quick {
                             "本条消息和此对话的历史记录"
                         } else {
                             "本条消息、对话历史和所选资料"
@@ -556,7 +652,7 @@ impl Overlay {
                     let _ = this.update_in(cx, |s, w, cx| {
                         s.waiting = false;
                         if ok {
-                            s.submit(false, Some(grant), w, cx);
+                            s.send_as(false, Some(grant), text_only, w, cx);
                         }
                         cx.notify();
                     });
@@ -566,6 +662,7 @@ impl Overlay {
             Ok(None) => {
                 self.error.clear();
                 if !stop {
+                    self.reset_agent();
                     self.input.update(cx, |i, cx| i.set_value("", w, cx));
                 }
             }
@@ -575,6 +672,12 @@ impl Overlay {
 }
 impl Render for Overlay {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.tools.is_some() {
+            return self.quick_tools(w, cx).into_any_element();
+        }
+        if self.models.is_some() {
+            return self.quick_models(cx).into_any_element();
+        }
         let size = w.viewport_size();
         let split = self.quick && self.recent && size.width >= px(SPLIT_WIDTH);
         if self.quick && self.recent && !split {
@@ -754,18 +857,27 @@ impl Render for Overlay {
         if self.projects.is_some() {
             frame = frame.child(div().flex_1().min_h_0().child(self.projects_view(cx)));
         } else {
+            #[cfg(target_os = "macos")]
+            let app_strip = self.quick_app_strip(w, cx);
+            #[cfg(not(target_os = "macos"))]
+            let app_strip: Option<Div> = None;
             frame = frame
                 .child(
-                    v_flex()
-                        .id("overlay-body")
-                        .test_support()
-                        .flex_1()
-                        .gap_3()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll)
-                        .text_size(px(14.))
-                        .children(body),
+                    app_strip
+                        .map(IntoElement::into_any_element)
+                        .unwrap_or_else(|| {
+                            v_flex()
+                                .id("overlay-body")
+                                .test_support()
+                                .flex_1()
+                                .gap_3()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll)
+                                .text_size(px(14.))
+                                .children(body)
+                                .into_any_element()
+                        }),
                 )
                 .child(self.composer(running, destination, width, cx));
         }
@@ -787,7 +899,7 @@ impl Render for Overlay {
 
 #[cfg(test)]
 mod tests {
-    use super::{Consent, Source, inference};
+    use super::{Consent, Delivery, Source, inference};
     use std::time::Duration;
 
     #[test]
@@ -797,6 +909,7 @@ mod tests {
             inference::Endpoint::confirm_remote(provider, provider.default_base(), "synthetic")
                 .unwrap();
         let desktop = |thread: &str, files, project| Source::Desktop {
+            delivery: Delivery::Text,
             thread: thread.into(),
             files,
             project,

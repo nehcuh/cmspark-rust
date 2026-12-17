@@ -12,6 +12,22 @@ using System;
 using System.Text;
 using System.Runtime.InteropServices;
 public static class WizardSmoke {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
+    static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr FindResourceW(IntPtr module, IntPtr name, IntPtr type);
+    [DllImport("kernel32.dll")]
+    static extern bool FreeLibrary(IntPtr module);
+    public static bool HasApplicationIcon(string path) {
+        var module = LoadLibraryExW(path, IntPtr.Zero, 2); // LOAD_LIBRARY_AS_DATAFILE
+        if (module == IntPtr.Zero) return false;
+        try {
+            // GPUI requests group 1. A loose shortcut ICO alone is insufficient.
+            return FindResourceW(module, new IntPtr(1), new IntPtr(14)) != IntPtr.Zero;
+        } finally {
+            FreeLibrary(module);
+        }
+    }
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
     static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cls, string title);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
@@ -46,6 +62,10 @@ public static class WizardSmoke {
     }
 }
 '@
+
+if (-not [WizardSmoke]::HasApplicationIcon($setupFile)) {
+    throw 'The Windows program is missing its application icon resource'
+}
 
 function Wait-CMsparkWizardPage([Diagnostics.Process] $Wizard, [string] $Title) {
     $clock = [Diagnostics.Stopwatch]::StartNew()

@@ -330,7 +330,9 @@ mod tests {
         std::fs::write(&path, "已经变化的原件").unwrap();
         let (base, server) = serve(|socket, _, body| {
             let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            let text = payload["messages"][0]["content"].as_str().unwrap();
+            let text = payload["messages"].as_array().unwrap().last().unwrap()["content"]
+                .as_str()
+                .unwrap();
             assert_eq!(text.matches("只在本次请求可见").count(), 1);
             assert!(text.contains("brief.md"));
             assert!(!text.contains("已经变化的原件") && !text.contains("研究计划"));

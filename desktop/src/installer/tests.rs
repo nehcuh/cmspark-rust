@@ -13,6 +13,107 @@ pub(super) fn install(p: &Paths, version: &str, bin: &[u8]) -> Result<()> {
     )
 }
 
+fn legacy_icon(p: &Paths) -> (Receipt, String) {
+    let (mut state, old) = Receipt::load(p).unwrap();
+    publish(&p.icon(), b"legacy", Some(&state.icon), false).unwrap();
+    state.icon = sha(b"legacy");
+    let saved = state.save(p, Some(&old)).unwrap();
+    assert!(
+        !fs::read_to_string(p.receipt())
+            .unwrap()
+            .contains("next_icon")
+    );
+    (state, saved)
+}
+
+#[test]
+fn upgrade_and_same_binary_reinstall_refresh_the_owned_launcher_icon() {
+    let (_tmp, p) = fixture();
+    install(&p, "1.0.0", b"first").unwrap();
+    let menu = fs::read(&p.link).unwrap();
+    for _ in 0..2 {
+        legacy_icon(&p);
+        assert!(install(&p, "0.9.0", b"older").is_err());
+        assert_eq!(fs::read(p.icon()).unwrap(), b"legacy");
+        install(&p, "2.0.0", b"second").unwrap();
+        let (state, _) = Receipt::load(&p).unwrap();
+        assert_eq!(state.icon, sha(IMAGE));
+        assert!(state.next_icon.is_none());
+        assert!(fs::read(p.icon()).unwrap() == IMAGE);
+        assert_eq!(fs::read(&p.link).unwrap(), menu);
+    }
+    apply(Action::Rollback, &p, None).unwrap();
+    assert_eq!(fs::read(p.program()).unwrap(), b"first");
+    assert!(fs::read(p.icon()).unwrap() == IMAGE);
+    apply(Action::Uninstall, &p, None).unwrap();
+    assert!(!p.icon().exists());
+}
+
+#[test]
+fn interrupted_icon_publication_accepts_either_side_of_the_atomic_replace() {
+    for replaced in [false, true] {
+        for action in [Action::Install, Action::Rollback, Action::Uninstall] {
+            let (_tmp, p) = fixture();
+            install(&p, "1.0.0", b"first").unwrap();
+            install(&p, "2.0.0", b"second").unwrap();
+            let (mut state, old) = legacy_icon(&p);
+            state.next_icon = Some(sha(IMAGE));
+            state.save(&p, Some(&old)).unwrap();
+            if replaced {
+                publish(&p.icon(), IMAGE, Some(&state.icon), false).unwrap();
+            }
+            match action {
+                Action::Install => install(&p, "2.0.0", b"second").unwrap(),
+                Action::Rollback => apply(action, &p, None).unwrap(),
+                Action::Uninstall => {
+                    apply(action, &p, None).unwrap();
+                    assert!(!p.receipt().exists() && !p.icon().exists());
+                    continue;
+                }
+            }
+            let (settled, _) = Receipt::load(&p).unwrap();
+            assert!(settled.next_icon.is_none());
+            let expected = if replaced || action == Action::Install {
+                IMAGE
+            } else {
+                b"legacy"
+            };
+            assert_eq!(settled.icon, sha(expected));
+            assert_eq!(
+                settled.current.version,
+                if action == Action::Install {
+                    "2.0.0"
+                } else {
+                    "1.0.0"
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn foreign_icon_and_untrusted_pending_hash_block_install_and_removal() {
+    let foreign: &[u8] = b"foreign";
+    for (pending, data) in [
+        (None, IMAGE),
+        (None, foreign),
+        (Some(sha(IMAGE)), foreign),
+        (Some(sha(foreign)), foreign),
+    ] {
+        let (_tmp, p) = fixture();
+        install(&p, "1.0.0", b"first").unwrap();
+        let (mut state, old) = legacy_icon(&p);
+        state.next_icon = pending;
+        let receipt = state.save(&p, Some(&old)).unwrap();
+        fs::write(p.icon(), data).unwrap();
+        assert!(install(&p, "2.0.0", b"second").is_err());
+        assert!(apply(Action::Uninstall, &p, None).is_err());
+        assert!(fs::read(p.icon()).unwrap() == data);
+        assert_eq!(sha(&fs::read(p.receipt()).unwrap()), receipt);
+        assert_eq!(fs::read(p.program()).unwrap(), b"first");
+    }
+}
+
 #[test]
 fn install_upgrade_rollback_and_removal_never_touch_the_workspace() {
     let (_temp, p) = fixture();

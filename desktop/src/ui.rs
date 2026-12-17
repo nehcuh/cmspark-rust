@@ -464,7 +464,7 @@ impl Workspace {
                     .pl_2p5()
                     .gap_2p5()
                     .mb_3()
-                    .child(img(self.brand.clone()).size(px(31.)))
+                    .child(img(self.cat.clone()).size(px(31.)))
                     .child(
                         div()
                             .text_size(px(20.))
@@ -1082,7 +1082,7 @@ impl Workspace {
                     .child(body.to_owned()),
             )
         } else {
-            let fallback = self.brand.clone();
+            let fallback = self.cat.clone();
             line.items_start()
                 .gap(if compact { px(8.) } else { px(12.) })
                 .child(
@@ -1123,7 +1123,14 @@ impl Workspace {
                                     let progress = self
                                         .local
                                         .as_ref()
-                                        .and_then(|db| db.ticket_for(db.selected))
+                                        .and_then(|db| {
+                                            let row = if compact {
+                                                db.host_id(&self.studio.quick.thread, false).ok()?
+                                            } else {
+                                                db.selected
+                                            };
+                                            db.ticket_for(row)
+                                        })
                                         .and_then(|ticket| {
                                             self.host.research_status.get(&ticket).copied()
                                         });

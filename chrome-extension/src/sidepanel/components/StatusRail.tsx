@@ -20,6 +20,7 @@ import { resolveTaskRelationship } from "../utils/task-relationship"
 import { TaskRelationshipNav } from "./TaskRelationshipNav"
 import { popupMenuStyles } from "../ui/popupMenuStyles"
 import { ModeBadge } from "../ui/ModeBadge"
+import { Mascot } from "../ui/Mascot"
 import { codingHandoffCopy } from "../coding-handoff/copy"
 
 import {
@@ -38,7 +39,6 @@ import {
   IconNewChat,
   IconPin,
   IconExternal,
-  CompanionMark,
 } from "../ui/icons"
 import { disarmAllFlags, trustStatusChip, trustStatusChipShort } from "./autopilot-tier"
 
@@ -255,10 +255,8 @@ export function StatusRail({
       ) : (
         <ModeBadge level={capabilityLevel} label={badgeLabel} pinned={pinned} onTogglePin={togglePin} whisper />
       ))}
-      {/* Brand point (small CompanionMark) — #321 PR-3: resident, no longer hidden
-          on cruise / disconnect. Decorative (CompanionMark stays aria-hidden). */}
       <div className="cm-rail-brand" style={railStyles.brand} title="CMspark" aria-label="CMspark">
-        <CompanionMark size={16} />
+        <Mascot size={16} />
       </div>
       <div style={inConversation ? railStyles.cluster : {display: "none"}}>
       {!compact && <button

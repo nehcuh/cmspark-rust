@@ -23,6 +23,13 @@ struct Editor {
     shared: bool,
 }
 
+impl Profile {
+    pub(crate) fn current_in(&self, db: &Store) -> bool {
+        profile::panel::available(db, self)
+            && profile::list(db).is_ok_and(|list| list.contains(self))
+    }
+}
+
 impl Tools {
     pub(super) fn form_available(&self) -> bool {
         #[cfg(target_os = "macos")]
@@ -57,12 +64,11 @@ impl Tools {
         self.conversation
             .as_ref()
             .is_none_or(|s| s.link.active() && db.is_some_and(|db| db.selected == s.thread))
-            && self.profiles.selected.as_ref().is_none_or(|p| {
-                db.is_some_and(|db| {
-                    profile::panel::available(db, p)
-                        && profile::list(db).is_ok_and(|list| list.contains(p))
-                })
-            })
+            && self
+                .profiles
+                .selected
+                .as_ref()
+                .is_none_or(|p| db.is_some_and(|db| p.current_in(db)))
     }
 
     fn destination(&self, cx: &App) -> Result<Target> {

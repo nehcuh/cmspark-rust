@@ -32,6 +32,31 @@ fn subtitle(entry: &Entry) -> String {
     format!("{} · {note}", entry.source)
 }
 
+impl Entry {
+    pub(crate) fn preview_skill(&self, db: &Store) -> Result<String> {
+        if !matches!(self.kind, Kind::SavedSkill) {
+            return Err("请先选择已安装的技能。".into());
+        }
+        db.approved_skill(&self.name)?["content"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "读取技能失败。".into())
+    }
+
+    /// Both editors append only the exact text explicitly reviewed.
+    pub(crate) fn append_skill(&self, db: &Store, shown: &str, draft: &str) -> Result<String> {
+        if self.preview_skill(db)? != shown {
+            return Err("技能已变化，请返回并重新查看。".into());
+        }
+        let separator = if draft.is_empty() { "" } else { "\n\n" };
+        let next = format!("{draft}{separator}参考技能「{}」\n{shown}", self.name);
+        if next.len() > 32 * 1024 {
+            return Err("内容过长，请缩短草稿后再试。".into());
+        }
+        Ok(next)
+    }
+}
+
 impl Workspace {
     pub(super) fn open_hub(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.studio.tools.hub.is_none() {
@@ -264,31 +289,17 @@ impl Workspace {
                 Ok(format!("已保存 {}，可在「已安装」中查看。", item.name))
             }
             Kind::SavedSkill => {
-                let current = db.approved_skill(&item.name)?;
-                let body = current["content"].as_str().ok_or("读取技能失败。")?;
                 if !detail {
                     let mut preview = item.clone();
-                    preview.description = body.to_owned();
+                    preview.description = item.preview_skill(db)?;
                     h.review = Some(Arc::new(preview));
                     return Ok(String::new());
-                }
-                if body != item.description {
-                    return Err("技能已变化，请返回并重新查看。".into());
                 }
                 if self.busy() || self.archived || self.unread_draft {
                     return Err("请先打开可编辑的对话。".into());
                 }
-                let draft = self.input.read(cx).value();
-                let next = format!(
-                    "{}{}参考技能「{}」\n{}",
-                    draft,
-                    if draft.is_empty() { "" } else { "\n\n" },
-                    item.name,
-                    body
-                );
-                if next.len() > 32 * 1024 {
-                    return Err("内容过长，请缩短草稿后再试。".into());
-                }
+                let next =
+                    item.append_skill(db, &item.description, &self.input.read(cx).value())?;
                 self.page(Page::Chat, w, cx);
                 self.set_input(next, w, cx);
                 self.draft_later(cx);

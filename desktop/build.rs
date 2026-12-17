@@ -12,6 +12,15 @@ fn read(path: &Path) -> String {
 }
 
 fn main() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // GPUI loads icon group 1. Explorer and the setup wizard use this
+        // same binary, including when no Start menu shortcut exists yet.
+        println!("cargo:rerun-if-changed=cmspark.rc");
+        println!("cargo:rerun-if-changed=assets/cmspark.ico");
+        embed_resource::compile("cmspark.rc", embed_resource::NONE)
+            .manifest_required()
+            .expect("compile the CMspark Windows icon");
+    }
     let root = Path::new("assets/packs");
     println!("cargo:rerun-if-changed={}", root.display());
     let mut catalog = Vec::new();

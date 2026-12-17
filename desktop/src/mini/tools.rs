@@ -84,8 +84,12 @@ struct Tool {
     input: Entity<TextareaState>,
     destination: usize,
     target: Option<crate::runtime::Model>,
+    target_revision: u64,
     description: String,
     image: Option<Arc<Image>>,
+    quick: bool,
+    recognized: Option<Zeroizing<String>>,
+    progress: String,
     stop: Option<Arc<AtomicBool>>,
     output: String,
     error: String,
@@ -106,7 +110,11 @@ pub(super) fn open(kind: Kind, png: Option<Zeroizing<Vec<u8>>>, cx: &mut Context
         }),
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(472.), px(504.)),
+            if kind == Kind::ImageTranslation {
+                size(px(510.), px(558.))
+            } else {
+                size(px(472.), px(504.))
+            },
             cx,
         ))),
         window_min_size: Some(size(px(380.), px(380.))),
@@ -124,7 +132,7 @@ pub(super) fn open(kind: Kind, png: Option<Zeroizing<Vec<u8>>>, cx: &mut Context
                         return;
                     }
                     crate::menu::raise(w, cx);
-                    if s.kind.mode() == "ocr" {
+                    if s.kind.mode() == "ocr" || s.quick {
                         s.submit(Intent::Submit, cx);
                     }
                 });
@@ -202,7 +210,11 @@ impl Tool {
             kind,
             input,
             destination: 0,
+            quick: cfg!(target_os = "macos") && kind == Kind::ImageTranslation,
+            recognized: None,
+            progress: String::new(),
             target: None,
+            target_revision: 0,
             description: String::new(),
             image: png.map(|mut v| {
                 Arc::new(Image::from_bytes(ImageFormat::Png, std::mem::take(&mut *v)))
@@ -223,6 +235,7 @@ impl Tool {
         })
     }
     fn cancel(&mut self) {
+        self.progress.clear();
         if let Some(stop) = self.stop.take() {
             stop.store(true, Ordering::Release);
         }
@@ -235,6 +248,7 @@ impl Tool {
         })
     }
     fn sync_target(&mut self, cx: &App) {
+        self.target_revision = self.target_revision.wrapping_add(1);
         self.target = None;
         self.description = match self.kind.mode() {
             "search" => "在本机检索知识库与历史对话".into(),
@@ -263,9 +277,59 @@ impl Tool {
         }
         cx.notify();
     }
+    // A delayed click must still belong to the receiver, action and job
+    // shown in the frame on which the button was pressed.
+    fn run_clicked(
+        &mut self,
+        mode: &str,
+        revision: u64,
+        job: Option<&Arc<AtomicBool>>,
+        cx: &mut Context<Self>,
+    ) {
+        match (&self.stop, job) {
+            (Some(current), Some(shown)) if Arc::ptr_eq(current, shown) => {
+                self.cancel();
+                cx.notify();
+            }
+            (None, None)
+                if self.request_mode() == mode
+                    && (matches!(mode, "ocr" | "search") || self.target_revision == revision) =>
+            {
+                self.submit(Intent::Submit, cx)
+            }
+            _ => {}
+        }
+    }
+
+    fn request_mode(&self) -> &'static str {
+        if self.quick {
+            if self.recognized.is_some() {
+                "quick"
+            } else {
+                "ocr"
+            }
+        } else {
+            self.kind.mode()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn choose_quick(&mut self, quick: bool, cx: &mut Context<Self>) {
+        if self.kind != Kind::ImageTranslation || self.stop.is_some() || self.quick == quick {
+            return;
+        }
+        self.quick = quick;
+        self.output.clear();
+        self.error.clear();
+        if quick && self.recognized.is_none() {
+            self.submit(Intent::Submit, cx);
+        }
+        cx.notify();
+    }
+
     fn start(&mut self, intent: Intent, cx: &mut Context<Self>) -> crate::Result<()> {
         let input = self.input.read(cx).value().to_string();
-        let mode = self.kind.mode();
+        let mode = self.request_mode();
         let app = self.owner.upgrade().ok_or("工作区已关闭")?;
         let s = app.read(cx);
         let mut m = json!({});
@@ -279,7 +343,8 @@ impl Tool {
             {
                 return Err("模型已变化，请重新核对。".into());
             }
-            Some(s.local_mini_model(mode)?)
+            // Both modes use the screenshot task's reviewed model.
+            Some(s.local_mini_model(self.kind.mode())?)
         };
         #[cfg(target_os = "macos")]
         let language = s.local.as_ref().and_then(crate::Store::activity_language);
@@ -335,7 +400,10 @@ impl Tool {
             m["source_language"] = json!("auto");
             m["language"] = json!(LANGUAGES[self.destination]);
         }
-        if let Some(image) = &self.image {
+        if mode == "quick" {
+            let source = self.recognized.as_ref().ok_or("请先在本机识别文字。")?;
+            m["text"] = json!(source.as_str());
+        } else if let Some(image) = &self.image {
             if mode != "ocr" && image.bytes.len() > 4 * 1024 * 1024 {
                 return Err("请缩小选区，图片模型上限为 4 MiB。".into());
             }
@@ -344,6 +412,11 @@ impl Tool {
         let slot = app.update(cx, |s, _| s.mini_worker())?;
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = Some(stop.clone());
+        let show_progress = self.kind == Kind::ImageTranslation;
+        let mut watch = mini::progress::Watch::new(mode);
+        if show_progress {
+            self.progress = watch.status();
+        }
         self.output.clear();
         let owner = self.owner.clone();
 
@@ -354,8 +427,7 @@ impl Tool {
             } else {
                 let worker = stop.clone();
                 let (tx, rx) = async_channel::bounded(1);
-                let started = std::time::Instant::now();
-                let deadline = Duration::from_secs(if mode == "ocr" { 40 } else { 300 });
+                let progress = watch.progress.clone();
                 let thread =
                     std::thread::Builder::new()
                         .name("mini-tool".into())
@@ -367,15 +439,16 @@ impl Tool {
                                 model,
                                 language,
                                 worker,
+                                progress,
                             ));
                         });
+                let mut last_display = std::time::Instant::now();
                 loop {
                     if stop.load(Ordering::Acquire) {
                         return;
                     }
-                    if thread.is_err() || started.elapsed() >= deadline {
-                        stop.store(true, Ordering::Release);
-                        break Err("操作超时或无法启动。".to_owned());
+                    if thread.is_err() {
+                        break Err("操作无法启动。".to_owned());
                     }
                     match rx.try_recv() {
                         Ok(data) => break data,
@@ -383,6 +456,23 @@ impl Tool {
                             break Err("操作异常结束。".into());
                         }
                         Err(_) => {
+                            if let Some(reason) = watch.timeout() {
+                                stop.store(true, Ordering::Release);
+                                break Err(reason.to_owned());
+                            }
+                            if show_progress && last_display.elapsed() >= Duration::from_millis(250)
+                            {
+                                last_display = std::time::Instant::now();
+                                let next = watch.status();
+                                let _ = this.update(cx, |tool, cx| {
+                                    if tool.stop.as_ref().is_some_and(|p| Arc::ptr_eq(p, &stop))
+                                        && tool.progress != next
+                                    {
+                                        tool.progress = next;
+                                        cx.notify();
+                                    }
+                                });
+                            }
                             cx.background_executor()
                                 .timer(Duration::from_millis(60))
                                 .await
@@ -395,6 +485,7 @@ impl Tool {
                     return;
                 }
                 tool.stop = None;
+                tool.progress.clear();
                 if !tool.available(cx)
                     || tool
                         .target
@@ -419,7 +510,24 @@ impl Tool {
                                 tool.error = "没有找到相符的内容。".into();
                             }
                         }
-                        Ok(v) => tool.output = result_text(&v),
+                        Ok(v) if mode == "ocr" && tool.quick => {
+                            let text = result_text(&v);
+                            if text.trim().is_empty()
+                                || text.encode_utf16().count() > 16000
+                                || text.contains('\0')
+                            {
+                                tool.error =
+                                    "未识别到可翻译的文字或选区过长。请缩小选区，或选择保留版式。"
+                                        .into();
+                            } else {
+                                tool.destination = suggested_language(&text);
+                                tool.recognized = Some(Zeroizing::new(text));
+                            }
+                        }
+                        Ok(v) => match translation_message(&v) {
+                            Some(message) => tool.error = message.into(),
+                            None => tool.output = result_text(&v),
+                        },
                         Err(e) => tool.error = e,
                     }
                 }
@@ -428,6 +536,33 @@ impl Tool {
         })
         .detach();
         Ok(())
+    }
+}
+fn suggested_language(text: &str) -> usize {
+    // Offer English for predominantly Chinese UI text; the selected language
+    // remains visible and editable before anything is sent.
+    let han = text
+        .chars()
+        .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+        .count();
+    if han >= 4
+        && han * 2 >= text.chars().filter(|c| c.is_alphabetic()).count()
+        && !text
+            .chars()
+            .any(|c| matches!(c,'\u{3040}'..='\u{30ff}'|'\u{ac00}'..='\u{d7a3}'))
+    {
+        LANGUAGES.iter().position(|l| *l == "English").unwrap_or(0)
+    } else {
+        0
+    }
+}
+fn translation_message(v: &Value) -> Option<&'static str> {
+    match v["translation"]["status"].as_str()? {
+        "mixed" => Some("识别到多种语言，请缩小选区或分段翻译。"),
+        "no_match" => Some("没有需要转换的文字，请核对目标语言。"),
+        "unreadable" => Some("模型未能识别原文，请重新框选。"),
+        _ if result_text(v).trim().is_empty() => Some("模型没有返回可显示的译文。"),
+        _ => None,
     }
 }
 fn result_text(v: &Value) -> String {
@@ -471,11 +606,15 @@ impl Render for Tool {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
         let busy = self.stop.is_some();
-        let mode = self.kind.mode();
+        let mode = self.request_mode();
+        let target_revision = self.target_revision;
+        let displayed_job = self.stop.clone();
+        let translating_image = self.kind == Kind::ImageTranslation;
         let action = match mode {
             "search" => "搜索",
             "ask" => "发送图片和问题",
             "ocr" => "重新识别",
+            "quick" => "只发文字并翻译",
             "read-image" => "发送图片并识字",
             "layout" => "发送图片并翻译",
             _ => "翻译",
@@ -487,6 +626,7 @@ impl Render for Tool {
             .text_color(t.foreground)
             .p_4()
             .gap_3()
+            .when(translating_image, |root| root.gap_2())
             .child(
                 div()
                     .text_size(px(12.))
@@ -498,7 +638,51 @@ impl Render for Tool {
         {
             root = root.on_action(|_: &crate::CloseWorkspace, w, _| w.remove_window());
         }
-        if let Some(image) = &self.image {
+        #[cfg(target_os = "macos")]
+        if translating_image {
+            root = root.child(
+                h_flex().gap_1().children(
+                    [
+                        (true, "文字快译", "mini-quick"),
+                        (false, "保留版式", "mini-layout"),
+                    ]
+                    .map(|(quick, label, id)| {
+                        Button::new(id)
+                            .small()
+                            .ghost()
+                            .selected(self.quick == quick)
+                            .label(label)
+                            .disabled(busy)
+                            .on_click(cx.listener(move |s, _, _, cx| s.choose_quick(quick, cx)))
+                    }),
+                ),
+            );
+        }
+        if self.quick
+            && let Some(text) = &self.recognized
+        {
+            root = root.child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(t.secondary_foreground)
+                            .child("本机识别 · 仅发送下方文字，网关可能转发"),
+                    )
+                    .child(
+                        div()
+                            .id("mini-source")
+                            .max_h(px(105.))
+                            .overflow_y_scroll()
+                            .rounded_lg()
+                            .bg(t.muted)
+                            .p_2()
+                            .text_size(px(13.))
+                            .child(text.to_string()),
+                    ),
+            );
+        } else if let Some(image) = &self.image {
             root = root.child(
                 img(image.clone())
                     .w_full()
@@ -520,7 +704,12 @@ impl Render for Tool {
                         .disabled(busy)
                         .label(*lang)
                         .on_click(cx.listener(move |s, _, _, cx| {
+                            if s.stop.is_some() || s.destination == idx {
+                                return;
+                            }
                             s.destination = idx;
+                            s.output.clear();
+                            s.error.clear();
                             cx.notify()
                         }))
                 }),
@@ -534,13 +723,8 @@ impl Render for Tool {
                         .primary()
                         .disabled(!busy && disabled)
                         .label(if busy { "停止" } else { action })
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            if s.stop.is_some() {
-                                s.cancel();
-                                cx.notify();
-                            } else {
-                                s.submit(Intent::Submit, cx)
-                            }
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.run_clicked(mode, target_revision, displayed_job.as_ref(), cx)
                         })),
                 )
                 .when(!self.output.is_empty(), |r| {
@@ -588,6 +772,14 @@ impl Render for Tool {
                     )
                 }),
         )
+        .when(!self.progress.is_empty(), |d| {
+            d.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(t.secondary_foreground)
+                    .child(self.progress.clone()),
+            )
+        })
         .when(!self.error.is_empty(), |d| {
             d.child(
                 div()
@@ -782,9 +974,31 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    mod quick;
+
+    fn open_translation(
+        cx: &mut TestAppContext,
+        base: String,
+        png: Vec<u8>,
+    ) -> (AnyWindowHandle, Entity<Tool>) {
+        let (main, app) = crate::tests::fixture(cx, false);
+        main.update(cx,|_,_,cx|{
+            app.update(cx, |s,cx| {
+                s.chosen="chat".into();
+                let db=s.local.as_ref().unwrap();
+                let save=|action:Value| db.host_config(&json!({"type":"model.center.save","config_revision":db.host_config_revision().unwrap(),"action":action})).response;
+                let created=save(json!({"kind":"create","name":"image","provider":{"protocol":"openai","base_url":base,"model_name":"image-translator"}}));
+                let selected=save(json!({"kind":"bind","scope":"image_translation","profile_id":created["model_center"]["profiles"][0]["id"]}));
+                assert_eq!(selected["type"],"model.center.state");
+                open(Kind::ImageTranslation,Some(zeroize::Zeroizing::new(png)),cx);
+            });
+        }).unwrap();
+        current(cx, main)
+    }
+
     #[gpui_kit::test]
     fn screenshot_translation_sends_only_to_its_confirmed_image_model(cx: &mut TestAppContext) {
-        let (main, app) = crate::tests::fixture(cx, false);
         let (base, server) = crate::inference::tests::serve(|socket, headers, bytes| {
             assert!(!headers.to_ascii_lowercase().contains("authorization:"));
             let request: Value = serde_json::from_slice(&bytes).unwrap();
@@ -800,21 +1014,22 @@ mod tests {
             let frame = json!({"choices":[{"delta":{"content":result.to_string()}}]});
             write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {frame}\n\ndata: [DONE]\n\n").unwrap();
         });
-        main.update(cx,|_,_,cx|{
-            app.update(cx, |s,cx| {
-                s.chosen="chat".into();
-                let db=s.local.as_ref().unwrap();
-                let save=|action:Value| db.host_config(&json!({"type":"model.center.save","config_revision":db.host_config_revision().unwrap(),"action":action})).response;
-                let created=save(json!({"kind":"create","name":"image","provider":{"protocol":"openai","base_url":base,"model_name":"image-translator"}}));
-                let selected=save(json!({"kind":"bind","scope":"image_translation","profile_id":created["model_center"]["profiles"][0]["id"]}));
-                assert_eq!(selected["type"],"model.center.state");
-                let png=crate::store::host_activity::MiniTodo::fixture(0,"").png().to_vec();
-                open(Kind::ImageTranslation,Some(zeroize::Zeroizing::new(png)),cx);
-            });
-        }).unwrap();
-        let (window, tool) = current(cx, main);
+        let png = crate::store::host_activity::MiniTodo::fixture(0, "")
+            .png()
+            .to_vec();
+        let (window, tool) = open_translation(cx, base, png);
         window
             .update(cx, |_, w, cx| {
+                #[cfg(target_os = "macos")]
+                {
+                    if tool.read(cx).stop.is_some() {
+                        w.click("mini-run", cx);
+                        w.render_frame(cx);
+                    }
+                    w.click("mini-layout", cx);
+                    w.render_frame(cx);
+                    assert!(!tool.read(cx).quick);
+                }
                 assert!(tool.read(cx).stop.is_none());
                 assert!(tool.read(cx).description.contains("image-translator"));
                 w.click("mini-run", cx);
