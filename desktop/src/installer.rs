@@ -268,14 +268,21 @@ struct Receipt {
     prior: Option<Revision>,
     next: Option<Revision>,
     icon: String,
+    // Transient only. Settled receipts remain readable by earlier versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_icon: Option<String>,
     link: String,
 }
 
 impl Receipt {
     fn load(p: &Paths) -> Result<(Self, String)> {
         let data = bytes(&p.receipt(), 8192)?;
-        let item: Self = serde_json::from_slice(&data).map_err(|_| INVALID)?;
+        let mut item: Self = serde_json::from_slice(&data).map_err(|_| INVALID)?;
         if item.format != FORMAT
+            || hex::decode_to_slice(&item.icon, &mut [0u8; 32]).is_err()
+            || item.next_icon.as_ref().is_some_and(|next| {
+                item.next.is_some() || *next == item.icon || *next != sha(IMAGE)
+            })
             || [&item.prior, &item.next]
                 .into_iter()
                 .flatten()
@@ -293,7 +300,13 @@ impl Receipt {
                 return Err(INVALID.into());
             }
         }
-        verified(&p.icon(), &item.icon)?;
+        // An interrupted icon replacement can leave the old file or this
+        // installer's embedded artwork. Never adopt an unrecorded third file.
+        let actual = sha(&bytes(&p.icon(), LIMIT)?);
+        if actual != item.icon && item.next_icon.as_ref() != Some(&actual) {
+            return Err(INVALID.into());
+        }
+        item.icon = actual;
         verified(&p.link, &item.link)?;
         if let Some(prior) = &item.prior {
             verified(&p.backup(prior), &prior.sha)?;
@@ -305,6 +318,20 @@ impl Receipt {
         let data = serde_json::to_vec(self).map_err(|_| FAILED)?;
         publish(&p.receipt(), &data, old, false)?;
         Ok(sha(&data))
+    }
+
+    fn refresh_icon(&mut self, p: &Paths, receipt: &str) -> Result<()> {
+        let next = sha(IMAGE);
+        if self.icon == next {
+            return Ok(());
+        }
+        self.next_icon = Some(next.clone());
+        let pending = self.save(p, Some(receipt))?;
+        publish(&p.icon(), IMAGE, Some(&self.icon), false)?;
+        self.icon = next;
+        self.next_icon = None;
+        self.save(p, Some(&pending))?;
+        Ok(())
     }
 
     // A crash between the receipt update and binary replacement leaves
@@ -356,6 +383,7 @@ fn initial(p: &Paths, rev: Revision, body: &[u8]) -> Result<()> {
             prior: None,
             next: None,
             icon,
+            next_icon: None,
             link,
         }
         .save(p, None)?;
@@ -407,6 +435,11 @@ fn apply(action: Action, p: &Paths, source: Option<(Version, Vec<u8>)>) -> Resul
     let (mut item, mut receipt) = Receipt::load(p)?;
     item.reconcile(p, &mut receipt)?;
     let current = verified(&p.program(), &item.current.sha)?;
+    if item.next_icon.take().is_some() {
+        // load() resolved the accepted icon on disk. Finish that transaction
+        // before another operation can change the binary or remove files.
+        receipt = item.save(p, Some(&receipt))?;
+    }
     let (rev, body) = match action {
         Action::Install => {
             let (rev, body) = target.ok_or(INVALID)?;
@@ -441,19 +474,23 @@ fn apply(action: Action, p: &Paths, source: Option<(Version, Vec<u8>)>) -> Resul
             return Ok(());
         }
     };
-    if rev.sha == item.current.sha {
-        return Ok(());
+    if rev.sha != item.current.sha {
+        let backup = p.backup(&item.current);
+        if exists(&backup)? {
+            verified(&backup, &item.current.sha)?;
+        } else {
+            publish(&backup, &current, None, false)?;
+        }
+        item.next = Some(rev);
+        receipt = item.save(p, Some(&receipt))?;
+        publish(&p.program(), &body, Some(&item.current.sha), true)?;
+        item.reconcile(p, &mut receipt)?;
     }
-    let backup = p.backup(&item.current);
-    if exists(&backup)? {
-        verified(&backup, &item.current.sha)?;
-    } else {
-        publish(&backup, &current, None, false)?;
+    // The launcher keeps a stable path across upgrades and binary rollbacks.
+    if install {
+        item.refresh_icon(p, &receipt)?;
     }
-    item.next = Some(rev);
-    receipt = item.save(p, Some(&receipt))?;
-    publish(&p.program(), &body, Some(&item.current.sha), true)?;
-    item.reconcile(p, &mut receipt)
+    Ok(())
 }
 
 #[cfg(test)]

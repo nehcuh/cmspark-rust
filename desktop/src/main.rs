@@ -225,7 +225,6 @@ struct Workspace {
     connection: String,
     input: Entity<TextareaState>,
     list: Entity<MessageScrollerState>,
-    brand: Arc<RenderImage>,
     cat: Arc<RenderImage>,
     notice: String,
     _subs: Vec<Subscription>,
@@ -414,12 +413,6 @@ impl Workspace {
                 }
             }
         });
-        let brand = Image::from_bytes(
-            ImageFormat::Png,
-            include_bytes!("../assets/cmspark.png").to_vec(),
-        )
-        .to_image_data(cx.svg_renderer())
-        .expect("品牌图标");
         let cat = ui::mascot(cx);
         let rows = local.as_ref().map(|s| s.list("", false)).transpose();
         let notice = match &rows {
@@ -493,7 +486,6 @@ impl Workspace {
             connection: String::new(),
             input,
             list: cx.new(|cx| MessageScrollerState::new(0, cx).with_uniform_item_height(px(116.))),
-            brand,
             cat,
             notice,
             _subs: subs,
@@ -1602,6 +1594,9 @@ fn main() {
             let options = WindowOptions {
                 focus: !snapshot,
                 show: !snapshot,
+                // Match the Linux launcher's io.cmspark.Native.desktop icon.
+                #[cfg(target_os = "linux")]
+                app_id: Some("io.cmspark.Native".into()),
                 titlebar: Some(TitlebarOptions {
                     title: Some("CMspark".into()),
                     appears_transparent: true,

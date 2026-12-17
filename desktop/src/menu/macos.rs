@@ -9,7 +9,7 @@ use objc2_app_kit::{
     NSAccessibility, NSImage, NSMenu, NSMenuItem, NSSquareStatusItemLength, NSStatusBar,
     NSStatusBarButton, NSStatusItem,
 };
-use objc2_foundation::{NSObject, NSObjectProtocol, NSString, ns_string};
+use objc2_foundation::{NSData, NSObject, NSObjectProtocol, NSSize, NSString, ns_string};
 use std::cell::Cell;
 
 pub(super) fn hide_workspace(window: &gpui_kit::Window) -> Option<()> {
@@ -86,6 +86,18 @@ fn symbol(name: &str, description: &NSString) -> Option<Retained<NSImage>> {
     Some(image)
 }
 
+fn mini_icon() -> Option<Retained<NSImage>> {
+    use objc2::AnyThread;
+
+    let data = NSData::with_bytes(super::tray_png());
+    let image = NSImage::initWithData(NSImage::alloc(), &data)?;
+    // Keep the 2x pixels and the cat's colors when AppKit draws the status item.
+    image.setSize(NSSize::new(16., 16.));
+    image.setTemplate(false);
+    image.setAccessibilityDescription(Some(ns_string!("CMspark")));
+    Some(image)
+}
+
 /// Owned by the GPUI workspace. The retained AppKit controls keep this !Send.
 pub struct Menu {
     status: Retained<NSStatusItem>,
@@ -143,21 +155,25 @@ impl Menu {
         })
     }
     pub fn update(&self, recording: bool, jobs: usize) {
-        if self.state.replace(Some((recording, jobs))) == Some((recording, jobs)) {
+        let previous = self.state.replace(Some((recording, jobs)));
+        if previous == Some((recording, jobs)) {
+            return;
+        }
+        self.tasks.setTitle(&NSString::from_str(&tasks_title(jobs)));
+        if previous.is_some_and(|(was_recording, _)| was_recording == recording) {
             return;
         }
         self.stop.setEnabled(recording);
         self.stop.setHidden(!recording);
-        self.tasks.setTitle(&NSString::from_str(&tasks_title(jobs)));
-        let (icon, label) = if recording {
-            ("record.circle.fill", "CMspark · 录制中")
+        let (image, label) = if recording {
+            let label = ns_string!("CMspark · 录制中");
+            (symbol("record.circle.fill", label), label)
         } else {
-            ("sparkles", "CMspark")
+            (mini_icon(), ns_string!("CMspark"))
         };
-        let label = NSString::from_str(label);
-        self.button.setToolTip(Some(&label));
-        self.button.setAccessibilityLabel(Some(&label));
-        if let Some(image) = symbol(icon, &label) {
+        self.button.setToolTip(Some(label));
+        self.button.setAccessibilityLabel(Some(label));
+        if let Some(image) = image {
             self.button.setTitle(ns_string!(""));
             self.button.setImage(Some(&image));
         } else {
@@ -165,7 +181,7 @@ impl Menu {
             self.button.setTitle(if recording {
                 ns_string!("●")
             } else {
-                ns_string!("✦")
+                ns_string!("猫")
             });
         }
     }
@@ -181,6 +197,19 @@ impl Drop for Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mini_icon_keeps_color_and_status_size() {
+        objc2::rc::autoreleasepool(|_| {
+            let image = mini_icon().expect("embedded Mini icon");
+            assert_eq!(image.size(), NSSize::new(16., 16.));
+            assert!(!image.isTemplate());
+            assert_eq!(
+                image.accessibilityDescription().as_deref(),
+                Some(ns_string!("CMspark"))
+            );
+        });
+    }
 
     #[test]
     fn only_known_visible_enabled_rows_dispatch() {

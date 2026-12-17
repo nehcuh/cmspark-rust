@@ -286,16 +286,20 @@ function logToCompanion(level: LogLevel, event: string, data: Record<string, unk
 
 function showDisconnectedNotification() {
   if (lastNotifiedState === "disconnected") return
-  lastNotifiedState = "disconnected"
 
   try {
+    // Plasmo fingerprints the packaged PNG names. Follow the installed manifest.
+    const icons = chrome.runtime.getManifest().icons
+    const icon = icons?.[128] ?? Object.values(icons ?? {}).at(-1)
+    if (!icon) return
     chrome.notifications.create(NOTIFICATION_ID, {
       type: "basic",
-      iconUrl: chrome.runtime.getURL("icon128.png"),
-      title: "CMspark Agent 未运行",
-      message: "Companion 守护进程未启动，请点击菜单栏图标启动",
+      iconUrl: chrome.runtime.getURL(icon),
+      title: "CMspark 桌面端未连接",
+      message: "请打开 CMspark，在「设置 → 浏览器扩展」中检查连接。",
       priority: 1,
     })
+    lastNotifiedState = "disconnected"
   } catch {
     // Notifications may fail in some contexts; ignore gracefully.
   }

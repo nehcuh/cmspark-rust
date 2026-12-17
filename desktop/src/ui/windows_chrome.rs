@@ -29,7 +29,7 @@ impl Workspace {
                     .flex_1()
                     .text_size(px(12.))
                     .text_color(theme.secondary_foreground)
-                    .child(img(self.brand.clone()).size(px(16.)))
+                    .child(img(self.cat.clone()).size(px(16.)))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("CMspark"))
                     .when(w.viewport_size().width >= px(680.), |row| {
                         row.child(

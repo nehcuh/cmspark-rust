@@ -23,6 +23,16 @@ mod windows;
 use crate::Event;
 use async_channel::Sender;
 
+// One 32px Mini raster for every tray. Win32's CreateIconFromResourceEx
+// needs DWORD alignment, which a PNG at an offset in an ICO need not have.
+fn tray_png() -> &'static [u8] {
+    #[repr(C, align(4))]
+    struct Aligned<T: ?Sized>(T);
+    static ICON: &Aligned<[u8]> =
+        &Aligned(*include_bytes!("../assets/CMspark.iconset/icon_32x32.png"));
+    &ICON.0
+}
+
 // A full workspace channel must not block a native callback or drop a
 // command. Always go through the same FIFO, even when there is room now,
 // so that a later click cannot overtake a pending stop.
@@ -190,6 +200,15 @@ pub(crate) use windows::{dismiss_countdown, panel_visible};
 mod tests {
     use super::*;
     use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn tray_uses_aligned_mini_artwork() {
+        let png = tray_png();
+        assert_eq!(png.as_ptr().align_offset(4), 0);
+        let icon = image::load_from_memory_with_format(png, image::ImageFormat::Png).unwrap();
+        assert_eq!((icon.width(), icon.height()), (32, 32));
+        assert!(icon.color().has_alpha());
+    }
 
     // Keep the workspace full until the callback has returned and its menu
     // has been dropped. Then require the exact click sequence, once each.

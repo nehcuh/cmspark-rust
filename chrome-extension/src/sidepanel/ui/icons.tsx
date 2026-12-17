@@ -1,6 +1,5 @@
 // Lightweight stroke icons (16×16 default). currentColor for theming.
 import type { CSSProperties, ReactNode } from "react"
-import { tokens } from "./tokens"
 
 export type IconProps = {
   size?: number
@@ -217,25 +216,6 @@ export function IconList(p: IconProps) {
       <path d="M8 7h10M8 12h10M8 17h7" />
       <path d="M5 7h.01M5 12h.01M5 17h.01" />
     </Svg>
-  )
-}
-
-/** Shared connection-spark geometry from scripts/lib/brand-icon.mjs. Decorative, never process state. */
-export function CompanionMark({ size = 92 }: { size?: number }) {
-  const color = `var(--cm-brand-ink, ${tokens.textSecondary})`
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill={color}
-      aria-hidden
-      style={{ display: "block", flexShrink: 0 }}
-    >
-      <path d="M5 5 12 12 5 19M12 12H20" fill="none" stroke={color} strokeWidth="2.3" strokeLinecap="round" />
-      <circle cx="5" cy="5" r="2.3" /><circle cx="5" cy="19" r="2.3" /><circle cx="20" cy="12" r="2.3" />
-      <path d="m12 7.5 4.5 4.5-4.5 4.5L7.5 12Z" />
-    </svg>
   )
 }
 

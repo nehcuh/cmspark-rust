@@ -1,47 +1,59 @@
-// Generate crisp extension and app icons from the shared CMspark geometry.
-import { writeFileSync, mkdirSync, existsSync } from "node:fs"
-import { join, dirname } from "node:path"
+// Mini is the only artwork. Desktop builds consume the committed icons offline.
+import { readFile, mkdir, writeFile } from "node:fs/promises"
+import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { renderMark, encodePNG, markSvg } from "./lib/brand-icon.mjs"
-const assetsDir = join(dirname(fileURLToPath(import.meta.url)), "..", "assets")
-if (!existsSync(assetsDir)) mkdirSync(assetsDir, { recursive: true })
+import sharp from "sharp"
 
-// Chrome extension icons (connection mark)
+const desktop = fileURLToPath(new URL("../../desktop/assets/", import.meta.url))
+const extension = fileURLToPath(new URL("../assets/", import.meta.url))
+const source = await readFile(join(desktop, "mini.svg"))
+const cache = new Map()
+
+async function png(size) {
+  if (!cache.has(size)) {
+    // Oversample fine strokes before shrinking so the eyes survive at 16px.
+    const image = await sharp(source, { density: Math.max(72, size * 2 * 72 / 256) })
+      .resize(size, size).png({ compressionLevel: 9 }).toBuffer()
+    cache.set(size, image)
+  }
+  return cache.get(size)
+}
+
+async function windowsIcon() {
+  const sizes = [16, 24, 32, 48, 64, 128, 256]
+  const header = Buffer.alloc(6 + sizes.length * 16)
+  header.writeUInt16LE(1, 2)
+  header.writeUInt16LE(sizes.length, 4)
+  const parts = [header]
+  let offset = header.length
+  for (const [index, size] of sizes.entries()) {
+    const frame = await png(size)
+    const at = 6 + index * 16
+    header[at] = header[at + 1] = size === 256 ? 0 : size
+    header.writeUInt16LE(1, at + 4)
+    header.writeUInt16LE(32, at + 6)
+    header.writeUInt32LE(frame.length, at + 8)
+    header.writeUInt32LE(offset, at + 12)
+    parts.push(frame)
+    offset += frame.length
+  }
+  return Buffer.concat(parts)
+}
+
+await mkdir(extension, { recursive: true })
 for (const size of [16, 32, 48, 64, 128]) {
-  const pixels = renderMark(size, "green")
-  const png = encodePNG(size, size, pixels)
-  const out = join(assetsDir, `icon${size}.png`)
-  writeFileSync(out, png)
-  console.log(`  icon${size}.png (${png.length} bytes)`)
+  await writeFile(join(extension, `icon${size}.png`), await png(size))
 }
+await writeFile(join(extension, "icon.png"), await png(128))
 
-// Also write the base icon.png (128px master)
-const master128 = encodePNG(128, 128, renderMark(128, "green"))
-writeFileSync(join(assetsDir, "icon.png"), master128)
-console.log(`  icon.png (${master128.length} bytes)`)
-
-// Larger icons for macOS .icns (.iconset folder)
-const iconsetDir = join(assetsDir, "CMspark.iconset")
-if (!existsSync(iconsetDir)) mkdirSync(iconsetDir, { recursive: true })
-
-const iconsetSizes = [
-  [16, "icon_16x16.png"],
-  [32, "icon_16x16@2x.png"],
-  [32, "icon_32x32.png"],
-  [64, "icon_32x32@2x.png"],
-  [128, "icon_128x128.png"],
-  [256, "icon_128x128@2x.png"],
-  [256, "icon_256x256.png"],
-  [512, "icon_256x256@2x.png"],
-  [512, "icon_512x512.png"],
-  [1024, "icon_512x512@2x.png"],
-]
-for (const [size, name] of iconsetSizes) {
-  const png = encodePNG(size, size, renderMark(size, "green", true))
-  writeFileSync(join(iconsetDir, name), png)
-  console.log(`  ${name} (${png.length} bytes)`)
+if (!process.argv.includes("--extension-only")) {
+  const iconset = join(desktop, "CMspark.iconset")
+  await mkdir(iconset, { recursive: true })
+  for (const size of [16, 32, 128, 256, 512]) {
+    const name = `icon_${size}x${size}`
+    await writeFile(join(iconset, name + ".png"), await png(size))
+    await writeFile(join(iconset, name + "@2x.png"), await png(size * 2))
+  }
+  await writeFile(join(desktop, "cmspark.png"), await png(256))
+  await writeFile(join(desktop, "cmspark.ico"), await windowsIcon())
 }
-
-console.log("\nConnection icon generation complete!")
-
-writeFileSync(join(assetsDir, "brand-mark.svg"), markSvg())

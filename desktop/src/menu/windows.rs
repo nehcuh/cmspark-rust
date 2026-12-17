@@ -249,21 +249,6 @@ unsafe extern "system" fn callback(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
-fn icon_png() -> Option<&'static [u8]> {
-    let ico = include_bytes!("../../assets/cmspark.ico");
-    let count = u16::from_le_bytes(ico.get(4..6)?.try_into().ok()?) as usize;
-    let i = ico
-        .get(6..)?
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .take(count)
-        .find(|d| d[0] == 32 && d[1] == 32)?;
-    let size = u32::from_le_bytes(i[8..12].try_into().ok()?) as usize;
-    let offset = u32::from_le_bytes(i[12..16].try_into().ok()?) as usize;
-    ico.get(offset..offset.checked_add(size)?)
-}
-
 fn publish(icon: &mut NOTIFYICONDATAW, state: State) {
     icon.szTip.fill(0);
     for (dst, unit) in icon
@@ -322,9 +307,7 @@ fn popup(hwnd: HWND, state: State) -> Option<Command> {
 }
 
 fn run(actions: Actions, slot: Arc<Mutex<Shared>>) {
-    let Some(png) = icon_png() else {
-        return;
-    };
+    let png = super::tray_png();
     // SAFETY: window class, icon, callback and message pump all have one
     // owner. The top-level window is never shown. It receives Explorer's
     // TaskbarCreated broadcast so the notification icon survives a restart.
@@ -413,9 +396,6 @@ fn run(actions: Actions, slot: Arc<Mutex<Shared>>) {
 
 #[cfg(test)]
 #[test]
-fn private_tray_icon_is_the_embedded_32_pixel_artwork() {
-    let icon =
-        image::load_from_memory_with_format(icon_png().unwrap(), image::ImageFormat::Png).unwrap();
-    assert_eq!((icon.width(), icon.height()), (32, 32));
+fn unknown_tray_command_is_ignored() {
     assert_eq!(Command::from_item(usize::MAX as isize, true, false), None);
 }
