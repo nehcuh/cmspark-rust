@@ -24,7 +24,7 @@ use std::{
 };
 use tungstenite::WebSocket;
 
-fn connected(peer: u64) -> Update {
+pub(super) fn connected(peer: u64) -> Update {
     Update::Connect {
         peer,
         surface: "panel",
@@ -32,7 +32,7 @@ fn connected(peer: u64) -> Update {
     }
 }
 
-fn next(socket: &mut WebSocket<TcpStream>, kind: &str) -> Value {
+pub(super) fn next(socket: &mut WebSocket<TcpStream>, kind: &str) -> Value {
     for _ in 0..24 {
         let frame = read(socket);
         if frame["type"] == kind {
@@ -46,7 +46,7 @@ fn next(socket: &mut WebSocket<TcpStream>, kind: &str) -> Value {
     panic!("missing {kind}");
 }
 
-fn event(rx: &async_channel::Receiver<Event>) -> Event {
+pub(super) fn event(rx: &async_channel::Receiver<Event>) -> Event {
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
         if let Ok(ev) = rx.try_recv() {
@@ -60,7 +60,7 @@ fn event(rx: &async_channel::Receiver<Event>) -> Event {
     }
 }
 
-fn approve(frame: &Value) -> Value {
+pub(super) fn approve(frame: &Value) -> Value {
     json!({"type":"security.confirmation.response","approved":true,
         "nonce_response":frame["nonce_challenge"],"confirmation_id":frame["confirmation_id"]})
 }

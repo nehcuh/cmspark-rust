@@ -3,7 +3,7 @@
 use super::*;
 use crate::inference::Effort;
 
-const CHAT: &[Effort] = &[
+pub(crate) const CHAT: &[Effort] = &[
     Effort::None,
     Effort::Minimal,
     Effort::Low,
@@ -14,7 +14,7 @@ const CHAT: &[Effort] = &[
 ];
 const AUX: &[Effort] = &[Effort::Low, Effort::None];
 
-fn label(e: Effort) -> &'static str {
+pub(crate) fn label(e: Effort) -> &'static str {
     match e {
         Effort::None => "关闭",
         Effort::Minimal => "最低",
@@ -38,20 +38,33 @@ impl Workspace {
         let (Some(db), Some(e)) = (&self.local, &mut self.task_models) else {
             return;
         };
+        let result = Self::write_effort(db, auxiliary, effort, &e.state["config_revision"]);
+        let fresh = db.host_config(&json!({"type":"model.center.get"})).response;
+        if fresh["type"] == "model.center.state" {
+            e.state = fresh;
+        }
+        if result.is_ok() {
+            self.host_config_changed();
+        }
+        self.notice = result.unwrap_or_else(|e| e);
+        cx.notify();
+    }
+
+    pub(crate) fn write_effort(
+        db: &crate::Store,
+        auxiliary: bool,
+        effort: Effort,
+        revision: &serde_json::Value,
+    ) -> crate::Result<String> {
         let key = if auxiliary {
             "auxiliary_reasoning_effort"
         } else {
             "reasoning_effort"
         };
-        let reply=db.host_config(&json!({"type":"config.set","config_revision":e.state["config_revision"],"config":{"llm":{(key):effort}}}));
-        let fresh = db.host_config(&json!({"type":"model.center.get"})).response;
-        if fresh["type"] == "model.center.state" {
-            e.state = fresh;
-        }
-        self.notice = match name(&reply.response["type"]) {
+        let reply=db.host_config(&json!({"type":"config.set","config_revision":revision,"config":{"llm":{(key):effort}}}));
+        match name(&reply.response["type"]) {
             "config.updated" if reply.response["config"]["llm"][key] == json!(effort) => {
-                self.host_config_changed();
-                format!(
+                Ok(format!(
                     "{}思考强度已保存为「{}」，下一次请求生效。",
                     if auxiliary {
                         "普通任务"
@@ -59,12 +72,11 @@ impl Workspace {
                         "主对话"
                     },
                     label(effort)
-                )
+                ))
             }
-            "config.conflict" => "配置已在其他窗口更改，未覆盖。请重新选择。".into(),
-            _ => "思考强度保存失败，请检查本机配置。".into(),
-        };
-        cx.notify();
+            "config.conflict" => Err("配置已在其他窗口更改，未覆盖。请重新选择。".into()),
+            _ => Err("思考强度保存失败，请检查本机配置。".into()),
+        }
     }
 
     fn effort_options(&self, auxiliary: bool, selected: Effort, cx: &Context<Self>) -> Div {

@@ -23,6 +23,7 @@ impl Overlay {
             return;
         }
         let _ = self.workspace.update(cx, |app, _| app.studio.quick.reset());
+        self.reset_agent();
         self.thread.clear();
         self.error.clear();
         self.history_limit = HISTORY_LIMIT;
@@ -77,6 +78,16 @@ impl Overlay {
                         .on_click(cx.listener(|s, _, w, cx| s.new_chat(w, cx))),
                 )
             })
+            .child(
+                Button::new("quick-expand")
+                    .small()
+                    .ghost()
+                    .icon(icon("external-link"))
+                    .accessibility_label("在主窗口继续")
+                    .tooltip("在主窗口继续这段对话")
+                    .disabled(locked)
+                    .on_click(cx.listener(|s, _, w, cx| s.expand_into_main(w, cx))),
+            )
             .child(
                 Button::new("overlay-return")
                     .small()
@@ -191,7 +202,7 @@ impl Overlay {
                     .when(show_labels, |b| {
                         b.label(if attached { "替换" } else { "附件" })
                     })
-                    .disabled(locked)
+                    .disabled(locked || self.web.is_some() || self.app_selected())
                     .on_click(cx.listener(|s, _, _, cx| s.choose_files(cx))),
             )
             .child(
@@ -236,10 +247,12 @@ impl Overlay {
         let input = v_flex()
             .gap_1()
             .when(
-                !running && super::super::desktop_web::suggests_web(&self.input.read(cx).value()),
+                !self.quick
+                    && !running
+                    && super::super::desktop_web::suggests_web(&self.input.read(cx).value()),
                 |v| {
                     v.child(div().text_size(px(12.)).text_color(t.primary).child(
-                        "这里仅发送对话。要操作网页，请在主窗口选「网页」或用 Chrome 侧栏。",
+                        "此浮窗由 Chrome 侧栏接管。请点右上角「在主窗口继续」或交还侧栏操作网页。",
                     ))
                 },
             )
@@ -283,6 +296,7 @@ impl Overlay {
                 .as_ref()
                 .map(|batch| (batch.names.len(), batch.names.join("、")))
         });
+        let locked = self.waiting || self.input_busy() || self.projects.is_some();
         let tray = v_flex()
             .flex_none()
             .gap_2()
@@ -313,7 +327,7 @@ impl Overlay {
                             div()
                                 .text_size(px(12.))
                                 .text_color(t.primary)
-                                .child(format!("{count} 份")),
+                                .child(format!("{count} 份 · 本轮仅对话")),
                         )
                         .child(
                             div()
@@ -339,6 +353,7 @@ impl Overlay {
                         ),
                 )
             })
+            .child(self.agent_bar(running, width, cx))
             .child(div().px_2().pt_1().child(input))
             .child(self.actions(running, width, cx));
         v_flex().gap_2().flex_none().child(tray).child(
@@ -355,7 +370,17 @@ impl Overlay {
                             t.danger
                         }),
                 )
-                .child(status),
+                .child(status)
+                .child(
+                    Button::new("quick-models")
+                        .ghost()
+                        .xsmall()
+                        .label("模型与思考")
+                        .icon(icon("chevron-down"))
+                        .tooltip("选择对话模型和思考强度")
+                        .disabled(locked || running)
+                        .on_click(cx.listener(|s, _, w, cx| s.open_quick_models(w, cx))),
+                ),
         )
     }
 }

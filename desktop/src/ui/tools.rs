@@ -15,6 +15,31 @@ mod profiles;
 #[cfg(target_os = "macos")]
 mod terminal;
 
+impl Prepared {
+    pub(crate) fn approval_scope(&self) -> &'static str {
+        if self.via_http() {
+            "向所列服务发送初始化、目录查询和本次操作。服务可能产生外部更改。结束时尝试关闭本次会话。批准在 90 秒内有效。"
+        } else {
+            "程序拥有当前账户的权限，可访问网络和目录外的文件。请确认程序来源和参数可信。工作目录只指定起始位置。批准在 90 秒内有效。"
+        }
+    }
+}
+
+impl Mode {
+    pub(crate) fn mcp_actions() -> impl Iterator<Item = (Self, &'static str)> {
+        Self::ALL.into_iter().filter_map(|mode| {
+            let label = match mode {
+                Self::List => "查询能力",
+                Self::Call => "调用工具",
+                Self::Read => "读取资源",
+                Self::Prompt => "获取提示词",
+                Self::Terminal | Self::Agent => return None,
+            };
+            Some((mode, label))
+        })
+    }
+}
+
 pub struct Tools {
     agents: agents::Discovery,
     pub(crate) hub: Option<crate::hub::Hub>,
@@ -129,7 +154,7 @@ impl Workspace {
         self.page == Page::Resources && self.can_open_tool_settings()
     }
 
-    pub(in crate::ui) fn can_open_tool_settings(&self) -> bool {
+    pub(crate) fn can_open_tool_settings(&self) -> bool {
         #[cfg(target_os = "macos")]
         if self.studio.mac.desktop.busy() || self.studio.mac.desktop.review().is_some() {
             return false;
@@ -386,40 +411,28 @@ impl Workspace {
             )
             .when(t.advanced, |v| {
                 v.child(
-                    h_flex().gap_1().flex_wrap().children(
-                        Mode::ALL
-                            .into_iter()
-                            .filter_map(|mode| {
-                                let label = match mode {
-                                    Mode::List => "查询能力",
-                                    Mode::Call => "调用工具",
-                                    Mode::Read => "读取资源",
-                                    Mode::Prompt => "获取提示词",
-                                    Mode::Terminal | Mode::Agent => return None,
-                                };
-                                Some((mode, label))
-                            })
-                            .enumerate()
-                            .map(|(i, (mode, label))| {
-                                Button::new(("mcp-operation", i))
-                                    .small()
-                                    .label(label)
-                                    .when_else(mode == t.mode, |b| b.primary(), |b| b.ghost())
-                                    .on_click(cx.listener(move |s, _, w, cx| {
-                                        let t = &s.studio.tools;
-                                        if !s.tool_form_current()
-                                            || !t.advanced
-                                            || !t.mode.mcp()
-                                            || t.mode == mode
-                                        {
-                                            return;
-                                        }
-                                        s.studio.tools.change_operation(mode, w, cx);
-                                        s.notice.clear();
-                                        cx.notify();
-                                    }))
-                            }),
-                    ),
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .children(Mode::mcp_actions().enumerate().map(|(i, (mode, label))| {
+                            Button::new(("mcp-operation", i))
+                                .small()
+                                .label(label)
+                                .when_else(mode == t.mode, |b| b.primary(), |b| b.ghost())
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    let t = &s.studio.tools;
+                                    if !s.tool_form_current()
+                                        || !t.advanced
+                                        || !t.mode.mcp()
+                                        || t.mode == mode
+                                    {
+                                        return;
+                                    }
+                                    s.studio.tools.change_operation(mode, w, cx);
+                                    s.notice.clear();
+                                    cx.notify();
+                                }))
+                        })),
                 )
             })
             .when(t.mode == Mode::List && !t.advanced, |v| {
@@ -499,17 +512,63 @@ impl Workspace {
         }
         if let Some(p) = &t.pending {
             let ticket = p.ticket;
-            return panel.child(div().font_weight(FontWeight::SEMIBOLD).child("确认运行范围"))
-                .child(div().id("command-preview").max_h(px(176.)).overflow_y_scroll().bg(cx.theme().muted).p_3().rounded(px(9.)).child(p.preview.clone()))
-                .child(muted(if p.via_http() {"向所列服务发送初始化、目录查询和本次操作。服务可能产生外部更改。结束时尝试关闭本次会话。批准在 90 秒内有效。"} else {"程序拥有当前账户的权限，可访问网络和目录外的文件。请确认程序来源和参数可信。工作目录只指定起始位置。批准在 90 秒内有效。"},cx))
-                .child(h_flex().gap_2().justify_between().w_full()
-                .child(Button::new("deny-process").label("取消").on_click(cx.listener(|s,_,_,cx|{s.studio.tools.cancel();cx.notify()})))
-                   .child(Button::new("confirm-process").primary().label("仅批准本次").disabled(!p.can_confirm(ticket,1)).on_click(cx.listener(move |s,e:&ClickEvent,w,cx|{
-                       if s.page==Page::Resources&&s.studio.tools.show&&w.is_window_active()&&let Some(p)=s.studio.tools.pending.take_if(|p|p.can_confirm(ticket,e.click_count())){
-                           if s.studio.tools.current(s.local.as_ref()) {s.run_task(Request::Execute(Box::new(p)),cx)}
-                           else {s.notice="连接已变化，请重新选择。".into();s.studio.tools.cancel();s.load_profiles();cx.notify();}
-                       }
-                   }))));
+            return panel
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("确认运行范围"),
+                )
+                .child(
+                    div()
+                        .id("command-preview")
+                        .max_h(px(176.))
+                        .overflow_y_scroll()
+                        .bg(cx.theme().muted)
+                        .p_3()
+                        .rounded(px(9.))
+                        .child(p.preview.clone()),
+                )
+                .child(muted(p.approval_scope(), cx))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .justify_between()
+                        .w_full()
+                        .child(
+                            Button::new("deny-process")
+                                .label("取消")
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.studio.tools.cancel();
+                                    cx.notify()
+                                })),
+                        )
+                        .child(
+                            Button::new("confirm-process")
+                                .primary()
+                                .label("仅批准本次")
+                                .disabled(!p.can_confirm(ticket, 1))
+                                .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                                    if s.page == Page::Resources
+                                        && s.studio.tools.show
+                                        && w.is_window_active()
+                                        && let Some(p) = s
+                                            .studio
+                                            .tools
+                                            .pending
+                                            .take_if(|p| p.can_confirm(ticket, e.click_count()))
+                                    {
+                                        if s.studio.tools.current(s.local.as_ref()) {
+                                            s.run_task(Request::Execute(Box::new(p)), cx)
+                                        } else {
+                                            s.notice = "连接已变化，请重新选择。".into();
+                                            s.studio.tools.cancel();
+                                            s.load_profiles();
+                                            cx.notify();
+                                        }
+                                    }
+                                })),
+                        ),
+                );
         }
         let choice = |folder: bool, caption: &'static str, path: &Option<PathBuf>| {
             h_flex()

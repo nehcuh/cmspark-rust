@@ -1123,7 +1123,14 @@ impl Workspace {
                                     let progress = self
                                         .local
                                         .as_ref()
-                                        .and_then(|db| db.ticket_for(db.selected))
+                                        .and_then(|db| {
+                                            let row = if compact {
+                                                db.host_id(&self.studio.quick.thread, false).ok()?
+                                            } else {
+                                                db.selected
+                                            };
+                                            db.ticket_for(row)
+                                        })
                                         .and_then(|ticket| {
                                             self.host.research_status.get(&ticket).copied()
                                         });

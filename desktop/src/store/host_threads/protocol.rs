@@ -168,15 +168,29 @@ impl Store {
     /// one-shot attachments are safe to follow up outside the owning panel.
     pub(crate) fn quick_target(&self, thread: &str) -> Result<QuickTarget> {
         let id = self.host_id(thread, false).map_err(|_| "对话已移除")?;
-        if self.ticket_for(id).is_some() || self.ensure_parent_removable(id).is_err() {
+        if self.ticket_for(id).is_some() {
+            return Err("任务进行中".into());
+        }
+        if let Some(reason) = self.quick_restriction(id)? {
+            return Ok(QuickTarget::Workspace(reason));
+        }
+        self.last_message_id(id)?
+            .map(QuickTarget::Chat)
+            .ok_or_else(|| "暂无消息".into())
+    }
+
+    // An empty panel thread can transfer its editor, but cannot serve as a
+    // history entry. Both paths must check bindings and existing drafts.
+    pub(in crate::store) fn quick_restriction(&self, id: i64) -> Result<Option<&'static str>> {
+        if self.ensure_parent_removable(id).is_err() {
             return Err("任务进行中".into());
         }
         let row = self.host_row(id)?;
         if row["config_override"] != json!({}) {
-            return Ok(QuickTarget::Workspace("已绑定模型"));
+            return Ok(Some("已绑定模型"));
         }
         if !row["mission_pack_id"].is_null() || self.pack_prefix(id)?.is_some() {
-            return Ok(QuickTarget::Workspace("已用模板"));
+            return Ok(Some("已用模板"));
         }
         if row["execution_policy"] != "default"
             || row["board_mode"] == true
@@ -185,10 +199,10 @@ impl Store {
             || !row["tool_whitelist"].is_null()
             || !self.board(id)?.is_null()
         {
-            return Ok(QuickTarget::Workspace("任务会话"));
+            return Ok(Some("任务会话"));
         }
         if Self::has_pinned_text(&row) || self.needs_panel(id, &row)? {
-            return Ok(QuickTarget::Workspace("已关联资料"));
+            return Ok(Some("已关联资料"));
         }
         if self
             .db
@@ -199,11 +213,9 @@ impl Store {
             )
             .map_err(db_error)?
         {
-            return Ok(QuickTarget::Workspace("主窗口有草稿"));
+            return Ok(Some("主窗口有草稿"));
         }
-        self.last_message_id(id)?
-            .map(QuickTarget::Chat)
-            .ok_or_else(|| "暂无消息".into())
+        Ok(None)
     }
 
     pub(crate) fn has_pinned_text(row: &Value) -> bool {
@@ -363,9 +375,14 @@ impl Store {
         self.runs.iter().map(|r| r.ticket).collect()
     }
     pub fn last_message_id(&self, id: i64) -> Result<Option<String>> {
+        // Only a truly empty transcript returns None. If the last line lost
+        // its mapping, reading NULL as String fails instead of returning an
+        // older ID that could incorrectly validate a stale editor.
         self.db
             .query_row(
-                "SELECT public_id FROM host_messages WHERE thread=? ORDER BY line DESC LIMIT 1",
+                "SELECT m.public_id FROM lines l LEFT JOIN host_messages m
+                 ON m.line=l.id AND m.thread=l.thread
+                 WHERE l.thread=? ORDER BY l.id DESC LIMIT 1",
                 [id],
                 |r| r.get(0),
             )
@@ -445,12 +462,7 @@ impl Store {
         let alias = title(&m["alias"])?;
         let custom = self.panel_model(&m["config_override"])?.is_some();
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
-        tx.execute(
-            "INSERT INTO threads(title,updated) VALUES(?,?)",
-            params![alias, Local::now().timestamp_millis()],
-        )
-        .map_err(db_error)?;
-        let id = tx.last_insert_rowid();
+        let id = Self::insert_thread(&tx, &alias, Local::now().timestamp_millis())?;
         if let Some(public) = m.get("id") {
             let public = public.as_str().ok_or("invalid_thread_id")?;
             check_id(public)?;
@@ -668,10 +680,19 @@ impl Store {
             tx.execute("INSERT INTO lines(thread,user,body,state) SELECT ?,user,body,state FROM lines WHERE thread=? AND id<=? AND id NOT IN (SELECT value FROM json_each(?)) ORDER BY id",params![id,source,last,excluded]).map_err(db_error)?;
             tx.execute("INSERT INTO active_packs(thread,pack,snapshot) SELECT ?,pack,snapshot FROM active_packs WHERE thread=?",
                 params![id,source]).map_err(db_error)?;
-            tx.execute("WITH old AS (SELECT id,row_number() OVER(ORDER BY id) n FROM lines WHERE thread=?1 AND id<=?2 AND id NOT IN (SELECT value FROM json_each(?4))),
-                 copy AS (SELECT id,row_number() OVER(ORDER BY id) n FROM lines WHERE thread=?3)
-                 INSERT INTO host_files(line,digest) SELECT copy.id,f.digest FROM old JOIN host_files f ON f.line=old.id JOIN copy USING(n)",
-                params![source,last,id,excluded]).map_err(db_error)?;
+            // A fork copies replay restrictions, never an authorization. Map
+            // rows after excluding local review notices from the transcript.
+            for copy in [
+                "INSERT INTO host_files(line,digest) SELECT copy.id,f.digest FROM old JOIN host_files f ON f.line=old.id JOIN copy USING(n)",
+                "INSERT INTO desktop_web_turns(line) SELECT copy.id FROM old JOIN desktop_web_turns w ON w.line=old.id JOIN copy USING(n)",
+                "INSERT INTO desktop_app_turns(line) SELECT copy.id FROM old JOIN desktop_app_turns a ON a.line=old.id JOIN copy USING(n)",
+            ] {
+                tx.execute(&format!(
+                    "WITH old AS (SELECT id,row_number() OVER(ORDER BY id) n FROM lines WHERE thread=?1 AND id<=?2 AND id NOT IN (SELECT value FROM json_each(?4))),
+                     copy AS (SELECT id,row_number() OVER(ORDER BY id) n FROM lines WHERE thread=?3)
+                     {copy}"),
+                    params![source,last,id,excluded]).map_err(db_error)?;
+            }
             id
         };
         let mut reply = json!({"type":"thread.forked","thread":self.host_row(id)?,"messages":self.host_history(id)?["messages"]});

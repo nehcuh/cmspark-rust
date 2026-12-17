@@ -127,6 +127,7 @@ pub struct Host {
     pub tools: bool,
     pub(crate) web_draft: Option<String>,
     pub(crate) research_enabled: bool,
+    pub(super) quick_research: bool,
     research_prompt: Option<uuid::Uuid>,
     pub(crate) research_status: HashMap<u64, &'static str>,
     pub(crate) cruise: cruise::State,
@@ -191,6 +192,7 @@ impl Host {
         }
     }
     pub fn new(local: Option<&Store>, w: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let research = local.and_then(|db| db.get(research::PREFERENCE).ok().flatten());
         let extension = local
             .and_then(|s| s.get("paired_extension").ok().flatten())
             .unwrap_or_default();
@@ -208,10 +210,9 @@ impl Host {
             status: String::new(),
             tools: false,
             web_draft: None,
-            research_enabled: local
-                .and_then(|db| db.get(research::PREFERENCE).ok().flatten())
-                .as_deref()
-                == Some("on"),
+            // Older consent mentioned only the main editor.
+            research_enabled: matches!(research.as_deref(), Some("on" | "both")),
+            quick_research: research.as_deref() == Some("both"),
             research_prompt: None,
             research_status: HashMap::new(),
             cruise: Default::default(),

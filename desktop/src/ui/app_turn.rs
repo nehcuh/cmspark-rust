@@ -7,12 +7,34 @@ use uuid::Uuid;
 
 pub(crate) struct Picker {
     owner: String,
+    quick: Option<QuickReceiver>,
     mode: AppMode,
-    id: Uuid,
+    pub(crate) id: Uuid,
     query: Entity<InputState>,
     _edit: Subscription,
     found: Option<Result<Vec<Candidate>>>,
     selected: Option<Candidate>,
+}
+
+// Choosing a different model invalidates an outstanding compact-window
+// selection, even when the new model uses the same display name.
+pub(crate) struct QuickReceiver {
+    token: Uuid,
+    endpoint: inference::Endpoint,
+    generation: Arc<()>,
+    model: String,
+}
+
+impl QuickReceiver {
+    pub(crate) fn capture(app: &Workspace, token: Uuid) -> Result<Self> {
+        app.check_quick_app_target(token)?;
+        Ok(Self {
+            token,
+            endpoint: app.active_endpoint()?,
+            generation: app.connection_state.generation.clone(),
+            model: app.chosen.clone(),
+        })
+    }
 }
 
 // Names are ranking hints only. The row identity and the review always use
@@ -42,6 +64,41 @@ fn rank_mentions(rows: &mut [Candidate], question: &str) {
 }
 
 impl Picker {
+    pub(crate) fn selected_for(&self, app: &Workspace) -> Result<(&Candidate, AppMode)> {
+        if !self.current_for(app) {
+            return Err("会话、模型或权限已变化，请重新查找应用。".into());
+        }
+        self.selected
+            .as_ref()
+            .map(|app| (app, self.mode))
+            .ok_or_else(|| "请先选择本轮要操作的应用。".into())
+    }
+
+    pub(crate) fn belongs_to(&self, thread: &str, token: Uuid) -> bool {
+        self.owner == thread && self.quick.as_ref().is_some_and(|r| r.token == token)
+    }
+
+    pub(crate) fn current_for(&self, app: &Workspace) -> bool {
+        self.quick.as_ref().is_some_and(|r| {
+            self.owner == app.studio.quick.thread
+                && app.chosen == r.model
+                && app.studio.quick.token == Some(r.token)
+                && Arc::ptr_eq(&app.connection_state.generation, &r.generation)
+                && app
+                    .active_endpoint()
+                    .is_ok_and(|ep| r.endpoint.same_connection(&ep))
+        })
+    }
+
+    pub(crate) fn selection(&self) -> Option<&Candidate> {
+        self.selected.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_rows(&mut self) {
+        self.found = Some(Ok(vec![crate::desktop::control::fixture()]));
+    }
+
     fn matches(&self, cx: &App) -> Vec<usize> {
         let Some(Ok(rows)) = &self.found else {
             return Vec::new();
@@ -62,7 +119,7 @@ impl Picker {
 }
 
 impl Workspace {
-    fn picker(&self) -> Option<&Picker> {
+    fn active_picker(&self) -> Option<&Picker> {
         self.studio.mac.app_picker.as_ref().filter(|p| {
             self.page == Page::Chat
                 && self.local.is_some()
@@ -83,7 +140,7 @@ impl Workspace {
         self.picker()?.selected.as_ref()
     }
 
-    pub(super) fn app_model_ready(&self) -> bool {
+    pub(crate) fn app_model_ready(&self) -> bool {
         self.local_host_tools() && self.launch_model_ready()
     }
 
@@ -100,40 +157,7 @@ impl Workspace {
         }
         self.host.web_draft = None;
         self.notice.clear();
-        let id = Uuid::new_v4();
-        let query = cx.new(|cx| InputState::new(w, cx).placeholder("搜索应用名称或标识符"));
-        let edit = cx.subscribe(&query, |_, _, event, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        });
-        query.update(cx, |q, cx| q.focus(w, cx));
-        self.studio.mac.app_picker = Some(Picker {
-            owner: self.id(),
-            mode: AppMode::default(),
-            id,
-            query,
-            _edit: edit,
-            found: None,
-            selected: None,
-        });
-        let work = cx.background_spawn(async move { discover() });
-        cx.spawn(async move |this, cx| {
-            let mut rows = work.await;
-            let _ = this.update(cx, |s, cx| {
-                if let Some(p) = &mut s.studio.mac.app_picker
-                    && p.id == id
-                {
-                    if let Ok(rows) = &mut rows {
-                        rank_mentions(rows, &s.input.read(cx).value());
-                    }
-                    p.found = Some(rows);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
+        self.scan_applications(self.id(), None, self.input.clone(), w, cx);
     }
 
     pub(super) fn app_button(&self, narrow: bool, cx: &Context<Self>) -> Button {
@@ -160,23 +184,6 @@ impl Workspace {
         }))
     }
 
-    fn choose_candidate(&mut self, id: Uuid, index: usize, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(p) = self.picker() else { return };
-        if self.sending() || p.id != id || p.selected.is_some() || !p.matches(cx).contains(&index) {
-            return;
-        }
-        let Some(Ok(rows)) = &p.found else { return };
-        let Some(target) = rows.get(index).cloned() else {
-            return;
-        };
-        if let Some(picker) = &mut self.studio.mac.app_picker {
-            picker.selected = Some(target);
-            self.input.update(cx, |i, cx| i.focus(w, cx));
-            self.notice.clear();
-            cx.notify();
-        }
-    }
-
     pub(super) fn app_strip(&self, w: &Window, cx: &Context<Self>) -> Option<Div> {
         let area = v_flex()
             .w_full()
@@ -194,7 +201,7 @@ impl Workspace {
                         .gap_2()
                         .child(
                             muted(
-                                format!("{} · {} · 主窗口", active.name, active.mode.tag()),
+                                format!("{} · {} · 应用任务", active.name, active.mode.tag()),
                                 cx,
                             )
                             .min_w_0()
@@ -281,7 +288,116 @@ impl Workspace {
                     }
                 })),
             );
-        let area = area.child(header);
+        let visible = if w.viewport_size().height < px(620.) {
+            2
+        } else {
+            4
+        };
+        Some(
+            area.child(header)
+                .child(self.picker_body(ready, visible, cx)?),
+        )
+    }
+}
+
+impl AppChooser for Workspace {
+    fn picker(&self) -> Option<&Picker> {
+        self.active_picker()
+    }
+    fn slot(&mut self) -> &mut Option<Picker> {
+        &mut self.studio.mac.app_picker
+    }
+    fn can_choose(&self, _: &App) -> bool {
+        !self.sending()
+    }
+    fn focus_composer(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |i, cx| i.focus(w, cx));
+        self.notice.clear();
+        cx.notify();
+    }
+    fn show_visual(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.app_visual_handoff(w, cx);
+    }
+}
+
+// Both composers use the same local discovery, exact candidate identities,
+// search, mode policy and review hints. The query and selection are per window.
+pub(crate) trait AppChooser: Sized + 'static {
+    fn picker(&self) -> Option<&Picker>;
+    fn slot(&mut self) -> &mut Option<Picker>;
+    fn can_choose(&self, cx: &App) -> bool;
+    fn focus_composer(&mut self, w: &mut Window, cx: &mut Context<Self>);
+    fn show_visual(&mut self, w: &mut Window, cx: &mut Context<Self>);
+
+    fn scan_applications(
+        &mut self,
+        owner: String,
+        quick: Option<QuickReceiver>,
+        input: Entity<TextareaState>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = Uuid::new_v4();
+        let query = cx.new(|cx| InputState::new(w, cx).placeholder("搜索应用名称或标识符"));
+        let edit = cx.subscribe(&query, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        query.update(cx, |q, cx| q.focus(w, cx));
+        *self.slot() = Some(Picker {
+            owner,
+            quick,
+            mode: AppMode::default(),
+            id,
+            query,
+            _edit: edit,
+            found: None,
+            selected: None,
+        });
+        let work = cx.background_spawn(async move { discover() });
+        cx.spawn(async move |this, cx| {
+            let mut rows = work.await;
+            let _ = this.update(cx, |s, cx| {
+                if let Some(p) = s.slot().as_mut()
+                    && p.id == id
+                {
+                    if let Ok(rows) = &mut rows {
+                        rank_mentions(rows, &input.read(cx).value());
+                    }
+                    p.found = Some(rows);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn choose_candidate(&mut self, id: Uuid, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.picker() else { return };
+        if !self.can_choose(cx)
+            || p.id != id
+            || p.selected.is_some()
+            || !p.matches(cx).contains(&index)
+        {
+            return;
+        }
+        let Some(Ok(rows)) = &p.found else { return };
+        let Some(target) = rows.get(index).cloned() else {
+            return;
+        };
+        if let Some(picker) = self.slot().as_mut() {
+            picker.selected = Some(target);
+            self.focus_composer(w, cx);
+        }
+    }
+
+    fn picker_body(&self, ready: bool, visible: usize, cx: &Context<Self>) -> Option<Div> {
+        let picker = self.picker()?;
+        let id = picker.id;
+        let area = v_flex().w_full().min_w_0().gap_1p5();
+        let selected = picker.selected.as_ref();
         if let Some(target) = selected {
             let mode = picker.mode;
             let switches = h_flex()
@@ -298,13 +414,13 @@ impl Workspace {
                     .label(choice.tag())
                     .when(mode == choice, |b| b.primary())
                     .on_click(cx.listener(move |s, _, w, cx| {
-                        if !s.sending()
-                            && s.picker().is_some_and(|p| p.id == id)
-                            && let Some(p) = &mut s.studio.mac.app_picker
+                        if s.can_choose(cx)
+                            && s.picker()
+                                .is_some_and(|p| p.id == id && p.selected.is_some())
+                            && let Some(p) = s.slot().as_mut()
                         {
                             p.mode = choice;
-                            s.input.update(cx, |i, cx| i.focus(w, cx));
-                            cx.notify();
+                            s.focus_composer(w, cx);
                         }
                     }))
                 }))
@@ -315,8 +431,11 @@ impl Workspace {
                         .label("看图定位")
                         .tooltip("切换到视觉定位，仅预览你选择的图片")
                         .on_click(cx.listener(move |s, _, w, cx| {
-                            if s.picker().is_some_and(|p| p.id == id) {
-                                s.app_visual_handoff(w, cx);
+                            if s.can_choose(cx)
+                                && s.picker()
+                                    .is_some_and(|p| p.id == id && p.selected.is_some())
+                            {
+                                s.show_visual(w, cx);
                             }
                         })),
                 );
@@ -354,11 +473,6 @@ impl Workspace {
         if indices.is_empty() {
             return Some(area.child(muted("没有匹配的应用，试试英文名称或标识符。", cx)));
         }
-        let visible = if w.viewport_size().height < px(620.) {
-            2
-        } else {
-            4
-        };
         let count = indices.len();
         let list = uniform_list(
             "application-results",
@@ -420,6 +534,7 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    use super::AppChooser;
     use crate::{Store, store::private_test_dir, tests::fixture};
     use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
     use uuid::Uuid;

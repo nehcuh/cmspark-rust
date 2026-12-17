@@ -109,12 +109,29 @@ impl Workspace {
     // application data or chat draft becomes part of the image request.
     #[cfg(target_os = "macos")]
     pub(super) fn app_visual_handoff(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.sending() || self.selected_app().is_none() || self.visual_preview.cancel.is_some() {
-            return;
+        if self.selected_app().is_some() {
+            self.open_app_visual_preview(w, cx);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn open_app_visual_preview(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.sending()
+            || self.live_app().is_some()
+            || self.visual_preview.cancel.is_some()
+            || self.visual_preview.picker.is_some()
+            || self.studio.migration.busy()
+            || self.studio.quitting
+        {
+            return false;
         }
         self.page(Page::Settings, w, cx);
         if self.page != Page::Settings {
-            return;
+            return false;
         }
         self.visual_preview.open = true;
         self.visual_preview.prompt.update(cx, |p, cx| {
@@ -122,7 +139,8 @@ impl Workspace {
             p.focus(w, cx);
         });
         self.notice = "视觉定位只处理你选择的图片。请核对下方接收模型再发送。".into();
-        cx.notify()
+        cx.notify();
+        true
     }
 
     fn choose_visual_preview(&mut self, cx: &mut Context<Self>) {

@@ -223,6 +223,7 @@ fn preview_open_produces_a_plan_and_background_never_launches() {
     for mode in [Mode::Guide, Mode::Preview, Mode::Background] {
         let (tx, rx) = async_channel::bounded(4);
         let session = Arc::new(Session {
+            origin: Origin::Main,
             app: Box::new(control::fixture()),
             endpoint: Endpoint::local("http://127.0.0.1:1", "").unwrap(),
             model: "mock".to_owned(),
@@ -280,7 +281,15 @@ fn guidance_never_offers_tools_or_sends_the_selected_path(cx: &mut TestAppContex
             let req = db.begin_app("如何搜索").unwrap();
             let ep = s.active_endpoint().unwrap();
             let old = std::mem::replace(&mut s.tx, tx);
-            s.start_app(req, ep, AppTurn(Box::new(control::fixture()), Mode::Guide));
+            s.start_app(
+                req,
+                ep,
+                AppTurn {
+                    app: Box::new(control::fixture()),
+                    mode: Mode::Guide,
+                    origin: Origin::Main,
+                },
+            );
             s.tx = old;
             let mut text = String::new();
             loop {
@@ -410,7 +419,11 @@ fn preview_closed_app_retains_plan_and_never_prompts_to_open(cx: &mut TestAppCon
             s.start_app(
                 req,
                 ep,
-                AppTurn(Box::new(control::fixture()), Mode::Preview),
+                AppTurn {
+                    app: Box::new(control::fixture()),
+                    mode: Mode::Preview,
+                    origin: Origin::Main,
+                },
             );
             s.tx = old;
             let mut text = String::new();

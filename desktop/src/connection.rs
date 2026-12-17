@@ -8,6 +8,7 @@ pub struct State {
     pub provider: Provider,
     pub(crate) generation: Arc<()>,
     pub request: Option<Arc<AtomicBool>>,
+    pub(super) prefill_settings: bool,
     address: String,
     approval: Option<(Provider, String, Zeroizing<String>)>,
     local: Option<Endpoint>,
@@ -22,6 +23,7 @@ impl State {
             address: address.trim().to_owned(),
             provider: Provider::Local,
             request: None,
+            prefill_settings: false,
             approval: None,
             remote: None,
         }
@@ -259,6 +261,16 @@ impl Workspace {
         self.cache.description()
     }
     pub fn settings(&mut self, save: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.update_connection(save, true, w, cx);
+    }
+
+    pub(crate) fn update_connection(
+        &mut self,
+        save: bool,
+        return_to_chat: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         #[cfg(feature = "native-runtime")]
         if self.studio.migration.busy() {
             self.notice = "导入完成后再修改模型连接".into();
@@ -339,10 +351,17 @@ impl Workspace {
                     return;
                 }
             }
-            self.page(Page::Chat, w, cx);
+            if return_to_chat {
+                self.page(Page::Chat, w, cx);
+            } else {
+                cx.notify();
+            }
         } else if self.connection_state.request.is_none() {
             let cancel = Arc::new(AtomicBool::new(false));
             self.connection_state.request = Some(cancel.clone());
+            // A catalog opened by either composer must never edit Settings,
+            // even if the user navigates there while the list is loading.
+            self.connection_state.prefill_settings = self.page == Page::Settings;
             self.connection = "正在读取模型列表…".into();
             let tx = self.tx.clone();
             std::thread::spawn(move || {

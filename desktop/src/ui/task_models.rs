@@ -1,7 +1,7 @@
 //! A native view of the same versioned model center used by the paired
 //! panel. Editing a task never edits the main connection or its credentials.
 use super::*;
-mod effort;
+pub(crate) mod effort;
 use crate::store::host_config::ModelTask;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};

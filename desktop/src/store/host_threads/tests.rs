@@ -7,6 +7,53 @@ fn created(db: &Store, name: &str) -> i64 {
 }
 
 #[test]
+fn empty_panel_thread_can_transfer_a_draft_without_becoming_a_quick_reply_target() {
+    let mut db = Store::memory();
+    let id = created(&db, "panel");
+    db.save_draft("原主窗口草稿").unwrap();
+    assert_eq!(db.quick_tail("panel").unwrap_err(), "暂无消息");
+    assert_eq!(db.expand_quick("panel", None, "").unwrap(), id);
+    assert_eq!(db.expand_quick("panel", None, "侧栏草稿").unwrap(), id);
+    assert_eq!(db.selected, 0);
+    assert_eq!(db.draft().unwrap(), "原主窗口草稿");
+    assert_eq!(
+        db.expand_quick("panel", None, "覆盖").unwrap_err(),
+        "主窗口有草稿"
+    );
+    assert!(db.quick_recent("", 0).unwrap().0.is_empty());
+    db.select(id).unwrap();
+    assert_eq!(db.draft().unwrap(), "侧栏草稿");
+    assert!(db.lines.is_empty() && !db.busy());
+}
+
+#[test]
+fn empty_panel_handoff_rejects_bindings_and_incomplete_history() {
+    let mut db = Store::memory();
+    for (thread, patch, reason) in [
+        ("skill", json!({"active_skill_ids":["skill"]}), "已关联资料"),
+        ("tools", json!({"tool_whitelist":["list_tabs"]}), "任务会话"),
+    ] {
+        let id = created(&db, thread);
+        db.host_update(id, &json!({"updates":patch})).unwrap();
+        assert_eq!(db.expand_quick(thread, None, "未发送").unwrap_err(), reason);
+        db.select(id).unwrap();
+        assert!(db.draft().unwrap().is_empty());
+    }
+    let id = created(&db, "broken");
+    let req = db.host_begin(id, "提问", None, None).unwrap();
+    db.delta(req.ticket, "回答");
+    db.finish(req.ticket, Ok(())).unwrap();
+    db.db
+        .execute(
+            "DELETE FROM host_messages WHERE line=(SELECT max(id) FROM lines WHERE thread=?)",
+            [id],
+        )
+        .unwrap();
+    assert!(db.quick_tail("broken").is_err());
+    assert!(db.expand_quick("broken", None, "未发送").is_err());
+}
+
+#[test]
 fn public_id_lookup_matches_in_all_history_views_before_pagination() {
     let mut db = Store::memory();
     let exact = "Ax_-1234";
@@ -188,6 +235,49 @@ fn migration_of_pre_host_database_keeps_public_ids_stable() {
         Store::open(dir.path()).unwrap().host_history(1).unwrap()
     );
     assert_eq!(before["messages"][1]["content"], "won");
+}
+
+#[test]
+fn panel_and_fork_retries_cannot_replay_a_desktop_action() {
+    use crate::Delivery;
+    for delivery in [
+        Delivery::Chrome,
+        #[cfg(target_os = "macos")]
+        Delivery::App,
+    ] {
+        let mut db = Store::memory();
+        let (request, turn) = db
+            .begin_quick_turn("", "操作", None, None, delivery)
+            .unwrap();
+        db.delta(request.ticket, "已收到回执");
+        db.finish(request.ticket, Ok(())).unwrap();
+        let (ordinary, plain) = db
+            .begin_quick_with(&turn.thread, "总结", None, None)
+            .unwrap();
+        db.delta(ordinary.ticket, "总结完毕");
+        db.finish(ordinary.ticket, Ok(())).unwrap();
+        let fork = db
+            .host_fork(turn.row, &json!({"message_id":plain.reply}))
+            .unwrap();
+        let copied = db
+            .host_id(fork["thread"]["id"].as_str().unwrap(), false)
+            .unwrap();
+        for row in [turn.row, copied] {
+            let history = db.host_history(row).unwrap();
+            let messages = &history["messages"];
+            let message = |i: usize| messages[i]["id"].as_str().unwrap();
+            assert!(
+                db.host_regenerate(row, message(0), Some(&json!("编辑")))
+                    .is_err()
+            );
+            assert!(db.host_regenerate(row, message(1), None).is_err());
+            assert_eq!(db.host_history(row).unwrap(), history);
+            assert!(!db.busy());
+            let next = db.host_regenerate(row, message(3), None).unwrap();
+            assert_eq!(db.host_turn(next.ticket).unwrap().user["content"], "总结");
+            db.stop_thread(row).unwrap();
+        }
+    }
 }
 
 #[test]

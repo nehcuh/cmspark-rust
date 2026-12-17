@@ -228,27 +228,37 @@ fn execute(
 
 impl Workspace {
     pub(crate) fn toggle_research(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_desktop_research(None, w, cx);
+    }
+    pub(super) fn toggle_desktop_research(
+        &mut self,
+        quick: Option<uuid::Uuid>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy()
             || self.studio.quitting
-            || self.page != crate::Page::Chat
+            || self.studio.migration.busy()
+            || (quick.is_none() && self.page != crate::Page::Chat)
+            || quick.is_some_and(|id| self.studio.quick.token != Some(id))
             || self.local.is_none()
             || self.linked()
             || self.host.research_prompt.is_some()
         {
             return;
         }
-        if self.host.research_enabled {
+        if self.host.research_enabled && (quick.is_none() || self.host.quick_research) {
             self.save_research(false, cx);
             return;
         }
         let key = uuid::Uuid::new_v4();
         self.host.research_prompt = Some(key);
         let prompt = w.prompt(PromptLevel::Warning,"允许模型自动检索公开网页？",
-            Some("开启后，主窗口普通对话会由模型决定是否联网。模型提炼的关键词会发送给 DuckDuckGo，可能涉及对话上下文。CMspark 将匿名访问选中的公开网页，正文摘录会发给当前模型。不会读取 Chrome 标签或登录状态。此选择会保存在本机，处理敏感内容前请关闭。"),
+            Some("开启后，主窗口和快速对话会由模型决定是否联网。含附件的快速对话只发送给模型。模型提炼的关键词会发送给 DuckDuckGo，可能涉及对话上下文。CMspark 将匿名访问选中的公开网页，正文摘录会发给当前模型。不会读取 Chrome 标签或登录状态。此选择会保存在本机，处理敏感内容前请关闭。"),
             &[PromptButton::cancel("取消"),PromptButton::new("开启自动联网")],cx);
-        cx.spawn_in(w, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let allow = prompt.await == Ok(1);
-            let _ = crate::update_origin(&this, cx, |s, _, cx| {
+            let _ = this.update(cx, |s, cx| {
                 if s.host.research_prompt != Some(key) {
                     return;
                 }
@@ -256,7 +266,11 @@ impl Workspace {
                 if allow
                     && !s.busy()
                     && !s.studio.quitting
-                    && s.page == crate::Page::Chat
+                    && !s.studio.migration.busy()
+                    && quick.map_or_else(
+                        || s.page == crate::Page::Chat,
+                        |id| s.studio.quick.token == Some(id),
+                    )
                     && !s.linked()
                 {
                     s.save_research(true, cx);
@@ -271,9 +285,10 @@ impl Workspace {
         let Some(db) = &self.local else {
             return;
         };
-        match db.set(PREFERENCE, if enabled { "on" } else { "off" }) {
+        match db.set(PREFERENCE, if enabled { "both" } else { "off" }) {
             Ok(()) => {
                 self.host.research_enabled = enabled;
+                self.host.quick_research = enabled;
                 self.notice.clear();
             }
             Err(reason) => self.notice = reason,
@@ -282,16 +297,25 @@ impl Workspace {
     }
 
     pub(crate) fn research_permitted(&self) -> bool {
+        self.research_allowed_for(None)
+    }
+    pub(super) fn research_allowed_for(&self, quick: Option<&str>) -> bool {
         let Some(db) = &self.local else {
             return false;
         };
-        if !self.host.research_enabled || self.linked() || self.page != crate::Page::Chat {
+        if !self.host.research_enabled || self.linked() {
             return false;
         }
-        let row = if db.selected == 0 {
-            db.draft_materials()
-        } else {
-            db.host_row(db.selected).map(Some)
+        let row = match quick {
+            Some(_) if !self.host.quick_research => return false,
+            Some("") => Ok(None),
+            Some(thread) => db
+                .host_id(thread, false)
+                .and_then(|id| db.host_row(id))
+                .map(Some),
+            None if self.page != crate::Page::Chat => return false,
+            None if db.selected == 0 => db.draft_materials(),
+            None => db.host_row(db.selected).map(Some),
         };
         match row {
             Ok(None) => true,
