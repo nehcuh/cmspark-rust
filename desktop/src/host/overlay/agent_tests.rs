@@ -183,6 +183,27 @@ fn unpaired_web_turn_does_not_fall_back_to_chat_and_can_expand_unsent(cx: &mut T
 }
 
 #[gpui_kit::test]
+fn lifecycle_click_collapses_quick_chat_without_expanding(cx: &mut TestAppContext) {
+    let (_, _, quick) = fixture(cx, "http://127.0.0.1:1");
+    cx.update_window(quick, |_, w, cx| {
+        for width in [490., 345.] {
+            w.resize(size(px(width), px(574.)));
+            w.render_frame(cx);
+            // Match the right-relative X11 smoke-test click at both widths.
+            let hit = gpui_kit::point(w.viewport_size().width - px(45.), px(33.));
+            let collapse = w.find("overlay-return");
+            assert!(
+                collapse.visible() && collapse.bounds().contains(&hit),
+                "collapse target {:?} missed {hit:?}",
+                collapse.bounds()
+            );
+            assert!(!w.find("quick-expand").bounds().contains(&hit));
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn compact_controls_fit_and_research_needs_new_consent(cx: &mut TestAppContext) {
     let (_, app, quick) = fixture(cx, "http://127.0.0.1:1");
     cx.update(|cx| {
