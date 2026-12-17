@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_os = "macos")]
 mod capture;
+pub(crate) mod progress;
 pub(crate) mod search;
 mod translation;
 
@@ -159,7 +160,11 @@ impl Workspace {
         let id =
             hex::encode(hmac::sign(&self.host.followup_key, scope.to_string().as_bytes()).as_ref());
         let label = format!("本机模型 {} · {}", model.name, model.endpoint.base());
-        Ok((model, json!({"id":id,"label":label})))
+        let mut target = json!({"id":id,"label":label});
+        if mode == "layout" {
+            target["timeout_ms"] = json!(progress::total(mode).as_millis() as u64);
+        }
+        Ok((model, target))
     }
     pub(super) fn handle_mini(&mut self, peer: u64, m: Value, cx: &mut Context<Self>) {
         let Some(id) = safe_id(&m["id"])
@@ -330,11 +335,13 @@ impl Workspace {
         let receiver = m["expected_target"].clone();
         let (tx, rx) = async_channel::bounded(1);
         let flag = stop.clone();
+        let mut watch = progress::Watch::new(mode);
+        let progress = watch.progress.clone();
         if std::thread::Builder::new()
             .name("mini-local".into())
             .spawn(move || {
                 let _worker = token;
-                let _ = tx.try_send(execute(m, mode, model, language, flag));
+                let _ = tx.try_send(execute(m, mode, model, language, flag, progress));
             })
             .is_err()
         {
@@ -342,19 +349,22 @@ impl Workspace {
             return Err(BUSY.into());
         }
         cx.spawn(async move |this, cx| {
-            let start = std::time::Instant::now();
-            let limit = Duration::from_secs(if mode == "ocr" { 40 } else { 300 });
+            let mut timeout = None;
             // Keep OS worker wakeups off the GPUI scheduler. Stop requests
             // and peer loss must not wait for a stalled model or Vision call.
             let result = loop {
-                if stop.load(Ordering::Acquire) || start.elapsed() >= limit {
-                    stop.store(true, Ordering::Release);
-                    break Err("快速操作已超时或停止。".into());
+                if stop.load(Ordering::Acquire) {
+                    break Err("快速操作已停止。".into());
                 }
                 match rx.try_recv() {
                     Ok(reply) => break reply,
                     Err(async_channel::TryRecvError::Closed) => break Err(BUSY.into()),
                     Err(async_channel::TryRecvError::Empty) => {}
+                }
+                if let Some(reason) = watch.timeout() {
+                    timeout = Some(reason);
+                    stop.store(true, Ordering::Release);
+                    break Err(reason.into());
                 }
                 cx.background_executor()
                     .timer(Duration::from_millis(50))
@@ -371,8 +381,7 @@ impl Workspace {
                     return;
                 }
                 let _job = s.host.mini.jobs.remove(&peer);
-                let answer = if stop.load(Ordering::Acquire)
-                    || s.studio.quitting
+                let answer = if s.studio.quitting
                     || s.studio.migration.busy()
                     || (mode != "ocr"
                         && !s
@@ -380,6 +389,10 @@ impl Workspace {
                             .is_ok_and(|(_, t)| t["id"] == receiver))
                 {
                     Err("操作已停止或模型配置已变化。".into())
+                } else if let Some(reason) = timeout {
+                    Ok(json!({"ok":false,"error":reason,"error_code":"timeout"}))
+                } else if stop.load(Ordering::Acquire) {
+                    Err("快速操作已停止。".into())
                 } else {
                     result
                 };
@@ -397,7 +410,12 @@ pub(crate) fn execute(
     model: Option<Model>,
     language: Option<String>,
     stop: Arc<AtomicBool>,
+    progress: progress::Progress,
 ) -> Result<Value> {
+    #[cfg(target_os = "macos")]
+    if mode == "quick" {
+        return translate_ocr(m, model.ok_or(UNAVAILABLE)?, stop, progress);
+    }
     let mut pictures = vec![];
     if mode != "text" {
         let data = m["image_base64"].as_str().ok_or(BAD)?;
@@ -439,19 +457,83 @@ pub(crate) fn execute(
         json!({"role":"system","content":system}),
         json!({"role":"user","content":request.to_string()}),
     ];
-    model
-        .endpoint
-        .stream_content(
-            &model.name,
-            (messages, pictures),
-            stop,
-            model.usage,
-            Some((128 * 1024, "回复过长")),
-            |s| answer.push_str(&s),
-        )
-        .map_err(|_| "本机模型没有返回完整结果，请检查模型能力。")?;
+    let limit = Some((128 * 1024, "回复过长"));
+    if mode == "layout" {
+        model
+            .endpoint
+            .with_screenshot_translation(&model.name)
+            .stream_screenshot(
+                &model.name,
+                (messages, pictures),
+                stop,
+                model.usage,
+                limit,
+                |s| {
+                    progress.add(&s);
+                    answer.push_str(&s);
+                },
+            )?;
+    } else {
+        model
+            .endpoint
+            .stream_content(
+                &model.name,
+                (messages, pictures),
+                stop,
+                model.usage,
+                limit,
+                |s| answer.push_str(&s),
+            )
+            .map_err(|_| "本机模型没有返回完整结果，请检查模型能力。")?;
+    }
     if mode == "ask" {
         return Ok(json!({"model":model.name,"text":checked_text(&Value::String(answer),32000)?}));
     }
     translation::parse(&answer, &m)
+}
+
+// Desktop-only path after local OCR and explicit review. This mode is never
+// accepted from an extension frame and cannot contain an image or a URL target.
+#[cfg(target_os = "macos")]
+fn translate_ocr(
+    m: Value,
+    model: Model,
+    stop: Arc<AtomicBool>,
+    progress: progress::Progress,
+) -> Result<Value> {
+    let source = checked_text(&m["text"], 16000)?;
+    let target = m["language"]
+        .as_str()
+        .filter(|lang| LANGUAGES.contains(lang))
+        .ok_or(BAD)?;
+    if m.get("image_base64").is_some() || model.endpoint.provider() != inference::Provider::Local {
+        return Err(BAD.into());
+    }
+    if model.endpoint.mentions_credential(source)
+        || crate::library::policy::sensitive(&source.to_lowercase())
+        || store::host_search::redact(source).1 > 0
+    {
+        return Err("识别文字可能包含凭据，未发送。请缩小选区后重试。".into());
+    }
+    let messages = vec![
+        json!({"role":"system","content":translation::QUICK_SYSTEM}),
+        json!({"role":"user","content":json!({"text":source,"target":target}).to_string()}),
+    ];
+    let endpoint = model.endpoint.with_screenshot_translation(&model.name);
+    let mut answer = String::new();
+    endpoint.stream_screenshot(
+        &model.name,
+        (messages, vec![]),
+        stop,
+        model.usage,
+        Some((128 * 1024, "译文过长，请缩小选区。")),
+        |s| {
+            progress.add(&s);
+            answer.push_str(&s);
+        },
+    )?;
+    if endpoint.mentions_credential(&answer) {
+        return Err("译文疑似含有凭据，未显示。".into());
+    }
+    translation::quick_result(source, target, &answer)
 }
