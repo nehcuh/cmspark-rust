@@ -9237,15 +9237,18 @@ fn phase2b_gate15_19_ext_r7_human_uncertainty_in_engine_expiry_frame_order_draft
         );
 
         // Step 1 (`R7-P1-01`): GoBack expires during preliminary read -> 0 mutations!
+        // Use a 250ms budget so busy 2-core CI runners still dequeue GoBack into the engine
+        // before the deadline expires inside the simulated preliminary read.
         let gb_err = run_human_with_pump(
             &coord,
             &tid,
             gen1,
             crate::browser::HumanInteraction::GoBack,
-            Duration::from_millis(40),
+            Duration::from_millis(250),
             &mut sched,
         );
         assert!(gb_err.is_err());
+        assert_eq!(step_idx.load(Ordering::SeqCst), 2);
         assert_eq!(goback_mutations.load(Ordering::SeqCst), 0);
 
         // Step 2 (`R7-P1-03`): `about:blank` capture MUST invalidate obsolete Open URL A!

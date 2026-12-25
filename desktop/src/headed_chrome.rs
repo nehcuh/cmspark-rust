@@ -1,7 +1,37 @@
+#![cfg_attr(all(unix, not(test)), allow(dead_code))]
 //! Exercise the shipping supervisor path, never the cfg(test) headless worker.
 //! Standalone example only. The site and all the page's resources are synthetic.
 #[cfg(all(unix, not(test)))]
 pub mod browser;
+#[cfg(all(unix, not(test)))]
+mod inference {
+    pub(crate) const WALL_CLOCK_EXCEEDED: &str = "工具执行已达到单轮时间上限，已停止继续执行。";
+}
+#[cfg(all(unix, not(test)))]
+mod host {
+    pub(crate) mod coordinator {
+        pub(crate) fn sanitize_display_url_str(raw: &str) -> String {
+            let trimmed = raw.trim();
+            if trimmed == "about:blank"
+                || trimmed.starts_with("local-tool/")
+                || trimmed == "chrome-session"
+            {
+                return trimmed.to_owned();
+            }
+            match url::Url::parse(trimmed) {
+                Ok(u) if matches!(u.scheme(), "http" | "https") => {
+                    let origin = u.origin().ascii_serialization();
+                    if origin == "null" {
+                        "about:blank".into()
+                    } else {
+                        format!("{origin}{}", u.path())
+                    }
+                }
+                _ => "invalid-url".into(),
+            }
+        }
+    }
+}
 #[cfg(all(unix, not(test)))]
 fn main() {
     use browser::{Action, Browser, Snapshot};
