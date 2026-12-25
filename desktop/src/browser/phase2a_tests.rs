@@ -519,6 +519,8 @@ fn phase2a_filtering_proxy_live_enforcement_and_pid_gate() {
     let t_a = thread::spawn(move || {
         while !stop_a.load(Ordering::Acquire) {
             if let Ok((mut s, _)) = allowed_listener.accept() {
+                let _ = s.set_nonblocking(false);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut buf = [0u8; 2048];
                 let _ = s.read(&mut buf);
                 let _ = s.write_all(
