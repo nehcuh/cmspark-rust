@@ -335,6 +335,12 @@ pub(crate) struct Meetings {
     retiring: Option<JoinHandle<()>>,
 }
 impl Meetings {
+    pub(crate) fn assistant_busy(&self) -> bool {
+        self.assistant.busy()
+    }
+    pub(crate) fn cancel_assistant_model_jobs(&mut self) {
+        self.assistant.cancel_model_jobs()
+    }
     pub(crate) fn busy(&self) -> bool {
         self.external.busy()
             || self.sharing.pending()
@@ -832,8 +838,13 @@ impl Workspace {
         let reply = match event {
             Event::Ready => {
                 p.ready = true;
-                p.deadline =
-                    Instant::now() + Duration::from_secs(if p.upload.is_some() { 300 } else { 60 });
+                // Initial dictation grant covers the advertised 60s start window PLUS a full
+                // 45s non-streaming batch recording + WAV upload margin (`R39-P1-05`).
+                p.deadline = Instant::now()
+                    + Duration::from_secs(initial_ready_grant_secs(
+                        p.upload.is_some(),
+                        p.dictation.is_some(),
+                    ));
                 Some(model_state(p.model.as_deref()))
             }
             Event::Dictated(token, text) => {
@@ -845,7 +856,24 @@ impl Workspace {
                     return;
                 };
                 if !token.partial {
-                    p.deadline = Instant::now() + Duration::from_secs(30);
+                    // Align inter-segment grant lifetime with 45s non-streaming batch
+                    // recording + WAV upload margin (matching the 60s `Event::Ready` window, `R38-P1-04`).
+                    p.deadline = Instant::now()
+                        + Duration::from_secs(post_final_dictation_grant_secs(v.done()));
+                }
+                Some(reply)
+            }
+            Event::DictationError(token, code) => {
+                let Some(v) = p.dictation.as_mut() else {
+                    self.revoke_meeting(cx);
+                    return;
+                };
+                let Some(reply) = v.fail_segment(token, code) else {
+                    return;
+                };
+                if !token.partial {
+                    p.deadline = Instant::now()
+                        + Duration::from_secs(post_final_dictation_grant_secs(v.done()));
                 }
                 Some(reply)
             }
@@ -1042,5 +1070,40 @@ impl Workspace {
                     .is_some_and(|s| s.starts_with("voice.stt.")),
             )
         }))
+    }
+}
+
+const fn initial_ready_grant_secs(is_upload: bool, is_dictation: bool) -> u64 {
+    if is_upload {
+        300
+    } else if is_dictation {
+        120
+    } else {
+        60
+    }
+}
+
+const fn post_final_dictation_grant_secs(done: bool) -> u64 {
+    if done { 30 } else { 60 }
+}
+
+#[cfg(test)]
+mod dictation_grant_window_tests {
+    use super::{initial_ready_grant_secs, post_final_dictation_grant_secs};
+
+    #[test]
+    fn inter_segment_grant_exceeds_45s_batch_window() {
+        assert!(
+            initial_ready_grant_secs(false, true) >= 120,
+            "R39-P1-05: initial dictation grant MUST cover 60s start window + 45s batch recording + upload margin"
+        );
+        assert_eq!(initial_ready_grant_secs(true, false), 300);
+        assert_eq!(initial_ready_grant_secs(false, false), 60);
+        assert!(
+            post_final_dictation_grant_secs(false) > 45,
+            "R38-P1-04: active continuous batch dictation inter-segment grant MUST exceed 45s LOCAL_STT_MAX_RECORD_MS"
+        );
+        assert_eq!(post_final_dictation_grant_secs(false), 60);
+        assert_eq!(post_final_dictation_grant_secs(true), 30);
     }
 }

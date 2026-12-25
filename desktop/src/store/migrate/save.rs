@@ -433,11 +433,9 @@ pub(super) fn commit(
                 if !can_import_connection(tx).map_err(|_| WRITE)? {
                     return Err(CHANGED.into());
                 }
-                tx.execute(
-                    "INSERT INTO preferences(k,v) VALUES ('base',?),('model',?)",
-                    params![base, model],
-                )
-                .map_err(|_| WRITE)?;
+                Store::invalidate_unbound_legacy_in(tx).map_err(|_| WRITE)?;
+                Store::write_pref_in(tx, "base", base).map_err(|_| WRITE)?;
+                Store::write_pref_in(tx, "model", model).map_err(|_| WRITE)?;
             }
             Ok(meetings)
         },

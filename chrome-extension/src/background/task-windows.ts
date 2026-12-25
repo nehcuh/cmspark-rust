@@ -128,7 +128,7 @@ export class TaskWindows {
           !current() || focused.has(w.id) || pending.stopped) return denied
       this.active.set(id, { tab:id, win:w.id, owner, current, expires:Date.now()+180000,
         key:target.navigation_key, running:true })
-      return { success:true, data:{id,url,task_window:true,task_tab:{token:crypto.randomUUID(),target}} }
+      return { success:true, dispatched:true, data:{id,url,task_window:true,dispatched:"create_tab",task_tab:{token:crypto.randomUUID(),target}} }
     } catch { return denied }
     finally {
       this.opening.delete(thread)

@@ -275,8 +275,11 @@ impl Overlay {
         let db = app.local.as_ref().ok_or(CHANGED)?;
         let picker = self.tools.as_ref().ok_or(CHANGED)?;
         let draft = self.input.read(cx).value();
-        let next = match &picker.step {
-            Step::Skill(entry, body) => entry.append_skill(db, body, &draft)?,
+        let (next, added_taints) = match &picker.step {
+            Step::Skill(entry, body) => (
+                entry.append_skill(db, body, &draft)?,
+                db.document_taints(true, &entry.name)?,
+            ),
             Step::Job(profile, _) => {
                 let output = picker.output(app).ok_or(CHANGED)?;
                 if output.trim().is_empty() || output.chars().nth(20000).is_some() {
@@ -287,7 +290,12 @@ impl Overlay {
                 if next.len() > 128 * 1024 {
                     return Err("合并后请将草稿限制在 128 KiB 内。".into());
                 }
-                next
+                (
+                    next,
+                    crate::store::taints::TaintSet::singleton(
+                        crate::store::taints::TaintClass::PrivateLocal,
+                    ),
+                )
             }
             _ => return Err(CHANGED.into()),
         };
@@ -296,7 +304,10 @@ impl Overlay {
             input.set_value(next.clone(), w, cx);
             input.focus(w, cx);
         });
-        owner.update(cx, |app, _| app.studio.quick.draft = next);
+        owner.update(cx, |app, _| {
+            app.studio.quick.draft = next;
+            app.studio.quick.draft_taints.union_with(&added_taints);
+        });
         Ok(())
     }
 }
@@ -319,6 +330,7 @@ impl Overlay {
             Step::Review(..) => "确认运行范围",
             Step::Job(profile, _) => &profile.name,
         };
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut frame = v_flex()
             .size_full()
             .min_h_0()

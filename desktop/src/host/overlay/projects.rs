@@ -176,9 +176,10 @@ impl Overlay {
                 .as_ref()
                 .map(|p| (p.id.clone(), p.name.clone()))
         } else {
+            // Nonblocking SQLite read (`R11-P1-10`) so Mini composer repaints never stall for 5s!
             app.local
                 .as_ref()?
-                .quick_project(&self.thread)
+                .with_nonblocking_busy_timeout_ref(|db| db.quick_project(&self.thread))
                 .ok()
                 .flatten()
         }

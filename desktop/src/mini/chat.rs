@@ -27,10 +27,11 @@ pub(crate) struct State {
     pub(crate) window: Option<AnyWindowHandle>,
     pub(crate) thread: String,
     pub(crate) draft: String,
+    pub(crate) draft_taints: crate::store::taints::TaintSet,
     pub(crate) files: Option<Files>,
     pub(crate) project: Option<Project>,
     pub(crate) last_reply: Option<String>,
-    ticket: Option<u64>,
+    pub(crate) ticket: Option<u64>,
     closed_at: Option<std::time::Instant>,
 }
 
@@ -82,6 +83,9 @@ impl State {
     }
     pub(crate) fn reset(&mut self) {
         self.thread.clear();
+        if self.draft.is_empty() {
+            self.draft_taints = crate::store::taints::TaintSet::public();
+        }
         self.project = None;
         self.files = None;
         self.ticket = None;
@@ -95,13 +99,20 @@ impl State {
         self.ticket = None;
     }
     pub(crate) fn running(&self, db: &Store) -> bool {
-        !self.thread.is_empty()
-            && self.ticket.is_some_and(|ticket| {
-                db.host_id(&self.thread, false)
-                    .ok()
-                    .and_then(|id| db.ticket_for(id))
-                    == Some(ticket)
-            })
+        // Pure in-memory check against active `Store::runs` (ZERO SQLite I/O — `R9-P1-01`)
+        // so read-blocking SQLite lock contention can never cause Mini Stop to silently no-op,
+        // while strictly scoping ownership to `self.ticket` so Mini never hijacks or cancels
+        // a foreign turn started from another window on the same thread.
+        if self.thread.is_empty() {
+            return false;
+        }
+        let Some(ticket) = self.ticket else {
+            return false;
+        };
+        db.run_thread_for_ticket(ticket).is_some()
+            && db
+                .run_public_id(ticket)
+                .is_none_or(|pub_id| pub_id == self.thread)
     }
 }
 
@@ -132,22 +143,168 @@ impl Workspace {
         endpoint: inference::Endpoint,
         delivery: crate::Delivery,
         plan: crate::Prepared,
+        explicit_text: bool,
         cx: &mut Context<Self>,
     ) -> crate::Result<()> {
+        let has_files = self.studio.quick.files.is_some();
+        let mut draft_taints = self.studio.quick.draft_taints.clone();
+        if self
+            .studio
+            .quick
+            .files
+            .as_ref()
+            .is_some_and(|f| !f.pictures.is_empty())
+        {
+            draft_taints.insert(crate::store::taints::TaintClass::VisualFrames);
+        }
+        let quick_thread = self.studio.quick.thread.clone();
+        let complete_taints = self.compute_context_taints(
+            Some(&quick_thread),
+            &draft_taints,
+            &crate::store::taints::TaintSet::public(),
+        );
+        let research = matches!(plan, crate::Prepared::PublicResearch)
+            || (delivery == crate::Delivery::Automatic
+                && matches!(plan, crate::Prepared::Text)
+                && !has_files
+                && complete_taints.is_public()
+                && !crate::host::research::offline(body)
+                && self.research_allowed_for(Some(&quick_thread))
+                && self
+                    .resolve_research_consent(
+                        crate::host::research::ResearchSurface::Mini,
+                        &endpoint,
+                        &self.chosen,
+                    )
+                    .is_ok());
+        // Preserve public admission marker (`public_research: true`) for BOTH Mini public
+        // search AND Mini Auto/PublicBrowse direct-URL `IsolatedCdp` browsing (`R5-P2-11`)!
+        let isolated_browse = matches!(plan, crate::Prepared::IsolatedCdp(_));
+        let effective_delivery =
+            if delivery == crate::Delivery::Automatic && !research && !isolated_browse {
+                crate::Delivery::Text
+            } else {
+                delivery
+            };
+        let text_routing_reason = if explicit_text {
+            crate::store::diagnostics::RoutingReason::TextOnlySelected
+        } else if has_files || !complete_taints.is_public() {
+            crate::store::diagnostics::RoutingReason::PublicResearchNonPublicContext
+        } else if crate::host::research::offline(body) {
+            crate::store::diagnostics::RoutingReason::PublicResearchOfflineVeto
+        } else {
+            match self.resolve_research_consent(
+                crate::host::research::ResearchSurface::Mini,
+                &endpoint,
+                &self.chosen,
+            ) {
+                Ok(_) if !self.research_allowed_for(Some(&quick_thread)) => {
+                    crate::store::diagnostics::RoutingReason::PublicResearchNonPublicContext
+                }
+                Ok(_) => crate::store::diagnostics::RoutingReason::PublicResearchEligible,
+                Err(reason) => reason,
+            }
+        };
         let db = self.local.as_mut().ok_or("对话不可用")?;
         let chat = &mut self.studio.quick;
+        // Validate prospective receiver disclosure BEFORE persisting the turn or
+        // consuming staged files/draft/project, reusing the exact bounded 32-pair /
+        // 192 KiB history selector as `begin_for` (`R24-P2-06`, `R25-P2-01`).
+        if !research && !matches!(plan, crate::Prepared::IsolatedCdp(_)) {
+            let receiver = crate::store::taints::Receiver::from_endpoint(&endpoint, &self.chosen);
+            let display_len = chat.files.as_ref().map_or(body.len(), |f| {
+                format!("{}\n📎 {}", body, f.names.join(", ")).len()
+            });
+            #[cfg(target_os = "macos")]
+            let adds_private_local = has_files || effective_delivery == crate::Delivery::App;
+            #[cfg(not(target_os = "macos"))]
+            let adds_private_local = has_files;
+            let thread_row = if chat.thread.is_empty() {
+                0
+            } else {
+                db.host_id(&chat.thread, false)?
+            };
+            let prospective = db.preview_submit_taints(
+                thread_row,
+                false,
+                false,
+                display_len,
+                &draft_taints,
+                adds_private_local,
+            )?;
+            let has_pictures = chat.files.as_ref().is_some_and(|f| !f.pictures.is_empty());
+            if let Err(reason) = db.check_receiver_disclosure(&receiver, &prospective, has_pictures)
+            {
+                let (delivery_mode, routing_reason, toolset_version) = match &plan {
+                    crate::Prepared::Text => (
+                        crate::store::diagnostics::DeliveryMode::Text,
+                        text_routing_reason,
+                        "none",
+                    ),
+                    crate::Prepared::PublicResearch => (
+                        crate::store::diagnostics::DeliveryMode::PublicResearch,
+                        crate::store::diagnostics::RoutingReason::PublicResearchEligible,
+                        "research_v2",
+                    ),
+                    crate::Prepared::IsolatedCdp(_) => (
+                        crate::store::diagnostics::DeliveryMode::IsolatedCdp,
+                        crate::store::diagnostics::RoutingReason::IsolatedCdpEligible,
+                        crate::host::coordinator::TrustDomain::IsolatedCdp.toolset_version(),
+                    ),
+                    crate::Prepared::Chrome(_, suggested) => (
+                        crate::store::diagnostics::DeliveryMode::Chrome,
+                        if *suggested {
+                            crate::store::diagnostics::RoutingReason::ChromeSuggested
+                        } else {
+                            crate::store::diagnostics::RoutingReason::ChromeExplicitOrBound
+                        },
+                        "v1",
+                    ),
+                    #[cfg(target_os = "macos")]
+                    crate::Prepared::App(_) => (
+                        crate::store::diagnostics::DeliveryMode::App,
+                        crate::store::diagnostics::RoutingReason::AppSelected,
+                        "app_v1",
+                    ),
+                };
+                let _ = db.record_diagnostic(
+                    None,
+                    &crate::store::diagnostics::DiagnosticEvent {
+                        entry_surface: crate::store::diagnostics::EntrySurface::Mini,
+                        delivery_mode,
+                        routing_reason,
+                        stage: crate::store::diagnostics::DiagnosticStage::Validation,
+                        toolset_version,
+                        provider: endpoint.provider().protocol(),
+                        round: 0,
+                        error_code: "receiver_grant_missing",
+                        tool_category: "none",
+                        tool_name_for_digest: None,
+                    },
+                );
+                return Err(reason.to_owned());
+            }
+        }
         let project = chat.project.as_ref().map(|p| (p.id.as_str(), p.revision));
         let files = chat
             .files
             .as_ref()
             .map(|f| (f.names.as_slice(), f.background.as_str(), f.digest.as_str()));
-        let (req, turn) = db.begin_quick_turn(&chat.thread, body, project, files, delivery)?;
+        let (req, turn) = db.begin_quick_turn_with_taint(
+            &chat.thread,
+            body,
+            project,
+            files,
+            effective_delivery,
+            draft_taints,
+        )?;
         let pictures = chat.files.take().map(|f| f.pictures).unwrap_or_default();
         let assigned = chat.project.take().is_some();
         chat.thread = turn.thread;
         chat.last_reply = Some(turn.reply);
         chat.ticket = Some(req.ticket);
         chat.draft.clear();
+        chat.draft_taints = crate::store::taints::TaintSet::public();
         if assigned {
             self.host.quick_projects_changed(db);
         }
@@ -155,9 +312,11 @@ impl Workspace {
             req,
             endpoint,
             plan,
-            delivery == crate::Delivery::Automatic,
+            research,
             false,
             pictures,
+            crate::host::research::ResearchSurface::Mini,
+            text_routing_reason,
         );
         self.refresh(cx);
         self.update_menu();

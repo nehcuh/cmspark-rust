@@ -42,17 +42,17 @@ impl Workspace {
     }
 
     pub(super) fn template_badge(&self, narrow: bool, cx: &Context<Self>) -> Div {
-        let Some((id, name)) = self
-            .local
-            .as_ref()
-            .and_then(|db| db.current_pack().ok().flatten())
-        else {
+        // Nonblocking SQLite read (`R10-P1-04`) so GPUI header repaints never stall for
+        // rusqlite's 5s busy timeout while another connection holds BEGIN EXCLUSIVE.
+        let Some((id, name)) = self.local.as_ref().and_then(|db| {
+            db.with_nonblocking_busy_timeout_ref(|db| db.current_pack().ok().flatten())
+        }) else {
             return div();
         };
         let tab = if self
             .local
             .as_ref()
-            .and_then(|db| db.pack(&id).ok())
+            .and_then(|db| db.with_nonblocking_busy_timeout_ref(|db| db.pack(&id).ok()))
             .is_some_and(|p| p["kind"] == "expert")
         {
             Tab::Experts

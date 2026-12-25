@@ -39,13 +39,16 @@ pub(crate) struct Receipt {
 }
 
 impl Store {
-    /// Claim, create the job and register its output in one transaction.
-    /// On error no worker starts and no appointment can be left starting.
+    /// Claim, authorize freshly resolved method provenance against the exact
+    /// target receiver, create the job and register its output in one
+    /// transaction. On error no worker starts and no appointment can be left
+    /// starting (P0-04).
     pub(crate) fn start_dispatch(
         &self,
         id: u64,
         revision: u64,
         approved: &Dispatch,
+        receiver: &crate::store::taints::Receiver,
     ) -> Result<(Job, Batch)> {
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
         if approved.scope != self.delivery_scope(id)? {
@@ -58,6 +61,13 @@ impl Store {
         {
             return Err(CHANGED.into());
         }
+        let run_taints = self.method_taints(id)?.unwrap_or_else(|| {
+            crate::store::taints::TaintSet::singleton(
+                crate::store::taints::TaintClass::PrivateLocal,
+            )
+        });
+        self.check_receiver_disclosure(receiver, &run_taints, false)
+            .map_err(str::to_owned)?;
         if let Start::Scheduled(row, now) = &approved.start {
             if (row.plan, row.revision) != (id, revision) {
                 return Err(CHANGED.into());
@@ -66,7 +76,7 @@ impl Store {
         }
         let job = self.start_job(Kind::Draft, Some(id), "")?;
         if approved.separate() {
-            self.register_dispatch(job.id, id, revision, approved)?;
+            self.register_dispatch(job.id, id, revision, approved, &run_taints)?;
         }
         tx.commit().map_err(db_error)?;
         Ok((job, resolved))
@@ -79,6 +89,7 @@ impl Store {
         plan: u64,
         revision: u64,
         dispatch: &Dispatch,
+        run_taints: &crate::store::taints::TaintSet,
     ) -> Result<()> {
         let due = match &dispatch.start {
             Start::Trial(_) => None,
@@ -96,6 +107,17 @@ impl Store {
             .map_err(db_error)?;
         if n != 1 {
             return Err("这次运行已经领取，请核对记录。".into());
+        }
+        let tm = self
+            .db
+            .execute(
+                "INSERT INTO native_schedule_run_taints(job, mask) VALUES(?1, ?2)
+                 ON CONFLICT(job) DO UPDATE SET mask=excluded.mask",
+                params![run, run_taints.to_mask()],
+            )
+            .map_err(db_error)?;
+        if tm != 1 {
+            return Err("未能记录计划任务的来源分类。".into());
         }
         Ok(())
     }
@@ -183,5 +205,43 @@ impl Store {
             trial,
             drafts,
         }))
+    }
+
+    /// Return the conservative provenance union for a saved scheduled/trial
+    /// delivery result, failing closed to `UnknownLegacy` when a pre-upgrade
+    /// run lacks persisted run-level taint provenance (P0-C).
+    pub(crate) fn schedule_run_taints(&self, run: u64) -> Result<crate::store::taints::TaintSet> {
+        let mut taints = crate::store::taints::TaintSet::singleton(
+            crate::store::taints::TaintClass::PrivateLocal,
+        );
+        let stored: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT mask FROM native_schedule_run_taints WHERE job=?",
+                [run],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some(mask) = stored {
+            taints.union_with(&crate::store::taints::TaintSet::from_db(Some(mask)));
+            return Ok(taints);
+        }
+        let plan: Option<u64> = self
+            .db
+            .query_row(
+                "SELECT plan FROM native_schedule_runs WHERE job=?",
+                [run],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some(plan_id) = plan
+            && let Some(method_t) = self.method_taints(plan_id)?
+        {
+            taints.union_with(&method_t);
+        }
+        taints.insert(crate::store::taints::TaintClass::UnknownLegacy);
+        Ok(taints)
     }
 }

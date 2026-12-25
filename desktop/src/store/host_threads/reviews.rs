@@ -76,11 +76,13 @@ pub(super) fn fork_exclusions(db: &Connection, thread: i64, last: i64) -> Result
         if user != (index - skipped.len()).is_multiple_of(2) {
             let id: i64 = row.get(0).map_err(db_error)?;
             let line = Line {
+                id,
                 user,
                 desktop_web: false,
                 desktop_app: false,
                 body: row.get(2).map_err(db_error)?,
                 state: row.get(3).map_err(db_error)?,
+                taints: crate::store::taints::TaintSet::public(),
             };
             if id == last || !is_notice(db, thread, index, &line)? {
                 return Err("invalid_fork_point".into());
@@ -111,7 +113,13 @@ pub(in crate::store) fn init(db: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS evidence_thread ON evidence_drafts(thread);
         CREATE TABLE IF NOT EXISTS evidence_commands(
           thread INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE, request TEXT NOT NULL, digest TEXT NOT NULL,
-          reply TEXT NOT NULL, PRIMARY KEY(thread,request));",
+          reply TEXT NOT NULL, PRIMARY KEY(thread,request));
+        CREATE TABLE IF NOT EXISTS evidence_artifact_taints(
+          thread INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL,
+          artifact_id TEXT NOT NULL,
+          mask INTEGER NOT NULL,
+          PRIMARY KEY(thread, kind, artifact_id));",
     )
     .map_err(db_error)
 }
@@ -121,6 +129,17 @@ fn digest(v: &Value) -> String {
         &ring::digest::SHA256,
         v.to_string().as_bytes(),
     ))
+}
+
+pub(super) fn value_references_browser_observation(v: &Value) -> bool {
+    match v {
+        Value::Object(map) => map.iter().any(|(k, val)| {
+            ((k == "observation_id" || k == "comparison_observation_id") && !val.is_null())
+                || value_references_browser_observation(val)
+        }),
+        Value::Array(items) => items.iter().any(value_references_browser_observation),
+        _ => false,
+    }
 }
 
 pub(crate) struct Scope {
@@ -176,6 +195,136 @@ impl Scope {
 }
 
 impl Store {
+    pub(crate) fn record_evidence_artifact_taints(
+        &self,
+        thread_row: i64,
+        kind: &str,
+        artifact_id: &str,
+        extra: &taints::TaintSet,
+    ) -> Result<()> {
+        let mut combined = self.producing_turn_taints(thread_row)?;
+        combined.insert(taints::TaintClass::PrivateLocal);
+        combined.union_with(extra);
+        let existing: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT mask FROM evidence_artifact_taints WHERE thread=?1 AND kind=?2 AND artifact_id=?3",
+                params![thread_row, kind, artifact_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some(mask) = existing {
+            combined.union_with(&taints::TaintSet::from_db(Some(mask)));
+        }
+        self.db
+            .execute(
+                "INSERT INTO evidence_artifact_taints(thread, kind, artifact_id, mask)
+                 VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT(thread, kind, artifact_id) DO UPDATE SET mask = mask | excluded.mask",
+                params![thread_row, kind, artifact_id, combined.to_mask()],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    pub(crate) fn evidence_artifact_taints(
+        &self,
+        thread_row: i64,
+        kind: &str,
+        artifact_id: &str,
+    ) -> Result<taints::TaintSet> {
+        let stored: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT mask FROM evidence_artifact_taints WHERE thread=?1 AND kind=?2 AND artifact_id=?3",
+                params![thread_row, kind, artifact_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some(mask) = stored {
+            return Ok(taints::TaintSet::from_db(Some(mask)));
+        }
+        let exists: bool = match kind {
+            "draft" => self
+                .db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM evidence_drafts WHERE thread=?1 AND id=?2)",
+                    params![thread_row, artifact_id],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)?,
+            "review" => self
+                .db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM external_reviews WHERE thread=?1 AND review=?2)",
+                    params![thread_row, artifact_id],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)?,
+            _ => false,
+        };
+        if exists {
+            // Fail closed for legacy artifacts created before `evidence_artifact_taints` (`R23-P0-02`).
+            return Ok(taints::TaintSet::from_db(None));
+        }
+        Ok(taints::TaintSet::public())
+    }
+
+    pub(crate) fn evidence_operation_taints(
+        &self,
+        thread_row: i64,
+        op: catalog::Operation,
+        args: &Value,
+    ) -> Result<taints::TaintSet> {
+        let mut combined = taints::TaintSet::singleton(taints::TaintClass::PrivateLocal);
+        if value_references_browser_observation(args) {
+            combined.insert(taints::TaintClass::LoggedInChrome);
+        }
+        match op {
+            catalog::Operation::NewDraft => {}
+            catalog::Operation::UpdateDraft
+            | catalog::Operation::ReadDraft
+            | catalog::Operation::RenderDraft => {
+                if let Some(draft_id) = args["draft_id"].as_str() {
+                    combined
+                        .union_with(&self.evidence_artifact_taints(thread_row, "draft", draft_id)?);
+                }
+            }
+            catalog::Operation::Create => {
+                if let Some(materials) = args["materials"].as_array() {
+                    for binding in materials {
+                        if let Some(draft_id) = binding["draft_id"].as_str() {
+                            combined.union_with(
+                                &self.evidence_artifact_taints(thread_row, "draft", draft_id)?,
+                            );
+                        }
+                    }
+                }
+            }
+            catalog::Operation::Read | catalog::Operation::Assess => {
+                if let Some(review_id) = args["review_id"].as_str() {
+                    combined.union_with(
+                        &self.evidence_artifact_taints(thread_row, "review", review_id)?,
+                    );
+                }
+            }
+            catalog::Operation::Render => {
+                if let Some(review_id) = args["review_id"].as_str() {
+                    combined.union_with(
+                        &self.evidence_artifact_taints(thread_row, "review", review_id)?,
+                    );
+                }
+                if let Some(draft_id) = args["draft_id"].as_str() {
+                    combined
+                        .union_with(&self.evidence_artifact_taints(thread_row, "draft", draft_id)?);
+                }
+            }
+        }
+        Ok(combined)
+    }
+
     fn review_thread(&self, thread: &str) -> Result<i64> {
         let row = self.host_id(thread, false)?;
         let metadata = self.host_row(row)?;
@@ -191,7 +340,7 @@ impl Store {
 
     pub(crate) fn create_review(&self, thread: &str, args: &Value) -> Result<Value> {
         let input = identity(args)?;
-        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let tx = self.savepoint("create_review")?;
         let row = self.review_thread(thread)?;
         let key = input["request_id"].as_str().ok_or(INVALID)?;
         let existing: Option<String> = tx
@@ -220,8 +369,18 @@ impl Store {
         }
         scope.check_materials(self)?;
         material::budget(self, row)?;
+        let mut extra = taints::TaintSet::public();
+        if value_references_browser_observation(&scope.identity) {
+            extra.insert(taints::TaintClass::LoggedInChrome);
+        }
+        for binding in scope.materials() {
+            if let Some(draft_id) = binding["draft_id"].as_str() {
+                extra.union_with(&self.evidence_artifact_taints(row, "draft", draft_id)?);
+            }
+        }
+        self.record_evidence_artifact_taints(row, "review", &id, &extra)?;
         let view = scope.view(false);
-        tx.commit().map_err(db_error)?;
+        tx.commit()?;
         Ok(view)
     }
     pub(crate) fn read_review(&self, thread: &str, args: &Value) -> Result<Value> {
@@ -276,7 +435,7 @@ impl Store {
         id: &str,
         report: &Value,
     ) -> Result<(String, Option<Value>)> {
-        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let tx = self.savepoint("receive_review")?;
         let scope = self.review_scope(thread, id)?;
         if self.ticket_for(scope.row).is_some() {
             return Err(UNAVAILABLE.into());
@@ -293,21 +452,28 @@ impl Store {
             params![receipt.to_string(), id, scope.row],
         ))?;
         material::budget(self, scope.row)?;
+        let mut extra = taints::TaintSet::public();
+        if value_references_browser_observation(report) {
+            extra.insert(taints::TaintClass::LoggedInChrome);
+        }
+        self.record_evidence_artifact_taints(scope.row, "review", id, &extra)?;
         let message_id = format!("code-review-{rid}");
         let body = notice(id, &rid);
         changed_thread(tx.execute(
             "INSERT INTO lines(thread,user,body,state) VALUES(?,0,?,'')",
             params![scope.row, body],
         ))?;
+        let notice_line = tx.last_insert_rowid();
+        taints::insert_line_taint(&tx, notice_line, &taints::TaintSet::public())?;
         changed_thread(tx.execute(
             "UPDATE host_messages SET public_id=?,created=? WHERE line=?",
-            params![message_id, now.timestamp_millis(), tx.last_insert_rowid()],
+            params![message_id, now.timestamp_millis(), notice_line],
         ))?;
         changed_thread(tx.execute(
             "UPDATE threads SET updated=? WHERE id=?",
             params![now.timestamp_millis(), scope.row],
         ))?;
-        tx.commit().map_err(db_error)?;
+        tx.commit()?;
         Ok((
             rid,
             Some(

@@ -65,9 +65,12 @@ impl Assistant {
                     name: name.clone(),
                     id: id.clone(),
                 };
-                let material = db.minutes_material(&entry).map_err(|_| BAD)?;
+                let (material, taints) =
+                    db.minutes_material_with_taints(&entry).map_err(|_| BAD)?;
                 let body = material["text"].as_str().ok_or(BAD)?;
-                s.notes.add(kind, name, body).map(Some)
+                s.notes
+                    .add_with_taints(kind, name, body, Some(taints))
+                    .map(Some)
             }
             _ => Err(BAD),
         }
@@ -103,13 +106,18 @@ impl Assistant {
             .prepare(peer, &mut request)
             .map_err(|_| BAD)?
             .ok_or(BAD)?;
-        self.launch(MATERIAL,&s.id,m,db,move|_,_,stop|{
-            let parsed=work.parse(&stop).map_err(|_|BAD)?;
-            if !parsed.images.is_empty()||parsed.names!=[name.clone()]{return Err(BAD)}
-            let data:Value=serde_json::from_str(&parsed.text).map_err(|_|BAD)?;
-            let body=text(&data["text"],100_000)?.to_owned();
-            if let Some(kind)=kind{Ok(Outcome::Add(kind,name,body))}
-            else{Ok(Outcome::Reply(json!({"type":"meeting.reference_imported","v":1,"reference":{"name":name,"text":body}})))}
+        self.launch(MATERIAL, &s.id, m, db, move |_, _, stop| {
+            let parsed = work.parse(&stop).map_err(|_| BAD)?;
+            if !parsed.images.is_empty() || parsed.names != [name.clone()] {
+                return Err(BAD);
+            }
+            let data: Value = serde_json::from_str(&parsed.text).map_err(|_| BAD)?;
+            let body = text(&data["text"], 100_000)?.to_owned();
+            if let Some(kind) = kind {
+                Ok(Outcome::Add(kind, name, body))
+            } else {
+                Ok(Outcome::ImportedReference(name, body))
+            }
         })
     }
 
@@ -140,7 +148,18 @@ impl Assistant {
         }
         self.verify(EXPORT, &m["consent_token"], &scope, true)
             .map_err(|_| "minutes_consent_changed")?;
-        let receipt=db.host_resources(&json!({"type":"knowledge.import","content":body,"title":title,"user_gesture":true})).map_err(|_|SAVE)?.response;
+        let mut export_taints = s.notes.minutes_taints.clone();
+        export_taints.insert(crate::store::taints::TaintClass::PrivateLocal);
+        let receipt = db
+            .host_resources(&json!({
+                "type": "knowledge.import",
+                "content": body,
+                "title": title,
+                "source_taints": export_taints.to_mask(),
+                "user_gesture": true
+            }))
+            .map_err(|_| SAVE)?
+            .response;
         let doc = receipt
             .get("imported")
             .or_else(|| receipt.get("duplicate_of"))

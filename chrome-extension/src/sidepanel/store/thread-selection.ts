@@ -2,6 +2,7 @@ import type { Message, Thread } from "../types"
 import { decideActiveThreadList } from "../navigation/startup-destination"
 import { codingSessionMembership, pruneCodingSessionCache } from "../utils/coding-session-cache"
 import { historySelectThreadId, threadHistoryRequestId } from "../../utils/thread-history"
+import { addTranscriptMessage } from "./transcript"
 import type { AgentState } from "./agentStore"
 
 /** The selected transcript and one previous transcript fit in the panel cache. */
@@ -56,6 +57,21 @@ export function selectThread(
   }
   const hit = !!threadId && Object.hasOwn(cached.cache, threadId)
   const hydrating = !!threadId && !hit
+  let displayedMessages = hit && threadId ? cached.cache[threadId]! : []
+  let nextPendingNotices = state.pendingThreadNoticesById
+  // On cache hit, drain any pending background local notices into the visible transcript
+  // (on cache miss, `SET_MESSAGES` drains them right after server hydration, `R34-P2-04`).
+  if (hit && threadId && nextPendingNotices && nextPendingNotices[threadId]?.length) {
+    for (const notice of nextPendingNotices[threadId]!) {
+      displayedMessages = addTranscriptMessage(displayedMessages, notice)
+    }
+    cached = {
+      cache: { ...cached.cache, [threadId]: displayedMessages },
+      order: cached.order,
+    }
+    const { [threadId]: _drained, ...restNotices } = nextPendingNotices
+    nextPendingNotices = restNotices
+  }
   const revision = state.activeThreadSelectionRevision + 1
   const records = pruneCodingSessionCache(state.codingSessionsById, threadId, state.codingSessionIdByThread)
   return {
@@ -65,9 +81,12 @@ export function selectThread(
     activeThreadSelectionRevision: revision,
     historyRequestId: threadId ? (acceptedRequestId ?? threadHistoryRequestId(threadId, String(revision))) : null,
     historyStatusOwner: hydrating ? "加载中" : null,
-    messages: hit && threadId ? cached.cache[threadId]! : [],
+    messages: displayedMessages,
     messagesByThreadId: cached.cache,
     messagesCacheOrder: cached.order,
+    ...(nextPendingNotices !== state.pendingThreadNoticesById
+      ? { pendingThreadNoticesById: nextPendingNotices }
+      : {}),
     hydrating,
     historyLoadStatus: reason === "removed" && threadId ? "refresh" : "ready",
     streamingContent: "",
@@ -95,18 +114,103 @@ function pruneFleetSuggestions(cards: AgentState["fleetSuggestByThreadId"], thre
   return next
 }
 
-export function removeThreads(state: AgentState, ids: readonly string[]): AgentState {
+export function removeThreads(
+  state: AgentState,
+  ids: readonly string[],
+  options?: { permanent?: boolean },
+): AgentState {
   if (!ids.length) return state
   const removed = new Set(ids)
+  const permanent = options?.permanent === true
   const threads = state.threads.filter(row => !removed.has(row.id))
   const messagesByThreadId = { ...state.messagesByThreadId }
   const threadBusyById = { ...state.threadBusyById }
+  const modelBusyByThreadId = state.modelBusyByThreadId ? { ...state.modelBusyByThreadId } : undefined
+  const uploadBusyByThreadId = state.uploadBusyByThreadId ? { ...state.uploadBusyByThreadId } : undefined
+  const pendingThreadNoticesById = state.pendingThreadNoticesById
+    ? { ...state.pendingThreadNoticesById }
+    : undefined
+  // Preserve LRU-independent provenance across recoverable soft-delete/trash/archive so
+  // restoring a thread and re-hydrating legacy history NEVER downgrades `VisualFrames`
+  // or private-material classification; only purge on confirmed permanent deletion (`R55-P0-01`, `R56-P0-01`).
+  const provenanceByThreadId =
+    permanent && state.provenanceByThreadId ? { ...state.provenanceByThreadId } : undefined
+  // On confirmed permanent deletion, also clean disconnected pending sends, pending uploads,
+  // queued composer restores, and invalidate component-owned draft/attachment buckets for
+  // those thread IDs so recreating the same public thread ID can never revive an old private
+  // caption or staged file (`R56-P2-01`, `R57-P1-11`, `R57-P2-01`).
+  let pendingChatSends = state.pendingChatSends
+  const purgedRestoreIds: string[] = []
+  if (permanent && pendingChatSends) {
+    let changed = false
+    const kept: NonNullable<AgentState["pendingChatSends"]> = {}
+    for (const [key, entry] of Object.entries(pendingChatSends)) {
+      if (removed.has(entry.threadId)) {
+        changed = true
+        purgedRestoreIds.push(key)
+      } else {
+        kept[key] = entry
+      }
+    }
+    if (changed) pendingChatSends = kept
+  }
+  const pendingUploads =
+    permanent && state.pendingUploads ? { ...state.pendingUploads } : undefined
+  let composerRestores = state.composerRestores
+  if (permanent && Array.isArray(composerRestores) && composerRestores.length > 0) {
+    const filtered = composerRestores.filter(item => !(item.threadId && removed.has(item.threadId)))
+    if (filtered.length !== composerRestores.length) composerRestores = filtered
+  }
+  const composerUploadClearByThread = permanent
+    ? { ...(state.composerUploadClearByThread ?? {}) }
+    : undefined
+  const composerDraftPurgeByThread = permanent
+    ? { ...(state.composerDraftPurgeByThread ?? {}) }
+    : undefined
   for (const id of removed) {
     delete messagesByThreadId[id]
     delete threadBusyById[id]
+    if (modelBusyByThreadId) delete modelBusyByThreadId[id]
+    if (uploadBusyByThreadId) delete uploadBusyByThreadId[id]
+    if (pendingThreadNoticesById) delete pendingThreadNoticesById[id]
+    if (provenanceByThreadId) delete provenanceByThreadId[id]
+    if (pendingUploads) {
+      const pu = pendingUploads[id]
+      if (pu?.messageId) purgedRestoreIds.push(pu.messageId)
+      delete pendingUploads[id]
+    }
+    if (composerUploadClearByThread) {
+      composerUploadClearByThread[id] = (composerUploadClearByThread[id] ?? 0) + 1
+    }
+    if (composerDraftPurgeByThread) {
+      composerDraftPurgeByThread[id] = (composerDraftPurgeByThread[id] ?? 0) + 1
+    }
+  }
+  let settledComposerRestoreIds = state.settledComposerRestoreIds
+  if (permanent && purgedRestoreIds.length > 0) {
+    const prevSettled = settledComposerRestoreIds ?? []
+    const added = purgedRestoreIds.filter(id => id && !prevSettled.includes(id))
+    if (added.length > 0) {
+      settledComposerRestoreIds = [...prevSettled, ...added].slice(-64)
+    }
   }
   const next = {
-    ...state, threads, messagesByThreadId, threadBusyById,
+    ...state,
+    threads,
+    messagesByThreadId,
+    threadBusyById,
+    ...(modelBusyByThreadId ? { modelBusyByThreadId } : {}),
+    ...(uploadBusyByThreadId ? { uploadBusyByThreadId } : {}),
+    ...(pendingThreadNoticesById ? { pendingThreadNoticesById } : {}),
+    ...(provenanceByThreadId ? { provenanceByThreadId } : {}),
+    ...(pendingChatSends !== state.pendingChatSends ? { pendingChatSends } : {}),
+    ...(pendingUploads ? { pendingUploads } : {}),
+    ...(composerRestores !== state.composerRestores ? { composerRestores } : {}),
+    ...(composerUploadClearByThread ? { composerUploadClearByThread } : {}),
+    ...(composerDraftPurgeByThread ? { composerDraftPurgeByThread } : {}),
+    ...(settledComposerRestoreIds !== state.settledComposerRestoreIds
+      ? { settledComposerRestoreIds }
+      : {}),
     messagesCacheOrder: state.messagesCacheOrder.filter(id => !removed.has(id)),
     fleetSuggestByThreadId: pruneFleetSuggestions(state.fleetSuggestByThreadId, threads),
   }

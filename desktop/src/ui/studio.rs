@@ -1,5 +1,4 @@
 use super::*;
-use crate::browser::Action;
 use crate::meeting::Source;
 use crate::runtime::Request;
 use crate::store::host_config::ModelTask;
@@ -174,63 +173,6 @@ impl Workspace {
                     .when(reviewing && !first, |v| v.child(self.speaker_review(cx)))
                     .child(self.job_list(true, narrow, cx))
             }
-            Page::Web => area
-                .when(
-                    self.host.server.is_some() || !self.host.handoff_status.is_empty(),
-                    |area| {
-                        let mut row = h_flex().gap_2().flex_wrap();
-                        for (n, destination) in crate::host::handoff::Destination::ALL
-                            .iter()
-                            .copied()
-                            .enumerate()
-                        {
-                            row = row.child(
-                                Button::new(("chrome-view", n))
-                                    .label(destination.label())
-                                    .disabled(self.host.opening_view())
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        s.host.request_view(destination);
-                                        cx.notify();
-                                    })),
-                            );
-                        }
-                        #[cfg(target_os = "macos")]
-                        if crate::meeting::snapshot::supported() {
-                            for (n, view) in crate::host::handoff::Destination::IMAGES
-                                .iter()
-                                .copied()
-                                .enumerate()
-                            {
-                                row = row.child(
-                                    Button::new(("chrome-image", n))
-                                        .label(view.label())
-                                        .disabled(self.host.opening_view())
-                                        .on_click(cx.listener(move |s, _, w, cx| {
-                                            s.pick_for_mini(view, w, cx)
-                                        })),
-                                );
-                            }
-                        }
-                        area.child(
-                            v_flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("在 Chrome 中打开"),
-                                )
-                                .child(row)
-                                .when(!self.host.handoff_status.is_empty(), |box_| {
-                                    box_.child(muted(self.host.handoff_status.clone(), cx))
-                                }),
-                        )
-                    },
-                )
-                .child(self.tabs_card(cx))
-                .child(self.web_card(cx))
-                .when(self.studio.runtime.snapshot.is_some(), |v| {
-                    v.child(self.page_card(cx))
-                }),
             Page::Resources if self.studio.tools.hub.is_some() => area
                 .child(self.resource_navigation(cx))
                 .child(self.hub_view(cx)),
@@ -1285,237 +1227,54 @@ impl Workspace {
                 )
             })
     }
-    fn web_card(&self, cx: &Context<Self>) -> Div {
-        let rt = &self.studio.runtime;
-        let busy = rt.busy(Service::Web);
-        let live = rt.connected();
-        box_view(cx)
-            .gap_4()
-            .child(heading(
-                "globe",
-                0x16857b,
-                if live {
-                    "临时浏览器已连接"
-                } else {
-                    "在独立窗口中浏览"
-                },
-                "使用本机 Chrome，临时资料与日常账号分开。关闭会话会清理临时资料。",
-                cx,
-            ))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.studio.web.address).disabled(busy)),
-                    )
-                    .child(
-                        Button::new("visit")
-                            .primary()
-                            .label(if live { "前往" } else { "打开" })
-                            .disabled(busy)
-                            .on_click(cx.listener(|s, _, _, cx| s.navigate(cx))),
-                    ),
-            )
-            .when(live, |v| {
-                v.child(
-                    h_flex()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            Button::new("web-back")
-                                .ghost()
-                                .small()
-                                .icon(icon("arrow-left"))
-                                .label("后退")
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.run_task(Request::Operate(Action::Back), cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("web-read")
-                                .ghost()
-                                .small()
-                                .icon(icon("refresh-cw"))
-                                .label("重新读取")
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.run_task(Request::Operate(Action::Read), cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("web-close")
-                                .ghost()
-                                .small()
-                                .label("关闭会话")
-                                .on_click(
-                                    cx.listener(|s, _, _, cx| s.run_task(Request::Close, cx)),
-                                ),
-                        ),
-                )
-            })
-            .when(busy, |v| v.child(self.progress(Service::Web, cx)))
-            .when(!busy && !rt.web_status.is_empty(), |v| {
-                v.child(muted(rt.web_status.clone(), cx))
-            })
-            .when(!busy && !live, |v| {
-                v.child(
-                    v_flex()
-                        .bg(cx.theme().muted)
-                        .rounded(px(12.))
-                        .p_4()
-                        .gap_3()
-                        .child(muted("打开网页后可以", cx))
-                        .child(
-                            h_flex()
-                                .gap_3()
-                                .child(icon("scan-text"))
-                                .child("读取正文，查看可操作的控件"),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_3()
-                                .child(icon("mouse-pointer-2"))
-                                .child("逐项点击或填写普通字段"),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_3()
-                                .child(icon("sparkles"))
-                                .child("选择模型分析页面，自己决定下一步"),
-                        ),
-                )
-            })
-    }
-    fn page_card(&self, cx: &Context<Self>) -> Div {
-        let rt = &self.studio.runtime;
-        let Some(page) = &rt.snapshot else {
+    /// Chrome quick handoff actions rendered inside `Settings -> 浏览器扩展` after
+    /// retiring the legacy `Page::Web` manual browser form (`docs/ROADMAP.md` §4 Phase 3B).
+    pub(super) fn chrome_handoff_card(&self, cx: &Context<Self>) -> Div {
+        if self.host.server.is_none() && self.host.handoff_status.is_empty() {
             return div();
-        };
-        let busy = rt.busy(Service::Web);
-        let tip = if self.chosen.is_empty() {
-            "设置模型后可按需发送当前页面。".into()
-        } else {
-            format!(
-                "分析时把问题、标题、正文和控件名称发给 {}。网关可能转发内容。",
-                self.destination()
-            )
-        };
-        let suggested = rt.advice.as_ref().and_then(|a| a.click);
-        v_flex()
-            .gap_3()
+        }
+        let mut row = h_flex().gap_2().flex_wrap();
+        for (n, destination) in crate::host::handoff::Destination::ALL
+            .iter()
+            .copied()
+            .enumerate()
+        {
+            row = row.child(
+                Button::new(("chrome-view", n))
+                    .label(destination.label())
+                    .disabled(self.host.opening_view())
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.host.request_view(destination);
+                        cx.notify();
+                    })),
+            );
+        }
+        #[cfg(target_os = "macos")]
+        if crate::meeting::snapshot::supported() {
+            for (n, view) in crate::host::handoff::Destination::IMAGES
+                .iter()
+                .copied()
+                .enumerate()
+            {
+                row = row.child(
+                    Button::new(("chrome-image", n))
+                        .label(view.label())
+                        .disabled(self.host.opening_view())
+                        .on_click(cx.listener(move |s, _, w, cx| s.pick_for_mini(view, w, cx))),
+                );
+            }
+        }
+        box_view(cx)
+            .gap_2()
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(page.title.clone()),
+                    .child("在 Chrome 中打开"),
             )
-            .child(muted(page.url.clone(), cx))
-            .child(
-                div()
-                    .id("page-text")
-                    .max_h(px(155.))
-                    .overflow_y_scroll()
-                    .p_3()
-                    .rounded(px(10.))
-                    .bg(cx.theme().muted)
-                    .child(page.text.clone()),
-            )
-            .when(page.truncated, |v| {
-                v.child(muted("页面较长，仅读取部分内容。", cx))
+            .child(row)
+            .when(!self.host.handoff_status.is_empty(), |box_| {
+                box_.child(muted(self.host.handoff_status.clone(), cx))
             })
-            .child(
-                box_view(cx)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(Input::new(&self.studio.web.goal).disabled(busy)),
-                            )
-                            .child(
-                                Button::new("advise")
-                                    .label(if self.chosen.is_empty() {
-                                        "设置模型"
-                                    } else {
-                                        "分析页面"
-                                    })
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|s, _, w, cx| s.ask_model(None, w, cx))),
-                            ),
-                    )
-                    .child(muted(tip, cx))
-                    .when_some(rt.advice.as_ref(), |v, a| {
-                        v.child(div().child(a.answer.clone()))
-                    }),
-            )
-            .child(muted(
-                "控件在读取后 30 秒内有效。请核对目标，点击后立即执行。",
-                cx,
-            ))
-            .children(page.elements.iter().map(|el| {
-                let id = el.id;
-                let key = id as usize;
-                let edit = el.editable;
-                let selected = self.studio.web.field == Some(id);
-                v_flex()
-                    .gap_2()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().min_w_0().flex_1().child(el.label.clone()))
-                            .when(suggested == Some(id), |v| v.child(muted("模型建议", cx)))
-                            .child(
-                                Button::new(("act", key))
-                                    .small()
-                                    .label(if edit { "编辑" } else { "点击" })
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |s, _, w, cx| {
-                                        if edit {
-                                            s.studio.web.field = Some(id);
-                                            s.studio.web.value.update(cx, |v, cx| {
-                                                v.set_value("", w, cx);
-                                                v.focus(w, cx)
-                                            });
-                                            cx.notify()
-                                        } else {
-                                            s.run_task(Request::Operate(Action::Click(id)), cx)
-                                        }
-                                    })),
-                            ),
-                    )
-                    .when(selected && edit, |v| {
-                        v.child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(Input::new(&self.studio.web.value).disabled(busy)),
-                                )
-                                .child(
-                                    Button::new(("fill", key))
-                                        .label("填写")
-                                        .disabled(busy)
-                                        .on_click(cx.listener(move |s, _, w, cx| {
-                                            let text =
-                                                s.studio.web.value.read(cx).value().to_string();
-                                            s.studio
-                                                .web
-                                                .value
-                                                .update(cx, |v, cx| v.set_value("", w, cx));
-                                            s.run_task(Request::Operate(Action::Fill(id, text)), cx)
-                                        })),
-                                ),
-                        )
-                    })
-            }))
     }
 }
 

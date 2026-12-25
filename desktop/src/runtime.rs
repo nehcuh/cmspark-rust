@@ -73,7 +73,9 @@ pub enum Request {
     Transcribe(u64, PathBuf),
     Minutes(u64, Model, MinutesSource),
     Review(Model, ReviewTask),
+    #[cfg_attr(not(test), allow(dead_code))]
     Open(String),
+    #[cfg_attr(not(test), allow(dead_code))]
     Operate(Action),
     Suggest(String, Model),
     Close,
@@ -161,8 +163,11 @@ impl Request {
                 match a {
                     Action::Navigate(_) => Kind::Navigate,
                     Action::Back => Kind::Back,
-                    Action::Click(_) => Kind::Click,
-                    Action::Read => Kind::Read,
+                    Action::Click(_) | Action::PressEnter(_) => Kind::Click,
+                    Action::Read
+                    | Action::Scroll { .. }
+                    | Action::WaitFor { .. }
+                    | Action::ExtractText { .. } => Kind::Read,
                     Action::Fill(_, _) => Kind::Fill,
                 },
                 None,
@@ -179,6 +184,7 @@ pub struct Running {
     pub kind: Kind,
     pub ready: Option<Instant>,
     stop: Arc<AtomicBool>,
+    revocation: (Arc<std::sync::atomic::AtomicU64>, u64),
     uses_model: bool,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -189,6 +195,9 @@ impl Running {
     }
     pub fn stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
+    }
+    pub fn revoked(&self) -> bool {
+        self.revocation.0.load(Ordering::Acquire) != self.revocation.1
     }
     pub fn recording(&self) -> bool {
         matches!(
@@ -205,6 +214,8 @@ pub enum Update {
         revision: u64,
         index: usize,
         separate: bool,
+        has_next: bool,
+        receiver: crate::store::taints::Receiver,
         text: String,
         ack: std::sync::mpsc::Sender<Result<()>>,
     },
@@ -221,6 +232,7 @@ pub enum Output {
     Plan(Plan),
     Files(Arc<Library>),
     Stored,
+    Minutes(String),
     Review(Box<crate::store::speakers::PendingResponse>),
     Page(Snapshot),
     Advice(Proposal),
@@ -269,6 +281,9 @@ impl Runtime {
         if let Some(run) = self.runs.iter().find(|r| matches_revision(r.id, id)) {
             run.stop.store(true, Ordering::Release)
         }
+    }
+    pub fn has_model_jobs(&self) -> bool {
+        self.runs.iter().any(|r| r.uses_model)
     }
     pub fn stop_model_jobs(&self) {
         for run in self.runs.iter().filter(|r| r.uses_model) {
@@ -357,18 +372,96 @@ impl Runtime {
             .review_result()
             .then(|| db.archive_handle())
             .transpose()?;
-        let (job, batch, separate, cited) =
-            if let Request::ScheduledDraft(plan, revision, _, dispatch) = &request {
-                let (job, resolved) = db.start_dispatch(*plan, *revision, dispatch)?;
+        let (job, batch, separate, cited) = match &request {
+            Request::ScheduledDraft(plan, revision, model, dispatch) => {
+                let receiver =
+                    crate::store::taints::Receiver::from_endpoint(&model.endpoint, &model.name);
+                let (job, resolved) = db.start_dispatch(*plan, *revision, dispatch, &receiver)?;
                 (
                     job,
                     Some(resolved),
                     dispatch.separate(),
                     dispatch.scope.is_some(),
                 )
-            } else {
+            }
+            Request::Draft(plan, _, model) => {
+                let receiver =
+                    crate::store::taints::Receiver::from_endpoint(&model.endpoint, &model.name);
+                let run_taints = db.method_taints(*plan)?.unwrap_or_else(|| {
+                    crate::store::taints::TaintSet::singleton(
+                        crate::store::taints::TaintClass::PrivateLocal,
+                    )
+                });
+                db.check_receiver_disclosure(&receiver, &run_taints, false)
+                    .map_err(str::to_owned)?;
                 (db.start_job(kind, parent, ext)?, batch, false, false)
-            };
+            }
+            Request::Minutes(parent_id, model, approved) => {
+                let receiver =
+                    crate::store::taints::Receiver::from_endpoint(&model.endpoint, &model.name);
+                let mut minutes_taints = approved.context.source_taints(db)?;
+                // Union parent transcript provenance so unattributed legacy or Chrome-tainted
+                // transcripts can never downgrade to PrivateLocal (R12-P0-01).
+                minutes_taints.union_with(&db.job_taints(*parent_id)?);
+                // One-off meeting confirmation covers the local transcript itself,
+                // while any non-local reference or legacy provenance (LoggedInChrome,
+                // TabMetadata, VisualFrames, UnknownLegacy) MUST still be explicitly
+                // authorized for the target receiver (R6-P0-02, R12-P0-01).
+                let mut required = minutes_taints.clone();
+                required.remove(crate::store::taints::TaintClass::PrivateLocal);
+                if !required.is_public() {
+                    db.check_receiver_disclosure(&receiver, &required, false)
+                        .map_err(str::to_owned)?;
+                }
+                let job = db.start_job_with_taints(kind, parent, ext, &minutes_taints)?;
+                (job, batch, false, false)
+            }
+            Request::Record(..) | Request::Import(..) => {
+                // Fresh local microphone recording / imported audio carries PrivateLocal provenance
+                // rather than falling back to UnknownLegacy on reuse (R11-P2-06).
+                let local_only = crate::store::taints::TaintSet::singleton(
+                    crate::store::taints::TaintClass::PrivateLocal,
+                );
+                (
+                    db.start_job_with_taints(kind, parent, ext, &local_only)?,
+                    batch,
+                    false,
+                    false,
+                )
+            }
+            Request::Transcribe(parent_id, _) => {
+                // Propagate parent audio recording's recorded classification (R11-P2-06).
+                let taints = db.job_taints(*parent_id)?;
+                (
+                    db.start_job_with_taints(kind, parent, ext, &taints)?,
+                    batch,
+                    false,
+                    false,
+                )
+            }
+            Request::Review(model, task) => {
+                let receiver =
+                    crate::store::taints::Receiver::from_endpoint(&model.endpoint, &model.name);
+                let taints = db.job_taints(task.doc.job.id)?;
+                // One-off review confirmation covers PrivateLocal text, while any non-local
+                // or unattributed legacy provenance requires explicit receiver grant (R12-P0-01).
+                let mut required = taints.clone();
+                required.remove(crate::store::taints::TaintClass::PrivateLocal);
+                if !required.is_public() {
+                    db.check_receiver_disclosure(&receiver, &required, false)
+                        .map_err(str::to_owned)?;
+                }
+                (
+                    db.start_job_with_taints(kind, parent, ext, &taints)?,
+                    batch,
+                    false,
+                    false,
+                )
+            }
+            _ => (db.start_job(kind, parent, ext)?, batch, false, false),
+        };
+        let revocation_watch = db.receiver_revocation_watch();
+        let run_revocation = (Arc::clone(&revocation_watch.0), revocation_watch.1);
         let id = job.id;
         if kind.service() == Service::Tools {
             self.tool_output = None;
@@ -443,8 +536,13 @@ impl Runtime {
                             Request::Draft(plan, revision, model)
                             | Request::ScheduledDraft(plan, revision, model, _) => {
                                 let (goal, steps) = batch.ok_or("未找到任务清单")?;
+                                let receiver = crate::store::taints::Receiver::from_endpoint(
+                                    &model.endpoint,
+                                    &model.name,
+                                );
                                 let started = Instant::now();
-                                for (index, step) in steps {
+                                let total_steps = steps.len();
+                                for (step_pos, (index, step)) in steps.into_iter().enumerate() {
                                     if started.elapsed().as_secs() >= 30 * 60 {
                                         return Err("单次运行达到 30 分钟，后续步骤已停止。".into());
                                     }
@@ -463,6 +561,8 @@ impl Runtime {
                                         revision,
                                         index,
                                         separate,
+                                        has_next: step_pos + 1 < total_steps,
+                                        receiver: receiver.clone(),
                                         text,
                                         ack,
                                     })))
@@ -515,7 +615,9 @@ impl Runtime {
                             }
                             .map(|lib| Output::Files(Arc::new(lib))),
                             Request::Close => {
-                                drop(browser.take());
+                                if let Some(session) = browser.take() {
+                                    session.close_verified().map_err(|e| e.to_string())?;
+                                }
                                 Ok(Output::Closed)
                             }
                             Request::Review(model, task) => {
@@ -530,6 +632,19 @@ impl Runtime {
                                 model
                                     .suggest(&goal, page, signal.clone())
                                     .map(Output::Advice)
+                            }
+                            Request::Minutes(_, model, approved) => {
+                                let src = source.as_deref().ok_or("未找到原始文件")?;
+                                if MinutesSource::read(src)?.text != approved.text {
+                                    return Err("转写内容已变化，请重新核对。".into());
+                                }
+                                let summary = model.minutes(
+                                    &approved.text,
+                                    &approved.context,
+                                    signal.clone(),
+                                    revocation_watch,
+                                )?;
+                                Ok(Output::Minutes(summary))
                             }
                             task => {
                                 let destination =
@@ -568,6 +683,7 @@ impl Runtime {
             kind,
             ready: None,
             stop,
+            revocation: run_revocation,
         });
         Ok(())
     }
@@ -581,14 +697,18 @@ impl Runtime {
                 revision,
                 index,
                 separate,
+                has_next,
+                receiver,
                 text,
                 ack,
             } => {
-                let active = self
-                    .runs
-                    .iter()
-                    .any(|r| matches_revision(r.id, run) && r.kind == Kind::Draft && !r.stopping());
-                let result = if !active {
+                let active = self.runs.iter().any(|r| {
+                    matches_revision(r.id, run)
+                        && r.kind == Kind::Draft
+                        && !r.stopping()
+                        && !(r.uses_model && r.revoked())
+                });
+                let mut result = if !active {
                     Err("已停止".into())
                 } else if separate {
                     db.save_dispatch_step(run, plan, revision, index, &text)
@@ -597,7 +717,21 @@ impl Runtime {
                         .and_then(|()| db.save_step(run, plan, revision, index, &text))
                 };
                 if result.is_ok() {
-                    self.plan_status = format!("第 {} 步草稿已保存", index + 1)
+                    self.plan_status = format!("第 {} 步草稿已保存", index + 1);
+                    if has_next {
+                        // Revalidate freshly resolved method provenance & receiver
+                        // grants BEFORE allowing the next HTTP request (P0-04).
+                        let next_taints = db.method_taints(plan)?.unwrap_or_else(|| {
+                            crate::store::taints::TaintSet::singleton(
+                                crate::store::taints::TaintClass::PrivateLocal,
+                            )
+                        });
+                        if let Err(reason) =
+                            db.check_receiver_disclosure(&receiver, &next_taints, false)
+                        {
+                            result = Err(reason.into());
+                        }
+                    }
                 }
                 let _ = ack.send(result);
                 return Ok(None);
@@ -640,7 +774,7 @@ impl Runtime {
             self.snapshot = None;
         }
         let media = run.kind.meeting();
-        let cancelled = run.stopping();
+        let cancelled = run.stopping() || (run.uses_model && run.revoked());
         let result = match result {
             Ok(Output::Review(staged)) if !cancelled => {
                 match staged.publish(db, id, run.kind, &run.stop) {
@@ -652,6 +786,27 @@ impl Runtime {
                     Err(e) => Err(e),
                 }
             }
+            Ok(Output::Minutes(summary)) if !cancelled => {
+                // Publish staged minutes ONLY at the main-thread boundary after reconfirming
+                // cancellation and receiver revocation epoch (R12-P0-02).
+                let write_res = (|| -> Result<()> {
+                    if run.stopping() || run.revoked() {
+                        return Err("接收方外发授权已撤销，未发布纪要。".into());
+                    }
+                    let dir = db.meeting_dir()?;
+                    let out = db.job(id)?.path(&dir)?;
+                    write_text(&out, &summary, &run.stop)?;
+                    if !out
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() > 0)
+                    {
+                        return Err("文件保存未确认".into());
+                    }
+                    Ok(())
+                })();
+                write_res.map(|()| Output::Stored)
+            }
+            Ok(Output::Minutes(_)) => Err("纪要已停止，发送过的转写无法撤回。".to_owned()),
             Ok(_) if run.kind.review_result() => Err("本次答复未保存。".to_owned()),
             Ok(Output::Review(_)) => Err("会议任务不匹配。".to_owned()),
             other => other,
@@ -665,6 +820,7 @@ impl Runtime {
             }
             Ok(Output::Text(_)) => ("done", "程序或服务已返回，请核对实际结果"),
             Ok(Output::Stored) => ("done", "文件已保存"),
+            Ok(Output::Minutes(_)) => ("error", "未经核对的纪要未保存。"),
             Ok(Output::Review(_)) => ("error", "未经核对的答复未保存。"),
             _ if cancelled && run.kind == Kind::Draft => {
                 ("stopped", "已停止，已保存的草稿可继续核对")
@@ -825,13 +981,6 @@ fn save(
         Request::Transcribe(_, model) => {
             let text = transcription::transcribe(source()?, &model, stop.clone())?;
             write_text(out, &text, &stop)?;
-        }
-        Request::Minutes(_, model, approved) => {
-            if MinutesSource::read(source()?)?.text != approved.text {
-                return Err("转写内容已变化，请重新核对。".into());
-            }
-            let summary = model.minutes(&approved.text, &approved.context, stop.clone())?;
-            write_text(out, &summary, &stop)?;
         }
         _ => return Err("无效的会议任务".into()),
     }

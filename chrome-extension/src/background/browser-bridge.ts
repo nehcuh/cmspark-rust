@@ -6,7 +6,11 @@ import { SnapshotRefusal, hasSnapshotLocator, snapshotOwner, type SnapshotOwner,
 import { PageSanitizer, pageSanitizer } from "./page-sanitizer"
 import { fetchImageAsBase64, promoteFetchSrc, sanitizeImageDim } from "./image-extract-utils"
 import { selectorJsLiteral } from "./selector-js-literal"
-import { browserSiteTarget } from "./browser-site-target"
+import {
+  browserSiteTarget,
+  getBrowserDocumentGeneration,
+  verifyLiveBrowserSiteTarget,
+} from "./browser-site-target"
 import { articleOrigin } from "./native-article"
 import { mailtoSource } from "./native-mailto"
 import { nativeHorizontalScroll, withToolConnection, type ArticleReview, type ToolConnection } from "./native-browser-guard"
@@ -57,8 +61,13 @@ export { resolveWaitForMode } from "./wait-for-mode"
 
 interface ToolResult {
   success: boolean
+  dispatched?: boolean
+  outcome_unknown?: boolean
+  proven_not_dispatched?: boolean
   data?: any
   error?: string
+  error_code?: string
+  tab_id?: number
 }
 
 // chrome.scripting.InjectionResult in @types/chrome omits the runtime `error` field that Chrome
@@ -116,6 +125,13 @@ export class BrowserBridge {
   private snapshots = new InteractiveSnapshotController((tabId, method, params) => chrome.debugger.sendCommand({ tabId }, method, params), tabId => chrome.tabs.get(tabId))
   private snapshotEventsReady = false
   private attachedTabs: Set<number> = new Set()
+  /** Monotonic per-tab and global navigation/document generations so mid-operation navigation invalidates subsequent fallbacks (`R44-P0-01`). */
+  private tabNavGen = new Map<number, number>()
+  private globalNavGen = 0
+  private bumpTabNavGen(tabId: number): void {
+    if (typeof tabId !== "number" || !Number.isFinite(tabId)) return
+    this.tabNavGen.set(tabId, (this.tabNavGen.get(tabId) ?? 0) + 1)
+  }
   /** Implicit image tools resolve active tab after TabQueue; share each tab's attach lifetime. */
   private attachInflight = new Map<number, Promise<void>>()
   private sanitizer: PageSanitizer
@@ -146,23 +162,55 @@ export class BrowserBridge {
     chrome.debugger?.onDetach?.addListener((source) => {
       if (source.tabId) {
         this.attachedTabs.delete(source.tabId)
+        this.bumpTabNavGen(source.tabId)
         this.snapshots.cache.invalidateTab(source.tabId)
         console.log(`[BrowserBridge] Tab ${source.tabId} detached externally from debugger.`)
       }
+    })
+    chrome.tabs?.onUpdated?.addListener((tabId, changeInfo) => {
+      if ((typeof changeInfo.url === "string" && changeInfo.url) || changeInfo.status === "loading") {
+        this.bumpTabNavGen(tabId)
+      }
+    })
+    chrome.tabs?.onDetached?.addListener((tabId) => {
+      this.bumpTabNavGen(tabId)
+    })
+    chrome.tabs?.onRemoved?.addListener((tabId) => {
+      this.bumpTabNavGen(tabId)
+    })
+    chrome.webNavigation?.onCommitted?.addListener((details) => {
+      if (details.frameId === 0) this.bumpTabNavGen(details.tabId)
+    })
+    chrome.webNavigation?.onHistoryStateUpdated?.addListener((details) => {
+      if (details.frameId === 0) this.bumpTabNavGen(details.tabId)
     })
     if (chrome.debugger?.onEvent?.addListener && chrome.tabs.onRemoved?.addListener) {
       this.snapshotEventsReady = true
       chrome.debugger.onEvent.addListener((source, method) => {
         if (typeof source.tabId !== "number") return
-        if (method === "Runtime.executionContextsCleared") this.snapshots.cache.destroyedContext(source.tabId)
-        else if (["Page.frameNavigated", "Page.navigatedWithinDocument", "DOM.documentUpdated", "Runtime.executionContextDestroyed"].includes(method)) this.snapshots.cache.invalidateTab(source.tabId, true)
+        if (method === "Runtime.executionContextsCleared") {
+          this.bumpTabNavGen(source.tabId)
+          this.snapshots.cache.destroyedContext(source.tabId)
+        } else if (["Page.frameNavigated", "Page.navigatedWithinDocument", "DOM.documentUpdated", "Runtime.executionContextDestroyed"].includes(method)) {
+          this.bumpTabNavGen(source.tabId)
+          this.snapshots.cache.invalidateTab(source.tabId, true)
+        }
       })
-      chrome.tabs.onRemoved.addListener(tabId => this.snapshots.cache.invalidateTab(tabId))
+      chrome.tabs.onRemoved.addListener(tabId => {
+        this.bumpTabNavGen(tabId)
+        this.snapshots.cache.invalidateTab(tabId)
+      })
     }
   }
 
-  clearInteractiveSnapshots() { this.snapshots.cache.clear() }
-  invalidateInteractiveSnapshots(tabId: number) { this.snapshots.cache.invalidateTab(tabId) }
+  clearInteractiveSnapshots() {
+    this.globalNavGen += 1
+    this.snapshots.cache.clear()
+  }
+  invalidateInteractiveSnapshots(tabId: number) {
+    this.bumpTabNavGen(tabId)
+    this.snapshots.cache.invalidateTab(tabId)
+  }
   invalidateInteractiveSnapshotThread(threadId: string) { this.snapshots.cache.invalidateThread(threadId) }
 
   getConfig() {
@@ -209,12 +257,181 @@ export class BrowserBridge {
     }) } finally { if (observation?.state === "capturing") await this.snapshots.cache.finish(observation) }
   }
 
+  /**
+   * Atomically verify the bound originating tab + document identity AND insert
+   * page-PTT text INSIDE `tabQueue.run(tabId)` so queued tab work can NEVER cause
+   * a TOCTOU write into a replacement document (`R35-P0-03`).
+   */
+  public async insertBoundPageText(opts: {
+    tabId: number
+    expectedUrl: string
+    expectedDocId: string
+    gestureId?: string
+    text: string
+  }): Promise<{ ok: boolean; error?: string; targetChanged?: boolean; outcome_unknown?: boolean }> {
+    const stripFrag = (raw: unknown): string => {
+      if (typeof raw !== "string") return ""
+      const idx = raw.indexOf("#")
+      return idx >= 0 ? raw.slice(0, idx) : raw
+    }
+    const expectedUrl = stripFrag(opts.expectedUrl)
+    const expectedDocId = typeof opts.expectedDocId === "string" ? opts.expectedDocId.trim() : ""
+    if (!Number.isSafeInteger(opts.tabId) || opts.tabId <= 0 || !expectedDocId || !expectedUrl) {
+      return { ok: false, error: "target_unbound", targetChanged: true }
+    }
+    if (!opts.text) {
+      return { ok: false, error: "empty" }
+    }
+    const queryActiveTab = (): Promise<{ id?: number; url?: string } | undefined> =>
+      new Promise((resolve) => {
+        try {
+          chrome.tabs.query({ active: true, lastFocusedWindow: true }, (tabs) => {
+            resolve(tabs?.[0])
+          })
+        } catch {
+          resolve(undefined)
+        }
+      })
+    const sendTabMessage = (payload: Record<string, unknown>): Promise<any> =>
+      new Promise((resolve) => {
+        if (typeof chrome.tabs?.sendMessage !== "function") {
+          resolve(null)
+          return
+        }
+        let settled = false
+        const done = (res: any) => {
+          if (settled) return
+          settled = true
+          resolve(chrome.runtime?.lastError ? null : res)
+        }
+        try {
+          const maybePromise = chrome.tabs.sendMessage(
+            opts.tabId,
+            payload,
+            done,
+          ) as unknown as Promise<any> | undefined
+          if (maybePromise && typeof maybePromise.then === "function") {
+            maybePromise.then(done, () => done(null))
+          }
+        } catch {
+          done(null)
+        }
+      })
+
+    return this.tabQueue.run(opts.tabId, async () => {
+      const checkActiveMatches = async (): Promise<{ ok: true } | { ok: false; error: string; targetChanged: true }> => {
+        const active = await queryActiveTab()
+        if (!active || active.id !== opts.tabId) {
+          return { ok: false, error: "target_tab_changed", targetChanged: true }
+        }
+        if (stripFrag(active.url) !== expectedUrl) {
+          return { ok: false, error: "target_document_changed", targetChanged: true }
+        }
+        return { ok: true }
+      }
+      const preCheck = await checkActiveMatches()
+      if (!preCheck.ok) return preCheck
+
+      // Primary path: atomic in-document verification + DOM insertion in ONE
+      // synchronous renderer turn inside the bound content script (`voice-ptt.ts`).
+      const commitRes = await sendTabMessage({
+        type: "voice.ptt.commit_text",
+        docId: expectedDocId,
+        expectedUrl,
+        ...(opts.gestureId ? { gestureId: opts.gestureId } : {}),
+        text: opts.text,
+      })
+      if (!commitRes || typeof commitRes !== "object" || Array.isArray(commitRes)) {
+        // The commit command was already dispatched to the content script; a missing
+        // or dropped renderer acknowledgement is a post-dispatch uncertain write (`R40-P1-11`).
+        return { ok: false, outcome_unknown: true, error: "insert_outcome_unknown" }
+      }
+      const resRec = commitRes as Record<string, unknown>
+      const COMMIT_SUCCESS_KEYS = new Set(["ok", "sameDoc", "editable", "inserted", "url"])
+      const COMMIT_REFUSAL_KEYS = new Set([
+        "ok",
+        "sameDoc",
+        "editable",
+        "url",
+        "error",
+        "targetChanged",
+        "unsupported",
+        "inserted",
+      ])
+      // Validate mutually consistent terminal evidence via strict allowlists so
+      // contradictory post-dispatch receipts (`{ok:true,inserted:true,outcome_unknown:true}`,
+      // `{ok:true,inserted:true,sameDoc:false}`, `{ok:false,unsupported:true,inserted:true}`)
+      // ALWAYS fail closed as `insert_outcome_unknown` without composer fallback (`R41-P1-09`).
+      if (resRec.ok === true) {
+        const keysValid = Object.keys(resRec).every((k) => COMMIT_SUCCESS_KEYS.has(k))
+        if (
+          keysValid &&
+          resRec.inserted === true &&
+          resRec.sameDoc === true &&
+          resRec.editable === true &&
+          typeof resRec.url === "string" &&
+          stripFrag(resRec.url) === expectedUrl
+        ) {
+          this.snapshots.cache.invalidateTab(opts.tabId)
+          return { ok: true }
+        }
+        return { ok: false, outcome_unknown: true, error: "insert_outcome_unknown" }
+      }
+      if (resRec.ok !== false || ("inserted" in resRec && resRec.inserted !== false)) {
+        return { ok: false, outcome_unknown: true, error: "insert_outcome_unknown" }
+      }
+      if (!Object.keys(resRec).every((k) => COMMIT_REFUSAL_KEYS.has(k))) {
+        return { ok: false, outcome_unknown: true, error: "insert_outcome_unknown" }
+      }
+      for (const bk of ["sameDoc", "editable", "unsupported", "targetChanged"] as const) {
+        if (bk in resRec && resRec[bk] !== undefined && typeof resRec[bk] !== "boolean") {
+          return { ok: false, outcome_unknown: true, error: "insert_outcome_unknown" }
+        }
+      }
+      for (const sk of ["error", "url"] as const) {
+        if (sk in resRec && resRec[sk] !== undefined && typeof resRec[sk] !== "string") {
+          return { ok: false, outcome_unknown: true, error: "insert_outcome_unknown" }
+        }
+      }
+      if (
+        resRec.targetChanged === true ||
+        resRec.sameDoc === false ||
+        (typeof resRec.url === "string" && stripFrag(resRec.url) !== expectedUrl)
+      ) {
+        return { ok: false, error: "target_document_changed", targetChanged: true }
+      }
+      if (resRec.editable === false) {
+        return { ok: false, error: "target_not_editable", targetChanged: true }
+      }
+      if (resRec.unsupported === true && resRec.sameDoc === true && resRec.editable === true) {
+        // Fail closed for unsupported editors: NEVER fall back to tab-scoped CDP
+        // `Input.insertText`, which cannot prevent an independent browser navigation
+        // between renderer verification and CDP dispatch (`R36-P0-02`).
+        return { ok: false, error: "TYPE_UNSUPPORTED_EDITOR" }
+      }
+      return { ok: false, outcome_unknown: true, error: "insert_outcome_unknown" }
+    })
+  }
+
   private async executeInner(toolName: string, params: Record<string, any>, owner?: SnapshotOwner, observation?: SnapshotSlot, taskOwner?: TaskTabOwner, connection?: ToolConnection): Promise<ToolResult> {
-    const numbered = ["get_element_info", "click", "type", "hover", "dblclick", "select_option", "fill_form", "drag_and_drop", "navigate"].includes(toolName) && hasSnapshotLocator(params)
+    const focusedEnter = toolName === "press_key" && params.key === "Enter" && hasSnapshotLocator(params)
+    const numbered = (["get_element_info", "click", "type", "hover", "dblclick", "select_option", "fill_form", "drag_and_drop", "navigate", "activate_link"].includes(toolName) && hasSnapshotLocator(params)) || focusedEnter
     if (toolName === "get_interactive_snapshot" || numbered) {
       try {
         if (!owner || params.__enterprise_guard !== undefined) throw new SnapshotRefusal("SNAPSHOT_SCOPE_REQUIRED")
         if (!Number.isSafeInteger(params.tabId) || params.tabId <= 0) throw new SnapshotRefusal("SNAPSHOT_STALE")
+        if (numbered && toolName === "activate_link") {
+          if (!connection?.native || !connection.supportsV2?.("activate_link_v2")) throw new SnapshotRefusal("SNAPSHOT_UNSUPPORTED_CONTROL")
+          const phaseAction = params.phase === "resolve" ? "resolve_link" : params.phase === "execute" ? "activate_link" : undefined
+          if (!phaseAction) throw new SnapshotRefusal("SNAPSHOT_UNSUPPORTED_CONTROL")
+          return await this.snapshots.act(owner, params.tabId, phaseAction, params, connection.current)
+        }
+        if (focusedEnter) {
+          if (!connection?.native || !connection.supportsV2?.("focused_enter_v2")) throw new SnapshotRefusal("SNAPSHOT_UNSUPPORTED_CONTROL")
+          const phaseAction = params.phase === "resolve_enter" ? "resolve_enter" : params.phase === "execute_enter" ? "press_enter" : undefined
+          if (!phaseAction) throw new SnapshotRefusal("SNAPSHOT_UNSUPPORTED_CONTROL")
+          return await this.snapshots.act(owner, params.tabId, phaseAction, params, connection.current)
+        }
         if (numbered && toolName === "navigate" && connection?.native && params.open_article === true) {
           const {open_article, ...request} = params
           return await this.snapshots.act(owner, params.tabId, "review_article", request, connection.current)
@@ -222,10 +439,19 @@ export class BrowserBridge {
         if (numbered) return await this.snapshots.act(owner, params.tabId, toolName as Parameters<InteractiveSnapshotController["act"]>[2], params, connection?.native ? connection.current : undefined)
         const requested = connection?.native && params.article_links === true
         const mailto = connection?.native && params.mailto_links === true
+        const allowPartial = connection?.native === true && !connection.outbound && connection.supportsV2?.("partial_snapshot_v2") === true
         const isolated = connection?.native && !connection.outbound &&
           (connection.background || typeof chrome.scripting?.executeScript === "function")
         if ((!isolated && !this.snapshotEventsReady) || Object.keys(params).some(k => !["tabId", "__thread_id"].includes(k)
-            && !(requested && k === "article_links") && !(mailto && k === "mailto_links"))) throw new SnapshotRefusal("SNAPSHOT_FAILED")
+            && !(requested && k === "article_links") && !(mailto && k === "mailto_links")
+            && !(allowPartial && ["offset", "limit", "viewport_only"].includes(k)))) throw new SnapshotRefusal("SNAPSHOT_FAILED")
+        const slice = allowPartial && (params.offset !== undefined || params.limit !== undefined || params.viewport_only !== undefined)
+          ? {
+              ...(typeof params.offset === "number" ? { offset: params.offset } : {}),
+              ...(typeof params.limit === "number" ? { limit: params.limit } : {}),
+              ...(typeof params.viewport_only === "boolean" ? { viewportOnly: params.viewport_only } : {}),
+            }
+          : undefined
         if (!observation) throw new SnapshotRefusal("SNAPSHOT_FAILED")
         this.snapshots.cache.check(observation)
         const target = await chrome.tabs.get(params.tabId)
@@ -235,19 +461,32 @@ export class BrowserBridge {
         if (isolated) {
           if (!connection.current()) throw new SnapshotRefusal("SNAPSHOT_STALE")
           return await this.snapshots.collectIsolated(observation, target.url, connection.background === true,
-            !!articles, mailto && mailtoSource(target) ? connection.current : undefined)
+            !!articles, mailto && mailtoSource(target) ? connection.current : undefined, slice, allowPartial)
         }
         await this.ensureAttached(params.tabId)
         this.snapshots.cache.check(observation)
         return await this.snapshots.collect(owner, params.tabId, observation, connection?.native === true, articles,
-          mailto && mailtoSource(target) ? connection.current : undefined)
+          mailto && mailtoSource(target) ? connection.current : undefined, slice, allowPartial)
       } catch (e) {
-        if (e instanceof SnapshotRefusal) return codedToolError(e.code, "Numbered control request was refused.", { suggested_action: e.code === "SNAPSHOT_CAPACITY" ? "wait_or_independently_use_legacy_locator_no_automatic_reset" : "refresh_snapshot_or_use_legacy_locator" })
+        if (e instanceof SnapshotRefusal) {
+          if (e.outcomeUnknown) {
+            return { success: false, dispatched: true, outcome_unknown: true, error: e.code }
+          }
+          return {
+            ...codedToolError(e.code, "Numbered control request was refused.", { suggested_action: e.code === "SNAPSHOT_CAPACITY" ? "wait_or_independently_use_legacy_locator_no_automatic_reset" : "refresh_snapshot_or_use_legacy_locator" }),
+            dispatched: false,
+            proven_not_dispatched: true,
+          }
+        }
         const channel = classifyAttachFailure(await this.getTabUrl(params.tabId))
-        return codedToolError(channel.error_code, "Browser control channel is unavailable.", { suggested_action: "list_tabs" })
+        return {
+          ...codedToolError(channel.error_code, "Browser control channel is unavailable.", { suggested_action: "list_tabs" }),
+          dispatched: false,
+          proven_not_dispatched: true,
+        }
       }
     }
-    if (typeof params.tabId === "number" && ["navigate", "set_tab_url", "close_tab", "click", "dblclick", "type", "fill_form", "scroll", "scroll_to", "press_key", "hover", "select_option", "drag_and_drop", "evaluate", "upload_file", "browser_download", "download"].includes(toolName)) this.snapshots.cache.invalidateTab(params.tabId)
+    if (typeof params.tabId === "number" && ["navigate", "activate_link", "set_tab_url", "close_tab", "click", "dblclick", "type", "fill_form", "scroll", "scroll_to", "press_key", "hover", "select_option", "drag_and_drop", "evaluate", "upload_file", "browser_download", "download"].includes(toolName)) this.snapshots.cache.invalidateTab(params.tabId)
     if (params.__enterprise_guard !== undefined) return executeEnterpriseBrowser(toolName, params, p => this.screenshot(p))
     try {
       switch (toolName) {
@@ -287,10 +526,22 @@ export class BrowserBridge {
           return await visiblePageStructure(params.tabId, params.origin)
         case "get_page_text":
           if (connection?.native) {
-            try { return await this.getPageText(params, true) }
+            try {
+              const nativeNavKey =
+                typeof connection.navigationKey === "string" && connection.navigationKey
+                  ? connection.navigationKey
+                  : undefined
+              return await this.getPageText(params, true, nativeNavKey)
+            }
             catch { return {success:false,error:"PAGE_READ_UNAVAILABLE"} }
           }
-          return await this.getPageText(params)
+          return await this.getPageText(
+            params,
+            false,
+            connection?.readonlyTargetGuard && typeof connection.navigationKey === "string"
+              ? connection.navigationKey
+              : undefined,
+          )
         case "get_page_html":
           return await this.getPageHTML(params)
         case "get_element_info":
@@ -309,9 +560,9 @@ export class BrowserBridge {
           if (connection?.native && Object.hasOwn(params, "deltaX")) {
             return await nativeHorizontalScroll(connection, params.tabId, params.deltaX)
           }
-          return await this.scroll(params)
+          return await this.scroll(params, connection)
         case "press_key":
-          return await this.pressKey(params)
+          return await this.pressKey(params, connection)
         case "hover":
           return await this.hover(params)
         case "select_option":
@@ -432,6 +683,70 @@ export class BrowserBridge {
   private async sendCdp(tabId: number, method: string, params?: any): Promise<any> {
     await this.ensureAttached(tabId)
     return chrome.debugger.sendCommand({ tabId }, method, params)
+  }
+
+  /**
+   * Ensure debugger attachment and verify connection currency IMMEDIATELY before
+   * dispatching the CDP command (eliminating any async attach gap, `R37-P0-01`).
+   */
+  private async sendCdpIfConnected(
+    tabId: number,
+    method: string,
+    params: any,
+    connection?: ToolConnection,
+  ): Promise<{ dispatched: false } | { dispatched: true; result: any }> {
+    if (connection && !connection.current()) return { dispatched: false }
+    await this.ensureAttached(tabId)
+    if (connection && !connection.current()) return { dispatched: false }
+    const result = await chrome.debugger.sendCommand({ tabId }, method, params)
+    return { dispatched: true, result }
+  }
+
+  /**
+   * Strict validator for CDP `Input.dispatchKeyEvent` / `Input.dispatchMouseEvent`
+   * acknowledgements: per CDP specification, successful input dispatch returns an
+   * empty plain object `{}`. Any non-object or extra negative/contradictory field
+   * (`success: false`, `dispatched: false`, `outcome_unknown: true`, `error`, etc.)
+   * MUST fail closed as `OutcomeUnknown` (`R40-P0-02`).
+   */
+  private isValidCdpInputAck(v: unknown): boolean {
+    if (!v || typeof v !== "object" || Array.isArray(v)) return false
+    return Object.keys(v as Record<string, unknown>).length === 0
+  }
+
+  /**
+   * Strict validator for CDP `Runtime.evaluate` (`returnByValue: true`) responses
+   * returning a plain JS object. Uses closed allowlists on BOTH outer envelope and
+   * nested RemoteObject so contradictory `result.type: "undefined"`, `result.subtype`,
+   * or `result.outcome_unknown: true` fail closed as `OutcomeUnknown` (`R40-P0-02`, `R41-P0-02`).
+   */
+  private isValidCdpEvalAck(v: unknown): boolean {
+    if (!v || typeof v !== "object" || Array.isArray(v)) return false
+    const r = v as Record<string, unknown>
+    if (!Object.keys(r).every((k) => k === "result")) return false
+    const res = r.result
+    if (!res || typeof res !== "object" || Array.isArray(res)) return false
+    const resObj = res as Record<string, unknown>
+    const ALLOWED_REMOTE_OBJECT_KEYS = new Set([
+      "type",
+      "value",
+      "className",
+      "description",
+    ])
+    // Require explicit `type: "object"` and plain-object metadata (`className === "Object"`,
+    // `description === "Object"` when present) on `returnByValue: true` RemoteObjects so
+    // contradictory envelopes (`className: "Array"`, `description: "Array(0)"`, missing `type`)
+    // fail closed before authorizing any follow-up writes (`R42-P0-02`, `R47-P0-03`, `R48-P0-02`).
+    if (!Object.keys(resObj).every((k) => ALLOWED_REMOTE_OBJECT_KEYS.has(k))) return false
+    if (resObj.type !== "object") return false
+    if ("className" in resObj && resObj.className !== undefined && resObj.className !== "Object") {
+      return false
+    }
+    if ("description" in resObj && resObj.description !== undefined && resObj.description !== "Object") {
+      return false
+    }
+    const val = resObj.value
+    return Boolean(val && typeof val === "object" && !Array.isArray(val))
   }
 
   /**
@@ -812,11 +1127,12 @@ export class BrowserBridge {
 
   private async createTab(params: Record<string, any>, owner?: TaskTabOwner, connection?: ToolConnection,
     article?: {windowId:number; review:ArticleReview}): Promise<ToolResult> {
-    const denied = { success:false, error:"TASK_TAB_UNVERIFIED" }
+    const preDenied: ToolResult = { success:false, dispatched:false, proven_not_dispatched:true, error:"TASK_TAB_UNVERIFIED" }
+    const denied: ToolResult = { success:false, dispatched:true, outcome_unknown:true, error:"TASK_TAB_UNVERIFIED" }
     const creating = !!owner && params.keep_open !== true
-    if (connection?.native && (!creating || !connection.current() || !chrome.tabs.onActivated)) return denied
+    if (connection?.native && (!creating || !connection.current() || !chrome.tabs.onActivated)) return preDenied
     if (params.task_window === true) {
-      if (!connection?.native || connection.outbound || !owner || article || !params.requested_url) return denied
+      if (!connection?.native || connection.outbound || !owner || article || !params.requested_url) return preDenied
       return taskWindows.open(params.url, owner, connection.current, id => this.waitForTabLoad(id,12_000))
     }
     // Chrome can emit activation before the create callback. Keep only the
@@ -832,6 +1148,8 @@ export class BrowserBridge {
         active: params.active !== false,
         ...(article ? {windowId:article.windowId} : {}),
       })
+    } catch {
+      return denied
     } finally {
       if (creating && params.active === false) chrome.tabs.onActivated?.removeListener(activated)
     }
@@ -853,13 +1171,40 @@ export class BrowserBridge {
       ? await browserSiteTarget(updated.id, updated.url || updated.pendingUrl) : undefined
     const claim = target && token ? { token, target } : undefined
     if (connection?.native) {
-      // Do not forward a redirect URL, query, fragment or page title.
-      if (!claim || !connection.current() || updated.pendingUrl || updated.incognito || updated.active ||
-          updated.url !== params.url || claim.target.url !== params.url) {
-        if (tab.id && token) this.taskTabs.forget(tab.id)
-        return denied
+      const paramNavV2 = params.param_nav_v2 === true && connection.supportsV2?.("param_nav_v2") === true
+      let urlMatches = updated.url === params.url && claim?.target.url === params.url
+      if (paramNavV2 && claim) {
+        try {
+          const parsedReq = new URL(params.url)
+          urlMatches = updated.url === params.url && claim.target.origin === parsedReq.origin && claim.target.path === parsedReq.pathname
+        } catch {
+          urlMatches = false
+        }
       }
-      return { success:true, data:{id:updated.id,url:params.url,task_tab:claim} }
+      // Do not forward a redirect URL, raw query, fragment or page title.
+      if (!claim || !connection.current() || updated.pendingUrl || updated.incognito || updated.active || !urlMatches) {
+        if (tab.id && token) this.taskTabs.forget(tab.id)
+        return tab.id ? { ...denied, tab_id: tab.id } : denied
+      }
+      if (paramNavV2) {
+        return {
+          success: true,
+          dispatched: true,
+          data: {
+            id: updated.id,
+            url: claim.target.url,
+            display_url: claim.target.display_url,
+            has_query: claim.target.has_query,
+            task_tab: claim,
+            dispatched: "create_tab",
+          },
+        }
+      }
+      return {
+        success: true,
+        dispatched: true,
+        data: { id: updated.id, url: params.url, task_tab: claim, dispatched: "create_tab" },
+      }
     }
     return { success: true, data: { id: updated.id, url: updated.url, title: updated.title,
       ...(claim ? { task_tab: claim } : {}) } }
@@ -870,7 +1215,7 @@ export class BrowserBridge {
   // it to manual care until onRemoved; never inspect or close a redirected site.
   private async finishArticle(id:number, token:string, owner:TaskTabOwner, connection:ToolConnection,
     url:string, article:{windowId:number;review:ArticleReview}):Promise<ToolResult> {
-    const retained = {success:false,error:"TASK_TAB_RETAINED"}
+    const retained: ToolResult = {success:false,error:"TASK_TAB_RETAINED",tab_id:id}
     try {
       await this.waitForTabLoad(id,12_000)
       const tab = await chrome.tabs.get(id)
@@ -879,13 +1224,13 @@ export class BrowserBridge {
       const target = await browserSiteTarget(id,tab.url)
       if (!target || target.url !== url || !connection.current()) return retained
       if (await article.review(id) && connection.current() && this.taskTabs.owns(id,token,owner)) {
-        return {success:true,data:{id,url}}
+        return { success: true, dispatched: true, data: { id, url } }
       }
       // The initial, exact navigation key is mandatory. The shared cleanup
       // guard also refuses edits, active captures, pins and user adoption.
       const closed = await this.taskTabs.close(id, {token,navigation_key:target.navigation_key,automatic:true},
         owner, connection.current, {windowId:article.windowId,url})
-      return closed.success ? {success:false,error:"TASK_TAB_ROLLED_BACK"} : retained
+      return closed.success ? {success:false,dispatched:true,error:"TASK_TAB_ROLLED_BACK",tab_id:id} : retained
     } catch { return retained }
     finally { this.taskTabs.adopt(id) }
   }
@@ -895,15 +1240,23 @@ export class BrowserBridge {
     if (connection?.native && (!owner || params.__task_tab_cleanup?.automatic !== true)) {
       return {success:false,error:"TASK_TAB_UNVERIFIED"}
     }
+    const v1Native =
+      connection?.native &&
+      typeof connection.supportsV2 === "function" &&
+      !connection.supportsV2("receipt_v2")
     if (params.__task_tab_cleanup !== undefined) {
       const result = await this.taskTabs.close(tabId, params.__task_tab_cleanup, owner, connection?.current)
-      if (result.success) this.attachedTabs.delete(tabId)
+      if (result.success) {
+        this.attachedTabs.delete(tabId)
+        if (v1Native) return { success: true }
+      }
       return result
     }
     await chrome.tabs.remove(tabId)
     this.taskTabs.forget(tabId)
     this.attachedTabs.delete(tabId)
-    return { success: true }
+    if (v1Native) return { success: true }
+    return { success: true, data: { dispatched: "close_tab", closed: true, tabId } }
   }
 
   private async navigateWithWait(params: Record<string, any>): Promise<ToolResult> {
@@ -1388,15 +1741,211 @@ export class BrowserBridge {
     }
   }
 
-  private async getPageText(params: Record<string, any>, isolated = false): Promise<ToolResult> {
+  private async getPageText(
+    params: Record<string, any>,
+    isolated = false,
+    guardedNavKey?: string,
+  ): Promise<ToolResult> {
     const deps = this.pageReadDependencies()
-    if (isolated) deps.evaluate = async (tabId, _expression, request, report) => {
-      const rows = await chrome.scripting.executeScript({
-        target:{tabId,frameIds:[0]},world:"ISOLATED",func:pageReadSnapshot,args:[request],
-      })
-      if (rows.length !== 1 || rows[0].frameId !== 0 || !rows[0].documentId || !rows[0].result) throw new Error("PAGE_READ_INVALID_RESULT")
-      report("isolated")
-      return { result:{value:rows[0].result} }
+    const assertGuardedTarget = async (tabId: number): Promise<string> => {
+      let liveTab: chrome.tabs.Tab | undefined
+      try {
+        liveTab = await chrome.tabs.get(tabId)
+      } catch {
+        throw new Error("TARGET_CHANGED")
+      }
+      if (
+        !liveTab ||
+        liveTab.id !== tabId ||
+        liveTab.incognito ||
+        liveTab.discarded === true ||
+        liveTab.pendingUrl ||
+        !liveTab.url
+      ) {
+        throw new Error("TARGET_CHANGED")
+      }
+      if (guardedNavKey) {
+        const verified = await verifyLiveBrowserSiteTarget(tabId, liveTab.url)
+        if (
+          !verified ||
+          verified.target.navigation_key !== guardedNavKey ||
+          getBrowserDocumentGeneration(tabId) !== verified.generation
+        ) {
+          throw new Error("TARGET_CHANGED")
+        }
+      }
+      return liveTab.url
+    }
+    if (isolated) {
+      // Ordinary native reads MUST ALSO pin `documentId` + `navigation_key` AND pass
+      // `expectedUrl` into `pageReadSnapshot` so an SPA route shift immediately before
+      // execution can NEVER access the replacement document's `innerText` (`R51-P1-06`).
+      deps.evaluate = async (tabId, _expression, request, report) => {
+        const verifiedHref = await assertGuardedTarget(tabId)
+        const probeRows = await chrome.scripting.executeScript({
+          target: { tabId, frameIds: [0] },
+          world: "ISOLATED",
+          func: () => location.href,
+        })
+        const prow = Array.isArray(probeRows) && probeRows.length === 1 ? probeRows[0] : undefined
+        if (
+          !prow ||
+          prow.frameId !== 0 ||
+          typeof prow.documentId !== "string" ||
+          !prow.documentId ||
+          typeof prow.result !== "string" ||
+          !prow.result ||
+          prow.result !== verifiedHref
+        ) {
+          throw new Error("TARGET_CHANGED")
+        }
+        if (guardedNavKey) {
+          const probeSite = await browserSiteTarget(tabId, prow.result)
+          if (!probeSite || probeSite.navigation_key !== guardedNavKey) {
+            throw new Error("TARGET_CHANGED")
+          }
+        }
+        await assertGuardedTarget(tabId)
+        const guardedReq = request
+          ? { ...request, expectedUrl: prow.result }
+          : { kind: "text" as const, expectedUrl: prow.result }
+        const rows = await chrome.scripting.executeScript({
+          target: { tabId, documentIds: [prow.documentId] },
+          world: "ISOLATED",
+          func: pageReadSnapshot,
+          args: [guardedReq],
+        })
+        const srow = Array.isArray(rows) && rows.length === 1 ? rows[0] : undefined
+        const val = srow?.result as { content?: unknown; url?: unknown; targetChanged?: unknown } | undefined
+        if (val?.targetChanged === true) {
+          throw new Error("TARGET_CHANGED")
+        }
+        if (
+          !srow ||
+          srow.frameId !== 0 ||
+          srow.documentId !== prow.documentId ||
+          !val ||
+          typeof val !== "object" ||
+          typeof val.content !== "string" ||
+          val.url !== prow.result
+        ) {
+          throw new Error("PAGE_READ_INVALID_RESULT")
+        }
+        report("isolated")
+        return { result: { value: val } }
+      }
+    } else if (guardedNavKey) {
+      // Carry the originating document guard through EVERY async step (document-bound
+      // ISOLATED scripting preferred; CDP fallback re-verifies AFTER `ensureAttached`/
+      // `Page.enable` right BEFORE `Runtime.evaluate`, and NEVER falls back to unguarded
+      // scripting on `TARGET_CHANGED`, `R49-P1-10`).
+      deps.evaluate = async (tabId, expression, request, report) => {
+        const verifiedHref = await assertGuardedTarget(tabId)
+        // Prefer document-bound ISOLATED scripting when available: probe `documentId` +
+        // verify `navigation_key` before executing `pageReadSnapshot` bound strictly to
+        // `documentIds: [boundDocumentId]` AND synchronous `expectedUrl` check inside
+        // `pageReadSnapshot` before touching DOM content (`R49-P1-10`, `R50-P1-06`).
+        if (typeof chrome.scripting?.executeScript === "function") {
+          let boundDocId: string | undefined
+          let probeHref: string | undefined
+          let probeReturnedHref = false
+          try {
+            const probeRows = await chrome.scripting.executeScript({
+              target: { tabId, frameIds: [0] },
+              world: "ISOLATED",
+              func: () => location.href,
+            })
+            const row = Array.isArray(probeRows) && probeRows.length === 1 ? probeRows[0] : undefined
+            if (
+              row &&
+              row.frameId === 0 &&
+              typeof row.documentId === "string" &&
+              row.documentId.length > 0 &&
+              typeof row.result === "string" &&
+              row.result.length > 0
+            ) {
+              probeReturnedHref = true
+              const probeSite = await browserSiteTarget(tabId, row.result)
+              if (!probeSite || probeSite.navigation_key !== guardedNavKey || row.result !== verifiedHref) {
+                throw new Error("TARGET_CHANGED")
+              }
+              boundDocId = row.documentId
+              probeHref = row.result
+            }
+          } catch (e: any) {
+            if (e?.message === "TARGET_CHANGED") throw e
+          }
+          if (boundDocId && probeHref) {
+            await assertGuardedTarget(tabId)
+            const guardedReq = request ? { ...request, expectedUrl: probeHref } : { kind: "text" as const, expectedUrl: probeHref }
+            let snapRows: any
+            try {
+              snapRows = await chrome.scripting.executeScript({
+                target: { tabId, documentIds: [boundDocId] },
+                world: "ISOLATED",
+                func: pageReadSnapshot,
+                args: [guardedReq],
+              })
+            } catch {
+              /* fall through to guarded CDP path only after re-verifying target */
+            }
+            const srow = Array.isArray(snapRows) && snapRows.length === 1 ? snapRows[0] : undefined
+            const val = srow?.result as { content?: unknown; url?: unknown; targetChanged?: unknown } | undefined
+            if (val?.targetChanged === true) {
+              throw new Error("TARGET_CHANGED")
+            }
+            if (
+              srow &&
+              srow.frameId === 0 &&
+              srow.documentId === boundDocId &&
+              val &&
+              typeof val === "object" &&
+              typeof val.content === "string" &&
+              val.url === probeHref
+            ) {
+              report("isolated")
+              return { result: { value: val } }
+            }
+          } else if (probeReturnedHref) {
+            throw new Error("TARGET_CHANGED")
+          }
+        }
+        // Guarded CDP path: verify target BEFORE `ensureAttached`, AFTER `ensureAttached`
+        // (covering `debugger.attach` + `Page.enable` delays), AND prepend a synchronous
+        // top-frame full-URL precondition inside `Runtime.evaluate` BEFORE reading ANY DOM
+        // content so even a same-document SPA route change right before execution cannot
+        // read the replacement route (`R49-P1-10`, `R50-P1-06`).
+        await assertGuardedTarget(tabId)
+        await this.ensureAttached(tabId)
+        const cdpExpectedHref = await assertGuardedTarget(tabId)
+        const guardedExpression = `(() => { if (window !== top || location.href !== ${JSON.stringify(cdpExpectedHref)}) { return { targetChanged: true }; } return (${expression}); })()`
+        const cdp = await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+          expression: guardedExpression,
+          returnByValue: true,
+          awaitPromise: true,
+        })
+        if ((cdp as any)?.result?.value?.targetChanged === true) {
+          throw new Error("TARGET_CHANGED")
+        }
+        if ((cdp as any)?.exceptionDetails) {
+          const text = String(
+            (cdp as any).exceptionDetails?.exception?.description ||
+              (cdp as any).exceptionDetails?.text ||
+              "",
+          )
+          throw pageExceptionError("Runtime.evaluate raised a page exception", text)
+        }
+        report("cdp")
+        return cdp
+      }
+      try {
+        return await readPageText(this.getTabId(params), deps)
+      } catch (e: any) {
+        if (e?.message === "TARGET_CHANGED") {
+          return { success: false, error: "target_changed" }
+        }
+        throw e
+      }
     }
     return readPageText(this.getTabId(params), deps)
   }
@@ -1598,12 +2147,120 @@ export class BrowserBridge {
    * path often fails with "Script injection failed in both ISOLATED and MAIN
    * worlds" even though CDP Runtime.evaluate / mouseWheel still work.
    */
-  private async scroll(params: Record<string, any>): Promise<ToolResult> {
+  /**
+   * Bind a mutating browser operation (`scroll`, `press_key`) to the live tab
+   * navigation generation, URL, and `navigationKey` BEFORE any dispatch so mid-op
+   * navigation invalidates all subsequent mutations (`R44-P0-01`, `R45-P0-01`).
+   */
+  private async createDocumentBinding(
+    tabId: number,
+    connection?: ToolConnection,
+  ): Promise<
+    | { ok: false; result: ToolResult }
+    | {
+        ok: true
+        initialTabUrl?: string
+        syncInvalidated: () => boolean
+        isInvalidated: () => Promise<boolean>
+        guardedConnection: ToolConnection
+      }
+  > {
+    const connectionDead = () => Boolean(connection && !connection.current())
+    const startNavGen = this.tabNavGen.get(tabId) ?? 0
+    const startGlobalNavGen = this.globalNavGen
+    const syncInvalidated = () =>
+      connectionDead() ||
+      this.globalNavGen !== startGlobalNavGen ||
+      (this.tabNavGen.get(tabId) ?? 0) !== startNavGen
+    const unavailable: ToolResult = {
+      success: false,
+      proven_not_dispatched: true,
+      dispatched: false,
+      error: "SITE_TARGET_UNAVAILABLE",
+      error_code: "SITE_TARGET_UNAVAILABLE",
+      data: { error_code: "SITE_TARGET_UNAVAILABLE" },
+    }
+    if (syncInvalidated()) {
+      return { ok: false, result: unavailable }
+    }
+    let initialTabUrl: string | undefined
+    if (typeof chrome.tabs?.get === "function") {
+      try {
+        const initialTab = await chrome.tabs.get(tabId)
+        const idMismatch = connection?.native
+          ? initialTab?.id !== tabId
+          : initialTab?.id !== undefined && initialTab.id !== tabId
+        if (!initialTab || idMismatch || initialTab.pendingUrl || initialTab.incognito) {
+          return { ok: false, result: unavailable }
+        }
+        if (typeof connection?.navigationKey === "string") {
+          const site = initialTab.url ? await browserSiteTarget(tabId, initialTab.url) : undefined
+          if (site?.navigation_key !== connection.navigationKey) {
+            return { ok: false, result: unavailable }
+          }
+        }
+        initialTabUrl = initialTab.url
+      } catch {
+        if (connection?.native || typeof connection?.navigationKey === "string") {
+          return { ok: false, result: unavailable }
+        }
+      }
+    }
+    const isInvalidated = async (): Promise<boolean> => {
+      if (syncInvalidated()) return true
+      if (typeof chrome.tabs?.get === "function") {
+        try {
+          const liveTab = await chrome.tabs.get(tabId)
+          const idMismatch = connection?.native
+            ? liveTab?.id !== tabId
+            : liveTab?.id !== undefined && liveTab.id !== tabId
+          if (!liveTab || idMismatch || liveTab.pendingUrl || liveTab.incognito) {
+            return true
+          }
+          if (initialTabUrl !== undefined && liveTab.url !== initialTabUrl) {
+            return true
+          }
+          if (typeof connection?.navigationKey === "string") {
+            const site = liveTab.url ? await browserSiteTarget(tabId, liveTab.url) : undefined
+            if (site?.navigation_key !== connection.navigationKey) return true
+          }
+        } catch {
+          if (connection?.native || typeof connection?.navigationKey === "string" || initialTabUrl !== undefined) {
+            return true
+          }
+        }
+      }
+      return syncInvalidated()
+    }
+    const guardedConnection: ToolConnection = {
+      ...(connection ?? { current: () => true, native: false }),
+      current: () => !syncInvalidated(),
+    }
+    if (await isInvalidated()) {
+      return { ok: false, result: unavailable }
+    }
+    return { ok: true, initialTabUrl, syncInvalidated, isInvalidated, guardedConnection }
+  }
+
+  private async scroll(params: Record<string, any>, connection?: ToolConnection): Promise<ToolResult> {
     const tabId = this.getTabId(params)
     const deltaX = Number(params.deltaX || 0) || 0
     const deltaY = Number(params.deltaY ?? params.amount ?? 500) || 500
     const x = Number(params.x || 400) || 400
     const y = Number(params.y || 400) || 400
+    const unknownOutcome = (reason: string): ToolResult => ({
+      success: false,
+      dispatched: true,
+      outcome_unknown: true,
+      error: reason,
+    })
+
+    const binding = await this.createDocumentBinding(tabId, connection)
+    if (!binding.ok) {
+      return { success: false, proven_not_dispatched: true, error: "SITE_TARGET_UNAVAILABLE" }
+    }
+    const targetInvalidated = binding.isInvalidated
+    const guardedConnection = binding.guardedConnection
 
     type ScrollReport = {
       mode: string
@@ -1621,101 +2278,351 @@ export class BrowserBridge {
     }
 
     const spaScrollExpr = buildSpaScrollExpression(deltaX, deltaY, x, y)
-    let data: ScrollReport | undefined
-    const errors: string[] = []
-
-    // 1) CDP Runtime.evaluate — primary for CSP-restricted SPAs (x.com)
-    try {
-      const cdp = await this.sendCdp(tabId, "Runtime.evaluate", {
-        expression: spaScrollExpr,
-        returnByValue: true,
-      })
-      if (cdp?.exceptionDetails) {
-        errors.push(
-          cdp.exceptionDetails?.exception?.description ||
-            cdp.exceptionDetails?.text ||
-            "Runtime.evaluate exception",
-        )
-      } else if (cdp?.result?.value && typeof cdp.result.value === "object") {
-        data = { ...(cdp.result.value as ScrollReport), path: "cdp_runtime" }
+    // Strict closed allowlist of exact fields emitted by `spa-scroll-expr.ts` and the
+    // scripting fallback. ANY foreign or contradictory key (`page_changed`, `effect_verified`,
+    // `focused`, `hovered`, `dragged`, `locator_kind`, `exhausted`, `path`, `error`, etc.)
+    // immediately fails closed as `outcome_unknown` with 0 subsequent writes (`R41-P0-01`).
+    const ALLOWED_RAW_SCROLL_KEYS = new Set([
+      "mode",
+      "moved",
+      "before",
+      "after",
+      "deltaRequested",
+      "tag",
+      "testid",
+      "scrollHeight",
+      "clientHeight",
+      "windowScrollY",
+    ])
+    const isValidScrollReport = (v: unknown, expectedDeltaY: number): v is ScrollReport => {
+      if (!v || typeof v !== "object" || Array.isArray(v)) return false
+      const r = v as Record<string, unknown>
+      for (const key of Object.keys(r)) {
+        if (!ALLOWED_RAW_SCROLL_KEYS.has(key)) return false
       }
+      // Raw DOM scroll reports MUST ONLY report `"window"` or `"element"` (`R40-P0-01`).
+      if (r.mode !== "window" && r.mode !== "element") return false
+      if (typeof r.moved !== "boolean") return false
+      if (
+        typeof r.deltaRequested !== "number" ||
+        !Number.isFinite(r.deltaRequested) ||
+        r.deltaRequested !== expectedDeltaY
+      ) {
+        return false
+      }
+      if (r.tag !== undefined && typeof r.tag !== "string") return false
+      if (r.testid !== undefined && r.testid !== null && typeof r.testid !== "string") return false
+      for (const numKey of ["scrollHeight", "clientHeight", "windowScrollY"] as const) {
+        if (r[numKey] !== undefined && (typeof r[numKey] !== "number" || !Number.isFinite(r[numKey]))) {
+          return false
+        }
+      }
+      // Validate element dimensions independently BEFORE checking their relationship (`R43-P0-01`).
+      if (typeof r.scrollHeight === "number" && r.scrollHeight < 0) return false
+      if (typeof r.clientHeight === "number" && r.clientHeight < 0) return false
+      if (typeof r.windowScrollY === "number" && r.windowScrollY < 0) return false
+      // Require complete positional evidence from the extension's own raw DOM producers
+      // (`spa-scroll-expr.ts` & `browser-bridge.ts` scripting fallback) before authorizing
+      // any follow-up writes (`R38-P0-01`, `R39-P1-01`, `R45-P0-03`, `R46-P0-03`).
+      if (
+        typeof r.before !== "number" ||
+        !Number.isFinite(r.before) ||
+        typeof r.after !== "number" ||
+        !Number.isFinite(r.after) ||
+        r.before < 0 ||
+        r.after < 0
+      ) {
+        return false
+      }
+      const diff = r.after - r.before
+      const threshold = expectedDeltaY === 0 ? 1 : Math.min(2, Math.abs(expectedDeltaY))
+      const deltaMoved = Math.abs(diff) >= threshold
+      if (deltaMoved !== r.moved) return false
+      if (r.moved && expectedDeltaY !== 0 && Math.sign(diff) !== Math.sign(expectedDeltaY)) {
+        return false
+      }
+      if (r.mode === "window") {
+        // Window-mode producer (`spa-scroll-expr.ts:88-91` & `browser-bridge.ts:2424-2431`)
+        // emits the EXACT closed field set `{ mode, moved, before, after, deltaRequested, windowScrollY }`
+        // with `windowScrollY === after` (`R42-P0-01`, `R46-P0-03`, `R47-P0-03`).
+        if (
+          r.tag !== undefined ||
+          r.testid !== undefined ||
+          r.scrollHeight !== undefined ||
+          r.clientHeight !== undefined
+        ) {
+          return false
+        }
+        if (
+          typeof r.windowScrollY !== "number" ||
+          !Number.isFinite(r.windowScrollY) ||
+          r.windowScrollY !== r.after
+        ) {
+          return false
+        }
+      } else {
+        // Element-mode producer (`spa-scroll-expr.ts:69-75` & `browser-bridge.ts:2394-2405`)
+        // ALWAYS emits `{ mode, moved, before, after, deltaRequested, tag, testid, scrollHeight,
+        // clientHeight, windowScrollY }` with valid DOM `Element.tagName` and integer layout
+        // dimensions (`scrollHeight`, `clientHeight`) — validate ALL fields unconditionally
+        // before authorizing any follow-up input writes (`R45-P0-03`, `R46-P0-03`, `R47-P0-03`, `R48-P0-02`).
+        if (
+          typeof r.tag !== "string" ||
+          !/^[A-Za-z][A-Za-z0-9:-]{0,31}$/.test(r.tag) ||
+          !("testid" in r) ||
+          (r.testid !== null && typeof r.testid !== "string") ||
+          typeof r.scrollHeight !== "number" ||
+          !Number.isSafeInteger(r.scrollHeight) ||
+          r.scrollHeight < 0 ||
+          typeof r.clientHeight !== "number" ||
+          !Number.isSafeInteger(r.clientHeight) ||
+          r.clientHeight < 0 ||
+          typeof r.windowScrollY !== "number" ||
+          !Number.isFinite(r.windowScrollY) ||
+          r.windowScrollY < 0 ||
+          r.scrollHeight < r.clientHeight
+        ) {
+          return false
+        }
+        // Reject physically impossible vertical positions beyond `scrollHeight - clientHeight`
+        // (allowing 2px sub-pixel HiDPI rounding tolerance, `R45-P0-03`).
+        const bound = r.scrollHeight - r.clientHeight + 2
+        if (r.before > bound || r.after > bound) {
+          return false
+        }
+      }
+      return true
+    }
+    const isValidCdpInputAck = (v: unknown): boolean => this.isValidCdpInputAck(v)
+    const isValidCdpEvalAck = (v: unknown): boolean => this.isValidCdpEvalAck(v)
+    let data: ScrollReport | undefined
+    let anyDispatched = false
+    const errors: string[] = []
+    let cdpAttached = false
+
+    // Attach debugger BEFORE sending any potentially mutating CDP command so an
+    // attach failure proves zero DOM/input mutation occurred (`R36-P0-03`).
+    try {
+      await this.ensureAttached(tabId)
+      cdpAttached = true
     } catch (e: any) {
-      errors.push(`cdp_runtime: ${e?.message || e}`)
+      errors.push(`cdp_attach: ${e?.message || e}`)
+    }
+    if (await targetInvalidated()) {
+      return { success: false, proven_not_dispatched: true, error: "SITE_TARGET_UNAVAILABLE" }
     }
 
-    // 2) CDP mouseWheel — OS-level wheel into the page (works when scripting is blocked)
-    if (!data?.moved) {
+    // 1) CDP Runtime.evaluate — primary for CSP-restricted SPAs (x.com)
+    if (cdpAttached) {
+      if (await targetInvalidated()) {
+        return { success: false, proven_not_dispatched: true, error: "SITE_TARGET_UNAVAILABLE" }
+      }
+      let sent: { dispatched: false } | { dispatched: true; result: any }
       try {
-        await this.sendCdp(tabId, "Input.dispatchMouseEvent", {
-          type: "mouseWheel",
-          x,
-          y,
-          deltaX,
-          deltaY,
-        })
-        if (!data) {
-          data = {
-            mode: "cdp_mouse_wheel",
-            moved: null,
-            deltaRequested: deltaY,
-            path: "cdp_mouse_wheel",
-            warning: "Dispatched CDP mouseWheel; verify with get_page_text (no scrollTop sample).",
-          }
-        } else {
-          data = {
-            ...data,
-            path: `${data.path}+cdp_mouse_wheel`,
-            warning:
-              (data.warning ? data.warning + " " : "") +
-              "Also dispatched CDP mouseWheel; re-check get_page_text.",
-          }
-        }
+        sent = await this.sendCdpIfConnected(
+          tabId,
+          "Runtime.evaluate",
+          {
+            expression: spaScrollExpr,
+            returnByValue: true,
+          },
+          guardedConnection,
+        )
       } catch (e: any) {
-        errors.push(`cdp_mouse_wheel: ${e?.message || e}`)
+        // Response lost or CDP errored AFTER dispatching mutating JS — MUST stop
+        // immediately with OutcomeUnknown (no wheel/key/scripting replay, `R36-P0-03`).
+        return unknownOutcome(`SCROLL_OUTCOME_UNKNOWN: cdp_runtime: ${e?.message || e}`)
+      }
+      if (!sent.dispatched) {
+        return { success: false, proven_not_dispatched: true, error: "SITE_TARGET_UNAVAILABLE" }
+      }
+      anyDispatched = true
+      const cdp = sent.result
+      if (await targetInvalidated()) {
+        return unknownOutcome("SCROLL_OUTCOME_UNKNOWN: target_invalidated_after_cdp_runtime")
+      }
+      if (!isValidCdpEvalAck(cdp)) {
+        // Reject top-level error/exceptionDetails or non-object CDP envelopes (`R38-P0-01`, `R40-P0-02`).
+        return unknownOutcome(
+          `SCROLL_OUTCOME_UNKNOWN: ${
+            cdp?.exceptionDetails?.exception?.description ||
+            cdp?.exceptionDetails?.text ||
+            (typeof cdp?.error === "string" ? cdp.error : cdp?.error?.message) ||
+            "Runtime.evaluate error envelope"
+          }`,
+        )
+      }
+      if (isValidScrollReport(cdp?.result?.value, deltaY)) {
+        data = { ...cdp.result.value, path: "cdp_runtime" }
+      } else {
+        // Missing, malformed, or self-contradictory scroll report after dispatching mutating JS (`R37-P0-01`, `R38-P0-01`).
+        return unknownOutcome("SCROLL_OUTCOME_UNKNOWN: malformed_cdp_runtime_receipt")
+      }
+    }
+
+    // 2) CDP mouseWheel — OS-level wheel into the page (ONLY when Step 1 completed
+    //    cleanly with a validated `moved === false` receipt and document binding is still valid, `R36-P0-03`, `R37-P0-01`, `R44-P0-01`).
+    if (cdpAttached && data?.moved === false) {
+      if (await targetInvalidated()) {
+        return unknownOutcome("SCROLL_OUTCOME_UNKNOWN: target_invalidated_before_wheel")
+      }
+      let wheelSent: { dispatched: false } | { dispatched: true; result: any }
+      try {
+        wheelSent = await this.sendCdpIfConnected(
+          tabId,
+          "Input.dispatchMouseEvent",
+          {
+            type: "mouseWheel",
+            x,
+            y,
+            deltaX,
+            deltaY,
+          },
+          guardedConnection,
+        )
+      } catch (e: any) {
+        return unknownOutcome(`SCROLL_OUTCOME_UNKNOWN: cdp_mouse_wheel: ${e?.message || e}`)
+      }
+      if (!wheelSent.dispatched) {
+        return unknownOutcome("SCROLL_OUTCOME_UNKNOWN: target_invalidated_before_wheel")
+      }
+      anyDispatched = true
+      if (await targetInvalidated()) {
+        return unknownOutcome("SCROLL_OUTCOME_UNKNOWN: target_invalidated_after_wheel")
+      }
+      if (!isValidCdpInputAck(wheelSent.result)) {
+        return unknownOutcome("SCROLL_OUTCOME_UNKNOWN: missing_cdp_wheel_receipt")
+      }
+      data = {
+        ...data,
+        path: `${data.path}+cdp_mouse_wheel`,
+        warning:
+          (data.warning ? data.warning + " " : "") +
+          "Also dispatched CDP mouseWheel; re-check get_page_text.",
       }
     }
 
     // 3) CDP PageDown/PageUp as third signal (X timeline often listens to keyboard).
     // S42 P1: direction must match deltaY — never force PageDown on scroll-up.
     // Skip when deltaY === 0 (horizontal-only scroll).
-    if (data?.moved !== true && deltaY !== 0) {
+    if (cdpAttached && data?.moved === false && deltaY !== 0) {
+      if (await targetInvalidated()) {
+        return unknownOutcome("SCROLL_OUTCOME_UNKNOWN: target_invalidated_before_keyDown")
+      }
       const pageKey = deltaY > 0 ? "PageDown" : "PageUp"
       const vk = deltaY > 0 ? 34 : 33
       try {
-        await this.sendCdp(tabId, "Input.dispatchKeyEvent", {
-          type: "keyDown",
-          key: pageKey,
-          code: pageKey,
-          windowsVirtualKeyCode: vk,
-          nativeVirtualKeyCode: vk,
-        })
-        await this.sendCdp(tabId, "Input.dispatchKeyEvent", {
-          type: "keyUp",
-          key: pageKey,
-          code: pageKey,
-          windowsVirtualKeyCode: vk,
-          nativeVirtualKeyCode: vk,
-        })
-        const pathTag = deltaY > 0 ? "cdp_pagedown" : "cdp_pageup"
-        data = {
-          ...(data || { mode: pathTag, deltaRequested: deltaY, moved: null }),
-          path: data?.path ? `${data.path}+${pathTag}` : pathTag,
-          warning:
-            (data?.warning ? data.warning + " " : "") +
-            `Also sent ${pageKey}; verify with get_page_text.`,
+        const downSent = await this.sendCdpIfConnected(
+          tabId,
+          "Input.dispatchKeyEvent",
+          {
+            type: "keyDown",
+            key: pageKey,
+            code: pageKey,
+            windowsVirtualKeyCode: vk,
+            nativeVirtualKeyCode: vk,
+          },
+          guardedConnection,
+        )
+        if (!downSent.dispatched) {
+          return unknownOutcome("SCROLL_OUTCOME_UNKNOWN: target_invalidated_before_keyDown")
+        }
+        anyDispatched = true
+        if (await targetInvalidated()) {
+          return unknownOutcome("SCROLL_OUTCOME_UNKNOWN: target_invalidated_after_keyDown")
+        }
+        if (!isValidCdpInputAck(downSent.result)) {
+          return unknownOutcome("SCROLL_OUTCOME_UNKNOWN: missing_cdp_keyDown_receipt")
+        }
+        const upSent = await this.sendCdpIfConnected(
+          tabId,
+          "Input.dispatchKeyEvent",
+          {
+            type: "keyUp",
+            key: pageKey,
+            code: pageKey,
+            windowsVirtualKeyCode: vk,
+            nativeVirtualKeyCode: vk,
+          },
+          guardedConnection,
+        )
+        if (!upSent.dispatched) {
+          return unknownOutcome("SCROLL_OUTCOME_UNKNOWN: target_invalidated_before_keyUp")
+        }
+        if (await targetInvalidated()) {
+          return unknownOutcome("SCROLL_OUTCOME_UNKNOWN: target_invalidated_after_keyUp")
+        }
+        if (!isValidCdpInputAck(upSent.result)) {
+          return unknownOutcome("SCROLL_OUTCOME_UNKNOWN: missing_cdp_keyUp_receipt")
         }
       } catch (e: any) {
-        errors.push(`cdp_page_key: ${e?.message || e}`)
+        // keyDown or keyUp failed/dropped — NEVER fall through to scripting or
+        // report earlier success (`R36-P0-03`).
+        return unknownOutcome(`SCROLL_OUTCOME_UNKNOWN: cdp_page_key: ${e?.message || e}`)
+      }
+      const pathTag = deltaY > 0 ? "cdp_pagedown" : "cdp_pageup"
+      data = {
+        ...data,
+        path: data.path ? `${data.path}+${pathTag}` : pathTag,
+        warning:
+          (data.warning ? data.warning + " " : "") +
+          `Also sent ${pageKey}; verify with get_page_text.`,
       }
     }
 
-    // 4) chrome.scripting MAIN — last resort only (often blocked on x.com)
+    // 4) chrome.scripting MAIN — ONLY reachable when either debugger attach failed
+    //    before any CDP dispatch OR prior CDP steps all returned validated clean receipts
+    //    AND the bound document has NOT navigated (`R36-P0-03`, `R37-P0-01`, `R44-P0-01`).
+    //    Atomically binds injection to the pre-observed `documentId` and verifies
+    //    `window === top && location.href === expectedUrl` inside the injected callback
+    //    before performing ANY DOM scroll (`R45-P0-02`).
     if (data?.moved !== true) {
+      if (await targetInvalidated()) {
+        return anyDispatched
+          ? unknownOutcome("SCROLL_OUTCOME_UNKNOWN: target_invalidated_before_scripting")
+          : { success: false, proven_not_dispatched: true, error: "SITE_TARGET_UNAVAILABLE" }
+      }
       try {
+        const probeFrames = await chrome.scripting.executeScript({
+          target: { tabId, frameIds: [0] },
+          world: "ISOLATED",
+          func: () => location.href,
+        })
+        const probeRow =
+          Array.isArray(probeFrames) && probeFrames.length === 1
+            ? (probeFrames[0] as { frameId?: unknown; documentId?: unknown; result?: unknown; error?: unknown } | undefined)
+            : undefined
+        const probeValid =
+          Boolean(probeRow) &&
+          typeof probeRow === "object" &&
+          !Array.isArray(probeRow) &&
+          probeRow!.error === undefined &&
+          probeRow!.frameId === 0 &&
+          typeof probeRow!.documentId === "string" &&
+          probeRow!.documentId.length > 0 &&
+          typeof probeRow!.result === "string" &&
+          probeRow!.result.length > 0 &&
+          (binding.initialTabUrl === undefined || probeRow!.result === binding.initialTabUrl)
+        const probeNavValid =
+          !probeValid
+            ? false
+            : typeof connection?.navigationKey === "string"
+              ? (await browserSiteTarget(tabId, probeRow!.result as string))?.navigation_key ===
+                connection.navigationKey
+              : true
+        if (!probeValid || !probeNavValid || (await targetInvalidated())) {
+          return anyDispatched
+            ? unknownOutcome("SCROLL_OUTCOME_UNKNOWN: scripting_document_binding_failed")
+            : { success: false, proven_not_dispatched: true, error: "SITE_TARGET_UNAVAILABLE" }
+        }
+        const boundDocumentId = probeRow!.documentId as string
+        const expectedHref = probeRow!.result as string
+        anyDispatched = true
         const injected = await chrome.scripting.executeScript({
-          target: { tabId },
+          target: { tabId, documentIds: [boundDocumentId] },
           world: "MAIN",
-          func: (dx: number, dy: number, wheelX: number, wheelY: number) => {
+          func: (dx: number, dy: number, wheelX: number, wheelY: number, expectedUrl: string) => {
+            if (window !== top || location.href !== expectedUrl) return null
             const isScrollable = (el: Element): el is HTMLElement => {
               if (!(el instanceof HTMLElement)) return false
               const st = getComputedStyle(el)
@@ -1757,28 +2664,32 @@ export class BrowserBridge {
                 }
               }
             }
+            const threshold = dy === 0 ? 1 : Math.min(2, Math.abs(dy))
             const winBefore = window.scrollY || document.documentElement.scrollTop || 0
             if (target) {
               const before = target.scrollTop
               target.scrollBy({ left: dx, top: dy, behavior: "auto" })
-              if (Math.abs(target.scrollTop - before) < 2 && dy !== 0) target.scrollTop = before + dy
-              try {
-                const r = target.getBoundingClientRect()
-                target.dispatchEvent(
-                  new WheelEvent("wheel", {
-                    bubbles: true,
-                    cancelable: true,
-                    deltaX: dx,
-                    deltaY: dy,
-                    clientX: r.left + Math.min(r.width / 2, 200),
-                    clientY: r.top + Math.min(r.height / 2, 200),
-                  }),
-                )
-              } catch { /* ignore */ }
-              const after = target.scrollTop
+              if (Math.abs(target.scrollTop - before) < threshold && dy !== 0) target.scrollTop = before + dy
+              let after = target.scrollTop
+              if (Math.abs(after - before) < threshold) {
+                try {
+                  const r = target.getBoundingClientRect()
+                  target.dispatchEvent(
+                    new WheelEvent("wheel", {
+                      bubbles: true,
+                      cancelable: true,
+                      deltaX: dx,
+                      deltaY: dy,
+                      clientX: r.left + Math.min(r.width / 2, 200),
+                      clientY: r.top + Math.min(r.height / 2, 200),
+                    }),
+                  )
+                } catch { /* ignore */ }
+                after = target.scrollTop
+              }
               return {
                 mode: "element",
-                moved: Math.abs(after - before) >= 2,
+                moved: Math.abs(after - before) >= threshold,
                 before,
                 after,
                 deltaRequested: dy,
@@ -1790,43 +2701,83 @@ export class BrowserBridge {
               }
             }
             window.scrollBy(dx, dy)
-            try {
-              document.dispatchEvent(
-                new WheelEvent("wheel", {
-                  bubbles: true,
-                  cancelable: true,
-                  deltaX: dx,
-                  deltaY: dy,
-                  clientX: wheelX,
-                  clientY: wheelY,
-                }),
-              )
-            } catch { /* ignore */ }
-            const winAfter = window.scrollY || document.documentElement.scrollTop || 0
+            let winAfter = window.scrollY || document.documentElement.scrollTop || 0
+            if (Math.abs(winAfter - winBefore) < threshold) {
+              try {
+                document.dispatchEvent(
+                  new WheelEvent("wheel", {
+                    bubbles: true,
+                    cancelable: true,
+                    deltaX: dx,
+                    deltaY: dy,
+                    clientX: wheelX,
+                    clientY: wheelY,
+                  }),
+                )
+              } catch { /* ignore */ }
+              winAfter = window.scrollY || document.documentElement.scrollTop || 0
+            }
             return {
               mode: "window",
-              moved: Math.abs(winAfter - winBefore) >= 2,
+              moved: Math.abs(winAfter - winBefore) >= threshold,
               before: winBefore,
               after: winAfter,
               deltaRequested: dy,
               windowScrollY: winAfter,
             }
           },
-          args: [deltaX, deltaY, x, y],
+          args: [deltaX, deltaY, x, y, expectedHref],
         })
-        const scriptData = injected?.[0]?.result as ScrollReport | undefined
-        if (scriptData) {
+        if (await targetInvalidated()) {
+          return unknownOutcome("SCROLL_OUTCOME_UNKNOWN: target_invalidated_after_scripting")
+        }
+        // Require a single matching main-frame execution result bound to the exact
+        // pre-observed `documentId` matching `native-browser-guard.ts:468-470` (`R44-P0-04`, `R45-P0-02`).
+        if (!Array.isArray(injected) || injected.length !== 1) {
+          return unknownOutcome("SCROLL_OUTCOME_UNKNOWN: scripting_invalid_result_count")
+        }
+        const firstInjected = injected[0] as
+          | { frameId?: unknown; documentId?: unknown; result?: unknown; error?: unknown }
+          | undefined
+        const invalidEnvelope =
+          !firstInjected ||
+          typeof firstInjected !== "object" ||
+          Array.isArray(firstInjected) ||
+          firstInjected.error !== undefined ||
+          Object.keys(firstInjected).some(
+            (k) => k !== "frameId" && k !== "documentId" && k !== "result",
+          ) ||
+          ("frameId" in firstInjected && firstInjected.frameId !== 0) ||
+          (connection?.native === true && firstInjected.frameId !== 0) ||
+          ("documentId" in firstInjected && firstInjected.documentId !== boundDocumentId) ||
+          (connection?.native === true && firstInjected.documentId !== boundDocumentId)
+        if (invalidEnvelope) {
+          return unknownOutcome("SCROLL_OUTCOME_UNKNOWN: scripting_error_envelope")
+        }
+        const scriptData = firstInjected.result
+        if (isValidScrollReport(scriptData, deltaY)) {
           data = { ...scriptData, path: data?.path ? `${data.path}+scripting` : "scripting" }
+        } else {
+          return unknownOutcome("SCROLL_OUTCOME_UNKNOWN: malformed_scripting_receipt")
         }
       } catch (e: any) {
+        if (anyDispatched) {
+          return unknownOutcome(`SCROLL_OUTCOME_UNKNOWN: scripting: ${e?.message || e}`)
+        }
         errors.push(`scripting: ${e?.message || e}`)
       }
     }
 
+    if (await targetInvalidated()) {
+      return anyDispatched
+        ? unknownOutcome("SCROLL_OUTCOME_UNKNOWN: target_invalidated_before_return")
+        : { success: false, proven_not_dispatched: true, dispatched: false, error: "SITE_TARGET_UNAVAILABLE" }
+    }
     if (data) {
       if (data.moved === false) {
         return {
           success: true,
+          dispatched: true,
           data: {
             ...data,
             warning:
@@ -1837,32 +2788,54 @@ export class BrowserBridge {
           },
         }
       }
-      return { success: true, data }
+      return { success: true, dispatched: true, data }
     }
 
-    // Never surface raw "Script injection failed…" as the only failure for scroll —
-    // agent should still have CDP attempts; return soft failure with guidance.
+    // If neither CDP nor MAIN scripting ever dispatched a mutating command (e.g.,
+    // debugger attach failed AND the read-only ISOLATED probe threw), report
+    // `proven_not_dispatched: true` instead of false `outcome_unknown: true` (`R46-P1-12`).
+    if (!anyDispatched) {
+      return {
+        success: false,
+        proven_not_dispatched: true,
+        dispatched: false,
+        error: `SCROLL_NOT_DISPATCHED: ${errors.join("; ") || "not_dispatched"}`,
+      }
+    }
+
     return {
-      success: true,
+      success: false,
+      dispatched: true,
+      outcome_unknown: true,
+      error: `SCROLL_EXHAUSTED: ${errors.join("; ") || "unknown"}`,
       data: {
         mode: "exhausted",
         moved: false,
         deltaRequested: deltaY,
         path: "none",
-        warning:
-          `All scroll paths failed (${errors.join("; ") || "unknown"}). ` +
-          "Try press_key PageDown. Verify with get_page_text — do not claim scrolled. " +
-          "Do not use host_computer or evaluate as a scroll fallback for the web page.",
       },
     }
   }
 
-  private async pressKey(params: Record<string, any>): Promise<ToolResult> {
+  private async pressKey(params: Record<string, any>, connection?: ToolConnection): Promise<ToolResult> {
     const tabId = this.getTabId(params)
     if (!params.key) {
-      return codedToolError("SELECTOR_OR_TEXT_REQUIRED", "key is required", {
-        suggested_action: "provide_text_or_selector",
-      })
+      return {
+        ...codedToolError("SELECTOR_OR_TEXT_REQUIRED", "key is required", {
+          suggested_action: "provide_text_or_selector",
+        }),
+        proven_not_dispatched: true,
+      }
+    }
+    const unknownOutcome = (error: string): ToolResult => ({
+      success: false,
+      dispatched: true,
+      outcome_unknown: true,
+      error,
+    })
+    const binding = await this.createDocumentBinding(tabId, connection)
+    if (binding.ok === false) {
+      return binding.result
     }
     const fromMask =
       typeof params.modifiers === "number" ? keysFromLegacyModifierMask(params.modifiers) : undefined
@@ -1881,12 +2854,83 @@ export class BrowserBridge {
       modifiers,
       ...(vk !== undefined ? { windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk } : {}),
     }
+    // Attach BEFORE any key dispatch and re-verify document generation + live target
+    // so navigation during debugger attach NEVER dispatches keyDown/keyUp (`R39-P0-02`, `R45-P0-01`).
     try {
-      await this.sendCdp(tabId, "Input.dispatchKeyEvent", { type: "keyDown", ...payload })
-      await this.sendCdp(tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...payload })
-      return { success: true }
+      await this.ensureAttached(tabId)
     } catch (e: any) {
-      return await this.failInteractive(tabId, e)
+      // Return a bounded pre-dispatch refusal envelope compatible with Rust's
+      // raw receipt classifier (no `tab_url` / `suggested_action` metadata, `R40-P1-04`).
+      const attach = classifyAttachFailure(await this.getTabUrl(tabId))
+      const code = attach.error_code || "CDP_ATTACH_FAILED"
+      return {
+        success: false,
+        proven_not_dispatched: true,
+        dispatched: false,
+        error: code,
+        error_code: code,
+        data: { error_code: code },
+      }
+    }
+    if (await binding.isInvalidated()) {
+      return {
+        success: false,
+        proven_not_dispatched: true,
+        dispatched: false,
+        error: "SITE_TARGET_UNAVAILABLE",
+        error_code: "SITE_TARGET_UNAVAILABLE",
+        data: { error_code: "SITE_TARGET_UNAVAILABLE" },
+      }
+    }
+    let downSent: { dispatched: false } | { dispatched: true; result: any }
+    try {
+      downSent = await this.sendCdpIfConnected(
+        tabId,
+        "Input.dispatchKeyEvent",
+        { type: "keyDown", ...payload },
+        binding.guardedConnection,
+      )
+    } catch (e: any) {
+      return unknownOutcome(`PRESS_KEY_OUTCOME_UNKNOWN: keyDown: ${e?.message || e}`)
+    }
+    if (!downSent.dispatched) {
+      return {
+        success: false,
+        proven_not_dispatched: true,
+        dispatched: false,
+        error: "SITE_TARGET_UNAVAILABLE",
+        error_code: "SITE_TARGET_UNAVAILABLE",
+        data: { error_code: "SITE_TARGET_UNAVAILABLE" },
+      }
+    }
+    if ((await binding.isInvalidated()) || !this.isValidCdpInputAck(downSent.result)) {
+      return unknownOutcome("PRESS_KEY_OUTCOME_UNKNOWN: target_invalidated_or_bad_keyDown")
+    }
+    let upSent: { dispatched: false } | { dispatched: true; result: any }
+    try {
+      upSent = await this.sendCdpIfConnected(
+        tabId,
+        "Input.dispatchKeyEvent",
+        { type: "keyUp", ...payload },
+        binding.guardedConnection,
+      )
+    } catch (e: any) {
+      return unknownOutcome(`PRESS_KEY_OUTCOME_UNKNOWN: keyUp: ${e?.message || e}`)
+    }
+    if (!upSent.dispatched || (await binding.isInvalidated()) || !this.isValidCdpInputAck(upSent.result)) {
+      return unknownOutcome("PRESS_KEY_OUTCOME_UNKNOWN: target_invalidated_or_bad_keyUp")
+    }
+    if (
+      connection?.native &&
+      typeof connection.supportsV2 === "function" &&
+      !connection.supportsV2("receipt_v2")
+    ) {
+      return { success: true }
+    }
+    return {
+      success: true,
+      dispatched: true,
+      data: { dispatched: "press_key", key_sent: String(params.key), effect_verified: false },
     }
   }
 

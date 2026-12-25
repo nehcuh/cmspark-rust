@@ -102,7 +102,19 @@ impl State {
         self.documents.disconnect(peer);
         self.reviews.remove(&peer);
         self.workspaces.disconnect(peer);
-        self.pending.take_if(|p| p.peer == peer);
+        if let Some(p) = self.pending.take_if(|p| p.peer == peer) {
+            match &p.action {
+                Action::Mcp(q) => {
+                    q.record_approval_wait(p.received.elapsed());
+                    q.deny();
+                }
+                Action::WorkspaceRead(q) => {
+                    q.record_approval_wait(p.received.elapsed());
+                    q.deny();
+                }
+                _ => {}
+            }
+        }
         self.running.take_if(|p| p.session.peer == peer);
         self.previous.take_if(|p| p.session.peer == peer);
     }
@@ -539,6 +551,13 @@ impl Workspace {
         };
         cx.notify();
         if !approve {
+            match &p.action {
+                Action::Mcp(q) if !q.working() => q.record_approval_wait(p.received.elapsed()),
+                Action::WorkspaceRead(q) if !q.working() => {
+                    q.record_approval_wait(p.received.elapsed());
+                }
+                _ => {}
+            }
             p.reject(&self.host, "user_denied");
             self.notice = if matches!(&p.action, Action::Mcp(_)) {
                 "已停止本次 MCP 请求，未向模型发送结果。"
@@ -579,11 +598,15 @@ impl Workspace {
                 }
             }
             Action::Mcp(q) => {
+                q.record_approval_wait(p.received.elapsed());
                 if let Err(e) = q.approve(p.peer, self) {
                     self.notice = e;
                 }
             }
-            Action::WorkspaceRead(q) => (*q).approve(self),
+            Action::WorkspaceRead(q) => {
+                q.record_approval_wait(p.received.elapsed());
+                (*q).approve(self);
+            }
             Action::Manage(change) => match change.approve(db) {
                 Ok(reply) => {
                     if p.request["type"] == "acp.toggle_enabled" && reply["enabled"] == false {

@@ -484,6 +484,21 @@ fn paired_workspace(cx: &mut TestAppContext) {
                                 status["pkcs8"] = json!(pair.signing_key.serialize_der());
                             }
                             "toggle-digests" => s.enable_local_digests(),
+                            "grant-fixture-disclosure" => {
+                                let ep =
+                                    crate::inference::Endpoint::local(&s.endpoint, "").unwrap();
+                                let receiver =
+                                    crate::store::taints::Receiver::from_endpoint(&ep, &s.chosen);
+                                let db = s.local.as_ref().unwrap();
+                                for cat in [
+                                    crate::store::taints::DataCategory::LocalFilesDisclosure,
+                                    crate::store::taints::DataCategory::VisualFrames,
+                                    crate::store::taints::DataCategory::LoggedInChromeRead,
+                                    crate::store::taints::DataCategory::TabMetadataDisclosure,
+                                ] {
+                                    db.grant_receiver_category(&receiver, cat).unwrap();
+                                }
+                            }
                             "choose-overlay" => {
                                 let thread = s.host.overlay.as_ref().unwrap().1.clone();
                                 let row =
@@ -528,6 +543,7 @@ fn paired_workspace(cx: &mut TestAppContext) {
                                 let request = json!({
                                     "type":"native.cruise.set","id":"fixture-web","tier":"browser",
                                     "confirmation_phrase":"我了解风险","user_gesture":true,
+                                    "sites":["https://ex.test"],
                                     "expected_revision":s.cruise_snapshot()["revision"]
                                 });
                                 s.cruise_rpc(peer, &request, w, cx).unwrap();
@@ -641,6 +657,23 @@ fn paired_workspace(cx: &mut TestAppContext) {
                                 status["accepted"] = json!(s.try_close(cx));
                             }
                             "approve-assistant" => s.approve_meeting_assistant(cx),
+                            "grant-meeting-disclosure" => {
+                                if let Some(db) = s.local.as_ref() {
+                                    for recv in [s.current_receiver(), s.pinned_minutes_receiver()]
+                                        .into_iter()
+                                        .flatten()
+                                    {
+                                        for cat in [
+                                            crate::store::taints::DataCategory::LocalFilesDisclosure,
+                                            crate::store::taints::DataCategory::LoggedInChromeRead,
+                                            crate::store::taints::DataCategory::TabMetadataDisclosure,
+                                            crate::store::taints::DataCategory::VisualFrames,
+                                        ] {
+                                            let _ = db.grant_receiver_category(&recv, cat);
+                                        }
+                                    }
+                                }
+                            }
                             "approve-external-fixture" => {
                                 s.page(Page::Meetings, w, cx);
                                 s.approve_external_fixture(cx);
@@ -712,7 +745,7 @@ fn queued_cancellations_ack_each_request_and_do_not_cross_threads(cx: &mut TestA
         for (id, thread) in [("one", "a"), ("three", "a"), ("two", "b")] {
             assert_eq!(
                 read(&mut socket),
-                json!({"id":id,"type":"chat.error","thread_id":thread,"error":"cancelled"})
+                json!({"id":id,"type":"chat.error","thread_id":thread,"error":"cancelled","secondary_request":true})
             );
         }
     });

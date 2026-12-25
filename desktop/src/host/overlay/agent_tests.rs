@@ -146,7 +146,9 @@ fn expand_respects_settings_and_empty_chat_keeps_the_existing_draft(cx: &mut Tes
 #[gpui_kit::test]
 fn unpaired_web_turn_does_not_fall_back_to_chat_and_can_expand_unsent(cx: &mut TestAppContext) {
     let (_, app, quick) = fixture(cx, "http://127.0.0.1:1");
-    let body = "打开 https://example.com/，读取正文";
+    // Phase 2B: logged-in Chrome asks (not public HTTPS URLs, which route to IsolatedCdp)
+    // trigger the unpaired Chrome review banner and preserve unsent state on expand.
+    let body = "总结我当前页的正文";
     cx.update_window(quick, |_, w, cx| {
         w.render_frame(cx);
         w.click("overlay-input", cx);

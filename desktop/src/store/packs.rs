@@ -28,7 +28,9 @@ pub(super) fn init(db: &Connection) -> Result<()> {
           created TEXT NOT NULL,seal TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS expert_use(
         child INTEGER PRIMARY KEY REFERENCES native_workers(child) ON DELETE CASCADE,
-        pack TEXT NOT NULL, at TEXT NOT NULL);",
+        pack TEXT NOT NULL, at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS distilled_pack_taints(
+        digest TEXT PRIMARY KEY, mask INTEGER NOT NULL);",
     )
     .map_err(db_error)?;
     distill::scan::init(db)
@@ -79,6 +81,7 @@ fn list_fields(pack: &Value) -> Value {
         "unsuitable_for",
         "tools_summary_zh",
         "apply_blocked",
+        "source_taints",
     ] {
         if let Some(v) = pack.get(key) {
             out[key] = v.clone();
@@ -216,6 +219,120 @@ impl Store {
         selected(&self.pack(&id)?)?;
         self.check_refs(&snapshot)?;
         Ok(Some(prefix(&snapshot)?))
+    }
+
+    pub(crate) fn record_distilled_pack_taints(
+        &self,
+        prompt: &str,
+        taints: &super::taints::TaintSet,
+    ) -> Result<()> {
+        use ring::digest::{SHA256, digest};
+        let normalized = prompt.trim();
+        if normalized.is_empty() {
+            return Ok(());
+        }
+        let key = hex::encode(digest(&SHA256, normalized.as_bytes()).as_ref());
+        let existing: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT mask FROM distilled_pack_taints WHERE digest=?",
+                [&key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let mut merged =
+            super::taints::TaintSet::singleton(super::taints::TaintClass::PrivateLocal);
+        if let Some(prev) = existing {
+            merged.union_with(&super::taints::TaintSet::from_db(Some(prev)));
+        }
+        merged.union_with(taints);
+        let mask = merged.to_mask();
+        let changed = self
+            .db
+            .execute(
+                "INSERT INTO distilled_pack_taints(digest, mask) VALUES(?1, ?2)
+                 ON CONFLICT(digest) DO UPDATE SET mask=excluded.mask",
+                params![key, mask],
+            )
+            .map_err(db_error)?;
+        if changed != 1 {
+            return Err("未能记录归纳专家的来源分类。".into());
+        }
+        let persisted: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT mask FROM distilled_pack_taints WHERE digest=?",
+                [&key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if persisted != Some(mask) {
+            return Err("归纳专家来源分类持久化校验失败。".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn lookup_distilled_pack_taints(
+        &self,
+        prompt: &str,
+    ) -> Result<Option<super::taints::TaintSet>> {
+        use ring::digest::{SHA256, digest};
+        let normalized = prompt.trim();
+        if normalized.is_empty() {
+            return Ok(None);
+        }
+        let key = hex::encode(digest(&SHA256, normalized.as_bytes()).as_ref());
+        let mask: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT mask FROM distilled_pack_taints WHERE digest=?",
+                [&key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        Ok(mask.map(|m| super::taints::TaintSet::from_db(Some(m))))
+    }
+
+    /// Conservative provenance of a pack/expert manifest:
+    /// - Built-in/user mission packs default to `PrivateLocal`.
+    /// - Saved packs with `source_taints` preserve the complete source union.
+    /// - Pre-upgrade saved user experts lacking `source_taints` fail closed to
+    ///   `PrivateLocal ∪ UnknownLegacy` (P0-C).
+    pub(crate) fn pack_manifest_taints(pack: &Value) -> super::taints::TaintSet {
+        let mut taints =
+            super::taints::TaintSet::singleton(super::taints::TaintClass::PrivateLocal);
+        if let Some(mask) = pack.get("source_taints").and_then(Value::as_i64) {
+            taints.union_with(&super::taints::TaintSet::from_db(Some(mask)));
+        } else if pack["origin"] == "user" && pack["kind"] == "expert" {
+            taints.insert(super::taints::TaintClass::UnknownLegacy);
+        }
+        taints
+    }
+
+    pub(crate) fn pack_taints(&self, thread: i64) -> Result<super::taints::TaintSet> {
+        if thread == 0 {
+            return Ok(match self.draft_pack.as_deref() {
+                Some(p) => Self::pack_manifest_taints(p),
+                None => super::taints::TaintSet::public(),
+            });
+        }
+        let saved: Option<String> = self
+            .db
+            .query_row(
+                "SELECT snapshot FROM active_packs WHERE thread=?",
+                [thread],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some(raw) = saved else {
+            return Ok(super::taints::TaintSet::public());
+        };
+        let snapshot = decode(&raw)?;
+        Ok(Self::pack_manifest_taints(&snapshot))
     }
 
     // Only the raw per-thread binding belongs to the panel. A template's

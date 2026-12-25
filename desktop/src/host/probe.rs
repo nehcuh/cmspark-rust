@@ -16,6 +16,10 @@ impl Running {
     pub(super) fn cancel(&self) {
         self.0.store(true, Ordering::Release);
     }
+    #[cfg(test)]
+    pub(super) fn for_test(stop: Arc<AtomicBool>) -> Self {
+        Self(stop, None)
+    }
 }
 impl Drop for Running {
     fn drop(&mut self) {

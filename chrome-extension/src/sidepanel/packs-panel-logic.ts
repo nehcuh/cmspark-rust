@@ -107,6 +107,8 @@ export type DistillDraftView = {
   suitable_for: string[]
   unsuitable_for: string[]
   evidence: DistillEvidenceView[]
+  source_taints?: number
+  source_thread_ids?: string[]
 }
 
 export type DistillMeta = {
@@ -164,6 +166,13 @@ export function normalizeDistillPreview(msg: unknown): {
     (Array.isArray(v) ? v : []).filter(
       (s: unknown): s is string => typeof s === "string" && !!s,
     )
+  const sourceTaints =
+    typeof d.source_taints === "number" && Number.isInteger(d.source_taints) && d.source_taints >= 0
+      ? d.source_taints
+      : undefined
+  const rawThreadIds = list(d.thread_ids)
+  const fallbackThreadId = str(m.thread_id)
+  const sourceThreadIds = rawThreadIds.length > 0 ? rawThreadIds : fallbackThreadId ? [fallbackThreadId] : undefined
   return {
     draft: {
       name: str(d.name),
@@ -174,6 +183,8 @@ export function normalizeDistillPreview(msg: unknown): {
       suitable_for: list(d.suitable_for),
       unsuitable_for: list(d.unsuitable_for),
       evidence,
+      ...(sourceTaints !== undefined ? { source_taints: sourceTaints } : {}),
+      ...(sourceThreadIds ? { source_thread_ids: sourceThreadIds } : {}),
     },
     meta: {
       source: m.source === "heuristic" ? "heuristic" : "llm",
@@ -250,6 +261,7 @@ export type DistillAllDraftView = {
   evidence: DistillAllEvidenceView[]
   thread_ids: string[]
   conflicts_with: string
+  source_taints?: number
 }
 
 export type DistillAllScanView = {
@@ -313,6 +325,9 @@ export function normalizeDistillAllDrafts(msg: unknown): DistillAllScanView | nu
       evidence,
       thread_ids: idList(d.thread_ids, 50),
       conflicts_with: str(d.conflicts_with),
+      ...(typeof d.source_taints === "number" && Number.isInteger(d.source_taints) && d.source_taints >= 0
+        ? { source_taints: d.source_taints }
+        : {}),
     })
     if (drafts.length >= 5) break
   }

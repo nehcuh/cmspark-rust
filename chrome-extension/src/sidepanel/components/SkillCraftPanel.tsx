@@ -29,6 +29,8 @@ export function SkillCraftPanel({ onClose }: { onClose: () => void }) {
   const [step, setStep] = useState<PanelStep>("select")
   const [messageCount, setMessageCount] = useState(10)
   const [craftedSkill, setCraftedSkill] = useState<LocalCraftedSkill | null>(null)
+  const [craftedSourceTaints, setCraftedSourceTaints] = useState<number | null>(null)
+  const [craftedSourceThreadId, setCraftedSourceThreadId] = useState<string | null>(null)
   const [editName, setEditName] = useState("")
   const [editDesc, setEditDesc] = useState("")
   const [editType, setEditType] = useState<"prompt_template" | "tool_chain">("prompt_template")
@@ -54,6 +56,8 @@ export function SkillCraftPanel({ onClose }: { onClose: () => void }) {
     setStep("select")
     setEvidence("")
     setCraftedSkill(null)
+    setCraftedSourceTaints(null)
+    setCraftedSourceThreadId(null)
     setError("")
     setReview(null)
     setProgress("")
@@ -108,6 +112,16 @@ export function SkillCraftPanel({ onClose }: { onClose: () => void }) {
         if (msg.skill) {
           const s = msg.skill
           setCraftedSkill(s)
+          setCraftedSourceTaints(
+            typeof msg.source_taints === "number" && Number.isSafeInteger(msg.source_taints)
+              ? msg.source_taints
+              : null,
+          )
+          setCraftedSourceThreadId(
+            typeof msg.thread_id === "string" && msg.thread_id
+              ? msg.thread_id
+              : state.activeThreadId,
+          )
           setEditName(s.name)
           setEditDesc(s.description)
           setEditType(s.type)
@@ -187,8 +201,13 @@ export function SkillCraftPanel({ onClose }: { onClose: () => void }) {
       body,
     ].join("\n")
 
-    send({type: "skill.import", content: markdown}, true)
-  }, [editName, editDesc, editType, editBody, craftedSkill, send])
+    send({
+      type: "skill.import",
+      content: markdown,
+      ...(craftedSourceTaints !== null ? { source_taints: craftedSourceTaints } : {}),
+      ...(craftedSourceThreadId ? { source_thread_id: craftedSourceThreadId } : {}),
+    }, true)
+  }, [editName, editDesc, editType, editBody, craftedSkill, craftedSourceTaints, craftedSourceThreadId, send])
 
   return (
     // Conditionally mounted by the parent ({craftOpen && <SkillCraftPanel/>}),

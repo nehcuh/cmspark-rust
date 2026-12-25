@@ -40,6 +40,7 @@ use std::{
 };
 
 const DENY: &str = "assistant_not_approved";
+const DISCLOSURE_DENY: &str = "receiver_disclosure_required";
 const BAD: &str = "invalid_message";
 const STALE: &str = "consent_changed";
 const BUSY: &str = "meeting_busy";
@@ -95,6 +96,9 @@ fn fault(kind: &str, code: &str) -> Value {
             "请在桌面会议页允许本次文字编辑，或为当前转写单独允许会议助手。"
         }
         DENY => "请先在桌面会议页为当前配对连接单独允许本机翻译与会议助手。",
+        DISCLOSURE_DENY => {
+            "目标接收方尚未授权本次会议材料所需的敏感外发类别，请先在桌面设置中为该精确接收方单独授权，再重新核对并生成。"
+        }
         "vision_not_approved" => "请先在桌面会议页为本次已完成的录屏允许本机画面复核。",
         "legacy_visual_archive" => "旧版画面文件请从桌面设置导入，仅恢复完整文字，原件不会被改写。",
         STALE | "minutes_consent_changed" | "assist_context_expired" => {
@@ -196,6 +200,7 @@ pub(super) struct Assistant {
     pub(super) visual: Option<Arc<Model>>,
     pub(super) visual_bound: bool,
     catalog: BTreeMap<String, (String, String, String)>,
+    imported_references: BTreeMap<String, crate::store::taints::TaintSet>,
     model: Option<Arc<Model>>,
     translation: Option<Arc<Model>>,
     minutes: Option<Arc<Model>>,
@@ -212,6 +217,11 @@ impl Drop for Assistant {
 impl Assistant {
     pub(super) fn busy(&self) -> bool {
         !self.pending.is_empty()
+    }
+    pub(crate) fn cancel_model_jobs(&mut self) {
+        for job in &self.pending {
+            job.cancel()
+        }
     }
     pub(super) fn revoke(&mut self) {
         self.review = Default::default();
@@ -418,7 +428,7 @@ impl Meetings {
     }
 }
 impl Workspace {
-    fn pinned_minutes(&self) -> crate::Result<Option<Model>> {
+    pub(crate) fn pinned_minutes(&self) -> crate::Result<Option<Model>> {
         if self.host.meetings.dictating() {
             return Ok(None);
         }

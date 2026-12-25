@@ -1,6 +1,6 @@
 import { isTempUserMessageId } from "../../utils/temp-message-id"
-import { reduceThreadStream, setThreadBusy, withoutRunTerminal, type ThreadStreamEvent } from "./conversation-stream"
-import { addTranscriptMessage, mergeHydratedMessages } from "./transcript"
+import { ackComposerRestores, enqueueComposerRestore, enqueuePendingThreadNotice, hasAnyRemainingBusy, reduceThreadStream, removeMessageFromStore, retireRunningTools, setThreadBusy, settleComposerRestores, updateToolCallInStore, withoutRunTerminal, type ThreadStreamEvent } from "./conversation-stream"
+import { addTranscriptMessage, mergeHydratedMessages, mergeMessageProvenance } from "./transcript"
 export { isTempUserMessageId, mergeHydratedMessages }
 
 import { historySelectThreadId } from "../../utils/thread-history"
@@ -23,6 +23,7 @@ import { parseCodingHistory, type CodingHistory } from "../coding-handoff/histor
 import type { ConversationFontSize } from "../utils/conversation-font"
 import type { NativeCruise } from "../utils/native-cruise"
 import type { NativeChatState } from "../utils/native-chat"
+import type { RestorableThreadRef } from "../utils/draft-provenance"
 
 /** S20: Side Panel composer is read-only while overlay holds the lease. */
 export type OverlayStandbyFromError = { standby: boolean; label: string }
@@ -207,6 +208,16 @@ export interface AgentState {
   messagesByThreadId: Record<string, Message[]>
   /** Most-recent-last ids for messagesByThreadId eviction. */
   messagesCacheOrder: string[]
+  /**
+   * Locally established user-message provenance retained independently of the 2-entry
+   * transcript LRU cache so subsequent legacy-history hydrations after thread-switch
+   * eviction NEVER downgrade `VisualFrames` (mask 17) to `UnknownLegacy` (mask 4) (`R54-P0-02`).
+   * Keyed by threadId -> durable/client message id; pruned on permanent message or thread retirement.
+   */
+  provenanceByThreadId?: Record<
+    string,
+    Record<string, { private_material?: boolean; source_taints?: number }>
+  >
   /** True while waiting for thread.messages after a cache-miss switch. */
   hydrating: boolean
   historyLoadStatus: "ready" | "refresh" | "retry" | "failed"
@@ -333,10 +344,59 @@ export interface AgentState {
   isProcessing: boolean
   /** Bumped on file.uploaded so InputArea can drop chips after companion admit. */
   composerUploadClearSeq: number
+  /** Per-thread file.uploaded clear sequence so background/other-view uploads never wipe unrelated selected files (`R17-P2-08`). */
+  composerUploadClearByThread?: Record<string, number>
+  /** Per-thread permanent deletion purge sequence so mounted views clear component-owned drafts and provenance (`R57-P2-01`). */
+  composerDraftPurgeByThread?: Record<string, number>
   /** In-flight file.upload optimistic bubbles, keyed by threadId. */
-  pendingUploads: Record<string, { messageId: string; composerText: string }>
-  /** One-shot: App restores composer text after a failed upload, then clears. */
-  composerRestore: { text: string; token: number } | null
+  pendingUploads: Record<
+    string,
+    {
+      messageId: string
+      uploadId?: string
+      composerText: string
+      privateMaterial?: boolean
+      sourceTaints?: number
+      threadRefs?: RestorableThreadRef[]
+      disconnected?: boolean
+    }
+  >
+  /**
+   * In-flight chat.send submissions awaiting durable host acceptance (`chat.user` /
+   * `SET_MESSAGES`), keyed by wire request `id` (`R14-P1-04`, `R17-P1-12`).
+   * Retained through `chat.enqueued` / `chat.steered` and across disconnects so
+   * `queued_predecessor_failed` or reconnect hydration restores unpersisted drafts.
+   */
+  pendingChatSends: Record<
+    string,
+    {
+      id: string
+      threadId: string
+      text: string
+      privateMaterial?: boolean
+      sourceTaints?: number
+      threadRefs?: Array<{ id: string; title: string }>
+      primary?: boolean
+      queued?: boolean
+      disconnected?: boolean
+      /** True only after authoritative `SET_MESSAGES` confirmed this queued send is still unpersisted while predecessor runs (`R46-P1-07`). */
+      hydratedAfterDisconnect?: boolean
+      indeterminate?: boolean
+      regen?: boolean
+      regenTargetMessageId?: string
+      regenPriorText?: string
+    }
+  >
+  /** Queued one-shot restorations: App restores composer text (and provenance) per thread after failed uploads, then acks by id. */
+  composerRestores: Array<{
+    id: string
+    threadId?: string
+    text: string
+    privateMaterial?: boolean
+    sourceTaints?: number
+    threadRefs?: Array<{ id: string; title: string }>
+    conflicted?: boolean
+  }>
   /**
    * S20: overlay holds composer.lease — Side Panel textarea is read-only.
    * Cleared on thread switch, non-standby chat.error, panel-origin send, or lease → panel.
@@ -543,8 +603,18 @@ export interface AgentState {
    */
   fleetSuggestByThreadId: Record<
     string,
-    { reason: string; subtasks: string[]; at: number }
+    { reason: string; subtasks: string[]; at: number; privateMaterial: boolean; sourceTaints?: number }
   >
+  /** Active LLM model runs per thread, separated from upload parsing/staging (`R34-P1-07`). */
+  modelBusyByThreadId?: Record<string, boolean>
+  /** Active upload parsing/staging per thread (including shared-peer views), separated from model runs (`R34-P1-07`). */
+  uploadBusyByThreadId?: Record<string, { uploadId?: string; requestId?: string }>
+  /** Local-only notices for background threads stored outside the 2-entry transcript LRU (`R34-P2-04`). */
+  pendingThreadNoticesById?: Record<string, Message[]>
+  /** Recently SW-refused local upload IDs so a later correlated `file.upload_error` broadcast is never dropped (`R36-P2-02`). */
+  recentlyRefusedUploadIdsByThread?: Record<string, string[]>
+  /** Bounded set of already-applied/acknowledged composer restore IDs so late callbacks never duplicate a restore (`R37-P2-01`). */
+  settledComposerRestoreIds?: string[]
 }
 
 export type AgentAction =
@@ -562,9 +632,39 @@ export type AgentAction =
   | { type: "COMPLETE_THREAD_FORK"; operationId?: string; thread: Thread; messages: Message[] }
   | { type: "RECEIVE_THREAD_STREAM"; threadId: string; event: ThreadStreamEvent }
   | { type: "ADD_MESSAGE"; message: Message; source?: "chat.user" }
-  | { type: "REMOVE_MESSAGE"; id: string }
+  | { type: "ENQUEUE_THREAD_NOTICE"; threadId: string; message: Message }
+  | {
+      type: "SETTLE_UPLOAD_TRANSPORT"
+      threadId: string
+      messageId: string
+      uploadId?: string
+      retractMessage?: boolean
+      rememberRefused?: boolean
+      restore?: {
+        id: string
+        threadId: string
+        text: string
+        privateMaterial?: boolean
+        sourceTaints?: number
+        threadRefs?: RestorableThreadRef[]
+      }
+      errorNotice?: Message
+      backgroundNotice?: Message
+    }
+  | { type: "REMOVE_MESSAGE"; id: string; threadId?: string }
   | { type: "UPDATE_MESSAGE"; id: string; content: string }
-  | { type: "SET_MESSAGES"; messages: Message[]; threadId?: string; requestId?: string; runStatus?: "llm" | "idle" }
+  | {
+      type: "SET_MESSAGES"
+      messages: Message[]
+      threadId?: string
+      requestId?: string
+      runStatus?: "llm" | "idle"
+      uploadStatus?: "parsing" | "staging" | "idle"
+      uploadId?: string
+      uploadRequestId?: string
+      /** Durably retired submission IDs from SQLite `retired_submissions` (`R45-P1-04`). */
+      retiredClientMessageIds?: string[]
+    }
   | { type: "SET_HISTORY_REQUEST"; requestId: string }
   | { type: "HYDRATE_FAILED"; threadId: string; retryable: boolean; uncorrelated?: true; recovery?: string; requestId?: string }
   | { type: "ADD_TOOL_CALL"; messageId: string; toolCall: any }
@@ -597,8 +697,8 @@ export type AgentAction =
   | { type: "SET_PINNED_TABS"; tabIds: number[] }
   | { type: "ADD_THREAD"; thread: Thread }
   | { type: "UPSERT_THREAD"; thread: Thread }
-  | { type: "REMOVE_THREAD"; threadId: string }
-  | { type: "REMOVE_THREADS"; threadIds: string[] }
+  | { type: "REMOVE_THREAD"; threadId: string; permanent?: boolean }
+  | { type: "REMOVE_THREADS"; threadIds: string[]; permanent?: boolean }
   | { type: "SET_PROCESSING_STATUS"; status: string | null }
   | { type: "SET_TEST_RESULT"; result: string | null }
   | { type: "SET_TEST_VISION_RESULT"; result: string | null }
@@ -651,9 +751,49 @@ export type AgentAction =
   | { type: "SET_COMPANION_CONFIG"; config: LLMConfig }
   | { type: "SET_CONFIG_HYDRATED"; hydrated: boolean }
   | { type: "SET_PROCESSING"; isProcessing: boolean }
-  | { type: "SET_PENDING_UPLOAD"; threadId: string; messageId: string; composerText: string }
-  | { type: "CLEAR_PENDING_UPLOAD"; threadId: string }
-  | { type: "CLEAR_COMPOSER_RESTORE" }
+  | {
+      type: "SET_PENDING_UPLOAD"
+      threadId: string
+      messageId: string
+      uploadId?: string
+      composerText: string
+      privateMaterial?: boolean
+      sourceTaints?: number
+      threadRefs?: RestorableThreadRef[]
+    }
+  | { type: "CLEAR_PENDING_UPLOAD"; threadId: string; messageId?: string }
+  | {
+      type: "SET_PENDING_CHAT_SEND"
+      send: {
+        id: string
+        threadId: string
+        text: string
+        privateMaterial?: boolean
+        sourceTaints?: number
+        threadRefs?: Array<{ id: string; title: string }>
+        primary?: boolean
+        regen?: boolean
+        regenTargetMessageId?: string
+        regenPriorText?: string
+      }
+    }
+  | { type: "MARK_PENDING_CHAT_SEND_QUEUED"; id: string }
+  | { type: "MARK_PENDING_CHAT_SEND_INDETERMINATE"; id: string }
+  | { type: "CLEAR_PENDING_CHAT_SEND"; id: string }
+  | {
+      type: "QUEUE_COMPOSER_RESTORE"
+      requirePending?: boolean
+      restore: {
+        id: string
+        threadId?: string
+        text: string
+        privateMaterial?: boolean
+        sourceTaints?: number
+        threadRefs?: Array<{ id: string; title: string }>
+      }
+    }
+  | { type: "SETTLE_COMPOSER_RESTORES"; appliedIds: string[]; conflictedIds: string[] }
+  | { type: "ACK_COMPOSER_RESTORES"; ids: string[] }
   | { type: "APPLY_COMPOSER_LEASE"; holder: "overlay" | "panel"; threadId?: string }
   | { type: "SET_OBSIDIAN_PROFILE_STATUS"; status: { ok: boolean; message: string } | null }
   | { type: "SET_KNOWLEDGE_IMPORT_STATUS"; status: { ok: boolean; message: string } | null }
@@ -786,7 +926,7 @@ export type AgentAction =
   | { type: "SET_LOOP_STATUS"; threadId: string; view: LoopStatusView }
   /** #505: chat.done.terminal on the unarmed 100-round cap. `null` clears. */
   /** #513: companion fleet.suggest frame — keyed per thread (no active gate). */
-  | { type: "SET_FLEET_SUGGEST"; threadId: string; reason: string; subtasks: string[] }
+  | { type: "SET_FLEET_SUGGEST"; threadId: string; reason: string; subtasks: string[]; privateMaterial?: boolean; sourceTaints?: number }
   /** #513: local clear on accept/dismiss (companion ack is idempotent sync). */
   | { type: "CLEAR_FLEET_SUGGEST"; threadId: string }
   /** L-4 (#390): companion task_loop.suggest (non-blocking suggestion card). */
@@ -902,8 +1042,11 @@ export const initialState: AgentState = {
   configHydratedFromCompanion: false,
   isProcessing: false,
   composerUploadClearSeq: 0,
+  composerUploadClearByThread: {},
+  composerDraftPurgeByThread: {},
   pendingUploads: {},
-  composerRestore: null,
+  pendingChatSends: {},
+  composerRestores: [],
   overlayStandby: null,
   obsidianProfileStatus: null,
   knowledgeImportStatus: null,
@@ -950,6 +1093,9 @@ export const initialState: AgentState = {
   modePin: null,
   fleet: null,
   threadBusyById: {},
+  modelBusyByThreadId: {},
+  uploadBusyByThreadId: {},
+  pendingThreadNoticesById: {},
   fleetListOpen: false,
   inspectedWorkerId: null,
   inspectTokenTail: "",
@@ -987,6 +1133,46 @@ function savesAfterConnectionDrop(state: AgentState): Pick<AgentState, "settings
       ? { ...state.immediateSave!, status: "unknown", error: "连接已断开，这次设置还没有被确认", matchedRevision: null, conflict: false }
       : state.immediateSave,
   }
+}
+
+/** Preserve unaccepted pending chat sends across disconnects so reconnect hydration reconciles them (`R17-P1-12`). */
+function markPendingChatSendsDisconnected(
+  pending: AgentState["pendingChatSends"],
+): AgentState["pendingChatSends"] {
+  if (!pending) return {}
+  const entries = Object.entries(pending)
+  if (entries.length === 0) return pending
+  let changed = false
+  const next: AgentState["pendingChatSends"] = {}
+  for (const [k, v] of entries) {
+    if (v.disconnected && v.hydratedAfterDisconnect !== true) {
+      next[k] = v
+    } else {
+      changed = true
+      next[k] = { ...v, disconnected: true, hydratedAfterDisconnect: false }
+    }
+  }
+  return changed ? next : pending
+}
+
+/** Preserve unaccepted pending uploads across disconnects so reconnect hydration reconciles caption & provenance (`R18-P1-09`). */
+function markPendingUploadsDisconnected(
+  pending: AgentState["pendingUploads"],
+): AgentState["pendingUploads"] {
+  if (!pending) return {}
+  const entries = Object.entries(pending)
+  if (entries.length === 0) return pending
+  let changed = false
+  const next: AgentState["pendingUploads"] = {}
+  for (const [k, v] of entries) {
+    if (v.disconnected) {
+      next[k] = v
+    } else {
+      changed = true
+      next[k] = { ...v, disconnected: true }
+    }
+  }
+  return changed ? next : pending
 }
 
 export function agentReducer(state: AgentState, action: AgentAction): AgentState {
@@ -1036,6 +1222,10 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
           isProcessing: false,
           processingStatus: null,
           threadBusyById: {},
+          modelBusyByThreadId: {},
+          uploadBusyByThreadId: {},
+          pendingChatSends: markPendingChatSendsDisconnected(state.pendingChatSends),
+          pendingUploads: markPendingUploadsDisconnected(state.pendingUploads),
           loopStatusByThreadId: {},
           loopSuggest: null,
           streamingContent: "",
@@ -1047,12 +1237,23 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
         }
       }
       // A short reconnect can land between two status polls, so the broadcast
-      // is the only trace of it: the revision baseline has to drop there too,
-      // or the restarted Companion's first snapshot reads as a foreign epoch.
+      // (`OBSERVE_CODING_HISTORY_CONNECTION`) is the only trace of it: drop
+      // revision baseline and mark pending sends/uploads disconnected (while
+      // preserving #732 chat-observation isolation until authoritative idle
+      // `SET_MESSAGES` or `SET_CONNECTION("disconnected")` settles busy/stream state — `R18-P1-07`, `R18-P1-09`).
+      const leavingConnected =
+        action.state === "disconnected" ||
+        (action.state !== "connected" && state.connectionState === "connected")
       return { ...state, connectionState: action.state, codingHistoryConnectionRevision,
         ...(action.state !== "connected" ? {
           configRevision: null, configEpochInvalid: false, nativeChat: undefined, nativeCruise: undefined,
           loopStatusByThreadId: {}, loopSuggest: null,
+          ...(leavingConnected
+            ? {
+                pendingChatSends: markPendingChatSendsDisconnected(state.pendingChatSends),
+                pendingUploads: markPendingUploadsDisconnected(state.pendingUploads),
+              }
+            : {}),
           ...savesAfterConnectionDrop(state),
         } : {}),
         codingHistory: action.state === "connected" ? state.codingHistory : null,
@@ -1102,7 +1303,7 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
       const pending = state.pendingThreadFork
       if (!pending || pending.operationId !== action.operationId || pending.sourceThread !== state.activeThreadId ||
           pending.selectionRevision !== state.activeThreadSelectionRevision) return state
-      const message = { ...action.message, thread_id: pending.sourceThread }
+      const message = { ...action.message, thread_id: pending.sourceThread, local_only: true }
       return agentReducer({ ...state, pendingThreadFork: null }, { type: "ADD_MESSAGE", message })
     }
     case "COMPLETE_THREAD_FORK": {
@@ -1131,29 +1332,350 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
       return reduceThreadStream(state, action.threadId, action.event)
     case "ADD_MESSAGE": {
       const tid = action.message.thread_id
+      const isDurableUser =
+        action.message.role === "user" && !!tid && !isTempUserMessageId(action.message.id, tid)
+      const recordThreadProvenance = (
+        base: AgentState["provenanceByThreadId"],
+        threadId: string | undefined,
+        ids: Array<string | undefined>,
+        prov: { private_material?: boolean; source_taints?: number },
+      ): AgentState["provenanceByThreadId"] => {
+        if (
+          !threadId ||
+          (prov.private_material === undefined && typeof prov.source_taints !== "number")
+        ) {
+          return base
+        }
+        const prevThreadMap = base?.[threadId] ?? {}
+        let updatedThreadMap: Record<
+          string,
+          { private_material?: boolean; source_taints?: number }
+        > | null = null
+        for (const key of ids) {
+          if (!key) continue
+          const prevEntry = prevThreadMap[key]
+          const mergedEntry = mergeMessageProvenance(prevEntry, prov)
+          if (
+            !prevEntry ||
+            prevEntry.private_material !== mergedEntry.private_material ||
+            prevEntry.source_taints !== mergedEntry.source_taints
+          ) {
+            if (!updatedThreadMap) updatedThreadMap = { ...prevThreadMap }
+            updatedThreadMap[key] = mergedEntry
+          }
+        }
+        if (!updatedThreadMap) return base
+        return {
+          ...(base ?? {}),
+          [threadId]: updatedThreadMap,
+        }
+      }
+      const lookupPendingProvenance = (
+        clientIds: Array<string | undefined>,
+      ): { private_material?: boolean; source_taints?: number } | undefined => {
+        let acc: { private_material?: boolean; source_taints?: number } | undefined
+        for (const cid of clientIds) {
+          if (!cid) continue
+          const pendingSend = state.pendingChatSends?.[cid]
+          if (
+            pendingSend &&
+            (pendingSend.privateMaterial || typeof pendingSend.sourceTaints === "number")
+          ) {
+            acc = mergeMessageProvenance(acc, {
+              ...(pendingSend.privateMaterial === true ? { private_material: true } : {}),
+              ...(typeof pendingSend.sourceTaints === "number"
+                ? { source_taints: pendingSend.sourceTaints }
+                : {}),
+            })
+          }
+          const pendingUpload = tid ? state.pendingUploads?.[tid] : undefined
+          if (
+            pendingUpload &&
+            pendingUpload.messageId === cid &&
+            (pendingUpload.privateMaterial || typeof pendingUpload.sourceTaints === "number")
+          ) {
+            acc = mergeMessageProvenance(acc, {
+              ...(pendingUpload.privateMaterial === true ? { private_material: true } : {}),
+              ...(typeof pendingUpload.sourceTaints === "number"
+                ? { source_taints: pendingUpload.sourceTaints }
+                : {}),
+            })
+          }
+        }
+        return acc
+      }
+      // Enrich durable `chat.user` with local pending-send / pending-upload / stored
+      // provenance if the server echo omitted `private_material` / `source_taints`
+      // (`R42-P1-07`, `R55-P0-01`).
+      const storedThreadProv = tid ? state.provenanceByThreadId?.[tid] : undefined
+      const priorStoredProv =
+        action.message.role === "user" && storedThreadProv
+          ? mergeMessageProvenance(
+              storedThreadProv[action.message.id],
+              action.message.client_message_id
+                ? storedThreadProv[action.message.client_message_id]
+                : undefined,
+            )
+          : undefined
+      const pendingProvForMessage = isDurableUser
+        ? lookupPendingProvenance([action.message.client_message_id, action.message.id])
+        : undefined
+      const mergedIncomingProv =
+        action.message.role === "user"
+          ? mergeMessageProvenance(
+              mergeMessageProvenance(priorStoredProv, pendingProvForMessage),
+              action.message,
+            )
+          : {}
+      const incomingProvChanged =
+        mergedIncomingProv.private_material !== action.message.private_material ||
+        mergedIncomingProv.source_taints !== action.message.source_taints
+      const incomingMessage: Message = incomingProvChanged
+        ? { ...action.message, ...mergedIncomingProv }
+        : action.message
+      let nextProvenanceByThreadId =
+        action.message.role === "user"
+          ? recordThreadProvenance(
+              state.provenanceByThreadId,
+              tid,
+              [incomingMessage.id, incomingMessage.client_message_id],
+              mergeMessageProvenance(undefined, incomingMessage),
+            )
+          : state.provenanceByThreadId
+      const retireAcceptedPending = (
+        pending: AgentState["pendingChatSends"],
+        ids: Array<string | undefined>,
+      ): AgentState["pendingChatSends"] => {
+        if (!pending) return pending
+        let next = pending
+        for (const id of ids) {
+          if (id && id in next) {
+            if (next === pending) next = { ...pending }
+            delete next[id]
+          }
+        }
+        return next
+      }
+      const retireAcceptedRestores = (
+        restores: AgentState["composerRestores"],
+        ids: Array<string | undefined>,
+      ): AgentState["composerRestores"] => {
+        if (!Array.isArray(restores) || restores.length === 0) return restores
+        const accepted = new Set(ids.filter((id): id is string => Boolean(id)))
+        if (accepted.size === 0) return restores
+        const filtered = restores.filter(item => !accepted.has(item.id))
+        return filtered.length === restores.length ? restores : filtered
+      }
+      const enrichAdoptedRow = (
+        rows: Message[],
+        adoptedId: string | undefined,
+      ): { rows: Message[]; provByThread: AgentState["provenanceByThreadId"] } => {
+        if (!isDurableUser || !adoptedId) {
+          return { rows, provByThread: nextProvenanceByThreadId }
+        }
+        const adoptedProv = mergeMessageProvenance(
+          storedThreadProv?.[adoptedId],
+          lookupPendingProvenance([adoptedId]),
+        )
+        const target = rows.find(row => row.id === incomingMessage.id)
+        const combinedProv = mergeMessageProvenance(target ?? incomingMessage, adoptedProv)
+        const provByThread = recordThreadProvenance(
+          nextProvenanceByThreadId,
+          tid,
+          [incomingMessage.id, incomingMessage.client_message_id, adoptedId],
+          combinedProv,
+        )
+        if (
+          target &&
+          (combinedProv.private_material !== target.private_material ||
+            combinedProv.source_taints !== target.source_taints)
+        ) {
+          return {
+            rows: rows.map(row =>
+              row.id === incomingMessage.id ? { ...row, ...combinedProv } : row,
+            ),
+            provByThread,
+          }
+        }
+        return { rows, provByThread }
+      }
       if (action.source === "chat.user" && tid !== state.activeThreadId) {
         const cached = state.messagesByThreadId[tid]
-        const clientId = action.message.client_message_id
-        if (!clientId || !cached?.some(row => row.role === "user" &&
-            (row.id === clientId || row.client_message_id === clientId))) return state
-        const messages = addTranscriptMessage(cached, action.message, action.source)
-        return messages === cached ? state : { ...state, messagesByThreadId: { ...state.messagesByThreadId, [tid]: messages } }
+        const clientId = incomingMessage.client_message_id
+        const hasCachedMatch =
+          !!clientId &&
+          !!cached?.some(row => row.role === "user" &&
+            (row.id === clientId || row.client_message_id === clientId))
+        // Allow durable host-persisted user turns started from another view into an
+        // already-cached background thread so subsequent `tool.start` rows anchor to
+        // the new user turn rather than the previous turn (`R16-P2-01`).
+        const nextPending = isDurableUser
+          ? retireAcceptedPending(state.pendingChatSends, [clientId])
+          : state.pendingChatSends
+        const nextRestores = isDurableUser
+          ? retireAcceptedRestores(state.composerRestores, [clientId])
+          : state.composerRestores
+        if (!cached || (!hasCachedMatch && !isDurableUser)) {
+          const nextModelBusy =
+            isDurableUser && !state.modelBusyByThreadId?.[tid]
+              ? { ...(state.modelBusyByThreadId ?? {}), [tid]: true }
+              : state.modelBusyByThreadId
+          const nextBusy =
+            isDurableUser && !state.threadBusyById[tid]
+              ? { ...state.threadBusyById, [tid]: true }
+              : state.threadBusyById
+          if (
+            nextPending === state.pendingChatSends &&
+            nextRestores === state.composerRestores &&
+            nextModelBusy === state.modelBusyByThreadId &&
+            nextBusy === state.threadBusyById &&
+            nextProvenanceByThreadId === state.provenanceByThreadId
+          ) {
+            return state
+          }
+          return {
+            ...state,
+            ...(nextPending !== state.pendingChatSends ? { pendingChatSends: nextPending } : {}),
+            ...(nextRestores !== state.composerRestores ? { composerRestores: nextRestores } : {}),
+            ...(nextModelBusy !== state.modelBusyByThreadId ? { modelBusyByThreadId: nextModelBusy } : {}),
+            ...(nextBusy !== state.threadBusyById ? { threadBusyById: nextBusy } : {}),
+            ...(nextProvenanceByThreadId !== state.provenanceByThreadId
+              ? { provenanceByThreadId: nextProvenanceByThreadId }
+              : {}),
+          }
+        }
+        const rawMessages = addTranscriptMessage(cached, incomingMessage, action.source)
+        const adopted = isDurableUser
+          ? rawMessages.find(row => row.id === incomingMessage.id)?.client_message_id
+          : undefined
+        const enrichedBg = enrichAdoptedRow(rawMessages, adopted)
+        const messages = enrichedBg.rows
+        nextProvenanceByThreadId = enrichedBg.provByThread
+        const settledPending = isDurableUser
+          ? retireAcceptedPending(nextPending, [adopted])
+          : nextPending
+        const settledRestores = isDurableUser
+          ? retireAcceptedRestores(nextRestores, [adopted])
+          : nextRestores
+        const busyChanged = isDurableUser && !state.threadBusyById[tid]
+        const modelBusyChanged = isDurableUser && !state.modelBusyByThreadId?.[tid]
+        if (
+          messages === cached &&
+          settledPending === state.pendingChatSends &&
+          settledRestores === state.composerRestores &&
+          !busyChanged &&
+          !modelBusyChanged &&
+          nextProvenanceByThreadId === state.provenanceByThreadId
+        ) return state
+        return {
+          ...state,
+          ...(messages !== cached ? { messagesByThreadId: { ...state.messagesByThreadId, [tid]: messages } } : {}),
+          ...(settledPending !== state.pendingChatSends ? { pendingChatSends: settledPending } : {}),
+          ...(settledRestores !== state.composerRestores ? { composerRestores: settledRestores } : {}),
+          ...(busyChanged ? { threadBusyById: { ...state.threadBusyById, [tid]: true } } : {}),
+          ...(modelBusyChanged ? { modelBusyByThreadId: { ...(state.modelBusyByThreadId ?? {}), [tid]: true } } : {}),
+          ...(nextProvenanceByThreadId !== state.provenanceByThreadId
+            ? { provenanceByThreadId: nextProvenanceByThreadId }
+            : {}),
+        }
       }
-      const messages = addTranscriptMessage(state.messages, action.message, action.source)
-      const next = messages === state.messages ? state : { ...state, messages }
+      const rawMessages = addTranscriptMessage(state.messages, incomingMessage, action.source)
+      const adoptedClientId = isDurableUser
+        ? rawMessages.find(row => row.id === incomingMessage.id)?.client_message_id
+        : undefined
+      const enrichedActive = enrichAdoptedRow(rawMessages, adoptedClientId)
+      const messages = enrichedActive.rows
+      nextProvenanceByThreadId = enrichedActive.provByThread
+      const nextPending = isDurableUser
+        ? retireAcceptedPending(state.pendingChatSends, [incomingMessage.client_message_id, adoptedClientId])
+        : state.pendingChatSends
+      const nextRestores = isDurableUser
+        ? retireAcceptedRestores(state.composerRestores, [incomingMessage.client_message_id, adoptedClientId])
+        : state.composerRestores
+      const next =
+        messages === state.messages &&
+        nextPending === state.pendingChatSends &&
+        nextRestores === state.composerRestores &&
+        nextProvenanceByThreadId === state.provenanceByThreadId
+          ? state
+          : {
+              ...state,
+              ...(messages !== state.messages ? { messages } : {}),
+              ...(nextPending !== state.pendingChatSends ? { pendingChatSends: nextPending } : {}),
+              ...(nextRestores !== state.composerRestores ? { composerRestores: nextRestores } : {}),
+              ...(nextProvenanceByThreadId !== state.provenanceByThreadId
+                ? { provenanceByThreadId: nextProvenanceByThreadId }
+                : {}),
+            }
       let cleared = action.message.role === "user" && tid ? withoutRunTerminal(next, tid) : next
       if (cleared.overlayStandby && isPanelOriginUserMessage(action.message)) cleared = { ...cleared, overlayStandby: null }
-      if (action.source === "chat.user") return {
-        ...cleared, isProcessing: true,
-        threadBusyById: cleared.threadBusyById[tid] ? cleared.threadBusyById : { ...cleared.threadBusyById, [tid]: true },
+      if (action.source === "chat.user") {
+        // Establish authoritative model-run busy ownership on durable `chat.user` acceptance
+        // BEFORE the first token arrives so an unrelated local upload failure cannot retire
+        // the active model run's Stop button (`R35-P1-05`).
+        const modelBusyByThreadId =
+          isDurableUser && !cleared.modelBusyByThreadId?.[tid]
+            ? { ...(cleared.modelBusyByThreadId ?? {}), [tid]: true }
+            : cleared.modelBusyByThreadId
+        return {
+          ...cleared,
+          isProcessing: true,
+          threadBusyById: cleared.threadBusyById[tid] ? cleared.threadBusyById : { ...cleared.threadBusyById, [tid]: true },
+          ...(modelBusyByThreadId !== cleared.modelBusyByThreadId ? { modelBusyByThreadId } : {}),
+        }
       }
       return cleared
     }
-    case "REMOVE_MESSAGE":
+    case "ENQUEUE_THREAD_NOTICE": {
+      const tid = action.threadId
+      if (!tid) return state
+      const noticeRow: Message = { ...action.message, thread_id: tid, local_only: true }
+      if (tid === state.activeThreadId) {
+        const messages = addTranscriptMessage(state.messages, noticeRow)
+        return messages === state.messages ? state : { ...state, messages }
+      }
+      // Retain background transport notices outside the 2-entry transcript LRU so
+      // eviction never drops them and we never insert an untracked cache key (`R35-P2-02`).
+      let next = enqueuePendingThreadNotice(state, tid, noticeRow)
+      if (!Object.hasOwn(next.messagesByThreadId, tid)) return next
+      const cached = next.messagesByThreadId[tid]!
+      const updated = addTranscriptMessage(cached, noticeRow)
+      if (updated === cached) return next
+      return {
+        ...next,
+        messagesByThreadId: { ...next.messagesByThreadId, [tid]: updated },
+      }
+    }
+    case "REMOVE_MESSAGE": {
+      const cleaned = removeMessageFromStore(state.messages, state.messagesByThreadId, action.id, action.threadId)
+      let nextProvByThread = state.provenanceByThreadId
+      const provTid = action.threadId || state.activeThreadId
+      if (provTid && nextProvByThread?.[provTid]) {
+        const removedRow =
+          state.messages.find(m => m.id === action.id) ??
+          state.messagesByThreadId[provTid]?.find(m => m.id === action.id)
+        const threadMap = nextProvByThread[provTid]!
+        if (
+          action.id in threadMap ||
+          (removedRow?.client_message_id && removedRow.client_message_id in threadMap)
+        ) {
+          const updatedMap = { ...threadMap }
+          delete updatedMap[action.id]
+          if (removedRow?.client_message_id) delete updatedMap[removedRow.client_message_id]
+          nextProvByThread = { ...nextProvByThread }
+          if (Object.keys(updatedMap).length > 0) nextProvByThread[provTid] = updatedMap
+          else delete nextProvByThread[provTid]
+        }
+      }
       return {
         ...state,
-        messages: state.messages.filter((m) => m.id !== action.id),
+        messages: cleaned.messages,
+        messagesByThreadId: cleaned.messagesByThreadId,
+        ...(nextProvByThread !== state.provenanceByThreadId
+          ? { provenanceByThreadId: nextProvByThread }
+          : {}),
       }
+    }
     case "UPDATE_MESSAGE":
       return {
         ...state,
@@ -1161,21 +1683,26 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
           m.id === action.id ? { ...m, content: action.content } : m
         ),
       }
-    case "UPDATE_TOOL_CALL":
-      if (action.threadId && action.threadId !== state.activeThreadId) return state
+    case "UPDATE_TOOL_CALL": {
+      const updated = updateToolCallInStore(
+        state.messages,
+        state.messagesByThreadId,
+        state.activeThreadId,
+        action.threadId,
+        action.messageId,
+        action.toolCallId,
+        action.updates,
+      )
+      const activeBrowser =
+        action.browserAt !== undefined && (!action.threadId || action.threadId === state.activeThreadId)
+      if (!updated.changed && !activeBrowser) return state
       return {
         ...state,
-        ...(action.browserAt !== undefined ? { lastBrowserToolAt: action.browserAt } : {}),
-        messages: state.messages.map(m => {
-          if (m.id !== action.messageId) return m
-          return {
-            ...m,
-            tool_calls: (m.tool_calls || []).map(tc =>
-              tc.id === action.toolCallId ? { ...tc, ...action.updates } : tc
-            ),
-          }
-        }),
+        ...(activeBrowser ? { lastBrowserToolAt: action.browserAt } : {}),
+        ...(updated.messagesChanged ? { messages: updated.messages } : {}),
+        ...(updated.cacheChanged ? { messagesByThreadId: updated.messagesByThreadId } : {}),
       }
+    }
     case "SET_MESSAGES": {
       if (action.threadId !== undefined && action.threadId !== state.activeThreadId) return state
       if (action.requestId && state.historyRequestId && action.requestId !== state.historyRequestId) return state
@@ -1184,7 +1711,226 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
       const clearHistoryStatus = !state.isProcessing &&
         state.historyStatusOwner != null &&
         state.processingStatus === state.historyStatusOwner
-      const merged = mergeHydratedMessages(state.messages, action.messages)
+      let merged = mergeHydratedMessages(state.messages, action.messages)
+      // Collect confirmed durable user client_message_ids (both active rows and durably
+      // retired submissions from consecutive accepted edits/regens, `R45-P1-04`).
+      const durableClientIds = new Set<string>()
+      for (const m of merged) {
+        if (m.role === "user" && m.client_message_id && !isTempUserMessageId(m.id, m.thread_id)) {
+          durableClientIds.add(m.client_message_id)
+        }
+      }
+      if (Array.isArray(action.retiredClientMessageIds)) {
+        for (const cid of action.retiredClientMessageIds) {
+          if (typeof cid === "string" && cid) durableClientIds.add(cid)
+        }
+      }
+      // 1. Retire pending sends whose durable `client_message_id` is now confirmed in history (`R16-P1-09`),
+      //    plus accepted edited-regeneration sends correlated to the EXACT `regenTargetMessageId` (`R41-P1-07`, `R42-P1-06`).
+      let nextPending = state.pendingChatSends
+      if (nextPending) {
+        const durableUserById = new Map<string, Message>()
+        for (const m of merged) {
+          if (m.role === "user" && !isTempUserMessageId(m.id, m.thread_id)) {
+            durableUserById.set(m.id, m)
+          }
+        }
+        for (const cid of durableClientIds) {
+          if (cid in nextPending) {
+            if (nextPending === state.pendingChatSends) nextPending = { ...nextPending }
+            delete nextPending[cid]
+          }
+        }
+        for (const [reqId, entry] of Object.entries(nextPending)) {
+          if (
+            entry.regen === true &&
+            entry.threadId === (action.threadId || state.activeThreadId) &&
+            entry.regenTargetMessageId
+          ) {
+            const targetRow = durableUserById.get(entry.regenTargetMessageId)
+            const contentChanged =
+              entry.regenPriorText === undefined || entry.regenPriorText !== entry.text
+            if (
+              targetRow &&
+              targetRow.content === entry.text &&
+              (contentChanged || action.runStatus === "llm")
+            ) {
+              if (nextPending === state.pendingChatSends) nextPending = { ...nextPending }
+              delete nextPending[reqId]
+            }
+          }
+        }
+      }
+      // 2. Reconcile disconnected pending sends AND disconnected pending uploads for the hydrated
+      //    thread (`R17-P1-12`, `R18-P1-09`): restore missing captions/drafts with provenance and
+      //    retire unpersisted ghost temp bubbles without auto-resending.
+      const hydrateOwner = action.threadId || state.activeThreadId
+      // Before retiring pending uploads or pending sends confirmed by hydrated history,
+      // union their recorded provenance AND any LRU-independent `provenanceByThreadId`
+      // records onto matching durable user rows so legacy history (across 1st, 2nd, or
+      // post-eviction hydrations) can NEVER drop `VisualFrames` / private provenance
+      // (`R53-P0-03`, `R54-P0-02`).
+      const storedProvMap = hydrateOwner ? state.provenanceByThreadId?.[hydrateOwner] : undefined
+      const pendingProvByClientId = new Map<
+        string,
+        { private_material?: boolean; source_taints?: number }
+      >()
+      if (hydrateOwner && state.pendingUploads && hydrateOwner in state.pendingUploads) {
+        const up = state.pendingUploads[hydrateOwner]!
+        if (up.messageId && (up.privateMaterial || typeof up.sourceTaints === "number")) {
+          pendingProvByClientId.set(up.messageId, {
+            ...(up.privateMaterial ? { private_material: true } : {}),
+            ...(typeof up.sourceTaints === "number" ? { source_taints: up.sourceTaints } : {}),
+          })
+        }
+      }
+      if (hydrateOwner && state.pendingChatSends) {
+        for (const [reqId, entry] of Object.entries(state.pendingChatSends)) {
+          if (
+            entry.threadId === hydrateOwner &&
+            (entry.privateMaterial || typeof entry.sourceTaints === "number")
+          ) {
+            const entryProv = {
+              ...(entry.privateMaterial ? { private_material: true } : {}),
+              ...(typeof entry.sourceTaints === "number"
+                ? { source_taints: entry.sourceTaints }
+                : {}),
+            }
+            pendingProvByClientId.set(
+              reqId,
+              mergeMessageProvenance(pendingProvByClientId.get(reqId), entryProv),
+            )
+            if (entry.regen === true && entry.regenTargetMessageId) {
+              pendingProvByClientId.set(
+                entry.regenTargetMessageId,
+                mergeMessageProvenance(
+                  pendingProvByClientId.get(entry.regenTargetMessageId),
+                  entryProv,
+                ),
+              )
+            }
+          }
+        }
+      }
+      if (pendingProvByClientId.size > 0 || storedProvMap) {
+        merged = merged.map(row => {
+          if (row.role !== "user") return row
+          const fromStoredById = storedProvMap?.[row.id]
+          const fromStoredByClient = row.client_message_id
+            ? storedProvMap?.[row.client_message_id]
+            : undefined
+          const fromPending = mergeMessageProvenance(
+            pendingProvByClientId.get(row.id),
+            row.client_message_id ? pendingProvByClientId.get(row.client_message_id) : undefined,
+          )
+          const hasPending =
+            fromPending.private_material !== undefined ||
+            typeof fromPending.source_taints === "number"
+          if (!fromStoredById && !fromStoredByClient && !hasPending) return row
+          const combined = mergeMessageProvenance(
+            mergeMessageProvenance(fromStoredById, fromStoredByClient),
+            hasPending ? fromPending : undefined,
+          )
+          const prov = mergeMessageProvenance(row, combined)
+          if (
+            prov.private_material === row.private_material &&
+            prov.source_taints === row.source_taints
+          ) {
+            return row
+          }
+          return { ...row, ...prov }
+        })
+      }
+      let nextRestores = state.composerRestores
+      // Authoritative history confirmation (`durableClientIds`) always supersedes any
+      // speculative composer restore for that exact submission ID (`R44-P1-04`).
+      if (durableClientIds.size > 0 && Array.isArray(nextRestores) && nextRestores.length > 0) {
+        const filtered = nextRestores.filter((r) => !durableClientIds.has(r.id))
+        if (filtered.length !== nextRestores.length) {
+          nextRestores = filtered
+        }
+      }
+      let nextPendingUploads = state.pendingUploads
+      let nextUploadClearSeq = state.composerUploadClearSeq
+      let nextUploadClearByThread = state.composerUploadClearByThread
+      const lostTempIds = new Set<string>()
+      if (hydrateOwner && nextPending) {
+        for (const [reqId, entry] of Object.entries(nextPending)) {
+          if (
+            (entry.disconnected === true || entry.indeterminate === true) &&
+            entry.threadId === hydrateOwner
+          ) {
+            if (entry.queued === true && action.runStatus === "llm") {
+              // Authoritative history confirmed this queued send is NOT yet persisted
+              // while its predecessor still runs; mark it eligible for predecessor-terminal
+              // reconciliation on this connection (`R18-P1-07`, `R46-P1-07`).
+              if (entry.disconnected === true && entry.hydratedAfterDisconnect !== true) {
+                if (nextPending === state.pendingChatSends) nextPending = { ...nextPending }
+                nextPending[reqId] = { ...entry, hydratedAfterDisconnect: true }
+              }
+              continue
+            }
+            if (entry.indeterminate === true && action.runStatus === "llm") {
+              continue
+            }
+            if (nextPending === state.pendingChatSends) nextPending = { ...nextPending }
+            delete nextPending[reqId]
+            lostTempIds.add(reqId)
+            const existingRestores = Array.isArray(nextRestores) ? nextRestores : []
+            nextRestores = enqueueComposerRestore(existingRestores, {
+              id: entry.id,
+              threadId: entry.threadId,
+              text: entry.text,
+              ...(entry.privateMaterial ? { privateMaterial: true } : {}),
+              ...(typeof entry.sourceTaints === "number" ? { sourceTaints: entry.sourceTaints } : {}),
+              ...(entry.threadRefs?.length ? { threadRefs: entry.threadRefs } : {}),
+            })
+          }
+        }
+      }
+      if (hydrateOwner && nextPendingUploads && hydrateOwner in nextPendingUploads) {
+        const up = nextPendingUploads[hydrateOwner]!
+        if (durableClientIds.has(up.messageId)) {
+          const { [hydrateOwner]: _accepted, ...restUploads } = nextPendingUploads
+          nextPendingUploads = restUploads
+          const byThread = nextUploadClearByThread ?? {}
+          nextUploadClearSeq = nextUploadClearSeq + 1
+          nextUploadClearByThread = {
+            ...byThread,
+            [hydrateOwner]: (byThread[hydrateOwner] ?? 0) + 1,
+          }
+        } else if (up.disconnected === true) {
+          const { [hydrateOwner]: _lost, ...restUploads } = nextPendingUploads
+          nextPendingUploads = restUploads
+          lostTempIds.add(up.messageId)
+          if (up.composerText) {
+            const existingRestores = Array.isArray(nextRestores) ? nextRestores : []
+            nextRestores = enqueueComposerRestore(existingRestores, {
+              id: up.messageId,
+              threadId: hydrateOwner,
+              text: up.composerText,
+              ...(up.privateMaterial ? { privateMaterial: true } : {}),
+              ...(typeof up.sourceTaints === "number" ? { sourceTaints: up.sourceTaints } : {}),
+              ...(up.threadRefs?.length ? { threadRefs: up.threadRefs } : {}),
+            })
+          }
+        }
+      }
+      if (lostTempIds.size > 0) {
+        merged = merged.filter(
+          row => !(lostTempIds.has(row.id) && isTempUserMessageId(row.id, row.thread_id)),
+        )
+      }
+      // Drain any background-thread local failure notices saved outside the 2-entry
+      // transcript LRU so LRU eviction never loses an upload error notice (`R34-P2-04`).
+      let nextPendingNotices = state.pendingThreadNoticesById
+      if (hydrateOwner && nextPendingNotices && nextPendingNotices[hydrateOwner]?.length) {
+        for (const notice of nextPendingNotices[hydrateOwner]!) {
+          merged = addTranscriptMessage(merged, notice)
+        }
+        const { [hydrateOwner]: _drained, ...restNotices } = nextPendingNotices
+        nextPendingNotices = restNotices
+      }
       let cache = state.messagesByThreadId
       let order = state.messagesCacheOrder
       if (state.activeThreadId) {
@@ -1192,9 +1938,80 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
         cache = stashed.cache
         order = stashed.order
       }
+      // Persist merged user-message provenance outside the 2-entry LRU and prune entries
+      // for permanently retired messages no longer present in authoritative history or
+      // active pending sends/uploads (`R54-P0-02`).
+      let nextProvenanceByThreadId = state.provenanceByThreadId
+      if (hydrateOwner) {
+        const nextThreadProv: Record<
+          string,
+          { private_material?: boolean; source_taints?: number }
+        > = {}
+        for (const row of merged) {
+          if (
+            row.role === "user" &&
+            (row.private_material !== undefined || typeof row.source_taints === "number")
+          ) {
+            const entry = mergeMessageProvenance(undefined, row)
+            nextThreadProv[row.id] = mergeMessageProvenance(nextThreadProv[row.id], entry)
+            if (row.client_message_id) {
+              nextThreadProv[row.client_message_id] = mergeMessageProvenance(
+                nextThreadProv[row.client_message_id],
+                entry,
+              )
+            }
+          }
+        }
+        if (nextPendingUploads && hydrateOwner in nextPendingUploads) {
+          const up = nextPendingUploads[hydrateOwner]!
+          if (up.messageId && (up.privateMaterial || typeof up.sourceTaints === "number")) {
+            nextThreadProv[up.messageId] = mergeMessageProvenance(nextThreadProv[up.messageId], {
+              ...(up.privateMaterial ? { private_material: true } : {}),
+              ...(typeof up.sourceTaints === "number" ? { source_taints: up.sourceTaints } : {}),
+            })
+          }
+        }
+        if (nextPending) {
+          for (const [reqId, entry] of Object.entries(nextPending)) {
+            if (
+              entry.threadId === hydrateOwner &&
+              (entry.privateMaterial || typeof entry.sourceTaints === "number")
+            ) {
+              nextThreadProv[reqId] = mergeMessageProvenance(nextThreadProv[reqId], {
+                ...(entry.privateMaterial ? { private_material: true } : {}),
+                ...(typeof entry.sourceTaints === "number"
+                  ? { source_taints: entry.sourceTaints }
+                  : {}),
+              })
+            }
+          }
+        }
+        if (Object.keys(nextThreadProv).length > 0) {
+          nextProvenanceByThreadId = {
+            ...(state.provenanceByThreadId ?? {}),
+            [hydrateOwner]: nextThreadProv,
+          }
+        } else if (state.provenanceByThreadId && hydrateOwner in state.provenanceByThreadId) {
+          const { [hydrateOwner]: _empty, ...restProv } = state.provenanceByThreadId
+          nextProvenanceByThreadId = restProv
+        }
+      }
       const hydrated = {
         ...state,
         messages: merged,
+        ...(nextPending !== state.pendingChatSends ? { pendingChatSends: nextPending } : {}),
+        ...(nextPendingUploads !== state.pendingUploads ? { pendingUploads: nextPendingUploads } : {}),
+        ...(nextUploadClearSeq !== state.composerUploadClearSeq ? { composerUploadClearSeq: nextUploadClearSeq } : {}),
+        ...(nextUploadClearByThread !== state.composerUploadClearByThread
+          ? { composerUploadClearByThread: nextUploadClearByThread }
+          : {}),
+        ...(nextRestores !== state.composerRestores ? { composerRestores: nextRestores } : {}),
+        ...(nextPendingNotices !== state.pendingThreadNoticesById
+          ? { pendingThreadNoticesById: nextPendingNotices }
+          : {}),
+        ...(nextProvenanceByThreadId !== state.provenanceByThreadId
+          ? { provenanceByThreadId: nextProvenanceByThreadId }
+          : {}),
         messagesByThreadId: cache,
         messagesCacheOrder: order,
         hydrating: false,
@@ -1202,10 +2019,67 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
         historyStatusOwner: null,
         processingStatus: clearHistoryStatus ? null : state.processingStatus,
       }
-      // The run snapshot travels with this receipt. A rejected request id never reaches here.
-      if (action.runStatus !== "llm" && action.runStatus !== "idle") return hydrated
+      // The run & upload snapshots travel with this receipt. A rejected request id never reaches here.
+      const hasRunStatus = action.runStatus === "llm" || action.runStatus === "idle"
+      const hasUploadStatus =
+        action.uploadStatus === "parsing" ||
+        action.uploadStatus === "staging" ||
+        action.uploadStatus === "idle"
+      if (!hasRunStatus && !hasUploadStatus) return hydrated
       const owner = action.threadId || state.activeThreadId
-      return owner ? setThreadBusy(hydrated, owner, action.runStatus === "llm") : hydrated
+      if (!owner) return hydrated
+      // Represent model-run busy and upload/parse activity separately (`R19-P2-01`, `R34-P1-07`).
+      const hasLiveConnectedUpload = Boolean(
+        hydrated.pendingUploads[owner] && hydrated.pendingUploads[owner]!.disconnected !== true,
+      )
+      const prevModelBusy = hydrated.modelBusyByThreadId ?? {}
+      const nextModelBusy = { ...prevModelBusy }
+      if (action.runStatus === "llm") nextModelBusy[owner] = true
+      else if (action.runStatus === "idle") delete nextModelBusy[owner]
+
+      const prevUploadBusy = hydrated.uploadBusyByThreadId ?? {}
+      const nextUploadBusy = { ...prevUploadBusy }
+      if (action.uploadStatus === "parsing" || action.uploadStatus === "staging") {
+        nextUploadBusy[owner] = {
+          ...(action.uploadId ? { uploadId: action.uploadId } : {}),
+          ...(action.uploadRequestId ? { requestId: action.uploadRequestId } : {}),
+        }
+      } else if (action.uploadStatus === "idle" || (action.runStatus === "idle" && !hasLiveConnectedUpload)) {
+        delete nextUploadBusy[owner]
+      } else if (hasLiveConnectedUpload && hydrated.pendingUploads[owner]) {
+        nextUploadBusy[owner] = {
+          ...(hydrated.pendingUploads[owner]!.uploadId
+            ? { uploadId: hydrated.pendingUploads[owner]!.uploadId }
+            : {}),
+          requestId: hydrated.pendingUploads[owner]!.messageId,
+        }
+      }
+
+      const effectiveBusy = Boolean(
+        nextModelBusy[owner] || nextUploadBusy[owner] || hasLiveConnectedUpload,
+      )
+      const withTracked: AgentState = {
+        ...hydrated,
+        modelBusyByThreadId: nextModelBusy,
+        uploadBusyByThreadId: nextUploadBusy,
+      }
+      const busySynced = setThreadBusy(withTracked, owner, effectiveBusy)
+      if (!effectiveBusy) {
+        // Authoritative idle hydration clears sticky local processing/streaming state
+        // for the active thread so fast reconnects never get stuck busy (`R18-P1-07`).
+        const clearedIdle =
+          owner === busySynced.activeThreadId
+            ? {
+                ...busySynced,
+                isProcessing: false,
+                processingStatus: null,
+                streamingContent: "",
+                streamingReasoning: "",
+              }
+            : busySynced
+        return retireRunningTools(clearedIdle, owner, "run_completed")
+      }
+      return busySynced
     }
     case "SET_HISTORY_REQUEST":
       if (!state.activeThreadId || historySelectThreadId(action.requestId) !== state.activeThreadId) return state
@@ -1403,6 +2277,10 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
             reason: typeof action.reason === "string" ? action.reason : "",
             subtasks,
             at: Date.now(),
+            privateMaterial: action.privateMaterial !== false,
+            ...(typeof action.sourceTaints === "number" && Number.isSafeInteger(action.sourceTaints)
+              ? { sourceTaints: action.sourceTaints }
+              : {}),
           },
         },
       }
@@ -1603,9 +2481,9 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
     case "ADD_THREAD":
       return selectThread({ ...state, threads: [action.thread, ...state.threads] }, action.thread.id, "created")
     case "REMOVE_THREAD":
-      return removeThreads(state, [action.threadId])
+      return removeThreads(state, [action.threadId], { permanent: action.permanent === true })
     case "REMOVE_THREADS":
-      return removeThreads(state, action.threadIds)
+      return removeThreads(state, action.threadIds, { permanent: action.permanent === true })
     case "UPSERT_THREAD":
       return upsertThread(state, action.thread)
     case "SET_PROCESSING_STATUS":
@@ -1752,22 +2630,241 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
       return { ...state, configHydratedFromCompanion: action.hydrated }
     case "SET_PROCESSING":
       return { ...state, isProcessing: action.isProcessing }
-    case "SET_PENDING_UPLOAD":
+    case "SET_PENDING_UPLOAD": {
       if (!action.threadId) return state
+      const prior = state.pendingUploads[action.threadId]
+      // Never silently lose an unacknowledged upload's caption (connected OR disconnected)
+      // or leave its unpersisted temp bubble behind when another upload starts (`R18-P1-09`, `R19-P2-01`, `R20-P2-03`).
+      let nextRestores = state.composerRestores
+      let nextMessages = state.messages
+      let nextMessagesByThreadId = state.messagesByThreadId
+      if (prior && prior.messageId !== action.messageId) {
+        if (prior.composerText) {
+          const existing = Array.isArray(nextRestores) ? nextRestores : []
+          nextRestores = enqueueComposerRestore(existing, {
+            id: prior.messageId,
+            threadId: action.threadId,
+            text: prior.composerText,
+            ...(prior.privateMaterial ? { privateMaterial: true } : {}),
+            ...(typeof prior.sourceTaints === "number" ? { sourceTaints: prior.sourceTaints } : {}),
+            ...(prior.threadRefs?.length ? { threadRefs: prior.threadRefs } : {}),
+          })
+        }
+        if (isTempUserMessageId(prior.messageId, action.threadId)) {
+          const cleaned = removeMessageFromStore(
+            nextMessages,
+            nextMessagesByThreadId,
+            prior.messageId,
+            action.threadId,
+          )
+          nextMessages = cleaned.messages
+          nextMessagesByThreadId = cleaned.messagesByThreadId
+        }
+      }
       return {
         ...state,
+        ...(nextMessages !== state.messages ? { messages: nextMessages } : {}),
+        ...(nextMessagesByThreadId !== state.messagesByThreadId
+          ? { messagesByThreadId: nextMessagesByThreadId }
+          : {}),
+        ...(nextRestores !== state.composerRestores ? { composerRestores: nextRestores } : {}),
         pendingUploads: {
           ...state.pendingUploads,
-          [action.threadId]: { messageId: action.messageId, composerText: action.composerText },
+          [action.threadId]: {
+            messageId: action.messageId,
+            ...(action.uploadId ? { uploadId: action.uploadId } : {}),
+            composerText: action.composerText,
+            ...(action.privateMaterial ? { privateMaterial: true } : {}),
+            ...(typeof action.sourceTaints === "number" ? { sourceTaints: action.sourceTaints } : {}),
+            ...(action.threadRefs?.length ? { threadRefs: action.threadRefs } : {}),
+          },
         },
       }
+    }
+    case "SETTLE_UPLOAD_TRANSPORT": {
+      const tid = action.threadId
+      let next = state
+      // 1. Retract optimistic bubble if requested.
+      if (action.retractMessage && action.messageId) {
+        const cleaned = removeMessageFromStore(
+          next.messages,
+          next.messagesByThreadId,
+          action.messageId,
+          tid || undefined,
+        )
+        next = {
+          ...next,
+          messages: cleaned.messages,
+          messagesByThreadId: cleaned.messagesByThreadId,
+        }
+      }
+      // 2. Retire ONLY this upload's matching pending entry and matching tracked entry (`R36-P1-06`, `R37-P1-06`).
+      let hadMatchingPending = false
+      let hadMatchingTracked = false
+      if (tid && next.pendingUploads[tid]?.messageId === action.messageId) {
+        hadMatchingPending = true
+        const { [tid]: _dropped, ...restPending } = next.pendingUploads
+        next = { ...next, pendingUploads: restPending }
+      }
+      const tracked = tid ? next.uploadBusyByThreadId?.[tid] : undefined
+      if (
+        tid &&
+        tracked &&
+        ((action.uploadId && tracked.uploadId === action.uploadId) ||
+          (action.messageId && tracked.requestId === action.messageId))
+      ) {
+        hadMatchingTracked = true
+        const { [tid]: _droppedTrack, ...restTracked } = next.uploadBusyByThreadId ?? {}
+        next = { ...next, uploadBusyByThreadId: restTracked }
+      }
+      const ownedThisUpload = hadMatchingPending || hadMatchingTracked
+      // 3. Remember SW-refused correlation IDs when callback ran BEFORE the broadcast
+      //    so the later `file.upload_error` still posts a durable notice (`R36-P2-02`).
+      if (action.rememberRefused && hadMatchingPending && tid) {
+        const prevMap = next.recentlyRefusedUploadIdsByThread ?? {}
+        const prevList = prevMap[tid] ?? []
+        const addIds = [action.messageId, action.uploadId].filter(
+          (v): v is string => typeof v === "string" && v.length > 0 && !prevList.includes(v),
+        )
+        if (addIds.length > 0) {
+          next = {
+            ...next,
+            recentlyRefusedUploadIdsByThread: {
+              ...prevMap,
+              [tid]: [...prevList, ...addIds].slice(-8),
+            },
+          }
+        }
+      }
+      // 4. Derive aggregate busy & processing state ATOMICALLY from remaining owners
+      //    ONLY when this upload actually still owned a live pending/tracked slot —
+      //    making late callbacks after earlier settlement strictly idempotent (`R36-P1-06`, `R37-P1-06`).
+      if (tid && ownedThisUpload) {
+        const isActive = tid === next.activeThreadId
+        const stillBusy = hasAnyRemainingBusy(next, tid, isActive)
+        next = setThreadBusy(next, tid, stillBusy)
+        if (isActive && !stillBusy) {
+          next = { ...next, isProcessing: false, processingStatus: null }
+        }
+      }
+      // 5. Enqueue caption restore and active/background notices ONLY while this
+      //    upload was not already settled by an earlier broadcast (`R37-P2-01`).
+      if (
+        action.restore?.text &&
+        ownedThisUpload &&
+        !next.settledComposerRestoreIds?.includes(action.restore.id)
+      ) {
+        const existing = Array.isArray(next.composerRestores) ? next.composerRestores : []
+        const nextRestores = enqueueComposerRestore(existing, action.restore)
+        if (nextRestores !== existing) {
+          next = { ...next, composerRestores: nextRestores }
+        }
+      }
+      if (action.errorNotice && ownedThisUpload && (!tid || tid === next.activeThreadId)) {
+        const row: Message = { ...action.errorNotice, thread_id: tid || action.errorNotice.thread_id, local_only: true }
+        const messages = addTranscriptMessage(next.messages, row)
+        if (messages !== next.messages) next = { ...next, messages }
+      }
+      if (action.backgroundNotice && ownedThisUpload && tid && tid !== next.activeThreadId) {
+        const row: Message = { ...action.backgroundNotice, thread_id: tid, local_only: true }
+        next = enqueuePendingThreadNotice(next, tid, row)
+        if (Object.hasOwn(next.messagesByThreadId, tid)) {
+          const cached = next.messagesByThreadId[tid]!
+          const updated = addTranscriptMessage(cached, row)
+          if (updated !== cached) {
+            next = {
+              ...next,
+              messagesByThreadId: { ...next.messagesByThreadId, [tid]: updated },
+            }
+          }
+        }
+      }
+      return next
+    }
     case "CLEAR_PENDING_UPLOAD": {
       if (!action.threadId || !(action.threadId in state.pendingUploads)) return state
+      if (action.messageId && state.pendingUploads[action.threadId]?.messageId !== action.messageId) {
+        return state
+      }
       const { [action.threadId]: _dropped, ...rest } = state.pendingUploads
       return { ...state, pendingUploads: rest }
     }
-    case "CLEAR_COMPOSER_RESTORE":
-      return { ...state, composerRestore: null }
+    case "SET_PENDING_CHAT_SEND": {
+      if (!action.send.id || !action.send.text) return state
+      return {
+        ...state,
+        pendingChatSends: {
+          ...(state.pendingChatSends ?? {}),
+          [action.send.id]: action.send,
+        },
+      }
+    }
+    case "MARK_PENDING_CHAT_SEND_QUEUED": {
+      if (!action.id || !state.pendingChatSends || !(action.id in state.pendingChatSends)) return state
+      const cur = state.pendingChatSends[action.id]!
+      if (cur.queued && !cur.indeterminate && !cur.disconnected) return state
+      return {
+        ...state,
+        pendingChatSends: {
+          ...state.pendingChatSends,
+          // Server-confirmed queueing supersedes an uncertain sendMessage ack (`R42-P1-05`).
+          [action.id]: { ...cur, queued: true, indeterminate: false, disconnected: false },
+        },
+      }
+    }
+    case "MARK_PENDING_CHAT_SEND_INDETERMINATE": {
+      if (!action.id || !state.pendingChatSends || !(action.id in state.pendingChatSends)) return state
+      const cur = state.pendingChatSends[action.id]!
+      // Once the host already acknowledged `chat.enqueued` / `chat.steered`, a late
+      // missing `sendMessage` reply MUST NOT demote it back to indeterminate (`R42-P1-05`).
+      if (cur.queued || cur.indeterminate) return state
+      return {
+        ...state,
+        pendingChatSends: {
+          ...state.pendingChatSends,
+          [action.id]: { ...cur, indeterminate: true },
+        },
+      }
+    }
+    case "CLEAR_PENDING_CHAT_SEND": {
+      if (!action.id || !state.pendingChatSends || !(action.id in state.pendingChatSends)) return state
+      const { [action.id]: _dropped, ...rest } = state.pendingChatSends
+      return { ...state, pendingChatSends: rest }
+    }
+    case "QUEUE_COMPOSER_RESTORE":
+      if (state.settledComposerRestoreIds?.includes(action.restore.id)) return state
+      if (
+        action.requirePending &&
+        !(state.pendingChatSends && action.restore.id in state.pendingChatSends)
+      ) {
+        return state
+      }
+      return {
+        ...state,
+        composerRestores: enqueueComposerRestore(state.composerRestores, action.restore),
+      }
+    case "SETTLE_COMPOSER_RESTORES": {
+      const prevSettled = state.settledComposerRestoreIds ?? []
+      const added = action.appliedIds.filter(id => id && !prevSettled.includes(id))
+      return {
+        ...state,
+        composerRestores: settleComposerRestores(
+          state.composerRestores,
+          action.appliedIds,
+          action.conflictedIds,
+        ),
+        ...(added.length > 0 ? { settledComposerRestoreIds: [...prevSettled, ...added].slice(-64) } : {}),
+      }
+    }
+    case "ACK_COMPOSER_RESTORES": {
+      const prevSettled = state.settledComposerRestoreIds ?? []
+      const added = action.ids.filter(id => id && !prevSettled.includes(id))
+      return {
+        ...state,
+        composerRestores: ackComposerRestores(state.composerRestores, action.ids),
+        ...(added.length > 0 ? { settledComposerRestoreIds: [...prevSettled, ...added].slice(-64) } : {}),
+      }
+    }
     case "SET_THREAD_BUSY":
       return setThreadBusy(state, action.threadId, action.busy)
     case "SET_FLEET_LIST_OPEN":

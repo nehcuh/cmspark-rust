@@ -226,12 +226,56 @@ impl Overlay {
         let app = owner.as_ref().map(|o| o.read(cx));
         let page = self.recent_page;
         let query = self.recent_filter.read(cx).value();
-        let found = app
-            .and_then(|s| s.local.as_ref())
-            .ok_or_else(|| "工作区已关闭".to_owned())
-            .and_then(|db| db.quick_recent(&query, page));
+        // Keep expanded Mini History repaints strictly nonblocking (`R12-P1-10`):
+        // cover `quick_recent`, `quick_idle`, and per-row `quick_target` under
+        // `busy_timeout = 0` and preserve the last usable presentation during lock contention!
+        let is_busy_msg =
+            |msg: &str| msg.contains("database is locked") || msg.contains("database is busy");
+        let (found, idle, row_targets) = match app.and_then(|s| s.local.as_ref()) {
+            None => (Err("工作区已关闭".to_owned()), None, Vec::new()),
+            Some(db) => db.with_nonblocking_busy_timeout_ref(|db| {
+                let raw = db.quick_recent(&query, page);
+                let found = match raw {
+                    Ok((rows, more)) => {
+                        *self.last_recent.borrow_mut() =
+                            Some((query.to_string(), page, rows.clone(), more));
+                        Ok((rows, more))
+                    }
+                    Err(ref e) if is_busy_msg(e) => {
+                        if let Some((cached_q, cached_p, rows, more)) =
+                            self.last_recent.borrow().clone()
+                            && cached_q == query.as_str()
+                            && cached_p == page
+                        {
+                            Ok((rows, more))
+                        } else {
+                            raw
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+                let idle_val = match db.get(crate::store::host_config::restore::QUICK_IDLE) {
+                    Ok(_) => {
+                        let v = db.quick_idle();
+                        self.last_recent_idle.set(Some(v));
+                        v
+                    }
+                    Err(_) => self.last_recent_idle.get().unwrap_or(10),
+                };
+                let targets = if let Ok((ref rows, _)) = found {
+                    rows.iter()
+                        .map(|row| {
+                            app.ok_or_else(|| "工作区已关闭".to_string())
+                                .and_then(|s| s.quick_target(&row.thread, cx))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                (found, Some(idle_val), targets)
+            }),
+        };
         let more = found.as_ref().is_ok_and(|(_, more)| *more);
-        let idle = app.and_then(|s| s.local.as_ref()).map(Store::quick_idle);
         let mut list = v_flex()
             .id("quick-recent-list")
             .test_support()
@@ -261,11 +305,14 @@ impl Overlay {
                     }),
             );
         }
-        for (i, row) in found.unwrap_or_default().0.into_iter().enumerate() {
+        for (i, (row, tail)) in found
+            .unwrap_or_default()
+            .0
+            .into_iter()
+            .zip(row_targets)
+            .enumerate()
+        {
             let current = row.thread == self.thread;
-            let tail = app
-                .ok_or_else(|| "工作区已关闭".to_string())
-                .and_then(|s| s.quick_target(&row.thread, cx));
             let enabled = !draft && !busy && tail.is_ok();
             let reason = match &tail {
                 Err(e) => e.as_str(),

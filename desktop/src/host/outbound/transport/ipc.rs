@@ -261,6 +261,22 @@ fn handle(
         return Err(INVALID.into());
     }
     let cancel = Arc::new(AtomicBool::new(false));
+    let dispatch_gate: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicU8>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let cancel_atomic = {
+        let cancel = cancel.clone();
+        let dispatch_gate = dispatch_gate.clone();
+        move || {
+            cancel.store(true, Ordering::Release);
+            if let Some(gate) = dispatch_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                let _ = crate::host::try_expire_dispatch_gate(gate);
+            }
+        }
+    };
     let expires = Instant::now() + timeout(&frame.method);
     let (reply, rx) = mpsc::sync_channel(1);
     let request = Request {
@@ -270,6 +286,7 @@ fn handle(
         method: frame.method,
         params: frame.params,
         cancel: cancel.clone(),
+        dispatch_gate,
         reply,
     };
     socket.set_nonblocking(true).map_err(|_| OFFLINE)?;
@@ -290,7 +307,7 @@ fn handle(
         Err(async_channel::TrySendError::Closed(_)) => Err(OFFLINE.into()),
         Ok(()) => loop {
             if !connected() {
-                cancel.store(true, Ordering::Release);
+                cancel_atomic();
                 return Err(OFFLINE.into());
             }
             match rx.recv_timeout(POLL) {
@@ -301,7 +318,7 @@ fn handle(
         },
     };
     if !connected() {
-        cancel.store(true, Ordering::Release);
+        cancel_atomic();
         return Err(OFFLINE.into());
     }
     socket.set_nonblocking(false).map_err(|_| OFFLINE)?;

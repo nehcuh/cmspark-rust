@@ -280,7 +280,8 @@ fn denial_skips_remaining_calls_and_the_final_response_cannot_rearm_tools() {
 #[test]
 fn malformed_or_mixed_authority_proposals_fail_atomically_before_callbacks() {
     for provider in REMOTE {
-        for invalid in ["unauthorized", "truncated", "duplicate", "nonobject"] {
+        // Hard protocol corruption still fails immediately on round 1 with 0 callbacks.
+        for invalid in ["truncated", "duplicate"] {
             let mut proposal = response(provider, 0);
             let (second, finish) = match provider {
                 OpenAi => (
@@ -301,22 +302,12 @@ fn malformed_or_mixed_authority_proposals_fail_atomically_before_callbacks() {
                     Responses => second["call_id"] = json!("a"),
                     _ => second["id"] = json!("a"),
                 },
-                "nonobject" => match provider {
-                    Gemini => second["functionCall"]["args"] = json!([]),
-                    Anthropic => second["input"] = json!([]),
-                    Responses => second["arguments"] = json!("[]"),
-                    _ => second["function"]["arguments"] = json!("[]"),
-                },
                 "truncated" => match provider {
                     Gemini => proposal["candidates"][0][finish] = json!("MAX_TOKENS"),
                     OpenAi => proposal["choices"][0][finish] = json!("length"),
                     _ => proposal[finish] = json!("incomplete"),
                 },
-                _ => match provider {
-                    Gemini => second["functionCall"]["name"] = json!("private_unauthorized"),
-                    OpenAi => second["function"]["name"] = json!("private_unauthorized"),
-                    _ => second["name"] = json!("private_unauthorized"),
-                },
+                _ => unreachable!(),
             }
             let (ep, server) = sequence(provider, 1, move |_, _| proposal.clone());
             let result = ep.with_tools(
@@ -329,6 +320,100 @@ fn malformed_or_mixed_authority_proposals_fail_atomically_before_callbacks() {
             );
             server.join().unwrap();
             assert!(!result.unwrap_err().contains("private"));
+        }
+
+        // Recoverable errors ("unauthorized" unknown tool & "nonobject" args) in
+        // a mixed batch execute ZERO callbacks on the invalid batch, pair 1:1
+        // structured recovery errors across ALL 4 remote providers (including
+        // Gemini with omitted call_id on item 2), and recover cleanly on round 2.
+        for recoverable in ["unauthorized", "nonobject"] {
+            let mut bad = response(provider, 0);
+            let second = match provider {
+                OpenAi => &mut bad["choices"][0]["message"]["tool_calls"][1],
+                Responses => &mut bad["output"][2],
+                Anthropic => &mut bad["content"][2],
+                Gemini => &mut bad["candidates"][0]["content"]["parts"][2],
+                _ => unreachable!(),
+            };
+            let expected_code = match recoverable {
+                "nonobject" => {
+                    match provider {
+                        Gemini => second["functionCall"]["args"] = json!([]),
+                        Anthropic => second["input"] = json!([]),
+                        Responses => second["arguments"] = json!("[]"),
+                        _ => second["function"]["arguments"] = json!("[]"),
+                    }
+                    "invalid_arguments"
+                }
+                _ => {
+                    match provider {
+                        Gemini => second["functionCall"]["name"] = json!("private_unauthorized"),
+                        OpenAi => second["function"]["name"] = json!("private_unauthorized"),
+                        _ => second["name"] = json!("private_unauthorized"),
+                    }
+                    "unknown_tool"
+                }
+            };
+            let bad_clone = bad.clone();
+            let (ep, server) = sequence(provider, 3, move |round, body| {
+                if round == 0 {
+                    return bad_clone.clone();
+                }
+                if round == 1 {
+                    let (r1_raw, r2_raw) = match provider {
+                        OpenAi => (
+                            &body["messages"][5]["content"],
+                            &body["messages"][6]["content"],
+                        ),
+                        Responses => (&body["input"][7]["output"], &body["input"][8]["output"]),
+                        Anthropic => (
+                            &body["messages"][4]["content"][0]["content"],
+                            &body["messages"][4]["content"][1]["content"],
+                        ),
+                        Gemini => {
+                            let parts = &body["contents"][4]["parts"];
+                            assert_eq!(parts[0]["functionResponse"]["id"], "a");
+                            assert!(parts[1]["functionResponse"].get("id").is_none());
+                            (
+                                &parts[0]["functionResponse"]["response"],
+                                &parts[1]["functionResponse"]["response"],
+                            )
+                        }
+                        _ => unreachable!(),
+                    };
+                    let parse_v = |v: &Value| -> Value {
+                        if let Some(s) = v.as_str() {
+                            serde_json::from_str(s).unwrap()
+                        } else {
+                            v.clone()
+                        }
+                    };
+                    let r1 = parse_v(r1_raw);
+                    let r2 = parse_v(r2_raw);
+                    assert_eq!(r1["error_code"], "batch_rejected_retry");
+                    assert_eq!(r2["error_code"], expected_code);
+                    assert_eq!(r2["retryable"], true);
+                    return response(provider, 1);
+                }
+                response(provider, 2)
+            });
+            let mut names = Vec::new();
+            let mut answer = String::new();
+            ep.with_tools(
+                MODEL,
+                turns(),
+                Arc::default(),
+                definitions(),
+                |name, _| {
+                    names.push(name.to_owned());
+                    Ok(json!({"success": true}))
+                },
+                |s| answer += &s,
+            )
+            .unwrap();
+            server.join().unwrap();
+            assert_eq!(names, ["get_page_text"]);
+            assert_eq!(answer, "done");
         }
     }
 }

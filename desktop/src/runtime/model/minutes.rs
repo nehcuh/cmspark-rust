@@ -51,14 +51,21 @@ impl MinutesContext {
             let text = material["text"].as_str().ok_or(invalid)?;
             if !matches!(material["kind"].as_str(), Some("skill" | "knowledge"))
                 || material.as_object().is_none_or(|m| {
-                    m.keys()
-                        .any(|k| !matches!(k.as_str(), "kind" | "name" | "text" | "key"))
+                    m.keys().any(|k| {
+                        !matches!(
+                            k.as_str(),
+                            "kind" | "name" | "text" | "key" | "source_taints"
+                        )
+                    })
                 })
                 || material.get("key").is_some_and(|v| {
                     v.as_str().is_none_or(|s| {
                         s.is_empty() || s.len() > 256 || s.chars().any(char::is_control)
                     })
                 })
+                || material
+                    .get("source_taints")
+                    .is_some_and(|v| v.as_i64().is_none())
                 || name.trim().is_empty()
                 || name.chars().any(char::is_control)
                 || text.trim().is_empty()
@@ -75,6 +82,29 @@ impl MinutesContext {
 
     fn is_empty(&self) -> bool {
         self.template.is_empty() && self.reference.is_empty() && self.selected.is_empty()
+    }
+
+    pub(crate) fn source_taints(
+        &self,
+        db: &crate::store::Store,
+    ) -> Result<crate::store::taints::TaintSet> {
+        let mut taints = crate::store::taints::TaintSet::singleton(
+            crate::store::taints::TaintClass::PrivateLocal,
+        );
+        for item in &self.selected {
+            if let Some(mask) = item.get("source_taints").and_then(Value::as_i64) {
+                taints.union_with(&crate::store::taints::TaintSet::from_db(Some(mask)));
+            } else if let Some(body) = item.get("text").and_then(Value::as_str) {
+                if let Some(matched) = db.crafted_skill_taints_for_body(body)? {
+                    taints.union_with(&matched);
+                } else {
+                    taints.insert(crate::store::taints::TaintClass::UnknownLegacy);
+                }
+            } else {
+                taints.insert(crate::store::taints::TaintClass::UnknownLegacy);
+            }
+        }
+        Ok(taints)
     }
 
     fn request(&self, rows: &[&str]) -> Value {
@@ -212,6 +242,7 @@ impl Model {
         text: &str,
         context: &MinutesContext,
         stop: Arc<AtomicBool>,
+        revocation: (Arc<std::sync::atomic::AtomicU64>, u64),
     ) -> Result<String> {
         context.validate()?;
         let sections = super::sections(text)?;
@@ -225,14 +256,21 @@ impl Model {
         );
         let mut groups = Groups::new();
         let mut supported = false;
+        let revoked = || revocation.0.load(Ordering::Acquire) != revocation.1;
         for (i, rows) in sections.iter().enumerate() {
             if stop.load(Ordering::Acquire) {
                 return Err("已取消纪要".into());
+            }
+            if revoked() {
+                return Err("接收方外发授权已撤销，已停止后续纪要分段。".into());
             }
             let problem = |e: String| format!("{e} 第 1 至 {} 段可能已发送，未发布纪要。", i + 1);
             let result = self
                 .complete(&prompt, context.request(rows), stop.clone())
                 .map_err(problem)?;
+            if revoked() {
+                return Err("接收方外发授权已撤销，未发布纪要。".into());
+            }
             if template.headings.is_empty() {
                 if sections.len() > 1 {
                     out.push_str(&format!("\n## 第 {} 段\n", i + 1));

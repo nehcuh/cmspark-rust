@@ -21,6 +21,15 @@ fn configure(s: &mut Workspace, base: &str, w: &mut Window, cx: &mut Context<Wor
         .update(cx, |v, cx| v.set_value("scheduled-model", w, cx));
     s.settings(true, w, cx);
     assert_eq!(s.chosen, "scheduled-model");
+    if let Some(recv) = s.current_receiver()
+        && let Some(db) = s.local.as_ref()
+    {
+        db.grant_receiver_category(
+            &recv,
+            crate::store::taints::DataCategory::LocalFilesDisclosure,
+        )
+        .unwrap();
+    }
     s.page(Page::Tasks, w, cx);
     let db = s.local.as_ref().unwrap();
     let id = db.start_job(Kind::Plan, None, "").unwrap().id;
@@ -500,6 +509,7 @@ fn armed_pair(
         let plan = Plan::new(title, r#"{"steps":["确认范围","标出缺失信息"]}"#).unwrap();
         db.publish_plan(id, &plan).unwrap();
         let batch = db.plan(Some(id)).unwrap().unwrap().draft_batch().unwrap();
+        let receiver = crate::store::taints::Receiver::from_endpoint(&model.endpoint, &model.name);
         let trial = db
             .start_dispatch(
                 id,
@@ -509,6 +519,7 @@ fn armed_pair(
                     scope: None,
                     start: Start::Trial(batch.clone()),
                 },
+                &receiver,
             )
             .unwrap()
             .0

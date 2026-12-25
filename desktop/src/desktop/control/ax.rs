@@ -339,6 +339,35 @@ impl Controls {
     pub(crate) fn bound(&self) -> bool {
         self.process.is_some()
     }
+    #[cfg(test)]
+    pub(crate) fn with_test_button(id: &str, title: &str) -> Self {
+        let owner = Identity {
+            pid: std::process::id() as i32,
+            started: (1, 0),
+        };
+        // SAFETY: constructs a local opaque AXUIElement handle without IPC;
+        // preflight / `description` only inspects `id` and `Label` metadata.
+        let node = unsafe { AXUIElement::new_application(owner.pid) };
+        Self {
+            snapshot: Some(Snapshot {
+                window: node.clone(),
+                owner,
+                choices: vec![Control {
+                    id: id.to_owned(),
+                    label: Label {
+                        role: "AXButton".to_owned(),
+                        title: title.to_owned(),
+                    },
+                    node: node.clone(),
+                }],
+                created: Instant::now(),
+                wall: SystemTime::now(),
+            }),
+            process: Some(owner),
+            bound: Some(node),
+            background: false,
+        }
+    }
     pub(crate) fn opened(&mut self, owner: Identity) {
         self.process = Some(owner);
     }

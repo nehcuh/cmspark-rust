@@ -26,6 +26,10 @@ pub(crate) struct Reply {
     pub response: Value,
     pub broadcast: Option<Value>,
     pub model_changed: bool,
+    pub minutes_changed: bool,
+    pub old_pinned_minutes_fp: Option<String>,
+    pub committed_base: String,
+    pub committed_model: String,
 }
 
 impl Reply {
@@ -34,6 +38,10 @@ impl Reply {
             response,
             broadcast: None,
             model_changed: false,
+            minutes_changed: false,
+            old_pinned_minutes_fp: None,
+            committed_base: String::new(),
+            committed_model: String::new(),
         }
     }
 }
@@ -139,6 +147,18 @@ impl Store {
         }
     }
     pub(crate) fn host_config(&self, request: &Value) -> Reply {
+        self.host_config_for_active_chat(request, None)
+    }
+
+    /// Transactional configuration update carrying the caller's live active chat receiver
+    /// fingerprint (`active_chat_fp_override = Some(current_chat_fp)`) so a Minutes rebind
+    /// while a Remote chat is active atomically revokes a retired Local Minutes fingerprint
+    /// that happens to match the saved startup local model (`R27-P1-01`).
+    pub(crate) fn host_config_for_active_chat(
+        &self,
+        request: &Value,
+        active_chat_fp_override: Option<Option<&str>>,
+    ) -> Reply {
         let id = request.get("id");
         if id.is_some_and(|id| {
             !id.as_str().is_some_and(|id| {
@@ -151,7 +171,7 @@ impl Store {
             return Reply::only(json!({"type":"error","error":"INVALID_CONFIG_REQUEST_ID"}));
         }
         let mut reply = self
-            .config_transaction(request)
+            .config_transaction(request, active_chat_fp_override)
             .unwrap_or_else(|error| Reply::only(json!({"type":"error","error":error})));
         for frame in std::iter::once(&mut reply.response).chain(reply.broadcast.iter_mut()) {
             if frame["type"] == "config.updated" || frame["type"] == "config.conflict" {
@@ -169,7 +189,11 @@ impl Store {
         reply
     }
 
-    fn config_transaction(&self, request: &Value) -> Result<Reply> {
+    fn config_transaction(
+        &self,
+        request: &Value,
+        active_chat_fp_override: Option<Option<&str>>,
+    ) -> Result<Reply> {
         let kind = request["type"].as_str().ok_or(INVALID)?;
         let patch = match kind {
             "config.get" | "settings.get" | "model.center.get" => None,
@@ -215,13 +239,65 @@ impl Store {
             "settings.set" => next.llm(object(data)?.iter())?,
             _ => next.patch(data, expected.is_some())?,
         }
+        let before_minutes_fp = before.pinned_minutes_fingerprint();
+        let next_minutes_fp = next.pinned_minutes_fingerprint();
+        let minutes_changed = before_minutes_fp != next_minutes_fp;
         let model_changed = before.base != next.base || before.model != next.model;
+        // Resolve & durably persist any outstanding deferred `clear_connection()` revocations
+        // against the PRE-CHANGE pinned Minutes binding (`before_minutes_fp`) BEFORE committing
+        // another binding change (`R28-P1-01`), so rebinding Minutes M -> A can NEVER exempt
+        // retired chat receiver A!
+        let materialized = self
+            .materialize_pending_unresolved_clears_in(&tx, before_minutes_fp.as_deref())
+            .map_err(|_| STORAGE)?;
+        let mut recorded_seq = None;
         if model_changed {
             if kind != "model.center.save" {
                 next.selected = None;
             }
-            self.write_connection(&next.base, &next.model)
+            let keep_minutes = (!minutes_changed)
+                .then_some(next_minutes_fp.as_deref())
+                .flatten();
+            recorded_seq = Self::write_connection_in_with_keep(
+                &tx,
+                &next.base,
+                &next.model,
+                keep_minutes,
+                self.in_memory_grant_seq.get(),
+            )
+            .map_err(|_| STORAGE)?;
+        }
+        if !model_changed
+            && minutes_changed
+            && let Some(old_m_fp) = before_minutes_fp.as_deref()
+        {
+            // Keep grants for the unchanged chat receiver ONLY if the ACTUAL active chat
+            // receiver (including Remote overrides, `R27-P1-01`) shares `old_m_fp`;
+            // otherwise record a durable `for_fingerprint` revocation atomically INSIDE
+            // this configuration transaction (`R26-P1-02`, `R26-P1-03`, `R26-P1-05`)!
+            let persisted_chat_fp = (!before.model.is_empty()).then(|| {
+                crate::store::taints::Receiver::new(
+                    crate::inference::Provider::Local,
+                    &before.base,
+                    &before.model,
+                )
+                .fingerprint()
+            });
+            let effective_chat_fp = match active_chat_fp_override {
+                Some(live_fp) => live_fp,
+                None => persisted_chat_fp.as_deref(),
+            };
+            if effective_chat_fp != Some(old_m_fp) {
+                let cutoff = Self::record_durable_receiver_revocation_in(
+                    &tx,
+                    "for_fingerprint",
+                    old_m_fp,
+                    &[],
+                    self.in_memory_grant_seq.get(),
+                )
                 .map_err(|_| STORAGE)?;
+                recorded_seq = Some(recorded_seq.map_or(cutoff, |prev| prev.max(cutoff)));
+            }
         }
         if before.font != next.font {
             self.set("conversation_font_size", &next.font)
@@ -270,6 +346,15 @@ impl Store {
             return Err(STORAGE);
         }
         tx.commit().map_err(|_| STORAGE)?;
+        self.commit_materialized_unresolved_clears(&materialized);
+        if let Some(seq) = recorded_seq {
+            self.in_memory_grant_seq
+                .set(self.in_memory_grant_seq.get().max(seq));
+        }
+        #[cfg(all(test, feature = "native-runtime"))]
+        if let Some(mut hook) = self.after_config_commit_hook.borrow_mut().take() {
+            hook();
+        }
         let mut response = next.response(kind, &saved);
         if kind == "config.set" && expected.is_some() {
             response["config_applied_revision"] = json!(saved);
@@ -278,11 +363,28 @@ impl Store {
             response,
             broadcast: (current != saved).then(|| next.config(&saved)),
             model_changed,
+            minutes_changed,
+            old_pinned_minutes_fp: before_minutes_fp,
+            committed_base: next.base,
+            committed_model: next.model,
         })
     }
 }
 
 impl Snapshot {
+    fn pinned_minutes_fingerprint(&self) -> Option<String> {
+        let id = self.tasks.meeting_minutes.as_deref()?;
+        let p = self.profiles.iter().find(|p| p.id == id)?;
+        Some(
+            crate::store::taints::Receiver::new(
+                crate::inference::Provider::Local,
+                &p.base_url,
+                &p.model_name,
+            )
+            .fingerprint(),
+        )
+    }
+
     fn read(store: &Store) -> Result<Self> {
         let get = |key| store.get(key).map_err(|_| STORAGE);
         let base = get("base")?;

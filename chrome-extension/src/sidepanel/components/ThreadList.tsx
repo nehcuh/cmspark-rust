@@ -824,7 +824,13 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
     try {
       const result = await mutateThreads(ids, mode, controller.signal)
       if (controller.signal.aborted) return
-      if (mode !== "restore" && result.ok.length) dispatch({ type: "REMOVE_THREADS", threadIds: result.ok })
+      if (mode !== "restore" && result.ok.length) {
+        dispatch({
+          type: "REMOVE_THREADS",
+          threadIds: result.ok,
+          permanent: mode === "hard" || mode === "empty",
+        })
+      }
       if (mode === "restore") chrome.runtime.sendMessage({ type: "thread.list", include_trashed: true })
       const failedIds = new Set(result.failed.map(item => item.id))
       const uncertain = result.failed.some(item => item.reason.startsWith("unknown"))

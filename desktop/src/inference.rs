@@ -8,10 +8,18 @@ mod vision;
 pub(crate) use vision::Picture;
 #[cfg(feature = "native-runtime")]
 mod tools;
-#[cfg(feature = "native-runtime")]
-pub(crate) use tools::MAX_TOOLS;
+#[cfg(all(test, feature = "native-runtime"))]
+pub(crate) use tools::classify_raw_receipt;
 #[cfg(all(test, feature = "native-runtime"))]
 pub(crate) use tools::tests as tool_fixture;
+#[cfg(feature = "native-runtime")]
+pub(crate) use tools::{
+    BeforeRoundUpdate, DispatchOutcome, FinalResponseGate, MAX_TOOLS, OUTCOME_UNKNOWN_NOTICE,
+    PreflightDenial, RECOVERABLE_LIMIT_EXCEEDED, ReceiptClassification, ScrollExpectation,
+    ToolBudget, ToolDiagnostic, WALL_CLOCK_EXCEEDED, classify_raw_receipt_for_tool,
+    classify_settled_receipt_for_tool, is_side_effect_tool, receipt_proves_not_dispatched,
+    valid_create_tab_raw_data, valid_scroll_execution_evidence, validate_failure_receipt_schema,
+};
 
 use crate::transport::run;
 #[cfg(feature = "native-runtime")]
@@ -201,6 +209,27 @@ impl Endpoint {
         self.stream_with_text_limit(model, messages, cancel, request_usage, None, on_delta)
     }
 
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn stream_measured_with_deadline(
+        &self,
+        model: &str,
+        messages: Vec<Value>,
+        cancel: Arc<AtomicBool>,
+        request_usage: bool,
+        deadline: std::time::Instant,
+        on_delta: impl FnMut(String),
+    ) -> Result<Option<CacheRead>, String> {
+        self.stream_response::<false>(
+            model,
+            (messages, vec![]),
+            cancel,
+            request_usage,
+            None,
+            Some(deadline),
+            on_delta,
+        )
+    }
+
     /// An optional tighter limit applies to decoded UTF-8 across all provider
     /// parts. Failing inside the decoder drops the response and the connection
     /// task via run(), without setting the caller's cancellation flag.
@@ -231,7 +260,15 @@ impl Endpoint {
         text_limit: Option<(usize, &'static str)>,
         on_delta: impl FnMut(String),
     ) -> Result<Option<CacheRead>, String> {
-        self.stream_response::<false>(model, content, cancel, request_usage, text_limit, on_delta)
+        self.stream_response::<false>(
+            model,
+            content,
+            cancel,
+            request_usage,
+            text_limit,
+            None,
+            on_delta,
+        )
     }
 
     /// A local screenshot translation can finish on a validated stop event.
@@ -249,9 +286,18 @@ impl Endpoint {
         if self.provider() != Provider::Local {
             return Err("截图翻译仅支持本机模型。".into());
         }
-        self.stream_response::<true>(model, content, cancel, request_usage, text_limit, on_delta)
+        self.stream_response::<true>(
+            model,
+            content,
+            cancel,
+            request_usage,
+            text_limit,
+            None,
+            on_delta,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stream_response<const FINISH_ON_STOP: bool>(
         &self,
         model: &str,
@@ -259,6 +305,7 @@ impl Endpoint {
         cancel: Arc<AtomicBool>,
         request_usage: bool,
         text_limit: Option<(usize, &'static str)>,
+        deadline: Option<std::time::Instant>,
         mut on_delta: impl FnMut(String),
     ) -> Result<Option<CacheRead>, String> {
         let (messages, pictures) = content;
@@ -279,9 +326,25 @@ impl Endpoint {
             if bytes.len() > limit {
                 return Err("对话过长，请精简内容或新建对话".into());
             }
-            let response = timeout(IDLE_TIMEOUT, self.request(Some((model, bytes)), cancel))
+            let req_timeout = match deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        return Err("本轮执行时间超出时间上限，已停止。".into());
+                    }
+                    IDLE_TIMEOUT.min(rem)
+                }
+                None => IDLE_TIMEOUT,
+            };
+            let response = timeout(req_timeout, self.request(Some((model, bytes)), cancel))
                 .await
-                .map_err(|_| TIMED_OUT)??;
+                .map_err(|_| {
+                    if req_timeout < IDLE_TIMEOUT {
+                        "本轮执行时间超出时间上限，已停止。"
+                    } else {
+                        TIMED_OUT
+                    }
+                })??;
             // Local gateways sometimes mislabel SSE as JSON, or omit Content-Type.
             let mut json_mode = None;
             let mut body = Limited::new(response.into_body(), MAX_STREAM);
@@ -305,10 +368,25 @@ impl Endpoint {
                 cancel.check()?;
                 answer.consume(data, &mut emit)
             };
-            while let Some(frame) = timeout(IDLE_TIMEOUT, body.frame())
-                .await
-                .map_err(|_| TIMED_OUT)?
-            {
+            while let Some(frame) = {
+                let frame_timeout = match deadline {
+                    Some(dl) => {
+                        let rem = dl.saturating_duration_since(std::time::Instant::now());
+                        if rem.is_zero() {
+                            return Err("本轮执行时间超出时间上限，已停止。".into());
+                        }
+                        IDLE_TIMEOUT.min(rem)
+                    }
+                    None => IDLE_TIMEOUT,
+                };
+                timeout(frame_timeout, body.frame()).await.map_err(|_| {
+                    if frame_timeout < IDLE_TIMEOUT {
+                        "本轮执行时间超出时间上限，已停止。"
+                    } else {
+                        TIMED_OUT
+                    }
+                })?
+            } {
                 cancel.check()?;
                 let Ok(bytes) = frame.map_err(body_error)?.into_data() else {
                     continue;

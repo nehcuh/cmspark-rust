@@ -46,7 +46,6 @@ impl Provider {
     ];
 
     // Shared wire identifiers for the encrypted desktop book and paired panel.
-    #[cfg(feature = "native-runtime")]
     pub(crate) fn protocol(self) -> &'static str {
         match self {
             Self::Local => "local",
@@ -157,6 +156,21 @@ impl Endpoint {
     pub fn confirm_remote(provider: Provider, base: &str, key: &str) -> Result<Self, String> {
         let remote = Remote::parse(provider, base)?;
         Self::new(provider, base, key, Route::Remote(remote))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn confirm_remote_with_fixture_for_test(
+        provider: Provider,
+        base: &str,
+        key: &str,
+        peer: crate::transport::fixture::Peer,
+    ) -> Self {
+        let mut ep = Self::confirm_remote(provider, base, key).unwrap();
+        let Route::Remote(remote) = &mut ep.route else {
+            unreachable!()
+        };
+        remote.target.fixture = Some(peer);
+        ep
     }
 
     fn new(provider: Provider, base: &str, key: &str, route: Route) -> Result<Self, String> {

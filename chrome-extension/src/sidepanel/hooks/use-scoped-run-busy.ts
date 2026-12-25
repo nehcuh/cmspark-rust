@@ -48,7 +48,24 @@ export function useScopedRunBusy(): ScopedRunBusyView {
   return useMemo(() => {
     const workers = fleet?.workers || []
     const runningTools = collectRunningTools(state.messages)
-    const mapBusy = !!(activeId && state.threadBusyById[activeId])
+    const hasPendingPrimarySend = !!(
+      activeId &&
+      Object.values(state.pendingChatSends ?? {}).some(
+        (entry) =>
+          entry.threadId === activeId &&
+          entry.primary === true &&
+          entry.disconnected !== true &&
+          entry.indeterminate !== true &&
+          entry.queued !== true,
+      )
+    )
+    const mapBusy = !!(
+      activeId &&
+      (state.threadBusyById[activeId] ||
+        state.modelBusyByThreadId?.[activeId] ||
+        state.uploadBusyByThreadId?.[activeId] ||
+        hasPendingPrimarySend)
+    )
     const threadBusy = deriveThreadBusy({
       streaming: !!state.streamingContent,
       isProcessing: state.isProcessing,
@@ -117,6 +134,9 @@ export function useScopedRunBusy(): ScopedRunBusyView {
     state.streamingContent,
     state.isProcessing,
     state.threadBusyById,
+    state.modelBusyByThreadId,
+    state.uploadBusyByThreadId,
+    state.pendingChatSends,
     activeId,
     activeThread,
     fleet,

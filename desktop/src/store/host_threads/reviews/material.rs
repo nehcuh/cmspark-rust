@@ -143,7 +143,7 @@ impl Scope {
 impl Store {
     pub(super) fn assess_review(&self, thread: &str, report: &Value) -> Result<Value> {
         let id = evidence::uuid(report, "review_id")?;
-        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let tx = self.savepoint("assess_review")?;
         let scope = self.review_scope(thread, &id)?;
         scope.check_report(report)?;
         if let Some(existing) = scope.assessment {
@@ -158,8 +158,13 @@ impl Store {
             )
             .map_err(db_error)?;
             budget(self, scope.row)?;
+            let mut extra = crate::store::taints::TaintSet::public();
+            if super::value_references_browser_observation(report) {
+                extra.insert(crate::store::taints::TaintClass::LoggedInChrome);
+            }
+            self.record_evidence_artifact_taints(scope.row, "review", &id, &extra)?;
         }
-        tx.commit().map_err(db_error)?;
+        tx.commit()?;
         Ok(
             json!({"review_id":id,"assessment":{"origin":"cmspark_assessment","report":report},
             "review_ready":false,"untrusted":true}),

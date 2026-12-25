@@ -28,18 +28,19 @@ fn public_id_badges_copy_without_navigation_in_sidebar_and_quick_history(cx: &mu
     let badge = gpui_kit::SharedString::from(format!("thread-id-{id}"));
     cx.update_window(main, |_, w, cx| {
         w.render_frame(cx);
-        let row = w.find("thread-1").bounds();
-        let button = w.find(badge.clone()).bounds();
-        assert!(
-            button.left() > row.center().x && button.right() <= row.right(),
-            "{button:?} {row:?}"
-        );
-        w.click(badge.clone(), cx);
-        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), id);
-        w.render_frame(cx);
-        w.click(badge.clone(), cx);
+        // Phase 3A (`DESIGN.md:63`): sidebar history rows stay clean without noisy `#id` badges,
+        // while `Panel::More` (`current-thread-id`) retains Copy ID cleanly!
+        assert!(w.find("thread-1").visible());
+        assert!(w.try_find(badge.clone()).is_none());
         assert!(!app.read(cx).active());
         assert_eq!(app.read(cx).input.read(cx).value().as_ref(), "工作区草稿");
+        w.click("thread-1", cx);
+        w.render_frame(cx);
+        w.click("more", cx);
+        w.render_frame(cx);
+        assert!(w.find("current-thread-id").visible());
+        w.click("new", cx);
+        w.render_frame(cx);
         app.update(cx, open);
     })
     .unwrap();

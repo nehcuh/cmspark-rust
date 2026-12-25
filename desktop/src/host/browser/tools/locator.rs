@@ -75,17 +75,150 @@ pub(super) fn schema(name: &str, fields: &mut Value) -> Option<Value> {
     )
 }
 
+pub(super) fn valid_text_label(label: &Value) -> bool {
+    label.as_str().is_some_and(|s| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.trim() == s
+            && safe_text(s)
+            && !s.ends_with("...")
+            && !s.ends_with('…')
+    })
+}
+
+/// Shared deterministic locator preflight matching BOTH the numbered snapshot
+/// path and the legacy text locator variants normalized by `normalize()`
+/// (R8-P1-03). Does not require a live snapshot so valid text locators pass
+/// preflight while duplicate fields, extra keys, and malformed labels fail
+/// whole-batch before any sibling executes.
+pub(super) fn validate_deterministic(
+    name: &str,
+    obj: &serde_json::Map<String, Value>,
+) -> Result<(), &'static str> {
+    if tab_id(obj.get("tabId").unwrap_or(&Value::Null)).is_none() {
+        return Err(INVALID);
+    }
+    match name {
+        "fill_form" => {
+            let fields = obj
+                .get("fields")
+                .and_then(Value::as_array)
+                .filter(|xs| (1..=8).contains(&xs.len()))
+                .ok_or(INVALID)?;
+            if obj.contains_key("snapshot_id") {
+                if obj.len() != 3
+                    || obj
+                        .get("snapshot_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty())
+                {
+                    return Err(INVALID);
+                }
+                let mut seen = std::collections::HashSet::new();
+                for item in fields {
+                    let row = item.as_object().filter(|o| o.len() == 2).ok_or(INVALID)?;
+                    row.get("element_id")
+                        .and_then(Value::as_u64)
+                        .filter(|n| (1..=64).contains(n) && seen.insert(*n))
+                        .ok_or(INVALID)?;
+                    row.get("value")
+                        .and_then(Value::as_str)
+                        .filter(|s| {
+                            !s.trim().is_empty() && safe_text(s) && s.chars().count() <= MAX_INPUT
+                        })
+                        .ok_or(INVALID)?;
+                }
+            } else {
+                if obj.len() != 2 || obj.contains_key("element_id") || obj.contains_key("exact") {
+                    return Err(INVALID);
+                }
+                let mut seen_text = std::collections::HashSet::new();
+                for item in fields {
+                    let row = item.as_object().ok_or(INVALID)?;
+                    let has_clear = row.contains_key("clear_first");
+                    if row.len() != 2 + usize::from(has_clear)
+                        || row.contains_key("element_id")
+                        || row.get("clear_first").is_some_and(|v| v != true)
+                    {
+                        return Err(INVALID);
+                    }
+                    let label = row
+                        .get("text")
+                        .filter(|v| valid_text_label(v))
+                        .ok_or(INVALID)?;
+                    let label_str = label.as_str().ok_or(INVALID)?;
+                    if !seen_text.insert(label_str) {
+                        return Err(INVALID);
+                    }
+                    row.get("value")
+                        .and_then(Value::as_str)
+                        .filter(|s| {
+                            !s.trim().is_empty() && safe_text(s) && s.chars().count() <= MAX_INPUT
+                        })
+                        .ok_or(INVALID)?;
+                }
+            }
+            Ok(())
+        }
+        "click" | "hover" | "dblclick" | "get_element_info" | "type" | "select_option" => {
+            let needs_value = matches!(name, "type" | "select_option");
+            if obj.contains_key("text") {
+                if obj.contains_key("snapshot_id") || obj.contains_key("element_id") {
+                    return Err(INVALID);
+                }
+                let has_exact = obj.contains_key("exact");
+                if has_exact
+                    && (name == "select_option" || obj.get("exact") != Some(&Value::Bool(true)))
+                {
+                    return Err(INVALID);
+                }
+                let expected_len = 2 + usize::from(needs_value) + usize::from(has_exact);
+                if obj.len() != expected_len || !valid_text_label(&obj["text"]) {
+                    return Err(INVALID);
+                }
+            } else {
+                let expected_len = 3 + usize::from(needs_value);
+                if obj.len() != expected_len
+                    || obj
+                        .get("snapshot_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty())
+                    || obj
+                        .get("element_id")
+                        .and_then(Value::as_u64)
+                        .is_none_or(|n| !(1..=64).contains(&n))
+                {
+                    return Err(INVALID);
+                }
+            }
+            if name == "type" {
+                obj.get("value")
+                    .and_then(Value::as_str)
+                    .filter(|s| {
+                        !s.trim().is_empty() && safe_text(s) && s.chars().count() <= MAX_INPUT
+                    })
+                    .ok_or(INVALID)?;
+            } else if name == "select_option" {
+                obj.get("value")
+                    .and_then(Value::as_str)
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.trim() == *s
+                            && safe_text(s)
+                            && s.encode_utf16().count() <= 128
+                    })
+                    .ok_or(INVALID)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn unique(snapshot: &Snapshot, label: &Value) -> Result<usize, &'static str> {
     let text = label
         .as_str()
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 128
-                && s.trim() == *s
-                && safe_text(s)
-                && !s.ends_with("...")
-                && !s.ends_with('…')
-        })
+        .filter(|_| valid_text_label(label))
         .ok_or(INVALID)?;
     let mut matches = snapshot.rows.iter().filter(|row| row.label == text);
     let row = matches
@@ -116,7 +249,7 @@ pub(super) fn normalize(
     let snapshot = catalog
         .and_then(|c| c.tabs.get(&id))
         .and_then(|t| t.snapshot.as_ref())
-        .filter(|s| s.deadline > Instant::now())
+        .filter(|s| s.deadline > Instant::now() && !s.partial)
         .ok_or(STALE)?;
     let args = params.as_object_mut().ok_or(INVALID)?;
     if ["snapshot_id", "element_id", "to_element_id"]

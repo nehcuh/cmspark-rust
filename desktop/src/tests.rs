@@ -28,6 +28,14 @@ pub(crate) fn fixture(
     cx: &mut TestAppContext,
     small: bool,
 ) -> (AnyWindowHandle, Entity<Workspace>) {
+    fixture_with_store(cx, Store::memory(), small)
+}
+
+pub(crate) fn fixture_with_store(
+    cx: &mut TestAppContext,
+    db: Store,
+    small: bool,
+) -> (AnyWindowHandle, Entity<Workspace>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         ui::theme(small, cx);
@@ -39,7 +47,7 @@ pub(crate) fn fixture(
     };
     let mut view = None;
     let handle = cx.open_window(viewport, |w, cx| {
-        let app = cx.new(|cx| Workspace::new(Mode::Local(Store::memory()), w, cx));
+        let app = cx.new(|cx| Workspace::new(Mode::Local(Box::new(db)), w, cx));
         view = Some(app.clone());
         Root::new(app, w, cx)
     });
@@ -397,10 +405,9 @@ fn local_services_are_explicit_and_navigation_preserves_drafts(cx: &mut TestAppC
             w.click(("capture-mode", i), cx);
             assert_eq!(app.read(cx).studio.mac.source, source);
         }
-        w.click("web", cx);
-        assert!(app.read(cx).page == Page::Web);
-        assert!(w.find("visit").visible());
-        w.click("tasks", cx);
+        w.click("resources", cx);
+        assert!(app.read(cx).page == Page::Resources);
+        w.click("hub-tab-tasks", cx);
         assert!(app.read(cx).page == Page::Tasks);
         let studio = &app.read(cx).studio;
         assert!(
@@ -421,7 +428,13 @@ fn narrow_drawer_keeps_new_tools_in_reach(cx: &mut TestAppContext) {
     cx.update_window(win, |_, w, cx| {
         w.render_frame(cx);
         w.click("expand", cx);
-        for id in ["meetings", "web", "tasks", "preferences"] {
+        for id in [
+            "nav-chat",
+            "meetings",
+            "resources",
+            "sidebar-live-status",
+            "preferences",
+        ] {
             let el = w.find(id);
             let b = el.bounds();
             assert!(
@@ -582,7 +595,7 @@ fn persisted_remote_strings_never_authorize_network_access(cx: &mut TestAppConte
     cx.update(gpui_kit::init);
     let mut view = None;
     let win = cx.open_window(size(px(690.), px(740.)), |w, cx| {
-        let app = cx.new(|cx| Workspace::new(Mode::Local(db), w, cx));
+        let app = cx.new(|cx| Workspace::new(Mode::Local(Box::new(db)), w, cx));
         view = Some(app.clone());
         Root::new(app, w, cx)
     });
@@ -644,7 +657,12 @@ fn single_document_pairing_is_visible_but_off_by_default(cx: &mut TestAppContext
     let (win, app) = fixture(cx, false);
     cx.update_window(win, |_, w, cx| {
         w.render_frame(cx);
-        w.click("web", cx);
+        // Legacy `Page::Web` is retired (`docs/ROADMAP.md` §4 Phase 3B); single-document pairing
+        // now lives inside `Settings -> 浏览器扩展` (`pair-settings`) and stays off by default.
+        assert!(w.try_find("web").is_none());
+        w.click("preferences", cx);
+        w.render_frame(cx);
+        w.click("pair-settings", cx);
         w.render_frame(cx);
         assert!(w.find("tab-pair").visible());
         assert!(app.read(cx).tabs.owner().is_none());
@@ -693,7 +711,7 @@ fn command_approval_never_overlaps_preview_and_clears_on_navigation(cx: &mut Tes
                 );
                 assert!(bounds.top() < px(700.), "{bounds:?}");
                 assert!(approve.disabled().unwrap());
-                app.update(cx, |s, cx| s.page(Page::Web, w, cx));
+                app.update(cx, |s, cx| s.page(Page::Tasks, w, cx));
                 assert!(app.read(cx).studio.tools.pending.is_none());
             }
         })
@@ -1019,7 +1037,6 @@ fn browser_reviewed_address_is_not_overwritten_by_redacted_snapshots(cx: &mut Te
         cx.update_window(win, |_, w, cx| {
             app.update(cx, |s, cx| {
                 if step == "reject" {
-                    s.page(Page::Web, w, cx);
                     s.tx = tx.clone();
                     s.studio
                         .web
@@ -1083,7 +1100,6 @@ fn web_prompt_rechecks_question_and_snapshot_and_never_sends_on_cancel(cx: &mut 
     for change in ["cancel", "question", "page"] {
         cx.update_window(win, |_, w, cx| {
             app.update(cx, |s, cx| {
-                s.page(Page::Web, w, cx);
                 s.chosen = "page-model".into();
                 s.studio
                     .web

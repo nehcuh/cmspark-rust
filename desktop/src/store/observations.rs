@@ -10,6 +10,23 @@ const UNAVAILABLE: &str = "无法保存已确认的页面记录。请检查页�
 fn hash(text: &str) -> String {
     hex::encode(digest(&SHA256, text.as_bytes()).as_ref())
 }
+
+/// Shared summary normalization invariant (`R25-P1-01`): replace all Unicode
+/// control characters (including ASCII `U+0000..=U+001F` whose JSON `\u00XX`
+/// escapes occupy 6 bytes per UTF-16 unit) with spaces BEFORE taking the 100
+/// UTF-16 unit prefix. With `!c.is_control()`, every UTF-16 code unit serializes
+/// to at most 3 JSON bytes, making simulated `"测".repeat(100)` (300 bytes) a
+/// strict mathematical upper bound over ALL possible UTF-8 inputs!
+fn normalize_summary(body: &str) -> String {
+    let prefix = utf16_prefix(body, 100);
+    if !prefix.chars().any(char::is_control) {
+        return prefix.to_owned();
+    }
+    prefix
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
 impl Store {
     pub(crate) fn note_page(
         &self,
@@ -51,7 +68,7 @@ impl Store {
         };
         let tab = tab.ok_or(UNAVAILABLE)?;
         let digest = body.as_deref().map(hash);
-        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let tx = self.savepoint("note_page")?;
         tx.execute("INSERT INTO browser_observations(thread,execution,tab,origin,observed,call_id,observation,digest,body,truncated)
             VALUES(?,?,?,?,?,?,?,?,?,?)",params![id,execution,tab,origin,now,call,observation,digest,body,data["truncated"]!=false]).map_err(db_error)?;
         if let Some(key) = observation.as_deref() {
@@ -71,10 +88,92 @@ impl Store {
         }
         tx.execute("DELETE FROM browser_observations WHERE seq IN
             (SELECT seq FROM browser_observations WHERE thread=? ORDER BY seq DESC LIMIT -1 OFFSET 48)",[id]).map_err(db_error)?;
-        tx.commit().map_err(db_error)?;
+        tx.commit()?;
         if let Some(key) = observation {
             data["observation_id"] = json!(key);
         }
+        Ok(())
+    }
+
+    /// Simulate one `create_tab`/`get_page_text` observation row and the exact 48-row
+    /// FIFO retention eviction inside an active `SAVEPOINT preflight_batch` with realistic
+    /// production field sizes (36-char UUID execution/call_id/observation_id, exact origin,
+    /// 35-byte RFC3339 timestamp, non-colliding tab id, and conservative 100-CJK-char summary
+    /// for `get_page_text`) so `browser_sources` size checks never underestimate (`R23-P1-06`).
+    pub(crate) fn simulate_observation_preflight(
+        &self,
+        thread: i64,
+        idx: usize,
+        execution: Option<&str>,
+        tab_id: Option<u64>,
+        origin: &str,
+        is_page_text: bool,
+    ) -> Result<()> {
+        let tx = self.savepoint("sim_obs")?;
+        let exec = execution
+            .filter(|e| !e.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        // Real Chrome tab IDs are bounded by `1..=i32::MAX` (`host/browser/tools.rs:158`).
+        // Allocate synthetic creation IDs strictly above `i32::MAX` so simulated `create_tab`
+        // rows can never collide with an existing real tab ID in the same execution (`R24-P1-01`).
+        let tab = tab_id.unwrap_or(
+            (i32::MAX as u64)
+                .saturating_add(1)
+                .saturating_add(idx as u64),
+        );
+        let origin_clean: String = if origin.len() <= 300 {
+            origin.to_owned()
+        } else {
+            origin.chars().take(300).collect()
+        };
+        let now = "2026-12-31T23:59:59.999999999+00:00";
+        let call = Uuid::new_v4().to_string();
+        let (observation, digest, body, truncated) = if is_page_text {
+            let obs_id = Uuid::new_v4().to_string();
+            let text = "测".repeat(100);
+            let sum = hash(&text);
+            // Use `truncated = false` (5 JSON bytes vs 4 for `true`) so preflight
+            // serialization is strictly conservative for complete pages (`R25-P1-01`).
+            (Some(obs_id), Some(sum), Some(text), 0i64)
+        } else {
+            (None, None, None, 0i64)
+        };
+        tx.execute(
+            "INSERT INTO browser_observations(thread,execution,tab,origin,observed,call_id,observation,digest,body,truncated)
+             VALUES(?,?,?,?,?,?,?,?,?,?)",
+            params![thread, exec, tab, origin_clean, now, call, observation, digest, body, truncated],
+        )
+        .map_err(db_error)?;
+        tx.execute(
+            "DELETE FROM browser_observations WHERE seq IN
+             (SELECT seq FROM browser_observations WHERE thread=? ORDER BY seq DESC LIMIT -1 OFFSET 48)",
+            [thread],
+        )
+        .map_err(db_error)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Simulate `close_tab` observation closure (`state: "closed"`, 35-byte
+    /// RFC3339 `closed_at`, removing `reason`) inside an active `SAVEPOINT preflight_batch`
+    /// so `[close_tab, browser_sources]` never underestimates the post-close JSON size (`R25-P1-01`).
+    pub(crate) fn simulate_close_observation_preflight(
+        &self,
+        thread: i64,
+        execution: Option<&str>,
+        tab: u64,
+    ) -> Result<()> {
+        let Some(exec) = execution.filter(|e| !e.is_empty()) else {
+            return Ok(());
+        };
+        let now = "2026-12-31T23:59:59.999999999+00:00";
+        self.db
+            .execute(
+                "UPDATE browser_observations SET closed=? WHERE thread=? AND execution=? AND tab=? AND closed IS NULL",
+                params![now, thread, exec, tab],
+            )
+            .map_err(db_error)?;
         Ok(())
     }
 
@@ -108,7 +207,7 @@ impl Store {
                     return Err("BROWSER_SOURCE_STORE_UNAVAILABLE".into());
                 }
                 let mut entry = json!({"observation_id":observation,"tool_call_id":call,"digest":digest,
-                    "observed_at":observed,"summary":utf16_prefix(&body,100),"truncated":r.get::<_,bool>(9).map_err(db_error)?});
+                    "observed_at":observed,"summary":normalize_summary(&body),"truncated":r.get::<_,bool>(9).map_err(db_error)?});
                 source["evidence"]
                     .as_array_mut()
                     .ok_or(UNAVAILABLE)?

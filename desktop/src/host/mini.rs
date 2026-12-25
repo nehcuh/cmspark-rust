@@ -29,15 +29,61 @@ impl Drop for Job {
 pub(super) struct State {
     jobs: HashMap<u64, Job>,
     workers: Vec<std::sync::Weak<()>>,
+    model_stops: Vec<std::sync::Weak<AtomicBool>>,
     searches: HashMap<u64, (uuid::Uuid, String)>,
     #[cfg(target_os = "macos")]
     pub(super) transfer: capture::Transfer,
 }
 impl State {
+    pub(super) fn has_active(&self) -> bool {
+        !self.jobs.is_empty()
+            || !self.searches.is_empty()
+            || self
+                .model_stops
+                .iter()
+                .any(|w| w.upgrade().is_some_and(|f| !f.load(Ordering::Acquire)))
+    }
+    /// Cancel one specific disconnecting extension peer's Mini job immediately
+    /// during the early non-blocking disconnect sweep (`R17-P2-05`).
+    pub(super) fn signal_peer_stop(&self, peer: u64) {
+        if let Some(job) = self.jobs.get(&peer) {
+            job.stopped.store(true, Ordering::Release);
+        }
+    }
+    /// Cancel ONLY extension-peer Mini jobs (never independent native desktop Mini
+    /// model workers) when extension peers disconnect (`R16-P2-02`).
+    pub(super) fn signal_peer_stops(&self) {
+        for job in self.jobs.values() {
+            job.stopped.store(true, Ordering::Release);
+        }
+    }
+    /// Cancel BOTH extension-peer Mini jobs AND native desktop Mini model workers
+    /// on authorization revocation or global `stop_model_requests` (`R15-P1-02`).
+    pub(super) fn signal_stop(&self) {
+        self.signal_peer_stops();
+        for w in &self.model_stops {
+            if let Some(flag) = w.upgrade() {
+                flag.store(true, Ordering::Release);
+            }
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn insert_job_for_test(&mut self, peer: u64, id: &str, stopped: Arc<AtomicBool>) {
+        self.jobs.insert(
+            peer,
+            Job {
+                id: id.to_owned(),
+                document: "doc".to_owned(),
+                stopped,
+            },
+        );
+    }
     pub(super) fn reset_panel(&mut self) {
         let workers = std::mem::take(&mut self.workers);
+        let model_stops = std::mem::take(&mut self.model_stops);
         *self = Self {
             workers,
+            model_stops,
             ..Self::default()
         };
     }
@@ -221,6 +267,17 @@ impl Workspace {
         Ok(token)
     }
 
+    /// Reserve a shared Mini worker slot AND register its cancellation token so
+    /// revocation (`signal_nonblocking_cancels`) cancels native desktop Mini tools
+    /// and OCR extraction workers immediately (`R15-P1-02`).
+    pub(crate) fn mini_model_worker(&mut self) -> Result<(Arc<()>, Arc<AtomicBool>)> {
+        let slot = self.mini_worker()?;
+        self.host.mini.model_stops.retain(|w| w.strong_count() != 0);
+        let stop = Arc::new(AtomicBool::new(false));
+        self.host.mini.model_stops.push(Arc::downgrade(&stop));
+        Ok((slot, stop))
+    }
+
     fn request_mini(
         &mut self,
         peer: u64,
@@ -314,11 +371,10 @@ impl Workspace {
         };
         // Cancel releases the logical slot synchronously. A stalled native
         // call can finish in the background, but cannot spawn unlimited workers.
-        let token = self.mini_worker()?;
+        let (token, stop) = self.mini_model_worker()?;
         if self.host.mini.jobs.contains_key(&peer) {
             return Err(BUSY.into());
         }
-        let stop = Arc::new(AtomicBool::new(false));
         let id = id.to_owned();
         self.host.mini.jobs.insert(
             peer,

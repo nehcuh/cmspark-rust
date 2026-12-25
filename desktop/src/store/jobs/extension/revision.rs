@@ -49,6 +49,7 @@ impl Revision {
             source,
             "Chrome 扩展 · 已保存校订稿",
             Some(&self.labels),
+            None,
         )?;
         Ok(self.file)
     }

@@ -1,7 +1,7 @@
 //! Provider wire state lives for one approved turn. No remote conversation
 //! references, hosted tools, user-provided function frames or text-mode fallback.
 use super::{
-    BAD_RESPONSE, CacheRead, Endpoint, HashSet, MAX_REPLY, Provider, Reply, TOOL_FAILED, ToolCall,
+    BAD_RESPONSE, CacheRead, Endpoint, HashMap, MAX_REPLY, Provider, Reply, TOOL_FAILED, ToolCall,
     Value, add_call, assistant_message, json, parse_reply,
 };
 
@@ -71,7 +71,7 @@ impl Session {
     pub(super) fn proposal(
         &mut self,
         value: &Value,
-        allowed: &HashSet<String>,
+        allowed: &HashMap<String, Option<Value>>,
     ) -> Result<Reply, String> {
         let (reply, records) = match self.provider {
             Provider::Local | Provider::OpenAi => {
@@ -136,6 +136,43 @@ impl Session {
         }
         Ok(())
     }
+
+    pub(super) fn append_user_text(&mut self, text: String) -> Result<(), String> {
+        let provider = self.provider;
+        let history = self.history()?;
+        match provider {
+            Provider::Local | Provider::OpenAi | Provider::Responses => {
+                history.push(json!({"role": "user", "content": text}));
+            }
+            Provider::Anthropic => {
+                if let Some(last) = history.last_mut()
+                    && last["role"] == "user"
+                    && let Some(arr) = last["content"].as_array_mut()
+                {
+                    arr.push(json!({"type": "text", "text": text}));
+                } else {
+                    history.push(json!({
+                        "role": "user",
+                        "content": [{"type": "text", "text": text}]
+                    }));
+                }
+            }
+            Provider::Gemini => {
+                if let Some(last) = history.last_mut()
+                    && last["role"] == "user"
+                    && let Some(arr) = last["parts"].as_array_mut()
+                {
+                    arr.push(json!({"text": text}));
+                } else {
+                    history.push(json!({
+                        "role": "user",
+                        "parts": [{"text": text}]
+                    }));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn definitions(provider: Provider, tools: Vec<Value>) -> Value {
@@ -187,7 +224,7 @@ fn text(reply: &mut Reply, part: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn responses(value: &Value, allowed: &HashSet<String>) -> Proposal {
+fn responses(value: &Value, allowed: &HashMap<String, Option<Value>>) -> Proposal {
     if value["status"] != "completed"
         || !value["incomplete_details"].is_null()
         || !value["error"].is_null()
@@ -233,8 +270,8 @@ fn responses(value: &Value, allowed: &HashSet<String>) -> Proposal {
                     string(&item["name"])?,
                     string(&item["arguments"])?,
                 );
-                add_call(&mut reply.calls, Some(id), name, args, allowed)?;
-                json!({"type":"function_call","call_id":id,"name":name,"arguments":args})
+                let echo_args = add_call(&mut reply.calls, Some(id), name, args, allowed)?;
+                json!({"type":"function_call","call_id":id,"name":name,"arguments":echo_args})
             }
             _ => return Err(BAD_RESPONSE.into()),
         };
@@ -243,7 +280,7 @@ fn responses(value: &Value, allowed: &HashSet<String>) -> Proposal {
     Ok((reply, records))
 }
 
-fn anthropic(value: &Value, allowed: &HashSet<String>) -> Proposal {
+fn anthropic(value: &Value, allowed: &HashMap<String, Option<Value>>) -> Proposal {
     if value["role"] != "assistant" || value["type"] != "message" {
         return Err(BAD_RESPONSE.into());
     }
@@ -270,7 +307,12 @@ fn anthropic(value: &Value, allowed: &HashSet<String>) -> Proposal {
                     &block["input"].to_string(),
                     allowed,
                 )?;
-                json!({"type":"tool_use","id":id,"name":name,"input":block["input"]})
+                let echo_input = if block["input"].is_object() {
+                    block["input"].clone()
+                } else {
+                    json!({})
+                };
+                json!({"type":"tool_use","id":id,"name":name,"input":echo_input})
             }
             _ => return Err(BAD_RESPONSE.into()),
         };
@@ -284,7 +326,7 @@ fn anthropic(value: &Value, allowed: &HashSet<String>) -> Proposal {
     Ok((reply, vec![json!({"role":"assistant","content":blocks})]))
 }
 
-fn gemini(value: &Value, allowed: &HashSet<String>) -> Proposal {
+fn gemini(value: &Value, allowed: &HashMap<String, Option<Value>>) -> Proposal {
     let [candidate] = value["candidates"]
         .as_array()
         .ok_or(BAD_RESPONSE)?
@@ -302,6 +344,7 @@ fn gemini(value: &Value, allowed: &HashSet<String>) -> Proposal {
     }
     let mut reply = Reply::default();
     let parts = content["parts"].as_array().ok_or(BAD_RESPONSE)?;
+    let mut echoed_parts = Vec::with_capacity(parts.len());
     for part in parts {
         if part.as_object().ok_or(BAD_RESPONSE)?.keys().any(|k| {
             !matches!(
@@ -313,6 +356,7 @@ fn gemini(value: &Value, allowed: &HashSet<String>) -> Proposal {
         {
             return Err(BAD_RESPONSE.into());
         }
+        let mut echoed = part.clone();
         if let Some(call) = part.get("functionCall") {
             if part.get("text").is_some()
                 || part["thought"] == true
@@ -329,6 +373,9 @@ fn gemini(value: &Value, allowed: &HashSet<String>) -> Proposal {
                 .get("args")
                 .map_or_else(|| "{}".to_owned(), Value::to_string);
             add_call(&mut reply.calls, id, string(&call["name"])?, &args, allowed)?;
+            if call.get("args").is_some_and(|v| !v.is_object()) {
+                echoed["functionCall"]["args"] = json!({});
+            }
         } else if let Some(segment) = part.get("text") {
             if part["thought"] == true {
                 string(segment)?;
@@ -338,8 +385,9 @@ fn gemini(value: &Value, allowed: &HashSet<String>) -> Proposal {
         } else if !part["thoughtSignature"].is_string() {
             return Err(BAD_RESPONSE.into());
         }
+        echoed_parts.push(echoed);
     }
     // Keep thought signatures attached to their original parts, including
     // parallel calls. Hidden text is never emitted as the user's answer.
-    Ok((reply, vec![json!({"role":"model","parts":parts})]))
+    Ok((reply, vec![json!({"role":"model","parts":echoed_parts})]))
 }

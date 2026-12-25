@@ -22,6 +22,12 @@ impl Overlay {
         {
             return;
         }
+        // When starting a new chat with an empty draft, explicitly clear the
+        // GPUI editor undo stack via `set_value("")` before `reset()` may clear
+        // `draft_taints` so Ctrl+Z cannot restore deleted private text (R3-P0-01).
+        if self.input.read(cx).value().is_empty() {
+            self.input.update(cx, |i, cx| i.set_value("", w, cx));
+        }
         let _ = self.workspace.update(cx, |app, _| app.studio.quick.reset());
         self.reset_agent();
         self.thread.clear();
@@ -241,6 +247,7 @@ impl Overlay {
         running: bool,
         destination: String,
         width: Pixels,
+        w: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let t = cx.theme();
@@ -297,65 +304,82 @@ impl Overlay {
                 .map(|batch| (batch.names.len(), batch.names.join("、")))
         });
         let locked = self.waiting || self.input_busy() || self.projects.is_some();
+        let dark = t.is_dark();
+        let focused = self.input.focus_handle(cx).is_focused(w);
         let tray = v_flex()
+            .id("mini-composer-focus-ring")
+            .test_support()
             .flex_none()
-            .gap_2()
-            .p_2()
-            .border_1()
-            .border_color(t.ring.opacity(0.74))
-            .rounded(px(16.))
-            .bg(t.background)
-            .when(self.import.is_some(), |v| {
-                v.child(
-                    div()
-                        .px_2()
-                        .text_size(px(12.))
-                        .text_color(t.primary)
-                        .child("正在读取附件…"),
-                )
+            .p(px(2.))
+            .rounded(px(22.))
+            .border_2()
+            .border_color(if focused {
+                t.ring
+            } else {
+                gpui_kit::transparent_black()
             })
-            .when_some(files, |v, (count, names)| {
-                let list = names.clone();
-                v.child(
-                    h_flex()
-                        .rounded(px(8.))
-                        .bg(t.muted)
-                        .pl_2()
-                        .gap_2()
-                        .child(icon("paperclip").text_color(t.primary))
-                        .child(
+            .child(
+                v_flex()
+                    .flex_none()
+                    .gap_2()
+                    .p_2()
+                    .border_1()
+                    .border_color(crate::ui::border_control(dark))
+                    .rounded(px(20.))
+                    .bg(t.background)
+                    .when(self.import.is_some(), |v| {
+                        v.child(
                             div()
+                                .px_2()
                                 .text_size(px(12.))
                                 .text_color(t.primary)
-                                .child(format!("{count} 份 · 本轮仅对话")),
+                                .child("正在读取附件…"),
                         )
-                        .child(
-                            div()
-                                .id("quick-file-names")
-                                .tooltip(move |w, cx| {
-                                    component::tooltip::Tooltip::new(list.clone()).build(w, cx)
-                                })
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.))
-                                .child(names),
+                    })
+                    .when_some(files, |v, (count, names)| {
+                        let list = names.clone();
+                        v.child(
+                            h_flex()
+                                .rounded(px(8.))
+                                .bg(t.muted)
+                                .pl_2()
+                                .gap_2()
+                                .child(icon("paperclip").text_color(t.primary))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(t.primary)
+                                        .child(format!("{count} 份 · 本轮仅对话")),
+                                )
+                                .child(
+                                    div()
+                                        .id("quick-file-names")
+                                        .tooltip(move |w, cx| {
+                                            component::tooltip::Tooltip::new(list.clone())
+                                                .build(w, cx)
+                                        })
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.))
+                                        .child(names),
+                                )
+                                .child(
+                                    Button::new("quick-clear-files")
+                                        .small()
+                                        .ghost()
+                                        .icon(icon("x"))
+                                        .tooltip("移除本轮全部附件")
+                                        .accessibility_label("移除全部附件")
+                                        .disabled(self.waiting || self.input_busy())
+                                        .on_click(cx.listener(|s, _, _, cx| s.clear_files(cx))),
+                                ),
                         )
-                        .child(
-                            Button::new("quick-clear-files")
-                                .small()
-                                .ghost()
-                                .icon(icon("x"))
-                                .tooltip("移除本轮全部附件")
-                                .accessibility_label("移除全部附件")
-                                .disabled(self.waiting || self.input_busy())
-                                .on_click(cx.listener(|s, _, _, cx| s.clear_files(cx))),
-                        ),
-                )
-            })
-            .child(self.agent_bar(running, width, cx))
-            .child(div().px_2().pt_1().child(input))
-            .child(self.actions(running, width, cx));
+                    })
+                    .child(self.agent_bar(running, width, cx))
+                    .child(div().px_2().pt_1().child(input))
+                    .child(self.actions(running, width, cx)),
+            );
         v_flex().gap_2().flex_none().child(tray).child(
             h_flex()
                 .px_1()

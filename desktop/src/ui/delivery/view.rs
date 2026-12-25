@@ -443,12 +443,19 @@ impl Workspace {
                 if group && (i == 0 || i == 3) {
                     let text = row.body.clone();
                     let inputs = work.materials.clone();
+                    let report_taints = work.source_taints.clone();
                     block = block.child(
                         Button::new(("discuss-review", i))
                             .small()
                             .label("带入对话核对")
                             .on_click(cx.listener(move |s, _, w, cx| {
-                                s.discuss_material(text.clone(), &inputs, w, cx)
+                                s.discuss_material_with_taints(
+                                    text.clone(),
+                                    &inputs,
+                                    Some(report_taints.clone()),
+                                    w,
+                                    cx,
+                                )
                             })),
                     );
                 }

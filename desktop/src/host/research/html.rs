@@ -4,6 +4,50 @@ use html5ever::{Attribute, parse_document, tendril::TendrilSink};
 use markup5ever_rcdom::{NodeData, RcDom};
 use url::Url;
 
+/// Parse and format only trusted, well-formed calendar/timestamp representations.
+/// Rejects arbitrary strings (including embedded URLs, query parameters, or prompts)
+/// from untrusted `<meta name="date">` / `<time datetime>` attributes.
+pub(super) fn parse_trusted_timestamp(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.contains("://") {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.format("%Y-%m-%d %H:%M %:z").to_string());
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
+        return Some(dt.format("%Y-%m-%d %H:%M %:z").to_string());
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S %z",
+        "%Y-%m-%d %H:%M %z",
+        "%Y-%m-%dT%H:%M:%S%z",
+        "%Y-%m-%dT%H:%M%z",
+    ] {
+        if let Ok(dt) = chrono::DateTime::parse_from_str(trimmed, fmt) {
+            return Some(dt.format("%Y-%m-%d %H:%M %:z").to_string());
+        }
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+    ] {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(dt.format("%Y-%m-%d %H:%M").to_string());
+        }
+    }
+    for fmt in ["%Y-%m-%d", "%Y/%m/%d", "%Y年%m月%d日"] {
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(trimmed, fmt) {
+            return Some(d.format("%Y-%m-%d").to_string());
+        }
+    }
+    None
+}
+
 fn attr<'a>(attrs: &'a [Attribute], key: &str) -> &'a str {
     attrs
         .iter()
@@ -27,6 +71,10 @@ const HIDDEN: &[&str] = &[
     "result--ad",
     "result--sponsored",
     "result--ad--small",
+    "b_ad",
+    "b_adTop",
+    "b_adBottom",
+    "b_adSlug",
 ];
 const BLOCKS: &[&str] = &[
     "p",
@@ -90,6 +138,30 @@ fn skip(tag: &str, attrs: &[Attribute]) -> bool {
     })
 }
 
+fn valid_https_destination(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+}
+
+fn is_ddg_host(url: &Url) -> bool {
+    matches!(
+        url.host_str(),
+        Some("duckduckgo.com" | "www.duckduckgo.com" | "html.duckduckgo.com")
+    )
+}
+
+fn is_bing_host(url: &Url) -> bool {
+    matches!(
+        url.host_str(),
+        Some("bing.com" | "www.bing.com" | "cn.bing.com")
+    ) || url
+        .host_str()
+        .is_some_and(|h| h.ends_with(".bing.com") || h.ends_with(".bing.net"))
+}
+
 // Only unwrap DuckDuckGo's own result redirect. Never fetch the wrapper,
 // interpret a lookalike site's parameters, or decode an address twice.
 fn destination(href: &str) -> Option<String> {
@@ -104,23 +176,10 @@ fn destination(href: &str) -> Option<String> {
     } else {
         Url::parse(href).ok()?
     };
-    let valid = |url: &Url| {
-        url.scheme() == "https"
-            && url.host_str().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.port().is_none()
-    };
-    if !valid(&link) {
+    if !valid_https_destination(&link) {
         return None;
     }
-    let engine = |url: &Url| {
-        matches!(
-            url.host_str(),
-            Some("duckduckgo.com" | "www.duckduckgo.com" | "html.duckduckgo.com")
-        )
-    };
-    if !engine(&link) {
+    if !is_ddg_host(&link) {
         return href.starts_with("https://").then(|| href.to_owned());
     }
     if link.path() != "/l/" {
@@ -129,8 +188,60 @@ fn destination(href: &str) -> Option<String> {
     let mut targets = link.query_pairs().filter(|(k, _)| k == "uddg");
     let raw = targets.next()?.1.into_owned();
     let target = Url::parse(&raw).ok()?;
-    (targets.next().is_none() && raw.starts_with("https://") && valid(&target) && !engine(&target))
-        .then_some(raw)
+    (targets.next().is_none()
+        && raw.starts_with("https://")
+        && valid_https_destination(&target)
+        && !is_ddg_host(&target))
+    .then_some(raw)
+}
+
+// Accept direct HTTPS organic links from Bing or safely unwrap a single-pass
+// Bing `/ck/a?...&u=a1<base64url>` redirect target.
+fn bing_destination(href: &str) -> Option<String> {
+    use base64::Engine as _;
+    if href.len() > 8192 || href.contains(['\\', '\r', '\n', '\t']) {
+        return None;
+    }
+    let link = if href.starts_with("/ck/a?") {
+        Url::parse("https://www.bing.com/").ok()?.join(href).ok()?
+    } else {
+        Url::parse(href).ok()?
+    };
+    if !valid_https_destination(&link) {
+        return None;
+    }
+    if !is_bing_host(&link) {
+        return href.starts_with("https://").then(|| href.to_owned());
+    }
+    if link.path() != "/ck/a" {
+        return None;
+    }
+    let mut targets = link.query_pairs().filter(|(k, _)| k == "u");
+    let encoded = targets.next()?.1.into_owned();
+    if targets.next().is_some() {
+        return None;
+    }
+    let payload = encoded.strip_prefix("a1")?;
+    if payload.is_empty() || payload.len() > 4096 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    let raw = String::from_utf8(bytes).ok()?;
+    let target = Url::parse(&raw).ok()?;
+    (raw.starts_with("https://")
+        && valid_https_destination(&target)
+        && !is_bing_host(&target)
+        && !is_ddg_host(&target))
+    .then_some(raw)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParseMode {
+    Article,
+    DdgSearch,
+    BingSearch,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -138,6 +249,7 @@ struct Scope {
     primary: bool,
     title: bool,
     result: bool,
+    heading: bool,
     link: Option<usize>,
 }
 
@@ -146,6 +258,7 @@ struct Page {
     title: String,
     primary: String,
     body: String,
+    published: Option<String>,
     links: Vec<(String, String)>,
 }
 
@@ -161,10 +274,10 @@ impl Page {
     }
 }
 
-fn parse(body: &str, search: bool) -> Page {
+fn parse(body: &str, mode: ParseMode) -> Page {
     let mut page = Page::default();
-    // Bound both input bytes and markup density before building a DOM.
-    if body.len() > 1024 * 1024 || body.match_indices('<').nth(32_768).is_some() {
+    // Bound both input bytes (2.5 MiB post-charset ceiling) and markup density before building a DOM.
+    if body.len() > 2560 * 1024 || body.match_indices('<').nth(65_536).is_some() {
         return page;
     }
     let dom = parse_document(RcDom::default(), Default::default()).one(body);
@@ -185,25 +298,76 @@ fn parse(body: &str, search: bool) -> Page {
                 if skip(tag, &attrs) {
                     continue;
                 }
-                if search {
-                    let mut classes = attr(&attrs, "class").split_ascii_whitespace();
-                    scope.result |= classes.clone().any(|c| c == "result");
-                    if scope.result
-                        && tag == "a"
-                        && classes.any(|c| c == "result__a")
-                        && page.links.len() < 32
-                        && let Some(url) = destination(attr(&attrs, "href"))
-                    {
-                        scope.link = Some(page.links.len());
-                        page.links.push((String::new(), url));
+                match mode {
+                    ParseMode::DdgSearch => {
+                        let mut classes = attr(&attrs, "class").split_ascii_whitespace();
+                        scope.result |= classes.clone().any(|c| c == "result");
+                        if scope.result
+                            && tag == "a"
+                            && classes.any(|c| c == "result__a")
+                            && page.links.len() < 32
+                            && let Some(url) = destination(attr(&attrs, "href"))
+                        {
+                            scope.link = Some(page.links.len());
+                            page.links.push((String::new(), url));
+                        }
                     }
-                } else {
-                    scope.title |= tag == "title";
-                    scope.primary |=
-                        matches!(tag, "main" | "article") || attr(&attrs, "role") == "main";
-                    if BLOCKS.contains(&tag) {
-                        page.buffer(scope).push(' ');
-                        pending.push((None, scope));
+                    ParseMode::BingSearch => {
+                        let classes = attr(&attrs, "class");
+                        if tag == "li" && classes.split_ascii_whitespace().any(|c| c == "b_algo") {
+                            scope.result = true;
+                        }
+                        if scope.result && tag == "h2" {
+                            scope.heading = true;
+                        }
+                        if scope.result
+                            && scope.heading
+                            && tag == "a"
+                            && page.links.len() < 32
+                            && let Some(url) = bing_destination(attr(&attrs, "href"))
+                        {
+                            scope.link = Some(page.links.len());
+                            page.links.push((String::new(), url));
+                        }
+                    }
+                    ParseMode::Article => {
+                        if page.published.is_none() {
+                            if tag == "meta" {
+                                let prop = attr(&attrs, "property").to_ascii_lowercase();
+                                let meta_name = attr(&attrs, "name").to_ascii_lowercase();
+                                if matches!(
+                                    prop.as_str(),
+                                    "article:published_time"
+                                        | "article:modified_time"
+                                        | "og:updated_time"
+                                ) || matches!(
+                                    meta_name.as_str(),
+                                    "pubdate"
+                                        | "publishdate"
+                                        | "publish_date"
+                                        | "date"
+                                        | "dc.date"
+                                        | "dc.date.issued"
+                                ) {
+                                    let val = clean(attr(&attrs, "content"), 64);
+                                    if let Some(parsed) = parse_trusted_timestamp(&val) {
+                                        page.published = Some(parsed);
+                                    }
+                                }
+                            } else if tag == "time" {
+                                let val = clean(attr(&attrs, "datetime"), 64);
+                                if let Some(parsed) = parse_trusted_timestamp(&val) {
+                                    page.published = Some(parsed);
+                                }
+                            }
+                        }
+                        scope.title |= tag == "title";
+                        scope.primary |=
+                            matches!(tag, "main" | "article") || attr(&attrs, "role") == "main";
+                        if BLOCKS.contains(&tag) {
+                            page.buffer(scope).push(' ');
+                            pending.push((None, scope));
+                        }
                     }
                 }
             }
@@ -211,7 +375,7 @@ fn parse(body: &str, search: bool) -> Page {
                 let text = contents.borrow();
                 if let Some(i) = scope.link {
                     page.links[i].0.push_str(&text);
-                } else if !search {
+                } else if mode == ParseMode::Article {
                     page.buffer(scope).push_str(&text);
                 }
             }
@@ -228,10 +392,33 @@ fn parse(body: &str, search: bool) -> Page {
     page
 }
 
+fn contains_http_scheme_ascii_ci(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 7 {
+        return false;
+    }
+    for i in 0..=bytes.len() - 7 {
+        if bytes[i].eq_ignore_ascii_case(&b'h')
+            && (bytes[i..]
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+                || bytes[i..]
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(b"https://")))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn clean(text: &str, limit: usize) -> String {
+    // Normalize whitespace/control characters across the full extracted text BEFORE
+    // sanitizing embedded URLs and BEFORE truncating to `limit` characters so closing
+    // quotes/delimiters on an embedded URL near the truncation boundary are NEVER
+    // chopped off before query/fragment stripping (`R60-F06`).
     let mut space = false;
-    let mut count = 0;
-    let mut out = String::new();
+    let mut collapsed = String::with_capacity(text.len().min(limit.saturating_mul(4) + 256));
     for c in text.chars() {
         if c.is_whitespace()
             || c.is_control()
@@ -240,27 +427,38 @@ fn clean(text: &str, limit: usize) -> String {
             space = true;
             continue;
         }
-        if space && !out.is_empty() {
-            if count + 1 >= limit {
-                break;
-            }
-            out.push(' ');
-            count += 1;
+        if space && !collapsed.is_empty() {
+            collapsed.push(' ');
         }
         space = false;
-        out.push(c);
-        count += 1;
-        if count == limit {
+        collapsed.push(c);
+    }
+    let sanitized = if contains_http_scheme_ascii_ci(&collapsed) {
+        super::net::sanitize_embedded_urls(&collapsed)
+    } else {
+        collapsed
+    };
+    let mut out = String::with_capacity(sanitized.len().min(limit * 4));
+    for (idx, c) in sanitized.chars().enumerate() {
+        if idx == limit {
             break;
         }
+        out.push(c);
     }
     out
 }
 
 pub(super) fn results(body: &str) -> Vec<(String, String)> {
+    collect_links(parse(body, ParseMode::DdgSearch).links)
+}
+
+pub(super) fn bing_results(body: &str) -> Vec<(String, String)> {
+    collect_links(parse(body, ParseMode::BingSearch).links)
+}
+
+fn collect_links(links: Vec<(String, String)>) -> Vec<(String, String)> {
     let mut seen = std::collections::HashSet::new();
-    parse(body, true)
-        .links
+    links
         .into_iter()
         .filter_map(|(title, url)| {
             let title = clean(&title, 160);
@@ -269,13 +467,18 @@ pub(super) fn results(body: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-pub(super) fn article(body: &str) -> Option<(String, String)> {
-    let page = parse(body, false);
+pub(super) fn article_with_meta(body: &str) -> Option<(String, String, Option<String>)> {
+    let page = parse(body, ParseMode::Article);
     let mut text = clean(&page.primary, 8000);
     if text.is_empty() {
         text = clean(&page.body, 8000);
     }
-    (!text.is_empty()).then(|| (clean(&page.title, 160), text))
+    (!text.is_empty()).then(|| (clean(&page.title, 160), text, page.published))
+}
+
+#[cfg(test)]
+pub(super) fn article(body: &str) -> Option<(String, String)> {
+    article_with_meta(body).map(|(title, text, _)| (title, text))
 }
 
 #[cfg(test)]

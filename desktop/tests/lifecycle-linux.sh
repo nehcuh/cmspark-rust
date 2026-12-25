@@ -99,11 +99,11 @@ click() {
   xdotool mouseup "$4"
 }
 hide() {
-  click "$main" 480 195 1
+  click "$main" 455 239 1
   await_hidden CMspark
   [[ $(timeout 6 "$binary" --status) == *"\"pid\":$owner,"* ]]
 }
-click "$main" 385 156 1
+click "$main" 365 199 1
 tasks=$(await_window 'CMspark · 我的待办')
 xdotool windowfocus "$tasks"
 sleep .25
@@ -111,7 +111,7 @@ xdotool key Escape
 await_hidden 'CMspark · 我的待办'
 [[ $(visible CMspark) == "$main" ]]
 xdotool windowfocus "$main"
-click "$main" 465 156 1
+click "$main" 455 199 1
 mini=$(await_window 'CMspark Mini')
 [[ $(xdotool getwindowfocus) == "$main" ]]
 before=$(xdotool getwindowgeometry --shell "$mini")
@@ -163,9 +163,11 @@ await_hidden 'CMspark Mini'
 sni="org.kde.StatusNotifierItem-$owner-1"
 dbus-send --session --print-reply --dest="$sni" /StatusNotifierItem \
   org.freedesktop.DBus.Properties.Get string:org.kde.StatusNotifierItem string:Title |grep -F '"CMspark"'
-click "$main" 80 305 1
+main_height=$(xdotool getwindowgeometry --shell "$main" | sed -n 's/^HEIGHT=//p')
+[[ $main_height =~ ^[0-9]+$ && $main_height -gt 120 ]]
+click "$main" 120 "$((main_height - 97))" 1
 sleep .3
-click "$main" 465 156 1
+click "$main" 455 199 1
 await_window 'CMspark Mini' >/dev/null
 hide
 dbus-send --session --print-reply --dest="$sni" /StatusNotifierItem \

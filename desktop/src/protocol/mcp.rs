@@ -3,7 +3,7 @@ const DIFFERENT: &str = "服务未提供此项目，或参数与目录声明不�
 
 // Do not resolve external schema references or run server-provided code.
 // Reject unsupported constraints rather than implying a full schema check.
-fn accepts(schema: &Value, v: &Value) -> bool {
+pub(crate) fn accepts(schema: &Value, v: &Value) -> bool {
     let Some(keys) = schema.as_object() else {
         return schema == true;
     };
@@ -83,7 +83,7 @@ fn accepts(schema: &Value, v: &Value) -> bool {
         _ => false,
     }
 }
-fn prompt_args(item: &Value, args: &Value) -> bool {
+pub(crate) fn prompt_args(item: &Value, args: &Value) -> bool {
     let Some(values) = args.as_object() else {
         return false;
     };

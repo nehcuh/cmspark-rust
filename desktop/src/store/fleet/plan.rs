@@ -587,16 +587,42 @@ impl Plan {
         Ok(())
     }
 
-    pub(crate) fn review(&mut self, args: &Value) -> Result<Value, String> {
+    pub(crate) fn validate_review_args(args: &Value) -> Result<(), String> {
         let input: ReviewInput = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
         id(&input.plan_id)?;
         id(&input.task_id)?;
         raw_text(&input.source_version, 512)?;
-        if input.plan_id != self.id {
-            return Err("cooperation plan not found or superseded".into());
-        }
         if input.criteria.is_empty() || input.criteria.len() > 8 || input.conflicts.len() > 8 {
             return Err("review collection limit exceeded".into());
+        }
+        let mut reviewed_ids = HashSet::new();
+        for criterion in &input.criteria {
+            id(&criterion.id)?;
+            if !reviewed_ids.insert(criterion.id.clone()) {
+                return Err("duplicate review criterion".into());
+            }
+            if criterion.refs.len() > 16 {
+                return Err("too many review references".into());
+            }
+            for reference in &criterion.refs {
+                raw_text(reference, 600)?;
+            }
+            if criterion.passed && criterion.refs.is_empty() {
+                return Err("acceptance needs existing source references".into());
+            }
+            text(&criterion.reason, 2000)?;
+        }
+        for conflict in &input.conflicts {
+            text(conflict, 2000)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn review(&mut self, args: &Value) -> Result<Value, String> {
+        Self::validate_review_args(args)?;
+        let input: ReviewInput = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        if input.plan_id != self.id {
+            return Err("cooperation plan not found or superseded".into());
         }
         let index = self
             .tasks

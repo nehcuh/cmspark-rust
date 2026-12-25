@@ -180,7 +180,7 @@ export function MeetingPanel(props: {
   meetingSelectionRevision?: number
   onMeetingSelected?: (selected: boolean) => void
   onClose: () => void
-  onSendToDraft: (text: string) => void
+  onSendToDraft: (text: string, sourceTaints?: number) => void
   registerBeforeClose?: (guard: () => Promise<boolean>) => () => void
 }) {
   const { state, dispatch } = useAgentStore()
@@ -3057,7 +3057,18 @@ export function MeetingPanel(props: {
             <button type="button" onClick={copyMinutes} style={linkBtn}>
               复制
             </button>
-            <button type="button" onClick={() => props.onSendToDraft(minutesMd)} style={linkBtn}>
+            <button
+              type="button"
+              onClick={() =>
+                props.onSendToDraft(
+                  minutesMd,
+                  typeof minutesDetails?.source_taints === "number"
+                    ? minutesDetails.source_taints
+                    : undefined,
+                )
+              }
+              style={linkBtn}
+            >
               发送到对话草稿
             </button>
           </div>
@@ -3117,6 +3128,33 @@ export function MeetingPanel(props: {
         <span>会发送逐字稿 {minutesConfirmation.prepared.material.transcript_chars} 字、纪要模板{minutesConfirmation.prepared.material.template_chars ? `（自定义 ${minutesConfirmation.prepared.material.template_chars} 字）` : "（默认）"}{minutesConfirmation.prepared.material.reference_chars ? `、参考笔记 ${minutesConfirmation.prepared.material.reference_chars} 字` : ""}。</span>
         {!!minutesConfirmation.prepared.material.selected?.length && <span>所选技能与知识 · {minutesConfirmation.prepared.material.selected.map(item => item.name).join("、")}</span>}
         {!!minutesConfirmation.prepared.material.visual_frames && <p>另发送 {minutesConfirmation.prepared.material.visual_frames} 条画面证据文字，共 {minutesConfirmation.prepared.material.visual_chars} 字。时间点 · {minutesConfirmation.prepared.material.visual_sources?.map(f => formatElapsed(f.timeMs)).join("、")}</p>}
+        {minutesConfirmation.prepared.disclosure_required && (
+          <div
+            data-testid="meeting-minutes-disclosure-warning"
+            style={{
+              display: "grid",
+              gap: 4,
+              padding: 8,
+              border: `1px solid ${tokens.dangerBorder}`,
+              borderRadius: 6,
+              color: tokens.danger,
+              fontSize: 12,
+            }}
+          >
+            <strong>接收方尚未授权所需外发类别</strong>
+            <span>
+              目标接收方：{minutesConfirmation.prepared.target.model_name} · {minutesConfirmation.prepared.target.base_url}
+            </span>
+            {!!minutesConfirmation.prepared.missing_disclosure_categories?.length && (
+              <span>
+                缺失授权：{minutesConfirmation.prepared.missing_disclosure_categories.join("、")}
+              </span>
+            )}
+            <span>
+              请先在桌面设置中为该精确接收方开启上述外发授权，然后点击「授权后重新核对」。
+            </span>
+          </div>
+        )}
         <details><summary>预览本次文字</summary>
           <div style={{ maxHeight: 220, overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
             <strong>逐字稿</strong><div>{minutesConfirmation.text}</div>
@@ -3124,7 +3162,20 @@ export function MeetingPanel(props: {
             {minutesConfirmation.template && <><strong>自定义模板</strong><div>{minutesConfirmation.template}</div></>}
           </div>
         </details>
-        <button type="button" style={btnStyle(true)} onClick={confirmMinutes}>{minutesConfirmation.replacesEdited ? "确认发送并替换已校订纪要" : "确认发送并生成"}</button>
+        {minutesConfirmation.prepared.disclosure_required ? (
+          <button
+            type="button"
+            style={btnStyle(true)}
+            onClick={() => {
+              cancelMinutesConfirmation()
+              void generate()
+            }}
+          >
+            授权后重新核对
+          </button>
+        ) : (
+          <button type="button" style={btnStyle(true)} onClick={confirmMinutes}>{minutesConfirmation.replacesEdited ? "确认发送并替换已校订纪要" : "确认发送并生成"}</button>
+        )}
         <button type="button" style={btnStyle(false)} onClick={cancelMinutesConfirmation}>取消，保留文字</button>
       </section>}
 

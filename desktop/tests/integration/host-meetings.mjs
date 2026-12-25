@@ -692,6 +692,7 @@ try {
   }
   assert.equal((await inMeeting("live",{action:"prepare"})).code,"assistant_not_approved")
   await command("approve-assistant")
+  await command("grant-meeting-disclosure")
   const item={name:"glossary.md",content:Buffer.from("SYNTHETIC GLOSSARY").toString("base64")}
   const add=()=>inMeeting("material",{action:"add",kind:"knowledge",file:item})
   const selected=await add()

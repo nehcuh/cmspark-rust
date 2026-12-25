@@ -68,11 +68,17 @@ export async function exerciseManagement({ client, command, calls, pending, conn
   const title = await rpc("thread.generate_title", a, "thread.title_generated")
   assert.equal(title.thread.alias, "备份 [REDACTED]")
   assert.equal(title.mode, "rules")
+  const aTaints = (await row(a.thread_id)).source_taints
+  assert.equal(typeof aTaints, "number")
+  assert.equal(title.thread.source_taints, aTaints)
   const batch = await rpc("thread.batch_auto_title",
     { thread_ids:[a.thread_id,b.thread_id], only_empty:true }, "thread.batch_auto_title.completed")
-  assert.deepEqual(batch.updated, [{id:b.thread_id,alias:"备份 [REDACTED]"}])
+  const bTaints = (await row(b.thread_id)).source_taints
+  assert.equal(typeof bTaints, "number")
+  assert.deepEqual(batch.updated, [{id:b.thread_id,alias:"备份 [REDACTED]",source_taints:bTaints}])
   const update = await next("thread.updated", undefined, m => m.thread?.id===b.thread_id && m.thread?.alias==="备份 [REDACTED]")
   assert.equal(update.thread.preview, undefined)
+  assert.equal(update.thread.source_taints, bTaints)
   const scan = await rpc("thread.suggest_cleanup", {except_thread_id:"manage-held"}, "thread.cleanup_suggestions")
   assert(scan.suggestions.some(x=>x.thread_id==="manage-empty" && x.reason==="empty" && x.precheck))
   assert(!scan.suggestions.some(x=>x.thread_id==="manage-held"))

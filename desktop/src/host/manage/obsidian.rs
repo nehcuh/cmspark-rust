@@ -110,6 +110,7 @@ impl Download {
             if !approval.authorized(s) || s.host.digests.running.is_some() {
                 return Err("本机摘要授权不可用或仍有摘要任务在运行。".into());
             }
+            approval.check_sources(db, &[doc.thread.as_str()])?;
             Some(approval)
         } else {
             None
@@ -136,10 +137,12 @@ impl Download {
             })
     }
     fn check(&self, s: &Workspace, peer: u64, m: &Value) -> Result<()> {
-        if !self.authorized(s, peer)
-            || Export::load(s.local.as_ref().ok_or(EXPIRED)?, m)? != self.doc
-        {
+        let db = s.local.as_ref().ok_or(EXPIRED)?;
+        if !self.authorized(s, peer) || Export::load(db, m)? != self.doc {
             return Err(EXPIRED.into());
+        }
+        if let Some(model) = &self.model {
+            model.check_sources(db, &[self.doc.thread.as_str()])?;
         }
         Ok(())
     }
@@ -369,7 +372,18 @@ impl Workspace {
                     }
                     Proposal::Download(d) => {
                         let summary = if let Some(model) = &d.model {
-                            let rx = model.generate(d.doc.prompt())?;
+                            let rx = crate::update_origin(&this, cx, |s, _, _| {
+                                let db = s.local.as_ref().ok_or(EXPIRED)?;
+                                if !s.notes_current(id) || !d.authorized(s, peer) {
+                                    return Err(EXPIRED.to_owned());
+                                }
+                                model.generate_for_sources(
+                                    db,
+                                    &[d.doc.thread.as_str()],
+                                    d.doc.prompt(),
+                                )
+                            })
+                            .map_err(|_| EXPIRED)??;
                             let start = Instant::now();
                             loop {
                                 if start.elapsed() > Duration::from_secs(45)

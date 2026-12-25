@@ -9,18 +9,19 @@ const LOCATOR_LIMIT: u8 = 2;
 const MAX_ORIGINS: usize = 4096;
 const MAX_FROZEN: usize = 4096;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::host::browser) struct Memory {
     origins: BTreeMap<(String, String), Failures>,
     frozen: BTreeMap<(String, u64), Freeze>,
 }
 
+#[derive(Clone)]
 enum Freeze {
     Debugger,
     Origin,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Failures {
     count: u8,
     last: String,

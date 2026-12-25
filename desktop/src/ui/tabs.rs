@@ -38,28 +38,40 @@ impl Workspace {
         let tabs = &self.tabs;
         let mut card = v_flex()
             .w_full()
-            .gap_3()
-            .p_4()
-            .rounded(px(16.))
+            .gap_2()
+            .p_3()
+            .rounded(px(14.))
             .border_1()
             .border_color(cx.theme().border)
             .child(
-                h_flex().gap_3().child(badge("link", 0x5c57c9, cx)).child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(16.))
-                                .child("仅分享当前标签页"),
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(badge("link", 0x5c57c9, cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(15.))
+                                    .child("仅分享当前标签页"),
+                            )
+                            .child(muted(
+                                "只接收你在扩展侧栏选择的页面，内容不保存、不发给模型。",
+                                cx,
+                            )),
+                    )
+                    .when(tabs.owner().is_none() || tabs.extension().is_none(), |r| {
+                        r.child(
+                            Button::new("tab-pair")
+                                .small()
+                                .label("粘贴扩展 ID")
+                                .on_click(cx.listener(|s, _, _, cx| s.pair_tab(cx))),
                         )
-                        .child(muted(
-                            "只接收你在扩展侧栏选择的页面，内容不保存、不发给模型。",
-                            cx,
-                        )),
-                ),
+                    }),
             );
         if let (Some(owner), Some(id)) = (tabs.owner(), tabs.extension()) {
             card=card.child(h_flex().gap_2().flex_wrap()
@@ -117,45 +129,6 @@ impl Workspace {
                     );
                 }
             }
-        } else {
-            card = card.child(
-                h_flex()
-                    .gap_3()
-                    .child(muted("临时分享请在侧栏点「仅连接当前页」复制扩展 ID。连接整个工作区请点「配对」。", cx).flex_1())
-                    .child(
-                        Button::new("tab-pair")
-                            .small()
-                            .label("粘贴扩展 ID")
-                            .on_click(cx.listener(|s, _, _, cx| s.pair_tab(cx))),
-                    ),
-            );
-        }
-        #[cfg(feature = "native-runtime")]
-        if self.local.is_some() {
-            card = v_flex()
-                .gap_3()
-                .child(
-                    h_flex()
-                        .gap_3()
-                        .justify_between()
-                        .child(muted(
-                            if self.host.peers.is_empty() {
-                                "连接 Chrome 扩展，使用本机工作区"
-                            } else {
-                                "Chrome 扩展已连接"
-                            },
-                            cx,
-                        ))
-                        .when(self.host.peers.is_empty(), |r| {
-                            r.child(
-                                Button::new("web-pair")
-                                    .primary()
-                                    .label("配对")
-                                    .on_click(cx.listener(|s, _, _, cx| s.quick_pair(cx))),
-                            )
-                        }),
-                )
-                .child(card);
         }
         card.when(!tabs.notice.is_empty(), |v| v.child(muted(tabs.notice, cx)))
     }

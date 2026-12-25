@@ -20,7 +20,13 @@ import { reviewThread, reviewPath, reviewModel, exerciseReview } from "./host-br
 
 const extension = realpathSync(process.env.CMSPARK_TEST_EXTENSION ||
   fileURLToPath(new URL("../../../chrome-extension/build/chrome-mv3-prod", import.meta.url)))
-const extensionId = createHash("sha256").update(extension).digest("hex").slice(0, 32)
+// Chromium `crx_file::id_util::GenerateIdForPath` uppercases the Windows drive letter
+// and hashes native FilePath bytes (UTF-16LE on Windows, UTF-8 on POSIX).
+const normalizedExtension = process.platform === "win32"
+  ? extension.replace(/^[a-z]:/, (m) => m.toUpperCase())
+  : extension
+const extensionPathBytes = Buffer.from(normalizedExtension, process.platform === "win32" ? "utf16le" : "utf8")
+const extensionId = createHash("sha256").update(extensionPathBytes).digest("hex").slice(0, 32)
   .replace(/./g, x => String.fromCharCode(97 + parseInt(x, 16)))
 // Set CMSPARK_TEST_MCP_BIN to the standalone app binary to run only the outbound MCP flow.
 const browser = process.env.CMSPARK_TEST_CHROME
@@ -109,10 +115,11 @@ let flow = "deny"
 const issued = []
 const desktopItems = ["ITEM_PLUM", "ITEM_MAPLE", "ITEM_OAK"]
 const localDate = /设备本地日期 \d{4}-\d{2}-\d{2}（星期[一二三四五六日]，UTC[+-]\d{2}:\d{2}）/u
-// Keep an explicit decision for every legacy BrowserBridge operation. Newly
-// added names must be reviewed before the integration fixture accepts them.
-const allowed = ["list_tabs","browser_download","downloads_find","screenshot","analyze_image","create_tab","close_tab","get_page_text","get_visible_page_structure","get_interactive_snapshot",
+// Keep an explicit decision for every legacy BrowserBridge operation plus negotiated v2 tools.
+// Newly added names must be reviewed before the integration fixture accepts them.
+const allowedV1 = ["list_tabs","browser_download","downloads_find","screenshot","analyze_image","create_tab","close_tab","get_page_text","get_visible_page_structure","get_interactive_snapshot",
   "get_element_info","click","type","scroll","scroll_to","press_key","wait_for","hover","dblclick","select_option","navigate","fill_form","drag_and_drop"]
+const allowed = [...allowedV1, "activate_link"]
 const desktopTools = ["code_review_create","code_review_read","code_review_assess","code_review_render",
   "draft_create","draft_update","draft_read","draft_render","search_threads","thread_recall","use_skill","search_knowledge","browser_sources",
   "record_experience","skill_install","board_claim_intent","board_heartbeat_intent",
@@ -130,7 +137,7 @@ for(const grants of [manifest.permissions,manifest.optional_permissions]) assert
 assert(!source.includes("chrome.cookies"))
 const bridge = source.slice(source.indexOf("switch (toolName)"), source.indexOf("Unknown tool:"))
 const legacy = Array.from(bridge.matchAll(/case\s+"([^"]+)":/g), m => m[1])
-assert.deepEqual([...legacy,"get_interactive_snapshot"].sort(), [...allowed,...excluded].sort())
+assert.deepEqual([...legacy,"get_interactive_snapshot"].sort(), [...allowedV1,...excluded].sort())
 function decide(request) {
   assert.equal(request.stream, false)
   if(flow==="turn-context") {
@@ -150,19 +157,43 @@ function decide(request) {
   if (flow === "deny" && round === 3) {
     assert.equal("tools" in request, false)
     assert.equal(request.messages.at(-1).role, "tool")
-    assert.deepEqual(JSON.parse(request.messages.at(-1).content), { success: false, error_code: "user_denied" })
+    assert.deepEqual(JSON.parse(request.messages.at(-1).content), {
+      success: false,
+      error_code: "user_denied",
+      proven_not_dispatched: true,
+      dispatched: false,
+    })
     round++
     return []
   }
   if(flow==="file-denied" && round===2){
     assert.equal("tools" in request,false)
-    assert.deepEqual(JSON.parse(request.messages.at(-1).content),{success:false,error_code:"user_denied"})
+    assert.deepEqual(JSON.parse(request.messages.at(-1).content),{success:false,error_code:"user_denied",proven_not_dispatched:true,dispatched:false})
     round++
     return []
   }
   if (flow==="article-denied" && round===3) {
     assert.equal("tools" in request,false)
-    assert.deepEqual(JSON.parse(request.messages.at(-1).content),{success:false,error_code:"user_denied"})
+    assert.deepEqual(JSON.parse(request.messages.at(-1).content),{success:false,error_code:"user_denied",proven_not_dispatched:true,dispatched:false})
+    round++
+    return []
+  }
+  if (flow==="article-stale" && round===3) {
+    assert.equal(request.messages.at(-1).role,"tool")
+    assert.deepEqual(JSON.parse(request.messages.at(-1).content),{success:false,proven_not_dispatched:true,dispatched:false,error:"TASK_TAB_NOT_STARTED",error_code:"TASK_TAB_NOT_STARTED"})
+    round++
+    return []
+  }
+  if (flow === "cross" && round === 3) {
+    assert.equal(request.messages.at(-1).role, "tool")
+    const err = JSON.parse(request.messages.at(-1).content)
+    assert.equal(err.success, false)
+    assert.equal(err.error_code, "invalid_arguments")
+    assert.equal(err.retryable, true)
+    assert.equal(err.proven_not_dispatched, true)
+    assert.equal(err.dispatched, false)
+    assert.equal(typeof err.message, "string")
+    assert(err.message.length > 0)
     round++
     return []
   }
@@ -180,7 +211,7 @@ function decide(request) {
     assert.equal("tools" in request,false)
     if(flow==="picture-denied"){
       assert.equal(request.messages.at(-1).role,"tool")
-      assert.deepEqual(JSON.parse(request.messages.at(-1).content),{success:false,error_code:"user_denied"})
+      assert.deepEqual(JSON.parse(request.messages.at(-1).content),{success:false,error_code:"user_denied",proven_not_dispatched:true,dispatched:false})
       assert(!JSON.stringify(request.messages).includes("base64,"))
     }else{
       const content=request.messages.at(-1).content
@@ -322,7 +353,7 @@ function decide(request) {
         return [call]
       }
       case 2:
-        assert.deepEqual(data,{filename,bytes,state:"completed",transport:"downloads",source:"download"})
+        assert.deepEqual(data,{dispatched:"browser_download",filename,bytes,state:"completed",transport:"downloads",source:"download"})
         return [tool("downloads_find",{filenameHint})]
       case 3:
         assert.deepEqual(data,{matches:[{filename,bytes,source:"cache"}],count:1,search_mode:"current_tab"})
@@ -380,7 +411,7 @@ function decide(request) {
         assert.notEqual(data.id,tabId)
         tabId=data.id
         return [tool("close_tab")]
-      case 3: assert.deepEqual(data,{closed:true,tabId});return []
+      case 3: assert.deepEqual(data,{closed:true,tabId,dispatched:"close_tab"});return []
       default: throw Error("Unexpected tab lifecycle call")
     }
   }
@@ -1125,6 +1156,8 @@ async function exerciseBrowser() {
   rust.stdin.write("toggle\n")
   const enabled = await wait("enable tools", () => records.find(v => v.action === "toggle"))
   assert(enabled.tools && enabled.peers === 1)
+  rust.stdin.write("grant-fixture-disclosure\n")
+  await wait("grant fixture disclosure", () => records.find(v => v.action === "grant-fixture-disclosure"))
   // Keep the test page in the foreground of its window. Chrome defers
   // scroll event delivery while the extension UI covers a background tab.
   const page = (await send("Target.getTargets")).targetInfos.find(t => t.url === origin + "/")
@@ -1335,9 +1368,9 @@ async function exerciseBrowser() {
       await confirm("list_tabs")
       await confirm("get_page_text")
     }
-    await received(kind==="article-redirect" || kind==="article-stale"?"chat.error":"chat.done")
+    await received(kind==="article-redirect"?"chat.error":"chat.done")
     if(kind==="article-redirect") assert.equal(await panel.read("window.articleWarning"),true)
-    assert.equal(round,kind==="article-open"?6:kind==="article-denied"?4:3)
+    assert.equal(round,kind==="article-open"?6:kind==="article-denied"||kind==="article-stale"?4:3)
     assert.deepEqual(articleRequests.splice(0),kind==="article-open"?[articleTarget]:
       kind==="article-redirect"?[articleRedirect,articleFinal]:[])
     const opened=await panel.read("chrome.tabs.query({}).then(t=>t.filter(v=>v.url?.startsWith("+JSON.stringify(new URL(articleTarget).origin+"/")+")).map(v=>({id:v.id,url:v.url,active:v.active})))")
@@ -1578,9 +1611,9 @@ async function exerciseBrowser() {
   await start()
   await confirm("list_tabs")
   await confirm("get_interactive_snapshot")
-  await received("chat.error")
+  await received("chat.done")
   assert.deepEqual(issued.splice(0),["navigate"])
-  assert.equal(round,3)
+  assert.equal(round,4)
   assert.equal(sessionViews.length,2)
   flow="switch"
   await sleep(850)

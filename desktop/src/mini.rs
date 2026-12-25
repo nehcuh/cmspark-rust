@@ -14,7 +14,7 @@ mod region;
 mod shot;
 pub(crate) mod tasks;
 mod todo;
-mod tools;
+pub(crate) mod tools;
 
 const HOLD: Duration = Duration::from_millis(450);
 

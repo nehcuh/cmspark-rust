@@ -61,12 +61,64 @@ fn valid_extension(extension: &str) -> bool {
     extension.len() == 32 && extension.bytes().all(|b| matches!(b, b'a'..=b'p'))
 }
 
+#[derive(Default)]
+struct PeerTable {
+    active: HashMap<u64, Peer>,
+    disconnected: std::collections::HashSet<u64>,
+}
+
+impl std::ops::Deref for PeerTable {
+    type Target = HashMap<u64, Peer>;
+    fn deref(&self) -> &Self::Target {
+        &self.active
+    }
+}
+
+impl std::ops::DerefMut for PeerTable {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.active
+    }
+}
+
+impl PeerTable {
+    /// Atomically remove a peer, immediately tripping every bound worker cancel
+    /// handle, and mark it disconnected ONLY when it completed authentication AND
+    /// UI registration (`R17-P1-06`, `R17-P2-09`, `R18-P1-05`, `R18-P2-06`).
+    fn remove_peer(&mut self, peer: u64) -> bool {
+        let Some(removed) = self.active.remove(&peer) else {
+            return false;
+        };
+        for weak in &removed.cancels {
+            if let Some(cancel) = weak.upgrade() {
+                cancel.store(true, Ordering::Release);
+            }
+        }
+        if removed.authenticated && removed.ui_registered {
+            self.disconnected.insert(peer);
+        }
+        true
+    }
+
+    fn clear_peers(&mut self) {
+        for (id, peer) in self.active.drain() {
+            for weak in &peer.cancels {
+                if let Some(cancel) = weak.upgrade() {
+                    cancel.store(true, Ordering::Release);
+                }
+            }
+            if peer.authenticated && peer.ui_registered {
+                self.disconnected.insert(id);
+            }
+        }
+    }
+}
+
 struct Shared {
     extension: OnceLock<String>,
     enrollment: Option<(PathBuf, Instant)>,
     tx: Sender<Event>,
     closing: AtomicBool,
-    peers: Mutex<HashMap<u64, Peer>>,
+    peers: Mutex<PeerTable>,
     auth_epoch: AtomicU64,
     key: Mutex<Arc<Zeroizing<String>>>,
 }
@@ -74,8 +126,12 @@ struct Shared {
 struct Peer {
     socket: TcpStream,
     authenticated: bool,
+    ui_registered: bool,
     pending: Arc<AtomicUsize>,
     queue: SyncSender<Outbound>,
+    // Weak handles auto-expire when a turn ends, avoiding unbounded growth or
+    // duplicate registrations over persistent connections (`R19-P2-05`).
+    cancels: Vec<std::sync::Weak<AtomicBool>>,
 }
 
 // Lifetime accounting for each direction of one connection. A frame keeps
@@ -93,6 +149,11 @@ impl Credit {
             used: used.clone(),
             cost,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self::reserve(&Arc::new(AtomicUsize::new(0)), 1)
     }
 }
 
@@ -305,7 +366,7 @@ impl Server {
             }
         };
         let mut key = self.shared.key.lock().unwrap();
-        self.shared.peers.lock().unwrap().clear();
+        self.shared.clear_peers();
         self.key = Arc::new(next);
         *key = self.key.clone();
         Ok(())
@@ -319,6 +380,60 @@ impl Server {
             .unwrap()
             .get(&peer)
             .is_some_and(|p| p.authenticated)
+    }
+
+    /// True when an authenticated wire peer was removed (socket closed, backpressure-dropped,
+    /// rotated, or stopped), even before `Update::Disconnect` reaches the UI loop
+    /// (`R16-P1-03`, `R17-P1-06`). Synthetic test peers never registered with `wire::Server` return false.
+    pub fn was_disconnected(&self, peer: u64) -> bool {
+        self.shared
+            .peers
+            .lock()
+            .unwrap()
+            .disconnected
+            .contains(&peer)
+    }
+
+    pub(super) fn forget_disconnected(&self, peer: u64) {
+        self.shared.peers.lock().unwrap().disconnected.remove(&peer);
+    }
+
+    /// Bind a worker cancellation flag directly to a known wire peer's lifetime (`R18-P1-05`).
+    /// Returns:
+    /// - `Some(true)` if `peer` is currently active & authenticated (flag will trip immediately on drop);
+    /// - `Some(false)` if `peer` is unauthenticated or already disconnected (flag tripped now);
+    /// - `None` if `peer` was never registered with this `wire::Server` (synthetic test peer).
+    pub(crate) fn bind_cancel_if_known(&self, peer: u64, cancel: Arc<AtomicBool>) -> Option<bool> {
+        let mut peers = self.shared.peers.lock().unwrap();
+        if let Some(p) = peers.active.get_mut(&peer) {
+            if p.authenticated {
+                p.cancels.retain(|w| w.strong_count() > 0);
+                let ptr = Arc::as_ptr(&cancel);
+                if !p.cancels.iter().any(|w| w.as_ptr() == ptr) {
+                    p.cancels.push(Arc::downgrade(&cancel));
+                }
+                Some(true)
+            } else {
+                cancel.store(true, Ordering::Release);
+                Some(false)
+            }
+        } else if peers.disconnected.contains(&peer) {
+            cancel.store(true, Ordering::Release);
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bound_cancel_count_for_test(&self, peer: u64) -> Option<usize> {
+        self.shared
+            .peers
+            .lock()
+            .unwrap()
+            .active
+            .get(&peer)
+            .map(|p| p.cancels.len())
     }
 
     /// Read both facts under the handshake lock. A short second connection
@@ -349,19 +464,19 @@ impl Server {
                 })
                 .is_err()
         {
-            peers.remove(&peer);
+            peers.remove_peer(peer);
             return false;
         }
         true
     }
 
     pub fn disconnect(&self, peer: u64) {
-        self.shared.peers.lock().unwrap().remove(&peer);
+        self.shared.drop_peer(peer);
     }
 
     pub fn stop(&mut self) {
         self.shared.closing.store(true, Ordering::Release);
-        self.shared.peers.lock().unwrap().clear();
+        self.shared.clear_peers();
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
             let _ = worker.join();
@@ -387,6 +502,14 @@ impl Shared {
         self.closing.load(Ordering::Acquire) || self.tx.is_closed()
     }
 
+    fn drop_peer(&self, peer: u64) {
+        self.peers.lock().unwrap().remove_peer(peer);
+    }
+
+    fn clear_peers(&self) {
+        self.peers.lock().unwrap().clear_peers();
+    }
+
     fn emit(&self, update: Update) -> bool {
         self.tx.try_send(Event::Host(update)).is_ok()
     }
@@ -405,8 +528,10 @@ impl Shared {
             Peer {
                 socket,
                 authenticated: false,
+                ui_registered: false,
                 pending: pending.clone(),
                 queue,
+                cancels: Vec::new(),
             },
         );
         let shared = self.clone();
@@ -414,7 +539,7 @@ impl Shared {
             .name(format!("extension-{id}"))
             .spawn(move || {
                 let connected = session::serve(raw, &shared, id, rx);
-                shared.peers.lock().unwrap().remove(&id);
+                shared.drop_peer(id);
                 // After a full UI queue, keep the bounded worker slot until
                 // cleanup is observed. Never block Server::stop on the UI.
                 if connected {
@@ -483,7 +608,7 @@ fn listen(listener: TcpListener, shared: Arc<Shared>) {
         }
     }
     drop(listener);
-    shared.peers.lock().unwrap().clear();
+    shared.clear_peers();
     for worker in workers {
         let _ = worker.join();
     }

@@ -99,7 +99,12 @@ impl Workspace {
             menu::raise(window, cx);
             return Ok(());
         }
-        let row = db.expand_quick(thread, project, draft)?;
+        let quick_taints = if editor.quick {
+            self.studio.quick.draft_taints.clone()
+        } else {
+            crate::store::taints::TaintSet::public()
+        };
+        let row = db.expand_quick_with_taints(thread, project, draft, &quick_taints)?;
         if project.is_some() {
             self.host.quick_projects_changed(db);
         }
@@ -115,8 +120,10 @@ impl Workspace {
         if !self.local.as_ref().is_some_and(|db| db.selected == row) || self.unread_draft {
             return Err("主窗口没有打开该会话，请核对草稿。".into());
         }
-        if editor.web.is_some() && !self.sending() {
-            self.host.web_draft = Some(self.id());
+        if let Some(web) = &editor.web
+            && !self.sending()
+        {
+            self.host.web_draft = Some((self.id(), web.suggested));
         }
         if editor.quick {
             self.studio.quick.draft.clear();

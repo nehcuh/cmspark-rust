@@ -243,6 +243,8 @@ fn external_confirmation_is_distinct_from_dispatched_result_even_for_navigation(
             }
             "forged_receipt" => {
                 let call = execute(&mut b, req);
+                b.commit_prepared_frame(call["tool_call_id"].as_str().unwrap())
+                    .unwrap();
                 let mut msg = receipt(&call, Value::Null);
                 msg["result"] = json!({"success":false,"error_code":"user_denied"});
                 b.handle(1, &msg);

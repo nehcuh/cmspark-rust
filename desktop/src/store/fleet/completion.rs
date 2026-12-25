@@ -10,8 +10,18 @@ impl Store {
         }
         let mut data = board.clone();
         data["intents"] = json!([]); // Projected from the one plan on read.
-        self.db.execute("INSERT INTO native_board(owner,board) VALUES(?,?) ON CONFLICT(owner) DO UPDATE SET board=excluded.board",
+        let tx = self.savepoint("store_board")?;
+        let preexisted: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_board WHERE owner=?1)",
+                [owner],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        tx.execute("INSERT INTO native_board(owner,board) VALUES(?,?) ON CONFLICT(owner) DO UPDATE SET board=excluded.board",
             params![owner,data.to_string()]).map_err(db_error)?;
+        self.record_fleet_artifact_taints(owner, "board", &taints::TaintSet::public(), preexisted)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -50,7 +60,7 @@ impl Store {
     }
 
     pub(crate) fn abandon_board(&self, owner: i64, expected: &str) -> Result<Value> {
-        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let tx = self.savepoint("abandon_board")?;
         self.ensure_parent_removable(owner)?;
         if self.ticket_for(owner).is_some() {
             return Err("BOARD_PENDING".into());
@@ -69,7 +79,7 @@ impl Store {
         board["updated_at"] = json!(now);
         self.store_board(owner, &board)?;
         let after = self.board(owner)?;
-        tx.commit().map_err(db_error)?;
+        tx.commit()?;
         Ok(after)
     }
 
@@ -172,7 +182,7 @@ impl Store {
             .as_str()
             .filter(|q| !q.trim().is_empty() && q.encode_utf16().count() <= 2000)
             .ok_or("INVALID_FACT")?;
-        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let tx = self.savepoint("confirm_fact")?;
         if args["reviewed_board"] != self.board_proposal(owner, args, false)? {
             return Err("BOARD_CHANGED".into());
         }
@@ -189,11 +199,11 @@ impl Store {
         );
         board["updated_at"] = json!(now);
         self.store_board(owner, &board)?;
-        tx.commit().map_err(db_error)?;
+        tx.commit()?;
         Ok(id)
     }
     pub(crate) fn complete_board(&self, owner: i64, args: &Value) -> Result<Value> {
-        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let tx = self.savepoint("complete_board")?;
         if args["reviewed_board"] != self.board_proposal(owner, args, true)? {
             return Err("BOARD_CHANGED".into());
         }
@@ -206,7 +216,7 @@ impl Store {
         board["completion"] = json!({"supporting_fact_ids":args["supporting_fact_ids"],"residual_risks":args["residual_risks"],
             "goal_summary":args["goal_summary"],"empty_complete":args["empty_complete"]==true,"empty_complete_reason":args["empty_complete_reason"]});
         self.store_board(owner, &board)?;
-        tx.commit().map_err(db_error)?;
+        tx.commit()?;
         Ok(json!({"status":"completed","completed_at":now,"completion":board["completion"]}))
     }
 }

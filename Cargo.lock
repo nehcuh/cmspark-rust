@@ -1183,14 +1183,14 @@ dependencies = [
 
 [[package]]
 name = "cmspark-lease"
-version = "2.6.0"
+version = "3.0.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "cmspark-native"
-version = "2.6.0"
+version = "3.0.0"
 dependencies = [
  "async-channel",
  "async-io",
@@ -1201,6 +1201,8 @@ dependencies = [
  "cpal",
  "dispatch2",
  "embed-resource",
+ "encoding_rs",
+ "flate2",
  "gpui-kit",
  "hex",
  "html5ever",

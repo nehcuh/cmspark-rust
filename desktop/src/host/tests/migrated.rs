@@ -121,6 +121,15 @@ fn imported_caps_apply_to_actual_definitions_and_to_dispatch(cx: &mut TestAppCon
             s.connection_state=connection::State::new(base.clone().into());
             s.endpoint=base;
             s.chosen="fixture".into();
+            if let (Some(db), Some(receiver)) = (&s.local, s.current_receiver()) {
+                for cat in [
+                    crate::store::taints::DataCategory::LocalFilesDisclosure,
+                    crate::store::taints::DataCategory::TabMetadataDisclosure,
+                    crate::store::taints::DataCategory::LoggedInChromeRead,
+                ] {
+                    let _ = db.grant_receiver_category(&receiver, cat);
+                }
+            }
             for (alias,policy,_) in cases {
                 let db=s.local.as_ref().unwrap();
                 let row=db.list(alias,false).unwrap()[0].id;
@@ -143,7 +152,10 @@ fn imported_caps_apply_to_actual_definitions_and_to_dispatch(cx: &mut TestAppCon
                     assert!(body.get("tools").is_none(),"{alias}");
                 }
                 let (reply,rx)=async_channel::bounded(1);
-                s.host.dispatch(db, ToolRequest{ticket,name:"click".into(),args:json!({}),reply});
+                s.host.dispatch(
+                    db,
+                    ToolRequest::new_for_test(ticket, "click", json!({}), reply),
+                );
                 let err=rx.try_recv().unwrap().err().unwrap();
                 assert_eq!(err,if policy=="plan_readonly"{"loop_off"}else{"此对话没有授权该工具"});
                 let deadline=Instant::now()+Duration::from_secs(4);

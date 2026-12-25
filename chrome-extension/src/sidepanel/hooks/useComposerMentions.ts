@@ -18,6 +18,9 @@ export type UseComposerMentionsOpts = {
   textareaRef: { current: HTMLTextAreaElement | null }
   openCompose: () => void
   setComposeOpen: (open: boolean) => void
+  threadRefs?: AtThreadChoice[]
+  setThreadRefs?: (value: AtThreadChoice[] | ((prev: AtThreadChoice[]) => AtThreadChoice[])) => void
+  onInsertThreadRef?: (newText: string, choice: AtThreadChoice) => void
 }
 
 export function useComposerMentions({
@@ -26,6 +29,9 @@ export function useComposerMentions({
   textareaRef,
   openCompose,
   setComposeOpen,
+  threadRefs: controlledThreadRefs,
+  setThreadRefs: setControlledThreadRefs,
+  onInsertThreadRef,
 }: UseComposerMentionsOpts) {
   const { state, dispatch } = useAgentStore()
   const { openPanelForce, closePanel } = useContextPanelHost()
@@ -33,7 +39,9 @@ export function useComposerMentions({
   const [slashQuery, setSlashQuery] = useState("")
   const [atVisible, setAtVisible] = useState(false)
   const [atQuery, setAtQuery] = useState("")
-  const [threadRefs, setThreadRefs] = useState<AtThreadChoice[]>([])
+  const [localThreadRefs, setLocalThreadRefs] = useState<AtThreadChoice[]>([])
+  const threadRefs = controlledThreadRefs ?? localThreadRefs
+  const setThreadRefs = setControlledThreadRefs ?? setLocalThreadRefs
 
   // Detect slash command: check if cursor is after a "/" at start or after space
   const detectSlash = useCallback((value: string, cursorPos: number) => {
@@ -117,7 +125,11 @@ export function useComposerMentions({
     const afterCursor = text.substring(cursorPos)
     const insert = `@「${choice.title}」 `
     const newText = text.substring(0, atIdx) + insert + afterCursor
-    setText(newText)
+    if (onInsertThreadRef) {
+      onInsertThreadRef(newText, choice)
+    } else {
+      setText(newText)
+    }
     setAtVisible(false)
     setThreadRefs((prev) => {
       if (prev.some((r) => r.id === choice.id)) return prev

@@ -34,6 +34,9 @@ fn read(events: &async_channel::Receiver<Event>) -> Event {
     let start = Instant::now();
     loop {
         if let Ok(event) = events.try_recv() {
+            if matches!(event, Event::Diagnostic(..)) {
+                continue;
+            }
             return event;
         }
         assert!(
@@ -65,11 +68,11 @@ fn no_tool_no_receipt_and_denied_or_stale_approval_never_allow_a_second_call(
                     .contains("演示应用")
             );
             assert!(!msg.to_string().contains("/fixture/"));
-            let call = |id: &str| json!({"id":id,"type":"function","function":{"name":TOOL,"arguments":"{\"action\":\"open\"}"}});
+            let call = |id: &str, action: &str| json!({"id":id,"type":"function","function":{"name":TOOL,"arguments":json!({"action":action}).to_string()}});
             let mut message = json!({"role":"assistant","content":"已完成，已打开演示应用"});
             let mut finish = "stop";
             if scenario != "fabricated" {
-                message["tool_calls"] = json!([call("first"), call("second")]);
+                message["tool_calls"] = json!([call("first", "open"), call("second", "inspect")]);
                 finish = "tool_calls";
             }
             let body = json!({"choices":[{"finish_reason":finish,"message":message}]}).to_string();
@@ -84,6 +87,15 @@ fn no_tool_no_receipt_and_denied_or_stale_approval_never_allow_a_second_call(
                 s.address_changed(w, cx);
                 s.model.update(cx, |v, cx| v.set_value("fixture", w, cx));
                 s.settings(true, w, cx);
+                let receiver = s.current_receiver().unwrap();
+                s.local
+                    .as_ref()
+                    .unwrap()
+                    .grant_receiver_category(
+                        &receiver,
+                        crate::store::taints::DataCategory::LocalFilesDisclosure,
+                    )
+                    .unwrap();
                 s.page(Page::Chat, w, cx);
                 let app = control::fixture();
                 let ep = s.active_endpoint().unwrap();
@@ -130,7 +142,7 @@ fn no_tool_no_receipt_and_denied_or_stale_approval_never_allow_a_second_call(
             app.update(cx, |s, cx| {
                 let mut result = read(&events);
                 if scenario != "fabricated" && !matches!(result, Event::Done(..)) {
-                    let Event::ToolReceipt(_, ref name, outcome) = result else {
+                    let Event::ToolReceipt(_, ref name, outcome, _) = result else {
                         panic!("unexpected execution")
                     };
                     assert_eq!(name, TOOL);
@@ -222,6 +234,9 @@ fn literal_never_accepts_injected_controls_or_secrets() {
 fn preview_open_produces_a_plan_and_background_never_launches() {
     for mode in [Mode::Guide, Mode::Preview, Mode::Background] {
         let (tx, rx) = async_channel::bounded(4);
+        let (settlement_tx, _settlement_rx) = async_channel::unbounded();
+        let primary_sent = std::cell::Cell::new(0u64);
+        let used_fallback = std::cell::Cell::new(false);
         let session = Arc::new(Session {
             origin: Origin::Main,
             app: Box::new(control::fixture()),
@@ -233,21 +248,46 @@ fn preview_open_produces_a_plan_and_background_never_launches() {
         });
         let mut controls = Controls::new(mode == Mode::Background);
         let action = json!({"action":"open"});
-        let outcome = session.execute(&tx, &mut controls, &action, "打开");
+        let mut approval_wait = Duration::ZERO;
+        let mut dispatched = false;
+        let channels = DispatchChannels {
+            tx: &tx,
+            settlement_tx: &settlement_tx,
+            primary_sent: &primary_sent,
+            used_fallback: &used_fallback,
+        };
+        let mut exec = ExecutionContext {
+            controls: &mut controls,
+            request: "打开",
+            remaining_active: Duration::from_secs(30),
+            approval_wait_out: &mut approval_wait,
+            dispatched_out: &mut dispatched,
+        };
+        let outcome = session.execute(&channels, &action, &mut exec);
         if mode == Mode::Preview {
             assert_eq!(outcome.unwrap()["executed"], false);
+            assert_eq!(primary_sent.get(), 1);
             let Event::Chunk(19, s) = rx.try_recv().unwrap() else {
                 panic!("unexpected approval or write")
             };
             assert!(s.contains("预演") && s.contains("未执行"));
         } else {
             assert!(outcome.is_err());
+            assert_eq!(primary_sent.get(), 0);
         }
+        assert!(!dispatched);
         assert!(rx.is_empty());
         session.cancel.store(true, Ordering::Release);
+        let mut exec_cancelled = ExecutionContext {
+            controls: &mut controls,
+            request: "打开",
+            remaining_active: Duration::from_secs(30),
+            approval_wait_out: &mut approval_wait,
+            dispatched_out: &mut dispatched,
+        };
         assert!(
             session
-                .execute(&tx, &mut controls, &action, "打开")
+                .execute(&channels, &action, &mut exec_cancelled)
                 .is_err()
         );
         assert!(rx.is_empty());
@@ -276,6 +316,15 @@ fn guidance_never_offers_tools_or_sends_the_selected_path(cx: &mut TestAppContex
             s.address_changed(w, cx);
             s.model.update(cx, |v, cx| v.set_value("fixture", w, cx));
             s.settings(true, w, cx);
+            let receiver = s.current_receiver().unwrap();
+            s.local
+                .as_ref()
+                .unwrap()
+                .grant_receiver_category(
+                    &receiver,
+                    crate::store::taints::DataCategory::LocalFilesDisclosure,
+                )
+                .unwrap();
             s.page(Page::Chat, w, cx);
             let db = s.local.as_mut().unwrap();
             let req = db.begin_app("如何搜索").unwrap();
@@ -388,15 +437,66 @@ fn preview_caches_one_approved_inspection_and_counts_only_distinct_plans() {
 
 #[gpui_kit::test]
 fn preview_closed_app_retains_plan_and_never_prompts_to_open(cx: &mut TestAppContext) {
-    let (base, server) = crate::inference::tests::serve(|socket, _, _| {
-        let steps = [
-            json!({"action":"open"}),
-            json!({"action":"inspect"}),
-            json!({"action":"press","control":"guessed"}),
-        ];
-        let calls=steps.iter().enumerate().map(|(i,step)|json!({"id":format!("step{i}"),"type":"function","function":{"name":TOOL,"arguments":step.to_string()}})).collect::<Vec<_>>();
-        let payload=json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"虚假完成","tool_calls":calls}}]}).to_string();
-        write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",payload.len(),payload).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        // Round 1 proposes an invalid batch containing a guessed control id;
+        // whole-batch deterministic preflight must reject all 3 calls with 0 actions.
+        let (_, r1) = serve_on(listener.try_clone().unwrap(), |socket, _, _| {
+            let steps = [
+                json!({"action":"open"}),
+                json!({"action":"inspect"}),
+                json!({"action":"press","control":"guessed"}),
+            ];
+            let calls = steps
+                .iter()
+                .enumerate()
+                .map(|(i, step)| {
+                    json!({"id":format!("step{i}"),"type":"function","function":{"name":TOOL,"arguments":step.to_string()}})
+                })
+                .collect::<Vec<_>>();
+            let payload = json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"虚假完成","tool_calls":calls}}]}).to_string();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+            .unwrap();
+        });
+        r1.join().unwrap();
+        // Round 2 retries with valid preview steps (no guessed control id).
+        let (_, r2) = serve_on(listener.try_clone().unwrap(), |socket, _, _| {
+            let steps = [json!({"action":"open"}), json!({"action":"inspect"})];
+            let calls = steps
+                .iter()
+                .enumerate()
+                .map(|(i, step)| {
+                    json!({"id":format!("retry{i}"),"type":"function","function":{"name":TOOL,"arguments":step.to_string()}})
+                })
+                .collect::<Vec<_>>();
+            let payload = json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"虚假完成","tool_calls":calls}}]}).to_string();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+            .unwrap();
+        });
+        r2.join().unwrap();
+        // Round 3 returns a clean tool-free summary after Round 2 preview receipts.
+        let (_, r3) = serve_on(listener, |socket, _, _| {
+            let payload = json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"已保留预览计划，等待用户手动打开应用。"}}]}).to_string();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+            .unwrap();
+        });
+        r3.join().unwrap();
     });
     let (win, ws) = fixture(cx, false);
     let (tx, events) = async_channel::bounded(8);
@@ -407,6 +507,15 @@ fn preview_closed_app_retains_plan_and_never_prompts_to_open(cx: &mut TestAppCon
             s.address_changed(w, cx);
             s.model.update(cx, |v, cx| v.set_value("fixture", w, cx));
             s.settings(true, w, cx);
+            let receiver = s.current_receiver().unwrap();
+            s.local
+                .as_ref()
+                .unwrap()
+                .grant_receiver_category(
+                    &receiver,
+                    crate::store::taints::DataCategory::LocalFilesDisclosure,
+                )
+                .unwrap();
             s.page(Page::Chat, w, cx);
             let req = s
                 .local
@@ -541,4 +650,221 @@ fn null_optionals_cannot_escape_snapshot_cache_or_block_read_only_handoff() {
                 .is_err()
         );
     }
+}
+
+#[test]
+fn r13_p1_10_and_p2_04_app_batch_state_simulation_and_nullable_schema() {
+    // R13-P1-10: Assisted-mode batch preflight simulates Controls binding/snapshot transitions.
+    let controls = Controls::default();
+    let dup_open = preflight_app_batch(
+        &[
+            (TOOL.into(), json!({"action": "open"})),
+            (TOOL.into(), json!({"action": "open"})),
+        ],
+        &controls,
+        Mode::Assisted,
+        "打开演示应用",
+        false,
+    )
+    .unwrap_err();
+    assert!(dup_open[0].is_none() && dup_open[1].is_some());
+
+    let inspect_then_open = preflight_app_batch(
+        &[
+            (TOOL.into(), json!({"action": "inspect"})),
+            (TOOL.into(), json!({"action": "open"})),
+        ],
+        &controls,
+        Mode::Assisted,
+        "打开并查看演示应用",
+        false,
+    )
+    .unwrap_err();
+    assert!(inspect_then_open[0].is_none() && inspect_then_open[1].is_some());
+
+    // Positive controls: [open, inspect] in Assisted and [open, open] in Preview pass preflight.
+    assert!(
+        preflight_app_batch(
+            &[
+                (TOOL.into(), json!({"action": "open"})),
+                (TOOL.into(), json!({"action": "inspect"})),
+            ],
+            &controls,
+            Mode::Assisted,
+            "打开并查看演示应用",
+            false,
+        )
+        .is_ok()
+    );
+    assert!(
+        preflight_app_batch(
+            &[
+                (TOOL.into(), json!({"action": "open"})),
+                (TOOL.into(), json!({"action": "open"})),
+            ],
+            &controls,
+            Mode::Preview,
+            "预演打开演示应用",
+            false,
+        )
+        .is_ok()
+    );
+    // R14-P1-06: In Preview mode without a cached scan, `Action::Inspect` executes
+    // and binds `controls.process`, so `[inspect, open]` MUST fail preflight at index 1.
+    let preview_inspect_then_open = preflight_app_batch(
+        &[
+            (TOOL.into(), json!({"action": "inspect"})),
+            (TOOL.into(), json!({"action": "open"})),
+        ],
+        &controls,
+        Mode::Preview,
+        "预演查看并打开演示应用",
+        false,
+    )
+    .unwrap_err();
+    assert!(preview_inspect_then_open[0].is_none() && preview_inspect_then_open[1].is_some());
+    // R15-P2-03: With `preview_scan_cached = true`, repeated `[inspect, inspect]` in Preview
+    // reuses the cached scan without re-invalidating snapshot state (while `[inspect, open]`
+    // still fails because the target is bound).
+    assert!(
+        preflight_app_batch(
+            &[
+                (TOOL.into(), json!({"action": "inspect"})),
+                (TOOL.into(), json!({"action": "inspect"})),
+            ],
+            &controls,
+            Mode::Preview,
+            "预演查看演示应用",
+            true,
+        )
+        .is_ok()
+    );
+    let cached_preview_open = preflight_app_batch(
+        &[
+            (TOOL.into(), json!({"action": "inspect"})),
+            (TOOL.into(), json!({"action": "open"})),
+        ],
+        &controls,
+        Mode::Preview,
+        "预演查看并打开演示应用",
+        true,
+    )
+    .unwrap_err();
+    assert!(cached_preview_open[0].is_none() && cached_preview_open[1].is_some());
+
+    // R16-P2-04: Discriminating `Action::Control` regression for cached vs uncached Preview
+    // inspection: seed a bound button snapshot (`"btn-1"`) and verify that
+    // `[inspect, press(control="btn-1")]` PASSES when `preview_scan_cached = true`
+    // and FAILS at index 1 when `preview_scan_cached = false`!
+    let seeded = Controls::with_test_button("btn-1", "确认");
+    assert!(
+        preflight_app_batch(
+            &[
+                (TOOL.into(), json!({"action": "inspect"})),
+                (TOOL.into(), json!({"action": "press", "control": "btn-1"})),
+            ],
+            &seeded,
+            Mode::Preview,
+            "预演查看并点击确认",
+            true,
+        )
+        .is_ok(),
+        "R16-P2-04: cached Preview inspect MUST preserve bound control snapshot for Action::Control"
+    );
+    let uncached_preview_control = preflight_app_batch(
+        &[
+            (TOOL.into(), json!({"action": "inspect"})),
+            (TOOL.into(), json!({"action": "press", "control": "btn-1"})),
+        ],
+        &seeded,
+        Mode::Preview,
+        "预演查看并点击确认",
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        uncached_preview_control[0].is_none() && uncached_preview_control[1].is_some(),
+        "R16-P2-04: uncached Preview inspect MUST invalidate bound control snapshot for Action::Control"
+    );
+
+    // R13-P2-04: Model-response schema validation accepts explicit null optional fields on `tool()`.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let srv = std::thread::spawn(move || {
+        let (_, r1) = serve_on(listener.try_clone().unwrap(), |socket, _, _| {
+            let payload = json!({
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "tc-null-ok",
+                            "type": "function",
+                            "function": {
+                                "name": TOOL,
+                                "arguments": "{\"action\":\"inspect\",\"control\":null,\"text\":null,\"expect\":null}"
+                            }
+                        }]
+                    }
+                }]
+            })
+            .to_string();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+            .unwrap();
+        });
+        r1.join().unwrap();
+        let (_, r2) = serve_on(listener, |socket, _, _| {
+            let payload = json!({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "已完成控件检查"}
+                }]
+            })
+            .to_string();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+            .unwrap();
+        });
+        r2.join().unwrap();
+    });
+    let ep = Endpoint::local(&base, "").unwrap();
+    let cb_count = std::sync::atomic::AtomicUsize::new(0);
+    let mut emitted = String::new();
+    ep.with_tools_bounded(
+        "m",
+        vec![json!({"role": "user", "content": "检查控件"})],
+        Arc::new(AtomicBool::new(false)),
+        vec![tool()],
+        crate::inference::ToolBudget::browse(),
+        |_, _| Ok(()),
+        |batch, _| preflight_app_batch(batch, &controls, Mode::Assisted, "检查控件", false),
+        |name, args, _| {
+            assert_eq!(name, TOOL);
+            assert!(matches!(
+                Action::parse(&args, &controls),
+                Ok(Action::Inspect)
+            ));
+            cb_count.fetch_add(1, Ordering::SeqCst);
+            crate::inference::DispatchOutcome::Completed {
+                value: json!({"success": true, "controls": []}),
+                approval_wait: Duration::ZERO,
+            }
+        },
+        |chunk| emitted.push_str(&chunk),
+        |_| {},
+    )
+    .unwrap();
+    srv.join().unwrap();
+    assert_eq!(cb_count.load(Ordering::SeqCst), 1);
+    assert_eq!(emitted, "已完成控件检查");
 }

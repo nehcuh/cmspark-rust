@@ -43,14 +43,26 @@ impl Store {
         if data.len() > 512000 {
             return Err("PLAN_LIMIT".into());
         }
-        self.db.execute("INSERT INTO native_cooperation(owner,data) VALUES(?,json_set(?, '$.open_count', ?)) ON CONFLICT(owner) DO UPDATE SET data=excluded.data",
+        // Always wrap plan persistence and provenance metadata in a single nestable
+        // savepoint so lazy reconciliation (`load_cooperation` / `board.get`) cannot
+        // commit an updated plan if metadata persistence fails (`R24-P2-05`).
+        let tx = self.savepoint("save_cooperation")?;
+        let preexisted: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_cooperation WHERE owner=?1)",
+                [owner],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        tx.execute("INSERT INTO native_cooperation(owner,data) VALUES(?,json_set(?, '$.open_count', ?)) ON CONFLICT(owner) DO UPDATE SET data=excluded.data",
             params![owner,data,plan.open_count()]).map_err(db_error)?;
+        self.record_fleet_artifact_taints(owner, "plan", &taints::TaintSet::public(), preexisted)?;
+        tx.commit()?;
         Ok(())
     }
 
-    // Fold completed journal entries lazily. A crash after committing the
-    // line but before returning its receipt must not replay a paid request.
-    pub(super) fn load_cooperation(&self, owner: i64) -> Result<Option<Plan>> {
+    /// Pure read-only load with in-memory lazy reconciliation (ZERO SQLite writes) for preflight (`R21-P2-06`).
+    fn load_cooperation_readonly(&self, owner: i64) -> Result<Option<(Plan, bool)>> {
         let Some(data) = self
             .db
             .query_row(
@@ -87,6 +99,15 @@ impl Store {
             }
             changed = true;
         }
+        Ok(Some((plan, changed)))
+    }
+
+    // Fold completed journal entries lazily. A crash after committing the
+    // line but before returning its receipt must not replay a paid request.
+    pub(super) fn load_cooperation(&self, owner: i64) -> Result<Option<Plan>> {
+        let Some((plan, changed)) = self.load_cooperation_readonly(owner)? else {
+            return Ok(None);
+        };
         if changed {
             self.save_cooperation(owner, &plan)?;
         }
@@ -124,7 +145,7 @@ impl Store {
                     .and_then(|a| a["worker_id"].as_str())
                 {
                     let child = self.host_id(key, false)?;
-                    if self.ticket_for(child).is_none() {
+                    if !self.is_thread_running(child) {
                         t["runtime_status"] = json!("awaiting_collection");
                         t["next_action"] = json!("collect_handback");
                         t["renewal_required"] = json!(false);
@@ -188,14 +209,14 @@ impl Store {
     pub(crate) fn renew_intent(&self, owner: i64, expected: &Value) -> Result<Value> {
         let intent = expected["intent_id"].as_str().ok_or("INTENT_CHANGED")?;
         let worker = expected["worker_id"].as_str().ok_or("INTENT_CHANGED")?;
-        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let tx = self.savepoint("renew_intent")?;
         if self.heartbeat_target(owner, intent)? != *expected {
             return Err("INTENT_CHANGED".into());
         }
         let mut plan = self.current_plan(owner)?;
         let at = plan.renew(intent, worker)?;
         self.save_cooperation(owner, &plan)?;
-        tx.commit().map_err(db_error)?;
+        tx.commit()?;
         Ok(
             json!({"intent_id":intent,"worker_id":worker,"heartbeat_at":at,"status":"claimed","completed":false}),
         )
@@ -224,7 +245,7 @@ impl Store {
     pub(crate) fn create_cooperation(&self, owner: i64, args: &Value) -> Result<Value> {
         self.check_board_open(owner)?;
         let plan = Plan::new(args)?;
-        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let tx = self.savepoint("create_cooperation")?;
         if self.worker_parent(owner)?.is_some() || self.load_cooperation(owner)?.is_some() {
             return Err("PLAN_EXISTS_OR_INVALID_PARENT".into());
         }
@@ -250,23 +271,32 @@ impl Store {
         board["updated_at"] = json!(Utc::now().to_rfc3339());
         self.project_intents(owner, &mut board)?;
         self.store_board(owner, &board)?;
-        tx.commit().map_err(db_error)?;
+        tx.commit()?;
         Ok(plan.status())
     }
 
     pub(crate) fn review_cooperation(&self, owner: i64, args: &Value) -> Result<Value> {
-        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let tx = self.savepoint("review_cooperation")?;
         self.check_board_open(owner)?;
         let mut plan = self.current_plan(owner)?;
         let (key, message, report) = plan.ready_for_review(args)?;
-        let body:String=tx.query_row("SELECT l.body FROM native_workers w JOIN host_threads h ON h.thread=w.child
+        let (worker_row, body): (i64, String) = tx
+            .query_row(
+                "SELECT w.child, l.body FROM native_workers w JOIN host_threads h ON h.thread=w.child
             JOIN lines l ON l.thread=w.child AND l.id=w.collected JOIN host_messages m ON m.line=l.id
             WHERE w.parent=? AND h.public_id=? AND m.public_id=? AND l.user=0 AND l.state=''",
-            params![owner,key,message],|r|r.get(0)).optional().map_err(db_error)?.ok_or("NO_COLLECTED_REPORT")?;
+                params![owner, key, message],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?
+            .ok_or("NO_COLLECTED_REPORT")?;
+        let worker_taints = self.thread_taint_union(worker_row)?;
         *report = Some(visible_report(&body));
         let result = plan.review(args)?;
         self.save_cooperation(owner, &plan)?;
-        tx.commit().map_err(db_error)?;
+        self.record_fleet_artifact_taints(owner, "plan", &worker_taints, false)?;
+        tx.commit()?;
         Ok(result)
     }
     pub(super) fn project_intents(&self, owner: i64, board: &mut Value) -> Result<()> {

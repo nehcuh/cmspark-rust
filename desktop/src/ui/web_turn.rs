@@ -5,26 +5,221 @@ use component::switch::Switch;
 impl Workspace {
     pub(super) fn research_toggle(&self, short: bool, cx: &Context<Self>) -> Switch {
         let owner = self.id();
+        // Represent direct-URL public browsing accurately even when all search providers
+        // are disabled (`R5-P2-07`), so the user sees effective network capability and can
+        // revoke direct browsing directly from the switch.
+        let online_active = self.host.research_enabled || self.host.direct_browse_main;
+        let direct_only = self.host.direct_browse_main && !self.host.research_enabled;
+        let label = if direct_only {
+            if short { "直连" } else { "直连浏览" }
+        } else if short {
+            "联网"
+        } else {
+            "自动联网"
+        };
+        let tip = if direct_only {
+            "已授权公开网址直连浏览（未开启搜索引擎）。关闭此开关将撤销主窗口全部公开浏览授权。"
+        } else {
+            "普通对话中，模型自行判断是否搜索和阅读公开网页。无需预先打开网页，不读取 Chrome 登录页面。"
+        };
         Switch::new("research-toggle")
             .small()
             .flex_none()
-            .label(if short { "联网" } else { "自动联网" })
-            .accessibility_label("自动联网")
-            .tooltip("普通对话中，模型自行判断是否搜索和阅读公开网页。无需预先打开网页，不读取 Chrome 登录页面。")
-            .checked(self.host.research_enabled)
-            .disabled(self.busy() || self.studio.quitting)
+            .label(label)
+            .accessibility_label(if direct_only {
+                "直连浏览"
+            } else {
+                "自动联网"
+            })
+            .tooltip(tip)
+            .checked(online_active)
+            .disabled((!online_active && self.busy()) || self.studio.quitting)
             .on_change(cx.listener(move |s, enabled: &bool, w, cx| {
+                let current_active = s.host.research_enabled || s.host.direct_browse_main;
                 if s.page == Page::Chat
                     && s.local.is_some()
                     && !s.linked()
                     && s.id() == owner
-                    && !s.busy()
+                    && (!*enabled || !s.busy())
                     && !s.studio.quitting
-                    && s.host.research_enabled != *enabled
+                    && current_active != *enabled
                 {
                     s.toggle_research(w, cx);
                 }
             }))
+    }
+
+    /// Desktop inline basic approval card (`docs/ROADMAP.md §4 Phase 1B`):
+    /// renders above the composer whenever the active conversation (or any active
+    /// browser turn) has a pending `Phase::Confirm`, sharing atomic single-winner
+    /// settlement with Chrome Cockpit.
+    pub(super) fn approval_card(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        // Pure in-memory selected-thread identity (`R10-P1-04`): zero blocking SQLite
+        // reads during GPUI render even while an external connection holds BEGIN EXCLUSIVE.
+        let active_thread = self
+            .local
+            .as_ref()
+            .filter(|db| db.selected != 0)
+            .and_then(|db| db.selected_public_id_cached().map(str::to_owned));
+        let mut pending = self.host.pending_confirmations(active_thread.as_deref());
+        if pending.is_empty() {
+            pending = self.host.pending_confirmations(None);
+        }
+        let item = pending.into_iter().next()?;
+        // Always attribute cross-conversation confirmations, including when viewing a fresh
+        // chat where `active_thread` is `None` (`R11-P2-06`).
+        let from_other_thread = active_thread.as_deref() != Some(item.thread.as_str());
+        let cid_allow = item.confirmation_id.clone();
+        let cid_deny = item.confirmation_id.clone();
+        let cid_stop = item.confirmation_id.clone();
+        let allow_disabled = item.requires_takeover || item.requires_image_review;
+        let allow_label = if item.requires_takeover {
+            "需人工接管"
+        } else if item.requires_image_review {
+            "请在确认中心看图"
+        } else {
+            "允许本次"
+        };
+        let short_origin_id =
+            from_other_thread.then(|| item.thread[..item.thread.len().min(8)].to_owned());
+        let dark = cx.theme().is_dark();
+        let risk_color = if item.requires_takeover {
+            semantic_danger(dark)
+        } else {
+            semantic_warning(dark)
+        };
+        let risk_badge_text = if item.requires_takeover {
+            "需人工接管"
+        } else if item.requires_image_review {
+            "需看图核对"
+        } else {
+            "需确认"
+        };
+        let header = h_flex()
+            .w_full()
+            .gap_2()
+            .flex_wrap()
+            .items_center()
+            .child(
+                icon(if item.requires_takeover {
+                    "triangle-alert"
+                } else {
+                    "shield"
+                })
+                .size(px(15.))
+                .text_color(risk_color),
+            )
+            .child(
+                div()
+                    .id("desktop-confirm-risk-badge")
+                    .test_support()
+                    .flex_none()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(6.))
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(risk_color)
+                    .text_color(risk_color)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(risk_badge_text),
+            )
+            .child(
+                div()
+                    .id("desktop-confirm-header")
+                    .test_support()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!(
+                        "待确认操作 · {} ({})",
+                        item.action_class.label(),
+                        item.tool_name
+                    )),
+            )
+            .when_some(short_origin_id, |row, short_id| {
+                row.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "desktop-confirm-origin-{short_id}"
+                        )))
+                        .test_support()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("· 来自其他对话 #{short_id}")),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                Button::new("desktop-confirm-allow")
+                    .small()
+                    .primary()
+                    .disabled(allow_disabled)
+                    .label(allow_label)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if !allow_disabled {
+                            s.resolve_desktop_confirmation_click(&cid_allow, true, false, cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("desktop-confirm-deny")
+                    .small()
+                    .ghost()
+                    .label("拒绝")
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.resolve_desktop_confirmation_click(&cid_deny, false, false, cx);
+                    })),
+            )
+            .child(
+                Button::new("desktop-confirm-stop")
+                    .small()
+                    .ghost()
+                    .label("停止任务")
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.resolve_desktop_confirmation_click(&cid_stop, false, true, cx);
+                    })),
+            );
+        let mut card = v_flex()
+            .id("desktop-approval-card")
+            .test_support()
+            .w_full()
+            .rounded(px(14.))
+            .border_2()
+            .border_color(cx.theme().ring)
+            .bg(cx.theme().accent)
+            .gap_1p5()
+            .px_3()
+            .py_2p5()
+            .child(header);
+        if let Some(url) = item.display_url {
+            card = card.child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(format!("目标页面：{url}")),
+            );
+        }
+        // Render the immutable receiver bound to the pending confirmation (`P1-A`),
+        // never substituting the current workspace selection.
+        let receiver_label = item
+            .receiver_label
+            .unwrap_or_else(|| "尚未绑定模型接收方".to_owned());
+        card = card
+            .child(
+                div()
+                    .id("desktop-confirm-receiver")
+                    .test_support()
+                    .text_size(px(11.5))
+                    .text_color(cx.theme().secondary_foreground)
+                    .child(format!("接收方：{receiver_label}")),
+            )
+            .child(
+                muted(item.preview, cx)
+                    .text_size(px(12.))
+                    .line_height(px(18.)),
+            );
+        Some(card.into_any_element())
     }
 
     pub(super) fn web_strip(&self, cx: &Context<Self>) -> Option<Div> {
@@ -144,6 +339,7 @@ impl Workspace {
                                 Ready::Model => s.open_model_picker(w, cx),
                                 Ready::Enable => {
                                     s.toggle_host_tools();
+                                    s.ensure_deferred_flush_if_needed(cx);
                                     s.broadcast_cruise();
                                     s.notice = s.host.status.clone();
                                 }
@@ -227,13 +423,38 @@ mod tests {
             w.click("web-turn", cx);
             app.update(cx, |s, cx| {
                 assert!(!s.web_open());
-                s.local.as_mut().unwrap().begin("测试", false).unwrap();
+                let req = s
+                    .local
+                    .as_mut()
+                    .unwrap()
+                    .begin_public_research("测试")
+                    .unwrap();
+                let task = s.host.coordinator.start_task(
+                    "web-turn-main-research",
+                    crate::host::research::ResearchSurface::Main,
+                    crate::host::coordinator::TaskMode::Auto,
+                    crate::host::coordinator::TrustDomain::PublicResearch,
+                    &crate::store::taints::TaintSet::public(),
+                    Some(req.cancel.clone()),
+                );
+                s.host.bind_coordinator_task(req.ticket, task.task_id);
+                cx.notify();
+            });
+            w.render_frame(cx);
+            // P0-09(C): Disabling/revoking Public Research MUST remain clickable while busy
+            // and MUST immediately stop the active turn; enabling while busy remains locked!
+            assert!(!w.find("research-toggle").disabled().unwrap_or(false));
+            w.click("research-toggle", cx);
+            assert!(!app.read(cx).host.research_enabled);
+            assert!(!app.read(cx).busy());
+            app.update(cx, |s, cx| {
+                s.local.as_mut().unwrap().begin("测试2", false).unwrap();
                 cx.notify();
             });
             w.render_frame(cx);
             assert_eq!(w.find("research-toggle").disabled(), Some(true));
             w.click("research-toggle", cx);
-            assert!(app.read(cx).host.research_enabled);
+            assert!(!app.read(cx).host.research_enabled);
         })
         .unwrap();
     }

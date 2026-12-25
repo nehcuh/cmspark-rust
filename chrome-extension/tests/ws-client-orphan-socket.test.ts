@@ -118,7 +118,10 @@ test("cruise never queues, crosses an authentication change or appears on a lega
   client.connect()
   const socket = MockWebSocket.instances[0]
   socket.simulateOpen()
-  const frames = ["native.cruise.get","native.cruise.set"].map(type => ({ type, id:"request" }))
+  const getFrame = { type:"native.cruise.get", id:"request" }
+  const stopFrame = { type:"native.cruise.set", id:"request", tier:"off" }
+  const upgradeFrame = { type:"native.cruise.set", id:"request", tier:"browser" }
+  const frames = [getFrame, stopFrame, upgradeFrame]
   for (const frame of frames) assert.equal(client.send(frame), false)
   await socket.authenticate()
   for (const frame of frames) assert.equal(client.send(frame), false)
@@ -126,9 +129,21 @@ test("cruise never queues, crosses an authentication change or appears on a lega
   socket.simulateMessage({ type:"config.updated", config:{ keep:1, native_cruise:{tier:"full"} } })
   assert.deepEqual(incoming, [{ type:"config.updated", config:{keep:1} }])
   ;(client as any).native = true
-  for (const frame of frames) assert.equal(client.send(frame), true)
-  assert.equal(client.send({ ...frames[1], toJSON() { client.forceReconnect(); return frames[1] } }), false)
-  assert.deepEqual(socket.sent.map(s => JSON.parse(s)), frames)
+  // Unnegotiated/v1 native desktop permits status reads and `tier: "off"` revocation,
+  // while blocking non-off cruise upgrades (`P1-07-02`).
+  assert.equal(client.send(getFrame), true)
+  assert.equal(client.send(stopFrame), true)
+  assert.equal(client.send(upgradeFrame), false)
+  socket.simulateMessage({ type:"native.cruise.status", tier:"off", grant_version:2, action_class_v2:true })
+  assert.equal(incoming.at(-1).action_class_v2, false)
+  assert.equal("grant_version" in incoming.at(-1), false)
+  // Once `receipt_v2` and `action_class_v2` are negotiated, v2 upgrades are allowed.
+  ;(client as any).protocolMode = "v2"
+  ;(client as any).negotiatedCaps.add("receipt_v2")
+  ;(client as any).negotiatedCaps.add("action_class_v2")
+  assert.equal(client.send(upgradeFrame), true)
+  assert.equal(client.send({ ...upgradeFrame, toJSON() { client.forceReconnect(); return upgradeFrame } }), false)
+  assert.deepEqual(socket.sent.map(s => JSON.parse(s)), [getFrame, stopFrame, upgradeFrame])
   assert.equal(client.getDiag().pending, 0)
   const next = MockWebSocket.instances[1]
   next.simulateOpen()

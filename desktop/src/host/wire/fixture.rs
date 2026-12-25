@@ -4,6 +4,10 @@ use serde_json::{Value, json};
 use std::{net::TcpStream, time::Duration};
 use tungstenite::{Message, WebSocket, client::IntoClientRequest};
 
+pub(crate) fn credit_for_test() -> wire::Credit {
+    wire::Credit::for_test()
+}
+
 pub(crate) fn read(socket: &mut WebSocket<TcpStream>) -> Value {
     serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap()
 }

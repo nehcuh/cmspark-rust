@@ -104,6 +104,43 @@ impl Bindings {
 }
 
 impl Store {
+    /// Read the independently pinned Minutes receiver fingerprint directly from an open
+    /// SQLite connection/transaction (`R26-P1-03`): returns `Err` on storage/corrupt-profile
+    /// failure instead of silently treating an unavailable lookup as `None`!
+    pub(crate) fn pinned_minutes_fingerprint_in(
+        db: &crate::store::Connection,
+    ) -> crate::Result<Option<String>> {
+        use rusqlite::OptionalExtension as _;
+        let read_pref = |key: &str| -> crate::Result<Option<String>> {
+            db.query_row("SELECT v FROM preferences WHERE k=?1", [key], |r| r.get(0))
+                .optional()
+                .map_err(crate::store::db_error)
+        };
+        let Some(raw) = read_pref(KEY)? else {
+            return Ok(None);
+        };
+        if raw.len() > 1024 {
+            return Err(STORAGE.into());
+        }
+        let bindings: Bindings = serde_json::from_str(&raw).map_err(|_| STORAGE.to_owned())?;
+        let Some(id) = bindings.meeting_minutes else {
+            return Ok(None);
+        };
+        let profiles = profiles::read(read_pref("local_profiles")?).map_err(str::to_owned)?;
+        let p = profiles::task_profile(&profiles, &id).map_err(str::to_owned)?;
+        if !ModelTask::Minutes.accepts_model(&p.model_name) {
+            return Err("INVALID_TASK_MODEL_NAME".into());
+        }
+        Ok(Some(
+            crate::store::taints::Receiver::new(
+                crate::inference::Provider::Local,
+                &p.base_url,
+                &p.model_name,
+            )
+            .fingerprint(),
+        ))
+    }
+
     /// None means the task has no independent receiver. A broken reference
     /// must fail before the caller can consider inheriting a chat endpoint.
     pub(crate) fn task_target(&self, task: ModelTask) -> crate::Result<Option<(String, String)>> {

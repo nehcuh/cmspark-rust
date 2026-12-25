@@ -5,6 +5,17 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import type { FileAttachment } from "../types"
 import { useAgentStore } from "../store/agentStore"
 import {
+  attachmentOwnerKey,
+  bumpGenerationForThread,
+  createThreadAttachmentState,
+  filesForThread,
+  generationForThread,
+  reconcileUploadClears,
+  removeFileForThread,
+  resolveIngestCompletion,
+  setFilesForThread,
+} from "../utils/composer-attachments"
+import {
   IMAGE_GIF_SHRINK_FIRST,
   IMAGE_MAX_DECODED,
   checkComposerImageCaps,
@@ -21,14 +32,34 @@ import {
 export type UseComposerIngestOpts = {
   ingestBlocked: boolean
   textRef: { current: string }
+  draftRevisionRef?: { current: number }
 }
 
 export function useComposerIngest({
   ingestBlocked,
   textRef,
+  draftRevisionRef,
 }: UseComposerIngestOpts) {
   const { state } = useAgentStore()
-  const [selectedFiles, setSelectedFiles] = useState<FileAttachment[]>([])
+  const activeThreadKey = attachmentOwnerKey(state.activeThreadId)
+  const activeThreadKeyRef = useRef(activeThreadKey)
+  activeThreadKeyRef.current = activeThreadKey
+  const [attachmentState, setAttachmentState] = useState(() =>
+    createThreadAttachmentState(state.composerUploadClearByThread),
+  )
+  // Always mutated synchronously by every state transition BEFORE scheduling React render
+  // so concurrent Promise microtasks never observe a stale generation (`R20-P2-04`).
+  const attachmentStateRef = useRef(attachmentState)
+  const selectedFiles = filesForThread(attachmentState, state.activeThreadId)
+  const setSelectedFiles = useCallback(
+    (updater: FileAttachment[] | ((prev: FileAttachment[]) => FileAttachment[])) => {
+      const owner = activeThreadKeyRef.current
+      const next = setFilesForThread(attachmentStateRef.current, owner, updater)
+      attachmentStateRef.current = next
+      setAttachmentState(next)
+    },
+    [],
+  )
   const [fileError, setFileError] = useState("")
   const [destAck, setDestAck] = useState("")
   const [dragOver, setDragOver] = useState(false)
@@ -54,14 +85,16 @@ export function useComposerIngest({
       /* ignore */
     }
   }, [])
-  const uploadClearSeq = state.composerUploadClearSeq
-  const uploadClearSeen = useRef(uploadClearSeq)
   useEffect(() => {
-    if (uploadClearSeq !== uploadClearSeen.current) {
-      uploadClearSeen.current = uploadClearSeq
-      setSelectedFiles([])
+    const next = reconcileUploadClears(
+      attachmentStateRef.current,
+      state.composerUploadClearByThread,
+    )
+    if (next !== attachmentStateRef.current) {
+      attachmentStateRef.current = next
+      setAttachmentState(next)
     }
-  }, [uploadClearSeq])
+  }, [state.composerUploadClearByThread])
   const readFileAsBase64 = (blob: Blob): Promise<string> =>
     new Promise((resolve, reject) => {
       const reader = new FileReader()
@@ -78,6 +111,13 @@ export function useComposerIngest({
     opts: { fromGesture?: boolean; fromPaste?: boolean },
   ) => {
     if (ingestBlockedRef.current) return
+    // Capture owning thread, bucket generation, and originating draft text/revision
+    // BEFORE async FileReader/compression so switching threads, submitting text-only,
+    // clearing, or editing the draft mid-read can never leak or auto-submit (`R18-P1-08`, `R25-P1-02`).
+    const ownerKey = activeThreadKeyRef.current
+    const startGen = generationForThread(attachmentStateRef.current, ownerKey)
+    const startDraftText = textRef.current
+    const startDraftRevision = draftRevisionRef?.current ?? 0
     const maxDocSize = 10 * 1024 * 1024
     const incoming: FileAttachment[] = []
     let addedImages = 0
@@ -140,21 +180,46 @@ export function useComposerIngest({
       }
     }
     if (incoming.length === 0) {
-      const err = nextFileErrorAfterIngest({ refuse, loopErr: firstErr })
-      if (err) setFileError(err)
+      if (activeThreadKeyRef.current === ownerKey) {
+        const err = nextFileErrorAfterIngest({ refuse, loopErr: firstErr })
+        if (err) setFileError(err)
+      }
       return
     }
 
-    const nextFiles = [...selectedFilesRef.current, ...incoming]
-    const capErr = checkComposerImageCaps(nextFiles.filter((f) => isAllowlistedImageMime(f.type)))
-    setFileError(nextFileErrorAfterIngest({ refuse, capErr, loopErr: firstErr }))
+    const currentForOwner = filesForThread(attachmentStateRef.current, ownerKey)
+    if (generationForThread(attachmentStateRef.current, ownerKey) !== startGen) {
+      return
+    }
+    const candidateFiles = [...currentForOwner, ...incoming]
+    const capErr = checkComposerImageCaps(candidateFiles.filter((f) => isAllowlistedImageMime(f.type)))
+    if (activeThreadKeyRef.current === ownerKey) {
+      setFileError(nextFileErrorAfterIngest({ refuse, capErr, loopErr: firstErr }))
+    }
     if (capErr) return
-    setSelectedFiles(nextFiles)
-    selectedFilesRef.current = nextFiles
-
-    // Mixed send: typed text + gesture-added images → send with explicit array.
-    if (opts.fromGesture && addedImages > 0 && textRef.current.trim()) {
-      gestureSendRef.current(nextFiles)
+    const completed = resolveIngestCompletion({
+      state: attachmentStateRef.current,
+      ownerKey,
+      activeOwnerKey: activeThreadKeyRef.current,
+      startGen,
+      startDraftText,
+      currentDraftText: textRef.current,
+      startDraftRevision,
+      currentDraftRevision: draftRevisionRef?.current ?? 0,
+      incoming,
+      fromGesture: !!opts.fromGesture,
+      addedImages,
+    })
+    if (!completed) return
+    attachmentStateRef.current = completed.state
+    setAttachmentState(completed.state)
+    if (activeThreadKeyRef.current === ownerKey) {
+      selectedFilesRef.current = completed.files
+      // Mixed send: typed text + gesture-added images → auto-send ONLY when
+      // still on owning thread AND bound to the originating draft revision (`R25-P1-02`).
+      if (completed.shouldAutoSend) {
+        gestureSendRef.current(completed.files)
+      }
     }
   }
 
@@ -233,7 +298,17 @@ export function useComposerIngest({
   }
 
   const removeFile = useCallback((idx: number) => {
-    setSelectedFiles(prev => prev.filter((_, i) => i !== idx))
+    const owner = activeThreadKeyRef.current
+    const next = removeFileForThread(attachmentStateRef.current, owner, idx)
+    attachmentStateRef.current = next
+    setAttachmentState(next)
+  }, [])
+
+  const markUploadDispatched = useCallback((threadId?: string | null) => {
+    const owner = threadId ? attachmentOwnerKey(threadId) : activeThreadKeyRef.current
+    const next = bumpGenerationForThread(attachmentStateRef.current, owner)
+    attachmentStateRef.current = next
+    setAttachmentState(next)
   }, [])
 
   return {
@@ -254,6 +329,7 @@ export function useComposerIngest({
     handleComposerDragLeave,
     handleComposerDrop,
     removeFile,
+    markUploadDispatched,
     gestureSendRef,
   }
 }

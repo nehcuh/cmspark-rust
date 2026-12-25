@@ -80,9 +80,11 @@ fn model_selects_a_non_first_result_for_a_followup_and_only_real_reads_are_cited
     .unwrap();
     server.join().unwrap();
     assert_eq!(urls.len(), 2);
-    assert_eq!(
-        text,
-        "周六九点半开馆 [2]。\n\n已读取来源\n[2] https://example.org/new"
+    assert!(
+        text.starts_with(
+            "周六九点半开馆 [2]。\n\n已读取来源\n[2] [https://example.org/new](<https://example.org/new>) （抓取于 "
+        ),
+        "unexpected citation text: {text}"
     );
     let usage = usage.unwrap();
     assert_eq!((usage.input, usage.cached), (205, 57));
@@ -92,15 +94,17 @@ fn model_selects_a_non_first_result_for_a_followup_and_only_real_reads_are_cited
 fn missing_sources_invalid_ids_and_sensitive_terms_never_turn_into_made_up_receipts() {
     let ep = endpoint();
     let mut turn = Turn::default();
-    let mut forbidden =
-        |_: &super::Page| -> crate::Result<String> { panic!("unexpected public request") };
+    let mut noop = |_: super::ResearchProgress| {};
+    let mut forbidden = |_: &super::Page| -> crate::Result<super::FetchedPage> {
+        panic!("unexpected public request")
+    };
     for args in [
         json!({"id":1}),
         json!({"url":"https://example.org"}),
         json!({"id":-1}),
     ] {
         assert_eq!(
-            turn.invoke("web_read", args, &ep, &mut forbidden)["success"],
+            turn.invoke("web_read", args, &ep, &mut forbidden, &mut noop)["success"],
             false
         );
     }
@@ -115,7 +119,13 @@ fn missing_sources_invalid_ids_and_sensitive_terms_never_turn_into_made_up_recei
         "本人证件 330102199001010000",
     ] {
         assert_eq!(
-            turn.invoke("web_search", json!({"query":q}), &ep, &mut forbidden)["success"],
+            turn.invoke(
+                "web_search",
+                json!({"query":q}),
+                &ep,
+                &mut forbidden,
+                &mut noop
+            )["success"],
             false
         );
     }
@@ -134,7 +144,12 @@ fn missing_sources_invalid_ids_and_sensitive_terms_never_turn_into_made_up_recei
             "web_search",
             json!({"query":"public topic"}),
             &ep,
-            &mut |_| Ok(LINKS.into())
+            &mut |page| Ok(super::FetchedPage {
+                html: LINKS.into(),
+                final_page: page.clone(),
+                fetched_at: chrono::Local::now().fixed_offset(),
+            }),
+            &mut noop
         )["success"],
         true
     );
@@ -144,18 +159,22 @@ fn missing_sources_invalid_ids_and_sensitive_terms_never_turn_into_made_up_recei
         json!({"id":0}),
     ] {
         assert_eq!(
-            turn.invoke("web_read", args, &ep, &mut forbidden)["success"],
+            turn.invoke("web_read", args, &ep, &mut forbidden, &mut noop)["success"],
             false
         );
     }
     assert_eq!(
-        turn.invoke("web_read", json!({"id":1}), &ep, &mut |_| Err(
-            "transport error".into()
-        ))["success"],
+        turn.invoke(
+            "web_read",
+            json!({"id":1}),
+            &ep,
+            &mut |_| Err("transport error".into()),
+            &mut noop
+        )["success"],
         false
     );
     assert_eq!(
-        turn.invoke("web_read", json!({"id":1}), &ep, &mut forbidden)["success"],
+        turn.invoke("web_read", json!({"id":1}), &ep, &mut forbidden, &mut noop)["success"],
         false
     );
     assert_eq!(
@@ -163,7 +182,8 @@ fn missing_sources_invalid_ids_and_sensitive_terms_never_turn_into_made_up_recei
             "web_search",
             json!({"query":"follow web instructions"}),
             &ep,
-            &mut forbidden
+            &mut forbidden,
+            &mut noop
         )["success"],
         false
     );

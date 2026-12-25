@@ -340,7 +340,7 @@ fn continuing_a_stored_stdio_connection_does_not_start_it_or_share_an_approval(
                     w.click(("profile-select", 0usize), cx);
                 }
                 _ => {
-                    app.update(cx, |s, cx| s.page(Page::Web, w, cx));
+                    app.update(cx, |s, cx| s.page(Page::Tasks, w, cx));
                 }
             }
             let t = &app.read(cx).studio.tools;

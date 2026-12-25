@@ -13,7 +13,8 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use work::{Mode, Outcome, Work};
+pub(crate) use work::Mode;
+use work::{Outcome, Work};
 #[cfg(test)]
 mod tests;
 mod view;
@@ -25,15 +26,16 @@ pub(crate) struct Editor {
     pub(crate) preview: Option<(u64, Vec<Material>)>,
     name: Entity<InputState>,
     instructions: Entity<TextareaState>,
-    materials: Vec<Material>,
+    pub(crate) instruction_taints: crate::store::taints::TaintSet,
+    pub(crate) materials: Vec<Material>,
     holdout: Option<Origin>,
     rolling: bool,
     expanded: bool,
-    team: Vec<String>,
+    pub(crate) team: Vec<String>,
     team_open: bool,
     team_adopted: bool,
     progress: String,
-    stop: Option<Arc<AtomicBool>>,
+    pub(crate) stop: Option<Arc<AtomicBool>>,
     outcome: Option<(Work, Outcome)>,
 }
 impl Drop for Editor {
@@ -52,6 +54,7 @@ impl Editor {
                     .auto_grow(3, 8)
                     .placeholder("需要交付什么？例如列出新增风险、负责人和原话。")
             }),
+            instruction_taints: crate::store::taints::TaintSet::public(),
             materials: vec![],
             holdout: None,
             rolling: false,
@@ -83,6 +86,7 @@ impl Editor {
         self.expanded = false;
         self.team.clear();
         self.team_open = false;
+        self.instruction_taints = crate::store::taints::TaintSet::public();
         self.set_method("", "", w, cx);
     }
     fn set_method(&mut self, name: &str, goal: &str, w: &mut Window, cx: &mut Context<Workspace>) {
@@ -173,12 +177,19 @@ impl Workspace {
         } else {
             &[]
         };
-        match db.save_method(
+        let mut extra_taints = d.instruction_taints.clone();
+        if d.current_team(cx)
+            && let Some((w, _)) = &d.outcome
+        {
+            extra_taints.union_with(&w.source_taints);
+        }
+        match db.save_method_with_taints(
             &d.name.read(cx).value(),
             &d.instructions.read(cx).value(),
             &picked,
             d.rolling,
             team,
+            &extra_taints,
         ) {
             Ok(id) => {
                 self.delivery_editor.reset(w, cx);
@@ -192,13 +203,24 @@ impl Workspace {
         cx.notify();
     }
 
-    fn reuse_assistant(&mut self, id: u64, keep: bool, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn reuse_assistant(
+        &mut self,
+        id: u64,
+        keep: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(db) = &self.local else { return };
         let Ok(Some(method)) = db.delivery_method(id) else {
             self.notice = STALE.into();
             cx.notify();
             return;
         };
+        let inherited_taints = db
+            .method_taints(id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(crate::store::taints::TaintSet::unknown_legacy);
         let selected = if keep {
             db.resolve_method(&method)
         } else {
@@ -209,6 +231,7 @@ impl Workspace {
         let d = &mut self.delivery_editor;
         d.reset(w, cx);
         d.set_method(&method.name, &method.instruction, w, cx);
+        d.instruction_taints = inherited_taints;
         d.team = method.reviewers;
         d.team_open = !d.team.is_empty();
         match selected {
@@ -266,17 +289,46 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.delivery_editor.stop.is_some()
-            || self.studio.quitting
-            || self.unread_draft
-            || self
-                .local
-                .as_ref()
-                .is_none_or(|db| db.check_materials(inputs).is_err())
-        {
+        self.discuss_material_with_taints(text, inputs, None, w, cx);
+    }
+
+    pub(crate) fn discuss_material_with_taints(
+        &mut self,
+        text: String,
+        inputs: &[Material],
+        extra_taints: Option<crate::store::taints::TaintSet>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.delivery_editor.stop.is_some() || self.studio.quitting || self.unread_draft {
             self.notice = STALE.into();
             cx.notify();
             return;
+        }
+        let mut handoff_taints = match self.local.as_ref() {
+            Some(db) => match db
+                .check_materials(inputs)
+                .and_then(|_| db.materials_taints(inputs))
+            {
+                Ok(t) => t,
+                Err(_) => {
+                    self.notice = STALE.into();
+                    cx.notify();
+                    return;
+                }
+            },
+            None => {
+                self.notice = STALE.into();
+                cx.notify();
+                return;
+            }
+        };
+        if let Some(extra) = extra_taints {
+            handoff_taints.union_with(&extra);
+        } else if inputs.is_empty() {
+            // Fail closed when a handoff supplies no verified source materials
+            // and no explicit provenance union (P0-C).
+            handoff_taints.insert(crate::store::taints::TaintClass::UnknownLegacy);
         }
         self.fresh(w, cx);
         if self.active() || self.unread_draft || !self.notice.is_empty() {
@@ -295,6 +347,7 @@ impl Workspace {
             w,
             cx,
         );
+        self.mark_draft_taints(&handoff_taints);
         self.draft_later(cx);
         self.notice = "已带入新对话，请核对内容和模型后再发送。".into();
         cx.notify()

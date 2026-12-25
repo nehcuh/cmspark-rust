@@ -206,6 +206,15 @@ mod tests {
                     .update(cx, |b, cx| b.set_value(base.to_owned(), w, cx));
                 s.model.update(cx, |b, cx| b.set_value("quick-mac", w, cx));
                 s.settings(true, w, cx);
+                let receiver = s.current_receiver().unwrap();
+                s.local
+                    .as_ref()
+                    .unwrap()
+                    .grant_receiver_category(
+                        &receiver,
+                        crate::store::taints::DataCategory::LocalFilesDisclosure,
+                    )
+                    .unwrap();
                 s.set_input("主窗口草稿".into(), w, cx);
                 s.studio.quick.draft = "用 Computer Use 打开演示应用".into();
                 crate::mini::chat::open(s, cx);
@@ -324,7 +333,7 @@ mod tests {
                 let receipt = next();
                 assert!(matches!(
                     receipt,
-                    Event::ToolReceipt(_, _, crate::store::diagnostics::Outcome::Denied)
+                    Event::ToolReceipt(_, _, crate::store::diagnostics::Outcome::Denied, _)
                 ));
                 ws.receive(receipt, w, cx);
                 let result = next();

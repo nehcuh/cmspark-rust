@@ -73,9 +73,11 @@ export function ContextPanelBody() {
         <MeetingPanel
           onClose={closePanel}
           registerBeforeClose={registerBeforeClose}
-          onSendToDraft={(text) => {
+          onSendToDraft={(text, sourceTaints) => {
             window.dispatchEvent(
-              new CustomEvent("cmspark:fill-composer", { detail: { text } }),
+              new CustomEvent("cmspark:fill-composer", {
+                detail: { text, privateMaterial: true, sourceTaints },
+              }),
             )
             closePanel()
           }}
@@ -90,8 +92,209 @@ export function ContextPanelBody() {
 
 // ── Built-in panel bodies (moved from BottomBar) ───────────────────────────
 
+const SINGLE_TAB_AUTH_TTL_MS = 5 * 60 * 1000
+
+/**
+ * Mirrors worker document invalidation (`background/index.ts`) so same-URL reloads
+ * and tab discards immediately clear the single-tab authorization badge (`P2-11-01`).
+ */
+export function shouldInvalidateAuthorizedTab(
+  updatedTabId: number,
+  targetTabId: number,
+  changeInfo: chrome.tabs.TabChangeInfo,
+): boolean {
+  return (
+    updatedTabId === targetTabId &&
+    (typeof changeInfo.url === "string" ||
+      changeInfo.status === "loading" ||
+      changeInfo.discarded === true)
+  )
+}
+
+/**
+ * Guards async `browser.tab.authorize` callbacks against unmount, thread change,
+ * disconnect, closed/detached tab, or superseding authorization requests (`P2-12-01`).
+ */
+export function shouldApplySingleTabAuthCallback(args: {
+  mounted: boolean
+  requestGen: number
+  currentGen: number
+  connectionState: string
+  requestThreadId: string
+  activeThreadId: string | null | undefined
+  grantedTabId?: number
+  openTabIds?: readonly (number | undefined)[]
+}): boolean {
+  if (!args.mounted) return false
+  if (args.requestGen !== args.currentGen) return false
+  if (args.connectionState !== "connected") return false
+  if (args.activeThreadId !== args.requestThreadId) return false
+  if (
+    typeof args.grantedTabId === "number" &&
+    args.openTabIds &&
+    !args.openTabIds.includes(args.grantedTabId)
+  ) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Subscribes `onRemoved`, `onDetached`, and `onUpdated` for a single watched tab ID
+ * (used for BOTH in-flight `pendingAuthTabId` and settled `authorizedGrant` — `P2-10`).
+ */
+export function subscribeTabLifecycleInvalidation(
+  tabsApi:
+    | {
+        onRemoved?: { addListener: (fn: (tabId: number) => void) => void; removeListener: (fn: (tabId: number) => void) => void }
+        onDetached?: { addListener: (fn: (tabId: number) => void) => void; removeListener: (fn: (tabId: number) => void) => void }
+        onUpdated?: {
+          addListener: (fn: (tabId: number, changeInfo: chrome.tabs.TabChangeInfo) => void) => void
+          removeListener: (fn: (tabId: number, changeInfo: chrome.tabs.TabChangeInfo) => void) => void
+        }
+      }
+    | undefined,
+  targetTabId: number,
+  onInvalidate: () => void,
+): () => void {
+  const onRemoved = (removedTabId: number) => {
+    if (removedTabId === targetTabId) onInvalidate()
+  }
+  const onDetached = (detachedTabId: number) => {
+    if (detachedTabId === targetTabId) onInvalidate()
+  }
+  const onUpdated = (updatedTabId: number, changeInfo: chrome.tabs.TabChangeInfo) => {
+    if (shouldInvalidateAuthorizedTab(updatedTabId, targetTabId, changeInfo)) {
+      onInvalidate()
+    }
+  }
+  tabsApi?.onRemoved?.addListener(onRemoved)
+  tabsApi?.onDetached?.addListener(onDetached)
+  tabsApi?.onUpdated?.addListener(onUpdated)
+  return () => {
+    tabsApi?.onRemoved?.removeListener(onRemoved)
+    tabsApi?.onDetached?.removeListener(onDetached)
+    tabsApi?.onUpdated?.removeListener(onUpdated)
+  }
+}
+
+/**
+ * Reconciles pending and settled single-tab authorization state when `isProcessing`
+ * transitions from `true` to `false` (`P2-E`): invalidates BOTH an active grant AND
+ * any in-flight pending request so a delayed success cannot install a stale badge.
+ */
+export function shouldInvalidateOnTaskCompletion(
+  wasProcessing: boolean,
+  isProcessing: boolean,
+): boolean {
+  return wasProcessing && !isProcessing
+}
+
 function TabsPanel() {
   const { state, dispatch } = useAgentStore()
+  const [authorizedGrant, setAuthorizedGrant] = useState<{
+    tabId: number
+    threadId: string
+    expiresAt: number
+  } | null>(null)
+  const [pendingAuthTabId, setPendingAuthTabId] = useState<number | null>(null)
+  const [authNotice, setAuthNotice] = useState<string | null>(null)
+  const wasProcessingRef = useRef(state.isProcessing)
+  const mountedRef = useRef(true)
+  const authReqGenRef = useRef(0)
+  const activeThreadIdRef = useRef(state.activeThreadId)
+  const connectionStateRef = useRef(state.connectionState)
+  const tabListRef = useRef(state.tabList)
+
+  activeThreadIdRef.current = state.activeThreadId
+  connectionStateRef.current = state.connectionState
+  tabListRef.current = state.tabList
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      authReqGenRef.current += 1
+    }
+  }, [])
+
+  // Invalidate any in-flight `browser.tab.authorize` callback AND clear stale pending
+  // notice when thread or connection changes (`P2-12-01`, `P2-10`).
+  useEffect(() => {
+    authReqGenRef.current += 1
+    setPendingAuthTabId(null)
+    setAuthNotice(null)
+  }, [state.activeThreadId, state.connectionState])
+
+  // Independent tab lifecycle watchers for BOTH in-flight (`pendingAuthTabId`) AND settled
+  // (`authorizedGrant?.tabId`) authorizations (`P2-10`, `P2-E`, `P2-01`) so starting a
+  // replacement authorization for tab B while tab A already holds a grant ALWAYS watches B
+  // immediately without losing coverage on A!
+  useEffect(() => {
+    if (pendingAuthTabId == null) return
+    const tabsApi = typeof chrome !== "undefined" ? chrome.tabs : undefined
+    return subscribeTabLifecycleInvalidation(tabsApi, pendingAuthTabId, () => {
+      authReqGenRef.current += 1
+      setPendingAuthTabId(null)
+      setAuthNotice("正在授权的标签页已关闭、分离、刷新、丢弃或跳转，已取消本次授权。")
+    })
+  }, [pendingAuthTabId])
+
+  useEffect(() => {
+    const grantedTabId = authorizedGrant?.tabId
+    if (grantedTabId == null) return
+    const tabsApi = typeof chrome !== "undefined" ? chrome.tabs : undefined
+    return subscribeTabLifecycleInvalidation(tabsApi, grantedTabId, () => {
+      setAuthorizedGrant(null)
+      setAuthNotice("已授权的标签页已关闭、分离、刷新、丢弃或跳转，授权已失效。")
+    })
+  }, [authorizedGrant?.tabId])
+
+  // Reconcile BOTH pending and settled single-tab authorization state against task completion,
+  // TTL expiry, thread change, disconnect, and tab list updates (`P2-09-02`, `P2-11-01`, `P2-12-02`, `P2-E`).
+  useEffect(() => {
+    const justCompleted = shouldInvalidateOnTaskCompletion(
+      wasProcessingRef.current,
+      state.isProcessing,
+    )
+    wasProcessingRef.current = state.isProcessing
+    if (justCompleted) {
+      authReqGenRef.current += 1
+      setPendingAuthTabId(null)
+      setAuthorizedGrant(null)
+      setAuthNotice(null)
+      return
+    }
+    if (!authorizedGrant) return
+    const tabStillOpen = state.tabList.some((t) => t.id === authorizedGrant.tabId)
+    const expired = Date.now() >= authorizedGrant.expiresAt
+    if (
+      state.connectionState !== "connected" ||
+      state.activeThreadId !== authorizedGrant.threadId ||
+      !tabStillOpen ||
+      expired
+    ) {
+      setAuthorizedGrant(null)
+      setAuthNotice(expired ? "单标签授权已过期，请按需重新授权。" : null)
+      return
+    }
+    const remainingMs = Math.max(0, authorizedGrant.expiresAt - Date.now())
+    const timer = setTimeout(() => {
+      setAuthorizedGrant(null)
+      setAuthNotice("单标签授权已过期，请按需重新授权。")
+    }, remainingMs)
+    return () => {
+      clearTimeout(timer)
+    }
+  }, [authorizedGrant, state.connectionState, state.activeThreadId, state.tabList, state.isProcessing])
+
+  const authorizedTabId =
+    authorizedGrant &&
+    state.connectionState === "connected" &&
+    state.activeThreadId === authorizedGrant.threadId &&
+    Date.now() < authorizedGrant.expiresAt
+      ? authorizedGrant.tabId
+      : null
 
   const handleTogglePin = (tabId: number) => {
     const pinnedTabIds = state.pinnedTabIds.includes(tabId)
@@ -109,22 +312,112 @@ function TabsPanel() {
     }
   }
 
+  const handleAuthorizeSingleTab = (tabId: number) => {
+    const threadId = state.activeThreadId
+    if (!threadId) {
+      setAuthNotice("请先选择或创建对话后再授权单标签页。")
+      return
+    }
+    if (state.connectionState !== "connected") {
+      setAuthNotice("当前未连接桌面端，请连接后再授权单标签页。")
+      return
+    }
+    const reqGen = ++authReqGenRef.current
+    setPendingAuthTabId(tabId)
+    setAuthNotice("正在授权单标签页…")
+    chrome.runtime.sendMessage(
+      {
+        type: "browser.tab.authorize",
+        thread_id: threadId,
+        tab_id: tabId,
+      },
+      (resp?: { ok?: boolean; tab_id?: number; display_url?: string; error?: string }) => {
+        const grantedId = resp?.ok ? (resp.tab_id ?? tabId) : undefined
+        if (
+          !shouldApplySingleTabAuthCallback({
+            mounted: mountedRef.current,
+            requestGen: reqGen,
+            currentGen: authReqGenRef.current,
+            connectionState: connectionStateRef.current,
+            requestThreadId: threadId,
+            activeThreadId: activeThreadIdRef.current,
+            grantedTabId: grantedId,
+            openTabIds: tabListRef.current.map((t) => t.id),
+          })
+        ) {
+          return
+        }
+        setPendingAuthTabId(null)
+        if (resp?.ok && typeof grantedId === "number") {
+          setAuthorizedGrant({
+            tabId: grantedId,
+            threadId,
+            expiresAt: Date.now() + SINGLE_TAB_AUTH_TTL_MS,
+          })
+          setAuthNotice(`已单标签授权 #${grantedId}${resp.display_url ? ` · ${resp.display_url}` : ""}`)
+        } else {
+          setAuthorizedGrant(null)
+          setAuthNotice(resp?.error || "单标签授权未成功，请确认已连接最新版桌面端。")
+        }
+      },
+    )
+  }
+
   return (
     <div style={styles.panelContent}>
+      {authNotice && (
+        <div
+          data-testid="single-tab-auth-notice"
+          style={{
+            fontSize: 12,
+            color: tokens.textSecondary,
+            padding: "4px 8px",
+            marginBottom: 6,
+            borderRadius: 6,
+            background: tokens.bgMuted,
+          }}
+        >
+          {authNotice}
+        </div>
+      )}
       {state.tabList.length === 0 && (
         <div style={styles.emptyText}>暂无标签页数据</div>
       )}
       {state.tabList.map((tab) => (
-        <label key={tab.id} style={styles.tabRow}>
-          <input
-            type="checkbox"
-            checked={state.pinnedTabIds.includes(tab.id!)}
-            onChange={() => handleTogglePin(tab.id!)}
-            style={{ marginRight: 8 }}
-          />
-          <span style={styles.tabTitle}>{tab.title || tab.url}</span>
+        <div key={tab.id} style={styles.tabRow}>
+          <label style={{ display: "flex", alignItems: "center", flex: 1, minWidth: 0, cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={state.pinnedTabIds.includes(tab.id!)}
+              onChange={() => handleTogglePin(tab.id!)}
+              style={{ marginRight: 8 }}
+            />
+            <span style={styles.tabTitle}>{tab.title || tab.url}</span>
+          </label>
           <span style={styles.tabUrl}>{tab.id}</span>
-        </label>
+          {typeof tab.id === "number" && (
+            <button
+              type="button"
+              data-testid={`authorize-single-tab-${tab.id}`}
+              onClick={() => handleAuthorizeSingleTab(tab.id!)}
+              style={{
+                marginLeft: 8,
+                padding: "4px 10px",
+                minHeight: 32,
+                fontSize: 12,
+                borderRadius: 8,
+                border: `1px solid ${authorizedTabId === tab.id ? tokens.actionPrimary : tokens.borderStrong}`,
+                background: authorizedTabId === tab.id ? tokens.actionPrimary : "transparent",
+                color: authorizedTabId === tab.id ? tokens.actionInk : tokens.text,
+                cursor: "pointer",
+                flexShrink: 0,
+              }}
+              title="显式授权当前标签页给本对话，无需枚举全部标签"
+            >
+              {authorizedTabId === tab.id ? "已授权" : "授权此页"}
+            </button>
+          )}
+        </div>
       ))}
     </div>
   )

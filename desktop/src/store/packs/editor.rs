@@ -96,6 +96,8 @@ impl Store {
             "suitable_for",
             "unsuitable_for",
             "tools_summary_zh",
+            "source_taints",
+            "source_thread_ids",
         ];
         if m.as_object()
             .is_none_or(|o| o.keys().any(|k| !keys.contains(&k.as_str())))
@@ -161,6 +163,35 @@ impl Store {
             }
             p["tools"] = json!({"mode":t["mode"],"allow":allow,"deny":deny});
         }
+        let mut effective_taints = super::super::taints::TaintSet::singleton(
+            super::super::taints::TaintClass::PrivateLocal,
+        );
+        if m.get("id").is_some() {
+            effective_taints.union_with(&Self::pack_manifest_taints(&p));
+        }
+        if let Some(raw_mask) = m.get("source_taints")
+            && !raw_mask.is_null()
+        {
+            let mask = raw_mask.as_i64().filter(|&v| v >= 0).ok_or(BAD)?;
+            effective_taints.union_with(&super::super::taints::TaintSet::from_db(Some(mask)));
+        }
+        if let Some(raw_threads) = m.get("source_thread_ids")
+            && !raw_threads.is_null()
+        {
+            for tid in ids(raw_threads, 50)? {
+                match self.host_id(tid, false) {
+                    Ok(row) => effective_taints.union_with(&self.thread_taint_union(row)?),
+                    Err(_) => {
+                        effective_taints.insert(super::super::taints::TaintClass::UnknownLegacy)
+                    }
+                }
+            }
+        }
+        if let Some(prompt) = p["system_prompt_append"].as_str()
+            && let Some(recorded) = self.lookup_distilled_pack_taints(prompt)?
+        {
+            effective_taints.union_with(&recorded);
+        }
         if let Some(copy) = m.get("copy_source") {
             if m.get("id").is_some()
                 || m.get("pack_revision").is_some()
@@ -178,6 +209,7 @@ impl Store {
                 return Err(BAD.into());
             }
             unchanged(copy, &source)?;
+            effective_taints.union_with(&Self::pack_manifest_taints(&source));
             if m.get("tools").is_none() {
                 p["tools"] = json!({"mode":"allowlist","allow":[],"deny":[]});
             }
@@ -191,6 +223,7 @@ impl Store {
                 return Err("文本模板副本默认没有工具或关联资料。请单独核对新增范围。".into());
             }
         }
+        p["source_taints"] = json!(effective_taints.to_mask());
         self.check_refs(&p)?;
         let id = p["id"].as_str().ok_or(BAD)?;
         let raw = p.to_string();

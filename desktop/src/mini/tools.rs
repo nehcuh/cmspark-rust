@@ -23,6 +23,38 @@ use std::sync::{
 use std::time::Duration;
 use zeroize::Zeroizing;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MiniTerminalCause {
+    TimedOut,
+    Cancelled,
+    ReceiverChanged,
+    Completed,
+}
+
+/// Resolve the visible Mini tool terminal error without letting the timeout's
+/// own worker stop-flag overwrite the specific timeout explanation (`R16-P2-03`).
+pub(crate) fn settle_mini_terminal_error(
+    timed_out_reason: Option<&str>,
+    stopped: bool,
+    receiver_valid: bool,
+) -> (MiniTerminalCause, Option<String>) {
+    if let Some(reason) = timed_out_reason {
+        (MiniTerminalCause::TimedOut, Some(reason.to_owned()))
+    } else if stopped {
+        (
+            MiniTerminalCause::Cancelled,
+            Some("已取消，或授权已撤销。".to_owned()),
+        )
+    } else if !receiver_valid {
+        (
+            MiniTerminalCause::ReceiverChanged,
+            Some("接收方已更改，未保留结果。".to_owned()),
+        )
+    } else {
+        (MiniTerminalCause::Completed, None)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Search,
@@ -409,8 +441,7 @@ impl Tool {
             }
             m["image_base64"] = json!(STANDARD.encode(&image.bytes));
         }
-        let slot = app.update(cx, |s, _| s.mini_worker())?;
-        let stop = Arc::new(AtomicBool::new(false));
+        let (slot, stop) = app.update(cx, |s, _| s.mini_model_worker())?;
         self.stop = Some(stop.clone());
         let show_progress = self.kind == Kind::ImageTranslation;
         let mut watch = mini::progress::Watch::new(mode);
@@ -423,7 +454,10 @@ impl Tool {
         cx.spawn(async move |this, cx| {
             let result = if mode == "search" {
                 let _slot = slot;
-                mini::search::desktop(owner, cx, stop.as_ref(), m).await
+                (
+                    mini::search::desktop(owner, cx, stop.as_ref(), m).await,
+                    None,
+                )
             } else {
                 let worker = stop.clone();
                 let (tx, rx) = async_channel::bounded(1);
@@ -443,9 +477,10 @@ impl Tool {
                             ));
                         });
                 let mut last_display = std::time::Instant::now();
-                loop {
+                let mut timed_out_reason: Option<String> = None;
+                let outcome = loop {
                     if stop.load(Ordering::Acquire) {
-                        return;
+                        break Err("已取消，或授权已撤销。".to_owned());
                     }
                     if thread.is_err() {
                         break Err("操作无法启动。".to_owned());
@@ -457,6 +492,7 @@ impl Tool {
                         }
                         Err(_) => {
                             if let Some(reason) = watch.timeout() {
+                                timed_out_reason = Some(reason.to_owned());
                                 stop.store(true, Ordering::Release);
                                 break Err(reason.to_owned());
                             }
@@ -478,21 +514,27 @@ impl Tool {
                                 .await
                         }
                     }
-                }
+                };
+                (outcome, timed_out_reason)
             };
+            let (result, timed_out_reason) = result;
             let _ = this.update(cx, |tool, cx| {
                 if !tool.stop.as_ref().is_some_and(|p| Arc::ptr_eq(&stop, p)) {
                     return;
                 }
                 tool.stop = None;
                 tool.progress.clear();
-                if !tool.available(cx)
-                    || tool
+                let receiver_valid = tool.available(cx)
+                    && !tool
                         .target
                         .as_ref()
-                        .is_some_and(|target| !tool.current(target, cx))
-                {
-                    tool.error = "接收方已更改，未保留结果。".into();
+                        .is_some_and(|target| !tool.current(target, cx));
+                if let (_, Some(err)) = settle_mini_terminal_error(
+                    timed_out_reason.as_deref(),
+                    stop.load(Ordering::Acquire),
+                    receiver_valid,
+                ) {
+                    tool.error = err;
                 } else {
                     match result {
                         Ok(v) if mode == "search" && !reading => {

@@ -245,6 +245,12 @@ export function contractSummary(thread: Thread | undefined): string {
   return fields.length ? `执行契约建议 · ${fields.join("、")}。仅为预期，未执行或验证命令。` : ""
 }
 
+import {
+  buildFleetAcceptMessage,
+  buildFleetAcceptText,
+} from "../utils/draft-provenance"
+export { buildFleetAcceptMessage, buildFleetAcceptText }
+
 // --- #513 fleet suggestion card builders (pure, test-first) ---
 
 /** Dismiss payload — records the companion-side silence window. */
@@ -253,51 +259,6 @@ export function buildFleetDismissMessage(threadId: string) {
     type: "fleet.suggest.dismiss" as const,
     thread_id: threadId,
     user_gesture: true,
-  }
-}
-
-/**
- * Sanitize one model-produced subtask for the user-role message: collapse
- * newlines/tabs (a subtask must never inject fake list items or line breaks),
- * strip control chars, cap length. The schema already bounds it at 160 — this
- * is the UI-side second gate (model output → user-role text).
- */
-function sanitizeFleetSubtask(s: string): string {
-  return s.replace(/[\x00-\x1F\x7F]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 160)
-}
-
-/**
- * Accept = ONE user message carrying the full dispatch instruction (subtasks +
- * spawn_worker mention). Deliberately NOT task_loop.arm: arm injects 续跑
- * autonomy (kickoff / PROPOSE_REQUEST_STEER / status row) which is a different
- * axis from parallel dispatch and would race the queue steer (spec §3.3).
- */
-export function buildFleetAcceptText(subtasks: string[]): string {
-  const list = subtasks.map((s) => sanitizeFleetSubtask(s)).filter(Boolean)
-    .map((s, i) => `${i + 1}) ${s}`).join("\n")
-  return [
-    "同意多路并行。请将以下子任务分派给 worker 执行（用 spawn_worker，每次仍需我在确认中心批准）：",
-    list,
-    "全部完成后把各 worker 的结果汇总给我。",
-  ].join("\n")
-}
-
-/**
- * The runtime message the card sends on accept. Rides the existing chat.send
- * pipeline; `steer: true` when the thread is mid-run — a plain chat.create
- * would bounce off `run_active` and silently lose the dispatch instruction
- * (same reason the composer steers while busy).
- */
-export function buildFleetAcceptMessage(
-  threadId: string,
-  subtasks: string[],
-  opts?: { steer?: boolean },
-) {
-  return {
-    type: "chat.send" as const,
-    threadId,
-    message: buildFleetAcceptText(subtasks),
-    ...(opts?.steer ? { steer: true } : {}),
   }
 }
 
@@ -313,6 +274,8 @@ export function FleetSuggestCard({
   reason,
   subtasks,
   busy = false,
+  privateMaterial = true,
+  sourceTaints,
   onCleared,
 }: {
   threadId: string
@@ -320,10 +283,18 @@ export function FleetSuggestCard({
   subtasks: string[]
   /** Thread mid-run → accept steers instead of a chat.create that run_active would reject. */
   busy?: boolean
+  privateMaterial?: boolean
+  sourceTaints?: number
   onCleared: () => void
 }) {
   const onAccept = () => {
-    chrome.runtime.sendMessage(buildFleetAcceptMessage(threadId, subtasks, { steer: busy }))
+    chrome.runtime.sendMessage(
+      buildFleetAcceptMessage(threadId, subtasks, {
+        steer: busy,
+        privateMaterial,
+        sourceTaints,
+      }),
+    )
     chrome.runtime.sendMessage(buildFleetDismissMessage(threadId))
     onCleared()
   }

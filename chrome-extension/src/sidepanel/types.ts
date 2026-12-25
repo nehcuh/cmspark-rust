@@ -62,6 +62,10 @@ export interface Thread {
   workspace_root?: string | null
   /** Companion thread execution cap; enforced again by the server. */
   execution_policy?: "default" | "plan_readonly" | null
+  /** Persisted union of thread message and derived-title provenance bitmasks (`R58-P0-01`). */
+  source_taints?: number
+  /** Persisted live parent thread provenance bitmask on worker rows (`R59-P0-01`). */
+  parent_source_taints?: number
   /** ADR-015 multi-agent */
   agent_role?: "normal" | "orchestrator" | "worker"
   parent_thread_id?: string | null
@@ -356,6 +360,8 @@ export interface Message {
   created_at: string
   streaming?: boolean
   attachments?: MessageAttachment[]
+  /** Local-only notice (e.g. rejected secondary steer/enqueue while primary run continues) with no durable server row (`R29-P2-03`). */
+  local_only?: boolean
   /** Parser-generated document notices, separate from message/model content. */
   files?: DocumentNotice[]
   /**
@@ -381,6 +387,17 @@ export interface Message {
   incomplete_tools?: boolean
   finish_reason?: string | null
   generation_limit?: "output_budget" | "context_window" | "length"
+  /** Persisted interruption / failure / OutcomeUnknown metadata from host hydration (R16-P1-08). */
+  interrupted?: boolean
+  error?: string
+  outcome_unknown?: boolean
+  /** Originating browser target bound to an OutcomeUnknown turn (`R44-P1-06`, `R48-P1-10`). */
+  outcome_unknown_tab_id?: number
+  outcome_unknown_url?: string
+  outcome_unknown_navigation_key?: string
+  /** Message-level taint / private-material provenance from host or local send (`R42-P1-07`). */
+  private_material?: boolean
+  source_taints?: number
   /** Present only for the two shell-enable gate errors. Buttons navigate; they do not send. */
   shellEnableNavigation?: { packs: true; settingsSection: "integrations" }
 }

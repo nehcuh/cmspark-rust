@@ -53,11 +53,15 @@ export class TaskTabs {
   }
 
   async close(tabId: number, value: unknown, owner: TaskTabOwner | undefined, current?: () => boolean,
-    document?: {windowId:number;url:string}): Promise<{
-    success: boolean; error?: string; data?: { error_code: string; reason: string }
-  }> {
-    const retained = (reason: string) => ({ success: false, error: "TASK_TAB_RETAINED: " + reason,
-      data: { error_code: "TASK_TAB_RETAINED", reason } })
+    document?: {windowId:number;url:string}): Promise<
+    | { success: true; data: { dispatched: "close_tab"; closed: true; tabId: number } }
+    | { success: false; error: string; data: { error_code: string; reason: string } }
+  > {
+    const retained = (reason: string): { success: false; error: string; data: { error_code: string; reason: string } } => ({
+      success: false,
+      error: "TASK_TAB_RETAINED: " + reason,
+      data: { error_code: "TASK_TAB_RETAINED", reason },
+    })
     if (!value || typeof value !== "object") return retained("INVALID_CLEANUP")
     const guard = value as TaskTabCleanup
     const claim = this.claims.get(tabId)
@@ -105,7 +109,7 @@ export class TaskTabs {
       if (blocked) return retained(blocked)
       await this.deps.remove(tabId)
       this.forget(tabId)
-      return { success: true }
+      return { success: true, data: { dispatched: "close_tab", closed: true, tabId } }
     } catch { return retained("CLOSE_OR_INSPECTION_FAILED") }
   }
 }

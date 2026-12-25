@@ -78,6 +78,7 @@ fn pending(decision: Option<Decision>) -> (Lease, mpsc::Receiver<crate::Result<V
         method: "tools/call".into(),
         params: Value::Null,
         cancel: Default::default(),
+        dispatch_gate: Default::default(),
         reply,
     };
     let job = Job {
@@ -88,6 +89,10 @@ fn pending(decision: Option<Decision>) -> (Lease, mpsc::Receiver<crate::Result<V
         receiver: async_channel::bounded(1).1,
         decision: Default::default(),
         deadline: until,
+        active_clock: std::sync::Arc::new(crate::host::ActiveClock::new(until)),
+        dispatch_gate: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+            crate::host::GATE_PREPARING,
+        )),
     };
     if let Some(d) = decision {
         job.decision.set(d).unwrap()

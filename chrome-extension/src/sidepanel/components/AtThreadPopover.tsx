@@ -9,11 +9,34 @@ import {
   threadRecency,
   workerBelongTitle,
 } from "../utils/thread-timeline"
+import { resolveThreadMentionProvenance } from "../utils/draft-provenance"
 import { tokens } from "../ui/tokens"
 
 export type AtThreadChoice = {
   id: string
   title: string
+  /** Thread provenance bitmask from host (`0` = proven public, `>0` = tainted, `undefined` = legacy/unknown -> fail closed). */
+  sourceTaints?: number
+}
+
+/**
+ * Build an `@` thread mention choice carrying the union provenance of every
+ * contributing thread (including parent provenance for composite worker titles, `R59-P0-01`).
+ */
+export function buildAtThreadChoice(t: Thread, threads: readonly Thread[]): AtThreadChoice {
+  if (!isFleetWorkerThread(t)) {
+    return {
+      id: t.id,
+      title: displayThreadTitle(t),
+      sourceTaints: resolveThreadMentionProvenance(t),
+    }
+  }
+  const parent = threads.find((p) => p.id === t.parent_thread_id)
+  return {
+    id: t.id,
+    title: workerBelongTitle(t, parent),
+    sourceTaints: resolveThreadMentionProvenance(t, parent),
+  }
 }
 
 export interface AtThreadPopoverProps {
@@ -100,7 +123,7 @@ export function AtThreadPopover({
           e.preventDefault()
           if (matches[highlightedIndex]) {
             const t = matches[highlightedIndex]
-            onSelect({ id: t.id, title: enumTitle(t) })
+            onSelect(buildAtThreadChoice(t, threads))
           }
           break
         case "Escape":
@@ -109,7 +132,7 @@ export function AtThreadPopover({
           break
       }
     },
-    [visible, matches, highlightedIndex, onSelect, onDismiss],
+    [visible, matches, highlightedIndex, threads, onSelect, onDismiss],
   )
 
   useEffect(() => {
@@ -171,7 +194,7 @@ export function AtThreadPopover({
               background: active ? tokens.accentSoft : "transparent",
               borderBottom: `1px solid ${tokens.border}`,
             }}
-            onClick={() => onSelect({ id: t.id, title })}
+            onClick={() => onSelect(buildAtThreadChoice(t, threads))}
             onMouseEnter={() => setHighlightedIndex(i)}
           >
             <div

@@ -90,6 +90,7 @@ impl Browser {
             vec![]
         }
     }
+    #[cfg(test)]
     pub(in crate::host) fn outbound_start(
         &mut self,
         peer: u64,
@@ -97,6 +98,37 @@ impl Browser {
         assistant: &str,
         tool: &str,
         args: Value,
+    ) -> Result<(Dispatch, DecisionLatch), String> {
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let active_clock = std::sync::Arc::new(crate::host::ActiveClock::new(
+            std::time::Instant::now() + std::time::Duration::from_secs(120),
+        ));
+        let dispatch_gate = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+            crate::host::GATE_PREPARING,
+        ));
+        self.outbound_start_with_control(
+            peer,
+            thread,
+            assistant,
+            tool,
+            args,
+            cancel,
+            active_clock,
+            dispatch_gate,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::host) fn outbound_start_with_control(
+        &mut self,
+        peer: u64,
+        thread: &str,
+        assistant: &str,
+        tool: &str,
+        args: Value,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        active_clock: std::sync::Arc<crate::host::ActiveClock>,
+        dispatch_gate: std::sync::Arc<std::sync::atomic::AtomicU8>,
     ) -> Result<(Dispatch, DecisionLatch), String> {
         if !self.unique_panel(peer)
             || assistant.trim().is_empty()
@@ -167,6 +199,18 @@ impl Browser {
             name: assistant.to_owned(),
             decision: decision.clone(),
         });
-        Ok((self.calls.enqueue(peer, thread, request, None)?, decision))
+        let dispatched = self.calls.enqueue(peer, thread, request, None)?;
+        self.calls.attach_telemetry(
+            thread,
+            cancel,
+            std::sync::Arc::default(),
+            std::sync::Arc::default(),
+            active_clock,
+            None,
+            Some(dispatch_gate),
+            None,
+            std::sync::Arc::new(std::sync::atomic::AtomicU8::new(crate::host::TERMINAL_NONE)),
+        );
+        Ok((dispatched, decision))
     }
 }

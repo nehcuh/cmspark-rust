@@ -88,10 +88,9 @@ impl Review {
         if owner.read(cx).todo_contains_key(draft.text()) {
             return Err("识别文字含有疑似密钥，未发送。请手动填写标题。".into());
         }
-        let worker = owner.update(cx, |s, _| s.mini_worker())?;
+        let (worker, stop) = owner.update(cx, |s, _| s.mini_model_worker())?;
         let endpoint = target.model.endpoint.clone();
         let model = target.model.name.clone();
-        let stop = Arc::<AtomicBool>::default();
         target.stage = Stage::Running(stop.clone());
         self.error.clear();
         cx.notify();
@@ -115,7 +114,17 @@ impl Review {
                 })
                 .await;
             let _ = this.update_in(cx, |s, w, cx| {
-                if s.refresh_receiver(w, cx) || !s.live(cx) || stop.load(Ordering::Acquire) {
+                if s.refresh_receiver(w, cx) || !s.live(cx) {
+                    return;
+                }
+                if stop.load(Ordering::Acquire) {
+                    if let Some(target) = &mut s.extraction
+                        && matches!(&target.stage, Stage::Running(flag) if Arc::ptr_eq(flag, &stop))
+                    {
+                        target.stage = Stage::Confirm;
+                        s.error = "已取消，或授权已撤销。".into();
+                        cx.notify();
+                    }
                     return;
                 }
                 let (Some(target), Some((draft, _))) = (&mut s.extraction, &s.draft) else {

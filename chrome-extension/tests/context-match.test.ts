@@ -1,9 +1,14 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { createElement } from "react"
+import React, { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { createContextMatchRelay } from "../src/background/context-match"
-import { duplicateTitles, ReferenceName } from "../src/sidepanel/components/TurnReferences"
+import {
+  duplicateTitles,
+  ReferenceName,
+  TurnReferences,
+  type CurrentComposer,
+} from "../src/sidepanel/components/TurnReferences"
 
 test("same-title references expose the complete ID in both pickers without cluttering unique titles", ()=>{
   const ids=["81e19180-f4bb-44f8-9705-001000000001","81e19180-f4bb-44f8-9705-001000000002"]
@@ -78,4 +83,164 @@ test("one-shot context review keeps questions on the paired desktop, with option
     assert.equal(replies.shift().ok,false)
     assert.equal(relay.claim(request,sender),false)
   } finally { (globalThis as any).chrome=previous }
+})
+
+test("R28-P2-01: manual TurnReferences popover rejects stale reviews after identical-text draft restoration", async () => {
+  const react = React as any
+  const previousChrome = (globalThis as any).chrome
+  let resolveMatch: ((reply: any) => void) | null = null
+  ;(globalThis as any).chrome = {
+    runtime: {
+      sendMessage: () => new Promise((resolve) => {
+        resolveMatch = resolve
+      }),
+    },
+  }
+
+  function findByTestId(node: any, testId: string): any {
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        const hit = findByTestId(child, testId)
+        if (hit) return hit
+      }
+      return undefined
+    }
+    if (!React.isValidElement(node)) return undefined
+    const props = node.props as any
+    if (props["data-testid"] === testId) return node
+    return findByTestId(props.children, testId)
+  }
+
+  const stateSlots: any[] = []
+  const refSlots: any[] = []
+  const memoSlots: any[] = []
+  let submitted = 0
+  let closed = 0
+  const composerRef: { current: CurrentComposer | null } = {
+    current: {
+      thread: "t-r28",
+      text: "相同问题文本",
+      revision: 1,
+      submit() {
+        submitted += 1
+        return true
+      },
+    },
+  }
+
+  const origUseState = react.useState
+  const origUseRef = react.useRef
+  const origUseMemo = react.useMemo
+  const origUseEffect = react.useEffect
+  const origUseContext = react.useContext
+
+  function renderPopover() {
+    let sIdx = 0
+    let rIdx = 0
+    let mIdx = 0
+    react.useState = (initial: any) => {
+      const idx = sIdx++
+      if (idx >= stateSlots.length) {
+        stateSlots.push(typeof initial === "function" ? initial() : initial)
+      }
+      return [
+        stateSlots[idx],
+        (next: any) => {
+          stateSlots[idx] = typeof next === "function" ? next(stateSlots[idx]) : next
+        },
+      ]
+    }
+    react.useRef = (initial: any) => {
+      const idx = rIdx++
+      if (idx >= refSlots.length) refSlots.push({ current: initial })
+      return refSlots[idx]
+    }
+    react.useMemo = (factory: () => any) => {
+      const idx = mIdx++
+      memoSlots[idx] = factory()
+      return memoSlots[idx]
+    }
+    react.useEffect = () => {}
+    react.useContext = () => composerRef
+    return TurnReferences({
+      thread: "t-r28",
+      includePage: false,
+      close: () => {
+        closed += 1
+      },
+      docs: [{ id: "d1", name: "d1", title: "内部规范" }],
+    })
+  }
+
+  try {
+    // Case A: identical-text restoration bumps revision WHILE manual search is in-flight.
+    let tree = renderPopover()
+    const matchBtn = findByTestId(tree, "context-match")
+    assert.ok(matchBtn)
+    matchBtn.props.onClick()
+    composerRef.current = {
+      ...composerRef.current!,
+      revision: 2,
+    }
+    resolveMatch!({
+      native: true,
+      token: "tok-stale-a",
+      receiver: "local-m",
+      hostname: null,
+      choices: [{ kind: "知识", title: "内部规范", name: "d1", site: false }],
+    })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    tree = renderPopover()
+    assert.equal(
+      findByTestId(tree, "context-submit"),
+      undefined,
+      "R28-P2-01: in-flight manual search reply MUST be dropped after identical-text draft revision bump",
+    )
+
+    // Case B: manual search completes at revision 2, user selects choice 0, THEN identical-text
+    // restoration bumps revision to 3 while popover remains open -> submit MUST fail closed!
+    const matchBtn2 = findByTestId(tree, "context-match")
+    assert.ok(matchBtn2)
+    matchBtn2.props.onClick()
+    resolveMatch!({
+      native: true,
+      token: "tok-rev-2",
+      receiver: "local-m",
+      hostname: null,
+      choices: [{ kind: "知识", title: "内部规范", name: "d1", site: false }],
+    })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    tree = renderPopover()
+    const checkbox = findByTestId(tree, "context-choice-0")
+    assert.ok(checkbox, "R28-P2-01 positive control: matching revision renders choices")
+    checkbox.props.onChange({ target: { checked: true } })
+    tree = renderPopover()
+    const submitBtn = findByTestId(tree, "context-submit")
+    assert.ok(submitBtn && submitBtn.props.disabled === false)
+    // Now identical-text restoration replaces composer draft (new revision 3, identical text)!
+    composerRef.current = {
+      ...composerRef.current!,
+      revision: 3,
+    }
+    submitBtn.props.onClick()
+    assert.equal(
+      submitted,
+      0,
+      "R28-P2-01: clicking submit on stale manual review MUST NOT apply to replaced identical-text draft",
+    )
+    assert.equal(closed, 0)
+    tree = renderPopover()
+    assert.equal(
+      findByTestId(tree, "context-submit"),
+      undefined,
+      "R28-P2-01: stale submit attempt MUST clear obsolete choices",
+    )
+  } finally {
+    react.useState = origUseState
+    react.useRef = origUseRef
+    react.useMemo = origUseMemo
+    react.useEffect = origUseEffect
+    react.useContext = origUseContext
+    ;(globalThis as any).chrome = previousChrome
+  }
 })

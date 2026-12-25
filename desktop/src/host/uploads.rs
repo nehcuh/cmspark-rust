@@ -156,6 +156,18 @@ impl Uploads {
             .filter(|s| s.active())
             .map(|s| s.owner.peer)
     }
+    /// Return `(peer, upload_id, request_id)` for an active multipart stage so
+    /// `thread.select` and `chat.*` `thread_busy` responses always carry correlated
+    /// staging identity (`R35-P1-05`).
+    pub(super) fn stage_info(&self, id: &str) -> Option<(u64, &str, Option<&str>)> {
+        self.stages.get(id).filter(|s| s.active()).map(|s| {
+            (
+                s.owner.peer,
+                s.owner.upload.as_str(),
+                s.owner.request.as_deref(),
+            )
+        })
+    }
     pub(super) fn abort_stage(&mut self, peer: u64, id: &str) -> bool {
         if self.stage_owner(id) == Some(peer) {
             self.stages.remove(id);
@@ -274,7 +286,9 @@ impl Uploads {
             let index = m["index"].as_u64();
             let request = m["id"]
                 .as_str()
-                .filter(|s| s.len() <= 256)
+                .or_else(|| m["client_message_id"].as_str())
+                .or_else(|| m["clientMessageId"].as_str())
+                .filter(|s| !s.is_empty() && s.len() <= 256)
                 .map(str::to_owned);
             let mut stage = if let Some(s) = self.stages.get(&thread) {
                 if !s.owner.matches(peer, m) {
@@ -307,7 +321,7 @@ impl Uploads {
                         peer,
                         thread: thread.clone(),
                         upload: id.into(),
-                        request: None,
+                        request: request.clone(),
                     },
                     began: Instant::now(),
                     bytes: 0,

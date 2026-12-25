@@ -39,15 +39,53 @@ impl Store {
         Ok(json!({"id":id,"name":name,"instructions":prefix(&pack)?}))
     }
     pub(crate) fn propose_experts(&self, task: &str, requested: &[Value]) -> Result<Value> {
+        self.propose_experts_internal(task, requested, None)
+            .map(|(v, _)| v)
+    }
+
+    /// Filter and authorize candidate experts against `receiver` BEFORE ranking
+    /// or returning any expert `name`/`description` rationale, and return the
+    /// complete provenance union of every returned expert (P0-03).
+    pub(crate) fn propose_experts_for_receiver(
+        &self,
+        task: &str,
+        requested: &[Value],
+        receiver: Option<&crate::store::taints::Receiver>,
+    ) -> Result<(Value, crate::store::taints::TaintSet)> {
+        let recv = receiver.ok_or("未绑定模型接收方，已阻止返回专家信息。")?;
+        self.propose_experts_internal(task, requested, Some(recv))
+    }
+
+    fn propose_experts_internal(
+        &self,
+        task: &str,
+        requested: &[Value],
+        receiver: Option<&crate::store::taints::Receiver>,
+    ) -> Result<(Value, crate::store::taints::TaintSet)> {
         let mut pool = self.packs()?;
         pool.retain(eligible);
-        let count = pool.len();
+        let mut authorized_pool = Vec::with_capacity(pool.len());
+        let mut unauthorized_ids = HashSet::new();
+        for p in pool {
+            let taints = Self::pack_manifest_taints(&p);
+            let allowed = match receiver {
+                Some(recv) => self.check_receiver_disclosure(recv, &taints, false).is_ok(),
+                None => true,
+            };
+            if allowed {
+                authorized_pool.push((p, taints));
+            } else if let Some(id) = p["id"].as_str() {
+                unauthorized_ids.insert(id.to_owned());
+            }
+        }
+        let count = authorized_pool.len();
         let mut experts = Vec::new();
         let mut invented = Vec::new();
+        let mut returned_taints = crate::store::taints::TaintSet::public();
         if requested.is_empty() {
             let keys = words(task);
             let mut ranked = Vec::new();
-            for p in &pool {
+            for (p, taints) in &authorized_pool {
                 let blob = ["id", "name", "description", "suitable_for"]
                     .iter()
                     .filter_map(|k| p[*k].as_str())
@@ -57,10 +95,16 @@ impl Store {
                 if score == 0 {
                     continue;
                 }
-                ranked.push((std::cmp::Reverse(score), p["id"].as_str().ok_or(BAD)?, p));
+                ranked.push((
+                    std::cmp::Reverse(score),
+                    p["id"].as_str().ok_or(BAD)?,
+                    p,
+                    taints,
+                ));
             }
             ranked.sort_by_key(|t| (t.0, t.1));
-            for (_, _, p) in ranked.into_iter().take(4) {
+            for (_, _, p, taints) in ranked.into_iter().take(4) {
+                returned_taints.union_with(taints);
                 experts
                     .push(json!({"pack_id":p["id"],"name":p["name"],"rationale":p["description"]}));
             }
@@ -71,8 +115,15 @@ impl Store {
                 if id.is_empty() || !seen.insert(id) {
                     continue;
                 }
-                if let Some(p) = pool.iter().find(|p| p["id"] == id) {
+                if unauthorized_ids.contains(id) {
+                    return Err(
+                        "当前模型接收方尚未授权所选专家来源数据的外发类别，已阻止返回专家信息。"
+                            .into(),
+                    );
+                }
+                if let Some((p, taints)) = authorized_pool.iter().find(|(p, _)| p["id"] == id) {
                     if experts.len() < 4 {
+                        returned_taints.union_with(taints);
                         experts.push(
                             json!({"pack_id":id,"name":p["name"],"rationale":p["description"]}),
                         );
@@ -82,7 +133,10 @@ impl Store {
                 }
             }
         }
-        Ok(json!({"experts":experts,"eligible_count":count,"filtered_invented":invented}))
+        Ok((
+            json!({"experts":experts,"eligible_count":count,"filtered_invented":invented}),
+            returned_taints,
+        ))
     }
 }
 

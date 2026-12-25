@@ -6,11 +6,15 @@ export type InsertSource = "page" | "sidepanel"
 export type InsertTarget = "page" | "composer"
 
 export function isEditableTarget(
-  el: { tagName?: string; isContentEditable?: boolean } | null | undefined,
+  el: { tagName?: string; isContentEditable?: boolean; readOnly?: boolean; disabled?: boolean } | null | undefined,
 ): boolean {
   if (!el) return false
   const tag = (el.tagName || "").toUpperCase()
-  if (tag === "INPUT" || tag === "TEXTAREA") return true
+  if (tag === "INPUT" || tag === "TEXTAREA") {
+    // Reject read-only and disabled inputs so page PTT never admits an uneditable target (`R36-P0-02`).
+    if (el.readOnly === true || el.disabled === true) return false
+    return true
+  }
   return el.isContentEditable === true
 }
 

@@ -120,7 +120,7 @@ fn only_local_directory_approval_can_start_and_focused_keystrokes_can_drive_a_pt
                     s.disconnected = false;
                 });
             } else if stage == "leave" {
-                app.update(cx, |s, cx| s.page(Page::Web, w, cx));
+                app.update(cx, |s, cx| s.page(Page::Tasks, w, cx));
             } else {
                 let end = Instant::now() + Duration::from_secs(3);
                 let mut sent = false;

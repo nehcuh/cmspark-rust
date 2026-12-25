@@ -260,6 +260,13 @@ impl Workspace {
             if result.is_ok() && voice.done() {
                 self.host.meetings.retire();
                 self.refresh_voice_state();
+            } else if result.is_ok() && m["active"] == true {
+                // Starting an active hold extends the grant window so a full 45s batch
+                // recording + WAV upload never expires against the initial ready timer (`R39-P1-05`).
+                let extended = Instant::now() + Duration::from_secs(60);
+                if extended > p.deadline {
+                    p.deadline = extended;
+                }
             }
             cx.notify();
             return Some(result.unwrap_or_else(failed));

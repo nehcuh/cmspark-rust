@@ -89,7 +89,13 @@ impl Archive {
         if preview.hash != signature(&content) {
             return Err(CHANGED.into());
         }
-        let request = json!({"type":"knowledge.import","user_gesture":true,"content":content});
+        let source_taints = self.0.job_taints(preview.source.job.id)?;
+        let request = json!({
+            "type": "knowledge.import",
+            "user_gesture": true,
+            "content": content,
+            "source_taints": source_taints.to_mask(),
+        });
         let tx = self.0.db.unchecked_transaction().map_err(|_| WRITE)?;
         let reply = self.0.write_host_knowledge(&request)?.response;
         reject_duplicate(&reply)?;
