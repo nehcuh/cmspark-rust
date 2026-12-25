@@ -160,8 +160,14 @@ pub(super) fn display(command: &mut Command) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-pub(super) fn configure(command: &mut Command, profile: &Path) -> io::Result<()> {
-    display(command)?;
+pub(super) fn configure(
+    command: &mut Command,
+    profile: &Path,
+    headless_isolated: bool,
+) -> io::Result<()> {
+    if !headless_isolated {
+        display(command)?;
+    }
     command
         .arg("--password-store=basic")
         .env("XDG_CONFIG_HOME", profile)
@@ -169,7 +175,7 @@ pub(super) fn configure(command: &mut Command, profile: &Path) -> io::Result<()>
         .env("XDG_DATA_HOME", profile)
         .env("XDG_RUNTIME_DIR", profile)
         .current_dir(profile);
-    if !cfg!(test) {
+    if !cfg!(test) && !headless_isolated {
         command.arg(if wayland().is_some() {
             "--ozone-platform=wayland"
         } else {

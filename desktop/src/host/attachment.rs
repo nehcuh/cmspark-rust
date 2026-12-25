@@ -6,12 +6,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(super) struct Pending {
     pub(super) peer: u64,
     // Bounded correlation metadata only. Never retain the file or its name here.
-    request: Value,
+    pub(super) request: Value,
     stop: Arc<AtomicBool>,
+}
+#[cfg(test)]
+impl Pending {
+    pub(in crate::host) fn new_for_test(peer: u64, request: Value) -> Self {
+        Self {
+            peer,
+            request,
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
 }
 pub(super) fn correlation(m: &Value) -> Value {
     let mut request = json!({});
-    for key in ["id", "thread_id"] {
+    for key in [
+        "id",
+        "thread_id",
+        "client_message_id",
+        "clientMessageId",
+        "upload_id",
+        "uploadId",
+    ] {
         if let Some(id) = m[key].as_str().filter(|s| s.len() <= 256) {
             request[key] = json!(id);
         }
@@ -89,6 +106,20 @@ impl Host {
             self.upload_error(pending.peer, &pending.request, "已取消附件解析。");
         }
     }
+    pub(super) fn upload_status(&self, peer: u64, m: &Value, thread_id: &str, phase: &str) {
+        let mut reply = json!({"type":"file.upload_status","phase":phase,"thread_id":thread_id});
+        if let Some(upload) = m["upload_id"].as_str().filter(|s| s.len() == 36) {
+            reply["upload_id"] = json!(upload);
+        }
+        if let Some(cid) = m["client_message_id"]
+            .as_str()
+            .or_else(|| m["clientMessageId"].as_str())
+            .filter(|s| s.len() <= 256)
+        {
+            reply["client_message_id"] = json!(cid);
+        }
+        self.response(peer, m, reply);
+    }
     pub(super) fn upload_error(&self, peer: u64, m: &Value, e: &str) {
         let error = if e.starts_with("无法读写") {
             "storage_error"
@@ -102,6 +133,13 @@ impl Host {
         let mut reply = json!({"type":"file.upload_error","thread_id":id,"error":error});
         if let Some(upload) = m["upload_id"].as_str().filter(|s| s.len() == 36) {
             reply["upload_id"] = json!(upload);
+        }
+        if let Some(cid) = m["client_message_id"]
+            .as_str()
+            .or_else(|| m["clientMessageId"].as_str())
+            .filter(|s| s.len() <= 256)
+        {
+            reply["client_message_id"] = json!(cid);
         }
         self.response(peer, m, reply);
     }
@@ -186,10 +224,7 @@ impl Workspace {
                 stop: stop.clone(),
             },
         );
-        self.host.send(
-            peer,
-            json!({"type":"file.upload_status","phase":"parse","thread_id":thread}),
-        );
+        self.host.upload_status(peer, request, &thread, "parse");
         let msg = m.take();
         cx.spawn(async move |this, cx| {
             let worker = stop.clone();

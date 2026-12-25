@@ -111,6 +111,32 @@ pub(crate) fn knowledge(rows: &[Value], args: &Value) -> Result<Value> {
 // Index by immutable line order, not imported timestamps. No full history
 // response is built, so a large transcript cannot exhaust the wire budget.
 impl super::Store {
+    /// Side-effect-free validation of `thread_recall` cursor existence matching `recall_page` (`R19-P1-04`).
+    pub(crate) fn validate_recall_cursor(&self, id: i64, args: &Value) -> Result<()> {
+        use super::{db_error, params};
+        let current = self
+            .db
+            .query_row(
+                "SELECT max(id) FROM lines WHERE thread=? AND user=1",
+                [id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .map_err(db_error)?
+            .ok_or("没有可检索的对话。")?;
+        if let Some(value) = args.get("before_message_id") {
+            let token = value.as_str().ok_or("检索位置无效。")?;
+            let _ = self
+                .db
+                .query_row(
+                    "SELECT line FROM host_messages WHERE thread=? AND public_id=? AND line<?",
+                    params![id, token, current],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|_| "检索位置已失效，请从最近消息开始。")?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn recall_page(&self, id: i64, args: &Value) -> Result<Value> {
         use super::{db_error, params};
         let current = self

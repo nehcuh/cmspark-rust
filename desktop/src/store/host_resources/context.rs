@@ -26,16 +26,54 @@ fn ids(values: Option<&Value>) -> Result<Vec<&str>> {
 }
 
 impl Store {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn host_context(&self, row: &Value, m: &Value) -> Result<Option<Value>> {
         self.selected_context(row, m).map(context_message)
     }
 
+    pub(crate) fn host_context_with_taints(
+        &self,
+        row: &Value,
+        m: &Value,
+    ) -> Result<(Option<Value>, crate::store::taints::TaintSet)> {
+        let selected = self.selected_context(row, m)?;
+        let mut taints = crate::store::taints::TaintSet::public();
+        for entry in &selected {
+            let skill = entry["kind"] == "skill";
+            if let Some(id) = entry["id"].as_str() {
+                taints.union_with(&self.document_taints(skill, id)?);
+            } else {
+                taints.insert(crate::store::taints::TaintClass::UnknownLegacy);
+            }
+        }
+        Ok((context_message(selected), taints))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn context_for_review(
         &self,
         row: &Value,
         m: &Value,
     ) -> Result<(Option<Value>, Vec<String>)> {
+        let (msg, names, _) = self.context_for_review_with_taints(row, m)?;
+        Ok((msg, names))
+    }
+
+    pub(crate) fn context_for_review_with_taints(
+        &self,
+        row: &Value,
+        m: &Value,
+    ) -> Result<(Option<Value>, Vec<String>, crate::store::taints::TaintSet)> {
         let selected = self.selected_context(row, m)?;
+        let mut taints = crate::store::taints::TaintSet::public();
+        for entry in &selected {
+            let skill = entry["kind"] == "skill";
+            if let Some(id) = entry["id"].as_str() {
+                taints.union_with(&self.document_taints(skill, id)?);
+            } else {
+                taints.insert(crate::store::taints::TaintClass::UnknownLegacy);
+            }
+        }
         // Check against the entire title index, even when only one of two
         // homonyms is pinned. Never read or return unselected bodies.
         let mut titles = std::collections::HashMap::new();
@@ -71,7 +109,7 @@ impl Store {
                 }
             })
             .collect();
-        Ok((context_message(selected), names))
+        Ok((context_message(selected), names, taints))
     }
 
     fn selected_context(&self, row: &Value, m: &Value) -> Result<Vec<Value>> {

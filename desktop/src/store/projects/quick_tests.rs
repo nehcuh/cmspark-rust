@@ -79,6 +79,7 @@ fn expanding_an_existing_chat_never_overwrites_or_rebinds_a_draft() {
 fn quick_tool_turn_handoff_preserves_the_ticket_stop_and_retry_boundaries() {
     use crate::Delivery;
     use std::sync::atomic::Ordering;
+    #[cfg_attr(not(target_os = "macos"), allow(clippy::single_element_loop))]
     for (delivery, web) in [
         (Delivery::Chrome, true),
         #[cfg(target_os = "macos")]
@@ -147,6 +148,7 @@ fn tool_turns_cannot_take_a_quick_attachment() {
     let names = ["报告.txt".to_owned()];
     let digest = "a".repeat(64);
     let attachment = Some((names.as_slice(), "仅限本轮的内容", digest.as_str()));
+    #[cfg_attr(not(target_os = "macos"), allow(clippy::single_element_loop))]
     for delivery in [
         Delivery::Chrome,
         #[cfg(target_os = "macos")]

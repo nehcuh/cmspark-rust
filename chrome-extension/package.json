@@ -1,7 +1,7 @@
 {
   "name": "cmspark-browser-agent",
   "displayName": "CMspark Browser Agent",
-  "version": "2.6.0",
+  "version": "3.0.0",
   "description": "AI-powered browser agent — read and operate tabs, configure LLM, support skills",
   "author": "cmspark",
   "scripts": {

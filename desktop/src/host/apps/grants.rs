@@ -145,6 +145,20 @@ impl Grants {
         }
         Some((active.peer, active.id))
     }
+    pub(super) fn remaining_actions(&self, id: Uuid, peer: u64, scope: &Scope, token: &str) -> u64 {
+        if !self.permits(peer, scope, token) {
+            return 0;
+        }
+        let Some(a) = self.active.as_ref() else {
+            return 0;
+        };
+        if a.id != id {
+            return 0;
+        }
+        a.max_actions_cap
+            .min(a.max_budget_cap)
+            .saturating_sub(a.spent)
+    }
     pub(super) fn take_action(&mut self, id: Uuid, peer: u64, scope: &Scope, token: &str) -> bool {
         if !self.permits(peer, scope, token) {
             return false;
@@ -157,6 +171,14 @@ impl Grants {
         }
         a.spent += 1;
         true
+    }
+    pub(super) fn refund_action(&mut self, id: Uuid) {
+        if let Some(a) = self.active.as_mut()
+            && a.id == id
+            && a.spent > 0
+        {
+            a.spent -= 1;
+        }
     }
     pub fn disconnect(&mut self, peer: u64) {
         self.offers.remove(&peer);
@@ -743,5 +765,29 @@ mod tests {
         grants.disconnect(3);
         assert!(!grants.permits(3, &scope, "mac.app.one"));
         assert_eq!(grants.tick(&scope), Vec::new());
+    }
+
+    #[test]
+    fn r30_p1_03_remaining_actions_tracks_single_launch_quota_for_batch_preflight() {
+        let mut grants = Grants::default();
+        let scope = scope();
+        let id = arm_unattended(&mut grants, 7, &scope);
+        let (_, status) = grants.confirm(id, &scope, true).expect("confirmed");
+        assert_eq!(status["maxActionsCap"], 1);
+        let (_, key) = grants.owner().unwrap();
+        // Single-action grant allows 1st launch in a batch (prior_launches == 0)
+        // and deterministically denies a 2nd launch in the same batch (prior_launches == 1).
+        assert_eq!(grants.remaining_actions(key, 7, &scope, "mac.app.one"), 1);
+        assert!(grants.remaining_actions(key, 7, &scope, "mac.app.one") > 0);
+        assert!(grants.remaining_actions(key, 7, &scope, "mac.app.one") <= 1);
+        assert_eq!(
+            grants.remaining_actions(Uuid::new_v4(), 7, &scope, "mac.app.one"),
+            0
+        );
+        assert!(grants.take_action(key, 7, &scope, "mac.app.one"));
+        assert_eq!(grants.remaining_actions(key, 7, &scope, "mac.app.one"), 0);
+        // R31-P1-03: pre-launch rejection refunds the action quota consistently.
+        grants.refund_action(key);
+        assert_eq!(grants.remaining_actions(key, 7, &scope, "mac.app.one"), 1);
     }
 }

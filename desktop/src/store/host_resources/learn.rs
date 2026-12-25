@@ -100,9 +100,29 @@ pub(crate) fn preview(skill: bool, args: &Value) -> Result<String> {
 }
 
 impl Store {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn save_reviewed_learning(&self, skill: bool, args: &Value) -> Result<Value> {
+        self.save_reviewed_learning_with_taints(skill, args, None)
+    }
+
+    pub(crate) fn save_reviewed_learning_for_thread(
+        &self,
+        thread: i64,
+        skill: bool,
+        args: &Value,
+    ) -> Result<Value> {
+        let source_taints = self.thread_taint_union(thread)?;
+        self.save_reviewed_learning_with_taints(skill, args, Some(&source_taints))
+    }
+
+    fn save_reviewed_learning_with_taints(
+        &self,
+        skill: bool,
+        args: &Value,
+        source_taints: Option<&super::super::taints::TaintSet>,
+    ) -> Result<Value> {
         let doc = entry(skill, args)?;
-        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let tx = self.savepoint("save_learning")?;
         if !skill
             && tx
                 .query_row(
@@ -114,8 +134,8 @@ impl Store {
         {
             return Err("已有相同正文，未重复保存。".into());
         }
-        self.write_document(skill, &doc, false)?;
-        tx.commit().map_err(db_error)?;
+        self.write_document_with_taints(skill, &doc, false, source_taints)?;
+        tx.commit()?;
         Ok(if skill {
             json!({"name":doc.id(),"installed":true,"activated":false})
         } else {

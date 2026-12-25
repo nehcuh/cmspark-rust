@@ -187,12 +187,7 @@ fn bound_turn_needs_two_desktop_approvals_and_loses_access_on_revocation(
                 let (reply, rx) = async_channel::bounded(1);
                 s.host.dispatch(
                     s.local.as_ref().unwrap(),
-                    ToolRequest {
-                        ticket,
-                        name: name.into(),
-                        args,
-                        reply,
-                    },
+                    ToolRequest::new_for_test(ticket, name, args, reply),
                 );
                 rx.try_recv().unwrap()
             };
@@ -248,6 +243,147 @@ fn bound_turn_needs_two_desktop_approvals_and_loses_access_on_revocation(
             assert_eq!(rx.try_recv().unwrap().unwrap()["success"], false);
             assert!(request(s, FILE, file).is_err());
             assert!(!root.join("launched").exists());
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn r7_p1_04_workspace_read_pauses_active_clock_in_both_prepare_and_release_stages(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use super::{Action, FILE, WAIT};
+    use crate::{
+        Page,
+        host::{
+            ActiveClock, ToolRequest,
+            wire::fixture::{paired, read},
+        },
+        tests::fixture,
+    };
+    use gpui_kit::AppContext;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let dir = fixture_project();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("sample.md"), "approved release body").unwrap();
+    let profile = crate::execution::profile::Profile::new(
+        "fixture-r7",
+        crate::execution::profile::Target::Program {
+            root: root.clone(),
+            program: std::env::current_exe().unwrap(),
+            args: "[]".into(),
+            agent: true,
+        },
+        true,
+        "",
+        "",
+    )
+    .unwrap();
+    let (server, mut socket, peer, _events) = paired(&root, false);
+    let (win, app) = fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        w.activate_window();
+        app.update(cx, |s, cx| {
+            let db = s.local.as_ref().unwrap();
+            db.host_create(&json!({"id": "ws-r7", "alias": "ws-r7"}))
+                .unwrap();
+            crate::execution::profile::change(db, &profile, false).unwrap();
+            s.host.server = Some(server);
+            s.host.peers.insert(peer);
+            s.host.browser.connect(peer, "panel", "ws-r7");
+            s.host.tools = true;
+            s.page(Page::Resources, w, cx);
+            s.studio.tools.show = true;
+            s.handle_plugin(
+                peer,
+                &json!({"type": "workspace.pick", "thread_id": "ws-r7"}),
+                w,
+                cx,
+            )
+            .unwrap();
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![root.clone()]));
+    cx.run_until_parked();
+    assert_eq!(read(&mut socket)["bound"], true);
+
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            let mut tools = vec![];
+            let grant = s.workspace_read_tools(peer, "ws-r7", &mut tools).unwrap();
+            let db = s.local.as_mut().unwrap();
+            let row = db.host_id("ws-r7", false).unwrap();
+            let ticket = db.host_begin(row, "读取文件", None, None).unwrap().ticket;
+            s.host.track(db, ticket, Some(peer), false);
+            let run = s.host.live.get_mut(&ticket).unwrap();
+            run.fleet_revision = s.host.browser.revision("ws-r7");
+            run.workspace_read = Some(grant);
+
+            let clock = Arc::new(ActiveClock::new(Instant::now() + Duration::from_millis(80)));
+            let (reply, rx) = async_channel::bounded(1);
+            let mut req =
+                ToolRequest::new_for_test(ticket, FILE, json!({"path": "sample.md"}), reply);
+            req.active_clock = clock.clone();
+            s.host.dispatch(s.local.as_ref().unwrap(), req);
+            let out_rx = rx.try_recv().unwrap().unwrap();
+            // Stage 1 (Prepare) MUST pause ActiveClock!
+            assert!(clock.in_approval(), "Stage::Prepare must pause ActiveClock");
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                !clock.is_expired(),
+                "Stage::Prepare human review wait must not exhaust active budget"
+            );
+
+            // Approve Stage 1 -> transitions to Stage::Running -> read completes -> poll transitions to Stage::Release!
+            let pending = s.host.plugins.pending.as_mut().unwrap();
+            pending.received -= WAIT;
+            let first = pending.ticket;
+            s.plugin_tick(cx);
+            s.answer_plugin(first, true, 1, w, cx);
+            let until = Instant::now() + Duration::from_secs(4);
+            while s
+                .host
+                .plugins
+                .pending
+                .as_ref()
+                .is_some_and(|p| matches!(&p.action, Action::WorkspaceRead(q) if q.working()))
+            {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(5));
+                s.plugin_tick(cx);
+            }
+            // Stage 2 (Release) MUST pause ActiveClock again (R6-P1-04)!
+            assert!(
+                clock.in_approval(),
+                "R6-P1-04: transition into Stage::Release MUST pause ActiveClock"
+            );
+            let (second, preview, _, _) = s.plugin_review().expect("Stage::Release review");
+            assert!(preview.contains("approved release body"));
+            // Sleep LONGER than the entire 80ms active budget during Stage::Release review!
+            std::thread::sleep(Duration::from_millis(110));
+            assert!(
+                !clock.is_expired(),
+                "R6-P1-04: waiting in Stage::Release human approval MUST NOT exhaust active budget"
+            );
+            s.host.plugins.pending.as_mut().unwrap().received -= WAIT;
+            s.plugin_tick(cx);
+            s.answer_plugin(second, true, 1, w, cx);
+            assert!(
+                !clock.in_approval(),
+                "approving Stage::Release must end approval pause"
+            );
+            assert!(
+                !clock.is_expired(),
+                "active budget must remain valid right after Stage::Release approval"
+            );
+            let answer = out_rx.try_recv().unwrap().unwrap();
+            assert_eq!(answer["untrusted"], true);
+            assert!(answer.to_string().contains("approved release body"));
         });
     })
     .unwrap();

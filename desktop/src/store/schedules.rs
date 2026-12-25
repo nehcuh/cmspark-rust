@@ -68,6 +68,10 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
             job INTEGER NOT NULL REFERENCES native_schedule_runs(job) ON DELETE CASCADE,
             step INTEGER NOT NULL, draft TEXT NOT NULL, PRIMARY KEY(job,step)
         );
+        CREATE TABLE IF NOT EXISTS native_schedule_run_taints(
+            job INTEGER PRIMARY KEY REFERENCES native_schedule_runs(job) ON DELETE CASCADE,
+            mask INTEGER NOT NULL
+        );
         UPDATE native_schedules SET state=CASE state
           WHEN 'starting' THEN 'interrupted' ELSE 'review' END
           WHERE state IN ('waiting','starting');

@@ -56,20 +56,32 @@ impl Drop for State {
 }
 
 impl Workspace {
-    fn stop_model_requests(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn stop_model_requests(&mut self, cx: &mut Context<Self>) {
+        // Phase 1 (non-blocking atomic signals only): immediately signal EVERY
+        // background model worker BEFORE any potentially blocking SQLite/loop
+        // persistence can contend on DB locks (R12-P0-02, R13-P0-01).
+        if let Some(db) = self.local.as_ref() {
+            db.signal_stop_all();
+        }
+        #[cfg(feature = "native-runtime")]
+        {
+            self.studio.runtime.stop_model_jobs();
+            self.host.signal_nonblocking_cancels();
+        }
+        // Phase 2: synchronous UI/state teardown and loop persistence.
         #[cfg(feature = "native-runtime")]
         {
             self.delivery_editor.cancel();
             self.studio.schedules.revoke_model();
             self.visual_preview.clear();
             self.studio.text_review = None;
-            self.reset_host_remote();
+            self.reset_host_remote_nonblocking();
         }
-        #[cfg(feature = "native-runtime")]
-        self.studio.runtime.stop_model_jobs();
         if self.local.as_ref().is_some_and(Store::busy) {
             self.stop(cx);
         }
+        #[cfg(feature = "native-runtime")]
+        self.ensure_deferred_flush_if_needed(cx);
         self.cache = CacheStats::default();
     }
     pub(super) fn invalidate_approval(&mut self, cx: &mut Context<Self>) {
@@ -81,7 +93,92 @@ impl Workspace {
             self.host_config_changed();
         }
     }
+    /// Centralized receiver-transition cleanup across desktop settings, address changes,
+    /// task model center, and sidepanel `config.set` / `model.center.save` (R12-P1-03,
+    /// R26-P1-01..05). Revokes retired receiver grants while preserving independently
+    /// retained pinned minutes receivers across chat switches, and cancels affected model
+    /// jobs before DB writes.
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn reconcile_receiver_transition(
+        &mut self,
+        chat_changed: bool,
+        minutes_changed: bool,
+        old_pinned_minutes_fp: Option<String>,
+        tx_already_recorded_durable_revocation: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !chat_changed && !minutes_changed {
+            return;
+        }
+        let new_chat_fp = self.current_receiver().map(|r| r.fingerprint());
+        if chat_changed {
+            self.stop_model_requests(cx);
+            self.invalidate_research_consent_on_receiver_change();
+            if let Some(db) = &self.local {
+                // Signal in-memory revocation epoch ONCE at transition time (`R26-P1-05`,
+                // `R27-P1-03`): fallback paths MUST NOT double-bump `revocation_epoch`!
+                db.signal_revocation_epoch();
+                if !tx_already_recorded_durable_revocation {
+                    // For in-memory transitions that did not commit through `set_connection` /
+                    // `config_transaction` (e.g. `clear_connection`), atomically record the
+                    // durable invalidation & grant-revocation watermark inside SQLite first.
+                    // If SQLite is locked/unavailable, queue `AllExceptPersistedMinutes` with
+                    // the durable high-water `cutoff_gen` so the retry reads the true persisted
+                    // pinned Minutes receiver inside SQLite instead of guessing `keep = []` (`R27-P1-02`)!
+                    if db.record_chat_receiver_transition_atomic().is_err() {
+                        let (cutoff, qid) = db.quarantine_all_except_unresolved_minutes();
+                        self.host.pending_receiver_grant_revocations.push_back(
+                            crate::host::PendingReceiverRevocation::AllExceptPersistedMinutes {
+                                cutoff_gen: cutoff,
+                                quarantine_id: Some(qid),
+                            },
+                        );
+                    }
+                }
+                // Best-effort immediate physical purge of stale rows (`grant_gen <= cutoff_gen`);
+                // if `DELETE ON receiver_grants` is currently blocked, the durable row in
+                // `receiver_grant_revocations` enforces immediate & crash-safe denial until
+                // deferred reconciliation or shutdown drain succeeds (`R26-P1-02`, `R26-P1-04`, `R26-P1-05`).
+                let _ = db.drain_durable_receiver_grant_revocations_idempotent();
+                if let Err(e) =
+                    crate::host::research::ResearchConsent::invalidate_unbound_legacy(db)
+                {
+                    self.notice = e;
+                }
+            }
+            self.ensure_deferred_flush_if_needed(cx);
+        } else if minutes_changed {
+            self.studio.runtime.stop_model_jobs();
+            self.host.meetings.cancel_assistant_model_jobs();
+            if let Some(db) = &self.local {
+                // Signal in-memory revocation epoch ONCE at transition time (`R26-P1-05`, `R27-P1-03`)!
+                db.signal_revocation_epoch();
+                // Transactional callers (`model.center.save` / `panel_config`) ALREADY atomically
+                // recorded `for_fingerprint` using the live active chat receiver (`R27-P1-01`).
+                // Non-transactional fallback callers revoke without double-bumping epoch.
+                if !tx_already_recorded_durable_revocation
+                    && let Some(old_m_fp) = old_pinned_minutes_fp.as_deref()
+                    && new_chat_fp.as_deref() != Some(old_m_fp)
+                    && let Err((_, cutoff, qid)) =
+                        db.revoke_receiver_grants_for_fingerprint_with_signal(old_m_fp, false)
+                {
+                    self.host.pending_receiver_grant_revocations.push_back(
+                        crate::host::PendingReceiverRevocation::ForFingerprint {
+                            fingerprint: old_m_fp.to_owned(),
+                            cutoff_gen: cutoff,
+                            quarantine_id: Some(qid),
+                        },
+                    );
+                }
+                let _ = db.drain_durable_receiver_grant_revocations_idempotent();
+            }
+            self.ensure_deferred_flush_if_needed(cx);
+        }
+    }
+
     pub(super) fn clear_connection(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "native-runtime")]
+        let old_chat = self.current_receiver();
         self.connection_state.revoke();
         self.stop_model_requests(cx);
         self.chosen.clear();
@@ -89,6 +186,23 @@ impl Workspace {
         self.secret = Default::default();
         self.models.clear();
         self.connection.clear();
+        #[cfg(feature = "native-runtime")]
+        {
+            let chat_changed = old_chat != self.current_receiver();
+            self.reconcile_receiver_transition(chat_changed, false, None, false, cx);
+            self.sync_research_flags_and_schedule(cx);
+        }
+        #[cfg(not(feature = "native-runtime"))]
+        if let Some(db) = &self.local {
+            db.signal_revocation_epoch();
+            if let Err(e) = db.record_chat_receiver_transition_atomic() {
+                let _ = db.quarantine_all_except_unresolved_minutes();
+                self.notice = e;
+            } else {
+                let _ = db.drain_durable_receiver_grant_revocations_idempotent();
+            }
+            self.ensure_deferred_flush_if_needed(cx);
+        }
     }
     fn reset_address(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.invalidate_approval(cx);
@@ -153,16 +267,15 @@ impl Workspace {
         if self.connection_state.provider == provider {
             return;
         }
-        #[cfg(feature = "native-runtime")]
-        let was_empty = self.chosen.is_empty();
+        // Clear & reconcile receiver grants BEFORE mutating provider so
+        // active_endpoint() still resolves the previously committed receiver (R13-P1-03).
+        self.clear_connection(cx);
         self.connection_state.provider = provider;
         self.base
             .update(cx, |v, cx| v.set_value(provider.default_base(), w, cx));
         self.reset_address(w, cx);
         #[cfg(feature = "native-runtime")]
-        if was_empty {
-            self.host_config_changed();
-        }
+        self.host_config_changed();
     }
     pub fn approved(&self, cx: &App) -> bool {
         self.connection_state
@@ -196,6 +309,28 @@ impl Workspace {
         }
         cx.notify()
     }
+    #[cfg(test)]
+    pub(crate) fn install_test_remote_endpoint(
+        &mut self,
+        endpoint: Endpoint,
+        model: &str,
+        panel_peer: Option<u64>,
+    ) {
+        let provider = endpoint.provider();
+        let base = endpoint.base().to_owned();
+        self.connection_state.provider = provider;
+        self.connection_state.address = base.clone();
+        self.connection_state.approval =
+            Some((provider, base.clone(), Zeroizing::new("test-key".into())));
+        self.connection_state.remote = Some(endpoint.clone());
+        #[cfg(feature = "native-runtime")]
+        if let Some(peer) = panel_peer {
+            self.host.set_remote_for_test(endpoint, model, peer);
+        }
+        self.endpoint = base;
+        self.chosen = model.to_owned();
+    }
+
     pub fn active_endpoint(&self) -> Result<Endpoint> {
         if let Some(remote) = &self.connection_state.remote {
             if self.endpoint != remote.base()
@@ -312,15 +447,21 @@ impl Workspace {
                 cx.notify();
                 return;
             }
-            if local && let Err(e) = db.set_connection(&base, &name) {
-                self.notice = e;
-                cx.notify();
-                return;
-            }
             let unchanged = self.chosen == name
                 && self
                     .active_endpoint()
                     .is_ok_and(|current| current.same_connection(&endpoint));
+            if local {
+                if let Err(e) = db.set_connection(&base, &name) {
+                    self.notice = e;
+                    cx.notify();
+                    return;
+                }
+            } else if !unchanged && let Err(e) = db.record_chat_receiver_transition_atomic() {
+                self.notice = e;
+                cx.notify();
+                return;
+            }
             if !unchanged {
                 self.connection_state.revoke_active();
                 self.stop_model_requests(cx);
@@ -334,6 +475,18 @@ impl Workspace {
             self.chosen = name;
             self.endpoint = base;
             self.secret = if local { key } else { Default::default() };
+            #[cfg(feature = "native-runtime")]
+            {
+                if !unchanged {
+                    self.reconcile_receiver_transition(true, false, None, true, cx);
+                }
+                self.sync_research_flags_and_schedule(cx);
+            }
+            #[cfg(not(feature = "native-runtime"))]
+            if !unchanged && let Some(db) = &self.local {
+                db.signal_revocation_epoch();
+                let _ = db.drain_durable_receiver_grant_revocations_idempotent();
+            }
             #[cfg(feature = "native-runtime")]
             {
                 self.host_config_changed();
@@ -369,6 +522,849 @@ impl Workspace {
                 let _ = tx.send_blocking(Event::Models(cancel, result));
             });
             cx.notify()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        inference::Provider,
+        store::{
+            Store, private_test_dir,
+            taints::{DataCategory, Receiver},
+        },
+        tests::fixture_with_store,
+    };
+    use gpui_kit::{AppContext, TestAppContext};
+    use std::sync::{Arc, Barrier};
+    use zeroize::Zeroizing;
+
+    /// Verifies `R28-P1-04` across BOTH default AND `--no-default-features` builds:
+    /// Remote activation and `clear_connection()` MUST durably invalidate prior local
+    /// receiver grants across crash/restart even when `DELETE ON receiver_grants` is blocked!
+    #[gpui_kit::test]
+    fn remote_and_clear_transitions_durably_invalidate_in_all_feature_builds(
+        cx: &mut TestAppContext,
+    ) {
+        cx.background_executor.allow_parking();
+        let dir = private_test_dir();
+        let db_path = dir.path().to_path_buf();
+        let sqlite_file = db_path.join("conversations.sqlite3");
+        let local_base = "http://127.0.0.1:11434/v1";
+        let rec_a = Receiver::new(Provider::Local, local_base, "local-a");
+        let (win, app) = fixture_with_store(cx, Store::open(&db_path).unwrap(), false);
+
+        // Save local A and grant `LocalFilesDisclosure`!
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.base.update(cx, |i, cx| i.set_value(local_base, w, cx));
+                s.model.update(cx, |i, cx| i.set_value("local-a", w, cx));
+                s.settings(true, w, cx);
+                assert_eq!(s.chosen, "local-a");
+                s.local
+                    .as_ref()
+                    .unwrap()
+                    .grant_receiver_category(&rec_a, DataCategory::LocalFilesDisclosure)
+                    .unwrap();
+                assert!(
+                    s.local
+                        .as_ref()
+                        .unwrap()
+                        .receiver_grants(&rec_a)
+                        .unwrap()
+                        .permits_category(&rec_a, DataCategory::LocalFilesDisclosure)
+                );
+            });
+        })
+        .unwrap();
+
+        // Part 1: Hold `BEGIN EXCLUSIVE`, call `clear_connection()`, verify Remote save FAILS CLOSED
+        // while SQLite is locked so Remote can never activate without durable invalidation!
+        let lock_in = Arc::new(Barrier::new(2));
+        let lock_out = Arc::new(Barrier::new(2));
+        let li = lock_in.clone();
+        let lo = lock_out.clone();
+        let sq = sqlite_file.clone();
+        let locker = std::thread::spawn(move || {
+            let conn = rusqlite::Connection::open(&sq).unwrap();
+            conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+            li.wait();
+            lo.wait();
+            let _ = conn.execute_batch("ROLLBACK;");
+        });
+        lock_in.wait();
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.clear_connection(cx);
+                assert!(
+                    s.local.as_ref().unwrap().has_pending_unresolved_clears(),
+                    "contended clear_connection MUST arm unresolved clear in all feature builds"
+                );
+                // Prepare Remote OpenAI approval while lock is STILL held -> save MUST fail closed!
+                s.connection_state.provider = Provider::OpenAi;
+                s.base
+                    .update(cx, |i, cx| i.set_value("https://api.openai.com/v1", w, cx));
+                s.key
+                    .update(cx, |i, cx| i.set_value("sk-test-key-r28", w, cx));
+                s.model.update(cx, |i, cx| i.set_value("gpt-4o-mini", w, cx));
+                s.connection_state.address = "https://api.openai.com/v1".into();
+                s.connection_state.approval = Some((
+                    Provider::OpenAi,
+                    "https://api.openai.com/v1".into(),
+                    Zeroizing::new("sk-test-key-r28".into()),
+                ));
+                s.settings(true, w, cx);
+                assert!(
+                    s.connection_state.remote.is_none(),
+                    "R28-P1-04: Remote save MUST NOT activate when durable invalidation cannot commit!"
+                );
+            });
+        })
+        .unwrap();
+        lock_out.wait();
+        locker.join().unwrap();
+
+        // Part 2: Install `BEFORE DELETE ON receiver_grants` trigger, now save Remote OpenAI ->
+        // MUST durably commit revocation watermark and survive crash/restart reloading local A!
+        {
+            let conn = rusqlite::Connection::open(&sqlite_file).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER block_del_r28_04
+                 BEFORE DELETE ON receiver_grants
+                 BEGIN SELECT RAISE(ABORT, 'del_blocked_r28_04'); END;",
+            )
+            .unwrap();
+        }
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.settings(true, w, cx);
+                assert!(
+                    s.connection_state.remote.is_some(),
+                    "Remote save must succeed once durable watermark commits"
+                );
+                assert_eq!(s.chosen, "gpt-4o-mini");
+                assert!(
+                    !s.local.as_ref().unwrap().has_pending_unresolved_clears(),
+                    "pending unresolved clear must be durably materialized on Remote save"
+                );
+            });
+        })
+        .unwrap();
+
+        // Crash snapshot BEFORE dropping DELETE trigger -> restart reloads saved local A;
+        // A's old LocalFilesDisclosure grant MUST be DENIED!
+        {
+            let crash_dir = private_test_dir();
+            for suffix in ["", "-wal", "-shm"] {
+                let src = db_path.join(format!("conversations.sqlite3{suffix}"));
+                if src.exists() {
+                    std::fs::copy(
+                        &src,
+                        crash_dir
+                            .path()
+                            .join(format!("conversations.sqlite3{suffix}")),
+                    )
+                    .unwrap();
+                }
+            }
+            let reopened = Store::open(crash_dir.path()).unwrap();
+            assert_eq!(reopened.get("model").unwrap().as_deref(), Some("local-a"));
+            assert!(
+                !reopened
+                    .receiver_grants(&rec_a)
+                    .unwrap()
+                    .permits_category(&rec_a, DataCategory::LocalFilesDisclosure),
+                "R28-P1-04: Restart reloading saved local A after Remote transition MUST deny A's old disclosure grant even when DELETE failed!"
+            );
+        }
+
+        cx.update_window(win, |_, _, cx| {
+            app.update(cx, |s, _| {
+                s.local = None;
+            });
+        })
+        .unwrap();
+    }
+
+    /// Clear-only restart regression (`R29-P1-01` & `R29-P2`) covering BOTH default AND
+    /// `--no-default-features` builds WITHOUT any subsequent Remote save:
+    /// 1. Contended `clear_connection()` schedules deferred flush and refuses graceful close
+    ///    while SQLite is locked;
+    /// 2. After SQLite unlocks, an ordinary write (`Store::rename`) OR deferred flush OR
+    ///    `perform_app_quit_cleanup` durably commits the revocation watermark even when
+    ///    `DELETE ON receiver_grants` is blocked;
+    /// 3. Across crash/restart, retired local chat receiver A's grant is DENIED while an
+    ///    independently pinned Minutes receiver M stored in shared preferences is PRESERVED!
+    #[gpui_kit::test]
+    fn clear_only_contended_revocation_reconciles_and_preserves_minutes_in_all_feature_builds(
+        cx: &mut TestAppContext,
+    ) {
+        cx.background_executor.allow_parking();
+        let local_base = "http://127.0.0.1:11434/v1";
+        let rec_a = Receiver::new(Provider::Local, local_base, "local-a");
+        let rec_m = Receiver::new(Provider::Local, local_base, "pinned-m");
+        let seed_pinned_minutes = |db: &Store| {
+            let pid = "00000000-0000-4000-8000-000000000001";
+            db.set(
+                "local_profiles",
+                &serde_json::json!([{
+                    "id": pid,
+                    "name": "Minutes M",
+                    "base_url": local_base,
+                    "model_name": "pinned-m"
+                }])
+                .to_string(),
+            )
+            .unwrap();
+            db.set(
+                "native_task_profiles",
+                &serde_json::json!({
+                    "meeting_minutes": pid,
+                    "meeting_visual": null,
+                    "image_translation": null,
+                    "screenshot_todo": null
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+
+        // Scenario 1: Contended clear -> ordinary write (`Store::rename`) after unlock ->
+        // crash snapshot (NO Remote save, NO deferred flush call!).
+        {
+            let dir = private_test_dir();
+            let db_path = dir.path().to_path_buf();
+            let sqlite_file = db_path.join("conversations.sqlite3");
+            let (win, app) = fixture_with_store(cx, Store::open(&db_path).unwrap(), false);
+            cx.update_window(win, |_, w, cx| {
+                app.update(cx, |s, cx| {
+                    s.base.update(cx, |i, cx| i.set_value(local_base, w, cx));
+                    s.model.update(cx, |i, cx| i.set_value("local-a", w, cx));
+                    s.settings(true, w, cx);
+                    let db = s.local.as_mut().unwrap();
+                    let _ = db.begin("hello", false).unwrap();
+                    let _ = db.stop();
+                    seed_pinned_minutes(db);
+                    db.grant_receiver_category(&rec_a, DataCategory::LocalFilesDisclosure)
+                        .unwrap();
+                    db.grant_receiver_category(&rec_m, DataCategory::LocalFilesDisclosure)
+                        .unwrap();
+                });
+            })
+            .unwrap();
+
+            let lock_in = Arc::new(Barrier::new(2));
+            let lock_out = Arc::new(Barrier::new(2));
+            let li = lock_in.clone();
+            let lo = lock_out.clone();
+            let sq = sqlite_file.clone();
+            let locker = std::thread::spawn(move || {
+                let conn = rusqlite::Connection::open(&sq).unwrap();
+                conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+                li.wait();
+                lo.wait();
+                let _ = conn.execute_batch("ROLLBACK;");
+            });
+            lock_in.wait();
+            cx.update_window(win, |_, _, cx| {
+                app.update(cx, |s, cx| {
+                    s.clear_connection(cx);
+                    assert!(s.local.as_ref().unwrap().has_pending_unresolved_clears());
+                    assert!(
+                        s.has_pending_deferred_work(),
+                        "R29-P1-01: Contended clear_connection MUST register deferred work in ALL feature builds!"
+                    );
+                    assert!(
+                        !s.try_close_for_revocation_gate(cx),
+                        "R29-P1-01: Graceful close MUST refuse exit while pending revocation cannot persist!"
+                    );
+                });
+            })
+            .unwrap();
+            lock_out.wait();
+            locker.join().unwrap();
+
+            // Block physical DELETE ON receiver_grants, then perform ONLY an ordinary `rename()`!
+            {
+                let conn = rusqlite::Connection::open(&sqlite_file).unwrap();
+                conn.execute_batch(
+                    "CREATE TRIGGER block_del_r29_clear1
+                     BEFORE DELETE ON receiver_grants
+                     BEGIN SELECT RAISE(ABORT, 'del_blocked_r29_clear1'); END;",
+                )
+                .unwrap();
+            }
+            cx.update_window(win, |_, _, cx| {
+                app.update(cx, |s, _| {
+                    let db = s.local.as_ref().unwrap();
+                    db.rename("renamed-after-unlock").unwrap();
+                    assert!(
+                        !db.has_pending_unresolved_clears(),
+                        "R29-P1-01: Ordinary DB write after unlock MUST materialize pending clear durably!"
+                    );
+                });
+            })
+            .unwrap();
+
+            // Crash snapshot BEFORE dropping DELETE trigger and WITHOUT any Remote save!
+            {
+                let crash_dir = private_test_dir();
+                for suffix in ["", "-wal", "-shm"] {
+                    let src = db_path.join(format!("conversations.sqlite3{suffix}"));
+                    if src.exists() {
+                        std::fs::copy(
+                            &src,
+                            crash_dir
+                                .path()
+                                .join(format!("conversations.sqlite3{suffix}")),
+                        )
+                        .unwrap();
+                    }
+                }
+                let reopened = Store::open(crash_dir.path()).unwrap();
+                assert_eq!(reopened.get("model").unwrap().as_deref(), Some("local-a"));
+                assert!(
+                    !reopened
+                        .receiver_grants(&rec_a)
+                        .unwrap()
+                        .permits_category(&rec_a, DataCategory::LocalFilesDisclosure),
+                    "R29-P1-01: Clear-only restart MUST deny retired local A without needing a Remote save!"
+                );
+                assert!(
+                    reopened
+                        .receiver_grants(&rec_m)
+                        .unwrap()
+                        .permits_category(&rec_m, DataCategory::LocalFilesDisclosure),
+                    "R29-P2: Independently pinned Minutes M MUST survive clear-only restart in ALL feature builds!"
+                );
+            }
+            cx.update_window(win, |_, _, cx| {
+                app.update(cx, |s, _| {
+                    s.local = None;
+                });
+            })
+            .unwrap();
+        }
+
+        // Scenario 2: Contended clear -> unlock -> ordinary shutdown (`perform_app_quit_cleanup`)
+        // with NO subsequent writes and NO Remote save -> restart denies A and preserves M!
+        {
+            let dir = private_test_dir();
+            let db_path = dir.path().to_path_buf();
+            let sqlite_file = db_path.join("conversations.sqlite3");
+            let (win, app) = fixture_with_store(cx, Store::open(&db_path).unwrap(), false);
+            cx.update_window(win, |_, w, cx| {
+                app.update(cx, |s, cx| {
+                    s.base.update(cx, |i, cx| i.set_value(local_base, w, cx));
+                    s.model.update(cx, |i, cx| i.set_value("local-a", w, cx));
+                    s.settings(true, w, cx);
+                    let db = s.local.as_ref().unwrap();
+                    seed_pinned_minutes(db);
+                    db.grant_receiver_category(&rec_a, DataCategory::LocalFilesDisclosure)
+                        .unwrap();
+                    db.grant_receiver_category(&rec_m, DataCategory::LocalFilesDisclosure)
+                        .unwrap();
+                });
+            })
+            .unwrap();
+
+            let lock_in = Arc::new(Barrier::new(2));
+            let lock_out = Arc::new(Barrier::new(2));
+            let li = lock_in.clone();
+            let lo = lock_out.clone();
+            let sq = sqlite_file.clone();
+            let locker = std::thread::spawn(move || {
+                let conn = rusqlite::Connection::open(&sq).unwrap();
+                conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+                li.wait();
+                lo.wait();
+                let _ = conn.execute_batch("ROLLBACK;");
+            });
+            lock_in.wait();
+            cx.update_window(win, |_, _, cx| {
+                app.update(cx, |s, cx| {
+                    s.clear_connection(cx);
+                    assert!(s.local.as_ref().unwrap().has_pending_unresolved_clears());
+                });
+            })
+            .unwrap();
+            lock_out.wait();
+            locker.join().unwrap();
+
+            cx.update_window(win, |_, _, cx| {
+                app.update(cx, |s, cx| {
+                    s.perform_app_quit_cleanup(cx);
+                    assert!(!s.local.as_ref().unwrap().has_pending_unresolved_clears());
+                    s.local = None;
+                });
+            })
+            .unwrap();
+
+            let reopened = Store::open(&db_path).unwrap();
+            assert!(
+                !reopened
+                    .receiver_grants(&rec_a)
+                    .unwrap()
+                    .permits_category(&rec_a, DataCategory::LocalFilesDisclosure),
+                "R29-P1-01: Ordinary shutdown drain MUST durably revoke retired local A in ALL feature builds!"
+            );
+            assert!(
+                reopened
+                    .receiver_grants(&rec_m)
+                    .unwrap()
+                    .permits_category(&rec_m, DataCategory::LocalFilesDisclosure),
+                "R29-P2: Ordinary shutdown drain MUST preserve pinned Minutes M in ALL feature builds!"
+            );
+        }
+
+        // Scenario 3 (`R30-P1-02`): Standalone `mark_draft_taints_for()` (and `set_preferences_atomic()`
+        // in `native-runtime`) as the VERY FIRST write after unlock MUST materialize pending clear!
+        {
+            let dir = private_test_dir();
+            let db_path = dir.path().to_path_buf();
+            let sqlite_file = db_path.join("conversations.sqlite3");
+            let (win, app) = fixture_with_store(cx, Store::open(&db_path).unwrap(), false);
+            cx.update_window(win, |_, w, cx| {
+                app.update(cx, |s, cx| {
+                    s.base.update(cx, |i, cx| i.set_value(local_base, w, cx));
+                    s.model.update(cx, |i, cx| i.set_value("local-a", w, cx));
+                    s.settings(true, w, cx);
+                    let db = s.local.as_mut().unwrap();
+                    let _ = db.begin("hello-draft", false).unwrap();
+                    let _ = db.stop();
+                    seed_pinned_minutes(db);
+                    db.grant_receiver_category(&rec_a, DataCategory::LocalFilesDisclosure)
+                        .unwrap();
+                    db.grant_receiver_category(&rec_m, DataCategory::LocalFilesDisclosure)
+                        .unwrap();
+                });
+            })
+            .unwrap();
+
+            let lock_in = Arc::new(Barrier::new(2));
+            let lock_out = Arc::new(Barrier::new(2));
+            let li = lock_in.clone();
+            let lo = lock_out.clone();
+            let sq = sqlite_file.clone();
+            let locker = std::thread::spawn(move || {
+                let conn = rusqlite::Connection::open(&sq).unwrap();
+                conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+                li.wait();
+                lo.wait();
+                let _ = conn.execute_batch("ROLLBACK;");
+            });
+            lock_in.wait();
+            cx.update_window(win, |_, _, cx| {
+                app.update(cx, |s, cx| {
+                    s.clear_connection(cx);
+                    assert!(s.local.as_ref().unwrap().has_pending_unresolved_clears());
+                });
+            })
+            .unwrap();
+            lock_out.wait();
+            locker.join().unwrap();
+
+            cx.update_window(win, |_, _, cx| {
+                app.update(cx, |s, _| {
+                    let db = s.local.as_ref().unwrap();
+                    db.mark_draft_taints_for(
+                        db.selected,
+                        &crate::store::taints::TaintSet::singleton(
+                            crate::store::taints::TaintClass::PrivateLocal,
+                        ),
+                    )
+                    .unwrap();
+                    assert!(
+                        !db.has_pending_unresolved_clears(),
+                        "R30-P1-02: mark_draft_taints_for() MUST materialize pending clear before committing!"
+                    );
+                });
+            })
+            .unwrap();
+
+            let assert_crash_snapshot_cleared = |label: &str| {
+                let crash_dir = private_test_dir();
+                let primary_src = db_path.join("conversations.sqlite3");
+                assert!(
+                    primary_src.is_file(),
+                    "{label}: primary conversations.sqlite3 must exist before snapshot copy"
+                );
+                std::fs::copy(&primary_src, crash_dir.path().join("conversations.sqlite3"))
+                    .unwrap();
+                for suffix in ["-wal", "-shm"] {
+                    let src = db_path.join(format!("conversations.sqlite3{suffix}"));
+                    if src.exists() {
+                        std::fs::copy(
+                            &src,
+                            crash_dir
+                                .path()
+                                .join(format!("conversations.sqlite3{suffix}")),
+                        )
+                        .unwrap();
+                    }
+                }
+                let reopened = Store::open(crash_dir.path()).unwrap();
+                assert!(
+                    !reopened
+                        .receiver_grants(&rec_a)
+                        .unwrap()
+                        .permits_category(&rec_a, DataCategory::LocalFilesDisclosure),
+                    "{label}: crash snapshot must durably reflect revoked rec_a grant"
+                );
+            };
+            assert_crash_snapshot_cleared("Cycle 1 (mark_draft_taints_for)");
+
+            #[cfg(feature = "native-runtime")]
+            {
+                // Re-grant `rec_a` BEFORE Cycle 2 (`R32-P2-01`) so `set_preferences_atomic()`
+                // independently proves durable revocation on its own crash snapshot!
+                cx.update_window(win, |_, _, cx| {
+                    app.update(cx, |s, _| {
+                        let db = s.local.as_ref().unwrap();
+                        db.grant_receiver_category(&rec_a, DataCategory::LocalFilesDisclosure)
+                            .unwrap();
+                        assert!(
+                            db.receiver_grants(&rec_a)
+                                .unwrap()
+                                .permits_category(&rec_a, DataCategory::LocalFilesDisclosure)
+                        );
+                    });
+                })
+                .unwrap();
+                let lock_in2 = Arc::new(Barrier::new(2));
+                let lock_out2 = Arc::new(Barrier::new(2));
+                let li2 = lock_in2.clone();
+                let lo2 = lock_out2.clone();
+                let sq2 = sqlite_file.clone();
+                let locker2 = std::thread::spawn(move || {
+                    let conn = rusqlite::Connection::open(&sq2).unwrap();
+                    conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+                    li2.wait();
+                    lo2.wait();
+                    let _ = conn.execute_batch("ROLLBACK;");
+                });
+                lock_in2.wait();
+                cx.update_window(win, |_, _, cx| {
+                    app.update(cx, |s, _| {
+                        let _ = s
+                            .local
+                            .as_ref()
+                            .unwrap()
+                            .quarantine_all_except_unresolved_minutes();
+                        assert!(s.local.as_ref().unwrap().has_pending_unresolved_clears());
+                    });
+                })
+                .unwrap();
+                lock_out2.wait();
+                locker2.join().unwrap();
+                cx.update_window(win, |_, _, cx| {
+                    app.update(cx, |s, _| {
+                        let db = s.local.as_ref().unwrap();
+                        db.set_preferences_atomic(&[("r30_pref_check", "ok")])
+                            .unwrap();
+                        assert!(
+                            !db.has_pending_unresolved_clears(),
+                            "R30-P1-02: set_preferences_atomic() MUST materialize pending clear!"
+                        );
+                    });
+                })
+                .unwrap();
+                assert_crash_snapshot_cleared("Cycle 2 (set_preferences_atomic)");
+
+                // Re-grant `rec_a` BEFORE Cycle 3 (`R32-P2-01`) so `expand_quick_with_taints()`
+                // independently proves durable revocation on its own crash snapshot!
+                cx.update_window(win, |_, _, cx| {
+                    app.update(cx, |s, _| {
+                        let db = s.local.as_ref().unwrap();
+                        db.grant_receiver_category(&rec_a, DataCategory::LocalFilesDisclosure)
+                            .unwrap();
+                        assert!(
+                            db.receiver_grants(&rec_a)
+                                .unwrap()
+                                .permits_category(&rec_a, DataCategory::LocalFilesDisclosure)
+                        );
+                    });
+                })
+                .unwrap();
+
+                // Also verify Mini `expand_quick_with_taints()` materializes pending clears atomically!
+                let lock_in3 = Arc::new(Barrier::new(2));
+                let lock_out3 = Arc::new(Barrier::new(2));
+                let li3 = lock_in3.clone();
+                let lo3 = lock_out3.clone();
+                let sq3 = sqlite_file.clone();
+                let locker3 = std::thread::spawn(move || {
+                    let conn = rusqlite::Connection::open(&sq3).unwrap();
+                    conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+                    li3.wait();
+                    lo3.wait();
+                    let _ = conn.execute_batch("ROLLBACK;");
+                });
+                lock_in3.wait();
+                cx.update_window(win, |_, _, cx| {
+                    app.update(cx, |s, _| {
+                        let _ = s
+                            .local
+                            .as_ref()
+                            .unwrap()
+                            .quarantine_all_except_unresolved_minutes();
+                        assert!(s.local.as_ref().unwrap().has_pending_unresolved_clears());
+                    });
+                })
+                .unwrap();
+                lock_out3.wait();
+                locker3.join().unwrap();
+                cx.update_window(win, |_, _, cx| {
+                    app.update(cx, |s, _| {
+                        let db = s.local.as_ref().unwrap();
+                        let _ = db
+                            .expand_quick_with_taints(
+                                "",
+                                None,
+                                "mini-expanded-draft",
+                                &crate::store::taints::TaintSet::public(),
+                            )
+                            .unwrap();
+                        assert!(
+                            !db.has_pending_unresolved_clears(),
+                            "R31: expand_quick_with_taints() MUST materialize pending clear atomically!"
+                        );
+                    });
+                })
+                .unwrap();
+            }
+
+            // Crash snapshot without manual flush or Remote save!
+            {
+                let crash_dir = private_test_dir();
+                for suffix in ["", "-wal", "-shm"] {
+                    let src = db_path.join(format!("conversations.sqlite3{suffix}"));
+                    if src.exists() {
+                        std::fs::copy(
+                            &src,
+                            crash_dir
+                                .path()
+                                .join(format!("conversations.sqlite3{suffix}")),
+                        )
+                        .unwrap();
+                    }
+                }
+                let reopened = Store::open(crash_dir.path()).unwrap();
+                assert!(
+                    !reopened
+                        .receiver_grants(&rec_a)
+                        .unwrap()
+                        .permits_category(&rec_a, DataCategory::LocalFilesDisclosure)
+                );
+                assert!(
+                    reopened
+                        .receiver_grants(&rec_m)
+                        .unwrap()
+                        .permits_category(&rec_m, DataCategory::LocalFilesDisclosure)
+                );
+            }
+            cx.update_window(win, |_, _, cx| {
+                app.update(cx, |s, _| {
+                    s.local = None;
+                });
+            })
+            .unwrap();
+        }
+
+        // Scenario 4 (`R30-P2 #1` — idle-unlock scheduled deferred timer regression):
+        // Contended clear -> assert `deferred_flush_scheduled == true` -> release lock ->
+        // advance GPUI clock with ZERO user writes and ZERO manual flush calls ->
+        // timer fires automatically and durably persists revocation!
+        {
+            let dir = private_test_dir();
+            let db_path = dir.path().to_path_buf();
+            let sqlite_file = db_path.join("conversations.sqlite3");
+            let (win, app) = fixture_with_store(cx, Store::open(&db_path).unwrap(), false);
+            cx.update_window(win, |_, w, cx| {
+                app.update(cx, |s, cx| {
+                    s.base.update(cx, |i, cx| i.set_value(local_base, w, cx));
+                    s.model.update(cx, |i, cx| i.set_value("local-a", w, cx));
+                    s.settings(true, w, cx);
+                    let db = s.local.as_ref().unwrap();
+                    seed_pinned_minutes(db);
+                    db.grant_receiver_category(&rec_a, DataCategory::LocalFilesDisclosure)
+                        .unwrap();
+                    db.grant_receiver_category(&rec_m, DataCategory::LocalFilesDisclosure)
+                        .unwrap();
+                });
+            })
+            .unwrap();
+
+            let lock_in = Arc::new(Barrier::new(2));
+            let lock_out = Arc::new(Barrier::new(2));
+            let li = lock_in.clone();
+            let lo = lock_out.clone();
+            let sq = sqlite_file.clone();
+            let locker = std::thread::spawn(move || {
+                let conn = rusqlite::Connection::open(&sq).unwrap();
+                conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+                li.wait();
+                lo.wait();
+                let _ = conn.execute_batch("ROLLBACK;");
+            });
+            lock_in.wait();
+            cx.update_window(win, |_, _, cx| {
+                app.update(cx, |s, cx| {
+                    s.clear_connection(cx);
+                    assert!(s.local.as_ref().unwrap().has_pending_unresolved_clears());
+                    assert!(
+                        s.deferred_flush_scheduled,
+                        "R30-P2: Contended clear_connection MUST actually schedule deferred flush timer!"
+                    );
+                });
+            })
+            .unwrap();
+            lock_out.wait();
+            locker.join().unwrap();
+
+            // Advance GPUI clock without ANY manual flush or DB write!
+            cx.background_executor
+                .advance_clock(std::time::Duration::from_millis(60));
+            cx.run_until_parked();
+
+            cx.update_window(win, |_, _, cx| {
+                app.update(cx, |s, _| {
+                    assert!(
+                        !s.local.as_ref().unwrap().has_pending_unresolved_clears(),
+                        "R30-P2: Scheduled deferred timer MUST reconcile idle unlock automatically!"
+                    );
+                });
+            })
+            .unwrap();
+            {
+                let crash_dir = private_test_dir();
+                for suffix in ["", "-wal", "-shm"] {
+                    let src = db_path.join(format!("conversations.sqlite3{suffix}"));
+                    if src.exists() {
+                        std::fs::copy(
+                            &src,
+                            crash_dir
+                                .path()
+                                .join(format!("conversations.sqlite3{suffix}")),
+                        )
+                        .unwrap();
+                    }
+                }
+                let reopened = Store::open(crash_dir.path()).unwrap();
+                assert!(
+                    !reopened
+                        .receiver_grants(&rec_a)
+                        .unwrap()
+                        .permits_category(&rec_a, DataCategory::LocalFilesDisclosure)
+                );
+                assert!(
+                    reopened
+                        .receiver_grants(&rec_m)
+                        .unwrap()
+                        .permits_category(&rec_m, DataCategory::LocalFilesDisclosure)
+                );
+            }
+            cx.update_window(win, |_, _, cx| {
+                app.update(cx, |s, _| {
+                    s.local = None;
+                });
+            })
+            .unwrap();
+        }
+
+        // Scenario 5 (`R30-P1-01` — keyboard `Quit` action dispatched during contention):
+        // Dispatching the real `Quit` action while SQLite is locked MUST refuse exit;
+        // once unlocked, dispatching `Quit` drains revocations durably and quits!
+        {
+            use gpui_kit::test::TestWindowExt;
+            let dir = private_test_dir();
+            let db_path = dir.path().to_path_buf();
+            let sqlite_file = db_path.join("conversations.sqlite3");
+            let (win, app) = fixture_with_store(cx, Store::open(&db_path).unwrap(), false);
+            cx.update_window(win, |_, w, cx| {
+                w.render_frame(cx);
+                app.update(cx, |s, cx| {
+                    s.base.update(cx, |i, cx| i.set_value(local_base, w, cx));
+                    s.model.update(cx, |i, cx| i.set_value("local-a", w, cx));
+                    s.settings(true, w, cx);
+                    let db = s.local.as_ref().unwrap();
+                    seed_pinned_minutes(db);
+                    db.grant_receiver_category(&rec_a, DataCategory::LocalFilesDisclosure)
+                        .unwrap();
+                    db.grant_receiver_category(&rec_m, DataCategory::LocalFilesDisclosure)
+                        .unwrap();
+                });
+            })
+            .unwrap();
+
+            let lock_in = Arc::new(Barrier::new(2));
+            let lock_out = Arc::new(Barrier::new(2));
+            let li = lock_in.clone();
+            let lo = lock_out.clone();
+            let sq = sqlite_file.clone();
+            let locker = std::thread::spawn(move || {
+                let conn = rusqlite::Connection::open(&sq).unwrap();
+                conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+                li.wait();
+                lo.wait();
+                let _ = conn.execute_batch("ROLLBACK;");
+            });
+            lock_in.wait();
+            cx.update_window(win, |_, _, cx| {
+                app.update(cx, |s, cx| {
+                    s.clear_connection(cx);
+                    s.notice.clear();
+                    assert!(s.local.as_ref().unwrap().has_pending_unresolved_clears());
+                });
+            })
+            .unwrap();
+            cx.dispatch_action(win, crate::Quit);
+            cx.run_until_parked();
+            app.read_with(cx, |s, _| {
+                assert!(
+                    !s.quit_accepted_for_test,
+                    "R30-P1-01: Real Quit action MUST NOT accept exit while pending revocation cannot commit!"
+                );
+                assert!(
+                    s.notice.contains("退出"),
+                    "R30-P1-01: Real Quit handler MUST report shutdown refusal notice, got {:?}",
+                    s.notice
+                );
+                assert!(s.local.as_ref().unwrap().has_pending_unresolved_clears());
+            });
+            lock_out.wait();
+            locker.join().unwrap();
+
+            cx.dispatch_action(win, crate::Quit);
+            cx.run_until_parked();
+            app.read_with(cx, |s, _| {
+                assert!(
+                    s.quit_accepted_for_test,
+                    "R30-P1-01: Real Quit action MUST commit revocations and accept exit once SQLite unlocks!"
+                );
+                assert!(!s.local.as_ref().unwrap().has_pending_unresolved_clears());
+            });
+            cx.update_window(win, |_, _, cx| {
+                app.update(cx, |s, _| {
+                    s.local = None;
+                });
+            })
+            .unwrap();
+
+            let reopened = Store::open(&db_path).unwrap();
+            assert!(
+                !reopened
+                    .receiver_grants(&rec_a)
+                    .unwrap()
+                    .permits_category(&rec_a, DataCategory::LocalFilesDisclosure)
+            );
+            assert!(
+                reopened
+                    .receiver_grants(&rec_m)
+                    .unwrap()
+                    .permits_category(&rec_m, DataCategory::LocalFilesDisclosure)
+            );
         }
     }
 }

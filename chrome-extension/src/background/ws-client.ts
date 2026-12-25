@@ -14,6 +14,27 @@
 // is automatically gated behind auth. While not yet paired, we stop reconnecting
 // (no storm) until a secret is provided.
 
+export const EXT_V2_CAPS = [
+  "receipt_v2",
+  "activate_link_v2",
+  "param_nav_v2",
+  "focused_enter_v2",
+  "partial_snapshot_v2",
+  "single_tab_auth_v2",
+  "action_class_v2",
+  "desktop_confirm_v2",
+] as const
+
+export type ExtV2Cap = (typeof EXT_V2_CAPS)[number]
+export type ProtocolMode = "pending" | "v1_only" | "v2_incomplete" | "v2"
+export type PairingFailureReason =
+  | "busy"
+  | "invalid_code"
+  | "unreachable"
+  | "handshake_rejected"
+  | "storage_read_error"
+  | "storage_error"
+
 type ConnectionState = "connected" | "connecting" | "disconnected"
 
 interface WSClientOptions {
@@ -71,7 +92,7 @@ export function pairingCodeKind(code: string): "native" | "legacy" | null {
 /** Both reconnects and Settings use the very same handshake. The provisional
  *  socket never receives application handlers or a queue of outgoing frames. */
 function authenticate(socket: WebSocket, url: string, load: () => Promise<string | null>,
-  current: () => boolean, ready: (auth: Auth) => void) {
+  current: () => boolean, ready: (auth: Auth) => void, onChallenge?: () => void) {
   let receipt: NativeReceipt | undefined
   let enrollment: { expected: string; proof: string } | undefined
   let challenged = false
@@ -108,6 +129,7 @@ function authenticate(socket: WebSocket, url: string, load: () => Promise<string
     try { msg = JSON.parse(event.data) } catch { return reject() }
     if (msg?.type === "auth.challenge" && !challenged) {
       challenged = true
+      onChallenge?.()
       void answer(msg.nonce, msg.native_auth).catch(reject)
       return
     }
@@ -168,8 +190,36 @@ export class WSClient {
    *  orphan socket's late onclose/onmessage can never tear down or answer on
    *  behalf of the current connection. */
   private generation = 0
+  private protocolMode: ProtocolMode = "pending"
+  private negotiatedCaps = new Set<string>()
+  private capProbe: { socket: WebSocket; gen: number; id: string } | null = null
   private cockpitIdle: { socket: WebSocket; gen: number; id: string; settled: boolean;
     resolve: (value: { state: "IDLE" | "BUSY" | "UNKNOWN"; isCurrent(): boolean }) => void } | null = null
+
+  private resetCapabilities(): void {
+    this.capProbe = null
+    this.protocolMode = "pending"
+    this.negotiatedCaps.clear()
+  }
+
+  /** Current v1/v2 capability negotiation mode (reset on disconnect/reconnect/SW restart). */
+  getProtocolMode(): ProtocolMode {
+    return this.authenticated ? this.protocolMode : "pending"
+  }
+
+  /** Fail-closed v2 gate (`docs/ROADMAP.md §3.4(1)`): requires BOTH `receipt_v2` and `cap`. */
+  supportsV2Capability(cap: ExtV2Cap | string): boolean {
+    return (
+      this.authenticated &&
+      this.protocolMode === "v2" &&
+      this.negotiatedCaps.has("receipt_v2") &&
+      this.negotiatedCaps.has(cap)
+    )
+  }
+
+  getNegotiatedCapabilities(): string[] {
+    return this.authenticated ? Array.from(this.negotiatedCaps) : []
+  }
 
   invalidateCockpitIdle(): void {
     const pending = this.cockpitIdle; this.cockpitIdle = null
@@ -262,15 +312,58 @@ export class WSClient {
       if (typeof msg?.type !== "string") return
       if (msg.type.startsWith("auth.")) {
         this.authenticated = false
+        this.resetCapabilities()
         this.invalidateCockpitIdle()
         this.invalidateMeetingPcm()
         socket.close()
         return
       }
+      // Phase 1B v1-compatible bidirectional capability negotiation (`docs/ROADMAP.md §3.4(1)`):
+      // Converge to `v1_only` ONLY on exact correlated old-host error frame
+      // `{type:"error", id: probe.id, request_type:"client.capabilities", data:{error_code:"unsupported_request"}}`
+      // on the active socket + generation.
+      if (this.capProbe && this.capProbe.socket === socket && this.capProbe.gen === gen && msg.id === this.capProbe.id) {
+        if (
+          msg.type === "error" &&
+          msg.request_type === "client.capabilities" &&
+          msg.data?.error_code === "unsupported_request"
+        ) {
+          this.capProbe = null
+          this.protocolMode = "v1_only"
+          this.negotiatedCaps.clear()
+          return
+        }
+        if (msg.type === "client.capabilities.ok" && Array.isArray(msg.negotiated)) {
+          this.capProbe = null
+          const known = new Set<string>(EXT_V2_CAPS)
+          this.negotiatedCaps.clear()
+          for (const cap of msg.negotiated) {
+            if (typeof cap === "string" && known.has(cap)) this.negotiatedCaps.add(cap)
+          }
+          // Per §3.4(1), reserve `"v1_only"` exclusively for the exact correlated legacy
+          // `unsupported_request` response; incomplete `client.capabilities.ok` without
+          // `receipt_v2` stays fail-closed as `"v2_incomplete"`.
+          this.protocolMode = this.negotiatedCaps.has("receipt_v2") ? "v2" : "v2_incomplete"
+          if (this.supportsV2Cruise()) {
+            this.send({ type: "native.cruise.get", id: "cap-cruise-" + crypto.randomUUID() })
+          }
+          return
+        }
+      }
       if (!this.native) {
         if (msg.type.startsWith("native.cruise.") || (msg.type === "error" && msg.family === "native.cruise")) return
         if ((msg.type === "config.updated" || msg.type === "config.conflict") && msg.config && typeof msg.config === "object") {
           delete msg.config.native_cruise
+        }
+      } else if (!this.supportsV2Cruise()) {
+        // Never allow an unnegotiated or v1 host to advertise ActionClass v2 cruise guarantees.
+        if (msg.type === "native.cruise.status") {
+          msg.action_class_v2 = false
+          delete msg.grant_version
+        }
+        if ((msg.type === "config.updated" || msg.type === "config.conflict") && msg.config?.native_cruise && typeof msg.config.native_cruise === "object") {
+          msg.config.native_cruise.action_class_v2 = false
+          delete msg.config.native_cruise.grant_version
         }
       }
       if (msg.type === "security.confirmation.request" || msg.type === "security.confirmation.resolved" ||
@@ -352,12 +445,14 @@ export class WSClient {
 
     socket.onerror = () => {
       if (stale()) return
+      this.resetCapabilities()
       this.invalidateCockpitIdle()
       this.invalidateMeetingPcm()
       // onclose will fire after this
     }
 
     const activate = (auth: Auth) => {
+      this.resetCapabilities()
       this.invalidateCockpitIdle()
       this.invalidateMeetingPcm()
       this.authenticated = true
@@ -369,6 +464,17 @@ export class WSClient {
       this.reconnectAttempts = 0
       this.clearReconnectAlarm()
       socket.onmessage = receive
+      if (auth.native) {
+        const probeId = `cap-${crypto.randomUUID()}`
+        this.capProbe = { socket, gen, id: probeId }
+        try {
+          socket.send(JSON.stringify({ type: "client.capabilities", id: probeId, caps: [...EXT_V2_CAPS] }))
+        } catch {
+          this.resetCapabilities()
+        }
+      } else {
+        this.protocolMode = "v1_only"
+      }
       this.setState("connected")
       this.flushPending()
     }
@@ -400,10 +506,14 @@ export class WSClient {
 
   /** Verify first. Failed pairing (including a failed storage write) must not
    *  replace a working connection or its saved credentials. One writer at a time. */
-  setSecret(secret: string, saved?: (ok: boolean) => void) {
+  setSecret(secret: string, saved?: (ok: boolean, reason?: PairingFailureReason) => void) {
     const port = nativePort(secret)
-    if (this.pairing || this.changing || (!port && !legacyCode(secret))) {
-      saved?.(false)
+    if (this.pairing || this.changing) {
+      saved?.(false, "busy")
+      return
+    }
+    if (!port && !legacyCode(secret)) {
+      saved?.(false, "invalid_code")
       return
     }
     const url = port ? "ws://127.0.0.1:" + port : this.defaultUrl
@@ -416,30 +526,43 @@ export class WSClient {
       this.pairing = true
       void Promise.all([hmacSha256Hex(secret, receipt.transcript), this.loadSecret()]).then(([proof, stored]) => {
         this.pairing = false
-        if (!current() || this.changing || this.receipt !== receipt) return saved?.(false)
-        if (matchesProof(receipt.proof, proof)) return saved?.(stored === secret)
+        if (!current() || this.changing || this.receipt !== receipt) return saved?.(false, "busy")
+        if (matchesProof(receipt.proof, proof)) {
+          if (stored === secret) return saved?.(true)
+          if (stored === undefined) return saved?.(false, "storage_read_error")
+          // Live proof matched, but local storage lacks this exact secret (e.g. absent/stale).
+          // Re-probe and commit cleanly rather than reporting a bogus handshake rejection.
+          this.probePairing(url, secret, saved)
+          return
+        }
         this.probePairing(url, secret, saved)
-      }, () => { this.pairing = false; saved?.(false) })
+      }, () => { this.pairing = false; saved?.(false, "handshake_rejected") })
       return
     }
     this.probePairing(url, secret, saved)
   }
 
-  private probePairing(url: string, secret: string, saved?: (ok: boolean) => void) {
+  private probePairing(url: string, secret: string, saved?: (ok: boolean, reason?: PairingFailureReason) => void) {
     let socket: WebSocket
-    try { socket = new WebSocket(url) } catch { saved?.(false); return }
+    try { socket = new WebSocket(url) } catch { saved?.(false, "unreachable"); return }
     this.pairing = true
     let waiting = true
-    const fail = () => {
+    let opened = false
+    let challenged = false
+    const fail = (explicitReason?: PairingFailureReason) => {
       if (!waiting) return
       waiting = false
       this.pairing = false
       clearTimeout(timer)
+      const reason: PairingFailureReason =
+        explicitReason ?? (opened || challenged ? "handshake_rejected" : "unreachable")
       try { socket.close() } catch { /* closed */ }
-      saved?.(false)
+      saved?.(false, reason)
     }
-    const timer = setTimeout(fail, HANDSHAKE_MS)
-    socket.onclose = socket.onerror = fail
+    const timer = setTimeout(() => fail(), HANDSHAKE_MS)
+    socket.onopen = () => { opened = true }
+    socket.onclose = () => fail()
+    socket.onerror = () => fail()
     authenticate(socket, url, async () => secret, () => waiting, auth => {
       // A verified desktop can send its initial snapshot immediately. Never
       // broadcast it while another desktop still owns the application state.
@@ -450,9 +573,9 @@ export class WSClient {
         else queue.push(event)
       }
       clearTimeout(timer)
-      socket.onclose = socket.onerror = null
+      socket.onopen = socket.onclose = socket.onerror = null
       const commit = () => {
-        if (chrome.runtime?.lastError) return fail()
+        if (chrome.runtime?.lastError) return fail("storage_error")
         waiting = false
         this.changing = true
         this.discardSocket()
@@ -471,8 +594,8 @@ export class WSClient {
         saved?.(true)
       }
       try { chrome.storage.local.set({ [WS_SECRET_KEY]: secret }, commit) }
-      catch { fail() }
-    })
+      catch { fail("storage_error") }
+    }, () => { challenged = true })
   }
 
   /** Only public connection metadata goes back to Settings. */
@@ -502,6 +625,9 @@ export class WSClient {
     const cruise = typeof type === "string" && type.startsWith("native.cruise.")
     if (cruise || type === "security.confirmation.response") {
       if ((cruise && !this.isNativeDesktop()) || !this.ws) return false
+      if (type === "native.cruise.set" && (data as { tier?: unknown }).tier !== "off" && !this.supportsV2Cruise()) {
+        return false
+      }
       const current = this.desktopBrowserConnectionCurrent()
       const wire = JSON.stringify(data)
       if (!current()) return false
@@ -568,7 +694,7 @@ export class WSClient {
       if (!permit || permit !== this.meetingFile || !permit.current() || !this.ws || !sid.endsWith("-" + permit.nonce)) return false
       try { this.ws.send(wire); return true } catch { this.meetingFile = null; return false }
     }
-    if ((file || (typeof type === "string" && type.startsWith("meeting.") && !["meeting.get", "meeting.list"].includes(type))) &&
+    if ((file || type === "browser.tab.authorize" || (typeof type === "string" && type.startsWith("meeting.") && !["meeting.get", "meeting.list"].includes(type))) &&
         (!this.authenticated || this.ws?.readyState !== WebSocket.OPEN)) return false
     // Not paired yet — don't open a connection just to have it rejected; the
     // WSClient stays parked until setSecret() supplies a secret.
@@ -596,6 +722,11 @@ export class WSClient {
 
   isNativeDesktop(): boolean {
     return this.authenticated && this.native && this.ws?.readyState === WebSocket.OPEN
+  }
+
+  /** Cruise upgrades require BOTH negotiated `receipt_v2` and `action_class_v2` (`docs/ROADMAP.md §§3.3C, 3.4(1)`). */
+  supportsV2Cruise(): boolean {
+    return this.isNativeDesktop() && this.supportsV2Capability("action_class_v2")
   }
 
   supportsChatContext() {
@@ -734,6 +865,7 @@ export class WSClient {
 
   private discardSocket(close = true) {
     this.receipt = undefined
+    this.resetCapabilities()
     this.invalidateCockpitIdle()
     this.invalidateMeetingPcm()
     const socket = this.ws

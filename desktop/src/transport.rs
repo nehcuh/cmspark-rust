@@ -132,14 +132,19 @@ impl TlsTarget {
     }
 
     // A research page is constructed only by the anonymous public search
-    // client. Never expose a socket, caller headers, cookies or redirects.
+    // client. Never expose a socket, caller headers, cookies or ambient proxies.
+    // Defaults to strict public DNS (rejecting 198.18.0.0/15); proxy_compat is
+    // strictly opt-in.
     #[cfg(feature = "native-runtime")]
     pub(crate) async fn research_get(
         &self,
         page: &crate::host::research::Page,
+        proxy_compat: bool,
         check: impl FnOnce() -> Result<(), String>,
     ) -> Result<Response<Incoming>, String> {
-        use hyper::header::{ACCEPT, CONNECTION, HOST, USER_AGENT};
+        use hyper::header::{
+            ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE, CONNECTION, HOST, USER_AGENT,
+        };
         if self.host != page.host() || self.port != 443 {
             return Err("来源与连接不匹配".into());
         }
@@ -149,14 +154,21 @@ impl TlsTarget {
                 USER_AGENT,
                 concat!("CMspark/", env!("CARGO_PKG_VERSION"), " (public search)"),
             )
-            .header(ACCEPT, "text/html")
+            .header(ACCEPT, "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1")
+            .header(ACCEPT_ENCODING, "gzip, deflate")
+            .header(ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8")
             .header(CONNECTION, "close")
             .body(Full::new(Bytes::new()))
             .map_err(|_| "网页地址无效")?;
         if request.uri().authority().is_some() || request.uri().scheme().is_some() {
             return Err("网页地址无效".into());
         }
-        let socket = self.open(DnsPolicy::ResearchPage).await?;
+        let policy = if proxy_compat {
+            DnsPolicy::ResearchPage
+        } else {
+            DnsPolicy::Public
+        };
+        let socket = self.open(policy).await?;
         exchange(socket, request, check).await
     }
 
@@ -398,31 +410,13 @@ pub(crate) fn clean_path(raw: &str) -> Option<&str> {
     Some(path)
 }
 
-fn public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, c, _] = v4.octets();
-            !(v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_documentation()
-                || a == 0
-                || a >= 224
-                || (a == 100 && (64..128).contains(&b))
-                || (a == 192 && b == 0 && c == 0)
-                || (a == 198 && matches!(b, 18 | 19)))
-        }
-        IpAddr::V6(v6) => {
-            let [a, b, ..] = v6.segments();
-            // Accept globally routed unicast only. Exclude mapped, transition
-            // and documentation prefixes rather than interpreting embedded IPs.
-            (0x2000..0x4000).contains(&a)
-                && !(a == 0x2001 && (b < 0x200 || b == 0xdb8))
-                && a != 0x2002
-                && a != 0x3fff
-        }
-    }
-}
+#[cfg(feature = "native-runtime")]
+use crate::browser::ip::public_ip;
+#[cfg(not(feature = "native-runtime"))]
+#[path = "browser/ip.rs"]
+mod ip;
+#[cfg(not(feature = "native-runtime"))]
+use ip::public_ip;
 
 pub(crate) async fn exchange<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     socket: S,
@@ -469,6 +463,21 @@ pub(crate) fn run<T>(
     // connection future cancels all I/O. Do not delay cancellation on getaddrinfo.
     runtime.shutdown_background();
     result
+}
+
+#[cfg(all(test, feature = "native-runtime"))]
+pub(crate) fn resolve_research_policy_for_test(
+    addresses: Vec<SocketAddr>,
+    proxy_compat: bool,
+) -> Result<Vec<SocketAddr>, ConnectError> {
+    destinations(
+        addresses,
+        if proxy_compat {
+            DnsPolicy::ResearchPage
+        } else {
+            DnsPolicy::Public
+        },
+    )
 }
 
 #[cfg(test)]

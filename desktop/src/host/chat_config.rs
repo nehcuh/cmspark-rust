@@ -37,6 +37,31 @@ impl Workspace {
         }
     }
 
+    /// Nonblocking configuration broadcast for Connect/Disconnect lifecycle events (`R26-P1-08`):
+    /// uses `busy_timeout = 0` so SQLite contention NEVER stalls the GPUI event loop, deferring
+    /// the broadcast to `pending_config_broadcast` when storage is locked.
+    pub(crate) fn host_config_changed_nonblocking(&mut self, cx: &mut Context<Self>) {
+        if self.host.peers.is_empty() {
+            self.host.pending_config_broadcast = false;
+            return;
+        }
+        let Some(db) = &self.local else {
+            self.host.pending_config_broadcast = false;
+            return;
+        };
+        let mut frame = db
+            .with_nonblocking_busy_timeout_ref(|db| db.host_config(&json!({"type":"config.get"})))
+            .response;
+        if frame["type"] == "error" {
+            self.host.pending_config_broadcast = true;
+            self.ensure_deferred_flush_if_needed(cx);
+            return;
+        }
+        self.host.pending_config_broadcast = false;
+        self.project_chat_config(&mut frame);
+        self.host.broadcast(frame);
+    }
+
     pub(super) fn open_panel_chat_settings(
         &mut self,
         peer: u64,

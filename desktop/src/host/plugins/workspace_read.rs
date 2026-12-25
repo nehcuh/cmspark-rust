@@ -28,6 +28,8 @@ pub(super) struct Prompt {
     peer: u64,
     name: String,
     reply: async_channel::Sender<Outcome>,
+    approval_wait_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    active_clock: std::sync::Arc<crate::host::ActiveClock>,
     stage: Stage,
 }
 
@@ -121,6 +123,9 @@ impl Workspace {
                 format!("{result:#}")
             };
             q.stage = Stage::Release(result);
+            // Second human confirmation (Stage::Release) pauses active budget
+            // accounting until the user approves or denies release (R6-P1-04).
+            q.active_clock.begin_approval();
             p.ticket = Uuid::new_v4();
             p.received = Instant::now();
             p.ready = false;
@@ -131,18 +136,23 @@ impl Workspace {
 }
 
 impl Host {
-    pub(in crate::host) fn dispatch_workspace_read(
-        &mut self,
+    /// Deterministic live workspace authorization check shared between whole-batch
+    /// preflight and runtime dispatch so a revoked workspace binding never allows
+    /// earlier writes in the same batch to commit (`R31-P1-06`).
+    pub(in crate::host) fn validate_workspace_read_preflight(
+        &self,
         db: &Store,
-        call: &ToolRequest,
-    ) -> Result<async_channel::Receiver<Outcome>> {
+        ticket: u64,
+        name: &str,
+        args: &Value,
+    ) -> Result<(u64, Uuid, String, std::path::PathBuf, Read)> {
         if self.plugins.pending.is_some()
             || self.plugins.running.is_some()
             || self.plugins.retained().is_some()
         {
             return Err(BUSY.into());
         }
-        let run = self.live.get(&call.ticket).ok_or(EXPIRED)?;
+        let run = self.live.get(&ticket).ok_or(EXPIRED)?;
         let peer = run.peer.ok_or(EXPIRED)?;
         let grant = run.workspace_read.ok_or(EXPIRED)?;
         let thread = &run.turn.thread;
@@ -153,6 +163,7 @@ impl Host {
             .ok_or(EXPIRED)?;
         if !self.tools
             || run.remote_read.is_some()
+            || run.remote_browser.is_some()
             || run.overlay
             || run.worker.is_some()
             || run.feedback.next.is_some()
@@ -160,27 +171,40 @@ impl Host {
             || !self.browser.panel_surface(peer)
             || self.browser.gate(peer, thread).is_err()
             || self.browser.revision(thread) != run.fleet_revision
-            || db.ticket_for(run.turn.row) != Some(call.ticket)
+            || db.ticket_for(run.turn.row) != Some(ticket)
             || !workspace::allowed(db, run.turn.row)
-            || !matches!(call.name.as_str(), LIST | FILE)
+            || !matches!(name, LIST | FILE)
         {
             return Err(EXPIRED.into());
         }
-        let request = Read::parse(call.name == FILE, &call.args)?;
+        let request = Read::parse(name == FILE, args)?;
+        Ok((peer, grant, thread.clone(), selected.path.clone(), request))
+    }
+
+    pub(in crate::host) fn dispatch_workspace_read(
+        &mut self,
+        db: &Store,
+        call: &ToolRequest,
+    ) -> Result<async_channel::Receiver<Outcome>> {
+        let (peer, grant, thread, selected_path, request) =
+            self.validate_workspace_read_preflight(db, call.ticket, &call.name, &call.args)?;
         let preview = format!(
             "本次工作区  {}\n{}",
-            selected.path.display(),
+            selected_path.display(),
             request.description()
         );
         let (reply, rx) = async_channel::bounded(1);
+        call.active_clock.begin_approval();
         let q = Prompt {
-            thread: thread.clone(),
+            thread,
             preview,
             ticket: call.ticket,
             grant,
             peer,
             name: call.name.clone(),
             reply,
+            approval_wait_ms: call.approval_wait_ms.clone(),
+            active_clock: call.active_clock.clone(),
             stage: Stage::Prepare(request),
         };
         self.plugins.pending = Some(q.pending());
@@ -202,6 +226,15 @@ impl Prompt {
     }
     pub(super) fn working(&self) -> bool {
         matches!(self.stage, Stage::Running(..))
+    }
+    pub(super) fn record_approval_wait(&self, wait: Duration) {
+        let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        self.approval_wait_ms.fetch_add(ms, Ordering::AcqRel);
+        if self.active_clock.in_approval() {
+            self.active_clock.end_approval();
+        } else {
+            self.active_clock.add_approval_wait(wait);
+        }
     }
     pub(super) fn deny(&self) {
         if let Stage::Running(cancel, _) = &self.stage {

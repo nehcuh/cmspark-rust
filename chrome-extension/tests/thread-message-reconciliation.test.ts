@@ -4,9 +4,11 @@ import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import vm from "node:vm"
 import ts from "typescript"
-import { agentReducer, initialState, type AgentState } from "../src/sidepanel/store/agentStore"
+import { agentReducer, initialState, mergeHydratedMessages, type AgentState } from "../src/sidepanel/store/agentStore"
+import { buildChatAbortedMessage, buildChatErrorMessage, chatAbortedAckText, shouldClearBusyOnChatAborted } from "../src/sidepanel/hooks/useWebSocket"
 import type { Message } from "../src/sidepanel/types"
 import { newTempUserMessageId } from "../src/utils/temp-message-id"
+import { buildChatSendErrorFrame, buildChatWireFrame } from "../src/sidepanel/utils/draft-provenance"
 
 const thread = "thread-a"
 const started = 1730000000000
@@ -122,16 +124,31 @@ test("legacy confirmations received in reverse order stay with their original up
 
 test("the service worker echoes regular sends and waits for Companion to apply queued or steered turns", () => {
   const background = readFileSync(join(process.cwd(), "src/background/index.ts"), "utf8")
-  const start = background.indexOf('case "chat.send":')
+  const guardStart = background.indexOf('if (["chat.send", "chat.regenerate", "file.upload"].includes(message?.type)')
+  const switchStart = background.indexOf('switch (message?.type) {', guardStart)
+  const start = background.indexOf('case "chat.send":', switchStart)
   const end = background.indexOf('case "computer.maximum.arm":', start)
-  assert.ok(start >= 0 && end > start)
-  const source = `function receive(message, sendResponse) { switch (message.type) { ${background.slice(start, end)} } }; receive`
+  assert.ok(guardStart >= 0 && switchStart > guardStart && start > switchStart && end > start)
+  const source = `function receive(message, sendResponse, sender = {}) { ${background.slice(guardStart, switchStart)} switch (message.type) { ${background.slice(start, end)} } }; receive`
   const code = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
   const broadcasts: any[] = [], sent: any[] = [], replies: any[] = []
   let connected = true
+  let supportsCtx = true
+  let nativeDesktop = false
   const receive = vm.runInNewContext(code, {
-    newTempUserMessageId, wsClient: { isNativeDesktop: () => false, send(frame: unknown) { sent.push(frame); return connected } },
-    chrome: { runtime: { async sendMessage(frame: unknown) { broadcasts.push(frame) } } },
+    newTempUserMessageId,
+    buildChatSendErrorFrame,
+    buildChatWireFrame,
+    workspaceSenderAllowed: () => true,
+    contextMatches: { claim: () => false },
+    refersToCurrentPage: () => false,
+    wsClient: {
+      supportsChatContext: () => supportsCtx,
+      supportsTaskWindows: () => true,
+      isNativeDesktop: () => nativeDesktop,
+      send(frame: unknown) { sent.push(frame); return connected },
+    },
+    chrome: { runtime: { id: "ext-id", async sendMessage(frame: unknown) { broadcasts.push(frame) } } },
   })
   function send(text: string, flags = {}) {
     receive({ type: "chat.send", threadId: thread, message: text, chat_context: { include_page: false }, ...flags },
@@ -148,5 +165,213 @@ test("the service worker echoes regular sends and waits for Companion to apply q
   ])
   assert.equal(sent[3].enqueue, true)
   assert.deepEqual(replies, [true, true, true, true, false])
-  assert.deepEqual(broadcasts.map(frame => [frame.type, frame.message_id]), [["chat.user", firstId], ["error", undefined]])
+  assert.deepEqual(broadcasts.map(frame => [frame.type, frame.message_id]), [["chat.user", firstId], ["chat.error", undefined]])
+  assert.equal(broadcasts[1].secondary_request, true)
+  assert.equal(broadcasts[1].thread_id, thread)
+
+  // R12-P1-06: supportsChatContext and context_review refusals also mark secondary_request: true
+  broadcasts.length = 0
+  connected = true
+  supportsCtx = false
+  send("ctx-unsupported-steer", { steer: true })
+  assert.equal(broadcasts[0]?.type, "chat.error")
+  assert.equal(broadcasts[0]?.secondary_request, true)
+  assert.equal(broadcasts[0]?.thread_id, thread)
+
+  broadcasts.length = 0
+  supportsCtx = true
+  nativeDesktop = true
+  send("review-denied-enqueue", { enqueue: true, context_review: { id: "r1" } })
+  assert.equal(broadcasts[0]?.type, "chat.error")
+  assert.equal(broadcasts[0]?.secondary_request, true)
+  assert.equal(broadcasts[0]?.thread_id, thread)
+})
+
+test("R29-P2-03: rejected secondary request error does not cause valid primary tool history to disappear on reload", () => {
+  const userMsg: Message = {
+    id: "u-primary-1",
+    thread_id: thread,
+    role: "user",
+    content: "查一下官网",
+    created_at: new Date(started).toISOString(),
+  }
+  const toolMsg: Message = {
+    id: "tool-row-1",
+    thread_id: thread,
+    role: "tool",
+    content: "",
+    created_at: new Date(started + 500).toISOString(),
+    tool_calls: [
+      {
+        id: "call-web-1",
+        tool_name: "web_search",
+        params: { query: "rust" },
+        status: "success",
+        result: { success: true },
+      },
+    ],
+  }
+  const secondaryNotice = buildChatErrorMessage(
+    { error: "queue_full", secondary_request: true } as any,
+    thread,
+    "sec-err-local-1",
+    true,
+  )
+  assert.equal(secondaryNotice.local_only, true, "R29-P2-03: synthetic secondary error must be marked local_only")
+  const primaryAssistant: Message = {
+    id: "a-primary-1",
+    thread_id: thread,
+    role: "assistant",
+    content: "这是基于官网查询后的正式回答。",
+    created_at: new Date(started + 1500).toISOString(),
+  }
+
+  // Existing live transcript has [U, T, local_only secondary notice, A_primary];
+  // persistent server history reloads [U, A_primary] (no synthetic secondary notice, no tool row).
+  const merged = mergeHydratedMessages([userMsg, toolMsg, secondaryNotice, primaryAssistant], [userMsg, primaryAssistant])
+  assert.ok(
+    merged.some(m => m.id === "tool-row-1" && m.role === "tool"),
+    "R29-P2-03: valid primary tool row MUST survive history reload despite local-only secondary error notice",
+  )
+
+  // Negative control: genuine regeneration [U, A_old, T] -> [U, A_new] STILL drops stale T!
+  const regeneratedAssistant: Message = {
+    id: "a-regen-2",
+    thread_id: thread,
+    role: "assistant",
+    content: "重新生成的回答",
+    created_at: new Date(started + 2500).toISOString(),
+  }
+  const afterRegen = mergeHydratedMessages([userMsg, toolMsg, primaryAssistant], [userMsg, regeneratedAssistant])
+  assert.ok(
+    !afterRegen.some(m => m.id === "tool-row-1"),
+    "R29-P2-03 negative control: genuine regeneration must still drop obsolete tool rows",
+  )
+
+  // R30-P2-03: rejected `chat.regenerate` without a durable `message_id` (e.g.
+  // `thread_open_in_desktop` while NOT secondary_request) MUST also be marked
+  // `local_only: true` so valid primary tool rows survive history reload!
+  const rejectedRegenNotice = buildChatErrorMessage(
+    {
+      request_type: "chat.regenerate",
+      error: "thread_open_in_desktop",
+    },
+    thread,
+    "regen-rejected-local-1",
+    false,
+  )
+  assert.equal(
+    rejectedRegenNotice.local_only,
+    true,
+    "R30-P2-03: rejected message_id-less chat.regenerate MUST be marked local_only",
+  )
+  const afterRejectedRegen = mergeHydratedMessages(
+    [userMsg, toolMsg, primaryAssistant, rejectedRegenNotice],
+    [userMsg, primaryAssistant],
+  )
+  assert.ok(
+    afterRejectedRegen.some(m => m.id === "tool-row-1" && m.role === "tool"),
+    "R30-P2-03: valid primary tool row MUST survive history reload after rejected chat.regenerate",
+  )
+
+  // R31-P2-02 & R32-P2-02: asynchronous `file.upload_error` synthetic notice marked `local_only: true`
+  // MUST NOT invalidate valid cached primary tool rows AND MUST itself survive history hydration
+  // while anchored to an unchanged durable turn (and drop cleanly if the turn is regenerated)!
+  const asyncUploadErrNotice: Message = {
+    id: `${thread}_upload_err_${started + 2000}`,
+    thread_id: thread,
+    role: "assistant",
+    content: "❌ 上传解析失败",
+    local_only: true,
+    created_at: new Date(started + 2000).toISOString(),
+  }
+  const afterAsyncUploadErr = mergeHydratedMessages(
+    [userMsg, toolMsg, primaryAssistant, asyncUploadErrNotice],
+    [userMsg, primaryAssistant],
+  )
+  assert.ok(
+    afterAsyncUploadErr.some(m => m.id === "tool-row-1" && m.role === "tool"),
+    "R31-P2-02: valid primary tool row MUST survive history reload after async file.upload_error notice",
+  )
+  assert.ok(
+    afterAsyncUploadErr.some(m => m.id === asyncUploadErrNotice.id && m.local_only === true),
+    "R32-P2-02: local_only async file.upload_error notice MUST survive history hydration",
+  )
+  const regeneratedUploadAssistant: Message = {
+    ...primaryAssistant,
+    id: "assistant-regenerated-2",
+    content: "重新生成后的回答",
+  }
+  const afterRegenHydration = mergeHydratedMessages(
+    [userMsg, toolMsg, primaryAssistant, asyncUploadErrNotice],
+    [userMsg, regeneratedUploadAssistant],
+  )
+  assert.equal(
+    afterRegenHydration.some(m => m.id === asyncUploadErrNotice.id),
+    false,
+    "R32-P2-02: stale local_only notice anchored to a replaced reply MUST drop on regeneration",
+  )
+  const afterEmptyHydration = mergeHydratedMessages([asyncUploadErrNotice], [])
+  assert.ok(
+    afterEmptyHydration.some(m => m.id === asyncUploadErrNotice.id),
+    "R32-P2-02: leading local_only notice on an empty thread MUST survive hydration",
+  )
+
+  // R33-P2-04 & R34-P2-03: Actual production Rust host upload-parse cancellation returns
+  // `{ stopped: false, cancelled: true }` with no durable `message_id`. It MUST:
+  // 1) render honest cancellation copy (NOT "未找到运行中的任务"),
+  // 2) clear busy (`shouldClearBusyOnChatAborted === true`),
+  // 3) be marked `local_only: true` so hydrating `[U, T, A, E, ACK, E2]` against `[U, A]`
+  //    preserves the valid tool row `T` AND all anchored local notices (`E`, `ACK`, `E2`)!
+  const abortAck = buildChatAbortedMessage(
+    { stopped: false, cancelled: true },
+    thread,
+    "abort-ack-local-1",
+  )
+  assert.equal(
+    abortAck.local_only,
+    true,
+    "R33-P2-04: message_id-less chat.aborted acknowledgement MUST be marked local_only: true",
+  )
+  assert.equal(
+    abortAck.content,
+    "⏹ 已取消等待中的任务",
+    "R34-P2-03: { stopped: false, cancelled: true } MUST render honest cancellation copy",
+  )
+  assert.equal(
+    shouldClearBusyOnChatAborted({ stopped: false, cancelled: true }),
+    true,
+    "R34-P2-03: { stopped: false, cancelled: true } MUST clear busy state",
+  )
+  assert.equal(
+    chatAbortedAckText({ stopped: false, cancelled: false }),
+    "⚠️ 未找到运行中的任务（可能已停止或线程不匹配）",
+    "R34-P2-03: true no-op { stopped: false, cancelled: false } retains no-running-task warning",
+  )
+  assert.equal(
+    shouldClearBusyOnChatAborted({ stopped: false, cancelled: false }),
+    false,
+  )
+  const secondErrNotice: Message = {
+    id: `${thread}_upload_err_${started + 4000}`,
+    thread_id: thread,
+    role: "assistant",
+    content: "❌ 已取消附件解析。",
+    local_only: true,
+    created_at: new Date(started + 4000).toISOString(),
+  }
+  const afterAbortHydration = mergeHydratedMessages(
+    [userMsg, toolMsg, primaryAssistant, asyncUploadErrNotice, abortAck, secondErrNotice],
+    [userMsg, primaryAssistant],
+  )
+  assert.ok(
+    afterAbortHydration.some(m => m.id === "tool-row-1" && m.role === "tool"),
+    "R33-P2-04: valid tool row MUST survive hydration after message_id-less chat.aborted ACK",
+  )
+  assert.ok(
+    afterAbortHydration.some(m => m.id === asyncUploadErrNotice.id) &&
+      afterAbortHydration.some(m => m.id === abortAck.id) &&
+      afterAbortHydration.some(m => m.id === secondErrNotice.id),
+    "R33-P2-04: all anchored local_only notices around chat.aborted ACK MUST survive hydration",
+  )
 })

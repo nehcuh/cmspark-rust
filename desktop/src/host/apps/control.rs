@@ -193,9 +193,9 @@ fn tool() -> Value {
         "name":TOOL,"description":"操作用户本轮指定的应用。open 打开或切换。inspect 列出主窗口的可用控件。press 按下控件。fill 填写空搜索框。实际读取或执行须用户确认。",
         "parameters":{"type":"object","additionalProperties":false,"required":["action"],"properties":{
             "action":{"type":"string","enum":["open","inspect","press","fill"]},
-            "control":{"type":"string","description":"仅 press 与 fill 提供。使用刚刚读取到的 control 原值。"},
-            "text":{"type":"string","description":"仅 fill 提供。本轮用户在引号内明确指定的搜索词。"},
-            "expect":{"type":"string","description":"仅 press 可选。用户要求核实的新控件的完整名称。"}
+            "control":{"type":["string","null"],"description":"仅 press 与 fill 提供。使用刚刚读取到的 control 原值。"},
+            "text":{"type":["string","null"],"description":"仅 fill 提供。本轮用户在引号内明确指定的搜索词。"},
+            "expect":{"type":["string","null"],"description":"仅 press 可选。用户要求核实的新控件的完整名称。"}
         }}
     }})
 }
@@ -251,6 +251,85 @@ fn literal(args: &Value, key: &str) -> Result<String> {
     }
     Ok(text.into())
 }
+fn preflight_app_batch(
+    batch: &[(String, Value)],
+    controls: &Controls,
+    mode: Mode,
+    request: &str,
+    preview_scan_cached: bool,
+) -> std::result::Result<(), Vec<Option<crate::inference::PreflightDenial>>> {
+    let mut sim_bound = controls.bound();
+    let mut sim_snapshot_invalidated = false;
+    let mut sim_preview_scan_cached = preview_scan_cached;
+    let mut denials: Vec<Option<crate::inference::PreflightDenial>> =
+        Vec::with_capacity(batch.len());
+    let mut any_denied = false;
+    for (name, args) in batch {
+        if name != TOOL {
+            any_denied = true;
+            denials.push(Some(crate::inference::PreflightDenial::InvalidArguments(
+                "不支持该应用工具。".into(),
+            )));
+            continue;
+        }
+        let parsed = Action::parse(args, controls)
+            .and_then(|action| mode.allow(&action, request).map(|()| action));
+        match parsed {
+            Ok(Action::Open) => {
+                // `Action::parse` rejects `open` whenever `controls.bound()` is true,
+                // including in `Mode::Preview` after a preceding real `Action::Inspect` (R14-P1-06).
+                if sim_bound {
+                    any_denied = true;
+                    denials.push(Some(crate::inference::PreflightDenial::InvalidArguments(
+                        INVALID.into(),
+                    )));
+                } else {
+                    if mode != Mode::Preview {
+                        sim_bound = true;
+                        sim_snapshot_invalidated = true;
+                    }
+                    denials.push(None);
+                }
+            }
+            Ok(Action::Inspect) => {
+                // In `Mode::Preview`, once an inspection has already been cached in
+                // `AppReceipts::preview_scan`, runtime returns the cached scan immediately
+                // without re-running `controls.inspect()` (`R15-P2-03`). Otherwise
+                // `Action::Inspect::preview()` returns `None` so it runs, binds
+                // `controls.process`, and refreshes control IDs (`R14-P1-06`).
+                sim_bound = true;
+                if !(mode == Mode::Preview && sim_preview_scan_cached) {
+                    sim_snapshot_invalidated = true;
+                    if mode == Mode::Preview {
+                        sim_preview_scan_cached = true;
+                    }
+                }
+                denials.push(None);
+            }
+            Ok(Action::Control { .. }) => {
+                if sim_snapshot_invalidated {
+                    any_denied = true;
+                    denials.push(Some(crate::inference::PreflightDenial::InvalidArguments(
+                        "同批次前序应用操作已刷新或消耗控件快照，请分轮重新检查后再操作。".into(),
+                    )));
+                } else {
+                    if mode != Mode::Preview {
+                        sim_snapshot_invalidated = true;
+                    }
+                    denials.push(None);
+                }
+            }
+            Err(err) => {
+                any_denied = true;
+                denials.push(Some(crate::inference::PreflightDenial::InvalidArguments(
+                    err,
+                )));
+            }
+        }
+    }
+    if any_denied { Err(denials) } else { Ok(()) }
+}
+
 impl Action {
     fn parse(args: &Value, controls: &Controls) -> Result<Self> {
         let args = &canonical(args)?;
@@ -325,6 +404,21 @@ struct Session {
     ticket: u64,
     cancel: Arc<AtomicBool>,
 }
+struct DispatchChannels<'a> {
+    tx: &'a async_channel::Sender<Event>,
+    settlement_tx: &'a async_channel::Sender<crate::SettlementEnvelope>,
+    primary_sent: &'a std::cell::Cell<u64>,
+    used_fallback: &'a std::cell::Cell<bool>,
+}
+
+struct ExecutionContext<'a> {
+    controls: &'a mut Controls,
+    request: &'a str,
+    remaining_active: Duration,
+    approval_wait_out: &'a mut Duration,
+    dispatched_out: &'a mut bool,
+}
+
 impl Session {
     fn alive(&self) -> bool {
         !self.cancel.load(Ordering::Acquire) && !self.endpoint.is_revoked()
@@ -348,11 +442,19 @@ impl Session {
 
     fn execute(
         self: &Arc<Self>,
-        tx: &async_channel::Sender<Event>,
-        controls: &mut Controls,
+        channels: &DispatchChannels<'_>,
         args: &Value,
-        request: &str,
+        exec: &mut ExecutionContext<'_>,
     ) -> Result<Value> {
+        let tx = channels.tx;
+        let settlement_tx = channels.settlement_tx;
+        let primary_sent = channels.primary_sent;
+        let used_fallback = channels.used_fallback;
+        let controls = &mut *exec.controls;
+        let request = exec.request;
+        let remaining_active = exec.remaining_active;
+        let approval_wait_out = &mut *exec.approval_wait_out;
+        let dispatched_out = &mut *exec.dispatched_out;
         let action = Arc::new(Action::parse(args, controls)?);
         self.mode.allow(&action, request)?;
         if self.mode == Mode::Preview
@@ -361,33 +463,65 @@ impl Session {
             if !self.alive() {
                 return Err(STOP.into());
             }
-            tx.send_blocking(Event::Chunk(
-                self.ticket,
-                format!("预演 · {description}（未执行）\n\n"),
-            ))
+            crate::host::send_bounded(
+                tx,
+                Event::Chunk(self.ticket, format!("预演 · {description}（未执行）\n\n")),
+                &self.cancel,
+                Instant::now() + remaining_active.max(Duration::from_millis(250)),
+            )
             .map_err(|_| STOP)?;
+            primary_sent.set(primary_sent.get().saturating_add(1));
             return Ok(json!({"preview_only":true,"executed":false}));
         }
         let (reply, rx) = mpsc::channel();
+        let op_id_cell = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let dispatched_cell = Arc::new(AtomicBool::new(false));
+        let dispatch_gate = Arc::new(std::sync::atomic::AtomicU8::new(crate::host::GATE_PENDING));
         let since = Instant::now();
-        tx.send_blocking(Event::App(Box::new(Proposal {
-            session: self.clone(),
-            action: action.clone(),
-            since,
-            reply,
-        })))
+        let active_clock = Arc::new(crate::host::ActiveClock::new(since + remaining_active));
+        let send_deadline = since + remaining_active;
+        crate::host::send_bounded(
+            tx,
+            Event::App(Box::new(Proposal {
+                session: self.clone(),
+                action: action.clone(),
+                since,
+                reply,
+                op_id: op_id_cell.clone(),
+                dispatched: dispatched_cell.clone(),
+                dispatch_gate: dispatch_gate.clone(),
+                active_clock: active_clock.clone(),
+            })),
+            &self.cancel,
+            send_deadline,
+        )
         .map_err(|_| STOP)?;
         let approved = loop {
             if !self.alive() || since.elapsed() >= WAIT {
-                return Err(STOP.into());
+                let _ = crate::host::try_expire_dispatch_gate(&dispatch_gate);
+                break Err(STOP.into());
             }
-            match rx.recv_timeout(Duration::from_millis(100)) {
+            // Charge ALL non-approval GPUI prep and post-approval journaling to
+            // the single active clock (P1-03).
+            if active_clock.is_expired() {
+                let _ = crate::host::try_expire_dispatch_gate(&dispatch_gate);
+                break Err("工具执行已达到单轮时间上限，已停止继续执行。".into());
+            }
+            match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(v) => break v,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(STOP.into()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = crate::host::try_expire_dispatch_gate(&dispatch_gate);
+                    break Err(STOP.into());
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
             }
         };
-        let alive = || self.alive() && since.elapsed() < WAIT;
+        *approval_wait_out = active_clock.approval_wait();
+        let is_write = matches!(*action, Action::Open | Action::Control { .. });
+        let dispatched = dispatched_cell.load(Ordering::Acquire)
+            || dispatch_gate.load(Ordering::Acquire) == crate::host::GATE_DISPATCHED;
+        *dispatched_out = dispatched;
+        let alive = || self.alive() && since.elapsed() < WAIT && !active_clock.is_expired();
         let value = approved.and_then(|owner| {
             let Some(owner) = owner else {
                 if self.mode == Mode::Preview && matches!(*action, Action::Inspect) {
@@ -409,14 +543,29 @@ impl Session {
                 }
             }
         });
+        let raw_op_id = op_id_cell.load(std::sync::atomic::Ordering::Acquire);
+        let op_id = (raw_op_id > 0).then_some(raw_op_id);
         let outcome = match &value {
             Ok(info) if info["not_running"] == true => Outcome::Failed,
             Ok(_) => Outcome::Ok,
-            Err(e) if e == DENIED => Outcome::Denied,
+            Err(e) if e == DENIED && !dispatched => Outcome::Denied,
+            Err(_) if dispatched && is_write => Outcome::Unknown,
             Err(_) => Outcome::Failed,
         };
-        tx.send_blocking(Event::ToolReceipt(self.ticket, TOOL.to_owned(), outcome))
-            .map_err(|_| STOP)?;
+        let send_receipt_deadline = Instant::now()
+            + active_clock
+                .remaining_active()
+                .max(Duration::from_millis(250));
+        crate::send_guaranteed_settlement(
+            tx,
+            settlement_tx,
+            self.ticket,
+            primary_sent,
+            used_fallback,
+            Event::ToolReceipt(self.ticket, TOOL.to_owned(), outcome, op_id),
+            send_receipt_deadline,
+        )
+        .map_err(|_| STOP)?;
         // These receipts are produced by the native backend. Preserve earlier
         // steps if the model fails or a later proposal is denied.
         if let Ok(result) = &value
@@ -427,11 +576,18 @@ impl Session {
                 Action::Inspect => "已读取可用控件",
                 Action::Control { .. } => result["receipt"].as_str().ok_or(STOP)?,
             };
-            tx.send_blocking(Event::Chunk(
-                self.ticket,
-                format!("本机回执 · {receipt}\n\n"),
-            ))
+            let send_chunk_deadline = Instant::now()
+                + active_clock
+                    .remaining_active()
+                    .max(Duration::from_millis(250));
+            crate::host::send_bounded(
+                tx,
+                Event::Chunk(self.ticket, format!("本机回执 · {receipt}\n\n")),
+                &self.cancel,
+                send_chunk_deadline,
+            )
             .map_err(|_| STOP)?;
+            primary_sent.set(primary_sent.get().saturating_add(1));
         }
         value
     }
@@ -442,6 +598,10 @@ pub(crate) struct Proposal {
     action: Arc<Action>,
     since: Instant,
     reply: mpsc::Sender<Result<Option<Identity>>>,
+    op_id: Arc<std::sync::atomic::AtomicI64>,
+    dispatched: Arc<AtomicBool>,
+    dispatch_gate: Arc<std::sync::atomic::AtomicU8>,
+    active_clock: Arc<crate::host::ActiveClock>,
 }
 impl Workspace {
     pub(crate) fn live_app(&self) -> Option<&Active> {
@@ -606,6 +766,37 @@ impl Workspace {
 
     pub(crate) fn start_app(&mut self, req: store::Request, destination: Endpoint, plan: AppTurn) {
         let ticket = req.ticket;
+        let entry_surface = match plan.origin {
+            Origin::Main => crate::store::diagnostics::EntrySurface::Main,
+            Origin::Quick(_) => crate::store::diagnostics::EntrySurface::Mini,
+        };
+        if let Some(db) = &self.local {
+            let receiver =
+                crate::store::taints::Receiver::from_endpoint(&destination, &self.chosen);
+            let mut checked_taints = req.taints.clone();
+            if req.local_disclosure_approved {
+                checked_taints.remove(crate::store::taints::TaintClass::PrivateLocal);
+            }
+            if let Err(reason) = db.check_receiver_disclosure(&receiver, &checked_taints, false) {
+                let _ = db.record_diagnostic(
+                    Some(ticket),
+                    &crate::store::diagnostics::DiagnosticEvent {
+                        entry_surface,
+                        delivery_mode: crate::store::diagnostics::DeliveryMode::App,
+                        routing_reason: crate::store::diagnostics::RoutingReason::AppSelected,
+                        stage: crate::store::diagnostics::DiagnosticStage::Validation,
+                        toolset_version: "app_v1",
+                        provider: destination.provider().protocol(),
+                        round: 0,
+                        error_code: "receiver_grant_missing",
+                        tool_category: "none",
+                        tool_name_for_digest: None,
+                    },
+                );
+                self.fail_ticket_now(ticket, reason.to_owned());
+                return;
+            }
+        }
         // Use the persisted, literal user message for permission constraints,
         // never an expanded reference, assistant message or previous turn.
         let original = self
@@ -626,7 +817,10 @@ impl Workspace {
         let model = self.chosen.clone();
         self.cache.pending.insert(ticket);
         let tx = self.tx.clone();
+        let settlement_tx = self.settlement_tx.clone();
         std::thread::spawn(move || {
+            let primary_sent = std::cell::Cell::new(0u64);
+            let used_fallback = std::cell::Cell::new(false);
             let result = endpoint.and_then(|endpoint| {
                 let session = Arc::new(Session {
                     app: plan.app,
@@ -669,45 +863,140 @@ impl Workspace {
                     messages.insert(0, json!({"role":"system","content":guide}));
                 }
                 if session.mode == Mode::Guide {
-                    tx.send_blocking(Event::Chunk(
-                        ticket,
-                        "仅提供指引 · 未读取或操作应用\n\n".into(),
-                    ))
-                    .map_err(|_| STOP)?;
-                    return session.endpoint.stream_measured(
+                    if crate::host::send_bounded(
+                        &tx,
+                        Event::Chunk(ticket, "仅提供指引 · 未读取或操作应用\n\n".into()),
+                        &session.cancel,
+                        Instant::now() + Duration::from_secs(2),
+                    )
+                    .is_ok()
+                    {
+                        primary_sent.set(primary_sent.get().saturating_add(1));
+                    } else {
+                        return Err(if session.cancel.load(Ordering::Acquire) {
+                            STOP
+                        } else {
+                            crate::QUEUE_OVERFLOW_OUTPUT_LOSS
+                        }
+                        .into());
+                    }
+                    let chunks_dropped = std::cell::Cell::new(false);
+                    let mut guide_res = session.endpoint.stream_measured(
                         &session.model,
                         messages,
                         session.cancel.clone(),
                         false,
                         |chunk| {
-                            let _ = tx.send_blocking(Event::Chunk(ticket, chunk));
+                            if crate::host::send_bounded(
+                                &tx,
+                                Event::Chunk(ticket, chunk),
+                                &session.cancel,
+                                Instant::now() + Duration::from_secs(2),
+                            )
+                            .is_ok()
+                            {
+                                primary_sent.set(primary_sent.get().saturating_add(1));
+                            } else if !session.cancel.load(Ordering::Acquire) {
+                                chunks_dropped.set(true);
+                            }
                         },
                     );
+                    if guide_res.is_ok()
+                        && chunks_dropped.get()
+                        && !session.cancel.load(Ordering::Acquire)
+                    {
+                        guide_res = Err(crate::QUEUE_OVERFLOW_OUTPUT_LOSS.into());
+                    }
+                    return guide_res;
                 }
                 // Discard any preamble that precedes a tool call, even if an
                 // earlier step succeeded. Only show the final tool-free reply.
                 let final_text = RefCell::new(String::new());
-                let mut receipts = AppReceipts::default();
+                let receipts = RefCell::new(AppReceipts::default());
                 let mut failure = None;
-                let mut controls = Controls::new(session.mode == Mode::Background);
-                let answer = session.endpoint.with_tools(
+                let controls = RefCell::new(Controls::new(session.mode == Mode::Background));
+                let tx_diag = tx.clone();
+                let provider_slug = session.endpoint.provider().protocol();
+                let answer = session.endpoint.with_tools_bounded(
                     &session.model,
                     messages,
                     session.cancel.clone(),
                     vec![tool()],
-                    |_, args| {
+                    crate::inference::ToolBudget::browse(),
+                    |_, _| Ok(()),
+                    |batch, _| {
+                        let controls_ref = controls.borrow();
+                        let preview_cached = receipts.borrow().preview_scan.is_some();
+                        preflight_app_batch(
+                            batch,
+                            &controls_ref,
+                            session.mode,
+                            &request,
+                            preview_cached,
+                        )
+                    },
+                    |_, args, remaining_active| {
                         final_text.borrow_mut().clear();
-                        let result = receipts.invoke(session.mode, &args, || {
-                            session.execute(&tx, &mut controls, &args, &request)
+                        let mut approval_wait = Duration::ZERO;
+                        let mut dispatched = false;
+                        let mut receipts_mut = receipts.borrow_mut();
+                        let result = receipts_mut.invoke(session.mode, &args, || {
+                            let mut controls_mut = controls.borrow_mut();
+                            let channels = DispatchChannels {
+                                tx: &tx,
+                                settlement_tx: &settlement_tx,
+                                primary_sent: &primary_sent,
+                                used_fallback: &used_fallback,
+                            };
+                            let mut exec = ExecutionContext {
+                                controls: &mut controls_mut,
+                                request: &request,
+                                remaining_active,
+                                approval_wait_out: &mut approval_wait,
+                                dispatched_out: &mut dispatched,
+                            };
+                            session.execute(&channels, &args, &mut exec)
                         });
-                        if let Err(e) = &result
-                            && !receipts.stopped_before_write
-                        {
-                            failure = Some(e.clone());
+                        match result {
+                            Ok(value) => crate::inference::DispatchOutcome::Completed {
+                                value,
+                                approval_wait,
+                            },
+                            Err(error) => {
+                                if !receipts_mut.stopped_before_write {
+                                    failure = Some(error.clone());
+                                }
+                                if dispatched {
+                                    crate::inference::DispatchOutcome::OutcomeUnknown {
+                                        notice: error,
+                                    }
+                                } else {
+                                    crate::inference::DispatchOutcome::FailedBeforeDispatch {
+                                        error,
+                                    }
+                                }
+                            }
                         }
-                        result
                     },
                     |chunk| final_text.borrow_mut().push_str(&chunk),
+                    |diag| {
+                        let _ = tx_diag.try_send(Event::Diagnostic(
+                            Some(ticket),
+                            crate::store::diagnostics::DiagnosticEvent {
+                                entry_surface,
+                                delivery_mode: crate::store::diagnostics::DeliveryMode::App,
+                                routing_reason:
+                                    crate::store::diagnostics::RoutingReason::AppSelected,
+                                stage: diag.stage,
+                                toolset_version: "app_v1",
+                                provider: provider_slug,
+                                round: diag.round,
+                                error_code: diag.error_code,
+                                tool_category: diag.tool_category,
+                                tool_name_for_digest: diag.tool_name_for_digest,
+                            },
+                        ));
+                    },
                 );
                 if let Some(error) = failure {
                     return Err(error);
@@ -715,25 +1004,63 @@ impl Workspace {
                 if !session.alive() {
                     return Err(STOP.into());
                 }
+                let receipts = receipts.into_inner();
                 let answer = if receipts.stopped_before_write {
                     None
                 } else {
                     answer?
                 };
                 let text = receipts.summary(session.mode, &request, final_text.into_inner())?;
-                tx.send_blocking(Event::Chunk(ticket, text))
-                    .map_err(|_| STOP)?;
+                if crate::host::send_bounded(
+                    &tx,
+                    Event::Chunk(ticket, text),
+                    &session.cancel,
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .is_ok()
+                {
+                    primary_sent.set(primary_sent.get().saturating_add(1));
+                } else {
+                    return Err(if session.cancel.load(Ordering::Acquire) {
+                        STOP
+                    } else {
+                        crate::QUEUE_OVERFLOW_OUTPUT_LOSS
+                    }
+                    .into());
+                }
                 Ok(answer)
             });
-            let _ = tx.send_blocking(Event::Done(ticket, result));
+            let _ = crate::send_guaranteed_settlement(
+                &tx,
+                &settlement_tx,
+                ticket,
+                &primary_sent,
+                &used_fallback,
+                Event::Done(ticket, result),
+                Instant::now() + Duration::from_secs(2),
+            );
         });
     }
 
     pub(crate) fn review_app(&mut self, p: Proposal, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(db) = &self.local else { return };
-        if db.start_operation(p.session.ticket, TOOL).is_err() {
+        if p.active_clock.is_expired()
+            || p.dispatch_gate
+                .compare_exchange(
+                    crate::host::GATE_PENDING,
+                    crate::host::GATE_PREPARING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+        {
+            let _ = p.reply.send(Err(STOP.into()));
             return;
         }
+        let Some(db) = &self.local else { return };
+        let Ok(op_id) = db.start_operation(p.session.ticket, TOOL) else {
+            return;
+        };
+        p.op_id.store(op_id, std::sync::atomic::Ordering::Release);
         let prepare = || {
             if !p.session.valid(self)
                 || self.studio.mac.app_review.is_some()
@@ -808,8 +1135,10 @@ impl Workspace {
             }
         };
         self.studio.mac.app_review = Some(id);
+        p.active_clock.begin_approval();
         cx.spawn_in(w, async move |this, cx| {
             let yes = desktop_approval!(prompt, cx, p.session.cancel, since + TTL);
+            p.active_clock.end_approval();
             let result = crate::update_origin(&this, cx, |s, _, cx| {
                 if s.studio.mac.app_review != Some(id) {
                     return Err(STOP.into());
@@ -820,11 +1149,25 @@ impl Workspace {
                     return Err(DENIED.into());
                 }
                 if !p.session.valid(s)
+                    || p.active_clock.is_expired()
                     || !wall.elapsed().is_ok_and(|d| d < TTL)
                     || !(REVIEW_DELAY..TTL).contains(&since.elapsed())
                     || p.since.elapsed() >= WAIT
                 {
                     return Err(STOP.into());
+                }
+                // Mandatory durable dispatch marker + atomic dispatch gate BEFORE
+                // native AX / app open write (P0-F, P0-05C, R3-P0-08).
+                if matches!(*p.action, Action::Open | Action::Control { .. }) {
+                    let db = s.local.as_ref().ok_or(STOP)?;
+                    db.mark_operation_dispatched(op_id, p.session.ticket, TOOL, true)?;
+                    if p.active_clock.is_expired()
+                        || !crate::host::try_commit_dispatch_gate(&p.dispatch_gate)
+                    {
+                        db.settle_unsent_dispatch(op_id, TOOL);
+                        return Err(STOP.into());
+                    }
+                    p.dispatched.store(true, Ordering::Release);
                 }
                 if matches!(*p.action, Action::Open) {
                     Opening::start(&p.session.app, before).map(Approved::Opening)

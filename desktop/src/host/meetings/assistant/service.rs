@@ -83,11 +83,13 @@ impl Assistant {
                 minutes["revision"] = json!(uid());
                 minutes["edited_at"] = json!(chrono::Utc::now().to_rfc3339());
                 minutes["raw_md"] = json!(raw);
+                let preserved_taints = s.notes.minutes_taints.clone();
                 self.launch("meeting.save_minutes", &s.id, m, db, move |_, dir, _| {
                     Ok(Outcome::Minutes {
                         file: stage(dir, Kind::Minutes, &raw)?,
                         minutes,
                         manual: true,
+                        source_taints: preserved_taints,
                     })
                 })
             }
@@ -104,6 +106,24 @@ impl Assistant {
                 let name = clean(m["reference_name"].as_str().ok_or(BAD)?, 255)?.to_owned();
                 let body = clean(m["reference_notes"].as_str().ok_or(BAD)?, 100_000)?.to_owned();
                 if name == s.notes.name && body == s.notes.reference {
+                    if !body.trim().is_empty() {
+                        s.notes
+                            .reference_taints
+                            .union_with(&s.notes.pending_import_taints);
+                        let body_key = format!("body:{}", hash(body.trim()));
+                        if let Some(imported) = s.notes.imported_reference_taints.get(&body_key) {
+                            s.notes.reference_taints.union_with(imported);
+                        }
+                        if let Some(imported) = self.imported_references.get(&body_key) {
+                            s.notes.reference_taints.union_with(imported);
+                        }
+                        if !s.id.is_empty()
+                            && let Some(imported) =
+                                self.imported_references.get(&format!("meeting:{}", s.id))
+                        {
+                            s.notes.reference_taints.union_with(imported);
+                        }
+                    }
                     return Ok(Some(s.updated()));
                 }
                 self.launch("meeting.set_reference", &s.id, m, db, move |_, dir, _| {
@@ -238,8 +258,17 @@ impl Assistant {
         for (i, row) in rows.iter_mut().enumerate() {
             row["line"] = json!(i + 1)
         }
-        let request =
-            json!({"transcript":rows,"reference":s.notes.reference,"selected":s.notes.selected});
+        let selected_taints = s.notes.selected_taints();
+        let mut extra = selected_taints;
+        extra.remove(crate::store::taints::TaintClass::PrivateLocal);
+        if !extra.is_public() {
+            let chosen = self.model.as_ref().ok_or(DENY)?;
+            let receiver =
+                crate::store::taints::Receiver::from_endpoint(&chosen.endpoint, &chosen.name);
+            db.check_receiver_disclosure(&receiver, &extra, false)
+                .map_err(|_| DISCLOSURE_DENY)?;
+        }
+        let request = json!({"transcript":rows,"reference":s.notes.reference,"selected":s.notes.selected_for_model()});
         let prior = s.notes.draft.clone();
         let (preview, writer) = live::channel(run, cursor, &prior);
         self.launch(LIVE,&s.id,m,db,move|model,_,stop|{
@@ -295,11 +324,12 @@ impl Assistant {
             .transpose()?
             .unwrap_or("")
             .trim();
-        let request = json!({"transcript":numbered(s),"template":template,"reference":s.notes.reference,"selected":s.notes.selected,
+        let request = json!({"transcript":numbered(s),"template":template,"reference":s.notes.reference,"selected":s.notes.selected_for_model(),
             "include_visual":include,"visual":evidence});
         clean(&request.to_string(), 240_000)?;
         let fingerprint =
             hash(&json!([scope(s), request, s.notes.minutes["revision"]]).to_string());
+        let has_visual = !evidence.is_empty();
         if m["type"] == "meeting.prepare_minutes" {
             let token = self.prepare(MINUTES, fingerprint, 120)?;
             let mut reply = json!({"type":"meeting.minutes_prepared","v":1,"consent_token":token,"target":self.target(MINUTES)?,
@@ -310,18 +340,50 @@ impl Assistant {
                 reply["material"]["visual_chars"] = json!(len(&request["visual"].to_string()));
                 reply["material"]["visual_sources"] = json!(vision::sources(frames));
             }
+            let mut preview_required = s.notes.selected_taints();
+            if has_visual {
+                preview_required.insert(crate::store::taints::TaintClass::VisualFrames);
+            }
+            preview_required.remove(crate::store::taints::TaintClass::PrivateLocal);
+            if (!preview_required.is_public() || has_visual)
+                && let Some(chosen) = self.lane_model(MINUTES)
+            {
+                let receiver =
+                    crate::store::taints::Receiver::from_endpoint(&chosen.endpoint, &chosen.name);
+                if let Ok(missing) =
+                    db.missing_receiver_categories(&receiver, &preview_required, has_visual)
+                    && !missing.is_empty()
+                {
+                    reply["disclosure_required"] = json!(true);
+                    reply["missing_disclosure_categories"] =
+                        json!(missing.into_iter().map(|c| c.label()).collect::<Vec<_>>());
+                }
+            }
             return Ok(Some(reply));
         }
         if !s.notes.selected.is_empty() && m["selected_confirmed"] != s.notes.selected.len()
-            || (!evidence.is_empty() || m.get("visual_frames_confirmed").is_some())
+            || (has_visual || m.get("visual_frames_confirmed").is_some())
                 && m["visual_frames_confirmed"] != evidence.len()
         {
             return Err("minutes_consent_changed");
         }
         self.verify(MINUTES, &m["consent_token"], &fingerprint, true)
             .map_err(|_| "minutes_consent_changed")?;
+        let mut minutes_taints = s.notes.selected_taints();
+        if has_visual {
+            minutes_taints.insert(crate::store::taints::TaintClass::VisualFrames);
+        }
+        let mut required = minutes_taints.clone();
+        required.remove(crate::store::taints::TaintClass::PrivateLocal);
+        if !required.is_public() || has_visual {
+            let chosen = self.lane_model(MINUTES).ok_or(DENY)?;
+            let receiver =
+                crate::store::taints::Receiver::from_endpoint(&chosen.endpoint, &chosen.name);
+            db.check_receiver_disclosure(&receiver, &required, has_visual)
+                .map_err(|_| DISCLOSURE_DENY)?;
+        }
         self.launch(MINUTES, &s.id, m, db, move |model, dir, stop| {
-            generation::minutes(model, dir, stop, request, raw)
+            generation::minutes(model, dir, stop, request, raw, minutes_taints)
         })
     }
 
@@ -357,6 +419,18 @@ impl Assistant {
             ));
         }
         self.verify(EDIT, &m["consent_token"], &fingerprint, true)?;
+        let mut extra = s.notes.selected_taints();
+        if !md.is_empty() {
+            extra.union_with(&s.notes.minutes_taints);
+        }
+        extra.remove(crate::store::taints::TaintClass::PrivateLocal);
+        if !extra.is_public() {
+            let chosen = self.lane_model(EDIT).ok_or(DENY)?;
+            let receiver =
+                crate::store::taints::Receiver::from_endpoint(&chosen.endpoint, &chosen.name);
+            db.check_receiver_disclosure(&receiver, &extra, false)
+                .map_err(|_| DISCLOSURE_DENY)?;
+        }
         let owner = s.id.clone();
         let original = s
             .capture

@@ -346,7 +346,7 @@ fn preview_and_approval_have_separate_hit_areas(cx: &mut gpui_kit::TestAppContex
     for width in [440., 1110.] {
         let mut view = None;
         let handle = cx.open_window(size(px(width), px(760.)), |w, cx| {
-            let app = cx.new(|cx| Workspace::new(Mode::Local(Store::memory()), w, cx));
+            let app = cx.new(|cx| Workspace::new(Mode::Local(Box::new(Store::memory())), w, cx));
             view = Some(app.clone());
             Root::new(app, w, cx)
         });

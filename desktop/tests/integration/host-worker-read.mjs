@@ -84,8 +84,13 @@ export async function testWorkerRead({a,b,parent,calls,delegation,status,run}){
     assert.deepEqual(plan.tasks[0].required_tools,["search_knowledge"])
     const spoof="delegate-"+delegation.size
     delegation.set(spoof,["spawn_worker",{...selector,index_read:"search_threads"}])
+    const beforeSpoof=calls.length
     a.send({type:"chat.create",thread_id,message:spoof})
-    await a.next("chat.error",thread_id)
+    await a.next("chat.done",thread_id)
+    const spoofToolCall=calls.slice(beforeSpoof).find(v=>v.messages.at(-1).role==="tool")
+    assert(spoofToolCall,"expected recoverable tool error receipt for spoofed index_read")
+    assert.equal(JSON.parse(spoofToolCall.messages.at(-1).content).success,false)
+    assert.equal((await status()).worker_count,0)
     assert(!a.queue.some(m=>m.type==="security.confirmation.request"&&m.thread_id===thread_id))
     const before=calls.length
     const launched=await run("spawn_worker",selector,true,"知识库的标题",thread_id)
@@ -171,8 +176,12 @@ export async function testWorkerRead({a,b,parent,calls,delegation,status,run}){
   await a.rpc("thread.update",{thread_id:restricted,updates:{tool_whitelist:["list_tabs","spawn_worker"]}},"thread.updated")
   const intent="delegate-"+delegation.size
   delegation.set(intent,["spawn_worker",{goal:"no second prompt",index_read:"search_threads"}])
+  const beforeRestricted=calls.length
   a.send({type:"chat.create",thread_id:restricted,message:intent})
-  await a.next("chat.error",restricted)
+  await a.next("chat.done",restricted)
+  const restrictedToolCall=calls.slice(beforeRestricted).find(v=>v.messages.at(-1).role==="tool")
+  assert(restrictedToolCall,"expected recoverable tool error receipt for disallowed index_read")
+  assert.equal(JSON.parse(restrictedToolCall.messages.at(-1).content).success,false)
   assert(!a.queue.some(v=>v.type==="security.confirmation.request"&&v.thread_id===restricted))
   assert.equal((await status()).worker_count,0)
   console.log("PASS block premature closure, foreign abort, late denial and disallowed index before consent")

@@ -276,9 +276,9 @@ export function WorkspaceFrame({ children, level = "chat", top, bottom, overlays
       </nav> : null}
       <div className="cm-shell-layers">
         {(opened.has("meeting") || opened.has("transcribe")) && <div className="cm-workbench-tool" hidden={visibleView !== "meeting" && visibleView !== "transcribe"}>
-          <MeetingPanel active={visibleView === "meeting" || visibleView === "transcribe"} meetingId={recent.id} meetingSelectionRevision={recent.revision} onMeetingSelected={setHasSelectedMeeting} purpose={visibleView === "transcribe" ? "transcribe" : "meeting"} onClose={() => navigate("today")} onSendToDraft={text => {
+          <MeetingPanel active={visibleView === "meeting" || visibleView === "transcribe"} meetingId={recent.id} meetingSelectionRevision={recent.revision} onMeetingSelected={setHasSelectedMeeting} purpose={visibleView === "transcribe" ? "transcribe" : "meeting"} onClose={() => navigate("today")} onSendToDraft={(text, sourceTaints) => {
             navigate("chat")
-            window.dispatchEvent(new CustomEvent("cmspark:fill-composer", { detail: { text } }))
+            window.dispatchEvent(new CustomEvent("cmspark:fill-composer", { detail: { text, privateMaterial: true, sourceTaints } }))
           }} />
         </div>}
         {opened.has("recording") && <div className="cm-workbench-tool" hidden={visibleView !== "recording"}><WorkbenchRecording onActiveChange={setScreenCaptureActive} pendingContext={destinationOwner} visible={visibleView === "recording"} /></div>}

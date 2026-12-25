@@ -55,6 +55,7 @@ struct Waiting {
     ticket: u64,
     token: String,
     grant: Uuid,
+    launched_new_process: bool,
     check: LaunchReceipt,
     reply: async_channel::Sender<Outcome>,
 }
@@ -116,7 +117,33 @@ impl Apps {
             }}),
         ))
     }
-    fn validate(
+    pub(super) fn validate_preflight(
+        &self,
+        peer: u64,
+        grant: Uuid,
+        scope: &Scope,
+        args: &Value,
+        prior_launches: u64,
+    ) -> Result<()> {
+        if self.running.is_some()
+            || self.windows.busy()
+            || self.catalog.busy()
+            || args.as_object().is_none_or(|m| m.len() != 2)
+            || args["action"] != "launch"
+        {
+            return Err(DENIED.into());
+        }
+        let token = args["app"].as_str().ok_or(DENIED)?;
+        let _target = Target::ALL
+            .into_iter()
+            .find(|&t| t.token() == token && self.allowed(t))
+            .ok_or(DENIED)?;
+        if self.grants.remaining_actions(grant, peer, scope, token) <= prior_launches {
+            return Err(DENIED.into());
+        }
+        Ok(())
+    }
+    pub(super) fn validate(
         &mut self,
         peer: u64,
         grant: Uuid,
@@ -141,23 +168,49 @@ impl Apps {
         }
         Ok(LaunchPermit(target))
     }
-    pub(super) fn dispatch(
+    /// Pre-launch validation + AppKit probe with ZERO quota consumption or OS launch (`R31-P1-03`).
+    pub(super) fn prepare_launch(
+        &self,
+        peer: u64,
+        grant: Uuid,
+        scope: &Scope,
+        args: &Value,
+    ) -> Result<crate::desktop::PreparedLaunch> {
+        self.validate_preflight(peer, grant, scope, args, 0)?;
+        let token = args["app"].as_str().ok_or(DENIED)?;
+        let target = Target::ALL
+            .into_iter()
+            .find(|&t| t.token() == token && self.allowed(t))
+            .ok_or(DENIED)?;
+        LaunchReceipt::prepare(target).map_err(str::to_owned)
+    }
+    pub(super) fn commit_launch(
         &mut self,
         ticket: u64,
         peer: u64,
         grant: Uuid,
         scope: &Scope,
         args: &Value,
+        prepared: crate::desktop::PreparedLaunch,
     ) -> Result<async_channel::Receiver<Outcome>> {
+        let launched_new_process = prepared.will_launch_new_process();
         let permit = self.validate(peer, grant, scope, args)?;
         let token = permit.0.token().to_owned();
-        let check = LaunchReceipt::issue(permit)?;
+        let check = match LaunchReceipt::commit(prepared, permit) {
+            Ok(check) => check,
+            Err(e) => {
+                // `LaunchReceipt::commit` only fails BEFORE `openApplicationAtURL`; refund quota.
+                self.grants.refund_action(grant);
+                return Err(e.into());
+            }
+        };
         let (reply, rx) = async_channel::bounded(1);
         self.running = Some(Waiting {
             peer,
             ticket,
             token,
             grant,
+            launched_new_process,
             check,
             reply,
         });
@@ -378,6 +431,17 @@ impl Workspace {
                 let _ = w.reply.try_send(Ok(
                     json!({"success":true,"data":{"app":w.token,"running":true}}),
                 ));
+            }
+            Err(_) if !w.launched_new_process => {
+                // Already-running app verification failed (exit, timeout, or probe error):
+                // no new OS launch occurred, so return proven_not_dispatched with honest
+                // non-dispatched wording instead of asserting process exit or launch (`R32-P2-01`, `R33-P2-02`, `R34-P2-02`).
+                let _ = w.reply.try_send(Ok(json!({
+                    "success": false,
+                    "proven_not_dispatched": true,
+                    "dispatched": false,
+                    "error": "未能核实应用运行状态，本次未启动新进程，请在桌面核对。"
+                })));
             }
             Err(e) => {
                 let _ = w.reply.try_send(Err(e.into()));

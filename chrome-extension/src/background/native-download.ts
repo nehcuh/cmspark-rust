@@ -172,7 +172,13 @@ export async function nativeDownload(scope:ToolConnection,name:string,p:Record<s
         file.pending=false
         file.expires=performance.now()+180_000
         setTimeout(prune,180001)
-        return {success:true,data:{tabId,ticket,filename:file.basename,bytes:file.bytes,state:"completed",...source}}
+        const v1Native =
+          scope.native &&
+          typeof scope.supportsV2 === "function" &&
+          !scope.supportsV2("receipt_v2")
+        return v1Native
+          ? {success:true,data:{tabId,ticket,filename:file.basename,bytes:file.bytes,state:"completed",...source}}
+          : {success:true,dispatched:true,data:{dispatched:"browser_download",tabId,ticket,filename:file.basename,bytes:file.bytes,state:"completed",...source}}
       }
       await new Promise(resolve=>setTimeout(resolve,100))
     }

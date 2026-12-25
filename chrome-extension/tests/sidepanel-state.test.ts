@@ -358,9 +358,10 @@ test("pendingUploads is keyed by thread so concurrent uploads do not overwrite",
   assert.equal(s.pendingUploads["thread-b"]?.messageId, "thread-b_user_2_def")
   s = agentReducer({ ...s, activeThreadId: "thread-b" }, { type: "RECEIVE_THREAD_STREAM", threadId: "thread-b",
     event: { type: "file.upload_error", message: { id: "failed", thread_id: "thread-b", role: "assistant", content: "failed", created_at: "" } } })
-  assert.equal(s.composerRestore?.text, "看图 B")
-  s = agentReducer(s, { type: "CLEAR_COMPOSER_RESTORE" })
-  assert.equal(s.composerRestore, null)
+  assert.equal(s.composerRestores.length, 1)
+  assert.equal(s.composerRestores[0]?.text, "看图 B")
+  s = agentReducer(s, { type: "ACK_COMPOSER_RESTORES", ids: [s.composerRestores[0]!.id] })
+  assert.deepEqual(s.composerRestores, [])
 })
 
 test("REMOVE_MESSAGE after F1 adopt is a no-op on the temp id (landed turn stays)", () => {

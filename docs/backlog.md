@@ -1,5 +1,12 @@
 # 产品待办
 
+## 3.0.0 · CMspark Native V3 独立桌面助手与隔离无头浏览器架构
+
+- [x] 独立 Rust 桌面 AI 助手：支持公网研究、来源防伪校验与按接收方指纹绑定的数据污点外发隔离，消除普通问答工具误报。
+- [x] 后台隔离无头 Chrome（`--headless=new`）：临时隔离 Profile、进程树防孤儿托管、Anti-SSRF/代理持续核验及同目标人工接管与恢复。
+- [x] 统一 `TaskCoordinator` 任务编排与扩展 v2 能力协商：全路径非阻塞停止、`OutcomeUnknown` 失败关闭禁重放，并完善配对状态反馈。
+- [x] Calm-Precision 界面重构与旧 `Page::Web` 退役：精简导航、内联证据抽屉、Mini 统一审批卡、WCAG AA 双主题与完整键盘焦点支持。
+
 ## 2.6.0 · [快速对话与主窗口协作](https://github.com/nehcuh/cmspark-rust/issues/21)
 
 - [x] 小猫快速对话支持自动联网、Chrome 网页任务、Mac 应用操作、MCP 和技能。两个窗口共用对话模型与思考强度，普通会话可带草稿或进行中的回复展开。

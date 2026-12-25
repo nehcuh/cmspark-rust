@@ -6,6 +6,7 @@ import { isBoardHintReply } from "../utils/board-hint-request"
 import { codingManualEntryAction } from "../utils/coding-manual-entry-message"
 // WebSocket hook for Side Panel — communicates with background service worker
 
+import { isSecondaryChatError } from "../utils/draft-provenance"
 import { useEffect, useRef } from "react"
 import { normalizeChatDictationLanguage } from "../voice/detect"
 import { isDesktopBroadcast } from "../../shared/desktop-broadcast"
@@ -45,7 +46,13 @@ import {
 
 import { normalizeConfig } from "../utils/normalize-config"
 import { conversationFontSizeFromConfig, projectSummonerConversationSettings } from "../../shared/conversation-font"
-import { parseGenerationLimit } from "../chat-shell-copy"
+import {
+  isOutcomeUnknownNotice,
+  parseGenerationLimit,
+  sanitizeInterruptionError,
+  sanitizeOutcomeUnknownNavigationKey,
+  sanitizeOutcomeUnknownUrl,
+} from "../chat-shell-copy"
 import { isSettingsSaveError } from "../utils/settings-draft"
 import { historySelectThreadId, threadHistoryFailure, threadHistoryRequestId } from "../../utils/thread-history"
 export { normalizeConfig }
@@ -145,10 +152,151 @@ export function midTurnToolCalls(raw: unknown): Message["tool_calls"] | undefine
  */
 export function chatAbortedAckText(msg: { stopped?: unknown; cancelled?: unknown }): string {
   if (msg.stopped === false) {
+    // Rust host returns `{ stopped: false, cancelled: true }` when aborting pending
+    // upload parsing, staging, queued messages, or sub-workers (`R34-P2-03`).
+    if (msg.cancelled === true) return "⏹ 已取消等待中的任务"
+    if (typeof msg.cancelled === "number" && msg.cancelled > 0) {
+      return `⏹ 已取消 ${msg.cancelled} 条排队消息`
+    }
     return "⚠️ 未找到运行中的任务（可能已停止或线程不匹配）"
   }
   const cancelled = typeof msg.cancelled === "number" && msg.cancelled > 0 ? msg.cancelled : 0
   return cancelled > 0 ? `⏹ 已停止生成，已取消 ${cancelled} 条排队消息` : "⏹ 已停止生成"
+}
+
+/**
+ * Build the assistant transcript row for live `chat.aborted` events, preserving
+ * structured `outcome_unknown` / `interrupted` / `warning` semantics (`R17-P2-02`).
+ */
+function positiveOutcomeTabId(raw: unknown): number | undefined {
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0 ? raw : undefined
+}
+
+export function buildChatAbortedMessage(
+  msg: {
+    message_id?: unknown
+    stopped?: unknown
+    cancelled?: unknown
+    outcome_unknown?: unknown
+    outcome_unknown_tab_id?: unknown
+    outcome_unknown_url?: unknown
+    outcome_unknown_navigation_key?: unknown
+    interrupted?: unknown
+    warning?: unknown
+    error?: unknown
+  },
+  threadId: string,
+  id: string = `${threadId}_abort_${Date.now()}`,
+): Message {
+  const hasDurableId = typeof msg.message_id === "string" && msg.message_id.trim().length > 0
+  const resolvedId = hasDurableId ? (msg.message_id as string).trim() : id
+  const safeDetail = sanitizeInterruptionError(msg.warning ?? msg.error)
+  const outcomeUnknown = msg.outcome_unknown === true || isOutcomeUnknownNotice(safeDetail)
+  const interrupted = msg.interrupted === true || outcomeUnknown || !!safeDetail
+  const outcomeTabId = positiveOutcomeTabId(msg.outcome_unknown_tab_id)
+  const outcomeUrl = sanitizeOutcomeUnknownUrl(msg.outcome_unknown_url)
+  const outcomeNavKey = sanitizeOutcomeUnknownNavigationKey(msg.outcome_unknown_navigation_key)
+  return {
+    id: resolvedId,
+    thread_id: threadId,
+    role: "assistant",
+    content: chatAbortedAckText(msg),
+    created_at: new Date().toISOString(),
+    // Message-ID-less cancellation acknowledgements (e.g. aborting upload parsing)
+    // have no durable backend transcript row and MUST be marked `local_only: true`
+    // so history hydration preserves valid tool rows and subsequent notices (`R33-P2-04`).
+    ...(!hasDurableId ? { local_only: true } : {}),
+    ...(interrupted ? { interrupted: true } : {}),
+    ...(outcomeUnknown ? { outcome_unknown: true } : {}),
+    ...(outcomeTabId !== undefined ? { outcome_unknown_tab_id: outcomeTabId } : {}),
+    ...(outcomeUrl ? { outcome_unknown_url: outcomeUrl } : {}),
+    ...(outcomeNavKey ? { outcome_unknown_navigation_key: outcomeNavKey } : {}),
+    ...(safeDetail ? { error: safeDetail } : {}),
+  }
+}
+
+/**
+ * Build the assistant transcript row for live `chat.error` events, preserving
+ * durable host `message_id` (so immediate Regenerate works before history reload, `R19-P1-08`)
+ * and structured `outcome_unknown` / `interrupted` semantics (`R17-P2-02`).
+ */
+/**
+ * Returns true when an `error` frame's `request_type` identifies a non-conversation
+ * management / sidebar / resource verb whose failure must NEVER terminate active
+ * conversation or upload busy state (`R35-P1-05`, `R36-P1-07`, `R37-P1-05`).
+ *
+ * Defaults to routing identifiable non-chat verbs away from conversation termination
+ * after specialized panel handlers have had first chance to consume them.
+ */
+export function isNonChatManagementErrorVerb(requestType: unknown): boolean {
+  if (typeof requestType !== "string") return false
+  const req = requestType.trim()
+  if (!req) return false
+  if (
+    req.startsWith("chat.") ||
+    req === "file.upload" ||
+    req === "file.upload.part" ||
+    req === "thread.select" ||
+    req === "thread.fork"
+  ) {
+    return false
+  }
+  return true
+}
+
+export function buildChatErrorMessage(
+  msg: {
+    message_id?: unknown
+    request_type?: unknown
+    error?: unknown
+    warning?: unknown
+    outcome_unknown?: unknown
+    outcome_unknown_tab_id?: unknown
+    outcome_unknown_url?: unknown
+    outcome_unknown_navigation_key?: unknown
+    interrupted?: unknown
+  },
+  threadId: string,
+  id: string = `${threadId}_error_${Date.now()}`,
+  localOnly = false,
+): Message {
+  const hasDurableId = typeof msg.message_id === "string" && msg.message_id.trim().length > 0
+  const resolvedId = hasDurableId ? (msg.message_id as string).trim() : id
+  const raw = typeof msg.error === "string" ? msg.error : "出错了"
+  const base = gateErrorChatMessage(raw, threadId, resolvedId)
+  const safeDetail = sanitizeInterruptionError(msg.warning ?? msg.error)
+  const outcomeUnknown = msg.outcome_unknown === true || isOutcomeUnknownNotice(safeDetail)
+  const interrupted = msg.interrupted === true || outcomeUnknown
+  const outcomeTabId = positiveOutcomeTabId(msg.outcome_unknown_tab_id)
+  const outcomeUrl = sanitizeOutcomeUnknownUrl(msg.outcome_unknown_url)
+  const outcomeNavKey = sanitizeOutcomeUnknownNavigationKey(msg.outcome_unknown_navigation_key)
+  // Any `message_id`-less synthetic notice (rejected secondary request, rejected
+  // `chat.regenerate`, or any non-interrupted pre-execution rejection) has no durable
+  // backend transcript row and MUST be marked `local_only` so history reload preserves
+  // valid primary tool rows (`R29-P2-03`, `R30-P2-03`).
+  const syntheticLocalOnly =
+    !hasDurableId &&
+    (localOnly || msg.request_type === "chat.regenerate" || (!interrupted && !outcomeUnknown))
+  if (
+    !interrupted &&
+    !outcomeUnknown &&
+    !syntheticLocalOnly &&
+    outcomeTabId === undefined &&
+    !outcomeUrl &&
+    !outcomeNavKey
+  ) {
+    return base
+  }
+  return {
+    ...base,
+    ...(syntheticLocalOnly ? { local_only: true } : {}),
+    ...(interrupted ? { interrupted: true } : {}),
+    ...(outcomeUnknown ? { outcome_unknown: true } : {}),
+    ...(outcomeTabId !== undefined ? { outcome_unknown_tab_id: outcomeTabId } : {}),
+    ...(outcomeUrl ? { outcome_unknown_url: outcomeUrl } : {}),
+    ...(outcomeNavKey ? { outcome_unknown_navigation_key: outcomeNavKey } : {}),
+    ...(safeDetail ? { error: safeDetail } : {}),
+  }
 }
 
 /**
@@ -160,7 +308,11 @@ export function chatAbortedAckText(msg: { stopped?: unknown; cancelled?: unknown
  * Pure helper for unit tests (chat-abort-ack).
  */
 export function shouldClearBusyOnChatAborted(msg: { stopped?: unknown; cancelled?: unknown }): boolean {
-  return msg.stopped !== false
+  return (
+    msg.stopped !== false ||
+    msg.cancelled === true ||
+    (typeof msg.cancelled === "number" && msg.cancelled > 0)
+  )
 }
 
 /** Cap on preview thumbnail base64 (≈300KB binary); same value as companion. */
@@ -214,11 +366,82 @@ export function sanitizeHydratedMessages(raw: unknown): Message[] {
     const rawFinish = (m as { finish_reason?: unknown }).finish_reason
     const finishReason: string | null | undefined =
       typeof rawFinish === "string" ? rawFinish : rawFinish === null ? null : undefined
-    const honesty: Partial<Pick<Message, "truncated" | "incomplete_tools" | "finish_reason" | "generation_limit">> = {
+    const interrupted = (m as { interrupted?: unknown }).interrupted === true
+    const safeError = sanitizeInterruptionError((m as { error?: unknown }).error)
+    const outcomeUnknown =
+      (m as { outcome_unknown?: unknown }).outcome_unknown === true ||
+      isOutcomeUnknownNotice(safeError)
+    const outcomeTabId = positiveOutcomeTabId(
+      (m as { outcome_unknown_tab_id?: unknown }).outcome_unknown_tab_id,
+    )
+    const outcomeUrl = sanitizeOutcomeUnknownUrl(
+      (m as { outcome_unknown_url?: unknown }).outcome_unknown_url,
+    )
+    const outcomeNavKey = sanitizeOutcomeUnknownNavigationKey(
+      (m as { outcome_unknown_navigation_key?: unknown }).outcome_unknown_navigation_key,
+    )
+    const rawPrivateMaterial = (m as { private_material?: unknown }).private_material
+    const privateMaterial: boolean | undefined =
+      typeof rawPrivateMaterial === "boolean" ? rawPrivateMaterial : undefined
+    const rawSourceTaints = (m as { source_taints?: unknown }).source_taints
+    const sourceTaints: number | undefined =
+      typeof rawSourceTaints === "number" &&
+      Number.isSafeInteger(rawSourceTaints) &&
+      rawSourceTaints >= 0
+        ? rawSourceTaints
+        : undefined
+    if (
+      "interrupted" in msg ||
+      "error" in msg ||
+      "outcome_unknown" in msg ||
+      "outcome_unknown_tab_id" in msg ||
+      "outcome_unknown_url" in msg ||
+      "outcome_unknown_navigation_key" in msg ||
+      "private_material" in msg ||
+      "source_taints" in msg
+    ) {
+      const {
+        interrupted: _dropInt,
+        error: _dropErr,
+        outcome_unknown: _dropUnk,
+        outcome_unknown_tab_id: _dropTab,
+        outcome_unknown_url: _dropUrl,
+        outcome_unknown_navigation_key: _dropNavKey,
+        private_material: _dropPriv,
+        source_taints: _dropTaints,
+        ...rest
+      } = msg
+      msg = rest
+    }
+    const honesty: Partial<
+      Pick<
+        Message,
+        | "truncated"
+        | "incomplete_tools"
+        | "finish_reason"
+        | "generation_limit"
+        | "interrupted"
+        | "error"
+        | "outcome_unknown"
+        | "outcome_unknown_tab_id"
+        | "outcome_unknown_url"
+        | "outcome_unknown_navigation_key"
+        | "private_material"
+        | "source_taints"
+      >
+    > = {
       ...(generationLimit ? { generation_limit: generationLimit } : {}),
       ...(truncated ? { truncated: true } : {}),
       ...(incompleteTools ? { incomplete_tools: true } : {}),
       ...(finishReason !== undefined ? { finish_reason: finishReason } : {}),
+      ...(interrupted || outcomeUnknown ? { interrupted: true } : {}),
+      ...(safeError ? { error: safeError } : {}),
+      ...(outcomeUnknown ? { outcome_unknown: true } : {}),
+      ...(outcomeTabId !== undefined ? { outcome_unknown_tab_id: outcomeTabId } : {}),
+      ...(outcomeUrl ? { outcome_unknown_url: outcomeUrl } : {}),
+      ...(outcomeNavKey ? { outcome_unknown_navigation_key: outcomeNavKey } : {}),
+      ...(privateMaterial !== undefined ? { private_material: privateMaterial } : {}),
+      ...(sourceTaints !== undefined ? { source_taints: sourceTaints } : {}),
     }
     if (msg.attachments == null && msg.files == null) {
       return Object.keys(honesty).length ? { ...msg, ...honesty } : msg
@@ -489,6 +712,14 @@ export function useWebSocket() {
           // exact id instead of last-temp positional guessing.
           const clientMessageId =
             (typeof msg.client_message_id === "string" && msg.client_message_id) || undefined
+          const privateMaterial =
+            typeof msg.private_material === "boolean" ? msg.private_material : undefined
+          const sourceTaints =
+            typeof msg.source_taints === "number" &&
+            Number.isSafeInteger(msg.source_taints) &&
+            msg.source_taints >= 0
+              ? msg.source_taints
+              : undefined
           dispatch({
             type: "ADD_MESSAGE",
             source: "chat.user",
@@ -503,6 +734,8 @@ export function useWebSocket() {
               ...(attachments ? { attachments } : {}),
               ...(files ? { files } : {}),
               ...(clientMessageId ? { client_message_id: clientMessageId } : {}),
+              ...(privateMaterial !== undefined ? { private_material: privateMaterial } : {}),
+              ...(sourceTaints !== undefined ? { source_taints: sourceTaints } : {}),
             },
           })
           break
@@ -525,12 +758,44 @@ export function useWebSocket() {
           break
         }
 
-        case "chat.aborted":
-          stream({ type: "chat.aborted", clearBusy: shouldClearBusyOnChatAborted(msg), message: {
-            id: `${threadId}_abort_${Date.now()}`, thread_id: threadId, role: "assistant",
-            content: chatAbortedAckText(msg), created_at: new Date().toISOString(),
-          } })
+        case "chat.aborted": {
+          const clearBusy = shouldClearBusyOnChatAborted(msg)
+          const cancelledUploadId =
+            typeof msg.upload_id === "string" && msg.upload_id ? msg.upload_id : undefined
+          const cancelledUploadRequestId =
+            typeof msg.upload_request_id === "string" && msg.upload_request_id
+              ? msg.upload_request_id
+              : undefined
+          if (threadId && (cancelledUploadId || cancelledUploadRequestId)) {
+            // Correlated upload cancellation: abort ONLY the exact cancelled upload
+            // so a delayed `chat.aborted` for A never stops replacement upload B (`R38-P1-07`).
+            window.dispatchEvent(
+              new CustomEvent("cmspark:abort-thread-upload", {
+                detail: {
+                  threadId,
+                  ...(cancelledUploadId ? { uploadId: cancelledUploadId } : {}),
+                  ...(cancelledUploadRequestId ? { requestId: cancelledUploadRequestId } : {}),
+                },
+              }),
+            )
+          } else if (clearBusy && threadId && msg.cancelled_upload !== false) {
+            // Legacy fallback when companion does not report upload cancellation identity (`R36-P2-01`).
+            window.dispatchEvent(
+              new CustomEvent("cmspark:abort-thread-upload", { detail: { threadId } }),
+            )
+          }
+          stream({
+            type: "chat.aborted",
+            clearBusy,
+            ...(typeof msg.cancelled_upload === "boolean"
+              ? { cancelledUpload: msg.cancelled_upload }
+              : {}),
+            ...(cancelledUploadId ? { uploadId: cancelledUploadId } : {}),
+            ...(cancelledUploadRequestId ? { uploadRequestId: cancelledUploadRequestId } : {}),
+            message: buildChatAbortedMessage(msg, threadId),
+          })
           break
+        }
 
         case "log.event": {
           // Wire shape is top-level { source, level, event, data } (see
@@ -543,11 +808,51 @@ export function useWebSocket() {
           break
         }
 
+        case "chat.enqueued":
+        case "chat.steered": {
+          const reqId =
+            (typeof msg.id === "string" && msg.id) ||
+            (typeof msg.client_message_id === "string" && msg.client_message_id) ||
+            ""
+          if (reqId) {
+            // Keep pendingChatSends entry alive until durable `chat.user` / `SET_MESSAGES`
+            // acceptance so `queued_predecessor_failed` can restore the queued draft (`R17-P1-12`).
+            dispatch({ type: "MARK_PENDING_CHAT_SEND_QUEUED", id: reqId })
+          }
+          break
+        }
+
         case "chat.error": {
           const parsed = overlayStandbyFromError(msg)
-          const raw = typeof msg.error === "string" ? msg.error : "出错了"
-          stream({ type: "chat.error", standby: parsed.standby ? parsed.label : null,
-            message: parsed.standby ? null : gateErrorChatMessage(raw, threadId, `${threadId}_error_${Date.now()}`) })
+          const busyReason =
+            msg.busy_reason === "upload" || msg.busy_reason === "foreign_upload"
+              ? msg.busy_reason
+              : undefined
+          const preserveBusy = busyReason === "foreign_upload" ? false : isSecondaryChatError(msg)
+          const idleHint =
+            msg.error === "idle_enqueue" || msg.data?.error_code === "idle_enqueue"
+          const requestId =
+            (typeof msg.id === "string" && msg.id) ||
+            (typeof msg.request_id === "string" && msg.request_id) ||
+            undefined
+          const uploadId = typeof msg.upload_id === "string" && msg.upload_id ? msg.upload_id : undefined
+          const uploadRequestId =
+            typeof msg.upload_request_id === "string" && msg.upload_request_id
+              ? msg.upload_request_id
+              : undefined
+          stream({
+            type: "chat.error",
+            standby: parsed.standby ? parsed.label : null,
+            preserveBusy,
+            ...(idleHint ? { idleHint: true } : {}),
+            ...(requestId ? { requestId } : {}),
+            ...(busyReason ? { busyReason } : {}),
+            ...(uploadId ? { uploadId } : {}),
+            ...(uploadRequestId ? { uploadRequestId } : {}),
+            message: parsed.standby
+              ? null
+              : buildChatErrorMessage(msg, threadId, undefined, preserveBusy),
+          })
           break
         }
 
@@ -924,7 +1229,15 @@ export function useWebSocket() {
           break
         }
         case "thread.deleted": {
-          dispatch({ type: "REMOVE_THREAD", threadId: msg.thread_id })
+          // Positively require confirmed permanent deletion (`"hard"` / `"released"`) before
+          // pruning provenance and pending draft/upload records; recoverable `"archive"`,
+          // `"trash"`, and omitted/ambiguous modes MUST preserve provenance (`R56-P0-01`).
+          const permanent = msg.mode === "hard" || msg.mode === "released"
+          dispatch({
+            type: "REMOVE_THREAD",
+            threadId: msg.thread_id,
+            permanent,
+          })
           break
         }
         case "task_loop.status": {
@@ -989,7 +1302,18 @@ export function useWebSocket() {
             ? msg.subtasks.filter((s: any): s is string => typeof s === "string" && s.trim().length > 0)
             : []
           if (tid && subtasks.length >= 2) {
-            dispatch({ type: "SET_FLEET_SUGGEST", threadId: tid, reason, subtasks })
+            const sourceTaints =
+              typeof msg.source_taints === "number" && Number.isSafeInteger(msg.source_taints)
+                ? msg.source_taints
+                : undefined
+            dispatch({
+              type: "SET_FLEET_SUGGEST",
+              threadId: tid,
+              reason,
+              subtasks,
+              privateMaterial: msg.private_material !== false,
+              sourceTaints,
+            })
           }
           break
         }
@@ -1001,8 +1325,9 @@ export function useWebSocket() {
           break
         }
         case "thread.trashed": {
-          // Soft-delete: remove from active list (server no longer returns it)
-          dispatch({ type: "REMOVE_THREAD", threadId: msg.thread_id })
+          // Soft-delete: remove from active list (server no longer returns it),
+          // preserving LRU-independent provenance for trash restore (`R55-P0-01`).
+          dispatch({ type: "REMOVE_THREAD", threadId: msg.thread_id, permanent: false })
           break
         }
         case "thread.restored": {
@@ -1035,8 +1360,13 @@ export function useWebSocket() {
               : []
           if (okIds.length > 0) {
             // Broadcasts already fire thread.deleted per id; this is a
-            // belt-and-suspenders state sync + user log.
-            dispatch({ type: "REMOVE_THREADS", threadIds: okIds })
+            // belt-and-suspenders state sync + user log. Only prune provenance
+            // when the server confirms permanent deletion (`mode === "hard"`).
+            dispatch({
+              type: "REMOVE_THREADS",
+              threadIds: okIds,
+              permanent: msg.mode === "hard",
+            })
           }
           const failed = Array.isArray(msg.failed) ? msg.failed : []
           dispatch({
@@ -1103,6 +1433,12 @@ export function useWebSocket() {
           const md = typeof msg.markdown === "string" ? msg.markdown : ""
           const title = typeof msg.title === "string" ? msg.title : "对话提炼"
           const hits = typeof msg.redacted_hits === "number" ? msg.redacted_hits : 0
+          const sourceTaints =
+            typeof msg.source_taints === "number" && Number.isSafeInteger(msg.source_taints)
+              ? msg.source_taints
+              : undefined
+          const sourceThreadId =
+            typeof msg.thread_id === "string" && msg.thread_id ? msg.thread_id : undefined
           if (md) {
             dispatch({
               type: "SET_KNOWLEDGE_PREVIEW",
@@ -1113,7 +1449,11 @@ export function useWebSocket() {
                   (hits > 0 ? `⚠ 已脱敏 ${hits} 处密钥形态。核对后再确认导入。\n\n` : "") +
                   md.slice(0, 4000),
                 char_count: md.length,
-                payload: { content: md },
+                payload: {
+                  content: md,
+                  ...(sourceTaints !== undefined ? { source_taints: sourceTaints } : {}),
+                  ...(sourceThreadId !== undefined ? { source_thread_id: sourceThreadId } : {}),
+                },
               },
             })
           }
@@ -1268,6 +1608,11 @@ export function useWebSocket() {
               type: "chat.send",
               threadId: thread_id,
               message: prompt,
+              ...(msg.private_material === true ? { private_material: true } : {}),
+              ...(msg.derived_suggestion === true ? { derived_suggestion: true } : {}),
+              ...(typeof msg.source_taints === "number" && Number.isSafeInteger(msg.source_taints)
+                ? { source_taints: msg.source_taints }
+                : {}),
             })
           }
           break
@@ -1286,13 +1631,31 @@ export function useWebSocket() {
           if (!histTid || !Array.isArray(msg.messages)) break
           const requestId = typeof msg.id === "string" && historySelectThreadId(msg.id) === histTid ? msg.id : undefined
           const runStatus = msg.run_status === "llm" || msg.run_status === "idle" ? msg.run_status : undefined
-          // Body and run snapshot share one reducer check, so a stale select id drops both.
+          const uploadStatus =
+            msg.upload_status === "parsing" || msg.upload_status === "staging" || msg.upload_status === "idle"
+              ? msg.upload_status
+              : undefined
+          const uploadId = typeof msg.upload_id === "string" && msg.upload_id ? msg.upload_id : undefined
+          const uploadRequestId =
+            typeof msg.upload_request_id === "string" && msg.upload_request_id
+              ? msg.upload_request_id
+              : undefined
+          const retiredClientMessageIds = Array.isArray(msg.retired_client_message_ids)
+            ? msg.retired_client_message_ids.filter(
+                (v: unknown): v is string => typeof v === "string" && v.length > 0,
+              )
+            : undefined
+          // Body, run snapshot, and upload snapshot share one reducer check, so a stale select id drops all.
           dispatch({
             type: "SET_MESSAGES",
             threadId: histTid,
             messages: sanitizeHydratedMessages(msg.messages),
             ...(requestId ? { requestId } : {}),
             ...(runStatus ? { runStatus } : {}),
+            ...(uploadStatus ? { uploadStatus } : {}),
+            ...(uploadId ? { uploadId } : {}),
+            ...(uploadRequestId ? { uploadRequestId } : {}),
+            ...(retiredClientMessageIds?.length ? { retiredClientMessageIds } : {}),
           })
           break
         }
@@ -2104,22 +2467,71 @@ export function useWebSocket() {
           const label = typeof msg.message === "string" && msg.message ? msg.message
             : msg.phase === "vision" ? "正在分析文档内嵌图片…"
             : msg.phase === "chat" ? "文档已解析，模型思考中…" : "正在解析文档…"
-          stream({ type: "file.upload_status", label })
+          const requestId =
+            (typeof msg.id === "string" && msg.id) ||
+            (typeof msg.client_message_id === "string" && msg.client_message_id) ||
+            undefined
+          const uploadId = typeof msg.upload_id === "string" && msg.upload_id ? msg.upload_id : undefined
+          stream({
+            type: "file.upload_status",
+            label,
+            ...(requestId ? { requestId } : {}),
+            ...(uploadId ? { uploadId } : {}),
+          })
           break
         }
 
         case "file.upload_error": {
           const raw = typeof msg.error === "string" ? msg.error : "文件上传失败"
-          stream({ type: "file.upload_error", message: {
-            id: `${threadId || "file"}_upload_err_${Date.now()}`, thread_id: threadId, role: "assistant",
-            content: `❌ ${raw}`, created_at: new Date().toISOString(),
-          } })
+          const requestId =
+            (typeof msg.id === "string" && msg.id) ||
+            (typeof msg.client_message_id === "string" && msg.client_message_id) ||
+            undefined
+          const uploadId = typeof msg.upload_id === "string" && msg.upload_id ? msg.upload_id : undefined
+          // Immediately cancel a matching in-flight multipart upload loop in this view
+          // so rejected parts stop transmitting and never trigger repeated errors (`R37-P2-02`).
+          if (threadId && (uploadId || requestId)) {
+            window.dispatchEvent(
+              new CustomEvent("cmspark:abort-thread-upload", {
+                detail: {
+                  threadId,
+                  ...(uploadId ? { uploadId } : {}),
+                  ...(requestId ? { requestId } : {}),
+                },
+              }),
+            )
+          }
+          // Deterministic correlated message ID so repeated refusals for the same
+          // upload deduplicate to a single transcript row (`R37-P2-02`).
+          const corrKey = uploadId || requestId
+          const errId = corrKey
+            ? `${threadId || "file"}_upload_err_${corrKey}`
+            : `${threadId || "file"}_upload_err_${Date.now()}`
+          stream({
+            type: "file.upload_error",
+            ...(requestId ? { requestId } : {}),
+            ...(uploadId ? { uploadId } : {}),
+            message: {
+              id: errId, thread_id: threadId, role: "assistant",
+              content: `❌ ${raw}`, local_only: true, created_at: new Date().toISOString(),
+            },
+          })
           break
         }
 
-        case "file.uploaded":
-          stream({ type: "file.uploaded" })
+        case "file.uploaded": {
+          const requestId =
+            (typeof msg.id === "string" && msg.id) ||
+            (typeof msg.client_message_id === "string" && msg.client_message_id) ||
+            undefined
+          const uploadId = typeof msg.upload_id === "string" && msg.upload_id ? msg.upload_id : undefined
+          stream({
+            type: "file.uploaded",
+            ...(requestId ? { requestId } : {}),
+            ...(uploadId ? { uploadId } : {}),
+          })
           break
+        }
 
         case "overlay.shell.accepted":
           // Silent ack — request accepted, not opened. Spawn failure toasts via error.
@@ -2127,11 +2539,32 @@ export function useWebSocket() {
 
         case "error": {
           if (msg.family === "native.chat" || msg.family === "native.cruise" || isNativeChatTestId(msg.id)) break
-          if (msg.request_type === "thread.fork" && typeof msg.operation_id === "string") {
-            dispatch({ type: "FAIL_THREAD_FORK", operationId: msg.operation_id, message: {
-              id: `error_${msg.operation_id}`, thread_id: "", role: "assistant",
-              content: msg.error || "无法创建分支", created_at: new Date().toISOString(),
-            } })
+          if (msg.request_type === "thread.fork") {
+            if (typeof msg.operation_id === "string" && msg.operation_id) {
+              dispatch({ type: "FAIL_THREAD_FORK", operationId: msg.operation_id, message: {
+                id: `error_${msg.operation_id}`, thread_id: "", role: "assistant",
+                content: msg.error || "无法创建分支", local_only: true, created_at: new Date().toISOString(),
+              } })
+            } else {
+              // ID-less `thread.fork` rejections (e.g. OVERLAY_STANDBY / legacy v1)
+              // MUST NOT fall through to generic `stream({ type: "error" })` and clear
+              // live conversation streaming or busy ownership (`R39-P1-06`).
+              const standby = overlayStandbyFromError(msg)
+              if (standby.standby && threadId) {
+                dispatch({
+                  type: "APPLY_COMPOSER_LEASE",
+                  threadId,
+                  holder: msg.data?.holder === "panel" ? "panel" : "overlay",
+                })
+              }
+              window.dispatchEvent(new CustomEvent("cmspark:toast", {
+                detail: standby.standby
+                  ? standby.label
+                  : typeof msg.error === "string" && msg.error
+                    ? msg.error
+                    : "无法创建分支",
+              }))
+            }
             break
           }
           // The handler may throw before or after persistence: the receipt is
@@ -2149,7 +2582,8 @@ export function useWebSocket() {
           // BoardPanel consumes correlated Hint results (also legacy typed errors).
           if (msg.family === "pack" && typeof msg.request_type === "string" && msg.request_type.startsWith("pack.")) break
           if (isBoardHintReply(msg) || (msg.family === "board" && (msg.request_type === "board.get" || msg.request_type === "board.stop" || msg.request_type === "board.release"))) break
-          // A management failure must not stop or append errors to unrelated chat.
+          // Non-conversation management / sidebar / resource verbs MUST NEVER
+          // terminate active conversation or upload busy state (`R35-P1-05`, `R36-P1-07`, `R37-P1-05`).
           if (isManagedThreadMutationReply(msg)) break
           const overlayCode = typeof msg.error_code === "string" ? msg.error_code : ""
           const overlayErr = typeof msg.error === "string" ? msg.error : ""
@@ -2251,13 +2685,35 @@ export function useWebSocket() {
             }
             break
           }
+          // After every specialized panel handler has consumed its own error, route ALL
+          // remaining identifiable non-conversation verbs (e.g. `knowledge.get`,
+          // `thread.generate_title`, `mcp.*`, `skill.*`, `project.*`, `obsidian.*`,
+          // `task_loop.*`) away from conversation termination by default (`R37-P1-05`).
+          if (isNonChatManagementErrorVerb(msg.request_type)) {
+            if (msg.request_type === "thread.export_obsidian") {
+              dispatch({ type: "SET_SUMMARIZING_THREAD", threadId: null })
+            }
+            const detail =
+              msg.error === "thread_busy"
+                ? "当前会话正在处理中，请稍后再操作"
+                : typeof msg.error === "string" && msg.error
+                  ? msg.error
+                  : "操作暂时无法完成"
+            window.dispatchEvent(new CustomEvent("cmspark:toast", { detail }))
+            break
+          }
+          const genericReqId =
+            (typeof msg.id === "string" && msg.id) ||
+            (typeof msg.request_id === "string" && msg.request_id) ||
+            undefined
           stream({ type: "error", message: {
             id: `error_${Date.now()}`, thread_id: threadId, role: "assistant",
             content: msg.error === "no_active_run"
               ? "上一轮已结束，这条消息未发送。请切换到其他对话，再切回来重新发送。"
               : `❌ ${msg.error || "Unknown error"}`,
+            local_only: true,
             created_at: new Date().toISOString(),
-          } })
+          }, ...(genericReqId ? { requestId: genericReqId } : {}) })
           break
         }
 

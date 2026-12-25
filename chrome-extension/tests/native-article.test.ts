@@ -53,12 +53,16 @@ test("the real creation callback keeps its claim through review and only rolls b
       assert.equal(reviewed,scenario==="redirect"?0:1,scenario)
       assert.equal(closed,scenario==="clean"?1:0,scenario)
       assert.equal(inspected,["clean","edited","capturing","reloaded","late-active","late-pinned","late-url"].includes(scenario)?1:0,scenario)
-      if (!result.success) assert.equal(result.error, scenario==="clean"?"TASK_TAB_ROLLED_BACK":"TASK_TAB_RETAINED")
+      if (!result.success) {
+        assert.equal(result.error, scenario==="clean"?"TASK_TAB_ROLLED_BACK":"TASK_TAB_RETAINED")
+        assert.equal(result.tab_id, 17, `R24-P1-02 / R24-P2-02: ${scenario} must carry physical tab_id`)
+      }
       assert.ok(!JSON.stringify(result).includes("private"))
       assert.equal(claims.owns(tab.id,token,owner),false)
       // A retained article remains tracked as user-owned until onRemoved.
       const late=await claims.close(tab.id,{token,navigation_key:"0".repeat(64),automatic:true},owner)
-      assert.equal(late.data?.reason,scenario==="clean"?"NOT_OWNED":"USER_OR_OTHER_TASK_ADOPTED")
+      assert.equal(late.success,false)
+      if (!late.success) assert.equal(late.data.reason,scenario==="clean"?"NOT_OWNED":"USER_OR_OTHER_TASK_ADOPTED")
     }
   } finally { (globalThis as any).chrome=previous }
 })
@@ -99,14 +103,21 @@ test("a background article needs a live active source and a fresh isolated ancho
         assert.equal(address,url)
         assert.equal(windowId,1)
         creations++
-        if (scenario==="rollback") return {success:false,error:"TASK_TAB_ROLLED_BACK"}
+        if (scenario==="rollback") return {success:false,error:"TASK_TAB_ROLLED_BACK",tab_id:7}
         if (scenario==="lost") current=false
-        if (!await review(7)) return {success:false,error:"TASK_TAB_RETAINED"}
+        if (!await review(7)) return {success:false,error:"TASK_TAB_RETAINED",tab_id:7}
         return {success:true,data:{id:7,url,task_tab:"private",title:"private"}}
       })
       assert.equal(result.success,scenario==="pass",scenario)
       assert.ok(!JSON.stringify(result).includes("private"))
-      if (scenario==="rollback") assert.equal(result.error,"TASK_TAB_ROLLED_BACK")
+      if (scenario==="rollback") {
+        assert.equal(result.error,"TASK_TAB_ROLLED_BACK")
+        assert.equal(result.tab_id, 7)
+      }
+      if (["wrong-window","redirect","loading","adopted","lost"].includes(scenario)) {
+        assert.equal(result.error,"TASK_TAB_RETAINED")
+        assert.equal(result.tab_id, 7)
+      }
       if (scenario==="rejected") assert.equal(result.error,"TASK_TAB_NOT_STARTED")
       assert.equal(creations, ["pass","wrong-window","redirect","loading","adopted","lost","rollback"].includes(scenario)?1:0,scenario)
     }

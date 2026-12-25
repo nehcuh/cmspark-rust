@@ -6,10 +6,69 @@ use std::time::Instant;
 #[derive(Default)]
 pub(in crate::host) struct Advice {
     until: HashMap<String, (Instant, bool)>,
+    suggestions: HashMap<String, (crate::store::taints::TaintSet, Vec<String>, bool)>,
 }
 impl Advice {
     pub(in crate::host) fn forget(&mut self, id: &str) {
         self.until.remove(id);
+        self.suggestions.remove(id);
+    }
+    pub(in crate::host) fn record_suggestion(
+        &mut self,
+        id: &str,
+        taints: crate::store::taints::TaintSet,
+        subtasks: Vec<String>,
+    ) {
+        if self.suggestions.len() >= 512
+            && !self.suggestions.contains_key(id)
+            && let Some(oldest) = self.suggestions.keys().next().cloned()
+        {
+            self.suggestions.remove(&oldest);
+        }
+        let (mut combined, mut merged_subtasks, mut evicted) = self
+            .suggestions
+            .get(id)
+            .map(|(prev, prev_tasks, prev_ev)| (prev.clone(), prev_tasks.clone(), *prev_ev))
+            .unwrap_or_default();
+        combined.union_with(&taints);
+        for task in subtasks {
+            let trimmed = task.trim();
+            if !trimmed.is_empty() && !merged_subtasks.iter().any(|prev| prev == trimmed) {
+                merged_subtasks.push(trimmed.to_owned());
+            }
+        }
+        if merged_subtasks.len() > 64 {
+            let drop_count = merged_subtasks.len() - 64;
+            merged_subtasks.drain(..drop_count);
+            evicted = true;
+        }
+        self.suggestions
+            .insert(id.to_owned(), (combined, merged_subtasks, evicted));
+    }
+    pub(in crate::host) fn provenance_for_message(
+        &self,
+        db: &Store,
+        id: &str,
+        body: &str,
+    ) -> Result<Option<crate::store::taints::TaintSet>> {
+        let mut found: Option<crate::store::taints::TaintSet> = None;
+        if let Some((taints, subtasks, evicted)) = self.suggestions.get(id)
+            && (*evicted
+                || body.contains("同意多路并行")
+                || body.contains("按并行协作计划")
+                || subtasks
+                    .iter()
+                    .any(|task| !task.is_empty() && body.contains(task.as_str())))
+        {
+            found = Some(taints.clone());
+        }
+        if let Some(persisted) = db.fleet_suggestion_provenance(id, body)? {
+            match &mut found {
+                Some(t) => t.union_with(&persisted),
+                None => found = Some(persisted),
+            }
+        }
+        Ok(found)
     }
     fn update(&mut self, id: &str, now: Instant, dismiss: bool) -> Option<&'static str> {
         // The 60 s limit governs a second proposal. A visible suggestion can
@@ -47,6 +106,29 @@ fn clean(s: &Value, max: usize) -> Result<&str> {
     }
     Ok(v)
 }
+pub(super) fn validate_proposal(args: &Value) -> Result<(String, Vec<String>)> {
+    let obj = args.as_object().ok_or(INVALID)?;
+    if obj.len() != 2 || !obj.contains_key("reason") || !obj.contains_key("subtasks") {
+        return Err(INVALID.into());
+    }
+    let reason = clean(&args["reason"], 300)?;
+    let items = args["subtasks"]
+        .as_array()
+        .filter(|a| (2..=5).contains(&a.len()))
+        .ok_or(INVALID)?;
+    let tasks = items
+        .iter()
+        .map(|v| clean(v, 160))
+        .collect::<Result<Vec<_>>>()?;
+    if tasks.iter().collect::<HashSet<_>>().len() != tasks.len() {
+        return Err(INVALID.into());
+    }
+    Ok((
+        reason.to_owned(),
+        tasks.into_iter().map(str::to_owned).collect(),
+    ))
+}
+
 impl Host {
     pub(in crate::host) fn propose_parallel(
         &mut self,
@@ -74,24 +156,47 @@ impl Host {
         {
             return Err(INVALID.into());
         }
-        let reason = clean(&call.args["reason"], 300)?;
-        let items = call.args["subtasks"]
-            .as_array()
-            .filter(|a| (2..=5).contains(&a.len()))
-            .ok_or(INVALID)?;
-        let tasks = items
-            .iter()
-            .map(|v| clean(v, 160))
-            .collect::<Result<Vec<_>>>()?;
-        if tasks.iter().collect::<HashSet<_>>().len() != tasks.len() {
-            return Err(INVALID.into());
+        let (reason, tasks) = validate_proposal(&call.args)?;
+        let mut source_taints = db.thread_taint_union(live.turn.row)?;
+        source_taints.union_with(&db.fleet_artifact_taints(live.turn.row)?);
+        source_taints.insert(crate::store::taints::TaintClass::PrivateLocal);
+        for &cat in &live.accumulated_categories {
+            match cat {
+                crate::store::taints::DataCategory::LocalFilesDisclosure => {
+                    source_taints.insert(crate::store::taints::TaintClass::PrivateLocal);
+                }
+                crate::store::taints::DataCategory::TabMetadataDisclosure => {
+                    source_taints.insert(crate::store::taints::TaintClass::TabMetadata);
+                }
+                crate::store::taints::DataCategory::LoggedInChromeRead => {
+                    source_taints.insert(crate::store::taints::TaintClass::LoggedInChrome);
+                }
+                crate::store::taints::DataCategory::VisualFrames => {
+                    source_taints.insert(crate::store::taints::TaintClass::VisualFrames);
+                }
+                crate::store::taints::DataCategory::PublicResearch => {}
+            }
         }
         let result = if let Some(reason) = self.advice.update(public, Instant::now(), false) {
             json!({"surfaced":false,"reason":reason})
         } else {
+            let owned_tasks: Vec<String> = tasks.iter().map(|s| (*s).to_owned()).collect();
+            let public_id = public.clone();
+            let mask = source_taints.to_mask();
+            db.record_fleet_suggestion(&public_id, &source_taints, &owned_tasks)?;
+            self.advice
+                .record_suggestion(&public_id, source_taints, owned_tasks);
             self.send(
                 peer,
-                json!({"type":"fleet.suggest","thread_id":public,"reason":reason,"subtasks":tasks}),
+                json!({
+                    "type": "fleet.suggest",
+                    "thread_id": public_id,
+                    "reason": reason,
+                    "subtasks": tasks,
+                    "private_material": true,
+                    "derived_suggestion": true,
+                    "source_taints": mask,
+                }),
             );
             json!({"surfaced":true,"authorized":false,"note":"等待用户主动选择。每次实际分派仍需单独确认。"})
         };

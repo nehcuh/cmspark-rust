@@ -67,6 +67,8 @@ pub(crate) struct Method {
     pub instruction: String,
     pub links: Vec<Link>,
     pub rolling: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_taints: Option<i64>,
 }
 impl Method {
     fn validate(&self) -> Result<()> {
@@ -166,6 +168,31 @@ impl Store {
         Ok(())
     }
 
+    /// Compute the complete conservative provenance union of selected delivery
+    /// materials so handing off a Chrome-derived or legacy conversation excerpt
+    /// into a new draft preserves every source taint class (R3-P0-03).
+    pub(crate) fn materials_taints(&self, items: &[Material]) -> Result<super::taints::TaintSet> {
+        let mut taints =
+            super::taints::TaintSet::singleton(super::taints::TaintClass::PrivateLocal);
+        for item in items {
+            match &item.link.origin {
+                Origin::Conversation(_) => {
+                    if item.link.row <= 0 {
+                        taints.insert(super::taints::TaintClass::UnknownLegacy);
+                    } else {
+                        let source = self.thread_taint_union(item.link.row)?;
+                        taints.union_with(&source);
+                    }
+                }
+                Origin::Meeting(id) => {
+                    taints.union_with(&self.job_taints(*id)?);
+                }
+            }
+        }
+        Ok(taints)
+    }
+
+    #[cfg(any(test, feature = "snapshot"))]
     pub(crate) fn save_method(
         &self,
         name: &str,
@@ -174,8 +201,33 @@ impl Store {
         rolling: bool,
         reviewers: &[String],
     ) -> Result<u64> {
+        self.save_method_with_taints(
+            name,
+            instruction,
+            items,
+            rolling,
+            reviewers,
+            &super::taints::TaintSet::public(),
+        )
+    }
+
+    pub(crate) fn save_method_with_taints(
+        &self,
+        name: &str,
+        instruction: &str,
+        items: &[Material],
+        rolling: bool,
+        reviewers: &[String],
+        extra_taints: &super::taints::TaintSet,
+    ) -> Result<u64> {
         for id in reviewers {
             self.reviewed_expert(id)?;
+        }
+        let mut source_taints = self.materials_taints(items)?;
+        source_taints.union_with(extra_taints);
+        for id in reviewers {
+            let pack = self.pack(id)?;
+            source_taints.union_with(&Self::pack_manifest_taints(&pack));
         }
         let method = Method {
             reviewers: reviewers.to_vec(),
@@ -183,6 +235,7 @@ impl Store {
             instruction: instruction.trim().into(),
             links: items.iter().map(|m| m.link.clone()).collect(),
             rolling,
+            source_taints: Some(source_taints.to_mask()),
         };
         method.validate()?;
         let goal = format!("{}\n{}", method.name, method.instruction);
@@ -253,6 +306,56 @@ impl Store {
             .delivery_method(id)?
             .filter(|m| !m.links.is_empty())
             .map(|m| m.scope()))
+    }
+
+    /// Compute the conservative provenance union for a delivery plan/method
+    /// (combining persisted `source_taints`, live conversation links, and
+    /// reviewer expert packs, failing closed on missing provenance — P0-C).
+    pub(crate) fn method_taints(&self, id: u64) -> Result<Option<super::taints::TaintSet>> {
+        let Some(method) = self.delivery_method(id)? else {
+            return Ok(None);
+        };
+        let mut taints =
+            super::taints::TaintSet::singleton(super::taints::TaintClass::PrivateLocal);
+        match method.source_taints {
+            Some(mask) => taints.union_with(&super::taints::TaintSet::from_db(Some(mask))),
+            // Pre-upgrade legacy methods lack recorded instruction provenance;
+            // fail closed conservatively with UnknownLegacy (R6-P0-05).
+            None => taints.insert(super::taints::TaintClass::UnknownLegacy),
+        }
+        for link in &method.links {
+            match &link.origin {
+                Origin::Conversation(_) => {
+                    if link.row <= 0 {
+                        taints.insert(super::taints::TaintClass::UnknownLegacy);
+                    } else {
+                        let exists: bool = self
+                            .db
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM lines WHERE thread=?)",
+                                [link.row],
+                                |r| r.get(0),
+                            )
+                            .map_err(db_error)?;
+                        if exists {
+                            taints.union_with(&self.thread_taint_union(link.row)?);
+                        } else if method.source_taints.is_none() {
+                            taints.insert(super::taints::TaintClass::UnknownLegacy);
+                        }
+                    }
+                }
+                Origin::Meeting(job_id) => {
+                    taints.union_with(&self.job_taints(*job_id)?);
+                }
+            }
+        }
+        for reviewer in &method.reviewers {
+            match self.pack(reviewer) {
+                Ok(pack) => taints.union_with(&Self::pack_manifest_taints(&pack)),
+                Err(_) => taints.insert(super::taints::TaintClass::UnknownLegacy),
+            }
+        }
+        Ok(Some(taints))
     }
     pub(crate) fn delivery_batch(&self, id: u64, mut batch: Batch) -> Result<Batch> {
         if let Some(method) = self.delivery_method(id)?

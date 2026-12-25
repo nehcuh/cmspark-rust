@@ -25,6 +25,7 @@ fn request(state: &State, tier: Tier) -> Value {
     let mut ask = json!({"type":"native.cruise.set","id":"test","tier":tier.wire(),"expected_revision":state.revision.to_string(),"user_gesture":true});
     if tier > state.tier() {
         ask["confirmation_phrase"] = json!("我了解风险");
+        ask["sites"] = json!(["https://ex.test"]);
     }
     ask
 }
@@ -39,6 +40,12 @@ fn arm(state: &mut State, tier: Tier) -> Uuid {
 fn stale_grants_replayed_forms_and_cross_peer_requests_fail_closed() {
     let mut state = State::default();
     let req = request(&state, Tier::Full);
+    {
+        let mut omitted_sites = req.clone();
+        omitted_sites.as_object_mut().unwrap().remove("sites");
+        assert!(state.request(binding(), &omitted_sites).is_err());
+        assert!(state.review().is_none());
+    }
     for (field, value) in [
         ("user_gesture", json!(false)),
         ("tier", json!("anything")),
@@ -119,9 +126,30 @@ fn paired_panel_asks_but_only_desktop_can_enable_and_downgrade_is_immediate(
             s.host.server = Some(server);
             s.host.peers.insert(peer);
             s.host.browser.connect(peer, "panel", "test");
+            // Unnegotiated v1 panel MUST NOT receive v2 cruise availability, while `config.get` works.
+            s.handle_host(peer, json!({"type":"config.get","id":"before-cap"}), w, cx);
+            let frame_v1 = read(&mut socket);
+            assert_eq!(frame_v1["config"]["native_cruise"]["available"], false);
+            assert_eq!(
+                frame_v1["config"]["native_cruise"]["action_class_v2"],
+                false
+            );
+            s.host
+                .browser
+                .negotiate_capabilities(
+                    peer,
+                    &json!({
+                        "type": "client.capabilities",
+                        "id": "cap-cruise",
+                        "caps": crate::host::browser::protocol_v2::HOST_V2_CAPS
+                    }),
+                )
+                .unwrap();
             s.handle_host(peer, json!({"type":"config.get","id":"before"}), w, cx);
             let frame = read(&mut socket);
             assert_eq!(frame["config"]["native_cruise"]["available"], true);
+            assert_eq!(frame["config"]["native_cruise"]["action_class_v2"], true);
+            assert_eq!(frame["config"]["native_cruise"]["grant_version"], 2);
             let ask = request(&s.host.cruise, Tier::Protocol);
             s.handle_host(peer, ask.clone(), w, cx);
             let status = read(&mut socket);
@@ -182,8 +210,20 @@ fn auto_dispatch_still_binds_receipt_peer_and_retains_manual_private_actions() {
         )
         .unwrap()
     };
+    // Per `docs/ROADMAP.md §3.3C`, site-limited cruise never auto-lists all tabs.
     let (frames, rx) = run(&mut browser, "list_tabs", json!({}));
-    let action = &frames[0].1;
+    let prompt = &frames[0].1;
+    assert_eq!(prompt["type"], "security.confirmation.request");
+    let exec_frames = browser.handle(
+        1,
+        &json!({
+            "type": "security.confirmation.response",
+            "approved": true,
+            "confirmation_id": prompt["confirmation_id"],
+            "nonce_response": prompt["nonce_challenge"]
+        }),
+    );
+    let action = &exec_frames[1].1;
     assert_eq!(action["type"], "tool.execute");
     let result = json!({"type":"tool.result","tool_call_id":action["tool_call_id"],
         "result":{"success":true,"data":[{"id":4,"url":"https://ex.test/","title":"Example","navigation_key":"a".repeat(64)}]}});
@@ -205,7 +245,7 @@ fn auto_dispatch_still_binds_receipt_peer_and_retains_manual_private_actions() {
     assert!(!browser.busy_for("thread"));
     let (frames, _rx) = run(&mut browser, "search_knowledge", json!({"query":"topic"}));
     assert_eq!(frames[0].1["type"], "security.confirmation.request");
-    assert_eq!(state.active.as_ref().unwrap().remaining, LIMIT - 2);
+    assert_eq!(state.active.as_ref().unwrap().remaining, LIMIT - 1);
 }
 
 #[test]
@@ -244,9 +284,20 @@ fn protocol_requires_a_current_exact_visible_link_and_never_accepts_a_model_addr
             )
         };
         let (frames, rx) = run(&mut b, "list_tabs", json!({})).unwrap();
-        b.handle(1,&json!({"type":"tool.result","tool_call_id":frames[0].1["tool_call_id"],"result":{"success":true,"data":[{"id":4,"url":"https://ex.test/","navigation_key":"a".repeat(64),"active":true,"mailto_links":true}]}}));
+        assert_eq!(frames[0].1["type"], "security.confirmation.request");
+        let list_exec = b.handle(
+            1,
+            &json!({
+                "type": "security.confirmation.response",
+                "approved": true,
+                "confirmation_id": frames[0].1["confirmation_id"],
+                "nonce_response": frames[0].1["nonce_challenge"]
+            }),
+        );
+        b.handle(1,&json!({"type":"tool.result","tool_call_id":list_exec[1].1["tool_call_id"],"result":{"success":true,"data":[{"id":4,"url":"https://ex.test/","navigation_key":"a".repeat(64),"active":true,"mailto_links":true}]}}));
         rx.try_recv().unwrap().unwrap();
         let (frames, rx) = run(&mut b, "get_interactive_snapshot", json!({"tabId":4})).unwrap();
+        assert_eq!(frames[0].1["type"], "tool.execute");
         assert_eq!(frames[0].1["params"]["mailto_links"], true);
         let id = Uuid::new_v4().to_string();
         b.handle(1,&json!({"type":"tool.result","tool_call_id":frames[0].1["tool_call_id"],"result":{"success":true,"data":{"snapshot_id":id,"expires_in_ms":30000,"complete":true,
@@ -272,7 +323,21 @@ fn protocol_requires_a_current_exact_visible_link_and_never_accepts_a_model_addr
             continue;
         }
         let (frames, rx) = result.unwrap();
-        let call = &frames[0].1;
+        let prompt = &frames[0].1;
+        // Per `docs/ROADMAP.md §3.3C`, `ExternalProtocolOrDownload` (`open_mailto`) ALWAYS
+        // requires per-action confirmation even when `Tier::Protocol` is armed!
+        assert_eq!(prompt["type"], "security.confirmation.request");
+        assert_eq!(prompt["action_class"], "ExternalProtocolOrDownload");
+        let exec_frames = b.handle(
+            1,
+            &json!({
+                "type": "security.confirmation.response",
+                "approved": true,
+                "confirmation_id": prompt["confirmation_id"],
+                "nonce_response": prompt["nonce_challenge"]
+            }),
+        );
+        let call = &exec_frames[1].1;
         assert_eq!(call["type"], "tool.execute");
         assert_eq!(call["params"]["target_url"], target);
         b.handle(1,&json!({"type":"tool.result","tool_call_id":call["tool_call_id"],"result":{"success":true,"data":{"dispatched":"navigate","target_url":target,"locator_kind":"snapshot","effect_verified":false}}}));
@@ -356,7 +421,16 @@ fn an_in_progress_turn_loses_permission_to_click_immediately_on_downgrade() {
         let root = private_test_dir();
         let db = Store::open(root.path()).unwrap();
         let mut state = State::default();
-        let ticket = arm(&mut state, Tier::Full);
+        // Per `docs/ROADMAP.md §3.3C`: site-limited cruise only auto-allows scoped
+        // `ScrollAndRead` / `SameOriginLinkFollow` within approved sites, loses auto
+        // permission immediately on downgrade to `Tier::Off`, and ALWAYS requires
+        // per-action confirmation for `list_tabs`, `SubmitOrCommit` (`click`),
+        // `InputEdit` (`type`), and siteless local `thread_recall`.
+        let mut ask_full = request(&state, Tier::Full);
+        ask_full["sites"] = json!(["https://example.test"]);
+        state.request(binding(), &ask_full).unwrap();
+        assert!(state.review_decision(state.revision, true, Some(&binding())));
+        let ticket = state.ticket(&binding()).unwrap();
         let mut b = browser::Browser::new();
         b.connect(1, "panel", "test");
         let run = |b: &mut browser::Browser, state: &mut State, name: &str, args: Value| {
@@ -375,7 +449,17 @@ fn an_in_progress_turn_loses_permission_to_click_immediately_on_downgrade() {
             .unwrap()
         };
         let (frames, rx) = run(&mut b, &mut state, "list_tabs", json!({}));
-        b.handle(1,&json!({"type":"tool.result","tool_call_id":frames[0].1["tool_call_id"],"result":{"success":true,"data":[{"id":4,"url":"https://example.test/","navigation_key":"a".repeat(64),"active":true}]}}));
+        assert_eq!(frames[0].1["type"], "security.confirmation.request");
+        let list_exec = b.handle(
+            1,
+            &json!({
+                "type": "security.confirmation.response",
+                "approved": true,
+                "confirmation_id": frames[0].1["confirmation_id"],
+                "nonce_response": frames[0].1["nonce_challenge"]
+            }),
+        );
+        b.handle(1,&json!({"type":"tool.result","tool_call_id":list_exec[1].1["tool_call_id"],"result":{"success":true,"data":[{"id":4,"url":"https://example.test/","navigation_key":"a".repeat(64),"active":true}]}}));
         rx.try_recv().unwrap().unwrap();
         let (frames, rx) = run(
             &mut b,
@@ -383,34 +467,88 @@ fn an_in_progress_turn_loses_permission_to_click_immediately_on_downgrade() {
             "get_interactive_snapshot",
             json!({"tabId":4}),
         );
+        assert_eq!(frames[0].1["type"], "tool.execute");
         let id = Uuid::new_v4().to_string();
         b.handle(1,&json!({"type":"tool.result","tool_call_id":frames[0].1["tool_call_id"],"result":{"success":true,"data":{"snapshot_id":id,"expires_in_ms":30000,"complete":true,
-          "rows":[{"id":1,"role":"button","label":"Apply","state":"ready","can_click":true,"can_type":false,"ambiguous":false}]}}}));
+          "rows":[
+            {"id":1,"role":"button","label":"Apply","state":"ready","can_click":true,"can_type":false,"ambiguous":false},
+            {"id":2,"role":"textbox","label":"Query","state":"empty","can_click":true,"can_type":true,"ambiguous":false}
+          ]}}}));
         rx.try_recv().unwrap().unwrap();
         if tier != Tier::Full {
             state.request(binding(), &request(&state, tier)).unwrap();
         }
-        let (frames, _rx) = run(
+        // `SubmitOrCommit` (`click`) ALWAYS requires confirmation even at `Tier::Full`!
+        let (click_frames, click_rx) = run(
             &mut b,
             &mut state,
             "click",
             json!({"tabId":4,"snapshot_id":id,"element_id":1}),
         );
-        assert_eq!(
-            frames[0].1["type"],
-            if tier == Tier::Full {
-                "tool.execute"
-            } else {
-                "security.confirmation.request"
-            }
+        assert_eq!(click_frames[0].1["type"], "security.confirmation.request");
+        b.handle(
+            1,
+            &json!({
+                "type": "security.confirmation.response",
+                "approved": false,
+                "confirmation_id": click_frames[0].1["confirmation_id"],
+                "nonce_response": click_frames[0].1["nonce_challenge"]
+            }),
         );
+        let _ = click_rx.try_recv();
+        // Re-seed snapshot: auto-runs on the allowed site at `Tier::Full`/`Tier::Browser`,
+        // and IMMEDIATELY loses auto-permission on downgrade to `Tier::Off`!
+        let (frames, rx) = run(
+            &mut b,
+            &mut state,
+            "get_interactive_snapshot",
+            json!({"tabId":4}),
+        );
+        let snap_call = if tier == Tier::Off {
+            assert_eq!(frames[0].1["type"], "security.confirmation.request");
+            b.handle(
+                1,
+                &json!({
+                    "type": "security.confirmation.response",
+                    "approved": true,
+                    "confirmation_id": frames[0].1["confirmation_id"],
+                    "nonce_response": frames[0].1["nonce_challenge"]
+                }),
+            )[1]
+            .1
+            .clone()
+        } else {
+            assert_eq!(frames[0].1["type"], "tool.execute");
+            frames[0].1.clone()
+        };
+        let id2 = Uuid::new_v4().to_string();
+        b.handle(1,&json!({"type":"tool.result","tool_call_id":snap_call["tool_call_id"],"result":{"success":true,"data":{"snapshot_id":id2,"expires_in_ms":30000,"complete":true,
+          "rows":[{"id":1,"role":"textbox","label":"Query","state":"empty","can_click":true,"can_type":true,"ambiguous":false}]}}}));
+        rx.try_recv().unwrap().unwrap();
+        let (type_frames, type_rx) = run(
+            &mut b,
+            &mut state,
+            "type",
+            json!({"tabId":4,"snapshot_id":id2,"element_id":1,"value":"rust"}),
+        );
+        assert_eq!(type_frames[0].1["type"], "security.confirmation.request");
+        b.handle(
+            1,
+            &json!({
+                "type": "security.confirmation.response",
+                "approved": false,
+                "confirmation_id": type_frames[0].1["confirmation_id"],
+                "nonce_response": type_frames[0].1["nonce_challenge"]
+            }),
+        );
+        let _ = type_rx.try_recv();
+        // Siteless local `thread_recall` requires per-action confirmation under site-limited cruise.
+        let (frames, _rx) = run(&mut b, &mut state, "thread_recall", json!({"query":"rust"}));
+        assert_eq!(frames[0].1["type"], "security.confirmation.request");
         if tier == Tier::Off {
             assert!(state.active.is_none());
         } else {
-            assert_eq!(
-                state.active.as_ref().unwrap().remaining,
-                LIMIT - if tier == Tier::Full { 3 } else { 2 }
-            );
+            assert_eq!(state.active.as_ref().unwrap().remaining, LIMIT - 2);
         }
     }
 }

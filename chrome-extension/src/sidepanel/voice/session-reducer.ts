@@ -3,7 +3,13 @@
  * Abort reasons chat_abort / thread_switch / unmount discard finals (no draft merge).
  */
 
-import { mapLocalSttError, mapSpeechError } from "./error-map"
+import {
+  LOCAL_FALLBACK_BROWSER_BANNER,
+  SYSTEM_FALLBACK_BANNER,
+  SYSTEM_UNAVAILABLE_BROWSER_BANNER,
+  mapLocalSttError,
+  mapSpeechError,
+} from "./error-map"
 import { isEmptyFinals } from "./text-merge"
 import {
   initialVoiceSession,
@@ -30,6 +36,24 @@ const LOCAL_STT_ERROR_CODES = new Set([
   "session_unknown",
   "peer_mismatch",
 ])
+
+const NON_TERMINAL_HINT_CODES = new Set([
+  "local_fallback",
+  "system_fallback",
+  "system_unavailable",
+  "trailing_segment_failed",
+])
+
+function isNonTerminalHintCode(code: string | null | undefined): boolean {
+  return typeof code === "string" && NON_TERMINAL_HINT_CODES.has(code)
+}
+
+function informationalBannerForHintCode(code: string | null | undefined): string | null {
+  if (code === "local_fallback") return LOCAL_FALLBACK_BROWSER_BANNER
+  if (code === "system_fallback") return SYSTEM_FALLBACK_BANNER
+  if (code === "system_unavailable") return SYSTEM_UNAVAILABLE_BROWSER_BANNER
+  return null
+}
 
 /** Side Panel / MV3 always has navigator; keep pure-friendly for unit tests. */
 function mapVoiceError(code: string) {
@@ -66,6 +90,9 @@ export function shouldApplyDraft(s: VoiceSessionState): boolean {
   if (s.abortReason === "chat_abort") return false
   if (s.abortReason === "thread_switch") return false
   if (s.abortReason === "unmount") return false
+  // Engine-initiated aborts (`ENGINE_ERROR("aborted")` / silent cancel) MUST NOT commit
+  // partial finals to composer or page (`R34-P0-02`).
+  if (s.abortReason === "engine") return false
   return true
 }
 
@@ -92,6 +119,7 @@ export function reduceVoiceSession(
         interim: "",
         abortReason: null,
         committed: false,
+        trailingSegmentWarning: null,
         banner: null,
         errorCode: null,
       }
@@ -216,13 +244,15 @@ export function reduceVoiceSession(
     }
 
     case "SOFT_CAP_HINT": {
-      // Non-terminal: keep listening; surface one info chip under composer.
-      if (state.phase !== "listening" && state.phase !== "starting") return state
+      // Non-terminal: keep listening/processing; surface one info chip under composer (`R37-P0-02`).
+      if (state.phase !== "listening" && state.phase !== "starting" && state.phase !== "processing") return state
+      const code = typeof event.code === "string" && event.code ? event.code : null
       return {
         ...state,
         banner: event.message,
         // Code-less hint (continuous cap) must not keep a stale local_fallback CTA.
-        errorCode: typeof event.code === "string" && event.code ? event.code : null,
+        errorCode: code,
+        ...(code === "trailing_segment_failed" ? { trailingSegmentWarning: event.message } : {}),
       }
     }
 
@@ -251,11 +281,12 @@ export function reduceVoiceSession(
       ) {
         return state
       }
-      // Drop late results after hard abort (incl. user cancel mid-processing)
+      // Drop late results after hard abort (incl. user cancel mid-processing or engine abort)
       if (
         state.abortReason === "chat_abort" ||
         state.abortReason === "thread_switch" ||
-        state.abortReason === "unmount"
+        state.abortReason === "unmount" ||
+        state.abortReason === "engine"
       ) {
         return state
       }
@@ -283,10 +314,23 @@ export function reduceVoiceSession(
     case "ENGINE_ERROR": {
       const mapped = mapVoiceError(event.code)
       if (event.code === "aborted" || mapped.severity === "silent") {
+        // Defense-in-depth adapter abort after an already-terminal `error` must
+        // preserve the terminal error state and banner (`R37-P0-02`).
+        if (state.phase === "error") return state
+        // Engine abort takes precedence over ordinary stop / timeout (`R35-P0-02`)
+        // and immediately clears any buffered partials so ENGINE_END never commits.
+        const hardAbort =
+          state.abortReason === "chat_abort" ||
+          state.abortReason === "thread_switch" ||
+          state.abortReason === "unmount"
+            ? state.abortReason
+            : "engine"
         return {
           ...state,
           phase: "stopping",
-          abortReason: state.abortReason ?? "engine",
+          abortReason: hardAbort,
+          finals: [],
+          interim: "",
         }
       }
       // no-speech while listening → stop and empty banner via ENGINE_END path
@@ -325,14 +369,16 @@ export function reduceVoiceSession(
         })
       }
 
-      // Stopping after a hard engine error that kept finals cleared mid-stream
+      // Stopping after a hard engine error that kept finals cleared mid-stream.
+      // Informational fallback hints (`local_fallback`, `system_fallback`,
+      // `system_unavailable`) are NEVER terminal errors and must commit finals (`R37-P1-02`).
       if (
         state.errorCode &&
         state.errorCode !== "no-speech" &&
         state.errorCode !== "empty" &&
         state.errorCode !== "timeout" &&
         state.errorCode !== "continuous-timeout" &&
-        state.errorCode !== "local_fallback"
+        !isNonTerminalHintCode(state.errorCode)
       ) {
         const mapped = mapVoiceError(state.errorCode)
         return resetToIdle(state, {
@@ -358,6 +404,9 @@ export function reduceVoiceSession(
               ).message
             : null
         return resetToIdle(state, {
+          // Preserve sessionId when non-empty finals survived a trailing `no-speech`
+          // so subsequent refinement settlement always matches `state.sessionId` (`R36-P1-02`).
+          sessionId: isEmptyFinals(state.finals) ? null : state.sessionId,
           banner: timeoutBanner || emptyMsg,
           baseText: state.baseText,
           finals: state.finals,
@@ -374,6 +423,10 @@ export function reduceVoiceSession(
             ).message
           : null
 
+      const keepHintChip = isNonTerminalHintCode(state.errorCode)
+      const hintBanner = keepHintChip
+        ? (informationalBannerForHintCode(state.errorCode) ?? state.banner)
+        : null
       return resetToIdle(state, {
         // Native refinement is bound to the recognized parent utterance.
         // Keep its identity through START_REFINE, then clear it on settlement.
@@ -381,8 +434,11 @@ export function reduceVoiceSession(
         baseText: state.baseText,
         finals: state.finals,
         committed: true,
-        banner: timeoutBanner || (state.errorCode === "local_fallback" ? state.banner : null),
-        errorCode: timeoutBanner ? state.errorCode : state.errorCode === "local_fallback" ? "local_fallback" : null,
+        // Restore canonical informational banner so CAPTURE_STOPPED's "本机识别中…"
+        // never lingers after system recognition settles (`R38-P2-01`).
+        banner: timeoutBanner || hintBanner,
+        errorCode: timeoutBanner ? state.errorCode : keepHintChip ? state.errorCode : null,
+        trailingSegmentWarning: state.trailingSegmentWarning ?? null,
       })
     }
 
@@ -393,8 +449,16 @@ export function reduceVoiceSession(
       return {
         ...state,
         phase: "refining",
+        sessionId: event.sessionId ?? state.sessionId,
         refineGen: event.refineGen,
         rawSnapshot: event.rawSnapshot,
+        rawSnapshotOwner: event.owner ?? null,
+        rawSnapshotProvenance: event.provenance ?? null,
+        rawSnapshotDestination: event.destination ?? "composer",
+        rawSnapshotPageTarget: event.pageTarget ?? null,
+        rawSnapshotBaseText: event.baseText !== undefined ? event.baseText : state.baseText,
+        rawSnapshotDraftRevision: event.draftRevision !== undefined ? event.draftRevision : null,
+        trailingSegmentWarning: state.trailingSegmentWarning ?? null,
         banner: "纠错中…",
         errorCode: null,
         abortReason: null,
@@ -404,16 +468,39 @@ export function reduceVoiceSession(
     case "REFINE_OK": {
       if (state.phase !== "refining") return state
       if (state.refineGen !== event.refineGen) return state
+      const trailingWarn = state.trailingSegmentWarning ?? null
+      // Page-bound dictation must NOT leave a composer-restorable rawSnapshot (`R33-P1-01`).
+      if (state.rawSnapshotDestination === "page") {
+        return resetToIdle(state, {
+          baseText: state.baseText,
+          finals: state.finals,
+          committed: true,
+          refineGen: null,
+          banner: trailingWarn,
+          errorCode: trailingWarn ? "trailing_segment_failed" : null,
+          trailingSegmentWarning: trailingWarn,
+        })
+      }
       // Ownership: caller checks dirty before dispatching; SM always accepts.
+      // Preserve incomplete-transcript warning independently of transient refinement (`R41-P1-04`).
       return resetToIdle(state, {
         baseText: state.baseText,
         finals: state.finals,
         committed: true,
         rawSnapshot: state.rawSnapshot,
+        rawSnapshotOwner: state.rawSnapshotOwner ?? null,
+        rawSnapshotProvenance: state.rawSnapshotProvenance ?? null,
+        rawSnapshotDestination: state.rawSnapshotDestination ?? "composer",
         refineGen: null,
-        banner: event.unchanged
-          ? null
-          : "已应用识别纠错（可还原原文）",
+        banner: trailingWarn
+          ? event.unchanged
+            ? trailingWarn
+            : `${trailingWarn}（已应用识别纠错，可还原原文）`
+          : event.unchanged
+            ? null
+            : "已应用识别纠错（可还原原文）",
+        errorCode: trailingWarn ? "trailing_segment_failed" : null,
+        trailingSegmentWarning: trailingWarn,
       })
     }
 
@@ -422,31 +509,83 @@ export function reduceVoiceSession(
       if (state.refineGen !== null && state.refineGen !== event.refineGen) {
         return state
       }
+      const trailingWarn = state.trailingSegmentWarning ?? null
+      if (state.rawSnapshotDestination === "page") {
+        return resetToIdle(state, {
+          baseText: state.baseText,
+          finals: state.finals,
+          committed: true,
+          refineGen: null,
+          banner: trailingWarn,
+          errorCode: trailingWarn ? "trailing_segment_failed" : event.code || "refine_fail",
+          trailingSegmentWarning: trailingWarn,
+        })
+      }
       return resetToIdle(state, {
         baseText: state.baseText,
         finals: state.finals,
         committed: true,
         rawSnapshot: state.rawSnapshot,
+        rawSnapshotOwner: state.rawSnapshotOwner ?? null,
+        rawSnapshotProvenance: state.rawSnapshotProvenance ?? null,
+        rawSnapshotDestination: state.rawSnapshotDestination ?? "composer",
         refineGen: null,
-        banner: event.message || "纠错失败，已填入识别原文",
-        errorCode: event.code || "refine_fail",
+        banner: trailingWarn
+          ? `${trailingWarn}（${event.message || "纠错失败，已填入识别原文"}）`
+          : event.message || "纠错失败，已填入识别原文",
+        errorCode: trailingWarn ? "trailing_segment_failed" : event.code || "refine_fail",
+        trailingSegmentWarning: trailingWarn,
       })
     }
 
     case "CANCEL_REFINE": {
       if (state.phase !== "refining") return state
+      const trailingWarn = state.trailingSegmentWarning ?? null
+      if (state.rawSnapshotDestination === "page") {
+        return resetToIdle(state, {
+          baseText: state.baseText,
+          finals: state.finals,
+          committed: true,
+          refineGen: null,
+          banner: trailingWarn,
+          errorCode: trailingWarn ? "trailing_segment_failed" : null,
+          trailingSegmentWarning: trailingWarn,
+        })
+      }
       return resetToIdle(state, {
         baseText: state.baseText,
         finals: state.finals,
         committed: true,
         rawSnapshot: state.rawSnapshot,
+        rawSnapshotOwner: state.rawSnapshotOwner ?? null,
+        rawSnapshotProvenance: state.rawSnapshotProvenance ?? null,
+        rawSnapshotDestination: state.rawSnapshotDestination ?? "composer",
         refineGen: null,
-        banner: "已取消纠错，保留识别原文",
+        banner: trailingWarn
+          ? `${trailingWarn}（已取消纠错，保留识别原文）`
+          : "已取消纠错，保留识别原文",
+        errorCode: trailingWarn ? "trailing_segment_failed" : null,
+        trailingSegmentWarning: trailingWarn,
       })
     }
 
     case "DISMISS_BANNER":
-      return { ...state, banner: null, errorCode: null }
+      return { ...state, banner: null, errorCode: null, trailingSegmentWarning: null }
+
+    case "CLEAR_RAW_SNAPSHOT":
+      return {
+        ...state,
+        rawSnapshot: null,
+        rawSnapshotOwner: null,
+        rawSnapshotProvenance: null,
+        rawSnapshotDestination: null,
+        rawSnapshotPageTarget: null,
+        rawSnapshotBaseText: null,
+        rawSnapshotDraftRevision: null,
+        banner: null,
+        errorCode: null,
+        trailingSegmentWarning: null,
+      }
 
     default:
       return state

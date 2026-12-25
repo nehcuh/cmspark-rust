@@ -89,7 +89,7 @@ pub(crate) fn capture(data: &Value, expected: &str) -> Result<Value> {
     Ok(c.clone())
 }
 
-pub(crate) fn record(tx: &rusqlite::Transaction<'_>, key: &str, data: &mut Value) -> Result<()> {
+pub(crate) fn record(tx: &rusqlite::Connection, key: &str, data: &mut Value) -> Result<()> {
     if let Some(c) = data
         .as_object_mut()
         .and_then(|d| d.remove("approved_comparison"))

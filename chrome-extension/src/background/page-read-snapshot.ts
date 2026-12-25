@@ -1,9 +1,19 @@
-export type PageReadRequest = { kind: "text" } | { kind: "html"; selector: string }
-export interface PageReadSnapshot { content: string; url?: string; codeComparison?: unknown; comparisonRefusal?: string; releaseRelation?: unknown; releaseRefusal?: string }
+export type PageReadRequest =
+  | { kind: "text"; expectedUrl?: string }
+  | { kind: "html"; selector: string; expectedUrl?: string }
+export interface PageReadSnapshot { content: string; url?: string; targetChanged?: boolean; codeComparison?: unknown; comparisonRefusal?: string; releaseRelation?: unknown; releaseRefusal?: string }
 
 /** Serialized into CDP/chrome.scripting. Every extractor helper is deliberately
  * nested: the serialized function must not depend on module/import closures. */
 export function pageReadSnapshot(request: PageReadRequest): PageReadSnapshot {
+  // Synchronous top-frame full-URL precondition BEFORE reading ANY DOM content so a
+  // same-document SPA route transition (Order 31 -> Order 42) between background check
+  // and script execution NEVER accesses the replacement route's DOM (`R50-P1-06`).
+  if (typeof request.expectedUrl === "string" && request.expectedUrl.length > 0) {
+    if (window !== top || location.href !== request.expectedUrl) {
+      return { content: "", url: location.href, targetChanged: true }
+    }
+  }
   const content = request.kind === "text" ? document.body?.innerText || ""
     : document.querySelector(request.selector)?.outerHTML?.substring(0, 500000) || ""
   const result: PageReadSnapshot = { content, url: location.href }

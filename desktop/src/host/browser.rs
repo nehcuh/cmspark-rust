@@ -3,9 +3,456 @@
 //! a separately authorized external task can start an operation. Socket frames
 //! can only answer an existing one.
 mod calls;
+pub(crate) mod protocol_v2;
+pub(crate) use calls::PendingConfirmationView;
 
 // A browser result can never manufacture the user's decision. Only the
 // confirmation handler and local dispatch can settle this per-call latch.
+// Side-effect-free runtime-equivalent browser preflight simulator sharing
+// `tools::Request::new`, `site::Memory::check`, and `cruise::PreflightCruise`
+// against a cloned live catalog (`R16-P1-01..02`, `R17-P1-01..04`, `R17-P2-06`).
+pub(crate) struct BrowserPreflightState {
+    thread: String,
+    catalog: Option<tools::Catalog>,
+    peer_caps: Option<protocol_v2::PeerCapabilities>,
+    memory: site::Memory,
+    outbound_blocked: bool,
+    relisted: bool,
+    thread_busy: bool,
+    // `(tab_id, holder_thread_id, is_confirm_only)` so simulated `worker_cancel` releases
+    // unsent `Phase::Confirm` locks while preserving `Phase::Execute`/`Drain` locks (`R23-P2-04`).
+    occupied_tabs: Vec<(u64, String, bool)>,
+    browser_pending_count: usize,
+    local_pending_count: usize,
+    catalog_capacity_used: usize,
+    had_existing_catalog: bool,
+    permanently_closed_tabs: std::collections::HashSet<u64>,
+    navigated_tabs: std::collections::HashSet<u64>,
+    invalidated_snapshot_tabs: std::collections::HashSet<u64>,
+    in_flight_creations: usize,
+    added_catalog_tabs: usize,
+    added_claims: usize,
+    chrome_live_tabs: usize,
+    created_origins: Vec<String>,
+}
+
+impl BrowserPreflightState {
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::host::browser) fn new(
+        thread: String,
+        catalog: Option<tools::Catalog>,
+        peer_caps: Option<protocol_v2::PeerCapabilities>,
+        memory: site::Memory,
+        outbound_blocked: bool,
+        chrome_live_tabs: usize,
+        in_flight_creations: usize,
+        thread_busy: bool,
+        occupied_tabs: Vec<(u64, String, bool)>,
+        browser_pending_count: usize,
+        local_pending_count: usize,
+        catalog_capacity_used: usize,
+        had_existing_catalog: bool,
+    ) -> Self {
+        Self {
+            thread,
+            catalog,
+            peer_caps,
+            memory,
+            outbound_blocked,
+            relisted: false,
+            thread_busy,
+            occupied_tabs,
+            browser_pending_count,
+            local_pending_count,
+            catalog_capacity_used,
+            had_existing_catalog,
+            permanently_closed_tabs: std::collections::HashSet::new(),
+            navigated_tabs: std::collections::HashSet::new(),
+            invalidated_snapshot_tabs: std::collections::HashSet::new(),
+            in_flight_creations,
+            added_catalog_tabs: 0,
+            added_claims: 0,
+            chrome_live_tabs: chrome_live_tabs.saturating_add(in_flight_creations),
+            created_origins: Vec::new(),
+        }
+    }
+
+    fn is_tab_occupied(&self, tid: u64) -> bool {
+        self.occupied_tabs.iter().any(|(t, _, _)| *t == tid)
+    }
+
+    /// Release unsent `Phase::Confirm` locks held by a cancelled worker during whole-batch
+    /// preflight while preserving `Phase::Execute`/`Drain` locks (`R23-P2-04`).
+    pub(crate) fn release_confirm_only_locks_for_thread(&mut self, thread_id: &str) {
+        self.occupied_tabs
+            .retain(|(_, holder, confirm_only)| !(holder == thread_id && *confirm_only));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn validate_and_advance(
+        &mut self,
+        db: &crate::store::Store,
+        thread_row: i64,
+        call_idx: usize,
+        name: &str,
+        args: &Value,
+        receiver: Option<&crate::store::taints::Receiver>,
+        web_intent: Option<&crate::host::web_intent::Intent>,
+        requested_create_allowed: bool,
+        cruise: &mut Option<crate::host::cruise::PreflightCruise>,
+    ) -> Result<(), String> {
+        if !tools::is_browser_tool(name) {
+            tools::validate_deterministic_args_with_caps(name, args, self.peer_caps.as_ref())?;
+            // Share same-thread lock (`Drain` / pending), local-tool pending capacity,
+            // `thread_recall` cursor existence, and cruise consumption with runtime
+            // (`calls::enqueue` — `R18-P1-01`, `R18-P1-03`, `R19-P1-04`, `R19-P1-05`).
+            if library::Read::is_enqueued_tool(name) {
+                if self.thread_busy {
+                    return Err("本对话已有操作等待处理，请先完成或停止。".into());
+                }
+                if self.local_pending_count >= calls::MAX_ACTIVE {
+                    return Err("等待本机确认的任务过多，请先完成或停止。".into());
+                }
+                if name == "thread_recall" {
+                    db.validate_recall_cursor(thread_row, args)?;
+                    if let Some(c) = cruise.as_mut()
+                        && let Some(tier) = calls::local_automatic_tier(library::Read::Current)
+                    {
+                        let _ = c.try_consume(tier, None, None);
+                    }
+                }
+                // Execute EVERY non-Fleet local library read/write (`skill_install`,
+                // `record_experience`, `use_skill`, `search_knowledge`, `search_threads`,
+                // `thread_recall`, `browser_sources`, and all 8 `Evidence` tools) through
+                // exact production `Read::run` inside `SAVEPOINT preflight_batch` so
+                // duplicate bodies/names, missing skills, receiver-filtered searches,
+                // artifact provenance, and 64KiB/512KiB response ceilings match runtime
+                // with ZERO persisted writes (`R23-P0-02`, `R23-P1-01`, `R23-P1-02`, `R23-P1-06`).
+                if !super::fleet::is_command(name)
+                    && let Some((read, _, _)) = library::Read::parse(name, args)?
+                    && !matches!(read, library::Read::Fleet)
+                {
+                    let _ = read.run(db, &self.thread, args, receiver, 0)?;
+                }
+            }
+            return Ok(());
+        }
+        if self.thread_busy {
+            return Err("本对话已有操作等待处理，请先完成或停止。".into());
+        }
+        if self.browser_pending_count >= calls::MAX_ACTIVE {
+            return Err("已有浏览器操作等待处理，请先完成或停止。".into());
+        }
+        if self.outbound_blocked {
+            return Err("此页面属于外部助手任务，请重新选择。".into());
+        }
+        // User-requested direct navigation via `open_requested` bypasses the catalog (`host.rs:1779`).
+        if name == "create_tab"
+            && let Some(target) = web_intent.and_then(|i| i.target.as_ref())
+        {
+            if !requested_create_allowed || args != &json!({"url": target.address()}) {
+                return Err("请重新核对打开目标。".into());
+            }
+            self.chrome_live_tabs = self.chrome_live_tabs.saturating_add(1);
+            let origin = url::Url::parse(target.address())
+                .ok()
+                .map(|u| u.origin().ascii_serialization())
+                .unwrap_or_else(|| target.address().to_owned());
+            db.simulate_observation_preflight(thread_row, call_idx, None, None, &origin, false)?;
+            return Ok(());
+        }
+        tools::validate_deterministic_args_with_caps(name, args, self.peer_caps.as_ref())?;
+        let tab = args.get("tabId").and_then(Value::as_u64);
+        if name != "list_tabs"
+            && name != "create_tab"
+            && tab.is_some_and(|tid| {
+                self.permanently_closed_tabs.contains(&tid) || self.navigated_tabs.contains(&tid)
+            })
+        {
+            return Err(
+                "同批次前序关闭或导航操作已移除该标签页授权，请分轮重新列出标签页后再操作。".into(),
+            );
+        }
+        if self.relisted {
+            if name == "list_tabs" {
+                return Ok(());
+            }
+            if name == "close_tab" {
+                return Err(
+                    "同批次 list_tabs 已清除任务临时标签页归属，无法在同批次继续关闭标签页。"
+                        .into(),
+                );
+            }
+            if name == "create_tab" {
+                return Err(
+                    "同批次 list_tabs 后目录与容量尚未核实，请分轮后再创建新标签页。".into(),
+                );
+            }
+            if tools::requires_snapshot(name, args) {
+                return Err(
+                    "同批次前序页面操作已使该标签页快照失效，请分轮重新获取快照后再操作。".into(),
+                );
+            }
+            // Any browser operation after `list_tabs` in the same batch depends on the
+            // unresolved list result (tab membership, pin navigation key, saved download
+            // reset, capability flags) and MUST wait for the next model round (`R17-P1-01`, `R17-P1-02`).
+            return Err(
+                "同批次 list_tabs 后的标签目录与状态尚未核实，请分轮后再操作标签页。".into(),
+            );
+        }
+        if name == "list_tabs" {
+            let effective_catalogs = self
+                .catalog_capacity_used
+                .saturating_sub(usize::from(self.had_existing_catalog));
+            if effective_catalogs >= calls::MAX_ACTIVE {
+                return Err("当前打开的浏览器列表过多，请先结束其他任务。".into());
+            }
+            let req = tools::Request::new(self.catalog.as_ref(), "list_tabs", args.clone())?;
+            if let Some(c) = cruise.as_mut()
+                && let Some(rule) = calls::automatic_rule(&req)
+            {
+                let _ = c.try_consume_rule(rule.tier, rule.single_site_only, None, None);
+            }
+            self.relisted = true;
+            self.catalog = None;
+            self.navigated_tabs.clear();
+            // Never clear `permanently_closed_tabs`: a closed tab cannot reappear on relist (`R16-P1-02`).
+            self.invalidated_snapshot_tabs.clear();
+            self.added_catalog_tabs = 0;
+            self.added_claims = 0;
+            self.created_origins.clear();
+            return Ok(());
+        }
+        if name == "create_tab" {
+            let Some(cat) = self
+                .catalog
+                .as_mut()
+                .filter(|c| c.deadline > Instant::now())
+            else {
+                return Err("请先调用 list_tabs 确认当前标签页。".into());
+            };
+            if web_intent.and_then(|i| i.source.as_ref()).is_some() {
+                return Err("请回到发送消息时的网页，重新核对目标。".into());
+            }
+            if web_intent.is_some_and(|i| i.goal == crate::host::web_intent::Goal::Current) {
+                return Err("本次仅读取当前网页。".into());
+            }
+            let existing_claims = cat.tabs.values().filter(|t| t.claimed()).count();
+            if cat
+                .live_tab_count()
+                .saturating_add(self.in_flight_creations)
+                .saturating_add(self.added_catalog_tabs)
+                >= tools::MAX_TABS
+                || self.chrome_live_tabs >= tools::MAX_TABS
+                || existing_claims.saturating_add(self.added_claims) >= tools::MAX_TASK_CLAIMS
+            {
+                return Err("临时标签已满，请检查已有页面。".into());
+            }
+            let exec_id = cat.execution.clone();
+            let raw_url = args["url"].as_str().ok_or("浏览器工具参数无效，已拒绝。")?;
+            let origin = if let Some(home) = tools::https_homepage_origin(raw_url) {
+                home.to_owned()
+            } else if self
+                .peer_caps
+                .as_ref()
+                .is_some_and(|c| c.supports(protocol_v2::CAP_PARAM_NAV_V2))
+            {
+                protocol_v2::parse_controlled_nav_url(raw_url, true)?.origin
+            } else {
+                return Err("浏览器工具参数无效，已拒绝。".into());
+            };
+            if cat.tabs.values().any(|t| t.origin == origin) {
+                let req = tools::Request::new_with_caps(
+                    Some(cat),
+                    self.peer_caps.as_ref(),
+                    "create_tab",
+                    args.clone(),
+                )?;
+                if req
+                    .tab
+                    .is_some_and(|tid| self.occupied_tabs.iter().any(|(t, _, _)| *t == tid))
+                {
+                    return Err("该标签页正在确认、执行或等待已停止操作的回执，请稍后重试。".into());
+                }
+                if let Some(c) = cruise.as_mut()
+                    && let Some(rule) = calls::automatic_rule(&req)
+                {
+                    let _ = c.try_consume_rule(
+                        rule.tier,
+                        rule.single_site_only,
+                        Some(origin.as_str()),
+                        req.params["url"].as_str(),
+                    );
+                }
+                if let Some(src) = req.tab {
+                    if let Some(t) = cat.tabs.get_mut(&src) {
+                        t.snapshot = None;
+                    }
+                    self.invalidated_snapshot_tabs.insert(src);
+                }
+            } else if self.created_origins.iter().any(|o| o == &origin) {
+                if let Some(c) = cruise.as_mut() {
+                    let target = format!("{origin}/");
+                    let _ = c.try_consume_rule(
+                        crate::host::cruise::Tier::Browser,
+                        true,
+                        Some(origin.as_str()),
+                        Some(target.as_str()),
+                    );
+                }
+            } else {
+                return Err(
+                    "只允许打开已确认标签的 HTTPS 站点首页，前序操作已移除或缺少同源标签页。"
+                        .into(),
+                );
+            }
+            // Track newly created tabs anonymously — never expose synthetic numeric IDs (`R16-P1-02`).
+            self.added_catalog_tabs = self.added_catalog_tabs.saturating_add(1);
+            self.added_claims = self.added_claims.saturating_add(1);
+            self.chrome_live_tabs = self.chrome_live_tabs.saturating_add(1);
+            self.created_origins.push(origin.clone());
+            db.simulate_observation_preflight(
+                thread_row,
+                call_idx,
+                Some(&exec_id),
+                None,
+                &origin,
+                false,
+            )?;
+            return Ok(());
+        }
+        if tools::requires_snapshot(name, args)
+            && tab.is_some_and(|tid| self.invalidated_snapshot_tabs.contains(&tid))
+        {
+            return Err(
+                "同批次前序页面操作已使该标签页快照失效，请分轮重新获取快照后再操作。".into(),
+            );
+        }
+        let mut params = args.clone();
+        if matches!(name, "screenshot" | "analyze_image") {
+            let (model, base) = receiver
+                .map(|r| (r.model.as_str(), r.normalized_base.as_str()))
+                .unwrap_or(("preflight", "http://127.0.0.1:11434/v1"));
+            params["__receiver"] = json!([model, base]);
+        }
+        let req = tools::Request::new_with_caps(
+            self.catalog.as_ref(),
+            self.peer_caps.as_ref(),
+            name,
+            params,
+        )?;
+        if req.tab.is_some_and(|tid| self.is_tab_occupied(tid)) {
+            return Err("该标签页正在确认、执行或等待已停止操作的回执，请稍后重试。".into());
+        }
+        if let Some(source) = web_intent.and_then(|i| i.source.as_ref())
+            && req.navigation_key.as_ref() != Some(source)
+        {
+            return Err("请回到发送消息时的网页，重新核对目标。".into());
+        }
+        if web_intent.is_some_and(|i| i.goal == crate::host::web_intent::Goal::Current)
+            && !(req.name == "get_page_text" && req.params.get("review_comparison").is_none())
+        {
+            return Err("本次仅读取当前网页。".into());
+        }
+        // Enforce existing site-memory restrictions (freezes, read/action thresholds,
+        // repeated-locator failures) identically to `Calls::enqueue` (`R17-P1-04`).
+        let source_origin = req
+            .tab
+            .and_then(|tid| self.catalog.as_ref()?.tabs.get(&tid))
+            .map(|t| (t.origin.clone(), t.isolated_controls));
+        if let Some((ref origin, isolated_controls)) = source_origin {
+            self.memory
+                .check(&self.thread, origin, &req, isolated_controls)?;
+        }
+        // Enforce `Tier::Protocol` authorization for `open_mailto` and simulate cruise
+        // consumption across siblings without mutating the live grant (`R17-P1-03`).
+        let cruise_target = match req.name {
+            "create_tab" => req.params["url"].as_str(),
+            "navigate" if !req.mailto() => req.params["target_url"].as_str(),
+            _ => None,
+        };
+        let protocol_permitted = cruise
+            .as_ref()
+            .is_some_and(|c| c.permits_protocol(source_origin.as_ref().map(|(o, _)| o.as_str())));
+        let _cruise_granted = cruise.as_mut().is_some_and(|c| {
+            calls::automatic_rule(&req).is_some_and(|rule| {
+                c.try_consume_rule(
+                    rule.tier,
+                    rule.single_site_only,
+                    source_origin.as_ref().map(|(o, _)| o.as_str()),
+                    cruise_target,
+                )
+            })
+        });
+        if req.mailto() && !protocol_permitted {
+            return Err("仅在桌面端批准「全自动+协议」后可使用邮件链接。".into());
+        }
+        let opens_article = name == "navigate" && args["open_article"] == true;
+        if opens_article {
+            let catalog_live = self
+                .catalog
+                .as_ref()
+                .map_or(0, tools::Catalog::live_tab_count);
+            if catalog_live
+                .saturating_add(self.in_flight_creations)
+                .saturating_add(self.added_catalog_tabs)
+                >= tools::MAX_TABS
+                || self.chrome_live_tabs >= tools::MAX_TABS
+            {
+                return Err("临时标签已满，请检查已有页面。".into());
+            }
+        }
+        if name == "get_page_text" {
+            let exec_id = self.catalog.as_ref().map(|c| c.execution.as_str());
+            let page_origin = source_origin
+                .as_ref()
+                .map(|(o, _)| o.as_str())
+                .unwrap_or("https://preflight.invalid");
+            db.simulate_observation_preflight(
+                thread_row,
+                call_idx,
+                exec_id,
+                req.tab,
+                page_origin,
+                true,
+            )?;
+        }
+        if let Some(tid) = req.tab {
+            self.invalidated_snapshot_tabs.insert(tid);
+            if let Some(cat) = self.catalog.as_mut() {
+                if let Some(t) = cat.tabs.get_mut(&tid) {
+                    t.snapshot = None;
+                    // Runtime `browser_download` replaces the tab's single most-recent
+                    // `saved` record (`R17-P1-02`).
+                    if name == "browser_download"
+                        && let Some(filename) = args["filenameHint"].as_str()
+                    {
+                        t.simulate_download(filename);
+                    }
+                }
+                if name == "close_tab" {
+                    let exec_id = Some(cat.execution.as_str());
+                    db.simulate_close_observation_preflight(thread_row, exec_id, tid)?;
+                    self.memory.thaw(&self.thread, tid);
+                    cat.tabs.remove(&tid);
+                    self.permanently_closed_tabs.insert(tid);
+                    self.chrome_live_tabs = self.chrome_live_tabs.saturating_sub(1);
+                } else if matches!(name, "navigate" | "activate_link")
+                    || (name == "press_key" && args["key"] == "Enter")
+                {
+                    self.memory.thaw(&self.thread, tid);
+                    cat.tabs.remove(&tid);
+                    self.navigated_tabs.insert(tid);
+                    if opens_article {
+                        self.chrome_live_tabs = self.chrome_live_tabs.saturating_add(1);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub(in crate::host) enum Decision {
     Denied,
@@ -23,8 +470,12 @@ pub(super) fn local_tools() -> Vec<Value> {
     library::Read::definitions()
 }
 #[cfg(test)]
+mod phase1b_tests;
+#[cfg(test)]
 mod tests;
 mod tools;
+#[cfg(test)]
+pub(super) use tools::validate_deterministic_args;
 
 use cmspark_lease::{Error, Holder, Registry, State};
 use serde_json::{Value, json};
@@ -98,6 +549,7 @@ pub(super) struct Browser {
     // A grant outlives the last token, but never the issuing socket or the
     // parent lease. Looking up the child alone must not bypass that lease.
     workers: BTreeMap<String, WorkerControl>,
+    single_tab_grants: BTreeMap<String, protocol_v2::SingleTabGrant>,
     pub(super) reconnect: Option<Reconnect>,
 }
 
@@ -162,12 +614,22 @@ impl Browser {
         }
     }
 
+    /// Transport-authenticated instance ID for `peer`, used to scope browser-local
+    /// `OutcomeUnknown` recovery tab IDs strictly to their originating profile (`R46-P1-09`).
+    pub(super) fn peer_instance(&self, peer: u64) -> Option<&str> {
+        self.peers
+            .get(&peer)
+            .map(|c| c.instance.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
     pub(super) fn disconnect(&mut self, peer: u64) -> Events {
         let Some(client) = self.peers.remove(&peer) else {
             return vec![];
         };
         self.reconnect.take_if(|r| r.peer == peer);
         self.workers.retain(|_, grant| grant.peer != peer);
+        self.single_tab_grants.retain(|_, g| g.peer != peer);
         self.site.disconnect(peer);
         self.calls.disconnect(peer);
         if !self.owns_overlay(&client) || self.peers.values().any(|p| self.owns_overlay(p)) {
@@ -254,6 +716,11 @@ impl Browser {
     }
     pub(super) fn forget_worker(&mut self, worker: &str) {
         self.workers.remove(worker);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_confirmation_id_for_test(&self) -> Option<(String, String)> {
+        self.calls.pending_confirmation_id_for_test()
     }
 
     pub(super) fn revision(&self, thread: &str) -> Option<u64> {
@@ -382,6 +849,25 @@ impl Browser {
     pub(super) fn handle(&mut self, peer: u64, msg: &Value) -> Events {
         self.handle_with_store(peer, msg, None)
     }
+    /// Directly deliver a frame to `Calls::handle_with_store` without a preceding
+    /// `Calls::tick()` sweep so tests can deterministically exercise the
+    /// Execute-to-Drain timing gap (`R26-P1-02`, `R27-P2-01`).
+    #[cfg(test)]
+    pub(super) fn handle_without_tick_for_test(
+        &mut self,
+        peer: u64,
+        msg: &Value,
+        db: Option<&crate::store::Store>,
+    ) -> Events {
+        let Some(client) = self.peers.get(&peer) else {
+            return vec![];
+        };
+        if client.surface != Surface::Panel {
+            return vec![];
+        }
+        let kind = msg["type"].as_str().unwrap_or("");
+        self.calls.handle_with_store(peer, kind, msg, db)
+    }
     pub(super) fn handle_with_store(
         &mut self,
         peer: u64,
@@ -441,7 +927,131 @@ impl Browser {
         self.calls.stop_target(peer, msg)
     }
 
+    #[cfg(test)]
+    pub(super) fn negotiate_capabilities(
+        &mut self,
+        peer: u64,
+        msg: &Value,
+    ) -> Result<Value, String> {
+        self.negotiate_capabilities_with_events(peer, msg)
+            .map(|(reply, _)| reply)
+    }
+
+    pub(super) fn negotiate_capabilities_with_events(
+        &mut self,
+        peer: u64,
+        msg: &Value,
+    ) -> Result<(Value, Events), String> {
+        if !self.peers.contains_key(&peer) {
+            return Err("PEER_NOT_CONNECTED".into());
+        }
+        let client_caps = protocol_v2::parse_client_capabilities(msg)?;
+        let negotiated = protocol_v2::PeerCapabilities::negotiate(&client_caps);
+        let reply = protocol_v2::capabilities_ok_reply(&negotiated);
+        let mut cancelled = self.calls.set_peer_caps(peer, negotiated);
+        if !self.peer_supports_v2(peer, protocol_v2::CAP_SINGLE_TAB_AUTH_V2) {
+            let revoked_threads: Vec<String> = self
+                .single_tab_grants
+                .iter()
+                .filter(|(_, grant)| grant.peer == peer)
+                .map(|(thread, _)| thread.clone())
+                .collect();
+            for thread in revoked_threads {
+                self.single_tab_grants.remove(&thread);
+                cancelled.extend(self.calls.drop_thread_catalog(peer, &thread));
+            }
+        }
+        Ok((reply, cancelled))
+    }
+
+    pub(super) fn peer_supports_v2(&self, peer: u64, cap: &str) -> bool {
+        self.calls
+            .peer_caps(peer)
+            .is_some_and(|caps| caps.supports(cap))
+    }
+
+    pub(super) fn tools_for_peer(&self, peer: u64) -> Vec<Value> {
+        tools::definitions_for_caps(self.calls.peer_caps(peer))
+    }
+
+    pub(super) fn authorize_single_tab(
+        &mut self,
+        peer: u64,
+        thread: &str,
+        msg: &Value,
+    ) -> Result<Value, String> {
+        if !self.panel_surface(peer) || self.gate(peer, thread).is_err() {
+            return Err("请从持有当前对话编辑权的已配对 Chrome 侧栏发起单标签授权。".into());
+        }
+        if !self.peer_supports_v2(peer, protocol_v2::CAP_SINGLE_TAB_AUTH_V2) {
+            return Err("当前扩展版本不支持单标签授权，请更新扩展。".into());
+        }
+        let grant = protocol_v2::SingleTabGrant::parse(peer, msg)?;
+        let reply = json!({
+            "type": "browser.tab.authorized",
+            "thread_id": thread,
+            "tab_id": grant.tab_id,
+            "origin": grant.origin,
+            "display_url": grant.display_url,
+        });
+        self.calls.seed_single_tab_catalog(peer, thread, &grant);
+        self.single_tab_grants.insert(thread.to_owned(), grant);
+        Ok(reply)
+    }
+
+    pub(super) fn single_tab_grant_info(
+        &self,
+        peer: u64,
+        thread: &str,
+    ) -> Option<(u64, String, String)> {
+        if !self.peer_supports_v2(peer, protocol_v2::CAP_SINGLE_TAB_AUTH_V2) {
+            return None;
+        }
+        let now = Instant::now();
+        let g = self.single_tab_grants.get(thread)?;
+        if g.is_live(peer, now) && self.calls.catalog_has_tab(peer, thread, g.tab_id) {
+            Some((g.tab_id, g.origin.clone(), g.display_url.clone()))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn has_live_single_tab_grant(&self, peer: u64, thread: &str) -> bool {
+        self.single_tab_grant_info(peer, thread).is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_pending_receiver_for_test(
+        &mut self,
+        thread: &str,
+        receiver: crate::store::taints::Receiver,
+        display_url: Option<String>,
+        preview: Option<String>,
+    ) {
+        self.calls
+            .set_pending_receiver_for_test(thread, receiver, display_url, preview);
+    }
+
+    pub(super) fn pending_confirmations(
+        &self,
+        thread: Option<&str>,
+    ) -> Vec<PendingConfirmationView> {
+        self.calls.pending_confirmations(thread)
+    }
+
+    pub(super) fn resolve_desktop_confirmation(
+        &mut self,
+        confirmation_id: &str,
+        approved: bool,
+        stop_thread: bool,
+        db: Option<&crate::store::Store>,
+    ) -> (Events, Option<String>) {
+        self.calls
+            .resolve_desktop_confirmation(confirmation_id, approved, stop_thread, db)
+    }
+
     pub(super) fn stop(&mut self, thread: &str) -> Events {
+        self.single_tab_grants.remove(thread);
         self.calls.stop(thread)
     }
 
@@ -527,5 +1137,72 @@ impl Browser {
         }
         self.calls
             .dispatch_scoped(peer, thread, tool_name, args, authority, intent)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attach_telemetry(
+        &mut self,
+        thread: &str,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        sent: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        op_id: std::sync::Arc<std::sync::atomic::AtomicI64>,
+        active_clock: std::sync::Arc<crate::host::ActiveClock>,
+        receiver: Option<crate::store::taints::Receiver>,
+        dispatch_gate: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
+        stage_gate: Option<
+            std::sync::Arc<std::sync::Mutex<std::sync::Arc<std::sync::atomic::AtomicU8>>>,
+        >,
+        terminal_outcome: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    ) {
+        self.calls.attach_telemetry(
+            thread,
+            cancel,
+            sent,
+            op_id,
+            active_clock,
+            receiver,
+            dispatch_gate,
+            stage_gate,
+            terminal_outcome,
+        );
+    }
+
+    pub(super) fn attach_remote_notice(&mut self, thread: &str, notice: String) {
+        self.calls.attach_remote_notice(thread, notice);
+    }
+
+    pub(super) fn revoke_pending_mailto(&mut self) -> Events {
+        self.calls.revoke_pending_mailto()
+    }
+
+    pub(super) fn commit_prepared_frame(
+        &mut self,
+        call_id: &str,
+    ) -> Result<(), (Option<i64>, &'static str)> {
+        self.calls.commit_prepared_frame(call_id)
+    }
+
+    pub(super) fn abort_unsent_call(&mut self, call_id: &str, reason: &str) {
+        self.calls.abort_unsent_call(call_id, reason);
+    }
+
+    pub(super) fn thread_for_call_id(&self, id: &str) -> Option<&str> {
+        self.calls.thread_for_call_id(id)
+    }
+    #[cfg(test)]
+    pub(crate) fn peer_created_tabs_len_for_test(&self, peer: u64) -> usize {
+        self.calls.peer_created_tabs_len(peer)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_drains_for_test(&mut self) {
+        self.calls.expire_drains_for_test();
+    }
+
+    pub(super) fn in_flight_side_effect(&self, thread: &str) -> Option<&'static str> {
+        self.calls.in_flight_side_effect(thread)
+    }
+    pub(super) fn preflight_state(&self, peer: Option<u64>, thread: &str) -> BrowserPreflightState {
+        self.calls.preflight_state(peer, thread)
     }
 }

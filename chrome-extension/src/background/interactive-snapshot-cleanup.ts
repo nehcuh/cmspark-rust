@@ -1,7 +1,25 @@
 /** Browser-session resource accounting only; never restores a locator or authority. */
-export type SnapshotCode = "SNAPSHOT_SCOPE_REQUIRED" | "SNAPSHOT_STALE" | "SNAPSHOT_INCOMPLETE" | "SNAPSHOT_CAPACITY" | "SNAPSHOT_UNSUPPORTED_DOCUMENT" | "SNAPSHOT_UNSUPPORTED_CONTROL" | "ELEMENT_OCCLUDED" | "SNAPSHOT_FAILED" | "ELEMENT_AMBIGUOUS"
+export type SnapshotCode =
+  | "SNAPSHOT_SCOPE_REQUIRED"
+  | "SNAPSHOT_STALE"
+  | "SNAPSHOT_INCOMPLETE"
+  | "SNAPSHOT_CAPACITY"
+  | "SNAPSHOT_UNSUPPORTED_DOCUMENT"
+  | "SNAPSHOT_UNSUPPORTED_CONTROL"
+  | "ELEMENT_OCCLUDED"
+  | "SNAPSHOT_FAILED"
+  | "ELEMENT_AMBIGUOUS"
+  | "FOCUS_DRIFT"
+  | "HUMAN_TAKEOVER_REQUIRED"
+  | "LINK_TARGET_DRIFT"
+  | "APPROVAL_HANDLE_REPLAY"
 export class SnapshotRefusal extends Error {
-  constructor(readonly code: SnapshotCode) { super(code + ": Numbered control request was refused.") }
+  constructor(
+    readonly code: SnapshotCode,
+    readonly outcomeUnknown: boolean = false,
+  ) {
+    super(code + ": Numbered control request was refused.")
+  }
 }
 export const SNAPSHOT_CLEANUP_KEY = "cmspark.numberedSnapshot.cleanup.v1"
 type StoredClaim = { slot: number; tabId: number; group: string }

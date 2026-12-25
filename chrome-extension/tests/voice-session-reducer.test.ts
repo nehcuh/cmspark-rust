@@ -394,3 +394,100 @@ test("mergeFinalTranscript spacing", () => {
   assert.equal(mergeFinalTranscript("你好", ["世界"]), "你好世界")
   assert.equal(mergeFinalTranscript("", ["a", "b"]), "a b")
 })
+
+test("R31-P0-01: voice rawSnapshot binds owner+provenance and clears on idle THREAD_SWITCH", () => {
+  let s = initialVoiceSession(true)
+  s = reduceVoiceSession(s, {
+    type: "USER_TOGGLE_START",
+    sessionId: "s-priv",
+    baseText: "【内部会议纪要】机密议题",
+  })
+  s = reduceVoiceSession(s, { type: "ENGINE_START" })
+  s = reduceVoiceSession(s, { type: "ENGINE_RESULT", finalChunk: "补充说明" })
+  s = reduceVoiceSession(s, { type: "USER_TOGGLE_STOP" })
+  s = reduceVoiceSession(s, { type: "ENGINE_END" })
+  s = reduceVoiceSession(s, {
+    type: "START_REFINE",
+    refineGen: 7,
+    rawSnapshot: "【内部会议纪要】机密议题 补充说明",
+    owner: "thread-a",
+    provenance: {
+      privateMaterial: true,
+      sourceTaints: 2,
+      threadRefs: [{ id: "ref-m1", title: "机密会议" }],
+    },
+  })
+  assert.equal(s.rawSnapshotOwner, "thread-a")
+  assert.equal(s.rawSnapshotProvenance?.privateMaterial, true)
+  assert.equal(s.rawSnapshotProvenance?.sourceTaints, 2)
+  assert.deepEqual(s.rawSnapshotProvenance?.threadRefs, [{ id: "ref-m1", title: "机密会议" }])
+
+  // After refine finishes, state returns to `idle` while retaining banner + bound snapshot
+  s = reduceVoiceSession(s, {
+    type: "REFINE_OK",
+    refineGen: 7,
+    text: "【内部会议纪要】机密议题，补充说明。",
+    unchanged: false,
+  })
+  assert.equal(s.phase, "idle")
+  assert.equal(s.rawSnapshot, "【内部会议纪要】机密议题 补充说明")
+  assert.equal(s.rawSnapshotOwner, "thread-a")
+  assert.equal(s.rawSnapshotProvenance?.privateMaterial, true)
+
+  // Switching to clean thread B while `idle` MUST clear rawSnapshot, owner, provenance, and banner!
+  s = reduceVoiceSession(s, { type: "THREAD_SWITCH" })
+  assert.equal(s.phase, "idle")
+  assert.equal(s.rawSnapshot, null)
+  assert.equal(s.rawSnapshotOwner, null)
+  assert.equal(s.rawSnapshotProvenance, null)
+  assert.equal(s.banner, null)
+})
+
+test("R34-P0-02 Trace A: ENGINE_ERROR(aborted) -> ENGINE_END MUST NOT commit partial finals", () => {
+  let s = initialVoiceSession(true)
+  s = reduceVoiceSession(s, { type: "USER_TOGGLE_START", sessionId: "s-eng-ab", baseText: "" })
+  s = reduceVoiceSession(s, { type: "ENGINE_START" })
+  s = reduceVoiceSession(s, { type: "ENGINE_RESULT", finalChunk: "first segment" })
+  s = reduceVoiceSession(s, { type: "ENGINE_ERROR", code: "aborted" })
+  assert.equal(s.abortReason, "engine")
+  assert.equal(shouldApplyDraft(s), false)
+  s = reduceVoiceSession(s, { type: "ENGINE_END" })
+  assert.equal(s.phase, "idle")
+  assert.equal(s.committed, false)
+  assert.deepEqual(s.finals, [])
+})
+
+test("R35-P0-02: ENGINE_ERROR(aborted) after USER_TOGGLE_STOP or TIMEOUT MUST take precedence, clear finals, and block late ENGINE_RESULT", () => {
+  // Trace 1: USER_TOGGLE_START -> ENGINE_START -> ENGINE_RESULT("partial") -> USER_TOGGLE_STOP -> ENGINE_ERROR("aborted") -> ENGINE_END
+  let s = initialVoiceSession(true)
+  s = reduceVoiceSession(s, { type: "USER_TOGGLE_START", sessionId: "s-stop-ab", baseText: "prefix" })
+  s = reduceVoiceSession(s, { type: "ENGINE_START" })
+  s = reduceVoiceSession(s, { type: "ENGINE_RESULT", finalChunk: "partial" })
+  s = reduceVoiceSession(s, { type: "USER_TOGGLE_STOP" })
+  assert.equal(s.abortReason, "user")
+  s = reduceVoiceSession(s, { type: "ENGINE_ERROR", code: "aborted" })
+  assert.equal(s.abortReason, "engine", "engine abort MUST override ordinary user stop")
+  assert.deepEqual(s.finals, [], "engine abort MUST clear buffered finals immediately")
+  assert.equal(shouldApplyDraft(s), false)
+  // Late ENGINE_RESULT after engine abort MUST be rejected
+  s = reduceVoiceSession(s, { type: "ENGINE_RESULT", finalChunk: "late" })
+  assert.deepEqual(s.finals, [], "late ENGINE_RESULT after engine abort MUST be ignored")
+  s = reduceVoiceSession(s, { type: "ENGINE_END" })
+  assert.equal(s.phase, "idle")
+  assert.equal(s.committed, false)
+  assert.deepEqual(s.finals, [])
+
+  // Trace 2: TIMEOUT -> ENGINE_ERROR("aborted") -> ENGINE_END MUST also not commit
+  let s2 = initialVoiceSession(true)
+  s2 = reduceVoiceSession(s2, { type: "USER_TOGGLE_START", sessionId: "s-to-ab", baseText: "" })
+  s2 = reduceVoiceSession(s2, { type: "ENGINE_START" })
+  s2 = reduceVoiceSession(s2, { type: "ENGINE_RESULT", finalChunk: "timed out partial" })
+  s2 = reduceVoiceSession(s2, { type: "TIMEOUT", code: "timeout" })
+  assert.equal(s2.abortReason, "timeout")
+  s2 = reduceVoiceSession(s2, { type: "ENGINE_ERROR", code: "aborted" })
+  assert.equal(s2.abortReason, "engine", "engine abort MUST override timeout")
+  assert.deepEqual(s2.finals, [])
+  s2 = reduceVoiceSession(s2, { type: "ENGINE_END" })
+  assert.equal(s2.committed, false)
+  assert.deepEqual(s2.finals, [])
+})

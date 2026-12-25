@@ -42,6 +42,12 @@ pub(crate) struct State {
     pub(crate) audit: VecDeque<String>,
 }
 
+impl State {
+    pub(super) fn owns_thread(&self, thread: &str) -> bool {
+        self.lease.as_ref().is_some_and(|l| l.thread == thread)
+    }
+}
+
 struct Lease {
     peer: u64,
     epoch: u64,
@@ -103,6 +109,8 @@ struct Job {
     receiver: async_channel::Receiver<Result<Value>>,
     decision: DecisionLatch,
     deadline: Instant,
+    active_clock: Arc<crate::host::ActiveClock>,
+    dispatch_gate: Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl Job {
@@ -110,7 +118,9 @@ impl Job {
         let _ = self.request.reply.try_send(result.map(catalog::result));
     }
     fn stopped(&self) -> bool {
-        self.deadline <= Instant::now() || self.request.cancel.load(Ordering::Acquire)
+        self.deadline <= Instant::now()
+            || self.request.cancel.load(Ordering::Acquire)
+            || self.dispatch_gate.load(Ordering::Acquire) == crate::host::GATE_EXPIRED
     }
     fn pending_effect(&self) -> bool {
         self.op.write()
@@ -166,6 +176,8 @@ impl Host {
         let frames = self.browser.outbound_stop(&lease.thread);
         self.send_all(frames);
         let notice = if let Some(job) = lease.job {
+            let _ = crate::host::try_expire_dispatch_gate(&job.dispatch_gate);
+            job.request.cancel_now();
             let (error, summary) = if job.pending_effect() {
                 (UNKNOWN, UNKNOWN)
             } else if job.decision.get() == Some(&Decision::Denied) {
@@ -188,6 +200,40 @@ impl Host {
         };
         self.outbound.record(lease.client, &notice);
         self.outbound.notice = notice;
+    }
+
+    /// Revalidate the COMPLETE outbound lease state immediately before committing
+    /// a prepared `tool.execute` frame — mirroring `outbound_reap` so an expired
+    /// lease or detached tab can never slip through during journaling (R7-P0-04).
+    pub(super) fn owns_active_outbound_lease(&self, thread: &str) -> bool {
+        let Some(l) = self.outbound.lease.as_ref() else {
+            return false;
+        };
+        let now = Instant::now();
+        l.thread == thread
+            && self.outbound.registry.get(&l.hash).is_some()
+            && self.outbound_peer().is_some()
+            && l.job.as_ref().is_some_and(|j| !j.stopped())
+            && !l.lost_owner(now)
+            && l.until > now
+            && l.expires > chrono::Utc::now().timestamp_millis()
+            && l.still_bound(&self.browser)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn outbound_active_decision_dispatched_for_test(&self) -> bool {
+        self.outbound
+            .lease
+            .as_ref()
+            .and_then(|l| l.job.as_ref())
+            .is_some_and(|j| j.decision.get() == Some(&Decision::Dispatched))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_outbound_lease_until_for_test(&mut self) {
+        if let Some(l) = self.outbound.lease.as_mut() {
+            l.until = Instant::now() - Duration::from_secs(1);
+        }
     }
 
     // Recheck before processing a pending approval and again before releasing data.
@@ -286,9 +332,24 @@ impl Host {
         } else {
             (op.name(), args.clone(), Phase::Execute)
         };
+        let deadline = Instant::now() + CALL;
+        let active_clock = Arc::new(crate::host::ActiveClock::new(deadline));
+        let dispatch_gate = Arc::new(std::sync::atomic::AtomicU8::new(
+            crate::host::GATE_PREPARING,
+        ));
+        req.bind_dispatch_gate(dispatch_gate.clone());
         let ((frames, receiver), decision) = self
             .browser
-            .outbound_start(peer, &thread, client.label(), name, payload)
+            .outbound_start_with_control(
+                peer,
+                &thread,
+                client.label(),
+                name,
+                payload,
+                req.cancel.clone(),
+                active_clock.clone(),
+                dispatch_gate.clone(),
+            )
             .map_err(|_| "BROWSER_BUSY_OR_STALE")?;
         let lease = self.outbound.lease.get_or_insert_with(|| Lease {
             peer,
@@ -305,13 +366,16 @@ impl Host {
             job: None,
         });
         lease.remaining = lease.remaining.saturating_sub(1);
-        self.send_all(frames);
         Ok(Started::InFlight {
             op,
             args,
             phase,
             decision,
             receiver,
+            frames,
+            deadline,
+            active_clock,
+            dispatch_gate,
         })
     }
 }
@@ -324,6 +388,10 @@ enum Started {
         phase: Phase,
         decision: DecisionLatch,
         receiver: async_channel::Receiver<Result<Value>>,
+        frames: Vec<(u64, Value)>,
+        deadline: Instant,
+        active_clock: Arc<crate::host::ActiveClock>,
+        dispatch_gate: Arc<std::sync::atomic::AtomicU8>,
     },
 }
 
@@ -352,7 +420,30 @@ impl Workspace {
                 phase,
                 decision,
                 receiver,
+                frames,
+                deadline,
+                active_clock,
+                dispatch_gate,
             }) => {
+                if let Some(db) = &self.local {
+                    let _ = db.record_diagnostic(
+                        None,
+                        &crate::store::diagnostics::DiagnosticEvent {
+                            entry_surface: crate::store::diagnostics::EntrySurface::Outbound,
+                            delivery_mode: crate::store::diagnostics::DeliveryMode::Chrome,
+                            routing_reason:
+                                crate::store::diagnostics::RoutingReason::ChromeExplicitOrBound,
+                            stage: crate::store::diagnostics::DiagnosticStage::Route,
+                            toolset_version: "outbound_v1",
+                            provider: "outbound_mcp",
+                            round: 0,
+                            error_code: "none",
+                            tool_category: "known",
+                            tool_name_for_digest: Some(op.name().to_owned()),
+                        },
+                    );
+                }
+                self.host.send_all(frames);
                 let s = &mut self.host.outbound;
                 s.reset_setup();
                 let l = s.lease.as_mut().expect("browser request is bound");
@@ -364,7 +455,9 @@ impl Workspace {
                     decision,
                     receiver,
                     request: req,
-                    deadline: Instant::now() + CALL,
+                    deadline,
+                    active_clock,
+                    dispatch_gate,
                 });
                 s.record(kind, &format!("{} · 等待确认", op.name()));
                 s.notice = "请在 Chrome 确认台核对本次请求。".into();
@@ -441,15 +534,22 @@ impl Workspace {
                 }
             }
             Phase::Observe => {
+                let exec_gate = Arc::new(std::sync::atomic::AtomicU8::new(
+                    crate::host::GATE_PREPARING,
+                ));
+                job.request.bind_dispatch_gate(exec_gate.clone());
                 let next = if data["complete"] == true && !job.stopped() {
                     self.host
                         .browser
-                        .outbound_start(
+                        .outbound_start_with_control(
                             l.peer,
                             &l.thread,
                             l.client.label(),
                             job.op.name(),
                             job.args.clone(),
+                            job.request.cancel.clone(),
+                            job.active_clock.clone(),
+                            exec_gate.clone(),
                         )
                         .ok()
                 } else {
@@ -458,6 +558,7 @@ impl Workspace {
                 if let Some(((events, rx), decision)) = next {
                     job.decision = decision;
                     job.receiver = rx;
+                    job.dispatch_gate = exec_gate;
                     job.phase = Phase::Execute;
                     l.job = Some(job);
                     self.host.send_all(events);

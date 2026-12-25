@@ -11,27 +11,83 @@ const MAX_WIRE_BYTES = Math.ceil(MAX_UPLOAD_BYTES / 3) * 4 + PART_SIZE
 
 /** Pass large batches through the service worker without one large Chrome IPC message. */
 export async function sendComposerUpload(
-  message: { type: "file.upload"; threadId: string; files: Array<{ content: string }> } & Record<string, unknown>,
+  message: {
+    type: "file.upload"
+    threadId: string
+    files: Array<{ content: string }>
+    clientMessageId?: string
+    uploadId?: string
+  } & Record<string, unknown>,
   send: (message: object) => Promise<{ ok?: boolean; unsupported?: boolean } | undefined>,
-): Promise<{ ok?: boolean } | undefined> {
+  opts?: { signal?: AbortSignal },
+): Promise<{ ok?: boolean; aborted?: boolean } | undefined> {
+  const signal = opts?.signal
+  if (signal?.aborted) return { ok: false, aborted: true }
   const files = JSON.stringify(message.files)
   const bytes = new Blob([files]).size
-  if (bytes <= 9 * PART_SIZE) return send(message)
+  if (bytes <= 9 * PART_SIZE) {
+    // Ordinary inline upload MUST NEVER carry `uploadId`: Rust treats any
+    // `upload_id` field alongside `files` as a malformed multipart completion (`R19-P1-01`).
+    const { uploadId: _inlineOmit, ...inlineMessage } = message
+    try {
+      const res = await send(inlineMessage)
+      // Once the single upload frame was accepted (`ok: true`), NEVER convert it
+      // into `{ aborted: true }` — the host already received the upload (`R36-P2-01`).
+      if (res?.ok === true) return res
+      return signal?.aborted ? { ok: false, aborted: true } : res
+    } catch (err) {
+      if (signal?.aborted) return { ok: false, aborted: true }
+      throw err
+    }
+  }
   if (bytes > MAX_WIRE_BYTES) throw new Error("附件合计不得超过 100 MiB")
-  const uploadId = crypto.randomUUID()
+  const uploadId =
+    typeof message.uploadId === "string" && message.uploadId
+      ? message.uploadId
+      : crypto.randomUUID()
+  const clientId =
+    typeof message.clientMessageId === "string" && message.clientMessageId
+      ? message.clientMessageId
+      : undefined
   const partCount = Math.ceil(files.length / PART_SIZE)
   for (let index = 0; index < partCount; index++) {
-    const response = await send({
-      type: "file.upload.part", thread_id: message.threadId, upload_id: uploadId,
-      index, data: files.slice(index * PART_SIZE, (index + 1) * PART_SIZE),
-    })
+    // Stop transmitting further parts immediately once user aborts (`R35-P2-01`).
+    if (signal?.aborted) return { ok: false, aborted: true }
+    let response: { ok?: boolean; unsupported?: boolean } | undefined
+    try {
+      response = await send({
+        type: "file.upload.part",
+        thread_id: message.threadId,
+        upload_id: uploadId,
+        ...(clientId ? { id: clientId, client_message_id: clientId } : {}),
+        index,
+        data: files.slice(index * PART_SIZE, (index + 1) * PART_SIZE),
+      })
+    } catch (err) {
+      if (signal?.aborted) return { ok: false, aborted: true }
+      throw err
+    }
+    if (signal?.aborted) return { ok: false, aborted: true }
     if (index === 0 && response?.unsupported) {
-      if (bytes < 9.5 * PART_SIZE) return send(message)
+      if (bytes < 9.5 * PART_SIZE) {
+        const { uploadId: _inlineOmit, ...inlineMessage } = message
+        return send(inlineMessage)
+      }
       throw new Error("当前 Companion 版本不支持大附件，请更新后重试")
     }
     if (!response?.ok) throw new Error("附件传输中断，请重新选择后上传")
   }
-  return send({ ...message, files: undefined, uploadId, partCount })
+  if (signal?.aborted) return { ok: false, aborted: true }
+  try {
+    const finalRes = await send({ ...message, files: undefined, uploadId, partCount })
+    // Distinguish already-dispatched completion accepted by the host (`ok: true`)
+    // from unsent/failed frames so `pendingUploads` stays intact for `file.uploaded` (`R36-P2-01`).
+    if (finalRes?.ok === true) return finalRes
+    return signal?.aborted ? { ok: false, aborted: true } : finalRes
+  } catch (err) {
+    if (signal?.aborted) return { ok: false, aborted: true }
+    throw err
+  }
 }
 
 /**
@@ -44,8 +100,17 @@ export function buildOptimisticUploadBubble(opts: {
   threadId: string
   userMessage: string
   fileNames: string[]
+  privateMaterial?: boolean
+  sourceTaints?: number
 }): { clientMessageId: string; message: Message } {
   const clientMessageId = newTempUserMessageId(opts.threadId)
+  const validTaints =
+    typeof opts.sourceTaints === "number" &&
+    Number.isSafeInteger(opts.sourceTaints) &&
+    opts.sourceTaints > 0
+      ? opts.sourceTaints
+      : undefined
+  const hasPrivate = opts.privateMaterial === true || validTaints !== undefined
   return {
     clientMessageId,
     message: {
@@ -54,6 +119,11 @@ export function buildOptimisticUploadBubble(opts: {
       role: "user",
       content: `${opts.userMessage}\n📎 ${opts.fileNames.join(", ")}`,
       created_at: new Date().toISOString(),
+      // Carry exact draft provenance onto optimistic upload bubbles so editing
+      // or regenerating a caption NEVER downgrades exact taint bits (e.g. mask 17 -> 4, `R52-P0-04`).
+      ...(hasPrivate
+        ? { private_material: true, ...(validTaints !== undefined ? { source_taints: validTaints } : {}) }
+        : { private_material: false, source_taints: 0 }),
     },
   }
 }
@@ -97,6 +167,7 @@ export type UploadSendFailureOp =
   | { op: "unlock_panel" }
   | { op: "restore_composer"; text: string }
   | { op: "error_bubble"; content: string }
+  | { op: "background_error_notice"; threadId: string; content: string }
 
 export function uploadSendFailureOps(opts: {
   clientMessageId: string
@@ -108,9 +179,21 @@ export function uploadSendFailureOps(opts: {
 }): UploadSendFailureOp[] {
   const ops: UploadSendFailureOp[] = [{ op: "retract", id: opts.clientMessageId }]
   if (opts.uploadThreadId) ops.push({ op: "busy_off", threadId: opts.uploadThreadId })
-  if (!opts.applyToActivePanel) return ops
-  ops.push({ op: "unlock_panel" })
   if (opts.composerText) ops.push({ op: "restore_composer", text: opts.composerText })
+  if (!opts.applyToActivePanel) {
+    // Background transport failures (e.g. SW rejection after thread switch) MUST
+    // still enqueue a durable local notice for the originating thread without
+    // unlocking the newly viewed thread (`R35-P2-02`).
+    if (opts.sendOutcome === "error" && opts.uploadThreadId) {
+      ops.push({
+        op: "background_error_notice",
+        threadId: opts.uploadThreadId,
+        content: `\u274c ${opts.swErr || "Companion 未连接，无法上传文件"}`,
+      })
+    }
+    return ops
+  }
+  ops.push({ op: "unlock_panel" })
   if (opts.sendOutcome === "refused") return ops
   ops.push({
     op: "error_bubble",

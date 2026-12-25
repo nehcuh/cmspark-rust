@@ -77,6 +77,11 @@ pub(crate) fn identity(m: &Value) -> Result<Value> {
         return Err(INVALID.into());
     }
     let repository = format!("{}{path}", url.origin().ascii_serialization());
+    // Enforce the 2048 UTF-16 ceiling on the canonical ASCII/punycode repository URL
+    // during initial construction so stored-scope revalidation cannot diverge (`R22-P1-09`).
+    if repository.encode_utf16().count() > 2048 {
+        return Err(INVALID.into());
+    }
     let mut id = json!({"request_id":key,"repository":repository,"base":base,"head":head});
     for k in optional {
         if let Some(v) = m.get(k) {

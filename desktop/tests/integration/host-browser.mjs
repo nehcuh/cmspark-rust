@@ -54,10 +54,15 @@ globalThis.chrome = {
   scripting: {
     async executeScript(options) {
       if (options.target.tabId === tab.id) {
-        assert.deepEqual(options.target, { tabId: tab.id, frameIds: [0] })
         assert.equal(options.world, "ISOLATED")
+        if (options.target.frameIds) {
+          assert.deepEqual(options.target, { tabId: tab.id, frameIds: [0] })
+          assert.equal(options.args, undefined)
+          return [{ frameId: 0, documentId: "synthetic-top", result: tab.url }]
+        }
+        assert.deepEqual(options.target, { tabId: tab.id, documentIds: ["synthetic-top"] })
         assert.equal(options.func, pageReadSnapshot)
-        assert.deepEqual(options.args, [{kind:"text"}])
+        assert.deepEqual(options.args, [{ kind: "text", expectedUrl: tab.url }])
         return [{frameId:0, documentId:"synthetic-top", result:{
           url:tab.url, content:large ? "文".repeat(120000) : "本机合成正文",
         }}]
@@ -81,7 +86,7 @@ globalThis.chrome = {
       }
       assert.equal(method, "Runtime.evaluate")
       if (params.expression.includes("deltaRequested")) {
-        return { result: { value: { moved: true, deltaRequested: 420, warning: "synthetic metadata" } } }
+        return { result: { type: "object", value: { mode: "window", moved: true, before: 0, after: 420, deltaRequested: 420, windowScrollY: 420 } } }
       }
       assert.fail("An approved native text read must not evaluate code through the debugger")
     },
@@ -150,7 +155,12 @@ try {
   })
   a.send({ ...await begin("list"), approved: false })
   assert.equal((await a.next("security.confirmation.resolved")).approved, false)
-  assert.deepEqual((await a.next("fixture.answer")).value, { success: false, error_code: "user_denied" })
+  assert.deepEqual((await a.next("fixture.answer")).value, {
+    success: false,
+    error_code: "user_denied",
+    proven_not_dispatched: true,
+    dispatched: false,
+  })
   const allow = await begin("list")
   b.send(allow)
   await b.barrier()
@@ -194,7 +204,13 @@ try {
     a.send(result)
     return (await a.next("fixture.answer")).value
   }
-  assert.deepEqual((await sendAction("scroll")).data, { moved: true, deltaRequested: 420, content_verified: false })
+  assert.deepEqual((await sendAction("scroll")).data, {
+    moved: true,
+    deltaRequested: 420,
+    content_verified: false,
+    mode: "window",
+    path: "cdp_runtime",
+  })
   assert.equal((await sendAction("key")).data.key_sent, "PageDown")
   assert.deepEqual(keyEvents, ["keyDown", "keyUp"])
   assert.equal((await sendAction("wait")).data.load_verified, false)

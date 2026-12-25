@@ -80,8 +80,17 @@ impl Store {
                 let public = m["thread_id"].as_str().ok_or("invalid_thread_id")?;
                 let id = self.host_id(public, false)?;
                 let document = distill(&self.host_row(id)?, &self.preview_messages(id)?);
-                json!({"type":kind,"thread_id":public,"title":document.title,
-                    "markdown":document.markdown,"redacted_hits":document.hits})
+                let mut taints = self.thread_taint_union(id)?;
+                taints.insert(crate::store::taints::TaintClass::PrivateLocal);
+                self.record_crafted_skill_taints(&document.markdown, &taints)?;
+                json!({
+                    "type": kind,
+                    "thread_id": public,
+                    "title": document.title,
+                    "markdown": document.markdown,
+                    "redacted_hits": document.hits,
+                    "source_taints": taints.to_mask(),
+                })
             }
             "thread.related" => self.related(m)?,
             "thread.generate_title" | "thread.batch_auto_title" => {
@@ -170,39 +179,46 @@ impl Store {
             } else if events.len() >= BATCH {
                 Err("batch_limit")
             } else {
-                let body: Option<String> = self
+                let first_line: Option<(i64, String)> = self
                     .db
                     .query_row(
-                        "SELECT body FROM lines
+                        "SELECT id, body FROM lines
                     WHERE thread=? AND user=1 AND state='' ORDER BY id LIMIT 1",
                         [id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()
                     .map_err(db_error)?;
-                body.filter(|s| !s.trim().is_empty())
+                first_line
+                    .filter(|(_, s)| !s.trim().is_empty())
                     .ok_or("no_user_message")
-                    .and_then(|s| {
+                    .and_then(|(line_id, s)| {
                         let title = local_title(&s);
                         if title.is_empty() {
                             Err("empty_title")
                         } else {
-                            Ok(title)
+                            Ok((line_id, title))
                         }
                     })
             };
-            let title = match result {
-                Ok(title) => title,
+            let (source_line_id, title) = match result {
+                Ok(pair) => pair,
                 Err(reason) if single => return Err(reason.into()),
                 Err(reason) => {
                     skipped.push(json!({"id":public,"reason":reason}));
                     continue;
                 }
             };
+            let line_taints = crate::store::taints::read_line_taint(&self.db, source_line_id)?;
+            Store::merge_thread_title_taint(&self.db, id, &line_taints)?;
             let frame = self.write_host_update(id, &json!({"updates":{"alias":title}}))?;
             // UPSERT_THREAD merges a metadata patch. A truncated raw preview
             // could expose part of a secret, so never include one in this event.
-            let patch = json!({"id":public,"alias":frame["thread"]["alias"]});
+            let patch = json!({
+                "id": public,
+                "alias": frame["thread"]["alias"],
+                "source_taints": self.thread_taint_union(id)?.to_mask(),
+            });
             events.push(json!({"type":"thread.updated","thread":patch}));
             if single {
                 return Ok(json!({"type":"thread.title_generated","mode":"rules",

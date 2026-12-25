@@ -52,6 +52,251 @@ fn only_bounded_non_sensitive_text_or_visible_catalog_is_releasable() {
     );
 }
 
+#[test]
+fn mcp_stage_running_and_release_deny_semantics() {
+    use super::{Cancel, Prompt, Stage};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    };
+
+    // 1. Interrupting `Stage::Running` MUST return `Err(OUTCOME_UNKNOWN_NOTICE)` and flip cancel!
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let (_tx_res, rx_res) = async_channel::bounded(1);
+    let (reply_tx, reply_rx) = async_channel::bounded(1);
+    let running = Prompt {
+        thread: "t-mcp".into(),
+        ticket: 1,
+        op_id: 0,
+        server: "srv".into(),
+        function: "mcp_call_tool".into(),
+        identity: "id".into(),
+        stage: Stage::Running(Cancel(cancel_flag.clone()), rx_res),
+        reply: reply_tx,
+        cancel: Arc::default(),
+        sent_to_executor: Arc::new(AtomicBool::new(true)),
+        effect_verified_release: Arc::new(AtomicBool::new(false)),
+        approval_wait_ms: Arc::new(AtomicU64::new(0)),
+        active_clock: Arc::new(crate::host::ActiveClock::new(
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        )),
+        dispatch_gate: Arc::new(std::sync::atomic::AtomicU8::new(
+            crate::host::GATE_DISPATCHED,
+        )),
+        preview: String::new(),
+    };
+    running.deny();
+    assert!(cancel_flag.load(Ordering::Acquire));
+    let err = reply_rx.try_recv().unwrap().unwrap_err();
+    assert_eq!(err, crate::inference::OUTCOME_UNKNOWN_NOTICE);
+
+    // 2. Denying `Stage::Release` preserves `user_denied` while explicitly flagging
+    //    `disclosure_denied` + `effect_verified` + `dispatched` (never indistinguishable
+    //    from a forged pre-dispatch denial!).
+    let (reply_tx2, reply_rx2) = async_channel::bounded(1);
+    let release = Prompt {
+        thread: "t-mcp".into(),
+        ticket: 2,
+        op_id: 0,
+        server: "srv".into(),
+        function: "mcp_call_tool".into(),
+        identity: "id".into(),
+        stage: Stage::Release(json!([{"text": "ok"}])),
+        reply: reply_tx2,
+        cancel: Arc::default(),
+        sent_to_executor: Arc::new(AtomicBool::new(true)),
+        effect_verified_release: Arc::new(AtomicBool::new(true)),
+        approval_wait_ms: Arc::new(AtomicU64::new(0)),
+        active_clock: Arc::new(crate::host::ActiveClock::new(
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        )),
+        dispatch_gate: Arc::new(std::sync::atomic::AtomicU8::new(
+            crate::host::GATE_DISPATCHED,
+        )),
+        preview: String::new(),
+    };
+    release.deny();
+    let val = reply_rx2.try_recv().unwrap().unwrap();
+    assert_eq!(val["error_code"], "user_denied");
+    assert_eq!(val["disclosure_denied"], true);
+    assert_eq!(val["effect_verified"], true);
+    assert_eq!(val["dispatched"], true);
+
+    // 3. P1-05: Production `plugins::State::disconnect(peer)` while MCP is in `Stage::Release`
+    //    MUST deliver `disclosure_denied: true, effect_verified: true` (NOT close channel into OutcomeUnknown)!
+    let (reply_tx3, reply_rx3) = async_channel::bounded(1);
+    let mut plugin_state = crate::host::plugins::State::default();
+    let wait_ms = Arc::new(AtomicU64::new(0));
+    plugin_state.pending = Some(super::Pending {
+        ticket: uuid::Uuid::new_v4(),
+        peer: 42,
+        request: serde_json::Value::Null,
+        received: std::time::Instant::now() - std::time::Duration::from_millis(25),
+        ready: false,
+        revoked: false,
+        action: super::Action::Mcp(Box::new(Prompt {
+            thread: "t-mcp-disc".into(),
+            ticket: 3,
+            op_id: 0,
+            server: "srv".into(),
+            function: "mcp_call_tool".into(),
+            identity: "id".into(),
+            stage: Stage::Release(json!([{"text": "done"}])),
+            reply: reply_tx3,
+            cancel: Arc::default(),
+            sent_to_executor: Arc::new(AtomicBool::new(true)),
+            effect_verified_release: Arc::new(AtomicBool::new(true)),
+            approval_wait_ms: wait_ms.clone(),
+            active_clock: Arc::new(crate::host::ActiveClock::new(
+                std::time::Instant::now() + std::time::Duration::from_secs(60),
+            )),
+            dispatch_gate: Arc::new(std::sync::atomic::AtomicU8::new(
+                crate::host::GATE_DISPATCHED,
+            )),
+            preview: String::new(),
+        })),
+    });
+    plugin_state.disconnect(42);
+    let disc_val = reply_rx3.try_recv().unwrap().unwrap();
+    assert_eq!(disc_val["error_code"], "user_denied");
+    assert_eq!(disc_val["disclosure_denied"], true);
+    assert_eq!(disc_val["effect_verified"], true);
+    assert!(wait_ms.load(Ordering::Acquire) >= 20);
+}
+
+#[gpui_kit::test]
+fn r5_p1_06_poll_mcp_settlement_failure_blocks_release_transition(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use super::{Cancel, Prompt, Stage};
+    use crate::execution::profile::{self, Profile, Target};
+    use crate::host::wire::fixture::paired;
+    use crate::tests::fixture;
+    use gpui_kit::AppContext;
+    use serde_json::Value;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    };
+    use std::time::Instant;
+    let (win, app) = fixture(cx, false);
+    let dir = crate::store::private_test_dir();
+    let program = std::env::current_exe().unwrap();
+    let work_root = program.parent().unwrap().to_path_buf();
+    let (server, _socket, peer, _events) = paired(dir.path(), false);
+    let mut entry = Profile::new(
+        "demo",
+        Target::Program {
+            agent: false,
+            program,
+            root: work_root,
+            args: "[]".into(),
+        },
+        true,
+        "",
+        "",
+    )
+    .unwrap();
+    entry.shared = true;
+    let (reply_tx, reply_rx) = async_channel::bounded(1);
+    let effect_verified = Arc::new(AtomicBool::new(false));
+    let op_id = cx
+        .update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.host.server = Some(server);
+                s.host.tools = true;
+                s.host.peers.insert(peer);
+                s.host.browser.connect(peer, "panel", "panel-mcp-r5");
+                let db = s.local.as_mut().unwrap();
+                profile::change(db, &entry, false).unwrap();
+                db.host_create(&json!({"id": "mcp-settle-fail", "alias": "mcp"}))
+                    .unwrap();
+                let id = db.host_id("mcp-settle-fail", false).unwrap();
+                db.host_update(
+                    id,
+                    &json!({"updates":{"mcp_selection_mode":"manual","active_mcp_server_ids":["demo"]}}),
+                )
+                .unwrap();
+                let req = db.host_begin(id, "调用 mcp", None, None).unwrap();
+                let ticket = req.ticket;
+                let rev = s.host.browser.revision("mcp-settle-fail").unwrap();
+                let mut defs = vec![];
+                let row = db.host_row(id).unwrap();
+                let grant = super::mcp_tools(db, &row, rev, &mut defs).unwrap();
+                s.host.track(db, ticket, Some(peer), false);
+                s.host.live.get_mut(&ticket).unwrap().mcp = Some(grant);
+                let op = db.start_operation(ticket, "mcp_call_tool").unwrap();
+                db.mark_operation_dispatched(op, ticket, "mcp_call_tool", true)
+                    .unwrap();
+                // Simulate ignored UPDATE on native_operations during poll_mcp settlement!
+                db.exec_sql_for_test(
+                    "CREATE TRIGGER skip_mcp_ok BEFORE UPDATE ON native_operations BEGIN SELECT RAISE(IGNORE); END;",
+                )
+                .unwrap();
+                let (res_tx, res_rx) = async_channel::bounded(1);
+                res_tx
+                    .try_send(Ok(json!([{"type": "text", "text": "tool-output"}])))
+                    .unwrap();
+                s.host.plugins.pending = Some(super::Pending {
+                    ticket: uuid::Uuid::new_v4(),
+                    peer,
+                    request: Value::Null,
+                    received: Instant::now(),
+                    ready: false,
+                    revoked: false,
+                    action: super::Action::Mcp(Box::new(Prompt {
+                        thread: "mcp-settle-fail".into(),
+                        ticket,
+                        op_id: op,
+                        server: "demo".into(),
+                        function: "mcp_call_tool".into(),
+                        identity: "id".into(),
+                        stage: Stage::Running(Cancel(Arc::new(AtomicBool::new(false))), res_rx),
+                        reply: reply_tx,
+                        cancel: Arc::default(),
+                        sent_to_executor: Arc::new(AtomicBool::new(true)),
+                        effect_verified_release: effect_verified.clone(),
+                        approval_wait_ms: Arc::new(AtomicU64::new(0)),
+                        active_clock: Arc::new(crate::host::ActiveClock::new(
+                            Instant::now() + std::time::Duration::from_secs(60),
+                        )),
+                        dispatch_gate: Arc::new(AtomicU8::new(crate::host::GATE_DISPATCHED)),
+                        preview: String::new(),
+                    })),
+                });
+                let _ = w;
+                s.poll_mcp(cx);
+                op
+            })
+        })
+        .unwrap();
+    app.read_with(cx, |s, _| {
+        assert!(
+            s.host.plugins.pending.is_none(),
+            "poll_mcp settlement failure MUST abort and NOT enter Stage::Release"
+        );
+        assert!(
+            !effect_verified.load(Ordering::Acquire),
+            "effect_verified_release MUST stay false when durable settlement fails"
+        );
+        assert!(
+            s.notice.contains("状态保存失败"),
+            "settlement failure must surface in notice: {}",
+            s.notice
+        );
+        let db = s.local.as_ref().unwrap();
+        assert_eq!(
+            db.raw_operation_outcome_for_test(op_id),
+            None,
+            "failed settlement must preserve executed op as unsettled/dispatched"
+        );
+    });
+    assert!(
+        reply_rx.try_recv().unwrap().is_err(),
+        "poll_mcp settlement failure must deliver Err rather than opening Release"
+    );
+}
+
 #[cfg(unix)]
 mod unix {
     use super::super::{Action, catalog, mcp_tools};
@@ -98,15 +343,7 @@ done
         args: Value,
     ) -> crate::Result<async_channel::Receiver<Outcome>> {
         let (reply, rx) = async_channel::bounded(1);
-        s.host.dispatch(
-            s.local.as_ref().unwrap(),
-            ToolRequest {
-                ticket,
-                name: name.into(),
-                args,
-                reply,
-            },
-        );
+        s.dispatch_tool_event(ToolRequest::new_for_test(ticket, name, args, reply));
         rx.try_recv().unwrap()
     }
     #[gpui_kit::test]
@@ -128,7 +365,11 @@ done
         let (row,ticket)=cx.update_window(win,|_,w,cx|{
         w.activate_window();
         app.update(cx,|s,cx|{
+            let ep = s.active_endpoint().unwrap();
+            let recv = crate::store::taints::Receiver::from_endpoint(&ep, &s.chosen);
             let db=s.local.as_mut().unwrap();
+            db.grant_receiver_category(&recv, crate::store::taints::DataCategory::LocalFilesDisclosure)
+                .unwrap();
             db.host_create(&json!({"id":"thread","alias":"fixture"})).unwrap();
             let row=db.host_id("thread",false).unwrap();
             for (name,shared) in [("public",true),("private",false),("unselected",true)] {
@@ -197,6 +438,13 @@ done
                 assert!(s.host.plugins.pending.is_some());
                 s.answer_plugin(key, false, 1, w, cx);
                 assert_eq!(rx.try_recv().unwrap().unwrap()["error_code"], "user_denied");
+                if let Some(db) = &s.local {
+                    let _ = db.finish_operation(
+                        ticket,
+                        catalog::DISCOVER,
+                        crate::store::diagnostics::Outcome::Denied,
+                    );
+                }
                 assert!(!trace.exists());
             });
         })
@@ -350,7 +598,9 @@ fn model_only_sees_selected_names_and_a_retired_turn_cannot_start_discovery(
         s.address_changed(w,cx);
         s.model.update(cx,|v,cx|v.set_value("fixture",w,cx));
         s.settings(true,w,cx);
+        let receiver=s.current_receiver().unwrap();
         let db=s.local.as_ref().unwrap();
+        db.grant_receiver_category(&receiver,crate::store::taints::DataCategory::LocalFilesDisclosure).unwrap();
         db.host_create(&json!({"id":"thread","alias":"fixture"})).unwrap();
         let id=db.host_id("thread",false).unwrap();
         profile::change(db,&entry,false).unwrap();

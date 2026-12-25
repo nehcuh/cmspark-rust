@@ -134,6 +134,7 @@ pub(super) fn minutes(
     stop: Arc<AtomicBool>,
     request: Value,
     source: String,
+    source_taints: crate::store::taints::TaintSet,
 ) -> Api<Outcome> {
     let template = request["template"]
         .as_str()
@@ -149,10 +150,12 @@ pub(super) fn minutes(
     let markdown =
         format!("# 会议纪要草稿\n\n由本机模型整理，请对照原始转写核实决定与待办。\n{body}");
     let file = stage(dir, Kind::Minutes, &markdown)?;
+    let mask = source_taints.to_mask();
     Ok(Outcome::Minutes {
         file,
         manual: false,
-        minutes: json!({"raw_md":markdown,"revision":uid(),"stale":false,
+        source_taints,
+        minutes: json!({"raw_md":markdown,"revision":uid(),"stale":false,"source_taints":mask,
         "template_sha256":template,"include_visual":include,"visual_sources":sources,
         "source_transcript":source,"corrected_transcript":corrected,"generated_at":chrono::Utc::now().to_rfc3339()}),
     })

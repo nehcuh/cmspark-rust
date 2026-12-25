@@ -96,7 +96,7 @@ mod tests {
         });
         let mut workspace = None;
         let window = cx.open_window(size(px(width), px(460.)), |w, cx| {
-            let app = cx.new(|cx| Workspace::new(Mode::Local(Store::memory()), w, cx));
+            let app = cx.new(|cx| Workspace::new(Mode::Local(Box::new(Store::memory())), w, cx));
             workspace = Some(app.clone());
             #[cfg(not(windows))]
             let app = cx.new(|_| Preview(app));

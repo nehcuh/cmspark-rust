@@ -7,6 +7,8 @@ use crate::library::directory::Root;
 use ring::digest::{Context, SHA256, digest};
 use serde::Serialize;
 use stage::Output;
+#[cfg(all(windows, feature = "native-runtime"))]
+pub(crate) use stage::create_and_pin_private_directory;
 #[cfg(windows)]
 pub(super) use stage::discard_private;
 #[cfg(all(windows, feature = "standalone"))]
@@ -331,11 +333,65 @@ impl Store {
         .map_err(|_| WRITE)?;
         let worker = Store {
             #[cfg(feature = "native-runtime")]
+            selected_public_id: None,
+            #[cfg(feature = "native-runtime")]
+            pending_terminal_repairs: std::cell::RefCell::new(std::collections::VecDeque::new()),
+            #[cfg(feature = "native-runtime")]
+            retired_repair_tickets: std::cell::RefCell::new(Vec::new()),
+            #[cfg(all(test, feature = "native-runtime"))]
+            before_finish_inner_hook: std::cell::RefCell::new(None),
+            #[cfg(all(test, feature = "native-runtime"))]
+            before_restrictive_tx_hook: std::cell::RefCell::new(None),
+            #[cfg(all(test, feature = "native-runtime"))]
+            after_config_commit_hook: std::cell::RefCell::new(None),
+            #[cfg(feature = "native-runtime")]
+            dispatched_side_effect_ops: std::cell::RefCell::new(std::collections::HashMap::new()),
+            #[cfg(feature = "native-runtime")]
+            uncertain_lines_in_memory: std::cell::RefCell::new(std::collections::HashSet::new()),
+            nonblocking_depth: std::cell::Cell::new(0),
+            #[cfg(feature = "native-runtime")]
             draft_pack: None,
+            #[cfg(feature = "native-runtime")]
+            diagnostic_key: Box::new(ring::hmac::Key::new(
+                ring::hmac::HMAC_SHA256,
+                uuid::Uuid::new_v4().as_bytes(),
+            )),
+            revocation_quarantine: std::cell::RefCell::new(std::collections::HashSet::new()),
+            scoped_revocation_quarantines: std::cell::RefCell::new(Vec::new()),
+            pending_unresolved_clears: std::cell::RefCell::new(Vec::new()),
+            in_memory_grant_seq: std::cell::Cell::new(Self::current_grant_seq_in(&db)?),
+            next_quarantine_id: std::cell::Cell::new(0),
+            revocation_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(feature = "native-runtime")]
+            stop_quarantined_threads: std::cell::RefCell::new(std::collections::HashSet::new()),
+            #[cfg(feature = "native-runtime")]
+            pending_quarantine_rechecks: std::cell::RefCell::new(std::collections::HashSet::new()),
+            #[cfg(feature = "native-runtime")]
+            preflight_cancelled_threads: std::cell::RefCell::new(std::collections::HashSet::new()),
+            #[cfg(feature = "native-runtime")]
+            preflight_spawned_threads: std::cell::RefCell::new(std::collections::HashSet::new()),
+            #[cfg(feature = "native-runtime")]
+            in_preflight: std::cell::Cell::new(false),
+            #[cfg(feature = "native-runtime")]
+            preflight_quarantined: std::cell::Cell::new(false),
+            #[cfg(feature = "native-runtime")]
+            pending_verified_settlements: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+            #[cfg(feature = "native-runtime")]
+            deferred_not_dispatched_committed: std::cell::RefCell::new(Vec::new()),
+            #[cfg(feature = "native-runtime")]
+            pending_unsent_outbound_cleanups: std::cell::RefCell::new(
+                std::collections::BTreeSet::new(),
+            ),
+            #[cfg(feature = "native-runtime")]
+            op_extra_taints: std::cell::RefCell::new(std::collections::HashMap::new()),
+            #[cfg(feature = "native-runtime")]
+            pending_diagnostics: std::cell::RefCell::new(std::collections::VecDeque::new()),
             db,
             _lock: Some(lock),
             seq: 0,
             runs: vec![],
+            #[cfg(feature = "native-runtime")]
+            recent_lines: std::collections::VecDeque::new(),
             selected: 0,
             lines: Vec::new(),
         };

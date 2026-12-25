@@ -15,6 +15,23 @@ export type SpeechAdapterHandlers = {
   onStart: () => void
   onResult: (p: { interim: string; finalChunk: string; postprocessed?: boolean }) => void
   onError: (code: string) => void
+  /**
+   * Local continuous D1c: recoverable single-segment error while capture loop
+   * continues to the next window or finishes gracefully with prior finals (`R37-P0-02`, `R40-P1-05`).
+   */
+  onSoftSegmentError?: (code: string, opts?: { partialStop?: boolean }) => void
+  /**
+   * Local STT only: notified once a segmented `-sN` session is opened on the
+   * server so parent grant settlement (`finished: true`) binds to the actual
+   * transport session rather than mutable UI mode (`R40-P1-07`).
+   */
+  onSegmentedSessionOpened?: (parentSessionId: string) => void
+  /**
+   * Local STT only: notified once an unsuffixed classic `voice.stt.start` has
+   * been dispatched to the native host so host-side retirement (final/error/abort)
+   * is distinguished from pre-upload local aborts (`R41-P1-05`).
+   */
+  onClassicStartSent?: (sessionId: string) => void
   onEnd: () => void
   /**
    * Local STT only: capture ended → host should dispatch CAPTURE_STOPPED

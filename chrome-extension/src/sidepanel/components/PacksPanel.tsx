@@ -175,6 +175,8 @@ type SceneEditorState = {
   trust_auto_approve_dangerous: boolean
   trust_auto_approve_enterprise: boolean
   trust_allow_all_schemes: boolean
+  source_taints?: number
+  source_thread_ids?: string[]
 }
 
 const emptyEditor = (): SceneEditorState => ({
@@ -617,6 +619,8 @@ export function PacksPanel() {
           // 保守 allowlist 姿态 + 不预勾：建议工具在 meta.suggested_tools 里展示
           tools_mode: "allowlist",
           tools_allow: [],
+          ...(norm.draft.source_taints !== undefined ? { source_taints: norm.draft.source_taints } : {}),
+          ...(norm.draft.source_thread_ids ? { source_thread_ids: norm.draft.source_thread_ids } : {}),
         })
       }
       if (msg?.type === "pack.distill_all_count" && (consume("pack.distill_all_scan") || consume("pack.distill_page"))) {
@@ -672,6 +676,8 @@ export function PacksPanel() {
           system_prompt_append: first.system_prompt_append,
           tools_mode: "allowlist",
           tools_allow: [],
+          ...(first.source_taints !== undefined ? { source_taints: first.source_taints } : {}),
+          ...(first.thread_ids.length > 0 ? { source_thread_ids: first.thread_ids } : {}),
         })
         flash(
           `已归纳 ${norm.drafts.length} 份草稿（扫描 ${norm.scanned} 条 · ${norm.llm_calls} 次 LLM 调用），逐份审阅后手动保存`,
@@ -1290,6 +1296,8 @@ export function PacksPanel() {
       system_prompt_append: d.system_prompt_append,
       tools_mode: "allowlist",
       tools_allow: [],
+      ...(d.source_taints !== undefined ? { source_taints: d.source_taints } : {}),
+      ...(d.thread_ids.length > 0 ? { source_thread_ids: d.thread_ids } : {}),
     })
   }
 
@@ -1459,6 +1467,10 @@ export function PacksPanel() {
       mcp_server_ids: editor.mcp_server_ids,
       tools: toolsPayload,
       trust: trustPayload,
+      ...(editor.source_taints !== undefined ? { source_taints: editor.source_taints } : {}),
+      ...(editor.source_thread_ids && editor.source_thread_ids.length > 0
+        ? { source_thread_ids: editor.source_thread_ids }
+        : {}),
       apply_thread_id: andApply ? state.activeThreadId || undefined : undefined,
       ...(phraseForApply ? { confirmation_phrase: phraseForApply } : {}),
     })

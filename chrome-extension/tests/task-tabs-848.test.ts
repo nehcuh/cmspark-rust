@@ -22,13 +22,19 @@ async function fixture(captureGuard?: () => Promise<DesktopCaptureGuard | undefi
 
 test("automatic close skips a known capture tab, and without a tab id skips silent background tabs it cannot prove are not the share", async () => {
   const known = await fixture(async () => ({ active: true, surface: "browser", tabId: 17 }))
-  assert.equal((await known.guard.close(17, known.request, owner)).data?.reason, "DESKTOP_CAPTURE_SOURCE")
+  const knownRes = await known.guard.close(17, known.request, owner)
+  assert.equal(knownRes.success, false)
+  if (knownRes.success) assert.fail("expected retained failure")
+  assert.equal(knownRes.data.reason, "DESKTOP_CAPTURE_SOURCE")
   assert.equal(known.calls(), 0)
   const other = await fixture(async () => ({ active: true, surface: "browser", tabId: 99 }))
   assert.equal((await other.guard.close(17, other.request, owner)).success, true, "a different known tab id is not the share")
   assert.equal(other.calls(), 1)
   const unproven = await fixture(async () => ({ active: true, surface: "browser", tabId: null }))
-  assert.equal((await unproven.guard.close(17, unproven.request, owner)).data?.reason, "DESKTOP_CAPTURE_SOURCE_UNPROVEN")
+  const unprovenRes = await unproven.guard.close(17, unproven.request, owner)
+  assert.equal(unprovenRes.success, false)
+  if (unprovenRes.success) assert.fail("expected retained failure")
+  assert.equal(unprovenRes.data.reason, "DESKTOP_CAPTURE_SOURCE_UNPROVEN")
   assert.equal(unproven.calls(), 0, "cannot prove this silent background tab is not the shared tab")
   const unknownSurface = await fixture(async () => ({ active: true, surface: "unknown", tabId: null }))
   assert.equal((await unknownSurface.guard.close(17, unknownSurface.request, owner)).success, false)
@@ -45,7 +51,10 @@ test("automatic close skips a known capture tab, and without a tab id skips sile
 
 test("owned background tab closes once; an old claim cannot close another tab lifetime", async () => {
   const f = await fixture()
-  assert.deepEqual(await f.guard.close(17, f.request, owner), { success: true })
+  assert.deepEqual(await f.guard.close(17, f.request, owner), {
+    success: true,
+    data: { dispatched: "close_tab", closed: true, tabId: 17 },
+  })
   assert.equal(f.calls(), 1)
   f.guard.created(17, owner)
   assert.equal((await f.guard.close(17, f.request, owner)).success, false)
@@ -75,7 +84,10 @@ test("explicit release can close its foreground tab but still preserves user ado
 
 test("query-only navigation, other tasks and browser adoption during inspection invalidate cleanup", async () => {
   const f = await fixture(); f.tab({ url: "https://example.test/source?private=two" })
-  assert.equal((await f.guard.close(17, f.request, owner)).data?.reason, "TARGET_CHANGED")
+  const changedRes = await f.guard.close(17, f.request, owner)
+  assert.equal(changedRes.success, false)
+  if (changedRes.success) assert.fail("expected retained failure")
+  assert.equal(changedRes.data.reason, "TARGET_CHANGED")
   assert.equal(f.calls(), 0)
   const other = await fixture(); other.guard.observe(17, { ...owner, execution_id: "22222222-2222-4222-8222-222222222222" })
   assert.equal((await other.guard.close(17, other.request, owner)).success, false)
@@ -90,11 +102,13 @@ test("restart drops ownership to retained-uncertain and another execution cannot
     remove: async () => { throw new Error("restarted worker must not remove") }, edited: async () => false, busy: () => false })
   const lost = await restarted.close(17, f.request, owner)
   assert.equal(lost.success, false)
-  assert.equal(lost.data?.reason, "NOT_OWNED", "a restarted worker cannot prove ownership, so the page stays retained/uncertain")
+  if (lost.success) assert.fail("expected retained failure")
+  assert.equal(lost.data.reason, "NOT_OWNED", "a restarted worker cannot prove ownership, so the page stays retained/uncertain")
   const other = await fixture()
   const foreign = await other.guard.close(17, other.request, { ...owner, execution_id: "22222222-2222-4222-8222-222222222222" })
   assert.equal(foreign.success, false)
-  assert.equal(foreign.data?.reason, "NOT_OWNED")
+  if (foreign.success) assert.fail("expected retained failure")
+  assert.equal(foreign.data.reason, "NOT_OWNED")
   assert.equal(other.calls(), 0)
 })
 

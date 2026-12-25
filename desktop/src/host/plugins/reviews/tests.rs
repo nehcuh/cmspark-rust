@@ -62,6 +62,31 @@ fn no_terminal_or_arbitrary_payload_can_claim_a_review() {
 
 fn request(s: &mut Workspace, peer: u64, tool: &str, params: Value, approve: bool) -> Value {
     let (events, rx) = s.host.browser.dispatch(peer, "a", tool, params).unwrap();
+    let rec = crate::store::taints::Receiver::new(
+        crate::inference::Provider::Local,
+        "http://127.0.0.1:11434/v1",
+        "review-test-model",
+    );
+    if let Some(db) = s.local.as_ref() {
+        db.grant_receiver_category(
+            &rec,
+            crate::store::taints::DataCategory::LocalFilesDisclosure,
+        )
+        .unwrap();
+    }
+    s.host.browser.attach_telemetry(
+        "a",
+        std::sync::Arc::default(),
+        std::sync::Arc::default(),
+        std::sync::Arc::default(),
+        std::sync::Arc::new(crate::host::ActiveClock::new(
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        )),
+        Some(rec),
+        None,
+        None,
+        std::sync::Arc::default(),
+    );
     let challenge = &events[0].1;
     assert_eq!(challenge["auto_confirm_eligible"], false);
     assert_eq!(

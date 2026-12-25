@@ -281,6 +281,13 @@ fn authenticate(raw: TcpStream, shared: &Shared, id: u64) -> Option<WebSocket<St
     #[cfg(not(windows))]
     socket.get_ref().raw.set_write_timeout(Some(POLL)).ok()?;
     socket.get_mut().bytes = Rate::per_second(AUTHENTICATED_BYTES);
+    // Mark peer UI-registered ONLY after `auth.ok` and socket setup succeed so a failed
+    // post-auth setup never leaves an orphaned disconnect marker (`R18-P2-06`).
+    {
+        let mut peers = shared.peers.lock().unwrap();
+        let peer = peers.get_mut(&id)?;
+        peer.ui_registered = true;
+    }
     Some(socket)
 }
 

@@ -20,6 +20,28 @@ export type VoiceAbortReason =
   | "unmount"
   | "engine"
 
+export type VoiceDraftRef = {
+  id: string
+  title: string
+}
+
+export type VoiceDraftProvenance = {
+  privateMaterial?: boolean
+  sourceTaints?: number
+  threadRefs?: VoiceDraftRef[]
+}
+
+export type VoiceDestination = "composer" | "page"
+
+/** Originating tab/document identity bound to a page-targeted PTT session (`R34-P0-03`). */
+export type VoicePageTarget = {
+  tabId: number
+  url: string
+  docId?: string
+  targetToken?: string
+  gestureId?: string
+}
+
 export type VoiceSessionState = {
   phase: VoicePhase
   sessionId: string | null
@@ -35,6 +57,20 @@ export type VoiceSessionState = {
   refineGen: number | null
   /** D1b: raw merged draft after STT (before refine); for undo + dirty check. */
   rawSnapshot: string | null
+  /** Owning thread ID bound to `rawSnapshot` so cross-thread switches cannot leak it (`R31-P0-01`). */
+  rawSnapshotOwner?: string | null
+  /** Complete draft provenance bound to `rawSnapshot` (`R31-P0-01`). */
+  rawSnapshotProvenance?: VoiceDraftProvenance | null
+  /** Session destination bound to `rawSnapshot` so page dictation never restores into composer (`R33-P1-01`). */
+  rawSnapshotDestination?: VoiceDestination | null
+  /** Originating browser tab/document bound to a page refine (`R34-P0-03`). */
+  rawSnapshotPageTarget?: VoicePageTarget | null
+  /** Effective base text used when `rawSnapshot` was created (reflects mid-recording composer edits, `R34-P1-03`). */
+  rawSnapshotBaseText?: string | null
+  /** Composer draft revision at `START_REFINE` to detect mid-refine ref/text changes (`R34-P1-03`). */
+  rawSnapshotDraftRevision?: number | null
+  /** Persisted partial-transcript warning when a trailing segment failed on Stop (`R41-P1-04`). */
+  trailingSegmentWarning?: string | null
 }
 
 export type VoiceEvent =
@@ -57,13 +93,25 @@ export type VoiceEvent =
   | { type: "ENGINE_ERROR"; code: string; message?: string }
   | { type: "ENGINE_END" }
   /** After raw merge: enter refining (refineGen assigned). */
-  | { type: "START_REFINE"; refineGen: number; rawSnapshot: string }
+  | {
+      type: "START_REFINE"
+      refineGen: number
+      sessionId?: string
+      rawSnapshot: string
+      owner?: string | null
+      provenance?: VoiceDraftProvenance | null
+      destination?: VoiceDestination
+      pageTarget?: VoicePageTarget | null
+      baseText?: string | null
+      draftRevision?: number | null
+    }
   | { type: "REFINE_OK"; refineGen: number; text: string; unchanged?: boolean }
   | { type: "REFINE_FAIL"; refineGen: number; code?: string; message?: string }
   | { type: "CANCEL_REFINE" }
   /** Local continuous D1c: segment done; resume listening chrome. */
   | { type: "SEGMENT_CONTINUE" }
   | { type: "DISMISS_BANNER" }
+  | { type: "CLEAR_RAW_SNAPSHOT" }
   | { type: "UNMOUNT" }
 
 export function initialVoiceSession(supported: boolean): VoiceSessionState {
@@ -79,5 +127,12 @@ export function initialVoiceSession(supported: boolean): VoiceSessionState {
     errorCode: null,
     refineGen: null,
     rawSnapshot: null,
+    rawSnapshotOwner: null,
+    rawSnapshotProvenance: null,
+    rawSnapshotDestination: null,
+    rawSnapshotPageTarget: null,
+    rawSnapshotBaseText: null,
+    rawSnapshotDraftRevision: null,
+    trailingSegmentWarning: null,
   }
 }

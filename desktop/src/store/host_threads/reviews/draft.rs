@@ -205,7 +205,7 @@ pub(super) fn mutate(db: &Store, row: i64, m: &Value, create: bool) -> Result<Va
         validate_update(m)?;
     }
     let request = request(m)?;
-    let tx = db.db.unchecked_transaction().map_err(db_error)?;
+    let tx = db.savepoint("draft_mutate")?;
     let hash = digest(&json!([create, m]));
     let previous: Option<(String, String)> = tx
         .query_row(
@@ -274,7 +274,12 @@ pub(super) fn mutate(db: &Store, row: i64, m: &Value, create: bool) -> Result<Va
     {
         return Err("EVIDENCE_CAPACITY".into());
     }
-    tx.commit().map_err(db_error)?;
+    let mut extra = crate::store::taints::TaintSet::public();
+    if super::value_references_browser_observation(&draft) {
+        extra.insert(crate::store::taints::TaintClass::LoggedInChrome);
+    }
+    db.record_evidence_artifact_taints(row, "draft", id, &extra)?;
+    tx.commit()?;
     Ok(reply)
 }
 pub(super) fn read(db: &Store, row: i64, id: &str, render: bool) -> Result<Value> {

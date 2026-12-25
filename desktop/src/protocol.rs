@@ -5,7 +5,7 @@ use crate::Result;
 use serde_json::{Value, json};
 pub mod http;
 mod mcp;
-pub(crate) use mcp::public_item;
+pub(crate) use mcp::{accepts, prompt_args, public_item};
 #[cfg(test)]
 mod tests;
 

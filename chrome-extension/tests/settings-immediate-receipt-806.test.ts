@@ -441,7 +441,7 @@ test("both native permission surfaces review site changes before upgrading witho
     ready(ui, config)
     const status = { tier: "browser", pending: null, available: true, tools_enabled: true,
       revision: crypto.randomUUID(), expires_at: Date.now() + 60000, reason: "", remaining: 251,
-      sites: ["https://old.test"] }
+      grant_version: 2, action_class_v2: true, sites: ["https://old.test"] }
     ui.dispatch({ type: "SET_CONFIG_SNAPSHOT", revision: "epoch:2", config, nativeCruise: status,
       nativeChat: { ready: true, authorized: true, model_name: "local-fixture", protocol: "local" } })
     ui.dispatch({ type: "OPEN_SETTINGS_SECTION", section: "privacy-autonomy" })
@@ -458,7 +458,7 @@ test("both native permission surfaces review site changes before upgrading witho
     control("slot-full_protocol").onClick({ isTrusted: true })
     const review = textOf(render())
     assert.doesNotMatch(review, forbidden)
-    assert.match(review, /同源导航.*提交表单.*纯收件人.*8 小时或 300 次.*新增连接.*清空名单/)
+    assert.match(review, /同源导航.*提交表单.*纯收件人.*8 小时或 300 次.*新增连接.*限定站点名单/)
     assert.equal(control("sites").value, "https://old.test")
     control("phrase").onChange({ target: { value: "我了解风险" } })
     assert.equal(control("arm-confirm").disabled, false)
@@ -973,7 +973,7 @@ test("cruise status in composer and settings follows worker snapshots without ch
   const socket = ui.errorSocket()
   const worker = { id: "owned" }, other = { ...worker, tab: {} }
   const off = {tier:"off", pending:null, expires_at:0, revision:crypto.randomUUID(), remaining:0,
-    tools_enabled:false, available:true, reason:""}
+    tools_enabled:false, available:true, reason:"", grant_version:2, action_class_v2:true}
   const frame = { type:"config.updated", config_revision:"epoch:2",
     config:{native_approval_policy:policy, native_cruise:off} }
   socket.send(frame, other)
@@ -991,7 +991,7 @@ test("cruise status in composer and settings follows worker snapshots without ch
   assert.equal(picker().props.status.pending,"full")
   assert.match(textOf(chip()), /每次确认/)
   ui.find(ui.renderPicker(), n => n.type?.name === "StopCruise", "cancel or revoke")
-  socket.send({ ...status, tier:"full",pending:null, tools_enabled:true, remaining:297,
+  socket.send({ ...status, tier:"full",pending:null, tools_enabled:true, remaining:297, sites:["https://example.org"],
     expires_at:Date.now()+60000,revision:crypto.randomUUID() }, worker)
   assert.match(textOf(chip()), /全自动巡航/)
   ui.dispatch({ type:"OPEN_SETTINGS_SECTION",section:"privacy-autonomy" })

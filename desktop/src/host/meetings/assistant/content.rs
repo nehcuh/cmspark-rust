@@ -5,7 +5,12 @@ pub(in crate::host::meetings) struct Notes {
     pub(super) draft: String,
     pub(super) selected: Vec<Value>,
     pub(super) minutes: Value,
+    pub(super) minutes_taints: crate::store::taints::TaintSet,
     pub(super) reference: String,
+    pub(super) reference_taints: crate::store::taints::TaintSet,
+    pub(super) pending_import_taints: crate::store::taints::TaintSet,
+    pub(super) imported_reference_taints:
+        std::collections::BTreeMap<String, crate::store::taints::TaintSet>,
     pub(super) name: String,
     pub(super) translated: Vec<Value>,
     pub(super) history: Option<(String, Vec<Value>)>,
@@ -47,14 +52,38 @@ impl Notes {
             self.minutes["stale"] = json!(true);
         }
     }
+    #[cfg(test)]
     pub(super) fn add(&mut self, kind: &str, name: &str, body: &str) -> Api<Value> {
+        self.add_with_taints(kind, name, body, None)
+    }
+    pub(super) fn add_with_taints(
+        &mut self,
+        kind: &str,
+        name: &str,
+        body: &str,
+        taints: Option<crate::store::taints::TaintSet>,
+    ) -> Api<Value> {
         clean(name, 255)?;
         let body = clean(body.trim(), 100_000)?;
         if name.trim().is_empty() || name.contains(char::is_control) || body.is_empty() {
             return Err(BAD);
         }
         let key = hash(&json!([kind, name, body]).to_string());
-        if !self.selected.iter().any(|v| v["key"] == key) {
+        if let Some(existing) = self.selected.iter_mut().find(|v| v["key"] == key) {
+            if let Some(incoming) = taints {
+                let mut merged = existing
+                    .get("source_taints")
+                    .and_then(Value::as_i64)
+                    .map(|m| crate::store::taints::TaintSet::from_db(Some(m)))
+                    .unwrap_or_else(|| {
+                        crate::store::taints::TaintSet::singleton(
+                            crate::store::taints::TaintClass::PrivateLocal,
+                        )
+                    });
+                merged.union_with(&incoming);
+                existing["source_taints"] = json!(merged.to_mask());
+            }
+        } else {
             if self.selected.len() >= 16
                 || self
                     .selected
@@ -72,11 +101,41 @@ impl Notes {
             {
                 return Err("too_long");
             }
-            self.selected
-                .push(json!({"key":key,"kind":kind,"name":name,"text":body}));
+            let mut item = json!({"key":key,"kind":kind,"name":name,"text":body});
+            if let Some(t) = taints {
+                item["source_taints"] = json!(t.to_mask());
+            }
+            self.selected.push(item);
             self.changed();
         }
         Ok(self.materials())
+    }
+    pub(super) fn selected_for_model(&self) -> Vec<Value> {
+        self.selected
+            .iter()
+            .map(|entry| {
+                json!({
+                    "key": entry["key"],
+                    "kind": entry["kind"],
+                    "name": entry["name"],
+                    "text": entry["text"],
+                })
+            })
+            .collect()
+    }
+    pub(super) fn selected_taints(&self) -> crate::store::taints::TaintSet {
+        let mut t = crate::store::taints::TaintSet::singleton(
+            crate::store::taints::TaintClass::PrivateLocal,
+        );
+        for entry in &self.selected {
+            if let Some(mask) = entry.get("source_taints").and_then(Value::as_i64) {
+                t.union_with(&crate::store::taints::TaintSet::from_db(Some(mask)));
+            }
+        }
+        if !self.reference.trim().is_empty() {
+            t.union_with(&self.reference_taints);
+        }
+        t
     }
 }
 impl Meeting {
@@ -126,16 +185,40 @@ pub(super) enum Outcome {
     Visual(Vec<Value>, Vec<Value>),
     Reply(Value),
     Add(String, String, String),
+    ImportedReference(String, String),
     Reference(String, String, Arc<Archive>),
     Transcript(transcript::Edit),
     Minutes {
         minutes: Value,
         file: Arc<Archive>,
         manual: bool,
+        source_taints: crate::store::taints::TaintSet,
     },
     Translation(Value, Arc<Archive>),
     Answer(Value, Vec<Value>),
     Live(Value),
+}
+
+fn recover_material_taints(
+    db: &Store,
+    body: &str,
+    conservative_unknown: bool,
+) -> crate::store::taints::TaintSet {
+    let mut recovered =
+        crate::store::taints::TaintSet::singleton(crate::store::taints::TaintClass::PrivateLocal);
+    let mut matched_known = false;
+    if let Ok(Some(crafted)) = db.crafted_skill_taints_for_body(body) {
+        recovered.union_with(&crafted);
+        matched_known = true;
+    }
+    if let Ok(Some(doc_taints)) = db.panel_document_taints_for_body(body) {
+        recovered.union_with(&doc_taints);
+        matched_known = true;
+    }
+    if !matched_known && conservative_unknown {
+        recovered.insert(crate::store::taints::TaintClass::UnknownLegacy);
+    }
+    recovered
 }
 
 pub(super) fn stage(dir: &Path, kind: Kind, body: &str) -> Api<Arc<Archive>> {
@@ -150,29 +233,108 @@ impl Assistant {
                 if s.recording() {
                     return Err(BUSY);
                 }
-                s.notes.add(&kind, &name, &body)
+                let recovered = recover_material_taints(db, &body, true);
+                s.notes
+                    .add_with_taints(&kind, &name, &body, Some(recovered))
+            }
+            Outcome::ImportedReference(name, body) => {
+                let recovered = recover_material_taints(db, &body, true);
+                let body_key = format!("body:{}", hash(body.trim()));
+                s.notes.pending_import_taints.union_with(&recovered);
+                s.notes
+                    .imported_reference_taints
+                    .entry(body_key.clone())
+                    .or_insert_with(|| {
+                        crate::store::taints::TaintSet::singleton(
+                            crate::store::taints::TaintClass::PrivateLocal,
+                        )
+                    })
+                    .union_with(&recovered);
+                for key in [body_key, format!("meeting:{}", s.id)] {
+                    if key == "meeting:" {
+                        continue;
+                    }
+                    let entry = self.imported_references.entry(key).or_insert_with(|| {
+                        crate::store::taints::TaintSet::singleton(
+                            crate::store::taints::TaintClass::PrivateLocal,
+                        )
+                    });
+                    entry.union_with(&recovered);
+                }
+                Ok(json!({
+                    "type": "meeting.reference_imported",
+                    "v": 1,
+                    "reference": {"name": name, "text": body}
+                }))
             }
             Outcome::Reference(name, body, file) => {
                 if s.recording() {
                     return Err(BUSY);
                 }
-                file.publish(db, Kind::Transcribe, s.source(), "Chrome 扩展 · 参考笔记")
-                    .map_err(|_| SAVE)?;
+                let clearing = body.trim().is_empty();
+                let mut ref_taints = if clearing {
+                    crate::store::taints::TaintSet::singleton(
+                        crate::store::taints::TaintClass::PrivateLocal,
+                    )
+                } else {
+                    let mut recovered = recover_material_taints(db, &body, false);
+                    // Preserve existing reference classification across non-empty edits
+                    // and across assistant revoke/reapprove cycles (R10-P0-01).
+                    recovered.union_with(&s.notes.reference_taints);
+                    recovered.union_with(&s.notes.pending_import_taints);
+                    let body_key = format!("body:{}", hash(body.trim()));
+                    if let Some(imported) = s.notes.imported_reference_taints.get(&body_key) {
+                        recovered.union_with(imported);
+                    }
+                    if let Some(imported) = self.imported_references.get(&body_key) {
+                        recovered.union_with(imported);
+                    }
+                    if !s.id.is_empty()
+                        && let Some(imported) =
+                            self.imported_references.get(&format!("meeting:{}", s.id))
+                    {
+                        recovered.union_with(imported);
+                    }
+                    recovered
+                };
+                ref_taints.insert(crate::store::taints::TaintClass::PrivateLocal);
+                file.publish_with_taints(
+                    db,
+                    Kind::Transcribe,
+                    s.source(),
+                    "Chrome 扩展 · 参考笔记",
+                    &ref_taints,
+                )
+                .map_err(|_| SAVE)?;
+                // Commit clearing mutations ONLY after archive publication succeeds (R11-P0-01).
+                if clearing {
+                    s.notes.pending_import_taints = crate::store::taints::TaintSet::public();
+                    s.notes.imported_reference_taints.clear();
+                    self.imported_references
+                        .remove(&format!("meeting:{}", s.id));
+                }
                 s.notes.changed();
                 s.notes.name = name;
                 s.notes.reference = body;
+                s.notes.reference_taints = ref_taints;
                 Ok(s.updated())
             }
             Outcome::Transcript(edit) => edit.save(s, db),
             Outcome::Minutes {
-                minutes,
+                mut minutes,
                 file,
                 manual,
+                source_taints,
             } => {
                 if s.recording() {
                     return Err(BUSY);
                 }
-                file.publish(
+                let mut combined_taints = source_taints;
+                if manual {
+                    combined_taints.union_with(&s.notes.minutes_taints);
+                }
+                combined_taints.insert(crate::store::taints::TaintClass::PrivateLocal);
+                file.publish_with_taints(
                     db,
                     Kind::Minutes,
                     s.source(),
@@ -181,8 +343,11 @@ impl Assistant {
                     } else {
                         "Chrome 扩展 · 本机模型纪要"
                     },
+                    &combined_taints,
                 )
                 .map_err(|_| SAVE)?;
+                minutes["source_taints"] = json!(combined_taints.to_mask());
+                s.notes.minutes_taints = combined_taints;
                 s.notes.minutes = minutes;
                 s.notes.history = None;
                 if manual {

@@ -284,19 +284,19 @@ impl Workspace {
                             .ghost()
                             .label("在新对话跟进")
                             .on_click(cx.listener(move |s, _, w, cx| {
-                                if s.local
-                                    .as_ref()
-                                    .and_then(|db| db.schedule_receipt(run).ok().flatten())
-                                    .is_some_and(|r| {
-                                        r.job.saved()
-                                            && r.drafts
-                                                .iter()
-                                                .any(|(i, t)| *i == index && *t == expected)
-                                    })
-                                {
-                                    s.discuss_material(
+                                if let Some(run_taints) = s.local.as_ref().and_then(|db| {
+                                    let r = db.schedule_receipt(run).ok().flatten()?;
+                                    (r.job.saved()
+                                        && r.drafts
+                                            .iter()
+                                            .any(|(i, t)| *i == index && *t == expected))
+                                    .then(|| db.schedule_run_taints(run).ok())
+                                    .flatten()
+                                }) {
+                                    s.discuss_material_with_taints(
                                         format!("任务 #{run} 第 {} 步\n{expected}", index + 1),
                                         &[],
+                                        Some(run_taints),
                                         w,
                                         cx,
                                     );

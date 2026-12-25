@@ -47,23 +47,27 @@ export function buildSpaScrollExpression(
         }
         return best;
       }
+      var threshold = dy === 0 ? 1 : Math.min(2, Math.abs(dy));
       var winBefore = window.scrollY || document.documentElement.scrollTop || 0;
       var target = pickScrollable();
       if (target) {
         var before = target.scrollTop;
         target.scrollBy({ left: dx, top: dy, behavior: "auto" });
-        if (Math.abs(target.scrollTop - before) < 2 && dy !== 0) target.scrollTop = before + dy;
-        try {
-          var r = target.getBoundingClientRect();
-          target.dispatchEvent(new WheelEvent("wheel", {
-            bubbles: true, cancelable: true, deltaX: dx, deltaY: dy,
-            clientX: r.left + Math.min(r.width / 2, 200),
-            clientY: r.top + Math.min(r.height / 2, 200)
-          }));
-        } catch (e) {}
+        if (Math.abs(target.scrollTop - before) < threshold && dy !== 0) target.scrollTop = before + dy;
         var after = target.scrollTop;
+        if (Math.abs(after - before) < threshold) {
+          try {
+            var r = target.getBoundingClientRect();
+            target.dispatchEvent(new WheelEvent("wheel", {
+              bubbles: true, cancelable: true, deltaX: dx, deltaY: dy,
+              clientX: r.left + Math.min(r.width / 2, 200),
+              clientY: r.top + Math.min(r.height / 2, 200)
+            }));
+          } catch (e) {}
+          after = target.scrollTop;
+        }
         return {
-          mode: "element", moved: Math.abs(after - before) >= 2,
+          mode: "element", moved: Math.abs(after - before) >= threshold,
           before: before, after: after, deltaRequested: dy,
           tag: target.tagName, testid: target.getAttribute("data-testid"),
           scrollHeight: target.scrollHeight, clientHeight: target.clientHeight,
@@ -71,15 +75,18 @@ export function buildSpaScrollExpression(
         };
       }
       window.scrollBy(dx, dy);
-      try {
-        document.dispatchEvent(new WheelEvent("wheel", {
-          bubbles: true, cancelable: true, deltaX: dx, deltaY: dy,
-          clientX: wheelX, clientY: wheelY
-        }));
-      } catch (e) {}
       var winAfter = window.scrollY || document.documentElement.scrollTop || 0;
+      if (Math.abs(winAfter - winBefore) < threshold) {
+        try {
+          document.dispatchEvent(new WheelEvent("wheel", {
+            bubbles: true, cancelable: true, deltaX: dx, deltaY: dy,
+            clientX: wheelX, clientY: wheelY
+          }));
+        } catch (e) {}
+        winAfter = window.scrollY || document.documentElement.scrollTop || 0;
+      }
       return {
-        mode: "window", moved: Math.abs(winAfter - winBefore) >= 2,
+        mode: "window", moved: Math.abs(winAfter - winBefore) >= threshold,
         before: winBefore, after: winAfter, deltaRequested: dy, windowScrollY: winAfter
       };
     })()`

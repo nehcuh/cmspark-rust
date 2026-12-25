@@ -81,6 +81,16 @@ impl Store {
         let body = minutes_text(response["content"].as_str().ok_or(INVALID)?, true)?;
         Ok(json!({"kind":entry.kind,"name":entry.name,"text":body}))
     }
+
+    pub(crate) fn minutes_material_with_taints(
+        &self,
+        entry: &MinutesEntry,
+    ) -> Result<(Value, crate::store::taints::TaintSet)> {
+        let mut item = self.minutes_material(entry)?;
+        let taints = self.document_taints(entry.kind == "skill", &entry.id)?;
+        item["source_taints"] = json!(taints.to_mask());
+        Ok((item, taints))
+    }
 }
 
 #[cfg(test)]

@@ -120,23 +120,30 @@ const model = createServer(async(req,res)=>{
     assert(!r.tools?.some(t=>t.function.name==="execution_contract_propose"))
     if (r.messages.findLast(m=>m.role==="user")?.content==="loop-needs-user") {
       const invoke=(id,name,args)=>({id,type:"function",function:{name,arguments:JSON.stringify(args)}})
-      const finish=receipt?.error_code==="skipped_after_blocker"
-      if(finish){
+      const pausedReceipt=receipt?.data?.status==="paused"
+      const preflightRejected=receipt?.success===false
+      if(pausedReceipt){
         assert.equal(r.tools,undefined)
-        assert.deepEqual(JSON.parse(r.messages.at(-2).content).data,{status:"paused",item_id:"live:0"})
+        assert.deepEqual(receipt.data,{status:"paused",item_id:"live:0"})
+      } else if(preflightRejected){
+        // Phase 1A whole-batch preflight rejects trailing tools after `loop_declare_blocked`
+        // before executing ANY tool in the batch; model recovers by declaring blocked alone.
+        assert(r.tools.some(t=>t.function.name==="loop_declare_blocked"))
       } else {
         assert(r.tools.some(t=>t.function.name==="loop_declare_blocked"))
         if(receipt)assert.equal(receipt.data.items[0].done,false)
       }
-      const tool_calls=receipt ? [
+      const tool_calls=preflightRejected ? [
+        invoke("block-solo","loop_declare_blocked",{item_id:"live:0",reason:"请确认目标工作区"}),
+      ] : receipt ? [
         invoke("block","loop_declare_blocked",{item_id:"live:0",reason:"请确认目标工作区"}),
         invoke("must-not-execute","list_tabs",{}),
       ] : [
         invoke("plan","run_progress_propose",{items:[{text:"核对工作区",tool:"list_tabs",done:true}]}),
       ]
-      const message=finish ? {role:"assistant",content:"请确认目标工作区"} : {role:"assistant",content:null,tool_calls}
+      const message=pausedReceipt ? {role:"assistant",content:"请确认目标工作区"} : {role:"assistant",content:null,tool_calls}
       res.writeHead(200,{"Content-Type":"application/json"})
-      return res.end(JSON.stringify({choices:[{index:0,message,finish_reason:finish?"stop":"tool_calls"}],usage}))
+      return res.end(JSON.stringify({choices:[{index:0,message,finish_reason:pausedReceipt?"stop":"tool_calls"}],usage}))
     }
     if(input.content==="whitelist-only"){
       res.writeHead(200,{"Content-Type":"application/json"})
@@ -226,7 +233,7 @@ try{
     const rpc=async(type,data={},expected)=>{
       const id=data.id??("test-"+(++seq))
       send({type,...data,id})
-      const reply=await take(queue,m=>m.id===id,data.op?type+"/"+data.op:type)
+      const reply=await take(queue,m=>m.id===id&&m.type!=="file.upload_status",data.op?type+"/"+data.op:type)
       if(expected)assert.equal(reply.type,expected,JSON.stringify(reply).slice(0,240))
       return reply
     }
@@ -449,6 +456,7 @@ try{
     await a.rpc("config.set",{config_revision:limits.config_revision,config:{file_upload_max_tokens:settings.config.file_upload.max_file_tokens}},"config.updated")
     console.log("PASS lower per-document budget enforced before submission across authenticated panels")
   }
+  await command("grant-fixture-disclosure")
   a.send(upload)
   assert.equal((await a.next("chat.user","docs")).content,"总结\n📎 memo.txt")
   assert.equal((await a.next("chat.done","docs")).content,"来自总结\n📎 memo.txt")

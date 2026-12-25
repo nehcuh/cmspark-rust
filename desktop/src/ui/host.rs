@@ -4,6 +4,24 @@ use crate::host::wire::PORT;
 #[cfg(test)]
 mod tests;
 
+/// Explicit tri-state representation for Settings receiver grant reads so a
+/// transient SQLite contention error never disguises an active grant as absent
+/// or disables revocation (`R16-P1-05`).
+#[derive(Clone, Debug)]
+pub(crate) enum GrantReadState {
+    NoReceiver,
+    Loaded(crate::store::taints::ReceiverGrants),
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GrantSwitchModel {
+    pub checked: bool,
+    pub disabled: bool,
+    pub force_revoke: bool,
+    pub unknown: bool,
+}
+
 impl Workspace {
     pub(super) fn quick_pair(&mut self, cx: &mut Context<Self>) {
         let note = match self.pair_extension(cx) {
@@ -72,6 +90,7 @@ impl Workspace {
                             })
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.toggle_host_tools();
+                                s.ensure_deferred_flush_if_needed(cx);
                                 s.broadcast_cruise();
                                 cx.notify();
                             })),
@@ -109,9 +128,9 @@ impl Workspace {
                 .child(format!("Chrome 申请「{}」",tier.label())))
                 .child(muted(format!("本机模型 · {} · {}",self.chosen,self.endpoint),cx))
                 .child(muted(format!("申请范围 · {}",state.review_scope()),cx))
-                .child(muted("允许读取并留存网页摘录、观察控件、滚动、翻页、悬停、等待、同源导航和开关任务页。未限定站点时还可自动列出普通标签。",cx))
-                .when(tier>=Tier::Full,|p|p.child(muted("还允许点击、拖放、选择和填写。未限定站点时可查找本对话。网页可能立即提交内容或更改数据。",cx)))
-                .when(tier==Tier::Protocol,|p|p.child(muted("另允许用获批网页中可见的纯收件人链接打开邮件草稿（不发送），以及打开经过核验的跨站公开文档。不会授予任意脚本或系统命令权限。",cx)))
+                .child(muted("仅在所选站点内自动允许读取网页正文与结构、观察控件、滚动、翻页、等待和同源链接跳转（单站点时可自动打开该站点首页）。列出全部标签页、悬停、双击、拖放、关闭标签仍逐次确认。",cx))
+                .when(tier>=Tier::Full,|p|p.child(muted("点击、输入、表单填写、下拉选择、聚焦回车与跨源提交仍逐次确认；敏感表单强制人工接管。",cx)))
+                .when(tier==Tier::Protocol,|p|p.child(muted("另允许在获批站点内经逐次确认后，使用页面可见的纯收件人链接打开空白邮件草稿（不发送），以及打开经过核验的跨站公开文档。不会授予任意脚本或系统命令权限。",cx)))
                 .child(muted("请在申请后 90 秒内确认。仅适用于本次连接中新发起的普通本机模型对话，最长 8 小时或 300 次。切换模型、关闭工具、断开或新增连接即撤销。网页内容可能诱导误操作。",cx))
                 .child(h_flex().gap_2().flex_wrap()
                     .child(Button::new("cruise-deny").label("拒绝").on_click(cx.listener(move|s,_,_,cx|s.review_cruise(id,false,cx))))
@@ -239,13 +258,498 @@ impl Workspace {
         area
     }
 
+    pub(crate) fn grant_read_state(
+        &self,
+        receiver: Option<&crate::store::taints::Receiver>,
+    ) -> GrantReadState {
+        let Some(rec) = receiver else {
+            return GrantReadState::NoReceiver;
+        };
+        match self
+            .local
+            .as_ref()
+            .map(|db| db.with_nonblocking_busy_timeout_ref(|db| db.receiver_grants(rec)))
+        {
+            Some(Ok(grants)) => GrantReadState::Loaded(grants),
+            _ => GrantReadState::Unavailable,
+        }
+    }
+
+    pub(crate) fn grant_switch_model(
+        &self,
+        receiver: Option<&crate::store::taints::Receiver>,
+        state: &GrantReadState,
+        cat: crate::store::taints::DataCategory,
+    ) -> GrantSwitchModel {
+        let base_locked =
+            self.studio.quitting || self.studio.migration.busy() || receiver.is_none();
+        match state {
+            GrantReadState::NoReceiver => GrantSwitchModel {
+                checked: false,
+                disabled: true,
+                force_revoke: false,
+                unknown: false,
+            },
+            GrantReadState::Loaded(grants) => {
+                let granted = receiver.is_some_and(|r| grants.permits_category(r, cat));
+                GrantSwitchModel {
+                    checked: granted,
+                    disabled: base_locked || (!granted && self.has_active_model_work()),
+                    force_revoke: false,
+                    unknown: false,
+                }
+            }
+            GrantReadState::Unavailable => GrantSwitchModel {
+                checked: true,
+                disabled: base_locked,
+                force_revoke: true,
+                unknown: true,
+            },
+        }
+    }
+
+    pub(super) fn research_and_disclosure_panel(&self, cx: &Context<Self>) -> Div {
+        use crate::host::research::{ResearchSurface, SearchProvider};
+        use crate::store::taints::DataCategory;
+        use component::switch::Switch;
+
+        let receiver = self.current_receiver();
+        let fp = receiver.as_ref().map(|r| r.fingerprint());
+        let consent = &self.host.research_consent;
+        let same_receiver =
+            fp.is_some() && consent.receiver_fingerprint.as_deref() == fp.as_deref();
+        let surface_on = |s: ResearchSurface| same_receiver && consent.surfaces.contains(&s);
+        let provider_on =
+            |p: SearchProvider| same_receiver && consent.search_providers.contains(&p);
+        let proxy_on = same_receiver && consent.proxy_compat;
+        let grant_state = self.grant_read_state(receiver.as_ref());
+        let grants_unavailable = matches!(grant_state, GrantReadState::Unavailable);
+        let locked = self.busy() || self.studio.quitting || receiver.is_none();
+
+        let receiver_summary = receiver
+            .as_ref()
+            .map(|r| {
+                format!(
+                    "当前接收方：{} · {} · {}",
+                    r.provider, r.normalized_base, r.model
+                )
+            })
+            .unwrap_or_else(|| "请先在「模型」中选择接收方，各项授权均按接收方独立绑定。".into());
+
+        super::studio::box_view(cx)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(icon("search").text_color(cx.theme().primary))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("公开研究与接收方数据外发授权"),
+                    ),
+            )
+            .child(muted(receiver_summary, cx))
+            .child(muted(
+                "更换模型或网关地址后，下方所有授权自动失效（127.0.0.1 本机网关亦可能转发上游）。",
+                cx,
+            ))
+            .child({
+                let surface_locked = |surface: ResearchSurface| {
+                    let on = surface_on(surface);
+                    self.studio.quitting
+                        || self.studio.migration.busy()
+                        || receiver.is_none()
+                        || (!on
+                            && (self.has_active_model_work()
+                                || self.host.research_prompt.is_some()))
+                };
+                h_flex()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(
+                        Switch::new("research-surface-main")
+                            .small()
+                            .label("主窗口公开研究")
+                            .checked(surface_on(ResearchSurface::Main))
+                            .disabled(surface_locked(ResearchSurface::Main))
+                            .on_change(cx.listener(|s, _, w, cx| {
+                                s.toggle_research_surface(ResearchSurface::Main, w, cx);
+                            })),
+                    )
+                    .child(
+                        Switch::new("research-surface-mini")
+                            .small()
+                            .label("Mini 公开研究")
+                            .checked(surface_on(ResearchSurface::Mini))
+                            .disabled(surface_locked(ResearchSurface::Mini))
+                            .on_change(cx.listener(|s, _, w, cx| {
+                                s.toggle_research_surface(ResearchSurface::Mini, w, cx);
+                            })),
+                    )
+                    .child(
+                        Switch::new("research-surface-sidepanel")
+                            .small()
+                            .label("侧栏公开研究")
+                            .checked(surface_on(ResearchSurface::Sidepanel))
+                            .disabled(surface_locked(ResearchSurface::Sidepanel))
+                            .on_change(cx.listener(|s, _, w, cx| {
+                                s.toggle_research_surface(ResearchSurface::Sidepanel, w, cx);
+                            })),
+                    )
+                    .when(
+                        self.host.sidepanel_quarantined_after_revocation_failure,
+                        |row| {
+                            row.child(
+                                Button::new("research-sidepanel-optout-clear")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("确认关闭隔离")
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.resolve_sidepanel_emergency_opt_out(cx);
+                                    })),
+                            )
+                        },
+                    )
+            })
+            .child({
+                let provider_locked = |provider: SearchProvider| {
+                    let on = provider_on(provider);
+                    self.studio.quitting
+                        || self.studio.migration.busy()
+                        || receiver.is_none()
+                        || (!on
+                            && (self.has_active_model_work()
+                                || self.host.research_prompt.is_some()))
+                };
+                h_flex()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(
+                        Switch::new("research-provider-duckduckgo")
+                            .small()
+                            .label("搜索商：DuckDuckGo")
+                            .checked(provider_on(SearchProvider::DuckDuckGo))
+                            .disabled(provider_locked(SearchProvider::DuckDuckGo))
+                            .on_change(cx.listener(|s, _, w, cx| {
+                                s.toggle_search_provider(SearchProvider::DuckDuckGo, w, cx);
+                            })),
+                    )
+                    .child(
+                        Switch::new("research-provider-bing")
+                            .small()
+                            .label("搜索商：Bing")
+                            .checked(provider_on(SearchProvider::Bing))
+                            .disabled(provider_locked(SearchProvider::Bing))
+                            .on_change(cx.listener(|s, _, w, cx| {
+                                s.toggle_search_provider(SearchProvider::Bing, w, cx);
+                            })),
+                    )
+                    .child(
+                        Switch::new("research-proxy-compat")
+                            .small()
+                            .label("代理兼容（198.18/15）")
+                            .checked(proxy_on)
+                            .disabled(locked)
+                            .on_change(cx.listener(|s, _, w, cx| {
+                                s.toggle_research_proxy_compat(w, cx);
+                            })),
+                    )
+            })
+            .child({
+                let rec_local = receiver.clone();
+                let rec_tab = receiver.clone();
+                let rec_chrome = receiver.clone();
+                let rec_visual = receiver.clone();
+                let sw_local = self.grant_switch_model(
+                    receiver.as_ref(),
+                    &grant_state,
+                    DataCategory::LocalFilesDisclosure,
+                );
+                let sw_tab = self.grant_switch_model(
+                    receiver.as_ref(),
+                    &grant_state,
+                    DataCategory::TabMetadataDisclosure,
+                );
+                let sw_chrome = self.grant_switch_model(
+                    receiver.as_ref(),
+                    &grant_state,
+                    DataCategory::LoggedInChromeRead,
+                );
+                let sw_visual = self.grant_switch_model(
+                    receiver.as_ref(),
+                    &grant_state,
+                    DataCategory::VisualFrames,
+                );
+                let mut block = v_flex().gap_2();
+                if grants_unavailable {
+                    block = block.child(muted(
+                        "授权状态暂时无法读取（数据库忙），仅允许撤销当前接收方授权，禁止新增授权。",
+                        cx,
+                    ));
+                }
+                block = block.child(
+                    h_flex()
+                        .gap_3()
+                        .flex_wrap()
+                        .child(
+                            Switch::new("grant-local-files")
+                                .small()
+                                .label(if sw_local.unknown {
+                                    "本机文件外发（状态未知·点此撤销）"
+                                } else {
+                                    "本机文件外发"
+                                })
+                                .checked(sw_local.checked)
+                                .disabled(sw_local.disabled)
+                                .on_change(cx.listener(move |s, enabled: &bool, w, cx| {
+                                    let next = if sw_local.force_revoke { false } else { *enabled };
+                                    s.set_receiver_grant_for(
+                                        crate::host::research::ReceiverTarget::Current,
+                                        DataCategory::LocalFilesDisclosure,
+                                        next,
+                                        rec_local.clone(),
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Switch::new("grant-tab-metadata")
+                                .small()
+                                .label(if sw_tab.unknown {
+                                    "标签元数据外发（状态未知·点此撤销）"
+                                } else {
+                                    "标签元数据外发"
+                                })
+                                .checked(sw_tab.checked)
+                                .disabled(sw_tab.disabled)
+                                .on_change(cx.listener(move |s, enabled: &bool, w, cx| {
+                                    let next = if sw_tab.force_revoke { false } else { *enabled };
+                                    s.set_receiver_grant_for(
+                                        crate::host::research::ReceiverTarget::Current,
+                                        DataCategory::TabMetadataDisclosure,
+                                        next,
+                                        rec_tab.clone(),
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Switch::new("grant-logged-in-chrome")
+                                .small()
+                                .label(if sw_chrome.unknown {
+                                    "已登录 Chrome 外发（状态未知·点此撤销）"
+                                } else {
+                                    "已登录 Chrome 外发"
+                                })
+                                .checked(sw_chrome.checked)
+                                .disabled(sw_chrome.disabled)
+                                .on_change(cx.listener(move |s, enabled: &bool, w, cx| {
+                                    let next = if sw_chrome.force_revoke { false } else { *enabled };
+                                    s.set_receiver_grant_for(
+                                        crate::host::research::ReceiverTarget::Current,
+                                        DataCategory::LoggedInChromeRead,
+                                        next,
+                                        rec_chrome.clone(),
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Switch::new("grant-visual-frames")
+                                .small()
+                                .label(if sw_visual.unknown {
+                                    "视觉画面外发（状态未知·点此撤销）"
+                                } else {
+                                    "视觉画面外发"
+                                })
+                                .checked(sw_visual.checked)
+                                .disabled(sw_visual.disabled)
+                                .on_change(cx.listener(move |s, enabled: &bool, w, cx| {
+                                    let next = if sw_visual.force_revoke { false } else { *enabled };
+                                    s.set_receiver_grant_for(
+                                        crate::host::research::ReceiverTarget::Current,
+                                        DataCategory::VisualFrames,
+                                        next,
+                                        rec_visual.clone(),
+                                        w,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                );
+                let pinned_minutes = self.pinned_minutes_receiver_for_ui().filter(|(m, _)| {
+                    receiver
+                        .as_ref()
+                        .is_none_or(|c| c.fingerprint() != m.fingerprint())
+                });
+                if let Some((mrec, lookup_failed)) = pinned_minutes {
+                    let mgrant_state = if lookup_failed {
+                        GrantReadState::Unavailable
+                    } else {
+                        self.grant_read_state(Some(&mrec))
+                    };
+                    let msw_local = self.grant_switch_model(
+                        Some(&mrec),
+                        &mgrant_state,
+                        DataCategory::LocalFilesDisclosure,
+                    );
+                    let msw_tab = self.grant_switch_model(
+                        Some(&mrec),
+                        &mgrant_state,
+                        DataCategory::TabMetadataDisclosure,
+                    );
+                    let msw_chrome = self.grant_switch_model(
+                        Some(&mrec),
+                        &mgrant_state,
+                        DataCategory::LoggedInChromeRead,
+                    );
+                    let msw_visual = self.grant_switch_model(
+                        Some(&mrec),
+                        &mgrant_state,
+                        DataCategory::VisualFrames,
+                    );
+                    let mrec_local = mrec.clone();
+                    let mrec_tab = mrec.clone();
+                    let mrec_chrome = mrec.clone();
+                    let mrec_visual = mrec.clone();
+                    block = block.child(muted(
+                        format!(
+                            "会议纪要固定接收方（独立于对话模型）：{} · {} · {}",
+                            mrec.provider, mrec.normalized_base, mrec.model
+                        ),
+                        cx,
+                    ));
+                    if matches!(mgrant_state, GrantReadState::Unavailable) {
+                        block = block.child(muted(
+                            "纪要接收方授权状态暂时无法读取（数据库忙），仅允许撤销，禁止新增授权。",
+                            cx,
+                        ));
+                    }
+                    block = block.child(
+                        h_flex()
+                            .gap_3()
+                            .flex_wrap()
+                            .child(
+                                Switch::new("grant-minutes-local-files")
+                                    .small()
+                                    .label(if msw_local.unknown {
+                                        "纪要·本机文件外发（状态未知·点此撤销）"
+                                    } else {
+                                        "纪要·本机文件外发"
+                                    })
+                                    .checked(msw_local.checked)
+                                    .disabled(msw_local.disabled)
+                                    .on_change(cx.listener(move |s, enabled: &bool, w, cx| {
+                                        let next = if msw_local.force_revoke {
+                                            false
+                                        } else {
+                                            *enabled
+                                        };
+                                        s.set_receiver_grant_for(
+                                            crate::host::research::ReceiverTarget::Minutes,
+                                            DataCategory::LocalFilesDisclosure,
+                                            next,
+                                            Some(mrec_local.clone()),
+                                            w,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Switch::new("grant-minutes-tab-metadata")
+                                    .small()
+                                    .label(if msw_tab.unknown {
+                                        "纪要·标签元数据外发（状态未知·点此撤销）"
+                                    } else {
+                                        "纪要·标签元数据外发"
+                                    })
+                                    .checked(msw_tab.checked)
+                                    .disabled(msw_tab.disabled)
+                                    .on_change(cx.listener(move |s, enabled: &bool, w, cx| {
+                                        let next = if msw_tab.force_revoke {
+                                            false
+                                        } else {
+                                            *enabled
+                                        };
+                                        s.set_receiver_grant_for(
+                                            crate::host::research::ReceiverTarget::Minutes,
+                                            DataCategory::TabMetadataDisclosure,
+                                            next,
+                                            Some(mrec_tab.clone()),
+                                            w,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Switch::new("grant-minutes-logged-in-chrome")
+                                    .small()
+                                    .label(if msw_chrome.unknown {
+                                        "纪要·已登录 Chrome 外发（状态未知·点此撤销）"
+                                    } else {
+                                        "纪要·已登录 Chrome 外发"
+                                    })
+                                    .checked(msw_chrome.checked)
+                                    .disabled(msw_chrome.disabled)
+                                    .on_change(cx.listener(move |s, enabled: &bool, w, cx| {
+                                        let next = if msw_chrome.force_revoke {
+                                            false
+                                        } else {
+                                            *enabled
+                                        };
+                                        s.set_receiver_grant_for(
+                                            crate::host::research::ReceiverTarget::Minutes,
+                                            DataCategory::LoggedInChromeRead,
+                                            next,
+                                            Some(mrec_chrome.clone()),
+                                            w,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Switch::new("grant-minutes-visual-frames")
+                                    .small()
+                                    .label(if msw_visual.unknown {
+                                        "纪要·视觉画面外发（状态未知·点此撤销）"
+                                    } else {
+                                        "纪要·视觉画面外发"
+                                    })
+                                    .checked(msw_visual.checked)
+                                    .disabled(msw_visual.disabled)
+                                    .on_change(cx.listener(move |s, enabled: &bool, w, cx| {
+                                        let next = if msw_visual.force_revoke {
+                                            false
+                                        } else {
+                                            *enabled
+                                        };
+                                        s.set_receiver_grant_for(
+                                            crate::host::research::ReceiverTarget::Minutes,
+                                            DataCategory::VisualFrames,
+                                            next,
+                                            Some(mrec_visual.clone()),
+                                            w,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    );
+                }
+                block
+            })
+    }
+
     pub(super) fn host_view(&self, cx: &Context<Self>) -> Div {
         let host = &self.host;
         let running = host.server.is_some();
-        let bound = host
+        let bound_ext_id = host
             .server
             .as_ref()
-            .is_some_and(|s| s.extension_id().is_some());
+            .and_then(|s| s.extension_id())
+            .map(str::to_owned);
+        let bound = bound_ext_id.is_some();
         let paired = host.peers.len();
         let description = if running && !bound {
             "等待粘贴 · 首次配对限时 5 分钟".into()
@@ -267,6 +771,18 @@ impl Workspace {
                         .child(muted(description, cx)),
                 ),
             )
+            .when_some(bound_ext_id, |form, ext_id| {
+                form.child(
+                    muted(
+                        format!(
+                            "已绑定扩展 ID：{ext_id}。如重装或重载过扩展导致扩展 ID 变化，请先点「撤销并换码」生成新配对码，再在扩展侧栏粘贴配对。"
+                        ),
+                        cx,
+                    )
+                    .text_size(px(12.))
+                    .line_height(px(18.)),
+                )
+            })
             .when(host.outbound.task().is_some(), |form| {
                 form.child(self.outbound_panel(cx))
             })
@@ -277,7 +793,9 @@ impl Workspace {
         }
         if bound && self.host_remote() {
             form = form.child(muted("可单独允许远程模型申请读取标签标题、来源站点、可见正文和控件。每次发送都要在侧栏核对接收方并确认。限当前连接的新对话轮次，不含截图、点击或本机文件。",cx))
-                .child(Button::new("host-remote-read").label(if self.remote_read_enabled() {"撤销远程网页阅读并停止相关任务"} else {"允许申请远程网页阅读"}).on_click(cx.listener(|s,_,_,cx|s.toggle_remote_read(cx))));
+                .child(Button::new("host-remote-read").label(if self.remote_read_enabled() {"撤销远程网页阅读并停止相关任务"} else {"允许申请远程网页阅读"}).on_click(cx.listener(|s,_,_,cx|s.toggle_remote_read(cx))))
+                .child(muted("或开启远程模型完整浏览器交互（点击、输入、链接激活、带参导航、聚焦回车等），每次操作前均须在桌面端或确认中心逐次确认并核对接收方，不继承巡航权限。",cx))
+                .child(Button::new("host-remote-browser").label(if self.remote_browser_enabled() {"撤销远程浏览器交互并停止相关任务"} else {"允许远程模型逐次确认操作浏览器"}).on_click(cx.listener(|s,_,_,cx|s.toggle_remote_browser(cx))));
         }
         if running && paired > 0 && self.connection_state.remote.is_none() {
             form = form.child(

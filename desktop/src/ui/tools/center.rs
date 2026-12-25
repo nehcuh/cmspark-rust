@@ -64,12 +64,7 @@ impl Workspace {
         }
     }
 
-    pub(in crate::ui) fn open_hub_kind(
-        &mut self,
-        skill: bool,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn open_hub_kind(&mut self, skill: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.page != Page::Resources || self.local.is_none() || self.studio.quitting {
             return;
         }
@@ -300,8 +295,10 @@ impl Workspace {
                 }
                 let next =
                     item.append_skill(db, &item.description, &self.input.read(cx).value())?;
+                let skill_taints = db.document_taints(true, &item.name)?;
                 self.page(Page::Chat, w, cx);
                 self.set_input(next, w, cx);
+                self.mark_draft_taints(&skill_taints);
                 self.draft_later(cx);
                 Ok(String::new())
             }

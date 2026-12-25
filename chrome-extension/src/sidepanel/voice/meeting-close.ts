@@ -13,6 +13,8 @@ export type PreparedMinutes = {
   target: { model_name: string; base_url: string; profile_name?: string | null }
   material: { transcript_chars: number; reference_chars: number; reference_name: string; template_chars: number
     selected?: { name: string; kind: string; chars: number }[]; visual_frames?: number; visual_chars?: number; visual_sources?: FrameSource[] }
+  disclosure_required?: boolean
+  missing_disclosure_categories?: string[]
 }
 
 function preparedMinutes(message: any): PreparedMinutes {
@@ -33,7 +35,23 @@ function preparedMinutes(message: any): PreparedMinutes {
       throw new Error("无法核对发送给纪要模型的画面材料。")
     }
   }
-  return { consent_token, target, material, ...(typeof message.recording_scope === "string" ? { recording_scope: message.recording_scope } : {}) }
+  const missingRaw = message.missing_disclosure_categories
+  let missingCategories: string[] | undefined
+  if (missingRaw !== undefined) {
+    if (!Array.isArray(missingRaw) || !missingRaw.every((c: unknown) => typeof c === "string" && c.trim().length > 0)) {
+      throw new Error("无法核对纪要接收方缺失的外发授权类别。")
+    }
+    if (missingRaw.length > 0) missingCategories = missingRaw
+  }
+  const disclosureRequired = message.disclosure_required === true || (missingCategories !== undefined && missingCategories.length > 0)
+  return {
+    consent_token,
+    target,
+    material,
+    ...(typeof message.recording_scope === "string" ? { recording_scope: message.recording_scope } : {}),
+    ...(disclosureRequired ? { disclosure_required: true } : {}),
+    ...(missingCategories ? { missing_disclosure_categories: missingCategories } : {}),
+  }
 }
 
 /** Existing WS contract: id correlates the request; meeting_id owns the data. */

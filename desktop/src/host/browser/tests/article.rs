@@ -109,7 +109,15 @@ fn article_never_accepts_user_or_model_url_override_or_reused_snapshot() {
 #[test]
 fn article_receipt_is_address_only_and_grants_no_access_to_either_tab() {
     for case in [
-        "ok", "other", "old", "loading", "active", "changed", "source",
+        "ok",
+        "extra_title",
+        "bad_address_matched",
+        "other",
+        "old",
+        "loading",
+        "active",
+        "changed",
+        "source",
     ] {
         let mut b = fixture();
         let args = observe(&mut b, SOURCE, TARGET, true).unwrap();
@@ -118,8 +126,10 @@ fn article_receipt_is_address_only_and_grants_no_access_to_either_tab() {
         assert_eq!(call["params"]["target_url"], TARGET);
         assert_eq!(call["params"]["open_article"], true);
         let mut data = json!({"id":5,"target_url":TARGET,"opened_background":true,"status":"complete",
-            "locator_kind":"snapshot","title":"secret"});
+            "locator_kind":"snapshot","dispatched":"navigate"});
         match case {
+            "extra_title" => data["title"] = json!("secret"),
+            "bad_address_matched" => data["address_matched"] = json!(false),
             "other" => data["target_url"] = json!(SOURCE),
             "old" => data["id"] = json!(4),
             "loading" => data["status"] = json!("loading"),
@@ -154,6 +164,32 @@ fn article_receipt_is_address_only_and_grants_no_access_to_either_tab() {
 
 #[test]
 fn article_abort_receipt_whitelists_exact_rollback_and_preflight_status_only() {
+    // Affirmative `proven_not_dispatched: true` is REQUIRED for `TASK_TAB_NOT_STARTED` (`R39-P0-04`).
+    {
+        let mut b = fixture();
+        let args = observe(&mut b, SOURCE, TARGET, true).unwrap();
+        let (prompt, rx) = prepare(&mut b, "a", "navigate", args);
+        let call = execute(&mut b, &prompt);
+        let mut msg = receipt(&call, Value::Null);
+        msg["result"] =
+            json!({"success":false,"proven_not_dispatched":true,"error":"TASK_TAB_NOT_STARTED"});
+        b.handle(1, &msg);
+        let ok = rx.try_recv().unwrap().unwrap();
+        assert_eq!(ok["success"], false);
+        assert_eq!(ok["proven_not_dispatched"], true);
+        assert_eq!(ok["error_code"], "TASK_TAB_NOT_STARTED");
+    }
+    // Explicit `dispatched: true` on `TASK_TAB_ROLLED_BACK` classifies as confirmed rollback.
+    {
+        let mut b = fixture();
+        let args = observe(&mut b, SOURCE, TARGET, true).unwrap();
+        let (prompt, rx) = prepare(&mut b, "a", "navigate", args);
+        let call = execute(&mut b, &prompt);
+        let mut msg = receipt(&call, Value::Null);
+        msg["result"] = json!({"success":false,"dispatched":true,"error":"TASK_TAB_ROLLED_BACK"});
+        b.handle(1, &msg);
+        assert_eq!(rx.try_recv().unwrap().unwrap_err(), "TASK_TAB_ROLLED_BACK");
+    }
     for code in [
         "TASK_TAB_NOT_STARTED",
         "TASK_TAB_ROLLED_BACK",
@@ -168,10 +204,33 @@ fn article_abort_receipt_whitelists_exact_rollback_and_preflight_status_only() {
         msg["result"] = json!({"success":false,"error":code});
         b.handle(1, &msg);
         let error = rx.try_recv().unwrap().unwrap_err();
-        if matches!(code, "TASK_TAB_NOT_STARTED" | "TASK_TAB_ROLLED_BACK") {
-            assert_eq!(error, code);
-        } else {
-            assert!(!error.contains("TASK_TAB") && !error.contains("private"));
-        }
+        // Bare `TASK_TAB_NOT_STARTED` without `proven_not_dispatched: true`,
+        // bare `TASK_TAB_ROLLED_BACK` without `dispatched: true`,
+        // `TASK_TAB_RETAINED`, and forged codes MUST all fail closed as uncertain (`R39-P0-04`, Phase 1B R4).
+        assert!(!error.contains("TASK_TAB") && !error.contains("private"));
+    }
+    // R49-P0-02: Object-valued `message`, `reason`, `type`, `call_id`, `thread_id` on
+    // `TASK_TAB_NOT_STARTED` MUST fail closed BEFORE article-specific classification!
+    for field in ["message", "reason", "type", "call_id", "thread_id"] {
+        let mut b = fixture();
+        let args = observe(&mut b, SOURCE, TARGET, true).unwrap();
+        let (prompt, rx) = prepare(&mut b, "a", "navigate", args);
+        let call = execute(&mut b, &prompt);
+        let mut msg = receipt(&call, Value::Null);
+        msg["result"] = json!({
+            "success": false,
+            "proven_not_dispatched": true,
+            "dispatched": false,
+            "error": "TASK_TAB_NOT_STARTED",
+            field: { "dispatched": true, "outcome_unknown": true }
+        });
+        b.handle(1, &msg);
+        let err = rx.try_recv().unwrap().expect_err(
+            "R49-P0-02: malformed object diagnostic on article navigate MUST fail closed",
+        );
+        assert!(
+            !err.contains("TASK_TAB_NOT_STARTED"),
+            "R49-P0-02: malformed `{field}` MUST NOT classify as NotStarted: {err}"
+        );
     }
 }

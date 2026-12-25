@@ -168,8 +168,10 @@ fn bounded_queue_does_not_move_frames_between_peers_or_reuse_ids() {
             Peer {
                 socket,
                 authenticated: id != 2,
+                ui_registered: id != 2,
                 pending: Arc::new(AtomicUsize::new(0)),
                 queue,
+                cancels: Vec::new(),
             },
         );
         (client, rx)
@@ -266,6 +268,18 @@ fn extension_fixture() {
                         server.rotate().unwrap();
                         assert!(!server.active(peer));
                         announce(&server);
+                    }
+                    Some("client.capabilities") => {
+                        assert!(server.send(
+                            peer,
+                            json!({
+                                "type": "error",
+                                "id": msg["id"],
+                                "request_type": "client.capabilities",
+                                "error": "unsupported_request",
+                                "data": { "error_code": "unsupported_request" }
+                            })
+                        ));
                     }
                     Some("fixture.finish") => break,
                     _ => panic!("unrecognized fixture frame"),

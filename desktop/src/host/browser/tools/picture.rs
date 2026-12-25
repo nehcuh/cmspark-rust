@@ -28,6 +28,40 @@ fn selector(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+fn valid_prompt(v: &Value) -> bool {
+    v.as_str()
+        .is_some_and(|p| !p.trim().is_empty() && safe_text(p) && p.chars().count() <= 256)
+}
+
+pub(super) fn validate_deterministic(name: &str, params: &Value) -> Result<(), &'static str> {
+    let obj = params.as_object().ok_or(INVALID)?;
+    if super::tab_id(&params["tabId"]).is_none() {
+        return Err(INVALID);
+    }
+    let allowed: &[&str] = if name == "analyze_image" {
+        &["tabId", "selector", "prompt"]
+    } else {
+        &["tabId", "prompt"]
+    };
+    if obj.keys().any(|k| !allowed.contains(&k.as_str())) {
+        return Err(INVALID);
+    }
+    if let Some(prompt) = obj.get("prompt")
+        && !valid_prompt(prompt)
+    {
+        return Err(INVALID);
+    }
+    if name == "analyze_image"
+        && obj
+            .get("selector")
+            .and_then(Value::as_str)
+            .is_none_or(|s| !selector(s))
+    {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
 impl Review {
     pub(super) fn new(name: &str, params: &mut Value) -> Result<Self, String> {
         let fields = params.as_object_mut().ok_or(INVALID)?;

@@ -1,8 +1,20 @@
 use super::*;
 use crate::{planner::Plan, store::jobs::Kind};
 
+fn test_receiver(db: &Store) -> crate::store::taints::Receiver {
+    let r = crate::store::taints::Receiver::new(
+        crate::inference::Provider::Local,
+        "http://127.0.0.1:11434/v1",
+        "scheduled-test-model",
+    );
+    db.grant_receiver_category(&r, crate::store::taints::DataCategory::LocalFilesDisclosure)
+        .unwrap();
+    r
+}
+
 impl Store {
     fn claim_schedule(&self, row: &Schedule, batch: &Batch, now: i64) -> Result<u64> {
+        let receiver = test_receiver(self);
         self.start_dispatch(
             row.plan,
             row.revision,
@@ -11,6 +23,7 @@ impl Store {
                 scope: self.delivery_scope(row.plan)?,
                 start: Start::Scheduled(row.clone(), now),
             },
+            &receiver,
         )
         .map(|(job, _)| job.id)
     }
@@ -241,12 +254,13 @@ fn plan_edit_or_intervening_manual_attempt_invalidates_approval() {
 }
 
 fn register(db: &Store, id: u64, batch: &Batch, start: Start) -> u64 {
+    let receiver = test_receiver(db);
     let dispatch = Dispatch {
         batch: batch.clone(),
         scope: db.delivery_scope(id).unwrap(),
         start,
     };
-    db.start_dispatch(id, 0, &dispatch).unwrap().0.id
+    db.start_dispatch(id, 0, &dispatch, &receiver).unwrap().0.id
 }
 
 fn finish(db: &Store, id: u64, run: u64) {

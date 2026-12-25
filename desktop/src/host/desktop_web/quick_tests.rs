@@ -72,6 +72,16 @@ fn exercise(cx: &mut TestAppContext, action: Action) {
                 s.address_changed(w, cx);
                 s.model.update(cx, |v, cx| v.set_value("fixture", w, cx));
                 s.settings(true, w, cx);
+                if let (Some(db), Some(receiver)) = (&s.local, s.current_receiver()) {
+                    let _ = db.grant_receiver_category(
+                        &receiver,
+                        crate::store::taints::DataCategory::TabMetadataDisclosure,
+                    );
+                    let _ = db.grant_receiver_category(
+                        &receiver,
+                        crate::store::taints::DataCategory::LoggedInChromeRead,
+                    );
+                }
                 s.host.server = Some(server);
                 s.host_event(connected(peer), w, cx);
                 s.toggle_host_tools();
@@ -101,6 +111,9 @@ fn exercise(cx: &mut TestAppContext, action: Action) {
         w.render_frame(cx);
         assert!(w.find("quick-web-action").visible());
         assert!(app.read(cx).studio.quick.thread.is_empty());
+        while let Ok(ev) = events.try_recv() {
+            assert!(matches!(ev, Event::Task(..)), "unexpected trailing event");
+        }
         assert!(events.is_empty());
         w.click("overlay-send", cx);
         w.render_frame(cx);
@@ -183,7 +196,7 @@ fn exercise(cx: &mut TestAppContext, action: Action) {
                     Outcome::Ok
                 };
                 let receipt = event(&events);
-                assert!(matches!(&receipt,Event::ToolReceipt(t, tool, outcome) if *t == ticket && tool == name && *outcome == expected));
+                assert!(matches!(&receipt,Event::ToolReceipt(t, tool, outcome, _) if *t == ticket && tool == name && *outcome == expected));
                 s.receive(receipt, w, cx);
             })
         }).unwrap();
@@ -206,7 +219,14 @@ fn exercise(cx: &mut TestAppContext, action: Action) {
             assert!(!messages.contains("主窗口") && !messages.contains("tab-title"));
             socket.write_all("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"快速摘要\"}}]}\n\ndata: [DONE]\n\n".as_bytes()).unwrap();
         });
-        let chunk = event(&events);
+        let mut chunk = event(&events);
+        if matches!(chunk, Event::RecheckDisclosure(_)) {
+            cx.update_window(main, |_, w, cx| {
+                app.update(cx, |s, cx| s.receive(chunk, w, cx))
+            })
+            .unwrap();
+            chunk = event(&events);
+        }
         assert!(matches!(&chunk, Event::Chunk(t, text) if *t == ticket && text == "快速摘要"));
         cx.update_window(main, |_, w, cx| {
             app.update(cx, |s, cx| s.receive(chunk, w, cx))
@@ -240,6 +260,9 @@ fn exercise(cx: &mut TestAppContext, action: Action) {
             }
         });
     }).unwrap();
+    while let Ok(ev) = events.try_recv() {
+        assert!(matches!(ev, Event::Task(..)), "unexpected trailing event");
+    }
     assert!(events.is_empty());
     listener.set_nonblocking(true).unwrap();
     assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);

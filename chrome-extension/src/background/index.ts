@@ -1,6 +1,7 @@
 import { removeMeetingRecordings } from "../sidepanel/voice/workbench-recording-store"
 import { threadHistoryRequest, threadHistoryRequestId } from "../utils/thread-history"
 import { isReasoningEffort, type ReasoningEffort } from "../sidepanel/utils/reasoning-effort"
+import { buildChatSendErrorFrame, buildChatWireFrame, buildUploadWireFrame, isSecondaryChatError } from "../sidepanel/utils/draft-provenance"
 // CMspark Browser Agent — Background Service Worker
 // WebSocket client, CDP manager, tab manager, cookie ops
 
@@ -8,10 +9,22 @@ import { forwardSiteCounterSettings, noteSiteCounterUiSelection } from "./site-c
 import { WSClient } from "./ws-client"
 import { discardDownloads } from "./native-download"
 import { consentPicture, readPicture, discardPictures } from "./native-picture"
-import { nativeNavigationSignal, nativeSiteHint, outboundSelectionChanged, pinCurrentPage, runConnectedTool } from "./native-browser-guard"
+import {
+  focusOutcomeUnknownTab,
+  nativeNavigationSignal,
+  nativeSiteHint,
+  outboundSelectionChanged,
+  pinCurrentPage,
+  reobserveOutcomeUnknownTab,
+  runConnectedTool,
+} from "./native-browser-guard"
 import { taskWindows } from "./task-windows"
 import { refersToCurrentPage } from "../utils/web-request"
-import { forgetBrowserDocument } from "./browser-site-target"
+import {
+  browserSiteTarget,
+  clearConsumedApprovalHandles,
+  forgetBrowserDocument,
+} from "./browser-site-target"
 import { forwardConfigGet } from "./config-get-forward"
 import { forwardNativeCruise } from "./native-cruise"
 import { forwardNativeChat } from "./native-chat"
@@ -102,6 +115,71 @@ import { createRecordingReader, registerMeetingPlayback } from "./meeting-record
 import { MINI_PRIVATE_PORT } from "../utils/mini-request"
 
 const miniRelay = createMiniRelay()
+
+type BoundPagePttTarget = {
+  tabId: number
+  url: string
+  docId: string
+  gestureId?: string
+  issuedAt: number
+  downAt?: number
+  lastUpAt?: number
+}
+const pagePttTargets = new Map<string, BoundPagePttTarget>()
+const activePagePttByTab = new Map<number, { docId: string; targetToken: string }>()
+const claimedPagePttGestures = new Map<string, string>()
+const usedPagePttSessions = new Set<string>()
+/**
+ * Live in-flight deferred operation abort registry keyed by thread ID (`R40-P1-10`,
+ * `R57-P1-11`, `R58-P1-09`). Holds ONLY currently in-flight `chat.create` / `file.upload`
+ * operations until settlement, so unrelated thread deletions can NEVER evict a live
+ * cancellation token or revive a deleted thread's deferred send!
+ */
+const activeDeferredOpsByThread = new Map<string, Set<{ aborted: boolean }>>()
+function registerDeferredThreadOp(threadId: unknown): { aborted: boolean; release: () => void } {
+  const token = { aborted: false }
+  if (typeof threadId !== "string" || !threadId) {
+    return {
+      get aborted() {
+        return token.aborted
+      },
+      release: () => {},
+    }
+  }
+  let set = activeDeferredOpsByThread.get(threadId)
+  if (!set) {
+    set = new Set()
+    activeDeferredOpsByThread.set(threadId, set)
+  }
+  set.add(token)
+  let released = false
+  return {
+    get aborted() {
+      return token.aborted
+    },
+    release: () => {
+      if (released) return
+      released = true
+      const cur = activeDeferredOpsByThread.get(threadId)
+      if (!cur) return
+      cur.delete(token)
+      if (cur.size === 0) activeDeferredOpsByThread.delete(threadId)
+    },
+  }
+}
+function abortDeferredThreadOps(threadId: unknown): void {
+  if (typeof threadId !== "string" || !threadId) return
+  const cur = activeDeferredOpsByThread.get(threadId)
+  if (!cur) return
+  for (const op of cur) {
+    op.aborted = true
+  }
+}
+function stripUrlFragment(raw: unknown): string {
+  if (typeof raw !== "string") return ""
+  const idx = raw.indexOf("#")
+  return idx >= 0 ? raw.slice(0, idx) : raw
+}
 const desktopBrowserPeer = createDesktopBrowserPeerHandler()
 let wsClient: WSClient
 const recordingReader = createRecordingReader(frame => wsClient?.getState() === "connected" && wsClient.send(frame))
@@ -358,6 +436,8 @@ function init() {
       taskWindows.disconnect()
       recordingReader.disconnect()
       clearMirrorOnDisconnect()
+      clearConsumedApprovalHandles()
+      rejectPendingTabAuthorizations("桌面端连接已断开，单标签授权未确认")
       desktopBrowserPeer.reset()
       browserBridge?.clearInteractiveSnapshots()
       terminalRelay?.handleConnectionLost()
@@ -439,6 +519,9 @@ function handleStateChange(state: "connected" | "connecting" | "disconnected") {
     scheduleDisconnectNotification()
     // #374: 断线后旧 socket 的在途 graph 请求不会有响应——清空注册表防悬挂
     clearGraphRequests()
+    if (typeof rejectPendingTabAuthorizations === "function") {
+      rejectPendingTabAuthorizations("桌面端连接已断开，单标签授权未确认")
+    }
   } else if (state === "connected") {
     cancelDisconnectNotification()
     clearDisconnectedNotification()
@@ -471,7 +554,54 @@ const pendingLlmOneshot = new Map<
   (r: { ok: boolean; text?: string; error?: string }) => void
 >()
 
+/** Phase 1B: correlated waiters for `browser.tab.authorize` -> `browser.tab.authorized` / `error`. */
+const pendingTabAuthorize = new Map<
+  string,
+  {
+    current: () => boolean
+    resolve: (r: { ok: boolean; id?: string; tab_id?: number; display_url?: string; error?: string }) => void
+    timer: ReturnType<typeof setTimeout>
+  }
+>()
+
+function rejectPendingTabAuthorizations(reason: string) {
+  for (const [id, waiter] of pendingTabAuthorize) {
+    clearTimeout(waiter.timer)
+    pendingTabAuthorize.delete(id)
+    waiter.resolve({ ok: false, error: reason })
+  }
+}
+
 async function handleCompanionMessage(msg: any) {
+  if (typeof pendingTabAuthorize !== "undefined" && typeof msg?.id === "string" && pendingTabAuthorize.has(msg.id)) {
+    const waiter = pendingTabAuthorize.get(msg.id)!
+    if (!waiter.current()) {
+      clearTimeout(waiter.timer)
+      pendingTabAuthorize.delete(msg.id)
+      waiter.resolve({ ok: false, error: "桌面端连接已切换，单标签授权未确认" })
+      return
+    }
+    if (msg.type === "browser.tab.authorized") {
+      clearTimeout(waiter.timer)
+      pendingTabAuthorize.delete(msg.id)
+      waiter.resolve({
+        ok: true,
+        id: msg.id,
+        tab_id: typeof msg.tab_id === "number" ? msg.tab_id : undefined,
+        display_url: typeof msg.display_url === "string" ? msg.display_url : undefined,
+      })
+      return
+    }
+    if (msg.type === "error") {
+      clearTimeout(waiter.timer)
+      pendingTabAuthorize.delete(msg.id)
+      waiter.resolve({
+        ok: false,
+        error: typeof msg.error === "string" && msg.error ? msg.error : (msg.data?.error_code || "单标签授权被桌面端拒绝"),
+      })
+      return
+    }
+  }
   // User delete and the 100-meeting cap both arrive as meeting.deleted.
   // Clear this meeting's IndexedDB recordings while the extension is online.
   if (msg?.type === "meeting.deleted" && typeof msg.id === "string" && msg.id && msg.id.length <= 128) {
@@ -655,12 +785,20 @@ async function handleCompanionMessage(msg: any) {
       // quick action still works even when the sidepanel is closed.
       const { thread_id, prompt } = msg
       if (thread_id && prompt) {
+        const provenance = {
+          ...(msg.private_material === true ? { private_material: true } : {}),
+          ...(msg.derived_suggestion === true ? { derived_suggestion: true } : {}),
+          ...(typeof msg.source_taints === "number" && Number.isSafeInteger(msg.source_taints)
+            ? { source_taints: msg.source_taints }
+            : {}),
+        }
         // Quick action with sidepanel closed: still pass active-tab hostname for site knowledge.
         getActiveTabContext().then((context) => {
           wsClient.send({
             type: "chat.create",
             thread_id,
             message: prompt,
+            ...provenance,
             ...(context || {}),
           })
         }).catch(() => {
@@ -668,6 +806,7 @@ async function handleCompanionMessage(msg: any) {
             type: "chat.create",
             thread_id,
             message: prompt,
+            ...provenance,
           })
         })
       }
@@ -689,8 +828,19 @@ async function handleCompanionMessage(msg: any) {
     return
   }
 
-  if ((msg.type === "chat.aborted" || msg.type === "thread.deleted") && typeof msg.thread_id === "string") browserBridge?.invalidateInteractiveSnapshotThread(msg.thread_id)
-  if (typeof msg.thread_id === "string" && ["chat.done","chat.error","chat.aborted","thread.deleted"].includes(msg.type)) {
+  if ((msg.type === "chat.aborted" || msg.type === "thread.deleted") && typeof msg.thread_id === "string") {
+    browserBridge?.invalidateInteractiveSnapshotThread(msg.thread_id)
+    // Abort any deferred `chat.create` / `file.upload` awaiting `pinCurrentPage` or
+    // `getActiveTabContext` when the thread is deleted from another surface (`R57-P1-11`).
+    if (msg.type === "thread.deleted") {
+      abortDeferredThreadOps(msg.thread_id)
+    }
+  }
+  if (
+    typeof msg.thread_id === "string" &&
+    (["chat.done", "chat.aborted", "thread.deleted"].includes(msg.type) ||
+      (msg.type === "chat.error" && !isSecondaryChatError(msg)))
+  ) {
     taskWindows.finish(msg.thread_id)
   }
 
@@ -889,9 +1039,36 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
     if (["chat.send", "chat.regenerate", "file.upload"].includes(message?.type) &&
         message.chat_context !== undefined && !wsClient.supportsChatContext()) {
       const error = "当前 Companion 不支持对话上下文控制，请更新 Companion 后重试。"
-      const threadId = message.threadId || message.thread_id
-      if (message.type !== "file.upload") {
-        void chrome.runtime.sendMessage({ type: "chat.error", thread_id: threadId, error }).catch(() => {})
+      if (message.type === "file.upload") {
+        // Broadcast correlated `file.upload_error` so background/foreground views
+        // consistently surface the refusal notice (`R36-P2-02`).
+        const tid =
+          typeof message.threadId === "string" && message.threadId
+            ? message.threadId
+            : typeof message.thread_id === "string"
+              ? message.thread_id
+              : null
+        const clientId =
+          typeof message.clientMessageId === "string" && message.clientMessageId
+            ? message.clientMessageId
+            : undefined
+        const uploadId =
+          typeof message.uploadId === "string" && message.uploadId
+            ? message.uploadId
+            : undefined
+        void chrome.runtime
+          .sendMessage({
+            type: tid ? "file.upload_error" : "error",
+            error,
+            ...(tid ? { thread_id: tid } : {}),
+            ...(clientId ? { id: clientId, client_message_id: clientId } : {}),
+            ...(uploadId ? { upload_id: uploadId } : {}),
+          })
+          .catch(() => {})
+      } else {
+        void chrome.runtime
+          .sendMessage(buildChatSendErrorFrame(message, error))
+          .catch(() => {})
       }
       sendResponse({ ok: false, error })
       return true
@@ -1008,7 +1185,9 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
             !contextMatches.claim(message,sender,source))) {
           const error="本次资料选择已失效，请在原对话重新核对。"
           if(workspaceSenderAllowed(sender,chrome.runtime.id))
-            void chrome.runtime.sendMessage({type:"chat.error",thread_id:message.threadId,error}).catch(()=>{})
+            void chrome.runtime
+              .sendMessage(buildChatSendErrorFrame(message, error))
+              .catch(()=>{})
           sendResponse({ok:false,error})
           return false
         }
@@ -1026,6 +1205,21 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
           newTempUserMessageId(threadId)
         const echoUser = (sent: boolean) => {
           if (!sent || !threadId || !userText.trim()) return
+          // Forward complete provenance (`private_material`, `source_taints`) on every
+          // optimistic cross-view `chat.user` echo so sibling views NEVER downgrade
+          // `VisualFrames` to `UnknownLegacy` on disconnect/edit/resubmit (`R57-P0-01`).
+          const privateMaterial =
+            message.private_material === true || message.derived_suggestion === true
+              ? true
+              : message.private_material === false
+                ? false
+                : undefined
+          const sourceTaints =
+            typeof message.source_taints === "number" &&
+            Number.isSafeInteger(message.source_taints) &&
+            message.source_taints >= 0
+              ? message.source_taints
+              : undefined
           chrome.runtime
             .sendMessage({
               type: "chat.user",
@@ -1033,37 +1227,26 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
               message_id: clientMessageId,
               content: userText,
               created_at: new Date().toISOString(),
+              ...(privateMaterial !== undefined ? { private_material: privateMaterial } : {}),
+              ...(sourceTaints !== undefined ? { source_taints: sourceTaints } : {}),
             })
             .catch(() => {
               /* panel/cockpit may be closed */
             })
         }
         const sendCreate = (context?: ActiveTabContext, pin?: string) => {
-          const frame =
-            message.steer === true
-              ? {
-                  type: "chat.steer" as const,
-                  thread_id: message.threadId,
-                  message: message.message,
-                }
-              : {
-                  type: "chat.create" as const,
-                  thread_id: message.threadId,
-                  message: message.message,
-                  skill_ids: message.skillIds,
-                  clientMessageId,
-                  chat_context: message.chat_context,
-                  ...(message.taskWindow === true ? {browser_task_window:true} : {}),
-                  ...(pin !== undefined ? {browser_source:pin} : {}),
-                  ...(message.context_review !== undefined ? {context_review:message.context_review} : {}),
-                  ...(message.enqueue === true ? { enqueue: true } : {}),
-                  ...(context || {}),
-                  ...(Array.isArray(message.context_refs) ? { context_refs: message.context_refs } : {}),
-                }
+          const frame = buildChatWireFrame(message, clientMessageId, context, pin)
           const sent = wsClient.send(frame)
+          const secondary = message.enqueue === true || message.steer === true
           if (!sent) {
-            chrome.runtime.sendMessage({ type: "error", error: "Companion 未连接，请检查 Companion 是否已启动" })
-          } else if (message.enqueue !== true && message.steer !== true) {
+            chrome.runtime.sendMessage(
+              buildChatSendErrorFrame(
+                message,
+                "Companion 未连接，请检查 Companion 是否已启动",
+                true,
+              ),
+            )
+          } else if (!secondary) {
             // Mid-run instructions may be joined into one turn. Companion emits it when applied.
             echoUser(true)
           }
@@ -1076,10 +1259,17 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
             return true
           }
           const current = wsClient.desktopBrowserConnectionCurrent()
-          void withHostnameBudget(pinCurrentPage, 1200).then(pin => {
-            if (current()) sendCreate(undefined, pin ?? "")
-            else sendResponse({ok:false,error:"连接已变化，请重新发送。"})
-          })
+          const deferredOp = registerDeferredThreadOp(threadId)
+          void withHostnameBudget(pinCurrentPage, 1200)
+            .then((pin) => {
+              if (deferredOp.aborted) {
+                sendResponse({ ok: false, aborted: true, error: "已停止发送。" })
+                return
+              }
+              if (current()) sendCreate(undefined, pin ?? "")
+              else sendResponse({ ok: false, error: "连接已变化，请重新发送。" })
+            })
+            .finally(() => deferredOp.release())
           return true
         }
         if (wsClient.isNativeDesktop() || message.steer === true || message.chat_context?.include_page === false) {
@@ -1087,9 +1277,23 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
           return true
         }
         // Site-knowledge hostname is best-effort; never stall chat.create on tabs.query.
+        const deferredOp = registerDeferredThreadOp(threadId)
         withHostnameBudget(() => getActiveTabContext())
-          .then((hostname) => sendCreate(hostname))
-          .catch(() => sendCreate())
+          .then((hostname) => {
+            if (deferredOp.aborted) {
+              sendResponse({ ok: false, aborted: true, error: "已停止发送。" })
+              return
+            }
+            sendCreate(hostname)
+          })
+          .catch(() => {
+            if (deferredOp.aborted) {
+              sendResponse({ ok: false, aborted: true, error: "已停止发送。" })
+              return
+            }
+            sendCreate()
+          })
+          .finally(() => deferredOp.release())
         return true
       }
 
@@ -1139,21 +1343,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
         logToCompanion("info", "extension.file_upload.sw_received", diagBase)
 
         const doSend = (context?: ActiveTabContext) => {
-          const payload = {
-            type: "file.upload",
-            thread_id: message.threadId,
-            files: message.files,
-            ...(message.uploadId ? { upload_id: message.uploadId, part_count: message.partCount } : {}),
-            message: message.message || "",
-            skill_ids: message.skillIds || [],
-            chat_context: message.chat_context,
-            // F1/F2: companion echoes this as chat.user client_message_id so the
-            // panel's optimistic upload bubble is adopted by exact id.
-            ...(typeof message.clientMessageId === "string" && message.clientMessageId
-              ? { clientMessageId: message.clientMessageId }
-              : {}),
-            ...(context || {}),
-          }
+          const payload = buildUploadWireFrame(message, context)
           let jsonBytes = 0
           try {
             jsonBytes = new TextEncoder().encode(JSON.stringify(payload)).length
@@ -1161,9 +1351,14 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
             jsonBytes = -1
           }
           if (shouldRefuseWsFrame(jsonBytes)) {
+            const clientId =
+              typeof message.clientMessageId === "string" && message.clientMessageId
+                ? message.clientMessageId
+                : undefined
             chrome.runtime.sendMessage({
               type: "file.upload_error",
               thread_id: message.threadId,
+              ...(clientId ? { id: clientId, client_message_id: clientId } : {}),
               error: "附件总体积过大，请少选几个文件",
             })
             sendResponse({ ok: false, diag: { sent: false, json_bytes: jsonBytes, over_companion_10mb: true } })
@@ -1192,10 +1387,15 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
                 : typeof message.thread_id === "string"
                   ? message.thread_id
                   : null
+            const clientId =
+              typeof message.clientMessageId === "string" && message.clientMessageId
+                ? message.clientMessageId
+                : undefined
             chrome.runtime.sendMessage({
               type: tid ? "file.upload_error" : "error",
               error: "Companion 未连接，请检查 Companion 是否已启动",
               ...(tid ? { thread_id: tid } : {}),
+              ...(clientId ? { id: clientId, client_message_id: clientId } : {}),
             })
           }
           sendResponse({
@@ -1213,28 +1413,49 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
           doSend()
           return true
         }
+        const uploadAbortTid =
+          typeof message.threadId === "string" && message.threadId
+            ? message.threadId
+            : typeof message.thread_id === "string"
+              ? message.thread_id
+              : ""
+        const deferredUpload = registerDeferredThreadOp(uploadAbortTid)
         withHostnameBudget(() => getActiveTabContext())
           .then((hostname) => {
+            if (deferredUpload.aborted) {
+              sendResponse({ ok: false, aborted: true })
+              return
+            }
             doSend(hostname || undefined)
           })
           .catch((e: any) => {
+            if (deferredUpload.aborted) {
+              sendResponse({ ok: false, aborted: true })
+              return
+            }
             logToCompanion("warn", "extension.file_upload.hostname_failed", {
               ...diagBase,
               error: e?.message || String(e),
             })
             doSend(undefined)
           })
+          .finally(() => deferredUpload.release())
         return true
       }
 
-      case "chat.abort":
-        if (workspaceSenderAllowed(sender,chrome.runtime.id)) taskWindows.finish(message.threadId || message.thread_id)
+      case "chat.abort": {
+        const abortTid = message.threadId || message.thread_id
+        // Invalidate any deferred `chat.create` / `file.upload` awaiting `pinCurrentPage`
+        // or `getActiveTabContext` BEFORE forwarding `chat.abort` (`R40-P1-10`, `R58-P1-09`).
+        abortDeferredThreadOps(abortTid)
+        if (workspaceSenderAllowed(sender,chrome.runtime.id)) taskWindows.finish(abortTid)
         wsClient.send({
           type: "chat.abort",
-          thread_id: message.threadId || message.thread_id,
+          thread_id: abortTid,
         })
         sendResponse({ ok: true })
         return true
+      }
 
       case "composer.lease.release_overlay": {
         const extensionPage = sender?.id === chrome.runtime.id && sender.url?.startsWith(chrome.runtime.getURL(""))
@@ -1263,27 +1484,47 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
       }
 
       case "chat.regenerate": {
+        const regenTid = typeof message.thread_id === "string" ? message.thread_id : ""
+        const regenId = typeof message.id === "string" && message.id ? message.id : undefined
+        const deferredRegen = registerDeferredThreadOp(regenTid)
         const sendRegen = (context?: ActiveTabContext) => {
+          if (deferredRegen.aborted) {
+            sendResponse({ ok: false, aborted: true, error: "已停止发送。" })
+            return
+          }
           const sent = wsClient.send({
             type: "chat.regenerate",
+            ...(regenId ? { id: regenId } : {}),
             thread_id: message.thread_id,
             message_id: message.message_id,
             message: message.message,
+            ...(message.private_material === true ? { private_material: true } : {}),
+            ...(typeof message.source_taints === "number"
+              ? { source_taints: message.source_taints }
+              : {}),
             chat_context: message.chat_context,
             ...(context || {}),
           })
           if (!sent) {
-            chrome.runtime.sendMessage({ type: "error", error: "Companion 未连接，无法重新生成" })
+            chrome.runtime.sendMessage({
+              type: "error",
+              ...(regenId ? { id: regenId } : {}),
+              ...(regenTid ? { thread_id: regenTid } : {}),
+              request_type: "chat.regenerate",
+              error: "Companion 未连接，无法重新生成",
+            })
           }
           sendResponse({ ok: sent })
         }
         if (wsClient.isNativeDesktop() || message.chat_context?.include_page === false) {
+          deferredRegen.release()
           sendRegen()
           return true
         }
         withHostnameBudget(() => getActiveTabContext())
           .then((hostname) => sendRegen(hostname))
           .catch(() => sendRegen())
+          .finally(() => deferredRegen.release())
         return true
       }
 
@@ -1334,6 +1575,79 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
           return true
         }
         sendResponse({ ok: true })
+        return true
+      }
+
+      case "browser.tab.authorize": {
+        const current = wsClient?.desktopBrowserConnectionCurrent()
+        if (
+          sender.id !== chrome.runtime.id ||
+          !current ||
+          !current() ||
+          !wsClient?.isNativeDesktop() ||
+          !wsClient.supportsV2Capability("single_tab_auth_v2")
+        ) {
+          sendResponse({ ok: false, error: "当前未连接支持单标签授权的桌面端" })
+          return false
+        }
+        const threadId = typeof message.thread_id === "string" ? message.thread_id.trim() : ""
+        if (!threadId) {
+          sendResponse({ ok: false, error: "缺少 thread_id" })
+          return false
+        }
+        ;(async () => {
+          try {
+            const tabId = typeof message.tab_id === "number" && Number.isSafeInteger(message.tab_id) && message.tab_id > 0
+              ? message.tab_id
+              : (await chrome.tabs.query({ active: true, lastFocusedWindow: true }))[0]?.id
+            if (!current() || !wsClient?.isNativeDesktop() || !wsClient.supportsV2Capability("single_tab_auth_v2")) {
+              sendResponse({ ok: false, error: "桌面端连接已切换，请重试单标签授权" })
+              return
+            }
+            if (!tabId) {
+              sendResponse({ ok: false, error: "未找到可授权的活动网页标签" })
+              return
+            }
+            const tab = await chrome.tabs.get(tabId)
+            const site = await browserSiteTarget(tabId, tab.url)
+            if (!current() || !wsClient?.isNativeDesktop() || !wsClient.supportsV2Capability("single_tab_auth_v2")) {
+              sendResponse({ ok: false, error: "桌面端连接已切换，请重试单标签授权" })
+              return
+            }
+            if (!site) {
+              sendResponse({ ok: false, error: "当前页面不支持单标签授权（仅支持普通 HTTP/HTTPS 网页）" })
+              return
+            }
+            const reqId = typeof message.id === "string" && message.id ? message.id : `sta-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+            const result = await new Promise<{ ok: boolean; id?: string; tab_id?: number; display_url?: string; error?: string }>((resolve) => {
+              const timer = setTimeout(() => {
+                if (pendingTabAuthorize.delete(reqId)) {
+                  resolve({ ok: false, error: "等待桌面端确认单标签授权超时" })
+                }
+              }, 5000)
+              pendingTabAuthorize.set(reqId, { current, resolve, timer })
+              const sent = current() && wsClient.send({
+                type: "browser.tab.authorize",
+                id: reqId,
+                thread_id: threadId,
+                tab_id: site.tab_id,
+                path: site.path,
+                display_url: site.display_url,
+                navigation_key: site.navigation_key,
+                isolated_controls: typeof chrome.scripting?.executeScript === "function",
+                horizontal_scroll: typeof chrome.scripting?.executeScript === "function",
+              })
+              if (!sent) {
+                clearTimeout(timer)
+                pendingTabAuthorize.delete(reqId)
+                resolve({ ok: false, error: "发送授权请求失败" })
+              }
+            })
+            sendResponse(result)
+          } catch (e: any) {
+            sendResponse({ ok: false, error: e?.message || "单标签授权失败" })
+          }
+        })()
         return true
       }
 
@@ -1394,8 +1708,26 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
           sendResponse({ ok: false, error: "密钥不能为空" })
           return true
         }
-        wsClient.setSecret(secret, ok => {
-          sendResponse(ok ? { ok } : { ok: false, error: "未更改配对。请在桌面端点「配对」后重新粘贴完整配对码，并允许保存在本机。" })
+        wsClient.setSecret(secret, (ok, reason) => {
+          if (ok) {
+            sendResponse({ ok: true })
+            return
+          }
+          const error =
+            reason === "unreachable"
+              ? "未连接到桌面端本机端口。请确认桌面端已启动并开启扩展连接，再粘贴最新配对码。"
+              : reason === "handshake_rejected"
+                ? "桌面端拒绝了本次配对（配对窗口可能已超时、已换码，或桌面端仍绑定旧扩展 ID）。如重载过扩展，请在桌面端点「撤销并换码」后再重新配对。"
+                : reason === "storage_read_error"
+                  ? "读取扩展本地存储失败，未更改现有配对。请重试。"
+                  : reason === "storage_error"
+                    ? "桌面端已验证配对码，但扩展本地存储写入失败，未更改配对。请重试。"
+                  : reason === "busy"
+                    ? "当前正在处理配对或重连，请稍后再试。"
+                    : reason === "invalid_code"
+                      ? "配对码不完整，请从本机桌面端重新复制。"
+                      : "未更改配对。请在桌面端点「配对」（或「撤销并换码」）后重新粘贴完整配对码。"
+          sendResponse({ ok: false, reason, error })
         })
         return true
       }
@@ -2222,34 +2554,603 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
       }
 
       case "voice.ptt.page_chord": {
+        // Bind page PTT exclusively to the originating top-level tab + complete document identity (`R34-P0-03`, `R35-P0-03`, `R40-P1-12`).
+        const senderTabId = sender.tab?.id
+        if (typeof senderTabId !== "number" || (sender.frameId !== undefined && sender.frameId !== 0)) {
+          sendResponse({ ok: false, error: "invalid_page_sender" })
+          return true
+        }
+        let kind: "down" | "up" | "blur" | "tick" | "stop_locked" =
+          message.kind === "up"
+            ? "up"
+            : message.kind === "blur"
+              ? "blur"
+              : message.kind === "tick"
+                ? "tick"
+                : message.kind === "stop_locked"
+                  ? "stop_locked"
+                  : "down"
+        const pageAuthoritative = message.pageAuthoritative === true
+        const docId =
+          typeof message.pageDocId === "string" && message.pageDocId.trim()
+            ? message.pageDocId.trim()
+            : ""
+        const gestureId =
+          typeof message.pageGestureId === "string" && message.pageGestureId.trim()
+            ? message.pageGestureId.trim()
+            : undefined
+        const eventAt =
+          typeof message.eventAt === "number" && Number.isFinite(message.eventAt)
+            ? message.eventAt
+            : undefined
+        // If the page sent `stop_locked` on an editable field only because an earlier
+        // busy-rejected double-tap's `voice.ptt.reset` never reached the tab (so NO view
+        // ever accepted or claimed that locked gesture, `R46-P1-05`), promote to a fresh
+        // `"down"`. Whenever ANY view accepted or claimed the locked gesture (`R55-P1-07`),
+        // keep `"stop_locked"` strictly terminal and NEVER mint a new `"down"` token!
+        let convertedToDown = false
+        let convertedFreshStart = false
+        let convertedPriorTapUpAt: number | undefined
+        let effectiveGestureId = gestureId
+        if (kind === "stop_locked" && message.editable === true) {
+          let exactTok: string | undefined
+          let latestTok: string | undefined
+          for (const [tok, entry] of pagePttTargets.entries()) {
+            if (entry.tabId === senderTabId && (!docId || entry.docId === docId)) {
+              latestTok = tok
+              if (gestureId && entry.gestureId === gestureId) {
+                exactTok = tok
+              }
+            }
+          }
+          const matchedTok = exactTok ?? latestTok
+          const matchedRec = matchedTok
+            ? (pagePttTargets.get(matchedTok) as
+                | (BoundPagePttTarget & { accepted?: boolean; lockedAccepted?: boolean })
+                | undefined)
+            : undefined
+          // Distinguish genuine locked-recording ownership (`claimedPagePttGestures` or
+          // `lockedAccepted === true`) from ordinary non-locked tap acceptance (`accepted`)
+          // so a desynced tap that never locked can still promote cleanly (`R57-P2-02`).
+          const lockedOwnedByAnyView =
+            Boolean(matchedTok && claimedPagePttGestures.has(matchedTok)) ||
+            matchedRec?.lockedAccepted === true
+          if (!lockedOwnedByAnyView) {
+            kind = "down"
+            convertedToDown = true
+            // Preserve the exact prior short-tap release timestamp so ONLY an unexpired
+            // double-tap window (`eventAt - lastUpAt <= 300ms` after a `<300ms` accepted
+            // tap) mirrors `await_double` -> `locked`, while an expired promotion starts
+            // cleanly in `holding` on BOTH page and view (`R58-P1-10`, `R59-P1-07`)!
+            const priorDownAt = matchedRec?.downAt
+            const priorUpAt = matchedRec?.lastUpAt
+            const wasShortTap =
+              typeof priorDownAt === "number" &&
+              typeof priorUpAt === "number" &&
+              priorUpAt - priorDownAt < 300
+            const withinDoubleWindow =
+              matchedRec?.accepted === true &&
+              wasShortTap &&
+              eventAt !== undefined &&
+              eventAt >= priorUpAt &&
+              eventAt - priorUpAt <= 300
+            convertedFreshStart = !withinDoubleWindow
+            if (withinDoubleWindow) {
+              convertedPriorTapUpAt = priorUpAt
+            }
+            if (typeof message.promoteGestureId === "string" && message.promoteGestureId.trim()) {
+              effectiveGestureId = message.promoteGestureId.trim()
+            }
+          }
+        }
+        let pageTarget: { tabId: number; url: string; docId: string; targetToken: string; gestureId?: string } | undefined
+        let forwardedTargetToken: string | undefined
+        if (kind === "down") {
+          const url = stripUrlFragment(sender.tab?.url || sender.url || message.pageUrl || "")
+          // Require complete document identity (`url` + `pageDocId`) at admission —
+          // never mint a token that could fall through to tab-only insertion (`R35-P0-03`).
+          if (!url || !docId) {
+            sendResponse({ ok: false, error: "missing_document_identity" })
+            return true
+          }
+          const targetToken = `ptt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+          // Permanently supersede every older gesture token registered on this tab BEFORE
+          // inserting the new gesture so even after this newer gesture is later consumed
+          // and deleted by `voice.ptt.insert_text`, an older delayed `page_accept(g1)` or
+          // `claim_gesture(g1)` can NEVER revive (`R54-P1-07`)!
+          for (const entry of pagePttTargets.values()) {
+            const rec = entry as BoundPagePttTarget & { superseded?: boolean }
+            if (rec.tabId === senderTabId) {
+              rec.superseded = true
+            }
+          }
+          if (pagePttTargets.size >= 32) {
+            const oldest = pagePttTargets.keys().next().value
+            if (oldest) {
+              pagePttTargets.delete(oldest)
+              claimedPagePttGestures.delete(oldest)
+            }
+          }
+          pagePttTargets.set(targetToken, {
+            tabId: senderTabId,
+            url,
+            docId,
+            ...(effectiveGestureId ? { gestureId: effectiveGestureId } : {}),
+            issuedAt: Date.now(),
+            downAt: eventAt ?? Date.now(),
+          })
+          activePagePttByTab.set(senderTabId, { docId, targetToken })
+          pageTarget = {
+            tabId: senderTabId,
+            url,
+            docId,
+            targetToken,
+            ...(effectiveGestureId ? { gestureId: effectiveGestureId } : {}),
+          }
+        } else {
+          const isDeparting = kind === "blur" && message.departing === true
+          if (kind === "blur" || kind === "stop_locked") {
+            // Focus loss, Escape, document departure (`pagehide`/`beforeunload`), or explicit
+            // locked-session termination (`stop_locked`, `R55-P1-07`):
+            // invalidate/cancel EVERY target token bound to this `(tabId, docId)` — without
+            // minting a new start token — and bind the forwarded terminal event to the exact
+            // originating `pageGestureId` (or latest gesture token on that tab) so stale
+            // acceptances/claims can NEVER resurrect recording (`R52-P1-07`, `R53-P1-05`)
+            // and non-owner sibling views NEVER treat locked stop as tap 1!
+            let exactGestureToken: string | undefined
+            let latestMatchingToken: string | undefined
+            for (const [tok, entry] of pagePttTargets.entries()) {
+              const rec = entry as BoundPagePttTarget & {
+                invalidated?: boolean
+                blurred?: boolean
+              }
+              if (rec.tabId === senderTabId && (!docId || rec.docId === docId)) {
+                rec.blurred = true
+                if (isDeparting) rec.invalidated = true
+                latestMatchingToken = tok
+                if (gestureId && rec.gestureId === gestureId) {
+                  exactGestureToken = tok
+                }
+              }
+            }
+            const active = activePagePttByTab.get(senderTabId)
+            if (active && (!docId || active.docId === docId)) {
+              activePagePttByTab.delete(senderTabId)
+            }
+            if (exactGestureToken) {
+              forwardedTargetToken = exactGestureToken
+            } else if (latestMatchingToken) {
+              forwardedTargetToken = latestMatchingToken
+            } else if (active && (!docId || active.docId === docId)) {
+              forwardedTargetToken = active.targetToken
+            }
+          } else {
+            const active = activePagePttByTab.get(senderTabId)
+            let resolvedToken: string | undefined
+            if (active) {
+              if (docId && active.docId !== docId) {
+                sendResponse({ ok: false, error: "stale_page_gesture" })
+                return true
+              }
+              resolvedToken = active.targetToken
+            } else if (kind === "up" || kind === "tick") {
+              // If a busy sibling temporarily cleared `activePagePttByTab` via
+              // `voice.ptt.page_reset` before an idle view's `voice.ptt.page_accept`
+              // restored routing, correlate this physical release/tick back to the exact
+              // non-superseded, non-blurred gesture so we STILL bind `forwardedTargetToken`
+              // and latch the FIRST physical release timestamp (`R62-P1-04`).
+              let exactTok: string | undefined
+              let latestTok: string | undefined
+              for (const [tok, entry] of pagePttTargets.entries()) {
+                const rec = entry as BoundPagePttTarget & {
+                  invalidated?: boolean
+                  blurred?: boolean
+                  superseded?: boolean
+                }
+                if (
+                  rec.tabId === senderTabId &&
+                  (!docId || rec.docId === docId) &&
+                  rec.invalidated !== true &&
+                  rec.blurred !== true &&
+                  rec.superseded !== true &&
+                  (!gestureId || !rec.gestureId || rec.gestureId === gestureId)
+                ) {
+                  latestTok = tok
+                  if (gestureId && rec.gestureId === gestureId) {
+                    exactTok = tok
+                  }
+                }
+              }
+              resolvedToken = exactTok ?? latestTok
+            }
+            if (resolvedToken) {
+              forwardedTargetToken = resolvedToken
+              if (kind === "up") {
+                // Latch ONLY the first physical key release for each gesture so subsequent
+                // modifier keyups (Shift/Control releasing after Space) NEVER extend an
+                // expired double-tap window (`R60-F07`, `R62-P1-04`).
+                const rec = pagePttTargets.get(resolvedToken)
+                if (rec && rec.lastUpAt === undefined) {
+                  rec.lastUpAt = eventAt ?? Date.now()
+                }
+              }
+            }
+          }
+        }
         try {
           chrome.runtime.sendMessage({
             type: "voice.ptt.from_page",
-            kind: message.kind === "up" ? "up" : "down",
+            kind,
+            tabId: senderTabId,
+            ...(eventAt !== undefined ? { eventAt } : {}),
+            ...(pageAuthoritative ? { pageAuthoritative: true } : {}),
+            ...(convertedFreshStart ? { freshStart: true } : {}),
+            ...(forwardedTargetToken ? { targetToken: forwardedTargetToken } : {}),
+            ...(pageTarget ? { pageTarget } : {}),
           })
         } catch {
           /* side panel may be closed */
         }
+        sendResponse({
+          ok: true,
+          ...(pageTarget ? { pageTarget } : {}),
+          ...(convertedToDown
+            ? {
+                convertedToDown: true,
+                freshStart: convertedFreshStart,
+                ...(convertedPriorTapUpAt !== undefined
+                  ? { priorTapUpAt: convertedPriorTapUpAt }
+                  : {}),
+              }
+            : {}),
+        })
+        return true
+      }
+      case "voice.ptt.page_accept": {
+        const isExtensionAcceptSender =
+          !sender?.tab ||
+          (sender.id === chrome.runtime.id &&
+            typeof sender.url === "string" &&
+            sender.url.startsWith(`chrome-extension://${chrome.runtime.id}/`))
+        if (!isExtensionAcceptSender) {
+          sendResponse({ ok: false, error: "forbidden_sender" })
+          return true
+        }
+        const acceptToken =
+          typeof message.targetToken === "string" ? message.targetToken.trim() : ""
+        if (acceptToken) {
+          const bound = pagePttTargets.get(acceptToken) as
+            | (BoundPagePttTarget & {
+                accepted?: boolean
+                lockedAccepted?: boolean
+                resetSent?: boolean
+                invalidated?: boolean
+                blurred?: boolean
+                superseded?: boolean
+              })
+            | undefined
+          if (bound?.invalidated === true || bound?.blurred === true) {
+            try {
+              chrome.runtime.sendMessage({
+                type: "voice.ptt.from_page",
+                kind: "blur",
+                tabId: bound.tabId,
+                targetToken: acceptToken,
+                eventAt: Date.now(),
+                pageAuthoritative: true,
+              })
+            } catch {
+              /* */
+            }
+            sendResponse({
+              ok: false,
+              error: bound.invalidated === true ? "target_document_departed" : "gesture_cancelled",
+            })
+            return true
+          }
+          if (bound) {
+            // Preserve per-tab monotonic latest-gesture ordering independently of both
+            // `activePagePttByTab` AND token consumption (`insert_text` deletion): an older
+            // `page_accept(g1)` marked `superseded` MUST NEVER revive (`R53-P1-05`, `R54-P1-07`)!
+            let latestTokenForTab: string | undefined
+            for (const [tok, entry] of pagePttTargets.entries()) {
+              if (entry.tabId === bound.tabId) latestTokenForTab = tok
+            }
+            if (bound.superseded === true || (latestTokenForTab && latestTokenForTab !== acceptToken)) {
+              sendResponse({ ok: false, error: "stale_page_gesture" })
+              return true
+            }
+            bound.accepted = true
+            if (message.locked === true) {
+              bound.lockedAccepted = true
+            }
+            // If an earlier busy sibling view ran `voice.ptt.page_reset` in a separate
+            // extension message task BEFORE this idle view accepted, atomically restore
+            // `activePagePttByTab` and re-arm the content script's blur delivery (`R49-P1-08`)!
+            activePagePttByTab.set(bound.tabId, { docId: bound.docId, targetToken: acceptToken })
+            if (bound.resetSent) {
+              bound.resetSent = false
+              try {
+                const p = chrome.tabs?.sendMessage?.(
+                  bound.tabId,
+                  {
+                    type: "voice.ptt.restore",
+                    docId: bound.docId,
+                    ...(bound.gestureId ? { gestureId: bound.gestureId } : {}),
+                  },
+                  { frameId: 0 },
+                ) as unknown as Promise<unknown> | undefined
+                if (p && typeof p.catch === "function") p.catch(() => {})
+              } catch {
+                /* tab may be closed or unreachable */
+              }
+            }
+          }
+        }
         sendResponse({ ok: true })
         return true
       }
+      case "voice.ptt.page_reset": {
+        const isExtensionResetSender =
+          !sender?.tab ||
+          (sender.id === chrome.runtime.id &&
+            typeof sender.url === "string" &&
+            sender.url.startsWith(`chrome-extension://${chrome.runtime.id}/`))
+        if (!isExtensionResetSender) {
+          sendResponse({ ok: false, error: "forbidden_sender" })
+          return true
+        }
+        const resetTabId = typeof message.tabId === "number" ? message.tabId : undefined
+        const resetDocId = typeof message.docId === "string" ? message.docId : undefined
+        const resetGestureId = typeof message.gestureId === "string" ? message.gestureId : undefined
+        const resetTargetToken =
+          typeof message.targetToken === "string" ? message.targetToken : undefined
+        const gestureOwnedByAnyView = (): boolean => {
+          if (!resetTargetToken) return false
+          if (claimedPagePttGestures.has(resetTargetToken)) return true
+          const bound = pagePttTargets.get(resetTargetToken) as
+            | (BoundPagePttTarget & { accepted?: boolean; resetSent?: boolean })
+            | undefined
+          return bound?.accepted === true
+        }
+        if (gestureOwnedByAnyView()) {
+          sendResponse({ ok: true, ignored: true })
+          return true
+        }
+        if (resetTabId !== undefined) {
+          // Defer reset by one microtask for same-turn siblings AND record `bound.resetSent`
+          // so even if a busy view resets in an earlier macrotask before an idle view accepts
+          // or claims in a later extension message task, acceptance/claim restores active
+          // routing and re-arms blur delivery on the content script (`R48-P1-05`, `R49-P1-08`).
+          Promise.resolve().then(() => {
+            if (gestureOwnedByAnyView()) return
+            const boundReset = resetTargetToken
+              ? (pagePttTargets.get(resetTargetToken) as
+                  | (BoundPagePttTarget & { accepted?: boolean; resetSent?: boolean })
+                  | undefined)
+              : undefined
+            if (boundReset) boundReset.resetSent = true
+            const active = activePagePttByTab.get(resetTabId)
+            // Correlate reset strictly to the exact rejected targetToken/gesture so delayed
+            // reset delivery can NEVER clear a newer active page gesture (`R47-P1-05`).
+            if (
+              active &&
+              (!resetDocId || active.docId === resetDocId) &&
+              (!resetTargetToken || active.targetToken === resetTargetToken)
+            ) {
+              activePagePttByTab.delete(resetTabId)
+            }
+            try {
+              const p = chrome.tabs?.sendMessage?.(
+                resetTabId,
+                {
+                  type: "voice.ptt.reset",
+                  ...(resetDocId ? { docId: resetDocId } : {}),
+                  ...(resetGestureId ? { gestureId: resetGestureId } : {}),
+                },
+                { frameId: 0 },
+              ) as unknown as Promise<unknown> | undefined
+              if (p && typeof p.catch === "function") p.catch(() => {})
+            } catch {
+              /* tab may be closed or unreachable */
+            }
+          })
+        }
+        sendResponse({ ok: true })
+        return true
+      }
+      case "voice.ptt.claim_gesture": {
+        // Single-owner capture election across sidepanel + workspace views (`R36-P1-04`).
+        // Only extension UI documents (sidepanel or workspace tab) may claim a page gesture.
+        const isExtensionSender =
+          !sender?.tab ||
+          (sender.id === chrome.runtime.id &&
+            typeof sender.url === "string" &&
+            sender.url.startsWith(`chrome-extension://${chrome.runtime.id}/`))
+        if (!isExtensionSender) {
+          sendResponse({ ok: false, claimed: false, error: "forbidden_sender" })
+          return true
+        }
+        const targetToken =
+          typeof message.targetToken === "string" ? message.targetToken.trim() : ""
+        const viewId =
+          typeof message.viewId === "string" ? message.viewId.trim() : ""
+        if (!targetToken || !viewId || !pagePttTargets.has(targetToken)) {
+          sendResponse({ ok: false, claimed: false, error: "target_unbound" })
+          return true
+        }
+        const boundClaimTarget = pagePttTargets.get(targetToken) as
+          | (BoundPagePttTarget & {
+              accepted?: boolean
+              resetSent?: boolean
+              invalidated?: boolean
+              blurred?: boolean
+              superseded?: boolean
+            })
+          | undefined
+        if (boundClaimTarget?.invalidated === true || boundClaimTarget?.blurred === true) {
+          try {
+            chrome.runtime.sendMessage({
+              type: "voice.ptt.from_page",
+              kind: "blur",
+              tabId: boundClaimTarget.tabId,
+              targetToken,
+              eventAt: Date.now(),
+              pageAuthoritative: true,
+            })
+          } catch {
+            /* */
+          }
+          sendResponse({
+            ok: false,
+            claimed: false,
+            error:
+              boundClaimTarget.invalidated === true
+                ? "target_document_departed"
+                : "gesture_cancelled",
+          })
+          return true
+        }
+        if (boundClaimTarget) {
+          let latestTokenForTab: string | undefined
+          for (const [tok, entry] of pagePttTargets.entries()) {
+            if (entry.tabId === boundClaimTarget.tabId) latestTokenForTab = tok
+          }
+          if (
+            boundClaimTarget.superseded === true ||
+            (latestTokenForTab && latestTokenForTab !== targetToken)
+          ) {
+            sendResponse({ ok: false, claimed: false, error: "stale_page_gesture" })
+            return true
+          }
+        }
+        const existingOwner = claimedPagePttGestures.get(targetToken)
+        if (existingOwner && existingOwner !== viewId) {
+          sendResponse({ ok: true, claimed: false })
+          return true
+        }
+        if (!existingOwner) {
+          if (claimedPagePttGestures.size >= 64) {
+            const oldest = claimedPagePttGestures.keys().next().value
+            if (oldest) claimedPagePttGestures.delete(oldest)
+          }
+          claimedPagePttGestures.set(targetToken, viewId)
+        }
+        if (boundClaimTarget) {
+          boundClaimTarget.accepted = true
+          activePagePttByTab.set(boundClaimTarget.tabId, {
+            docId: boundClaimTarget.docId,
+            targetToken,
+          })
+          if (boundClaimTarget.resetSent) {
+            boundClaimTarget.resetSent = false
+            try {
+              const p = chrome.tabs?.sendMessage?.(
+                boundClaimTarget.tabId,
+                {
+                  type: "voice.ptt.restore",
+                  docId: boundClaimTarget.docId,
+                  ...(boundClaimTarget.gestureId ? { gestureId: boundClaimTarget.gestureId } : {}),
+                },
+                { frameId: 0 },
+              ) as unknown as Promise<unknown> | undefined
+              if (p && typeof p.catch === "function") p.catch(() => {})
+            } catch {
+              /* tab may be closed or unreachable */
+            }
+          }
+        }
+        sendResponse({ ok: true, claimed: true })
+        return true
+      }
       case "voice.ptt.insert_text": {
+        const isExtensionInsertSender =
+          !sender?.tab ||
+          (sender.id === chrome.runtime.id &&
+            typeof sender.url === "string" &&
+            sender.url.startsWith(`chrome-extension://${chrome.runtime.id}/`))
+        if (!isExtensionInsertSender) {
+          sendResponse({ ok: false, error: "forbidden_sender", targetChanged: true })
+          return true
+        }
         const text = typeof message.text === "string" ? message.text : ""
         if (!text) {
           sendResponse({ ok: false, error: "empty" })
           return true
         }
-        chrome.tabs.query({ active: true, lastFocusedWindow: true }, (tabs) => {
-          const tabId = tabs[0]?.id
-          if (tabId == null || !browserBridge) {
-            sendResponse({ ok: false, error: "no_tab" })
-            return
-          }
-          browserBridge
-            .execute("type", { tabId, value: text })
-            .then((r) => sendResponse({ ok: r?.success === true, error: r?.error }))
-            .catch((e: any) => sendResponse({ ok: false, error: e?.message || String(e) }))
+        const sessionId = typeof message.sessionId === "string" ? message.sessionId.trim() : ""
+        const rawTarget =
+          message.pageTarget && typeof message.pageTarget === "object"
+            ? (message.pageTarget as { tabId?: unknown; url?: unknown; docId?: unknown; targetToken?: unknown })
+            : null
+        const targetToken =
+          typeof rawTarget?.targetToken === "string" ? rawTarget.targetToken.trim() : ""
+        const bound = targetToken ? pagePttTargets.get(targetToken) : undefined
+        if (
+          !sessionId ||
+          usedPagePttSessions.has(sessionId) ||
+          !bound ||
+          !bound.docId ||
+          !bound.url ||
+          rawTarget?.tabId !== bound.tabId ||
+          rawTarget?.docId !== bound.docId
+        ) {
+          sendResponse({ ok: false, error: "target_unbound", targetChanged: true })
+          return true
+        }
+        pagePttTargets.delete(targetToken)
+        claimedPagePttGestures.delete(targetToken)
+        if (activePagePttByTab.get(bound.tabId)?.targetToken === targetToken) {
+          activePagePttByTab.delete(bound.tabId)
+        }
+        if (usedPagePttSessions.size >= 64) {
+          const oldestSession = usedPagePttSessions.values().next().value
+          if (oldestSession) usedPagePttSessions.delete(oldestSession)
+        }
+        usedPagePttSessions.add(sessionId)
+        if (!browserBridge) {
+          sendResponse({ ok: false, error: "no_bridge" })
+          return true
+        }
+        // Perform document verification + mutation ATOMICALLY inside `browserBridge.tabQueue`
+        // so queued tab operations can never race a document replacement (`R35-P0-03`).
+        browserBridge
+          .insertBoundPageText({
+            tabId: bound.tabId,
+            expectedUrl: bound.url,
+            expectedDocId: bound.docId,
+            ...(bound.gestureId ? { gestureId: bound.gestureId } : {}),
+            text,
+          })
+          .then((res) => sendResponse(res))
+          .catch((e: any) =>
+            sendResponse({ ok: false, outcome_unknown: true, error: e?.message || String(e) }),
+          )
+        return true
+      }
+
+      // Read-only originating-tab focus & direct read-only re-observation for OutcomeUnknown
+      // recovery (`DESIGN.md:134-136`, `R43-P1-07`, `R44-P1-06`). Never hijacks an unrelated active tab.
+      case "browser.focus_origin_tab":
+      case "browser.focus_active_tab": {
+        focusOutcomeUnknownTab({
+          tabId: message.tabId,
+          url: message.url,
+          navigationKey: message.navigationKey,
         })
+          .then((res) => sendResponse(res))
+          .catch(() => sendResponse({ ok: false, error: "focus_failed" }))
+        return true
+      }
+
+      case "browser.reobserve_readonly": {
+        reobserveOutcomeUnknownTab(browserBridge, {
+          tabId: message.tabId,
+          url: message.url,
+          navigationKey: message.navigationKey,
+        })
+          .then((res) => sendResponse(res))
+          .catch(() => sendResponse({ ok: false, error: "reobserve_failed" }))
         return true
       }
 
@@ -2463,8 +3364,9 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
 // re-introduce the very staleness this fixes.
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   const changed = typeof changeInfo.url === "string" && !!changeInfo.url
-  if (!changed && changeInfo.status !== "loading") return
-  // Reloading the same URL also replaces a reviewed document.
+  const discarded = changeInfo.discarded === true
+  if (!changed && changeInfo.status !== "loading" && !discarded) return
+  // Reloading OR discarding the same URL invalidates the reviewed document (`R55-P1-09`).
   forgetBrowserDocument(tabId)
   browserBridge?.invalidateInteractiveSnapshots(tabId)
   try {
@@ -2498,8 +3400,37 @@ chrome.tabs.onDetached?.addListener(tabId => {
 })
 chrome.tabs.onRemoved?.addListener(tabId => {
   forgetBrowserDocument(tabId)
+  // Invalidate any suspended or active page-PTT gestures bound to the removed tab
+  // and immediately settle any sidepanel owner (`R52-P1-07`).
+  let removedToken: string | undefined
+  for (const [tok, entry] of pagePttTargets.entries()) {
+    const rec = entry as BoundPagePttTarget & { invalidated?: boolean }
+    if (rec.tabId === tabId) {
+      rec.invalidated = true
+      removedToken = tok
+    }
+  }
+  const activePtt = activePagePttByTab.get(tabId)
+  if (activePtt) {
+    removedToken = activePtt.targetToken
+    activePagePttByTab.delete(tabId)
+  }
+  if (removedToken) {
+    try {
+      chrome.runtime.sendMessage({
+        type: "voice.ptt.from_page",
+        kind: "blur",
+        tabId,
+        targetToken: removedToken,
+        eventAt: Date.now(),
+        pageAuthoritative: true,
+      })
+    } catch {
+      /* */
+    }
+  }
   if (!browserBridge?.removingTaskTab(tabId) && wsClient?.isNativeDesktop() && wsClient.desktopBrowserConnectionCurrent()()) {
-    wsClient.send(nativeNavigationSignal(tabId))
+    wsClient.send(nativeNavigationSignal(tabId, undefined, true))
   }
 })
 

@@ -147,6 +147,13 @@ pub(crate) fn definitions() -> impl Iterator<Item = Value> {
           "description":desc,"parameters":schema(op)}})
     })
 }
+pub(crate) fn operation_for_name(tool: &str) -> Option<Operation> {
+    TOOLS
+        .into_iter()
+        .find(|(_, n, _)| *n == tool)
+        .map(|(op, _, _)| op)
+}
+
 pub(crate) fn parse(tool: &str, args: &Value) -> Result<Option<(Operation, &'static str, String)>> {
     let Some((op, name, description)) = TOOLS.into_iter().find(|(_, n, _)| *n == tool) else {
         return Ok(None);

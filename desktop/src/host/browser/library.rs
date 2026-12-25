@@ -84,6 +84,23 @@ impl Read {
             | Self::Evidence(_) => None,
         }
     }
+    /// Validate model-facing arguments during whole-batch preflight BEFORE
+    /// `fleet::prepare` attaches host-generated fields (`reviewed_experts`,
+    /// `reviewed_board`, `approved_brief`) (P1-02).
+    pub(super) fn validate_model_args(tool: &str, args: &Value) -> crate::Result<bool> {
+        if super::super::fleet::validate_model_args(tool, args)? {
+            return Ok(true);
+        }
+        Ok(Self::parse(tool, args)?.is_some())
+    }
+
+    /// True for every local/Fleet/evidence tool routed through `Calls::enqueue` (`R19-P1-05`).
+    pub(super) fn is_enqueued_tool(tool: &str) -> bool {
+        super::super::fleet::is_command(tool)
+            || ALL.iter().any(|(_, name, _)| *name == tool)
+            || catalog::definitions().any(|d| d["function"]["name"] == tool)
+    }
+
     pub(super) fn parse(
         tool: &str,
         args: &Value,
@@ -159,27 +176,165 @@ impl Read {
         );
         Ok(Some((kind, name, preview)))
     }
-    pub(super) fn run(self, db: &Store, thread: &str, args: &Value) -> crate::Result<Value> {
+    pub(super) fn run(
+        self,
+        db: &Store,
+        thread: &str,
+        args: &Value,
+        receiver: Option<&crate::store::taints::Receiver>,
+        op_id: i64,
+    ) -> crate::Result<Value> {
         let id = db.host_id(thread, false)?;
         let data = match self {
             Self::Fleet => return Err("invalid_command".into()),
-            Self::Evidence(op) => op.run(db, thread, args)?,
+            Self::Evidence(op) => {
+                let art_taints = db.evidence_operation_taints(id, op, args)?;
+                let allowed = match receiver {
+                    Some(recv) => db
+                        .check_receiver_disclosure(recv, &art_taints, false)
+                        .is_ok(),
+                    None => art_taints.is_public(),
+                };
+                if !allowed {
+                    return Err(
+                        "当前模型接收方尚未授权该材料或评审来源数据的外发类别，已阻止返回内容。"
+                            .into(),
+                    );
+                }
+                let out = op.run(db, thread, args)?;
+                if !art_taints.is_public() && db.ticket_for(id).is_some() {
+                    db.add_active_line_taints_for_thread(thread, &art_taints)?;
+                    db.record_op_extra_taints(op_id, &art_taints);
+                }
+                out
+            }
             Self::Current => db.recall_page(id, args)?,
             Self::Threads => {
                 // Workers never appear in host_search_rows. A delegated read also
-                // excludes the requesting parent's index entry.
+                // excludes the requesting parent's index entry. Filter every
+                // candidate thread through the active receiver's disclosure
+                // grants and union returned source taints onto the active turn
+                // BEFORE returning any digest snippet (R3-P0-03).
                 let (_, owner) = db.board_owner(thread)?;
-                recall::threads(&db.host_search_rows()?, &owner, args)?
+                let all_rows = db.host_search_rows()?;
+                let mut permitted_rows = Vec::with_capacity(all_rows.len());
+                let mut row_taints = std::collections::HashMap::new();
+                for row in &all_rows {
+                    let Some(public_id) = row["id"]
+                        .as_str()
+                        .or_else(|| row["thread_id"].as_str())
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let Ok(row_id) = db.host_id(public_id, false) else {
+                        continue;
+                    };
+                    let taints = db.thread_taint_union(row_id)?;
+                    let allowed = match receiver {
+                        Some(recv) => db.check_receiver_disclosure(recv, &taints, false).is_ok(),
+                        None => taints.is_public(),
+                    };
+                    if allowed {
+                        row_taints.insert(public_id.to_owned(), taints);
+                        permitted_rows.push(row.clone());
+                    }
+                }
+                let result = recall::threads(&permitted_rows, &owner, args)?;
+                let hits = result["hits"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                if hits.is_empty() {
+                    let unfiltered = recall::threads(&all_rows, &owner, args)?;
+                    if unfiltered["hits"].as_array().is_some_and(|h| !h.is_empty()) {
+                        return Err(
+                            "当前模型接收方尚未授权所匹配历史会话的数据外发类别，已阻止返回摘要。"
+                                .into(),
+                        );
+                    }
+                } else {
+                    let mut union = crate::store::taints::TaintSet::public();
+                    for hit in hits {
+                        if let Some(tid) = hit["thread_id"].as_str()
+                            && let Some(t) = row_taints.get(tid)
+                        {
+                            union.union_with(t);
+                        }
+                    }
+                    if !union.is_public() {
+                        db.add_active_line_taints_for_thread(thread, &union)?;
+                        db.record_op_extra_taints(op_id, &union);
+                    }
+                }
+                result
             }
             Self::Knowledge => {
                 let list = db.panel_list(false)?;
-                recall::knowledge(list["docs"].as_array().ok_or(INVALID)?, args)?
+                let all_docs = list["docs"].as_array().ok_or(INVALID)?;
+                let mut permitted_docs = Vec::with_capacity(all_docs.len());
+                let mut doc_taints = std::collections::HashMap::new();
+                for doc in all_docs {
+                    let Some(doc_id) = doc["id"].as_str().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let taints = db.document_taints(false, doc_id)?;
+                    let allowed = match receiver {
+                        Some(recv) => db.check_receiver_disclosure(recv, &taints, false).is_ok(),
+                        None => taints.is_public(),
+                    };
+                    if allowed {
+                        doc_taints.insert(doc_id.to_owned(), taints);
+                        permitted_docs.push(doc.clone());
+                    }
+                }
+                let result = recall::knowledge(&permitted_docs, args)?;
+                let hits = result["hits"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                if hits.is_empty() {
+                    let unfiltered = recall::knowledge(all_docs, args)?;
+                    if unfiltered["hits"].as_array().is_some_and(|h| !h.is_empty()) {
+                        return Err(
+                            "当前模型接收方尚未授权所匹配本机知识的数据外发类别，已阻止返回摘要。"
+                                .into(),
+                        );
+                    }
+                } else {
+                    let mut union = crate::store::taints::TaintSet::public();
+                    for hit in hits {
+                        if let Some(doc_id) = hit["id"].as_str()
+                            && let Some(t) = doc_taints.get(doc_id)
+                        {
+                            union.union_with(t);
+                        }
+                    }
+                    if !union.is_public() {
+                        db.add_active_line_taints_for_thread(thread, &union)?;
+                        db.record_op_extra_taints(op_id, &union);
+                    }
+                }
+                result
             }
             Self::Sources => db.browser_sources(thread, args["observation_id"].as_str())?,
             Self::Install | Self::Experience => {
-                db.save_reviewed_learning(matches!(self, Self::Install), args)?
+                db.save_reviewed_learning_for_thread(id, matches!(self, Self::Install), args)?
             }
-            Self::Skill => db.approved_skill(args["name"].as_str().ok_or(INVALID)?)?,
+            Self::Skill => {
+                let name = args["name"].as_str().ok_or(INVALID)?;
+                let taints = db.document_taints(true, name)?;
+                let allowed = match receiver {
+                    Some(recv) => db.check_receiver_disclosure(recv, &taints, false).is_ok(),
+                    None => taints.is_public(),
+                };
+                if !allowed {
+                    return Err(
+                        "当前模型接收方尚未授权该技能来源数据的外发类别，已阻止返回技能内容。"
+                            .into(),
+                    );
+                }
+                let out = db.approved_skill(name)?;
+                if !taints.is_public() {
+                    db.add_active_line_taints_for_thread(thread, &taints)?;
+                    db.record_op_extra_taints(op_id, &taints);
+                }
+                out
+            }
         };
         let limit = if matches!(self, Self::Evidence(_)) {
             512 * 1024

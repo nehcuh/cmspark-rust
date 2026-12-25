@@ -2,7 +2,7 @@
 use super::*;
 #[cfg(target_os = "macos")]
 use crate::meeting::Source;
-use crate::{browser::Action, store::jobs::Service};
+use crate::store::jobs::Service;
 use crate::{
     runtime::{Model, Request, Runtime, Update},
     store::jobs::Job,
@@ -69,9 +69,7 @@ pub struct FileWorkspace {
 
 pub struct WebWorkspace {
     pub address: Entity<InputState>,
-    pub value: Entity<InputState>,
     pub goal: Entity<InputState>,
-    pub field: Option<u64>,
     model_review: Option<(uuid::Uuid, uuid::Uuid)>,
 }
 
@@ -275,17 +273,9 @@ impl Studio {
         let web = {
             let address = cx.new(|cx| InputState::new(w, cx).placeholder("https://example.com"));
             let goal = cx.new(|cx| InputState::new(w, cx).placeholder("想从这个页面了解什么？"));
-            let value = cx.new(|cx| InputState::new(w, cx).placeholder("仅填写普通文本"));
-            subs.push(cx.subscribe(&address, |s, _, e, cx| {
-                if matches!(e, InputEvent::PressEnter { .. }) && s.page == Page::Web {
-                    s.navigate(cx)
-                }
-            }));
             WebWorkspace {
                 address,
-                value,
                 goal,
-                field: None,
                 model_review: None,
             }
         };
@@ -595,9 +585,16 @@ impl Workspace {
                     return;
                 }
                 self.notice = self.host.handoff_status.clone();
-                Page::Web
+                menu::raise(w, cx);
+                self.page(Page::Settings, w, cx);
+                self.host.pair_settings = true;
+                cx.notify();
+                return;
             }
-            Command::Web => Page::Web,
+            Command::Web => {
+                self.host.task_mode = crate::host::coordinator::TaskMode::PublicBrowse;
+                Page::Chat
+            }
             Command::Files => Page::Resources,
             Command::Tasks => Page::Tasks,
             Command::Settings => Page::Settings,
@@ -661,6 +658,19 @@ impl Workspace {
             return false;
         }
         if !self.studio.quitting {
+            // Drain pending restrictive authorization revocations BEFORE allowing an ordinary
+            // Quit (`R13-P1-07`) so deferred category/consent revocations can NEVER disappear
+            // across restart!
+            if let Err(e) = self.drain_pending_restrictive_authorizations_for_shutdown() {
+                self.notice =
+                    format!("仍有待保存的权限撤销尚未写入本地存储，请稍后再退出（{e}）。");
+                self.ensure_deferred_flush_if_needed(cx);
+                cx.notify();
+                return false;
+            }
+            if self.host.pending_research_flags_refresh {
+                self.ensure_deferred_flush_if_needed(cx);
+            }
             if let Err(e) = self
                 .stash(cx)
                 .and_then(|_| self.local.as_mut().unwrap().stop())
@@ -670,7 +680,12 @@ impl Workspace {
                 return false;
             }
             self.studio.quitting = true;
+            #[cfg(test)]
+            {
+                self.quit_accepted_for_test = true;
+            }
             self.host.shutdown_outbound();
+            self.host.coordinator.stop_and_destroy_all();
             self.visual_preview.clear();
             self.studio.plans.cancel_deletion();
             cx.spawn(async move |this, cx| {
@@ -848,11 +863,6 @@ impl Workspace {
                 self.search_files(cx)
             }
             Ok(Some(job)) if job.kind.service() == Service::Web => {
-                self.studio.web.field = None;
-                self.studio
-                    .web
-                    .value
-                    .update(cx, |v, cx| v.set_value("", w, cx));
                 // A snapshot omits query strings and fragments intentionally.
                 // Keep user input separate and clear it only on explicit close.
                 if job.kind == crate::store::jobs::Kind::Close && job.saved() {
@@ -884,6 +894,7 @@ impl Workspace {
         }
     }
 
+    #[cfg(test)]
     pub fn navigate(&mut self, cx: &mut Context<Self>) {
         if self.studio.runtime.busy(Service::Web) {
             return;
@@ -891,7 +902,7 @@ impl Workspace {
         let url = self.studio.web.address.read(cx).value().trim().to_owned();
         self.run_task(
             if self.studio.runtime.connected() {
-                Request::Operate(Action::Navigate(url))
+                Request::Operate(crate::browser::Action::Navigate(url))
             } else {
                 Request::Open(url)
             },
@@ -1012,13 +1023,13 @@ impl Workspace {
             Ready(Material),
         }
         let meeting = transcript.is_some() || review.is_some();
-        let target = if meeting { Page::Meetings } else { Page::Web };
+        let required_page = meeting.then_some(Page::Meetings);
         let service = if meeting {
             Service::Meeting
         } else {
             Service::Web
         };
-        if self.page != target
+        if required_page.is_some_and(|p| self.page != p)
             || self.studio.model_pending()
             || self.studio.runtime.busy(service)
             || self.studio.quitting
@@ -1171,7 +1182,7 @@ impl Workspace {
             let prompt = crate::update_origin(&this, cx, |s, w, cx| {
                 if s.studio.web.model_review != Some(ticket)
                     || !s.studio.model_pending()
-                    || s.page != target
+                    || required_page.is_some_and(|p| s.page != p)
                     || s.studio.quitting
                 {
                     return None;
@@ -1268,7 +1279,10 @@ impl Workspace {
                     return;
                 }
                 s.studio.web.model_review = None;
-                if s.studio.meeting_context != ticket.0 || s.page != target || s.studio.quitting {
+                if s.studio.meeting_context != ticket.0
+                    || required_page.is_some_and(|p| s.page != p)
+                    || s.studio.quitting
+                {
                     return;
                 }
                 let Some((material, confirmed, when)) = decision else {
@@ -1491,6 +1505,8 @@ impl Workspace {
         } else {
             self.page(Page::Chat, w, cx);
             self.set_input(next, w, cx);
+            self.mark_draft_private();
+            self.draft_later(cx);
             self.notice = "已加入本机草稿。请检查内容后再发送。".into()
         }
         cx.notify()
@@ -1736,7 +1752,7 @@ mod tests {
             w.click("live-captions", cx);
             assert!(app.read(cx).studio.live_captions);
             w.click(("capture-mode", 2_usize), cx);
-            w.click("web", cx);
+            w.click("resources", cx);
             w.click("meetings", cx);
             assert!(app.read(cx).studio.live_captions);
             assert!(!app.read(cx).studio.auto_transcribe);

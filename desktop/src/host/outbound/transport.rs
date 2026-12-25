@@ -37,7 +37,38 @@ pub(crate) struct Request {
     pub method: String,
     pub params: Value,
     pub cancel: Arc<AtomicBool>,
+    pub dispatch_gate: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicU8>>>>,
     pub reply: SyncSender<Result<Value>>,
+}
+
+impl Request {
+    /// Bind the active stage's atomic dispatch gate to this request so IPC
+    /// disconnect cancellation and final dispatch compete atomically on the
+    /// exact same `AtomicU8` state transition (R7-P0-04).
+    pub(crate) fn bind_dispatch_gate(&self, gate: Arc<std::sync::atomic::AtomicU8>) {
+        if self.cancel.load(Ordering::Acquire) {
+            let _ = crate::host::try_expire_dispatch_gate(&gate);
+        }
+        *self.dispatch_gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
+        if self.cancel.load(Ordering::Acquire) {
+            let _ = crate::host::try_expire_dispatch_gate(&gate);
+        }
+    }
+
+    /// Atomically cancel this request AND expire any currently bound dispatch
+    /// gate (`GATE_PREPARING -> GATE_CANCELLED`) so `commit_prepared_frame`
+    /// cannot race past cancellation (R7-P0-04).
+    pub(crate) fn cancel_now(&self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(gate) = self
+            .dispatch_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let _ = crate::host::try_expire_dispatch_gate(gate);
+        }
+    }
 }
 
 struct Client {

@@ -50,6 +50,9 @@ pub(super) fn event(rx: &async_channel::Receiver<Event>) -> Event {
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
         if let Ok(ev) = rx.try_recv() {
+            if matches!(ev, Event::Task(..)) {
+                continue;
+            }
             return ev;
         }
         assert!(
@@ -107,6 +110,16 @@ fn losing_exclusivity_or_stopping_releases_the_blocked_worker_and_retry_only_edi
                 s.address_changed(w, cx);
                 s.model.update(cx, |v, cx| v.set_value("fixture", w, cx));
                 s.settings(true, w, cx);
+                if let (Some(db), Some(receiver)) = (&s.local, s.current_receiver()) {
+                    let _ = db.grant_receiver_category(
+                        &receiver,
+                        crate::store::taints::DataCategory::TabMetadataDisclosure,
+                    );
+                    let _ = db.grant_receiver_category(
+                        &receiver,
+                        crate::store::taints::DataCategory::LoggedInChromeRead,
+                    );
+                }
                 s.host.server = Some(server);
                 s.host_event(connected(peer), w, cx);
                 s.toggle_host_tools();
@@ -121,7 +134,11 @@ fn losing_exclusivity_or_stopping_releases_the_blocked_worker_and_retry_only_edi
                 s.set_input(question.into(), w, cx);
                 s.submit_web(w, cx);
                 assert!(s.web_active() && s.sending());
-                let request = event(&events);
+                let mut request = event(&events);
+                if matches!(request, Event::PreflightBatch(_)) {
+                    s.receive(request, w, cx);
+                    request = event(&events);
+                }
                 let Event::Tool(ref tool) = request else {
                     panic!("missing tool")
                 };
@@ -172,12 +189,15 @@ fn losing_exclusivity_or_stopping_releases_the_blocked_worker_and_retry_only_edi
                         response["approved"]=json!(false);
                         s.handle_host(peer,response,w,cx);
                         let receipt = event(&events);
-                        assert!(matches!(receipt,Event::ToolReceipt(t,_,crate::store::diagnostics::Outcome::Denied) if t==ticket));
+                        assert!(matches!(receipt,Event::ToolReceipt(t,_,crate::store::diagnostics::Outcome::Denied,_) if t==ticket));
                         s.receive(receipt,w,cx);
                         // No second tool event or tool-free follow-up request before Done.
                         let done=event(&events);
                         assert!(matches!(&done,Event::Done(t,Err(e)) if *t==ticket && e.contains("网页任务已拒绝")));
                         s.receive(done,w,cx);
+                        while let Ok(ev) = events.try_recv() {
+                            assert!(matches!(ev, Event::Task(..)), "unexpected trailing event");
+                        }
                         assert!(events.is_empty());
                     }
                     "stop" => s.stop_selected(cx),
@@ -195,7 +215,7 @@ fn losing_exclusivity_or_stopping_releases_the_blocked_worker_and_retry_only_edi
                 assert!(s.host.browser.handle(peer, &approve(&prompt)).is_empty());
                 if action != "deny-batch" {
                     let receipt = event(&events);
-                    assert!(matches!(receipt, Event::ToolReceipt(t, _, _) if t == ticket));
+                    assert!(matches!(receipt, Event::ToolReceipt(t, _, _, _) if t == ticket));
                     s.receive(receipt, w, cx);
                     let done = event(&events);
                     assert!(matches!(done, Event::Done(t, Err(_)) if t == ticket));
@@ -240,12 +260,12 @@ fn waiting(
     s.host.bind_web(db, request.ticket, &plan).unwrap();
     s.host.live.get_mut(&request.ticket).unwrap().tools_offered = true;
     let (reply, rx) = async_channel::bounded(1);
-    s.dispatch_tool_event(ToolRequest {
-        ticket: request.ticket,
-        name: "list_tabs".into(),
-        args: json!({}),
+    s.dispatch_tool_event(ToolRequest::new_for_test(
+        request.ticket,
+        "list_tabs",
+        json!({}),
         reply,
-    });
+    ));
     let pending = rx.try_recv().unwrap().unwrap();
     let prompt = next(socket, "security.confirmation.request");
     assert_eq!(prompt["thread_id"], thread);
@@ -406,6 +426,7 @@ fn ordinary_chat_continues_across_web_turns_but_respects_thread_ownership_and_te
                         req.ticket,
                         "list_tabs".into(),
                         crate::store::diagnostics::Outcome::Ok,
+                        None,
                     ),
                     w,
                     cx,
@@ -458,7 +479,13 @@ fn connection_changed_after_planning_retires_even_if_events_cannot_be_delivered(
             let (tx, rx) = async_channel::bounded(1);
             tx.try_send(Event::Host(Update::Disconnect(id))).unwrap();
             let ui = std::mem::replace(&mut s.tx, tx);
-            s.start_web(req, dest, plan);
+            s.start_web(
+                req,
+                dest,
+                plan,
+                crate::host::research::ResearchSurface::Main,
+                false,
+            );
             s.tx = ui;
             assert!(rx.is_full() && cancel.load(Ordering::Acquire));
             assert!(!s.sending() && s.host.live.is_empty());

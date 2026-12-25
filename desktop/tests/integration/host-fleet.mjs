@@ -366,6 +366,7 @@ export async function exerciseFleet({a,b,calls,pending,delegation,command}){
   pending.get("parallel-hold")()
   assert.equal((await a.rpc("thread.select",{thread_id:waiting.worker_id},"thread.messages")).messages.at(-1).interrupted,true)
   await a.rpc("config.set",{config_revision:revised.config_revision,config:{model_name:cfg.config.llm.model_name}},"config.updated")
+  await command("grant-fixture-disclosure")
   await b.rpc("thread.delete",parent,"error")
   const deniedBatch=await b.rpc("thread.batch_delete",{thread_ids:["fleet",waiting.worker_id],mode:"trash"},"thread.batch_deleted")
   assert.equal(deniedBatch.ok.length,0)

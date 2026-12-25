@@ -148,3 +148,100 @@ test("a worker ACK, unrelated sender or mismatched reply cannot confirm opening 
     ;(globalThis as any).chrome = original
   }
 })
+
+test("R40-P1-10: Stop during deferred pinCurrentPage cancels pending chat.create before sending", async () => {
+  const file = "src/background/index.ts"
+  const raw = readFileSync(file, "utf8")
+  const source = ts.createSourceFile(file, raw, ts.ScriptTarget.Latest, true)
+  const handler = source.statements.find(
+    (node) => ts.isFunctionDeclaration(node) && node.name?.text === "handleRuntimeMessage",
+  )
+  const registerFn = source.statements.find(
+    (node) => ts.isFunctionDeclaration(node) && node.name?.text === "registerDeferredThreadOp",
+  )
+  const abortFn = source.statements.find(
+    (node) => ts.isFunctionDeclaration(node) && node.name?.text === "abortDeferredThreadOps",
+  )
+  if (!handler || !registerFn || !abortFn) throw new Error("missing service worker chat.send/abort handler")
+  const js = ts.transpileModule(
+    `const activeDeferredOpsByThread = new Map();\n${registerFn.getText(source)}\n${abortFn.getText(source)}\n${handler.getText(source)}\nreturn handleRuntimeMessage`,
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } },
+  ).outputText
+  const { buildChatWireFrame, buildChatSendErrorFrame } = await import(
+    "../src/sidepanel/utils/draft-provenance"
+  )
+  const { newTempUserMessageId } = await import("../src/utils/temp-message-id")
+  const { refersToCurrentPage } = await import("../src/utils/web-request")
+  const { withHostnameBudget } = await import("../src/background/active-tab-hostname")
+  const sent: any[] = []
+  let resolvePin!: (v: string | undefined) => void
+  const pinPromise = new Promise<string | undefined>((r) => {
+    resolvePin = r
+  })
+  const id = "fixture"
+  const sender = { id, url: `chrome-extension://${id}/sidepanel.html`, frameId: 0 }
+  const router = new Function(
+    "wsClient",
+    "chrome",
+    "workspaceSenderAllowed",
+    "taskWindows",
+    "buildChatWireFrame",
+    "buildChatSendErrorFrame",
+    "newTempUserMessageId",
+    "refersToCurrentPage",
+    "withHostnameBudget",
+    "pinCurrentPage",
+    js,
+  )(
+    {
+      isNativeDesktop: () => true,
+      getState: () => "connected",
+      desktopBrowserConnectionCurrent: () => () => true,
+      send: (frame: any) => {
+        sent.push(frame)
+        return true
+      },
+    },
+    { runtime: { id, sendMessage: async () => {} } },
+    workspaceSenderAllowed,
+    { finish: () => {} },
+    buildChatWireFrame,
+    buildChatSendErrorFrame,
+    newTempUserMessageId,
+    refersToCurrentPage,
+    withHostnameBudget,
+    () => pinPromise,
+  )
+  let sendReply: any = null
+  router(
+    {
+      type: "chat.send",
+      threadId: "t-r40-race",
+      message: "总结当前页面内容",
+      clientMessageId: "cid-r40-race",
+    },
+    (res: any) => {
+      sendReply = res
+    },
+    sender,
+  )
+  let abortReply: any = null
+  router(
+    { type: "chat.abort", threadId: "t-r40-race" },
+    (res: any) => {
+      abortReply = res
+    },
+    sender,
+  )
+  assert.deepEqual(abortReply, { ok: true })
+  // Now resolve the delayed pin lookup while WS is still connected!
+  resolvePin("pin-live-key")
+  await new Promise((r) => setTimeout(r, 30))
+  assert.deepEqual(
+    sent.map((f) => f.type),
+    ["chat.abort"],
+    "R40-P1-10: deferred chat.create MUST NOT be emitted after Stop",
+  )
+  assert.equal(sendReply?.ok, false)
+  assert.equal(sendReply?.aborted, true)
+})

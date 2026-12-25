@@ -19,17 +19,22 @@ pub(super) struct WebReview {
     model: String,
     peer: Option<(u64, u64)>,
     remote_epoch: u64,
+    pub(super) task_mode_epoch: u64,
     ready: Ready,
+    pub(super) suggested: bool,
 }
+
 impl WebReview {
-    fn new(app: &Workspace, thread: &str) -> Self {
+    fn new(app: &Workspace, thread: &str, suggested: bool) -> Self {
         Self {
             thread: thread.to_owned(),
             generation: app.connection_state.generation.clone(),
             model: app.chosen.clone(),
             peer: app.host.web_connection(),
             remote_epoch: app.host.remote_epoch,
+            task_mode_epoch: app.host.task_mode_epoch,
             ready: app.web_ready(),
+            suggested,
         }
     }
     pub(super) fn current(&self, app: &Workspace, thread: &str) -> bool {
@@ -38,6 +43,7 @@ impl WebReview {
             && Arc::ptr_eq(&self.generation, &app.connection_state.generation)
             && self.peer == app.host.web_connection()
             && self.remote_epoch == app.host.remote_epoch
+            && self.task_mode_epoch == app.host.task_mode_epoch
             && self.ready == app.web_ready()
     }
 }
@@ -74,7 +80,7 @@ impl Overlay {
                 s.studio.quick.thread == self.thread && !s.studio.migration.busy() && !s.linked()
             })
     }
-    fn review_web(&mut self, cx: &mut Context<Self>) {
+    fn review_web(&mut self, suggested: bool, cx: &mut Context<Self>) {
         if !self.can_plan(cx) {
             return;
         }
@@ -83,12 +89,12 @@ impl Overlay {
         if self.has_files(cx) {
             self.error = "网页操作不附带文件。请移除附件或仅发送对话。".into();
         } else if let Some(owner) = self.workspace.upgrade() {
-            self.web = Some(WebReview::new(owner.read(cx), &self.thread));
+            self.web = Some(WebReview::new(owner.read(cx), &self.thread, suggested));
         }
         cx.notify();
     }
 
-    pub(super) fn quick_delivery(
+    pub(crate) fn quick_delivery(
         &mut self,
         body: &str,
         w: &mut Window,
@@ -99,9 +105,50 @@ impl Overlay {
         }
         let owner = self.workspace.upgrade()?;
         let app = owner.read(cx);
+        let mode = app.host.task_mode;
+        match mode {
+            crate::host::coordinator::TaskMode::ChatOnly => {
+                self.web = None;
+                return Some(Delivery::Text);
+            }
+            crate::host::coordinator::TaskMode::PublicBrowse => {
+                self.web = None;
+                if self.has_files(cx) {
+                    self.error = "公开浏览不附带本地附件，请移除附件或切换到「仅对话」。".into();
+                    cx.notify();
+                    return None;
+                }
+                return Some(Delivery::PublicBrowse);
+            }
+            crate::host::coordinator::TaskMode::MyChrome => {
+                if self.web.is_some() {
+                    let was_suggested = self.web.as_ref().is_some_and(|w| w.suggested);
+                    if !self.web.as_ref()?.current(app, &self.thread) {
+                        self.review_web(was_suggested, cx);
+                        self.error = "连接或模型已变化，请核对后重新发送。".into();
+                        return None;
+                    }
+                    return Some(Delivery::Chrome);
+                }
+                self.review_web(false, cx);
+                return None;
+            }
+            crate::host::coordinator::TaskMode::Auto => {}
+        }
+        // Reevaluate explicit offline veto on the current draft BEFORE reusing any stale
+        // Chrome review (`R3-P1-06`, `P1-01`, `R4-P2-03`), routing attached files to `Text`!
+        if crate::host::research::offline(body) {
+            self.web = None;
+            return Some(if self.has_files(cx) {
+                Delivery::Text
+            } else {
+                Delivery::Automatic
+            });
+        }
         if self.web.is_some() {
+            let was_suggested = self.web.as_ref().is_some_and(|w| w.suggested);
             if !self.web.as_ref()?.current(app, &self.thread) {
-                self.review_web(cx);
+                self.review_web(was_suggested, cx);
                 self.error = "连接或模型已变化，请核对后重新发送。".into();
                 return None;
             }
@@ -114,21 +161,21 @@ impl Overlay {
         if self.has_files(cx) {
             return Some(Delivery::Text);
         }
-        match Delivery::suggested(body, app.host.quick_research) {
-            Delivery::Chrome => {
-                self.review_web(cx);
-                None
-            }
-            #[cfg(target_os = "macos")]
-            Delivery::App => {
-                self.open_quick_app_picker(w, cx);
-                None
-            }
-            other => {
-                let _ = w;
-                Some(other)
-            }
+        // Match `CapabilityPolicy::decide` precedence verbatim (`P1-01`):
+        // explicit offline veto ALWAYS takes precedence over Chrome escalation!
+        if !crate::host::research::offline(body)
+            && crate::host::coordinator::policy::prompt_requires_logged_in_chrome(body)
+        {
+            self.review_web(true, cx);
+            return None;
         }
+        #[cfg(target_os = "macos")]
+        if Delivery::suggested(body, app.host.quick_research) == Delivery::App {
+            self.open_quick_app_picker(w, cx);
+            return None;
+        }
+        let _ = w;
+        Some(Delivery::Automatic)
     }
 
     fn web_action(&mut self, expected: Ready, w: &mut Window, cx: &mut Context<Self>) {
@@ -144,11 +191,13 @@ impl Overlay {
                 owner.update(cx, |s, cx| {
                     if s.web_ready() == Ready::Enable {
                         s.toggle_host_tools();
+                        s.ensure_deferred_flush_if_needed(cx);
                         s.broadcast_cruise();
                         cx.notify();
                     }
                 });
-                self.review_web(cx);
+                let was_suggested = self.web.as_ref().is_some_and(|w| w.suggested);
+                self.review_web(was_suggested, cx);
             }
             Ready::Connect | Ready::Remote => self.show_settings(true, cx),
             Ready::Browser | Ready::Read => {
@@ -164,11 +213,12 @@ impl Overlay {
         let app = owner.read(cx);
         let t = cx.theme();
         if running {
-            let ticket = app.local.as_ref().and_then(|db| {
-                db.host_id(&self.thread, false)
-                    .ok()
-                    .and_then(|id| db.ticket_for(id))
-            });
+            // Pure in-memory ticket lookup (`R11-P1-10`): zero blocking SQLite reads during
+            // Mini composer repaint even under `BEGIN EXCLUSIVE`!
+            let ticket = app
+                .local
+                .as_ref()
+                .and_then(|db| db.run_ticket_for_public_id(&self.thread).map(|(tk, _)| tk));
             let web = ticket
                 .and_then(|k| app.host.live.get(&k))
                 .is_some_and(Live::desktop_web);
@@ -209,7 +259,8 @@ impl Overlay {
                 });
         }
         let locked = !self.can_plan(cx);
-        let connected = app.host.quick_research;
+        let connected = app.host.quick_research || app.host.direct_browse_mini;
+        let direct_only = app.host.direct_browse_mini && !app.host.quick_research;
         let web = self.web.is_some();
         let files = self.has_files(cx);
         let mut bar = h_flex()
@@ -220,22 +271,33 @@ impl Overlay {
                 Button::new("quick-online")
                     .ghost()
                     .xsmall()
-                    .label("联网")
+                    .label(if direct_only { "直连" } else { "联网" })
                     .selected(connected && !files)
                     .when(width > px(398.), |b| b.icon(icon("globe")))
                     .tooltip(if files {
                         "含附件的消息只发送给模型，不自动联网"
+                    } else if direct_only {
+                        "已授权公开网址直连浏览（未开启搜索引擎），点击可关闭快速对话公开浏览"
                     } else if connected {
-                        "关闭主窗口与快速对话的自动联网"
+                        "关闭快速对话的自动联网"
                     } else {
                         "允许模型自动搜索、读取公开网页"
                     })
-                    .accessibility_label("自动联网")
-                    .disabled(locked || files || app.busy() || app.host.research_prompt.is_some())
+                    .accessibility_label(if direct_only {
+                        "直连浏览"
+                    } else {
+                        "自动联网"
+                    })
+                    .disabled(
+                        locked
+                            || files
+                            || (!connected && (app.busy() || app.host.research_prompt.is_some())),
+                    )
                     .on_click(cx.listener(move |s, _, w, cx| {
                         if s.can_plan(cx) && !s.has_files(cx) {
                             let _ = s.workspace.update(cx, |app, cx| {
-                                if app.host.quick_research == connected {
+                                let cur = app.host.quick_research || app.host.direct_browse_mini;
+                                if cur == connected {
                                     app.toggle_desktop_research(Some(s.token), w, cx);
                                 }
                             });
@@ -259,7 +321,17 @@ impl Overlay {
                             s.error.clear();
                             cx.notify();
                         } else {
-                            s.review_web(cx);
+                            let _ = s.workspace.update(cx, |app, cx| {
+                                if matches!(
+                                    app.host.task_mode,
+                                    crate::host::coordinator::TaskMode::ChatOnly
+                                        | crate::host::coordinator::TaskMode::PublicBrowse
+                                ) {
+                                    app.set_task_mode(crate::host::coordinator::TaskMode::MyChrome);
+                                    cx.notify();
+                                }
+                            });
+                            s.review_web(false, cx);
                         }
                     })),
             );
@@ -318,7 +390,69 @@ impl Overlay {
                     .on_click(cx.listener(|s, _, w, cx| s.send_as(false, None, true, w, cx))),
             )
         });
-        let area = v_flex().gap_1().child(bar);
+        let current_mode = app.host.task_mode;
+        let mut mode_row = h_flex().gap_1().flex_wrap().w_full();
+        for (id, mode, label, tip) in [
+            (
+                "quick-mode-auto",
+                crate::host::coordinator::TaskMode::Auto,
+                "自动",
+                "按内容自动选择纯对话、公开浏览或提示切换我的 Chrome",
+            ),
+            (
+                "quick-mode-public",
+                crate::host::coordinator::TaskMode::PublicBrowse,
+                "公开浏览",
+                "仅使用独立公开检索或隔离无头浏览器（零污染）",
+            ),
+            (
+                "quick-mode-chrome",
+                crate::host::coordinator::TaskMode::MyChrome,
+                "我的 Chrome",
+                "通过已连接的 Chrome 扩展读取或操作已登录页面",
+            ),
+            (
+                "quick-mode-chat",
+                crate::host::coordinator::TaskMode::ChatOnly,
+                "仅对话",
+                "纯对话模式：不调用网页搜索或浏览器工具（仍使用当前已配置的模型连接）",
+            ),
+        ] {
+            let selected = current_mode == mode;
+            mode_row = mode_row.child(
+                Button::new(id)
+                    .ghost()
+                    .xsmall()
+                    .label(label)
+                    .selected(selected)
+                    .tooltip(tip)
+                    .disabled(locked)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if !s.can_plan(cx) {
+                            return;
+                        }
+                        let _ = s.workspace.update(cx, |app, cx| {
+                            app.set_task_mode(mode);
+                            cx.notify();
+                        });
+                        if matches!(
+                            mode,
+                            crate::host::coordinator::TaskMode::Auto
+                                | crate::host::coordinator::TaskMode::ChatOnly
+                                | crate::host::coordinator::TaskMode::PublicBrowse
+                        ) {
+                            s.web = None;
+                        } else if mode == crate::host::coordinator::TaskMode::MyChrome
+                            && !s.has_files(cx)
+                        {
+                            s.review_web(false, cx);
+                        }
+                        s.error.clear();
+                        cx.notify();
+                    })),
+            );
+        }
+        let area = v_flex().gap_1().child(mode_row).child(bar);
         if !web {
             return area;
         }

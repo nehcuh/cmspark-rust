@@ -4,11 +4,21 @@ use super::{BAD_RECEIPT, INVALID, Request, STALE, Tab, Uuid, Value, json, safe_t
 
 pub(super) const DIRECTORIES: [&str; 4] = ["docs", "files", "downloads", "reports"];
 
+#[derive(Clone)]
 pub(super) struct Saved {
     ticket: String,
     filename: String,
     basename: String,
     bytes: u64,
+}
+
+pub(super) fn simulate_saved(filename: &str) -> Saved {
+    Saved {
+        ticket: "preflight-simulated".to_owned(),
+        filename: filename.to_owned(),
+        basename: filename.to_owned(),
+        bytes: 1,
+    }
 }
 
 fn allowed(name: &str) -> bool {
@@ -71,6 +81,46 @@ fn address(origin: &str, directory: Option<&Value>, filename: &str) -> String {
         Some(dir) => format!("{origin}/{dir}/{filename}"),
         None => format!("{origin}/{filename}"),
     }
+}
+
+/// Shared deterministic argument validation for `browser_download` and
+/// `downloads_find` used by whole-batch preflight before any sibling tool can
+/// run (R8-P1-03).
+pub(super) fn validate_deterministic(name: &str, params: &Value) -> Result<(), String> {
+    let obj = params.as_object().ok_or(INVALID)?;
+    if super::tab_id(&params["tabId"]).is_none() {
+        return Err(INVALID.into());
+    }
+    if name == "downloads_find" {
+        if obj.len() != 2
+            || params["filenameHint"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty() || s.len() > 256 || !safe_text(s))
+        {
+            return Err(INVALID.into());
+        }
+        return Ok(());
+    }
+    let has_dir = obj.contains_key("sourceDirectory");
+    if obj.len() != 3 + usize::from(has_dir) {
+        return Err(INVALID.into());
+    }
+    let filename = params["filenameHint"].as_str().ok_or(INVALID)?;
+    if !allowed(filename) {
+        return Err(
+            "请提供普通 .txt、.csv、.json 或 .md 文件名，限英文、数字、下划线和短横线。".into(),
+        );
+    }
+    if let Some(dir) = obj.get("sourceDirectory")
+        && !dir.as_str().is_some_and(|s| DIRECTORIES.contains(&s))
+    {
+        return Err(INVALID.into());
+    }
+    params["text"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.trim() == *s && s.chars().count() <= 80 && safe_text(s))
+        .ok_or(INVALID)?;
+    Ok(())
 }
 
 pub(super) fn preview(name: &str, tab: &Tab, params: &mut Value) -> Result<String, String> {
@@ -162,6 +212,12 @@ pub(super) fn receipt(
             .as_str()
             .filter(|s| matches_filename(filename, s))
             .ok_or(BAD_RECEIPT)?;
+        let has_nested_dispatched = match data.get("dispatched") {
+            Some(v) if v == "browser_download" => true,
+            Some(_) => return Err(BAD_RECEIPT.into()),
+            None => false,
+        };
+        let count = count - usize::from(has_nested_dispatched);
         if count != 5
             || token != ticket
             || data["state"] != "completed"
@@ -175,9 +231,18 @@ pub(super) fn receipt(
             basename: basename.into(),
             bytes,
         });
-        return Ok(
-            json!({"success":true,"data":{"filename":basename,"bytes":bytes,"state":"completed","source":"download","transport":"downloads"}}),
-        );
+        return Ok(json!({
+            "success": true,
+            "dispatched": true,
+            "data": {
+                "dispatched": "browser_download",
+                "filename": basename,
+                "bytes": bytes,
+                "state": "completed",
+                "source": "download",
+                "transport": "downloads"
+            }
+        }));
     }
     if count != 4 || data["filename"] != filename {
         return Err(BAD_RECEIPT.into());

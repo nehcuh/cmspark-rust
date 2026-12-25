@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState, type CSSProperties, type MouseEvent } from "react"
 import { tokens } from "../ui/tokens"
 import type { NativeChatState } from "../utils/native-chat"
-import { isCruiseSites, isUpgrade, refreshCruise, requestCruise, type NativeCruise } from "../utils/native-cruise"
+import { isCruiseSites, isUpgrade, isV2CruisePolicy, refreshCruise, requestCruise, type NativeCruise } from "../utils/native-cruise"
 import { AUTOPILOT_ARM_PHRASE, COMPOSER_CRUISE_SLOTS, tierShortLabel, type ComposerCruiseSlot } from "./autopilot-tier"
 
 const scopes: Record<ComposerCruiseSlot, string> = {
   off: "每次操作前由你确认。",
-  browser: "自动读取网页并留存摘录、滚动、翻页、悬停、等待、同源导航和开关任务页。未限定站点时可列出普通标签页。",
-  full: "另允许点击、拖放、选择和填写非敏感字段，可能提交表单或更改数据。未限定站点时可检索当前对话。",
-  full_protocol: "再允许打开受支持的跨站公开文档，或用网页中可见的纯收件人链接打开空白邮件草稿，不会发送邮件。不允许任意执行脚本、系统命令或读写 Cookie。",
+  browser: "仅在限定站点内自动读取网页与结构、观察控件、滚动、翻页、等待和同源导航（单站点时可打开该站点首页）。列出全部标签页、悬停、双击、拖放、关闭标签仍逐次确认。",
+  full: "点击、填写、下拉选择、聚焦回车等可能改变页面或触发提交表单的操作仍逐次确认；敏感表单强制人工接管。",
+  full_protocol: "在限定站点内经逐次确认后，另允许打开受支持的跨站公开文档，或用网页中可见的纯收件人链接打开空白邮件草稿（不会发送邮件）。不允许任意执行脚本、系统命令或读写 Cookie。",
 }
 const limits = "仅适用于本次连接中新发起的普通本机模型对话，最长 8 小时或 300 次。截图、文件、任务委派和应用启动仍单独确认。"
 const reset = "更换模型、关闭工具、断开或新增连接后失效。"
@@ -70,14 +70,18 @@ export function NativeCruiseControls({ status, chat, compact = false }: { status
   const [sites, setSites] = useState(status.sites?.join(" ") ?? "")
   const entry = useRef<HTMLInputElement>(null)
   const prefix = compact ? "composer-cruise" : "settings-cruise"
+  const v2Policy = isV2CruisePolicy(status)
+  const canUpgrade = v2Policy && status.available && !status.pending
   const matches = phrase.trim() === AUTOPILOT_ARM_PHRASE
-  const invalidSites = !!sites.trim() && !isCruiseSites(sites.trim().split(/\s+/))
-  const maySubmit = matches && !invalidSites && !busy && status.available && !status.pending
+  const siteList = sites.trim() ? sites.trim().split(/\s+/) : []
+  const invalidSites = siteList.length === 0 || !isCruiseSites(siteList)
+  const maySubmit = matches && !invalidSites && !busy && canUpgrade
   useEffect(() => { if (choice) entry.current?.focus() }, [choice])
   const pick = (event: MouseEvent, tier: ComposerCruiseSlot) => {
     if (busy || !event.isTrusted) return
+    if (!v2Policy && tier !== "off") return
     if (isUpgrade(status.tier, tier)) {
-      if (!status.available || status.pending) return
+      if (!canUpgrade) return
       setChoice(tier)
       setSites(status.sites?.join(" ") ?? "")
       setPhrase("")
@@ -92,25 +96,26 @@ export function NativeCruiseControls({ status, chat, compact = false }: { status
     {status.pending && <div style={{ ...note, ...warning }}>
       请在申请后 90 秒内到桌面端「设置 → 浏览器扩展」核对模型、地址、权限和站点。批准前沿用原档位和原范围。
       <button type="button" style={{ ...button, marginTop: 6 }} disabled={busy}
-        onClick={event => change(event, status.tier)}>取消申请</button>
+        onClick={event => change(event, v2Policy ? status.tier : "off")}>取消申请</button>
     </div>}
+    {!v2Policy && <div style={{ ...note, ...warning }}>当前桌面端未协商 ActionClass v2 分级策略（旧版主机），暂不支持从此面板开启或升级巡航；如已有巡航生效，可随时点击恢复「每次确认」。</div>}
     {status.reason && <div style={note}>{status.reason}</div>}
-    {!status.available && !status.reason && <div style={note}>请连接一个已配对的扩展，并选择可用的本机模型。</div>}
+    {v2Policy && !status.available && !status.reason && <div style={note}>请连接一个已配对的扩展，并选择可用的本机模型。</div>}
     {choice ? <>
       <strong style={{ fontSize: 14 }}>申请「{tierShortLabel(choice)}」</strong>
       <div style={{ ...note, ...warning }}>
         {COMPOSER_CRUISE_SLOTS.filter(tier => tier !== "off" && !isUpgrade(choice, tier)).map(tier => <div key={tier}>{scopes[tier]}</div>)}
       </div>
       <div style={note}>{limits}{reset}{!status.tools_enabled && "批准时将同时开启浏览器工具。"}</div>
-      {status.tier !== "off" && <div style={note}>升档时可更换名单，桌面批准后才生效。清空名单会扩大到所有受支持网页。</div>}
+      {status.tier !== "off" && <div style={note}>升档时可更换限定站点名单，桌面批准后才生效，不支持无站点限制的全局巡航。</div>}
       <label style={{ ...note, display: "grid", gap: 5 }}>
-        限定自动操作的站点（可选）
+        限定自动操作的站点（必填，1-8 个 HTTPS 站点）
         <input type="text" value={sites} aria-invalid={invalidSites} onChange={event => { setSites(event.target.value); setPhrase("") }}
           disabled={busy} data-testid={prefix + "-sites"} autoComplete="off" spellCheck={false}
           placeholder="https://example.com" maxLength={2048} style={{ boxSizing:"border-box", width:"100%", minWidth:0,
             padding:"8px 10px", fontSize:13, color:tokens.text, background:tokens.bgElevated, borderRadius:8, border:"1px solid "+tokens.borderStrong }} />
-        {invalidSites ? <span role="alert" style={{ color: tokens.warningText }}>最多 8 个 HTTPS 站点，用空格分隔。请去掉路径、结尾斜线、通配符和重复项。</span>
-          : sites.trim() ? "最多 8 个 HTTPS 站点，用空格分隔。列出全部标签页、检索对话和其他站点操作仍需确认，范围外邮件链接不可用。" : "留空时适用于所有受支持的网页。"}
+        {invalidSites ? <span role="alert" style={{ color: tokens.warningText }}>请填写 1 至 8 个 HTTPS 站点，用空格分隔。请去掉路径、结尾斜线、通配符和重复项。</span>
+          : "仅限上述 1 至 8 个 HTTPS 站点（空格分隔）。列出全部标签页、点击、输入、悬停、拖放、关闭标签与其他站点操作仍逐次确认。"}
       </label>
       <label style={{ ...note, display: "grid", gap: 5 }}>
         输入「{AUTOPILOT_ARM_PHRASE}」后提交桌面确认
@@ -132,7 +137,7 @@ export function NativeCruiseControls({ status, chat, compact = false }: { status
     </> : <>
       {COMPOSER_CRUISE_SLOTS.map(tier => {
         const selected = tier === status.tier
-        const disabled = busy || selected || ((!status.available || !!status.pending) && isUpgrade(status.tier, tier))
+        const disabled = busy || selected || (!v2Policy && tier !== "off") || (!canUpgrade && isUpgrade(status.tier, tier))
         return <button key={tier} type="button" data-testid={prefix + "-slot-" + tier}
           onClick={event => pick(event, tier)} disabled={disabled} aria-pressed={selected}
           style={{ ...button, textAlign: "left", display: "grid", gap: 4, padding: compact ? "8px 10px" : 12,
@@ -141,7 +146,7 @@ export function NativeCruiseControls({ status, chat, compact = false }: { status
           <span style={{ display: "flex", justifyContent: "space-between", gap: 8, fontWeight: 550 }}>
             {tierShortLabel(tier)}{selected && <small>当前</small>}
           </span>
-          {!compact && <span style={note}>{scopes[tier]}</span>}
+          {!compact && <span style={note}>{v2Policy || tier === "off" ? scopes[tier] : "需升级桌面端并协商 ActionClass v2 后才可启用此档位。"}</span>}
         </button>
       })}
       <div style={note}>{compact ? "升档需桌面确认。恢复「每次确认」可关闭巡航。" : limits + reset}</div>

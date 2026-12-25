@@ -38,6 +38,13 @@ pub(super) fn init(db: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS panel_folders(
             bucket TEXT NOT NULL, path TEXT NOT NULL, description TEXT NOT NULL,
             PRIMARY KEY(bucket,path)
+         );
+         CREATE TABLE IF NOT EXISTS panel_document_taints(
+            skill INTEGER NOT NULL, id TEXT NOT NULL, mask INTEGER NOT NULL,
+            PRIMARY KEY(skill,id)
+         );
+         CREATE TABLE IF NOT EXISTS crafted_skill_taints(
+            digest BLOB PRIMARY KEY, mask INTEGER NOT NULL
          );",
     )
     .map_err(db_error)
@@ -88,7 +95,8 @@ impl Store {
             }
             "skill.import" | "skill.import-files" => {
                 let doc = Document::parse(m, true)?;
-                self.write_document(true, &doc, false)?;
+                let extra = self.extract_resource_request_taints(m)?;
+                self.write_document_with_taints(true, &doc, false, Some(&extra))?;
                 let list = self.panel_list(true)?;
                 broadcast.push(list.clone());
                 list
@@ -142,7 +150,8 @@ impl Store {
                 let id = required(m, "id")?;
                 let mut doc = self.document(false, id)?;
                 doc.update(m)?;
-                self.write_document(false, &doc, true)?;
+                let extra = self.extract_resource_request_taints(m)?;
+                self.write_document_with_taints(false, &doc, true, Some(&extra))?;
                 broadcast.push(self.panel_list(false)?);
                 json!({"type":"knowledge.updated","id":id,"title":doc.meta["title"]})
             }
@@ -243,9 +252,14 @@ impl Store {
         } else if let Some(dup) = duplicate
             && m["force"] != true
         {
+            let extra = self.extract_resource_request_taints(m)?;
+            if let Some(dup_id) = dup["id"].as_str() {
+                self.union_document_taints(false, dup_id, &extra)?;
+            }
             json!({"type":"knowledge.import_rejected","duplicate_of":dup,"error":"已有相同正文，请核对后选择仍导入。"})
         } else {
-            self.write_document(false, &entry, false)?;
+            let extra = self.extract_resource_request_taints(m)?;
+            self.write_document_with_taints(false, &entry, false, Some(&extra))?;
             if m.get("pin_thread_id").is_some() {
                 broadcast.push(self.select_document(
                     required(m, "pin_thread_id")?,
@@ -330,8 +344,212 @@ impl Store {
         Ok(doc)
     }
 
+    pub(crate) fn record_crafted_skill_taints(
+        &self,
+        body: &str,
+        taints: &super::taints::TaintSet,
+    ) -> Result<()> {
+        let digest = fingerprint(body);
+        let mut combined =
+            super::taints::TaintSet::singleton(super::taints::TaintClass::PrivateLocal);
+        if let Some(prev) = self.crafted_skill_taints_for_body(body)? {
+            combined.union_with(&prev);
+        }
+        combined.union_with(taints);
+        let mask = combined.to_mask();
+        let changed = self
+            .db
+            .execute(
+                "INSERT OR REPLACE INTO crafted_skill_taints(digest, mask) VALUES(?, ?)",
+                params![&digest, mask],
+            )
+            .map_err(db_error)?;
+        if changed != 1 {
+            return Err("未能持久化提取技能的来源分类。".into());
+        }
+        let persisted: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT mask FROM crafted_skill_taints WHERE digest=?",
+                [&digest],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if persisted != Some(mask) {
+            return Err("提取技能来源分类持久化校验失败。".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn crafted_skill_taints_for_body(
+        &self,
+        body: &str,
+    ) -> Result<Option<super::taints::TaintSet>> {
+        let digest = fingerprint(body);
+        let mask: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT mask FROM crafted_skill_taints WHERE digest=?",
+                [&digest],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        Ok(mask.map(|m| super::taints::TaintSet::from_db(Some(m))))
+    }
+
+    pub(crate) fn document_taints(&self, skill: bool, id: &str) -> Result<super::taints::TaintSet> {
+        let mut taints =
+            super::taints::TaintSet::singleton(super::taints::TaintClass::PrivateLocal);
+        let stored: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT mask FROM panel_document_taints WHERE skill=? AND id=?",
+                params![skill, id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some(mask) = stored {
+            taints.union_with(&super::taints::TaintSet::from_db(Some(mask)));
+            return Ok(taints);
+        }
+        // Check crafted-skill digest fallback AND fail closed for pre-upgrade
+        // documents lacking an explicit provenance row (P0-03).
+        let body: Option<String> = self
+            .db
+            .query_row(
+                "SELECT body FROM panel_documents WHERE skill=? AND id=?",
+                params![skill, id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some(body) = body {
+            if let Some(crafted) = self.crafted_skill_taints_for_body(&body)? {
+                taints.union_with(&crafted);
+            } else {
+                taints.insert(super::taints::TaintClass::UnknownLegacy);
+            }
+        }
+        Ok(taints)
+    }
+
+    pub(crate) fn panel_document_taints_for_body(
+        &self,
+        body: &str,
+    ) -> Result<Option<super::taints::TaintSet>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT skill, id FROM panel_documents WHERE fingerprint=?")
+            .map_err(db_error)?;
+        let matches: Vec<(bool, String)> = stmt
+            .query_map([fingerprint(body)], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db_error)?;
+        if matches.is_empty() {
+            return Ok(None);
+        }
+        let mut union = super::taints::TaintSet::singleton(super::taints::TaintClass::PrivateLocal);
+        for (skill, id) in matches {
+            union.union_with(&self.document_taints(skill, &id)?);
+        }
+        Ok(Some(union))
+    }
+
+    pub(crate) fn union_document_taints(
+        &self,
+        skill: bool,
+        id: &str,
+        extra: &super::taints::TaintSet,
+    ) -> Result<()> {
+        let mut merged = self.document_taints(skill, id)?;
+        merged.union_with(extra);
+        let mask = merged.to_mask();
+        let changed = self
+            .db
+            .execute(
+                "INSERT OR REPLACE INTO panel_document_taints(skill,id,mask) VALUES(?,?,?)",
+                params![skill, id, mask],
+            )
+            .map_err(db_error)?;
+        if changed != 1 {
+            return Err("未能持久化本机资料来源分类。".into());
+        }
+        let persisted: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT mask FROM panel_document_taints WHERE skill=? AND id=?",
+                params![skill, id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if persisted != Some(mask) {
+            return Err("本机资料来源分类持久化校验失败。".into());
+        }
+        if let Some(body) = self
+            .db
+            .query_row(
+                "SELECT body FROM panel_documents WHERE skill=? AND id=?",
+                params![skill, id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db_error)?
+        {
+            self.record_crafted_skill_taints(&body, &merged)?;
+        }
+        Ok(())
+    }
+
+    fn extract_resource_request_taints(&self, m: &Value) -> Result<super::taints::TaintSet> {
+        let mut taints =
+            super::taints::TaintSet::singleton(super::taints::TaintClass::PrivateLocal);
+        if let Some(raw_mask) = m.get("source_taints")
+            && !raw_mask.is_null()
+        {
+            match raw_mask.as_i64() {
+                Some(mask) => taints.union_with(&super::taints::TaintSet::from_db(Some(mask))),
+                None => taints.insert(super::taints::TaintClass::UnknownLegacy),
+            }
+        }
+        if let Some(tid) = m.get("source_thread_id").and_then(Value::as_str)
+            && !tid.trim().is_empty()
+        {
+            match self.host_id(tid, false) {
+                Ok(row) => taints.union_with(&self.thread_taint_union(row)?),
+                Err(_) => taints.insert(super::taints::TaintClass::UnknownLegacy),
+            }
+        }
+        Ok(taints)
+    }
+
     fn write_document(&self, skill: bool, doc: &Document, edit: bool) -> Result<()> {
+        self.write_document_with_taints(skill, doc, edit, None)
+    }
+
+    fn write_document_with_taints(
+        &self,
+        skill: bool,
+        doc: &Document,
+        edit: bool,
+        extra_taints: Option<&super::taints::TaintSet>,
+    ) -> Result<()> {
         doc.validate()?;
+        let mut taints =
+            super::taints::TaintSet::singleton(super::taints::TaintClass::PrivateLocal);
+        if edit {
+            taints.union_with(&self.document_taints(skill, doc.id())?);
+        }
+        if let Some(crafted) = self.crafted_skill_taints_for_body(&doc.body)? {
+            taints.union_with(&crafted);
+        }
+        if let Some(extra) = extra_taints {
+            taints.union_with(extra);
+        }
         let sql = if edit {
             "UPDATE panel_documents SET metadata=?3,body=?4,front=?5,fingerprint=?6 WHERE skill=?1 AND id=?2"
         } else {
@@ -354,6 +572,33 @@ impl Store {
         if changed != 1 {
             return Err("保存失败，可能已存在同名技能。".into());
         }
+        let mask = taints.to_mask();
+        let tchanged = self
+            .db
+            .execute(
+                "INSERT OR REPLACE INTO panel_document_taints(skill,id,mask) VALUES(?,?,?)",
+                params![skill, doc.id(), mask],
+            )
+            .map_err(db_error)?;
+        if tchanged != 1 {
+            return Err("未能持久化本机资料来源分类。".into());
+        }
+        let persisted: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT mask FROM panel_document_taints WHERE skill=? AND id=?",
+                params![skill, doc.id()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if persisted != Some(mask) {
+            return Err("本机资料来源分类持久化校验失败。".into());
+        }
+        // Register the final persisted body digest so exporting, deleting, and
+        // re-importing an edited derived skill/knowledge doc retains provenance
+        // (R6-P0-03).
+        self.record_crafted_skill_taints(&doc.body, &taints)?;
         let (count, bytes): (usize, usize) = self
             .db
             .query_row(
@@ -403,6 +648,12 @@ impl Store {
         if deleted != 1 {
             return Err(MISSING.into());
         }
+        self.db
+            .execute(
+                "DELETE FROM panel_document_taints WHERE skill=? AND id=?",
+                params![skill, id],
+            )
+            .map_err(db_error)?;
         // Clear stale references even on trashed threads; restoring a chat must
         // never select a new skill merely because it reused a deleted name.
         let path = if skill {

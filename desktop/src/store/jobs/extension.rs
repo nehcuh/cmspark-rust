@@ -189,7 +189,17 @@ impl Archive {
         source: Option<&Archive>,
         label: &str,
     ) -> Result<()> {
-        self.publish_record(db, kind, source, label, None)
+        self.publish_record(db, kind, source, label, None, None)
+    }
+    pub(crate) fn publish_with_taints(
+        &self,
+        db: &Store,
+        kind: Kind,
+        source: Option<&Archive>,
+        label: &str,
+        taints: &crate::store::taints::TaintSet,
+    ) -> Result<()> {
+        self.publish_record(db, kind, source, label, None, Some(taints))
     }
     fn publish_record(
         &self,
@@ -198,6 +208,7 @@ impl Archive {
         source: Option<&Archive>,
         label: &str,
         revision: Option<&crate::store::review_labels::ReviewLabels>,
+        taints: Option<&crate::store::taints::TaintSet>,
     ) -> Result<()> {
         if self.published.load(Ordering::Acquire)
             || self.path.parent() != Some(&db.meeting_dir()?)
@@ -240,21 +251,25 @@ impl Archive {
             }
             (None, None)
         };
-        tx.execute(
-            "INSERT INTO native_jobs(kind,parent,started,state,file,detail,archive_only)
-             VALUES(?,?,?,'done',?,?,?)",
-            params![
-                format!("{kind:?}"),
-                parent,
-                Local::now().timestamp(),
-                name(self)?,
-                label,
-                kind == Kind::Transcribe && revision.is_none()
-            ],
-        )
-        .map_err(db_error)?;
+        let id: i64 = tx
+            .query_row(
+                "INSERT INTO native_jobs(kind,parent,started,state,file,detail,archive_only)
+                 VALUES(?,?,?,'done',?,?,?) RETURNING id",
+                params![
+                    format!("{kind:?}"),
+                    parent,
+                    Local::now().timestamp(),
+                    name(self)?,
+                    label,
+                    kind == Kind::Transcribe && revision.is_none()
+                ],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        if let Some(t) = taints {
+            crate::store::taints::write_job_taints(&tx, id as u64, t)?;
+        }
         if let Some(labels) = revision {
-            let id = tx.last_insert_rowid();
             crate::store::review_labels::ReviewLabels::prepare(&tx)?;
             labels.save(&tx, id, previous)?;
         }

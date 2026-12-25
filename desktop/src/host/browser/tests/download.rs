@@ -106,16 +106,19 @@ fn download_source_is_fixed_at_both_approvals_and_never_becomes_a_local_path() {
             assert_eq!(save["params"]["sourceDirectory"], dir);
             result["state"] = json!("completed");
             result["filename"] = json!(format!("report (1).{ext}"));
+            result["dispatched"] = json!("browser_download");
             if mode == "save_dir" {
                 result["sourceDirectory"] = json!("wrong");
             }
             if mode == "changed_extension" {
                 result["filename"] = json!("report (1).html");
             }
-            assert!(b.handle(1, &receipt(&save, result)).is_empty());
+            assert!(b.handle(1, &scroll_receipt(&save, result)).is_empty());
             let ack = rx.try_recv().unwrap();
             if mode == "ok" {
                 let response = ack.unwrap();
+                assert_eq!(response["dispatched"], true);
+                assert_eq!(response["data"]["dispatched"], "browser_download");
                 assert_eq!(response["data"]["filename"], format!("report (1).{ext}"));
                 assert!(response["data"].get("sourceDirectory").is_none());
             } else {
@@ -127,7 +130,20 @@ fn download_source_is_fixed_at_both_approvals_and_never_becomes_a_local_path() {
 
 #[test]
 fn download_requires_two_distinct_decisions_and_exact_matching_completion() {
-    for mode in ["deny", "navigate", "tamper", "ok"] {
+    for mode in [
+        "deny",
+        "navigate",
+        "tamper",
+        "missing_dispatch",
+        "root_state_conflict",
+        "root_bytes_conflict",
+        "root_filename_conflict",
+        "root_ticket_conflict",
+        "enclosing_outcome_unknown",
+        "enclosing_dispatched_false",
+        "enclosing_state_interrupted",
+        "ok",
+    ] {
         let mut b = page();
         let (q, rx) = prepare(&mut b, "page", "browser_download", args());
         let call = execute(&mut b, &q);
@@ -155,10 +171,31 @@ fn download_requires_two_distinct_decisions_and_exact_matching_completion() {
             if mode == "tamper" {
                 data["bytes"] = json!(101);
             }
-            assert!(b.handle(1, &receipt(&publish, data)).is_empty());
+            let mut wire = if mode == "missing_dispatch" {
+                receipt(&publish, data)
+            } else {
+                data["dispatched"] = json!("browser_download");
+                scroll_receipt(&publish, data)
+            };
+            match mode {
+                "root_state_conflict" => wire["result"]["state"] = json!("interrupted"),
+                "root_bytes_conflict" => wire["result"]["bytes"] = json!(999),
+                "root_filename_conflict" => wire["result"]["filename"] = json!("other.txt"),
+                "root_ticket_conflict" => {
+                    wire["result"]["ticket"] = json!(Uuid::new_v4().to_string())
+                }
+                "enclosing_outcome_unknown" => wire["outcome_unknown"] = json!(true),
+                "enclosing_dispatched_false" => wire["dispatched"] = json!(false),
+                "enclosing_state_interrupted" => wire["state"] = json!("interrupted"),
+                _ => {}
+            }
+            assert!(b.handle(1, &wire).is_empty());
             let result = rx.try_recv().unwrap();
             if mode == "ok" {
-                assert!(!result.unwrap().to_string().contains(&ticket));
+                let ok_val = result.unwrap();
+                assert_eq!(ok_val["dispatched"], true);
+                assert_eq!(ok_val["data"]["dispatched"], "browser_download");
+                assert!(!ok_val.to_string().contains(&ticket));
                 let (confirm, query) = prepare(&mut b, "page", "downloads_find", find());
                 let lookup = execute(&mut b, &confirm);
                 assert_eq!(lookup["params"]["saved_download"], ticket);
@@ -168,7 +205,10 @@ fn download_requires_two_distinct_decisions_and_exact_matching_completion() {
                 );
                 assert_eq!(query.try_recv().unwrap().unwrap()["data"]["count"], 0);
             } else {
-                assert!(result.is_err());
+                assert!(
+                    result.is_err(),
+                    "mode={mode} MUST fail closed without recording tab.saved"
+                );
             }
         }
         assert!(b.dispatch(1, "page", "downloads_find", find()).is_err());

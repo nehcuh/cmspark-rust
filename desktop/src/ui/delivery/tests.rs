@@ -24,6 +24,9 @@ fn comparison() -> Work {
             db.reviewed_expert("expert-project-manager").unwrap(),
             db.reviewed_expert("expert-qa").unwrap(),
         ],
+        source_taints: crate::store::taints::TaintSet::singleton(
+            crate::store::taints::TaintClass::PrivateLocal,
+        ),
     }
 }
 #[test]
@@ -92,6 +95,15 @@ fn learn_selected_history_hold_out_an_example_then_save_and_reopen(cx: &mut Test
             s.model
                 .update(cx, |v, cx| v.set_value("test-learner", w, cx));
             s.settings(true, w, cx);
+            if let Some(recv) = s.current_receiver()
+                && let Some(db) = s.local.as_ref()
+            {
+                db.grant_receiver_category(
+                    &recv,
+                    crate::store::taints::DataCategory::LocalFilesDisclosure,
+                )
+                .unwrap();
+            }
             let db = s.local.as_mut().unwrap();
             let first = conversation(db, "每周五组织复盘", "按模块分类");
             let second = conversation(db, "留样材料", "核对发版");
@@ -161,11 +173,20 @@ fn leaving_or_changing_input_revokes_pending_requests(cx: &mut TestAppContext) {
             s.model
                 .update(cx, |v, cx| v.set_value("test-learner", w, cx));
             s.settings(true, w, cx);
+            if let Some(recv) = s.current_receiver()
+                && let Some(db) = s.local.as_ref()
+            {
+                db.grant_receiver_category(
+                    &recv,
+                    crate::store::taints::DataCategory::LocalFilesDisclosure,
+                )
+                .unwrap();
+            }
             let db = s.local.as_mut().unwrap();
             let id = conversation(db, "整理", "按时间复盘");
             s.add_material(id, w, cx);
             s.try_assistant(Mode::Learn, w, cx);
-            s.page(Page::Web, w, cx);
+            s.page(Page::Tasks, w, cx);
             s.page(Page::Library, w, cx)
         });
         w.render_frame(cx);
@@ -219,6 +240,15 @@ fn team_trial_is_bounded_isolated_and_saved_only_after_adoption(cx: &mut TestApp
             s.base.update(cx, |v, cx| v.set_value(base, w, cx));
             s.model.update(cx, |v, cx| v.set_value("compare", w, cx));
             s.settings(true, w, cx);
+            if let Some(recv) = s.current_receiver()
+                && let Some(db) = s.local.as_ref()
+            {
+                db.grant_receiver_category(
+                    &recv,
+                    crate::store::taints::DataCategory::LocalFilesDisclosure,
+                )
+                .unwrap();
+            }
             let origin = conversation(s.local.as_mut().unwrap(), "本周进度", "周五交付");
             s.add_material(origin, w, cx);
             s.delivery_editor.set_method("周报", "核对进度", w, cx);
@@ -260,7 +290,19 @@ fn follow_up_absent_draft_and_inbox_acknowledgement(cx: &mut TestAppContext) {
     let root = crate::store::private_test_dir();
     let db = Store::open(root.path()).unwrap();
     let make = |kind, parent, ext| {
-        let j = db.start_job(kind, parent, ext).unwrap();
+        let j = if kind == super::Kind::Minutes {
+            db.start_job_with_taints(
+                kind,
+                parent,
+                ext,
+                &crate::store::taints::TaintSet::singleton(
+                    crate::store::taints::TaintClass::PrivateLocal,
+                ),
+            )
+            .unwrap()
+        } else {
+            db.start_job(kind, parent, ext).unwrap()
+        };
         if kind == super::Kind::Minutes {
             crate::store::speakers::synthetic_file(
                 j.path(&db.meeting_dir().unwrap()).unwrap(),

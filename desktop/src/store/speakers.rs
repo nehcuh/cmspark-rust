@@ -468,6 +468,23 @@ impl Archive {
                 )
                 .map_err(|_| WRITE)?;
                 let id = tx.last_insert_rowid();
+                // Copy source job's provenance in the same transaction so speaker-corrected
+                // revisions preserve PrivateLocal / mixed taints (R12-P2-02).
+                let src_mask: Option<i64> = tx
+                    .query_row(
+                        "SELECT mask FROM job_taints WHERE job=?",
+                        [doc.job.id as i64],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| WRITE)?;
+                if let Some(mask) = src_mask {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO job_taints(job,mask) VALUES(?,?)",
+                        params![id, mask],
+                    )
+                    .map_err(|_| WRITE)?;
+                }
                 ReviewLabels::prepare(tx)?;
                 labels.save(tx, id, Some(doc.job.id))?;
                 check(stop)?;

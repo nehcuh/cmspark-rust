@@ -85,6 +85,7 @@ impl Analysis {
 }
 pub(super) enum Event {
     Dictated(super::voice::Sample, String),
+    DictationError(super::voice::Sample, &'static str),
     Ready,
     Saved(Commit, mpsc::Sender<()>, Option<Box<Analysis>>),
     Error(&'static str),
@@ -223,10 +224,23 @@ fn run(
                 }
             } else if let Some(engine) = &mut whisper {
                 match voice {
-                    Some(v) => engine.dictate(&samples, stop, v.language),
-                    None => engine.window(start, &samples, stop),
+                    Some(v) => match engine.dictate(&samples, stop, v.language) {
+                        Ok(text) => text,
+                        Err(_) => {
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            // Soft per-segment dictation inference error: keep the worker and
+                            // grant alive so continuous dictation can roll over cleanly (`R39-P1-02`).
+                            out.try_send(Event::DictationError(v, "infer_failed"))
+                                .map_err(|_| "aborted")?;
+                            continue;
+                        }
+                    },
+                    None => engine
+                        .window(start, &samples, stop)
+                        .map_err(|_| "infer_failed")?,
                 }
-                .map_err(|_| "infer_failed")?
             } else {
                 #[cfg(target_os = "macos")]
                 {
@@ -242,7 +256,14 @@ fn run(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let text = plain_speech(&stamped).ok_or("infer_failed")?;
+        let Some(text) = plain_speech(&stamped) else {
+            if let Some(token) = voice {
+                out.try_send(Event::DictationError(token, "infer_failed"))
+                    .map_err(|_| "aborted")?;
+                continue;
+            }
+            return Err("infer_failed");
+        };
         if let Some(token) = voice {
             out.try_send(Event::Dictated(token, text))
                 .map_err(|_| "aborted")?;

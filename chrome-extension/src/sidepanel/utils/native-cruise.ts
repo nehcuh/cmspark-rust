@@ -13,8 +13,16 @@ export type NativeCruise = Readonly<{
   available: boolean
   tools_enabled: boolean
   remaining: number
+  grant_version?: number
+  action_class_v2?: boolean
   sites?: string[]
 }>
+
+export function isV2CruisePolicy(
+  status: Pick<NativeCruise, "grant_version" | "action_class_v2"> | undefined,
+): boolean {
+  return status?.grant_version === 2 && status?.action_class_v2 === true
+}
 
 export function isCruiseSites(sites: unknown): sites is string[] {
   return Array.isArray(sites) && sites.length > 0 && sites.length <= 8 &&
@@ -37,18 +45,45 @@ export function isUpgrade(current: ComposerCruiseSlot, next: ComposerCruiseSlot)
 
 export function readNativeCruise(value: unknown): NativeCruise | undefined {
   if (!value || typeof value !== "object") return
-  const { tier, pending, expires_at, revision, reason, available, tools_enabled, remaining, sites } = value as Partial<NativeCruise>
+  const {
+    tier, pending, expires_at, revision, reason, available: rawAvailable,
+    tools_enabled, remaining, sites, grant_version, action_class_v2,
+  } = value as Partial<NativeCruise>
   if (!isCruiseTier(tier) || !isCruiseRevision(revision) ||
     !(pending === null || (isCruiseTier(pending) && isUpgrade(tier, pending))) ||
-    typeof available !== "boolean" || typeof tools_enabled !== "boolean" ||
+    typeof rawAvailable !== "boolean" || typeof tools_enabled !== "boolean" ||
     typeof expires_at !== "number" || !Number.isSafeInteger(expires_at) || expires_at < 0 || expires_at > 8.64e15 ||
     typeof remaining !== "number" || !Number.isSafeInteger(remaining) || remaining < 0 || remaining > 300 ||
     typeof reason !== "string" || reason.length > 512 ||
-    (!available && pending !== null) ||
+    (!rawAvailable && pending !== null) ||
     (tier === "off" ? expires_at !== 0 || remaining !== 0 :
-      !tools_enabled || !available || expires_at <= Date.now() || !remaining)) return
-  if (sites !== undefined && !(Array.isArray(sites) && sites.length === 0) && (tier === "off" || !isCruiseSites(sites))) return
-  return { tier, pending, expires_at, revision, reason, available, tools_enabled, remaining, ...(sites?.length ? {sites} : {}) }
+      !tools_enabled || !rawAvailable || expires_at <= Date.now() || !remaining)) return
+  const v2Policy = grant_version === 2 && action_class_v2 === true
+  if (v2Policy) {
+    if (tier === "off") {
+      if (sites !== undefined && !(Array.isArray(sites) && sites.length === 0)) return
+    } else if (!isCruiseSites(sites)) {
+      return
+    }
+  } else {
+    // Legacy v1 desktop: still parse active/pending grants so the user can inspect and revoke
+    // (`tier: "off"`), while forcing `available: false` so v2 upgrades are never offered.
+    if (sites !== undefined && !(Array.isArray(sites) && sites.length === 0) && !isCruiseSites(sites)) {
+      return
+    }
+  }
+  return {
+    tier,
+    pending,
+    expires_at,
+    revision,
+    reason,
+    available: v2Policy ? rawAvailable : false,
+    tools_enabled,
+    remaining,
+    ...(v2Policy ? { grant_version: 2, action_class_v2: true } : { action_class_v2: false }),
+    ...(sites?.length ? { sites } : {}),
+  }
 }
 
 export function refreshCruise() {
@@ -63,8 +98,11 @@ export function requestCruise(
   siteText = "",
 ): Promise<NativeCruise> {
   const up = isUpgrade(current.tier, tier)
+  if (up && !isV2CruisePolicy(current)) {
+    return Promise.reject(new Error("当前桌面端未协商 ActionClass v2 分级巡航，请升级桌面端后再开启。"))
+  }
   const sites = up && siteText.trim() ? siteText.trim().split(/\s+/) : []
-  if (sites.length && !isCruiseSites(sites)) {
+  if (up && !isCruiseSites(sites)) {
     return Promise.reject(new Error("请填写 1 至 8 个完整 HTTPS 站点，用空格分隔，不含路径、斜线或通配符。"))
   }
   if (signal.aborted || (current.tier !== "off" && Date.now() >= current.expires_at)) {

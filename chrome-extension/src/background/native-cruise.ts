@@ -8,7 +8,12 @@ export function forwardNativeCruise(
   message: Record<string, unknown>,
   sender: chrome.runtime.MessageSender | undefined,
   extensionId: string,
-  client?: { isNativeDesktop(): boolean; send(frame: object): boolean },
+  client?: {
+    isNativeDesktop(): boolean
+    supportsV2Cruise?(): boolean
+    supportsV2Capability?(cap: string): boolean
+    send(frame: object): boolean
+  },
 ): { ok: boolean } {
   if (!workspaceSenderAllowed(sender, extensionId) || !client?.isNativeDesktop()) return { ok: false }
   const { type, id, tier, expected_revision, confirmation_phrase } = message
@@ -16,10 +21,18 @@ export function forwardNativeCruise(
   if (type === "native.cruise.get" && Object.keys(message).length === 2) return { ok: client.send({ type, id }) }
   const phrase = Object.hasOwn(message, "confirmation_phrase")
   const scoped = Object.hasOwn(message, "sites")
-  if (scoped && (!phrase || !isCruiseSites(message.sites))) return { ok: false }
+  if (phrase ? (!scoped || !isCruiseSites(message.sites)) : scoped) return { ok: false }
   if (type !== "native.cruise.set" || message.user_gesture !== true || !isCruiseTier(tier) ||
       !isCruiseRevision(expected_revision) || (phrase && (tier === "off" || confirmation_phrase !== AUTOPILOT_ARM_PHRASE)) ||
-      Object.keys(message).length !== (phrase ? 6 : 5) + (scoped ? 1 : 0)) return { ok: false }
+      Object.keys(message).length !== (phrase ? 7 : 5)) return { ok: false }
+  // Preserve revocation (`tier === "off"`) on v1 hosts, but refuse forwarding any
+  // non-off cruise request unless BOTH `action_class_v2` and `receipt_v2` were negotiated.
+  if (tier !== "off") {
+    const v2Cruise = typeof client.supportsV2Cruise === "function"
+      ? client.supportsV2Cruise()
+      : (typeof client.supportsV2Capability === "function" ? client.supportsV2Capability("action_class_v2") : false)
+    if (!v2Cruise) return { ok: false }
+  }
   return { ok: client.send({
     type, id, tier, expected_revision, user_gesture: true,
     ...(phrase ? { confirmation_phrase } : {}),

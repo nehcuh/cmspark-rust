@@ -112,7 +112,14 @@ impl Fixture {
         // at the journal boundary and exercise the real minutes worker.
         let job = self
             .db
-            .start_job(Kind::Transcribe, Some(media.id), "txt")
+            .start_job_with_taints(
+                Kind::Transcribe,
+                Some(media.id),
+                "txt",
+                &crate::store::taints::TaintSet::singleton(
+                    crate::store::taints::TaintClass::PrivateLocal,
+                ),
+            )
             .unwrap();
         write_text(&self.path(&job), TRANSCRIPT, &AtomicBool::new(false)).unwrap();
         assert!(self.db.finish_job(job.id, "done", "").unwrap());
@@ -223,6 +230,7 @@ fn early_stop_does_not_hide_a_recording_that_needs_review() {
                 ready: None,
                 stop: Arc::new(AtomicBool::new(true)),
                 uses_model: false,
+                revocation: f.db.receiver_revocation_watch(),
                 worker: None,
             });
             let job = f
@@ -430,12 +438,16 @@ fn minutes_use_only_the_selected_materials_and_require_transcript_evidence() {
     let path = f.path(&transcript);
     for valid in [false, true] {
         let mut source = MinutesSource::read(&path).unwrap();
+        let local_mask = crate::store::taints::TaintSet::singleton(
+            crate::store::taints::TaintClass::PrivateLocal,
+        )
+        .to_mask();
         source.context = MinutesContext {
             template: "## 决议\n## 待办\n## 未涉及的话题\n".into(),
             reference: "甲方别名".into(),
             selected: vec![
-                json!({"kind":"skill","name":"复盘","text":"优先列出分工","key":"local-id"}),
-                json!({"kind":"knowledge","name":"背景","text":"资料声称周六交付"}),
+                json!({"kind":"skill","name":"复盘","text":"优先列出分工","key":"local-id","source_taints":local_mask}),
+                json!({"kind":"knowledge","name":"背景","text":"资料声称周六交付","source_taints":local_mask}),
             ],
         };
         let (base, server) = serve(move |socket, _, bytes| {
@@ -720,6 +732,7 @@ fn independent_services_do_not_steal_each_others_cancel_or_completion() {
         worker: None,
         ready: None,
         stop: Arc::new(AtomicBool::new(false)),
+        revocation: f.db.receiver_revocation_watch(),
     });
     assert!(f.runtime.busy(Service::Web) && f.runtime.busy(Service::Meeting));
     f.runtime.stop(browse);
@@ -813,6 +826,12 @@ fn step_drafting_ignores_private_evidence_and_needs_separate_signoff() {
         let delta = json!({"choices":[{"delta":{"content":"结尾草稿"}}]});
         write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {delta}\n\ndata: [DONE]\n\n").unwrap();
     });
+    let m = model(endpoint.clone());
+    f.db.grant_receiver_category(
+        &crate::store::taints::Receiver::from_endpoint(&m.endpoint, &m.name),
+        crate::store::taints::DataCategory::LocalFilesDisclosure,
+    )
+    .unwrap();
     assert!(
         f.runtime
             .submit(&f.db, &f.tx, Request::Draft(id, 0, model(endpoint.clone())))
@@ -846,6 +865,12 @@ fn cancelled_draft_cannot_write_a_late_result_or_start_the_next_call() {
         let delta = json!({"choices":[{"delta":{"content":"late"}}]});
         write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {delta}\n\ndata: [DONE]\n\n").unwrap();
     });
+    let m = model(endpoint.clone());
+    f.db.grant_receiver_category(
+        &crate::store::taints::Receiver::from_endpoint(&m.endpoint, &m.name),
+        crate::store::taints::DataCategory::LocalFilesDisclosure,
+    )
+    .unwrap();
     let run = f.start(Request::Draft(id, 0, model(endpoint)));
     let event = f.receive();
     f.runtime.stop(run);
@@ -890,6 +915,7 @@ fn worker_diagnostics_are_not_journaled() {
             ready: None,
             uses_model: false,
             stop: Default::default(),
+            revocation: f.db.receiver_revocation_watch(),
             worker: None,
         });
         let sensitive = "private-file?query=secret";

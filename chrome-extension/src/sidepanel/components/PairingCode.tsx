@@ -1,7 +1,26 @@
 import { useEffect, useRef, useState } from "react"
-import { pairingCodeKind } from "../../background/ws-client"
+import { pairingCodeKind, type PairingFailureReason } from "../../background/ws-client"
 import { panelBannerBtnStyles } from "../ui/PanelBanner"
 import { tokens } from "../ui/tokens"
+
+export function pairingFailureMessage(reason?: PairingFailureReason | string): string {
+  switch (reason) {
+    case "unreachable":
+      return "无法连接到桌面端本机端口。请确认桌面端已启动并开启扩展连接，再从桌面端复制最新配对码。"
+    case "handshake_rejected":
+      return "桌面端拒绝了本次配对（可能已超过 5 分钟窗口、已换码，或绑定了旧扩展 ID）。如重装/重载过扩展，请先在桌面端点「撤销并换码」再重新配对。"
+    case "storage_read_error":
+      return "读取扩展本地存储失败，未更改现有配对。请重试。"
+    case "storage_error":
+      return "桌面端验证已通过，但扩展本地存储写入失败，未更改现有配对。请重试。"
+    case "busy":
+      return "当前正在处理配对或重连，请稍候再试。"
+    case "invalid_code":
+      return "配对码不完整，请从本机桌面端重新复制。"
+    default:
+      return "配对未更改。请在桌面端点「配对」（或「撤销并换码」），再粘贴最新配对码。"
+  }
+}
 
 export function PairingCode({ place, paired, onBusy }: {
   place: "banner" | "settings"
@@ -10,6 +29,7 @@ export function PairingCode({ place, paired, onBusy }: {
 }) {
   const input = useRef<HTMLInputElement>(null)
   const sending = useRef(false)
+  const pasteHintRef = useRef(false)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<{ ok: boolean; text: string }>()
   useEffect(() => {
@@ -24,26 +44,33 @@ export function PairingCode({ place, paired, onBusy }: {
     if (sending.current) return
     const secret = value.trim()
     if (!pairingCodeKind(secret)) {
-      setMessage({ ok: false, text: "配对码不完整，请从本机桌面端重新复制。" })
+      setMessage({ ok: false, text: pairingFailureMessage("invalid_code") })
       return
     }
     sending.current = true
     setMessage(undefined)
     setBusy(true)
     onBusy?.(true)
-    const finish = (ok: boolean) => {
+    const finish = (ok: boolean, reason?: PairingFailureReason | string) => {
       if (!sending.current) return
       sending.current = false
       setBusy(false)
       onBusy?.(false)
-      setMessage({ ok, text: ok
-        ? "已配对。桌面端开启连接时，扩展会自动重连。"
-        : "配对未更改。请在桌面端点「配对」，再粘贴最新配对码。" })
+      setMessage({
+        ok,
+        text: ok
+          ? "已配对。桌面端开启连接时，扩展会自动重连。"
+          : pairingFailureMessage(reason),
+      })
     }
     try {
-      chrome.runtime.sendMessage({ type: "ws.setSecret", secret }, (reply?: { ok?: boolean }) => {
-        finish(!chrome.runtime.lastError && reply?.ok === true)
-      })
+      chrome.runtime.sendMessage(
+        { type: "ws.setSecret", secret },
+        (reply?: { ok?: boolean; reason?: PairingFailureReason | string }) => {
+          const ok = !chrome.runtime.lastError && reply?.ok === true
+          finish(ok, chrome.runtime.lastError ? undefined : reply?.reason)
+        },
+      )
     } catch { finish(false) }
   }
 
@@ -56,11 +83,22 @@ export function PairingCode({ place, paired, onBusy }: {
         style={{ flex: 1, minWidth: 0, font: "inherit", padding: "7px 9px",
           color: tokens.text, background: tokens.bgElevated,
           border: "1px solid " + tokens.borderStrong, borderRadius: tokens.radiusSm }}
-        onChange={() => setMessage(undefined)}
+        onChange={() => {
+          if (pasteHintRef.current) {
+            pasteHintRef.current = false
+            return
+          }
+          setMessage(undefined)
+        }}
         onPaste={event => {
           event.stopPropagation()
           const pasted = event.clipboardData.getData("text/plain").trim()
-          if (paired || pairingCodeKind(pasted) !== "native") return
+          if (pairingCodeKind(pasted) !== "native") return
+          if (paired) {
+            pasteHintRef.current = true
+            setMessage({ ok: true, text: "已粘贴新配对码，请点击「验证并切换」以确认更换桌面端。" })
+            return
+          }
           event.preventDefault()
           submit(pasted)
         }}

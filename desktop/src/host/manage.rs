@@ -169,6 +169,23 @@ pub(crate) struct Digests {
     draft_counts: HashMap<u64, drafts::Review>,
 }
 impl Digests {
+    pub(crate) fn busy(&self) -> bool {
+        self.running.is_some()
+    }
+    #[cfg(test)]
+    pub(crate) fn insert_running_for_test(
+        &mut self,
+        peer: u64,
+        thread_id: &str,
+        stop: Arc<AtomicBool>,
+    ) {
+        self.running = Some(Batch {
+            draft_id: None,
+            peer,
+            ids: vec![thread_id.to_owned()],
+            stop,
+        });
+    }
     fn busy_for(&self, id: &str) -> bool {
         self.running
             .as_ref()
@@ -327,6 +344,18 @@ impl Approval {
             && s.host.manageable(self.peer, &job.source.public)
             && s.host.browser.revision(&job.source.public) == Some(job.lease)
     }
+    pub(super) fn check_sources(&self, db: &Store, public_threads: &[&str]) -> Result<()> {
+        let mut taints = crate::store::taints::TaintSet::singleton(
+            crate::store::taints::TaintClass::PrivateLocal,
+        );
+        for &public in public_threads {
+            let thread_id = db.host_id(public, false)?;
+            taints.union_with(&db.thread_taint_union(thread_id)?);
+        }
+        let receiver = crate::store::taints::Receiver::from_endpoint(&self.endpoint, &self.model);
+        db.check_receiver_disclosure(&receiver, &taints, false)
+            .map_err(str::to_owned)
+    }
     fn start(
         &self,
         s: &Workspace,
@@ -336,9 +365,15 @@ impl Approval {
         if !self.valid(s, job) || db.digest_source(&job.source.public)? != job.source {
             return Err("digest_expired".into());
         }
-        self.generate(job.source.prompt())
+        self.generate_for_sources(db, &[job.source.public.as_str()], job.source.prompt())
     }
-    fn generate(&self, messages: Vec<Value>) -> Result<async_channel::Receiver<Result<String>>> {
+    pub(super) fn generate_for_sources(
+        &self,
+        db: &Store,
+        public_threads: &[&str],
+        messages: Vec<Value>,
+    ) -> Result<async_channel::Receiver<Result<String>>> {
+        self.check_sources(db, public_threads)?;
         let stop = self.stop.clone();
         let endpoint = self.endpoint.clone();
         let model = self.model.clone();

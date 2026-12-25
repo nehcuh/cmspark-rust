@@ -10,6 +10,7 @@ fn check_id(id: &str) -> Result<()> {
 pub struct Turn {
     pub thread: String,
     pub row: i64,
+    pub line: i64,
     pub user: Value,
     pub reply: String,
 }
@@ -49,7 +50,7 @@ const THREAD_SELECT: &str =
     "SELECT t.id,h.public_id,t.title,h.created,t.updated,h.trashed,h.metadata,t.pinned,
 (SELECT count(*) FROM lines WHERE thread=t.id),
 (SELECT substr(body,1,120) FROM lines WHERE thread=t.id AND body<>'' ORDER BY id DESC LIMIT 1)
-,p.public_id,w.run,w.label,w.paused,w.released,b.project_id,ap.pack,ap.snapshot,(SELECT pack FROM expert_use WHERE child=t.id)
+,p.public_id,w.run,w.label,w.paused,w.released,b.project_id,ap.pack,ap.snapshot,(SELECT pack FROM expert_use WHERE child=t.id),w.parent
 FROM threads t JOIN host_threads h ON t.id=h.thread
 LEFT JOIN native_workers w ON w.child=t.id LEFT JOIN host_threads p ON p.thread=w.parent
 LEFT JOIN project_bindings b ON b.thread=t.id
@@ -252,19 +253,41 @@ impl Store {
               AND NOT EXISTS(SELECT 1 FROM native_workers w JOIN threads a ON a.id=w.parent JOIN host_threads p ON p.thread=w.parent WHERE w.child=h.thread AND (w.released IS NOT NULL OR p.trashed IS NOT NULL OR a.archived<>0))",params![id,trash],|r|r.get(0)).optional().map_err(db_error)?.ok_or_else(||"thread_not_found".into())
     }
     pub fn host_row(&self, id: i64) -> Result<Value> {
-        self.db
-            .query_row(&format!("{THREAD_SELECT} AND t.id=?"), [id], row_value)
-            .map_err(db_error)
+        let (mut row, parent_id) = self
+            .db
+            .query_row(&format!("{THREAD_SELECT} AND t.id=?"), [id], |r| {
+                Ok((row_value(r)?, r.get::<_, Option<i64>>(19)?))
+            })
+            .map_err(db_error)?;
+        row["source_taints"] = json!(self.thread_taint_union(id)?.to_mask());
+        if let Some(pid) = parent_id {
+            row["parent_source_taints"] = json!(self.thread_taint_union(pid)?.to_mask());
+        }
+        Ok(row)
     }
     pub fn host_list(&self, m: &Value) -> Result<Value> {
         let trash = m["only_trashed"] == true;
         let all = trash || m["include_trashed"] == true;
         let mut stmt=self.db.prepare(&format!("{THREAD_SELECT} AND w.released IS NULL AND (?1 OR h.trashed IS NULL) AND (NOT ?2 OR h.trashed IS NOT NULL) ORDER BY t.pinned DESC,t.updated DESC,t.id DESC")).map_err(db_error)?;
-        let rows = stmt
-            .query_map([all, trash], row_value)
+        let pairs = stmt
+            .query_map([all, trash], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<i64>>(19)?,
+                    row_value(r)?,
+                ))
+            })
             .map_err(db_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(db_error)?;
+        let mut rows = Vec::with_capacity(pairs.len());
+        for (tid, parent_id, mut row) in pairs {
+            row["source_taints"] = json!(self.thread_taint_union(tid)?.to_mask());
+            if let Some(pid) = parent_id {
+                row["parent_source_taints"] = json!(self.thread_taint_union(pid)?.to_mask());
+            }
+            rows.push(row);
+        }
         let count: i64 = self
             .db
             .query_row(
@@ -301,6 +324,12 @@ impl Store {
         let id = self.host_id(public, false)?;
         crate::store::host_search::peek(&self.host_row(id)?, &self.preview_messages(id)?)
     }
+    pub(crate) fn host_preview_taints(&self, public: &str) -> Result<taints::TaintSet> {
+        let id = self.host_id(public, false)?;
+        // Union taints across ALL lines of the referenced thread so persisted
+        // aliases and digest metadata never lose provenance from earlier turns.
+        self.thread_taint_union(id)
+    }
     pub(super) fn preview_messages(&self, id: i64) -> Result<Vec<Value>> {
         let mut stmt = self
             .db
@@ -313,14 +342,21 @@ impl Store {
         Ok(messages)
     }
     pub fn host_history(&self, id: i64) -> Result<Value> {
+        self.host_history_for_peer(id, None)
+    }
+
+    pub fn host_history_for_peer(&self, id: i64, caller_instance: Option<&str>) -> Result<Value> {
+        let _ = caller_instance;
         let row = self.host_row(id)?;
         let run = self.runs.iter().find(|r| r.thread == id);
-        let mut stmt=self.db.prepare("SELECT m.public_id,l.user,l.body,m.created,l.state,m.submission,l.id FROM lines l JOIN host_messages m ON l.id=m.line WHERE l.thread=? ORDER BY l.id").map_err(db_error)?;
+        let mut stmt=self.db.prepare("SELECT m.public_id,l.user,l.body,m.created,l.state,m.submission,l.id,t.mask FROM lines l JOIN host_messages m ON l.id=m.line LEFT JOIN line_taints t ON t.line=l.id WHERE l.thread=? ORDER BY l.id").map_err(db_error)?;
         let mut messages = vec![];
         let mut rows = stmt.query([id]).map_err(db_error)?;
         let mut size = 0usize;
         while let Some(r) = rows.next().map_err(db_error)? {
             let line: i64 = r.get(6).map_err(db_error)?;
+            let is_user: bool = r.get(1).map_err(db_error)?;
+            let taint_mask: Option<i64> = r.get(7).map_err(db_error)?;
             let body = if let Some(active) = run.filter(|a| a.row == line) {
                 active.body.clone()
             } else {
@@ -332,23 +368,83 @@ impl Store {
             }
             let state: String = r.get(4).map_err(db_error)?;
             let mut msg = json!({"id":r.get::<_,String>(0).map_err(db_error)?,"thread_id":row["id"],
-              "role": if r.get::<_,bool>(1).map_err(db_error)?{"user"}else{"assistant"},
+              "role": if is_user {"user"}else{"assistant"},
               "content":body,"created_at":iso(r.get(3).map_err(db_error)?)});
+            if is_user {
+                let taints = crate::store::taints::TaintSet::from_db(taint_mask);
+                msg["source_taints"] = json!(taints.to_mask());
+                msg["private_material"] = json!(!taints.is_public());
+            }
             if let Some(s) = r.get::<_, Option<String>>(5).map_err(db_error)? {
                 msg["client_message_id"] = json!(s);
             }
-            if state == "live" && run.is_none_or(|r| r.row != line) {
+            let is_live_run = run.is_some_and(|r| r.row == line);
+            // Never mark an actively running turn as interrupted/outcome_unknown
+            // merely because a normal in-flight operation still has `outcome IS NULL` (`R17-P2-03`).
+            #[cfg(feature = "native-runtime")]
+            let uncertain = !is_live_run
+                && (state == crate::store::diagnostics::OUTCOME_UNKNOWN_STOP
+                    || self.has_uncertain_operation(line).unwrap_or(false));
+            #[cfg(not(feature = "native-runtime"))]
+            let uncertain = false;
+            if uncertain {
+                msg["interrupted"] = json!(true);
+                msg["outcome_unknown"] = json!(true);
+                #[cfg(feature = "native-runtime")]
+                {
+                    msg["error"] = json!(crate::store::diagnostics::OUTCOME_UNKNOWN_STOP);
+                    // Only emit `outcome_unknown_tab_id` + opaque `outcome_unknown_navigation_key`
+                    // to the exact authenticated browser profile that originated the uncertain
+                    // operation (`R46-P1-08`, `R46-P1-09`, `R48-P1-10`).
+                    if let Some((tab_id, Some(origin_inst), nav_key)) =
+                        self.uncertain_operation_target(line)
+                        && caller_instance == Some(origin_inst.as_str())
+                    {
+                        msg["outcome_unknown_tab_id"] = json!(tab_id);
+                        if let Some(nk) = nav_key {
+                            msg["outcome_unknown_navigation_key"] = json!(nk);
+                        }
+                    }
+                }
+            } else if state == "live" && !is_live_run {
                 msg["interrupted"] = json!(true);
                 msg["error"] = json!(crate::store::UNSAVED_STOP);
-            } else if !state.is_empty() && state != "live" {
+            } else if !is_live_run && !state.is_empty() && state != "live" {
                 msg["interrupted"] = json!(true);
-                msg["error"] = json!(state);
+                #[cfg(feature = "native-runtime")]
+                let safe_state: String = crate::store::host_search::redact(&state)
+                    .0
+                    .chars()
+                    .take(400)
+                    .collect();
+                #[cfg(not(feature = "native-runtime"))]
+                let safe_state: String = state.chars().take(400).collect();
+                msg["error"] = json!(safe_state);
             }
             messages.push(msg);
+        }
+        // Return ALL durably retired submission IDs for this thread (bounded only by the
+        // 8 MiB history payload budget, NEVER silently truncated at 256 rows, `R46-P1-06`).
+        let mut retired_stmt = self
+            .db
+            .prepare(
+                "SELECT submission FROM retired_submissions WHERE thread=?1 ORDER BY rowid DESC",
+            )
+            .map_err(db_error)?;
+        let mut retired_client_message_ids: Vec<String> = Vec::new();
+        let mut retired_rows = retired_stmt.query([id]).map_err(db_error)?;
+        while let Some(r) = retired_rows.next().map_err(db_error)? {
+            let sub: String = r.get(0).map_err(db_error)?;
+            size += sub.len() + 4;
+            if size > 8 * 1024 * 1024 {
+                return Err("history_too_large".into());
+            }
+            retired_client_message_ids.push(sub);
         }
         Ok(
             json!({"type":"thread.messages","thread_id":row["id"],"project_id":row["project_id"],"messages":messages,"trashed": !row["trashed_at"].is_null(),
             "active_skill_ids":row["active_skill_ids"],"active_knowledge_ids":row["active_knowledge_ids"],
+            "retired_client_message_ids":retired_client_message_ids,
             "run_status":if run.is_some(){"llm"}else{"idle"},"pending_tools":[]}),
         )
     }
@@ -362,10 +458,11 @@ impl Store {
             .find(|r| r.ticket == ticket)
             .ok_or("stale_ticket")?;
         let thread = self.public_id(active.thread)?;
-        self.db.query_row("SELECT m.public_id,l.body,m.created,m.submission,(SELECT public_id FROM host_messages WHERE line=?1) FROM host_messages m JOIN lines l ON m.line=l.id WHERE l.thread=?2 AND l.id<?1 AND l.user=1 ORDER BY l.id DESC LIMIT 1",params![active.row,active.thread],|r|{
-            let mut user=json!({"type":"chat.user","thread_id":thread,"message_id":r.get::<_,String>(0)?,"content":r.get::<_,String>(1)?,"created_at":iso(r.get(2)?)});
+        self.db.query_row("SELECT m.public_id,l.body,m.created,m.submission,(SELECT public_id FROM host_messages WHERE line=?1),t.mask FROM host_messages m JOIN lines l ON m.line=l.id LEFT JOIN line_taints t ON t.line=l.id WHERE l.thread=?2 AND l.id<?1 AND l.user=1 ORDER BY l.id DESC LIMIT 1",params![active.row,active.thread],|r|{
+            let taints = crate::store::taints::TaintSet::from_db(r.get::<_, Option<i64>>(5)?);
+            let mut user=json!({"type":"chat.user","thread_id":thread,"message_id":r.get::<_,String>(0)?,"content":r.get::<_,String>(1)?,"created_at":iso(r.get(2)?),"source_taints":taints.to_mask(),"private_material":!taints.is_public()});
             if let Some(s)=r.get::<_,Option<String>>(3)? {user["client_message_id"]=json!(s);}
-            Ok(Turn{thread,row:active.thread,user,reply:r.get(4)?})
+            Ok(Turn{thread,row:active.thread,line:active.row,user,reply:r.get(4)?})
         }).map_err(db_error)
     }
     pub fn host_reply(&self, turn: &Turn) -> Result<String> {
@@ -392,12 +489,24 @@ impl Store {
     pub(crate) fn has_upload_receipt(&self, id: i64, key: &str) -> Result<bool> {
         self.db.query_row("SELECT EXISTS (SELECT 1 FROM host_messages m JOIN host_files f ON f.line=m.line WHERE m.thread=? AND m.submission=?)",params![id,key],|r|r.get(0)).map_err(db_error)
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn host_replay(
         &self,
         id: i64,
         client: &str,
         body: &str,
         digest: Option<&str>,
+    ) -> Result<bool> {
+        self.host_replay_with_private(id, client, body, digest, false)
+    }
+
+    pub(crate) fn host_replay_with_private(
+        &self,
+        id: i64,
+        client: &str,
+        body: &str,
+        digest: Option<&str>,
+        private_material: bool,
     ) -> Result<bool> {
         if self
             .db
@@ -410,21 +519,62 @@ impl Store {
         {
             return Err("submission_superseded".into());
         }
-        let old:Option<(String,Option<String>)>=self.db.query_row("SELECT body,f.digest FROM lines l JOIN host_messages m ON l.id=m.line LEFT JOIN host_files f ON f.line=l.id WHERE m.thread=? AND m.submission=?",params![id,client],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(db_error)?;
+        let old: Option<(String, Option<String>, Option<i64>)> = self
+            .db
+            .query_row(
+                "SELECT body, f.digest, sf.private_flag
+                 FROM lines l
+                 JOIN host_messages m ON l.id=m.line
+                 LEFT JOIN host_files f ON f.line=l.id
+                 LEFT JOIN host_submission_flags sf ON sf.line=l.id
+                 WHERE m.thread=? AND m.submission=?",
+                params![id, client],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
         match old {
-            Some((s, d)) if s != body || d.as_deref() != digest => {
+            Some((s, d, pf))
+                if s != body
+                    || d.as_deref() != digest
+                    || pf.unwrap_or(0) != i64::from(private_material) =>
+            {
                 Err("client_message_conflict".into())
             }
             Some(_) => Ok(true),
             None => Ok(false),
         }
     }
+    #[cfg(test)]
     pub fn host_begin(
         &mut self,
         id: i64,
         body: &str,
         client: Option<&str>,
         digest: Option<&str>,
+    ) -> Result<Request> {
+        self.host_begin_with_taint(id, body, client, digest, taints::TaintSet::public())
+    }
+
+    pub(crate) fn host_begin_with_taint(
+        &mut self,
+        id: i64,
+        body: &str,
+        client: Option<&str>,
+        digest: Option<&str>,
+        extra_taint: taints::TaintSet,
+    ) -> Result<Request> {
+        self.host_begin_with_taint_and_private(id, body, client, digest, extra_taint, false)
+    }
+
+    pub(crate) fn host_begin_with_taint_and_private(
+        &mut self,
+        id: i64,
+        body: &str,
+        client: Option<&str>,
+        digest: Option<&str>,
+        extra_taint: taints::TaintSet,
+        private_material: bool,
     ) -> Result<Request> {
         if id <= 0 {
             return Err("thread_not_found".into());
@@ -434,6 +584,8 @@ impl Store {
             body,
             false,
             Submission {
+                private_material,
+                extra_taint,
                 client,
                 attachment: digest,
                 ..Submission::default()
@@ -442,11 +594,149 @@ impl Store {
             None,
         )
     }
+
+    pub(crate) fn host_begin_public_research(
+        &mut self,
+        id: i64,
+        body: &str,
+        client: Option<&str>,
+    ) -> Result<Request> {
+        if id <= 0 {
+            return Err("thread_not_found".into());
+        }
+        self.begin_for(
+            id,
+            body,
+            false,
+            Submission {
+                public_research: true,
+                client,
+                ..Submission::default()
+            },
+            false,
+            None,
+        )
+    }
+    #[cfg(test)]
     pub fn host_regenerate(
         &mut self,
         id: i64,
         message: &str,
         edit: Option<&Value>,
+    ) -> Result<Request> {
+        self.host_regenerate_with_taint_and_request(
+            id,
+            message,
+            edit,
+            taints::TaintSet::public(),
+            None,
+        )
+    }
+
+    /// Compute prospective outgoing taints BEFORE `host_regenerate_with_taint`
+    /// deletes any assistant reply or trailing history, using the exact edited
+    /// prompt body, `reviews::dialogue` projection, and active pack taints (R3-P1-02, P0-C).
+    pub(crate) fn preview_host_regenerate_taints(
+        &self,
+        id: i64,
+        message: &str,
+        edit: Option<&Value>,
+        extra_taint: &taints::TaintSet,
+    ) -> Result<taints::TaintSet> {
+        let (user_row, orig_body, is_user): (i64, String, bool) = self
+            .db
+            .query_row(
+                "SELECT u.id, u.body, l.user FROM lines l JOIN host_messages m ON l.id=m.line
+                 JOIN lines u ON u.thread=l.thread AND u.user=1 AND u.id<=l.id
+                 WHERE m.public_id=? AND l.thread=? ORDER BY u.id DESC LIMIT 1",
+                params![message, id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(db_error)?
+            .ok_or("message_not_found")?;
+        let selected = match edit.filter(|v| !v.is_null()) {
+            None => orig_body.as_str(),
+            Some(v) if is_user => v.as_str().ok_or("invalid_edit")?,
+            _ => return Err("cannot_edit_reply".into()),
+        };
+        let mut union = extra_taint.clone();
+        let original = taints::read_line_taint(&self.db, user_row)?;
+        union.union_with(&original);
+        union.union_with(&self.pack_taints(id)?);
+        // Mirror `begin_for`'s exact `reviews::dialogue` projection & limits (R3-P1-02).
+        let keep: usize = self
+            .db
+            .query_row(
+                "SELECT count(*) FROM lines WHERE thread=? AND id<?",
+                params![id, user_row],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        let all_lines = self.read_lines(id)?;
+        let kept = &all_lines[..keep.min(all_lines.len())];
+        let history = super::reviews::dialogue(&self.db, id, kept)?;
+        let mut total = selected.len();
+        let mut pairs = 0usize;
+        for pair in history.as_chunks::<2>().0.iter().rev() {
+            if !pair[0].user || pair[1].user || !pair[1].state.is_empty() {
+                continue;
+            }
+            total += pair[0].body.len() + pair[1].body.len();
+            if total > 192 * 1024 || pairs == 32 {
+                break;
+            }
+            union.union_with(&pair[0].taints);
+            union.union_with(&pair[1].taints);
+            pairs += 1;
+        }
+        Ok(union)
+    }
+
+    pub(crate) fn host_regenerate_prompt(
+        &self,
+        id: i64,
+        message: &str,
+        edit: Option<&Value>,
+    ) -> Result<String> {
+        let (body, user): (String, bool) = self
+            .db
+            .query_row(
+                "SELECT u.body,l.user FROM lines l JOIN host_messages m ON l.id=m.line JOIN lines u ON u.thread=l.thread AND u.user=1 AND u.id<=l.id WHERE m.public_id=? AND l.thread=? ORDER BY u.id DESC LIMIT 1",
+                params![message, id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(db_error)?
+            .ok_or("message_not_found")?;
+        match edit.filter(|v| !v.is_null()) {
+            None => Ok(body),
+            Some(v) if user => v
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "invalid_edit".into()),
+            _ => Err("cannot_edit_reply".into()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn host_regenerate_with_taint(
+        &mut self,
+        id: i64,
+        message: &str,
+        edit: Option<&Value>,
+        extra_taint: taints::TaintSet,
+    ) -> Result<Request> {
+        self.host_regenerate_with_taint_and_request(id, message, edit, extra_taint, None)
+    }
+
+    pub(crate) fn host_regenerate_with_taint_and_request(
+        &mut self,
+        id: i64,
+        message: &str,
+        edit: Option<&Value>,
+        extra_taint: taints::TaintSet,
+        request_id: Option<&str>,
     ) -> Result<Request> {
         let (row,body,user):(i64,String,bool)=self.db.query_row(
             "SELECT u.id,u.body,l.user FROM lines l JOIN host_messages m ON l.id=m.line JOIN lines u ON u.thread=l.thread AND u.user=1 AND u.id<=l.id WHERE m.public_id=? AND l.thread=? ORDER BY u.id DESC LIMIT 1",
@@ -456,7 +746,21 @@ impl Store {
             Some(v) if user => v.as_str().ok_or("invalid_edit")?,
             _ => return Err("cannot_edit_reply".into()),
         };
-        self.begin_for(id, selected, false, Submission::default(), false, Some(row))
+        let regen_client = request_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control));
+        self.begin_for(
+            id,
+            selected,
+            false,
+            Submission {
+                client: regen_client,
+                extra_taint,
+                ..Submission::default()
+            },
+            false,
+            Some(row),
+        )
     }
     pub fn host_create(&self, m: &Value) -> Result<Value> {
         let alias = title(&m["alias"])?;
@@ -594,8 +898,17 @@ impl Store {
 
     pub fn host_remove(&self, public: &str, mode: &str, only_empty: bool) -> Result<Value> {
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let hard_scope = if mode == "hard" {
+            let id = self.host_id(public, true)?;
+            Some(Self::collect_deleted_scope_in(&tx, id)?)
+        } else {
+            None
+        };
         let reply = self.write_remove(public, mode, only_empty)?;
         tx.commit().map_err(db_error)?;
+        if let Some((deleted_threads, deleted_lines)) = hard_scope {
+            self.retire_deleted_thread_state(&deleted_threads, &deleted_lines);
+        }
         Ok(reply)
     }
     pub(super) fn write_remove(&self, public: &str, mode: &str, only_empty: bool) -> Result<Value> {
@@ -639,6 +952,9 @@ impl Store {
         if self.worker_parent(source)?.is_some() {
             return Err("WORKER_READ_ONLY".into());
         }
+        if self.is_stop_quarantined(source) {
+            return Err("该对话包含未能持久化防重放标记的未确认操作，暂不能分支会话。".into());
+        }
         let through = m["message_id"].as_str().ok_or("missing_message")?;
         if self.ticket_for(source).is_some() {
             return Err("thread_busy".into());
@@ -670,28 +986,73 @@ impl Store {
         } else {
             let last:i64=tx.query_row("SELECT l.id FROM lines l JOIN host_messages h ON l.id=h.line WHERE l.thread=? AND h.public_id=? AND l.user=0 AND l.state=''",params![source,through],|r|r.get(0)).optional().map_err(db_error)?.ok_or("invalid_fork_point")?;
             let excluded = reviews::fork_exclusions(&tx, source, last)?;
-            tx.execute("INSERT INTO threads(title,updated) SELECT COALESCE(NULLIF(?,''),title),? FROM threads WHERE id=?",params![alias,Local::now().timestamp_millis(),source]).map_err(db_error)?;
-            let id = tx.last_insert_rowid();
+            let id: i64 = tx
+                .query_row(
+                    "INSERT INTO threads(title,updated) SELECT COALESCE(NULLIF(?,''),title),? FROM threads WHERE id=? RETURNING id",
+                    params![alias, Local::now().timestamp_millis(), source],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)?;
             tx.execute(
                 "UPDATE host_threads SET fork_key=?,fork_origin=?,metadata=(SELECT json_remove(metadata,'$.loop_state','$.run_progress','$.digest','$.orchestrator_run_id','$.agent_role','$.board_mode') FROM host_threads WHERE thread=?) WHERE thread=?",
                 params![op, origin, source,id],
             )
             .map_err(db_error)?;
-            tx.execute("INSERT INTO lines(thread,user,body,state) SELECT ?,user,body,state FROM lines WHERE thread=? AND id<=? AND id NOT IN (SELECT value FROM json_each(?)) ORDER BY id",params![id,source,last,excluded]).map_err(db_error)?;
+            let expected_lines: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM lines WHERE thread=? AND id<=? AND id NOT IN (SELECT value FROM json_each(?))",
+                    params![source, last, excluded],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)?;
+            let copied_lines = tx
+                .execute(
+                    "INSERT INTO lines(thread,user,body,state) SELECT ?,user,body,state FROM lines WHERE thread=? AND id<=? AND id NOT IN (SELECT value FROM json_each(?)) ORDER BY id",
+                    params![id, source, last, excluded],
+                )
+                .map_err(db_error)?;
+            let actual_lines: i64 = tx
+                .query_row("SELECT COUNT(*) FROM lines WHERE thread=?", [id], |r| {
+                    r.get(0)
+                })
+                .map_err(db_error)?;
+            if expected_lines <= 0
+                || copied_lines as i64 != expected_lines
+                || actual_lines != expected_lines
+            {
+                return Err("复制对话历史行数校验失败，已回滚。".into());
+            }
             tx.execute("INSERT INTO active_packs(thread,pack,snapshot) SELECT ?,pack,snapshot FROM active_packs WHERE thread=?",
                 params![id,source]).map_err(db_error)?;
-            // A fork copies replay restrictions, never an authorization. Map
-            // rows after excluding local review notices from the transcript.
+            tx.execute("INSERT OR IGNORE INTO thread_title_taints(thread,mask) SELECT ?,mask FROM thread_title_taints WHERE thread=?",
+                params![id,source]).map_err(db_error)?;
+            // A fork copies replay restrictions (including durable uncertainty
+            // markers and unresolved dispatched side effects), never an
+            // authorization. Map rows after excluding local review notices (P0-07).
             for copy in [
                 "INSERT INTO host_files(line,digest) SELECT copy.id,f.digest FROM old JOIN host_files f ON f.line=old.id JOIN copy USING(n)",
                 "INSERT INTO desktop_web_turns(line) SELECT copy.id FROM old JOIN desktop_web_turns w ON w.line=old.id JOIN copy USING(n)",
                 "INSERT INTO desktop_app_turns(line) SELECT copy.id FROM old JOIN desktop_app_turns a ON a.line=old.id JOIN copy USING(n)",
+                "INSERT INTO line_taints(line,mask) SELECT copy.id,COALESCE(t.mask,4) FROM old LEFT JOIN line_taints t ON t.line=old.id JOIN copy USING(n)",
+                "INSERT OR IGNORE INTO uncertain_lines(line,created) SELECT copy.id,u.created FROM old JOIN uncertain_lines u ON u.line=old.id JOIN copy USING(n)",
+                "INSERT OR IGNORE INTO uncertain_lines(line,created) SELECT copy.id,u.created FROM old JOIN operation_uncertain u ON u.line=old.id JOIN copy USING(n)",
+                "INSERT OR IGNORE INTO uncertain_lines(line,created) SELECT copy.id,cast(unixepoch('subsec')*1000 AS INTEGER) FROM old JOIN operation_dispatched d ON d.line=old.id JOIN native_operations o ON o.id=d.operation_id JOIN copy USING(n) WHERE d.side_effect=1 AND (o.outcome IS NULL OR o.outcome<>'ok')",
             ] {
                 tx.execute(&format!(
                     "WITH old AS (SELECT id,row_number() OVER(ORDER BY id) n FROM lines WHERE thread=?1 AND id<=?2 AND id NOT IN (SELECT value FROM json_each(?4))),
                      copy AS (SELECT id,row_number() OVER(ORDER BY id) n FROM lines WHERE thread=?3)
                      {copy}"),
                     params![source,last,id,excluded]).map_err(db_error)?;
+            }
+            let copied_taints: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM line_taints WHERE line IN (SELECT id FROM lines WHERE thread=?)",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)?;
+            if copied_taints != expected_lines {
+                return Err("复制对话来源分类行数校验失败，已回滚。".into());
             }
             id
         };

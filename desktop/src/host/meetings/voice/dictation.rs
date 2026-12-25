@@ -18,6 +18,7 @@ type Span = (String, usize);
 #[derive(Clone, Copy)]
 pub(in crate::host::meetings) struct Sample {
     turn: usize,
+    generation: u64,
     pub(in crate::host::meetings) language: &'static str,
     pub(in crate::host::meetings) partial: bool,
     pub(in crate::host::meetings) sent: Instant,
@@ -38,6 +39,7 @@ pub(in crate::host::meetings) struct Dictation {
     pub(in crate::host::meetings) nonce: Uuid,
     pub(in crate::host::meetings) session: String,
     turn: usize,
+    generation: u64,
     frames: usize,
     current: Option<Part>,
     live: bool,
@@ -104,6 +106,7 @@ impl Dictation {
             nonce: Uuid::new_v4(),
             session: format!("v-{}-{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
             turn: 0,
+            generation: 0,
             frames: 0,
             current: None,
             live: false,
@@ -154,10 +157,14 @@ impl Dictation {
             if !only(m, &["active", "finished"])
                 || m["active"] != false
                 || m["sessionId"] != self.session
-                || self.current.is_some()
                 || self.finished
             {
                 return Err(STALE);
+            }
+            // Settle cleanly even if a trailing segment was still finalizing or 0-chunk:
+            // drop `current` and bump `generation` so any late worker reply is ignored (`R39-P1-04`).
+            if self.current.take().is_some() {
+                self.generation = self.generation.saturating_add(1);
             }
             self.live = false;
             self.finished = true;
@@ -234,6 +241,7 @@ impl Dictation {
             self.started = Instant::now();
         }
         self.turn += 1;
+        self.generation = self.generation.saturating_add(1);
         self.current = Some(Part {
             id: id.into(),
             language,
@@ -263,6 +271,15 @@ impl Dictation {
         }
         let part = self.current.as_mut().filter(|p| p.id == id).ok_or(STALE)?;
         if m["type"] == "voice.stt.abort" && only(m, &[]) {
+            if id != self.session {
+                // Continuous segment abort (e.g. 0-chunk window or graceful stop timeout):
+                // clear `current` and bump `generation` so late results are dropped while
+                // preserving parent grant sequencing (`-s1` -> `-s2`, `R39-P1-04`).
+                self.current = None;
+                self.generation = self.generation.saturating_add(1);
+                return Ok(Duration::from_secs(60));
+            }
+            self.generation = self.generation.saturating_add(1);
             return Err("aborted");
         }
         if part.finalizing {
@@ -335,6 +352,7 @@ impl Dictation {
                     record: false,
                     voice: Some(Sample {
                         turn: self.turn,
+                        generation: self.generation,
                         language: part.language,
                         partial,
                         sent: Instant::now(),
@@ -349,7 +367,13 @@ impl Dictation {
                     self.frames += (part.data.len() - header) / 2;
                     part.data = Zeroizing::new(Vec::new());
                     part.finalizing = true;
-                    Ok(Duration::from_secs(90))
+                    // Align inference grant lifetime with extension timeouts (305s for
+                    // `large-v3-turbo`, 95s default) with 5s margin (`R38-P1-04`).
+                    Ok(Duration::from_secs(if model == "large-v3-turbo" {
+                        310
+                    } else {
+                        100
+                    }))
                 }
             }
             _ => Err(BAD),
@@ -361,7 +385,10 @@ impl Dictation {
         text: String,
         model: &str,
     ) -> Option<Value> {
-        let part = self.current.as_mut().filter(|_| token.turn == self.turn)?;
+        let part = self
+            .current
+            .as_mut()
+            .filter(|_| token.turn == self.turn && token.generation == self.generation)?;
         if token.partial {
             part.pending = false;
             if part.finalizing || token.sent.elapsed() > Duration::from_secs(25) {
@@ -386,6 +413,32 @@ impl Dictation {
         Some(
             json!({"type":"voice.stt.result","v":1,"sessionId":done.id,"text":text,"postprocessed":postprocessed,"ms":token.sent.elapsed().as_millis(),"modelId":model}),
         )
+    }
+    pub(in crate::host::meetings) fn fail_segment(
+        &mut self,
+        token: Sample,
+        code: &'static str,
+    ) -> Option<Value> {
+        let part = self
+            .current
+            .as_mut()
+            .filter(|_| token.turn == self.turn && token.generation == self.generation)?;
+        if token.partial {
+            part.pending = false;
+            return None;
+        }
+        if !part.finalizing {
+            return None;
+        }
+        let id = self.current.take()?.id;
+        self.generation = self.generation.saturating_add(1);
+        if self.session == id {
+            // Classic unsegmented single-shot WAV failed: settle parent finished so the
+            // host retires the grant cleanly instead of leaving `turn == 1` stuck (`R41-P1-05`).
+            self.live = false;
+            self.finished = true;
+        }
+        Some(error_for(&id, code))
     }
     pub(in crate::host::meetings) fn allow_refine(&mut self, id: &str, body: &str) -> bool {
         let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
@@ -524,5 +577,116 @@ mod tests {
             Err("timeout")
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn inference_grant_lifetime_covers_batch_and_large_v3_turbo() {
+        for (model, expected_min_secs) in [("medium", 95u64), ("large-v3-turbo", 305u64)] {
+            let mut g = Dictation::new();
+            let id = format!("{}-s1", g.session);
+            let (tx, rx) = sync_channel(2);
+            let mut m = start();
+            m["modelId"] = json!(model);
+            g.receive(&m, model, &id, &tx).unwrap();
+            g.receive(&chunk(0, &[1; 3200]), model, &id, &tx).unwrap();
+            let infer_budget = g.receive(&end(1), model, &id, &tx).unwrap();
+            assert!(
+                infer_budget.as_secs() > expected_min_secs,
+                "R38-P1-04: model {model} inference grant ({}s) MUST exceed extension timeout ({expected_min_secs}s)",
+                infer_budget.as_secs()
+            );
+            let token = rx.try_recv().unwrap().voice.unwrap();
+            assert!(g.accept(token, "segment one".into(), model).is_some());
+            assert!(
+                !g.done(),
+                "R38-P1-04: continuous dictation remains active after segment 1"
+            );
+        }
+    }
+
+    #[test]
+    fn soft_segment_error_and_graceful_finish_with_outstanding_segment() {
+        // R39-P1-02: soft per-segment `infer_failed` clears `current`, preserves `raw`
+        // and grant liveness, invalidates stale tokens, and lets `-s2` continue cleanly!
+        let mut g = Dictation::new();
+        let parent = g.session.clone();
+        let s1 = format!("{parent}-s1");
+        let s2 = format!("{parent}-s2");
+        let s3 = format!("{parent}-s3");
+        let (tx, rx) = sync_channel(4);
+
+        g.receive(&start(), "medium", &s1, &tx).unwrap();
+        g.receive(&chunk(0, &[1; 3200]), "medium", &s1, &tx)
+            .unwrap();
+        g.receive(&end(1), "medium", &s1, &tx).unwrap();
+        let tok1 = rx.try_recv().unwrap().voice.unwrap();
+        assert!(g.accept(tok1, "one".into(), "medium").is_some());
+        assert!(!g.done());
+
+        // Segment 2 fails with recoverable `infer_failed`:
+        g.receive(&start(), "medium", &s2, &tx).unwrap();
+        g.receive(&chunk(0, &[1; 3200]), "medium", &s2, &tx)
+            .unwrap();
+        g.receive(&end(1), "medium", &s2, &tx).unwrap();
+        let tok2 = rx.try_recv().unwrap().voice.unwrap();
+        let soft_err = g.fail_segment(tok2, "infer_failed").unwrap();
+        assert_eq!(soft_err["type"], "voice.stt.error");
+        assert_eq!(soft_err["sessionId"], s2);
+        assert_eq!(soft_err["code"], "infer_failed");
+        assert!(
+            !g.done(),
+            "R39-P1-02: soft segment error MUST keep grant alive"
+        );
+        assert!(g.accept(tok2, "late".into(), "medium").is_none());
+
+        // Segment 3 starts cleanly after soft error, then user stops gracefully while `-s3` is finalizing!
+        g.receive(&start(), "medium", &s3, &tx).unwrap();
+        g.receive(&chunk(0, &[1; 3200]), "medium", &s3, &tx)
+            .unwrap();
+        g.receive(&end(1), "medium", &s3, &tx).unwrap();
+        let tok3 = rx.try_recv().unwrap().voice.unwrap();
+
+        // R39-P1-04: `finished: true` MUST settle cleanly even with outstanding finalizing `-s3`,
+        // dropping late `tok3` and preventing reuse of the finished session!
+        let fin = g
+            .hold(&json!({"sessionId": parent, "active": false, "finished": true}))
+            .unwrap();
+        assert_eq!(fin["finished"], true);
+        assert!(g.done());
+        assert!(g.accept(tok3, "late after stop".into(), "medium").is_none());
+        assert!(
+            g.receive(&start(), "medium", &format!("{parent}-s4"), &tx)
+                .is_err()
+        );
+
+        // R39-P1-04: continuous 0-chunk abort on `-s1` clears `current` without revoking parent,
+        // allowing `-s2` to proceed cleanly!
+        let mut g2 = Dictation::new();
+        let p2 = g2.session.clone();
+        let p2_s1 = format!("{p2}-s1");
+        let p2_s2 = format!("{p2}-s2");
+        g2.receive(&start(), "medium", &p2_s1, &tx).unwrap();
+        assert_eq!(
+            g2.receive(&json!({"type": "voice.stt.abort"}), "medium", &p2_s1, &tx),
+            Ok(Duration::from_secs(60))
+        );
+        g2.receive(&start(), "medium", &p2_s2, &tx).unwrap();
+
+        // R41-P1-05A: Classic unsegmented single-shot WAV `infer_failed` MUST mark
+        // the parent grant finished (`done() == true`) so the host retires it cleanly!
+        let mut g3 = Dictation::new();
+        let p3 = g3.session.clone();
+        g3.receive(&start(), "medium", &p3, &tx).unwrap();
+        g3.receive(&chunk(0, &[1; 3200]), "medium", &p3, &tx)
+            .unwrap();
+        g3.receive(&end(1), "medium", &p3, &tx).unwrap();
+        let tok_classic = rx.try_recv().unwrap().voice.unwrap();
+        let err_classic = g3.fail_segment(tok_classic, "infer_failed").unwrap();
+        assert_eq!(err_classic["type"], "voice.stt.error");
+        assert_eq!(err_classic["sessionId"], p3);
+        assert!(
+            g3.done(),
+            "R41-P1-05A: classic unsegmented infer_failed MUST mark parent finished"
+        );
     }
 }

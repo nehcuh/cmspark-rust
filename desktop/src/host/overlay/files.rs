@@ -344,6 +344,12 @@ mod tests {
                 s.base.update(cx, |b, cx| b.set_value(base, w, cx));
                 s.model.update(cx, |m, cx| m.set_value("local-test", w, cx));
                 s.settings(true, w, cx);
+                if let (Some(db), Some(receiver)) = (&s.local, s.current_receiver()) {
+                    let _ = db.grant_receiver_category(
+                        &receiver,
+                        crate::store::taints::DataCategory::LocalFilesDisclosure,
+                    );
+                }
                 assert_eq!(s.active_endpoint().unwrap().provider(), Provider::Local);
                 open(s, cx);
             })

@@ -83,6 +83,13 @@ impl Workspace {
     pub(crate) fn pinned_translation(&self) -> crate::Result<Option<Model>> {
         self.pinned_task(ModelTask::Translation)
     }
+    pub(crate) fn pinned_task_nonblocking(&self, task: ModelTask) -> crate::Result<Option<Model>> {
+        let Some(db) = &self.local else {
+            return Ok(None);
+        };
+        db.with_nonblocking_busy_timeout_ref(|_| self.pinned_task(task))
+    }
+
     // Only an unbound task inherits chat. A damaged or deleted binding must
     // never silently redirect a transcript or image to a different endpoint.
     pub(crate) fn pinned_task(&self, task: ModelTask) -> crate::Result<Option<Model>> {

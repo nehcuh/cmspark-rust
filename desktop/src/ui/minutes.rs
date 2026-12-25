@@ -304,8 +304,8 @@ impl Workspace {
             return;
         }
         e.error = db
-            .minutes_material(entry)
-            .and_then(|item| e.add(item))
+            .minutes_material_with_taints(entry)
+            .and_then(|(item, _)| e.add(item))
             .err()
             .unwrap_or_default();
         cx.notify();

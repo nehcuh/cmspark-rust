@@ -209,30 +209,56 @@ export function createLocalSttAdapter(
     }
   }
 
+  let pendingDeadlineAt = 0
+
   const clearPendingTimer = () => {
     if (pendingTimer) {
       clearTimeout(pendingTimer)
       pendingTimer = null
     }
+    pendingDeadlineAt = 0
   }
 
-  const pendingWaitMs = () => {
+  const pendingWaitMs = (preserveOriginalDeadline = false) => {
+    const now = Date.now()
     const budget = deps.pendingTimeoutMs ?? (modelId === "large-v3-turbo" ? 305_000 : pendingTimeoutMs)
+    if (!preserveOriginalDeadline || pendingDeadlineAt <= 0) {
+      pendingDeadlineAt = now + budget
+    }
     // Ending an ordinary recording is the normal route to its final, not cancellation.
-    return mode === "classic" || wantListening ? budget : Math.min(stopGraceMs, budget)
+    // On graceful Stop re-arm, NEVER extend past the original absolute inference deadline
+    // (`min(originalDeadline, now + stopGrace)`) so native grant expiry cannot outrace
+    // stop-grace settlement and wipe prior finals (`R41-P1-03`).
+    if (mode === "classic" || wantListening) {
+      return Math.max(1, pendingDeadlineAt - now)
+    }
+    const targetDeadline = Math.min(pendingDeadlineAt, now + Math.min(stopGraceMs, budget))
+    return Math.max(1, targetDeadline - now)
   }
 
-  const armPendingTimer = (sid: string) => {
+  const armPendingTimer = (sid: string, preserveOriginalDeadline = false) => {
+    const savedDeadline = preserveOriginalDeadline ? pendingDeadlineAt : 0
     clearPendingTimer()
-    const ms = pendingWaitMs()
+    pendingDeadlineAt = savedDeadline
+    const ms = pendingWaitMs(preserveOriginalDeadline)
     pendingTimer = setTimeout(() => {
       pendingTimer = null
       if (!pending || pending.sessionId !== sid) return
+      const gracefulStopTimeout = !(mode === "classic" || wantListening)
+      // ALWAYS abort the timed-out server segment (both during graceful stop AND
+      // before continuous rollover to `-s2`) so native `current` never stays locked
+      // and causes `stale_capture` on the next window (`R39-P1-04`, `R40-P1-06`).
+      try {
+        deps.send({ type: "voice.stt.abort", v: 1, sessionId: sid })
+      } catch {
+        /* */
+      }
       // Still listening: surface infer_timeout (soft streak). After user stop:
-      // empty_result so the loop can onEnd without a scary banner.
+      // emit `stop_grace_timeout` so callers preserve earlier finals AND surface the
+      // incomplete-transcript trailing warning when prior finals already committed (`R42-P1-03`).
       finishPending({
         ok: false,
-        code: mode === "classic" || wantListening ? "infer_timeout" : "empty_result",
+        code: gracefulStopTimeout ? "stop_grace_timeout" : "infer_timeout",
       })
     }, ms)
   }
@@ -257,6 +283,7 @@ export function createLocalSttAdapter(
     clearSegmentTimer()
     clearPartialTimer()
     clearPendingTimer()
+    const trig = segmentStopTrigger
     segmentStopTrigger = null
     if (pcmStream) {
       try {
@@ -266,8 +293,15 @@ export function createLocalSttAdapter(
       }
       pcmStream = null
     }
+    if (capture) {
+      try {
+        capture.abort()
+      } catch {
+        /* */
+      }
+      capture = null
+    }
     clearSub()
-    capture = null
     sessionId = null
     phase = "idle"
     externalTarget = undefined
@@ -285,6 +319,13 @@ export function createLocalSttAdapter(
     pendingSoftStop = false
     softFailStreak = 0
     stopChainInFlight = false
+    if (trig) {
+      try {
+        trig()
+      } catch {
+        /* */
+      }
+    }
   }
 
   const finishPending = (
@@ -360,54 +401,76 @@ export function createLocalSttAdapter(
         return
       }
       if (code === "aborted" || aborted) {
+        reset()
         handlers.onError("aborted")
         handlers.onEnd()
-        reset()
         return
       }
-      // No pending (e.g. start rejected mid-stream).
-      // Hard errors always stop. Soft: only when streamPartial is false —
-      // streaming loop already counts soft fails on end() (Pi nit: avoid double streak).
+      // No pending (e.g. start rejected or mid-stream error before voice.stt.end).
+      // Hard errors always retire capture handles synchronously BEFORE invoking UI callbacks (`R38-P0-02`).
       if (isHardSttSegmentError(code) || code === "oom") {
+        reset()
         handlers.onError(code)
         handlers.onEnd()
-        reset()
         return
       }
       if (
         mode === "continuous" &&
         wantListening &&
-        isSoftSttSegmentError(code) &&
-        !streamPartial
+        isSoftSttSegmentError(code)
       ) {
         try {
           deps.send({ type: "voice.stt.abort", v: 1, sessionId: sid })
         } catch {
           /* */
         }
-        softFailStreak += 1
-        handlers.onError(code)
-        if (softFailStreak >= SOFT_FAIL_MAX) {
-          handlers.onEnd()
-          reset()
+        if (code === "empty_result") {
+          softFailStreak = 0
+          if (streamPartial) {
+            sessionId = null
+            const trig = segmentStopTrigger
+            segmentStopTrigger = null
+            try {
+              trig?.()
+            } catch {
+              /* */
+            }
+          }
+          handlers.onResult({ interim: "", finalChunk: "" })
           return
         }
-        handlers.onSegmentContinue?.()
-        return
-      }
-      // Streaming with pending null on soft: notify UI but let loop own streak via end path
-      if (mode === "continuous" && streamPartial && isSoftSttSegmentError(code)) {
-        try {
-          deps.send({ type: "voice.stt.abort", v: 1, sessionId: sid })
-        } catch {
-          /* */
+        softFailStreak += 1
+        if (softFailStreak >= SOFT_FAIL_MAX) {
+          // Terminal streak reached: retire active capture synchronously so ZERO
+          // further PCM chunks can be sent (`R38-P0-02`).
+          reset()
+          handlers.onError(code)
+          handlers.onEnd()
+          return
         }
-        handlers.onError(code)
+        // Recoverable soft error (both batch AND streaming): invalidate current dead
+        // server sessionId so no more PCM chunks go to it, trigger window rollover,
+        // and notify UI via non-terminal `onSoftSegmentError` (`R37-P0-02`, `R38-P0-02`).
+        if (streamPartial) {
+          sessionId = null
+          try {
+            segmentStopTrigger?.()
+          } catch {
+            /* */
+          }
+          segmentStopTrigger = null
+        }
+        handlers.onSoftSegmentError?.(code)
+        if (!streamPartial) {
+          handlers.onSegmentContinue?.()
+        }
         return
       }
+      // Any other error (including mid-stream soft error when `!wantListening`):
+      // retire capture synchronously first so UI and adapter stay 100% aligned (`R38-P0-02`).
+      reset()
       handlers.onError(code)
       handlers.onEnd()
-      reset()
     }
   }
 
@@ -517,6 +580,9 @@ export function createLocalSttAdapter(
         ...(externalTarget?.identity ? { external_target_identity: externalTarget.identity } : {}),
       })
       return
+    }
+    if (sid === parentSessionId) {
+      handlers.onClassicStartSent?.(sid)
     }
     deps.send({
       type: "voice.stt.start",
@@ -633,6 +699,7 @@ export function createLocalSttAdapter(
   const runStreamingContinuous = async (gen: number) => {
     try {
       let reportedStart = false
+      let emittedAnyFinal = false
       while (!dead && wantListening && gen === loopGen) {
         const remaining = hardCapMs - (Date.now() - wallStart)
         if (remaining < 200) break
@@ -749,6 +816,7 @@ export function createLocalSttAdapter(
           privacy_ack_v2: true,
         })
         sessionStarted = true
+        handlers.onSegmentedSessionOpened?.(parentSessionId)
         if (startupBytes) sendPcm(startupPcm.subarray(0, startupBytes))
         startupPcm.fill(0)
         if (startupFull) {
@@ -824,11 +892,25 @@ export function createLocalSttAdapter(
           return
         }
 
+        // Mid-stream soft error already aborted this server session (`sessionId !== segSid`):
+        // skip `voice.stt.end` on the dead session and roll cleanly to the next window (`R38-P0-02`).
+        if (sessionId !== segSid) {
+          if (!wantListening) break
+          handlers.onSegmentContinue?.()
+          continue
+        }
+
         // Final decode for this window — single commit (F3)
         phase = "waiting"
         handlers.onCaptureStopped?.()
         if (streamSeq === 0) {
-          // No audio captured this window
+          // No audio captured this window: explicitly abort the opened server
+          // segment (`voice.stt.start` was already sent) so `current` never leaks (`R39-P1-04`).
+          try {
+            deps.send({ type: "voice.stt.abort", v: 1, sessionId: segSid })
+          } catch {
+            /* */
+          }
           if (!wantListening) break
           handlers.onSegmentContinue?.()
           continue
@@ -860,15 +942,31 @@ export function createLocalSttAdapter(
           if (streamErr === "empty_result") {
             softFailStreak = 0
             handlers.onResult({ interim: "", finalChunk: "" })
+          } else if (streamErr === "stop_grace_timeout") {
+            softFailStreak = 0
+            handlers.onResult({ interim: "", finalChunk: "" })
+            if (emittedAnyFinal) {
+              handlers.onSoftSegmentError?.("infer_timeout", { partialStop: true })
+            }
+            break
           } else if (isSoftSttSegmentError(streamErr) && wantListening) {
             softFailStreak += 1
-            handlers.onError(streamErr)
             handlers.onResult({ interim: "", finalChunk: "" })
             if (softFailStreak >= SOFT_FAIL_MAX) {
+              handlers.onError(streamErr)
               handlers.onEnd()
               reset()
               return
             }
+            // Non-terminal recoverable segment failure: surface banner without
+            // putting the UI into terminal `error` while recording continues (`R37-P0-02`).
+            handlers.onSoftSegmentError?.(streamErr)
+          } else if (isSoftSttSegmentError(streamErr) && !wantListening && emittedAnyFinal) {
+            // Trailing-segment recoverable error during graceful Stop after earlier
+            // finals already committed: preserve recognized text and inform user (`R40-P1-05`).
+            handlers.onResult({ interim: "", finalChunk: "" })
+            handlers.onSoftSegmentError?.(streamErr, { partialStop: true })
+            break
           } else {
             // conflict/busy/oom: try reclaim then hard stop (do not soft-loop max-1)
             if (streamErr === "resource_conflict" || streamErr === "session_busy") {
@@ -889,6 +987,7 @@ export function createLocalSttAdapter(
           }
         } else if (result.text.trim()) {
           softFailStreak = 0
+          emittedAnyFinal = true
           // Window commit: one finalChunk for the whole window text
           handlers.onResult({
             interim: "",
@@ -923,6 +1022,7 @@ export function createLocalSttAdapter(
     }
     try {
       let captureStarted = false
+      let emittedAnyFinal = false
       while (!dead && wantListening && gen === loopGen) {
         const remaining = hardCapMs - (Date.now() - wallStart)
         // Allow short test segments (<800ms wall hardCap with tiny segmentCapMs)
@@ -964,6 +1064,7 @@ export function createLocalSttAdapter(
         }
 
         // Open STT session then immediately stream chunks (keeps idle timer happy).
+        handlers.onSegmentedSessionOpened?.(parentSessionId)
         let result = await uploadAndWait(segSid, wav, segmentMs)
         // Conflict: abort any stale holder then one retry (must free max-1 slot).
         if (
@@ -998,6 +1099,21 @@ export function createLocalSttAdapter(
             reset()
             return
           }
+          // `empty_result` (incl. stop-grace timeout after user clicked Stop) MUST NOT
+          // emit terminal `onError("empty_result")` and discard earlier recognized segments (`R38-P1-03`).
+          if (errCode === "empty_result") {
+            softFailStreak = 0
+            if (!wantListening) break
+            handlers.onSegmentContinue?.()
+            continue
+          }
+          if (errCode === "stop_grace_timeout") {
+            softFailStreak = 0
+            if (emittedAnyFinal) {
+              handlers.onSoftSegmentError?.("infer_timeout", { partialStop: true })
+            }
+            break
+          }
           if (isHardSttSegmentError(errCode) || errCode === "oom") {
             handlers.onError(errCode)
             handlers.onEnd()
@@ -1007,14 +1123,22 @@ export function createLocalSttAdapter(
           // Soft only after end() failures that drop companion bound
           if (isSoftSttSegmentError(errCode) && wantListening) {
             softFailStreak += 1
-            handlers.onError(errCode)
             if (softFailStreak >= SOFT_FAIL_MAX) {
+              handlers.onError(errCode)
               handlers.onEnd()
               reset()
               return
             }
+            // Non-terminal recoverable segment failure: keep recording owner & finals intact (`R37-P0-02`).
+            handlers.onSoftSegmentError?.(errCode)
             handlers.onSegmentContinue?.()
             continue
+          }
+          if (isSoftSttSegmentError(errCode) && !wantListening && emittedAnyFinal) {
+            // Trailing-segment recoverable failure during graceful Stop after earlier
+            // finals committed: keep recognized text and inform user (`R40-P1-05`).
+            handlers.onSoftSegmentError?.(errCode, { partialStop: true })
+            break
           }
           // resource_conflict after retry, payload_too_large, etc. → hard stop
           handlers.onError(errCode)
@@ -1025,6 +1149,7 @@ export function createLocalSttAdapter(
 
         softFailStreak = 0
         if (result.text.trim()) {
+          emittedAnyFinal = true
           handlers.onResult({
             interim: "",
             finalChunk: result.text,
@@ -1160,10 +1285,10 @@ export function createLocalSttAdapter(
           }
           segmentStopTrigger?.()
         }
-        // Waiting for companion infer: re-arm with stopGrace so a dead
-        // Companion (SIGTERM mid-window) cannot leave the mic/UI hung.
+        // Waiting for companion infer: re-arm capped by BOTH stopGrace AND the
+        // original absolute inference deadline (`R41-P1-03`).
         if ((phase === "waiting" || phase === "uploading") && pending && sessionId) {
-          armPendingTimer(sessionId)
+          armPendingTimer(sessionId, true)
         }
         return
       }

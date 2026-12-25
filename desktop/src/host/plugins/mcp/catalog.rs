@@ -31,12 +31,12 @@ pub(super) struct Catalog {
     pub(super) data: Value,
     pub(super) identity: String,
 }
-pub(super) fn operation(
+pub(super) fn validate_operation(
     entry: &Profile,
-    call: &ToolRequest,
+    name: &str,
+    a: &Value,
     prior: Option<&Catalog>,
 ) -> Result<Box<Prepared>> {
-    let a = &call.args;
     let fields = a.as_object().ok_or(EXPIRED)?;
     if a["server"] != entry.name
         || unsafe_json(a)
@@ -44,7 +44,7 @@ pub(super) fn operation(
     {
         return Err(EXPIRED.into());
     }
-    let (mode, list, key, count) = match call.name.as_str() {
+    let (mode, list, key, count) = match name {
         DISCOVER if fields.len() == 1 => return entry.prepare(Mode::List, "", "").map(Box::new),
         "mcp_call_tool" => (Mode::Call, "tools", "name", 3),
         "mcp_read_resource" => (Mode::Read, "resources", "uri", 2),
@@ -60,6 +60,21 @@ pub(super) fn operation(
         .as_array()
         .and_then(|items| items.iter().find(|v| v[key] == target))
         .ok_or(EXPIRED)?;
+    // Enforce the exact runtime catalog argument schema / prompt-argument validation
+    // during whole-batch preflight so invalid arguments against a discovered catalog
+    // are rejected before any earlier tool in the batch can execute (`R31-P1-02`).
+    match mode {
+        Mode::Call
+            if item["inputSchema"]["type"] != "object"
+                || !protocol::accepts(&item["inputSchema"], &a["arguments"]) =>
+        {
+            return Err("服务未提供此项目，或参数与目录声明不符。请重新查询目录。".into());
+        }
+        Mode::Prompt if !protocol::prompt_args(item, &a["arguments"]) => {
+            return Err("服务未提供此项目，或参数与目录声明不符。请重新查询目录。".into());
+        }
+        _ => {}
+    }
     let args = if count == 3 {
         a["arguments"].to_string()
     } else {
@@ -71,6 +86,14 @@ pub(super) fn operation(
     }
     prepared.pin_catalog(item.clone())?;
     Ok(Box::new(prepared))
+}
+
+pub(super) fn operation(
+    entry: &Profile,
+    call: &ToolRequest,
+    prior: Option<&Catalog>,
+) -> Result<Box<Prepared>> {
+    validate_operation(entry, &call.name, &call.args, prior)
 }
 
 fn text(v: &Value) -> Result<Value> {

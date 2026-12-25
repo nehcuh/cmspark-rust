@@ -82,7 +82,11 @@ fn independent_window_requires_exact_manual_open_and_matching_receipt() {
         .in_task_window()
         .unwrap();
     assert!(intent.task_window());
-    assert!(intent.guide(Some(5)).contains("必须再次调用 get_page_text"));
+    assert!(
+        intent
+            .guide(Some(5), None)
+            .contains("必须再次调用 get_page_text")
+    );
     for denied in [
         "list_tabs",
         "create_tab",

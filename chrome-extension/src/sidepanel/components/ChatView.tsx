@@ -75,10 +75,16 @@ import {
   type IconProps,
 } from "../ui/icons"
 import { chatSurface, type ChatSurfaceMode } from "../utils/chat-surface"
+import { deriveEditedRegenProvenance } from "../utils/draft-provenance"
 import { Mascot } from "../ui/Mascot"
 import { emptyStateCopy, type EmptyInvite } from "../empty-state-copy"
 import { compactBannerKind } from "../utils/context-window-copy"
-import { truncationHonestyChip } from "../chat-shell-copy"
+import {
+  areMessageRowPropsEqual,
+  extractOutcomeUnknownTarget,
+  interruptionNotice,
+  truncationHonestyChip,
+} from "../chat-shell-copy"
 import { RunProgress } from "./RunProgress"
 import {
   LoopStatusRow,
@@ -402,43 +408,121 @@ export function ChatView() {
   // Without useCallback, every ChatView render creates new function identities,
   // busting React.memo on every row.
   const chatContext = useChatContext(activeThreadId)
+  // Keep latest context/thread/export refs so memoized MessageRow callbacks never capture stale settings (`R18-P2-04`).
+  const chatContextRef = useRef(chatContext)
+  chatContextRef.current = chatContext
+  const activeThreadIdRef = useRef(activeThreadId)
+  activeThreadIdRef.current = activeThreadId
+  const messagesRef = useRef(messages)
+  messagesRef.current = messages
+  const pendingUploadsRef = useRef(state.pendingUploads)
+  pendingUploadsRef.current = state.pendingUploads
+  const exportIncludeReasoningRef = useRef(exportIncludeReasoning)
+  exportIncludeReasoningRef.current = exportIncludeReasoning
+
   const handleRegenerate = useCallback((messageId: string, editedMessage?: string) => {
-    if (!activeThreadId) return
-    chrome.runtime.sendMessage({
+    const tid = activeThreadIdRef.current
+    if (!tid) return
+    // Refuse regenerating an in-flight optimistic upload bubble until the authoritative
+    // upload message arrives so edits cannot race with pending upload recovery or lose
+    // visual/meeting taint bits (`R52-P0-04`).
+    const pendingUpload = pendingUploadsRef.current?.[tid]
+    if (pendingUpload && pendingUpload.messageId === messageId) {
+      return
+    }
+    const trimmedEdit = typeof editedMessage === "string" ? editedMessage.trim() : ""
+    const regenId = trimmedEdit ? crypto.randomUUID() : undefined
+    const targetMsg = messagesRef.current.find((m) => m.id === messageId)
+    const regenProv = regenId ? deriveEditedRegenProvenance(targetMsg) : undefined
+    if (regenId) {
+      // Track edited regeneration text, target turn identity, and monotonic provenance
+      // so any host rejection (e.g. stored attachment or `thread_open_in_desktop`) or
+      // disconnect restores the caption + provenance without false retirement (`R41-P1-07`, `R42-P1-06`, `R42-P1-07`).
+      dispatch({
+        type: "SET_PENDING_CHAT_SEND",
+        send: {
+          id: regenId,
+          threadId: tid,
+          text: editedMessage!,
+          regen: true,
+          regenTargetMessageId: messageId,
+          ...(targetMsg ? { regenPriorText: targetMsg.content } : {}),
+          ...(regenProv?.privateMaterial ? { privateMaterial: true } : {}),
+          ...(regenProv?.sourceTaints !== undefined ? { sourceTaints: regenProv.sourceTaints } : {}),
+        },
+      })
+    }
+    const pending = chrome.runtime.sendMessage({
       type: "chat.regenerate",
-      thread_id: activeThreadId,
+      ...(regenId ? { id: regenId } : {}),
+      thread_id: tid,
       message_id: messageId,
       message: editedMessage,
-      chat_context: chatContext,
+      private_material: regenProv?.privateMaterial === true,
+      source_taints: regenProv?.sourceTaints ?? (regenProv?.privateMaterial ? 1 : 0),
+      chat_context: chatContextRef.current,
     })
     dispatch({ type: "SET_PROCESSING", isProcessing: true })
-  }, [activeThreadId, dispatch, chatContext])
+    if (regenId && pending && typeof (pending as Promise<unknown>).then === "function") {
+      void (pending as Promise<{ ok?: boolean; aborted?: boolean } | undefined>)
+        .catch(() => undefined)
+        .then((reply) => {
+          if (reply?.ok) return
+          if (reply?.ok === false) {
+            // Queue restore BEFORE clearing the pending record, gated on `requirePending`,
+            // so a late rejection after permanent deletion or reconciliation cannot restore
+            // deleted text even if `settledComposerRestoreIds` rotated (`R58-P2-03`).
+            dispatch({
+              type: "QUEUE_COMPOSER_RESTORE",
+              requirePending: true,
+              restore: {
+                id: regenId,
+                threadId: tid,
+                text: editedMessage!,
+                ...(regenProv?.privateMaterial ? { privateMaterial: true } : {}),
+                ...(regenProv?.sourceTaints !== undefined
+                  ? { sourceTaints: regenProv.sourceTaints }
+                  : {}),
+              },
+            })
+            dispatch({ type: "CLEAR_PENDING_CHAT_SEND", id: regenId })
+          } else {
+            dispatch({ type: "MARK_PENDING_CHAT_SEND_INDETERMINATE", id: regenId })
+          }
+          if (activeThreadIdRef.current === tid) {
+            dispatch({ type: "SET_PROCESSING", isProcessing: false })
+          }
+        })
+    }
+  }, [dispatch])
 
   const handleFork = useCallback((messageId: string) => {
-    if (!activeThreadId) return
+    const tid = activeThreadIdRef.current
+    if (!tid) return
     const operationId = crypto.randomUUID()
-    dispatch({ type: "BEGIN_THREAD_FORK", operationId, sourceThread: activeThreadId })
+    dispatch({ type: "BEGIN_THREAD_FORK", operationId, sourceThread: tid })
     chrome.runtime.sendMessage({
       type: "thread.fork",
       operation_id: operationId,
-      thread_id: activeThreadId,
+      thread_id: tid,
       message_id: messageId,
     })
-  }, [activeThreadId, dispatch])
+  }, [dispatch])
 
   // Export the Q&A pair containing this message as Markdown (UI-side download).
   const handleExport = useCallback((messageId: string) => {
-    if (!activeThreadId) return
+    const tid = activeThreadIdRef.current
+    if (!tid) return
     exportObsidian(dispatch, {
       type: "thread.export_obsidian",
-      thread_id: activeThreadId,
+      thread_id: tid,
       // "single" = export just the clicked message (e.g. one response), not the whole
       // Q&A turn. (qa_pair would include the preceding question too.)
       scope: "single",
       anchor_message_id: messageId,
-      include_reasoning: exportIncludeReasoning === true,
+      include_reasoning: exportIncludeReasoningRef.current === true,
     })
-  }, [activeThreadId, exportIncludeReasoning])
+  }, [dispatch])
 
   return (
     <div
@@ -560,9 +644,13 @@ export function ChatView() {
             )
           }
           const msg = item.msg
+          const outcomeTarget =
+            msg.role !== "user" && interruptionNotice(msg)?.kind === "outcome_unknown"
+              ? extractOutcomeUnknownTarget(messages, msg.id)
+              : null
           return (
             <MessageRow
-              key={msg.id}
+              key={msg.client_message_id || msg.id}
               msg={msg}
               reasoningFolded={item.reasoningFolded === true}
               activeThreadId={activeThreadId}
@@ -573,6 +661,10 @@ export function ChatView() {
               showReasoningMode={showReasoningMode}
               exportIncludeReasoning={exportIncludeReasoning === true}
               isLast={itemIsLast}
+              isPendingUpload={!!(activeThreadId && state.pendingUploads[activeThreadId]?.messageId === msg.id)}
+              outcomeUnknownTabId={outcomeTarget?.tabId}
+              outcomeUnknownUrl={outcomeTarget?.url}
+              outcomeUnknownNavigationKey={outcomeTarget?.navigationKey}
               dispatch={dispatch}
             />
           )
@@ -664,6 +756,8 @@ export function ChatView() {
               reason={fleetSuggest.reason}
               subtasks={fleetSuggest.subtasks}
               busy={threadBusy === true}
+              privateMaterial={fleetSuggest.privateMaterial}
+              sourceTaints={fleetSuggest.sourceTaints}
               onCleared={() => dispatch({ type: "CLEAR_FLEET_SUGGEST", threadId: activeThreadId })}
             />
           </div>
@@ -722,6 +816,10 @@ const MessageRow = memo(function MessageRow({
   exportIncludeReasoning: _exportIncludeReasoning,
   reasoningFolded = false,
   isLast = false,
+  isPendingUpload = false,
+  outcomeUnknownTabId,
+  outcomeUnknownUrl,
+  outcomeUnknownNavigationKey,
   onRegenerate,
   onFork,
   onExport,
@@ -739,6 +837,12 @@ const MessageRow = memo(function MessageRow({
   reasoningFolded?: boolean
   /** #321 PR-6: last message keeps its action bar visible (常驻). */
   isLast?: boolean
+  /** True while this optimistic upload bubble has not yet received authoritative persistence (`R52-P0-04`). */
+  isPendingUpload?: boolean
+  /** Originating tab/URL/navigationKey bound to an OutcomeUnknown turn (`R44-P1-06`, `R48-P1-10`). */
+  outcomeUnknownTabId?: number
+  outcomeUnknownUrl?: string
+  outcomeUnknownNavigationKey?: string
   onRegenerate: (messageId: string, editedMessage?: string) => void
   onFork: (messageId: string) => void
   onExport: (messageId: string) => void
@@ -752,8 +856,16 @@ const MessageRow = memo(function MessageRow({
   // Non-sensitive tool rows are unaffected: their content keeps rendering.
   const isToolStubContent = !isUser && isRedactedStubContent(msg.content)
   const honestyChip = !isUser ? truncationHonestyChip(msg) : null
+  const interruptBanner = !isUser ? interruptionNotice(msg) : null
   const [isEditing, setIsEditing] = useState(false)
   const [editingText, setEditingText] = useState("")
+  const [outcomeActionState, setOutcomeActionState] = useState<{
+    status: "idle" | "loading" | "done" | "error"
+    title?: string
+    url?: string
+    snippet?: string
+    message?: string
+  }>({ status: "idle" })
   // #321 PR-6: coarse-pointer ⋯ expansion (touch has no hover to reveal the bar)
   const [moreOpen, setMoreOpen] = useState(false)
   const moreBtnRef = useRef<HTMLButtonElement | null>(null)
@@ -788,7 +900,7 @@ const MessageRow = memo(function MessageRow({
       <button type="button" style={styles.actionBtn} onClick={() => handleCopy(msg.content || "")} title="复制" aria-label="复制">
         <IconCopy size={13} />
       </button>
-      {isUser && (
+      {isUser && !isPendingUpload && (
         <button
           type="button"
           style={styles.actionBtn}
@@ -825,17 +937,21 @@ const MessageRow = memo(function MessageRow({
           入知识
         </button>
       )}
-      {!isUser && (
+      {!isUser && msg.local_only !== true && !interruptBanner?.suppressRetry && (
         <button type="button" style={styles.actionBtn} onClick={() => onRegenerate(msg.id)} title="重新生成" aria-label="重新生成">
           <IconRefresh size={13} />
         </button>
       )}
-      <button type="button" style={styles.actionBtn} onClick={() => onFork(msg.id)} title="创建分支" aria-label="创建分支">
-        <IconBranch size={13} />
-      </button>
-      <button type="button" style={styles.actionBtn} onClick={() => onExport(msg.id)} title="导出此条为 Markdown" aria-label="导出此条为 Markdown">
-        <IconDownload size={13} />
-      </button>
+      {msg.local_only !== true && (
+        <button type="button" style={styles.actionBtn} onClick={() => onFork(msg.id)} title="创建分支" aria-label="创建分支">
+          <IconBranch size={13} />
+        </button>
+      )}
+      {msg.local_only !== true && (
+        <button type="button" style={styles.actionBtn} onClick={() => onExport(msg.id)} title="导出此条为 Markdown" aria-label="导出此条为 Markdown">
+          <IconDownload size={13} />
+        </button>
+      )}
       <button
         type="button"
         style={styles.actionBtn}
@@ -859,7 +975,7 @@ const MessageRow = memo(function MessageRow({
   return (
     <div className="cmspark-msg-row" data-role={msg.role} style={isUser ? styles.userMsg : styles.agentMsg}>
       <div style={styles.messageCol}>
-        {msg.role === "assistant" && !isToolStubContent && (msg.content || msg.reasoning_content) ? <ReplyAuthor /> : null}
+        {msg.role === "assistant" && !isToolStubContent && (msg.content || msg.reasoning_content || interruptBanner) ? <ReplyAuthor /> : null}
         {isEditing ? (
           <div style={styles.editWrap}>
             <textarea
@@ -930,6 +1046,152 @@ const MessageRow = memo(function MessageRow({
                 ))}
               {msg.shellEnableNavigation ? <ShellEnableActions navigation={msg.shellEnableNavigation} /> : null}
             </div>
+            {interruptBanner ? (
+              <NoticeCard
+                tone="warning"
+                role="alert"
+                testId={interruptBanner.kind === "outcome_unknown" ? "outcome-unknown-notice" : "interrupted-reply-notice"}
+                style={{ margin: "6px 0 2px", fontSize: 12 }}
+              >
+                <div style={{ fontWeight: 600, marginBottom: 2 }}>{interruptBanner.title}</div>
+                <div>{interruptBanner.detail}</div>
+                {interruptBanner.kind === "outcome_unknown" ? (
+                  <>
+                    <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        data-testid="outcome-unknown-reobserve"
+                        disabled={outcomeActionState.status === "loading"}
+                        onClick={() => {
+                          // Strictly read-only direct re-observation of the originating tab:
+                          // NEVER overwrites the unsent composer draft or submits an LLM turn (`R44-P1-06`).
+                          setOutcomeActionState({ status: "loading", message: "正在只读检查原页面…" })
+                          try {
+                            chrome.runtime.sendMessage(
+                              {
+                                type: "browser.reobserve_readonly",
+                                ...(outcomeUnknownTabId !== undefined ? { tabId: outcomeUnknownTabId } : {}),
+                                ...(outcomeUnknownUrl ? { url: outcomeUnknownUrl } : {}),
+                                ...(outcomeUnknownNavigationKey
+                                  ? { navigationKey: outcomeUnknownNavigationKey }
+                                  : {}),
+                              },
+                              (res: any) => {
+                                if (res?.ok && res.readonly === true) {
+                                  setOutcomeActionState({
+                                    status: "done",
+                                    title: res.title,
+                                    url: res.url,
+                                    snippet: res.snippet,
+                                  })
+                                } else {
+                                  setOutcomeActionState({
+                                    status: "error",
+                                    message: res?.message || "无法只读检查原页面，请手动切换到目标页面核对。",
+                                  })
+                                }
+                              },
+                            )
+                          } catch {
+                            setOutcomeActionState({
+                              status: "error",
+                              message: "无法只读检查原页面，请手动切换到目标页面核对。",
+                            })
+                          }
+                        }}
+                        style={{
+                          minHeight: 28,
+                          padding: "4px 10px",
+                          borderRadius: tokens.radiusSm,
+                          border: `1px solid ${tokens.warning}`,
+                          background: tokens.bgElevated,
+                          color: tokens.warningText,
+                          fontSize: 11,
+                          fontWeight: 600,
+                          cursor: outcomeActionState.status === "loading" ? "wait" : "pointer",
+                        }}
+                      >
+                        {outcomeActionState.status === "loading" ? "只读复查中…" : "只读复查页面"}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="outcome-unknown-open-page"
+                        onClick={() => {
+                          try {
+                            chrome.runtime.sendMessage(
+                              {
+                                type: "browser.focus_origin_tab",
+                                ...(outcomeUnknownTabId !== undefined ? { tabId: outcomeUnknownTabId } : {}),
+                                ...(outcomeUnknownUrl ? { url: outcomeUnknownUrl } : {}),
+                                ...(outcomeUnknownNavigationKey
+                                  ? { navigationKey: outcomeUnknownNavigationKey }
+                                  : {}),
+                              },
+                              (res: any) => {
+                                if (res && !res.ok && res.message) {
+                                  setOutcomeActionState({ status: "error", message: res.message })
+                                }
+                              },
+                            )
+                          } catch {
+                            setOutcomeActionState({
+                              status: "error",
+                              message: "切换原操作标签页失败，请手动切回原页面核对。",
+                            })
+                          }
+                        }}
+                        style={{
+                          minHeight: 28,
+                          padding: "4px 10px",
+                          borderRadius: tokens.radiusSm,
+                          border: `1px solid ${tokens.borderStrong}`,
+                          background: tokens.bgElevated,
+                          color: tokens.text,
+                          fontSize: 11,
+                          fontWeight: 500,
+                          cursor: "pointer",
+                        }}
+                      >
+                        打开并核对页面
+                      </button>
+                    </div>
+                    {outcomeActionState.status !== "idle" ? (
+                      <div
+                        data-testid="outcome-unknown-reobserve-result"
+                        style={{
+                          marginTop: 8,
+                          padding: "6px 8px",
+                          borderRadius: tokens.radiusSm,
+                          background: tokens.bgElevated,
+                          border: `1px solid ${tokens.border}`,
+                          color: tokens.textSecondary,
+                          fontSize: 11,
+                          lineHeight: 1.45,
+                        }}
+                      >
+                        {outcomeActionState.status === "done" ? (
+                          <>
+                            <div style={{ fontWeight: 600, color: tokens.text }}>
+                              只读快照{outcomeActionState.title ? ` · ${outcomeActionState.title}` : ""}
+                            </div>
+                            {outcomeActionState.url ? (
+                              <div style={{ wordBreak: "break-all", color: tokens.textMuted }}>
+                                {outcomeActionState.url}
+                              </div>
+                            ) : null}
+                            {outcomeActionState.snippet ? (
+                              <div style={{ marginTop: 4 }}>{outcomeActionState.snippet}</div>
+                            ) : null}
+                          </>
+                        ) : (
+                          <div>{outcomeActionState.message}</div>
+                        )}
+                      </div>
+                    ) : null}
+                  </>
+                ) : null}
+              </NoticeCard>
+            ) : null}
             {honestyChip ? (
               <div style={styles.truncChip} role="status">
                 {honestyChip}
@@ -1020,27 +1282,7 @@ const MessageRow = memo(function MessageRow({
       </div>
     </div>
   )
-}, (prev, next) => {
-  // Re-render only when this row's data actually changed. Reference-equality on
-  // tool_calls is intentional — agentStore keeps the array referentially stable
-  // across unrelated state changes (e.g. streamingContent updates).
-  // Wave E / multi-adv P0-1: include showReasoningMode + exportIncludeReasoning so
-  // Settings changes re-render historical rows (mode + fresh onExport closure).
-  return (
-    prev.msg.id === next.msg.id &&
-    prev.msg.content === next.msg.content &&
-    prev.msg.reasoning_content === next.msg.reasoning_content &&
-    prev.msg.tool_calls === next.msg.tool_calls &&
-    prev.msg.attachments === next.msg.attachments &&
-    prev.msg.files === next.msg.files &&
-    prev.activeThreadId === next.activeThreadId &&
-    prev.sendShortcut === next.sendShortcut &&
-    prev.isLast === next.isLast &&
-    prev.reasoningFolded === next.reasoningFolded &&
-    prev.showReasoningMode === next.showReasoningMode &&
-    prev.exportIncludeReasoning === next.exportIncludeReasoning
-  )
-})
+}, areMessageRowPropsEqual)
 
 /** Collapsible model thinking / DeepSeek reasoning block. Wave D: mode from settings. */
 function ReasoningBlock({

@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Mode {
+pub(crate) enum Mode {
     Learn,
     Compare,
 }
@@ -23,6 +23,7 @@ pub(super) struct Work {
     pub goal: String,
     pub materials: Vec<Material>,
     pub roles: Vec<Value>,
+    pub source_taints: crate::store::taints::TaintSet,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -189,6 +190,8 @@ impl Workspace {
             return Err("请先选择材料，留作试跑的材料不参与归纳。".into());
         }
         db.check_materials(&materials)?;
+        let mut source_taints = db.materials_taints(&materials)?;
+        source_taints.union_with(&d.instruction_taints);
         let mut roles = vec![];
         if mode == Mode::Compare {
             if goal.is_empty() || d.team.len() != 2 || d.team[0] == d.team[1] {
@@ -199,6 +202,8 @@ impl Workspace {
                 if role.to_string().len() > 32_768 {
                     return Err("专家指令过长，请更换后重试。".into());
                 }
+                let pack = db.pack(id)?;
+                source_taints.union_with(&Store::pack_manifest_taints(&pack));
                 roles.push(role);
             }
         }
@@ -208,9 +213,11 @@ impl Workspace {
             goal,
             materials,
             roles,
+            source_taints,
         })
     }
     fn still_approved(&self, work: &Work, model: &Model, stop: &Arc<AtomicBool>, cx: &App) -> bool {
+        let receiver = crate::store::taints::Receiver::from_endpoint(&model.endpoint, &model.name);
         self.page == Page::Library
             && self.library_tab == Tab::Assistants
             && !self.studio.quitting
@@ -225,9 +232,13 @@ impl Workspace {
             && self
                 .auxiliary_endpoint()
                 .is_ok_and(|e| model.endpoint.same_generation(&e))
+            && self.local.as_ref().is_some_and(|db| {
+                db.check_receiver_disclosure(&receiver, &work.source_taints, false)
+                    .is_ok()
+            })
             && self.delivery_work(work.mode, cx).as_ref() == Ok(work)
     }
-    pub(super) fn try_assistant(&mut self, mode: Mode, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn try_assistant(&mut self, mode: Mode, w: &mut Window, cx: &mut Context<Self>) {
         if self.delivery_editor.stop.is_some() {
             return;
         }
@@ -242,6 +253,17 @@ impl Workspace {
         let Some(model) = self.configured_model(w, cx) else {
             return;
         };
+        let receiver = crate::store::taints::Receiver::from_endpoint(&model.endpoint, &model.name);
+        if let Err(reason) = self
+            .local
+            .as_ref()
+            .ok_or("本地存储不可用，已阻止外发。")
+            .and_then(|db| db.check_receiver_disclosure(&receiver, &work.source_taints, false))
+        {
+            self.notice = reason.into();
+            cx.notify();
+            return;
+        }
         let selected = work
             .materials
             .iter()
@@ -352,6 +374,7 @@ impl Workspace {
                 } else {
                     if mode == Mode::Learn {
                         d.set_method(&outcome.name, &outcome.rules, w, cx);
+                        d.instruction_taints.union_with(&work.source_taints);
                     }
                     d.outcome = Some((work, outcome));
                 }

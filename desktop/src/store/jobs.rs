@@ -347,6 +347,26 @@ impl Store {
             .map_err(db_error)
     }
     pub fn start_job(&self, kind: Kind, parent: Option<u64>, ext: &str) -> Result<Job> {
+        self.start_job_inner(kind, parent, ext, None)
+    }
+
+    pub(crate) fn start_job_with_taints(
+        &self,
+        kind: Kind,
+        parent: Option<u64>,
+        ext: &str,
+        taints: &super::taints::TaintSet,
+    ) -> Result<Job> {
+        self.start_job_inner(kind, parent, ext, Some(taints))
+    }
+
+    fn start_job_inner(
+        &self,
+        kind: Kind,
+        parent: Option<u64>,
+        ext: &str,
+        taints: Option<&super::taints::TaintSet>,
+    ) -> Result<Job> {
         if !kind.extension_allowed(ext) {
             return Err("无法识别的任务文件格式".into());
         }
@@ -369,13 +389,37 @@ impl Store {
             String::new()
         };
         self.db
-            .query_row(
-                "INSERT INTO native_jobs(kind,parent,started,state,file) VALUES(?,?,?,'running',?)
-            RETURNING id,kind,parent,started,state,file,detail,archive_only",
-                params![format!("{kind:?}"), parent, Local::now().timestamp(), file],
-                decode,
-            )
-            .map_err(db_error)
+            .execute_batch("SAVEPOINT cmspark_start_job")
+            .map_err(db_error)?;
+        let res: Result<Job> = (|| {
+            let job = self
+                .db
+                .query_row(
+                    "INSERT INTO native_jobs(kind,parent,started,state,file) VALUES(?,?,?,'running',?)
+                RETURNING id,kind,parent,started,state,file,detail,archive_only",
+                    params![format!("{kind:?}"), parent, Local::now().timestamp(), file],
+                    decode,
+                )
+                .map_err(db_error)?;
+            if let Some(t) = taints {
+                super::taints::write_job_taints(&self.db, job.id, t)?;
+            }
+            Ok(job)
+        })();
+        match res {
+            Ok(job) => {
+                self.db
+                    .execute_batch("RELEASE SAVEPOINT cmspark_start_job")
+                    .map_err(db_error)?;
+                Ok(job)
+            }
+            Err(e) => {
+                let _ = self.db.execute_batch(
+                    "ROLLBACK TO SAVEPOINT cmspark_start_job; RELEASE SAVEPOINT cmspark_start_job;",
+                );
+                Err(e)
+            }
+        }
     }
     pub fn finish_job(&self, id: u64, state: &str, detail: &str) -> Result<bool> {
         if !matches!(state, "done" | "error" | "stopped") {

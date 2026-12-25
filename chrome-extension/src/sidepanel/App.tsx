@@ -6,7 +6,23 @@ import { openWorkbench } from "./navigation/open-workbench"
 import { Component, useState, useRef, useCallback, useEffect, useContext, useLayoutEffect } from "react"
 import { ReviewComposer, TurnReferences, type CurrentComposer, type Matches, type Review } from "./components/TurnReferences"
 import { WebTarget } from "./components/WebTarget"
-import { adoptDraft, canRequestWindow, refersToCurrentPage, restoreDraft } from "../utils/web-request"
+import { canRequestWindow, refersToCurrentPage } from "../utils/web-request"
+import {
+  adoptDraftStore,
+  applyQueuedRestores,
+  createDraftStore,
+  deriveThreadTitleProvenance,
+  fillDraftFromEvent,
+  forceRestoreDraftStore,
+  getDraftThreadRefs,
+  reconcileDraftPurges,
+  setDraftText,
+  setDraftThreadRefs,
+  shouldAcceptMatchContextReply,
+  shouldBumpForegroundRevisionForRestores,
+  type DraftStore,
+  type RestorableThreadRef,
+} from "./utils/draft-provenance"
 import { useWebSocket } from "./hooks/useWebSocket"
 import { useCapabilityMode } from "./hooks/useCapabilityMode"
 import { ToastHost, useToastQueue } from "./components/ToastHost"
@@ -75,7 +91,7 @@ import { useComposerIngest } from "./hooks/useComposerIngest"
 import { useComposerMentions } from "./hooks/useComposerMentions"
 import { extractHostname, resolveNativeVision } from "./components/vision-reuse-logic"
 import { requestProjectThread, ThreadCreateNotSentError } from "./utils/project-request"
-import { buildOptimisticUploadBubble, nextComposerText, sendComposerUpload, uploadSendFailureOps, uploadSendOutcome } from "./utils/upload-send"
+import { buildOptimisticUploadBubble, sendComposerUpload, uploadSendFailureOps, uploadSendOutcome } from "./utils/upload-send"
 import { newTempUserMessageId } from "../utils/temp-message-id"
 import { shouldApplyStreamEvent } from "./hooks/useWebSocket"
 import { useScopedRunBusy } from "./hooks/use-scoped-run-busy"
@@ -337,10 +353,51 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
   const reviewer = useContext(ReviewComposer)
   const chatContext = useChatContext(state.activeThreadId)
   const { openPanelForce, closePanel, activePanel } = useContextPanelHost()
-  const [drafts, setDrafts] = useState<Map<string | null, string>>(() => new Map())
+  const [draftStore, setDraftStore] = useState<DraftStore>(createDraftStore)
+  const draftStoreRef = useRef(draftStore)
+  /** Fresh active thread for SW upload & synchronous draft callbacks (closure state is stale after switch). */
+  const activeThreadIdRef = useRef(state.activeThreadId)
+  activeThreadIdRef.current = state.activeThreadId
   const [firstThreadId, setFirstThreadId] = useState<string | null>(null)
   const draftOwner = state.activeThreadId
-  const text = drafts.get(draftOwner) || ""
+  const text = draftStore.drafts.get(draftOwner) || ""
+  const textRef = useRef(text)
+  const draftRevisionRef = useRef(0)
+  /** Monotonic user-only draft revision (excludes voice-owned writes & render commits, `R35-P1-02`). */
+  const userDraftRevisionRef = useRef(0)
+  const lastDraftOwnerRef = useRef<string | null>(draftOwner)
+  if (lastDraftOwnerRef.current !== draftOwner) {
+    lastDraftOwnerRef.current = draftOwner
+    textRef.current = draftStoreRef.current.drafts.get(draftOwner) || ""
+    draftRevisionRef.current += 1
+    userDraftRevisionRef.current += 1
+  }
+  const commitDraftStore = useCallback(
+    (
+      updater: (previous: DraftStore) => DraftStore,
+      options?: { bumpDraftRevision?: boolean; bumpUserRevision?: boolean },
+    ) => {
+      const next = updater(draftStoreRef.current)
+      draftStoreRef.current = next
+      textRef.current = next.drafts.get(activeThreadIdRef.current) || ""
+      if (options?.bumpDraftRevision !== false) {
+        draftRevisionRef.current += 1
+      }
+      if (options?.bumpUserRevision !== false) {
+        userDraftRevisionRef.current += 1
+      }
+      setDraftStore(next)
+      return next
+    },
+    [],
+  )
+  const ownerThreadRefs = getDraftThreadRefs(draftStore, draftOwner)
+  const setOwnerThreadRefs = useCallback(
+    (change: RestorableThreadRef[] | ((previous: RestorableThreadRef[]) => RestorableThreadRef[])) => {
+      commitDraftStore(previous => setDraftThreadRefs(previous, draftOwner, change))
+    },
+    [draftOwner, commitDraftStore],
+  )
   const [windowFor,setWindowFor] = useState<string|null>(null)
   const [supportsWindow,setSupportsWindow] = useState(false)
   useEffect(()=>{
@@ -350,23 +407,15 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
       .then(reply=>{ if (live) setSupportsWindow(reply?.taskWindows===true) }).catch(()=>{})
     return ()=>{ live=false }
   },[state.connectionState])
-  const [suggestion,setSuggestion] = useState<{thread:string;input:string;result:Matches}>()
+  const [suggestion,setSuggestion] = useState<{thread:string;input:string;revision:number;result:Matches}>()
   const [matchPending,setMatchPending] = useState(false)
   const candidate = supportsWindow && !!state.config.native_approval_policy && canRequestWindow(text)
   const current = refersToCurrentPage(text)
   useEffect(()=>{ if (!candidate || draftOwner!==windowFor) setWindowFor(null) },[candidate,draftOwner,windowFor])
   useEffect(()=>{ setSuggestion(undefined) },[draftOwner,text])
   const setText = useCallback((change: string | ((previous: string) => string)) => {
-    setDrafts(previous => {
-      const before = previous.get(draftOwner) || ""
-      const value = typeof change === "function" ? change(before) : change
-      if (before === value) return previous
-      const next = new Map(previous)
-      if (value) next.set(draftOwner, value)
-      else next.delete(draftOwner)
-      return next
-    })
-  }, [draftOwner])
+    commitDraftStore(previous => setDraftText(previous, draftOwner, change))
+  }, [draftOwner, commitDraftStore])
   const firstThreadRequest = useRef<AbortController | null>(null)
   const [firstThreadError, setFirstThreadError] = useState("")
   useEffect(() => () => firstThreadRequest.current?.abort(), [])
@@ -374,25 +423,103 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
     state.threads.some(thread => thread.id === firstThreadId && !thread.trashed_at))
   useLayoutEffect(() => {
     if (!firstThreadSaved || firstThreadId === null) return
-    setDrafts(previous => adoptDraft(previous,firstThreadId))
+    commitDraftStore(previous => adoptDraftStore(previous, firstThreadId), {
+      bumpDraftRevision: false,
+      bumpUserRevision: false,
+    })
     setFirstThreadId(null)
     setFirstThreadError("")
-  }, [firstThreadId, firstThreadSaved])
+  }, [firstThreadId, firstThreadSaved, commitDraftStore])
 
   useEffect(() => {
-    const restore = state.composerRestore
-    if (!restore?.text) return
-    setText((prev) => nextComposerText(prev, restore.text))
-    dispatch({ type: "CLEAR_COMPOSER_RESTORE" })
-  }, [state.composerRestore?.token])
+    const restores = state.composerRestores
+    if (!restores.length) return
+    const preview = applyQueuedRestores(draftStoreRef.current, restores, activeThreadIdRef.current)
+    if (!preview.appliedIds.length && !preview.conflictedIds.length) return
+    if (preview.appliedIds.length) {
+      // Advance the foreground draft revision ONLY when the active thread's own
+      // draft was restored; background thread restores must not invalidate an
+      // unchanged foreground draft's pending auto-send (`R27-P2-06`).
+      const bumpForeground = shouldBumpForegroundRevisionForRestores(preview.appliedOwners, activeThreadIdRef.current)
+      if (bumpForeground) {
+        setSuggestion(undefined)
+      }
+      commitDraftStore(
+        previous => applyQueuedRestores(previous, restores, activeThreadIdRef.current).store,
+        { bumpDraftRevision: bumpForeground, bumpUserRevision: bumpForeground },
+      )
+    }
+    dispatch({
+      type: "SETTLE_COMPOSER_RESTORES",
+      appliedIds: preview.appliedIds,
+      conflictedIds: preview.conflictedIds,
+    })
+  }, [state.composerRestores, commitDraftStore])
   const [composeOpen, setComposeOpen] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const sendingRef = useRef(false)
-  const textRef = useRef(text)
-  textRef.current = text
-  /** Fresh active thread for SW upload callbacks (closure state is stale after switch). */
-  const activeThreadIdRef = useRef(state.activeThreadId)
-  activeThreadIdRef.current = state.activeThreadId
+  /** Active per-thread multipart upload abort controllers (`R35-P2-01`, `R36-P2-01`, `R37-P2-02`). */
+  const uploadAbortControllersRef = useRef<
+    Map<string, { controller: AbortController; uploadId: string; clientMessageId: string }>
+  >(new Map())
+  const draftPurgeSeenRef = useRef<Record<string, number>>({
+    ...(state.composerDraftPurgeByThread ?? {}),
+  })
+  useEffect(() => {
+    const res = reconcileDraftPurges(
+      draftStoreRef.current,
+      draftPurgeSeenRef.current,
+      state.composerDraftPurgeByThread,
+    )
+    draftPurgeSeenRef.current = res.seenPurgeSeq
+    if (res.purgedIds.length === 0) return
+    const bumpForeground =
+      activeThreadIdRef.current != null && res.purgedIds.includes(activeThreadIdRef.current)
+    if (bumpForeground) {
+      setSuggestion(undefined)
+    }
+    commitDraftStore(() => res.store, {
+      bumpDraftRevision: bumpForeground,
+      bumpUserRevision: bumpForeground,
+    })
+    for (const tid of res.purgedIds) {
+      const activeUpload = uploadAbortControllersRef.current.get(tid)
+      if (activeUpload) {
+        uploadAbortControllersRef.current.delete(tid)
+        activeUpload.controller.abort()
+      }
+    }
+  }, [state.composerDraftPurgeByThread, commitDraftStore])
+  useEffect(() => {
+    const onAbortThreadUpload = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{ threadId?: string; uploadId?: string; requestId?: string }>
+      ).detail
+      const tid = detail?.threadId
+      if (!tid) return
+      const active = uploadAbortControllersRef.current.get(tid)
+      if (!active) return
+      // Targeted rejection (`file.upload_error`) aborts ONLY the matching upload;
+      // untargeted `chat.aborted` aborts the thread's active upload (`R37-P2-02`).
+      const targeted = Boolean(detail?.uploadId || detail?.requestId)
+      if (targeted) {
+        const matches =
+          (detail?.uploadId && active.uploadId === detail.uploadId) ||
+          (detail?.requestId && active.clientMessageId === detail.requestId)
+        if (!matches) return
+      }
+      active.controller.abort()
+      uploadAbortControllersRef.current.delete(tid)
+    }
+    window.addEventListener("cmspark:abort-thread-upload", onAbortThreadUpload as EventListener)
+    return () => {
+      window.removeEventListener("cmspark:abort-thread-upload", onAbortThreadUpload as EventListener)
+      for (const active of uploadAbortControllersRef.current.values()) {
+        active.controller.abort()
+      }
+      uploadAbortControllersRef.current.clear()
+    }
+  }, [])
   const isComputer = capabilityLevel === "computer"
 
   const openCompose = useCallback(() => {
@@ -431,12 +558,15 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
   useEffect(() => {
     if (activePanel) setComposeOpen(false)
   }, [activePanel])
-  // R4: empty-state suggestion chips fill the composer
+  // R4: empty-state suggestion chips & private handoffs (e.g. meeting minutes) fill the composer
   useEffect(() => {
     const onFill = (e: Event) => {
-      const detail = (e as CustomEvent<{ text?: string }>).detail
+      const detail = (
+        e as CustomEvent<{ text?: string; privateMaterial?: boolean; sourceTaints?: number }>
+      ).detail
       if (!detail?.text) return
-      setText(detail.text)
+      const owner = activeThreadIdRef.current
+      commitDraftStore(previous => fillDraftFromEvent(previous, owner, detail))
       requestAnimationFrame(() => {
         const el = textareaRef.current
         if (!el) return
@@ -494,7 +624,90 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
     atVisible, setAtVisible, atQuery,
     threadRefs, setThreadRefs, slashSkills,
     handleChange, handleAtSelect, handleSlashSelect, dismissThreadRef,
-  } = useComposerMentions({ text, setText, textareaRef, openCompose, setComposeOpen })
+  } = useComposerMentions({
+    text,
+    setText,
+    textareaRef,
+    openCompose,
+    setComposeOpen,
+    threadRefs: ownerThreadRefs,
+    setThreadRefs: setOwnerThreadRefs,
+    onInsertThreadRef: (newText, choice) => {
+      const prov = deriveThreadTitleProvenance(choice)
+      commitDraftStore(previous =>
+        setDraftText(previous, draftOwner, newText, {
+          privateMaterial: prov.privateMaterial,
+          sourceTaints: prov.sourceTaints,
+        }),
+      )
+    },
+  })
+
+  const getDraftProvenance = useCallback(() => {
+    const owner = activeThreadIdRef.current
+    const store = draftStoreRef.current
+    const refs = getDraftThreadRefs(store, owner)
+    return {
+      owner,
+      provenance: {
+        ...(store.privateDrafts.has(owner) ? { privateMaterial: true } : {}),
+        ...(store.draftTaints.get(owner) !== undefined ? { sourceTaints: store.draftTaints.get(owner) } : {}),
+        ...(refs.length > 0 ? { threadRefs: [...refs] } : {}),
+      },
+    }
+  }, [])
+
+  const getDraftRevision = useCallback(() => userDraftRevisionRef.current, [])
+
+  const applyDraftWithProvenance = useCallback(
+    (
+      nextText: string,
+      provenance: { privateMaterial?: boolean; sourceTaints?: number; threadRefs?: RestorableThreadRef[] },
+      expectedOwner?: string | null,
+    ) => {
+      const owner = activeThreadIdRef.current
+      if (expectedOwner !== undefined && owner !== expectedOwner) return
+      // Voice-owned draft write: synchronize `draftStoreRef` + `textRef` atomically
+      // and bump `draftRevisionRef` (invalidating stale auto-send/match_context),
+      // while leaving `userDraftRevisionRef` untouched so batched voice writes never
+      // false-trigger user-edit / dirty-refine checks (`R35-P1-02`).
+      commitDraftStore(
+        previous =>
+          setDraftText(previous, owner, nextText, {
+            privateMaterial: provenance.privateMaterial === true,
+            sourceTaints: provenance.sourceTaints,
+            // Never resurrect dismissed `threadRefs` during dictation/refine/restore (`R34-P1-03`).
+          }),
+        { bumpDraftRevision: true, bumpUserRevision: false },
+      )
+    },
+    [commitDraftStore],
+  )
+
+  const retractOwnerDraft = useCallback(
+    (
+      owner: string | null,
+      baseText: string,
+      expectedCurrent: string,
+      provenance: { privateMaterial?: boolean; sourceTaints?: number } | null,
+    ) => {
+      // Retract unfinalized speculative voice text from the original thread's DraftStore
+      // bucket ONLY when that bucket still holds our exact written text (`R37-P1-03`).
+      const isForeground = owner === activeThreadIdRef.current
+      commitDraftStore(
+        (previous) => {
+          const cur = previous.drafts.get(owner) ?? ""
+          if (cur !== expectedCurrent) return previous
+          return setDraftText(previous, owner, baseText, {
+            privateMaterial: provenance?.privateMaterial === true,
+            sourceTaints: provenance?.sourceTaints,
+          })
+        },
+        { bumpDraftRevision: isForeground, bumpUserRevision: false },
+      )
+    },
+    [commitDraftStore],
+  )
 
   const {
     voice, voiceLevel, pttLocked, voiceCapsuleHint, postprocessedBadge,
@@ -504,7 +717,8 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
     voiceMicAriaLabel, externalRecording, cancelVoiceRecording,
     voiceBannerCta, handleSwitchBrowserEngine, handleOpenVoiceSettings,
   } = useComposerVoice({
-    textRef, setText, textareaRef, threadBusy, needsThread, isWorker,
+    textRef, setText, getDraftProvenance, applyDraftWithProvenance, retractOwnerDraft, getDraftRevision,
+    textareaRef, threadBusy, needsThread, isWorker,
     closePanel, setComposeOpen,
   })
 
@@ -524,8 +738,8 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
     destAck, setDestAck, destAckRef, dragOver, fileInputRef,
     handleFileSelect, handleComposerPaste, handleComposerDragOver,
     handleComposerDragEnter, handleComposerDragLeave, handleComposerDrop,
-    removeFile, gestureSendRef,
-  } = useComposerIngest({ ingestBlocked, textRef })
+    removeFile, markUploadDispatched, gestureSendRef,
+  } = useComposerIngest({ ingestBlocked, textRef, draftRevisionRef })
 
   const hasContent = text.trim().length > 0 || selectedFiles.length > 0
   // Disable send while dictating — mid-listen send would ship base snapshot only
@@ -665,7 +879,8 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
         !opts?.review && !opts?.siteReview && !opts?.enqueue && !threadBusy && !files.length &&
         !threadRefs.length && !isWorker && !taskActive && reviewer?.current &&
         reviewer.current.thread===state.activeThreadId && reviewer.current.text===trimmed) {
-      if (suggestion?.thread===state.activeThreadId && suggestion.input===trimmed) return
+      const matchRevision = draftRevisionRef.current
+      if (suggestion?.thread===state.activeThreadId && suggestion.input===trimmed && suggestion.revision===matchRevision) return
       const thread = state.activeThreadId
       setMatchPending(true)
       sendingRef.current = true
@@ -673,12 +888,19 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
         include_page:current,requested_site:!current && candidate,user_gesture:true}).catch(()=>undefined).then(reply=>{
           setMatchPending(false)
           sendingRef.current = false
-          if (reviewer.current?.thread!==thread || reviewer.current.text!==trimmed) return
+          if (!shouldAcceptMatchContextReply({
+            matchRevision,
+            currentRevision: draftRevisionRef.current,
+            expectedThread: thread,
+            reviewerThread: reviewer.current?.thread,
+            expectedText: trimmed,
+            reviewerText: reviewer.current?.text,
+          })) return
           if (!reply?.native || !Array.isArray(reply.choices) || !reply.token) {
             setFileError("本机资料匹配未完成，输入已保留。请重试或在对话上下文关闭「推荐时参考网站域名」。")
             return
           }
-          if (reply.choices.length) setSuggestion({thread,input:trimmed,result:reply})
+          if (reply.choices.length) setSuggestion({thread,input:trimmed,revision:matchRevision,result:reply})
           else reviewer.current.submit(undefined,reply.token)
         })
       return
@@ -687,13 +909,76 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
       if (files.length > 0) return
       sendingRef.current = true
       try {
-        chrome.runtime.sendMessage({
+        voice.clearRawSnapshot()
+        const sentThread = state.activeThreadId
+        const restoreId = newTempUserMessageId(sentThread)
+        const privateMaterial = draftStoreRef.current.privateDrafts.has(sentThread)
+        const sourceTaints = draftStoreRef.current.draftTaints.get(sentThread)
+        const sentThreadRefs = threadRefs.length ? [...threadRefs] : undefined
+        const sentContextRefs = sentThreadRefs?.map((r) => ({
+          type: "thread" as const,
+          id: r.id,
+          mode: "summary_card" as const,
+          title: r.title,
+        }))
+        const effectivePrivate = privateMaterial || !!sentThreadRefs?.length
+        dispatch({
+          type: "SET_PENDING_CHAT_SEND",
+          send: {
+            id: restoreId,
+            threadId: sentThread || "",
+            text: trimmed,
+            ...(privateMaterial ? { privateMaterial: true } : {}),
+            ...(sourceTaints !== undefined ? { sourceTaints } : {}),
+            ...(sentThreadRefs ? { threadRefs: sentThreadRefs } : {}),
+          },
+        })
+        const pending = chrome.runtime.sendMessage({
           type: "chat.send",
-          threadId: state.activeThreadId,
+          threadId: sentThread,
+          clientMessageId: restoreId,
           message: trimmed,
+          ...(effectivePrivate ? { private_material: true } : {}),
+          ...(sourceTaints !== undefined ? { source_taints: sourceTaints } : {}),
+          ...(sentContextRefs?.length ? { context_refs: sentContextRefs } : {}),
           ...(opts?.enqueue ? { enqueue: true, chat_context: chatContext } : { steer: true }),
         })
-        setText("")
+        // Fence pending async attachment reads across steer/enqueue text submissions (`R25-P1-02`).
+        markUploadDispatched(sentThread)
+        commitDraftStore(previous => setDraftText(previous, sentThread, "", { clearPrivate: true }))
+        void pending.catch(() => undefined).then((reply) => {
+          if (reply?.ok) return
+          if (reply?.ok === false) {
+            // Queue restore BEFORE clearing the pending record, gated on `requirePending`,
+            // so a late rejection after permanent thread deletion cannot resurrect purged
+            // private captions (`R57-P1-11`).
+            dispatch({
+              type: "QUEUE_COMPOSER_RESTORE",
+              requirePending: true,
+              restore: {
+                id: restoreId,
+                threadId: sentThread || "",
+                text: trimmed,
+                ...(privateMaterial ? { privateMaterial: true } : {}),
+                ...(sourceTaints !== undefined ? { sourceTaints } : {}),
+                ...(sentThreadRefs ? { threadRefs: sentThreadRefs } : {}),
+              },
+            })
+            dispatch({ type: "CLEAR_PENDING_CHAT_SEND", id: restoreId })
+          } else {
+            // Indeterminate steer/enqueue delivery (`sendMessage` rejected without WS disconnect):
+            // mark reconcilable on next authoritative idle history without auto-resending (`R41-P1-06`).
+            dispatch({ type: "MARK_PENDING_CHAT_SEND_INDETERMINATE", id: restoreId })
+          }
+          if (activeThreadIdRef.current !== sentThread) return
+          if (reply?.aborted !== true) {
+            setFileError(
+              reply?.ok === false
+                ? reply.error || "未发送，已恢复草稿，请确认桌面连接。"
+                : "发送结果未知，请先核对对话记录。",
+            )
+          }
+        })
         // New user turn: the previous compaction notice is no longer latest.
         if (state.activeThreadId) {
           dispatch({ type: "CLEAR_CONTEXT_COMPACTED", threadId: state.activeThreadId })
@@ -776,6 +1061,9 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
           userText: trimmed,
         })
         const uploadThreadId = state.activeThreadId
+        const uploadPrivateMaterial = draftStoreRef.current.privateDrafts.has(uploadThreadId)
+        const uploadSourceTaints = draftStoreRef.current.draftTaints.get(uploadThreadId)
+        commitDraftStore(previous => setDraftText(previous, uploadThreadId, "", { clearPrivate: true }))
         const panelDiag = {
           thread_id: uploadThreadId,
           connection: state.connectionState,
@@ -801,24 +1089,44 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
           /* ignore */
         }
 
+        const uploadThreadRefs = threadRefs.length ? [...threadRefs] : undefined
+        const effectiveUploadPrivate = uploadPrivateMaterial || !!uploadThreadRefs?.length
         // Optimistic bubble (F2): a new companion's chat.user echo adopts it via
         // client_message_id; an old companion (no echo) simply keeps it — the
-        // upload turn never vanishes from the transcript.
+        // upload turn never vanishes from the transcript. Copy exact draft provenance
+        // so editing/regenerating NEVER downgrades source_taints (e.g. 17 -> 4, `R52-P0-04`).
         const { clientMessageId, message: uploadBubble } = buildOptimisticUploadBubble({
           threadId: uploadThreadId!,
           userMessage,
           fileNames: files.map((f) => f.name),
+          privateMaterial: effectiveUploadPrivate,
+          sourceTaints: uploadSourceTaints,
         })
         dispatch({ type: "ADD_MESSAGE", message: uploadBubble })
         dispatch({ type: "SET_PROCESSING", isProcessing: true })
         if (uploadThreadId) {
           dispatch({ type: "SET_THREAD_BUSY", threadId: uploadThreadId, busy: true })
         }
+        voice.clearRawSnapshot()
+        const uploadId = crypto.randomUUID()
+        const uploadContextRefs = uploadThreadRefs?.map((r) => ({
+          type: "thread" as const,
+          id: r.id,
+          mode: "summary_card" as const,
+          title: r.title,
+        }))
+        // Fence any concurrent async FileReader started before this send so a late
+        // file cannot land in this bucket and then be wiped by this upload's ack (`R19-P2-02`).
+        markUploadDispatched(uploadThreadId)
         dispatch({
           type: "SET_PENDING_UPLOAD",
           threadId: uploadThreadId!,
           messageId: clientMessageId,
+          uploadId,
           composerText: userMessage,
+          ...(uploadPrivateMaterial ? { privateMaterial: true } : {}),
+          ...(uploadSourceTaints !== undefined ? { sourceTaints: uploadSourceTaints } : {}),
+          ...(uploadThreadRefs ? { threadRefs: uploadThreadRefs } : {}),
         })
 
         const onUploadResponse = (response: unknown, swErr?: string) => {
@@ -841,11 +1149,36 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
             } catch {
               /* ignore */
             }
+            if ((response as { aborted?: boolean } | undefined)?.aborted === true) {
+              // User or cross-view `chat.aborted` cancelled unsent multipart transmission
+              // (`R35-P2-01`, `R36-P1-06`, `R36-P2-01`): settle atomically so independent
+              // busy owners (e.g. an active model run or tracked upload A) are NEVER cleared.
+              dispatch({
+                type: "SETTLE_UPLOAD_TRANSPORT",
+                threadId: uploadThreadId || "",
+                messageId: clientMessageId,
+                uploadId,
+                retractMessage: true,
+                ...(userMessage
+                  ? {
+                      restore: {
+                        id: clientMessageId,
+                        threadId: uploadThreadId || "",
+                        text: userMessage,
+                        ...(uploadPrivateMaterial ? { privateMaterial: true } : {}),
+                        ...(uploadSourceTaints !== undefined ? { sourceTaints: uploadSourceTaints } : {}),
+                        ...(uploadThreadRefs ? { threadRefs: uploadThreadRefs } : {}),
+                      },
+                    }
+                  : {}),
+              })
+              return
+            }
             const sendOutcome = uploadSendOutcome(swErr, response)
             if (sendOutcome !== "ok") {
-              // F2 failure retract: drop the optimistic user turn unless the
-              // WS frame was accepted. Ops run even after a thread switch so
-              // mapBusy clears; panel unlock / error bubble stay gated.
+              // F2 failure retract + atomic busy derivation (`R36-P1-06`, `R36-P2-02`):
+              // never override independent active model or tracked upload busy owners,
+              // and remember refused upload IDs if callback races ahead of `file.upload_error`.
               const ops = uploadSendFailureOps({
                 clientMessageId,
                 uploadThreadId: uploadThreadId || "",
@@ -854,38 +1187,87 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
                 applyToActivePanel: shouldApplyStreamEvent(uploadThreadId, activeThreadIdRef.current),
                 composerText: userMessage,
               })
-              for (const op of ops) {
-                if (op.op === "retract") {
-                  dispatch({ type: "REMOVE_MESSAGE", id: op.id })
-                  if (uploadThreadId) {
-                    dispatch({ type: "CLEAR_PENDING_UPLOAD", threadId: uploadThreadId })
-                  }
-                } else if (op.op === "busy_off") {
-                  dispatch({ type: "SET_THREAD_BUSY", threadId: op.threadId, busy: false })
-                } else if (op.op === "unlock_panel") {
-                  dispatch({ type: "SET_PROCESSING_STATUS", status: null })
-                  dispatch({ type: "SET_PROCESSING", isProcessing: false })
-                } else if (op.op === "restore_composer") {
-                  setText((prev) => nextComposerText(prev, op.text))
-                } else if (op.op === "error_bubble") {
-                  dispatch({
-                    type: "ADD_MESSAGE",
-                    message: {
-                      id: `${uploadThreadId || "file"}_send_err_${Date.now()}`,
-                      thread_id: uploadThreadId || "",
-                      role: "assistant",
-                      content: op.content,
-                      created_at: new Date().toISOString(),
-                    },
-                  })
-                }
-              }
+              const restoreOp = ops.find((o): o is Extract<typeof o, { op: "restore_composer" }> => o.op === "restore_composer")
+              const errOp = ops.find((o): o is Extract<typeof o, { op: "error_bubble" }> => o.op === "error_bubble")
+              const bgOp = ops.find((o): o is Extract<typeof o, { op: "background_error_notice" }> => o.op === "background_error_notice")
+              dispatch({
+                type: "SETTLE_UPLOAD_TRANSPORT",
+                threadId: uploadThreadId || "",
+                messageId: clientMessageId,
+                uploadId,
+                retractMessage: ops.some(o => o.op === "retract"),
+                rememberRefused: sendOutcome === "refused",
+                ...(restoreOp
+                  ? {
+                      restore: {
+                        id: clientMessageId,
+                        threadId: uploadThreadId || "",
+                        text: restoreOp.text,
+                        ...(uploadPrivateMaterial ? { privateMaterial: true } : {}),
+                        ...(uploadSourceTaints !== undefined ? { sourceTaints: uploadSourceTaints } : {}),
+                        ...(uploadThreadRefs ? { threadRefs: uploadThreadRefs } : {}),
+                      },
+                    }
+                  : {}),
+                ...(errOp
+                  ? {
+                      errorNotice: {
+                        id: `${uploadThreadId || "file"}_send_err_${Date.now()}`,
+                        thread_id: uploadThreadId || "",
+                        role: "assistant",
+                        content: errOp.content,
+                        local_only: true,
+                        created_at: new Date().toISOString(),
+                      },
+                    }
+                  : {}),
+                ...(bgOp
+                  ? {
+                      backgroundNotice: {
+                        id: `${bgOp.threadId}_send_err_${Date.now()}`,
+                        thread_id: bgOp.threadId,
+                        role: "assistant",
+                        content: bgOp.content,
+                        local_only: true,
+                        created_at: new Date().toISOString(),
+                      },
+                    }
+                  : {}),
+              })
             }
         }
+        const uploadController = new AbortController()
+        const uploadEntry = { controller: uploadController, uploadId, clientMessageId }
+        if (uploadThreadId) {
+          uploadAbortControllersRef.current.get(uploadThreadId)?.controller.abort()
+          uploadAbortControllersRef.current.set(uploadThreadId, uploadEntry)
+        }
         void sendComposerUpload(
-          { type: "file.upload", threadId: uploadThreadId!, message: userMessage, files, skillIds, clientMessageId, chat_context: chatContext },
+          {
+            type: "file.upload",
+            threadId: uploadThreadId!,
+            message: userMessage,
+            files,
+            skillIds,
+            clientMessageId,
+            uploadId,
+            chat_context: chatContext,
+            ...(effectiveUploadPrivate ? { private_material: true } : {}),
+            ...(uploadSourceTaints !== undefined ? { source_taints: uploadSourceTaints } : {}),
+            ...(uploadContextRefs?.length ? { context_refs: uploadContextRefs } : {}),
+          },
           (message) => chrome.runtime.sendMessage(message),
-        ).then(response => onUploadResponse(response), error => onUploadResponse(undefined, (error as Error).message))
+          { signal: uploadController.signal },
+        )
+          .then(
+            response => onUploadResponse(response),
+            error => onUploadResponse(undefined, (error as Error).message),
+          )
+          .finally(() => {
+            if (uploadThreadId && uploadAbortControllersRef.current.get(uploadThreadId) === uploadEntry) {
+              uploadAbortControllersRef.current.delete(uploadThreadId)
+            }
+          })
       } else {
         // Same clientMessageId as SW `chat.user` echo so ADD_MESSAGE dedupes
         // when both optimistic local append and multi-surface broadcast land.
@@ -902,6 +1284,10 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
             : trimmed
         // Paint the user bubble before busy chrome so the transcript never
         // shows 「思考中」 without the query that started it.
+        const sentThread = state.activeThreadId
+        const privateMaterial = draftStoreRef.current.privateDrafts.has(sentThread)
+        const sourceTaints = draftStoreRef.current.draftTaints.get(sentThread)
+        const sentThreadRefs = threadRefs.length ? [...threadRefs] : undefined
         dispatch({
           type: "ADD_MESSAGE",
           message: {
@@ -910,13 +1296,34 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
             role: "user",
             content: displayContent,
             created_at: new Date().toISOString(),
+            private_material: privateMaterial,
+            source_taints: sourceTaints ?? (privateMaterial ? 1 : 0),
           },
         })
-        const sentThread = state.activeThreadId
+        voice.clearRawSnapshot()
+        dispatch({
+          type: "SET_PENDING_CHAT_SEND",
+          send: {
+            id: clientMessageId,
+            threadId: sentThread || "",
+            text: trimmed,
+            primary: true,
+            ...(privateMaterial ? { privateMaterial: true } : {}),
+            ...(sourceTaints !== undefined ? { sourceTaints } : {}),
+            ...(sentThreadRefs ? { threadRefs: sentThreadRefs } : {}),
+          },
+        })
+        // Fence any pending async attachment reads across text-only submissions so
+        // a delayed read from before Send can never attach to or auto-submit a later draft (`R25-P1-02`).
+        markUploadDispatched(sentThread)
+        commitDraftStore(previous => setDraftText(previous, sentThread, "", { clearPrivate: true }))
+        const effectiveSourceTaints = sourceTaints ?? (privateMaterial ? 1 : 0)
         const pending = chrome.runtime.sendMessage({
           type: "chat.send",
           threadId: state.activeThreadId,
           message: trimmed,
+          private_material: privateMaterial,
+          source_taints: effectiveSourceTaints,
           ...(opts?.review ? {context_review:opts.review} : {skillIds,chat_context:chatContext}),
           ...(opts?.siteReview ? {siteReview:opts.siteReview} : {}),
           ...(candidate && surface.mode==="local" && windowFor===state.activeThreadId ? {taskWindow:true} : {}),
@@ -931,12 +1338,33 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
           if (reply?.ok) return
           dispatch({type:"SET_THREAD_BUSY",threadId:sentThread,busy:false})
           if (reply?.ok===false) {
-            dispatch({type:"REMOVE_MESSAGE",id:clientMessageId})
-            setDrafts(previous=>restoreDraft(previous,sentThread,trimmed))
+            // Queue restore BEFORE clearing the pending record, gated on `requirePending`,
+            // so a late rejection after permanent thread deletion cannot resurrect purged
+            // private captions (`R57-P1-11`).
+            dispatch({
+              type: "QUEUE_COMPOSER_RESTORE",
+              requirePending: true,
+              restore: {
+                id: clientMessageId,
+                threadId: sentThread || "",
+                text: trimmed,
+                ...(privateMaterial ? { privateMaterial: true } : {}),
+                ...(sourceTaints !== undefined ? { sourceTaints } : {}),
+                ...(sentThreadRefs ? { threadRefs: sentThreadRefs } : {}),
+              },
+            })
+            dispatch({ type: "CLEAR_PENDING_CHAT_SEND", id: clientMessageId })
+            dispatch({type:"REMOVE_MESSAGE",id:clientMessageId,threadId:sentThread||undefined})
+          } else {
+            // Indeterminate delivery (`sendMessage` rejected/no reply without WS disconnect):
+            // release busy ownership and mark reconcilable on next authoritative idle history (`R40-P1-09`).
+            dispatch({ type: "MARK_PENDING_CHAT_SEND_INDETERMINATE", id: clientMessageId })
           }
           if (activeThreadIdRef.current!==sentThread) return
           dispatch({type:"SET_PROCESSING",isProcessing:false})
-          setFileError(reply?.ok===false ? reply.error || "未发送，请确认桌面连接。" : "发送结果未知，请先核对对话记录。")
+          if (reply?.aborted !== true) {
+            setFileError(reply?.ok===false ? reply.error || "未发送，请确认桌面连接。" : "发送结果未知，请先核对对话记录。")
+          }
         })
       }
 
@@ -954,11 +1382,12 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
     if (!reviewer) return
     const thread=state.activeThreadId
     const input=text.trim()
+    const capturedRevision = draftRevisionRef.current
     reviewer.current=canSend && thread && input && !threadBusy && !isWorker && !taskActive &&
         !threadRefs.length && !selectedFiles.length && voice.liveOverlay===null
-      ? {thread,text:input,submit(review,siteReview) {
+      ? {thread,text:input,revision:capturedRevision,submit(review,siteReview) {
           if(sendingRef.current || selectedFilesRef.current.length || input!==textRef.current.trim() ||
-             activeThreadIdRef.current!==thread) return false
+             activeThreadIdRef.current!==thread || draftRevisionRef.current!==capturedRevision) return false
           handleSend(undefined,{review,siteReview})
           return true
         }}
@@ -967,8 +1396,15 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
   })
 
   const handleStop = () => {
-    // SoT §6.4: abort recognition first, then chat.abort
+    // SoT §6.4: abort recognition & active multipart upload transmission first, then chat.abort (`R35-P2-01`)
     voice.abortForChatStop()
+    if (state.activeThreadId) {
+      const active = uploadAbortControllersRef.current.get(state.activeThreadId)
+      if (active) {
+        active.controller.abort()
+        uploadAbortControllersRef.current.delete(state.activeThreadId)
+      }
+    }
     chrome.runtime.sendMessage({
       type: "chat.abort",
       threadId: state.activeThreadId,
@@ -996,6 +1432,90 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
         accept={IMAGE_ACCEPT}
         onChange={handleFileSelect}
       />
+      {(() => {
+        const pendingRestore = state.composerRestores.find(
+          item => (item.threadId || state.activeThreadId) === state.activeThreadId && item.text,
+        )
+        if (!pendingRestore) return null
+        const owner = pendingRestore.threadId || state.activeThreadId
+        return (
+          <div
+            data-testid="composer-restore-conflict"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              padding: "6px 10px",
+              marginBottom: 6,
+              borderRadius: tokens.radiusMd,
+              border: `1px solid ${tokens.dangerBorder}`,
+              background: tokens.bgElevated,
+              color: tokens.text,
+              fontSize: 12,
+            }}
+          >
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              上次发送失败的草稿已保留（当前输入框已有新内容）
+            </span>
+            <span style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                style={{
+                  border: `1px solid ${tokens.borderStrong}`,
+                  background: tokens.actionPrimary,
+                  color: tokens.actionInk,
+                  borderRadius: tokens.radiusMd,
+                  padding: "2px 8px",
+                  fontSize: 12,
+                  cursor: "pointer",
+                }}
+                onClick={() => {
+                  // Advance draft revision synchronously on explicit failed-draft restoration
+                  // so even an identical-text replacement changes provenance revision and
+                  // prevents stale gesture/match_context auto-submit (`R25-P1-02`, `R27-P2-05`).
+                  const isForeground = owner === activeThreadIdRef.current
+                  if (isForeground) {
+                    setSuggestion(undefined)
+                  }
+                  commitDraftStore(
+                    previous =>
+                      forceRestoreDraftStore(
+                        previous,
+                        owner,
+                        pendingRestore.text,
+                        pendingRestore.privateMaterial === true,
+                        pendingRestore.sourceTaints,
+                        pendingRestore.threadRefs,
+                      ),
+                    { bumpDraftRevision: isForeground, bumpUserRevision: isForeground },
+                  )
+                  dispatch({ type: "ACK_COMPOSER_RESTORES", ids: [pendingRestore.id] })
+                }}
+              >
+                恢复失败草稿
+              </button>
+              <button
+                type="button"
+                style={{
+                  border: `1px solid ${tokens.border}`,
+                  background: "transparent",
+                  color: tokens.textSecondary,
+                  borderRadius: tokens.radiusMd,
+                  padding: "2px 8px",
+                  fontSize: 12,
+                  cursor: "pointer",
+                }}
+                onClick={() =>
+                  dispatch({ type: "ACK_COMPOSER_RESTORES", ids: [pendingRestore.id] })
+                }
+              >
+                忽略
+              </button>
+            </span>
+          </div>
+        )
+      })()}
       <UploadChips
         fileError={fileError}
         onDismissError={() => setFileError("")}
@@ -1011,7 +1531,7 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
           opening={candidate && !selectedFiles.length && surface.mode==="local"}
           current={current && !selectedFiles.length} matching={matchPending} selected={windowFor===state.activeThreadId}
           select={on=>setWindowFor(on ? state.activeThreadId : null)} />}
-      {suggestion && suggestion.thread===state.activeThreadId && suggestion.input===text.trim() &&
+      {suggestion && suggestion.thread===state.activeThreadId && suggestion.input===text.trim() && suggestion.revision===draftRevisionRef.current &&
         <TurnReferences key={suggestion.result.token} thread={suggestion.thread} includePage
           docs={state.knowledgeDocs} close={()=>setSuggestion(undefined)} suggestion={suggestion} />}
       <AtThreadPopover

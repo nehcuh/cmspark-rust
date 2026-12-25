@@ -337,6 +337,7 @@ impl<H: PartialEq> Check<H> {
 // A scoped launch has no command arguments, files, window mutation or
 // coordinate input. Existing instances are acknowledged without activation.
 // AppKit checks the immutable system bundle and running process on both sides.
+#[cfg(test)]
 fn begin_launch<P: Platform>(host: &P, target: Target) -> Result<Check<P::Handle>> {
     let expected = match host.probe(target)? {
         Some(process) if process.pid > 1 && process.started != 0 => Expected::Running(process),
@@ -351,10 +352,53 @@ fn begin_launch<P: Platform>(host: &P, target: Target) -> Result<Check<P::Handle
         issued: Instant::now(),
     })
 }
+pub(crate) struct PreparedLaunch {
+    target: Target,
+    running: Option<Process<Handle>>,
+}
+
+impl PreparedLaunch {
+    /// Returns `true` iff `LaunchReceipt::commit` will invoke `AppKit.launch` to
+    /// spawn a new OS process; returns `false` when acknowledging an already-running
+    /// instance without activation (`R32-P2-01`).
+    pub(crate) fn will_launch_new_process(&self) -> bool {
+        self.running.is_none()
+    }
+}
+
 pub(crate) struct LaunchReceipt(Check<Handle>);
 impl LaunchReceipt {
-    pub(crate) fn issue(permit: crate::host::apps::LaunchPermit) -> Result<Self> {
-        begin_launch(&AppKit, permit.target()).map(Self)
+    /// Pure pre-launch probe: validates installation and rejects multiple running
+    /// instances BEFORE committing any dispatch gate, journal entry, or quota (`R31-P1-03`).
+    pub(crate) fn prepare(target: Target) -> Result<PreparedLaunch> {
+        let running = match AppKit.probe(target)? {
+            Some(process) if process.pid > 1 && process.started != 0 => Some(process),
+            Some(_) => return Err(STALE),
+            None => None,
+        };
+        Ok(PreparedLaunch { target, running })
+    }
+    /// Commit a pre-probed launch using a verified permit. Returns `Err` ONLY if
+    /// macOS policy rejects BEFORE `openApplicationAtURL` is invoked (`R31-P1-03`).
+    pub(crate) fn commit(
+        prepared: PreparedLaunch,
+        permit: crate::host::apps::LaunchPermit,
+    ) -> Result<Self> {
+        let target = permit.target();
+        if prepared.target != target {
+            return Err(STALE);
+        }
+        let expected = match prepared.running {
+            Some(process) => Expected::Running(process),
+            None => Expected::Launching(AppKit.launch(target)?),
+        };
+        Ok(Self(Check {
+            id: Uuid::new_v4(),
+            app: target,
+            expected,
+            action: Action::Launch,
+            issued: Instant::now(),
+        }))
     }
     pub(crate) fn poll(&mut self) -> Result<Option<String>> {
         self.0.verify(&AppKit)

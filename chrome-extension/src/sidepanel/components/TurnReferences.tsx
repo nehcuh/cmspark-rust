@@ -3,7 +3,7 @@ import type { KnowledgeMeta } from "../types"
 import { tokens } from "../ui/tokens"
 
 export type Review = { token:string; selected:number[] }
-export type CurrentComposer = { thread:string; text:string; submit(review?:Review, siteReview?:string):boolean }
+export type CurrentComposer = { thread:string; text:string; revision:number; submit(review?:Review, siteReview?:string):boolean }
 export const ReviewComposer = createContext<{current: CurrentComposer | null} | null>(null)
 export type Matches = { token:string; receiver:string; hostname:string|null; choices:{kind:string;title:string;name:string;site:boolean}[] }
 type Documents = readonly Pick<KnowledgeMeta, "id" | "name" | "title">[]
@@ -48,7 +48,7 @@ export function ReferenceName({kind, title, id, site, duplicates}: {
 // all choices. It never mutates the per-thread settings in localStorage.
 export function TurnReferences({thread, includePage, close, docs, suggestion}: {
   thread:string;includePage:boolean;close:()=>void;docs:Documents
-  suggestion?: { input:string; result:Matches }
+  suggestion?: { input:string; revision?:number; result:Matches }
 }) {
   const composer=useContext(ReviewComposer)
   const [matching,setMatching]=useState(false)
@@ -57,6 +57,7 @@ export function TurnReferences({thread, includePage, close, docs, suggestion}: {
   const duplicates=useMemo(()=>duplicateTitles(docs,result?.choices),[docs,result])
   const [selected,setSelected]=useState<number[]>([])
   const question=useRef(suggestion?.input ?? "")
+  const revision=useRef<number|undefined>(suggestion?.revision)
   const generation=useRef(0)
   useEffect(()=>()=>{generation.current++},[])
   function problem() {
@@ -67,6 +68,8 @@ export function TurnReferences({thread, includePage, close, docs, suggestion}: {
     const current=composer?.current
     if (!current || current.thread!==thread) return problem()
     question.current=current.text
+    const startRevision = current.revision
+    revision.current=startRevision
     const pending=++generation.current
     setError("")
     setResult(undefined)
@@ -76,14 +79,17 @@ export function TurnReferences({thread, includePage, close, docs, suggestion}: {
       message:current.text,include_page:includePage,user_gesture:true}).catch(()=>undefined)
     if (generation.current!==pending) return
     setMatching(false)
-    if (composer?.current?.thread!==thread || composer.current.text!==current.text) return problem()
+    if (composer?.current?.thread!==thread || composer.current.text!==current.text ||
+        composer.current.revision!==startRevision) return problem()
     if (!reply?.native || !Array.isArray(reply.choices)) return setError(reply?.error || "未能查找，请检查桌面连接。")
     if (!reply.choices.length) return setError("没有匹配的资料。可在下方手动查找。")
     setResult(reply)
   }
   function submit(skip = false) {
     const current=composer?.current
-    if (!result || (!selected.length && !skip) || !current || current.thread!==thread || current.text!==question.current ||
+    if (!result || (!selected.length && !skip) || !current || current.thread!==thread ||
+        current.text!==question.current ||
+        (revision.current!==undefined && current.revision!==revision.current) ||
         !(skip ? current.submit(undefined,result.token) : current.submit({token:result.token,selected}))) return problem()
     close()
   }

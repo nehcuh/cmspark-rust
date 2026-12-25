@@ -44,6 +44,239 @@ pub(crate) fn create_private_directory(dir: &Path) -> Result<()> {
     make_private_directory(dir, false)
 }
 
+/// Atomically create a brand-new private directory (`FILE_CREATE`) beneath a
+/// pinned non-reparse parent handle AND receive its live `DELETE`-capable
+/// handle in ONE single Windows NT kernel syscall (`NtCreateFile` — `P1 #1`).
+///
+/// Because creation and handle acquisition are one atomic kernel operation
+/// anchored at `parent_root.directory`, the returned handle is definitively
+/// proven to be the directory just created. On ACL failure, `discard_private`
+/// deletes that exact handle via `FileDispositionInfo` before closing it
+/// (zero path-based rollback, zero drop-before-delete).
+///
+/// Returns `Err((err, cleanup_failed))` where `cleanup_failed == true` iff a
+/// newly created directory could not be verified absent after rollback.
+#[cfg(feature = "native-runtime")]
+pub(crate) fn create_and_pin_private_directory(
+    dir: &Path,
+) -> std::result::Result<Root, (std::io::Error, bool)> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::HANDLE;
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+
+    #[repr(C)]
+    struct ObjectAttributes {
+        length: u32,
+        root_directory: HANDLE,
+        object_name: *mut UnicodeString,
+        attributes: u32,
+        security_descriptor: *mut c_void,
+        security_quality_of_service: *mut c_void,
+    }
+
+    #[repr(C)]
+    union IoStatusUnion {
+        status: i32,
+        pointer: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct IoStatusBlock {
+        u: IoStatusUnion,
+        information: usize,
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtCreateFile(
+            file_handle: *mut HANDLE,
+            desired_access: u32,
+            object_attributes: *mut ObjectAttributes,
+            io_status_block: *mut IoStatusBlock,
+            allocation_size: *mut i64,
+            file_attributes: u32,
+            share_access: u32,
+            create_disposition: u32,
+            create_options: u32,
+            ea_buffer: *mut c_void,
+            ea_length: u32,
+        ) -> i32;
+        fn RtlNtStatusToDosError(status: i32) -> u32;
+    }
+
+    const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+    const FILE_CREATE: u32 = 0x0000_0002;
+    const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+    const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+    const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
+
+    let parent = dir.parent().ok_or_else(|| {
+        (
+            std::io::Error::from(std::io::ErrorKind::InvalidInput),
+            false,
+        )
+    })?;
+    let leaf = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| directory::component(n))
+        .ok_or_else(|| {
+            (
+                std::io::Error::from(std::io::ErrorKind::InvalidInput),
+                false,
+            )
+        })?;
+
+    // Pin the entire parent ancestor chain BEFORE creating the child directory.
+    let parent_root = Root::open(parent).map_err(|e| (e, false))?;
+    let canonical_dir = directory::path(&parent_root.directory)
+        .map_err(|e| (e, false))?
+        .join(leaf);
+
+    let mut leaf_wide: Vec<u16> = leaf.encode_utf16().collect();
+    let byte_len = leaf_wide
+        .len()
+        .checked_mul(2)
+        .and_then(|n| u16::try_from(n).ok())
+        .ok_or_else(|| {
+            (
+                std::io::Error::from(std::io::ErrorKind::InvalidInput),
+                false,
+            )
+        })?;
+    let max_byte_len = byte_len.checked_add(2).ok_or_else(|| {
+        (
+            std::io::Error::from(std::io::ErrorKind::InvalidInput),
+            false,
+        )
+    })?;
+    leaf_wide.push(0);
+
+    let mut raw_handle: HANDLE = null_mut();
+    let nt_status = permissions::create(true, |security| {
+        let mut unicode_name = UnicodeString {
+            length: byte_len,
+            maximum_length: max_byte_len,
+            buffer: leaf_wide.as_mut_ptr(),
+        };
+        let mut obj_attrs = ObjectAttributes {
+            length: size_of::<ObjectAttributes>() as u32,
+            root_directory: parent_root.directory.as_raw_handle(),
+            object_name: &mut unicode_name,
+            attributes: OBJ_CASE_INSENSITIVE,
+            security_descriptor: security.lpSecurityDescriptor,
+            security_quality_of_service: null_mut(),
+        };
+        let mut io_status = IoStatusBlock {
+            u: IoStatusUnion { status: 0 },
+            information: 0,
+        };
+        // SAFETY: all pointers (`raw_handle`, `obj_attrs`, `unicode_name`,
+        // `leaf_wide`, `security.lpSecurityDescriptor`, `io_status`) remain
+        // valid and properly aligned for the entire synchronous `NtCreateFile` call.
+        unsafe {
+            NtCreateFile(
+                &mut raw_handle,
+                GENERIC_READ | DELETE | SYNCHRONIZE_ACCESS,
+                &mut obj_attrs,
+                &mut io_status,
+                null_mut(),
+                FILE_ATTRIBUTE_NORMAL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_CREATE,
+                FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+                null_mut(),
+                0,
+            )
+        }
+    })
+    .map_err(|_| {
+        (
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            false,
+        )
+    })?;
+
+    if nt_status < 0 || raw_handle.is_null() || raw_handle == INVALID_HANDLE_VALUE {
+        // `FILE_CREATE` failed atomically; nothing was created by this call.
+        let dos_err = unsafe { RtlNtStatusToDosError(nt_status) };
+        let err = if dos_err != 0 {
+            std::io::Error::from_raw_os_error(dos_err as i32)
+        } else {
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        };
+        return Err((err, false));
+    }
+
+    // SAFETY: `raw_handle` is the exact newly created directory handle owned
+    // exclusively by this call (opened with `DELETE` and no `FILE_SHARE_DELETE`).
+    let child_file = unsafe { File::from_raw_handle(raw_handle) };
+
+    let check_still_present = || {
+        !matches!(
+            std::fs::symlink_metadata(&canonical_dir),
+            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+        )
+    };
+
+    let child_stamp = match directory::stamp(&child_file) {
+        Ok(s)
+            if (s.id.0 == parent_root.id().0)
+                && child_file.metadata().is_ok_and(|m| m.is_dir())
+                && directory::path(&child_file).is_ok_and(|p| p == canonical_dir)
+                && parent_root.same_directory(parent) =>
+        {
+            s
+        }
+        _ => {
+            // `child_file` was atomically created by our `FILE_CREATE` call;
+            // delete THAT EXACT HANDLE before dropping it.
+            discard_private(&child_file);
+            drop(child_file);
+            return Err((
+                std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+                check_still_present(),
+            ));
+        }
+    };
+
+    if permissions::private(&child_file).is_err() {
+        // Delete ONLY this exact newly created, pinned live handle BEFORE closing it.
+        discard_private(&child_file);
+        drop(child_file);
+        return Err((
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            check_still_present(),
+        ));
+    }
+
+    // Verified private DACL (current user + SYSTEM only) on our atomically
+    // created handle; release `DELETE` access and immediately re-pin as a
+    // read-shared `Root` (required for Chrome + `Root::same_directory`),
+    // verifying unchanged ID + private ACL (never deleting blindly on mismatch).
+    drop(child_file);
+    let root = match Root::open(&canonical_dir) {
+        Ok(r) if r.id() == child_stamp.id && permissions::private(&r.directory).is_ok() => r,
+        Ok(_) => {
+            return Err((
+                std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+                check_still_present(),
+            ));
+        }
+        Err(err) => {
+            return Err((err, check_still_present()));
+        }
+    };
+    Ok(root)
+}
+
 fn make_private_directory(dir: &Path, reuse: bool) -> Result<()> {
     let name = directory::wide(dir).map_err(|_| WRITE)?;
     // SAFETY: path and protected security attributes are borrowed only
@@ -439,5 +672,23 @@ mod tests {
         staged.publish("cancelled.txt").unwrap();
         drop(staged);
         assert!(fs::read_dir(&dir).unwrap().next().is_none());
+    }
+
+    #[cfg(feature = "native-runtime")]
+    #[test]
+    fn atomic_create_and_pin_private_directory_rejects_existing_without_deleting() {
+        let sandbox = crate::store::private_test_dir();
+        let target = sandbox.path().join("atomic-profile");
+        let root = create_and_pin_private_directory(&target).unwrap();
+        permissions::private(&root.directory).unwrap();
+        assert!(root.same_directory(&target));
+        // Second creation on the same path MUST fail atomically (`cleanup_failed == false`)
+        // without touching or removing the existing directory.
+        let (err, cleanup_failed) = create_and_pin_private_directory(&target)
+            .err()
+            .expect("existing directory MUST fail FILE_CREATE");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!cleanup_failed);
+        assert!(root.same_directory(&target));
     }
 }

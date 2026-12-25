@@ -55,6 +55,10 @@ fn execute(b: &mut Browser, req: &Value) -> Value {
     call.clone()
 }
 
+fn scroll_receipt(call: &Value, data: Value) -> Value {
+    json!({"type":"tool.result","tool_call_id":call["tool_call_id"],"result":{"success":true,"dispatched":true,"data":data}})
+}
+
 fn receipt(call: &Value, data: Value) -> Value {
     json!({"type":"tool.result","tool_call_id":call["tool_call_id"],"result":{"success":true,"data":data}})
 }
@@ -182,6 +186,7 @@ fn no_browser_authority_from_raw_frames_unverified_surfaces_or_unlisted_tabs() {
     assert_eq!(
         names,
         [
+            "activate_link",
             "analyze_image",
             "browser_download",
             "click",
@@ -305,7 +310,12 @@ fn response_bound_to_peer_phase_live_receiver_and_server_thread() {
     assert_eq!(reply(&mut b, 1, denied)["approved"], false);
     assert_eq!(
         rx.try_recv().unwrap().unwrap(),
-        json!({"success":false,"error_code":"user_denied"})
+        json!({
+            "success": false,
+            "error_code": "user_denied",
+            "proven_not_dispatched": true,
+            "dispatched": false,
+        })
     );
     assert!(b.handle(1, &approve(&req)).is_empty());
     let (req, rx) = prepare(&mut b, "a", "list_tabs", json!({}));
@@ -334,7 +344,7 @@ fn snapshot_uses_the_original_scope_and_labels_exactly_once() {
         let (args, _) = snapshot(&mut b, complete, ambiguous);
         assert!(b.dispatch(1, "a", "click", args).is_err());
     }
-    let (args, scope) = snapshot(&mut b, true, false);
+    let (args, _scope) = snapshot(&mut b, true, false);
     for (key, v) in [
         ("selector", json!("#x")),
         ("element_id", json!(0)),
@@ -345,6 +355,23 @@ fn snapshot_uses_the_original_scope_and_labels_exactly_once() {
         bad[key] = v;
         assert!(b.dispatch(1, "a", "click", bad).is_err());
     }
+    // R49-P0-03: Unknown/foreign key `"secret"` on `click` MUST fail closed BEFORE projection!
+    {
+        let (req_bad, rx_bad) = prepare(&mut b, "a", "click", args.clone());
+        let call_bad = execute(&mut b, &req_bad);
+        b.handle(
+            1,
+            &receipt(
+                &call_bad,
+                json!({"dispatched":"click","clicked":true,"locator_kind":"snapshot","secret":"drop"}),
+            ),
+        );
+        assert!(
+            rx_bad.try_recv().unwrap().is_err(),
+            "R49-P0-03: unknown key `secret` on click receipt MUST fail closed"
+        );
+    }
+    let (args, scope) = snapshot(&mut b, true, false);
     let (req, rx) = prepare(&mut b, "a", "click", args.clone());
     assert!(req["full_preview"].as_str().unwrap().contains("确定"));
     let call = execute(&mut b, &req);
@@ -353,7 +380,7 @@ fn snapshot_uses_the_original_scope_and_labels_exactly_once() {
         1,
         &receipt(
             &call,
-            json!({"clicked":true,"locator_kind":"snapshot","secret":"drop"}),
+            json!({"dispatched":"click","clicked":true,"locator_kind":"snapshot","tabId":4}),
         ),
     );
     assert_eq!(
@@ -379,7 +406,7 @@ fn snapshot_uses_the_original_scope_and_labels_exactly_once() {
         1,
         &receipt(
             &call,
-            json!({"typed":true,"locator_kind":"snapshot","chars":2}),
+            json!({"dispatched":"type","typed":true,"locator_kind":"snapshot","chars":2}),
         ),
     );
     assert_eq!(rx.try_recv().unwrap().unwrap()["data"]["typed"], true);
@@ -468,7 +495,10 @@ fn exact_label_resolves_only_one_current_confirmed_control_and_never_leaves_rust
     assert_eq!(call["locator_scope"], scope);
     b.handle(
         1,
-        &receipt(&call, json!({"clicked":true,"locator_kind":"snapshot"})),
+        &receipt(
+            &call,
+            json!({"dispatched":"click","clicked":true,"locator_kind":"snapshot"}),
+        ),
     );
     assert_eq!(rx.try_recv().unwrap().unwrap()["data"]["clicked"], true);
     assert!(b.dispatch(1, "a", "click", args.clone()).is_err());
@@ -534,7 +564,7 @@ fn form_and_drag_labels_must_resolve_together_in_one_complete_snapshot() {
         1,
         &receipt(
             &call,
-            json!({"filled":2,"locator_kind":"snapshot","effect_verified":false}),
+            json!({"dispatched":"fill_form","filled":2,"locator_kind":"snapshot","effect_verified":false}),
         ),
     );
     assert!(rx.try_recv().unwrap().is_ok());
@@ -926,7 +956,7 @@ fn page_controls_reject_unlisted_sites_overrides_and_unverifiable_receipts() {
 }
 
 fn created(id: u64) -> Value {
-    json!({"id":id,"url":"https://ex.test/","title":"private","task_tab":{
+    json!({"id":id,"url":"https://ex.test/","title":"private","dispatched":"create_tab","task_tab":{
         "token":Uuid::new_v4().to_string(),"target":{"kind":"browser","tab_id":id,
         "url":"https://ex.test/","origin":"https://ex.test","path":"/","navigation_key":"a".repeat(64)}}})
 }
@@ -1040,10 +1070,16 @@ fn cleanup_token_is_private_consumed_once_and_bound_to_the_creating_task() {
         json!({"tabId":5,"__task_tab_cleanup":{
         "automatic":true,"token":token,"navigation_key":"a".repeat(64)}})
     );
-    b.handle(1, &receipt(&close, Value::Null));
+    b.handle(
+        1,
+        &receipt(
+            &close,
+            json!({"dispatched":"close_tab","closed":true,"tabId":5}),
+        ),
+    );
     assert_eq!(
         rx.try_recv().unwrap().unwrap()["data"],
-        json!({"closed":true,"tabId":5})
+        json!({"closed":true,"tabId":5,"dispatched":"close_tab"})
     );
     for thread in ["a", "b"] {
         assert!(
@@ -1197,12 +1233,26 @@ fn loading_and_absence_have_unambiguous_parameters_and_receipts() {
         ] {
             assert!(b.dispatch(1, "a", tool, invalid).is_err());
         }
+        // R50-P0-01: Pathless vertical scroll receipt MUST fail closed!
+        let (prompt_bad, rx_bad) = prepare(&mut b, "a", tool, json!({"tabId":4,"amount":-350}));
+        let call_bad = execute(&mut b, &prompt_bad);
+        b.handle(
+            1,
+            &scroll_receipt(&call_bad, json!({"deltaRequested":-350,"moved":true})),
+        );
+        assert!(
+            rx_bad.try_recv().unwrap().is_err(),
+            "R50-P0-01: pathless vertical scroll receipt MUST fail closed"
+        );
         let (prompt, rx) = prepare(&mut b, "a", tool, json!({"tabId":4,"amount":-350}));
         let call = execute(&mut b, &prompt);
         assert_eq!(call["params"], json!({"tabId":4,"deltaY":-350}));
         b.handle(
             1,
-            &receipt(&call, json!({"deltaRequested":-350,"moved":true})),
+            &scroll_receipt(
+                &call,
+                json!({"deltaRequested":-350,"moved":true,"mode":"window","path":"cdp_runtime"}),
+            ),
         );
         assert_eq!(
             rx.try_recv().unwrap().unwrap()["data"]["deltaRequested"],
@@ -1251,8 +1301,12 @@ fn horizontal_scroll_requires_a_capable_tab_and_a_matching_single_axis_receipt()
                 false,
             ),
             (
-                json!({"axis":"x","deltaRequested":-1200,"moved":false,"junk":"secret"}),
+                json!({"axis":"x","deltaRequested":-1200,"moved":false,"warning":"non-projected note"}),
                 true,
+            ),
+            (
+                json!({"axis":"x","deltaRequested":-1200,"moved":false,"junk":"secret"}),
+                false,
             ),
         ] {
             let (prompt, rx) = prepare(&mut b, "a", tool, args.clone());
@@ -1264,7 +1318,7 @@ fn horizontal_scroll_requires_a_capable_tab_and_a_matching_single_axis_receipt()
             );
             let call = execute(&mut b, &prompt);
             assert_eq!(call["params"], args);
-            b.handle(1, &receipt(&call, data));
+            b.handle(1, &scroll_receipt(&call, data));
             let result = rx.try_recv().unwrap();
             assert_eq!(result.is_ok(), expected);
             if expected {

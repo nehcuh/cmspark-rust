@@ -3,7 +3,7 @@
 use super::{BAD_RECEIPT, Catalog, Request, Row, STALE, Tab, tab_id};
 use regex::Regex;
 use serde_json::{Value, json};
-use std::{collections::HashSet, sync::LazyLock};
+use std::{collections::BTreeMap, sync::LazyLock};
 
 // Mirrored by the extension's isolated snapshot. No query, fragment, userinfo,
 // port, percent encoding, generic subdomains or redirect endpoints.
@@ -47,14 +47,36 @@ pub(super) fn receipt(
     req: &Request,
     data: &Value,
     catalog: &Catalog,
-    invalidated: &HashSet<u64>,
+    invalidated: &BTreeMap<u64, bool>,
+    preexisting_tabs: &std::collections::BTreeSet<u64>,
 ) -> Result<Value, &'static str> {
+    let Some(data_obj) = data.as_object() else {
+        return Err(BAD_RECEIPT);
+    };
+    const ARTICLE_RAW_DATA_KEYS: &[&str] = &[
+        "id",
+        "tabId",
+        "tab_id",
+        "target_url",
+        "status",
+        "locator_kind",
+        "opened_background",
+        "dispatched",
+    ];
+    if !data_obj
+        .keys()
+        .all(|k| ARTICLE_RAW_DATA_KEYS.contains(&k.as_str()))
+    {
+        return Err(BAD_RECEIPT);
+    }
     let id = tab_id(&data["id"]).ok_or(BAD_RECEIPT)?;
     let source = catalog.tabs.get(&req.tab.ok_or(STALE)?).ok_or(STALE)?;
     if !source.articles
         || source.navigation_key != req.navigation_key
         || catalog.tabs.contains_key(&id)
-        || invalidated.contains(&id)
+        || catalog.extra_live_tab_ids.contains(&id)
+        || preexisting_tabs.contains(&id)
+        || invalidated.contains_key(&id)
         || data["locator_kind"] != "snapshot"
         || data["opened_background"] != true
         || data["target_url"] != req.params["target_url"]

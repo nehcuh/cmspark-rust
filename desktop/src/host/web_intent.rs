@@ -31,6 +31,22 @@ pub(super) struct Intent {
     pub source: Option<String>,
 }
 
+#[cfg(test)]
+impl Intent {
+    pub(crate) fn act_for_test(readback: bool) -> Self {
+        Self {
+            goal: Goal::Act {
+                click: true,
+                readback,
+            },
+            target: None,
+            browser_bound: true,
+            require_pin: false,
+            source: None,
+        }
+    }
+}
+
 /// Only constructed here from an explicit current-turn opening instruction.
 /// A list_tabs result, an MCP grant or a model proposal cannot create one.
 #[derive(Clone, Debug, PartialEq)]
@@ -418,7 +434,17 @@ impl Intent {
         })
     }
 
+    #[cfg(test)]
     pub fn panel(raw: &str, tools: &[Value], local: bool, enabled: bool) -> Result<Option<Self>> {
+        Self::panel_with_scope(raw, tools, local, enabled, false)
+    }
+    pub fn panel_with_scope(
+        raw: &str,
+        tools: &[Value],
+        full_browser: bool,
+        enabled: bool,
+        single_tab_granted: bool,
+    ) -> Result<Option<Self>> {
         if suggests_app(raw) && !tools.iter().any(|t| t["function"]["name"] == "host_app") {
             return Err(APP.into());
         }
@@ -428,27 +454,38 @@ impl Intent {
             }
             return Ok(None);
         };
-        if local && !enabled {
+        if full_browser && !enabled {
             return Err(
                 "已识别网页请求。请在桌面端「设置 → 浏览器扩展」点「启用逐次确认」，然后重新发送。"
                     .into(),
             );
         }
-        if !local && tools.is_empty() {
-            return Err(
-                "请在桌面端「设置 → 浏览器扩展」授权远程网页阅读。远程模型只能读取已打开的网页。"
-                    .into(),
-            );
+        if !full_browser && tools.is_empty() {
+            return Err("请在桌面端「设置 → 浏览器扩展」授权远程网页阅读或远程浏览器交互。".into());
         }
-        intent.check(tools, local)?;
+        intent.check_with_single_tab(tools, full_browser, single_tab_granted)?;
         Ok(Some(intent))
     }
-    pub fn check(&self, tools: &[Value], local: bool) -> Result<()> {
+    pub fn check(&self, tools: &[Value], full_browser: bool) -> Result<()> {
+        self.check_with_single_tab(tools, full_browser, false)
+    }
+    pub fn check_with_single_tab(
+        &self,
+        tools: &[Value],
+        full_browser: bool,
+        single_tab_granted: bool,
+    ) -> Result<()> {
         let offered = |name: &str| tools.iter().any(|t| t["function"]["name"] == name);
-        if !local && (self.target.is_some() || matches!(self.goal, Goal::Act { .. } | Goal::Open)) {
+        if !full_browser
+            && (self.target.is_some() || matches!(self.goal, Goal::Act { .. } | Goal::Open))
+        {
             return Err(REMOTE.into());
         }
-        if !offered("list_tabs")
+        let has_tab_entry = match self.goal {
+            Goal::List => offered("list_tabs"),
+            _ => offered("list_tabs") || single_tab_granted,
+        };
+        if !has_tab_entry
             || self.target.is_some() && !offered("create_tab")
             || matches!(
                 self.goal,
@@ -457,6 +494,7 @@ impl Intent {
             || matches!(self.goal, Goal::Act { .. }) && !offered("get_interactive_snapshot")
             || matches!(self.goal, Goal::Act { click: true, .. })
                 && !offered("click")
+                && !offered("activate_link")
                 && (self.task_window() || !offered("navigate"))
         {
             return Err(
@@ -467,10 +505,19 @@ impl Intent {
         Ok(())
     }
 
-    pub fn guide(&self, opened: Option<u64>) -> String {
+    pub fn guide(&self, opened: Option<u64>, single_tab: Option<(u64, &str)>) -> String {
+        let single_tab = if self.goal == Goal::List {
+            None
+        } else {
+            single_tab
+        };
         let start = if let Some(id) = opened {
             format!(
                 "Chrome 已核实用户指定网址在后台打开，标签编号 {id}。直接使用该编号继续，不要重复打开。尚未读取网页。"
+            )
+        } else if let Some((id, display_url)) = single_tab {
+            format!(
+                "用户已显式授权当前单标签页，标签编号 {id}（{display_url}）。无需调用 list_tabs，直接使用 tabId={id} 读取或操作该页面。不得猜测其他标签编号。"
             )
         } else {
             "先调用 list_tabs 找到目标。不得猜测标签编号。未打开的站点请让用户给出明确的「打开 https://域名/路径」指令，或直接在 Chrome 打开后继续。".into()
@@ -483,7 +530,7 @@ impl Intent {
         let scope = if self.task_window() {
             "仅使用该任务窗口的网页。不能切换窗口、打开链接或提交表单。页面变化不代表业务成功，请引用读回的结果，无法证实时明确注明待核对。目标变化或需用户操作时请交还用户。"
         } else {
-            "打开链接用 navigate。"
+            "打开链接用 activate_link 或 navigate。"
         };
         format!(
             "{GUIDE}{start}读取内容请实际调用 get_page_text，不能只看标题。点击或输入先获取 get_interactive_snapshot，再按最新编号调用 click、type 等。{scope}操作后重新观察确认结果。{action}"
@@ -505,10 +552,19 @@ pub(super) fn window_tool(name: &str) -> bool {
     )
 }
 
-pub(super) fn guide(messages: &mut Vec<Value>, intent: Option<&Intent>, opened: Option<u64>) {
-    let guide = intent
-        .map(|i| i.guide(opened))
-        .unwrap_or_else(|| OPTIONAL.to_owned());
+pub(super) fn guide(
+    messages: &mut Vec<Value>,
+    intent: Option<&Intent>,
+    opened: Option<u64>,
+    single_tab: Option<(u64, &str)>,
+) {
+    let guide = match (intent, single_tab) {
+        (Some(i), st) => i.guide(opened, st),
+        (None, Some((id, display_url))) => format!(
+            "{OPTIONAL}用户已显式授权当前单标签页，标签编号 {id}（{display_url}）。可直接对 tabId={id} 调用网页工具，无需先调用 list_tabs。"
+        ),
+        (None, None) => OPTIONAL.to_owned(),
+    };
     prefix(messages, &guide)
 }
 fn prefix(messages: &mut Vec<Value>, guide: &str) {

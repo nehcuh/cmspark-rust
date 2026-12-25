@@ -34,6 +34,10 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     CREATE TABLE IF NOT EXISTS host_files(
       line INTEGER PRIMARY KEY REFERENCES lines(id) ON DELETE CASCADE, digest TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS host_submission_flags(
+      line INTEGER PRIMARY KEY REFERENCES lines(id) ON DELETE CASCADE,
+      private_flag INTEGER NOT NULL DEFAULT 0
+    );
     CREATE TABLE IF NOT EXISTS browser_observations(
       seq INTEGER PRIMARY KEY, thread INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
       execution TEXT NOT NULL, tab INTEGER NOT NULL, origin TEXT NOT NULL, observed TEXT NOT NULL,

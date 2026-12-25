@@ -234,7 +234,7 @@ mod tests {
             if action == "leave" {
                 cx.update_window(window, |_, w, cx| {
                     app.update(cx, |s, cx| {
-                        s.page(Page::Web, w, cx);
+                        s.page(Page::Tasks, w, cx);
                         s.page(Page::Meetings, w, cx);
                     })
                 })

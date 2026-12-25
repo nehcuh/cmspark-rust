@@ -9,6 +9,14 @@ use chrono::Utc;
 use uuid::Uuid;
 // A planned page read must start with its own approved tab list. No
 // parent catalog, general browsing, write tool, or implicit follow-up.
+pub(crate) fn validate_cooperation_plan(args: &Value) -> Result<()> {
+    plan::Plan::new(args).map(|_| ())
+}
+
+pub(crate) fn validate_cooperation_review(args: &Value) -> Result<()> {
+    plan::Plan::validate_review_args(args)
+}
+
 pub(crate) fn read_tools(read: Option<&str>) -> Result<&'static [&'static str]> {
     match read {
         None => Ok(&[]),
@@ -42,6 +50,27 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS native_board(
           owner INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
           board TEXT NOT NULL, created INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS fleet_artifact_taints(
+          owner INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+          kind TEXT NOT NULL,
+          mask INTEGER NOT NULL,
+          PRIMARY KEY(owner, kind)
+        );
+        -- Backfill preexisting legacy boards and plans independently with UnknownLegacy
+        -- (bit 2 = 4) during migration so updating one artifact can never erase legacy
+        -- taint provenance for itself or its sibling artifact (`R27-P1-04`).
+        INSERT OR IGNORE INTO fleet_artifact_taints(owner, kind, mask)
+        SELECT owner, 'board', 4 FROM native_board
+        WHERE NOT EXISTS (
+          SELECT 1 FROM fleet_artifact_taints f
+          WHERE f.owner = native_board.owner AND f.kind = 'board'
+        );
+        INSERT OR IGNORE INTO fleet_artifact_taints(owner, kind, mask)
+        SELECT owner, 'plan', 4 FROM native_cooperation
+        WHERE NOT EXISTS (
+          SELECT 1 FROM fleet_artifact_taints f
+          WHERE f.owner = native_cooperation.owner AND f.kind = 'plan'
         );
         CREATE TRIGGER IF NOT EXISTS remove_owned_workers BEFORE DELETE ON threads WHEN
           EXISTS(SELECT 1 FROM native_workers WHERE parent=old.id)
@@ -91,7 +120,127 @@ fn new_board() -> Value {
     json!({"schema_version":1,"origin":null,"goal":null,"status":"open","facts":[],"intents":[],"hints":[],
       "updated_at":Utc::now().to_rfc3339(),"completed_at":null,"completed_by":null,"empty_goal_ok":false})
 }
+struct StagedWorker<'a> {
+    id: String,
+    child: i64,
+    row: i64,
+    ticket: u64,
+    brief: &'a str,
+    worker_taint: taints::TaintSet,
+}
+
 impl Store {
+    pub(super) fn record_fleet_artifact_taints(
+        &self,
+        owner: i64,
+        kind: &str,
+        extra: &taints::TaintSet,
+        preexisted: bool,
+    ) -> Result<()> {
+        let mut combined = self.producing_turn_taints(owner)?;
+        combined.insert(taints::TaintClass::PrivateLocal);
+        combined.union_with(extra);
+        let existing: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT mask FROM fleet_artifact_taints WHERE owner=?1 AND kind=?2",
+                params![owner, kind],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        if let Some(mask) = existing {
+            combined.union_with(&taints::TaintSet::from_db(Some(mask)));
+        } else if preexisted {
+            // Preserve `UnknownLegacy` when updating a preexisting legacy artifact whose
+            // provenance row was absent so clean edits cannot launder legacy content (`R27-P1-04`).
+            combined.union_with(&taints::TaintSet::unknown_legacy());
+        }
+        if kind == "board" {
+            let plan_mask: Option<i64> = self
+                .db
+                .query_row(
+                    "SELECT mask FROM fleet_artifact_taints WHERE owner=?1 AND kind='plan'",
+                    [owner],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_error)?;
+            if let Some(mask) = plan_mask {
+                combined.union_with(&taints::TaintSet::from_db(Some(mask)));
+            } else {
+                let has_legacy_plan: bool = self
+                    .db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM native_cooperation WHERE owner=?1)",
+                        [owner],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_error)?;
+                if has_legacy_plan {
+                    combined.union_with(&taints::TaintSet::unknown_legacy());
+                }
+            }
+        }
+        let changed = self
+            .db
+            .execute(
+                "INSERT INTO fleet_artifact_taints(owner, kind, mask)
+                 VALUES(?1, ?2, ?3)
+                 ON CONFLICT(owner, kind) DO UPDATE SET mask = mask | excluded.mask",
+                params![owner, kind, combined.to_mask()],
+            )
+            .map_err(db_error)?;
+        if changed != 1 {
+            return Err("TAINT_PERSIST_FAILED".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fleet_artifact_taints(&self, owner: i64) -> Result<taints::TaintSet> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT kind, mask FROM fleet_artifact_taints WHERE owner=?1")
+            .map_err(db_error)?;
+        let mut by_kind = std::collections::BTreeMap::<String, i64>::new();
+        for row in stmt
+            .query_map([owner], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(db_error)?
+        {
+            let (k, m) = row.map_err(db_error)?;
+            by_kind.insert(k, m);
+        }
+        let mut union = taints::TaintSet::public();
+        for &mask in by_kind.values() {
+            union.union_with(&taints::TaintSet::from_db(Some(mask)));
+        }
+        // Independently check each persisted artifact (`board` and `plan`) so a metadata
+        // row for one artifact never masks a missing legacy row on its sibling (`R27-P1-04`).
+        for (kind, sql) in [
+            (
+                "board",
+                "SELECT EXISTS(SELECT 1 FROM native_board WHERE owner=?1)",
+            ),
+            (
+                "plan",
+                "SELECT EXISTS(SELECT 1 FROM native_cooperation WHERE owner=?1)",
+            ),
+        ] {
+            if !by_kind.contains_key(kind) {
+                let exists: bool = self
+                    .db
+                    .query_row(sql, [owner], |r| r.get(0))
+                    .map_err(db_error)?;
+                if exists {
+                    union.union_with(&taints::TaintSet::unknown_legacy());
+                }
+            }
+        }
+        Ok(union)
+    }
+
     pub(crate) fn worker_parent(&self, id: i64) -> Result<Option<i64>> {
         self.db
             .query_row(
@@ -173,7 +322,7 @@ impl Store {
         if text.is_empty() || text.encode_utf16().count() > 2000 || text.contains('\0') {
             return Err("INVALID_HINT".into());
         }
-        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let tx = self.savepoint("add_hint")?;
         let mut board = self.board(owner)?;
         if board.is_null() {
             board = new_board();
@@ -191,7 +340,7 @@ impl Store {
               "orchestrator_run_id":null,"message_id":null,"tool_name":null,"at":now},"created_at":now}));
         board["updated_at"] = json!(now);
         self.store_board(owner, &board)?;
-        tx.commit().map_err(db_error)?;
+        tx.commit()?;
         Ok(board)
     }
 
@@ -231,11 +380,11 @@ impl Store {
 
     // All rows, plan attempts, board goals, stats and budget share one commit.
     // No child is scheduled until every member has passed the second check.
-    pub(crate) fn dispatch_batch(
-        &mut self,
+    fn stage_workers_in_tx<'a>(
+        &self,
         parent: i64,
-        members: &[WorkerSpec<'_>],
-    ) -> Result<Vec<Dispatch>> {
+        members: &[WorkerSpec<'a>],
+    ) -> Result<(String, Vec<StagedWorker<'a>>)> {
         if !(1..=4).contains(&members.len()) {
             return Err("WORKER_CAP".into());
         }
@@ -245,11 +394,11 @@ impl Store {
             || !root["trashed_at"].is_null()
             || root["execution_policy"] == "plan_readonly"
             || self.ticket_for(parent).is_none()
-            || self.runs.len() + members.len() > 8
+            || self.effective_run_count() + members.len() > 8
         {
             return Err("WORKER_SCOPE_CHANGED".into());
         }
-        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let tx = self.savepoint("dispatch_batch")?;
         let used:usize=tx.query_row("SELECT COUNT(*) FROM native_workers w WHERE w.released IS NULL AND EXISTS(SELECT 1 FROM lines l WHERE l.thread=w.child AND l.state='live')",[],|r|r.get(0)).map_err(db_error)?;
         if used + members.len() > 5 {
             return Err("WORKER_CAP".into());
@@ -324,6 +473,17 @@ impl Store {
             if let Some(args) = args {
                 self.start_planned(parent, args, &id)?;
             }
+            // Determine whether `native_board` genuinely preexisted BEFORE the
+            // worker-budget accounting insert so fresh boards initialize clean
+            // provenance atomically and are NEVER misclassified as `UnknownLegacy`
+            // (`R28-P1-03`), while genuinely preexisting legacy boards stay protected.
+            let board_existed_before_stage: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM native_board WHERE owner=?1)",
+                    [parent],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)?;
             // Planned attempts have their own immutable per-task limit. Ad-hoc
             // workers cannot consume or borrow that budget.
             let charge = usize::from(args.is_none());
@@ -336,6 +496,14 @@ impl Store {
                 .map_err(db_error)?;
             if changed != 1 {
                 return Err("WORKER_CREATION_BUDGET".into());
+            }
+            if !board_existed_before_stage {
+                self.record_fleet_artifact_taints(
+                    parent,
+                    "board",
+                    &taints::TaintSet::public(),
+                    false,
+                )?;
             }
             if args.is_none() {
                 if goal.trim().is_empty() || goal.encode_utf16().count() > 2000 {
@@ -356,23 +524,77 @@ impl Store {
                 self.store_board(parent, &board)?;
             }
             tx.execute("UPDATE host_threads SET metadata=json_set(metadata,'$.orchestrator_run_id',?,'$.agent_role','orchestrator','$.board_mode',json('true')) WHERE thread=?",params![run,parent]).map_err(db_error)?;
-            Self::append_prompt(&tx, child, brief, None, None)?;
+            let prompt_row = Self::append_prompt(&tx, child, brief, None, None)?;
             let row = Self::append_pending(&tx, child)?;
+            let mut worker_taint = taints::TaintSet::public();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT lt.mask FROM lines l LEFT JOIN line_taints lt ON lt.line=l.id WHERE l.thread=?",
+                    )
+                    .map_err(db_error)?;
+                let masks = stmt
+                    .query_map([parent], |r| r.get::<_, Option<i64>>(0))
+                    .map_err(db_error)?;
+                for mask in masks {
+                    worker_taint.union_with(&taints::TaintSet::from_db(mask.map_err(db_error)?));
+                }
+            }
+            worker_taint.union_with(&self.fleet_artifact_taints(parent)?);
+            if let Some(reviewed) = expert
+                && let Some(pack_id) = reviewed["id"].as_str()
+            {
+                let pack = self.pack(pack_id)?;
+                worker_taint.union_with(&Self::pack_manifest_taints(&pack));
+            }
+            taints::insert_line_taint(&tx, prompt_row, &worker_taint)?;
+            taints::insert_line_taint(&tx, row, &worker_taint)?;
 
-            staged.push((id, child, row, ticket, brief));
+            staged.push(StagedWorker {
+                id,
+                child,
+                row,
+                ticket,
+                brief,
+                worker_taint,
+            });
         }
-        tx.commit().map_err(db_error)?;
+        tx.commit()?;
+        let new_rows: Vec<i64> = staged.iter().map(|s| s.row).collect();
+        self.purge_in_memory_mirrors_for_lines(&new_rows);
+        Ok((run, staged))
+    }
+
+    pub(crate) fn simulate_spawn_workers_preflight(
+        &self,
+        parent: i64,
+        members: &[WorkerSpec<'_>],
+    ) -> Result<()> {
+        let (_, staged) = self.stage_workers_in_tx(parent, members)?;
+        for s in staged {
+            self.mark_preflight_worker_spawned(s.child);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn dispatch_batch(
+        &mut self,
+        parent: i64,
+        members: &[WorkerSpec<'_>],
+    ) -> Result<Vec<Dispatch>> {
+        let (run, staged) = self.stage_workers_in_tx(parent, members)?;
         Ok(staged
             .into_iter()
-            .map(|(id, child, row, ticket, brief)| {
+            .map(|s| {
                 let request = self.activate(
-                    child,
-                    row,
-                    ticket,
-                    vec![json!({"role":"user","content":brief})],
+                    s.child,
+                    s.row,
+                    s.ticket,
+                    vec![json!({"role":"user","content":s.brief})],
+                    s.worker_taint,
                 );
                 Dispatch {
-                    id,
+                    id: s.id,
                     run: run.clone(),
                     request,
                 }
@@ -384,26 +606,52 @@ impl Store {
         let mut q=self.db.prepare("SELECT w.child,c.public_id,p.public_id,t.title,w.label,w.run,w.paused,w.collected IS NULL,
             (SELECT CASE WHEN state='' AND blank THEN 'empty' ELSE state END FROM native_reports WHERE thread=w.child ORDER BY id DESC LIMIT 1) AS terminal,
             (SELECT body FROM lines WHERE thread=w.child AND user=1 ORDER BY id LIMIT 1),
-            (SELECT pack FROM expert_use WHERE child=w.child)
+            (SELECT pack FROM expert_use WHERE child=w.child),
+            w.parent
             FROM native_workers w JOIN host_threads c ON c.thread=w.child JOIN host_threads p ON p.thread=w.parent
             JOIN threads t ON t.id=w.child JOIN threads owner ON owner.id=w.parent
             WHERE (?1 IS NULL OR w.parent=?1) AND c.trashed IS NULL AND p.trashed IS NULL AND t.archived=0 AND owner.archived=0
               AND w.released IS NULL ORDER BY terminal='live' DESC,w.child DESC LIMIT 256").map_err(db_error)?;
-        q.query_map([parent], |r|{
-            let paused:bool=r.get(6)?;
-            let terminal:Option<String>=r.get(8)?;
-            // Mask before clipping. A credential may straddle the preview boundary.
-            let brief = r.get::<_,Option<String>>(9)?.map(|body|visible_report(&body).chars().take(160).collect::<String>());
-            let running=self.ticket_for(r.get(0)?).is_some();
-            let state=if running{"running"}else if terminal.as_deref()==Some(""){"completed"}else{"interrupted"};
-            Ok(json!({"id":r.get::<_,String>(1)?,"parent_thread_id":r.get::<_,String>(2)?,
-                "alias":r.get::<_,String>(3)?,"worker_role_label":r.get::<_,String>(4)?,
-                "orchestrator_run_id":r.get::<_,String>(5)?,"agent_role":"worker","paused":paused,
-                "status":if paused{"paused"}else{"idle"},"task_status":state,
-                "pending_handback":state=="completed" && r.get::<_,bool>(7)?,
-                "mission_pack_id":r.get::<_,Option<String>>(10)?,"single_shot":true,"llm_active":running,"occupied":running,"brief":brief,
-                "tab_locks":[],"last_run_terminal":if running{Value::Null}else{json!(state)}}))
-        }).map_err(db_error)?.collect::<rusqlite::Result<Vec<Value>>>().map_err(db_error)
+        let rows = q
+            .query_map([parent], |r| {
+                let child_id: i64 = r.get(0)?;
+                let parent_id: i64 = r.get(11)?;
+                let paused: bool = r.get(6)?;
+                let terminal: Option<String> = r.get(8)?;
+                // Mask before clipping. A credential may straddle the preview boundary.
+                let brief = r
+                    .get::<_, Option<String>>(9)?
+                    .map(|body| visible_report(&body).chars().take(160).collect::<String>());
+                let running = self.is_thread_running(child_id);
+                let state = if running {
+                    "running"
+                } else if terminal.as_deref() == Some("") {
+                    "completed"
+                } else {
+                    "interrupted"
+                };
+                Ok((
+                    child_id,
+                    parent_id,
+                    json!({"id":r.get::<_,String>(1)?,"parent_thread_id":r.get::<_,String>(2)?,
+                        "alias":r.get::<_,String>(3)?,"worker_role_label":r.get::<_,String>(4)?,
+                        "orchestrator_run_id":r.get::<_,String>(5)?,"agent_role":"worker","paused":paused,
+                        "status":if paused{"paused"}else{"idle"},"task_status":state,
+                        "pending_handback":state=="completed" && r.get::<_,bool>(7)?,
+                        "mission_pack_id":r.get::<_,Option<String>>(10)?,"single_shot":true,"llm_active":running,"occupied":running,"brief":brief,
+                        "tab_locks":[],"last_run_terminal":if running{Value::Null}else{json!(state)}}),
+                ))
+            })
+            .map_err(db_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db_error)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (child_id, parent_id, mut row) in rows {
+            row["source_taints"] = json!(self.thread_taint_union(child_id)?.to_mask());
+            row["parent_source_taints"] = json!(self.thread_taint_union(parent_id)?.to_mask());
+            out.push(row);
+        }
+        Ok(out)
     }
     pub(crate) fn owned_worker(&self, parent: i64, key: &str) -> Result<i64> {
         let row = self.host_id(key, false)?;
@@ -428,7 +676,7 @@ impl Store {
         limit: usize,
     ) -> Result<Value> {
         let row = self.owned_worker(parent, key)?;
-        if self.ticket_for(row).is_some() {
+        if self.is_thread_running(row) {
             return Err("WORKER_STILL_RUNNING".into());
         }
         let (line, message, body, owner, run): (i64, String, String, String, String) = self
@@ -473,7 +721,7 @@ impl Store {
             "recovery":{"action":if complete {"none"} else {"recollect"},
                 "automatic":false,"requires_confirmation":!complete,"budget_remaining":0}
         });
-        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let tx = self.savepoint("worker_report")?;
         let cursor: usize = tx
             .query_row(
                 "SELECT offset FROM native_receipts WHERE child=?",
@@ -495,7 +743,7 @@ impl Store {
         if let Some(plan) = self.load_cooperation(parent)? {
             plan.bind_receipt(key, &message, &mut result);
         }
-        tx.commit().map_err(db_error)?;
+        tx.commit()?;
         Ok(
             json!({"worker_id":key,"message_id":message,"report":excerpt,"trust":"llm_asserted",
             "next_offset":next,"has_more":!complete,"partial":!complete,"task_result":result}),
@@ -503,7 +751,7 @@ impl Store {
     }
     pub(crate) fn release_worker(&self, parent: i64, key: &str) -> Result<()> {
         let row = self.owned_worker(parent, key)?;
-        if self.ticket_for(row).is_some() {
+        if self.is_thread_running(row) {
             return Err("WORKER_STILL_RUNNING".into());
         }
         changed_thread(self.db.execute("UPDATE native_workers SET released=?,paused=0 WHERE child=? AND parent=? AND released IS NULL

@@ -14,12 +14,14 @@ export function hasSnapshotLocator(v: Record<string, unknown>): boolean {
 }
 export type SnapshotRow = { id: number; role: string; label: string; exact_label?: boolean; state: string; can_click: boolean; can_type: boolean; ambiguous: boolean; article_url?: string; mailto_url?: string }
 export type SnapshotRecord = { row: SnapshotRow; backendId: number; rect: number[] }
+export type SnapshotSlice = { offset?: number; limit?: number; viewportOnly?: boolean }
 export type SnapshotBinding = {
   frameId: string; loaderId: string; documentId: number; contextId: number
   urlHash: string; signature: string; articles?: boolean; mailtoCurrent?: () => boolean
+  slice?: SnapshotSlice
   isolated?: { document: string; key: string; route: string; background: boolean }
 }
-export type SnapshotSlot = { readonly key: string; readonly owner: SnapshotOwner; readonly tabId: number; readonly id: string; readonly expires: number; state: "capturing" | "ready" | "reserved" | "retiring"; readonly claim: SnapshotClaim; retiring?: Promise<boolean>; invalid: boolean; initializing: boolean; complete: boolean; binding?: SnapshotBinding; records: SnapshotRecord[] }
+export type SnapshotSlot = { readonly key: string; readonly owner: SnapshotOwner; readonly tabId: number; readonly id: string; readonly expires: number; state: "capturing" | "ready" | "reserved" | "retiring"; readonly claim: SnapshotClaim; retiring?: Promise<boolean>; invalid: boolean; initializing: boolean; complete: boolean; partial: boolean; binding?: SnapshotBinding; records: SnapshotRecord[] }
 export class InteractiveSnapshotCache {
   private slots = new Map<string, SnapshotSlot>()
   // Pre-admission cancellation watchers have no ID, descriptor, claim or CDP resource.
@@ -44,7 +46,7 @@ export class InteractiveSnapshotCache {
       }
       const claim = await this.cleanup.acquire(key, tabId)
       try { guard() } catch (e) { await this.cleanup.retire(claim); throw e }
-      const s: SnapshotSlot = { key, owner: { ...owner }, tabId, id: this.uuid(), expires, claim, state: "capturing", invalid: false, initializing: true, complete: false, records: [] }
+      const s: SnapshotSlot = { key, owner: { ...owner }, tabId, id: this.uuid(), expires, claim, state: "capturing", invalid: false, initializing: true, complete: false, partial: false, records: [] }
       this.slots.set(key, s)
       return s
     } catch (e) {
@@ -59,21 +61,30 @@ export class InteractiveSnapshotCache {
   remaining(s: SnapshotSlot) { return Math.max(0, s.expires - this.now()) }
   holdFailedCleanup(s: SnapshotSlot) { s.invalid = true; s.state = "reserved" }
   destroyedContext(tabId: number) { this.invalidateTab(tabId, true) }
-  commit(s: SnapshotSlot, binding: SnapshotBinding, records: SnapshotRecord[], complete: boolean) {
+  commit(s: SnapshotSlot, binding: SnapshotBinding, records: SnapshotRecord[], complete: boolean, partial = false) {
     this.check(s)
     if (s.state !== "capturing" || records.length > 64) throw new SnapshotRefusal("SNAPSHOT_FAILED")
     s.initializing = false
     s.binding = { ...binding }
     s.records = records.map(v => ({ backendId: v.backendId, rect: [...v.rect], row: { ...v.row } }))
     s.complete = complete
+    s.partial = partial && !complete && records.length > 0
     s.state = "ready"
+  }
+  /** Non-consuming read-only lookup used exclusively by v2 Stage-1 resolve (`activate_link` / `focused_enter`). */
+  peek(owner: SnapshotOwner, tabId: number, id: string): SnapshotSlot {
+    const s = this.slots.get(this.key(owner, tabId))
+    if (!s || s.owner.thread_id !== owner.thread_id || s.id !== id || s.state !== "ready") throw new SnapshotRefusal("SNAPSHOT_STALE")
+    this.check(s)
+    if (!s.complete && !s.partial) throw new SnapshotRefusal("SNAPSHOT_INCOMPLETE")
+    return s
   }
   reserve(owner: SnapshotOwner, tabId: number, id: string): SnapshotSlot {
     const s = this.slots.get(this.key(owner, tabId))
     if (!s || s.owner.thread_id !== owner.thread_id || s.id !== id || s.state !== "ready") throw new SnapshotRefusal("SNAPSHOT_STALE")
     this.check(s)
     s.state = "reserved"
-    if (!s.complete) { void this.finish(s); throw new SnapshotRefusal("SNAPSHOT_INCOMPLETE") }
+    if (!s.complete && !s.partial) { void this.finish(s); throw new SnapshotRefusal("SNAPSHOT_INCOMPLETE") }
     return s
   }
   finish(s: SnapshotSlot): Promise<boolean> {

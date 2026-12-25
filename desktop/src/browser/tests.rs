@@ -449,10 +449,7 @@ fn chrome_pipe_same_document_navigation_and_back() {
     assert_eq!(browser.scope, site.base);
     // A synthetic id can never commit. A timeout *during* a CDP request
     // retires the pipe, so don't depend on another command being safe.
-    let deadline = Deadline {
-        cancel: &cancel,
-        until: Instant::now() + Duration::from_millis(90),
-    };
+    let deadline = Deadline::with_timeout(&cancel, Duration::from_millis(90));
     assert_eq!(
         browser
             .after_action(Some((-1, other.base.clone())), &deadline)
@@ -682,10 +679,7 @@ fn chrome_pipe_timeout() {
     let profile = browser.pipe.profile().to_path_buf();
     let pid = browser.pipe.pid();
     let start = Instant::now();
-    let d = Deadline {
-        until: start + Duration::from_millis(250),
-        cancel: &cancel,
-    };
+    let d = Deadline::with_timeout(&cancel, Duration::from_millis(250));
     let url = address(&format!("{}/stalled", site.base)).unwrap();
     assert_eq!(browser.navigate(url, &d).unwrap_err(), TIMEOUT);
     assert!(!browser.is_alive());

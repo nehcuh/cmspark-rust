@@ -2,8 +2,17 @@
 // Spec dual-track + confirm elevation. Shares agentStore via useWebSocket broadcast.
 // UIUX v2 PR7: StatusRail grammar aligned with Panel (mode · connection tokens · type scale).
 
-import { useEffect, useState, type CSSProperties } from "react"
+import { useEffect, useRef, useState, type CSSProperties } from "react"
 import { AgentStoreProvider, useAgentStore } from "../sidepanel/store/agentStore"
+import {
+  adoptDraftStore,
+  applyQueuedRestores,
+  createDraftStore,
+  forceRestoreDraftStore,
+  reconcileDraftPurges,
+  setDraftText,
+  type DraftStore,
+} from "../sidepanel/utils/draft-provenance"
 import { useWebSocket } from "../sidepanel/hooks/useWebSocket"
 import { previewImageSafe, computerObservationLabel } from "../sidepanel/utils/computer-utils"
 import {
@@ -31,6 +40,7 @@ import { observeCockpit } from "./hydration"
 import { COCKPIT_NATIVE_PORT } from "../shared/cockpit-native-bridge"
 import { disarmAllFlags } from "../sidepanel/components/autopilot-tier"
 import { newTempUserMessageId } from "../utils/temp-message-id"
+import { historySelectThreadId, threadHistoryRequestId } from "../utils/thread-history"
 
 export function CockpitRoot() {
   return (
@@ -76,7 +86,111 @@ function CockpitApp() {
   const { state, dispatch } = useAgentStore()
   const task = state.computerTask
   const confirm = state.pendingSecurityConfirmations[0] as SecurityConfirmationRequest | undefined
-  const [text, setText] = useState("")
+  // Thread-keyed draft store reconciled with permanent deletion purges AND shared
+  // `agentStore` pending-send / `composerRestores` recovery so both immediate transport
+  // failures AND asynchronous host rejections (`chat.error` / `thread_busy`) restore
+  // unsent drafts unless permanently purged (`R58-P2-02`, `R59-P2-01`, `R60-F09`).
+  const [draftStore, setDraftStore] = useState<DraftStore>(() => createDraftStore())
+  const draftStoreRef = useRef<DraftStore>(draftStore)
+  draftStoreRef.current = draftStore
+  const activeThreadIdRef = useRef<string | null>(state.activeThreadId ?? null)
+  activeThreadIdRef.current = state.activeThreadId ?? null
+  const historyRequestIdRef = useRef<string | null>(state.historyRequestId ?? null)
+  historyRequestIdRef.current = state.historyRequestId ?? null
+  const draftPurgeSeenRef = useRef<Record<string, number>>({
+    ...(state.composerDraftPurgeByThread ?? {}),
+  })
+  useEffect(() => {
+    setDraftStore((prev) => {
+      const res = reconcileDraftPurges(
+        prev,
+        draftPurgeSeenRef.current,
+        state.composerDraftPurgeByThread,
+      )
+      draftPurgeSeenRef.current = res.seenPurgeSeq
+      draftStoreRef.current = res.store
+      return res.store
+    })
+  }, [state.composerDraftPurgeByThread])
+  useEffect(() => {
+    if (!state.activeThreadId) return
+    setDraftStore((prev) => {
+      const next = adoptDraftStore(prev, state.activeThreadId!)
+      draftStoreRef.current = next
+      return next
+    })
+  }, [state.activeThreadId])
+  useEffect(() => {
+    const restores = state.composerRestores
+    if (!restores.length) return
+    const preview = applyQueuedRestores(
+      draftStoreRef.current,
+      restores,
+      activeThreadIdRef.current,
+    )
+    if (!preview.appliedIds.length && !preview.conflictedIds.length) return
+    if (preview.appliedIds.length) {
+      setDraftStore((previous) => {
+        const next = applyQueuedRestores(previous, restores, activeThreadIdRef.current).store
+        draftStoreRef.current = next
+        return next
+      })
+    }
+    dispatch({
+      type: "SETTLE_COMPOSER_RESTORES",
+      appliedIds: preview.appliedIds,
+      conflictedIds: preview.conflictedIds,
+    })
+  }, [state.composerRestores, dispatch])
+  const draftOwner = state.activeThreadId ?? null
+  const text = draftStore.drafts.get(draftOwner) || ""
+  const setText = (next: string) => {
+    setDraftStore((prev) => {
+      const updated = setDraftText(prev, draftOwner, next)
+      draftStoreRef.current = updated
+      return updated
+    })
+  }
+  const reconcileThreadHistory = (threadId: string) => {
+    // Pass the exact correlated `historyRequestId` (matching `agentStore.tsx` `SET_MESSAGES`
+    // guard so authoritative reconciliation replies are never discarded as stale, `R63-P2-01`).
+    const activeReqId = historyRequestIdRef.current
+    const correlatedId =
+      activeThreadIdRef.current === threadId &&
+      activeReqId &&
+      historySelectThreadId(activeReqId) === threadId
+        ? activeReqId
+        : threadHistoryRequestId(threadId)
+    try {
+      const maybePromise = chrome.runtime.sendMessage({
+        type: "thread.select",
+        threadId,
+        id: correlatedId,
+      }) as unknown as Promise<unknown> | undefined
+      if (maybePromise && typeof maybePromise.catch === "function") {
+        maybePromise.catch(() => {})
+      }
+    } catch {
+      /* background may be temporarily unavailable */
+    }
+  }
+  const unconfirmedSends = Object.values(state.pendingChatSends ?? {}).filter(
+    (entry) =>
+      (entry.indeterminate === true || entry.disconnected === true) &&
+      entry.threadId === state.activeThreadId,
+  )
+  const pendingRestore = state.composerRestores.find(
+    (item) => (item.threadId || state.activeThreadId) === state.activeThreadId && item.text,
+  )
+  useEffect(() => {
+    if (
+      state.connectionState === "connected" &&
+      state.activeThreadId &&
+      unconfirmedSends.length > 0
+    ) {
+      reconcileThreadHistory(state.activeThreadId)
+    }
+  }, [state.connectionState, state.activeThreadId, unconfirmedSends.length])
   const [abortSentAt, setAbortSentAt] = useState<number | null>(null)
 
   const sendAbort = () => {
@@ -90,26 +204,94 @@ function CockpitApp() {
     if (!msg || !state.activeThreadId) return
     // clientMessageId + SW `chat.user` broadcast → Side Panel history + local
     // Cockpit compact track (separate React trees; companion does not echo user).
-    const clientMessageId = newTempUserMessageId(state.activeThreadId)
+    const sentThread = state.activeThreadId
+    const clientMessageId = newTempUserMessageId(sentThread)
     dispatch({
       type: "ADD_MESSAGE",
       message: {
         id: clientMessageId,
-        thread_id: state.activeThreadId,
+        thread_id: sentThread,
         role: "user",
         content: msg,
         created_at: new Date().toISOString(),
+        private_material: false,
+        source_taints: 0,
       },
     })
-    chrome.runtime.sendMessage({
-      type: "chat.send",
-      threadId: state.activeThreadId,
-      message: msg,
-      skillIds: state.activeSkillIds,
-      clientMessageId,
+    // Register recovery ownership in `agentStore.pendingChatSends` BEFORE sending so
+    // asynchronous host rejections (`chat.error` / `thread_busy`) restore the draft
+    // until durable acceptance (`chat.user` / `SET_MESSAGES`) retires it (`R60-F09`).
+    dispatch({
+      type: "SET_PENDING_CHAT_SEND",
+      send: {
+        id: clientMessageId,
+        threadId: sentThread,
+        text: msg,
+        primary: true,
+        privateMaterial: false,
+        sourceTaints: 0,
+      },
     })
     dispatch({ type: "SET_PROCESSING", isProcessing: true })
-    setText("")
+    dispatch({ type: "SET_THREAD_BUSY", threadId: sentThread, busy: true })
+    setDraftStore((prev) => {
+      const next = setDraftText(prev, sentThread, "", { clearPrivate: true })
+      draftStoreRef.current = next
+      return next
+    })
+    let settled = false
+    const handleSendReply = (resp?: { ok?: boolean }) => {
+      if (settled) return
+      settled = true
+      const hasLastError = Boolean(chrome.runtime?.lastError)
+      if (!hasLastError && resp?.ok === true) return
+      dispatch({ type: "SET_THREAD_BUSY", threadId: sentThread, busy: false })
+      if (!hasLastError && resp?.ok === false) {
+        // Explicit transport failure: queue restore gated on `requirePending` (preventing
+        // resurrection if the thread was permanently purged in flight) and remove the
+        // rejected optimistic bubble cleanly.
+        dispatch({
+          type: "QUEUE_COMPOSER_RESTORE",
+          requirePending: true,
+          restore: {
+            id: clientMessageId,
+            threadId: sentThread,
+            text: msg,
+            privateMaterial: false,
+            sourceTaints: 0,
+          },
+        })
+        dispatch({ type: "CLEAR_PENDING_CHAT_SEND", id: clientMessageId })
+        dispatch({ type: "REMOVE_MESSAGE", id: clientMessageId, threadId: sentThread })
+      } else {
+        // Indeterminate transport delivery: retain pending send and actively request
+        // authoritative history reconciliation without automatically resending (`R60-F09`, `R62-P2-02`).
+        dispatch({ type: "MARK_PENDING_CHAT_SEND_INDETERMINATE", id: clientMessageId })
+        reconcileThreadHistory(sentThread)
+      }
+      if (activeThreadIdRef.current === sentThread) {
+        dispatch({ type: "SET_PROCESSING", isProcessing: false })
+      }
+    }
+    try {
+      const maybePromise = chrome.runtime.sendMessage(
+        {
+          type: "chat.send",
+          threadId: sentThread,
+          message: msg,
+          private_material: false,
+          source_taints: 0,
+          skillIds: state.activeSkillIds,
+          clientMessageId,
+        },
+        handleSendReply,
+      ) as unknown as Promise<{ ok?: boolean }> | undefined
+      if (maybePromise && typeof maybePromise.then === "function") {
+        maybePromise.then(handleSendReply, () => handleSendReply({ ok: false }))
+      }
+    } catch {
+      handleSendReply({ ok: false })
+    }
   }
 
   const finished = task?.status === "finished"
@@ -340,11 +522,76 @@ function CockpitApp() {
                   {(m.content || "").slice(0, 280)}
                   {(m.content || "").length > 280 ? "…" : ""}
                 </span>
+                {(state.pendingChatSends?.[m.id]?.indeterminate === true ||
+                  state.pendingChatSends?.[m.id]?.disconnected === true) && (
+                  <span style={s.indeterminateTag}> · 待核对</span>
+                )}
               </div>
             ))
           )}
         </div>
       </div>
+
+      {unconfirmedSends.length > 0 && state.activeThreadId && (
+        <div data-testid="cockpit-delivery-unknown" role="status" style={s.recoveryBanner}>
+          <span style={s.recoveryText}>
+            发送结果未知，正在核对对话记录（不会自动重发）
+          </span>
+          <span style={s.recoveryActions}>
+            <button
+              type="button"
+              data-testid="cockpit-delivery-reconcile"
+              style={s.recoverySecondaryBtn}
+              onClick={() => reconcileThreadHistory(state.activeThreadId!)}
+            >
+              重新核对
+            </button>
+          </span>
+        </div>
+      )}
+
+      {pendingRestore && (
+        <div data-testid="cockpit-restore-conflict" role="status" style={s.recoveryBanner}>
+          <span style={s.recoveryText}>
+            上次发送失败的草稿已保留（不会覆盖当前输入）
+          </span>
+          <span style={s.recoveryActions}>
+            <button
+              type="button"
+              data-testid="cockpit-restore-conflict-apply"
+              style={s.recoveryPrimaryBtn}
+              onClick={() => {
+                const owner = pendingRestore.threadId || state.activeThreadId
+                setDraftStore((previous) => {
+                  const next = forceRestoreDraftStore(
+                    previous,
+                    owner,
+                    pendingRestore.text,
+                    pendingRestore.privateMaterial === true,
+                    pendingRestore.sourceTaints,
+                    pendingRestore.threadRefs,
+                  )
+                  draftStoreRef.current = next
+                  return next
+                })
+                dispatch({ type: "ACK_COMPOSER_RESTORES", ids: [pendingRestore.id] })
+              }}
+            >
+              恢复失败草稿
+            </button>
+            <button
+              type="button"
+              data-testid="cockpit-restore-conflict-dismiss"
+              style={s.recoverySecondaryBtn}
+              onClick={() =>
+                dispatch({ type: "ACK_COMPOSER_RESTORES", ids: [pendingRestore.id] })
+              }
+            >
+              忽略
+            </button>
+          </span>
+        </div>
+      )}
 
       <footer style={s.footer}>
         <input
@@ -363,7 +610,12 @@ function CockpitApp() {
             }
           }}
         />
-        <button type="button" style={s.sendBtn} onClick={sendFollowUp} disabled={!text.trim()}>
+        <button
+          type="button"
+          style={s.sendBtn}
+          onClick={sendFollowUp}
+          disabled={!text.trim() || !state.activeThreadId}
+        >
           发送
         </button>
       </footer>
@@ -1014,6 +1266,56 @@ const s: Record<string, CSSProperties> = {
     padding: "12px 14px",
     borderTop: `1px solid ${tokens.darkBorder}`,
     background: tokens.darkBg,
+  },
+  recoveryBanner: {
+    margin: "0 14px 8px",
+    padding: "8px 12px",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    background: tokens.darkElevated,
+    border: `1px solid ${tokens.darkBorder}`,
+    borderLeft: `3px solid ${tokens.darkAccent}`,
+    borderRadius: tokens.radiusMd,
+    color: tokens.darkText,
+    fontSize: 12,
+  },
+  recoveryText: {
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap" as const,
+  },
+  recoveryActions: {
+    display: "flex",
+    gap: 6,
+    flexShrink: 0,
+  },
+  recoveryPrimaryBtn: {
+    border: "none",
+    background: tokens.accent,
+    color: tokens.actionInk,
+    borderRadius: tokens.radiusSm,
+    padding: "3px 10px",
+    fontSize: 12,
+    fontWeight: 600,
+    cursor: "pointer",
+    fontFamily: tokens.font,
+  },
+  recoverySecondaryBtn: {
+    border: `1px solid ${tokens.darkBorder}`,
+    background: "transparent",
+    color: tokens.darkMuted,
+    borderRadius: tokens.radiusSm,
+    padding: "3px 10px",
+    fontSize: 12,
+    cursor: "pointer",
+    fontFamily: tokens.font,
+  },
+  indeterminateTag: {
+    color: tokens.darkAccent,
+    fontSize: 11,
+    fontWeight: 600,
   },
   input: {
     flex: 1,

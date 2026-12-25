@@ -6,6 +6,7 @@ use super::*;
 pub(crate) struct PinnedText {
     text: String,
     names: Vec<String>,
+    taints: crate::store::taints::TaintSet,
     stamp: String,
 }
 
@@ -82,7 +83,8 @@ impl Workspace {
         {
             return Err("续聊所选资料需要已确认的本机模型，请先核对设置或在侧栏继续。".into());
         }
-        let (context, names) = db.context_for_review(&row, &json!({"thread_id":row["id"]}))?;
+        let (context, names, taints) =
+            db.context_for_review_with_taints(&row, &json!({"thread_id":row["id"]}))?;
         let text = context
             .and_then(|v| v["content"].as_str().map(str::to_owned))
             .ok_or("关联资料已变化，请在侧栏核对。")?;
@@ -105,6 +107,7 @@ impl Workspace {
                 db.pack_prefix(db.selected)?,
                 &text,
                 &names,
+                taints.to_mask(),
                 &self.chosen,
                 endpoint.base(),
             ))
@@ -120,6 +123,7 @@ impl Workspace {
         Ok(Some(PinnedText {
             text,
             names,
+            taints,
             stamp: hex::encode(hash.finish().as_ref()),
         }))
     }
@@ -131,7 +135,7 @@ impl Workspace {
         approval: Option<&str>,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<(String, crate::store::taints::TaintSet)>> {
         const CHANGED: &str = "本次发送内容已变化，请重新核对。草稿已保留。";
         let Some(pinned) = materials else {
             return if approval.is_none() {
@@ -150,7 +154,7 @@ impl Workspace {
         let stamp = hex::encode(hash.finish().as_ref());
         if let Some(key) = approval {
             return if key == stamp {
-                Ok(Some(pinned.text))
+                Ok(Some((pinned.text, pinned.taints)))
             } else {
                 Err(CHANGED.into())
             };

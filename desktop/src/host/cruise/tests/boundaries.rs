@@ -58,6 +58,17 @@ fn settings_disconnect_tools_and_even_a_transient_second_socket_retire_approval(
             s.host.server = Some(server);
             s.host.peers.insert(peer);
             s.host.browser.connect(peer, "panel", "original");
+            s.host
+                .browser
+                .negotiate_capabilities(
+                    peer,
+                    &json!({
+                        "type": "client.capabilities",
+                        "id": "cap-b1",
+                        "caps": crate::host::browser::protocol_v2::HOST_V2_CAPS
+                    }),
+                )
+                .unwrap();
             let first = approve_live(s, peer, cx);
             assert_eq!(s.turn_cruise_ticket("ordinary", peer, false), Some(first));
             assert!(s.turn_cruise_ticket("queued", peer, true).is_none());
@@ -260,13 +271,13 @@ fn cruise_policy_checks_both_origins_and_only_auto_pages_with_non_activation_key
             Tier::Full,
             "type",
             json!({"tabId":4,"text":"Search","value":"phrase"}),
-            "auto",
+            "confirm",
         ),
         (
             Tier::Full,
             "fill_form",
             json!({"tabId":4,"fields":[{"text":"Search","value":"phrase"}]}),
-            "auto",
+            "confirm",
         ),
     ] {
         let mut state = State::default();
@@ -334,6 +345,17 @@ fn switching_provider_or_delivering_a_second_panel_connection_resets_a_live_gran
             s.host.server = Some(server);
             s.host.peers.insert(peer);
             s.host.browser.connect(peer, "panel", "first");
+            s.host
+                .browser
+                .negotiate_capabilities(
+                    peer,
+                    &json!({
+                        "type": "client.capabilities",
+                        "id": "cap-b2",
+                        "caps": crate::host::browser::protocol_v2::HOST_V2_CAPS
+                    }),
+                )
+                .unwrap();
             for provider in [Provider::Responses, Provider::Local] {
                 s.model.update(cx, |m, cx| m.set_value("same-model", w, cx));
                 s.settings(true, w, cx);
@@ -393,6 +415,9 @@ fn protocol_requires_the_destination_as_well_as_the_reviewed_document_site() {
             }),
         )
         .unwrap();
-    assert_eq!(events[0].1["type"], "tool.execute");
-    assert_eq!(events[0].1["params"]["target_url"], ARTICLE);
+    // Per `docs/ROADMAP.md §3.3C`, `ExternalProtocolOrDownload` (`open_article`) ALWAYS
+    // requires per-action confirmation even when both source and destination origins are listed!
+    assert_eq!(events[0].1["type"], "security.confirmation.request");
+    assert_eq!(events[0].1["action_class"], "ExternalProtocolOrDownload");
+    assert_eq!(state.active.as_ref().unwrap().remaining, LIMIT);
 }

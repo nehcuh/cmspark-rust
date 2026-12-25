@@ -11,6 +11,22 @@ pub(in crate::host) struct McpGrant {
     catalogs: HashMap<String, Catalog>,
     allowed: Vec<String>,
 }
+#[cfg(test)]
+impl McpGrant {
+    pub(crate) fn insert_catalog_for_test(&mut self, server: &str, data: Value) {
+        let entry = self
+            .entries
+            .iter()
+            .find(|p| p.name == server)
+            .expect("selected MCP server profile");
+        let prepared = entry
+            .prepare(crate::execution::Mode::List, "", "")
+            .expect("prepare list");
+        let identity = profile::identity(&prepared).expect("profile identity");
+        self.catalogs
+            .insert(server.to_owned(), Catalog { data, identity });
+    }
+}
 fn selected(db: &Store, row: &Value) -> Option<Vec<Profile>> {
     if row["mcp_selection_mode"] != "manual"
         || row["execution_policy"] == "plan_readonly"
@@ -71,11 +87,18 @@ enum Stage {
 pub(super) struct Prompt {
     pub(super) thread: String,
     ticket: u64,
+    op_id: i64,
     server: String,
     function: String,
     identity: String,
     stage: Stage,
     reply: async_channel::Sender<Outcome>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    sent_to_executor: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    effect_verified_release: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    approval_wait_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    active_clock: std::sync::Arc<crate::host::ActiveClock>,
+    dispatch_gate: std::sync::Arc<std::sync::atomic::AtomicU8>,
     pub(super) preview: String,
 }
 impl Host {
@@ -101,6 +124,31 @@ impl Host {
             .then_some(grant)
     }
 
+    pub(in crate::host) fn validate_mcp_preflight(
+        &self,
+        db: &Store,
+        ticket: u64,
+        name: &str,
+        args: &Value,
+    ) -> Result<()> {
+        if self.plugins.pending.is_some()
+            || self.plugins.running.is_some()
+            || self.plugins.retained().is_some()
+        {
+            return Err(BUSY.into());
+        }
+        let grant = self.grant(db, ticket, name).ok_or(EXPIRED)?;
+        let entry = grant
+            .entries
+            .iter()
+            .find(|p| args["server"] == p.name)
+            .ok_or(EXPIRED)?;
+        let prepared =
+            catalog::validate_operation(entry, name, args, grant.catalogs.get(&entry.name))?;
+        let _ = profile::identity(&prepared)?;
+        Ok(())
+    }
+
     pub(in crate::host) fn dispatch_mcp(
         &mut self,
         db: &Store,
@@ -122,15 +170,23 @@ impl Host {
             .ok_or(EXPIRED)?;
         let prepared = catalog::operation(entry, call, grant.catalogs.get(&entry.name))?;
         let (reply, rx) = async_channel::bounded(1);
+        call.active_clock.begin_approval();
         let prompt = Prompt {
             thread: live.turn.thread.clone(),
             ticket: call.ticket,
+            op_id: call.op_id.load(Ordering::Acquire),
             server: entry.name.clone(),
             function: call.name.clone(),
             identity: profile::identity(&prepared)?,
             preview: prepared.preview.clone(),
             stage: Stage::Prepare(prepared),
             reply,
+            cancel: call.cancel.clone(),
+            sent_to_executor: call.sent_to_executor.clone(),
+            effect_verified_release: call.effect_verified_release.clone(),
+            approval_wait_ms: call.approval_wait_ms.clone(),
+            active_clock: call.active_clock.clone(),
+            dispatch_gate: call.dispatch_gate.clone(),
         };
         self.plugins.pending = Some(Pending {
             ticket: Uuid::new_v4(),
@@ -149,10 +205,44 @@ impl Prompt {
     pub(super) fn working(&self) -> bool {
         matches!(self.stage, Stage::Running(..))
     }
+    pub(super) fn record_approval_wait(&self, wait: Duration) {
+        let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        self.approval_wait_ms.fetch_add(ms, Ordering::AcqRel);
+        if self.active_clock.in_approval() {
+            self.active_clock.end_approval();
+        } else {
+            self.active_clock.add_approval_wait(wait);
+        }
+    }
     pub(super) fn deny(&self) {
-        let _ = self
-            .reply
-            .try_send(Ok(json!({"success":false,"error_code":"user_denied"})));
+        match &self.stage {
+            Stage::Prepare(_) => {
+                let _ = self.reply.try_send(Ok(json!({
+                    "success": false,
+                    "error_code": "user_denied",
+                    "proven_not_dispatched": true,
+                    "dispatched": false,
+                })));
+            }
+            Stage::Running(..) => {
+                // Execution has already started without a trustworthy terminal
+                // receipt: stopping/expiring MUST NOT report `user_denied`
+                // (which would suppress OutcomeUnknown).
+                self.cancel();
+                let _ = self
+                    .reply
+                    .try_send(Err(crate::inference::OUTCOME_UNKNOWN_NOTICE.into()));
+            }
+            Stage::Release(_) => {
+                let _ = self.reply.try_send(Ok(json!({
+                    "success": false,
+                    "error_code": "user_denied",
+                    "disclosure_denied": true,
+                    "dispatched": true,
+                    "effect_verified": true,
+                })));
+            }
+        }
     }
     fn valid(&self, s: &Workspace) -> bool {
         !self.reply.is_closed()
@@ -188,6 +278,41 @@ impl Prompt {
         }
         match self.stage {
             Stage::Prepare(prepared) => {
+                // Durable dispatch recording + cancellable dispatch gate BEFORE
+                // launching the MCP execution thread (P0-F, P0-05A).
+                let db = s.local.as_ref().ok_or("离线状态下无法持久化派发状态。")?;
+                let side_effect = crate::inference::is_side_effect_tool(&self.function);
+                if self.op_id > 0 {
+                    db.mark_operation_dispatched(
+                        self.op_id,
+                        self.ticket,
+                        &self.function,
+                        side_effect,
+                    )?;
+                } else {
+                    db.mark_pending_dispatched_for_ticket(
+                        self.ticket,
+                        &self.function,
+                        side_effect,
+                    )?;
+                }
+                if self.cancel.load(Ordering::Acquire)
+                    || self.active_clock.is_expired()
+                    || !crate::host::try_commit_dispatch_gate(&self.dispatch_gate)
+                {
+                    db.settle_unsent_dispatch(self.op_id, &self.function);
+                    let _ = self
+                        .reply
+                        .try_send(Err("本轮执行时间超出时间上限，未向执行器派发。".into()));
+                    return Err("本轮执行时间超出时间上限，未向执行器派发。".into());
+                }
+                self.sent_to_executor.store(true, Ordering::Release);
+                // Clear any prior browser target cached on this live run once an MCP
+                // side-effect dispatches so stopping during MCP can NEVER inherit an earlier
+                // browser operation's tab ID (`R47-P1-08`).
+                if side_effect && let Some(run) = s.host.live.get_mut(&self.ticket) {
+                    run.last_dispatched_target = None;
+                }
                 self.stage = Self::execute(prepared)?;
                 s.host.plugins.pending = Some(Pending {
                     ticket: Uuid::new_v4(),
@@ -229,8 +354,20 @@ impl Prompt {
 
 impl State {
     pub(in crate::host) fn retire_mcp(&mut self, ticket: u64) {
-        self.pending
-            .take_if(|p| matches!(&p.action,Action::Mcp(q) if q.ticket==ticket));
+        if let Some(p) = self
+            .pending
+            .take_if(|p| matches!(&p.action,Action::Mcp(q) if q.ticket==ticket))
+            && let Action::Mcp(q) = &p.action
+        {
+            q.deny();
+        }
+    }
+    pub(in crate::host) fn in_flight_mcp(&self, thread: &str) -> Option<&'static str> {
+        let p = self.pending.as_ref()?;
+        match &p.action {
+            Action::Mcp(q) if q.thread == thread && q.working() => Some("mcp"),
+            _ => None,
+        }
     }
 }
 impl Workspace {
@@ -284,7 +421,11 @@ impl Workspace {
             Err(TryRecvError::Empty) => return,
             Ok(Ok(data)) => data,
             _ => {
-                self.host.plugins.pending = None;
+                if let Some(p) = self.host.plugins.pending.take()
+                    && let Action::Mcp(q) = &p.action
+                {
+                    q.deny();
+                }
                 self.notice =
                     "MCP 操作中断、结果过大或可能含敏感信息，未向模型发送。请核对操作是否生效。"
                         .into();
@@ -298,6 +439,27 @@ impl Workspace {
         let Action::Mcp(q) = &mut p.action else {
             return;
         };
+        // Settle executor completion durably as `ok` for the exact `op_id`
+        // BEFORE entering Stage::Release review. Never enter Stage::Release
+        // when settlement fails or store is absent (R3-P1-06).
+        let settled = match &self.local {
+            Some(db) => db.settle_operation_ok_by_id(q.op_id, q.ticket, &q.function),
+            None => Err("本地存储不可用，无法保存 MCP 执行状态。".into()),
+        };
+        if let Err(e) = settled {
+            if let Some(p) = self.host.plugins.pending.take()
+                && let Action::Mcp(q) = p.action
+            {
+                let _ = q.reply.try_send(Err(format!(
+                    "MCP 执行完成但状态保存失败，已阻止结果外发：{e}"
+                )));
+            }
+            self.notice = format!("MCP 状态保存失败，已阻止进入核对：{e}");
+            cx.notify();
+            return;
+        }
+        q.effect_verified_release.store(true, Ordering::Release);
+        q.active_clock.begin_approval();
         q.preview = format!("连接  {}\n{data:#}", q.server);
         q.stage = Stage::Release(data);
         p.ticket = Uuid::new_v4();

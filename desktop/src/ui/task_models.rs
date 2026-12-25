@@ -154,6 +154,7 @@ impl Workspace {
     }
 
     fn save_task_action(&mut self, action: Value, cx: &mut Context<Self>) {
+        let active_chat_fp = self.current_receiver().map(|r| r.fingerprint());
         let (Some(db), Some(editor)) = (&self.local, &mut self.task_models) else {
             return;
         };
@@ -166,9 +167,12 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let reply = db.host_config(&json!({
-            "type":"model.center.save","config_revision":editor.state["config_revision"],"action":action
-        }));
+        let reply = db.host_config_for_active_chat(
+            &json!({
+                "type":"model.center.save","config_revision":editor.state["config_revision"],"action":action
+            }),
+            Some(active_chat_fp.as_deref()),
+        );
         editor.remove = None;
         if reply.response["type"] == "model.center.state" {
             editor.state = reply.response;
@@ -182,6 +186,13 @@ impl Workspace {
                 }
             };
             self.host_config_changed();
+            self.reconcile_receiver_transition(
+                reply.model_changed,
+                reply.minutes_changed,
+                reply.old_pinned_minutes_fp,
+                true,
+                cx,
+            );
         } else {
             self.notice = match name(&reply.response["error"]) {
                 "CONFIG_REVISION_CONFLICT" => {
