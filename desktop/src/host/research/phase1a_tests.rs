@@ -497,7 +497,8 @@ fn sidepanel_public_research_v1_compatible_abort_and_non_public_rejection(cx: &m
     let (ws_server, mut socket, peer, _wire_rx) = paired(dir.path(), false);
     let (win, app) = crate::tests::fixture(cx, false);
     let (tx, rx) = async_channel::bounded(64);
-    let ui_tx = cx
+    let (stx, srx) = async_channel::unbounded();
+    let (ui_tx, ui_stx) = cx
         .update_window(win, |_, w, cx| {
             app.update(cx, |s, cx| {
                 s.page(AppPage::Settings, w, cx);
@@ -531,7 +532,10 @@ fn sidepanel_public_research_v1_compatible_abort_and_non_public_rejection(cx: &m
                 let db = s.local.as_ref().unwrap();
                 db.host_create(&json!({"id": "sp-thread"})).unwrap();
                 db.host_create(&json!({"id": "ref-thread"})).unwrap();
-                std::mem::replace(&mut s.tx, tx)
+                (
+                    std::mem::replace(&mut s.tx, tx),
+                    std::mem::replace(&mut s.settlement_tx, stx),
+                )
             })
         })
         .unwrap();
@@ -552,6 +556,9 @@ fn sidepanel_public_research_v1_compatible_abort_and_non_public_rejection(cx: &m
     loop {
         while let Ok(ev) = rx.try_recv() {
             ui_tx.try_send(ev).unwrap();
+        }
+        while let Ok(env) = srx.try_recv() {
+            ui_stx.try_send(env).unwrap();
         }
         cx.run_until_parked();
         if cx.update(|cx| !app.read(cx).busy()) {
@@ -613,6 +620,9 @@ fn sidepanel_public_research_v1_compatible_abort_and_non_public_rejection(cx: &m
         while let Ok(ev) = rx.try_recv() {
             ui_tx.try_send(ev).unwrap();
         }
+        while let Ok(env) = srx.try_recv() {
+            ui_stx.try_send(env).unwrap();
+        }
         cx.run_until_parked();
         if cx.update(|cx| !app.read(cx).busy()) {
             break;
@@ -669,6 +679,9 @@ fn sidepanel_public_research_v1_compatible_abort_and_non_public_rejection(cx: &m
     loop {
         while let Ok(ev) = rx.try_recv() {
             ui_tx.try_send(ev).unwrap();
+        }
+        while let Ok(env) = srx.try_recv() {
+            ui_stx.try_send(env).unwrap();
         }
         cx.run_until_parked();
         if cx.update(|cx| !app.read(cx).busy()) {
@@ -33613,7 +33626,8 @@ fn phase1a_round38_remediation_contracts(cx: &mut TestAppContext) {
     let (ws_server, mut socket, peer, _wire_rx) = paired(dir.path(), false);
     let (win, app) = crate::tests::fixture(cx, false);
     let (tx, rx) = async_channel::bounded(64);
-    let ui_tx = cx
+    let (stx, srx) = async_channel::unbounded();
+    let (ui_tx, ui_stx) = cx
         .update_window(win, |_, w, cx| {
             app.update(cx, |s, cx| {
                 s.page(AppPage::Settings, w, cx);
@@ -33647,7 +33661,10 @@ fn phase1a_round38_remediation_contracts(cx: &mut TestAppContext) {
                 );
                 let db = s.local.as_ref().unwrap();
                 db.host_create(&json!({"id": "sp-r38"})).unwrap();
-                std::mem::replace(&mut s.tx, tx)
+                (
+                    std::mem::replace(&mut s.tx, tx),
+                    std::mem::replace(&mut s.settlement_tx, stx),
+                )
             })
         })
         .unwrap();
@@ -33791,6 +33808,9 @@ fn phase1a_round38_remediation_contracts(cx: &mut TestAppContext) {
     loop {
         while let Ok(ev) = rx.try_recv() {
             ui_tx.try_send(ev).unwrap();
+        }
+        while let Ok(env) = srx.try_recv() {
+            ui_stx.try_send(env).unwrap();
         }
         cx.run_until_parked();
         if cx.update(|cx| !app.read(cx).busy()) {
@@ -34089,7 +34109,8 @@ fn phase1a_round39_remediation_contracts(cx: &mut TestAppContext) {
         let (ws_server, mut socket, peer, _wire_rx) = paired(dir.path(), false);
         let (win, app) = crate::tests::fixture(cx, false);
         let (tx, rx) = async_channel::bounded(64);
-        let ui_tx = cx
+        let (stx, srx) = async_channel::unbounded();
+        let (ui_tx, ui_stx) = cx
             .update_window(win, |_, w, cx| {
                 app.update(cx, |s, cx| {
                     s.page(AppPage::Settings, w, cx);
@@ -34122,7 +34143,10 @@ fn phase1a_round39_remediation_contracts(cx: &mut TestAppContext) {
                     );
                     let db = s.local.as_ref().unwrap();
                     db.host_create(&json!({"id": "sp-r39-regen"})).unwrap();
-                    std::mem::replace(&mut s.tx, tx)
+                    (
+                        std::mem::replace(&mut s.tx, tx),
+                        std::mem::replace(&mut s.settlement_tx, stx),
+                    )
                 })
             })
             .unwrap();
@@ -34134,6 +34158,9 @@ fn phase1a_round39_remediation_contracts(cx: &mut TestAppContext) {
             loop {
                 while let Ok(ev) = rx.try_recv() {
                     ui_tx.try_send(ev).unwrap();
+                }
+                while let Ok(env) = srx.try_recv() {
+                    ui_stx.try_send(env).unwrap();
                 }
                 cx.run_until_parked();
                 if cx.update(|cx| !app.read(cx).busy()) {
@@ -34661,7 +34688,8 @@ fn phase1a_round41_remediation_contracts(cx: &mut TestAppContext) {
         let (ws_server, mut sock, peer, _wire_rx) = paired(dir.path(), false);
         let (win, app) = crate::tests::fixture_with_store(cx, disk_store, false);
         let (tx, rx) = async_channel::bounded(64);
-        let ui_tx = cx
+        let (stx, srx) = async_channel::unbounded();
+        let (ui_tx, ui_stx) = cx
             .update_window(win, |_, w, cx| {
                 app.update(cx, |s, cx| {
                     s.page(AppPage::Settings, w, cx);
@@ -34694,7 +34722,10 @@ fn phase1a_round41_remediation_contracts(cx: &mut TestAppContext) {
                     let db = s.local.as_mut().unwrap();
                     db.host_create(&json!({"id": "sp-r41-off"})).unwrap();
                     db.set_busy_timeout_for_test(Duration::from_millis(20));
-                    std::mem::replace(&mut s.tx, tx)
+                    (
+                        std::mem::replace(&mut s.tx, tx),
+                        std::mem::replace(&mut s.settlement_tx, stx),
+                    )
                 })
             })
             .unwrap();
@@ -34704,6 +34735,9 @@ fn phase1a_round41_remediation_contracts(cx: &mut TestAppContext) {
             loop {
                 while let Ok(ev) = rx.try_recv() {
                     ui_tx.try_send(ev).unwrap();
+                }
+                while let Ok(env) = srx.try_recv() {
+                    ui_stx.try_send(env).unwrap();
                 }
                 cx.run_until_parked();
                 if cx.update(|cx| !app.read(cx).busy()) {
@@ -41821,7 +41855,8 @@ fn phase1a_round63_remediation_contracts(cx: &mut TestAppContext) {
         // 6a. Extension-ABSENT desktop (server == None, peers.is_empty())
         let (win, app) = crate::tests::fixture(cx, false);
         let (tx, rx) = async_channel::bounded(128);
-        let ui_tx = cx
+        let (stx, srx) = async_channel::unbounded();
+        let (ui_tx, ui_stx) = cx
             .update_window(win, |_, w, cx| {
                 app.update(cx, |s, cx| {
                     assert!(
@@ -41871,7 +41906,10 @@ fn phase1a_round63_remediation_contracts(cx: &mut TestAppContext) {
                         },
                         cx,
                     );
-                    std::mem::replace(&mut s.tx, tx)
+                    (
+                        std::mem::replace(&mut s.tx, tx),
+                        std::mem::replace(&mut s.settlement_tx, stx),
+                    )
                 })
             })
             .unwrap();
@@ -41890,6 +41928,9 @@ fn phase1a_round63_remediation_contracts(cx: &mut TestAppContext) {
                             stages.push(stage.to_string());
                         }
                         ui_tx.try_send(ev).unwrap();
+                    }
+                    while let Ok(env) = srx.try_recv() {
+                        ui_stx.try_send(env).unwrap();
                     }
                     cx.run_until_parked();
                     if cx.update(|cx| !app.read(cx).busy()) {

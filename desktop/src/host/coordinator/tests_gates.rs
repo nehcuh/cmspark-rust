@@ -15078,7 +15078,7 @@ fn phase2b_r12_tools_disable_sidepanel_abort_confirm_stop_mini_and_settings_repa
                 cx.notify();
             });
             w.render_frame(cx);
-            assert!(w.find("research-surface-main").visible());
+            assert!(w.find("research-surface-main").bounds().size.width > gpui_kit::px(0.));
         })
         .unwrap();
 

@@ -1558,7 +1558,15 @@ impl Store {
 
     #[cfg(test)]
     pub(crate) fn vacuum_snapshot_for_crash_test(&self, target_file: &Path) -> Result<()> {
-        let path_str = target_file
+        // Resolve system directory aliases (e.g. `/var` -> `/private/var` on macOS)
+        // because `self.db` is opened with `SQLITE_OPEN_NOFOLLOW`, which `VACUUM INTO` inherits.
+        let parent = target_file.parent().ok_or("missing snapshot parent dir")?;
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let canonical_target = parent
+            .canonicalize()
+            .map_err(|e| e.to_string())?
+            .join(target_file.file_name().ok_or("missing snapshot filename")?);
+        let path_str = canonical_target
             .to_str()
             .ok_or("invalid path")?
             .replace('\'', "''");
