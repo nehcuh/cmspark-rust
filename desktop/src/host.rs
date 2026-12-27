@@ -914,6 +914,9 @@ fn is_chrome_source_tool(name: &str) -> bool {
             .any(|t| t["function"]["name"] == name)
 }
 
+// Match the visible switch names. Never ask for every category just to retry.
+const TOOL_GRANT_GUIDANCE: &str = "当前模型接收方尚未授权所需工具的外发类别。请到「设置 → 浏览器扩展」核对模型和地址。分工或资料核对需「本机文件外发」，读取 Chrome 当前页请核对「标签元数据外发」和「已登录 Chrome 外发」。只开启本次需要且你愿意授权的类别，再回原对话重新发送。";
+
 pub(in crate::host) fn tool_required_categories(
     name: &str,
 ) -> &'static [store::taints::DataCategory] {
@@ -4711,11 +4714,7 @@ impl Workspace {
                         tool_name_for_digest: None,
                     },
                 );
-                self.fail_ticket_now(
-                    ticket,
-                    "当前模型接收方尚未授权所需工具的外发类别，请在设置中为该接收方单独授权后重试。"
-                        .into(),
-                );
+                self.fail_ticket_now(ticket, TOOL_GRANT_GUIDANCE.into());
                 return;
             }
         }

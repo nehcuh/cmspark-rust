@@ -2473,10 +2473,7 @@ impl Workspace {
                     })
                 });
                 if !any_permitted {
-                    return Err(
-                        "当前模型接收方尚未授权所需工具的外发类别，请在设置中为该接收方单独授权后重试。"
-                            .into(),
-                    );
+                    return Err(crate::host::TOOL_GRANT_GUIDANCE.into());
                 }
             }
         }
