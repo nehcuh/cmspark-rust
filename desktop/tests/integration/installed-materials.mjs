@@ -27,7 +27,7 @@ const boardCard = board + ' [aria-label="当前材料核对"][data-testid="mater
 const pass = label => console.log("PASS", label)
 const element = s => "document.querySelector(" + JSON.stringify(s) + ")"
 
-export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contains, compose, outcomes }) {
+export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contains, compose, outcomes, idle }) {
   const { send, click } = pipe
   const pilot = process.argv.includes("--materials") && process.argv.includes("--pilot-ui") &&
     !process.argv.some(arg => ["--fleet", "--sequential", "--progress-only", "--visual"].includes(arg))
@@ -209,7 +209,25 @@ export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contai
     await prove(chat)
     if (pilot) await narrowCard(chat, expected + " chat")
     const card = current(boardCard, status)
-    if (!await visible(card)) await tap(chat + " button")
+    if (!await visible(card)) {
+      // An incoming final message can still move the card under the mouse.
+      // Wait for the visible control to settle, then make exactly one click.
+      const link = chat + " button"
+      let last
+      await wait(expected + " stable board link", async () => {
+        if (!await idle() || !await visible(link)) return false
+        const box = await dom(`(() => {
+          const e = ${element(link)}
+          if (e?.textContent.trim() !== "查看当前任务板" || e.disabled) return null
+          const r = e.getBoundingClientRect()
+          return [r.x, r.y, r.width, r.height].join(",")
+        })()`)
+        const stable = !!box && box === last
+        last = box
+        return stable
+      })
+      await tap(link)
+    }
     await wait(expected + " current board", () => visible(card))
     await prove(card)
     const sources = card + " > details:last-of-type"

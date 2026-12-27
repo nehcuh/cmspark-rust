@@ -396,12 +396,12 @@ async function testPanel({ chrome, extension, origin, outcomes, phase }, pipe) {
       const { sequentialSteps } = await import("./installed-sequential.mjs")
       if (!process.argv.includes("--baseline")) {
         const { addMaterialSteps } = await import("./installed-materials.mjs")
-        addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contains, compose, outcomes })
+        addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contains, compose, outcomes, idle })
       }
       sequentialSteps(steps, { panel, pipe, dom, tap, visible, contains, compose, outcomes, idle, chat, page })
     } else {
       const { addMaterialSteps } = await import("./installed-materials.mjs")
-      addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contains, compose, outcomes })
+      addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contains, compose, outcomes, idle })
     }
     if (process.argv.includes("--visual")) {
       const { addVisualSteps } = await import("./installed-visual-review.mjs")
