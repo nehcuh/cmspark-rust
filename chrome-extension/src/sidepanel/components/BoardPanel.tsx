@@ -88,9 +88,16 @@ export function BoardPanel() {
   const done = tasks.filter(t => t.done).length
   const closed = board?.status === "completed"
   const open = board?.status === "open"
+  const canGuide = open && !!current && !current.readOnly && !historyRun && !readError
   const disabled = !!busy || hintWaiting
   const ready = !disabled && !!hint.trim()
   const status = closed ? "已完成" : !open ? "已停止" : board?.materialCheck?.status === "stale_input" ? "需重新核对"
+    : board?.materialCheck?.status === "records_absent" ? "待补测试记录"
+    : board?.materialCheck?.status === "conflict" ? "记录冲突"
+    : board?.materialCheck?.status === "version_mismatch" ? "测试版本不匹配"
+    : board?.materialCheck?.status === "incomplete" ? "待补通过记录"
+    : board?.materialCheck?.status === "unavailable" ? "请刷新核对结果"
+    : canGuide && tasks.some(t => t.retryable) ? "有步骤可单独重做"
     : tasks.length && done === tasks.length ? "待确认结束" : "进行中"
   return (
     <div style={s.wrap}>
@@ -128,8 +135,8 @@ export function BoardPanel() {
               {!!tasks.length && <span style={{ fontVariantNumeric: "tabular-nums" }}>{done} / {tasks.length} 步</span>}
             </div>
             {board.goal && <div style={{ ...s.body, fontWeight: 550 }}>{board.goal}</div>}
-            {open && tasks.some(t => t.ready) && !current?.readOnly && <div style={s.body}>
-              在对话中告诉助手先做哪一步。每次分派前都需要你确认。
+            {canGuide && tasks.some(t => t.ready) && <div style={s.body}>
+              在对话中告诉助手先做哪一步。每次分派前都需要你确认。请核对步骤、材料和工具权限。
             </div>}
             {!!tasks.length && <div role="progressbar" aria-label="已完成步骤" aria-valuenow={done}
               aria-valuemin={0} aria-valuemax={tasks.length} style={s.track}>
@@ -159,6 +166,9 @@ export function BoardPanel() {
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontSize: 11, color: t.done ? tokens.accentText : tokens.textSecondary }}>{t.label}</div>
                 <div style={s.body}>{t.description}</div>
+                {canGuide && t.retryable && <div style={s.body}>
+                  可在原对话发送「只重做第 {i + 1} 步，保留其他结果」。确认后才会重做。
+                </div>}
               </div>
             </div>)}
           </Section>}
@@ -210,8 +220,8 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 }
 
 const s: Record<string, React.CSSProperties> = {
-  wrap: { padding: 12, fontSize: 12, color: tokens.text, lineHeight: 1.55, overflowWrap: "anywhere", maxHeight: "min(65vh, 560px)", overflow: "auto" },
-  head: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 },
+  wrap: { padding: 12, minWidth: 0, fontSize: 12, color: tokens.text, lineHeight: 1.55, overflowWrap: "anywhere", maxHeight: "min(65vh, 560px)", overflow: "auto" },
+  head: { display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 },
   link: { color: tokens.accentText, border: 0, background: "transparent", padding: "5px 8px", fontSize: 12, cursor: "pointer" },
   overview: { marginTop: 8, padding: "10px 12px", borderRadius: 12, background: tokens.accentSoft },
   body: { whiteSpace: "pre-wrap", marginBlock: 3, unicodeBidi: "plaintext" },

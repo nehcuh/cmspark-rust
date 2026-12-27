@@ -151,6 +151,17 @@ test("next increments once, historical reads stay read-only and an interrupted r
     render()
     receive({ ...reply, id: before })
     assert.doesNotMatch(render().html, /开始下一项任务|核对库存/)
+    const interrupted = { ...next, intents: [
+      { id: "prior", description: "已核对标价", status: "done" },
+      { ...next.intents[0], runtime_status: "interrupted" },
+    ] }
+    receive({ ...second, id: last().id, raw_board: interrupted })
+    const recovered = render()
+    assert.match(recovered.html, /有步骤可单独重做.*材料和工具权限.*已中断.*对比定价.*只重做第 2 步，保留其他结果.*确认后才会重做/)
+    assert.doesNotMatch(recovered.html, /只重做第 1 步/)
+    recovered.button("刷新")()
+    receive({ ...second, id: last().id, raw_board: interrupted, writable: false })
+    assert.doesNotMatch(render().html, /只重做第|每次分派前|有步骤可单独重做/)
     assert.ok(sent.every(m => ["board.get", "board.next", "board.add_hint"].includes(m.type)))
   } finally {
     for (const effect of effects.values()) effect.cleanup?.()

@@ -344,6 +344,13 @@ impl Workspace {
         let Some(db) = &self.local else { return area };
         let d = &self.delivery_editor;
         let running = d.stop.is_some();
+        if !running
+            && d.partial.is_none()
+            && let Some((work, report)) = &d.outcome
+            && let Some(review) = report.blind.filter(|review| !review.revealed)
+        {
+            return area.child(self.blind_results(work, report, review, cx));
+        }
         let mut area = area;
         match db.methods() {
             Ok(saved) if !saved.is_empty() => {
@@ -676,9 +683,12 @@ impl Workspace {
                 ),
             );
         }
+        // Do not disclose the baseline while the other reports are arriving.
+        // A stopped or failed comparison still exposes all recoverable steps.
         let partial = d
             .partial
             .as_ref()
+            .filter(|_| !running)
             .map(|(work, report, _)| (work, report, false));
         let last = d
             .outcome
@@ -739,6 +749,13 @@ impl Workspace {
                 form = form.child(muted("上次完整结果", cx));
             }
             if group && complete {
+                if let Some(review) = report.blind.filter(|review| review.revealed) {
+                    form = form.child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(review.summary()),
+                    );
+                }
                 form = form.child(muted(report.comparison(), cx));
             }
             for (i, row) in report.rows.iter().enumerate() {

@@ -15,6 +15,7 @@ use std::sync::{
 };
 pub(crate) use work::Mode;
 use work::{Outcome, Work};
+mod blind;
 mod drafts;
 #[cfg(test)]
 mod expert_review_tests;

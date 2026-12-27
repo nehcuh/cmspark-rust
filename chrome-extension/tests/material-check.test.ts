@@ -68,8 +68,13 @@ test("lookup, complete materials, missing evidence and version mismatch stay dis
   assert.doesNotMatch(only, /查看当前任务板|选择资料/)
   assert.match(show(complete), /各项均有通过记录.*不代表已批准发布/)
   const missing = items.map(item => ({ item, passed_by: [], failed_by: [] }))
-  assert.match(show({ ...complete, status: "records_absent", sources: [change, policy], claims: missing }),
-    /缺少测试记录.*checkout.*refund/)
+  const absent = readMaterialCheck({ ...complete, status: "records_absent", sources: [change, policy], claims: missing })!
+  assert.match(render(absent).visible, /本次所选资料缺少测试记录.*是否已执行测试仍需确认.*checkout.*refund/)
+  assert.match(render(absent).visible, /目标版本 r2 的测试记录.*按需.*变更清单和验收规则.*原对话.*再次确认.*接收模型和所选原件.*单独批准.*选择资料/)
+  for (const view of [render(absent, true), render(absent, false, true)]) {
+    assert.match(view.visible, /本次所选资料缺少测试记录/)
+    assert.doesNotMatch(view.all, /勾选|选择资料|请重新核对测试覆盖/)
+  }
   assert.match(show({ ...complete, status: "version_mismatch", sources: [change, policy, { ...passed, tested: "r1" }], claims: missing }),
     /现有测试针对 r1.*不能作为 r2.*checkout.*refund/)
   const partial = show({ ...complete, status: "incomplete", claims: [claims[0], missing[1]] })

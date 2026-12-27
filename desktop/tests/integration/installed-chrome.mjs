@@ -1,6 +1,7 @@
 // Run with CMSPARK_TEST_CHROME pointing to Chrome for Testing and the production
 // extension already built. This manual harness never drives the desktop, touches
-// the clipboard, contacts an actual model or attaches a debugger to the browser.
+// the clipboard or attaches to an existing browser. Only --blind-pilot forwards
+// exact, expected test prompts to an explicitly loaded model on loopback.
 import { spawn, execFileSync } from "node:child_process"
 import { createHash, X509Certificate } from "node:crypto"
 import { once } from "node:events"
@@ -17,7 +18,8 @@ const visual = process.argv.includes("--visual") ? await import("./installed-vis
 const sequential = process.argv.includes("--sequential") ? await import("./installed-sequential.mjs") : null
 const turnReferences = process.argv.includes("--turn-references") ? await import("./installed-turn-references.mjs") : null
 const paths = process.argv.includes("--paths") || process.argv.includes("--public-only")
-const modelName = "fixture"
+const pilot = process.argv.includes("--blind-pilot") ? await import("./installed-blind-pilot.mjs") : null
+const modelName = pilot ? pilot.model : "fixture"
 const modelPort = 19732
 const marker = "LOOPBACK_VISIBLE_TEXT-" + crypto.randomUUID()
 const switched = "SECOND_VISIBLE_TEXT-" + crypto.randomUUID()
@@ -221,7 +223,7 @@ function modelHandler(origin, outcomes) {
         res.writeHead(400).end()
         return
       }
-      const result = reply(request, origin)
+      const result = pilot ? await pilot.receive(request) : reply(request, origin)
       // Log only our fixed response labels, never a request, title or message.
       outcomes.push(result.tool_calls?.[0].function.name || result.fixtureLabel || result.content)
       delete result.fixtureLabel

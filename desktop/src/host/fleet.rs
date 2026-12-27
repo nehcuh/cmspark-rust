@@ -827,7 +827,7 @@ pub(crate) fn material_notice(check: &Value) -> String {
         Some("materials_complete") => "目标版本的验收项都有通过记录，仍需人工确认",
         Some("conflict") => "通过和失败记录冲突，不能结项",
         Some("version_mismatch") => "测试与目标版本不符，不能结项",
-        Some("records_absent") => "没有测试记录，不能结项",
+        Some("records_absent") => "本次所选资料中没有测试记录，不能结项",
         _ => "测试记录不全，不能结项",
     };
     let list = |key: &str| {
@@ -845,6 +845,9 @@ pub(crate) fn material_notice(check: &Value) -> String {
     )];
     if check["status"] == "version_mismatch" {
         lines.push(format!("现有测试版本 · {}", list("observed_versions")));
+    }
+    if check["status"] == "records_absent" {
+        lines.push("是否已执行测试仍需确认。请在原对话补选目标版本的测试记录，与变更清单和验收规则一起重新核对。".into());
     }
     for (key, caption) in [
         ("items", "验收项"),
@@ -1079,6 +1082,9 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
     if matches!(name, "spawn_worker" | "board_claim_intent") && obj.contains_key("plan_id") {
         let brief = label(args, "approved_brief", 64000)?;
         let mut action = notice::planned_step(args, brief);
+        if args["plan_task_attempt"].as_u64().is_some_and(|n| n > 1) {
+            action.push_str("\n仅重做此步骤。其他步骤不会随本次批准重新启动。");
+        }
         if name == "board_claim_intent" {
             action.push_str("\n领取并立即启动此步骤，首次领取有效期 90 秒。\n");
         } else {

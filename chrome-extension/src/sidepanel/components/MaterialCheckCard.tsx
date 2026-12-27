@@ -6,7 +6,7 @@ import type { MaterialCheck, Source } from "../utils/material-check"
 const title = {
   lookup_only: "验收项清单",
   materials_complete: "各项均有通过记录",
-  records_absent: "缺少测试记录",
+  records_absent: "本次所选资料缺少测试记录",
   incomplete: "部分验收项缺少通过记录",
   conflict: "测试记录有冲突",
   version_mismatch: "测试版本不匹配",
@@ -68,6 +68,7 @@ export function MaterialCheckCard({ check, history = false, archived = false, do
     <strong style={{ fontSize: 13, color: warning ? tokens.warningText : tokens.text }}>{title[check.status]}</strong>
     {check.status === "lookup_only" && <div>{check.items.join("、")}。仅查阅清单，未创建协作计划。</div>}
     {check.status === "stale_input" && <div>原结论已失效。需重核 {check.stale.map(t => t + " " + tasks[t]).join("、")}。</div>}
+    {check.status === "records_absent" && <div>是否已执行测试仍需确认。</div>}
     {check.status === "version_mismatch" && <div>现有测试针对 {check.observed.join("、")}，不能作为 {check.target} 的通过依据。</div>}
     {gaps.map(c => <div key={c.item} style={{ marginBlock: 6 }}>
       <strong><bdi>{c.item}</bdi> · {c.passed.length ? "结果冲突" : "缺少通过记录"}</strong>
@@ -88,7 +89,11 @@ export function MaterialCheckCard({ check, history = false, archived = false, do
     {history && check.status !== "lookup_only" &&
       <button type="button" style={button} onClick={() => openMaterialPanel("board")}>查看当前任务板</button>}
     {!history && !archived && recovery && !readOnly && <>
-      <div>请在「知识」的「按需」中勾选原件，回到对话发送「请重新核对测试覆盖」。需再次确认。</div>
+      {check.status === "records_absent" ? <div>
+        在「知识」中补充目标版本 <bdi>{check.target}</bdi> 的测试记录，在「按需」中连同变更清单和验收规则一起勾选。
+      </div> : <div>请在「知识」的「按需」中勾选原件。</div>}
+      <div>回到原对话发送「请重新核对测试覆盖」。需再次确认。</div>
+      <div>确认前请核对接收模型和所选原件。分派每一步都需单独批准。</div>
       <button type="button" style={button} onClick={() => openMaterialPanel("knowledge")}>选择资料</button>
     </>}
   </section>

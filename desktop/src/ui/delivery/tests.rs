@@ -67,6 +67,7 @@ fn comparison_requires_quotes_and_isolates_roles() {
             .unwrap();
     }
     assert!(outcome.comparison().contains("3.0 秒"));
+    assert!(outcome.comparison().contains("请求次数不同，结果仅供参考"));
     assert!(w.request(&outcome.rows).is_err());
 }
 
@@ -447,6 +448,7 @@ fn team_trial_is_bounded_isolated_and_saved_only_after_adoption(cx: &mut TestApp
         });
         w.render_frame(cx);
         assert!(w.find(("discuss-review", 0usize)).visible());
+        assert!(w.try_find("blind-reveal").is_none());
         let resume = w.find("continue-team").bounds();
         let restart = w.find("run-team").bounds();
         assert!(resume.top() < restart.top() || resume.right() <= restart.left());
@@ -481,6 +483,39 @@ fn team_trial_is_bounded_isolated_and_saved_only_after_adoption(cx: &mut TestApp
     cx.update_window(win, |_, w, cx| {
         w.render_frame(cx);
         assert!(!app.read(cx).delivery_editor.current_team(cx));
+        assert!(w.try_find("retain-team").is_none());
+        assert!(w.try_find(("discuss-review", 0usize)).is_none());
+        assert!(w.try_find(("reviewer-detail", 0usize)).is_none());
+        assert!(w.find("blind-reveal").disabled().unwrap_or(false));
+        assert!(w.find("blind-skip").visible());
+        let before = app
+            .read(cx)
+            .delivery_editor
+            .records(cx)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .body;
+        for (i, label) in ["更喜欢甲", "更喜欢乙", "相当", "都需返工"]
+            .into_iter()
+            .enumerate()
+        {
+            w.click(("blind-choice", i), cx);
+            w.render_frame(cx);
+            let d = &app.read(cx).delivery_editor;
+            let review = d.outcome.as_ref().unwrap().1.blind.unwrap();
+            assert!(review.summary().contains(label));
+            assert!(!review.revealed);
+            assert!(!d.current_team(cx));
+            assert!(!w.find("blind-reveal").disabled().unwrap_or(false));
+        }
+        w.click("blind-reveal", cx);
+        w.render_frame(cx);
+        let d = &app.read(cx).delivery_editor;
+        assert_eq!(before, d.records(cx).unwrap().pop().unwrap().body);
+        assert!(d.outcome.as_ref().unwrap().1.blind.unwrap().revealed);
+        assert!(!d.current_team(cx));
+        assert!(w.try_find("blind-reveal").is_none());
         w.click("retain-team", cx);
         w.render_frame(cx);
         w.click("run-team", cx);
@@ -508,6 +543,15 @@ fn team_trial_is_bounded_isolated_and_saved_only_after_adoption(cx: &mut TestApp
             assert!(db.has_comparison(id).unwrap());
             s.open_comparison(id, w, cx);
             assert_eq!(s.delivery_editor.outcome.as_ref().unwrap().1.rows.len(), 4);
+            assert!(
+                s.delivery_editor
+                    .outcome
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .blind
+                    .is_none()
+            );
             assert!(!s.delivery_editor.current_team(cx));
             assert!(s.delivery_editor.comparison_copy);
             s.reuse_assistant(id, false, w, cx);

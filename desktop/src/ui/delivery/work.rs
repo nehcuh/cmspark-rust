@@ -37,6 +37,9 @@ pub(super) struct Outcome {
     pub name: String,
     pub rules: String,
     pub rows: Vec<Row>,
+    // Display state belongs to this result only. Trial checkpoints persist
+    // the verified rows, never the random order or the user's preference.
+    pub blind: Option<blind::Review>,
 }
 #[derive(Clone)]
 pub(super) struct Row {
@@ -165,7 +168,7 @@ impl Outcome {
                 .len()
         };
         format!(
-            "单助手 {:.1} 秒 · {} 处原话　小组合计 {:.1} 秒 · {} 处原话。只统计有效结果，不含失败和取消。请核对漏项和返工，引用数量不代表准确率。",
+            "单助手 1 次 · {:.1} 秒 · {} 处原话　小组 3 次 · 合计 {:.1} 秒 · {} 处原话。请求次数不同，结果仅供参考。只统计有效请求的耗时，不含失败和取消。请核对漏项和返工，引用数量不代表准确率。",
             self.rows[0].duration.as_secs_f32(),
             count(&self.rows[0]),
             duration.as_secs_f32(),
@@ -478,6 +481,9 @@ impl Workspace {
                     }
                     d.partial = None;
                     d.team_adopted = false;
+                    if mode == Mode::Compare {
+                        outcome.blind = Some(blind::Review::new(resume));
+                    }
                     d.outcome = Some((work, outcome));
                     s.delivery_checkpoint(cx);
                 }

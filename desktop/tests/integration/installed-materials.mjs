@@ -1,5 +1,10 @@
 // Installed desktop + freshChrome only. Use the production side panel UI, the
 // disposable model, and the same selected records as the native pilot tests.
+// --installed --materials --pilot-ui in an empty isolated profile:
+// paste ask manual import-materials review-materials check-conflict
+// prepare-s6 review-s6 check-absent supplement-s6 recheck-s6 check-supplement
+// prepare-s7 review-s7 check-complete revise check-stale recheck check-mismatch quit
+// Use the desktop to confirm each review or recheck. Nothing here grants access.
 import assert from "node:assert/strict"
 import { mkdtemp, readFile, rmdir, unlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -24,6 +29,8 @@ const element = s => "document.querySelector(" + JSON.stringify(s) + ")"
 
 export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contains, compose, outcomes }) {
   const { send, click } = pipe
+  const pilot = process.argv.includes("--materials") && process.argv.includes("--pilot-ui") &&
+    !process.argv.some(arg => ["--fleet", "--sequential", "--progress-only", "--visual"].includes(arg))
   const ids = new Map()
   const panelCommand = (method, params = {}) => send(method, params, panel)
   const button = name => click(panel, name)
@@ -39,7 +46,19 @@ export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contai
   let beforeEdit = -1
   let sentFor = ""
   let phase = ""
+  let reviewStarted = 0
 
+  // Read real CSS dimensions. Do not resize the document or emulate a device.
+  async function narrowCard(selector, label) {
+    const size = await dom(`(() => {
+      const card = ${element(selector)}, box = card.getBoundingClientRect()
+      return { width: innerWidth, height: innerHeight, layered: !!card.closest('[data-navigation-mode="layered"]'),
+        fits: box.width > 0 && box.left >= -1 && box.right <= innerWidth + 1 &&
+          card.scrollWidth <= card.clientWidth + 1 }
+    })()`)
+    console.log("VIEWPORT", label, size.width, size.height, "fits", size.fits)
+    assert(size.layered && size.width > 0 && size.width <= 480 && size.fits, "narrow side panel card")
+  }
   async function closePanel() {
     const close = '.cm-context-panel button[aria-label="收起面板"]'
     if (await visible(close)) await tap(close)
@@ -153,8 +172,10 @@ export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contai
     assert.equal(phase, expected)
     if (sentFor !== expected) {
       await closePanel()
+      if (expected === "supplemented") assert.deepEqual(outcomes.slice(start), ["cooperation_plan", answer])
       start = outcomes.length
       sentFor = expected
+      if (pilot) reviewStarted = performance.now()
       await compose(prompt)
     }
     console.log("WAIT", expected, "如桌面端要求确认本轮材料，请核对后手动处理")
@@ -174,7 +195,11 @@ export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contai
       assert.match(receipt, /不代表已批准发布/)
       if (expected === "S5") {
         assert.match(receipt, /目标 r2.*refund.*结果冲突.*通过.*test-2.*t2.*失败.*test-conflict.*t4/)
-      } else if (expected === "S7") {
+      } else if (expected === "S6") {
+        assert.match(receipt, /目标 r2.*本次所选资料缺少测试记录.*是否已执行测试仍需确认/)
+        for (const name of ["checkout", "refund"]) assert.match(receipt, new RegExp(name + ".*缺少通过记录"))
+        assert.doesNotMatch(receipt, /记录为失败|test-2|test-conflict|各项均有通过记录/)
+      } else if (expected === "S7" || expected === "supplemented") {
         assert.match(receipt, /目标 r2.*各项均有通过记录/)
         assert(!receipt.includes("test-conflict"))
       } else {
@@ -182,6 +207,7 @@ export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contai
       }
     }
     await prove(chat)
+    if (pilot) await narrowCard(chat, expected + " chat")
     const card = current(boardCard, status)
     if (!await visible(card)) await tap(chat + " button")
     await wait(expected + " current board", () => visible(card))
@@ -191,19 +217,37 @@ export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contai
     await wait("visible source list", () => visible(sources + "[open] > div"))
     const evidence = await text(sources)
     assert.match(evidence, /rule-1.*版本 p1/)
-    assert.match(evidence, /test-2.*版本 t2.*测试构建 r2/)
+    if (expected === "S6") {
+      assert.match(evidence, /核对来源（2 份）/)
+      assert.doesNotMatch(evidence, /测试构建|test-2|test-conflict/)
+      assert.match(await text(board), /待补测试记录/)
+      assert.match(await text(card), /选择资料/)
+    } else {
+      assert.match(evidence, /test-2.*版本 t2.*测试构建 r2/)
+    }
+    if (expected === "supplemented") {
+      assert.match(evidence, /核对来源（3 份）/)
+      assert.doesNotMatch(await text(board), /待补测试记录/)
+    }
     assert.match(evidence, expected === "revised" ? /change-2.*版本 r3/ : /change-2.*版本 r2/)
     if (expected === "S5") assert.match(evidence, /test-conflict.*版本 t4/)
     else assert.doesNotMatch(evidence, /test-conflict|版本 t4/)
+    if (pilot) {
+      await narrowCard(card, expected + " board with sources")
+      console.log("WALL_MS", expected, Math.round(performance.now() - reviewStarted), "compose through board check including desktop approval and operator pauses")
+    }
     assert.deepEqual(outcomes.slice(start), ["cooperation_plan", answer])
     pass(expected + " chat and task board " + status + ", no release approval or extra model calls")
   }
-  async function prepareS7() {
+  async function freshConversation() {
     await closePanel()
     if (await visible(".cm-header-new")) await tap(".cm-header-new")
     else { await navigation(); await tap(".cm-nav-new") }
     await wait("new conversation without old receipt", async () => await visible("textarea") &&
       !await visible(chatCard) && !await contains(answer))
+  }
+  async function prepareS7() {
+    await freshConversation()
     await select(names.slice(0, 3))
     phase = "S7"
     pass("S7 separately selected only the change, rule and passing test")
@@ -272,6 +316,40 @@ export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contai
   }
   steps.set("review-materials", () => review("S5"))
   steps.set("check-conflict", () => check("S5", "conflict"))
+  if (pilot) {
+    steps.set("prepare-s6", async () => {
+      const before = outcomes.length
+      await freshConversation()
+      await select(["change-2", "rule-1"])
+      assert.equal(outcomes.length, before)
+      phase = "S6"
+      pass("S6 selected only the change and policy without sending")
+    })
+    steps.set("review-s6", () => review("S6"))
+    steps.set("check-absent", () => check("S6", "records_absent"))
+    steps.set("supplement-s6", async () => {
+      assert.equal(phase, "S6")
+      const before = outcomes.length
+      const choose = current(boardCard, "records_absent") + " > button"
+      assert.equal(await text(choose), "选择资料")
+      await tap(choose)
+      await wait("S6 choose original documents", () => visible(boxes))
+      // The recovery action must not pick a test, include competing evidence
+      // or remove either previously selected original on the user's behalf.
+      for (const name of names) {
+        const selector = row(name) + ' input[title="勾选后参与本对话"]'
+        await wait("S6 retained selection " + name, () => visible(selector))
+        assert.equal(await dom(element(selector) + ".checked"), name === "change-2" || name === "rule-1")
+      }
+      await select(["change-2", "rule-1", "test-2"])
+      assert.equal(outcomes.length, before)
+      assert(await visible(current(chatCard, "records_absent")))
+      phase = "supplemented"
+      pass("S6 user added only test-2 in the same conversation; no automatic request")
+    })
+    steps.set("recheck-s6", () => review("supplemented"))
+    steps.set("check-supplement", () => check("supplemented", "materials_complete"))
+  }
   steps.set("prepare-s7", prepareS7)
   steps.set("review-s7", () => review("S7"))
   steps.set("check-complete", () => check("S7", "materials_complete"))
