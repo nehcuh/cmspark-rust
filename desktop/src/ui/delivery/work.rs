@@ -158,8 +158,13 @@ impl Work {
     }
 }
 impl Outcome {
-    pub fn comparison(&self) -> String {
+    pub(super) fn comparison_seconds(&self) -> (f32, f32) {
         let duration = self.rows[1..].iter().map(|r| r.duration).sum::<Duration>();
+        (self.rows[0].duration.as_secs_f32(), duration.as_secs_f32())
+    }
+
+    pub fn comparison(&self) -> String {
+        let (solo, team) = self.comparison_seconds();
         let count = |row: &Row| {
             row.items
                 .iter()
@@ -169,9 +174,9 @@ impl Outcome {
         };
         format!(
             "单助手 1 次 · {:.1} 秒 · {} 处原话　小组 3 次 · 合计 {:.1} 秒 · {} 处原话。请求次数不同，结果仅供参考。只统计有效请求的耗时，不含失败和取消。请核对漏项和返工，引用数量不代表准确率。",
-            self.rows[0].duration.as_secs_f32(),
+            solo,
             count(&self.rows[0]),
-            duration.as_secs_f32(),
+            team,
             count(&self.rows[3])
         )
     }

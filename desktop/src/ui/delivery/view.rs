@@ -344,14 +344,20 @@ impl Workspace {
         let Some(db) = &self.local else { return area };
         let d = &self.delivery_editor;
         let running = d.stop.is_some();
+        let mut area = area;
+        let mut results_first = false;
         if !running
             && d.partial.is_none()
             && let Some((work, report)) = &d.outcome
-            && let Some(review) = report.blind.filter(|review| !review.revealed)
+            && let Some(review) = report.blind
         {
-            return area.child(self.blind_results(work, report, review, cx));
+            if !review.full() {
+                return area.child(self.blind_results(work, report, review, cx));
+            }
+            // Both "skip" and "open" should lead straight to this report.
+            area = area.child(self.delivery_results(box_view(cx), db, cx));
+            results_first = true;
         }
-        let mut area = area;
         match db.methods() {
             Ok(saved) if !saved.is_empty() => {
                 area = area.child(
@@ -683,6 +689,44 @@ impl Workspace {
                 ),
             );
         }
+        if !results_first {
+            form = self.delivery_results(form, db, cx);
+        }
+        area.child(
+            form.child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("save-assistant")
+                            .primary()
+                            .label(if d.comparison_copy {
+                                "另存为新助手"
+                            } else {
+                                "保存并查看任务"
+                            })
+                            .disabled(running)
+                            .on_click(cx.listener(|s, _, w, cx| s.save_assistant(w, cx))),
+                    )
+                    .child(
+                        Button::new("clear-assistant")
+                            .ghost()
+                            .label("清空草稿")
+                            .disabled(running)
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                s.delivery_editor.reset(w, cx);
+                                s.notice.clear();
+                                s.delivery_checkpoint(cx);
+                                cx.notify()
+                            })),
+                    ),
+            ),
+        )
+    }
+
+    fn delivery_results(&self, mut form: Div, db: &Store, cx: &Context<Self>) -> Div {
+        let d = &self.delivery_editor;
+        let running = d.stop.is_some();
         // Do not disclose the baseline while the other reports are arriving.
         // A stopped or failed comparison still exposes all recoverable steps.
         let partial = d
@@ -749,7 +793,7 @@ impl Workspace {
                 form = form.child(muted("上次完整结果", cx));
             }
             if group && complete {
-                if let Some(review) = report.blind.filter(|review| review.revealed) {
+                if let Some(review) = report.blind.filter(|review| review.full()) {
                     form = form.child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
@@ -818,36 +862,7 @@ impl Workspace {
                     ));
             }
         }
-        area.child(
-            form.child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        Button::new("save-assistant")
-                            .primary()
-                            .label(if d.comparison_copy {
-                                "另存为新助手"
-                            } else {
-                                "保存并查看任务"
-                            })
-                            .disabled(running)
-                            .on_click(cx.listener(|s, _, w, cx| s.save_assistant(w, cx))),
-                    )
-                    .child(
-                        Button::new("clear-assistant")
-                            .ghost()
-                            .label("清空草稿")
-                            .disabled(running)
-                            .on_click(cx.listener(|s, _, w, cx| {
-                                s.delivery_editor.reset(w, cx);
-                                s.notice.clear();
-                                s.delivery_checkpoint(cx);
-                                cx.notify()
-                            })),
-                    ),
-            ),
-        )
+        form
     }
 
     fn reviewers(&self, db: &Store, cx: &Context<Self>) -> Div {

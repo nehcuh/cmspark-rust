@@ -505,17 +505,26 @@ fn team_trial_is_bounded_isolated_and_saved_only_after_adoption(cx: &mut TestApp
             let d = &app.read(cx).delivery_editor;
             let review = d.outcome.as_ref().unwrap().1.blind.unwrap();
             assert!(review.summary().contains(label));
-            assert!(!review.revealed);
+            assert!(!review.full());
             assert!(!d.current_team(cx));
             assert!(!w.find("blind-reveal").disabled().unwrap_or(false));
         }
+        let reveal = w.find("blind-reveal").bounds();
         w.click("blind-reveal", cx);
         w.render_frame(cx);
         let d = &app.read(cx).delivery_editor;
         assert_eq!(before, d.records(cx).unwrap().pop().unwrap().body);
-        assert!(d.outcome.as_ref().unwrap().1.blind.unwrap().revealed);
+        assert!(!d.outcome.as_ref().unwrap().1.blind.unwrap().full());
         assert!(!d.current_team(cx));
         assert!(w.try_find("blind-reveal").is_none());
+        assert!(w.try_find("retain-team").is_none());
+        assert!(w.find("blind-feedback").visible());
+        assert!(w.find("blind-feedback").bounds().top() <= reveal.bottom());
+        w.click("blind-full", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("blind-feedback").is_none());
+        assert!(w.find(("discuss-review", 0usize)).visible());
+        assert!(w.find("retain-team").bounds().top() < w.find("run-team").bounds().top());
         w.click("retain-team", cx);
         w.render_frame(cx);
         w.click("run-team", cx);

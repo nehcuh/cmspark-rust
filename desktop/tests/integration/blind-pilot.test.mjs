@@ -41,6 +41,23 @@ test("only approved partitions cross into a worker, and only notes cross into th
   }
 })
 
+test("scope guidance is shared without disclosing the other branch or changing source numbers", async()=>{
+  const job=cases().find(j=>j.id==="S7")
+  for (const arm of ["self","split"]) {
+    const sent=[]
+    await execute(job,arm,async(stage,prompt)=>{
+      assert(prompt.includes("局部未提及不能写成整体缺失"))
+      assert.equal(prompt.includes("【M1】变更清单"),arm==="self"||stage===0)
+      assert.equal(prompt.includes("【M2】验收规则"),arm==="self"||stage===2)
+      assert.equal(prompt.includes("【M3】测试记录"),arm==="self"||stage===1)
+      if(prompt.includes("【M1】变更清单"))assert(prompt.includes(sent.length>=3 ? job.update.text : job.docs[0]))
+      sent.push(stage)
+      return "memo-"+stage
+    },true)
+    assert.equal(sent.length,arm==="self"?6:5)
+  }
+})
+
 test("single assistant can question its first draft and redo the full analysis at a version change",async()=>{
   const job=cases().find(j=>j.id==="S7")
   let n=0

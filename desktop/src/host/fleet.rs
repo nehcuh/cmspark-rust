@@ -317,8 +317,13 @@ fn build_worker_specs<'a>(
     } else {
         "没有其他会话或工具权限。"
     };
+    let scope = if planned {
+        include_str!("fleet/scope.txt").trim()
+    } else {
+        ""
+    };
     *brief_buf = format!(
-        "你是独立的文字分析助手。{policy}仅输出分析结果和仍需用户核实的事项。\n角色：{label}\n{}\n任务：{goal}",
+        "你是独立的文字分析助手。{policy}{scope}仅输出分析结果和仍需用户核实的事项。\n角色：{label}\n{}\n任务：{goal}",
         args["role_prompt"].as_str().unwrap_or_default()
     );
     Ok(vec![store::fleet::WorkerSpec {
@@ -2136,6 +2141,22 @@ mod worker_scope_tests {
             "BOARD_SUPPORTING_FACTS_REQUIRED"
         );
     }
+    #[test]
+    fn planned_workers_keep_local_gaps_separate_from_global_evidence() {
+        for planned in [true, false] {
+            let args = if planned {
+                json!({"plan_id":"plan","approved_brief":"核实原件"})
+            } else {
+                json!({"goal":"核实原件"})
+            };
+            let mut buf = String::new();
+            let specs = super::build_worker_specs("spawn_worker", &args, None, &mut buf).unwrap();
+            assert_eq!(specs[0].goal, "核实原件");
+            assert_eq!(specs[0].brief.contains("局部未提及"), planned);
+            assert_eq!(specs[0].brief.contains("保留相反证据"), planned);
+        }
+    }
+
     #[test]
     fn handoff_preview_names_the_recipient_without_url_credentials_paths_or_query_data() {
         let receiver = crate::store::taints::Receiver::new(
