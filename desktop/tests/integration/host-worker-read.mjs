@@ -26,6 +26,54 @@ export async function testWorkerRead({a,b,parent,calls,delegation,status,run}){
   await a.rpc("fleet.suggest.dismiss",dismiss,"fleet.suggest.dismissed")
   assert.equal((await suggest(false)).reason,"suppressed")
   console.log("PASS private suggestion, no implicit task, owner-only dismissal and silence")
+  const target={thread_id:"receipt-retry"}
+  await a.rpc("thread.create",{id:target.thread_id},"thread.created")
+  const message="delegate-"+delegation.size
+  delegation.set(message,["fleet_suggest_propose",advice])
+  a.send({type:"chat.create",...target,message})
+  const {proposal_id,version}=await a.next("fleet.suggest",target.thread_id)
+  await a.next("chat.done",target.thread_id)
+  const requests=calls.length
+  const decision={...target,proposal_id,version,request_id:crypto.randomUUID(),user_gesture:true,choice:"accept"}
+  const choose=(peer,body=decision,result="fleet.suggest.receipt")=>peer.rpc("fleet.suggest.decide",body,result)
+  const snapshot=async peer=>(await peer.rpc("fleet.suggest.status",target,"fleet.suggest.snapshot")).proposal
+  await choose(a,{...decision,user_gesture:false},"error")
+  await choose(a,{...decision,version:version+1},"error")
+  await choose(a,{...decision,...parent},"error")
+  assert.equal((await snapshot(a)).status,"pending")
+  // Drop the direct response at the consumer. Reconcile over another
+  // authenticated connection, then repeat and race opposite choices.
+  a.send({type:"fleet.suggest.decide",...decision})
+  const recovered=await snapshot(a)
+  assert.equal(recovered.status,"accepted")
+  assert.equal(recovered.request_id,decision.request_id)
+  assert(recovered.plan_id)
+  assert.equal((await snapshot(b)).plan_id,recovered.plan_id)
+  const clicks=await Promise.all([choose(a),choose(b,{...decision,request_id:crypto.randomUUID(),choice:"dismiss"})])
+  for(const receipt of clicks) {
+    assert.equal(receipt.status,"accepted")
+    assert.equal(receipt.request_id,decision.request_id)
+    assert.equal(receipt.plan_id,recovered.plan_id)
+  }
+  const visible=await a.rpc("board.get",target,"board.get")
+  assert.equal(visible.raw_board.intents.length,2)
+  assert.equal(visible.raw_board.goal,message)
+  assert.equal((await status()).worker_count,0)
+  assert.equal(calls.length,requests)
+  await a.rpc("board.stop",{...target,expected_revision:visible.stop_revision,user_gesture:true},"board.stopped")
+  const closed=await a.rpc("board.get",target,"board.get")
+  const advance={...target,run_id:closed.run_id,expected_revision:closed.next_revision,user_gesture:true}
+  await a.rpc("board.next",advance,"board.started")
+  await a.rpc("board.next",advance,"error")
+  await choose(a,decision,"error")
+  assert.equal(await snapshot(a),null)
+  const empty=await a.rpc("board.get",target,"board.get")
+  assert.equal(empty.raw_board,null)
+  assert.equal(empty.history.length,1)
+  a.send({type:"chat.create",...target,message:"late previous turn"})
+  await a.next("chat.error",target.thread_id)
+  assert.equal(calls.length,requests)
+  console.log("PASS one persisted acceptance across two peers, no unapproved work, stale choice and old send rejected")
   for(const [tool,decision] of [["search_knowledge","allow"],["search_threads","allow"],["search_threads","deny"],["search_knowledge","revoke"],["search_threads","revoked-denial"]]){
     const goal="index-check-"+tool+"-"+decision
     const thread_id="worker-"+goal

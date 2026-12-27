@@ -11,6 +11,7 @@ import { agentReducer, initialState } from "../src/sidepanel/store/agentStore"
 import { nativeChatLabels, readNativeChat, type NativeChatState } from "../src/sidepanel/utils/native-chat"
 import { requestNativeChat } from "../src/sidepanel/utils/native-chat-request"
 import { normalizeConfig } from "../src/sidepanel/utils/normalize-config"
+import { mountPanel } from "./helpers/mount-sidepanel"
 
 const remote: NativeChatState = { protocol: "responses", model_name: "remote", authorized: true, ready: true }
 const protocols = ["local", "openai", "responses", "anthropic", "gemini"] as const
@@ -50,7 +51,7 @@ test("model page offers five protocols, distinguishes an active connection from 
     assert.match(html, new RegExp('value="' + protocol + '" selected'))
     assert.match(html, /测试当前连接/)
     assert.match(html, /选择协议不会切换当前连接.*在桌面端配置/)
-    if (protocol !== "local") assert.match(html, /远程网页阅读需另行授权并逐次确认.*自动操作仅限本机模型/)
+    if (protocol !== "local") assert.match(html, /另行允许远程网页阅读或浏览器交互.*点击和输入.*逐次确认.*自动操作仅限本机模型/)
     assert.doesNotMatch(html, /type="password"|api_key|base_url/)
   }
   const pending = render({ ...remote, authorized: false })
@@ -149,7 +150,7 @@ test("a worker ACK, unrelated sender or mismatched reply cannot confirm opening 
   }
 })
 
-test("R40-P1-10: Stop during deferred pinCurrentPage cancels pending chat.create before sending", async () => {
+async function chatRouter(native = true) {
   const file = "src/background/index.ts"
   const raw = readFileSync(file, "utf8")
   const source = ts.createSourceFile(file, raw, ts.ScriptTarget.Latest, true)
@@ -174,6 +175,7 @@ test("R40-P1-10: Stop during deferred pinCurrentPage cancels pending chat.create
   const { refersToCurrentPage } = await import("../src/utils/web-request")
   const { withHostnameBudget } = await import("../src/background/active-tab-hostname")
   const sent: any[] = []
+  const broadcasts: any[] = []
   let resolvePin!: (v: string | undefined) => void
   const pinPromise = new Promise<string | undefined>((r) => {
     resolvePin = r
@@ -194,7 +196,10 @@ test("R40-P1-10: Stop during deferred pinCurrentPage cancels pending chat.create
     js,
   )(
     {
-      isNativeDesktop: () => true,
+      isNativeDesktop: () => native,
+      supportsChatContext: () => true,
+      supportsTaskWindows: () => false,
+      supportsConfirmEach: () => native,
       getState: () => "connected",
       desktopBrowserConnectionCurrent: () => () => true,
       send: (frame: any) => {
@@ -202,7 +207,7 @@ test("R40-P1-10: Stop during deferred pinCurrentPage cancels pending chat.create
         return true
       },
     },
-    { runtime: { id, sendMessage: async () => {} } },
+    { runtime: { id, sendMessage: async (frame: object) => { broadcasts.push(frame) } } },
     workspaceSenderAllowed,
     { finish: () => {} },
     buildChatWireFrame,
@@ -212,6 +217,48 @@ test("R40-P1-10: Stop during deferred pinCurrentPage cancels pending chat.create
     withHostnameBudget,
     () => pinPromise,
   )
+  return { sent, broadcasts, sender, router, resolvePin }
+}
+
+test("native rejected chat.create restores only the originating draft without a second optimistic echo", async () => {
+  const threadId = "upgraded"
+  const id = "upgraded_user_1798293690771_ksh6mr"
+  const text = "继续桌面验收"
+  const request = { type: "chat.send", threadId, message: text, clientMessageId: id, chat_context: { include_page: false } }
+  const previous = { id:"old-question", thread_id:threadId, role:"user" as const, content:text, created_at:new Date().toISOString() }
+  const first = agentReducer({ ...initialState, messages:[previous], activeThreadId: threadId, isProcessing: true, threadBusyById: { [threadId]: true } },
+    { type: "ADD_MESSAGE", message: { id, thread_id: threadId, role: "user", content: text, created_at: new Date().toISOString() } })
+  const pending = agentReducer(first,
+    { type: "SET_PENDING_CHAT_SEND", send: { id, threadId, text, primary: true } })
+  const { sent, broadcasts, router, sender } = await chatRouter()
+  router({type:"chat.context.support"}, (reply:any) => assert.equal(reply.confirmEach,true), sender)
+  router(request, (reply: unknown) => assert.deepEqual(reply, { ok: true }), sender)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].type, "chat.create")
+  assert.equal(sent[0].id, id)
+  assert.equal(sent[0].clientMessageId, id)
+  assert.equal(broadcasts.length, 0, "only the native host may announce accepted chat.user")
+  for (const correlation of [{id:sent[0].id},{request_id:id},{id:"envelope",request_id:id}]) {
+    const panel = mountPanel(pending)
+    // A cached 2.6 worker echoed the temporary row and only sent clientMessageId.
+    if ("request_id" in correlation) panel.receive({type:"chat.user",thread_id:threadId,message_id:id,content:text})
+    panel.receive({ type: "chat.error", thread_id: sent[0].thread_id, ...correlation, request_type: sent[0].type,
+      error: "旧版记录未标明来源，已暂停发送。", data: { error_code: "legacy_history_permission" } })
+    assert.equal(panel.state().pendingChatSends[id], undefined)
+    assert.equal(panel.state().composerRestores[0]?.text, text)
+    assert.deepEqual(panel.state().messages.filter(m => m.role === "user").map(m=>m.id),[previous.id])
+    assert.equal(panel.state().isProcessing, false)
+    assert.ok(!panel.state().threadBusyById[threadId])
+  }
+  const legacy = await chatRouter(false)
+  legacy.router(request, () => {}, legacy.sender)
+  assert.equal(legacy.broadcasts.length, 1)
+  assert.equal(legacy.broadcasts[0].type, "chat.user")
+  assert.equal(legacy.broadcasts[0].message_id, id)
+})
+
+test("R40-P1-10: Stop during deferred pinCurrentPage cancels pending chat.create before sending", async () => {
+  const { sent, sender, router, resolvePin } = await chatRouter()
   let sendReply: any = null
   router(
     {

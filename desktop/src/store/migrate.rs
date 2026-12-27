@@ -33,6 +33,8 @@ pub(super) use dialog::protect_legacy_imports;
 mod groups;
 mod index;
 mod ownership;
+pub(crate) mod report;
+use report::{Backup, Kind, Mark, Scope};
 pub(super) mod recovery;
 pub(super) mod save;
 mod source;
@@ -71,6 +73,8 @@ fn key(ty: &str, id: &str) -> String {
 
 #[derive(Default, PartialEq, Eq)]
 pub struct Counts {
+    pub(crate) rows: Vec<report::Row>,
+    notices: report::Notices,
     pub threads: usize,
     pub repaired_threads: usize,
     pub indexed_threads: usize,
@@ -102,7 +106,8 @@ pub struct Preview {
     pub include_preferences: bool,
     pub include_mini: bool,
     pub include_recovered: bool,
-    path: PathBuf,
+    pub(crate) source: Backup,
+    pub(crate) only: Option<Scope>,
     root: Root,
     seal: String,
     destination: Box<Destination>,
@@ -423,17 +428,42 @@ impl Target {
     }
 
     pub fn preview(self, path: PathBuf, stop: &AtomicBool) -> Result<Preview> {
+        self.review(path, None, stop)
+    }
+
+    pub(crate) fn retry(self, backup: Backup, item: Scope, stop: &AtomicBool) -> Result<Preview> {
+        self.review(backup.path, Some((backup.identity, item)), stop)
+    }
+
+    fn review(
+        self,
+        path: PathBuf,
+        retry: Option<(Identity, Scope)>,
+        stop: &AtomicBool,
+    ) -> Result<Preview> {
         check(stop)?;
         let root = Root::open(&path).map_err(|_| INVALID)?;
         self.verify(&path, &root)?;
-        let batch = source::load(&root, &self.worker.db, None, stop)?;
+        #[cfg(windows)]
+        let dir = root.id();
+        #[cfg(unix)]
+        let dir = identity(&root.directory.metadata().map_err(|_| INVALID)?);
+        if retry.as_ref().is_some_and(|(old, _)| *old != dir) {
+            return Err(CHANGED.into());
+        }
+        let only = retry.map(|(_, item)| item);
+        let batch = source::load(&root, &self.worker.db, None, stop, only.as_ref())?;
         self.verify(&path, &root)?;
         Ok(Preview {
             counts: batch.counts,
             include_preferences: false,
             include_mini: false,
             include_recovered: false,
-            path,
+            source: Backup {
+                path,
+                identity: dir,
+            },
+            only,
             root,
             seal: batch.seal,
             destination: Box::new(self.destination),
@@ -445,7 +475,8 @@ impl Target {
         if self.destination != *plan.destination {
             return Err(CHANGED.into());
         }
-        self.verify(&plan.path, &plan.root)?;
+        let path = &plan.source.path;
+        self.verify(path, &plan.root)?;
         // Do not create a media directory before verifying both roots.
         let output = if self.media && (plan.counts.meetings > 0 || plan.include_recovered) {
             Some(recovery::Journal::start(
@@ -456,10 +487,16 @@ impl Target {
         } else {
             None
         };
-        let root = Root::open(&plan.path).map_err(|_| CHANGED)?;
-        self.verify(&plan.path, &plan.root)?;
-        let mut batch = source::load(&root, &self.worker.db, output.as_ref(), stop)?;
-        if !root.unchanged(&plan.path) || plan.seal != batch.seal || plan.counts != batch.counts {
+        let root = Root::open(path).map_err(|_| CHANGED)?;
+        self.verify(path, &plan.root)?;
+        let mut batch = source::load(
+            &root,
+            &self.worker.db,
+            output.as_ref(),
+            stop,
+            plan.only.as_ref(),
+        )?;
+        if !root.unchanged(path) || plan.seal != batch.seal || plan.counts != batch.counts {
             return Err(CHANGED.into());
         }
         batch
@@ -477,9 +514,11 @@ impl Target {
         if !model {
             batch.counts.connection = None;
         }
-        save::commit(&self.worker.db, batch, output.as_ref(), stop, || {
-            self.verify(&plan.path, &plan.root)
-        })
+        let mut counts = save::commit(&self.worker.db, batch, output.as_ref(), stop, || {
+            self.verify(path, &plan.root)
+        })?;
+        counts.finish_rows(plan.include_recovered);
+        Ok(counts)
     }
 }
 

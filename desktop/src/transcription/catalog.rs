@@ -115,7 +115,10 @@ impl Catalog {
         self.registry.active.as_deref()
     }
     pub(crate) fn selected(&self) -> Option<PathBuf> {
-        self.registry.entries.get(self.active()?).cloned()
+        self.model_path(self.active()?)
+    }
+    pub(crate) fn model_path(&self, id: &str) -> Option<PathBuf> {
+        self.registry.entries.get(id).cloned()
     }
     pub(crate) fn restore(&mut self, db: &Store) -> Result<bool> {
         self.restore_speaker(db)?;

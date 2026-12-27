@@ -1,3 +1,5 @@
+import { readMaterialCheck } from "./material-check"
+
 // Both hosts can return null before a thread starts a task. A malformed
 // snapshot must not silently turn into an empty, editable board.
 type Fields = Record<string, unknown>
@@ -15,6 +17,8 @@ function rows(value: unknown, key: string): Fields[] {
   return value
 }
 
+export const awaitingCollectionLabel = "待读取结果"
+
 export function readBoardView(raw: unknown) {
   if (raw === null) return null
   if (!object(raw) || !["open", "completed", "abandoned"].includes(text(raw.status))) {
@@ -25,6 +29,7 @@ export function readBoardView(raw: unknown) {
   const evidence = new Set(names(closing.supporting_fact_ids))
   return {
     status: text(raw.status),
+    materialCheck: readMaterialCheck(raw.material_check),
     goal: text(raw.goal),
     summary: text(closing.goal_summary),
     exception: closing.empty_complete === true ? text(closing.empty_complete_reason) : "",
@@ -47,13 +52,14 @@ export function readBoardView(raw: unknown) {
         : i.status === "abandoned" ? "已取消"
         : i.runtime_status === "running" && i.renewal_required === true ? "运行中，领取已过期，需重新核对" + checked
         : i.status === "claimed" ? "进行中" + checked
-        : i.runtime_status === "awaiting_collection" ? "待读取结果"
+        : i.runtime_status === "awaiting_collection" ? awaitingCollectionLabel
         : i.next_action === "review_result" ? "待复核"
         : waiting.length ? "等待" + waiting.join("、")
         : i.runtime_status === "interrupted" ? "已中断"
         : i.next_action === "resolve_blocker_or_wait" ? "需要处理"
         : i.next_action === "spawn_worker_after_confirmation" ? "待确认启动" : "待处理"
-      return { id: text(i.id), description: text(i.description), done, label }
+      return { id: text(i.id), description: text(i.description), done, label,
+        ready: !done && i.next_action === "spawn_worker_after_confirmation" && !waiting.length }
     }),
     hints: rows(raw.hints, "text").map(h => ({ id: text(h.id), text: text(h.text) })),
   }

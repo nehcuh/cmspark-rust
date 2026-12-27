@@ -60,7 +60,7 @@ impl Reader<'_> {
         let turns = &mut self.turns;
         let at = date(&message.created_at)?;
         if matches!(message.role.as_str(), "tool" | "system") {
-            counts.skipped += 1;
+            counts.skip("排除工具或系统消息");
             return Ok(());
         }
         if !matches!(message.role.as_str(), "user" | "assistant") {
@@ -69,7 +69,7 @@ impl Reader<'_> {
         let missing = message.attachments.is_some_and(|v| !v.is_empty())
             || message.files.is_some_and(|v| !v.is_empty());
         if message.content.trim().is_empty() && !missing {
-            counts.skipped += 1;
+            counts.skip("空白消息未迁入");
             return Ok(());
         }
         let masked = counts.masked;

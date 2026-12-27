@@ -50,7 +50,7 @@ fn browser_permissions_show_before_pairing_and_turn_off_for_remote_models(cx: &m
         }
         #[cfg(not(target_os = "macos"))]
         assert!(w.try_find(("host-app", 0usize)).is_none());
-        app.update(cx, |s, cx| s.select_provider(Provider::OpenAi, w, cx));
+        app.update(cx, |s, cx| s.apply_test_provider(Provider::OpenAi, w, cx));
         w.render_frame(cx);
         assert!(!app.read(cx).host.tools);
         assert_eq!(w.find("host-tools").disabled(), Some(true));

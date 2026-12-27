@@ -153,9 +153,9 @@ export function mapLocalSttError(code: string): LocalSttUserFacing {
           "本机听写组件（cmspark-whisper）未找到。请在设置页点「安装本机听写组件」（macOS 需 brew whisper-cpp 或安装包内置），或暂时改用浏览器听写",
       }
     case "hash_fail":
-      return { severity: "banner", message: "本机听写组件校验失败，请重装 Companion" }
+      return { severity: "banner", message: "本机听写组件校验失败，请重新安装 CMspark 桌面端" }
     case "companion_disconnected":
-      return { severity: "banner", message: "Companion 未连接，本机转写不可用" }
+      return { severity: "banner", message: "桌面端未连接，本机转写不可用" }
     case "session_busy":
       return { severity: "banner", message: "正在识别，请稍候或取消" }
     case "payload_too_large":

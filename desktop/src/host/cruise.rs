@@ -41,8 +41,8 @@ impl Tier {
         match self {
             Self::Off => "每次确认",
             Self::Browser => "网页巡航",
-            Self::Full => "全自动巡航",
-            Self::Protocol => "全自动+协议",
+            Self::Full => "交互巡航",
+            Self::Protocol => "巡航+协议",
         }
     }
 }
@@ -69,6 +69,74 @@ fn parse_sites(raw: Option<&Value>) -> Result<Vec<String>> {
         sites.push(site.to_owned());
     }
     Ok(sites)
+}
+
+/// Only the explicit, negotiated all_supported variant broadens the site boundary.
+/// No URL, missing scope and an empty list never mean "all sites".
+#[derive(Clone, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Scope {
+    Sites { sites: Vec<String> },
+    AllSupported,
+}
+
+impl Scope {
+    fn parse(raw: &Value) -> Result<Self> {
+        let invalid = "请明确选择指定网站或不限网站。";
+        let fields = raw.as_object().ok_or(invalid)?;
+        match raw["kind"].as_str() {
+            Some("all_supported") if fields.len() == 1 => Ok(Self::AllSupported),
+            Some("sites") if fields.len() == 2 => Ok(Self::Sites {
+                sites: parse_sites(raw.get("sites"))?,
+            }),
+            _ => Err(invalid.into()),
+        }
+    }
+
+    fn sites(&self) -> &[String] {
+        match self {
+            Self::Sites { sites } => sites,
+            Self::AllSupported => &[],
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Sites { sites } => format!("仅限 {}", sites.join("、")),
+            Self::AllSupported => "不限网站（所有受支持的 HTTPS 网站）".into(),
+        }
+    }
+
+    fn covers(&self, next: &Self) -> bool {
+        match (self, next) {
+            (Self::AllSupported, _) => true,
+            (_, Self::AllSupported) => false,
+            (Self::Sites { sites }, Self::Sites { sites: wanted }) => {
+                wanted.iter().all(|site| sites.contains(site))
+            }
+        }
+    }
+
+    fn matches(&self, source: Option<&str>, target: Option<&str>) -> bool {
+        let allows = |origin: &str| match self {
+            Self::Sites { sites } => sites.iter().any(|site| site == origin),
+            Self::AllSupported => {
+                !origin.contains('*')
+                    && url::Url::parse(origin).is_ok_and(|u| {
+                        u.scheme() == "https" && u.origin().ascii_serialization() == origin
+                    })
+            }
+        };
+        source.is_some_and(allows)
+            && target.is_none_or(|t| {
+                url::Url::parse(t).is_ok_and(|url| {
+                    url.scheme() == "https"
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && allows(&url.origin().ascii_serialization())
+                })
+            })
+    }
 }
 
 /// Identity approved by the desktop. Only the live workspace can construct
@@ -105,7 +173,8 @@ impl Binding {
 }
 
 struct Review {
-    sites: Vec<String>,
+    // A review to enable manual confirmation carries no automatic authority.
+    scope: Option<Scope>,
     binding: Binding,
     tier: Tier,
     until: Instant,
@@ -113,7 +182,9 @@ struct Review {
 
 struct Grant {
     version: u32,
-    sites: Vec<String>,
+    scope: Scope,
+    // Narrowing a multi-site grant to one site must not add an automatic action.
+    single_site_home: bool,
     id: Uuid,
     binding: Binding,
     tier: Tier,
@@ -145,7 +216,8 @@ pub(super) struct Authority<'a> {
 pub(super) struct PreflightCruise {
     tier: Tier,
     remaining: u32,
-    sites: Vec<String>,
+    scope: Scope,
+    single_site_home: bool,
 }
 
 impl PreflightCruise {
@@ -168,16 +240,10 @@ impl PreflightCruise {
         if need == Tier::Off || self.tier < need || self.remaining == 0 {
             return false;
         }
-        if single_site_only && self.sites.len() != 1 {
+        if single_site_only && !self.single_site_home {
             return false;
         }
-        let in_scope = !self.sites.is_empty()
-            && source.is_some_and(|s| self.sites.iter().any(|item| item == s))
-            && target.is_none_or(|t| {
-                url::Url::parse(t)
-                    .is_ok_and(|url| self.sites.contains(&url.origin().ascii_serialization()))
-            });
-        if !in_scope {
+        if !self.scope.matches(source, target) {
             return false;
         }
         self.remaining -= 1;
@@ -188,7 +254,7 @@ impl PreflightCruise {
         if self.tier < Tier::Protocol || self.remaining == 0 {
             return false;
         }
-        !self.sites.is_empty() && source.is_some_and(|s| self.sites.iter().any(|item| item == s))
+        self.scope.matches(source, None)
     }
 }
 
@@ -250,28 +316,34 @@ impl State {
         }
     }
     pub(crate) fn review_scope(&self) -> String {
-        self.review
-            .as_ref()
-            .filter(|r| !r.sites.is_empty())
-            .map_or_else(
-                || "未指定限定站点（禁止无站点限制的全局巡航）".into(),
-                |r| format!("仅以下站点（列出标签仍逐次确认） · {}", r.sites.join("、")),
-            )
+        self.review.as_ref().map_or_else(String::new, |r| {
+            r.scope
+                .as_ref()
+                .map_or_else(|| "每一步都需要确认".into(), Scope::label)
+        })
     }
+    pub(crate) fn active_scope(&self) -> String {
+        self.active
+            .as_ref()
+            .filter(|g| g.current())
+            .map_or_else(String::new, |g| g.scope.label())
+    }
+    pub(super) fn permits_single_site_home(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|g| g.current() && g.single_site_home)
+    }
+    #[cfg(test)]
     pub(crate) fn active_sites(&self) -> &[String] {
         self.active
             .as_ref()
             .filter(|g| g.current())
-            .map_or(&[], |g| g.sites.as_slice())
+            .map_or(&[], |g| g.scope.sites())
     }
     pub(super) fn within_scope(&self, source: Option<&str>, target: Option<&str>) -> bool {
-        let sites = self.active_sites();
-        !sites.is_empty()
-            && source.is_some_and(|s| sites.iter().any(|item| item == s))
-            && target.is_none_or(|t| {
-                url::Url::parse(t)
-                    .is_ok_and(|url| sites.contains(&url.origin().ascii_serialization()))
-            })
+        self.active
+            .as_ref()
+            .is_some_and(|g| g.current() && g.scope.matches(source, target))
     }
     pub(super) fn preflight_snapshot(
         &self,
@@ -291,7 +363,8 @@ impl State {
         Some(PreflightCruise {
             tier: grant.tier,
             remaining: grant.remaining,
-            sites: grant.sites.clone(),
+            scope: grant.scope.clone(),
+            single_site_home: grant.single_site_home,
         })
     }
 
@@ -326,7 +399,10 @@ impl State {
         let now = Instant::now();
         self.active = Some(Grant {
             version: CRUISE_GRANT_VERSION,
-            sites: vec!["https://ex.test".into()],
+            scope: Scope::Sites {
+                sites: vec!["https://ex.test".into()],
+            },
+            single_site_home: true,
             id,
             binding: Binding {
                 peer,
@@ -356,7 +432,8 @@ impl State {
         let now = Instant::now();
         self.active = Some(Grant {
             version: 1,
-            sites: vec![],
+            scope: Scope::Sites { sites: vec![] },
+            single_site_home: false,
             id,
             binding: Binding {
                 peer,
@@ -430,16 +507,44 @@ impl State {
             false
         }
     }
+    #[cfg(test)]
     fn request(&mut self, binding: Binding, m: &Value) -> Result<()> {
+        self.change(binding, m, true)
+    }
+    fn request_each(&mut self, binding: Binding, m: &Value, can_review: bool) -> Result<()> {
+        if !can_review || self.active.is_some() || self.review.is_some() {
+            return Err("请先处理桌面上的待办申请。".into());
+        }
+        if m["user_gesture"] != true
+            || m["expected_revision"] != self.revision.to_string()
+            || !m.as_object().is_some_and(|obj| obj.len() == 4)
+        {
+            return Err("请在当前侧栏重新申请逐次确认。".into());
+        }
+        self.review = Some(Review {
+            scope: None,
+            binding,
+            tier: Tier::Off,
+            until: Instant::now() + REVIEW,
+        });
+        self.changed("请在 90 秒内到桌面端确认。");
+        Ok(())
+    }
+
+    fn change(&mut self, binding: Binding, m: &Value, can_review: bool) -> Result<()> {
         let tier = Tier::parse(&m["tier"])?;
         let up = tier > self.tier();
+        let scope = m.get("scope").map(Scope::parse).transpose()?;
         if m["user_gesture"] != true
             || !m.as_object().is_some_and(|obj| {
                 obj.keys().all(|k| {
                     matches!(
                         k.as_str(),
                         "type" | "id" | "tier" | "user_gesture" | "expected_revision"
-                    ) || up && matches!(k.as_str(), "confirmation_phrase" | "sites")
+                    ) || tier != Tier::Off && k == "scope"
+                        || up
+                            && scope.is_none()
+                            && matches!(k.as_str(), "confirmation_phrase" | "sites")
                 })
             })
         {
@@ -448,15 +553,25 @@ impl State {
         if m["expected_revision"] != self.revision.to_string() {
             return Err("授权状态已变化，请刷新后重试。".into());
         }
-        if up {
+        let wider = scope
+            .as_ref()
+            .is_some_and(|next| self.active.as_ref().is_none_or(|g| !g.scope.covers(next)));
+        if up || wider {
             if self.review.is_some() {
                 return Err("请先完成或取消待确认的申请。".into());
             }
-            if m["confirmation_phrase"] != "我了解风险" {
-                return Err("请核对风险并输入确认短语。".into());
+            if !can_review {
+                return Err("桌面端还有未完成的操作。请处理后重新申请。".into());
             }
+            let scope = match scope {
+                Some(scope) => scope,
+                None if m["confirmation_phrase"] == "我了解风险" => Scope::Sites {
+                    sites: parse_sites(m.get("sites"))?,
+                },
+                None => return Err("请核对风险并输入确认短语。".into()),
+            };
             self.review = Some(Review {
-                sites: parse_sites(m.get("sites"))?,
+                scope: Some(scope),
                 binding,
                 tier,
                 until: Instant::now() + REVIEW,
@@ -468,6 +583,9 @@ impl State {
                 self.active = None;
             } else if let Some(grant) = &mut self.active {
                 grant.tier = tier;
+                if let Some(scope) = scope {
+                    grant.scope = scope;
+                }
             }
             self.changed("");
         }
@@ -507,9 +625,18 @@ impl State {
             self.changed("未批准本次申请。");
             return false;
         }
+        if request.tier == Tier::Off {
+            self.active = None;
+            self.changed("已开启逐次确认。请核对当前网页后发送原问题。");
+            return true;
+        }
+        let Some(scope) = request.scope else {
+            return false;
+        };
         self.active = Some(Grant {
             version: CRUISE_GRANT_VERSION,
-            sites: request.sites,
+            single_site_home: scope.sites().len() == 1,
+            scope,
             id: Uuid::new_v4(),
             binding: request.binding,
             tier: request.tier,
@@ -542,6 +669,22 @@ impl Workspace {
                 .host
                 .browser
                 .peer_supports_v2(peer, crate::host::browser::protocol_v2::CAP_ACTION_CLASS_V2)
+            || (!self
+                .host
+                .browser
+                .peer_supports_v2(peer, browser::protocol_v2::CAP_CRUISE_SCOPE_V1)
+                && (self
+                    .host
+                    .cruise
+                    .active
+                    .as_ref()
+                    .is_some_and(|g| matches!(g.scope, Scope::AllSupported))
+                    || self
+                        .host
+                        .cruise
+                        .review
+                        .as_ref()
+                        .is_some_and(|r| matches!(r.scope, Some(Scope::AllSupported)))))
         {
             return None;
         }
@@ -588,6 +731,8 @@ impl Workspace {
             .review
             .as_ref()
             .filter(|r| Some(&r.binding) == live.as_ref() && r.until > Instant::now());
+        let pending_each = pending.is_some_and(|r| r.tier == Tier::Off);
+        let pending = pending.filter(|r| r.tier != Tier::Off);
         let single_peer = (self.host.peers.len() == 1)
             .then(|| self.host.peers.iter().next().copied())
             .flatten();
@@ -607,13 +752,32 @@ impl Workspace {
         } else {
             state.reason
         };
-        let mut snap = json!({"sites":grant.map_or(&[][..],|g|g.sites.as_slice()),"tier":grant.map_or("off",|g|g.tier.wire()),
+        let mut snap = json!({"tier":grant.map_or("off",|g|g.tier.wire()),
             "pending":pending.map(|r|r.tier.wire()), "remaining":grant.map_or(0,|g|g.remaining),
             "expires_at":grant.map_or(0,|g|g.wall_deadline),"revision":state.revision.to_string(),
             "action_class_v2":v2_peer,
             "available":live.is_some(),"tools_enabled":self.host.tools,"reason":reason});
         if v2_peer {
             snap["grant_version"] = json!(CRUISE_GRANT_VERSION);
+            snap["confirm_each_v1"] = json!(true);
+            snap["pending_each"] = json!(pending_each);
+        }
+        if v2_peer
+            && single_peer.is_some_and(|peer| {
+                self.host
+                    .browser
+                    .peer_supports_v2(peer, browser::protocol_v2::CAP_CRUISE_SCOPE_V1)
+            })
+        {
+            snap["cruise_scope_v1"] = json!(true);
+            if let Some(g) = grant {
+                snap["scope"] = json!(g.scope);
+            }
+            if let Some(r) = pending {
+                snap["pending_scope"] = json!(r.scope);
+            }
+        } else {
+            snap["sites"] = json!(grant.map_or(&[][..], |g| g.scope.sites()));
         }
         snap
     }
@@ -634,7 +798,7 @@ impl Workspace {
         &mut self,
         peer: u64,
         m: &Value,
-        w: &mut Window,
+        _w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value> {
         self.host.cruise.reap();
@@ -650,11 +814,12 @@ impl Workspace {
             self.host.cruise_watchers.insert(peer);
             return Ok(self.cruise_message());
         }
-        if m["type"] != "native.cruise.set" {
+        let each = m["type"] == "native.cruise.ask_each";
+        if !each && m["type"] != "native.cruise.set" {
             return Err("请检查配对连接和本机模型。".into());
         }
-        let requested_tier = Tier::parse(&m["tier"])?;
-        if requested_tier == Tier::Off
+        if !each
+            && Tier::parse(&m["tier"])? == Tier::Off
             && self.host.peers.contains(&peer)
             && self.host.browser.unique_panel(peer)
         {
@@ -669,40 +834,57 @@ impl Workspace {
             return Err("请检查配对连接、扩展版本（需支持 ActionClass v2）和本机模型。".into());
         };
         self.host.cruise_watchers.insert(peer);
-        let up = requested_tier > self.host.cruise.tier();
-        if up
-            && (!matches!(self.page, Page::Chat | Page::Settings)
-                || self.panel != Panel::None
-                || self.task_models.is_some()
-                || self.host.book.busy
-                || self.host.chat_setup.is_some()
-                || self.studio.text_review.is_some()
-                || self.studio.migration.busy())
+        let scoped = m.get("scope").is_some();
+        if scoped
+            && !self
+                .host
+                .browser
+                .peer_supports_v2(peer, browser::protocol_v2::CAP_CRUISE_SCOPE_V1)
         {
-            return Err("请先在桌面端完成当前操作并回到对话。".into());
+            return Err("请更新扩展并重新连接后再更改网站范围。".into());
         }
-        self.host.cruise.request(binding, m)?;
-        if self.host.cruise.tier() < Tier::Protocol {
+        let can_review = !self.studio.quitting
+            && self.panel == Panel::None
+            && self.task_models.is_none()
+            && !self.host.book.busy
+            && self.host.chat_setup.is_none()
+            && self.studio.text_review.is_none()
+            && !self.studio.migration.busy();
+        if each {
+            if self.host.tools {
+                return Err("浏览器工具已开启，请刷新权限状态。".into());
+            }
+            self.host.cruise.request_each(binding, m, can_review)?;
+        } else {
+            self.host.cruise.change(binding, m, can_review)?;
+        }
+        let pending = self.host.cruise.review.is_some();
+        if self.host.cruise.tier() < Tier::Protocol || (scoped && !pending) {
             let events = self.host.browser.revoke_pending_mailto();
             self.host.send_all(events);
         }
-        if up {
-            if self.page != Page::Settings {
-                self.page(Page::Settings, w, cx);
-            }
-            self.host.pair_settings = true;
-            menu::raise(w, cx);
-        }
+        // Render the request in place. Changing pages discards the user's
+        // focus and makes a request from the side panel steal the foreground.
         cx.notify();
         Ok(self.cruise_message())
     }
+    pub(crate) fn cruise_review_is_current(&self, id: Uuid) -> bool {
+        let state = &self.host.cruise;
+        id == state.revision
+            && state.review.as_ref().is_some_and(|r| {
+                r.until > Instant::now() && self.cruise_binding().as_ref() == Some(&r.binding)
+            })
+            && state.active.as_ref().is_none_or(|g| g.current())
+    }
+
     pub(crate) fn review_cruise(&mut self, id: Uuid, allow: bool, cx: &mut Context<Self>) {
         let live = self.cruise_binding();
         self.host.cruise.reconcile(live.as_ref(), self.host.tools);
-        if self.host.cruise.review_decision(id, allow, live.as_ref()) {
+        let replaced = self.host.cruise.review_decision(id, allow, live.as_ref());
+        if replaced {
             self.host.tools = true;
         }
-        if self.host.cruise.tier() < Tier::Protocol {
+        if replaced || self.host.cruise.tier() < Tier::Protocol {
             let events = self.host.browser.revoke_pending_mailto();
             self.host.send_all(events);
         }

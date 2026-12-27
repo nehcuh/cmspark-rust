@@ -62,8 +62,26 @@ pub(super) fn read(scan: &mut Scan<'_>, dir: &Folder<'_>, db: &Connection) -> Re
     };
     let mut seen = HashSet::new();
     let mut available = HashSet::new();
-    for mut project in index.projects {
+    let binding_only = scan
+        .only
+        .is_some_and(|target| target.kind == Kind::Membership);
+    let dependency = scan.only.and_then(|target| {
+        index
+            .bindings
+            .iter()
+            .find(|b| *target == Scope::new(Kind::Membership, &b.thread_id))
+            .map(|b| b.project_id.as_str())
+    });
+    for (n, mut project) in index.projects.into_iter().enumerate() {
         check(scan.stop)?;
+        let scope = Scope::new(Kind::Project, &project.id);
+        if scan.only.is_some_and(|target| target != &scope)
+            && dependency != Some(project.id.as_str())
+        {
+            continue;
+        }
+        let mut mark = Mark::start(scope, n + 1, &scan.batch.counts);
+        mark.set_title(&project.name, &project.id);
         if !valid_uuid(&project.id) || !seen.insert(project.id.clone()) {
             return Err(INVALID.into());
         }
@@ -78,17 +96,35 @@ pub(super) fn read(scan: &mut Scan<'_>, dir: &Folder<'_>, db: &Connection) -> Re
             &mut scan.batch.counts,
         );
         let id = project.id.clone();
+        if binding_only {
+            // A relationship may use an already imported project. It may
+            // never create the project as a side effect of retrying the link.
+            if let Some(prior) = scan.known.get(&key("project", &id))
+                && prior == &hash(&serde_json::to_vec(&project).map_err(|_| INVALID)?)
+            {
+                available.insert(id);
+            }
+            scan.batch.counts = Counts::default();
+            continue;
+        }
         let prior = scan.batch.counts.conflicts;
+        let before = groups.projects.len();
         if let Some(item) = scan.item(key("project", &id), project)? {
             groups.projects.push(item);
         }
+        mark.finish(&mut scan.batch.counts, groups.projects.len() > before);
         if prior == scan.batch.counts.conflicts {
             available.insert(id);
         }
     }
     seen.clear();
-    for binding in index.bindings {
+    for (n, binding) in index.bindings.into_iter().enumerate() {
         check(scan.stop)?;
+        let scope = Scope::new(Kind::Membership, &binding.thread_id);
+        if scan.only.is_some_and(|target| target != &scope) {
+            continue;
+        }
+        let mark = Mark::start(scope, n + 1, &scan.batch.counts);
         if !seen.insert(binding.thread_id.clone()) {
             return Err(INVALID.into());
         }
@@ -100,11 +136,15 @@ pub(super) fn read(scan: &mut Scan<'_>, dir: &Folder<'_>, db: &Connection) -> Re
                 .map(|d| &d.created_at)
                 != Some(&binding.thread_created_at)
         {
-            scan.batch.counts.skipped += 1;
+            scan.batch
+                .counts
+                .skip("需先迁入匹配的项目与原对话，请核对创建时间");
+            mark.finish(&mut scan.batch.counts, false);
             continue;
         }
         let thread = key("thread", &binding.thread_id);
         let Some(item) = scan.item(key("membership", &binding.thread_id), binding)? else {
+            mark.finish(&mut scan.batch.counts, false);
             continue;
         };
         if scan.known.contains_key(&thread) {
@@ -117,11 +157,15 @@ pub(super) fn read(scan: &mut Scan<'_>, dir: &Folder<'_>, db: &Connection) -> Re
                 [&thread],|r|r.get(0))
                 })?;
             if !can_bind {
-                scan.batch.counts.skipped += 1;
+                scan.batch
+                    .counts
+                    .skip("本机对话已移除或已分组，保留本机选择");
+                mark.finish(&mut scan.batch.counts, false);
                 continue;
             }
         }
         groups.memberships.push(item);
+        mark.finish(&mut scan.batch.counts, true);
     }
     if rows + groups.projects.len() as i64 > MAX_PROJECTS
         || links + groups.memberships.len() as i64 > MAX_BINDINGS

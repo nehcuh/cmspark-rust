@@ -90,14 +90,17 @@ impl Workspace {
         };
         if thread.is_empty() {
             // A new draft is only bound when its first message is committed.
-            self.studio.quick.project = target.map(|(id, name)| Project {
-                id,
-                name,
-                revision: expected,
-            });
+            self.studio
+                .quick
+                .set_project(target.map(|(id, name)| Project {
+                    id,
+                    name,
+                    revision: expected,
+                }));
             if matches!(action, Action::Create) {
                 self.host.quick_projects_changed(db);
             }
+            self.checkpoint_mini_later(cx);
         } else {
             let id = target.as_ref().map(|p| p.0.as_str());
             if id != db.quick_project(thread)?.as_ref().map(|p| p.0.as_str()) {

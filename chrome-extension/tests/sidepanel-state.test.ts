@@ -887,7 +887,8 @@ test("security confirmation requests are queued and removable", () => {
     auto_confirm_eligible: false,
   }
 
-  const queued = agentReducer(initialState, { type: "ADD_SECURITY_CONFIRMATION", request })
+  assert.equal(agentReducer(initialState, { type: "ADD_SECURITY_CONFIRMATION", request }), initialState)
+  const queued = agentReducer({ ...initialState, connectionState: "connected" }, { type: "ADD_SECURITY_CONFIRMATION", request })
   assert.equal(queued.pendingSecurityConfirmations.length, 1)
   assert.deepEqual(queued.pendingSecurityConfirmations[0], request)
 
@@ -906,7 +907,7 @@ test("#507 ADD_SECURITY_CONFIRMATION keeps thread owner fields from the frame", 
     parent_thread_id: "parent-a",
     orchestrator_run_id: "run-9",
   }
-  const queued = agentReducer(initialState, { type: "ADD_SECURITY_CONFIRMATION", request: request as any })
+  const queued = agentReducer({ ...initialState, connectionState: "connected" }, { type: "ADD_SECURITY_CONFIRMATION", request: request as any })
   const stored = queued.pendingSecurityConfirmations[0]
   assert.equal(stored.thread_id, "worker-1")
   assert.equal(stored.worker_id, "worker-1")

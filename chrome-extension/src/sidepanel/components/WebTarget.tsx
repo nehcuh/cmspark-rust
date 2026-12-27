@@ -35,7 +35,7 @@ export function WebTarget({ thread,busy,opening,current,selected,select,matching
             <input type="checkbox" checked={selected} data-testid="browser-window" onChange={e=>select(e.target.checked)}/>
             本次在独立任务窗口打开
           </label>
-        : current && !busy ? <span>当前网页 · 发送时固定目标</span> : null}
+        : current && !busy ? <span>请先核对当前标签页，发送时固定目标</span> : null}
       {status==="opening" && <span>正在打开独立窗口</span>}
       {(status==="running" || status==="retained") && <button type="button"
         style={{cursor:"pointer",background:tokens.accentSoft,color:tokens.accentText,border:0,

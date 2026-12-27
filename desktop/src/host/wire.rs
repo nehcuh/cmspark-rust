@@ -25,6 +25,8 @@ use std::{
 use zeroize::Zeroizing;
 
 pub const PORT: u16 = 23401;
+/// Ordered for first pairing only. Existing connections stay on their approved port.
+pub(crate) const PAIRING_PORTS: &[u16] = &[PORT, 23402, 23403];
 const MAX_PENDING: usize = 8;
 const MAX_CLIENTS: usize = 8;
 pub(super) const MAX_MSG: usize = 10 * 1024 * 1024;
@@ -55,9 +57,11 @@ enum Access<'a> {
     Fixed(&'a str),
     Resume(&'a str, Zeroizing<String>),
     First(Duration),
+    Replace(key::Pairing),
+    MovePort(key::Pairing),
 }
 
-fn valid_extension(extension: &str) -> bool {
+pub(crate) fn valid_extension(extension: &str) -> bool {
     extension.len() == 32 && extension.bytes().all(|b| matches!(b, b'a'..=b'p'))
 }
 
@@ -115,7 +119,10 @@ impl PeerTable {
 
 struct Shared {
     extension: OnceLock<String>,
+    // A port move is not permission to replace the extension.
+    enrollment_origin: Option<String>,
     enrollment: Option<(PathBuf, Instant)>,
+    replacing: Mutex<Option<key::Pairing>>,
     tx: Sender<Event>,
     closing: AtomicBool,
     peers: Mutex<PeerTable>,
@@ -174,6 +181,42 @@ impl Drop for Peer {
     }
 }
 
+fn bind_pairing_port(ports: &[u16]) -> Result<TcpListener, String> {
+    // Only isolated tests use OS-assigned ports or temporarily occupied fixtures.
+    if ports.is_empty()
+        || ports.iter().any(|&port| {
+            (port != 0 && port < 1024) || (!cfg!(test) && !PAIRING_PORTS.contains(&port))
+        })
+    {
+        return Err("请选择主端口或备用端口。".into());
+    }
+    for &port in ports {
+        match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+            Ok(listener) => return Ok(listener),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(_) => {
+                return Err(format!(
+                    "无法在本机端口 {port} 开启连接，请检查本机网络权限。"
+                ));
+            }
+        }
+    }
+    if let [port] = ports {
+        Err(format!(
+            "本机端口 {port} 已占用。请在「浏览器扩展」的高级设置中选择其他端口配对。"
+        ))
+    } else {
+        let names = ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join("、");
+        Err(format!(
+            "本机端口 {names} 均已占用。请在任一端口可用后重试。"
+        ))
+    }
+}
+
 impl Server {
     /// The caller holds the native Store's exclusive lock on this directory.
     pub fn start(
@@ -182,7 +225,7 @@ impl Server {
         extension: &str,
         tx: Sender<Event>,
     ) -> Result<Self, String> {
-        Self::open(dir, port, Access::Fixed(extension), tx, None)
+        Self::open(dir, &[port], Access::Fixed(extension), tx)
     }
 
     /// Check the stored identity before binding any socket. The native Store
@@ -194,7 +237,7 @@ impl Server {
         tx: Sender<Event>,
     ) -> Result<Self, String> {
         let key = key::resume(dir, extension, port)?;
-        Self::open(dir, port, Access::Resume(extension, key), tx, None)
+        Self::open(dir, &[port], Access::Resume(extension, key), tx)
     }
 
     /// Only a local user gesture can begin enrollment. A previous binding on
@@ -205,8 +248,16 @@ impl Server {
         tx: Sender<Event>,
     ) -> Result<Self, String> {
         // Test windows must never bind a user's Companion or desktop port.
-        let ports = if cfg!(test) { [0, 0] } else { [PORT, PORT + 1] };
+        let ports: &[u16] = if cfg!(test) { &[0] } else { PAIRING_PORTS };
         Self::pair_on(dir, previous, tx, ports)
+    }
+
+    /// The prior pairing stays on disk until the new panel confirms possession.
+    /// The caller must explicitly stop the existing connection first.
+    pub(super) fn replace_extension(dir: &Path, tx: Sender<Event>) -> Result<Self, String> {
+        let old = key::remembered(dir)?.ok_or("没有可更换的扩展，请使用首次配对。")?;
+        let port = if cfg!(test) { 0 } else { old.1 };
+        Self::open(dir, &[port], Access::Replace(old), tx)
     }
 
     pub(super) fn first_on_port(
@@ -216,16 +267,40 @@ impl Server {
         tx: Sender<Event>,
     ) -> Result<Self, String> {
         if previous.is_some_and(|id| !id.is_empty()) || key::remembered(dir)?.is_some() {
-            return Err("已绑定扩展。要更换端口请填写扩展 ID，或点击「配对」沿用原绑定。".into());
+            return Err("已有配对，请先重连扩展。若要连接另一份扩展，请点「更换扩展」。".into());
         }
-        Self::open(dir, port, Access::First(Duration::from_secs(300)), tx, None)
+        Self::open(dir, &[port], Access::First(Duration::from_secs(300)), tx)
+    }
+
+    /// A hand-selected port is provisional until the same side panel
+    /// confirms the new invitation. Binding a listener alone changes nothing.
+    pub(super) fn selected_port(
+        dir: &Path,
+        port: u16,
+        extension: &str,
+        tx: Sender<Event>,
+    ) -> Result<Self, String> {
+        match key::remembered(dir)? {
+            Some(previous) if previous.0 != extension => {
+                Err("配对信息已变化，请重新打开扩展设置。".into())
+            }
+            Some(previous) if previous.1 != port => {
+                Self::open(dir, &[port], Access::MovePort(previous), tx)
+            }
+            Some(_) => Self::resume(dir, port, extension, tx),
+            None => Self::start(dir, port, extension, tx),
+        }
+    }
+
+    pub(crate) fn moving_port(&self) -> bool {
+        self.shared.enrollment_origin.is_some() && self.extension_id().is_none()
     }
 
     fn pair_on(
         dir: &Path,
         previous: Option<&str>,
         tx: Sender<Event>,
-        ports: [u16; 2],
+        ports: &[u16],
     ) -> Result<Self, String> {
         if let Some((id, port, key)) = key::remembered(dir)? {
             // Auto-select a free port only for a fresh pairing. A conflict
@@ -233,51 +308,31 @@ impl Server {
             if !ports.contains(&port) {
                 return Err("配对端口已变化，请在高级设置中重新配对。".into());
             }
-            return Self::open(dir, port, Access::Resume(&id, key), tx, None);
+            return Self::open(dir, &[port], Access::Resume(&id, key), tx);
         }
-        let [port, other] = ports;
         let access = previous
             .filter(|v| !v.is_empty())
             .map(Access::Fixed)
             .unwrap_or(Access::First(Duration::from_secs(300)));
-        Self::open(dir, port, access, tx, Some(other))
+        Self::open(dir, ports, access, tx)
     }
 
     fn open(
         dir: &Path,
-        port: u16,
+        ports: &[u16],
         access: Access<'_>,
         tx: Sender<Event>,
-        fallback: Option<u16>,
     ) -> Result<Self, String> {
         let pinned = match &access {
             Access::Fixed(id) | Access::Resume(id, _) => Some(*id),
-            Access::First(_) => None,
+            Access::First(_) | Access::Replace(_) | Access::MovePort(_) => None,
         };
         if pinned.is_some_and(|id| !valid_extension(id)) {
-            return Err("请从 Chrome 扩展程序详情复制 32 位扩展 ID。".into());
-        }
-        if port != 0 && port < 1024 {
-            return Err("请选择 1024 到 65535 之间的本机端口。".into());
+            return Err("已保存的扩展信息无效，请在扩展设置中重新配对。".into());
         }
         // Bind first. A port conflict with the existing companion must never
         // invalidate the user's previously paired native extension.
-        let bind = |port| TcpListener::bind((Ipv4Addr::LOCALHOST, port));
-        let listener = match (bind(port), fallback) {
-            (Ok(l), _) => l,
-            (Err(e), Some(backup)) if e.kind() == std::io::ErrorKind::AddrInUse => bind(backup)
-                .map_err(|_| format!("本机端口 {port} 和 {backup} 不可用，请退出旧版后重试。"))?,
-            (Err(e), _) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                return Err(format!(
-                    "本机端口 {port} 已占用。请关闭占用程序，或在「浏览器扩展」的高级设置中更换端口和配对码。"
-                ));
-            }
-            (Err(_), _) => {
-                return Err(format!(
-                    "无法在本机端口 {port} 开启连接，请检查本机网络权限。"
-                ));
-            }
-        };
+        let listener = bind_pairing_port(ports)?;
         #[cfg(target_os = "macos")]
         crate::host::listener::isolate(&listener).map_err(|_| "无法独占扩展连接。")?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -287,6 +342,11 @@ impl Server {
             let _ = extension.set(id.to_owned());
         }
         let mut enrollment = None;
+        let mut replacing = None;
+        let enrollment_origin = match &access {
+            Access::MovePort(previous) => Some(previous.0.clone()),
+            _ => None,
+        };
         let key = Arc::new(match access {
             Access::Resume(_, key) => key,
             Access::Fixed(id) => key::load(dir, id, port)?,
@@ -294,10 +354,17 @@ impl Server {
                 enrollment = Some((dir.to_owned(), Instant::now() + ttl));
                 key::fresh(port)?
             }
+            Access::Replace(previous) | Access::MovePort(previous) => {
+                enrollment = Some((dir.to_owned(), Instant::now() + Duration::from_secs(300)));
+                replacing = Some(previous);
+                key::fresh(port)?
+            }
         });
         let shared = Arc::new(Shared {
             extension,
+            enrollment_origin,
             enrollment,
+            replacing: Mutex::new(replacing),
             tx,
             closing: AtomicBool::new(false),
             peers: Mutex::default(),

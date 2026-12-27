@@ -65,7 +65,7 @@ const LOCAL_SETTINGS_SEARCH: Array<{ destination: SettingsDestinationId; label: 
   { destination: "tools-capabilities", label: "本机工具和能力档", aliases: ["shell", "能力档", "本机工具"] },
   { destination: "tools-coding", label: "编程助手", aliases: ["编程助手", "代码助手", "编程接力", "acp", "内嵌终端"] },
   { destination: "connection-pairing", label: "连接桌面端", aliases: ["配对", "配对码", "连接", "桌面端", "Companion", "配对 Companion"] },
-  { destination: "connection-maintenance", label: "连接状态", aliases: ["日志", "诊断", "版本", "连接状态与升级", "配置版本", "配置同步"] },
+  { destination: "connection-maintenance", label: "连接状态", aliases: ["日志", "诊断", "诊断摘要", "复制诊断摘要", "版本", "连接状态与升级", "配置版本", "配置同步"] },
 ]
 
 // Only static page metadata belongs in search. Never index a user's saved values.

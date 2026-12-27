@@ -36,6 +36,7 @@ import {
 } from "../voice/meeting-audio-import"
 import { beginMeetingExternalImport, meetingAsrDelivery, meetingAsrError, meetingAsrState, meetingExternalConfirmation, type MeetingAsrDelivery } from "../voice/meeting-external-asr"
 import { createMeetingRuntimeChannel } from "../voice/meeting-runtime-channel"
+import { prepareMeeting } from "../voice/meeting-preparation"
 import {
   loadMeetingTemplate,
   saveMeetingTemplate,
@@ -242,9 +243,8 @@ export function MeetingPanel(props: {
   const [captureBusy, setCaptureBusy] = useState(false)
   const externalLive = liveTarget?.mode === "external"
   const desktopStream = externalLive && liveTarget?.desktop_remote === true && liveTarget.desktop_live === true
-  const retentionNotice = desktopStream
-    ? "本次麦克风声音将逐段发送到已确认的外部服务。桌面仅保存转写文字，不保存音频。"
-    : preRecordRetentionNotice(props.purpose, desktopInput)
+  const [keepAudio, setKeepAudio] = useState(false)
+  const [setupRevision, setSetupRevision] = useState(0)
   const [enablingLocal, setEnablingLocal] = useState(false)
   const [liveCorrections, setLiveCorrections] = useState<{ original: string; replacement: string }[]>([])
   const referenceFileRef = useRef<HTMLInputElement | null>(null)
@@ -277,6 +277,8 @@ export function MeetingPanel(props: {
   const restoredMaterials = useRef<{ text: string; notes: string; template: string } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [closing, setClosing] = useState(false)
+  const [closeDraft, setCloseDraft] = useState("")
+  const leaveDraftOnce = useRef(false)
   const savingTranscriptRef = useRef(false)
   const saveFinishedRef = useRef<Promise<boolean> | null>(null)
   const persistenceRef = useRef(createMeetingPersistence({
@@ -297,6 +299,7 @@ export function MeetingPanel(props: {
   const [importApproval, setImportApproval] = useState<{ copy: string; finish: (approved: boolean) => void } | null>(null)
   const textFileRef = useRef<HTMLInputElement | null>(null)
   const audioFileRef = useRef<HTMLInputElement | null>(null)
+  const speakerTools = useRef<HTMLDetailsElement>(null)
   const defaultSpeakerRef = useRef("")
   const importAbortRef = useRef(false)
   const importDoneRef = useRef<Promise<boolean> | null>(null)
@@ -376,6 +379,13 @@ export function MeetingPanel(props: {
   asrRefinerEnabledRef.current = state.asrRefinerEnabled === true
 
   const companionConnected = state.connectionState === "connected"
+  const setup = companionConnected ? prepareMeeting(liveTarget, meetingId, desktopInput, keepAudio, !!transcript.trim()) : null
+  const retentionNotice = setup?.retention ?? (desktopStream
+    ? "本次麦克风声音将逐段发送到已确认的外部服务。桌面仅保存转写文字，不保存音频。"
+    : preRecordRetentionNotice(props.purpose, desktopInput))
+  useEffect(() => {
+    if (!setup || setup.done || setup.file || desktopInput || setup.stage === "text" || setup.mismatch) setKeepAudio(false)
+  }, [!!setup, setup?.stage, setup?.mismatch, desktopInput])
   companionConnectedRef.current = companionConnected
   const meetingLink = meetingLinkOf(state.connectionState)
   meetingLinkRef.current = meetingLink
@@ -429,12 +439,31 @@ export function MeetingPanel(props: {
     const channel = createMeetingRuntimeChannel(() => {}, () => setLiveTarget(null))
     const receive = (message: any) => {
       const target = meetingAsrState(message)
-      if (target) setLiveTarget(target)
+      if (target && !channel.closed) setLiveTarget(target)
     }
+    const refresh = () => { void channel.request({ type: "meeting.asr.get" }).then(receive).catch(() => {}) }
     chrome.runtime.onMessage.addListener(receive)
-    void channel.request({ type: "meeting.asr.get" }).then(receive).catch(() => {})
-    return () => { channel.destroy(); chrome.runtime.onMessage.removeListener(receive) }
-  }, [companionConnected])
+    window.addEventListener("focus", refresh)
+    refresh()
+    return () => {
+      channel.destroy()
+      chrome.runtime.onMessage.removeListener(receive)
+      window.removeEventListener("focus", refresh)
+    }
+  }, [companionConnected, state.voiceModel?.desktopVoice?.active, setupRevision, meetingId, capturing])
+
+  const openPreparation = async () => {
+    const channel = createMeetingRuntimeChannel(() => {}, () => {})
+    const before = meetingIdRef.current
+    try {
+      const reply = await channel.request({ type: "meeting.preparation.open", user_gesture: true })
+      if (reply?.type !== "meeting.preparation.opened") throw new Error()
+      if (mountedRef.current && before === meetingIdRef.current) setError(null)
+    } catch {
+      if (mountedRef.current && before === meetingIdRef.current)
+        setError("请在桌面完成当前操作，再打开「会议 → Chrome 会议转写」。这里的内容已保留。")
+    } finally { channel.destroy() }
+  }
 
   const applySavedMeeting = (saved: any) => {
     // A desktop grant belongs exclusively to the expiring read-only viewer.
@@ -665,7 +694,7 @@ export function MeetingPanel(props: {
       setError(
         (prev) =>
           prev ||
-          "Companion 未连接。转写已保留，重连后可查看纪要接收方并确认。",
+          "桌面端未连接。转写已保留，重连后可查看纪要接收方并确认。",
       )
       return
     }
@@ -921,7 +950,7 @@ export function MeetingPanel(props: {
       })
       if (action !== "finalize" || finalizedRef.current) return
       closeFailureRef.current = true
-      setError((prev) => prev || "Companion 断开，已停止录制。可基于已有转写生成纪要")
+      setError((prev) => prev || "桌面端断开，已停止录制。可基于已有转写生成纪要")
       const gen = wantGenerateRef.current
       wantGenerateRef.current = false
       try { continuousRef.current?.actor.abort() } catch { /* */ }
@@ -1037,7 +1066,7 @@ export function MeetingPanel(props: {
       })().finally(() => { owner.syncing = null })
       return owner.syncing
     }
-    savedPlaybackRef.current = !desktopStream && savesPlaybackRecording(props.purpose, desktopInput)
+    savedPlaybackRef.current = setup ? setup.canSave : !desktopStream && savesPlaybackRecording(props.purpose, desktopInput)
     setEndedRetention(null)
     owner.actor = createPanelMeetingCapture({ meetingId: id, modelId: activeModelId, lang: liveLang, speaker, liveAsr, meetingOnDevice,
       saveRecording: savedPlaybackRef.current,
@@ -1383,13 +1412,14 @@ export function MeetingPanel(props: {
 
   const startLiveCapture = async (confirmed = false) => {
     const canStart = phaseRef.current === "idle"
+    if (setup?.liveBlocker) { setError(setup.liveBlocker); return }
     if (!ensureAck()) return
     if (!props.purpose && !meetingId) {
       setError("请先新建会议会话")
       return
     }
     if (!companionConnected) {
-      setError("Companion 未连接")
+      setError("桌面端未连接")
       return
     }
     if (state.dictationCaptureActive) {
@@ -1496,6 +1526,9 @@ export function MeetingPanel(props: {
       setView("minutes"); setError("请先保存或取消纪要编辑，再收起面板。"); return Promise.resolve(false)
     }
     if (closePendingRef.current) return closePendingRef.current
+    const leaveDraft = leaveDraftOnce.current
+    leaveDraftOnce.current = false
+    setCloseDraft("")
     const pending = Promise.resolve().then(async () => {
       setClosing(true)
       closeFailureRef.current = false
@@ -1537,17 +1570,35 @@ export function MeetingPanel(props: {
           })
           needsClosePersistenceRef.current = false
         }
+        if (leaveDraft) return true
+        if (transcriptDirtyRef.current && (setup || props.purpose)) {
+          setView("transcript")
+          setReadingOriginal(false)
+          setCloseDraft("转写编辑稿尚未保存。请先保存转写，或返回继续编辑。")
+          return false
+        }
         if (referenceDirtyRef.current) {
+          if (setup && !setup.editReady) {
+            setCloseDraft(setup.done ? "参考笔记尚未保存。请先在桌面允许校订本次转写并保存笔记。" :
+              "参考笔记尚未保存。完成转写后可在桌面允许保存本场笔记。")
+            return false
+          }
           let owner = meetingIdRef.current
           if (!owner) {
             const created = await persistenceRef.current.create({ title: titleRef.current || undefined })
             owner = created.id
             setMeetingId(owner)
           }
+          const notes = referenceNotesRef.current, name = referenceNameRef.current
           await persistenceRef.current.request(owner!, "meeting.set_reference", "meeting.updated", {
-            reference_notes: referenceNotesRef.current, reference_name: referenceNameRef.current,
+            reference_notes: notes, reference_name: name,
           })
+          if (notes !== referenceNotesRef.current || name !== referenceNameRef.current) {
+            setCloseDraft("参考笔记又有修改，请核对后重新收起。")
+            return false
+          }
           referenceDirtyRef.current = false
+          setReferenceStatus("参考笔记已保存")
         }
         return true
       } catch (cause) {
@@ -1656,7 +1707,7 @@ export function MeetingPanel(props: {
 
   const onImportReferenceFile = async (file: File | null) => {
     if (!file || busy || capturing) return
-    if (!companionConnected) { setError("Companion 未连接，参考笔记仍可手动输入"); return }
+    if (!companionConnected) { setError("桌面端未连接，参考笔记仍可手动输入"); return }
     if (!/\.(txt|md|docx)$/i.test(file.name)) { setError("参考笔记仅支持 .txt、.md、.docx"); return }
     // Base64 plus JSON must remain below Companion's 10 MiB WS frame cap.
     if (file.size > 7 * 1024 * 1024) { setError("参考文件超过 7 MB，请精简后导入"); return }
@@ -1689,9 +1740,9 @@ export function MeetingPanel(props: {
         try {
           chrome.runtime.sendMessage({ type: "meeting.import_reference", v: 1, id: requestId,
             file: { name: file.name, type: file.type, content } }, reply => {
-            if (chrome.runtime.lastError || reply?.ok === false || reply?.sent === false) finish(new Error("参考文件未发送，请检查 Companion 连接"))
+            if (chrome.runtime.lastError || reply?.ok === false || reply?.sent === false) finish(new Error("参考文件未发送，请检查桌面端连接"))
           })
-        } catch { finish(new Error("参考文件未发送，请检查 Companion 连接")) }
+        } catch { finish(new Error("参考文件未发送，请检查桌面端连接")) }
       })
       if (!mountedRef.current || referenceImportRef.current !== requestId) return
       setReferenceNotes(reference.text)
@@ -1711,9 +1762,10 @@ export function MeetingPanel(props: {
 
   const onImportAudioFile = async (file: File | null) => {
     if (!file || importDoneRef.current) return
+    if (setup?.fileBlocker) { setError(setup.fileBlocker); return }
     if (!ensureAck()) return
     if (!companionConnected) {
-      setError("Companion 未连接")
+      setError("桌面端未连接")
       return
     }
     if (state.dictationCaptureActive || capturing) {
@@ -1751,7 +1803,7 @@ export function MeetingPanel(props: {
         return
       }
       if (!target) {
-        setError("无法核对会议转写设置。请检查 Companion 连接和版本。")
+        setError("无法核对会议转写设置。请检查桌面端连接和版本。")
         setImportStatus("音频未发送。")
         return
       }
@@ -1957,7 +2009,9 @@ export function MeetingPanel(props: {
         transcriptDirtyRef.current = false
         setTurns(saved.original_transcript || [])
         setStatus(saved.status)
-        setImportStatus(formatted ? "已在桌面保存转写原稿，未保留音频。请在桌面授权后校订或标注说话人。" : "音频中没有识别到可用语音，未生成空白档案。")
+        // The preparation card tracks grants as they change. Keep the
+        // receipt about the file itself so it cannot contradict a later grant.
+        setImportStatus(formatted ? "已在桌面保存转写原稿，未保留音频。" : "音频中没有识别到可用语音，未生成空白档案。")
         return
       }
 
@@ -2067,7 +2121,7 @@ export function MeetingPanel(props: {
   const groupDesktopSpeech = async () => {
     const id = meetingIdRef.current
     if (!id || !nativeGrouping || !ensureAck() || capturing || busy) return
-    if (liveTarget?.desktop_remote || (diarizeK !== 0 && (diarizeK < 2 || diarizeK > 6))) { setError("请使用本机转写，选择自动或 2 到 6 个声音分组"); return }
+    if (externalLive || (diarizeK !== 0 && (diarizeK < 2 || diarizeK > 6))) { setError("请使用本机转写，选择自动或 2 到 6 个声音分组"); return }
     const previous = transcriptRef.current
     const epoch = recordingEpochRef.current
     const current = () => mountedRef.current && meetingIdRef.current === id && recordingEpochRef.current === epoch
@@ -2104,6 +2158,7 @@ export function MeetingPanel(props: {
       setReadingOriginal(false)
       if (updated.minutes?.stale) setMinutesStale(true)
       setImportStatus(`已按 ${method === "embedding" ? "3D-Speaker" : "声音特征"} 试分 ${chosen} 组，已有署名保留。请逐段复核，组号不代表真实身份。`)
+      setSetupRevision(n => n + 1)
     } catch (cause) {
       if (current()) {
         setImportStatus(null)
@@ -2263,15 +2318,17 @@ export function MeetingPanel(props: {
   }
 
   const localReadyLabel = !companionConnected
-    ? "Companion 未连接"
+    ? "桌面端未连接"
     : meetingOnDevice ? "macOS 系统语音 · 仅在设备端识别 · 当前系统语言"
     : !localModelReady || !localBinaryReady
       ? "本机 STT 未就绪"
       : !localEngineReady ? "本机模型已就绪，识别引擎未启用" : `本机 Whisper · ${activeModelId} · 按段转写`
 
   let startBlocker = ""
-  if (!companionConnected) startBlocker = "请先连接 Companion"
+  if (!companionConnected) startBlocker = "请先连接桌面端"
   else if (!ack || (!externalLive && !state.voicePrivacyAckV2)) startBlocker = "请先确认下方的隐私说明"
+  else if (setup?.file) startBlocker = setup.fileBlocker
+  else if (setup?.liveBlocker) startBlocker = setup.liveBlocker
   else if (!props.purpose && !meetingId) startBlocker = "请先新建会议会话"
   else if (externalLive && liveTarget?.desktop_remote && !desktopStream) startBlocker = "请在桌面会议页单独允许一次实时外部转写。"
   else if (desktopStream && desktopInput) startBlocker = "本次外部转写仅支持麦克风。请切换采集来源。"
@@ -2332,7 +2389,7 @@ export function MeetingPanel(props: {
           同意本机语音隐私说明
           {!props.purpose && localModelReady && localBinaryReady ? "并启用本机转写" : ""}
         </button>
-        {!liveModelReady || !localBinaryReady ? (
+        {!setup && (!liveModelReady || !localBinaryReady) ? (
           <div style={{ marginTop: 6, fontSize: 10, color: tokens.warning }}>
             模型或本机组件未就绪时：侧栏 ⋯ → 设置 → 输入与语音 → 下载组件/模型 → 启用本机转写。
           </div>
@@ -2408,21 +2465,51 @@ export function MeetingPanel(props: {
           </>
           : <button type="button" className="cm-p-link" disabled={busy} onClick={() => setConfirmDelete(true)}>删除这场会议</button>)}
       </header>
+      {closeDraft && <div role="alert" data-testid="meeting-close-draft">
+        <p>{closeDraft}</p>
+        <button type="button" style={btnStyle(false)} onClick={() => setCloseDraft("")}>继续编辑</button>
+        <button type="button" disabled={busy || closing || capturing} style={linkBtn} onClick={() => {
+          leaveDraftOnce.current = true
+          if (props.registerBeforeClose) props.onClose()
+          else void requestCloseRef.current().then(allowed => { if (allowed) props.onClose() })
+        }}>{props.purpose ? "保留在当前页面并收起" : "放弃未保存的修改并收起"}</button>
+      </div>}
       {meetingId && !capturing && !loadingMeeting && <MeetingLocalRecordings key={meetingId} meetingId={meetingId} connected={companionConnected} active={props.active} />}
       {!capturing && !loadingMeeting && <MeetingEndedLine text={endedRetention && endedRetention.meetingId === meetingId ? endedRetention.text : null} />}
       {props.purpose === "meeting" && <RecentWorkbenchMeetings connected={companionConnected} active={props.active} recording={capturing} limit={null} title="历史会议"
         onSelect={id => { void openListedMeeting(id) }} onDeleted={id => { if (meetingIdRef.current === id) forgetOpenMeeting() }} />}
       <section ref={assistantRoot} aria-label="会议资料与实时整理" />
+      {hasCaptureControls && setup && !capturing && <section data-testid="meeting-preparation" aria-label="本次转写准备"
+        style={{ display: "grid", gap: 6, border: `1px solid ${tokens.border}`, borderRadius: 8, padding: 10 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <strong>{setup.done ? "转写与校订" : "本次转写准备"}</strong>
+          <button type="button" disabled={busy} style={linkBtn} data-testid="meeting-prepare-open"
+            onClick={() => void openPreparation()}>{setup.done ? "去桌面核对授权" : "去桌面准备"}</button>
+          <button type="button" style={linkBtn} disabled={busy} onClick={() => setSetupRevision(n => n + 1)}>刷新状态</button>
+        </div>
+        <div role="status">{setup.status}</div>
+        {!setup.done && !setup.file && !desktopInput && setup.stage !== "text" &&
+          <label><input type="checkbox" disabled={busy} checked={keepAudio} onChange={e => setKeepAudio(e.target.checked)} />
+            保留本次麦克风录音{setup.audioGranted ? "（桌面已允许）" : "（可选）"}</label>}
+        {!setup.mismatch && <div style={{ color: tokens.textSecondary, fontSize: 12, lineHeight: 1.5 }}>
+          {setup.stage !== "text" && <div>{setup.groupHint}</div>}
+          <div>{setup.editHint}</div>
+        </div>}
+        {view !== "materials" && importStatus && <div role="status">{importStatus}</div>}
+        {setup.groupReady && <button type="button" style={linkBtn} disabled={busy}
+          onClick={() => { setView("materials"); const el = speakerTools.current
+            if (el) { el.open = true; requestAnimationFrame(() => el.scrollIntoView({ block: "center" })) } }}>查看分组选项</button>}
+      </section>}
       {hasCaptureControls && <div className="meeting-capture-actions" data-recording={capturing}>
-        {!capturing && MeetingCaptureNotices({
+        {!capturing && !setup?.done && setup?.stage !== "text" && MeetingCaptureNotices({
           outbound: meetingOutboundNotice(liveTarget),
           retention: retentionNotice,
           startDisabled: busy || !!startBlocker,
-          startLabel: desktopStream ? "确认外部转写" : desktopInput ? "准备桌面会议录制" : props.purpose === "transcribe" ? "开始转写" : "开始录制",
+          startLabel: setup?.file ? "选择录音文件" : desktopStream ? "确认外部转写" : desktopInput ? "准备桌面会议录制" : (setup ? !keepAudio : props.purpose === "transcribe") ? "开始转写" : "开始录制",
           startTitle: startBlocker || undefined,
           startStyle: btnStyle(true),
-          blocker: startBlocker,
-          onStart: () => void startLiveCapture(),
+          blocker: startBlocker === setup?.status ? "" : startBlocker,
+          onStart: () => setup?.file ? audioFileRef.current?.click() : void startLiveCapture(),
         })}
         {capturing && <strong className="meeting-recording-status">
           <i aria-hidden="true" /><span role="status">{capturePhase === "starting" ? "准备采集" : capturePhase === "stopping" ? "正在结束" : "正在录制"}</span>
@@ -2495,17 +2582,17 @@ export function MeetingPanel(props: {
         }}
       >
         {!capturing && <strong>录制设置</strong>}
-        <span style={{ fontSize: 11, color: tokens.textSecondary }}>{externalLive ? liveTarget?.model + " · 按段转写" : localReadyLabel}</span>
+        <span style={{ fontSize: 11, color: tokens.textSecondary }}>{externalLive ? liveTarget?.model + " · 按段转写" : setup && !liveModelReady ? "本机转写" : localReadyLabel}</span>
         <button type="button" hidden={capturing} data-testid="meeting-open-voice-settings" disabled={capturing || busy}
           onClick={() => dispatch({ type: "OPEN_SETTINGS_SECTION", section: "model-meeting-transcribe" })} style={linkBtn}>会议转写设置</button>
-        {!externalLive && (!liveModelReady || !localBinaryReady) && <button type="button" disabled={capturing || busy}
+        {!setup && !externalLive && (!liveModelReady || !localBinaryReady) && <button type="button" disabled={capturing || busy}
           onClick={() => dispatch({ type: "OPEN_SETTINGS_SECTION", section: "input-dictation-engine" })} style={linkBtn}>本机组件与模型</button>}
         {!externalLive && !localEngineReady && <button type="button" data-testid="meeting-enable-local-stt"
           disabled={enablingLocal || !companionConnected || !localModelReady || !localBinaryReady || !state.voicePrivacyAckV2}
           onClick={() => {
             setEnablingLocal(true); setError(null)
             chrome.runtime.sendMessage({ type: "voice.model.set_engine", engine: "local", privacy_ack_v2: true, source: "settings" }, reply => {
-              if (chrome.runtime.lastError || reply?.ok === false || reply?.sent === false) { setEnablingLocal(false); setError("启用请求未发送，请检查 Companion 连接") }
+              if (chrome.runtime.lastError || reply?.ok === false || reply?.sent === false) { setEnablingLocal(false); setError("启用请求未发送，请检查桌面端连接") }
             })
           }} style={btnStyle(false)}>{enablingLocal ? "正在启用…" : "启用本机转写"}</button>}
         {softCapHint && capturing && (
@@ -2627,8 +2714,9 @@ export function MeetingPanel(props: {
       <details open><summary>录音导入与参考资料</summary>
       <section aria-label="会议材料" data-testid="meeting-materials" style={{ border: `1px solid ${tokens.border}`, borderRadius: 8, padding: 10 }}>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
-          <button type="button" data-testid="meeting-import-audio" disabled={busy || capturing || !ack}
+          <button type="button" data-testid="meeting-import-audio" disabled={busy || capturing || !ack || !!setup?.fileBlocker || !!setup && !state.voicePrivacyAckV2}
             onClick={() => audioFileRef.current?.click()} style={btnStyle(false)}>导入录音</button>
+          {setup?.fileBlocker && <span>{setup.fileBlocker}</span>}
           <button type="button" disabled={busy || capturing} style={linkBtn}
             onClick={() => dispatch({ type: "OPEN_SETTINGS_SECTION", section: "model-meeting-transcribe" })}>转写服务</button>
           <button type="button" data-testid="meeting-import-reference" disabled={busy || capturing}
@@ -2637,11 +2725,11 @@ export function MeetingPanel(props: {
             importAbortRef.current = true; importControllerRef.current?.abort(); setImportStatus("正在中止导入…")
           }} style={btnStyle(false)}>中止导入</button>}
         </div>
-        <p style={{ fontSize: 11, color: tokens.textSecondary, margin: "8px 0" }}>支持浏览器可解码的 WAV、MP3、M4A、OGG，音频最多 200 MB、3 小时。录音追加到现有转写。参考笔记支持 Word（.docx）、Markdown、文本，单文件最多 7 MB；它不会替换转写，也不会作为会议发言。</p>
+        <p style={{ fontSize: 11, color: tokens.textSecondary, margin: "8px 0" }}>支持浏览器可解码的 WAV、MP3、M4A、OGG，音频最多 200 MB、3 小时。{nativeGrouping ? "请在空白会议中导入，每次允许一份录音。" : "录音追加到现有转写。"}参考笔记支持 Word（.docx）、Markdown、文本，单文件最多 7 MB；它不会替换转写，也不会作为会议发言。</p>
         <label style={{ display: "block", fontSize: 12 }}>参考笔记（可直接输入）
           <textarea data-testid="meeting-reference-input" aria-label="参考笔记" value={referenceNotes} maxLength={100_000}
-            disabled={busy} rows={3} placeholder="人名、术语、议程或自己的会议笔记。明确生成纪要时才作为参考发送给已配置的 LLM。"
-            onChange={event => { setReferenceNotes(event.target.value); referenceDirtyRef.current = true; setReferenceStatus("笔记已修改，生成或收起前会保存") }}
+            disabled={busy || closing} rows={3} placeholder="人名、术语、议程或自己的会议笔记。明确生成纪要时才作为参考发送给已配置的 LLM。"
+            onChange={event => { setReferenceNotes(event.target.value); referenceDirtyRef.current = true; setReferenceStatus(setup ? "笔记已修改，获本场授权后可在收起时保存" : "笔记已修改，生成或收起前会保存") }}
             style={{ width: "100%", boxSizing: "border-box", marginTop: 5, padding: 8, borderRadius: 6,
               border: `1px solid ${tokens.border}`, background: tokens.bg, color: tokens.text, fontFamily: "inherit", resize: "vertical" }} />
         </label>
@@ -2704,13 +2792,14 @@ export function MeetingPanel(props: {
         </label>
         {state.asrRefinerEnabled === true && (
           <span style={{ fontSize: 10, color: tokens.warning }}>
-            纠错走 Companion LLM；失败时保留原文
+            由当前对话模型纠错，失败时保留原文
           </span>
         )}
       </div>
 
       {/* Mtg2: speaker + import */}
       <details
+        ref={speakerTools}
         data-testid="meeting-mtg2-tools"
         style={{
           display: "flex",
@@ -2764,7 +2853,8 @@ export function MeetingPanel(props: {
             </select>
           </label>
           <span style={{ fontSize: 10, color: tokens.textSecondary }}>
-            {liveTarget?.desktop_remote ? "外部转写请手动署名。声音分组仅用于本机转写。" :
+            {externalLive ? "外部转写请手动署名。声音分组仅用于本机转写。" :
+              setup ? setup.groupHint :
               nativeGrouping ? "开始转写前，请在桌面选择声学分组或 3D-Speaker。自动尝试 2 至 6 组，结果需复核。" :
               "「自动」按说话人嵌入聚类估计人数（本机 · 实验 · 只标发言人N，非身份识别）"}
           </span>
@@ -2799,7 +2889,7 @@ export function MeetingPanel(props: {
             全部标为默认
           </button>
           {nativeGrouping ? <button type="button" data-testid="meeting-native-group"
-            disabled={busy || capturing || !ack || !meetingId || liveTarget?.desktop_remote === true}
+            disabled={busy || capturing || !ack || !meetingId || externalLive || !!setup && !setup.groupReady}
             onClick={() => void groupDesktopSpeech()} style={btnStyle(false)}
             title="只根据已授权的临时声学特征分组，保留原稿和已有署名，结果需人工复核。">
             声音分组（实验）
@@ -2945,7 +3035,7 @@ export function MeetingPanel(props: {
         <textarea
           data-testid="meeting-transcript"
           aria-label="转写编辑稿"
-          disabled={!!importDoneRef.current}
+          disabled={!!importDoneRef.current || closing}
           value={transcript}
           onChange={(e) => {
             transcriptDirtyRef.current = true
@@ -3009,7 +3099,8 @@ export function MeetingPanel(props: {
         </div>)}
       </details>}
 
-      <button type="button" disabled={busy || !ack || capturing || closing || !companionConnected || !transcript.trim()} onClick={saveTranscript} style={btnStyle(false)}>
+      {setup?.done && !setup.editReady && <span role="status">{setup.editHint}</span>}
+      <button type="button" disabled={busy || !ack || capturing || closing || !companionConnected || !transcript.trim() || !!setup && !setup.editReady} onClick={saveTranscript} style={btnStyle(false)}>
         保存转写
       </button>
       <div role="status" aria-live="polite" data-testid="meeting-save-status">{status.startsWith("已保存") || status.startsWith("正在保存") ? status : ""}</div>

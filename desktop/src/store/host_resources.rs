@@ -15,6 +15,8 @@ pub(crate) use minutes::{MinutesEntry, minutes_text};
 pub(crate) mod passages;
 pub(crate) mod suggestions;
 use document::Document;
+mod desktop;
+pub(crate) use desktop::SavedDocument;
 #[cfg(test)]
 mod tests;
 
@@ -112,6 +114,7 @@ impl Store {
                     true,
                     name,
                     active,
+                    &m["fleet_after_run_id"],
                 )?);
                 json!({"type":if active {"skill.activated"} else {"skill.deactivated"},"skill_name":name})
             }
@@ -266,6 +269,7 @@ impl Store {
                     false,
                     entry.id(),
                     true,
+                    &m["fleet_after_run_id"],
                 )?);
             }
             let mut list = self.panel_list(false)?;
@@ -323,6 +327,20 @@ impl Store {
 
     pub(super) fn check_pack_document(&self, skill: bool, id: &str) -> Result<()> {
         self.document(skill, id).map(|_| ())
+    }
+    pub(super) fn knowledge_body(&self, id: &str) -> Result<String> {
+        self.document(false, id).map(|document| document.body)
+    }
+
+    // Only resolve the validated source list. Bind names to the preview so a
+    // rename during approval also requires a fresh look. Keep the persisted
+    // plan, worker briefs and historical receipts independent of mutable titles.
+    pub(super) fn label_coverage_sources(&self, check: &mut Value) -> Result<()> {
+        for source in check["sources"].as_array_mut().ok_or(INVALID)? {
+            let id = source["id"].as_str().ok_or(INVALID)?;
+            source["title"] = self.document(false, id)?.meta["title"].clone();
+        }
+        Ok(())
     }
     fn document(&self, skill: bool, id: &str) -> Result<Document> {
         let (raw, body, front): (String, String, String) = self
@@ -614,7 +632,14 @@ impl Store {
         Ok(())
     }
 
-    fn select_document(&self, public: &str, skill: bool, id: &str, active: bool) -> Result<Value> {
+    fn select_document(
+        &self,
+        public: &str,
+        skill: bool,
+        id: &str,
+        active: bool,
+        after: &Value,
+    ) -> Result<Value> {
         let thread = self.host_id(public, false)?;
         let row = self.host_row(thread)?;
         let key = if skill {
@@ -634,7 +659,10 @@ impl Store {
         if !skill {
             updates["knowledge_selection_mode"] = json!("manual");
         }
-        self.write_host_update(thread, &json!({"updates":updates}))
+        self.write_host_update(
+            thread,
+            &json!({"updates":updates,"fleet_after_run_id":after}),
+        )
     }
 
     fn remove_document(&self, skill: bool, id: &str, broadcast: &mut Vec<Value>) -> Result<()> {

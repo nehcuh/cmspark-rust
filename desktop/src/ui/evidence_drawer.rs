@@ -7,11 +7,12 @@
 //! suspended on takeover/sensitive fields, and generation-bound controls).
 
 use super::*;
-use crate::host::coordinator::{TaskStatus, TaskStep, TaskView, TrustDomain, VerificationState};
+use crate::host::coordinator::{
+    EvidenceEntry, TaskStatus, TaskStep, TaskView, TrustDomain, VerificationState,
+};
 use component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
-    clipboard::Clipboard,
     h_flex,
     input::Input,
     v_flex,
@@ -25,6 +26,8 @@ pub(crate) struct DrawerTarget {
     pub(crate) thread_id: String,
     pub(crate) task_id: String,
     pub(crate) task_generation: u64,
+    // Only loaded on an explicit open / refresh, never in the render loop.
+    material_snapshot: Option<String>,
 }
 
 pub(super) fn format_elapsed_ms(ms: u64) -> String {
@@ -42,7 +45,7 @@ pub(super) const fn trust_domain_label(domain: TrustDomain) -> &'static str {
     match domain {
         TrustDomain::PublicResearch => "公开研究",
         TrustDomain::IsolatedCdp => "独立无头浏览器",
-        TrustDomain::LoggedInChrome => "已登录 Chrome",
+        TrustDomain::LoggedInChrome => "Chrome 扩展",
         TrustDomain::LocalTools => "本机工具",
         TrustDomain::ChatOnly => "仅对话",
     }
@@ -114,8 +117,233 @@ fn evidence_counts(view: &TaskView) -> (usize, usize, usize) {
     (verified, observed, unknown)
 }
 
-fn step_row_compact(step: &TaskStep, dark: bool, cx: &App) -> Div {
+fn collaboration_action(tool: &str) -> Option<&'static str> {
+    Some(match tool {
+        "fleet_suggest_propose" => "建议任务分工",
+        "propose_expert_team" => "推荐协作助手",
+        "spawn_expert_team" => "启动多助手协作",
+        "spawn_worker" => "启动子任务",
+        "board_claim_intent" => "领取并启动子任务",
+        "board_heartbeat_intent" => "延长子任务执行时间",
+        "ask_user" => "请求用户确认",
+        "list_tab_locks" => "查看标签页占用情况",
+        "board_read" => "查看协作看板",
+        "board_complete" => "确认协作结项",
+        "cooperation_plan" => "核对协作计划",
+        "cooperation_status" => "查看协作进度",
+        "cooperation_review" => "复核子任务报告",
+        "list_workers" => "查看子任务列表",
+        "wait_workers" => "检查报告收取进度",
+        "get_worker_status" => "查看子任务状态",
+        "worker_cancel" => "停止子任务",
+        "worker_release" => "从列表移除子任务",
+        "collect_handback" => "收取子任务报告",
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecordKind {
+    Collaboration,
+    Web,
+    General,
+}
+
+impl RecordKind {
+    fn of(view: &TaskView) -> Self {
+        // Sidepanel trust domains describe available tools. A Chrome-capable
+        // turn can consist entirely of local collaboration calls.
+        let mut tools = view
+            .steps
+            .iter()
+            .map(|s| s.tool_name.as_str())
+            .chain(view.evidence.iter().map(|e| e.tool_name.as_str()));
+        let collaboration = tools.clone().any(|t| collaboration_action(t).is_some());
+        if collaboration {
+            return if tools.all(|t| collaboration_action(t).is_some())
+                && view.current_display_url.is_none()
+                && view
+                    .evidence
+                    .iter()
+                    .all(|e| e.domain == TrustDomain::LocalTools)
+            {
+                Self::Collaboration
+            } else {
+                Self::General
+            };
+        }
+        match view.domain {
+            TrustDomain::PublicResearch | TrustDomain::IsolatedCdp => Self::Web,
+            TrustDomain::LoggedInChrome if !view.steps.is_empty() || !view.evidence.is_empty() => {
+                Self::Web
+            }
+            _ => Self::General,
+        }
+    }
+
+    fn heading(self) -> &'static str {
+        match self {
+            Self::Collaboration => "协作记录",
+            Self::Web => "网页任务证据",
+            Self::General => "任务记录",
+        }
+    }
+
+    fn status(self, view: &TaskView, cx: &App) -> (&'static str, &'static str, Hsla) {
+        let dark = cx.theme().is_dark();
+        let status = view.status;
+        // Completing the model turn does not mean a public page was read.
+        // Auto also handles normal conversation without any web activity.
+        if status == TaskStatus::Completed
+            && self == Self::Web
+            && matches!(
+                view.domain,
+                TrustDomain::PublicResearch | TrustDomain::IsolatedCdp
+            )
+            && (!view.steps.is_empty()
+                || !view.evidence.is_empty()
+                || view.mode == crate::host::coordinator::TaskMode::PublicBrowse)
+            && view.verified_public_source_count() == 0
+        {
+            return ("未核实网页正文", "triangle-alert", semantic_warning(dark));
+        }
+        let label = if self == Self::Collaboration && status == TaskStatus::Completed {
+            "本轮已结束"
+        } else {
+            status.label()
+        };
+        (
+            label,
+            status_icon(status),
+            status_accent_color(status, dark, cx),
+        )
+    }
+}
+
+fn masked_source_path(display_url: &str) -> bool {
+    display_url.split('/').any(|part| {
+        part.eq_ignore_ascii_case("[redacted]") || part.eq_ignore_ascii_case("%5Bredacted%5D")
+    })
+}
+
+// The extension reports a tool identifier. Keep it for diagnostics, but
+// describe the action in the conversation and in the evidence drawer.
+fn visible_step_label(label: &str) -> &str {
+    if let Some(action) = collaboration_action(label) {
+        return action;
+    }
+    match label {
+        "search_threads" => "搜索对话",
+        "thread_recall" => "查找当前对话记录",
+        "search_knowledge" => "搜索知识库",
+        "use_skill" => "读取技能说明",
+        "skill_install" => "保存技能",
+        "record_experience" => "保存经验",
+        "browser_sources" => "查看网页来源",
+        "draft_create" => "新建材料草稿",
+        "draft_update" => "更新材料草稿",
+        "draft_read" | "draft_render" => "读取材料草稿",
+        "code_review_create" => "创建代码评审",
+        "code_review_assess" => "记录评审意见",
+        "code_review_read" | "code_review_render" => "读取评审材料",
+        "list_tabs" => "核对标签页",
+        "get_page_text" => "读取网页正文",
+        "get_interactive_snapshot" | "get_visible_page_structure" => "读取页面结构",
+        "get_element_info" => "查看控件信息",
+        "scroll" | "scroll_to" => "滚动网页",
+        "screenshot" => "截取可见页面",
+        "wait_for" => "等待页面内容",
+        "navigate" => "访问网页",
+        "create_tab" => "打开新标签页",
+        "close_tab" => "关闭标签页",
+        "type" | "fill_form" => "填写内容",
+        "select_option" => "选择选项",
+        "press_key" => "按键操作",
+        "click" => "点击页面控件",
+        "dblclick" => "双击页面控件",
+        _ => label,
+    }
+}
+
+fn action_status(tool: &str, verification: VerificationState) -> &'static str {
+    if collaboration_action(tool).is_some() {
+        match verification {
+            VerificationState::Verified => return "已执行",
+            VerificationState::Observed => return "未完成",
+            VerificationState::OutcomeUnknown => (),
+        }
+    }
+    verification.label()
+}
+
+// Only translate the host's synthetic fallback text. Never rewrite page
+// excerpts or interpret an external page title as a command.
+fn receipt_text(entry: &EvidenceEntry) -> (&str, &str) {
+    if !entry.display_url.starts_with("local-tool/") && entry.display_url != "chrome-session" {
+        return (&entry.title, &entry.excerpt);
+    }
+    let tool = entry.tool_name.as_str();
+    let action = visible_step_label(tool);
+    let title = if entry.title == tool {
+        action
+    } else {
+        &entry.title
+    };
+    let excerpt = entry
+        .excerpt
+        .strip_prefix("工具 ")
+        .and_then(|s| s.strip_prefix(tool));
+    let detail = match excerpt {
+        Some(" 执行已核验") if collaboration_action(tool).is_some() => "",
+        Some(" 执行已核验") => "已核对执行回执。",
+        Some(" 已被拒绝") => "本次操作未获批准。",
+        Some(" 未派发") => "本次操作未发出。",
+        Some(" 未完成") => "本次操作未完成。",
+        _ => &entry.excerpt,
+    };
+    (title, detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EvidenceEntry, TrustDomain, VerificationState, receipt_text, visible_step_label};
+
+    #[test]
+    fn collaboration_catalog_has_readable_actions_and_receipts() {
+        for definition in crate::host::fleet_and_local_tools_for_test() {
+            let tool = definition["function"]["name"].as_str().unwrap();
+            let label = visible_step_label(tool);
+            assert_ne!(label, tool);
+            let mut receipt = EvidenceEntry {
+                id: 1,
+                task_id: "fixture".into(),
+                domain: TrustDomain::LocalTools,
+                tool_name: tool.into(),
+                display_url: format!("local-tool/{tool}"),
+                title: tool.into(),
+                excerpt: String::new(),
+                verification: VerificationState::Verified,
+                captured_at_ms: 0,
+                published_hint: None,
+                taints: crate::store::taints::TaintSet::public(),
+            };
+            for status in ["执行已核验", "已被拒绝", "未派发", "未完成"] {
+                receipt.excerpt = format!("工具 {tool} {status}");
+                let (title, detail) = receipt_text(&receipt);
+                assert_eq!(title, label);
+                assert!(!detail.contains(tool));
+            }
+            receipt.display_url = "https://example.org/".into();
+            let (title, detail) = receipt_text(&receipt);
+            assert_eq!(title, tool);
+            assert_eq!(detail, receipt.excerpt);
+        }
+    }
+}
+
+fn step_row_compact(step: &TaskStep, place: &str, dark: bool, cx: &App) -> Div {
     let t = cx.theme();
+    let label = visible_step_label(&step.label).to_owned();
     let v_color = if !step.finished {
         t.primary
     } else {
@@ -124,7 +352,7 @@ fn step_row_compact(step: &TaskStep, dark: bool, cx: &App) -> Div {
     let status_tag = if !step.finished {
         "进行中"
     } else {
-        step.verification.label()
+        action_status(&step.tool_name, step.verification)
     };
     let glyph = if !step.finished {
         "activity"
@@ -139,12 +367,15 @@ fn step_row_compact(step: &TaskStep, dark: bool, cx: &App) -> Div {
             .child(icon(glyph).size(px(13.)).text_color(v_color))
             .child(
                 div()
+                    .id(SharedString::from(format!("{place}-step-{}", step.step_id)))
+                    .test_support()
+                    .aria_label(label.clone())
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_size(px(12.))
                     .text_color(t.foreground)
-                    .child(step.label.clone()),
+                    .child(label),
             )
             .child(
                 div()
@@ -248,10 +479,29 @@ impl Workspace {
     }
 
     pub(super) fn open_evidence_drawer_for(&mut self, view: &TaskView, cx: &mut Context<Self>) {
+        let material_snapshot = self
+            .local
+            .as_ref()
+            .filter(|db| db.selected_public_id_cached() == Some(view.thread_id.as_str()))
+            .filter(|_| {
+                view.steps
+                    .iter()
+                    .any(|step| collaboration_action(&step.tool_name).is_some())
+            })
+            .and_then(|db| {
+                match db
+                    .host_id(&view.thread_id, false)
+                    .and_then(|owner| db.current_material_review(owner))
+                {
+                    Ok(check) => check.map(|v| crate::host::material_notice(&v)),
+                    Err(_) => Some("无法核对当前原件。请检查资料是否仍在本对话中，再刷新。".into()),
+                }
+            });
         self.evidence_drawer_target = Some(DrawerTarget {
             thread_id: view.thread_id.clone(),
             task_id: view.task_id.clone(),
             task_generation: view.task_generation,
+            material_snapshot,
         });
         self.evidence_drawer_dismissed = None;
         cx.notify();
@@ -284,25 +534,34 @@ impl Workspace {
     ) -> AnyElement {
         let t = cx.theme();
         let dark = t.is_dark();
-        let accent = status_accent_color(view.status, dark, cx);
         let (verified_count, observed_count, unknown_count) = evidence_counts(view);
+        let kind = RecordKind::of(view);
+        let (status, glyph, accent) = kind.status(view, cx);
         let mut parts = vec![
-            trust_domain_label(view.domain).to_owned(),
-            view.status.label().to_owned(),
+            if kind == RecordKind::Collaboration {
+                "协作"
+            } else {
+                trust_domain_label(view.domain)
+            }
+            .to_owned(),
+            status.to_owned(),
         ];
-        if verified_count > 0 {
-            parts.push(format!("已核验 {verified_count} 份"));
+        if kind == RecordKind::Collaboration {
+            parts.push(format!("{} 步", view.steps.len()));
+        } else if verified_count > 0 {
+            parts.push(format!("已核验 {verified_count} 项记录"));
         }
-        if observed_count > 0 {
-            parts.push(format!("已观察 {observed_count} 份"));
+        if observed_count > 0 && kind != RecordKind::Collaboration {
+            parts.push(format!("已观察 {observed_count} 项记录"));
         }
         if unknown_count > 0 {
-            parts.push(format!("待核对 {unknown_count} 份"));
+            parts.push(format!("待核对 {unknown_count} 项记录"));
         }
         if verified_count == 0
             && observed_count == 0
             && unknown_count == 0
             && !view.steps.is_empty()
+            && kind != RecordKind::Collaboration
         {
             parts.push(format!("{} 步", view.steps.len()));
         }
@@ -345,15 +604,12 @@ impl Workspace {
                     .w_full()
                     .gap_2()
                     .items_center()
-                    .child(
-                        icon(status_icon(view.status))
-                            .size(px(14.))
-                            .text_color(accent),
-                    )
+                    .child(icon(glyph).size(px(14.)).text_color(accent))
                     .child(
                         div()
                             .id("inline-tool-timeline")
                             .test_support()
+                            .aria_label(summary_text.clone())
                             .flex_1()
                             .min_w_0()
                             .truncate()
@@ -384,7 +640,11 @@ impl Workspace {
                         Button::new("inline-timeline-open-drawer")
                             .xsmall()
                             .ghost()
-                            .label("证据抽屉")
+                            .label(if kind == RecordKind::Collaboration {
+                                "协作记录"
+                            } else {
+                                "证据抽屉"
+                            })
                             .on_click(move |_, _, cx| {
                                 drawer_entity.update(cx, |s, cx| {
                                     s.open_evidence_drawer_for(&target_for_drawer, cx);
@@ -406,7 +666,7 @@ impl Workspace {
                 .border_t_1()
                 .border_color(t.border);
             for step in view.steps.iter().rev().take(4).rev() {
-                steps_box = steps_box.child(step_row_compact(step, dark, cx));
+                steps_box = steps_box.child(step_row_compact(step, "inline", dark, cx));
             }
             strip = strip.child(steps_box);
         }
@@ -467,7 +727,6 @@ impl Workspace {
     ) -> AnyElement {
         let t = cx.theme();
         let dark = t.is_dark();
-        let accent = status_accent_color(view.status, dark, cx);
         let is_isolated = view.domain == TrustDomain::IsolatedCdp;
         let is_running_isolated = is_isolated && view.status == TaskStatus::Running;
         let is_running_other = !is_isolated && view.status.is_active();
@@ -489,12 +748,16 @@ impl Workspace {
         let dismiss_key = (view.task_id.clone(), view.task_generation);
 
         let (verified_count, observed_count, unknown_count) = evidence_counts(view);
-        let counts_label = if unknown_count > 0 {
+        let kind = RecordKind::of(view);
+        let (status, glyph, accent) = kind.status(view, cx);
+        let counts_label = if kind == RecordKind::Collaboration {
+            format!("已执行 {verified_count} 步 · 未完成 {observed_count} 步")
+        } else if unknown_count > 0 {
             format!("核验 {verified_count} · 观察 {observed_count} · 待核对 {unknown_count}")
         } else if observed_count > 0 {
             format!("核验 {verified_count} · 观察 {observed_count}")
         } else {
-            format!("已核验 {verified_count} 份")
+            format!("已核验 {verified_count} 项记录")
         };
 
         let header = h_flex()
@@ -504,15 +767,26 @@ impl Workspace {
             .pb_2()
             .border_b_1()
             .border_color(t.border)
-            .child(icon("globe").size(px(15.)).text_color(t.primary))
+            .child(
+                icon(if kind == RecordKind::Web {
+                    "globe"
+                } else {
+                    "list-checks"
+                })
+                .size(px(15.))
+                .text_color(t.primary),
+            )
             .child(
                 div()
+                    .id("evidence-drawer-heading")
+                    .test_support()
+                    .aria_label(kind.heading())
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("网页任务证据"),
+                    .child(kind.heading()),
             )
             .child(
                 div()
@@ -572,17 +846,16 @@ impl Workspace {
                     .w_full()
                     .gap_1p5()
                     .items_center()
-                    .child(
-                        icon(status_icon(view.status))
-                            .size(px(14.))
-                            .text_color(accent),
-                    )
+                    .child(icon(glyph).size(px(14.)).text_color(accent))
                     .child(
                         div()
+                            .id("evidence-drawer-status")
+                            .test_support()
+                            .aria_label(status)
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(accent)
-                            .child(view.status.label()),
+                            .child(status),
                     )
                     .child(div().flex_1())
                     .child(
@@ -686,7 +959,7 @@ impl Workspace {
                     )
                     .child(
                         muted(
-                            "独立浏览器不持有登录态，不会自动切换。如需继续，请切换至「我的 Chrome」并选定已登录标签页。",
+                            "独立浏览器不持有登录态，不会自动切换。如需继续，请切换至「当前页」并选定已登录标签页。",
                             cx,
                         )
                         .text_size(px(12.))
@@ -715,6 +988,63 @@ impl Workspace {
                     .when_some(view.cleanup_error.clone(), |box_, err| {
                         box_.child(muted(err, cx).text_size(px(11.5)))
                     }),
+            );
+        }
+
+        if let Some(snapshot) = self
+            .evidence_drawer_target
+            .as_ref()
+            .filter(|t| {
+                t.thread_id == view.thread_id
+                    && t.task_id == view.task_id
+                    && t.task_generation == view.task_generation
+            })
+            .and_then(|t| t.material_snapshot.as_ref())
+        {
+            let current = view.clone();
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .rounded(px(10.))
+                    .bg(surface_elevated(dark))
+                    .border_1()
+                    .border_color(t.border)
+                    .p_2p5()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("本对话的材料核对"),
+                            )
+                            .child(
+                                Button::new("refresh-materials")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("刷新")
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        if s.evidence_drawer_target.as_ref().is_some_and(|t| {
+                                            t.thread_id == current.thread_id
+                                                && t.task_id == current.task_id
+                                                && t.task_generation == current.task_generation
+                                        }) {
+                                            s.open_evidence_drawer_for(&current, cx);
+                                        }
+                                    })),
+                            ),
+                    )
+                    .child(muted("按打开或刷新时的原件核对，仅在本机读取。", cx).text_size(px(12.)))
+                    .child(
+                        div()
+                            .id("drawer-material-review")
+                            .w_full()
+                            .text_size(px(13.))
+                            .line_height(px(19.))
+                            .child(snapshot.clone()),
+                    ),
             );
         }
 
@@ -750,7 +1080,7 @@ impl Workspace {
                         .border_color(t.border)
                         .px_2p5()
                         .py_1p5()
-                        .child(step_row_compact(step, dark, cx)),
+                        .child(step_row_compact(step, "drawer", dark, cx)),
                 );
             }
         }
@@ -778,7 +1108,11 @@ impl Workspace {
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.secondary_foreground)
-                        .child("来源与摘录证据"),
+                        .child(match kind {
+                            RecordKind::Collaboration => "执行回执",
+                            RecordKind::General => "执行回执与来源",
+                            RecordKind::Web => "来源与摘录证据",
+                        }),
                 )
                 .child(
                     h_flex()
@@ -817,13 +1151,24 @@ impl Workspace {
                 ),
         );
         if view.evidence.is_empty() {
-            evidence_section =
-                evidence_section.child(muted("尚未采集到来源摘录。", cx).text_size(px(12.)));
+            evidence_section = evidence_section.child(
+                muted(
+                    if kind == RecordKind::Web {
+                        "尚未采集到来源摘录。"
+                    } else {
+                        "尚未收到执行回执。"
+                    },
+                    cx,
+                )
+                .text_size(px(12.)),
+            );
         } else {
             for entry in view.evidence.iter().rev().take(source_limit) {
                 let v_col = verification_color(entry.verification, dark, cx);
                 let url_for_open = entry.display_url.clone();
-                let can_open_https = url_for_open.starts_with("https://");
+                let masked = masked_source_path(&url_for_open);
+                let can_open_https = url_for_open.starts_with("https://") && !masked;
+                let (title, excerpt) = receipt_text(entry);
                 let mut card = v_flex()
                     .w_full()
                     .rounded(px(10.))
@@ -847,7 +1192,7 @@ impl Workspace {
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(v_col)
-                                    .child(entry.verification.label()),
+                                    .child(action_status(&entry.tool_name, entry.verification)),
                             )
                             .child(div().flex_1())
                             .child(
@@ -858,48 +1203,60 @@ impl Workspace {
                                     .child(format_timestamp_hms(entry.captured_at_ms)),
                             ),
                     )
-                    .when(!entry.title.is_empty(), |c| {
+                    .when(!title.is_empty(), |c| {
                         c.child(
                             div()
+                                .id(SharedString::from(format!("receipt-title-{}", entry.id)))
+                                .test_support()
+                                .aria_label(title.to_owned())
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(t.foreground)
-                                .child(entry.title.clone()),
+                                .child(title.to_owned()),
                         )
                     })
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_1()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11.5))
-                                    .text_color(t.primary)
-                                    .child(entry.display_url.clone()),
+                    .when(
+                        !entry.display_url.starts_with("local-tool/")
+                            && entry.display_url != "chrome-session",
+                        |c| {
+                            c.child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .text_color(t.primary)
+                                            .child(entry.display_url.clone()),
+                                    )
+                                    .child(
+                                        Clipboard::new(("copy-evidence-url", entry.id as usize))
+                                            .with_size(component::Size::XSmall)
+                                            .value(entry.display_url.clone())
+                                            .tooltip("复制脱敏来源地址")
+                                            .accessibility_label("复制脱敏来源地址"),
+                                    )
+                                    .when(masked, |row| {
+                                        row.child(muted("地址已脱敏", cx).text_size(px(11.5)))
+                                    })
+                                    .when(can_open_https, |row| {
+                                        row.child(
+                                            Button::new(("open-evidence-url", entry.id as usize))
+                                                .xsmall()
+                                                .ghost()
+                                                .label("打开")
+                                                .tooltip("在默认浏览器打开该脱敏来源")
+                                                .on_click(move |_, _, cx| {
+                                                    cx.open_url(&url_for_open);
+                                                }),
+                                        )
+                                    }),
                             )
-                            .child(
-                                Clipboard::new(("copy-evidence-url", entry.id as usize))
-                                    .with_size(component::Size::XSmall)
-                                    .value(entry.display_url.clone())
-                                    .tooltip("复制脱敏来源地址")
-                                    .accessibility_label("复制脱敏来源地址"),
-                            )
-                            .when(can_open_https, |row| {
-                                row.child(
-                                    Button::new(("open-evidence-url", entry.id as usize))
-                                        .xsmall()
-                                        .ghost()
-                                        .label("打开")
-                                        .tooltip("在默认浏览器打开该脱敏来源")
-                                        .on_click(move |_, _, cx| {
-                                            cx.open_url(&url_for_open);
-                                        }),
-                                )
-                            }),
+                        },
                     );
                 if let Some(pub_hint) = &entry.published_hint {
                     card = card.child(
@@ -909,13 +1266,13 @@ impl Workspace {
                             .child(format!("时间依据：{pub_hint}")),
                     );
                 }
-                if !entry.excerpt.is_empty() {
+                if !excerpt.is_empty() {
                     card = card.child(
                         div()
                             .text_size(px(11.5))
                             .line_height(px(17.))
                             .text_color(t.secondary_foreground)
-                            .child(entry.excerpt.clone()),
+                            .child(excerpt.to_owned()),
                     );
                 }
                 evidence_section = evidence_section.child(card);
@@ -1335,7 +1692,7 @@ impl Workspace {
                             div()
                                 .text_size(px(11.5))
                                 .text_color(t.muted_foreground)
-                                .child("当前页检测到密码/验证码输入框或来源无法核验，已自动暂停画面预览；请改用「我的 Chrome」完成登录。"),
+                                .child("当前页检测到密码/验证码输入框或来源无法核验，已自动暂停画面预览；请在 Chrome 中自行登录后，从侧栏继续。"),
                         )
                     }),
             );

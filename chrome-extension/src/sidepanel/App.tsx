@@ -1,10 +1,11 @@
-import { useChatContext } from "./utils/chat-context"
+import { draftSources, useChatContext } from "./utils/chat-context"
+import { matchComposerContext, sendComposerMessage } from "../utils/context-review-channel"
 import { openWorkbench } from "./navigation/open-workbench"
 // #469: responsive conversation workspace; root DESIGN.md.
 // CMspark Browser Agent — Root App Component
 
 import { Component, useState, useRef, useCallback, useEffect, useContext, useLayoutEffect } from "react"
-import { ReviewComposer, TurnReferences, type CurrentComposer, type Matches, type Review } from "./components/TurnReferences"
+import { ReviewComposer, TurnReferences, ReferenceDrafts, referenceKey, type ReferenceDraft, type CurrentComposer, type Matches, type Review } from "./components/TurnReferences"
 import { WebTarget } from "./components/WebTarget"
 import { canRequestWindow, refersToCurrentPage } from "../utils/web-request"
 import {
@@ -40,11 +41,15 @@ import { SlashCommandPopover } from "./components/SlashCommandPopover"
 import { AtThreadPopover } from "./components/AtThreadPopover"
 import { SkillCraftPanel } from "./components/SkillCraftPanel"
 import { NotebooklmImporterPanel } from "./components/NotebooklmImporterPanel"
-import { PairingCode } from "./components/PairingCode"
+import { PairingCode, usePairingRecovery } from "./components/PairingCode"
+import { ConnectionDiagnostics } from "./components/ConnectionDiagnostics"
+import { LogBar } from "./components/LogBar"
 import { SelectedTabDialog } from "./components/SelectedTabDialog"
 import { StatusRail } from "./components/StatusRail"
 import { ComposerChips } from "./components/ComposerChips"
 import { ComposerCruisePicker } from "./components/ComposerCruisePicker"
+import { activeCruiseHint, CurrentPagePermission, CurrentPageRecovery } from "./components/NativeCruiseControls"
+import { currentPagePermission } from "./utils/native-cruise"
 import { WorkspaceFrame } from "./components/WorkspaceFrame"
 import { workspaceCSS } from "./ui/workspace-styles"
 import { ComposerDock } from "./components/ComposerDock"
@@ -174,6 +179,17 @@ function AppContent() {
   const [showLogs, setShowLogs] = useState(false)
   const { state: appState, dispatch } = useAgentStore()
   const reviewer = useRef<CurrentComposer | null>(null)
+  const [references, setReferences] = useState(()=>new Map<string,ReferenceDraft>())
+  const currentReferences = useRef(references)
+  const putReference = useCallback((key:string, value?:ReferenceDraft) => {
+    const previous = currentReferences.current
+    if (previous.get(key) === value) return
+    const next = new Map(previous)
+    if (value) next.set(key,value)
+    else next.delete(key)
+    currentReferences.current = next
+    setReferences(next)
+  },[])
   const { toasts, showToast, closeToast } = useToastQueue()
   // Full-height Coding Agent Panel (Zed-like shell) — primary /code surface
   const [codingPanelOpen, setCodingPanelOpen] = useState(false)
@@ -247,6 +263,7 @@ function AppContent() {
   return (
     <ContextPanelHostProvider capabilityLevel={level} openMeetingWorkspace={openWorkbench}>
     <ReviewComposer.Provider value={reviewer}>
+    <ReferenceDrafts.Provider value={{items:references,latest:currentReferences,put:putReference}}>
     <WorkspaceFrame
       level={level}
       top={({ compact, inConversation, onNewThread, onSelectHistory }) => <>
@@ -316,22 +333,15 @@ function AppContent() {
           onOpenTab={openTab}
           visible={connectionState === "disconnected"}
           onRetry={() => {
-            chrome.runtime.sendMessage({ type: "ws.forceReconnect" }, () => {
+            chrome.runtime.sendMessage({ type: "ws.forceReconnect" }, (reply) => {
               if (chrome.runtime.lastError) {
-                showToast("无法联系扩展后台，请刷新 Side Panel 后重试", "error")
+                showToast("无法联系扩展后台，请重新打开侧栏后重试", "error")
                 return
               }
-              chrome.runtime.sendMessage({ type: "getStatus" }, (response) => {
-                if (chrome.runtime.lastError) {
-                  showToast("正在尝试重新连接…", "warning")
-                  return
-                }
-                if (response?.connectionState === "connected") {
-                  showToast("已连接 Companion", "info")
-                  return
-                }
-                showToast("正在尝试重新连接…若 Companion 已启动将自动恢复", "warning")
-              })
+              if (reply?.result === "busy") showToast("正在处理配对或重连，请稍候。", "info")
+              else if (reply?.result === "unpaired") showToast("尚未配对，请在桌面端点「配对」。", "warning")
+              else if (!reply?.ok) showToast("无法重新连接，请重新打开侧栏后重试。", "error")
+              else showToast(reply.connectionState === "connected" ? "已连接桌面端" : "正在重新连接桌面端…", "info")
             })
           }}
         />
@@ -342,6 +352,7 @@ function AppContent() {
         <FleetWorkerListPortal />
       </div>
     </WorkspaceFrame>
+    </ReferenceDrafts.Provider>
     </ReviewComposer.Provider>
     </ContextPanelHostProvider>
   )
@@ -351,7 +362,11 @@ function AppContent() {
 function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityLevel }) {
   const { state, dispatch } = useAgentStore()
   const reviewer = useContext(ReviewComposer)
-  const chatContext = useChatContext(state.activeThreadId)
+  const activeThread = state.threads.find(t => t.id === state.activeThreadId)
+  const afterRun = activeThread?.fleet_after_run_id ?? null
+  const chatContext = useChatContext(state.activeThreadId, afterRun)
+  const [sources] = useState(draftSources)
+  const [, refreshSources] = useState(0)
   const { openPanelForce, closePanel, activePanel } = useContextPanelHost()
   const [draftStore, setDraftStore] = useState<DraftStore>(createDraftStore)
   const draftStoreRef = useRef(draftStore)
@@ -366,7 +381,9 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
   /** Monotonic user-only draft revision (excludes voice-owned writes & render commits, `R35-P1-02`). */
   const userDraftRevisionRef = useRef(0)
   const lastDraftOwnerRef = useRef<string | null>(draftOwner)
-  if (lastDraftOwnerRef.current !== draftOwner) {
+  const lastDraftRun = useRef(afterRun)
+  if (lastDraftOwnerRef.current !== draftOwner || lastDraftRun.current !== afterRun) {
+    lastDraftRun.current = afterRun
     lastDraftOwnerRef.current = draftOwner
     textRef.current = draftStoreRef.current.drafts.get(draftOwner) || ""
     draftRevisionRef.current += 1
@@ -400,19 +417,58 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
   )
   const [windowFor,setWindowFor] = useState<string|null>(null)
   const [supportsWindow,setSupportsWindow] = useState(false)
+  const [workerSupportsEach,setWorkerSupportsEach] = useState<boolean>()
   useEffect(()=>{
     let live = true
-    setSupportsWindow(false)
+    if (state.connectionState!=="connected") setSupportsWindow(false)
+    setWorkerSupportsEach(undefined)
     if (state.connectionState==="connected") void chrome.runtime.sendMessage({ type:"chat.context.support" })
-      .then(reply=>{ if (live) setSupportsWindow(reply?.taskWindows===true) }).catch(()=>{})
+      .then(reply=>{
+        if (!live) return
+        setSupportsWindow(reply?.taskWindows===true)
+        setWorkerSupportsEach(reply?.confirmEach===true)
+      }).catch(()=>{ if (live) setWorkerSupportsEach(false) })
     return ()=>{ live=false }
-  },[state.connectionState])
-  const [suggestion,setSuggestion] = useState<{thread:string;input:string;revision:number;result:Matches}>()
+  },[state.connectionState,state.nativeCruise?.confirm_each_v1])
+  const [lastSuggestion,setSuggestion] = useState<{thread:string;input:string;revision:number;result:Matches;requestedSite:boolean}>()
+  const suggestion = lastSuggestion && lastSuggestion.thread===draftOwner &&
+    lastSuggestion.input===text.trim() && lastSuggestion.revision===draftRevisionRef.current
+      ? lastSuggestion : undefined
+  const referenceDrafts = useContext(ReferenceDrafts)
+  const referenceOwner = referenceKey(draftOwner,afterRun)
+  const references = referenceDrafts?.items.get(referenceOwner)
+  const pendingReferences = useRef(new Map<string,{key:string; draft:ReferenceDraft}>())
+  function restoreReferences(id:string) {
+    const held = pendingReferences.current.get(id)
+    if (!held) return
+    pendingReferences.current.delete(id)
+    // Only the composer's accepted restore may recover these choices. A
+    // previous receipt must never authorise a retry or a different delivery.
+    referenceDrafts?.put(held.key,{...held.draft,revision:-1})
+  }
+  useEffect(()=>{
+    for (const id of pendingReferences.current.keys()) {
+      if (!state.pendingChatSends[id] && !state.composerRestores.some(item=>item.id===id))
+        pendingReferences.current.delete(id)
+    }
+  },[state.pendingChatSends,state.composerRestores])
+  const [reviewOpen,setReviewOpen] = useState(false)
+  useEffect(()=>{setReviewOpen(false)},[referenceOwner])
+  useEffect(()=>{
+    if (!referenceDrafts) return
+    for (const key of referenceDrafts.items.keys()) {
+      const [owner] = JSON.parse(key)
+      if (!draftStore.drafts.get(owner)?.trim() || (owner===draftOwner && key!==referenceOwner)) {
+        referenceDrafts.put(key)
+      }
+    }
+  }, [referenceDrafts,referenceOwner,draftOwner,draftStore])
   const [matchPending,setMatchPending] = useState(false)
   const candidate = supportsWindow && !!state.config.native_approval_policy && canRequestWindow(text)
   const current = refersToCurrentPage(text)
   useEffect(()=>{ if (!candidate || draftOwner!==windowFor) setWindowFor(null) },[candidate,draftOwner,windowFor])
-  useEffect(()=>{ setSuggestion(undefined) },[draftOwner,text])
+  useEffect(()=>{ setSuggestion(undefined) },[draftOwner,text,afterRun])
+  useEffect(()=>{ setWindowFor(null) },[afterRun])
   const setText = useCallback((change: string | ((previous: string) => string)) => {
     commitDraftStore(previous => setDraftText(previous, draftOwner, change))
   }, [draftOwner, commitDraftStore])
@@ -448,6 +504,7 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
         previous => applyQueuedRestores(previous, restores, activeThreadIdRef.current).store,
         { bumpDraftRevision: bumpForeground, bumpUserRevision: bumpForeground },
       )
+      preview.appliedIds.forEach(restoreReferences)
     }
     dispatch({
       type: "SETTLE_COMPOSER_RESTORES",
@@ -606,8 +663,6 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
     !!state.computerTask &&
     (state.computerTask.status === "running" || state.computerTask.status === "paused")
   const runningTools = collectRunningTools(state.messages)
-  const activeId = state.activeThreadId
-  const activeThread = state.threads.find((t) => t.id === activeId)
   // #321 PR-2: single scoped run-busy derivation (shared with FocusBand).
   const scopedRunBusy = useScopedRunBusy()
   const threadBusy = scopedRunBusy.threadBusy
@@ -633,6 +688,7 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
     threadRefs: ownerThreadRefs,
     setThreadRefs: setOwnerThreadRefs,
     onInsertThreadRef: (newText, choice) => {
+      sources.select([choice], afterRun)
       const prov = deriveThreadTitleProvenance(choice)
       commitDraftStore(previous =>
         setDraftText(previous, draftOwner, newText, {
@@ -739,13 +795,14 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
     handleFileSelect, handleComposerPaste, handleComposerDragOver,
     handleComposerDragEnter, handleComposerDragLeave, handleComposerDrop,
     removeFile, markUploadDispatched, gestureSendRef,
-  } = useComposerIngest({ ingestBlocked, textRef, draftRevisionRef })
+  } = useComposerIngest({ ingestBlocked, textRef, draftRevisionRef, onRead: files => sources.select(files, afterRun) })
+  const reviewSources = sources.needsReview([...selectedFiles, ...threadRefs], afterRun)
 
   const hasContent = text.trim().length > 0 || selectedFiles.length > 0
   // Disable send while dictating — mid-listen send would ship base snapshot only
   const canSend =
     composerMode !== "l2_task" &&
-    hasContent &&
+    hasContent && !reviewSources &&
     state.connectionState === "connected" &&
     !voice.listening &&
     !overlayStandby
@@ -755,6 +812,11 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
     state.config.model_name
   // Text chat and the local model used for image preflight can be different.
   const surface = chatSurface(state, activeThread?.config_override)
+  const permissionHint = useRef<HTMLDivElement>(null)
+  const pageGate = state.config.native_approval_policy && !needsConnection && state.activeThreadId &&
+    !isWorker && !taskActive && !threadBusy && !selectedFiles.length && !matchPending
+    ? currentPagePermission(state.nativeCruise,surface.mode,text,workerSupportsEach) : undefined
+  const pagePermission = typeof pageGate === "object" ? pageGate : undefined
   const modelLabel = surface.mode === "legacy" ? effectiveModel || "选择模型" : surface.label
   const modelDetail = "detail" in surface ? surface.detail : modelLabel
   const effectiveLlmBase =
@@ -792,6 +854,7 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
       return "正在听…"
     }
     if (voice.refining) return "正在纠错…"
+    if (composerMode === "run_busy" && scopedRunBusy.intentOnly) return "请说明要执行的步骤，或继续提问…"
     const busyPh = composerBusyPlaceholder(composerMode, {
       lockCount,
       isWorker,
@@ -863,7 +926,7 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
     }
   }
 
-  const handleSend = (overrideFiles?: FileAttachment[], opts?: { enqueue?: boolean;review?: Review; siteReview?:string }) => {
+  const handleSend = (overrideFiles?: FileAttachment[], opts?: { enqueue?: boolean;review?: Review; siteReview?:string; textOnly?:boolean }) => {
     const files = Array.isArray(overrideFiles) ? overrideFiles : selectedFilesRef.current
     const trimmed = textRef.current.trim()
     const sendAllowed =
@@ -871,10 +934,20 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
       state.connectionState === "connected" &&
       !voice.listening &&
       !state.overlayStandby
-    if (!sendAllowed || sendingRef.current) return
+    if (!sendAllowed || sendingRef.current || sources.needsReview([...files, ...threadRefs], afterRun)) return
     if (!trimmed && files.length === 0) return
     if (!state.activeThreadId) { void startFirstThread(); return }
-    if (state.config.native_approval_policy && supportsWindow && (current || candidate) && chatContext?.include_page!==false &&
+    if (references && !opts?.review && !opts?.siteReview) {
+      setReviewOpen(true)
+      if (files.length || threadRefs.length) setFileError("仅本次引用需单独发送。请移除附件和会话引用，或清除本次选择。")
+      return
+    }
+    if (opts?.textOnly && (!pagePermission || files.length || activeThreadIdRef.current !== state.activeThreadId || text.trim() !== trimmed)) return
+    if (pageGate && !files.length && !opts?.textOnly) {
+      permissionHint.current?.focus()
+      return
+    }
+    if (!opts?.textOnly && state.config.native_approval_policy && supportsWindow && (current || candidate) && chatContext?.include_page!==false &&
         chatContext?.automatic_knowledge!==false && !chatContext?.knowledge_ids && !chatContext?.skill_ids &&
         !opts?.review && !opts?.siteReview && !opts?.enqueue && !threadBusy && !files.length &&
         !threadRefs.length && !isWorker && !taskActive && reviewer?.current &&
@@ -884,7 +957,8 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
       const thread = state.activeThreadId
       setMatchPending(true)
       sendingRef.current = true
-      void chrome.runtime.sendMessage({type:"knowledge.match_context",thread_id:thread,message:trimmed,
+      void matchComposerContext({type:"knowledge.match_context",thread_id:thread,message:trimmed,
+        ...(afterRun && { fleet_after_run_id: afterRun }),
         include_page:current,requested_site:!current && candidate,user_gesture:true}).catch(()=>undefined).then(reply=>{
           setMatchPending(false)
           sendingRef.current = false
@@ -897,10 +971,20 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
             reviewerText: reviewer.current?.text,
           })) return
           if (!reply?.native || !Array.isArray(reply.choices) || !reply.token) {
-            setFileError("本机资料匹配未完成，输入已保留。请重试或在对话上下文关闭「推荐时参考网站域名」。")
+            const reasons: Record<string,string> = {
+              panel:"未能确认当前侧栏，请重新打开侧栏。",
+              busy:"请等当前任务完成，或切回主对话后重试。",
+              storage:"桌面暂时无法读取本机资料，请稍后重试。",
+              timeout:"桌面没有及时响应，请检查连接后重试。",
+              declined:"桌面无法匹配资料，请核对当前模型与对话。",
+              mismatch:"对话或连接已变化，请回到原对话重试。",
+            }
+            const reason = reply && Object.hasOwn(reasons,reply.reason) ? reasons[reply.reason]
+              : reply?.ok===false ? "连接或选择已变化，请重试。" : "未收到插件后台的回复，请重新打开侧栏。"
+            setFileError("输入已保留。" + reason)
             return
           }
-          if (reply.choices.length) setSuggestion({thread,input:trimmed,revision:matchRevision,result:reply})
+          if (reply.choices.length) setSuggestion({thread,input:trimmed,revision:matchRevision,result:reply,requestedSite:!current && candidate})
           else reviewer.current.submit(undefined,reply.token)
         })
       return
@@ -936,6 +1020,7 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
         const pending = chrome.runtime.sendMessage({
           type: "chat.send",
           threadId: sentThread,
+          ...(afterRun && { fleet_after_run_id: afterRun }),
           clientMessageId: restoreId,
           message: trimmed,
           ...(effectivePrivate ? { private_material: true } : {}),
@@ -1246,6 +1331,7 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
           {
             type: "file.upload",
             threadId: uploadThreadId!,
+            ...(afterRun && { fleet_after_run_id: afterRun }),
             message: userMessage,
             files,
             skillIds,
@@ -1318,18 +1404,22 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
         markUploadDispatched(sentThread)
         commitDraftStore(previous => setDraftText(previous, sentThread, "", { clearPrivate: true }))
         const effectiveSourceTaints = sourceTaints ?? (privateMaterial ? 1 : 0)
-        const pending = chrome.runtime.sendMessage({
+        const pending = sendComposerMessage({
           type: "chat.send",
           threadId: state.activeThreadId,
+          ...(afterRun && { fleet_after_run_id: afterRun }),
           message: trimmed,
           private_material: privateMaterial,
           source_taints: effectiveSourceTaints,
           ...(opts?.review ? {context_review:opts.review} : {skillIds,chat_context:chatContext}),
           ...(opts?.siteReview ? {siteReview:opts.siteReview} : {}),
+          ...(opts?.textOnly ? {native_text_only:true} : {}),
           ...(candidate && surface.mode==="local" && windowFor===state.activeThreadId ? {taskWindow:true} : {}),
           clientMessageId,
           context_refs: context_refs.length ? context_refs : undefined,
         })
+        if (opts?.review && references) pendingReferences.current.set(clientMessageId,{key:referenceOwner,draft:references})
+        if (opts?.review || opts?.siteReview) referenceDrafts?.put(referenceOwner)
         dispatch({ type: "SET_PROCESSING", isProcessing: true })
         if (state.activeThreadId) {
           dispatch({ type: "SET_THREAD_BUSY", threadId: state.activeThreadId, busy: true })
@@ -1385,9 +1475,10 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
     const capturedRevision = draftRevisionRef.current
     reviewer.current=canSend && thread && input && !threadBusy && !isWorker && !taskActive &&
         !threadRefs.length && !selectedFiles.length && voice.liveOverlay===null
-      ? {thread,text:input,revision:capturedRevision,submit(review,siteReview) {
+      ? {thread,afterRun,text:input,revision:capturedRevision,submit(review,siteReview) {
           if(sendingRef.current || selectedFilesRef.current.length || input!==textRef.current.trim() ||
              activeThreadIdRef.current!==thread || draftRevisionRef.current!==capturedRevision) return false
+          if (pageGate) { permissionHint.current?.focus(); return false }
           handleSend(undefined,{review,siteReview})
           return true
         }}
@@ -1490,6 +1581,8 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
                       ),
                     { bumpDraftRevision: isForeground, bumpUserRevision: isForeground },
                   )
+                  referenceDrafts?.put(referenceOwner)
+                  restoreReferences(pendingRestore.id)
                   dispatch({ type: "ACK_COMPOSER_RESTORES", ids: [pendingRestore.id] })
                 }}
               >
@@ -1526,13 +1619,33 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
         onRemove={removeFile}
       />
       <ThreadRefChips threadRefs={threadRefs} onDismiss={dismissThreadRef} />
+      {reviewSources && <div role="status" style={{ padding: "6px 10px", fontSize: 12 }}>
+        这里有上一项任务未发送的资料。请先移除不需要的附件或会话引用。
+        <button type="button" onClick={() => {
+          sources.select([...selectedFiles, ...threadRefs], afterRun)
+          refreshSources(n => n + 1)
+        }}>本次继续使用所列资料</button>
+      </div>}
       {state.config.native_approval_policy && state.activeThreadId && !isWorker && !needsConnection &&
         <WebTarget key={state.activeThreadId} thread={state.activeThreadId} busy={threadBusy}
           opening={candidate && !selectedFiles.length && surface.mode==="local"}
-          current={current && !selectedFiles.length} matching={matchPending} selected={windowFor===state.activeThreadId}
+          current={current && !selectedFiles.length && !pageGate} matching={matchPending} selected={windowFor===state.activeThreadId}
           select={on=>setWindowFor(on ? state.activeThreadId : null)} />}
-      {suggestion && suggestion.thread===state.activeThreadId && suggestion.input===text.trim() && suggestion.revision===draftRevisionRef.current &&
-        <TurnReferences key={suggestion.result.token} thread={suggestion.thread} includePage
+      {pageGate && <div ref={permissionHint} tabIndex={-1} role="group" aria-label="当前页问题尚未发送">
+        {typeof pageGate === "string" ? <CurrentPageRecovery state={pageGate} reason={state.nativeCruise?.reason}/> :
+          <CurrentPagePermission key={pageGate.revision} status={pageGate} canSend={canSend}
+            onTextOnly={()=>handleSend(undefined,{textOnly:true})}/>}
+      </div>}
+      {references && !suggestion && !reviewOpen && <div style={{fontSize:12,padding:"4px 10px",overflowWrap:"anywhere"}}>
+        <button type="button" data-testid="context-resume" onClick={()=>setReviewOpen(true)}>
+          仅本次引用（{references.selected.length}） · {references.selected.map(i=>references.result.choices[i].title).join("、")} · 核对
+        </button>
+        <button type="button" onClick={()=>referenceDrafts?.put(referenceOwner)}>清除</button>
+      </div>}
+      {reviewOpen && !suggestion && draftOwner && <TurnReferences key={referenceOwner} thread={draftOwner} afterRun={afterRun}
+        includePage={chatContext?.include_page!==false} inline docs={state.knowledgeDocs} close={()=>setReviewOpen(false)} />}
+      {suggestion &&
+        <TurnReferences key={suggestion.result.token} thread={suggestion.thread} afterRun={afterRun} includePage
           docs={state.knowledgeDocs} close={()=>setSuggestion(undefined)} suggestion={suggestion} />}
       <AtThreadPopover
         threads={state.threads}
@@ -1798,7 +1911,9 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
           <div style={styles.legal}>{surface.mode === "remote" ? "对话、附件和所选资料将发送给远程模型"
             : surface.mode === "grant" || surface.mode === "setup" ? "点击模型名称，在桌面端完成配置与授权"
             : state.nativeCruise && state.nativeCruise.tier !== "off" && surface.mode === "local"
-              ? "已开启巡航，授权范围内的网页操作会自动执行"
+              ? activeCruiseHint(state.nativeCruise)
+            : state.nativeCruise?.confirm_each_v1 && !state.nativeCruise.tools_enabled && surface.mode === "local"
+              ? "浏览器工具未开启，可以直接发送文字问题"
             : state.config.native_approval_policy ? "网页操作会先征求你的确认" : "请在发送前核对模型与操作权限"}</div>
         )}
       </ComposerDock>
@@ -1817,39 +1932,10 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
 }
 
 function DisconnectedBanner({ visible, onRetry, onOpenTab }: { visible: boolean; onRetry: () => void; onOpenTab?: () => void }) {
-  const [hint, setHint] = useState("")
   const [pairing, setPairing] = useState(false)
-
-  useEffect(() => {
-    if (!visible) setHint("")
-  }, [visible])
+  const { status, recheck } = usePairingRecovery(visible, pairing)
 
   if (!visible) return null
-
-  const logsPath = "~/.cmspark-agent/logs/"
-
-  const handleOpenLogs = () => {
-    // Prefer native host; otherwise surface path in-banner (no alert — offline hygiene).
-    if (typeof chrome !== "undefined" && chrome.runtime?.sendNativeMessage) {
-      try {
-        chrome.runtime.sendNativeMessage(
-          "com.cmspark.agent",
-          { action: "open_directory", path: logsPath },
-          () => {
-            if (chrome.runtime.lastError) {
-              setHint(`请手动打开日志目录：${logsPath}`)
-              return
-            }
-            setHint("已请求打开日志目录")
-          },
-        )
-        return
-      } catch {
-        // fall through
-      }
-    }
-    setHint(`请手动打开日志目录：${logsPath}`)
-  }
 
   return (
     <PanelBanner
@@ -1859,24 +1945,19 @@ function DisconnectedBanner({ visible, onRetry, onOpenTab }: { visible: boolean;
       actions={
         <>
           {onOpenTab && <button type="button" disabled={pairing} style={panelBannerBtnStyles.secondary} onClick={onOpenTab}>仅连接当前页</button>}
-          <button type="button" disabled={pairing} style={panelBannerBtnStyles.secondary} onClick={onRetry}>
+          {status?.paired && <button type="button" disabled={pairing} style={panelBannerBtnStyles.secondary} onClick={onRetry}>
             重新连接
-          </button>
-          <button type="button" style={panelBannerBtnStyles.secondary} onClick={handleOpenLogs}>
-            查看日志
-          </button>
+          </button>}
+          {status?.paired === null && <button type="button" style={panelBannerBtnStyles.secondary} onClick={recheck}>重新检查</button>}
+          <ConnectionDiagnostics connection="disconnected" paired={status?.paired} />
         </>
       }
     >
-      <p style={{ margin: 0 }}>
-        已配对？在桌面端「设置 → 浏览器扩展」点「连接已配对扩展」。首次使用请点「配对」，将配对码粘贴到这里。
-      </p>
-      <PairingCode place="banner" onBusy={setPairing} />
-      {hint ? (
-        <p style={{ margin: "8px 0 0", fontSize: 11, wordBreak: "break-all" as const }}>
-          {hint}
-        </p>
-      ) : null}
+      <p style={{ margin: 0 }}>{status?.hint ?? "正在检查本机配对…"}</p>
+      {status?.paired === true ? <details>
+        <summary style={{ cursor: "pointer" }}>更换配对</summary>
+        <PairingCode place="banner" paired onBusy={setPairing} />
+      </details> : status?.paired === false && <PairingCode place="banner" onBusy={setPairing} />}
     </PanelBanner>
   )
 }
@@ -2036,56 +2117,6 @@ const styles: Record<string, React.CSSProperties> = {
     color: tokens.textMuted,
     padding: "9px 4px 0",
     lineHeight: 1.4,
-  },
-}
-
-function LogBar({ onClose }: { onClose: () => void }) {
-  const { state } = useAgentStore()
-  const logs = state.logs.slice(-5)
-  return (
-    <div style={logStyles.container}>
-      <button onClick={onClose} style={logStyles.closeBtn}>✕</button>
-      {logs.map((l, i) => (
-        <div key={i} style={logStyles.line}>
-          <span style={{...logStyles.level, color: l.level === "error" ? tokens.danger : l.level === "warn" ? tokens.warning : tokens.textMuted}}>{l.level.toUpperCase().padEnd(5)}</span>
-          <span style={logStyles.source}>{l.source.padEnd(14)}</span>
-          <span style={logStyles.event}>{l.event}</span>
-        </div>
-      ))}
-    </div>
-  )
-}
-
-const logStyles: Record<string, React.CSSProperties> = {
-  container: {
-    position: "relative" as const,
-    borderTop: `1px solid ${tokens.border}`,
-    padding: "4px 8px",
-    maxHeight: 120,
-    overflowY: "auto",
-    background: tokens.bgMuted,
-    fontFamily: tokens.fontMono,
-    fontSize: 10,
-  },
-  line: { display: "flex", gap: 8, padding: "1px 0", whiteSpace: "nowrap" },
-  level: { width: 40, flexShrink: 0 },
-  source: {
-    width: 120,
-    color: tokens.textSecondary,
-    flexShrink: 0,
-    overflow: "hidden",
-    textOverflow: "ellipsis",
-  },
-  event: { flex: 1, overflow: "hidden", textOverflow: "ellipsis" },
-  closeBtn: {
-    position: "absolute" as const,
-    right: 4,
-    top: 2,
-    background: "none",
-    border: "none",
-    fontSize: 12,
-    cursor: "pointer",
-    color: tokens.textMuted,
   },
 }
 

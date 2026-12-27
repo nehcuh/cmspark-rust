@@ -195,11 +195,11 @@ fn valid_row(row: &str) -> bool {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 struct Notes {
     items: Vec<Item>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 struct Item {
     point: String,
     line: usize,

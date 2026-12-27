@@ -49,7 +49,7 @@ async function probe(bin) {
   const { WebSocket, WebSocketServer } = req("ws")
   const { require: tsx } = req("tsx/cjs/api")
   const { issueChallenge, verifyProof } = tsx("./fixtures/legacy-auth.ts", here)
-  const { WSClient } = tsx(join(chromeRoot, "src/background/ws-client.ts"), here)
+  const { WSClient, pairingFailureMessage } = tsx(join(chromeRoot, "src/background/ws-client.ts"), here)
   const { workspaceSenderAllowed } = tsx(join(chromeRoot, "src/background/workspace-sender.ts"), here)
   const { shouldRefuseWsFrame } = tsx(join(chromeRoot, "src/background/ws-frame-budget.ts"), here)
   const { sendComposerUpload } = tsx(join(chromeRoot, "src/sidepanel/utils/upload-send.ts"), here)
@@ -87,7 +87,7 @@ async function probe(bin) {
     const inbox = []
     const c = new WSClient({ url: base, onStateChange() {}, onMessage: m => inbox.push(m) })
     const dispatch = runInNewContext(js + "\nhandleRuntimeMessage", {
-      chrome, wsClient: c, logToCompanion() {}, shouldRefuseWsFrame, workspaceSenderAllowed, buildUploadWireFrame, TextEncoder,
+      chrome, wsClient: c, pairingFailureMessage, logToCompanion() {}, shouldRefuseWsFrame, workspaceSenderAllowed, buildUploadWireFrame, TextEncoder,
     })
     for(const type of ["chat.send","thread.update","config.set","meeting.start","file.upload","task_loop.arm","mcp.add","composer.lease.get","voice.stt.start","workspace.pick","skill.craft","knowledge_graph.refresh","knowledge.suggest","knowledge.folder_suggest"]){
       for(const sender of [{id:ID,url:"https://example.test/"},{id:ID,url:chrome.runtime.getURL("sidepanel.html"),frameId:1}]){
@@ -97,7 +97,13 @@ async function probe(bin) {
       }
     }
     const pair = (secret, url = chrome.runtime.getURL("sidepanel.html")) => new Promise(resolve => {
-      dispatch({ type: "ws.setSecret", secret }, r => resolve(r.ok), { id: ID, url })
+      dispatch({ type: "ws.setSecret", secret }, r => {
+        if (r.reason === "handshake_rejected") {
+          assert.match(r.error, /更换扩展/)
+          assert.doesNotMatch(r.error, /扩展 ID|撤销并换码/)
+        }
+        resolve(r.ok)
+      }, { id: ID, url })
     })
     const upload = msg => new Promise(resolve =>
       dispatch(msg, resolve, { id: ID, url: chrome.runtime.getURL("sidepanel.html") }))

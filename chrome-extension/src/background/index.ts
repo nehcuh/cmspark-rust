@@ -6,7 +6,7 @@ import { buildChatSendErrorFrame, buildChatWireFrame, buildUploadWireFrame, isSe
 // WebSocket client, CDP manager, tab manager, cookie ops
 
 import { forwardSiteCounterSettings, noteSiteCounterUiSelection } from "./site-counter-settings"
-import { WSClient } from "./ws-client"
+import { WSClient, pairingFailureMessage } from "./ws-client"
 import { discardDownloads } from "./native-download"
 import { consentPicture, readPicture, discardPictures } from "./native-picture"
 import {
@@ -33,7 +33,8 @@ import { createCockpitNativeRelay, COCKPIT_NATIVE_PORT } from "./cockpit-native-
 import { projectMetadataSenderAllowed } from "./project-metadata"
 import { forwardWorkspaceRequest, workspaceSenderAllowed } from "./workspace-sender"
 import { createObsidianRelay } from "./obsidian"
-import { createContextMatchRelay } from "./context-match"
+import { bindContextReviewPort, createContextMatchRelay } from "./context-match"
+import { REVIEW_PORT } from "../utils/context-review-channel"
 import { createEnterpriseTrustRelay } from "./enterprise-trust"
 import { createMeetingVisualRelay, MEETING_VISUAL_PORT } from "./meeting-visual-relay"
 import {
@@ -90,6 +91,7 @@ import {
   noteComputerTaskEvent,
   noteSecurityConfirmationGone,
   noteSecurityConfirmationRequest,
+  selectCockpitImage,
 } from "./computer-task-mirror"
 import { getActiveTabContext, withHostnameBudget, type ActiveTabContext } from "./active-tab-hostname"
 import { pickSidePanelWindow } from "./pick-sidepanel-window"
@@ -451,6 +453,10 @@ function init() {
 
   // Long-lived ports keep the service worker alive while UI surfaces are open
   chrome.runtime.onConnect.addListener((port) => {
+    if (port.name === REVIEW_PORT) {
+      bindContextReviewPort(port,handleRuntimeMessage,contextMatches.release)
+      return
+    }
     if (port.name === MINI_PRIVATE_PORT) {
       miniRelay.attach(port, frame => wsClient?.getState() === "connected" && wsClient.send(frame))
       return
@@ -630,6 +636,25 @@ async function handleCompanionMessage(msg: any) {
       if (native && current() && msg.native_handoff === true && typeof msg.id === "string") {
         wsClient?.send({ type: "ui.command.result", id: msg.id, action: msg.action, ok })
       }
+    }
+    // Older workers reject this distinct action rather than opening an
+    // unrelated first request in the generic confirmation queue.
+    if (msg.action === "open_image_review") {
+      if (!native || msg.native_handoff !== true || typeof msg.id !== "string" || !current()) {
+        receipt(false)
+        return
+      }
+      const selected = selectCockpitImage(msg.confirmation_id)
+      if (!selected) { receipt(false); return }
+      const live = () => current() && selected()
+      // Refresh an existing Cockpit. A new one hydrates the same selection
+      // on mount. No review material is sent via the shared event.
+      chrome.runtime.sendMessage({ type: "cockpit.review.changed" }).catch(() => {})
+      try {
+        const windowId = await openOrFocusCockpit(live)
+        receipt(windowId != null && live())
+      } catch { receipt(false) }
+      return
     }
     if (native && (msg.native_handoff !== true || !["open_browser", "open_confirm_center"].includes(msg.action))) {
       receipt(false)
@@ -1038,7 +1063,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
     }
     if (["chat.send", "chat.regenerate", "file.upload"].includes(message?.type) &&
         message.chat_context !== undefined && !wsClient.supportsChatContext()) {
-      const error = "当前 Companion 不支持对话上下文控制，请更新 Companion 后重试。"
+      const error = "当前桌面端不支持对话上下文控制，请更新桌面端后重试。"
       if (message.type === "file.upload") {
         // Broadcast correlated `file.upload_error` so background/foreground views
         // consistently surface the refusal notice (`R36-P2-02`).
@@ -1075,7 +1100,8 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
     }
     switch (message?.type) {
       case "chat.context.support":
-        sendResponse({ supported: wsClient.supportsChatContext(), native:wsClient.isNativeDesktop(), taskWindows:wsClient.supportsTaskWindows() })
+        sendResponse({ supported: wsClient.supportsChatContext(), native:wsClient.isNativeDesktop(),
+          taskWindows:wsClient.supportsTaskWindows(), confirmEach:wsClient.supportsConfirmEach() })
         return true
       case "knowledge.match_context":
         return contextMatches.forward(message,sender,wsClient,sendResponse)
@@ -1132,8 +1158,8 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
       // P1 C-RACE-07: DisconnectedBanner force reconnect (reset backoff)
       case "ws.forceReconnect":
         try {
-          wsClient?.forceReconnect?.()
-          sendResponse({ ok: true, connectionState: wsClient?.getState?.() ?? "disconnected" })
+          const result = wsClient?.forceReconnect?.()
+          sendResponse({ ok: result === "connecting", result, connectionState: wsClient?.getState?.() ?? "disconnected" })
         } catch (e: any) {
           sendResponse({ ok: false, error: e?.message || String(e) })
         }
@@ -1174,6 +1200,12 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
       }
 
       case "chat.send": {
+        if (message.native_text_only !== undefined && (message.native_text_only !== true ||
+            !wsClient.supportsConfirmEach() || !workspaceSenderAllowed(sender,chrome.runtime.id) ||
+            message.steer || message.enqueue || message.taskWindow || message.context_review || message.siteReview)) {
+          sendResponse({ok:false,error:"当前连接不支持仅对话，输入已保留。"})
+          return false
+        }
         if (message.taskWindow !== undefined && (message.taskWindow !== true || !wsClient.supportsTaskWindows() ||
             !workspaceSenderAllowed(sender,chrome.runtime.id) || message.enqueue || message.steer)) {
           sendResponse({ok:false,error:"请从已连接的普通对话中发送任务窗口请求。"})
@@ -1242,17 +1274,19 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
             chrome.runtime.sendMessage(
               buildChatSendErrorFrame(
                 message,
-                "Companion 未连接，请检查 Companion 是否已启动",
+                "桌面端未连接，请打开 CMspark 后重试",
                 true,
               ),
             )
-          } else if (!secondary) {
-            // Mid-run instructions may be joined into one turn. Companion emits it when applied.
+          } else if (!secondary && !wsClient.isNativeDesktop()) {
+            // The native host broadcasts chat.user after acceptance. A local
+            // socket write can still be rejected before the turn is created.
+            // Only older Companion peers need this optimistic cross-view echo.
             echoUser(true)
           }
           sendResponse({ ok: sent })
         }
-        if (wsClient.isNativeDesktop() && !message.steer && !message.enqueue && !message.taskWindow &&
+        if (wsClient.isNativeDesktop() && !message.native_text_only && !message.steer && !message.enqueue && !message.taskWindow &&
             refersToCurrentPage(userText)) {
           if (source.pin !== undefined) {
             sendCreate(undefined, source.pin)
@@ -1393,7 +1427,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
                 : undefined
             chrome.runtime.sendMessage({
               type: tid ? "file.upload_error" : "error",
-              error: "Companion 未连接，请检查 Companion 是否已启动",
+              error: "桌面端未连接，请打开 CMspark 后重试",
               ...(tid ? { thread_id: tid } : {}),
               ...(clientId ? { id: clientId, client_message_id: clientId } : {}),
             })
@@ -1496,6 +1530,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
             type: "chat.regenerate",
             ...(regenId ? { id: regenId } : {}),
             thread_id: message.thread_id,
+            ...(message.fleet_after_run_id && { fleet_after_run_id: message.fleet_after_run_id }),
             message_id: message.message_id,
             message: message.message,
             ...(message.private_material === true ? { private_material: true } : {}),
@@ -1511,7 +1546,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
               ...(regenId ? { id: regenId } : {}),
               ...(regenTid ? { thread_id: regenTid } : {}),
               request_type: "chat.regenerate",
-              error: "Companion 未连接，无法重新生成",
+              error: "桌面端未连接，无法重新生成",
             })
           }
           sendResponse({ ok: sent })
@@ -1570,7 +1605,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
         if (!sent) {
           sendResponse({
             ok: false,
-            error: "Companion 未连接，请确认菜单栏 CMspark 已启动且 Side Panel 显示已连接",
+            error: "桌面端未连接，请打开 CMspark，在侧栏重新连接",
           })
           return true
         }
@@ -1652,6 +1687,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
       }
 
       case "native.cruise.get":
+      case "native.cruise.ask_each":
       case "native.cruise.set":
         sendResponse(forwardNativeCruise(message, sender, chrome.runtime.id, wsClient))
         return false
@@ -1676,7 +1712,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
           llm_override: llmOverride,
           ...(message.testVisionFallback === true ? { test_vision_fallback: true } : {}),
         })
-        sendResponse(sent ? { ok: true } : { ok: false, error: "Companion 未连接" })
+        sendResponse(sent ? { ok: true } : { ok: false, error: "桌面端未连接" })
         return true
       }
 
@@ -1713,21 +1749,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
             sendResponse({ ok: true })
             return
           }
-          const error =
-            reason === "unreachable"
-              ? "未连接到桌面端本机端口。请确认桌面端已启动并开启扩展连接，再粘贴最新配对码。"
-              : reason === "handshake_rejected"
-                ? "桌面端拒绝了本次配对（配对窗口可能已超时、已换码，或桌面端仍绑定旧扩展 ID）。如重载过扩展，请在桌面端点「撤销并换码」后再重新配对。"
-                : reason === "storage_read_error"
-                  ? "读取扩展本地存储失败，未更改现有配对。请重试。"
-                  : reason === "storage_error"
-                    ? "桌面端已验证配对码，但扩展本地存储写入失败，未更改配对。请重试。"
-                  : reason === "busy"
-                    ? "当前正在处理配对或重连，请稍后再试。"
-                    : reason === "invalid_code"
-                      ? "配对码不完整，请从本机桌面端重新复制。"
-                      : "未更改配对。请在桌面端点「配对」（或「撤销并换码」）后重新粘贴完整配对码。"
-          sendResponse({ ok: false, reason, error })
+          sendResponse({ ok: false, reason, error: pairingFailureMessage(reason) })
         })
         return true
       }
@@ -1803,15 +1825,16 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
         return true
 
       case "thread.update":
-        if (message.expected_knowledge_scope !== undefined && !workspaceSenderAllowed(sender, chrome.runtime.id)) {
+        if ((message.expected_knowledge_scope !== undefined || message.fleet_after_run_id !== undefined) && !workspaceSenderAllowed(sender, chrome.runtime.id)) {
           sendResponse({ ok: false, error: "仅工作中心和对话面板可修改知识范围" })
           return false
         }
-        if (message.require_connected && wsClient.getState() !== "connected") {
-          sendResponse({ ok: false, error: "Companion 未连接，尚未保存" })
+        if ((message.require_connected || message.fleet_after_run_id !== undefined) && wsClient.getState() !== "connected") {
+          sendResponse({ ok: false, error: "桌面端未连接，尚未保存" })
           return false
         }
         const metadataSent = wsClient.send({ type: "thread.update", id: message.id, thread_id: message.threadId || message.thread_id, updates: message.updates,
+          ...(message.fleet_after_run_id ? { fleet_after_run_id: message.fleet_after_run_id } : {}),
           ...(message.expected_knowledge_scope !== undefined ? { expected_knowledge_scope: message.expected_knowledge_scope } : {}) })
         sendResponse({ ok: metadataSent })
         return true
@@ -1823,7 +1846,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
       case "project.restore":
       case "thread.project.set": {
         if (!projectMetadataSenderAllowed(sender, chrome.runtime.id)) { sendResponse({ ok: false, error: "仅插件对话面板可整理项目" }); return false }
-        if (wsClient.getState() !== "connected") { sendResponse({ ok: false, error: "Companion 未连接，尚未保存" }); return false }
+        if (wsClient.getState() !== "connected") { sendResponse({ ok: false, error: "桌面端未连接，尚未保存" }); return false }
         const { require_connected: _connection, ...frame } = message
         sendResponse({ ok: wsClient.send(frame) })
         return true
@@ -1845,15 +1868,16 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
 
       case "thread.delete": {
         if (wsClient.getState() !== "connected") {
-          sendResponse({ id: message.id, ok: false, error: "Companion 未连接，未发送操作" })
+          sendResponse({ id: message.id, ok: false, error: "桌面端未连接，未发送操作" })
           return false
         }
-        // Align with companion: omit/unknown → hard; only explicit "trash" soft-deletes.
+        // Ordinary deletion is recoverable from either desktop or extension.
         const sent = wsClient.send({
           type: "thread.delete",
           id: message.id,
           thread_id: message.thread_id || message.threadId,
-          mode: message.mode === "trash" ? "trash" : "hard",
+          mode: message.mode === "hard" ? "hard" : "trash",
+          ...(message.mode === "hard" ? { only_trashed: true } : {}),
         })
         sendResponse({ id: message.id, ok: sent })
         return true
@@ -1861,7 +1885,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
 
       case "thread.batch_delete": {
         if (wsClient.getState() !== "connected") {
-          sendResponse({ id: message.id, ok: false, error: "Companion 未连接，未发送操作" })
+          sendResponse({ id: message.id, ok: false, error: "桌面端未连接，未发送操作" })
           return false
         }
         const ids = Array.isArray(message.thread_ids) ? message.thread_ids : []
@@ -1871,6 +1895,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
           id: message.id,
           thread_ids: ids,
           mode: message.mode === "hard" ? "hard" : "trash",
+          ...(message.mode === "hard" && message.only_empty !== true ? { only_trashed: true } : {}),
           ...(message.only_empty === true ? { only_empty: true } : {}),
           ...(message.probe !== undefined ? { probe: message.probe } : {}),
         })
@@ -1880,7 +1905,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
 
       case "thread.restore": {
         if (wsClient.getState() !== "connected") {
-          sendResponse({ id: message.id, ok: false, error: "Companion 未连接，未发送操作" })
+          sendResponse({ id: message.id, ok: false, error: "桌面端未连接，未发送操作" })
           return false
         }
         const sent = wsClient.send({
@@ -2052,7 +2077,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
       case "thread.fork": {
         const sent = wsClient.send({ type: "thread.fork", thread_id: message.thread_id, message_id: message.message_id, operation_id: message.operation_id })
         if (!sent) {
-          chrome.runtime.sendMessage({ type: "error", error: "Companion 未连接，无法创建分支", request_type: "thread.fork", operation_id: message.operation_id })
+          chrome.runtime.sendMessage({ type: "error", error: "桌面端未连接，无法创建分支", request_type: "thread.fork", operation_id: message.operation_id })
         }
         sendResponse({ ok: sent })
         return true
@@ -2365,6 +2390,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
       case "tab.force_release":
       case "board.get":
       case "board.stop":
+      case "board.next":
       case "board.release":
       case "board.add_hint":
       case "workspace.pick":
@@ -2473,6 +2499,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
       case "voice.dictation.hold_state":
       // Meeting minutes scene (Mtg0 paste + Mtg1 live capture)
       case "meeting.create":
+      case "meeting.preparation.open":
       case "meeting.asr.get":
       case "meeting.asr.set":
       case "meeting.asr.authorize":
@@ -2507,10 +2534,8 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
       case "meeting.export_knowledge":
       case "meeting.set_status":
       case "overlay.shell.open":
-      // #513 fleet suggestion dismissal — card click (accept or 不用), records
-      // the companion-side silence window. Fail-closed default deny below means
-      // this frame MUST be listed here to reach the companion.
-      case "fleet.suggest.dismiss":
+      case "fleet.suggest.status":
+      case "fleet.suggest.decide":
       case "ui.open_sidepanel": {
         // Forward to companion. Always call sendResponse so Side Panel callbacks
         // never see "The message port closed before a response was received"
@@ -2521,17 +2546,23 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
             sendResponse({ ok: false, error: "Service worker 未初始化，请重载扩展" })
             return true
           }
+          if ((message.type === "fleet.suggest.status" || message.type === "fleet.suggest.decide" || message.type === "board.next" ||
+              message.type === "meeting.preparation.open") &&
+              (!workspaceSenderAllowed(sender, chrome.runtime.id) || !wsClient.isNativeDesktop())) {
+            sendResponse({ ok: false, error: "请在已连接桌面版的对话侧栏中操作。" })
+            return true
+          }
           if (message.type === "fleet.followup.choose" && message.action === "verify_external_effect" &&
               !workspaceSenderAllowed(sender, chrome.runtime.id)) {
             sendResponse({ ok: false, error: "请在子任务面板中确认核对结果。" })
             return true
           }
           if (message.type === "fleet.followup.choose" && wsClient.getState() !== "connected") {
-            sendResponse({ ok: false, error: "Companion 未连接，请连接后重试。" })
+            sendResponse({ ok: false, error: "桌面端未连接，请连接后重试。" })
             return true
           }
           if (message.type === "board.add_hint" && message.require_connected && wsClient.getState() !== "connected") {
-            sendResponse({ ok: false, error: "Companion 尚未鉴权连接，Hint 未发送" })
+            sendResponse({ ok: false, error: "尚未验证桌面端连接，提示未发送" })
             return true
           }
           // New Hint UI requests must not survive in the pre-auth send queue.
@@ -2542,7 +2573,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
           if (!sent) {
             sendResponse({
               ok: false,
-              error: "Companion 未连接，请确认菜单栏 CMspark 已启动且 Side Panel 显示已连接",
+              error: "桌面端未连接，请打开 CMspark，在侧栏重新连接",
             })
             return true
           }

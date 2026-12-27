@@ -111,6 +111,28 @@ async function inspect(tabId:number, selector:string|null) {
   return {id:f.documentId,area:f.result}
 }
 
+// Chrome's debugger notice animates into the top of the window on first
+// attach. Wait for two quiet intervals before taking the one permitted frame.
+// Accept only that vertical resize. Never follow a document change, scroll,
+// moved image or a different tab, and never retry a capture.
+async function stableArea(tabId:number, selector:string|null, current:()=>Promise<boolean>) {
+  let before=await inspect(tabId,selector)
+  if (!before || !await current()) return
+  let quiet=0
+  for (let attempt=0;attempt<5;attempt++) {
+    await new Promise(resolve=>setTimeout(resolve,110))
+    if (!await current()) return
+    const next=await inspect(tabId,selector)
+    if (!next || !await current() || next.id!==before.id) return
+    const resized={...before.area,viewportHeight:next.area.viewportHeight}
+    if (selector===null) resized.height=next.area.viewportHeight
+    if (JSON.stringify(resized)!==JSON.stringify(next.area)) return
+    quiet=next.area.viewportHeight===before.area.viewportHeight ? quiet+1 : 0
+    if (quiet===2) return next
+    before=next
+  }
+}
+
 // Encode only the checked rectangle. Normalize pixels and strip any metadata
 // before the user sees them. The exact same bytes go to the model if approved.
 async function pixels(raw:string, area:Area) {
@@ -170,7 +192,7 @@ export async function nativePicture(scope:Scope,name:string,params:Record<string
     const tab=await validTarget()
     if (!tab) return unavailable
     await attach()
-    const before=await inspect(tabId,selector)
+    const before=await stableArea(tabId,selector,async()=>!!await validTarget(tab.windowId))
     if(!before || !await validTarget(tab.windowId)) return unavailable
     // No captureVisibleTab fallback. That API can capture a different page
     // when a user switches tabs between the focused-window check and capture.

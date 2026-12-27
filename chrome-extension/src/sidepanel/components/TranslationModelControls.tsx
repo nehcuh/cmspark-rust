@@ -898,7 +898,7 @@ export function TranslationModelControls({ active, onFooterSave, syncedModelCent
     <p style={styles.note}>{native ? "桌面翻译可跟随主对话模型，也可指定本机服务。扩展截图翻译需本机模型，请在桌面端「任务模型」选择。"
       : "配置快速翻译、截图翻译与会议分段翻译使用的模型、参数及截图「保留版式」设置。"}</p>
     <p style={styles.note}>当前 {summary}</p>
-    {!connected && <p role="status">连接 Companion 后可配置翻译模型。</p>}
+    {!connected && <p role="status">连接桌面端后可配置翻译模型。</p>}
     {connected && <button type="button" onClick={() => void run()} disabled={busy}>刷新配置</button>}
     {busy && <span role="status"> 正在核对配置…</span>}
     {error && <p role="alert">{error}</p>}

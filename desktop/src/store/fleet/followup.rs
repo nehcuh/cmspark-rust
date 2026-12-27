@@ -31,6 +31,7 @@ impl Review {
         let mut query=db.db.prepare("SELECT w.child,h.public_id,w.label,m.public_id,r.id,
             CASE WHEN r.state='live' THEN 'pending' WHEN r.state='' AND NOT r.blank THEN 'complete' ELSE 'interrupted' END
             FROM native_workers w JOIN host_threads h ON h.thread=w.child
+            JOIN host_threads p ON p.thread=w.parent AND json_extract(p.metadata,'$.orchestrator_run_id')=w.run
             JOIN native_reports r ON r.id=(SELECT max(id) FROM lines WHERE thread=w.child AND user=0)
             LEFT JOIN host_messages m ON m.line=r.id AND m.thread=w.child
             WHERE w.parent=? AND w.released IS NULL ORDER BY w.child LIMIT 129").map_err(db_error)?;
@@ -182,27 +183,31 @@ impl Store {
         let owner = self.host_id(public, false)?;
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
         let mut review = Review::read(self, owner)?;
-        if review.rows.is_empty() || self.board(owner)?["status"] != "open" {
+        let board = self.board(owner)?;
+        if review.rows.is_empty() || board["status"] != "open" {
             return if choice.is_some() {
                 Err(STALE.into())
             } else {
                 Ok(Value::Null)
             };
         }
+        let run = board["run_id"].as_str().ok_or(STALE)?;
         let ready = review.settled();
         let pending = review.rows.len() - ready.len();
-        // Include released children, so adding and releasing a worker cannot
-        // make a previously displayed offer current again.
+        // Count releases within the specific run. A new delivery can have the
+        // same labels and the same number of workers, never the same offers.
         let epoch: (i64, i64) = self
             .db
             .query_row(
-                "SELECT count(*),count(released) FROM native_workers WHERE parent=?",
-                [owner],
+                "SELECT count(*),count(released) FROM native_workers WHERE parent=? AND run=?",
+                params![owner, run],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(db_error)?;
         let token = |r: &Review, scope: &str| {
-            sign(&json!([public, owner, scope, r.decision, ready, epoch]))
+            sign(&json!([
+                public, owner, run, scope, r.decision, ready, epoch
+            ]))
         };
         if let Some((action, key)) = choice {
             if key

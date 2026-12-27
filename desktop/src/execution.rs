@@ -13,6 +13,8 @@ mod platform;
 #[cfg(windows)]
 #[path = "execution/windows.rs"]
 mod platform;
+#[cfg(windows)]
+pub(crate) use platform::PROTECTED_ROOT;
 use platform::{ChildStderr, ChildStdout, identity};
 pub(crate) mod patch;
 pub(crate) mod profile;

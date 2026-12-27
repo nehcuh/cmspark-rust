@@ -273,21 +273,16 @@ export function fleetProcessingLabel(input: {
    */
   llmActive?: boolean
 }): string | null {
-  const live =
-    input.lockCount > 0 ||
-    input.openIntents > 0 ||
-    input.worstStatus === "holding_tabs" ||
-    input.llmActive === true
-  if (!live) return null
-  if (input.workerCount > 0) return `舰队运行中 · ${input.workerCount} worker`
-  if (input.lockCount > 0) return `舰队持锁 · ${input.lockCount} 锁`
-  if (input.openIntents > 0) return `舰队 · ${input.openIntents} intent 未关闭`
-  return "舰队运行中"
+  if (input.llmActive) return "有子任务正在执行"
+  if (input.lockCount > 0) return `占用 ${input.lockCount} 个标签页`
+  if (input.worstStatus === "holding_tabs") return "正在占用标签页"
+  if (input.openIntents > 0) return `还有 ${input.openIntents} 步待处理`
+  return null
 }
 
 /** Optional muted label when only paused workers remain (settings / expanded strip). */
 export function fleetPausedOnlyLabel(workerCount: number): string {
-  return `舰队已暂停 · ${workerCount} worker`
+  return `${workerCount} 个子任务已暂停`
 }
 
 /** Fleet strip visibility — multi-agent only; pending confirms excluded. */

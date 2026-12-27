@@ -95,6 +95,10 @@ fn permitted(req: &Request, port: u16, shared: &Shared) -> Option<String> {
     };
     (valid_extension(extension)
         && !shared.expired()
+        && shared
+            .enrollment_origin
+            .as_deref()
+            .is_none_or(|id| id == extension)
         && shared.extension.get().is_none_or(|pin| pin == extension)
         && req.uri() == "/"
         && one("host", &format!("127.0.0.1:{port}"))
@@ -248,7 +252,14 @@ fn authenticate(raw: TcpStream, shared: &Shared, id: u64) -> Option<WebSocket<St
                 if Instant::now() >= *expires {
                     return None;
                 }
-                key::persist(dir, &extension, &key, false).ok()?;
+                let mut replacing = shared.replacing.lock().ok()?;
+                if let Some(previous) = replacing.as_ref()
+                    && key::remembered(dir).ok()?.as_ref() != Some(previous)
+                {
+                    return None;
+                }
+                key::persist(dir, &extension, &key, replacing.is_some()).ok()?;
+                *replacing = None;
                 shared.extension.set(extension.clone()).ok()?;
             }
         }

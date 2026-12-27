@@ -273,7 +273,7 @@ test("enterprise netsec receipts keep shell provided and do not settle a profile
 
   const background = fs.readFileSync(path.join(process.cwd(), "src/background/index.ts"), "utf8")
   assert.match(background, /if \(!sent\) \{/)
-  assert.match(background, /Companion 未连接，请确认菜单栏 CMspark 已启动且 Side Panel 显示已连接/)
+  assert.match(background, /桌面端未连接，请打开 CMspark，在侧栏重新连接/)
 
   const failed = mountSurfaces()
   failed.deliver(stampList(failed, list))
@@ -297,7 +297,7 @@ test("enterprise netsec receipts keep shell provided and do not settle a profile
 
   const refused = mountSurfaces()
   refused.deliver(stampList(refused, list))
-  refused.refuseSend("Companion 未连接，请确认菜单栏 CMspark 已启动且 Side Panel 显示已连接")
+  refused.refuseSend("桌面端未连接，请打开 CMspark，在侧栏重新连接")
   const refusedSwitch = refused.confirmSwitch()
   assert.equal(refused.switchButton().props.disabled, false)
   assert.match(refused.profile(), /未连接/)
@@ -611,7 +611,7 @@ test("profile switch state machine settles only the current attempt", () => {
         { arm: "A" },
         { receipt: "A", profile: "community" },
         { label: "community", has: "能力档已更新" },
-        { callback: { ok: false, error: "Companion 未连接，请确认菜单栏 CMspark 已启动且 Side Panel 显示已连接" } },
+        { callback: { ok: false, error: "桌面端未连接，请打开 CMspark，在侧栏重新连接" } },
         { callback: { ok: true } },
         { disconnect: true },
         { expire: "switch" },

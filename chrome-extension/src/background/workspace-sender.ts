@@ -11,7 +11,7 @@ export function workspaceSenderAllowed(sender: { id?: string; url?: string; fram
 export function forwardWorkspaceRequest(message: any, sender: { id?: string; url?: string; frameId?: number } | undefined,
   extensionId: string, client: { getState(): string; send(message: object): boolean }): { ok: boolean; error?: string } {
   if (!workspaceSenderAllowed(sender, extensionId)) return { ok: false, error: "仅工作中心和对话面板可使用此能力" }
-  if (client.getState() !== "connected") return { ok: false, error: "Companion 未连接；尚未保存" }
+  if (client.getState() !== "connected") return { ok: false, error: "桌面端未连接，尚未保存" }
   const { require_connected: _connected, ...frame } = message
   try { return { ok: client.send(frame) } }
   catch { return { ok: false, error: "发送结果未确认，请刷新核对" } }

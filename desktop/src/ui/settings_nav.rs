@@ -14,6 +14,24 @@ enum Section {
 }
 
 impl Workspace {
+    pub(crate) fn mini_model_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.studio.quitting || self.local.is_none() || self.linked() {
+            return;
+        }
+        crate::menu::raise(w, cx);
+        if self.studio.migration.busy() || self.host.book.busy {
+            self.notice = "请等当前操作完成再设置模型，截图仍留在预览窗口。".into();
+            cx.notify();
+            return;
+        }
+        // A generic Settings command preserves the current subsection and
+        // can leave the user on General or Chrome. Follow the Model tab.
+        if self.page != Page::Settings {
+            self.page(Page::Settings, w, cx);
+        }
+        self.open_settings_section(Section::Model, w, cx);
+    }
+
     fn open_settings_section(&mut self, section: Section, w: &mut Window, cx: &mut Context<Self>) {
         if !(self.page == Page::Settings
             || self.page == Page::Resources && self.studio.tool_settings)
@@ -45,6 +63,7 @@ impl Workspace {
         self.visual_preview.clear();
         self.task_models = None;
         self.host.pair_settings = section == Section::Chrome;
+        self.host.review_legacy_grants = false;
         self.studio.general_settings = section == Section::General;
         match section {
             Section::Mcp | Section::Skill | Section::Agent => {
@@ -118,7 +137,7 @@ impl Workspace {
                 General,
                 "settings-general",
                 "通用",
-                "外观、启动、导入和更新",
+                "发送键、字号、Mini、关窗、启动、外观、导入和更新",
             ),
         ];
         h_flex()
@@ -172,6 +191,50 @@ mod tests {
             assert!(w.try_find("settings-mcp").is_none());
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn general_updates_both_preferences_without_losing_the_draft(cx: &mut TestAppContext) {
+        for small in [false, true] {
+            let (win, app) = fixture(cx, small);
+            cx.update_window(win, |_, w, cx| {
+                app.update(cx, |s, cx| {
+                    s.set_input("草稿还在".into(), w, cx);
+                    s.page(Page::Settings, w, cx)
+                });
+                w.render_frame(cx);
+                w.click("settings-general", cx);
+                w.render_frame(cx);
+                let key = if cfg!(target_os = "macos") {
+                    "Cmd+Enter"
+                } else {
+                    "Ctrl+Enter"
+                };
+                for id in [key, "large", "toggle-mini"] {
+                    assert!(w.try_find(id).is_some(), "{id}");
+                    if id != "toggle-mini" {
+                        w.click(id, cx);
+                        w.render_frame(cx);
+                    }
+                }
+                let s = app.read(cx);
+                assert!(!s.plain_enter);
+                assert_eq!(s.client.conversation_font_size, "large");
+                let prefs = s
+                    .local
+                    .as_ref()
+                    .unwrap()
+                    .host_config(&serde_json::json!({"type":"config.get"}))
+                    .response;
+                assert_eq!(prefs["config"]["summoner"]["send_shortcut"], key);
+                assert_eq!(
+                    prefs["config"]["summoner"]["conversation_font_size"],
+                    "large"
+                );
+                assert_eq!(s.input.read(cx).value().as_str(), "草稿还在");
+            })
+            .unwrap();
+        }
     }
 
     #[gpui_kit::test]
@@ -231,10 +294,21 @@ mod tests {
                 w.render_frame(cx);
                 assert!(w.try_find("switch-theme").is_some());
                 assert!(w.try_find("save").is_none());
-                w.click("settings-model", cx);
+                app.update(cx, |s, cx| {
+                    s.receive(crate::Event::MiniModelSettings, w, cx)
+                });
                 w.render_frame(cx);
                 assert!(w.try_find("save").is_some());
                 assert!(w.try_find("switch-theme").is_none());
+                w.click("pair-settings", cx);
+                w.render_frame(cx);
+                assert!(app.read(cx).host.pair_settings);
+                app.update(cx, |s, cx| {
+                    s.receive(crate::Event::MiniModelSettings, w, cx)
+                });
+                w.render_frame(cx);
+                assert!(w.try_find("save").is_some());
+                assert!(!app.read(cx).host.pair_settings);
                 app.update(cx, |s, cx| s.page(Page::Resources, w, cx));
                 w.render_frame(cx);
                 assert!(!app.read(cx).studio.tool_settings);

@@ -1,7 +1,13 @@
 # Design
 
+## 后续设计评审
+
+排期和实测进度见[统一改进顺序与验收记录](docs/superpowers/plans/2026-12-26-integrated-delivery.md)。首次使用时应能按[桌面指南](desktop/README.md#独立版第一次使用)独立完成一次对话。使用已登录网页时再按[扩展指南](chrome-extension/README.md#使用发行包)配对。
+
+参阅[产品与工程复盘](docs/design/product-engineering-principles.md)、[3.0 体验审查](docs/design/2026-12-26-user-experience-audit.md)和[改进计划](docs/superpowers/plans/2026-12-26-user-experience.md)。涉及分工、进度或结果核验时，另见[多智能体协作复盘](docs/design/2026-12-26-multi-agent-review.md)与[分阶段验收计划](docs/superpowers/plans/2026-12-26-multi-agent-collaboration.md)。下文保留 3.0 设计基线。评审新改动时，先核对用户目标、实际影响范围和取消后的结果，再决定是否需要新增入口。
+
 ## Source of truth
-- **Status**: Active · 2026-12-17 (Phase 0 V3 Freeze)
+- The layout below records the 2026-12-17 design baseline. The 2026-12-27 interaction notes track the current controls. Check installation and acceptance records separately.
 - **Architecture Contract**: [docs/ROADMAP.md](docs/ROADMAP.md)
 - **Surfaces Covered**: CMspark Native Desktop Main Window (GPUI), Mini Quick Chat & Floating Cat, In-App Approval Cards, Evidence-First Browser Task Drawer, and synchronized Chrome Extension visual tokens (`chrome-extension/src/sidepanel/ui/tokens.ts`).
 - **Evidence & Methodologies Synthesized**:
@@ -60,7 +66,7 @@
      - `对话` (Default Home)
      - `会议` (Preserved local recording/minutes workspace; hideable in Settings)
      - `能力` (Unified hub consolidating Assistants/Templates, Skills, MCP, Workspace Resources, and Extension Pairing)
-  3. **Clean History List**: Pinned / Today / Yesterday / Earlier. Remove noisy `#abcd1234` ID badges from every row (keep "Copy ID" inside thread overflow menu).
+  3. **History** groups conversations by recency and surfaces matching text when searching. The main sidebar hides short IDs. Open a conversation and choose `… → 复制 ID` to copy the full ID.
   4. **Always-Visible Footer Anchor**: Compact `运行中任务 / 待审批` live badge (never buried inside sub-pages!) + Connection pill (`独立模式` / `Chrome 已连接`) + `设置`.
 - **On-Demand Right Drawer ("网页任务证据抽屉")**: Replaces the isolated manual `Page::Web` form. Opens when a web task is running or clicked from inline step chips. Defaults to evidence-first display (sanitized `display_url`, engine badge, step timeline & elapsed time, verified sources/excerpts, and `暂停` / `接管或打开` / `停止`). Page preview is opt-in and automatically pauses during human takeover or sensitive input.
 - **Mini Quick Chat**: Shares the exact same unified task coordinator, mode model, and inline approval service as the main window.
@@ -108,12 +114,12 @@ All text pairs exceed `4.5:1`; all interactive control borders and focus rings e
 ## Components
 1. **Unified Composer Dock**:
    - Single calm rounded-20 container with crisp `border_control` and `focus_ring`.
-   - Bottom action row: `[Model Picker]` · `[Mode Pill: 自动 | 公开浏览 | 我的 Chrome | 仅对话]` · `[+ 附件/模板]` ... `[发送 / 停止]`.
-   - Mode semantics:
-     - `自动`: Public research & isolated browser as needed; asks before touching logged-in Chrome.
-     - `公开浏览`: Anonymous public research & isolated browser only.
-     - `我的 Chrome`: Explicitly selected/authorized logged-in Chrome tabs only.
-     - `仅对话`: No web tools (model connection still operates per user configuration; never mislabeled as "离线").
+   - Bottom action row: `[Model Picker]` · `[自动 | 查公开资料 | 仅对话]` · `[当前页]` · `[+ 附件/模板]` ... `[发送 / 停止]`. The page action applies to the current message. Each composer keeps its own selection.
+   - `自动` can use public research when enabled. Requests to use a signed-in page need an explicit target and authorization.
+   - `查公开资料` uses public sources without borrowing the user's Chrome login.
+   - `仅对话` disables web tools. The configured model may still receive the message over the network.
+   - `当前页` applies to one message. Users can cancel before sending and return to the previous mode.
+   - Start work directly in the Chrome side panel when the page is the focus. [Website scope and action permissions](desktop/README.md#选择网页权限) are independent. A remote model can request read access or separately approved interactions. It never inherits automatic browsing permissions.
 2. **Inline Tool Step Timeline**: Compact, collapsible execution strip inside assistant messages (`🔍 搜索公开资料 · 0.8s`, `📄 已读 3 份来源 · 1.9s`), clickable to open the Browser Task Evidence Drawer.
 3. **Inline Approval Card**: Structured card rendered directly inside the active conversation stream (and mirrored in Mini Quick Chat), showing exact target (`display_url`, origin, action class, receiver, risk badge) and explicit actions (`批准本次` / `同站允许` / `拒绝`).
 4. **Browser Task Evidence Drawer**: Collapsible right pane showing sanitized site, engine tag, live step log, verified sources & excerpts, opt-in preview toggle, and distinct `暂停` / `接管或打开` / `停止` actions.
@@ -135,9 +141,18 @@ All text pairs exceed `4.5:1`; all interactive control borders and focus rings e
 - **OutcomeUnknown**: Explicit amber notice ("动作已发出但结果未确认 — 请先核对页面，不要自动重试") with read-only re-observe / open-page controls.
 - **Recoverable Error / Offline**: Clear Chinese explanation, preserved draft, and explicit one-click recovery (`重试` / `切换模式` / `仅发文字`). Zero blank assistant messages.
 
+## First use and recovery
+
+- The main composer lists saved connections with the model and address. Confirm once to use a connection for the current run. Saving credentials and sharing data with a new receiver are separate decisions.
+- Keep `发送键`, `对话字号`, startup, Mini visibility and window behavior together under `设置 → 通用`. Distinguish hiding the window from quitting. On Windows, offer installation from a renamed or portable copy without forcing installation.
+- The MCP store shows prerequisites before setup. Users can choose a local Node executable, select the entry script and add arguments. Previewing a command must not run it.
+- Desktop pairing copies one code. On a clipboard error, keep manual copying available. Reconnecting to the same extension leaves the clipboard alone.
+- In the side panel, closing the context popover retains the current draft's selected references. Let the user clear them, recheck changed materials and see exactly which receiver will get the text. The next turn starts without these one-time references.
+- A disconnected side panel offers `复制诊断摘要` with the extension version, connection status and pairing status. Keep codes, credentials, conversation content and page details out of this summary. See [reconnection and revocation](chrome-extension/README.md#重连与撤销).
+
 ## Content voice
 - Concise, calm, direct Chinese UI copy.
-- Preferred terms: `对话`, `会议`, `能力`, `设置`, `自动`, `公开浏览`, `我的 Chrome`, `仅对话`, `网页任务`, `待确认`, `已核验来源`, `暂停`, `接管`, `停止`.
+- Preferred terms: `对话`, `会议`, `能力`, `设置`, `自动`, `查公开资料`, `当前页`, `仅对话`, `网页任务`, `待确认`, `已核验来源`, `暂停`, `接管`, `停止`.
 - Never dump internal protocol errors (`SNAPSHOT_STALE`, `unsupported_request`, raw Rust errors) or long legalistic warning paragraphs into primary UI bars; move technical details to expandable disclosures or diagnostic logs.
 
 ## Implementation constraints

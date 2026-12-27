@@ -94,7 +94,7 @@ export function TerminalApp() {
         subData.dispose()
         setStatus("error")
         setLaunchKind(null)
-        setDetail(native ? "未收到桌面确认，请重新打开终端标签页。" : "companion 未响应：请确认 CMspark 在运行，且设置中已开启「内嵌终端」")
+        setDetail(native ? "未收到桌面确认，请重新打开终端标签页。" : "桌面端未响应：请确认 CMspark 在运行，且设置中已开启「内嵌终端」")
       }
     }, OPEN_WATCHDOG_MS)
 

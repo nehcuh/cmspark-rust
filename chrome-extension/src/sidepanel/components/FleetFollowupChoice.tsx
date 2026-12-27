@@ -5,6 +5,20 @@ import { tokens } from "../ui/tokens"
 type Action = "claim" | "wait" | "summarize" | "merge" | "dismiss" | "reread" | "stop"
 type Followup = NonNullable<FleetWorkerView["followup"]>
 
+// A receipt records a terminal event, including interruptions. It is not an
+// indication of successful collection or acceptance by the parent.
+function excerptSummary(receipts: NonNullable<Followup["receipts"]>) {
+  const interrupted = receipts.filter(r => r.state === "interrupted").length
+  const readable = receipts.filter(r => r.state === "complete" && r.excerpt?.trim()).length
+  const unavailable = receipts.length - interrupted - readable
+  return [
+    readable && `${readable} 份可读`,
+    interrupted && `${interrupted} 项中断`,
+    unavailable && `${unavailable} 项需查看原文`,
+    readable > 0 && "需复核",
+  ].filter(Boolean).join("，")
+}
+
 export async function sendFleetChoice(frame: { thread_id: string; offer_id: string; action: Action | "verify_external_effect"; worker_id?: string; selection_revision?: number }) {
   try {
     const reply = await chrome.runtime.sendMessage({ type: "fleet.followup.choose", user_gesture: true, ...frame })
@@ -28,7 +42,7 @@ export function FleetFollowupChoice({ threadId, followup, selectionRevision }: {
     wait: pending ? `正在等待 ${pending} 个子任务。` : "正在汇总已收回的结果。",
     report: "正在生成报告。",
     stopped: "已停止跟踪。保留上次报告。",
-    ready: "子任务报告已整理。",
+    ready: local ? "暂无子任务摘录。" : "子任务报告已整理。",
     merge: "收到晚到的子任务结果。是否合并到报告？",
     tracking: followup.deferred ? `有 ${followup.deferred} 份结果暂未合并，可随时继续。` : `仍在跟踪 ${pending} 个子任务。有新结果时会在这里提醒。`,
   }[phase]
@@ -53,12 +67,16 @@ export function FleetFollowupChoice({ threadId, followup, selectionRevision }: {
 
   return (
     <div style={{ padding: "8px 10px", border: `1px solid ${tokens.border}`, borderRadius: 8 }}>
-      <div role="status">{text}</div>
-      {receipts && <details style={{ marginTop: 6 }}>
+      <div role="status">
+        {phase !== "ready" || !receipts?.length ? text : null}
+        {!!receipts?.length && <div>{excerptSummary(receipts)}</div>}
+      </div>
+      {!!receipts?.length && <details style={{ marginTop: 6 }}>
         <summary style={{ cursor: "pointer", fontWeight: 500 }}>
-          {phase === "ready" ? "结果摘录" : "阶段报告"} · {receipts.length} / {followup.total ?? receipts.length}
+          查看各项结果
         </summary>
-        <p style={{ margin: "6px 0", fontSize: 12 }}>按子任务汇总的原文摘录，仍需在主对话中复核。截短的内容可在子任务中查看。</p>
+        {receipts.some(r => r.state === "complete") &&
+          <p style={{ margin: "6px 0", fontSize: 12 }}>摘录仅供预览。进入子任务可查看原文，请在主对话中复核。</p>}
         {receipts.map(item => <div key={item.worker_id} style={{ padding: "8px 0", borderTop: `1px solid ${tokens.border}`, overflowWrap: "anywhere" }}>
           <strong>{item.label}</strong>
           <div style={{ whiteSpace: "pre-wrap", marginTop: 4 }}>

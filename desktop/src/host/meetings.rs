@@ -7,6 +7,7 @@ mod capture;
 mod external;
 mod import;
 mod media;
+mod preparation;
 mod share;
 mod speech;
 #[cfg(test)]
@@ -321,6 +322,7 @@ impl Permit {
 
 #[derive(Default)]
 pub(crate) struct Meetings {
+    pub(crate) preparing: Option<u64>,
     /// Connection-scoped, bounded marker. Never send paths or URLs.
     pub(crate) failed_install: Option<(u64, &'static str)>,
     warm: Option<voice::prewarm::Prewarm>,
@@ -466,6 +468,9 @@ impl Meetings {
         }
     }
     pub(super) fn disconnect(&mut self, peer: u64) {
+        if self.preparing == Some(peer) {
+            self.preparing = None;
+        }
         if self.failed_install.is_some_and(|(owner, _)| owner == peer) {
             self.failed_install = None;
         }
@@ -482,6 +487,7 @@ impl Meetings {
         }
     }
     pub(crate) fn reset(&mut self) {
+        self.preparing = None;
         if let Some(probe) = &self.probe {
             probe.cancel();
         }
@@ -610,6 +616,8 @@ impl Workspace {
             && let Some(p) = self.host.meetings.grant.as_mut()
         {
             p.local_edits = true;
+            let peer = p.peer;
+            self.send_asr_state(peer);
             self.notice.clear();
         } else {
             self.notice = "请确认当前配对连接的转写已经完整保存。".into();
@@ -693,7 +701,13 @@ impl Workspace {
         cx.notify();
     }
     pub(crate) fn revoke_meeting(&mut self, cx: &mut Context<Self>) {
-        let external = self.host.meetings.external_proposal().is_some();
+        let announce = self.host.meetings.external_proposal().is_some()
+            || self
+                .host
+                .meetings
+                .grant
+                .as_ref()
+                .is_some_and(|p| p.dictation.is_none());
         self.end_share();
         if let Some(p) = self.host.meetings.grant.as_mut() {
             let peer = p.peer;
@@ -712,7 +726,7 @@ impl Workspace {
         }
         self.host.meetings.reset();
         self.refresh_voice_state();
-        if external && let Some(peer) = self.meeting_peer() {
+        if announce && let Some(peer) = self.meeting_peer() {
             self.send_asr_state(peer);
         }
         cx.notify();
@@ -956,18 +970,22 @@ impl Workspace {
             return;
         };
         let dictation_done = p.dictation.is_some() && p.done();
+        let meeting = p.dictation.is_none();
+        let meeting_done = meeting && p.done();
         if p.done() {
             self.host.meetings.retire();
         }
         if reply["type"] == "voice.model.state" {
             self.refresh_voice_state();
-            if self.host.meetings.external_live() {
+            if meeting {
                 self.send_asr_state(peer);
             }
         } else {
             self.host.send(peer, reply);
             if dictation_done {
                 self.refresh_voice_state();
+            } else if meeting_done {
+                self.send_asr_state(peer);
             }
         }
         cx.notify();

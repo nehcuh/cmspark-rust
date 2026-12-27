@@ -39,8 +39,27 @@ pub(crate) fn nonactivating(w: &Window) -> Option<()> {
     // SAFETY: GPUI lends a live window on this GUI thread.
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE as isize);
+        let resting =
+            (style | (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) as isize) & !(WS_EX_APPWINDOW as isize);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, resting);
         (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE as isize != 0).then_some(())
+    }
+}
+
+/// A passive mascot must never steal focus. Only the explicitly focused
+/// mascot and its interactive surfaces participate in window navigation.
+pub(crate) fn interactive_panel(w: &Window) -> Option<()> {
+    let hwnd = handle(w)?;
+    // SAFETY: only update extended styles on the borrowed GUI-thread window.
+    unsafe {
+        let flags = (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize;
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            (style & !flags) | WS_EX_APPWINDOW as isize,
+        );
+        (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & flags == 0).then_some(())
     }
 }
 

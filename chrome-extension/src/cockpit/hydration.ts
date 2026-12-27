@@ -26,7 +26,7 @@ export function observeCockpit(dispatch: (action: AgentAction) => void) {
       revision++
       taskObserved = false
       dispatch({type:"HYDRATE_SECURITY_CONFIRMATIONS",requests:[]})
-    } else if (["security.confirmation.request","security.confirmation.resolved","security.confirmation.expired",
+    } else if (["cockpit.review.changed","security.confirmation.request","security.confirmation.resolved","security.confirmation.expired",
       "connected"].includes(message?.type)) read()
   }
   chrome.runtime.onMessage.addListener(notice)

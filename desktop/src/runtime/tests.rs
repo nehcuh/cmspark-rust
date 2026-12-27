@@ -6,6 +6,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::{sync::mpsc, time::Duration};
 use tempfile::TempDir;
+mod segmented_minutes;
 
 const TRANSCRIPT: &str =
     "[00:00:00.000–00:00:01.200] 周一检查\n[00:00:01.200–00:00:02.300] 周五交付\n";
@@ -227,6 +228,7 @@ fn early_stop_does_not_hide_a_recording_that_needs_review() {
             f.runtime.runs.push(Running {
                 id,
                 kind,
+                parent: None,
                 ready: None,
                 stop: Arc::new(AtomicBool::new(true)),
                 uses_model: false,
@@ -728,6 +730,7 @@ fn independent_services_do_not_steal_each_others_cancel_or_completion() {
     f.runtime.runs.push(Running {
         id: browse,
         kind: Kind::Read,
+        parent: None,
         uses_model: false,
         worker: None,
         ready: None,
@@ -872,6 +875,7 @@ fn cancelled_draft_cannot_write_a_late_result_or_start_the_next_call() {
     )
     .unwrap();
     let run = f.start(Request::Draft(id, 0, model(endpoint)));
+    assert_eq!(f.runtime.running()[0].parent, Some(id));
     let event = f.receive();
     f.runtime.stop(run);
     f.runtime.apply(&f.db, event).unwrap();
@@ -912,6 +916,7 @@ fn worker_diagnostics_are_not_journaled() {
         f.runtime.runs.push(Running {
             id,
             kind,
+            parent: None,
             ready: None,
             uses_model: false,
             stop: Default::default(),

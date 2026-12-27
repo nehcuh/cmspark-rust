@@ -11,6 +11,8 @@ pub(crate) enum Destination {
     Translation,
     Search,
     Confirm,
+    // Only reachable from a pending image card, never the generic launcher.
+    ImageReview,
     Browser,
     #[cfg(not(target_os = "macos"))]
     Window(&'static str, &'static str),
@@ -63,6 +65,7 @@ impl Destination {
             Self::Translation => "翻译",
             Self::Search => "资料搜索",
             Self::Confirm => "确认中心",
+            Self::ImageReview => "核对截图",
             Self::Browser => "切换到 Chrome",
         }
     }
@@ -78,6 +81,7 @@ impl Destination {
             Self::Translation => "mini_translate",
             Self::Search => "mini_search",
             Self::Confirm => "open_confirm_center",
+            Self::ImageReview => "open_image_review",
             Self::Browser => "open_browser",
         }
     }
@@ -92,7 +96,7 @@ impl Destination {
         }
     }
     fn command(self) -> bool {
-        matches!(self, Self::Confirm | Self::Browser)
+        matches!(self, Self::Confirm | Self::ImageReview | Self::Browser)
     }
 }
 pub(super) struct Pending {
@@ -147,6 +151,17 @@ impl Host {
     pub(crate) fn request_view(&mut self, view: Destination) {
         self.open_view(view, None);
     }
+    pub(super) fn request_image_review(&mut self, peer: u64, id: &str) -> Result<()> {
+        self.expire_handoff();
+        if self.handoff.is_some() {
+            return Err("正在切换 Chrome 窗口，请稍后重试。".into());
+        }
+        if self.single_panel() != Some(peer) {
+            return Err("截图所属的 Chrome 已断开或连接已变化，请重新核对。".into());
+        }
+        self.post_scoped_view(peer, Destination::ImageReview, None, Some(id));
+        Ok(())
+    }
     pub(crate) fn request_visual_retry(&mut self, meeting: &str) {
         self.open_view(Destination::Meeting, Some(meeting));
     }
@@ -186,7 +201,7 @@ impl Host {
         peer: u64,
         view: Destination,
         ticket: Option<String>,
-        meeting: Option<&str>,
+        target_id: Option<&str>,
     ) {
         let pending = Pending {
             peer,
@@ -196,8 +211,12 @@ impl Host {
             view,
         };
         let mut frame = pending.frame();
-        if let Some(id) = meeting {
-            frame["meeting_id"] = json!(id);
+        if let Some(id) = target_id {
+            if view == Destination::ImageReview {
+                frame["confirmation_id"] = json!(id);
+            } else {
+                frame["meeting_id"] = json!(id);
+            }
         }
         self.send(peer, frame);
         self.handoff = Some(pending);
@@ -206,7 +225,7 @@ impl Host {
     pub(crate) fn opening_view(&self) -> bool {
         self.handoff.is_some()
     }
-    pub(super) fn view_reply(&mut self, peer: u64, m: &Value) {
+    pub(super) fn view_reply(&mut self, peer: u64, m: &Value) -> Option<Destination> {
         if let Some(request) = self.handoff.take_if(|p| p.accepts(peer, m, Instant::now())) {
             #[cfg(target_os = "macos")]
             if request.ticket.is_some() && m["ok"] != true {
@@ -214,6 +233,8 @@ impl Host {
             }
             self.handoff_status = if m["ok"] == true {
                 format!("已在 Chrome 打开「{}」。", request.view.label())
+            } else if request.view == Destination::ImageReview {
+                "未打开这张截图。请核对请求是否仍有效，并确认 Chrome 扩展已更新。".into()
             } else if request.view == Destination::Panel {
                 "Chrome 没有打开侧栏。请点浏览器工具栏中的 CMspark 图标。".into()
             } else {
@@ -222,7 +243,9 @@ impl Host {
                     request.view.label()
                 )
             };
+            return Some(request.view);
         }
+        None
     }
     pub(super) fn expire_handoff(&mut self) -> bool {
         #[cfg(target_os = "macos")]

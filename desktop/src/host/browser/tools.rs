@@ -101,9 +101,9 @@ pub(super) fn definitions_for_caps(caps: Option<&PeerCapabilities>) -> Vec<Value
         ("hover", "确认后向最新快照中的唯一可点击控件派发 mouseover 事件。不能模拟物理鼠标或验证悬停样式。"),
         ("dblclick", "确认后向最新快照中的唯一可点击控件派发一次 dblclick 事件，不附带两次单击。"),
         ("navigate", if allow_param_nav {
-            "按最新快照编号打开链接。同站链接提供完整同源 url（经确认允许含查询参数）。带 article_origin 的外站文档链接指定 open_article=true。带 mailto=true 的可见邮件链接仅在全自动+协议下指定 open_mailto=true，交给邮件程序起草，不发送邮件。三者互斥，之后需重新观察。"
+            "按最新快照编号打开链接。同站链接提供完整同源 url（经确认允许含查询参数）。带 article_origin 的外站文档链接指定 open_article=true。带 mailto=true 的可见邮件链接仅在巡航+协议下指定 open_mailto=true，交给邮件程序起草，不发送邮件。三者互斥，之后需重新观察。"
         } else {
-            "按最新快照编号打开链接。同站链接提供完整同源 url（不含查询参数）。带 article_origin 的外站文档链接指定 open_article=true。带 mailto=true 的可见邮件链接仅在全自动+协议下指定 open_mailto=true，交给邮件程序起草，不发送邮件。三者互斥，之后需重新观察。"
+            "按最新快照编号打开链接。同站链接提供完整同源 url（不含查询参数）。带 article_origin 的外站文档链接指定 open_article=true。带 mailto=true 的可见邮件链接仅在巡航+协议下指定 open_mailto=true，交给邮件程序起草，不发送邮件。三者互斥，之后需重新观察。"
         }),
         ("fill_form","填写同一页面 1 至 8 个非敏感文本框。不点击提交。所有控件须来自同一份完整快照，统一用编号或唯一的完整名称。"),
         ("drag_and_drop","向同一页面的可拖动控件和目标控件依次派发拖放事件。两个控件须来自同一份完整快照，统一用编号或唯一的完整名称。"),

@@ -100,6 +100,7 @@ impl Registry {
     pub fn save(&self, db: &Store) -> Result<()> {
         db.set(PREF, &serde_json::to_string(self).map_err(|_| INVALID)?)
     }
+    #[cfg(test)]
     pub fn issue(
         &mut self,
         db: &Store,
@@ -110,7 +111,7 @@ impl Registry {
         self.provision(db, kind, interactive, exe, |_| Ok(()))
     }
 
-    // Stage only the verifier, without making it effective. If file insertion
+    // Stage only the verifier, without making it effective. If file insertion or copy
     // fails, no grant exists in memory or on disk, even after a restart.
     pub(super) fn provision(
         &mut self,

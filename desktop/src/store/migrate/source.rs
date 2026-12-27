@@ -45,6 +45,7 @@ impl Folder<'_> {
 
 pub(super) struct Scan<'a> {
     pub batch: Batch,
+    pub only: Option<&'a Scope>,
     pub stop: &'a AtomicBool,
     pub(super) known: HashMap<String, String>,
     output: Option<&'a recovery::Journal<'a>>,
@@ -212,10 +213,12 @@ pub(super) fn load(
     db: &Connection,
     output: Option<&recovery::Journal<'_>>,
     stop: &AtomicBool,
+    only: Option<&Scope>,
 ) -> Result<Batch> {
     let known = save::read(db, stop, || save::known(db))?;
     let mut scan = Scan {
         batch: Batch::default(),
+        only,
         stop,
         known,
         output,
@@ -233,23 +236,36 @@ pub(super) fn load(
     if !threads && !meetings && !config && !hidden {
         return Err("未找到旧版档案，请选择旧版数据目录或完整备份。".into());
     }
-    if threads {
+    let kind = only.map(|s| s.kind);
+    if threads && kind != Some(Kind::Project) {
+        // Recheck the linked source dialog of a single meeting, but do not
+        // queue that dialog, any other records or optional preferences.
+        let owner = if meetings && kind == Some(Kind::Meeting) {
+            scan.sub(&files, "meetings", archive::selected_owner)?
+        } else {
+            None
+        };
         scan.sub(&files, "threads", |scan, dir| {
-            archive::dialogs(scan, dir, db)
+            archive::dialogs(scan, dir, db, owner.as_deref())
         })?;
     }
-    if files.has("projects.json") {
+    if files.has("projects.json") && matches!(kind, None | Some(Kind::Project | Kind::Membership)) {
         groups::read(&mut scan, &files, db)?;
     }
-    if meetings {
+    if meetings && matches!(kind, None | Some(Kind::Meeting)) {
         scan.sub(&files, "meetings", archive::meetings)?;
     }
-    if config {
+    if only.is_some()
+        && (scan.batch.counts.rows.len() != 1 || Some(&scan.batch.counts.rows[0].scope) != only)
+    {
+        return Err("旧版索引中已找不到这项记录或标识不唯一，请重新预检完整目录。".into());
+    }
+    if config && only.is_none() {
         archive::settings(&mut scan, &files, db)?;
     }
     // DesktopMini and WindowsMini both create an empty marker when hiding
     // Mini. Seal it on both passes without reading unrelated desktop files.
-    if hidden {
+    if hidden && only.is_none() {
         files.checked("mini-hidden", false, |file, size| {
             if size != 0 {
                 return Err(INVALID.into());
@@ -258,7 +274,7 @@ pub(super) fn load(
         })?;
     }
     // Partial dialog/meeting exports alone cannot establish the tray default.
-    if config || hidden {
+    if only.is_none() && (config || hidden) {
         save::read(db, stop, || {
             scan.batch.counts.preferences.offer_mini(db, !hidden)
         })?;

@@ -11,7 +11,7 @@ impl Workspace {
             if service.extension_id() != Some(extension.as_str()) {
                 return Err("请先完成配对".into());
             }
-            if !matches!(service.port(),p if p==wire::PORT || p==wire::PORT+1) {
+            if !wire::PAIRING_PORTS.contains(&service.port()) {
                 return Err("请选择常规连接端口".into());
             }
             format!("{}:{}", extension, service.port())
@@ -38,7 +38,7 @@ impl Workspace {
         // Keep the opt-out visible even if startup is blocked (for example
         // because the previous Companion is already listening on that port).
         self.host.resume = true;
-        let port = resume_port(&value, &self.host.extension.read(cx).value());
+        let port = resume_port(&value, &self.host.extension);
         let Some(port) = port else {
             self.host.status = "连接设置已变化，请手动配对。".into();
             return;
@@ -62,8 +62,8 @@ fn resume_port(value: &str, extension: &str) -> Option<u16> {
         && port.to_string() == digits
         && stored.len() == 32
         && stored.bytes().all(|b| matches!(b, b'a'..=b'p'))
-        && (port == wire::PORT || port == wire::PORT + 1))
-        .then_some(port)
+        && wire::PAIRING_PORTS.contains(&port))
+    .then_some(port)
 }
 #[cfg(test)]
 mod tests {
@@ -71,9 +71,11 @@ mod tests {
     #[test]
     fn changed_extension_ephemeral_port_and_partial_preferences_do_not_reopen() {
         let id = "a".repeat(32);
-        let value = format!("{id}:{}", wire::PORT);
-        assert_eq!(resume_port(&value, &id), Some(wire::PORT));
-        assert_eq!(resume_port(&value, &"b".repeat(32)), None);
+        for &port in wire::PAIRING_PORTS {
+            let value = format!("{id}:{port}");
+            assert_eq!(resume_port(&value, &id), Some(port));
+            assert_eq!(resume_port(&value, &"b".repeat(32)), None);
+        }
         for bad in [
             "",
             &id,
@@ -81,6 +83,7 @@ mod tests {
             &format!("{id}:+{}", wire::PORT),
             &format!("{id}:0{}", wire::PORT),
             &format!("{id}:5555"),
+            &format!("{id}:23404"),
             &format!("{}:{}", "z".repeat(32), wire::PORT),
         ] {
             assert!(resume_port(bad, &id).is_none());

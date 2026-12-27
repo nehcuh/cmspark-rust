@@ -11,9 +11,17 @@ use std::path::PathBuf;
 mod agents;
 mod center;
 mod conversation;
+mod npm;
 mod profiles;
 #[cfg(target_os = "macos")]
 mod terminal;
+
+#[derive(Clone, Copy)]
+enum ToolPath {
+    Program,
+    Directory,
+    Script,
+}
 
 impl Prepared {
     pub(crate) fn approval_scope(&self) -> &'static str {
@@ -43,7 +51,7 @@ impl Mode {
 pub struct Tools {
     agents: agents::Discovery,
     pub(crate) hub: Option<crate::hub::Hub>,
-    npm_hint: Option<String>,
+    npm: Option<npm::Setup>,
     pub show: bool,
     mode: Mode,
     advanced: bool,
@@ -69,7 +77,7 @@ impl Tools {
         Self {
             agents: Default::default(),
             hub: None,
-            npm_hint: None,
+            npm: None,
             show: !cfg!(target_os = "macos"),
             mode: Mode::Terminal,
             advanced: false,
@@ -132,7 +140,7 @@ impl Tools {
             self.mode,
             self.program.as_deref().ok_or("请选择可信的可执行文件")?,
             self.directory.as_deref().ok_or("请选择工作目录")?,
-            &self.arguments.read(cx).value(),
+            &self.launch_arguments(cx)?,
             &self.target.read(cx).value(),
             &self.content.read(cx).value(),
         )
@@ -198,22 +206,26 @@ impl Workspace {
         self.tool_form_current() && t.profiles.selected.is_none() && !(t.mode.mcp() && t.http)
     }
 
-    fn choose_tool_path(&mut self, folder: bool, cx: &mut Context<Self>) {
-        if !self.can_choose_tool_path() {
+    fn choose_tool_path(&mut self, path: ToolPath, cx: &mut Context<Self>) {
+        if !self.can_choose_tool_path()
+            || matches!(path, ToolPath::Script)
+                && self.studio.tools.npm.as_ref().is_none_or(|f| f.advanced)
+        {
             return;
         }
         // Navigation, changing connection and a newer picker all retire the old dialog.
         let ticket = uuid::Uuid::new_v4();
         self.studio.tools.picker = Some(ticket);
+        let folder = matches!(path, ToolPath::Directory);
         let pick = cx.prompt_for_paths(PathPromptOptions {
             files: !folder,
             directories: folder,
             multiple: false,
             prompt: Some(
-                if folder {
-                    "设为工作目录"
-                } else {
-                    "选择可信程序"
+                match path {
+                    ToolPath::Directory => "设为工作目录",
+                    ToolPath::Program => "选择可信程序",
+                    ToolPath::Script => "选择已安装包的入口脚本",
                 }
                 .into(),
             ),
@@ -231,10 +243,27 @@ impl Workspace {
                 let tools = &mut s.studio.tools;
                 match selected {
                     Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
-                        if folder {
-                            tools.directory = paths.pop()
-                        } else {
-                            tools.program = paths.pop()
+                        s.notice.clear();
+                        match path {
+                            ToolPath::Directory => {
+                                tools.directory = paths.pop();
+                                #[cfg(windows)]
+                                if let Some(dir) = tools.directory.as_deref()
+                                    && crate::library::policy::root(dir).is_none()
+                                {
+                                    // Never reuse the old cwd after a rejected change.
+                                    tools.directory = None;
+                                    s.notice = crate::execution::PROTECTED_ROOT.into();
+                                }
+                            }
+                            ToolPath::Program => tools.program = paths.pop(),
+                            ToolPath::Script => {
+                                if let Some(form) = &mut tools.npm
+                                    && let Err(reason) = form.select_script(paths.remove(0))
+                                {
+                                    s.notice = reason;
+                                }
+                            }
                         }
                     }
                     Ok(Ok(_)) => return,
@@ -279,11 +308,22 @@ impl Workspace {
                     .icon(icon("grid-2x2"))
                     .label("能力中心")
                     .when_else(
-                        self.studio.tools.hub.is_some(),
+                        self.studio.tools.hub.as_ref().is_some_and(|h| !h.knowledge),
                         |b| b.primary(),
                         |b| b.ghost(),
                     )
                     .on_click(cx.listener(|s, _, w, cx| s.open_hub(w, cx))),
+            )
+            .child(
+                Button::new("desktop-knowledge")
+                    .small()
+                    .label("知识库")
+                    .when_else(
+                        self.studio.tools.hub.as_ref().is_some_and(|h| h.knowledge),
+                        |b| b.primary(),
+                        |b| b.ghost(),
+                    )
+                    .on_click(cx.listener(|s, _, w, cx| s.open_knowledge(None, w, cx))),
             )
     }
     fn tool_tabs(&self, cx: &Context<Self>) -> Div {
@@ -570,14 +610,18 @@ impl Workspace {
                         ),
                 );
         }
-        let choice = |folder: bool, caption: &'static str, path: &Option<PathBuf>| {
+        let choice = |kind: ToolPath, caption: &'static str, path: &Option<PathBuf>| {
             h_flex()
                 .gap_2()
                 .child(
-                    Button::new(if folder { "pick-cwd" } else { "pick-program" })
-                        .label(caption)
-                        .small()
-                        .on_click(cx.listener(move |s, _, _, cx| s.choose_tool_path(folder, cx))),
+                    Button::new(match kind {
+                        ToolPath::Directory => "pick-cwd",
+                        ToolPath::Program => "pick-program",
+                        ToolPath::Script => "pick-npm-script",
+                    })
+                    .label(caption)
+                    .small()
+                    .on_click(cx.listener(move |s, _, _, cx| s.choose_tool_path(kind, cx))),
                 )
                 .child(
                     muted(
@@ -620,8 +664,8 @@ impl Workspace {
             }
             if t.mode.mcp() {
                 panel = panel.child(self.mcp_transport(cx));
-                if let Some(hint) = &t.npm_hint {
-                    panel = panel.child(muted(hint.clone(), cx));
+                if let Some(form) = &t.npm {
+                    panel = panel.child(self.npm_programs(form, cx));
                 }
             }
             if t.mode.mcp() && t.http {
@@ -630,10 +674,14 @@ impl Workspace {
                     .child(muted("支持公网 HTTPS 和本机回环 HTTP，不跟随跳转。需要 Bearer 凭据时，请先将 HTTPS 地址保存为连接。", cx));
             } else {
                 panel = panel
-                    .child(choice(false, "选择程序", &t.program))
-                    .child(choice(true, "工作目录", &t.directory))
-                    .child(muted("工作目录是程序启动时所在的文件夹。程序可使用你的账户权限访问其他文件或联网。", cx))
-                    .child(Textarea::new(&t.arguments).aria_label("启动参数"));
+                    .child(choice(ToolPath::Program, "选择程序", &t.program))
+                    .child(choice(ToolPath::Directory, "工作目录", &t.directory))
+                    .child(muted("工作目录是程序启动时所在的文件夹。程序可使用你的账户权限访问其他文件或联网。", cx));
+                if let Some(form) = &t.npm {
+                    panel = panel.child(self.npm_parameters(form, cx, choice));
+                } else {
+                    panel = panel.child(Textarea::new(&t.arguments).aria_label("启动参数"));
+                }
             }
             if t.mode != Mode::Terminal {
                 panel = panel.child(
@@ -655,6 +703,7 @@ impl Workspace {
             Mode::Agent => Some("智能体任务"),
             Mode::Terminal | Mode::List => None,
         };
+        let preview_npm = t.npm.is_some() && t.profiles.selected.is_none() && t.mode == Mode::List;
         panel = panel
             .when_some(target, |v, label| {
                 v.child(
@@ -675,6 +724,7 @@ impl Workspace {
                         "沿用已确认的服务进程，每次调用前重新核对目录、参数和凭据。"
                     }
                     _ if t.http => "批准后会向服务发送本次请求，服务可能更改外部数据。",
+                    _ if preview_npm => "预览不会启动程序。核对后点「仅批准本次」才会启动并查询能力。请勿在参数中填写凭据。",
                     _ => "每次新建 MCP 会话。查询服务能力也会启动程序，请勿在启动参数中填写凭据。",
                 },
                 cx,
@@ -682,7 +732,9 @@ impl Workspace {
             .child(
                 h_flex().gap_2().flex_wrap().child(
                     Button::new("prepare-process")
-                        .label(if t.mode == Mode::List {
+                        .label(if preview_npm {
+                            "预览启动配置"
+                        } else if t.mode == Mode::List {
                             "核对并查询能力"
                         } else {
                             "核对本次运行"

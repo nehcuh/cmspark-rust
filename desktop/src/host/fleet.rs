@@ -4,6 +4,7 @@
 use super::*;
 mod advice;
 mod followup;
+mod notice;
 mod reconnect;
 pub(super) use advice::Advice;
 mod team;
@@ -159,11 +160,11 @@ const COMMANDS: [(&str, &str); 18] = [
     ),
     (
         "board_complete",
-        "核对已完成的计划。提供用户确认的事实编号；无独立证据时须明确提出 empty_complete 并说明理由。最终须经用户确认。",
+        "核对已完成的计划。一般计划提供用户确认的事实编号，无独立证据时须明确提出 empty_complete 并说明理由。测试材料核对计划的全部分工通过后用空参数提交，由宿主复核原件与覆盖情况。最终须经用户确认。",
     ),
     (
         "cooperation_plan",
-        "建立当前会话的固定协作计划，1–32 项，每项 1–8 条验收标准。每项默认无工具，required_tools 可指定一种本机索引或网页阅读 get_page_text（需逐次批准 list_tabs 和 get_page_text）。创建计划不授予读取权限，不会自动开始或重试。",
+        "建立固定计划 tasks（1–32 项，每项 1–8 条验收标准），或仅传 material_review=test_coverage 核对用户本轮手选的结构化变更、测试和规则原件。两者互斥。改版时再次确认核对，过期的步骤需重做。只选变更则仅列出验收项。depends_on 仅控制顺序，handoff_from 指定直接依赖的 task_id、criterion_id，启动前另行批准逐字引文。每项默认无工具，required_tools 可指定一种本机索引或网页阅读 get_page_text（需逐次批准 list_tabs 和 get_page_text）。不会自动派工或重试。",
     ),
     (
         "cooperation_status",
@@ -171,7 +172,7 @@ const COMMANDS: [(&str, &str); 18] = [
     ),
     (
         "cooperation_review",
-        "逐条复核已取回的同一版报告。每个通过项须引用原文或完整的 message_id。复核是模型判断，仍需用户核对。",
+        "逐条复核已取回的同一版报告。每个通过项须引用原文或完整的 message_id。需交接的验收项必须引用原文。接收摘录的步骤通过时，refs 须涵盖报告中对每个来源至少一处逐字引用。复核是模型判断，仍需用户核对。",
     ),
     (
         "spawn_worker",
@@ -225,12 +226,13 @@ pub(super) fn definitions() -> Vec<Value> {
             "spawn_worker"=>(json!({"index_read":{"type":"string","enum":["search_threads","search_knowledge"]},"pack_id":{"type":"string"},"goal":{"type":"string","maxLength":2000},"role_label":{"type":"string","maxLength":60},
                 "role_prompt":{"type":"string","maxLength":500},"alias":{"type":"string","maxLength":80},
                 "plan_id":{"type":"string"},"plan_task_id":{"type":"string"},"plan_task_attempt":{"type":"integer","minimum":1,"maximum":3}}),json!([])),
-            "cooperation_plan"=>(json!({"tasks":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object",
+            "cooperation_plan"=>(json!({"material_review":{"type":"string","enum":["test_coverage"]},"tasks":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object",
                 "properties":{"id":{"type":"string"},"goal":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"},"maxItems":15},
                   "input_refs":{"type":"array","items":{"type":"string"}},"required_tools":{"type":"array","items":{"type":"string","enum":["search_threads","search_knowledge","get_page_text"]},"maxItems":1},
+                  "handoff_from":{"type":"array","maxItems":8,"items":{"type":"object","properties":{"task_id":{"type":"string"},"criterion_id":{"type":"string"}},"required":["task_id","criterion_id"],"additionalProperties":false}},
                   "criteria":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"description":{"type":"string"}},
                     "required":["id","description"],"additionalProperties":false}}},
-                "required":["id","goal","criteria"],"additionalProperties":false}}}),json!(["tasks"])),
+                "required":["id","goal","criteria"],"additionalProperties":false}}}),json!([])),
             "cooperation_review"=>(json!({"plan_id":{"type":"string"},"task_id":{"type":"string"},"source_version":{"type":"string"},
                 "criteria":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"passed":{"type":"boolean"},
                     "reason":{"type":"string"},"refs":{"type":"array","items":{"type":"string"}}},"required":["id","passed","reason","refs"],"additionalProperties":false}},
@@ -259,8 +261,36 @@ fn label<'a>(args: &'a Value, key: &str, max: usize) -> Result<&'a str> {
         })
         .ok_or_else(|| INVALID.into())
 }
-pub(super) fn prepare(db: &Store, parent: i64, call: &mut ToolRequest) -> Result<()> {
-    prepare_args(db, parent, &call.name, &mut call.args)
+pub(super) fn prepare(
+    db: &Store,
+    parent: i64,
+    call: &mut ToolRequest,
+    receiver: Option<&store::taints::Receiver>,
+    scope: &store::fleet::MaterialScope,
+) -> Result<()> {
+    prepare_args(db, parent, &call.name, &mut call.args, receiver, scope)
+}
+
+fn handoff_receiver(receiver: &store::taints::Receiver) -> Result<Value> {
+    let url = url::Url::parse(&receiver.normalized_base).map_err(|_| "MODEL_UNAVAILABLE")?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("MODEL_UNAVAILABLE".into());
+    }
+    // A custom model label can itself be an endpoint. Keep the exact receiver
+    // bound by its fingerprint, but never echo URL credentials or parameters.
+    let model = match url::Url::parse(&receiver.model) {
+        Ok(model) if matches!(model.scheme(), "http" | "https") => {
+            model.origin().ascii_serialization()
+        }
+        _ if receiver.model.contains("://") || receiver.model.contains(['?', '#', '\n', '\r']) => {
+            "已选模型（已隐藏参数）".to_owned()
+        }
+        _ => store::host_search::redact(&receiver.model).0,
+    };
+    Ok(json!({
+        "fingerprint":receiver.fingerprint(),
+        "label":format!("{} · {}", json!(model), url.origin().ascii_serialization())
+    }))
 }
 
 fn build_worker_specs<'a>(
@@ -342,6 +372,7 @@ pub(super) fn validate_preflight(
     parent: i64,
     peer: Option<u64>,
     receiver: Option<&store::taints::Receiver>,
+    scope: &store::fleet::MaterialScope,
     name: &str,
     args: &Value,
     browser_state: &mut browser::BrowserPreflightState,
@@ -350,7 +381,7 @@ pub(super) fn validate_preflight(
         return Ok(());
     }
     let mut cloned = args.clone();
-    prepare_args(db, parent, name, &mut cloned)?;
+    prepare_args(db, parent, name, &mut cloned, receiver, scope)?;
     let _ = preview(name, &cloned)?;
     match name {
         "propose_expert_team" => {
@@ -361,7 +392,11 @@ pub(super) fn validate_preflight(
             )?;
         }
         "cooperation_plan" => {
-            let _ = db.create_cooperation(parent, &cloned)?;
+            if let Some(check) = cloned.get("reviewed_materials") {
+                db.create_coverage(parent, scope, receiver.ok_or("MODEL_UNAVAILABLE")?, check)?;
+            } else {
+                db.create_cooperation(parent, &cloned)?;
+            }
         }
         "cooperation_review" => {
             let _ = db.review_cooperation(parent, &cloned)?;
@@ -429,7 +464,23 @@ pub(super) fn validate_preflight(
     Ok(())
 }
 
-fn prepare_args(db: &Store, parent: i64, name: &str, args: &mut Value) -> Result<()> {
+fn prepare_args(
+    db: &Store,
+    parent: i64,
+    name: &str,
+    args: &mut Value,
+    receiver: Option<&store::taints::Receiver>,
+    scope: &store::fleet::MaterialScope,
+) -> Result<()> {
+    db.check_coverage_scope(parent, scope, receiver, name, args)?;
+    if args.get("reviewed_materials").is_some() {
+        return Err(INVALID.into());
+    }
+    if name == "cooperation_plan" && args.get("material_review").is_some() {
+        store::fleet::validate_cooperation_plan(args)?;
+        args["reviewed_materials"] =
+            db.coverage_proposal(parent, scope, receiver.ok_or("MODEL_UNAVAILABLE")?)?;
+    }
     let claim = name == "board_claim_intent";
     if claim || name == "board_heartbeat_intent" {
         if args.as_object().is_none_or(|m| m.len() != 1) {
@@ -459,7 +510,11 @@ fn prepare_args(db: &Store, parent: i64, name: &str, args: &mut Value) -> Result
         if let Some(index) = db.plan_index(parent, args)? {
             args["index_read"] = json!(index);
         }
-        args["approved_brief"] = json!(db.plan_brief(parent, args)?);
+        let (brief, handoff) = db.reviewed_plan_brief(parent, args)?;
+        if handoff {
+            args["handoff_receiver"] = handoff_receiver(receiver.ok_or("MODEL_UNAVAILABLE")?)?;
+        }
+        args["approved_brief"] = json!(brief);
     }
     if claim || matches!(name, "spawn_worker" | "spawn_expert_team") {
         db.check_board_open(parent)?;
@@ -521,6 +576,7 @@ pub(super) fn validate_model_args(tool: &str, args: &Value) -> Result<bool> {
     if obj.contains_key("reviewed_experts")
         || obj.contains_key("reviewed_board")
         || obj.contains_key("approved_brief")
+        || obj.contains_key("handoff_receiver")
     {
         return Err(INVALID.into());
     }
@@ -535,7 +591,7 @@ pub(super) fn validate_model_args(tool: &str, args: &Value) -> Result<bool> {
             "goal_summary",
         ],
         "cooperation_status" => &[],
-        "cooperation_plan" => &["tasks"],
+        "cooperation_plan" => &["tasks", "material_review"],
         "cooperation_review" => &[
             "plan_id",
             "task_id",
@@ -676,7 +732,11 @@ pub(super) fn validate_model_args(tool: &str, args: &Value) -> Result<bool> {
                     return Err("BOARD_EMPTY_COMPLETE_REASON".into());
                 }
             } else {
-                if ids.is_empty() || obj.contains_key("empty_complete_reason") {
+                // Only the store knows whether this plan has a complete,
+                // host-verified set of material references. Ordinary plans
+                // still require confirmed facts in board_proposal.
+                if (!obj.is_empty() && ids.is_empty()) || obj.contains_key("empty_complete_reason")
+                {
                     return Err("BOARD_SUPPORTING_FACTS_REQUIRED".into());
                 }
                 let mut seen_facts = std::collections::HashSet::new();
@@ -739,6 +799,117 @@ pub(super) fn validate_model_args(tool: &str, args: &Value) -> Result<bool> {
     Ok(true)
 }
 
+pub(crate) fn material_notice(check: &Value) -> String {
+    let tasks = |key: &str| {
+        check[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|id| match id.as_str()? {
+                "A" => Some("变更清单"),
+                "B" => Some("测试记录"),
+                "C" => Some("验收规则"),
+                "D" => Some("汇总"),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    if check["status"] == "stale_input" {
+        return format!(
+            "原目标 {} · 原结论已失效\n需重新核对 · {}\n请在原对话重新选择材料并确认核对。刷新不会发送新内容。",
+            check["target"].as_str().unwrap_or_default(),
+            tasks("stale_tasks")
+        );
+    }
+    let state = match check["status"].as_str() {
+        Some("lookup_only") => "已找到验收项",
+        Some("materials_complete") => "目标版本的验收项都有通过记录，仍需人工确认",
+        Some("conflict") => "通过和失败记录冲突，不能结项",
+        Some("version_mismatch") => "测试与目标版本不符，不能结项",
+        Some("records_absent") => "没有测试记录，不能结项",
+        _ => "测试记录不全，不能结项",
+    };
+    let list = |key: &str| {
+        check[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("、")
+    };
+    let mut lines = vec![format!(
+        "目标版本 {} · {state}",
+        check["target"].as_str().unwrap_or_default()
+    )];
+    if check["status"] == "version_mismatch" {
+        lines.push(format!("现有测试版本 · {}", list("observed_versions")));
+    }
+    for (key, caption) in [
+        ("items", "验收项"),
+        ("missing", "缺少通过记录"),
+        ("disputed", "记录冲突"),
+        ("recheck_tasks", "需要重做"),
+    ] {
+        let values = list(key);
+        if !values.is_empty() {
+            if key == "recheck_tasks" {
+                lines.push(format!("{caption} · {}（{values}）", tasks(key)));
+            } else {
+                lines.push(format!("{caption} · {values}"));
+            }
+        }
+    }
+    let sources = check["sources"].as_array().map_or(&[][..], Vec::as_slice);
+    for source in sources {
+        let kind = match source["kind"].as_str() {
+            Some("change") => "变更",
+            Some("test") => "测试",
+            _ => "规则",
+        };
+        let tested = source["tested"]
+            .as_str()
+            .map(|v| format!(" · 测试版本 {v}"))
+            .unwrap_or_default();
+        let version = source["revision"].as_str().unwrap_or_default();
+        let digest = source["digest"].as_str().unwrap_or_default();
+        let id = source["id"].as_str().unwrap_or_default();
+        let title = source["title"].as_str().filter(|s| !s.trim().is_empty());
+        let mut label = json!(title.unwrap_or(id)).to_string();
+        if title.is_some()
+            && sources
+                .iter()
+                .any(|s| s["id"] != id && s["title"] == source["title"])
+        {
+            label.push_str(&format!(" · 编号 {id}"));
+        }
+        // Claims have already been filtered to the target build. Do not
+        // attribute an older test's result to the new target.
+        for (field, outcome) in [("passed_by", "通过"), ("failed_by", "失败")] {
+            let items = check["claims"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|c| {
+                    c[field]
+                        .as_array()
+                        .is_some_and(|ids| ids.contains(&source["id"]))
+                })
+                .filter_map(|c| c["item"].as_str())
+                .collect::<Vec<_>>();
+            if !items.is_empty() {
+                label.push_str(&format!(" · {outcome} {}", items.join("、")));
+            }
+        }
+        lines.push(format!(
+            "{kind} {version}{tested} · {label} · 指纹 {digest:.12}"
+        ));
+    }
+    lines.push("仅核对结构化记录，不代表发布已获批准。".into());
+    lines.join("\n")
+}
+
 pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, String)>> {
     let Some((name, desc)) = COMMANDS.into_iter().find(|v| v.0 == tool) else {
         return Ok(None);
@@ -756,7 +927,7 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
             "reviewed_board",
         ],
         "cooperation_status" => &[],
-        "cooperation_plan" => &["tasks"],
+        "cooperation_plan" => &["tasks", "material_review", "reviewed_materials"],
         "cooperation_review" => &[
             "plan_id",
             "task_id",
@@ -777,6 +948,7 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
             "plan_task_id",
             "plan_task_attempt",
             "approved_brief",
+            "handoff_receiver",
             "index_read",
         ],
         "spawn_worker" => &[
@@ -798,6 +970,22 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
         return Err(INVALID.into());
     }
     let read = index_read(args)?;
+    if name == "cooperation_plan" && args["material_review"] == "test_coverage" {
+        let check = args.get("reviewed_materials").ok_or(INVALID)?;
+        let action = if check["status"] == "lookup_only" {
+            "只列出变更中的验收项，不建计划。"
+        } else if check.get("recheck_tasks").is_some() {
+            "重新核对原件。受变更影响的步骤将失效，保留其他已通过的结果。"
+        } else {
+            "核对手选资料并建立变更、测试、规则和汇总四个步骤。"
+        };
+        let notice = material_notice(check);
+        let (target, details) = notice.split_once('\n').unwrap_or((&notice, ""));
+        return Ok(Some((
+            name,
+            format!("{target}\n{action}\n不会自动派工、发布或授予额外权限。\n{details}"),
+        )));
+    }
     if name == "spawn_expert_team" || (name == "spawn_worker" && obj.contains_key("pack_id")) {
         return Ok(Some((name, team::preview(args)?)));
     }
@@ -842,9 +1030,12 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
         let reviewed = &args["reviewed_board"];
         let goal = reviewed["goal"].as_str().ok_or(INVALID)?;
         let mut lines = vec![
-            format!("批准后会关闭当前任务板。{decision}"),
             format!("任务目标 {}", json!(goal)),
+            format!("批准后会关闭当前任务板。{decision}"),
         ];
+        if let Some(check) = reviewed.get("material_check") {
+            lines.push(material_notice(check));
+        }
         if let Some(goals) = reviewed["delegated_goals"].as_array() {
             for g in goals.iter().filter(|g| **g != goal) {
                 lines.push(format!("独立分工 {g}"));
@@ -887,11 +1078,18 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
     }
     if matches!(name, "spawn_worker" | "board_claim_intent") && obj.contains_key("plan_id") {
         let brief = label(args, "approved_brief", 64000)?;
-        let action = if name == "board_claim_intent" {
-            "领取并立即启动此步骤，首次领取有效期 90 秒。\n"
+        let mut action = notice::planned_step(args, brief);
+        if name == "board_claim_intent" {
+            action.push_str("\n领取并立即启动此步骤，首次领取有效期 90 秒。\n");
         } else {
-            ""
-        };
+            action.push_str("\n批准后立即启动此步骤。\n");
+        }
+        if let Some(stamp) = args.get("handoff_receiver") {
+            let recipient = label(stamp, "label", 2048)?;
+            action.push_str(&format!(
+                "接收模型 {recipient} 将看到以下任务说明和所列原件或前置报告摘录。\n"
+            ));
+        }
         return Ok(Some((
             name,
             match read {
@@ -922,10 +1120,39 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
     {
         return Err(INVALID.into());
     }
+    // Only these ordinary requests already displayed their full arguments.
+    // Host-reviewed briefs, material checks and board proposals above must
+    // keep their own disclosure rules (no receiver hashes or internal IDs).
+    let summary = match name {
+        "cooperation_plan" => args["tasks"].as_array().map(|tasks| notice::plan(tasks)),
+        "collect_handback" => Some(notice::collect(args)),
+        "cooperation_review" => Some(notice::review(args)),
+        "spawn_worker" => {
+            let worker = args.get("alias").or_else(|| args.get("role_label"));
+            let who = worker.map_or_else(|| "分析助手".to_owned(), Value::to_string);
+            let scope = read
+                .map(read_notice)
+                .unwrap_or_else(|| "仅发送本次文字任务，不使用工具，也不能继续委派。".to_owned());
+            Some(format!("交给{who} · {}\n{scope}", args["goal"]))
+        }
+        _ => None,
+    };
+    if let Some(summary) = summary {
+        return Ok(Some((
+            name,
+            format!("{summary}\n仅批准当前对话的这次请求。\n\n完整请求参数\n{args}"),
+        )));
+    }
     Ok(Some((
         name,
         if let Some(tool) = read {
             format!("{}\n{args}", read_notice(tool))
+        } else if obj.is_empty() {
+            if name == "cooperation_status" {
+                "将本次任务的分工、进度和依据版本提供给当前模型。不会启动子任务，也不会批准后续操作。".to_owned()
+            } else {
+                format!("{desc}\n仅限本机模型与当前对话，按次批准。")
+            }
         } else {
             format!("{desc}\n仅限本机模型与当前对话，按次批准。\n{args}")
         },
@@ -1043,6 +1270,25 @@ impl Workspace {
         if command.reply.is_closed() {
             return;
         }
+        // An approval can remain visible while a source is edited. Reject an
+        // obsolete snapshot before journaling a write or committing the gate.
+        // complete_board still revalidates inside the write transaction.
+        if command.tool == "board_complete"
+            && let Some(reviewed) = command.args.pointer("/reviewed_board/material_check")
+        {
+            let current = self
+                .local
+                .as_ref()
+                .ok_or_else(|| "offline".to_owned())
+                .and_then(|db| db.current_material_review(db.host_id(&command.thread, false)?));
+            if current.as_ref().ok().and_then(Option::as_ref) != Some(reviewed) {
+                let reason = current
+                    .err()
+                    .unwrap_or_else(|| inference::BOARD_RECHECK.into());
+                let _ = command.reply.try_send(Err(reason));
+                return;
+            }
+        }
         let side_effect = crate::inference::is_side_effect_tool(command.tool);
         let raw_op = command.op_id.load(Ordering::Acquire);
         let mut journaled_op: Option<i64> = None;
@@ -1085,6 +1331,13 @@ impl Workspace {
         }
         command.sent.store(true, Ordering::Release);
         let result = self.perform_fleet(&command).map(|data| {
+            let check=data.get("material_check")
+                .or_else(||data.pointer("/board/untrusted_board/material_check"));
+            if let Some(check)=check {
+                let call=uuid::Uuid::new_v4().to_string();
+                self.host.send(command.peer,json!({"type":"tool.start","thread_id":command.thread,"tool_name":command.tool,"tool_call_id":call,"params":{}}));
+                self.host.send(command.peer,json!({"type":"tool.result","thread_id":command.thread,"tool_name":command.tool,"tool_call_id":call,"result":{"success":true,"data":{"material_check":check}}}));
+            }
             if command.tool == "board_complete" {
                 // Finish the textual reply, but never resume tools or a queued
                 // successor under a scope the user just closed.
@@ -1098,7 +1351,7 @@ impl Workspace {
                 }
                 self.host.cancel_queue(&command.thread, "board_complete");
                 self.host.release_editor(&command.thread);
-            } else if matches!(
+            } else if data["material_check"]["status"]!="lookup_only" && (matches!(
                 command.tool,
                 "spawn_worker"
                     | "spawn_expert_team"
@@ -1106,7 +1359,7 @@ impl Workspace {
                     | "cooperation_review"
                     | "board_claim_intent"
                     | "board_heartbeat_intent"
-            ) || (command.tool == "ask_user" && command.args["record_fact"] == true)
+            ) || (command.tool == "ask_user" && command.args["record_fact"] == true))
             {
                 self.host.claim_board(&command.thread, command.peer);
             }
@@ -1155,6 +1408,13 @@ impl Workspace {
         {
             return Err("WORKER_SCOPE_CHANGED".into());
         }
+        db.check_coverage_scope(
+            parent,
+            &run.material_scope,
+            run.receiver.as_ref(),
+            command.tool,
+            args,
+        )?;
         let worker = args["worker_id"].as_str().unwrap_or_default();
         if matches!(
             command.tool,
@@ -1227,6 +1487,11 @@ impl Workspace {
                 }
                 let worker_receiver =
                     store::taints::Receiver::from_endpoint(&endpoint, &self.chosen);
+                if let Some(receiver) = args.get("handoff_receiver")
+                    && *receiver != handoff_receiver(&worker_receiver)?
+                {
+                    return Err("接收模型已变更，请重新确认交接范围。".into());
+                }
                 let revision = run.fleet_revision.ok_or("lease_changed")?;
                 let index = index_read(args)?;
                 let granted = store::fleet::read_tools(index)?;
@@ -1321,8 +1586,30 @@ impl Workspace {
                 Ok(result)
             }
             "cooperation_plan" => {
-                let plan = db.create_cooperation(parent, args)?;
-                self.host.updated(db, parent);
+                let plan = if let Some(check) = args.get("reviewed_materials") {
+                    db.create_coverage(
+                        parent,
+                        &run.material_scope,
+                        run.receiver.as_ref().ok_or("MODEL_UNAVAILABLE")?,
+                        check,
+                    )?
+                } else {
+                    db.create_cooperation(parent, args)?
+                };
+                if plan["material_check"]["status"] != "lookup_only" {
+                    self.host.updated(db, parent);
+                }
+                if plan.get("material_check").is_some()
+                    && plan["material_check"]["status"] != "lookup_only"
+                {
+                    let taints = db.fleet_artifact_taints(parent)?;
+                    let db = self.local.as_mut().ok_or("offline")?;
+                    db.add_line_taints(ticket, &taints)?;
+                    if let Some(live) = self.host.live.get_mut(&ticket) {
+                        live.accumulated_categories
+                            .extend(taints.required_categories());
+                    }
+                }
                 Ok(plan)
             }
             "ask_user" => {
@@ -1575,7 +1862,7 @@ impl Workspace {
         let kind = m["type"].as_str().ok_or(INVALID)?;
         if matches!(
             kind,
-            "board.get" | "board.add_hint" | "board.stop" | "board.release"
+            "board.get" | "board.add_hint" | "board.stop" | "board.release" | "board.next"
         ) {
             let public = label(m, "thread_id", 64)?;
             let result = (|| -> Result<Value> {
@@ -1590,10 +1877,29 @@ impl Workspace {
                     return Err("BOARD_NOT_OWNED".into());
                 }
                 if kind == "board.get" {
-                    let raw = db.board(parent)?;
-                    let writable = host == public && self.board_writable(parent, &host, peer);
+                    let panel = host == public && self.host.browser.panel_surface(peer);
+                    let historical = !m["run_id"].is_null();
+                    let raw = if historical {
+                        if !panel {
+                            return Err("BOARD_NOT_OWNED".into());
+                        }
+                        db.fleet_history_board(parent, label(m, "run_id", 64)?)?
+                    } else {
+                        db.board(parent)?
+                    };
+                    let writable = !historical && panel && self.board_writable(parent, &host, peer);
                     let can_stop =
                         writable && raw["status"] == "open" && db.ticket_for(parent).is_none();
+                    let can_advance = writable
+                        && matches!(raw["status"].as_str(), Some("completed" | "abandoned"))
+                        && db.ticket_for(parent).is_none()
+                        && self.host.template_idle(&host)
+                        && db.ensure_parent_removable(parent).is_ok();
+                    let history = if panel {
+                        db.fleet_history(parent)?
+                    } else {
+                        json!([])
+                    };
                     let release = if writable {
                         self.board_release_key(parent, &host, peer)
                     } else {
@@ -1601,6 +1907,8 @@ impl Workspace {
                     };
                     return Ok(
                         json!({"type":"board.get","thread_id":public,"writable":writable,"release_key":release,"stop_revision":can_stop.then(||db.board_revision(parent,&raw)),"host_thread_id":host,
+                        "run_id":raw["run_id"],"history":history,"fleet_after_run_id":db.host_row(parent)?["fleet_after_run_id"],
+                        "next_revision":can_advance.then(||db.board_revision(parent,&raw)),
                         "raw_board":raw,"board":board_view(&raw),"open_intent_count":open_intents(&raw).count()}),
                     );
                 }
@@ -1609,6 +1917,30 @@ impl Workspace {
                 }
                 if host != public || !self.board_writable(parent, &host, peer) {
                     return Err("BOARD_NOT_OWNED".into());
+                }
+                if kind == "board.next" {
+                    if m["user_gesture"] != true
+                        || !self.host.template_idle(&host)
+                        || db.ticket_for(parent).is_some()
+                    {
+                        return Err("BOARD_PENDING".into());
+                    }
+                    if db.fleet_run_id(parent)?.as_deref() != Some(label(m, "run_id", 64)?) {
+                        return Err("BOARD_CHANGED".into());
+                    }
+                    db.advance_fleet_run(parent, label(m, "expected_revision", 64)?)?;
+                    self.host.release_editor(&host);
+                    self.host.advice.forget(&host);
+                    self.host.browser.forget_site(&host);
+                    self.host.updated(db, parent);
+                    self.host
+                        .broadcast(json!({"type":"fleet.followup.invalidated","thread_id":host}));
+                    // The panel requests its fresh snapshot after board.started.
+                    // An unsolicited status could satisfy a subsequent read.
+                    cx.notify();
+                    return Ok(
+                        json!({"type":"board.started","thread_id":host,"fleet_after_run_id":m["run_id"]}),
+                    );
                 }
                 if kind == "board.release" {
                     if m["user_gesture"] != true
@@ -1633,6 +1965,13 @@ impl Workspace {
                     self.host.release_editor(&host);
                     self.host.updated(db, parent);
                     return Ok(json!({"type":"board.stopped","thread_id":public,"raw_board":raw}));
+                }
+                let after = &db.host_row(parent)?["fleet_after_run_id"];
+                if after != &m["fleet_after_run_id"]
+                    || (!after.is_null() || m.get("run_id").is_some())
+                        && db.fleet_run_id(parent)?.as_deref() != m["run_id"].as_str()
+                {
+                    return Err("BOARD_CHANGED".into());
                 }
                 let raw = db.add_hint(parent, label(m, "text", 2000)?)?;
                 self.host.claim_board(&host, peer);
@@ -1749,6 +2088,83 @@ impl Workspace {
 mod worker_scope_tests {
     use super::{json, preview};
     #[test]
+    fn preview_attributes_conflicting_results_and_distinguishes_equal_titles() {
+        let mut check = json!({"target":"r2","status":"conflict","items":["refund"],
+            "sources":[{"id":"first-id","title":"对照组","kind":"test","revision":"t2","tested":"r2"},
+                       {"id":"second-id","title":"复测","kind":"test","revision":"t4","tested":"r2"}],
+            "claims":[{"item":"refund","passed_by":["first-id"],"failed_by":["second-id"]}]});
+        let text = super::material_notice(&check);
+        assert!(
+            text.contains("\"对照组\" · 通过 refund") && text.contains("\"复测\" · 失败 refund")
+        );
+        assert!(!text.contains("first-id"));
+        check["sources"][0]["title"] = json!("复测");
+        let text = super::material_notice(&check);
+        assert!(text.contains("编号 first-id · 通过 refund"));
+        assert!(text.contains("编号 second-id · 失败 refund"));
+    }
+    #[test]
+    fn coverage_is_opt_in_and_material_checks_are_host_owned() {
+        assert!(
+            super::validate_model_args(
+                "cooperation_plan",
+                &json!({"material_review":"test_coverage"})
+            )
+            .is_ok()
+        );
+        for invalid in [
+            json!({"material_review":"test_coverage","tasks":[]}),
+            json!({"material_review":"test_coverage","reviewed_materials":{"status":"materials_complete"}}),
+            json!({"material_review":"test_coverage","source_ids":["other-thread"]}),
+        ] {
+            assert!(super::validate_model_args("cooperation_plan", &invalid).is_err());
+        }
+        assert!(super::validate_model_args("board_complete", &json!({})).is_ok());
+        let db = crate::store::Store::memory();
+        db.host_create(&json!({"id":"ordinary"})).unwrap();
+        let owner = db.host_id("ordinary", false).unwrap();
+        db.add_hint(owner, "普通任务").unwrap();
+        assert_eq!(
+            db.board_proposal(owner, &json!({"goal_summary":"普通任务"}), true)
+                .unwrap_err(),
+            "BOARD_SUPPORTING_FACTS_REQUIRED"
+        );
+    }
+    #[test]
+    fn handoff_preview_names_the_recipient_without_url_credentials_paths_or_query_data() {
+        let receiver = crate::store::taints::Receiver::new(
+            crate::inference::Provider::Local,
+            "http://user:hidden@127.0.0.1:9000/private/path?detail=sensitive",
+            "review-model",
+        );
+        let stamp = super::handoff_receiver(&receiver).unwrap();
+        let args = json!({
+            "plan_id":"plan","plan_task_id":"digest","plan_task_attempt":1,
+            "approved_brief":"已核对摘录","handoff_receiver":stamp,
+        });
+        let (_, text) = preview("spawn_worker", &args).unwrap().unwrap();
+        assert!(text.contains("review-model") && text.contains("127.0.0.1:9000"));
+        for private in ["user", "hidden", "private", "detail", "sensitive"] {
+            assert!(!text.contains(private));
+        }
+        assert!(super::validate_model_args("spawn_worker", &args).is_err());
+        let mut changed = receiver.clone();
+        changed.model = "https://name:password@models.example:8443/private?a=secret#token".into();
+        let sanitized = super::handoff_receiver(&changed).unwrap();
+        assert_eq!(
+            sanitized["label"],
+            "\"https://models.example:8443\" · http://127.0.0.1:9000"
+        );
+        assert_ne!(sanitized["fingerprint"], stamp["fingerprint"]);
+        changed.model = "model-name?key=secret".into();
+        assert!(
+            !super::handoff_receiver(&changed)
+                .unwrap()
+                .to_string()
+                .contains("secret")
+        );
+    }
+    #[test]
     fn intent_tools_bind_server_plan_and_do_not_preclaim_during_preview() {
         use crate::{
             host::{
@@ -1773,11 +2189,20 @@ mod worker_scope_tests {
                 json!({"intent_id":"task","worker_id":"unrelated"}),
                 json!({"intent_id":"task","approved_brief":"override"}),
             ] {
-                assert!(prepare(&db, parent, &mut proposal(name, bad)).is_err());
+                assert!(
+                    prepare(
+                        &db,
+                        parent,
+                        &mut proposal(name, bad),
+                        None,
+                        &Default::default()
+                    )
+                    .is_err()
+                );
             }
         }
         let mut claim = proposal("board_claim_intent", json!({"intent_id":"task"}));
-        prepare(&db, parent, &mut claim).unwrap();
+        prepare(&db, parent, &mut claim, None, &Default::default()).unwrap();
         let (_, notice) = preview(&claim.name, &claim.args).unwrap().unwrap();
         assert!(notice.contains("领取并立即启动") && notice.contains("inspect original"));
         assert!(db.child_ids(parent).unwrap().is_empty());
@@ -1786,7 +2211,9 @@ mod worker_scope_tests {
             prepare(
                 &db,
                 parent,
-                &mut proposal("board_heartbeat_intent", json!({"intent_id":"task"}))
+                &mut proposal("board_heartbeat_intent", json!({"intent_id":"task"})),
+                None,
+                &Default::default()
             )
             .is_err()
         );

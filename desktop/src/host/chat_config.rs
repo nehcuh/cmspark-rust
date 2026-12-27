@@ -109,7 +109,7 @@ impl Workspace {
             return Err("请先在桌面版完成当前操作并回到对话，再打开模型连接。".into());
         }
         // This is a suggestion. Only a click in the desktop window may call
-        // select_provider, which clears the draft and revokes the active key.
+        // select_provider, which edits the draft without replacing the live connection.
         if self.page != Page::Settings {
             self.page(Page::Settings, w, cx);
         }

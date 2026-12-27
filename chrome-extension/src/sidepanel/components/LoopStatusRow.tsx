@@ -7,7 +7,10 @@
 // #397 MAJOR-2: `done` shows companion copy「计划完成，待你确认」— never
 // 「任务已完成」(machine-tier completion needs the user's eye, not a trophy).
 
-import { useState, type CSSProperties } from "react"
+import { useLayoutEffect, useRef, useState, type CSSProperties } from "react"
+import { isDesktopBroadcast } from "../../shared/desktop-broadcast"
+import { observeSuggestion, type SuggestionView } from "../utils/fleet-suggestion"
+import { openMaterialPanel } from "./MaterialCheckCard"
 import type { LoopStatusView, Thread } from "../types"
 import { tokens } from "../ui/tokens"
 import { countNM } from "./run-progress-view"
@@ -176,9 +179,10 @@ export function loopStopMessage(threadId: string) {
 }
 
 /** Suggestion-card arm payload — the click IS the explicit activation gesture. */
-export function loopArmMessage(threadId: string, resume: boolean, shadow = false) {
+export function loopArmMessage(threadId: string, resume: boolean, shadow = false, afterRun?: string | null) {
   return {
     type: "task_loop.arm" as const,
+    ...(afterRun && { fleet_after_run_id: afterRun }),
     thread_id: threadId,
     source: "suggestion_card" as const,
     user_gesture: true,
@@ -215,7 +219,7 @@ export function LoopAction({ threadId, action, thread }: { threadId: string; act
         type="button"
         style={styles.stopBtn}
         onClick={() => {
-          chrome.runtime.sendMessage(loopArmMessage(threadId, resume, allowed && shadow))
+          chrome.runtime.sendMessage(loopArmMessage(threadId, resume, allowed && shadow, thread?.fleet_after_run_id))
           setShadow(false)
         }}
       >
@@ -245,87 +249,91 @@ export function contractSummary(thread: Thread | undefined): string {
   return fields.length ? `执行契约建议 · ${fields.join("、")}。仅为预期，未执行或验证命令。` : ""
 }
 
-import {
-  buildFleetAcceptMessage,
-  buildFleetAcceptText,
-} from "../utils/draft-provenance"
-export { buildFleetAcceptMessage, buildFleetAcceptText }
-
-// --- #513 fleet suggestion card builders (pure, test-first) ---
-
-/** Dismiss payload — records the companion-side silence window. */
-export function buildFleetDismissMessage(threadId: string) {
-  return {
-    type: "fleet.suggest.dismiss" as const,
-    thread_id: threadId,
-    user_gesture: true,
-  }
-}
-
-/**
- * #513 fleet suggestion card. Non-blocking, no preselection, no countdown —
- * same surface language as LoopSuggestCard. Accept sends the dispatch message
- * (chat.send, steered while the thread is busy) AND the dismiss frame
- * (companion silences re-propose); the store entry is cleared synchronously by
- * the caller — never by passive signals.
- */
-export function FleetSuggestCard({
-  threadId,
-  reason,
-  subtasks,
-  busy = false,
-  privateMaterial = true,
-  sourceTaints,
-  onCleared,
-}: {
+/** The card is a view of a durable desktop proposal, never a chat composer. */
+export function FleetSuggestCard({ threadId, connected, connectionRevision, readOnly, busy, style }: {
   threadId: string
-  reason: string
-  subtasks: string[]
-  /** Thread mid-run → accept steers instead of a chat.create that run_active would reject. */
-  busy?: boolean
-  privateMaterial?: boolean
-  sourceTaints?: number
-  onCleared: () => void
+  connected: boolean
+  connectionRevision: number
+  readOnly: boolean
+  busy: boolean
+  style: CSSProperties
 }) {
-  const onAccept = () => {
-    chrome.runtime.sendMessage(
-      buildFleetAcceptMessage(threadId, subtasks, {
-        steer: busy,
-        privateMaterial,
-        sourceTaints,
-      }),
-    )
-    chrome.runtime.sendMessage(buildFleetDismissMessage(threadId))
-    onCleared()
-  }
-  const onDismiss = () => {
-    chrome.runtime.sendMessage(buildFleetDismissMessage(threadId))
-    onCleared()
-  }
+  const [view, setView] = useState<SuggestionView>({ phase: "none" })
+  const session = useRef<ReturnType<typeof observeSuggestion>>()
+  useLayoutEffect(() => {
+    if (!connected) {
+      // Private steps and old controls must not outlive their connection.
+      setView(previous => previous.phase === "none" ? previous : { phase: "checking" })
+      return
+    }
+    const observer = observeSuggestion(threadId, (frame, failed) => {
+      chrome.runtime.sendMessage(frame, ack => {
+        // A service-worker ACK confirms forwarding, never desktop acceptance.
+        if (chrome.runtime.lastError || ack?.ok !== true) failed()
+      })
+    }, setView, () => {
+      void chrome.runtime.sendMessage({ type: "fleet.status" }).catch(() => {})
+    })
+    session.current = observer
+    const onFrame = (msg: Record<string, unknown>, sender: chrome.runtime.MessageSender) => {
+      if (msg && isDesktopBroadcast(sender)) observer.receive(msg)
+    }
+    const onVisibility = () => {
+      if (!document.hidden) observer.refresh()
+    }
+    chrome.runtime.onMessage.addListener(onFrame)
+    document.addEventListener("visibilitychange", onVisibility)
+    observer.refresh()
+    return () => {
+      session.current = undefined
+      observer.dispose()
+      chrome.runtime.onMessage.removeListener(onFrame)
+      document.removeEventListener("visibilitychange", onVisibility)
+    }
+  }, [threadId, connected, connectionRevision])
+
+  const { phase, proposal } = view
+  if (phase === "none") return null
+  if (!connected || phase === "checking" && !proposal) return (
+    <div style={style} role="status">{connected ? "正在核对分工…" : "连接已断开，重连后将核对分工。"}</div>
+  )
+  if (phase === "accepted") return (
+    <div style={style} data-testid="fleet-suggest-receipt">
+      <div style={{ ...styles.row, ...phaseTone("advancing") }} role="status">
+        <span style={styles.rowMain}>分工已接收。请在对话中说明要执行的步骤，每次分派都要单独确认。</span>
+        <button type="button" style={styles.stopBtn} onClick={() => openMaterialPanel("board")}>查看任务板</button>
+      </div>
+    </div>
+  )
+  if (phase === "incompatible") return (
+    <div style={style} role="status">无法核对这份分工。请更新桌面版和扩展，或继续用单助手。</div>
+  )
+  const disabled = phase !== "ready" || readOnly
   return (
-    <div data-testid="fleet-suggest-card" style={styles.card}>
-      <div style={styles.cardHead}>
-        <span style={styles.cardTitle}>此任务适合多路并行</span>
-      </div>
-      {reason ? <div style={styles.fleetCardItem}>{reason}</div> : null}
-      <div style={styles.cardList}>
-        {subtasks.map((s, i) => (
-          <div key={`${i}-${s}`} style={styles.fleetCardItem}>
-            · {s}
-          </div>
-        ))}
-      </div>
-      <div style={styles.cardFoot}>
-        <span style={styles.cardHint}>
-          {busy ? "当前回合结束后送达分派指令" : "点按即发送分派指令"} · 每个 worker 仍需在确认中心批准
-        </span>
-        <div style={{ display: "flex", gap: 6 }}>
-          <button type="button" style={styles.dismissTextBtn} onClick={onDismiss}>
-            不用，单线程继续
-          </button>
-          <button type="button" style={styles.armBtn} onClick={onAccept}>
-            派 worker 并行做
-          </button>
+    <div style={style}>
+      <div data-testid="fleet-suggest-card" style={styles.card}>
+        <div style={styles.cardTitle}>要分开处理这些步骤吗？</div>
+        {proposal && <>
+          <div style={styles.fleetCardItem}>{proposal.reason}</div>
+          <ol style={{ ...styles.cardList, paddingInlineStart: 18 }}>
+            {proposal.subtasks.map((step, i) => <li key={i} style={styles.fleetCardItem}>{step}</li>)}
+          </ol>
+        </>}
+        <div style={styles.cardFoot}>
+          <span style={styles.cardHint} role="status">
+            {phase === "checking" ? "正在核对分工…" : phase === "deciding" ? "等待桌面确认接收…"
+              : phase === "unknown" ? "尚未收到回执，请先核对接收状态。"
+              : readOnly ? "请先回到当前对话。" : busy ? "回复结束后可接受分工，每次分派都要单独确认。"
+              : view.note || "接受后保存到任务板。每次分派都要单独确认。"}
+          </span>
+          {phase === "unknown" ?
+            <button type="button" style={styles.stopBtn} onClick={() => session.current?.refresh()}>核对状态</button>
+            : proposal && <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+              <button type="button" style={styles.dismissTextBtn} disabled={disabled}
+                onClick={() => session.current?.choose(proposal, "dismiss")}>继续用单助手</button>
+              <button type="button" style={styles.armBtn} disabled={disabled || busy}
+                onClick={() => session.current?.choose(proposal, "accept")}>接受分工</button>
+            </div>}
         </div>
       </div>
     </div>
@@ -408,17 +416,19 @@ export function LoopStatusRow({
  */
 export function LoopSuggestCard({
   threadId,
+  afterRun,
   unticked,
   budgetStopped,
   onDismiss,
 }: {
   threadId: string
+  afterRun?: string | null
   unticked: Array<{ id: string; text: string }>
   budgetStopped: boolean
   onDismiss: () => void
 }) {
   const onArm = () => {
-    chrome.runtime.sendMessage(loopArmMessage(threadId, budgetStopped))
+    chrome.runtime.sendMessage(loopArmMessage(threadId, budgetStopped, false, afterRun))
   }
 
   return (
@@ -548,7 +558,6 @@ const styles: Record<string, CSSProperties> = {
     wordBreak: "break-word",
     overflowWrap: "anywhere",
   },
-  /** #513: text dismiss (spec: 「不用，单线程继续」) — the ✕-only variant hid the choice. */
   dismissTextBtn: {
     flex: "0 0 auto",
     border: `1px solid ${tokens.border}`,

@@ -286,7 +286,7 @@ export function AppsPanel() {
           />
           <span style={{ fontWeight: 500 }}>坐标操作</span>
         </label>
-        {computerCoordinateEnabled === null && <span style={styles.globalOffHint}>{state.connectionState === "connected" ? "状态查询中…" : "请先连接 Companion"}</span>}
+        {computerCoordinateEnabled === null && <span style={styles.globalOffHint}>{state.connectionState === "connected" ? "状态查询中…" : "请先连接桌面端"}</span>}
         {computerCoordinateEnabled === false && (
           <span style={styles.globalOffHint}>已关闭 · 点击开启（需确认）</span>
         )}

@@ -71,6 +71,9 @@ fn host_controls_are_off_and_not_exposed_to_the_linked_client(cx: &mut TestAppCo
         w.click("host-advanced", cx);
         w.render_frame(cx);
         assert!(w.find("host-start").bounds().size.width > px(0.));
+        for index in 1..super::wire::PAIRING_PORTS.len() {
+            assert!(w.find(("host-parallel", index)).bounds().size.width > px(0.));
+        }
     })
     .unwrap();
 }
@@ -173,7 +176,7 @@ fn paired_workspace(cx: &mut TestAppContext) {
     });
     let ui = cx
         .update_window(win, |_, w, cx| {
-            app.update(cx, |s, cx| {
+            let ui = app.update(cx, |s, cx| {
                 let ui = std::mem::replace(&mut s.tx, tx);
                 s.local = Some(Store::open(dir.path()).unwrap());
                 let base = std::env::var("CMSPARK_HOST_MODEL").unwrap();
@@ -184,15 +187,31 @@ fn paired_workspace(cx: &mut TestAppContext) {
                 s.settings(true, w, cx);
                 assert_eq!(s.chosen, "fixture");
                 if let Ok(id) = std::env::var("CMSPARK_HOST_EXTENSION") {
-                    s.host.extension.update(cx, |i, cx| i.set_value(id, w, cx));
+                    s.host.extension = id;
                     s.enable_host(0, cx).unwrap();
-                } else {
-                    s.pair_extension(cx).unwrap();
-                    assert!(s.host.server.as_ref().unwrap().extension_id().is_none());
                 }
-                publish(json!({"key":s.host.server.as_ref().unwrap().pairing_key()}));
                 ui
-            })
+            });
+            if let Some(server) = &app.read(cx).host.server {
+                publish(json!({"key":server.pairing_key()}));
+            } else {
+                // New installs must start at the user's button. Pass only what
+                // GPUI actually copied to its private test clipboard.
+                w.render_frame(cx);
+                assert!(w.find("quick-pair").visible());
+                w.click("quick-pair", cx);
+                let code = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .unwrap();
+                let state = app.read(cx);
+                let server = state.host.server.as_ref().unwrap();
+                assert!(server.extension_id().is_none());
+                assert!(code == server.pairing_key());
+                assert!(!state.host.tools && !state.host_remote());
+                publish(json!({"key":code, "source":"pair-button"}));
+            }
+            ui
         })
         .unwrap();
     let documents = crate::execution::fixture_project();
@@ -216,7 +235,9 @@ fn paired_workspace(cx: &mut TestAppContext) {
         "---\nname: fixture-doc-skill\ntitle: 资料演示\n---\nfixture-passive-skill",
     )
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(110);
+    // This watchdog covers the entire integration suite in one desktop
+    // session. Individual RPCs and approvals keep their own shorter deadlines.
+    let deadline = Instant::now() + Duration::from_secs(240);
     loop {
         while !ui.is_full()
             && let Ok(value) = rx.try_recv()
@@ -227,6 +248,19 @@ fn paired_workspace(cx: &mut TestAppContext) {
         cx.executor().advance_clock(Duration::from_millis(10));
         match input.try_recv() {
             Ok(line) if line == "quit" => break,
+            Ok(line) if matches!(line.as_str(), "approve-cruise" | "deny-cruise") => {
+                cx.update_window(win, |_, w, cx| {
+                    let state = app.read(cx);
+                    assert!(state.page == Page::Chat && !state.host.pair_settings);
+                    assert!(state.host.cruise.review().is_some());
+                    w.render_frame(cx);
+                    let button = if line == "approve-cruise" { "cruise-approve" } else { "cruise-deny" };
+                    assert!(w.find(button).visible(), "the desktop decision must be reachable");
+                    w.click(button, cx);
+                    assert!(app.read(cx).host.cruise.review().is_none());
+                }).unwrap();
+                publish(json!({"action":line,"clicked":true}));
+            }
             Ok(line) if line.starts_with("docs-pick-") => {
                 let name = &line["docs-pick-".len()..];
                 assert!(matches!(
@@ -463,14 +497,6 @@ fn paired_workspace(cx: &mut TestAppContext) {
                                 s.change_outbound(Some(super::outbound::ClientKind::Kimi), cx)
                             }
                             "enable-vars" => s.toggle_variable_edits(),
-                            "approve-cruise" => {
-                                let (id, _) = s
-                                    .host
-                                    .cruise
-                                    .review()
-                                    .expect("request for desktop approval");
-                                s.review_cruise(id, true, cx);
-                            }
                             "toggle" => s.toggle_host_tools(),
                             "loopback-certificate" => {
                                 // One synthetic keypair for the isolated HTTPS fixture.
@@ -800,6 +826,17 @@ fn calibrated_scope_is_local_to_one_panel_and_cannot_enable_without_a_binding(
 
 mod migrated;
 
+#[test]
+fn restored_chat_database_alone_offers_pairing_and_keeps_the_extension_restriction() {
+    let dir = crate::store::private_test_dir();
+    let db = Store::open(dir.path()).unwrap();
+    let id = "abcdefghijklmnopabcdefghijklmnop";
+    db.set("paired_extension", id).unwrap();
+    let host = super::Host::new(Some(&db));
+    assert!(host.extension.is_empty());
+    assert_eq!(db.get("paired_extension").unwrap().as_deref(), Some(id));
+}
+
 #[gpui_kit::test]
 fn chat_pair_button_copies_without_manual_id_and_keeps_permissions_off(cx: &mut TestAppContext) {
     let (win, app) = crate::tests::fixture(cx, true);
@@ -816,7 +853,8 @@ fn chat_pair_button_copies_without_manual_id_and_keeps_permissions_off(cx: &mut 
         let s = app.read(cx);
         assert!(s.host.server.as_ref().unwrap().pairing_key() == code);
         assert!(s.notice.starts_with("配对码已复制"));
-        assert!(s.host.extension.read(cx).value().is_empty());
+        assert_eq!(s.connection_action_label(), "重新复制配对码");
+        assert!(s.host.extension.is_empty());
         assert!(!s.host.tools && !s.host.resume && !s.host_remote());
         assert!(!dir.path().join("extension-pairing-v1").exists());
         app.update(cx, |s, _| {
@@ -910,7 +948,7 @@ fn enrollment_receipt_repairs_id_without_rpc_and_rejects_a_stale_receipt(cx: &mu
                     .as_deref(),
                 Some(id)
             );
-            assert_eq!(s.host.extension.read(cx).value().as_str(), id);
+            assert_eq!(s.host.extension, id);
             assert!(s.host.peers.is_empty() && !s.host.resume && !s.host.tools);
             assert!(s.host.status.contains("再次粘贴"));
             assert_eq!(s.notice, s.host.status);
@@ -935,6 +973,58 @@ fn enrollment_receipt_repairs_id_without_rpc_and_rejects_a_stale_receipt(cx: &mu
 }
 
 #[gpui_kit::test]
+fn settings_change_extension_requires_confirmation_and_can_be_abandoned(cx: &mut TestAppContext) {
+    let (win, app) = crate::tests::fixture(cx, false);
+    let dir = crate::store::private_test_dir();
+    let id = "abcdefghijklmnopabcdefghijklmnop";
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.local = Some(Store::open(dir.path()).unwrap());
+            s.host.extension = id.into();
+            s.enable_host(0, cx).unwrap();
+            s.page(Page::Settings, w, cx);
+        });
+        w.render_frame(cx);
+        w.click("pair-settings", cx);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("保留".into()));
+    })
+    .unwrap();
+    for answer in ["取消", "更换并复制配对码"] {
+        cx.update_window(win, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.find("host-change-extension").visible());
+            w.click("host-change-extension", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_prompt_answer(answer);
+        cx.run_until_parked();
+        cx.update_window(win, |_, w, cx| {
+            let state = app.read(cx);
+            let server = state.host.server.as_ref().unwrap();
+            let clipboard = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+            if answer == "取消" {
+                assert_eq!(server.extension_id(), Some(id));
+                assert!(clipboard == "保留");
+            } else {
+                assert!(clipboard == server.pairing_key());
+                assert!(server.extension_id().is_none());
+                assert!(!state.host.tools && !state.host_remote());
+                w.render_frame(cx);
+                w.click("host-stop", cx);
+                w.render_frame(cx);
+                assert!(w.find("host-reopen").visible());
+                assert!(app.read(cx).host.server.is_none());
+            }
+            let saved = super::wire::key::remembered(dir.path()).unwrap().unwrap();
+            assert_eq!(saved.0, id);
+            assert!(clipboard != saved.2.as_str());
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn close_and_rotate_clear_enrollment_before_panel_connects(cx: &mut TestAppContext) {
     let (win, app) = crate::tests::fixture(cx, true);
     let dir = crate::store::private_test_dir();
@@ -946,8 +1036,13 @@ fn close_and_rotate_clear_enrollment_before_panel_connects(cx: &mut TestAppConte
                 Some(super::wire::Server::start(dir.path(), 0, id, s.tx.clone()).unwrap());
         });
         for rotate in [true, false] {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("用户的剪贴板".into()));
             w.render_frame(cx);
             w.click("quick-pair", cx);
+            assert!(
+                cx.read_from_clipboard().and_then(|c| c.text()).as_deref() == Some("用户的剪贴板"),
+                "已绑定但侧栏离线时不得重新复制配对码"
+            );
             app.update(cx, |s, cx| {
                 s.host_event(super::wire::Update::Enrolled(id.into()), w, cx);
                 assert!(s.notice.contains("再次粘贴"));

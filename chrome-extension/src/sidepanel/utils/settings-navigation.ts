@@ -44,7 +44,7 @@ export const SETTINGS_DESTINATIONS = {
   "tools-desktop": { category: "tools", section: "integrations", title: "桌面操作", description: "查看系统支持的操作与应用清单" },
   "tools-coding": { category: "tools", section: "integrations", title: "编程接力", description: "编程助手、终端及并发设置" },
   "connection-pairing": { category: "connection", section: "connection", title: "连接桌面端", description: "粘贴配对码以连接或切换桌面端" },
-  "connection-maintenance": { category: "connection", section: "connection", title: "连接状态", description: "核对配对状态与配置同步情况" },
+  "connection-maintenance": { category: "connection", section: "connection", title: "连接状态", description: "核对配对与配置同步，复制诊断摘要" },
 } as const satisfies Record<string, { category: SettingsCategoryId; section: SettingsSectionId; title: string; description: string }>
 
 export type SettingsDestinationId = keyof typeof SETTINGS_DESTINATIONS

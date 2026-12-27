@@ -165,7 +165,7 @@ const SITES: &[(&str, &str)] = &[
 ];
 
 /// Resolve a single imperative, never a URL echoed in quoted or pasted prose.
-fn explicit_target(raw: &str) -> Option<Target> {
+pub(super) fn open_destination(raw: &str) -> Option<&str> {
     static OPEN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r"(?i)^(?:(?:顺便|请|帮我|麻烦|你|给我|现在|先|再|直接|一下|用|使用|通过|调用|computer[ _-]*use(?:能力)?|chrome|浏览器|在|里|中|，|,|please |can you |could you |\s))*(?:打开|访问|进入|前往|跳转到|浏览|查看|阅读|读取|总结|概括|翻译|open\s+|visit\s+|go to\s+)(?:一下|这个链接|这个网址|网页|网站|[:：]|\s)*(.*)$"
@@ -174,7 +174,11 @@ fn explicit_target(raw: &str) -> Option<Target> {
     if raw.len() > 2048 || raw.contains(['\r', '\n', '`', '“', '”', '"', '<', '>']) {
         return None;
     }
-    let rest = OPEN.captures(raw.trim())?.get(1)?.as_str();
+    Some(OPEN.captures(raw.trim())?.get(1)?.as_str())
+}
+
+fn explicit_target(raw: &str) -> Option<Target> {
+    let rest = open_destination(raw)?;
     let name = rest.split(['，', '。', '！', '；', '、']).next()?.trim();
     if name.starts_with("https://") {
         let address = name.split_ascii_whitespace().next()?;

@@ -1,132 +1,57 @@
 // ADR-016 Stage 4 — MissionBoard Facts / Intents / Hints list (trust badges)
 
-import { useEffect, useState, useCallback, useRef } from "react"
+import { useEffect, useState, useRef } from "react"
 import { useAgentStore } from "../store/agentStore"
 import { tokens } from "../ui/tokens"
 import { submitBoardHint } from "../utils/board-hint-request"
 
-import { readBoardView, type BoardView } from "../utils/board-view"
+import { useBoardSession } from "../hooks/useBoardSession"
+import { BoardHistory } from "./BoardHistory"
+import { MaterialCheckCard, MaterialCheckHelp, openMaterialPanel } from "./MaterialCheckCard"
 
-type HintSubmission = { controller: AbortController; threadId: string; selectionRevision: number }
+type HintSubmission = { controller: AbortController; key: string; selectionRevision: number; connectionRevision: number }
 type HintReceipt = { request: HintSubmission; result: Awaited<ReturnType<typeof submitBoardHint>>; submittedDraft: string; revision: number }
 
 export function BoardPanel() {
   const { state } = useAgentStore()
-  const [snapshot, setSnapshot] = useState<{ threadId: string; selectionRevision: number; board?: BoardView; stopRevision?: string; releaseKey?: string; readOnly?: boolean; child?: boolean }>()
-  const loading = useRef("")
-  const requestedAt = useRef(0)
-  const [releasePending, setReleasePending] = useState(false)
-  const [readError, setReadError] = useState("")
-  const stopping = useRef("")
-  const [stopPending,setStopPending] = useState(false)
-  const [stopError,setStopError] = useState("")
-  const [hint, setHint] = useState("")
+  const [drafts, setDrafts] = useState(new Map<string, string>())
   const [hintError, setHintError] = useState("")
   const [hintWaiting, setHintWaiting] = useState(false)
   const [hintReceipt, setHintReceipt] = useState<HintReceipt | null>(null)
   const threadId = state.activeThreadId
   const selectionRevision = state.activeThreadSelectionRevision
-  const current = snapshot?.threadId === threadId && snapshot?.selectionRevision === selectionRevision ? snapshot : undefined
+  const connected = state.connectionState === "connected"
+  // Even a reconnect between renders retires the previous board's controls.
+  const connectionRevision = state.codingHistoryConnectionRevision
+  const { current, historyRun, readError, actionError, busy, act, refresh, showRun } =
+    useBoardSession({ threadId, selectionRevision, connectionRevision, connected })
   const board = current?.board
-  const drafts = useRef(new Map<string, string>())
-  const previousThread = useRef(threadId)
-  const owner = useRef({ threadId, selectionRevision })
-  owner.current = { threadId, selectionRevision }
-  const draft = useRef(hint); draft.current = hint
+  // Drafts travel with the task, never with the most recently viewed thread.
+  // A terminal task's unsent note stays visible when the user opens its history.
+  const run = current?.runId ?? historyRun
+  const key = JSON.stringify([threadId, run, run ? null : current?.afterRun])
+  const hint = drafts.get(key) ?? ""
+  const changeHint = (value: string) => {
+    draftRevision.current++
+    setDrafts(old => {
+      const copy = new Map(old)
+      if (value) copy.set(key, value)
+      else copy.delete(key)
+      return copy
+    })
+    setHintError("")
+  }
   const draftRevision = useRef(0)
   const pending = useRef<HintSubmission | null>(null)
-  useEffect(() => () => {
-    const request = pending.current; pending.current = null
-    request?.controller.abort()
-  }, [])
   useEffect(() => {
-    const request = pending.current
-    if (request && (request.threadId !== threadId || request.selectionRevision !== selectionRevision)) {
-      request.controller.abort(); pending.current = null; setHintWaiting(false)
-    }
     setHintError("")
-    if (previousThread.current !== threadId) {
-      const previous = previousThread.current
-      if (previous && draft.current) drafts.current.set(previous, draft.current)
-      else if (previous) drafts.current.delete(previous)
-      previousThread.current = threadId
-      draft.current = threadId ? drafts.current.get(threadId) || "" : ""
-      draftRevision.current++
-      setHint(draft.current)
-    }
-  }, [threadId, selectionRevision])
-
-  // PacksPanel pattern: SW fire-and-forgets to Companion; response arrives as a
-  // chrome.runtime.onMessage push (handleCompanionMessage forwards board.get).
-  // Do not expect sendMessage callback to carry raw_board — SW only returns {ok:true}.
-  const refresh = useCallback(() => {
-    if (!threadId) return
-    const id = "board-read:" + crypto.randomUUID()
-    loading.current = id
-    requestedAt.current = Date.now()
-    const fail = () => {
-      if (loading.current !== id) return
-      loading.current = ""
-      setReadError("无法连接工作区，请检查连接后刷新。")
-    }
-    try {
-      chrome.runtime.sendMessage({ type: "board.get", id, thread_id: threadId }, ack => {
-        if (chrome.runtime.lastError || ack?.ok === false) fail()
-      })
-    } catch { fail() }
-  }, [threadId, selectionRevision])
-
-  useEffect(() => {
-    if (!threadId) return
-    setReadError("")
-    const onMsg = (msg: Record<string, unknown>) => {
-      if (!msg || msg.thread_id !== threadId) return
-      if (stopping.current && msg.id === stopping.current &&
-          (msg.type === "board.stopped" || msg.type === "board.released" ||
-           (msg.type === "error" && (msg.request_type === "board.stop" || msg.request_type === "board.release")))) {
-        stopping.current = ""
-        setStopPending(false)
-        if (msg.type === "error") setStopError(msg.error === "BOARD_CHANGED" ?
-          "进度已变化，请核对后重试。" : msg.error === "BOARD_NOT_OWNED" ? "另一窗口正在编辑这块任务板，请在原窗口交还编辑权。" : "请等当前任务和确认结束后再试。")
-        refresh()
-        return
-      }
-      if (!loading.current) return
-      // The legacy host may omit the request ID on board.get.
-      if (msg.id != null && msg.id !== loading.current) return
-      if (msg.type !== "board.get" && !(msg.type === "error" && msg.request_type === "board.get")) return
-      loading.current = ""
-      const data = typeof msg.data === "object" && msg.data !== null ? msg.data as Record<string, unknown> : msg
-      try {
-        if (msg.error) throw Error("无法查看当前对话的任务板，请稍后刷新。")
-        const raw = "raw_board" in msg ? msg.raw_board : "raw_board" in data ? data.raw_board : msg.board ?? data.board
-        const stopRevision = typeof msg.stop_revision === "string" && /^[a-f0-9]{64}$/.test(msg.stop_revision) && msg.id != null
-          ? msg.stop_revision : undefined
-        const releaseKey = typeof msg.release_key === "string" && /^[0-9a-f-]{36}$/.test(msg.release_key) && msg.id != null ? msg.release_key : undefined
-        const child = typeof msg.host_thread_id === "string" && msg.host_thread_id !== threadId
-        const board = readBoardView(raw)
-        setReadError("")
-        setSnapshot({ threadId, selectionRevision, board, stopRevision, releaseKey, child, readOnly: child || msg.writable === false })
-      } catch (error) {
-        setReadError(error instanceof Error ? error.message : "读取任务板失败")
-      }
-    }
-    chrome.runtime.onMessage.addListener(onMsg)
-    refresh()
-    const timer = setInterval(() => {
-      // Never displace a manual refresh that started just before this tick.
-      if (loading.current) {
-        if (Date.now() - requestedAt.current < 15000) return
-        setReadError("还没收到任务进度，正在重新连接…")
-      }
-      refresh()
-    }, 5000)
+    setHintWaiting(false)
     return () => {
-      loading.current = ""
-      clearInterval(timer)
-      chrome.runtime.onMessage.removeListener(onMsg)
+      const request = pending.current
+      pending.current = null
+      request?.controller.abort()
     }
-  }, [refresh, threadId, selectionRevision])
+  }, [key, selectionRevision, connectionRevision, connected])
 
   useEffect(() => {
     if (!hintReceipt) return
@@ -136,95 +61,66 @@ export function BoardPanel() {
     pending.current = null; setHintWaiting(false)
     // Reconcile only after React commits the canonical selection. A Promise
     // continuation can run before queued A→B→A reducer actions render.
-    if (request.controller.signal.aborted || threadId !== request.threadId ||
-        selectionRevision !== request.selectionRevision || draftRevision.current !== revision ||
-        draft.current !== submittedDraft) return
-    if (result.ok === true) { draftRevision.current++; draft.current = ""; setHint(""); refresh() }
+    if (request.controller.signal.aborted || key !== request.key || connectionRevision !== request.connectionRevision ||
+        selectionRevision !== request.selectionRevision || draftRevision.current !== revision || hint !== submittedDraft) return
+    if (result.ok === true) { changeHint(""); refresh() }
     else setHintError(result.error)
-  }, [hintReceipt, threadId, selectionRevision, refresh])
+  }, [hintReceipt, key, connectionRevision, selectionRevision, refresh, hint])
 
   async function addHint() {
-    const owned = owner.current
-    const submittedDraft = draft.current, revision = draftRevision.current
-    if (current?.readOnly || board?.status !== "open" || !owned.threadId || !submittedDraft.trim() || pending.current) return
-    const request = { controller: new AbortController(), threadId: owned.threadId, selectionRevision: owned.selectionRevision }
+    if (!current || current.readOnly || busy || board?.status !== "open" || !threadId || !hint.trim() || pending.current) return
+    const request = { controller: new AbortController(), key, selectionRevision, connectionRevision }
+    const revision = draftRevision.current
     pending.current = request; setHintWaiting(true); setHintError("")
-    const result = await submitBoardHint(chrome.runtime, request.threadId, submittedDraft.trim(), request.controller.signal)
+    const result = await submitBoardHint(chrome.runtime, threadId, hint.trim(), request.controller.signal, current)
     if (pending.current !== request) return
-    setHintReceipt({ request, result, submittedDraft, revision })
-  }
-
-  useEffect(() => {
-    setStopPending(false)
-    setStopError("")
-    return () => { stopping.current = "" }
-  }, [threadId, selectionRevision])
-
-  useEffect(() => {
-    if (!stopPending) return
-    const timer = setTimeout(() => {
-      if (!stopping.current) return
-      stopping.current = ""
-      setStopPending(false)
-      setStopError("尚未收到操作回执，请刷新核对。")
-      refresh()
-    }, 12000)
-    return () => clearTimeout(timer)
-  }, [stopPending, refresh])
-
-  const boardAction = (release: boolean) => {
-    if (stopping.current || !current || !(release ? current.releaseKey : current.stopRevision) || owner.current.threadId !== threadId ||
-        owner.current.selectionRevision !== selectionRevision || hintWaiting) return
-    if (!window.confirm(release ? "交还编辑权后，下一个补充任务信息的已连接侧栏可以接手。确认交还？" : "停止这块任务板？已完成的步骤和核对记录会保留，其余步骤标为已取消。停止后不能继续这份计划。")) return
-    const id = (release ? "board-release:" : "board-stop:") + crypto.randomUUID()
-    stopping.current = id
-    setReleasePending(release)
-    setStopPending(true)
-    setStopError("")
-    const fail = () => {
-      if (stopping.current !== id) return
-      stopping.current = ""
-      setStopPending(false)
-      setStopError("无法连接工作区，请刷新核对。")
-    }
-    try {
-      chrome.runtime.sendMessage({ id, user_gesture: true, thread_id: threadId, ...(release ?
-        { type: "board.release", release_key: current.releaseKey } : { type: "board.stop", expected_revision: current.stopRevision }) }, ack => {
-        if (chrome.runtime.lastError || ack?.ok === false) fail()
-      })
-    } catch { fail() }
+    setHintReceipt({ request, result, submittedDraft: hint, revision })
   }
 
   if (!threadId) {
     return <div style={s.empty}>选择对话后可查看任务进度</div>
+  }
+  if (!connected) {
+    return <div style={s.empty} role="status">连接已断开。重连后将重新核对任务板。</div>
   }
 
   const tasks = board?.tasks ?? []
   const done = tasks.filter(t => t.done).length
   const closed = board?.status === "completed"
   const open = board?.status === "open"
-  const ready = !stopPending && !hintWaiting && !!hint.trim()
-  const status = closed ? "已完成" : open ? tasks.length && done === tasks.length ? "待确认结束" : "进行中" : "已停止"
+  const disabled = !!busy || hintWaiting
+  const ready = !disabled && !!hint.trim()
+  const status = closed ? "已完成" : !open ? "已停止" : board?.materialCheck?.status === "stale_input" ? "需重新核对"
+    : tasks.length && done === tasks.length ? "待确认结束" : "进行中"
   return (
     <div style={s.wrap}>
       <div style={s.head}>
-        <strong style={{ fontSize: 15 }}>任务板</strong>
-        {current?.releaseKey && <button type="button" style={s.link} disabled={stopPending || hintWaiting}
-          onClick={() => boardAction(true)}>{stopPending && releasePending ? "正在交还…" : "交还编辑权"}</button>}
-        {board?.status === "open" && current?.stopRevision &&
-          <button type="button" style={s.link} disabled={stopPending || hintWaiting} onClick={() => boardAction(false)}>
-            {stopPending && !releasePending ? "正在停止…" : "停止任务板"}
+        <strong style={{ fontSize: 15 }}>{historyRun ? "历史任务 · 只读" : "任务板"}</strong>
+        {historyRun && <button type="button" style={s.link} onClick={() => showRun()}>返回当前任务</button>}
+        {current?.releaseKey && <button type="button" style={s.link} disabled={disabled}
+          onClick={() => act("release")}>{busy === "release" ? "正在交还…" : "交还编辑权"}</button>}
+        {current?.stopRevision &&
+          <button type="button" style={s.link} disabled={disabled} onClick={() => act("stop")}>
+            {busy === "stop" ? "正在停止…" : "停止任务板"}
           </button>}
         <button type="button" style={s.link} onClick={refresh}>刷新</button>
       </div>
-      {stopError && <div role="alert" style={s.err}>{stopError}</div>}
+      {actionError && <div role="alert" style={s.err}>{actionError}</div>}
       {readError && <div role="alert" style={s.err}>{readError}</div>}
-      {current?.readOnly && <div style={s.caution}>
+      {current && !historyRun && <BoardHistory items={current.history} disabled={disabled} view={showRun} />}
+      {current?.readOnly && !historyRun && <div style={s.caution}>
         {current.child ? "这是主对话的任务板。请回到主对话补充信息或管理任务。" : "当前只读。请等任务结束，或在原侧栏交还编辑权。"}
         {hint && <div style={s.body}>未提交的草稿 · {hint}</div>}
       </div>}
       {board === undefined ? !readError && <div role="status" style={s.empty}>正在读取任务进度…</div>
-        : board === null ? <div style={s.empty}>当前对话还没有任务。在对话中提出目标，确认分工后，就能在这里查看进度和依据。</div>
+        : board === null ? <div style={s.empty}>
+          {current?.history.length ? <div role="status">
+            上一项任务已存入历史。请在本对话输入新目标，需要的材料请重新选择。
+            {state.nativeDocuments && !current.readOnly &&
+              <button type="button" style={s.link} onClick={() => openMaterialPanel("knowledge")}>选择资料</button>}
+          </div> : "当前对话还没有任务。在对话中提出目标，确认分工后，就能在这里查看进度和依据。"}
+          {state.nativeDocuments && !current?.readOnly && <MaterialCheckHelp />}
+        </div>
         : <>
           <div style={s.overview}>
             <div style={s.head}>
@@ -232,12 +128,23 @@ export function BoardPanel() {
               {!!tasks.length && <span style={{ fontVariantNumeric: "tabular-nums" }}>{done} / {tasks.length} 步</span>}
             </div>
             {board.goal && <div style={{ ...s.body, fontWeight: 550 }}>{board.goal}</div>}
+            {open && tasks.some(t => t.ready) && !current?.readOnly && <div style={s.body}>
+              在对话中告诉助手先做哪一步。每次分派前都需要你确认。
+            </div>}
             {!!tasks.length && <div role="progressbar" aria-label="已完成步骤" aria-valuenow={done}
               aria-valuemin={0} aria-valuemax={tasks.length} style={s.track}>
               <div style={{ height: "100%", width: `${100 * done / tasks.length}%`, background: tokens.actionPrimary }} />
             </div>}
-            {board.summary && <div style={s.body}>{board.summary}</div>}
+            {board.summary && board.materialCheck?.status !== "stale_input" && <div style={s.body}>{board.summary}</div>}
           </div>
+          {current?.nextRevision && <div style={s.empty}>
+            <div>本次记录会保留在历史中。新任务需重新选择材料、工具和标签页，操作单独审批。</div>
+            <button type="button" style={{ ...s.btn, marginTop: 6, cursor: disabled ? "default" : "pointer" }}
+              disabled={disabled} onClick={() => act("next")}>{busy === "next" ? "正在切换…" : "开始下一项任务"}</button>
+          </div>}
+          {board.materialCheck && !readError && <MaterialCheckCard check={board.materialCheck}
+            archived={!!historyRun} docs={state.knowledgeDocs}
+            readOnly={!open || current?.readOnly} />}
           {(board.exception || board.risks.length > 0) && <div style={s.caution}>
             {board.exception && <div style={s.body}><strong>无核实依据时的结束理由</strong><br />{board.exception}</div>}
             {!!board.risks.length && <><strong>仍需留意</strong>
@@ -253,6 +160,11 @@ export function BoardPanel() {
                 <div style={{ fontSize: 11, color: t.done ? tokens.accentText : tokens.textSecondary }}>{t.label}</div>
                 <div style={s.body}>{t.description}</div>
               </div>
+            </div>)}
+          </Section>}
+          {!!current?.reports.length && <Section title="子任务交付记录">
+            {current.reports.map((report, index) => <div key={report.id ?? index} style={s.item}>
+              <bdi>{report.label}</bdi> · {report.outcome}
             </div>)}
           </Section>}
           {!!board.facts.length && <Section title="核对依据">
@@ -274,12 +186,7 @@ export function BoardPanel() {
                     void addHint()
                   }
                 }}
-                onChange={e => {
-                  draftRevision.current++
-                  draft.current = e.target.value
-                  setHint(e.target.value)
-                  setHintError("")
-                }}
+                onChange={e => changeHint(e.target.value)}
               />
               <button type="button" style={{ ...s.btn, opacity: ready ? 1 : 0.55, cursor: ready ? "pointer" : "default" }}
                 disabled={!ready} onClick={addHint}>添加</button>

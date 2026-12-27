@@ -22,6 +22,7 @@ import {
 } from "../voice/whisper-acceleration-state"
 import { confirmationPreviewFromMessage } from "../utils/confirmation-preview"
 import { overlayStandbyFromError, useAgentStore, type AgentAction } from "../store/agentStore"
+import { fleetSelectionRevision } from "../utils/fleet-progress"
 import { normalizeDocumentWarning, parseDocumentNotices } from "../utils/document-warning"
 import { codingControlAction } from "../utils/coding-control-message"
 import type { ComputerTaskEventView, LLMConfig, Message, MessageAttachment, VoiceExternalState } from "../types"
@@ -477,6 +478,8 @@ export function useWebSocket() {
   const activeThreadRef = useRef<string | null>(null)
   const workspaceHintsRef = useRef(new WorkspaceHints())
   const workspaceHintSelectionRef = useRef(state.activeThreadSelectionRevision)
+  const fleetRevisionRef = useRef(0)
+  fleetRevisionRef.current = fleetSelectionRevision(state)
   workspaceHintSelectionRef.current = state.activeThreadSelectionRevision
   workspaceHintsRef.current.select(state.activeThreadId, state.activeThreadSelectionRevision)
 
@@ -832,6 +835,7 @@ export function useWebSocket() {
           const idleHint =
             msg.error === "idle_enqueue" || msg.data?.error_code === "idle_enqueue"
           const requestId =
+            (msg.request_type === "chat.create" && typeof msg.request_id === "string" && msg.request_id) ||
             (typeof msg.id === "string" && msg.id) ||
             (typeof msg.request_id === "string" && msg.request_id) ||
             undefined
@@ -1108,9 +1112,10 @@ export function useWebSocket() {
         case "fleet.status":
         case "fleet.stop_all_result":
         case "tab.force_release_result": {
+          if (sender && !isDesktopBroadcast(sender)) break
           const snap = msg.type === "fleet.status" ? msg : msg.fleet
           if (snap?.native_followup && (snap.native_followup.thread_id !== activeThreadRef.current ||
-            snap.native_followup.selection_revision !== workspaceHintSelectionRef.current)) break
+            snap.native_followup.selection_revision !== fleetRevisionRef.current)) break
           if (snap?.followup_error?.thread_id === activeThreadRef.current && typeof snap?.followup_error?.message === "string") {
             window.dispatchEvent(new CustomEvent("cmspark:toast", { detail: snap.followup_error.message }))
           }
@@ -1118,7 +1123,7 @@ export function useWebSocket() {
             dispatch({
               type: "SET_FLEET",
               fleet: {
-                at: snap.at,
+                at: typeof snap.at === "string" ? snap.at : new Date().toISOString(),
                 workers: snap.workers,
                 ...(snap.native_followup?.thread_id === activeThreadRef.current
                   ? { native_followup: snap.native_followup } : {}),
@@ -1148,9 +1153,11 @@ export function useWebSocket() {
           break
         }
         case "fleet.followup.invalidated":
+        case "board.started":
         case "board.stopped":
         case "board.released":
           dispatch({ type: "INVALIDATE_FLEET_REPORT", threadId: msg.thread_id })
+          if (msg.type === "board.started") chrome.runtime.sendMessage({ type: "fleet.status" })
           break
         case "board.get":
         case "board.add_hint_result":
@@ -1291,37 +1298,6 @@ export function useWebSocket() {
         case "task_loop.armed": {
           // Armed ⇒ the suggestion card has served its purpose; drop it.
           dispatch({ type: "CLEAR_LOOP_SUGGEST" })
-          break
-        }
-        case "fleet.suggest": {
-          // #513: advisory parallel-dispatch card, keyed per thread — a frame
-          // for a background thread parks in the map until the user switches.
-          const tid = typeof msg.thread_id === "string" ? msg.thread_id : ""
-          const reason = typeof msg.reason === "string" ? msg.reason : ""
-          const subtasks = Array.isArray(msg.subtasks)
-            ? msg.subtasks.filter((s: any): s is string => typeof s === "string" && s.trim().length > 0)
-            : []
-          if (tid && subtasks.length >= 2) {
-            const sourceTaints =
-              typeof msg.source_taints === "number" && Number.isSafeInteger(msg.source_taints)
-                ? msg.source_taints
-                : undefined
-            dispatch({
-              type: "SET_FLEET_SUGGEST",
-              threadId: tid,
-              reason,
-              subtasks,
-              privateMaterial: msg.private_material !== false,
-              sourceTaints,
-            })
-          }
-          break
-        }
-        case "fleet.suggest.dismissed": {
-          // Companion ack (may arrive from another surface) — idempotent local sync.
-          if (typeof msg.thread_id === "string" && msg.thread_id) {
-            dispatch({ type: "CLEAR_FLEET_SUGGEST", threadId: msg.thread_id })
-          }
           break
         }
         case "thread.trashed": {
@@ -2581,7 +2557,11 @@ export function useWebSocket() {
           }
           // BoardPanel consumes correlated Hint results (also legacy typed errors).
           if (msg.family === "pack" && typeof msg.request_type === "string" && msg.request_type.startsWith("pack.")) break
-          if (isBoardHintReply(msg) || (msg.family === "board" && (msg.request_type === "board.get" || msg.request_type === "board.stop" || msg.request_type === "board.release"))) break
+          // Board and proposal errors are handled by their own correlated views.
+          // Falling through here would end a different, still-streaming chat.
+          if (isBoardHintReply(msg) || ["board.get", "board.stop", "board.next", "board.release",
+            "fleet.suggest.decide", "fleet.suggest.status"].includes(msg.request_type) ||
+            typeof msg.id === "string" && /^(fleet-read|fleet-decide):/.test(msg.id)) break
           // Non-conversation management / sidebar / resource verbs MUST NEVER
           // terminate active conversation or upload busy state (`R35-P1-05`, `R36-P1-07`, `R37-P1-05`).
           if (isManagedThreadMutationReply(msg)) break

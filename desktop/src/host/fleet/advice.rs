@@ -182,22 +182,16 @@ impl Host {
         } else {
             let owned_tasks: Vec<String> = tasks.iter().map(|s| (*s).to_owned()).collect();
             let public_id = public.clone();
-            let mask = source_taints.to_mask();
-            db.record_fleet_suggestion(&public_id, &source_taints, &owned_tasks)?;
+            let proposal = db.propose_tasks(
+                live.turn.row,
+                call.ticket,
+                &reason,
+                &owned_tasks,
+                &source_taints,
+            )?;
             self.advice
                 .record_suggestion(&public_id, source_taints, owned_tasks);
-            self.send(
-                peer,
-                json!({
-                    "type": "fleet.suggest",
-                    "thread_id": public_id,
-                    "reason": reason,
-                    "subtasks": tasks,
-                    "private_material": true,
-                    "derived_suggestion": true,
-                    "source_taints": mask,
-                }),
-            );
+            self.send(peer, proposal);
             json!({"surfaced":true,"authorized":false,"note":"等待用户主动选择。每次实际分派仍需单独确认。"})
         };
         let (tx, rx) = async_channel::bounded(1);
@@ -207,6 +201,71 @@ impl Host {
     }
 }
 impl Workspace {
+    pub(in crate::host) fn parallel_decision(&mut self, peer: u64, m: &Value) -> Result<Value> {
+        let id = label(m, "thread_id", 64)?;
+        let db = self.local.as_ref().ok_or(INVALID)?;
+        let row = db.host_id(id, false)?;
+        if !self.host.browser.panel_surface(peer)
+            || db.worker_parent(row)?.is_some()
+            || self.host.browser.gate(peer, id).is_err()
+        {
+            return Err("BOARD_NOT_OWNED".into());
+        }
+        let card = db.fleet_proposal(row)?;
+        if m["type"] == "fleet.suggest.status" {
+            // Pending suggestions belong to the writer. Another window can
+            // reconcile a committed receipt but cannot inherit a permission.
+            let visible = match card["status"].as_str() {
+                Some("pending") => self.board_writable(row, id, peer),
+                Some("accepted") => db.check_board_open(row).is_ok(),
+                _ => true,
+            };
+            return Ok(
+                json!({"type":"fleet.suggest.snapshot","thread_id":id,"proposal":visible.then_some(card)}),
+            );
+        }
+        let accept = match m["choice"].as_str() {
+            Some("accept") => true,
+            Some("dismiss") => false,
+            _ => return Err(INVALID.into()),
+        };
+        let proposal = label(m, "proposal_id", 36)?;
+        let version = m["version"].as_i64().filter(|v| *v > 0).ok_or(INVALID)?;
+        let request = label(m, "request_id", 36)?;
+        if m["user_gesture"] != true
+            || uuid::Uuid::parse_str(request).is_err()
+            || uuid::Uuid::parse_str(proposal).is_err()
+        {
+            return Err(INVALID.into());
+        }
+        if card["status"] == "pending" {
+            if !self.board_writable(row, id, peer) {
+                return Err("BOARD_NOT_OWNED".into());
+            }
+            let parent = db.host_row(row)?;
+            if accept
+                && (!store::packs::permits(&parent, "spawn_worker")
+                    || parent["execution_policy"] == "plan_readonly"
+                    || !self.host.template_idle(id))
+            {
+                return Err("请检查当前任务和分派权限，稍后再接收分工。".into());
+            }
+        }
+        let receipt = db.decide_proposal(row, proposal, version, request, accept)?;
+        if card["status"] == "pending" {
+            self.host.advice.update(id, Instant::now(), true);
+            if receipt["status"] == "accepted" {
+                self.host.claim_board(id, peer);
+                self.host.updated(db, row);
+                self.host.send(
+                    peer,
+                    json!({"type":"fleet.followup.invalidated","thread_id":id}),
+                );
+            }
+        }
+        Ok(receipt)
+    }
+
     pub(in crate::host) fn dismiss_parallel(&mut self, peer: u64, m: &Value) -> Result<Value> {
         let id = label(m, "thread_id", 64)?;
         let db = self.local.as_ref().ok_or(INVALID)?;
@@ -217,6 +276,16 @@ impl Workspace {
             || !self.host.advice.until.contains_key(id)
         {
             return Err(INVALID.into());
+        }
+        let card = db.fleet_proposal(row)?;
+        if card["status"] == "pending" {
+            db.decide_proposal(
+                row,
+                card["proposal_id"].as_str().ok_or(INVALID)?,
+                card["version"].as_i64().ok_or(INVALID)?,
+                &uuid::Uuid::new_v4().to_string(),
+                false,
+            )?;
         }
         self.host.advice.update(id, Instant::now(), true);
         Ok(json!({"type":"fleet.suggest.dismissed","thread_id":id}))

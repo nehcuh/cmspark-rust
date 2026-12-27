@@ -19,6 +19,83 @@ const pending = {type:"security.confirmation.request",tool_name:"list_tabs",conf
 const light = {type:pending.type,confirmation_id:"history",tool_name:"history.export",code_preview:"range",dangerous_apis:[]}
 const approval = {type:"security.confirmation.response",approved:true,confirmation_id:"a",nonce_response:"TEST01"}
 
+test("desktop image navigation selects the exact private review in both open and newly hydrated Cockpits", async () => {
+  const file = "src/background/index.ts"
+  const source = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true)
+  const handler = source.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === "handleCompanionMessage")
+  if (!handler || !ts.isFunctionDeclaration(handler) || !handler.body) throw new Error("worker handler missing")
+  const command = handler.body.statements.find(s => ts.isIfStatement(s) && s.expression.getText(source) === 'msg.type === "ui.command"')
+  if (!command) throw new Error("worker ui.command missing")
+  const js = ts.transpileModule("return async (msg:any)=>{" + command.getText(source) + "}", {
+    compilerOptions: { target:ts.ScriptTarget.ES2022, module:ts.ModuleKind.CommonJS }
+  }).outputText
+  const original = (globalThis as any).chrome
+  const listeners = new Set<(message:any,sender:any)=>void>()
+  const receipts:any[] = [], broadcasts:any[] = [], displays:any[] = []
+  const runtime = {id, getURL, onMessage:{addListener:listeners.add.bind(listeners), removeListener:listeners.delete.bind(listeners)},
+    sendMessage:async (event:any, callback?:(snapshot:any)=>void) => {
+      if (event.type === "cockpit.hydrate") return callback!({ok:true,...mirror.getHydrateSnapshot()})
+      broadcasts.push(event)
+      listeners.forEach(fn => fn(event, { id }))
+    }}
+  let openings = 0, native = true, expire = false
+  const scope = { chrome:{runtime}, ...mirror,
+    wsClient:{ isNativeDesktop:()=>native, desktopBrowserConnectionCurrent:()=>()=>true, send:(frame:any)=>receipts.push(frame) },
+    openOrFocusCockpit:async (current:()=>boolean) => {
+      if (expire) mirror.noteSecurityConfirmationGone("picture")
+      if (!current()) return null
+      openings++
+      return 7
+    },
+  }
+  const send = new Function(...Object.keys(scope), js)(...Object.values(scope))
+  const open = (confirmation_id:string) => send({
+    type:"ui.command", action:"open_image_review", native_handoff:true, id:"handoff", confirmation_id,
+  })
+  const picture = {...pending, confirmation_id:"picture", tool_name:"screenshot",
+    thread_id:"other", require_image_review:true, native_preview:"private-preview"}
+  ;(globalThis as any).chrome = {runtime}
+  mirror._resetMirrorForTests()
+  mirror.noteSecurityConfirmationRequest(pending)
+  mirror.noteSecurityConfirmationRequest(picture)
+  const watch = () => observeCockpit(action => {
+    if (action.type === "HYDRATE_SECURITY_CONFIRMATIONS") displays.push(action.requests)
+  })
+  let stop = watch()
+  try {
+    assert.deepEqual(displays.at(-1), [pending, picture])
+    native = false
+    await open("picture")
+    native = true
+    await open("stale")
+    await open("a")
+    assert.equal(openings, 0)
+    assert.deepEqual(receipts.map(r=>r.ok), [false, false])
+    assert.equal(broadcasts.length, 0)
+    await open("picture")
+    assert.equal(openings, 1)
+    assert.deepEqual(broadcasts, [{type:"cockpit.review.changed"}])
+    assert.deepEqual(displays.at(-1), [picture, pending])
+    stop()
+    stop = watch()
+    assert.deepEqual(displays.at(-1), [picture, pending])
+    assert.deepEqual(receipts.at(-1), {type:"ui.command.result",action:"open_image_review",id:"handoff",ok:true})
+    expire = true
+    await open("picture")
+    assert.equal(openings, 1)
+    assert.equal(receipts.at(-1).ok, false)
+    assert.deepEqual(mirror.getHydrateSnapshot().pendingConfirmations,[pending])
+    assert.ok(receipts.every(r=>r.type==="ui.command.result"))
+    mirror.clearMirrorOnDisconnect()
+    await open("picture")
+    assert.equal(receipts.at(-1).ok, false)
+  } finally {
+    stop()
+    mirror._resetMirrorForTests()
+    ;(globalThis as any).chrome = original
+  }
+})
+
 test("actual worker never exposes a challenge in broadcasts, and binds hydrate and decisions to the current Cockpit",()=>{
   const file="src/background/index.ts"
   const source=ts.createSourceFile(file,readFileSync(file,"utf8"),ts.ScriptTarget.Latest,true)

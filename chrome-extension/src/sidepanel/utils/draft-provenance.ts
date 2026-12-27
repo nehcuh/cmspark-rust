@@ -411,6 +411,7 @@ export function shouldAcceptMatchContextReply(params: {
 }
 
 export interface ChatSendInput {
+  fleet_after_run_id?: string
   steer?: boolean
   enqueue?: boolean
   threadId: string | null | undefined
@@ -418,6 +419,7 @@ export interface ChatSendInput {
   skillIds?: unknown
   chat_context?: unknown
   taskWindow?: boolean
+  native_text_only?: boolean
   context_review?: unknown
   private_material?: boolean
   derived_suggestion?: boolean
@@ -479,6 +481,7 @@ export function buildChatWireFrame(
   if (message.steer === true) {
     return {
       type: "chat.steer" as const,
+      ...(message.fleet_after_run_id && { fleet_after_run_id: message.fleet_after_run_id }),
       ...(clientMessageId ? { id: clientMessageId, client_message_id: clientMessageId } : {}),
       thread_id: message.threadId,
       message: message.message,
@@ -490,6 +493,7 @@ export function buildChatWireFrame(
   }
   return {
     type: "chat.create" as const,
+    ...(message.fleet_after_run_id && { fleet_after_run_id: message.fleet_after_run_id }),
     ...(clientMessageId ? { id: clientMessageId } : {}),
     thread_id: message.threadId,
     message: message.message,
@@ -497,7 +501,7 @@ export function buildChatWireFrame(
     clientMessageId,
     chat_context: message.chat_context,
     ...(message.taskWindow === true ? { browser_task_window: true } : {}),
-    ...(pin !== undefined ? { browser_source: pin } : {}),
+    ...(message.native_text_only === true ? {native_text_only:true} : pin !== undefined ? { browser_source: pin } : {}),
     ...(message.context_review !== undefined ? { context_review: message.context_review } : {}),
     ...(message.enqueue === true ? { enqueue: true } : {}),
     ...derivedProvenance,
@@ -506,43 +510,8 @@ export function buildChatWireFrame(
   }
 }
 
-export function sanitizeFleetSubtask(s: string): string {
-  return s.replace(/[\x00-\x1F\x7F]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 160)
-}
-
-export function buildFleetAcceptText(subtasks: string[]): string {
-  const list = subtasks
-    .map((s) => sanitizeFleetSubtask(s))
-    .filter(Boolean)
-    .map((s, i) => `${i + 1}) ${s}`)
-    .join("\n")
-  return [
-    "同意多路并行。请将以下子任务分派给 worker 执行（用 spawn_worker，每次仍需我在确认中心批准）：",
-    list,
-    "全部完成后把各 worker 的结果汇总给我。",
-  ].join("\n")
-}
-
-export function buildFleetAcceptMessage(
-  threadId: string,
-  subtasks: string[],
-  opts?: { steer?: boolean; enqueue?: boolean; privateMaterial?: boolean; sourceTaints?: number },
-) {
-  return {
-    type: "chat.send" as const,
-    threadId,
-    message: buildFleetAcceptText(subtasks),
-    private_material: opts?.privateMaterial !== false,
-    derived_suggestion: true as const,
-    ...(typeof opts?.sourceTaints === "number" && Number.isSafeInteger(opts.sourceTaints)
-      ? { source_taints: opts.sourceTaints }
-      : {}),
-    ...(opts?.steer ? { steer: true } : {}),
-    ...(opts?.enqueue ? { enqueue: true } : {}),
-  }
-}
-
 export interface FileUploadInput {
+  fleet_after_run_id?: string
   threadId: string | null | undefined
   files?: unknown
   uploadId?: string
@@ -572,6 +541,7 @@ export function buildUploadWireFrame(
   }
   return {
     type: "file.upload" as const,
+    ...(message.fleet_after_run_id && { fleet_after_run_id: message.fleet_after_run_id }),
     thread_id: message.threadId,
     // Inline `files` and multipart `upload_id`/`part_count` are mutually exclusive on the wire (`R19-P1-01`).
     ...(message.files !== undefined

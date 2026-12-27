@@ -10,6 +10,7 @@ const BIT_LOGGED_IN_CHROME: i64 = 1 << 1;
 const BIT_UNKNOWN_LEGACY: i64 = 1 << 2;
 const BIT_TAB_METADATA: i64 = 1 << 3;
 const BIT_VISUAL_FRAMES: i64 = 1 << 4;
+pub(crate) const LEGACY_HISTORY_NOTICE: &str = "旧版记录未标明来源，已暂停发送。新建对话可不带旧记录继续。要接着聊，请在桌面「设置 → 浏览器扩展」核对模型，确认允许「本机文件外发」和「已登录 Chrome 外发」后重新发送。这两项授权也适用于此模型的其他对话。";
 const KNOWN_MASK: i64 = BIT_PRIVATE_LOCAL
     | BIT_LOGGED_IN_CHROME
     | BIT_UNKNOWN_LEGACY
@@ -147,7 +148,7 @@ impl TaintSet {
         out
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "native-runtime"))]
     pub(crate) fn contains(&self, class: TaintClass) -> bool {
         self.classes.contains(&class)
     }
@@ -376,6 +377,10 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             thread INTEGER PRIMARY KEY,
             mask INTEGER NOT NULL
         );
+        CREATE TRIGGER IF NOT EXISTS cleanup_deleted_draft AFTER DELETE ON threads
+        BEGIN
+            DELETE FROM draft_taints WHERE thread = old.id;
+        END;
         CREATE TABLE IF NOT EXISTS fleet_suggestions(
             thread_id TEXT PRIMARY KEY,
             mask INTEGER NOT NULL,
@@ -1162,44 +1167,76 @@ impl super::Store {
         receiver: &Receiver,
         category: DataCategory,
     ) -> Result<()> {
+        // Existing callers explicitly refresh a single grant and its generation.
+        self.write_receiver_grants(receiver, &[category], false)
+    }
+
+    /// Apply only the categories shown in a single receiver consent prompt.
+    /// Existing effective grants keep their original generation and timestamp.
+    pub(crate) fn grant_receiver_categories(
+        &self,
+        receiver: &Receiver,
+        categories: &[DataCategory],
+    ) -> Result<()> {
+        self.write_receiver_grants(receiver, categories, true)
+    }
+
+    fn write_receiver_grants(
+        &self,
+        receiver: &Receiver,
+        categories: &[DataCategory],
+        only_missing: bool,
+    ) -> Result<()> {
+        if categories.is_empty() {
+            return Ok(());
+        }
         let fp = receiver.fingerprint();
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
         let pinned_minutes = Self::pinned_minutes_fingerprint_in(&tx)?;
         let materialized =
             self.materialize_pending_unresolved_clears_in(&tx, pinned_minutes.as_deref())?;
-        let new_gen = Self::next_grant_seq_in(&tx, self.in_memory_grant_seq.get())?;
-        let changed = tx
-            .execute(
+        let mut covered = if only_missing {
+            self.receiver_grants(receiver)?.categories
+        } else {
+            BTreeSet::new()
+        };
+        let mut seq = self.in_memory_grant_seq.get();
+        let mut inserted = Vec::new();
+        for &category in categories {
+            if !covered.insert(category) {
+                continue;
+            }
+            seq = Self::next_grant_seq_in(&tx, seq)?;
+            let changed = tx.execute(
                 "INSERT OR REPLACE INTO receiver_grants(receiver_fingerprint, category, granted_at, grant_gen)
                  VALUES(?,?,?,?)",
-                params![
-                    &fp,
-                    category.as_str(),
-                    chrono::Utc::now().timestamp_millis(),
-                    new_gen as i64,
-                ],
-            )
-            .map_err(db_error)?;
-        if changed != 1 {
-            return Err("未能持久化接收方授权。".into());
+                params![&fp, category.as_str(), chrono::Utc::now().timestamp_millis(), seq as i64],
+            ).map_err(db_error)?;
+            if changed != 1 {
+                return Err("未能持久化接收方授权。".into());
+            }
+            inserted.push((category, seq));
         }
-        let persisted: bool = tx
-            .query_row(
+        // Verify after the last write. A trigger on a later insert may have
+        // removed an earlier row. Nothing in memory changes before COMMIT.
+        for &(category, generation) in &inserted {
+            let persisted: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM receiver_grants WHERE receiver_fingerprint=? AND category=? AND grant_gen=?)",
-                params![&fp, category.as_str(), new_gen as i64],
+                params![&fp, category.as_str(), generation as i64],
                 |r| r.get(0),
-            )
-            .map_err(db_error)?;
-        if !persisted {
-            return Err("接收方授权持久化校验失败。".into());
+            ).map_err(db_error)?;
+            if !persisted {
+                return Err("接收方授权持久化校验失败。".into());
+            }
         }
         tx.commit().map_err(db_error)?;
         self.commit_materialized_unresolved_clears(&materialized);
         self.in_memory_grant_seq
-            .set(self.in_memory_grant_seq.get().max(new_gen));
-        self.revocation_quarantine
-            .borrow_mut()
-            .remove(&(fp, category));
+            .set(self.in_memory_grant_seq.get().max(seq));
+        let mut quarantine = self.revocation_quarantine.borrow_mut();
+        for (category, _) in inserted {
+            quarantine.remove(&(fp.clone(), category));
+        }
         Ok(())
     }
 
@@ -1629,7 +1666,7 @@ impl super::Store {
         if let Err(missing) = grants.permits_taints(receiver, taints) {
             return Err(match missing {
                 TaintClass::PrivateLocal => {
-                    "当前模型接收方尚未授权「本机文件与资料外发」，请在设置中为该接收方单独授权后重试。"
+                    "当前模型接收方尚未授权「本机文件与资料外发」。如需发送，请到「设置 → 浏览器扩展 → 本机文件外发」核对接收方并授权，再回来重试。"
                 }
                 TaintClass::LoggedInChrome => {
                     "当前模型接收方尚未授权「已登录 Chrome 页面内容外发」，请在设置中为该接收方单独授权后重试。"
@@ -1640,9 +1677,7 @@ impl super::Store {
                 TaintClass::VisualFrames => {
                     "当前模型接收方尚未授权「视觉画面与截图外发」，请在设置中为该接收方单独授权后重试。"
                 }
-                TaintClass::UnknownLegacy => {
-                    "当前会话包含未分类历史消息，需同时为该模型接收方授权「本机文件与资料外发」与「已登录 Chrome 页面内容外发」后方可继续。"
-                }
+                TaintClass::UnknownLegacy => LEGACY_HISTORY_NOTICE,
             });
         }
         if visual_frames && !grants.permits_category(receiver, DataCategory::VisualFrames) {
@@ -2486,6 +2521,84 @@ pub(super) fn merge_line_taint(db: &Connection, line: i64, extra: &TaintSet) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receiver_category_batch_rolls_back_on_partial_write_and_keeps_quarantine() {
+        use crate::{inference::Provider, store::Store};
+        use DataCategory::{LoggedInChromeRead, TabMetadataDisclosure};
+        let db = Store::memory();
+        let receiver = Receiver::new(Provider::Local, "http://127.0.0.1:8000/v1", "a");
+        let requested = [TabMetadataDisclosure, LoggedInChromeRead];
+        db.db
+            .execute_batch(
+                "CREATE TRIGGER ignore_second BEFORE INSERT ON receiver_grants
+               WHEN NEW.category='logged_in_chrome_read'
+               BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
+        let before = db.current_grant_seq_resolved().0;
+        assert!(db.grant_receiver_categories(&receiver, &requested).is_err());
+        assert!(db.receiver_grants(&receiver).unwrap().categories.is_empty());
+        assert_eq!(Store::current_grant_seq_in(&db.db).unwrap(), before);
+        assert_eq!(db.in_memory_grant_seq_for_test(), before);
+
+        // A failed regrant must not lift an in-memory block on an older row.
+        db.grant_receiver_category(&receiver, TabMetadataDisclosure)
+            .unwrap();
+        db.db
+            .execute_batch(
+                "CREATE TRIGGER block_delete BEFORE DELETE ON receiver_grants
+               BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
+        assert!(
+            db.revoke_receiver_category(&receiver, TabMetadataDisclosure)
+                .is_err()
+        );
+        db.db.execute_batch("DROP TRIGGER block_delete;").unwrap();
+        let quarantined = db.current_grant_seq_resolved().0;
+        assert!(db.grant_receiver_categories(&receiver, &requested).is_err());
+        assert!(db.receiver_grants(&receiver).unwrap().categories.is_empty());
+        assert_eq!(Store::current_grant_seq_in(&db.db).unwrap(), quarantined);
+        assert_eq!(db.in_memory_grant_seq_for_test(), quarantined);
+        db.db.execute_batch("DROP TRIGGER ignore_second;").unwrap();
+        db.grant_receiver_categories(&receiver, &requested).unwrap();
+        assert_eq!(
+            db.receiver_grants(&receiver).unwrap().categories,
+            BTreeSet::from(requested)
+        );
+        assert_eq!(db.in_memory_grant_seq_for_test(), quarantined + 2);
+    }
+
+    #[test]
+    fn receiver_category_batch_only_adds_distinct_missing_categories_for_the_named_receiver() {
+        use crate::{inference::Provider, store::Store};
+        use DataCategory::{LoggedInChromeRead, TabMetadataDisclosure};
+        let db = Store::memory();
+        let a = Receiver::new(Provider::Local, "http://127.0.0.1:8000/v1", "a");
+        let b = Receiver::new(Provider::Local, "http://127.0.0.1:8000/v1", "b");
+        db.grant_receiver_category(&a, TabMetadataDisclosure)
+            .unwrap();
+        let before = db.current_grant_seq_resolved().0;
+        let requested = [
+            TabMetadataDisclosure,
+            LoggedInChromeRead,
+            LoggedInChromeRead,
+        ];
+        db.grant_receiver_categories(&a, &requested).unwrap();
+        db.grant_receiver_categories(&a, &requested).unwrap();
+        db.grant_receiver_categories(&b, &[]).unwrap();
+        assert_eq!(
+            db.receiver_grants(&a).unwrap().categories,
+            BTreeSet::from(requested)
+        );
+        assert!(db.receiver_grants(&b).unwrap().categories.is_empty());
+        assert_eq!(Store::current_grant_seq_in(&db.db).unwrap(), before + 1);
+        assert_eq!(db.in_memory_grant_seq_for_test(), before + 1);
+        db.grant_receiver_category(&a, TabMetadataDisclosure)
+            .unwrap();
+        assert_eq!(db.in_memory_grant_seq_for_test(), before + 2);
+    }
 
     #[test]
     fn missing_taint_row_defaults_to_unknown_legacy_not_public() {

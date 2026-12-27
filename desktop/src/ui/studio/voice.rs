@@ -2,6 +2,7 @@
 //! reference is remembered. Selecting one grants no panel permission.
 use super::*;
 mod install;
+mod recording;
 use crate::transcription::catalog;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -58,7 +59,7 @@ impl Workspace {
         let Some(path) = self.studio.speech_model().cloned() else {
             return;
         };
-        self.validate_weight(path, false, cx);
+        self.validate_weight(path, false, None, cx);
     }
 
     #[cfg(test)]
@@ -67,7 +68,7 @@ impl Workspace {
         path: std::path::PathBuf,
         cx: &mut Context<Self>,
     ) {
-        self.validate_weight(path, true, cx)
+        self.validate_weight(path, true, None, cx)
     }
 
     fn pick_speaker(&mut self, cx: &mut Context<Self>) {
@@ -94,7 +95,7 @@ impl Workspace {
                 }
                 match result {
                     Ok(Ok(Some(mut files))) if files.len() == 1 => {
-                        s.validate_weight(files.remove(0), true, cx)
+                        s.validate_weight(files.remove(0), true, None, cx)
                     }
                     Ok(Ok(_)) => {}
                     _ => {
@@ -107,7 +108,13 @@ impl Workspace {
         .detach();
     }
 
-    fn validate_weight(&mut self, path: std::path::PathBuf, speaker: bool, cx: &mut Context<Self>) {
+    fn validate_weight(
+        &mut self,
+        path: std::path::PathBuf,
+        speaker: bool,
+        recording: Option<uuid::Uuid>,
+        cx: &mut Context<Self>,
+    ) {
         if self.page != Page::Meetings || !self.can_switch_voice() {
             return;
         }
@@ -141,6 +148,16 @@ impl Workspace {
                     return;
                 }
                 s.studio.voice.checking = None;
+                if let Some(token) = recording {
+                    s.recording_model_checked(
+                        token,
+                        path,
+                        result.map(|_| ()),
+                        stop.load(Ordering::Acquire),
+                        cx,
+                    );
+                    return;
+                }
                 if stop.load(Ordering::Acquire)
                     || s.page != Page::Meetings
                     || s.studio.meeting_context != view
@@ -221,7 +238,14 @@ impl Workspace {
                 .disabled(!enabled)
                 .on_click(cx.listener(|s, _, _, cx| s.pick_file(true, cx))),
         );
-        if busy && self.studio.voice.transfer.is_none() {
+        if busy
+            && self.studio.voice.transfer.is_none()
+            && !self
+                .studio
+                .recording_setup
+                .as_ref()
+                .is_some_and(|r| r.checking)
+        {
             row = row.child(
                 Button::new("voice-cancel")
                     .small()
@@ -260,7 +284,9 @@ impl Workspace {
                 self.studio.voice.proposal.is_none() && self.studio.voice.transfer.is_none(),
                 |v| v.child(self.whisper_downloads(cx)),
             )
-            .children(self.install_status(false, cx))
+            .when(!self.recording_install_visible(), |v| {
+                v.children(self.install_status(false, cx))
+            })
             .children(self.studio.voice.entries().enumerate().map(|(i, name)| {
                 let id = name.to_owned();
                 let remove = id.clone();

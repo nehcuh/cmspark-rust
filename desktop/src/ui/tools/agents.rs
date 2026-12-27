@@ -96,7 +96,7 @@ pub(super) struct Discovery {
 
 // GUI launches often have a minimal PATH. Probe only known file names
 // directly, never list packages or traverse a project's installation.
-fn locations(path: impl Iterator<Item = PathBuf>, home: Option<&Path>) -> Vec<PathBuf> {
+pub(super) fn locations(path: impl Iterator<Item = PathBuf>, home: Option<&Path>) -> Vec<PathBuf> {
     let mut locations = Vec::new();
     let mut add = |dir: PathBuf| {
         if !dir.is_absolute()

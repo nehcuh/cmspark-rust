@@ -14,11 +14,12 @@ pub(crate) use tools::classify_raw_receipt;
 pub(crate) use tools::tests as tool_fixture;
 #[cfg(feature = "native-runtime")]
 pub(crate) use tools::{
-    BeforeRoundUpdate, DispatchOutcome, FinalResponseGate, MAX_TOOLS, OUTCOME_UNKNOWN_NOTICE,
-    PreflightDenial, RECOVERABLE_LIMIT_EXCEEDED, ReceiptClassification, ScrollExpectation,
-    ToolBudget, ToolDiagnostic, WALL_CLOCK_EXCEEDED, classify_raw_receipt_for_tool,
-    classify_settled_receipt_for_tool, is_side_effect_tool, receipt_proves_not_dispatched,
-    valid_create_tab_raw_data, valid_scroll_execution_evidence, validate_failure_receipt_schema,
+    BOARD_RECHECK, BeforeRoundUpdate, DispatchOutcome, FinalResponseGate, MAX_TOOLS,
+    OUTCOME_UNKNOWN_NOTICE, PreflightDenial, RECOVERABLE_LIMIT_EXCEEDED, ReceiptClassification,
+    ScrollExpectation, ToolBudget, ToolDiagnostic, WALL_CLOCK_EXCEEDED,
+    classify_raw_receipt_for_tool, classify_settled_receipt_for_tool, is_side_effect_tool,
+    receipt_proves_not_dispatched, valid_create_tab_raw_data, valid_scroll_execution_evidence,
+    validate_failure_receipt_schema,
 };
 
 use crate::transport::run;

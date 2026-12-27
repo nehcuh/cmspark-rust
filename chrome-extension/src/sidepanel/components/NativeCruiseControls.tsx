@@ -1,24 +1,36 @@
 import { useEffect, useRef, useState, type CSSProperties, type MouseEvent } from "react"
 import { tokens } from "../ui/tokens"
 import type { NativeChatState } from "../utils/native-chat"
-import { isCruiseSites, isUpgrade, isV2CruisePolicy, refreshCruise, requestCruise, type NativeCruise } from "../utils/native-cruise"
-import { AUTOPILOT_ARM_PHRASE, COMPOSER_CRUISE_SLOTS, tierShortLabel, type ComposerCruiseSlot } from "./autopilot-tier"
+import { isUpgrade, isV2CruisePolicy, parseCruiseSites, refreshCruise, requestCruise, requiresCruiseReview, scopeMatches, type CruiseScope, type NativeCruise, type PageRecovery } from "../utils/native-cruise"
+import { AUTOPILOT_ARM_PHRASE, COMPOSER_CRUISE_SLOTS, nativeCruiseLabel, tierShortLabel, type ComposerCruiseSlot } from "./autopilot-tier"
 
 const scopes: Record<ComposerCruiseSlot, string> = {
   off: "每次操作前由你确认。",
-  browser: "仅在限定站点内自动读取网页与结构、观察控件、滚动、翻页、等待和同源导航（单站点时可打开该站点首页）。列出全部标签页、悬停、双击、拖放、关闭标签仍逐次确认。",
-  full: "点击、填写、下拉选择、聚焦回车等可能改变页面或触发提交表单的操作仍逐次确认；敏感表单强制人工接管。",
-  full_protocol: "在限定站点内经逐次确认后，另允许打开受支持的跨站公开文档，或用网页中可见的纯收件人链接打开空白邮件草稿（不会发送邮件）。不允许任意执行脚本、系统命令或读写 Cookie。",
+  browser: "自动读取、滚动、翻页和同源跳转。列出全部标签页、打开跨站文档、点击、填写与提交仍需确认。",
+  full: "自动范围与网页巡航相同。点击、填写、选择和回车仍逐次确认，敏感表单交由你操作。",
+  full_protocol: "另可逐次确认通过网页中可见的纯收件人链接打开空白邮件草稿（不会发送邮件）。",
 }
 const limits = "仅适用于本次连接中新发起的普通本机模型对话，最长 8 小时或 300 次。截图、文件、任务委派和应用启动仍单独确认。"
 const reset = "更换模型、关闭工具、断开或新增连接后失效。"
 
+export function activeCruiseHint(status: NativeCruise) {
+  if (isV2CruisePolicy(status)) return "巡航范围内可自动阅读、翻页。点击、填写和提交仍需逐次确认。"
+  return status.tier === "browser" ? "旧版网页巡航可能自动列出和关闭标签页。" : "旧版授权可能自动点击、填写和关闭标签页。"
+}
+
+export function cruiseLabel(status: NativeCruise, tier = status.tier) {
+  return tier === "off" || isV2CruisePolicy(status) ? nativeCruiseLabel(tier) : "旧版" + tierShortLabel(tier)
+}
+
 export function cruiseSummary(status: NativeCruise) {
-  const label = tierShortLabel(status.tier)
-  const review = status.pending ? ` · 等待桌面批准「${tierShortLabel(status.pending)}」` : ""
+  if (status.pending_each) return "每次确认 · 等待桌面批准，浏览器工具尚未开启"
+  const label = cruiseLabel(status)
+  const review = status.pending ? ` · 等待桌面批准「${cruiseLabel(status, status.pending)}」` : ""
   if (status.tier === "off") return status.tools_enabled || status.pending ? label + review : "每次确认 · 浏览器工具未开启"
   const until = new Date(status.expires_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-  return `${label} · 剩余 ${status.remaining} 次 · 至 ${until}${review}`
+  const range = !isV2CruisePolicy(status) && !status.sites?.length ? " · 旧版未限定网站"
+    : status.scope?.kind === "all_supported" ? " · 不限网站" : ""
+  return `${label}${range} · 剩余 ${status.remaining} 次 · 至 ${until}${review}`
 }
 
 function useCruiseChange(status: NativeCruise) {
@@ -26,7 +38,7 @@ function useCruiseChange(status: NativeCruise) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   useEffect(() => () => current.current?.abort(), [])
-  const change = (event: MouseEvent, tier: ComposerCruiseSlot, phrase = "", sites = "") => {
+  const change = (event: MouseEvent, tier: ComposerCruiseSlot | "ask_each", phrase = "", sites: string | CruiseScope = "") => {
     if (!event.isTrusted || current.current) return
     const control = new AbortController()
     current.current = control
@@ -45,15 +57,51 @@ function useCruiseChange(status: NativeCruise) {
   return { busy, error, change }
 }
 
+export function CurrentPageRecovery({state, reason}: {state:PageRecovery; reason?:string}) {
+  return <div role="status" data-testid="page-permission-recovery"
+    style={{...note,margin:"6px 10px",padding:"8px 10px",borderRadius:10,background:tokens.bgMuted}}>
+    {state === "checking" ? "正在核对当前页权限，问题尚未发送。"
+      : state === "pending" ? "正在等待桌面批准，问题尚未发送。批准后请核对当前标签页，再点发送。"
+      : state === "unavailable" ? "当前页暂不可用，问题尚未发送。" + (reason || "请在桌面端核对模型和浏览器连接。")
+      : "当前连接无法确认网页权限，问题尚未发送。请先复制保留问题，在 chrome://extensions 重新加载 CMspark，再重新打开侧栏。若仍不可用，请更新扩展和桌面端。"}
+  </div>
+}
+
+export function CurrentPagePermission({status,canSend,onTextOnly}: {
+  status: NativeCruise; canSend:boolean; onTextOnly:()=>void
+}) {
+  const {busy,error,change} = useCruiseChange(status)
+  return <div style={{...note,margin:"6px 10px",padding:"8px 10px",borderRadius:10,background:tokens.bgMuted}}>
+    <div role="status">{status.pending_each
+      ? "请在桌面端批准。问题尚未发送，批准后请核对当前标签页，再点发送。"
+      : "浏览器工具未开启，问题尚未发送。可申请开启工具，每次操作前都会询问你。"}
+    </div>
+    <div style={{display:"flex",gap:6,flexWrap:"wrap",marginTop:6}}>
+      <button type="button" data-testid="page-confirm-each" disabled={busy}
+        onClick={event=>change(event,status.pending_each?"off":"ask_each")}
+        style={{...button,background:tokens.accentSoft,color:tokens.accentText}}>
+        {busy ? "提交中…" : status.pending_each ? "取消申请" : "申请每次确认"}
+      </button>
+      <button type="button" data-testid="page-text-only" disabled={!canSend}
+        onClick={event=>{ if (event.isTrusted && canSend) onTextOnly() }} style={button}>仅对话发送</button>
+    </div>
+    {(error || status.reason) && <div role="alert">{error || status.reason}</div>}
+  </div>
+}
+
 /** Keep a single-click stop next to the composer even with its picker closed. */
-export function StopCruise({ status }: { status: NativeCruise }) {
+export function StopCruise({ status, onStop }: { status: NativeCruise; onStop?: () => void }) {
   const { busy, error, change } = useCruiseChange(status)
-  const label = status.tier === "off" ? "取消巡航申请" : "关闭巡航并恢复每次确认"
+  const label = status.pending_each ? "取消每次确认申请" : status.tier === "off" ? "取消巡航申请" : "关闭巡航并恢复每次确认"
   useEffect(() => {
     if (error) window.dispatchEvent(new CustomEvent("cmspark:toast", { detail: error }))
   }, [error])
   return <button type="button" className="cm-cruise-revoke" data-testid="native-cruise-revoke" disabled={busy}
-    title={label} aria-label={label} onClick={event => change(event, "off")}
+    title={label} aria-label={label} onClick={event => {
+      if (!event.isTrusted) return
+      change(event, "off")
+      onStop?.()
+    }}
     style={{ ...button, minWidth: 30, minHeight: 30, padding: 0, borderRadius: 16, background: tokens.dangerSoft, color: tokens.danger }}>
     <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
       <rect x="3" y="3" width="10" height="10" fill="currentColor" rx="2" />
@@ -67,23 +115,33 @@ export function NativeCruiseControls({ status, chat, compact = false }: { status
   const { busy, error, change } = useCruiseChange(status)
   const [choice, setChoice] = useState<ComposerCruiseSlot | null>(null)
   const [phrase, setPhrase] = useState("")
-  const [sites, setSites] = useState(status.sites?.join(" ") ?? "")
+  const scoped = status.cruise_scope_v1 === true
+  const currentSites = status.scope?.kind === "sites" ? status.scope.sites : status.sites
+  const [sites, setSites] = useState(currentSites?.join(" ") ?? "")
+  const [kind, setKind] = useState<CruiseScope["kind"] | null>(null)
   const entry = useRef<HTMLInputElement>(null)
   const prefix = compact ? "composer-cruise" : "settings-cruise"
   const v2Policy = isV2CruisePolicy(status)
-  const canUpgrade = v2Policy && status.available && !status.pending
+  const canUpgrade = v2Policy && status.available && !status.pending && !status.pending_each
+  const canAsk = canUpgrade && status.confirm_each_v1 && status.tier === "off" && !status.tools_enabled &&
+    chat?.protocol === "local" && chat.ready && chat.authorized
   const matches = phrase.trim() === AUTOPILOT_ARM_PHRASE
-  const siteList = sites.trim() ? sites.trim().split(/\s+/) : []
-  const invalidSites = siteList.length === 0 || !isCruiseSites(siteList)
-  const maySubmit = matches && !invalidSites && !busy && canUpgrade
-  useEffect(() => { if (choice) entry.current?.focus() }, [choice])
+  const siteList = parseCruiseSites(sites)
+  const scope: CruiseScope | undefined = kind === "all_supported" ? {kind}
+    : kind === "sites" && siteList ? {kind, sites:siteList} : undefined
+  const changed = choice !== status.tier || !scopeMatches(scope,status.scope)
+  const review = choice && requiresCruiseReview(status,choice,scope)
+  const maySubmit = !!scope && changed && (scoped || matches) && !busy && canUpgrade
+  useEffect(() => { if (choice && kind === "sites") entry.current?.focus() }, [choice, kind])
   const pick = (event: MouseEvent, tier: ComposerCruiseSlot) => {
     if (busy || !event.isTrusted) return
+    if (tier === "off" && canAsk) return change(event,"ask_each")
     if (!v2Policy && tier !== "off") return
-    if (isUpgrade(status.tier, tier)) {
+    if (isUpgrade(status.tier, tier) || (scoped && tier !== "off" && tier === status.tier)) {
       if (!canUpgrade) return
       setChoice(tier)
-      setSites(status.sites?.join(" ") ?? "")
+      setSites(currentSites?.join(" ") ?? "")
+      setKind(scoped ? status.scope?.kind ?? null : "sites")
       setPhrase("")
     } else change(event, tier)
   }
@@ -92,71 +150,105 @@ export function NativeCruiseControls({ status, chat, compact = false }: { status
       {cruiseSummary(status)}
     </div>
     {chat?.protocol === "local" && chat.ready && <div style={note}>本机模型 · {chat.model_name}</div>}
-    {!!status.sites?.length && <div style={note}>当前仅限 {status.sites.join("、")}。列出标签页、检索对话和其他站点操作仍需确认，范围外邮件链接不可用。</div>}
+    {!!currentSites?.length && <div style={note}>当前仅限 {currentSites.join("、")}</div>}
+    {status.pending_scope && <div style={note}>申请范围 · {status.pending_scope.kind === "all_supported" ? "不限网站" : status.pending_scope.sites.join("、")}</div>}
+    {status.pending_each && <div style={{...note,...warning}}>
+      请在桌面端核对并批准。批准后，每次网页操作都会单独询问。
+      <button type="button" style={button} disabled={busy} onClick={event=>change(event,"off")}>取消申请</button>
+    </div>}
     {status.pending && <div style={{ ...note, ...warning }}>
-      请在申请后 90 秒内到桌面端「设置 → 浏览器扩展」核对模型、地址、权限和站点。批准前沿用原档位和原范围。
+      请在申请后 90 秒内回到桌面主窗口，核对模型、地址、权限和站点。批准前沿用原档位和原范围。
       <button type="button" style={{ ...button, marginTop: 6 }} disabled={busy}
         onClick={event => change(event, v2Policy ? status.tier : "off")}>取消申请</button>
     </div>}
-    {!v2Policy && <div style={{ ...note, ...warning }}>当前桌面端未协商 ActionClass v2 分级策略（旧版主机），暂不支持从此面板开启或升级巡航；如已有巡航生效，可随时点击恢复「每次确认」。</div>}
+    {!v2Policy && <div style={{ ...note, ...warning }}>
+      {status.tier !== "off" && activeCruiseHint(status)}
+      {status.tier !== "off" && "可点「每次确认」关闭巡航。"}
+      请更新桌面端后再申请巡航。
+    </div>}
     {status.reason && <div style={note}>{status.reason}</div>}
     {v2Policy && !status.available && !status.reason && <div style={note}>请连接一个已配对的扩展，并选择可用的本机模型。</div>}
     {choice ? <>
-      <strong style={{ fontSize: 14 }}>申请「{tierShortLabel(choice)}」</strong>
+      <strong style={{ fontSize: 14 }}>{choice === status.tier ? "更改网站范围" : nativeCruiseLabel(choice)}</strong>
+      {scoped ? <fieldset style={{ minWidth:0, margin:0, padding:0, border:0, display:"grid", gap:4 }}>
+        <legend style={note}>适用网站</legend>
+        <label style={option}>
+          <input type="radio" name={prefix + "-scope"} checked={kind==="sites"} disabled={busy}
+            data-testid={prefix + "-sites-only"} onChange={() => setKind("sites")} />
+          指定网站（推荐）
+        </label>
+        <label style={option}>
+          <input type="radio" name={prefix + "-scope"} checked={kind==="all_supported"} disabled={busy}
+            data-testid={prefix + "-all"} onChange={() => setKind("all_supported")} />
+          不限网站
+        </label>
+      </fieldset> : <div style={note}>此版本的桌面端仅支持指定网站。更新桌面端后可选择不限网站。</div>}
+      {kind === "all_supported" && <div style={note}>适用于所有受支持的 HTTPS 网站，包括已登录页面。</div>}
+      {kind === "sites" && <div style={{ ...note, display:"grid", gap:5 }}>
+        <label htmlFor={prefix+"-sites"}>添加 1 至 8 个 HTTPS 网站，用空格分隔</label>
+        <input type="text" ref={entry} id={prefix+"-sites"} value={sites} aria-invalid={!!sites && !siteList}
+          onChange={event => { setSites(event.target.value); setPhrase("") }}
+          disabled={busy} data-testid={prefix + "-sites"} autoComplete="off" spellCheck={false}
+          placeholder="example.com 或粘贴网址" maxLength={2048} style={{ boxSizing:"border-box", width:"100%", minWidth:0,
+            padding:"8px 10px", fontSize:13, color:tokens.text, background:tokens.bgElevated, borderRadius:8, border:"1px solid "+tokens.borderStrong }} />
+        {siteList ? <>
+          <span>仅按以下网站授权，不包含网址路径和参数</span>
+          {siteList.map(site => <button type="button" key={site} style={{ ...button, overflowWrap:"anywhere" }}
+            aria-label={"移除 "+site} disabled={busy}
+            onClick={() => { setSites(siteList.filter(s=>s!==site).join(" ")); setPhrase("") }}>{site} ×</button>)}
+          {review && siteList.length === 1 && <span>仅申请一个网站时，还可自动打开该站首页。</span>}
+        </> : !!sites && <span role="alert" style={{color:tokens.warningText}}>请检查网址和数量，暂不支持通配符、账号或非 HTTPS 地址。</span>}
+      </div>}
       <div style={{ ...note, ...warning }}>
         {COMPOSER_CRUISE_SLOTS.filter(tier => tier !== "off" && !isUpgrade(choice, tier)).map(tier => <div key={tier}>{scopes[tier]}</div>)}
       </div>
       <div style={note}>{limits}{reset}{!status.tools_enabled && "批准时将同时开启浏览器工具。"}</div>
-      {status.tier !== "off" && <div style={note}>升档时可更换限定站点名单，桌面批准后才生效，不支持无站点限制的全局巡航。</div>}
-      <label style={{ ...note, display: "grid", gap: 5 }}>
-        限定自动操作的站点（必填，1-8 个 HTTPS 站点）
-        <input type="text" value={sites} aria-invalid={invalidSites} onChange={event => { setSites(event.target.value); setPhrase("") }}
-          disabled={busy} data-testid={prefix + "-sites"} autoComplete="off" spellCheck={false}
-          placeholder="https://example.com" maxLength={2048} style={{ boxSizing:"border-box", width:"100%", minWidth:0,
-            padding:"8px 10px", fontSize:13, color:tokens.text, background:tokens.bgElevated, borderRadius:8, border:"1px solid "+tokens.borderStrong }} />
-        {invalidSites ? <span role="alert" style={{ color: tokens.warningText }}>请填写 1 至 8 个 HTTPS 站点，用空格分隔。请去掉路径、结尾斜线、通配符和重复项。</span>
-          : "仅限上述 1 至 8 个 HTTPS 站点（空格分隔）。列出全部标签页、点击、输入、悬停、拖放、关闭标签与其他站点操作仍逐次确认。"}
-      </label>
-      <label style={{ ...note, display: "grid", gap: 5 }}>
+      {!scoped && <label style={{ ...note, display: "grid", gap: 5 }}>
         输入「{AUTOPILOT_ARM_PHRASE}」后提交桌面确认
-        <input type="text" ref={entry} placeholder={AUTOPILOT_ARM_PHRASE} value={phrase} disabled={busy}
+        <input type="text" placeholder={AUTOPILOT_ARM_PHRASE} value={phrase} disabled={busy}
           data-testid={prefix + "-phrase"} autoComplete="off" spellCheck={false} maxLength={32}
           onChange={event => setPhrase(event.target.value)} style={{
             boxSizing: "border-box", width: "100%", minWidth: 0, padding: "8px 10px", fontSize: 14, color: tokens.text,
             background: tokens.bgElevated, borderRadius: 8, border: "1px solid " + tokens.borderStrong,
           }} />
-      </label>
+      </label>}
       {phrase && !matches && <div style={{ ...note, color: tokens.warningText }}>请核对确认词，输入时无需引号。</div>}
       <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
         <button type="button" disabled={busy} onClick={() => { setChoice(null); setPhrase("") }} style={button}>返回</button>
         <button type="button" disabled={!maySubmit} data-testid={prefix + "-arm-confirm"}
-          onClick={event => change(event, choice, phrase, sites)} style={{
+          onClick={event => { if (maySubmit && scope) change(event, choice, phrase, scoped ? scope : sites) }} style={{
             ...button, ...(maySubmit ? { background: tokens.actionPrimary, color: tokens.actionInk } : { cursor: "default", color: tokens.textMuted }),
-          }}>{busy ? "提交中…" : "提交桌面确认"}</button>
+          }}>{busy ? "提交中…" : maySubmit && !review ? "立即缩小范围" : "提交桌面确认"}</button>
       </div>
     </> : <>
       {COMPOSER_CRUISE_SLOTS.map(tier => {
-        const selected = tier === status.tier
-        const disabled = busy || selected || (!v2Policy && tier !== "off") || (!canUpgrade && isUpgrade(status.tier, tier))
+        const selected = tier === status.tier && (tier !== "off" || status.tools_enabled)
+        const ask = tier === "off" && canAsk
+        const disabled = busy || selected || (tier === "off" && status.tier === "off" && !ask) ||
+          (!v2Policy && tier !== "off") || (!canUpgrade && isUpgrade(status.tier, tier))
         return <button key={tier} type="button" data-testid={prefix + "-slot-" + tier}
           onClick={event => pick(event, tier)} disabled={disabled} aria-pressed={selected}
           style={{ ...button, textAlign: "left", display: "grid", gap: 4, padding: compact ? "8px 10px" : 12,
             background: selected ? tokens.accentSoft : tokens.bgMuted, color: selected ? tokens.accentText : tokens.text,
             cursor: disabled ? "default" : "pointer", opacity: disabled && !selected ? .62 : 1 }}>
           <span style={{ display: "flex", justifyContent: "space-between", gap: 8, fontWeight: 550 }}>
-            {tierShortLabel(tier)}{selected && <small>当前</small>}
+            {cruiseLabel(status, tier)}{ask ? <small>申请开启</small> : selected && <small>当前</small>}
           </span>
-          {!compact && <span style={note}>{v2Policy || tier === "off" ? scopes[tier] : "需升级桌面端并协商 ActionClass v2 后才可启用此档位。"}</span>}
+          {!compact && (v2Policy || tier === "off") && <span style={note}>{scopes[tier]}</span>}
         </button>
       })}
-      <div style={note}>{compact ? "升档需桌面确认。恢复「每次确认」可关闭巡航。" : limits + reset}</div>
-      {status.tier !== "off" && !status.pending && <div style={note}>仅修改站点时，请先恢复「每次确认」再申请。升档时可同时修改。</div>}
+      {v2Policy && <div style={note}>{compact ? "升档需桌面确认。恢复「每次确认」可关闭巡航。" : limits + reset}</div>}
+      {v2Policy && status.tier !== "off" && !status.pending && (scoped
+        ? <button type="button" disabled={busy} onClick={event=>pick(event,status.tier)} style={button}
+            data-testid={prefix+"-edit-scope"}>更改网站范围</button>
+        : <div style={note}>仅修改站点时，请先恢复「每次确认」再申请。升档时可同时修改。</div>)}
     </>}
     {error && <div role="alert" style={{ ...note, color: tokens.danger }}>{error}</div>}
   </div>
 }
 
 const note: CSSProperties = { fontSize: 12, lineHeight: 1.55, color: tokens.textSecondary, overflowWrap: "anywhere", fontWeight: 400 }
+const option: CSSProperties = { display:"flex", alignItems:"center", gap:6, fontSize:13, minHeight:32, cursor:"pointer" }
 const warning: CSSProperties = { padding: 10, color: tokens.warningText, background: tokens.warningSoft, borderRadius: 8 }
 const button: CSSProperties = {
   border: 0, minHeight: 34, padding: "7px 12px", borderRadius: 9, cursor: "pointer",

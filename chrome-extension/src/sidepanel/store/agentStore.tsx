@@ -14,6 +14,7 @@ import { registrySummaryFromMessage, type RegistryDiscoverySummary } from "../ut
 import { createContext, useContext, useReducer, type ReactNode, type Dispatch } from "react"
 import type { ConnectionState, Thread, Message, SkillMeta, OperationRecord, FailureEvent, HistoryReadState, LLMConfig, SendShortcut, SecurityConfirmationRequest, LogEntry, KnowledgeMeta, KnowledgeDocView, KnowledgeFolderMeta, KnowledgeDistribution, SkillSelectionMode, SecurityAuditEntry, McpServerMeta, McpSelectionMode, AppEntry, AppPresetStatus, AppEnumerateCandidate, AppAddWarning, ComputerTaskEventView, ComputerTaskState, ComputerModelState, ComputerModelProgress, ComputerModelLicenseDoor, VoiceBinaryError, VoiceBinaryProgress, VoiceModelState, VoiceModelProgress, VoiceSystemState, VoiceWhisperExecution, CapabilityLevel, FleetSnapshot, UserEnvPublic, LoopStatusView } from "../types"
 import { reduceComputerTaskEvent } from "../utils/computer-utils"
+import { fleetSelectionRevision, offlineFleetProgress, type OfflineFleet } from "../utils/fleet-progress"
 import type { KnowledgeDraftSuggestion } from "../utils/knowledge-preview"
 import { normalizeDocumentWarning } from "../utils/document-warning"
 import { acknowledgeSettingsSubmission, compareSettingsRevisions, createSettingsDraft, editSettingsDraft, receiveSettingsSnapshot, resolveSettingsConflict, type SettingsDraft, type SettingsSubmission } from "../utils/settings-draft"
@@ -520,6 +521,8 @@ export interface AgentState {
   modePin: CapabilityLevel | null
   /** ADR-015 FleetStrip — null until first fleet.status */
   fleet: FleetSnapshot | null
+  /** Display only, cleared on any new connection or conversation. */
+  offlineFleet?: OfflineFleet
   /**
    * Run-state W2-min: per-thread LLM/tool busy map (survives SET_ACTIVE_THREAD).
    * Keys are thread ids; true while turn/tools in flight for that thread.
@@ -595,16 +598,6 @@ export interface AgentState {
     budgetStopped: boolean
     at: number
   } | null
-  /**
-   * #513 fleet suggestion cards, per thread (NOT single-slot): switching threads
-   * must not drop another thread's pending card, and a background thread's
-   * fleet.suggest frame must not overwrite the one being viewed. Rendered for
-   * the ACTIVE thread only; cleared on accept/dismiss/thread removal.
-   */
-  fleetSuggestByThreadId: Record<
-    string,
-    { reason: string; subtasks: string[]; at: number; privateMaterial: boolean; sourceTaints?: number }
-  >
   /** Active LLM model runs per thread, separated from upload parsing/staging (`R34-P1-07`). */
   modelBusyByThreadId?: Record<string, boolean>
   /** Active upload parsing/staging per thread (including shared-peer views), separated from model runs (`R34-P1-07`). */
@@ -924,11 +917,6 @@ export type AgentAction =
   | { type: "CLEAR_CONTEXT_COMPACTED"; threadId: string }
   /** L-4 (#390): companion task_loop.status frame (sanitized view; verbatim render). */
   | { type: "SET_LOOP_STATUS"; threadId: string; view: LoopStatusView }
-  /** #505: chat.done.terminal on the unarmed 100-round cap. `null` clears. */
-  /** #513: companion fleet.suggest frame — keyed per thread (no active gate). */
-  | { type: "SET_FLEET_SUGGEST"; threadId: string; reason: string; subtasks: string[]; privateMaterial?: boolean; sourceTaints?: number }
-  /** #513: local clear on accept/dismiss (companion ack is idempotent sync). */
-  | { type: "CLEAR_FLEET_SUGGEST"; threadId: string }
   /** L-4 (#390): companion task_loop.suggest (non-blocking suggestion card). */
   | {
       type: "SET_LOOP_SUGGEST"
@@ -1108,7 +1096,6 @@ export const initialState: AgentState = {
   loopStatusByThreadId: {},
   runTerminalByThreadId: {},
   loopSuggest: null,
-  fleetSuggestByThreadId: {},
 }
 
 /** Panel-origin chat.user: optimistic temp id (or persist echo of that id). */
@@ -1193,15 +1180,27 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
       const historyRevision = state.codingHistoryConnectionRevision ?? 0
       const codingHistoryConnectionRevision = action.state !== "connected" && state.connectionState === "connected"
         ? historyRevision + 1 : historyRevision
+      // A short outage may be visible only to the connection broadcast, not
+      // getStatus. Retire live controls and private challenge data on either.
+      const fleetState = action.state === "connected" ? { offlineFleet: undefined } : {
+        offlineFleet: state.offlineFleet ?? offlineFleetProgress(
+          state.fleet, state.activeThreadId, state.threads.find(t => t.id === state.activeThreadId),
+        ),
+        fleet: null,
+        fleetListOpen: false,
+        inspectedWorkerId: null,
+        inspectTokenTail: "",
+        inspectLatestTool: "",
+        pendingSecurityConfirmations: [],
+      }
       // P1 C-RACE-02: drop sticky busy when companion disconnects — in-flight
       // map never gets chat.done/aborted over a dead socket.
-      // Management broadcasts observe history/connection only. The existing
-      // status action retains ownership of chat busy/stream cleanup.
+      // Only the status action owns chat busy/stream cleanup.
       if (action.type === "SET_CONNECTION" && action.state === "disconnected") {
         return {
           ...state,
           workspaceHints: null,
-          fleet: null,
+          ...fleetState,
           connectionState: action.state,
           desktopMaximumExpiresAt: null,
           desktopLaunchOnly: false,
@@ -1232,7 +1231,6 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
           streamingReasoning: "",
           overlayStandby: null,
           computerTask: null,
-          pendingSecurityConfirmations: [],
           pendingThreadFork: null,
         }
       }
@@ -1244,7 +1242,7 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
       const leavingConnected =
         action.state === "disconnected" ||
         (action.state !== "connected" && state.connectionState === "connected")
-      return { ...state, connectionState: action.state, codingHistoryConnectionRevision,
+      return { ...state, ...fleetState, connectionState: action.state, codingHistoryConnectionRevision,
         ...(action.state !== "connected" ? {
           configRevision: null, configEpochInvalid: false, nativeChat: undefined, nativeCruise: undefined,
           loopStatusByThreadId: {}, loopSuggest: null,
@@ -2260,37 +2258,6 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
         },
       }
     }
-    case "SET_FLEET_SUGGEST": {
-      // #513: keyed per thread — a background thread's frame must not touch the
-      // viewed card, and switching back restores its own entry. ≥2 subtasks is
-      // the defense-in-depth twin of the useWebSocket gate.
-      if (!action.threadId) return state
-      const subtasks = Array.isArray(action.subtasks)
-        ? action.subtasks.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
-        : []
-      if (subtasks.length < 2) return state
-      return {
-        ...state,
-        fleetSuggestByThreadId: {
-          ...state.fleetSuggestByThreadId,
-          [action.threadId]: {
-            reason: typeof action.reason === "string" ? action.reason : "",
-            subtasks,
-            at: Date.now(),
-            privateMaterial: action.privateMaterial !== false,
-            ...(typeof action.sourceTaints === "number" && Number.isSafeInteger(action.sourceTaints)
-              ? { sourceTaints: action.sourceTaints }
-              : {}),
-          },
-        },
-      }
-    }
-    case "CLEAR_FLEET_SUGGEST": {
-      if (!action.threadId) return state
-      if (!state.fleetSuggestByThreadId[action.threadId]) return state
-      const { [action.threadId]: _droppedFleet, ...restFleet } = state.fleetSuggestByThreadId
-      return { ...state, fleetSuggestByThreadId: restFleet }
-    }
     case "SET_LOOP_SUGGEST": {
       if (!action.threadId) return state
       // Only the ACTIVE thread's card renders; a stale frame for a background
@@ -2567,6 +2534,7 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
       return { ...state, voiceRealtimeStreaming: enabled }
     }
     case "ADD_SECURITY_CONFIRMATION":
+      if (state.connectionState !== "connected") return state
       return {
         ...state,
         pendingSecurityConfirmations: [
@@ -3247,10 +3215,12 @@ export function agentReducer(state: AgentState, action: AgentAction): AgentState
         activeThreadSelectionRevision: state.activeThreadSelectionRevision + 1 }
     }
     case "SET_FLEET": {
+      if (state.connectionState !== "connected") return state
+      const revision = fleetSelectionRevision(state)
       const followup = action.fleet?.native_followup
-      if (followup && (followup.thread_id !== state.activeThreadId || followup.selection_revision !== state.activeThreadSelectionRevision)) return state
+      if (followup && (followup.thread_id !== state.activeThreadId || followup.selection_revision !== revision)) return state
       const prior = state.fleet?.native_followup
-      const fleet = action.fleet && !action.fleet.native_followup && prior && prior.thread_id === state.activeThreadId && prior.selection_revision === state.activeThreadSelectionRevision
+      const fleet = action.fleet && !action.fleet.native_followup && prior && prior.thread_id === state.activeThreadId && prior.selection_revision === revision
         ? { ...action.fleet, native_followup: prior } : action.fleet
       return { ...state, fleet }
     }

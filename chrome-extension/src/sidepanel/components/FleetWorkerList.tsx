@@ -7,44 +7,41 @@ import { threadHistoryRequestId } from "../../utils/thread-history"
 import type { FleetWorkerView } from "../types"
 import { tokens } from "../ui/tokens"
 import { sendFleetChoice } from "./FleetFollowupChoice"
+import { workerStatusLabel } from "../utils/fleet-progress"
 import {
   buildFleetStopAllMessage,
+  type FleetScope,
   resolveFleetScope,
   workersInFleetScope,
 } from "../utils/thread-busy"
 
-const TASK_STATUS_LABELS: Record<string, string> = {
-  queued: "排队中", running: "运行中", not_started: "尚未启动", needs_collection: "待回收结果",
-  collection_unavailable: "报告暂不可读，等待重收", collection_review: "报告待核对，可手动重新收取",
-  completed: "已交还结果", partial: "部分结果", round_limit: "轮数已达上限", interrupted: "已中断",
-  external_effect_unconfirmed: "外部效果待核对",
-  external_effect_reviewed: "已核对外部效果",
-  aborted: "已取消", error: "出错", failed: "未完成", security_halt: "安全阻断", circuit_breaker: "重复失败后停止", timeout: "已超时", closed: "已回收",
-}
+export { workerStatusLabel }
 
-function statusLabel(status: string | undefined, llmActive?: boolean, mapBusy?: boolean, taskStatus?: string): string {
-  if (taskStatus === "external_effect_unconfirmed" || taskStatus === "external_effect_reviewed") return TASK_STATUS_LABELS[taskStatus]
-  if (taskStatus === "closed") return TASK_STATUS_LABELS.closed
-  if (status === "holding_tabs") return "持锁中"
-  if (status === "paused") return "已暂停"
-  if (taskStatus && Object.hasOwn(TASK_STATUS_LABELS, taskStatus)) return TASK_STATUS_LABELS[taskStatus]
-  if (llmActive || mapBusy) return "处理中"
-  if (status === "idle") return "空闲"
-  return status || "—"
-}
-
-function statusColor(status: string | undefined, busy?: boolean): string {
-  if (status === "holding_tabs") return "#f59e0b"
-  if (status === "paused") return "#60a5fa"
-  if (busy) return "#f59e0b"
-  if (status === "idle") return "#34d399"
-  return tokens.textMuted || "#9ca3af"
+export function FleetStopButton({ scope, workers }: { scope: FleetScope; workers: FleetWorkerView[] }) {
+  const { confirmText, stopTitle, ...payload } = buildFleetStopAllMessage(scope)
+  const available = scope.kind !== "none" && workers.some(w =>
+    w.agent_role === "worker" && w.task_status !== "closed" && (!w.single_shot || w.llm_active))
+  return (
+    <button
+      type="button"
+      style={{ ...styles.dangerBtn, opacity: available ? 1 : 0.55, cursor: available ? "pointer" : "default" }}
+      disabled={!available}
+      title={available ? stopTitle : "当前没有可停止的子任务"}
+      onClick={() => {
+        if (available && window.confirm(confirmText)) chrome.runtime.sendMessage(payload)
+      }}
+    >
+      停止本组子任务
+    </button>
+  )
 }
 
 export function FleetWorkerList({
   onClose,
+  inline = false,
 }: {
   onClose?: () => void
+  inline?: boolean
 }) {
   const { state, dispatch } = useAgentStore()
   const fleet = state.fleet
@@ -94,35 +91,15 @@ export function FleetWorkerList({
     dispatch({ type: "SET_INSPECT_WORKER", workerId: w.id })
   }
 
-  const stopBuilt = useMemo(() => buildFleetStopAllMessage(scope), [scope])
-
-  const stopAll = () => {
-    if (!window.confirm(stopBuilt.confirmText)) {
-      return
-    }
-    const payload: {
-      type: "fleet.stop_all"
-      orchestrator_run_id?: string
-      parent_thread_id?: string
-    } = { type: "fleet.stop_all" }
-    if (stopBuilt.orchestrator_run_id) {
-      payload.orchestrator_run_id = stopBuilt.orchestrator_run_id
-    }
-    if (stopBuilt.parent_thread_id) {
-      payload.parent_thread_id = stopBuilt.parent_thread_id
-    }
-    chrome.runtime.sendMessage(payload)
-  }
-
   const emptyHint =
     scope.kind === "none"
-      ? "当前会话没有子任务。其它会话残留的 worker 不会显示在此。"
-      : "暂无 worker。spawn_worker 批准后会出现在此。"
+      ? "当前对话没有子任务。"
+      : "批准分工后，子任务会显示在这里。"
 
   return (
     <div style={styles.panel} data-fleet-worker-list>
       <div style={styles.panelHead}>
-        <span>子任务 / Workers</span>
+        <span>本组子任务</span>
         <div style={{ display: "flex", gap: 6 }}>
           <button
             type="button"
@@ -131,35 +108,28 @@ export function FleetWorkerList({
           >
             刷新
           </button>
-          <button type="button" style={styles.link} onClick={() => onClose?.()}>
+          {onClose && <button type="button" style={styles.link} onClick={onClose}>
             关闭
-          </button>
+          </button>}
         </div>
       </div>
       {workers.length === 0 && <div style={styles.empty}>{emptyHint}</div>}
       <ul style={styles.list}>
         {workers.map((w) => {
-          const busy = !!state.threadBusyById[w.id] || !!w.llm_active
+          const warning = w.pending_handback || w.task_status === "interrupted" || w.task_status === "external_effect_unconfirmed"
           const parentId = w.parent_thread_id
           const reviewId = w.external_effect_review_id
           return (
             <li key={w.id} style={styles.item}>
               <div style={styles.row}>
-                <span style={{ fontWeight: 600, fontSize: 11 }}>
-                  {w.agent_role === "orchestrator" ? "🎯 " : "⚙️ "}
+                <span style={{ fontWeight: 600, fontSize: 12, overflowWrap: "anywhere" }}>
                   {w.alias || w.id.slice(0, 8)}
-                  {w.worker_role_label ? ` · ${w.worker_role_label}` : ""}
+                  {w.worker_role_label && w.worker_role_label !== w.alias ? ` · ${w.worker_role_label}` : ""}
                 </span>
-                <span style={{ fontSize: 10, color: w.task_status === "external_effect_unconfirmed" ? tokens.warningText : statusColor(w.status, busy) }}>
-                  {statusLabel(w.status, w.llm_active, state.threadBusyById[w.id], w.task_status)}
+                <span style={{ flexShrink: 0, maxWidth: "52%", fontSize: 12, color: warning ? tokens.warningText : tokens.textSecondary }}>
+                  {workerStatusLabel(w, state.threadBusyById[w.id])}
                   {w.parent_wait_timed_out && w.task_status === "running" ? " · 主对话已先汇总" : ""}
                 </span>
-              </div>
-              <div style={styles.sub}>
-                {w.id.slice(0, 12)}…
-                {w.tab_locks?.length
-                  ? ` · tabs: ${w.tab_locks.map((t) => t.tab_id).join(",")}`
-                  : ""}
               </div>
               {w.task_status === "external_effect_unconfirmed" && (
                 <div style={{ ...styles.sub, color: tokens.warningText }}>
@@ -214,7 +184,7 @@ export function FleetWorkerList({
                   ))}
                 {(!w.single_shot || w.llm_active) && w.task_status !== "closed" && <button
                   type="button"
-                  style={{ ...styles.smallBtn, color: "#b91c1c" }}
+                  style={{ ...styles.smallBtn, color: tokens.danger }}
                   onClick={() => {
                     chrome.runtime.sendMessage({
                       type: "chat.abort",
@@ -270,20 +240,8 @@ export function FleetWorkerList({
           </ul>
         </div>
       )}
-      <div style={styles.footer}>
-        <button
-          type="button"
-          style={styles.dangerBtn}
-          onClick={stopAll}
-          disabled={workers.filter((w) => w.agent_role === "worker").length === 0}
-          title={
-            workers.filter((w) => w.agent_role === "worker").length === 0
-              ? "当前会话无子任务可停"
-              : stopBuilt.stopTitle
-          }
-        >
-          全停
-        </button>
+      {!inline && <div style={styles.footer}>
+        <FleetStopButton scope={scope} workers={workers} />
         <button
           type="button"
           style={styles.link}
@@ -291,7 +249,7 @@ export function FleetWorkerList({
         >
           确认台
         </button>
-      </div>
+      </div>}
     </div>
   )
 }
@@ -395,7 +353,7 @@ const styles: Record<string, React.CSSProperties> = {
     overflow: "auto",
     borderRadius: 10,
     boxShadow: "0 8px 28px rgba(0,0,0,0.18)",
-    background: tokens.bgElevated || "#fff",
+    background: tokens.bgElevated,
   },
   panel: {
     padding: "8px 10px 10px",
@@ -405,7 +363,7 @@ const styles: Record<string, React.CSSProperties> = {
     display: "flex",
     justifyContent: "space-between",
     alignItems: "center",
-    fontSize: 10,
+    fontSize: 12,
     color: tokens.textMuted,
     margin: "4px 0 6px",
   },
@@ -419,13 +377,14 @@ const styles: Record<string, React.CSSProperties> = {
     gap: 6,
   },
   item: {
-    border: `1px solid ${tokens.border || "#e5e7eb"}`,
+    border: `1px solid ${tokens.border}`,
     borderRadius: 6,
     padding: 6,
-    background: "#fff",
+    background: tokens.bgElevated,
+    color: tokens.text,
   },
   row: { display: "flex", justifyContent: "space-between", gap: 6 },
-  sub: { fontSize: 9, color: tokens.textMuted, marginTop: 2 },
+  sub: { fontSize: 11, color: tokens.textMuted, marginTop: 2 },
   actions: { display: "flex", gap: 4, marginTop: 4, flexWrap: "wrap" },
   inspectPanel: {
     marginTop: 6,
@@ -434,7 +393,7 @@ const styles: Record<string, React.CSSProperties> = {
     border: `1px solid ${tokens.border}`,
     background: tokens.bgMuted,
   },
-  inspectBrief: { fontSize: 11, color: tokens.text, lineHeight: 1.45 },
+  inspectBrief: { fontSize: 11, color: tokens.text, lineHeight: 1.45, overflowWrap: "anywhere" },
   inspectMeta: { fontSize: 10, color: tokens.textMuted, marginTop: 2 },
   inspectTail: {
     margin: "4px 0 0",
@@ -451,11 +410,11 @@ const styles: Record<string, React.CSSProperties> = {
     color: tokens.text,
   },
   smallBtn: {
-    fontSize: 10,
-    padding: "2px 6px",
+    fontSize: 12,
+    padding: "4px 6px",
     borderRadius: 4,
-    border: `1px solid ${tokens.border || "#e5e7eb"}`,
-    background: "#f9fafb",
+    border: `1px solid ${tokens.border}`,
+    background: tokens.bgMuted,
     cursor: "pointer",
     color: tokens.text,
   },
@@ -464,22 +423,26 @@ const styles: Record<string, React.CSSProperties> = {
     background: "transparent",
     color: tokens.accent,
     cursor: "pointer",
-    fontSize: 10,
-    padding: "2px 4px",
+    fontSize: 12,
+    padding: "4px",
   },
   footer: {
+    position: "sticky",
+    bottom: 0,
+    background: tokens.bgElevated,
+    padding: "6px 0",
     display: "flex",
     gap: 8,
     marginTop: 10,
     alignItems: "center",
   },
   dangerBtn: {
-    fontSize: 10,
-    padding: "4px 10px",
+    fontSize: 11,
+    flexShrink: 0,
+    padding: "4px 6px",
     borderRadius: 6,
-    border: "1px solid #fecaca",
-    background: "#fef2f2",
-    color: "#b91c1c",
-    cursor: "pointer",
+    border: `1px solid ${tokens.dangerBorder}`,
+    background: tokens.dangerSoft,
+    color: tokens.danger,
   },
 }

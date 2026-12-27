@@ -81,10 +81,15 @@ fn permitted(id: &str, name: &str) -> bool {
 
 type Pixels = (usize, usize, Zeroizing<Vec<u8>>);
 fn encode(image: &CGImage) -> Option<Pixels> {
-    encode_limited(image, 1920, 1920 * 1920)
+    encode_limited(image, 1920, 1920 * 1920, 6 * 1024 * 1024)
 }
 
-pub(crate) fn encode_limited(image: &CGImage, max_edge: usize, max_area: usize) -> Option<Pixels> {
+pub(crate) fn encode_limited(
+    image: &CGImage,
+    max_edge: usize,
+    max_area: usize,
+    max_bytes: usize,
+) -> Option<Pixels> {
     let (w, h) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
     if !(2..=max_edge).contains(&w) || !(2..=max_edge).contains(&h) || w.checked_mul(h)? > max_area
     {
@@ -95,7 +100,7 @@ pub(crate) fn encode_limited(image: &CGImage, max_edge: usize, max_area: usize) 
     let png = unsafe {
         rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())?
     };
-    if png.length() > 6 * 1024 * 1024 {
+    if png.length() > max_bytes {
         return None;
     }
     Some((w, h, Zeroizing::new(png.to_vec())))

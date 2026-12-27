@@ -114,6 +114,11 @@ fn learn_selected_history_hold_out_an_example_then_save_and_reopen(cx: &mut Test
         w.render_frame(cx);
         w.click(("reserve", 1usize), cx);
         w.render_frame(cx);
+        // The held-out excerpt must never become the future input. Opt in to
+        // the other excerpt separately, before deriving the method.
+        assert!(w.find(("future-input", 0usize)).visible());
+        w.click(("future-input", 0usize), cx);
+        w.render_frame(cx);
         w.click("learn-assistant", cx);
     })
     .unwrap();
@@ -135,6 +140,25 @@ fn learn_selected_history_hold_out_an_example_then_save_and_reopen(cx: &mut Test
         );
         assert!(s.local.as_ref().unwrap().methods().unwrap().is_empty());
         w.render_frame(cx);
+        // Changing A to trial-only after learning must not silently retain
+        // learned rules derived from A. Returning restores the full draft.
+        w.click(("reserve", 0usize), cx);
+        w.render_frame(cx);
+        let copy = &app.read(cx).delivery_editor;
+        assert!(copy.instructions.read(cx).value().is_empty());
+        assert!(copy.future_inputs().is_empty());
+        assert_eq!(copy.trial_inputs().len(), 2);
+        w.click("restore-assistant-draft", cx);
+        w.render_frame(cx);
+        assert_eq!(
+            app.read(cx)
+                .delivery_editor
+                .instructions
+                .read(cx)
+                .value()
+                .as_ref(),
+            "按周汇总事项"
+        );
         w.click("save-assistant", cx);
         w.render_frame(cx);
         let id = {
@@ -145,7 +169,8 @@ fn learn_selected_history_hold_out_an_example_then_save_and_reopen(cx: &mut Test
             let m = db.delivery_method(id).unwrap().unwrap();
             let data = db.resolve_method(&m).unwrap();
             assert_eq!(data.len(), 1);
-            assert!(data[0].text.contains("留样材料"));
+            assert!(data[0].text.contains("每周五组织复盘"));
+            assert!(!data[0].text.contains("留样材料"));
             assert!(db.schedules().unwrap().is_empty());
             id
         };
@@ -154,9 +179,123 @@ fn learn_selected_history_hold_out_an_example_then_save_and_reopen(cx: &mut Test
         w.click(("open-assistant", id as usize), cx);
         assert!(app.read(cx).page == Page::Tasks);
         assert_eq!(app.read(cx).studio.plans.active.as_ref().unwrap().id, id);
+        w.render_frame(cx);
+        w.click("preview-sources", cx);
+        let s = app.read(cx);
+        let (_, preview) = s.delivery_editor.preview.as_ref().unwrap();
+        assert_eq!(preview.len(), 1);
+        assert!(preview[0].text.contains("每周五组织复盘"));
+        let db = s.local.as_ref().unwrap();
+        let batch = db.plan(Some(id)).unwrap().unwrap().draft_batch().unwrap();
+        let payload = db.delivery_batch(id, batch).unwrap().0;
+        assert!(payload.contains("每周五组织复盘"));
+        assert!(!payload.contains("留样材料") && !payload.contains("其他会话"));
     })
     .unwrap();
     server.join().unwrap();
+}
+
+#[gpui_kit::test]
+fn reserving_material_does_not_silently_choose_another_input(cx: &mut TestAppContext) {
+    let (win, app) = fixture(cx, false);
+    cx.simulate_window_resize(win, size(px(1100.), px(2100.)));
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            let db = s.local.as_mut().unwrap();
+            let a = conversation(db, "用于归纳", "每周例会");
+            let b = conversation(db, "仅供试跑", "留样原文");
+            s.add_material(a, w, cx);
+            s.add_material(b, w, cx);
+            s.delivery_editor.set_method("周报", "核对事项", w, cx);
+        });
+        w.render_frame(cx);
+        w.click(("reserve", 1usize), cx);
+        w.render_frame(cx);
+        w.click("save-assistant", cx);
+        let s = app.read(cx);
+        let db = s.local.as_ref().unwrap();
+        let id = s.studio.plans.active.as_ref().unwrap().id;
+        let method = db.delivery_method(id).unwrap().unwrap();
+        assert!(method.links.is_empty(), "保存方法时没有选择以后运行的材料");
+        let batch = db.plan(Some(id)).unwrap().unwrap().draft_batch().unwrap();
+        let payload = db.delivery_batch(id, batch).unwrap().0;
+        assert!(!payload.contains("用于归纳") && !payload.contains("留样原文"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn switching_assistants_preserves_unsaved_input_on_return_and_load_failure(
+    cx: &mut TestAppContext,
+) {
+    let (win, app) = fixture(cx, false);
+    cx.simulate_window_resize(win, size(px(1100.), px(2100.)));
+    cx.update_window(win, |_, w, cx| {
+        let id = app.update(cx, |s, cx| {
+            let db = s.local.as_mut().unwrap();
+            let draft = conversation(db, "正在编辑", "保留这份摘录");
+            let old = conversation(db, "旧助手", "将要归档的材料");
+            let saved = db
+                .save_method(
+                    "已保存",
+                    "旧版方法",
+                    &[db.material(old).unwrap()],
+                    false,
+                    &[],
+                )
+                .unwrap();
+            db.archive(true).unwrap();
+            s.add_material(draft, w, cx);
+            s.delivery_editor
+                .set_method("草稿", "尚未保存的方法", w, cx);
+            saved
+        });
+        w.render_frame(cx);
+        w.click(("future-input", 0usize), cx);
+        w.render_frame(cx);
+        w.click(("reuse-assistant", id as usize), cx);
+        w.render_frame(cx);
+        assert_eq!(
+            app.read(cx).delivery_editor.name.read(cx).value().as_ref(),
+            "已保存"
+        );
+        w.click("restore-assistant-draft", cx);
+        w.render_frame(cx);
+        let d = &app.read(cx).delivery_editor;
+        assert_eq!(d.name.read(cx).value().as_ref(), "草稿");
+        assert_eq!(d.future_inputs().len(), 1);
+        w.click(("open-assistant", id as usize), cx);
+        w.render_frame(cx);
+        w.click("edit-assistant", cx);
+        let s = app.read(cx);
+        assert!(s.page == Page::Tasks);
+        assert!(s.notice.contains("材料"));
+        let d = &s.delivery_editor;
+        assert_eq!(d.name.read(cx).value().as_ref(), "草稿");
+        assert_eq!(d.instructions.read(cx).value().as_ref(), "尚未保存的方法");
+        assert!(d.future_inputs()[0].text.contains("保留这份摘录"));
+        assert_eq!(s.local.as_ref().unwrap().methods().unwrap().len(), 1);
+
+        // Saving a separate copy also restores the draft, including its
+        // future inputs. Neither copy inherits the other's input selection.
+        app.update(cx, |s, cx| s.page(Page::Library, w, cx));
+        w.render_frame(cx);
+        w.click(("reuse-assistant", id as usize), cx);
+        w.render_frame(cx);
+        w.click("save-assistant", cx);
+        let s = app.read(cx);
+        assert!(s.page == Page::Tasks);
+        let copy = s.studio.plans.active.as_ref().unwrap().id;
+        assert_ne!(id, copy);
+        let db = s.local.as_ref().unwrap();
+        assert!(db.delivery_method(copy).unwrap().unwrap().links.is_empty());
+        assert_eq!(db.methods().unwrap().len(), 2);
+        let d = &s.delivery_editor;
+        assert_eq!(d.name.read(cx).value().as_ref(), "草稿");
+        assert!(d.future_inputs()[0].text.contains("保留这份摘录"));
+        assert!(d.drafts.is_empty());
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -173,18 +312,36 @@ fn leaving_or_changing_input_revokes_pending_requests(cx: &mut TestAppContext) {
             s.model
                 .update(cx, |v, cx| v.set_value("test-learner", w, cx));
             s.settings(true, w, cx);
-            if let Some(recv) = s.current_receiver()
-                && let Some(db) = s.local.as_ref()
-            {
-                db.grant_receiver_category(
-                    &recv,
-                    crate::store::taints::DataCategory::LocalFilesDisclosure,
-                )
-                .unwrap();
-            }
             let db = s.local.as_mut().unwrap();
             let id = conversation(db, "整理", "按时间复盘");
             s.add_material(id, w, cx);
+        });
+    })
+    .unwrap();
+    for answer in ["取消", "确认授权"] {
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| s.try_assistant(Mode::Learn, w, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |s, _| s.host.research_prompt.is_some()));
+        cx.simulate_prompt_answer(answer);
+        cx.run_until_parked();
+        app.read_with(cx, |s, _| {
+            assert!(s.page == Page::Library);
+            assert_eq!(s.delivery_editor.materials.len(), 1);
+            assert!(s.delivery_editor.stop.is_none());
+            assert!(s.host.research_prompt.is_none());
+            assert!(s.notice.contains(if answer == "取消" {
+                "未授权"
+            } else {
+                "尚未发送"
+            }));
+        });
+        assert!(socket.accept().is_err());
+    }
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
             s.try_assistant(Mode::Learn, w, cx);
             s.page(Page::Tasks, w, cx);
             s.page(Page::Library, w, cx)
@@ -213,22 +370,26 @@ fn leaving_or_changing_input_revokes_pending_requests(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn team_trial_is_bounded_isolated_and_saved_only_after_adoption(cx: &mut TestAppContext) {
     let (win, app) = fixture(cx, false);
+    cx.simulate_window_resize(win, size(px(1120.), px(3000.)));
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
-        for stage in 0..4 {
+        // A rejected summary must not force the user to pay for the three
+        // valid responses again. The fifth request must contain both reports.
+        for stage in 0..5 {
             crate::inference::tests::serve_on(listener.try_clone().unwrap(),move|socket,_,body|{
                 let req: Value=serde_json::from_slice(&body).unwrap();
                 assert!(req.get("tools").is_none());
                 let data:Value=serde_json::from_str(req["messages"][1]["content"].as_str().unwrap()).unwrap();
-                assert_eq!(stage==3,data.get("reports").is_some());
+                assert_eq!(stage>=3,data.get("reports").is_some());
                 assert_eq!(matches!(stage,1|2),data.get("role").is_some());
                 assert_eq!(data["materials"].as_array().unwrap().len(),1);
-                if stage==3 {
+                if stage>=3 {
                     assert_eq!(data["reports"][0][0]["text"],"核对 1");
                     assert_eq!(data["reports"][1][0]["text"],"核对 2");
                 }
-                let event=json!({"items":[{"source":1,"quote":"周五交付","text":format!("核对 {stage}")}]});
+                let quote = if stage==3 { "捏造引文" } else { "周五交付" };
+                let event=json!({"items":[{"source":1,"quote":quote,"text":format!("核对 {stage}")}]});
                 let chunk=json!({"choices":[{"delta":{"content":event.to_string()}}]});
                 write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {chunk}\n\ndata: [DONE]\n\n").unwrap();
             }).1.join().unwrap();
@@ -252,9 +413,17 @@ fn team_trial_is_bounded_isolated_and_saved_only_after_adoption(cx: &mut TestApp
             let origin = conversation(s.local.as_mut().unwrap(), "本周进度", "周五交付");
             s.add_material(origin, w, cx);
             s.delivery_editor.set_method("周报", "核对进度", w, cx);
-            s.delivery_editor.team = vec!["expert-project-manager".into(), "expert-qa".into()];
-            s.try_assistant(Mode::Compare, w, cx);
         });
+        w.render_frame(cx);
+        w.click("team-open", cx);
+        let packs = app.read(cx).local.as_ref().unwrap().packs().unwrap();
+        for tag in ["expert-project-manager", "expert-qa"] {
+            let i = packs.iter().position(|p| p["id"] == tag).unwrap();
+            w.render_frame(cx);
+            w.click(("choose-team", i), cx);
+        }
+        w.render_frame(cx);
+        w.click("run-team", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -262,27 +431,288 @@ fn team_trial_is_bounded_isolated_and_saved_only_after_adoption(cx: &mut TestApp
     cx.run_until_parked();
     cx.update_window(win, |_, w, cx| {
         app.update(cx, |s, cx| {
-            let d = &mut s.delivery_editor;
+            let raw = s.local.as_ref().unwrap().delivery_stack().unwrap();
+            assert_eq!(raw.len(), 1);
+            assert!(!raw[0].contains("127.0.0.1"));
+            assert!(!raw[0].contains("本周进度"));
+            assert!(!raw[0].contains("捏造引文"));
+            s.delivery_editor = super::Editor::new(w, cx);
+            s.restore_delivery(w, cx);
+            let d = &s.delivery_editor;
             assert!(d.stop.is_none());
-            assert!(d.outcome.is_some(), "{}", s.notice);
-            assert_eq!(d.outcome.as_ref().unwrap().1.rows.len(), 4);
-            assert!(!d.current_team(cx));
-            d.team_adopted = true;
-            assert!(d.current_team(cx));
-            s.save_assistant(w, cx);
+            assert_eq!(d.partial.as_ref().unwrap().1.rows.len(), 3);
+            // A duplicate "update excerpt" must not restart all four calls.
+            s.add_material(d.materials[0].link.origin.clone(), w, cx);
+            assert_eq!(s.delivery_editor.partial.as_ref().unwrap().1.rows.len(), 3);
+        });
+        w.render_frame(cx);
+        assert!(w.find(("discuss-review", 0usize)).visible());
+        let resume = w.find("continue-team").bounds();
+        let restart = w.find("run-team").bounds();
+        assert!(resume.top() < restart.top() || resume.right() <= restart.left());
+        w.click("continue-team", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("取消");
+    cx.run_until_parked();
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("save-assistant", cx);
+        w.render_frame(cx);
+        w.click("open-comparison", cx);
+        w.render_frame(cx);
+        app.update(cx, |s, cx| {
+            assert!(s.delivery_editor.comparison_copy);
+            let target = s.delivery_editor.partial.as_ref().unwrap().2.clone();
+            s.delivery_editor.partial.as_mut().unwrap().2 = "changed-model".into();
+            s.run_assistant(Mode::Compare, true, w, cx);
+            assert!(s.delivery_editor.stop.is_none());
+            assert!(s.notice.contains("模型已变化"));
+            s.delivery_editor.partial.as_mut().unwrap().2 = target;
+        });
+        w.render_frame(cx);
+        w.click("continue-team", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("确认发送");
+    cx.run_until_parked();
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(!app.read(cx).delivery_editor.current_team(cx));
+        w.click("retain-team", cx);
+        w.render_frame(cx);
+        w.click("run-team", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("取消");
+    cx.run_until_parked();
+    cx.update_window(win, |_, w, cx| {
+        let d = &app.read(cx).delivery_editor;
+        assert!(d.stop.is_none());
+        assert!(d.current_team(cx));
+        let rows = &d.outcome.as_ref().unwrap().1.rows;
+        assert_eq!(rows.len(), 4);
+        assert!(rows[3].body.contains("核对 4"));
+        w.render_frame(cx);
+        w.click("save-assistant", cx);
+        app.update(cx, |s, cx| {
             let db = s.local.as_ref().unwrap();
             let id = s.studio.plans.active.as_ref().unwrap().id;
             let m = db.delivery_method(id).unwrap().unwrap();
             assert_eq!(m.reviewers, ["expert-project-manager", "expert-qa"]);
             assert!(db.schedules().unwrap().is_empty());
+            assert!(db.delivery_stack().unwrap().is_empty());
+            assert!(db.has_comparison(id).unwrap());
+            s.open_comparison(id, w, cx);
+            assert_eq!(s.delivery_editor.outcome.as_ref().unwrap().1.rows.len(), 4);
+            assert!(!s.delivery_editor.current_team(cx));
+            assert!(s.delivery_editor.comparison_copy);
             s.reuse_assistant(id, false, w, cx);
             assert_eq!(s.delivery_editor.team, m.reviewers);
-            assert!(s.delivery_editor.inputs().is_empty());
+            assert!(s.delivery_editor.trial_inputs().is_empty());
             assert!(!s.delivery_editor.current_team(cx));
         })
     })
     .unwrap();
     server.join().unwrap();
+}
+
+#[gpui_kit::test]
+fn editor_typing_is_recovered_without_saving_an_assistant(cx: &mut TestAppContext) {
+    let root = crate::store::private_test_dir();
+    let db = Store::open(root.path()).unwrap();
+    let (win, app) = crate::tests::fixture_with_store(cx, db, false);
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.page(Page::Library, w, cx);
+            s.library_tab = super::Tab::Assistants;
+            s.delivery_editor.name.update(cx, |n, cx| n.focus(w, cx));
+        });
+        w.render_frame(cx);
+        w.input("每周核对", cx);
+        let instructions = app.read(cx).delivery_editor.instructions.clone();
+        instructions.update(cx, |i, cx| i.focus(w, cx));
+        w.render_frame(cx);
+        w.input("检查本周起草内容", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            assert_eq!(s.local.as_ref().unwrap().delivery_stack().unwrap().len(), 1);
+            s.delivery_editor = super::Editor::new(w, cx);
+            s.restore_delivery(w, cx);
+            assert_eq!(s.delivery_editor.name.read(cx).value().as_ref(), "每周核对");
+            assert_eq!(
+                s.delivery_editor.instructions.read(cx).value().as_ref(),
+                "检查本周起草内容"
+            );
+            assert!(s.local.as_ref().unwrap().methods().unwrap().is_empty());
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn changed_holdout_keeps_manual_edits_and_learning_origin_guard(cx: &mut TestAppContext) {
+    use crate::store::taints::{TaintClass, TaintSet};
+    let (win, app) = fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            let db = s.local.as_mut().unwrap();
+            let a = conversation(db, "归纳材料", "按周核对");
+            let b = conversation(db, "试跑材料", "周五发布");
+            s.add_material(a.clone(), w, cx);
+            s.add_material(b.clone(), w, cx);
+            let d = &mut s.delivery_editor;
+            d.before_learning = Some(super::BeforeLearning {
+                name: "归纳前".into(),
+                goal: "原方法".into(),
+                taints: 0,
+                sources: vec![a.clone()],
+            });
+            d.instruction_taints = TaintSet::singleton(TaintClass::PrivateLocal);
+            d.set_method("手改标题", "新增按模块核对", w, cx);
+            d.trial_only.push(b);
+            d.future.push(a.clone());
+            s.delivery_checkpoint(cx);
+            let db = s.local.as_mut().unwrap();
+            let run = db.begin("补充修订", false).unwrap();
+            db.delta(run.ticket, "改为周一");
+            db.finish(run.ticket, Ok(())).unwrap();
+            s.delivery_editor = super::Editor::new(w, cx);
+            s.restore_delivery(w, cx);
+            let d = &s.delivery_editor;
+            assert_eq!(d.name.read(cx).value().as_ref(), "手改标题");
+            assert_eq!(d.instructions.read(cx).value().as_ref(), "新增按模块核对");
+            assert!(d.instruction_taints.contains(TaintClass::PrivateLocal));
+            assert!(d.materials.is_empty() && d.trial_only.is_empty() && d.future.is_empty());
+            assert!(d.learned_from(&a));
+            s.add_material(a.clone(), w, cx);
+            s.delivery_editor.toggle_trial_only(&a, w, cx);
+            assert_eq!(
+                s.delivery_editor.instructions.read(cx).value().as_ref(),
+                "原方法"
+            );
+            assert!(s.delivery_editor.restore_draft());
+            assert_eq!(
+                s.delivery_editor.instructions.read(cx).value().as_ref(),
+                "新增按模块核对"
+            );
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn deleted_source_warns_and_skips_only_its_draft_even_on_exit(cx: &mut TestAppContext) {
+    let (win, app) = fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            let db = s.local.as_mut().unwrap();
+            let source = conversation(db, "归纳来源", "旧引文");
+            let id = db.save_method("副本", "核对清单", &[], false, &[]).unwrap();
+            s.delivery_editor
+                .set_method("独立原稿", "保留我的文字", w, cx);
+            s.reuse_assistant(id, false, w, cx);
+            s.add_material(source.clone(), w, cx);
+            s.delivery_editor.before_learning = Some(super::BeforeLearning {
+                name: "原名".into(),
+                goal: "原方法".into(),
+                taints: 0,
+                sources: vec![source],
+            });
+            s.delivery_checkpoint(cx);
+            s.local.as_mut().unwrap().delete().unwrap();
+            let d = &mut s.delivery_editor;
+            d.materials.clear();
+            d.set_method("新标题", "修改后的旧引文", w, cx);
+            s.delivery_checkpoint(cx);
+            assert!(
+                s.delivery_editor
+                    .write_error
+                    .as_ref()
+                    .is_some_and(|note| note.contains("已删除") && note.contains("未保存"))
+            );
+            s.flush_delivery(cx).unwrap();
+            s.save_assistant(w, cx);
+            let db = s.local.as_ref().unwrap();
+            assert_eq!(db.methods().unwrap().len(), 1);
+            let stack = db.delivery_stack().unwrap();
+            assert_eq!(stack.len(), 1);
+            assert!(stack[0].contains("独立原稿") && !stack[0].contains("旧引文"));
+            s.delivery_editor = super::Editor::new(w, cx);
+            s.restore_delivery(w, cx);
+            assert_eq!(s.delivery_editor.name.read(cx).value().as_ref(), "独立原稿");
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn editor_stack_reopens_with_holdout_and_clears_only_the_discarded_copy(cx: &mut TestAppContext) {
+    let (win, app) = fixture(cx, false);
+    cx.simulate_window_resize(win, size(px(1120.), px(2600.)));
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            let db = s.local.as_mut().unwrap();
+            let a = conversation(db, "正式材料", "松柏每周三");
+            let b = conversation(db, "试跑样本", "白桦每周五");
+            let id = db.save_method("副本", "核对下周", &[], false, &[]).unwrap();
+            s.add_material(a.clone(), w, cx);
+            s.add_material(b.clone(), w, cx);
+            let d = &mut s.delivery_editor;
+            d.set_method("原稿", "核对进度", w, cx);
+            d.future.push(a);
+            d.trial_only.push(b);
+            d.rolling = true;
+            s.reuse_assistant(id, false, w, cx);
+            assert_eq!(s.local.as_ref().unwrap().delivery_stack().unwrap().len(), 2);
+            s.delivery_editor = super::Editor::new(w, cx);
+            s.restore_delivery(w, cx);
+            assert_eq!(s.delivery_editor.name.read(cx).value().as_ref(), "副本");
+        });
+        w.render_frame(cx);
+        w.click("restore-assistant-draft", cx);
+        app.update(cx, |s, cx| {
+            assert_eq!(s.local.as_ref().unwrap().delivery_stack().unwrap().len(), 1);
+            s.delivery_editor = super::Editor::new(w, cx);
+            s.restore_delivery(w, cx);
+            let d = &s.delivery_editor;
+            assert_eq!(d.name.read(cx).value().as_ref(), "原稿");
+            assert!(d.rolling && d.drafts.is_empty());
+            assert!(d.future_inputs()[0].text.contains("松柏"));
+            assert!(d.trial_inputs()[0].text.contains("白桦"));
+            // Updating the holdout cannot silently substitute the future input.
+            let db = s.local.as_mut().unwrap();
+            let run = db.begin("补充修订", false).unwrap();
+            db.delta(run.ticket, "改为每周一");
+            db.finish(run.ticket, Ok(())).unwrap();
+            s.delivery_editor = super::Editor::new(w, cx);
+            s.restore_delivery(w, cx);
+            let d = &s.delivery_editor;
+            assert!(d.future_inputs().is_empty() && d.trial_inputs().is_empty());
+            assert!(!d.rolling);
+            assert!(d.restored.as_ref().unwrap().contains("重新选择用途"));
+        });
+        w.render_frame(cx);
+        w.click("clear-assistant", cx);
+        assert!(
+            app.read(cx)
+                .local
+                .as_ref()
+                .unwrap()
+                .delivery_stack()
+                .unwrap()
+                .is_empty()
+        );
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

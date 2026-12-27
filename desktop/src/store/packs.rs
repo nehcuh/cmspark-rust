@@ -420,6 +420,19 @@ impl Store {
             return Err(TRUST.into());
         }
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        // Templates can pin knowledge, skills and tools. A stale panel may
+        // still want to save a template, but may not apply it to a new task.
+        let target = match kind {
+            "pack.apply" | "pack.unapply" => m.get("thread_id"),
+            "pack.save_user" => m.get("apply_thread_id"),
+            _ => None,
+        };
+        if let Some(public) = target {
+            let row = self.host_id(public.as_str().ok_or(BAD)?, false)?;
+            if self.host_row(row)?["fleet_after_run_id"] != m["fleet_after_run_id"] {
+                return Err("对话已切换任务，请重新确认要使用的模板。".into());
+            }
+        }
         let response = match kind {
             "pack.list" => json!({"type":"pack.list","packs":self.packs()?}),
             "pack.get" => {

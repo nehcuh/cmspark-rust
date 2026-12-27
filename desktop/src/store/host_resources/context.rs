@@ -1,4 +1,5 @@
 use super::{INVALID, Result, Store, Value, json};
+use crate::store::{fleet::MaterialScope, taints::TaintSet};
 
 const MAX_SOURCES: usize = 32;
 const INVALID_SELECTION: &str = "对话资料选择无效，请重新选择。";
@@ -31,22 +32,38 @@ impl Store {
         self.selected_context(row, m).map(context_message)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn host_context_with_taints(
         &self,
         row: &Value,
         m: &Value,
     ) -> Result<(Option<Value>, crate::store::taints::TaintSet)> {
+        self.host_context_with_materials(row, m)
+            .map(|(msg, taints, _)| (msg, taints))
+    }
+
+    pub(crate) fn host_context_with_materials(
+        &self,
+        row: &Value,
+        m: &Value,
+    ) -> Result<(Option<Value>, TaintSet, MaterialScope)> {
         let selected = self.selected_context(row, m)?;
-        let mut taints = crate::store::taints::TaintSet::public();
+        let mut scope = MaterialScope::default();
+        let mut taints = TaintSet::public();
         for entry in &selected {
             let skill = entry["kind"] == "skill";
             if let Some(id) = entry["id"].as_str() {
-                taints.union_with(&self.document_taints(skill, id)?);
+                let provenance = self.document_taints(skill, id)?;
+                taints.union_with(&provenance);
+                if !skill && row["knowledge_selection_mode"] == "manual" {
+                    scope.record(row, id, entry["body"].as_str().ok_or(INVALID)?, &provenance);
+                }
             } else {
                 taints.insert(crate::store::taints::TaintClass::UnknownLegacy);
             }
         }
-        Ok((context_message(selected), taints))
+        scope.restrict_to_manual_selection(row);
+        Ok((context_message(selected), taints, scope))
     }
 
     #[cfg_attr(not(test), allow(dead_code))]

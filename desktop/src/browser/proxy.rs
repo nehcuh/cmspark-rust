@@ -149,7 +149,7 @@ impl EgressPolicy {
         match self {
             Self::Public => {
                 if addrs.iter().any(|a| !public_ip(a.ip())) {
-                    return Err("域名解析包含非公网地址，已按反 SSRF 策略拦截".into());
+                    return Err("域名解析包含非公网地址，未打开网页。请检查网址和当前网络的 DNS 或代理设置，再重试。".into());
                 }
                 Ok(addrs.to_vec())
             }

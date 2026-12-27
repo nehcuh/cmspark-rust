@@ -3,9 +3,62 @@
 use crate::Result;
 use chrono::{Datelike, Local, NaiveDateTime, TimeZone, Weekday};
 
+/// None follows the local civil clock and checks DST gaps and folds.
+/// A fixed offset remains the same even when the user travels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Zone(Option<i32>);
+
+impl Zone {
+    pub fn fixed(minutes: i32) -> Option<Self> {
+        ((-720..=840).contains(&minutes) && minutes % 15 == 0).then_some(Self(Some(minutes)))
+    }
+
+    pub(super) fn read(minutes: Option<i32>) -> rusqlite::Result<Self> {
+        match minutes {
+            None => Ok(Self::default()),
+            Some(m) => Self::fixed(m).ok_or(rusqlite::Error::InvalidQuery),
+        }
+    }
+
+    pub fn minutes(self) -> Option<i32> {
+        self.0
+    }
+
+    pub fn civil(self, due: i64) -> Result<NaiveDateTime> {
+        match self.0 {
+            None => civil(due),
+            Some(minutes) => chrono::DateTime::from_timestamp(due, 0)
+                .and_then(|dt| {
+                    dt.naive_utc()
+                        .checked_add_signed(chrono::Duration::minutes(minutes.into()))
+                })
+                .ok_or_else(|| "日期超出范围。".into()),
+        }
+    }
+
+    pub fn resolve(self, time: NaiveDateTime) -> Result<i64> {
+        match self.0 {
+            None => resolve(time),
+            Some(minutes) => Ok(time.and_utc().timestamp() - 60 * i64::from(minutes)),
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self.0 {
+            None => "本机时区".to_owned(),
+            Some(m) => format!(
+                "UTC{}{:02}:{:02}",
+                if m < 0 { "-" } else { "+" },
+                m.abs() / 60,
+                m.abs() % 60
+            ),
+        }
+    }
+}
+
 pub(crate) const MAX_CYCLES: u8 = 30;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum Cadence {
     #[default]
     Once,
@@ -43,22 +96,31 @@ impl Cadence {
             .ok_or(rusqlite::Error::InvalidQuery)
     }
 
+    #[cfg(test)]
     pub(super) fn start(self, due: i64) -> Result<NaiveDateTime> {
-        let local = civil(due)?;
+        self.start_in(due, Zone::default())
+    }
+
+    pub(crate) fn start_in(self, due: i64, zone: Zone) -> Result<NaiveDateTime> {
+        let local = zone.civil(due)?;
         if self == Self::Weekdays && weekend(local) {
             return Err("首个工作日请设置在周一至周五。".into());
         }
-        if resolve(local)? != due {
+        if zone.resolve(local)? != due {
             return Err("时区已变化，请再次核对时间。".into());
         }
         Ok(local)
     }
 
-    pub(super) fn next(self, due: i64) -> Result<i64> {
+    #[cfg(test)]
+    pub(crate) fn next(self, due: i64) -> Result<i64> {
+        self.next_in(due, Zone::default())
+    }
+    pub(crate) fn next_in(self, due: i64, zone: Zone) -> Result<i64> {
         if self == Self::Once {
             return Err("单次预约已经结束。".into());
         }
-        let last = self.start(due)?;
+        let last = self.start_in(due, zone)?;
         let interval = if self == Self::Weekly { 7 } else { 1 };
         let mut next = last
             .checked_add_days(chrono::Days::new(interval))
@@ -68,7 +130,7 @@ impl Cadence {
                 .checked_add_days(chrono::Days::new(1))
                 .ok_or("下个工作日无效。")?;
         }
-        let next = resolve(next)?;
+        let next = zone.resolve(next)?;
         if next <= due {
             return Err("本地时间已跳变，请重新确认。".into());
         }

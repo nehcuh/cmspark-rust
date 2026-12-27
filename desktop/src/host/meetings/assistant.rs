@@ -52,6 +52,7 @@ const EDIT: &str = "meeting.assist";
 const MINUTES: &str = "meeting.generate_minutes";
 const EXPORT: &str = "meeting.export_knowledge";
 const MATERIAL: &str = "meeting.material";
+const SET_REFERENCE: &str = "meeting.set_reference";
 
 pub(super) fn handles(m: &Value) -> bool {
     m["type"].as_str().is_some_and(transcript::handles)
@@ -71,7 +72,7 @@ pub(super) fn handles(m: &Value) -> bool {
                     | "meeting.prepare_assist"
                     | "meeting.prepare_minutes"
                     | "meeting.save_minutes"
-                    | "meeting.set_reference"
+                    | SET_REFERENCE
                     | "meeting.import_reference"
                     | "meeting.translation.list"
                     | "meeting.translation.prepare"
@@ -92,6 +93,9 @@ fn fault(kind: &str, code: &str) -> Value {
         "pcm_mismatch" => "音频片段与本次授权的原始转写不匹配。",
         grouping::MISSING => "可区分的有声片段不足，请减少分组数量或手动标记。",
         grouping::UNAVAILABLE => "请先在桌面授权分组，再开始转写。仅支持未修改的完整原稿。",
+        DENY if kind == SET_REFERENCE => {
+            "笔记尚未保存。请在桌面「会议」允许校订本次转写并保存笔记，再回到这场会议。"
+        }
         DENY if transcript::handles(kind) => {
             "请在桌面会议页允许本次文字编辑，或为当前转写单独允许会议助手。"
         }
@@ -559,8 +563,13 @@ impl Workspace {
             if kind == grouping::ACTION {
                 return s.assistant.auto_group(p, m, db);
             }
+            // Only an approved correction of a finished on-device transcription
+            // can save notes without an assistant. Keep other edit grants intact.
+            let local_edits = p.local_edits
+                && (kind != SET_REFERENCE
+                    || (p.done() && p.model.as_deref().is_some_and(|m| m != super::external::ID)));
             let meeting = p.meeting.as_mut().ok_or(DENY)?;
-            s.assistant.route(meeting, peer, m, kind, db, p.local_edits)
+            s.assistant.route(meeting, peer, m, kind, db, local_edits)
         })();
         action.unwrap_or_else(|e| Some(fault(kind, e)))
     }

@@ -88,6 +88,18 @@ struct MinutesStatus {
     phase: MinutesPhase,
 }
 
+/// Ephemeral model selection for one existing recording, never a grant for
+/// subsequent recordings, live captions, or an extension.
+pub(crate) struct RecordingSetup {
+    pub view: uuid::Uuid,
+    pub source: Job,
+    pub token: uuid::Uuid,
+    pub model: Option<PathBuf>,
+    pub download: Option<uuid::Uuid>,
+    pub checking: bool,
+    pub issue: Option<String>,
+}
+
 // Keep paths, transcript fragments and arbitrary worker diagnostics out of row feedback.
 fn minutes_read_problem(error: &str) -> &'static str {
     match error {
@@ -110,6 +122,7 @@ pub struct Studio {
     pub menu: Option<menu::Menu>,
     pub mini: Option<AnyWindowHandle>,
     pub(crate) quick: crate::mini::chat::State,
+    pub(crate) edits: crate::mini::chat::Editors,
     pub mini_meeting: Option<AnyWindowHandle>,
     pub mini_tasks: Option<AnyWindowHandle>,
     pub(crate) text_review: Option<uuid::Uuid>,
@@ -133,9 +146,11 @@ pub struct Studio {
     pub schedules: crate::ui::schedules::Schedules,
     pub runtime: Runtime,
     pub meetings: Vec<Job>,
+    pub(crate) meeting_scroll: gpui_kit::ScrollHandle,
     pub(crate) voice: crate::transcription::catalog::Catalog,
     pub(crate) weight_timer: Option<Task<()>>,
     pub(crate) weight_error: Option<(&'static str, String)>,
+    pub(crate) recording_setup: Option<RecordingSetup>,
     pub archived_meetings: bool,
     pub meeting_context: uuid::Uuid,
     minutes: Option<MinutesStatus>,
@@ -146,7 +161,7 @@ pub struct Studio {
     pub caption_prompt: Option<uuid::Uuid>,
     pub caption_languages: bool,
     pub history: Vec<Job>,
-    pub(crate) inbox: Vec<Job>,
+    pub(crate) inbox: crate::store::delivery::Inbox,
     pub limit: usize,
     pub(crate) quitting: bool,
     pub(crate) exit_delayed: bool,
@@ -221,6 +236,7 @@ impl Studio {
         self.tools.cancel();
         self.voice.cancel();
         self.weight_error = None;
+        self.recording_setup = None;
         self.minutes_setup.cancel_import();
         if self
             .voice
@@ -336,7 +352,10 @@ impl Studio {
         let mut state = Self {
             web,
             mini: None,
-            quick: Default::default(),
+            edits: crate::mini::chat::Editors::restore(db),
+            quick: db
+                .map(crate::mini::chat::State::restore)
+                .unwrap_or_default(),
             mini_meeting: None,
             mini_tasks: None,
             text_review: None,
@@ -366,10 +385,12 @@ impl Studio {
             #[cfg(not(target_os = "macos"))]
             playback: None,
             meetings: vec![],
+            meeting_scroll: gpui_kit::ScrollHandle::new(),
             review: None,
             voice: Default::default(),
             weight_timer: None,
             weight_error: None,
+            recording_setup: None,
             archived_meetings: false,
             meeting_context: uuid::Uuid::new_v4(),
             minutes: None,
@@ -380,7 +401,7 @@ impl Studio {
             caption_prompt: None,
             caption_languages: false,
             history: vec![],
-            inbox: vec![],
+            inbox: Default::default(),
             limit: COUNT,
             quitting: false,
             exit_delayed: false,
@@ -419,6 +440,12 @@ impl Studio {
             }
             if let Err(e) = state.refresh(db) {
                 state.startup_error = Some(e);
+            } else if let Some(saved) = &state.plans.active {
+                // Startup selects the latest checklist without calling open_plan.
+                // Restore its time once, never on refresh while the user is typing.
+                state
+                    .schedules
+                    .select_plan(None, saved.id, saved.revision, w, cx);
             }
         }
         state
@@ -426,8 +453,28 @@ impl Studio {
     pub(crate) fn refresh(&mut self, db: &Store) -> Result<()> {
         self.schedules.refresh(db)?;
         self.history = db.jobs(false, self.limit)?;
-        self.inbox = db.pending_deliveries()?;
+        self.inbox = db.delivery_page(self.inbox.page)?;
         self.meetings = db.jobs_view(true, self.limit, self.archived_meetings)?;
+        if self
+            .recording_setup
+            .as_ref()
+            .is_some_and(|r| r.view != self.meeting_context || !self.meetings.contains(&r.source))
+        {
+            if let Some(r) = self.recording_setup.take() {
+                if r.checking || r.download.is_some() && self.voice.transfer.is_some() {
+                    self.voice.cancel();
+                }
+                if self
+                    .voice
+                    .proposal
+                    .as_ref()
+                    .is_some_and(|p| Some(p.token) == r.download)
+                {
+                    self.voice.proposal = None;
+                    self.weight_timer = None;
+                }
+            }
+        }
         self.minutes_setup.refresh(db, &self.meetings)?;
         Ok(())
     }
@@ -522,7 +569,12 @@ impl Workspace {
                     }
                 } else {
                     self.studio.opening_mini = true;
-                    let opened = mini::open(self.cat.clone(), self.tx.clone(), cx);
+                    let opened = mini::open(
+                        self.cat.clone(),
+                        self.tx.clone(),
+                        Some(cx.weak_entity()),
+                        cx,
+                    );
                     cx.spawn_in(w, async move |this, cx| {
                         let result = opened.await;
                         let _ = crate::update_origin(&this, cx, |s, w, cx| {
@@ -658,6 +710,11 @@ impl Workspace {
             return false;
         }
         if !self.studio.quitting {
+            if self.studio.edits.quit_save.is_none() && self.needs_editor_prompt() {
+                self.studio.edits.quit_prompt = true;
+                cx.notify();
+                return false;
+            }
             // Drain pending restrictive authorization revocations BEFORE allowing an ordinary
             // Quit (`R13-P1-07`) so deferred category/consent revocations can NEVER disappear
             // across restart!
@@ -673,7 +730,10 @@ impl Workspace {
             }
             if let Err(e) = self
                 .stash(cx)
+                .and_then(|_| self.flush_delivery(cx))
+                .and_then(|_| self.flush_proof_on_exit(cx))
                 .and_then(|_| self.local.as_mut().unwrap().stop())
+                .and_then(|_| self.finish_editor_quit())
             {
                 self.notice = e;
                 cx.notify();
@@ -752,7 +812,14 @@ impl Workspace {
         {
             self.studio.archived_meetings = false;
         }
-        self.studio.plans.cancel_deletion();
+        // A different plan's timer may fire while the user is reviewing
+        // removal. Its dispatch must not invalidate that decision.
+        if matches!(&req, Request::Plan(..))
+            || matches!(&req, Request::Draft(id, ..) | Request::ScheduledDraft(id, ..)
+                if self.studio.plans.reviewing_deletion(*id))
+        {
+            self.studio.plans.cancel_deletion();
+        }
         if self.host.meetings.busy()
             && req
                 .spec()
@@ -1187,7 +1254,7 @@ impl Workspace {
                 {
                     return None;
                 }
-                let material = match read {
+                let mut material = match read {
                     Ok(data) => data,
                     Err(e) => {
                         s.studio.web.model_review = None;
@@ -1200,17 +1267,41 @@ impl Workspace {
                     s.minutes_blocked(transcript, "模型发生变化，请重新核对。", cx);
                     return None;
                 }
-                let (title, description) = match &material {
+                let mut action = "仅本次发送";
+                let mut can_restart = false;
+                let (title, description) = match &mut material {
                     Material::Transcript(id, source) => {
                         if !s.minutes_context_current(*id, &source.context, &model) {
                             s.studio.web.model_review = None;
                             s.minutes_blocked(transcript, "纪要资料已变化，请重新核对。", cx);
                             return None;
                         }
-                        (
-                            "将这份会议转写交给模型生成纪要？",
-                            crate::ui::minutes::disclosure(*id, source),
-                        )
+                        if s.local
+                            .as_ref()
+                            .is_none_or(|db| source.review_draft(db, *id, &model).is_err())
+                        {
+                            s.studio.web.model_review = None;
+                            s.minutes_blocked(
+                                transcript,
+                                "无法读取分段草稿，转写未发送。请检查本机会议记录。",
+                                cx,
+                            );
+                            return None;
+                        }
+                        can_restart = source.checked() > 0;
+                        let title = if source.checked() == source.count {
+                            action = "只合并草稿";
+                            "已全部核验，在本机合并纪要？"
+                        } else if can_restart {
+                            action = "只补缺失段";
+                            "继续上次未完成的纪要？"
+                        } else {
+                            if source.count > 1 {
+                                action = "发送并保存分段草稿";
+                            }
+                            "将这份会议转写交给模型生成纪要？"
+                        };
+                        (title, crate::ui::minutes::disclosure(*id, source))
                     }
                     Material::Review(task) => match task.description() {
                         Ok(details) if s.matches_review(task, cx) => details,
@@ -1252,23 +1343,26 @@ impl Workspace {
                 }
                 s.studio.set_minutes(transcript, MinutesPhase::Confirm);
                 cx.notify();
-                let answer = w.prompt(
-                    PromptLevel::Warning,
-                    title,
-                    Some(&detail),
-                    &[
-                        PromptButton::cancel("取消"),
-                        PromptButton::new("仅本次发送"),
-                    ],
-                    cx,
-                );
+                let mut choices = vec![PromptButton::cancel("取消"), PromptButton::new(action)];
+                if can_restart {
+                    choices.push(PromptButton::new("重新发送全部"));
+                }
+                let answer = w.prompt(PromptLevel::Warning, title, Some(&detail), &choices, cx);
                 Some((material, answer))
             })
             .ok()
             .flatten();
-            let decision = if let Some((material, answer)) = prompt {
+            let decision = if let Some((mut material, answer)) = prompt {
                 let when = std::time::Instant::now();
-                Some((material, answer.await == Ok(1), when))
+                let confirmed = match (answer.await, &mut material) {
+                    (Ok(1), _) => true,
+                    (Ok(2), Material::Transcript(_, source)) if source.checked() > 0 => {
+                        source.restart();
+                        true
+                    }
+                    _ => false,
+                };
+                Some((material, confirmed, when))
             } else {
                 None
             };

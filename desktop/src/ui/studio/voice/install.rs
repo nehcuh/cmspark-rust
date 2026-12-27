@@ -68,6 +68,9 @@ impl Workspace {
             return Err("模型登记已改变，请刷新后重试。".into());
         }
         self.studio.weight_error = None;
+        if let Some(r) = &mut self.studio.recording_setup {
+            r.download = None;
+        }
         let token = Uuid::new_v4();
         self.studio.voice.proposal = Some(Proposal {
             token,
@@ -186,6 +189,10 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if !self.recording_download_current(token, cx) {
+            self.refresh_voice_state();
+            return;
+        }
         let model = proposal.model;
         let id = model.id;
         if proposal.remove {
@@ -240,6 +247,10 @@ impl Workspace {
                 s.studio.voice.checking = None;
                 s.studio.voice.transfer = None;
                 s.studio.weight_timer = None;
+                if !s.recording_download_current(token, cx) {
+                    s.refresh_voice_state();
+                    return;
+                }
                 s.notice = if stop.load(Ordering::Acquire)
                     || s.page != Page::Meetings
                     || s.studio.meeting_context != view
@@ -256,6 +267,9 @@ impl Workspace {
                     }) {
                         Ok(()) if id == catalog::speaker::ID => {
                             "3D-Speaker 已校验并登记。使用会议音频仍需另行确认。".into()
+                        }
+                        Ok(()) if s.recording_download_completed(token, id) => {
+                            format!("{id} 已就绪。请在原录音处点「继续转写」。")
                         }
                         Ok(()) => {
                             format!("{id} 已校验并登记。当前模型保持不变，可在列表中切换。")
@@ -396,11 +410,15 @@ impl Workspace {
                                         .small()
                                         .label("复制官方下载链接")
                                         .on_click(cx.listener(move |s, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                model.source_url().to_owned(),
-                                            ));
-                                            s.notice =
-                                                "已复制官方下载链接。请保留原文件名。".into();
+                                            s.notice = if crate::ui::clipboard::copy_text(
+                                                model.source_url(),
+                                                cx,
+                                            ) {
+                                                "已复制官方下载链接。请保留原文件名。"
+                                            } else {
+                                                crate::ui::clipboard::RETRY
+                                            }
+                                            .into();
                                             cx.notify();
                                         })),
                                 )

@@ -21,8 +21,12 @@ use windows_sys::Win32::{
         Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED, ResumeThread, WaitForSingleObject},
     },
 };
-const INVALID: &str =
-    "请在本机固定磁盘上选择单独的项目目录和 .exe 程序，不支持网络盘、链接或批处理。";
+const INVALID_EXE: &str =
+    "无法使用所选程序。请选择本机固定磁盘上的 .exe 文件，不支持链接、批处理或网络盘。";
+const INVALID_ROOT: &str =
+    "无法打开工作目录。请选择本机固定磁盘上的项目文件夹，不支持链接或网络盘。";
+pub(crate) const PROTECTED_ROOT: &str =
+    "这个工作目录受保护。请改选普通项目文件夹，避开 AppData、node_modules、系统目录和用户主目录。";
 pub(super) struct Scope {
     _cwd: Root,
     _parents: Root,
@@ -35,19 +39,19 @@ fn executable(path: &Path) -> Result<File> {
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
     {
-        return Err(INVALID.into());
+        return Err(INVALID_EXE.into());
     }
-    directory::selected(path, false).map_err(|_| INVALID.into())
+    directory::selected(path, false).map_err(|_| INVALID_EXE.into())
 }
 pub(super) fn preflight(exe: &Path, root: &Path) -> Result<()> {
-    let _cwd = Root::open(root).map_err(|_| INVALID)?;
+    let _cwd = Root::open(root).map_err(|_| INVALID_ROOT)?;
     executable(exe)?;
     Ok(())
 }
 pub(super) fn identity(path: &Path, dir: bool) -> Result<Identity> {
     if dir {
         if policy::root(path).is_none() {
-            return Err(INVALID.into());
+            return Err(PROTECTED_ROOT.into());
         }
         let (dev, ino) = Root::open(path).map_err(|_| CHANGED)?.id();
         return Ok(Identity {
@@ -63,6 +67,31 @@ pub(super) fn identity(path: &Path, dir: bool) -> Result<Identity> {
         ino,
         stamp: Some((proof.changed, proof.modified, proof.size)),
     })
+}
+#[cfg(test)]
+#[test]
+fn preview_identifies_which_selection_needs_to_change() {
+    let project = super::fixture_project();
+    let protected = project.path().join("AppData").join("sample work");
+    std::fs::create_dir_all(&protected).unwrap();
+    let program = std::env::current_exe().unwrap();
+    assert_eq!(
+        identity(&protected, true).unwrap_err().to_string(),
+        PROTECTED_ROOT
+    );
+    assert_eq!(
+        preflight(&program, &project.path().join("missing"))
+            .unwrap_err()
+            .to_string(),
+        INVALID_ROOT
+    );
+    assert_eq!(
+        preflight(&project.path().join("npm.cmd"), project.path())
+            .unwrap_err()
+            .to_string(),
+        INVALID_EXE
+    );
+    preflight(&program, project.path()).unwrap();
 }
 impl Program {
     pub(super) fn directory(&self) -> Result<Scope> {

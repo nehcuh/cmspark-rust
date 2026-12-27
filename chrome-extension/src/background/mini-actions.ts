@@ -57,7 +57,7 @@ export function createMiniRelay() {
         message.type === 'activity.preview_ocr' ? 45_000 : importing ? 720_000 : ['ask', 'translation_run'].includes(message.op) ? 305_000 : 55_000
       const timer = setTimeout(() => {
         abandon()
-        reply({ ok: false, error: 'Companion 响应超时' })
+        reply({ ok: false, error: '桌面端响应超时' })
       }, timeout)
       function release() {
         clearTimeout(timer)
@@ -77,7 +77,7 @@ export function createMiniRelay() {
       }
       pending.set(id, finish)
       onPending?.(abandon)
-      if (!send({ ...fields, ...(documentId ? { document_id: documentId } : {}), id, type: importing ? message.type : 'mini.request' })) finish({ ok: false, error: 'Companion 未连接' })
+      if (!send({ ...fields, ...(documentId ? { document_id: documentId } : {}), id, type: importing ? message.type : 'mini.request' })) finish({ ok: false, error: '桌面端未连接' })
       return true
     },
     receive(frame: any) {
@@ -87,7 +87,7 @@ export function createMiniRelay() {
       return frame.type === 'mini.result' || (typeof frame.id === 'string' && frame.id.startsWith('mini-'))
     },
     disconnect() {
-      for (const finish of pending.values()) finish({ ok: false, error: 'Companion 连接已断开' })
+      for (const finish of pending.values()) finish({ ok: false, error: '桌面端连接已断开' })
     },
   }
 }

@@ -1,7 +1,7 @@
 //! A local Mini click is the only entry to this path. No screen contents are
 //! read while picking a rectangle. No image is staged on disk, even on cancel.
 use super::native_panel as panel;
-use super::shot::{publish, validate_delay};
+use super::shot::{capture_limit, publish, validate_delay};
 use super::{Mini, Shot};
 use crate::meeting::{Permit, snapshot};
 use async_channel::{Receiver, Sender};
@@ -22,6 +22,8 @@ use picker::Picker;
 const UNAVAILABLE: &str = "无法打开选区，请重新点击截图。";
 const PERMISSION: &str = "请在系统设置的隐私与安全性中允许屏幕录制。";
 const FAILED: &str = "未取得截图，请确认权限或缩小选区后重试。";
+const SMALLER: &str =
+    "未能生成截图。请缩小选区，实际像素长边不能超过 8192，总计不超过 1600 万像素。";
 const CHANGED: &str = "显示器或选区已变化，请重新框选。";
 const MAX_EDGE: usize = 8192;
 const MAX_AREA: usize = 16_000_000;
@@ -236,12 +238,16 @@ async fn run(
         return Err(PERMISSION);
     }
     let (send, done) = async_channel::bounded(1);
+    let max_bytes = capture_limit(purpose);
     let callback = RcBlock::new(move |image: *mut CGImage, err: *mut NSError| {
         let result = if !err.is_null() || image.is_null() {
-            None
+            Err(FAILED)
         } else {
             // SAFETY: ScreenCaptureKit owns image until the callback returns.
-            autoreleasepool(|_| snapshot::encode_limited(unsafe { &*image }, MAX_EDGE, MAX_AREA))
+            autoreleasepool(|_| {
+                snapshot::encode_limited(unsafe { &*image }, MAX_EDGE, MAX_AREA, max_bytes)
+            })
+            .ok_or(SMALLER)
         };
         let _ = send.try_send(result);
     });
@@ -257,7 +263,7 @@ async fn run(
             .await;
         timeout.close();
     });
-    let (_, _, bytes) = done.recv().await.ok().flatten().ok_or(FAILED)?;
+    let (_, _, bytes) = done.recv().await.map_err(|_| FAILED)??;
     if Screen::current(selection.screen.id) != Some(selection.screen) {
         return Err(CHANGED);
     }

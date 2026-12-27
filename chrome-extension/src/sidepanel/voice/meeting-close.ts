@@ -86,10 +86,10 @@ export function createMeetingPersistence({ send, subscribe, timeoutMs = 10_000 }
     })
     try {
       send({ ...fields, type, v: 1, id: requestId, meeting_id: meetingId }, reply => {
-        if (reply?.ok === false || reply?.sent === false) finish(new Error(reply.error || "Companion 未连接，请重连后重试"))
+        if (reply?.ok === false || reply?.sent === false) finish(new Error(reply.error || "桌面端未连接，请重连后重试"))
       })
     } catch {
-      finish(new Error("无法连接 Companion，请重连后重试"))
+      finish(new Error("无法连接桌面端，请重连后重试"))
     }
   })
 

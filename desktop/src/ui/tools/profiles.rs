@@ -49,7 +49,6 @@ impl Tools {
     pub(crate) fn cancel(&mut self) {
         self.picker = None;
         self.hub = None;
-        self.npm_hint = None;
         self.pending = None;
         #[cfg(target_os = "macos")]
         {
@@ -81,7 +80,7 @@ impl Tools {
                 agent: mode == Mode::Agent,
                 program: self.program.clone().ok_or("请先选择程序")?,
                 root: self.directory.clone().ok_or("请先选择工作目录")?,
-                args: self.arguments.read(cx).value().to_string(),
+                args: self.launch_arguments(cx)?,
             }),
         }
     }
@@ -93,6 +92,7 @@ impl Tools {
         cx: &mut Context<Workspace>,
     ) {
         self.cancel();
+        self.npm = None;
         self.program = None;
         self.directory = None;
         self.http = entry.as_ref().is_some_and(Profile::http);

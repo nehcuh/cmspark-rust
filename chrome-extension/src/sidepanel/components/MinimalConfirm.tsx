@@ -404,7 +404,7 @@ export function MinimalConfirm({ compact = false }: { compact?: boolean } = {}) 
           <span>
             <strong>本线程内自动批准同类（{familyLabel}）</strong>
             <span style={{ color: tokens.darkMuted, display: "block" }}>
-              仍受白名单/任务授权约束；30 分钟无人工批准或最长 8 小时或 Companion 重启后失效。默认不勾选。
+              仍受白名单/任务授权约束；30 分钟无人工批准或最长 8 小时或桌面端重启后失效。默认不勾选。
             </span>
           </span>
         </label>

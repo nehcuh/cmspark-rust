@@ -24,6 +24,7 @@ export interface MeetingAsrState {
   desktop_remote?: boolean
   desktop_live?: boolean
   desktop_file_nonce?: string | null
+  desktop_setup?: import("./meeting-preparation").MeetingSetup
 }
 
 export function meetingAsrState(reply: any): MeetingAsrState | null {
@@ -71,7 +72,7 @@ const messages: Record<string, string> = {
   external_bad_response: "服务返回了无法读取的转写结果。",
   external_segment_mismatch: "音频段与本次确认的内容不一致。",
   network_unknown: "连接中断或等待响应超时。",
-  not_connected: "Companion 未连接。",
+  not_connected: "桌面端未连接。",
 }
 
 export function meetingAsrError(code: string) {

@@ -83,7 +83,7 @@ export function humanizeSidepanelGateError(raw: string): string {
   if (/file: URL is invalid|WebSocket is not connected/i.test(body + e) && /local file|file: URL/i.test(body + e)) {
     return (
       "🚫 **无法打开该本地文件地址**\n\n" +
-      "这不是确认弹窗：链接无效或侧栏未连上 Companion。不是 MCP 允许列表，也不是域名白名单。"
+      "这不是确认弹窗：链接无效或侧栏未连上桌面端。不是 MCP 允许列表，也不是域名白名单。"
     )
   }
 
@@ -123,7 +123,7 @@ export function humanizeSidepanelGateError(raw: string): string {
     }
     return (
       "⚠️ **页面脚本批准后被误拦**\n\n" +
-      "这不是确认弹窗：确认已经结束，Companion 不应再用 `fetch` 等黑名单硬拒。"
+      "这不是确认弹窗：确认已经结束，桌面端不应再用 `fetch` 等黑名单硬拒。"
     )
   }
 

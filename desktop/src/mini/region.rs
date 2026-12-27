@@ -100,6 +100,7 @@ fn encode(
     rect: Rect,
     screen: Geometry,
     pixels: Zeroizing<Vec<u8>>,
+    preview: bool,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
     if pixels.len() != checked_len(rect, screen)? {
         return Err(CHANGED.into());
@@ -108,7 +109,9 @@ fn encode(
     PngEncoder::new(&mut *png)
         .write_image(&pixels, rect.width, rect.height, ExtendedColorType::Rgba8)
         .map_err(|_| SMALLER)?;
-    if png.len() > 6 * 1024 * 1024 {
+    // Only the local tool preview can retain a larger capture for resizing.
+    // The physical selection is still capped at 16 MP by checked_len.
+    if !preview && png.len() > 6 * 1024 * 1024 {
         return Err(SMALLER.into());
     }
     Ok(png)
@@ -183,10 +186,10 @@ mod tests {
             height: 3,
         };
         for n in [0, 23, 25] {
-            assert!(encode(r, g, Zeroizing::new(vec![0; n])).is_err());
+            assert!(encode(r, g, Zeroizing::new(vec![0; n]), false).is_err());
         }
         let input = (0..24).collect::<Vec<_>>();
-        let png = encode(r, g, Zeroizing::new(input.clone())).unwrap();
+        let png = encode(r, g, Zeroizing::new(input.clone()), false).unwrap();
         let img = image::load_from_memory(&png).unwrap();
         assert_eq!((img.width(), img.height()), (2, 3));
         assert_eq!(img.into_rgba8().as_raw(), &input);

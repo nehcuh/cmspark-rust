@@ -131,9 +131,11 @@ impl Pending {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingConfirmationView {
+    pub(in crate::host) peer: u64,
     pub confirmation_id: String,
     pub thread: String,
     pub tool_name: &'static str,
+    pub current_only: bool,
     pub action_class: ActionClass,
     pub display_url: Option<String>,
     pub receiver_label: Option<String>,
@@ -462,9 +464,11 @@ impl Calls {
                     })
                 );
                 Some(PendingConfirmationView {
+                    peer: p.peer,
                     confirmation_id: id.clone(),
                     thread: p.thread.clone(),
                     tool_name: req.name,
+                    current_only: req.params["current_only"] == true,
                     action_class: classify_action_class(req),
                     display_url: req.display_url.clone(),
                     receiver_label: p
@@ -730,7 +734,7 @@ impl Calls {
             if req.outbound.is_none()
                 && allowed_site
                 && let Some(rule) = automatic_rule(&req)
-                && (!rule.single_site_only || auth.state.active_sites().len() == 1)
+                && (!rule.single_site_only || auth.state.permits_single_site_home())
                 && auth
                     .state
                     .consume(peer, Some(auth.ticket), rule.tier, &auth.live)
@@ -772,7 +776,7 @@ impl Calls {
             }
         }
         if req.mailto() && !protocol_authorized {
-            return Err("仅在桌面端批准「全自动+协议」后可使用邮件链接。".into());
+            return Err("仅在桌面端批准「巡航+协议」后可使用邮件链接。".into());
         }
         let timeout = req.deadline.saturating_duration_since(now).as_millis();
         if timeout == 0 {
@@ -2669,8 +2673,43 @@ impl Calls {
 }
 
 #[cfg(test)]
+impl super::Browser {
+    pub(in crate::host) fn expire_confirmation_for_test(&mut self, id: &str) {
+        let pending = self.calls.pending.get_mut(id).unwrap();
+        assert!(matches!(pending.phase, Phase::Confirm(_)));
+        pending.deadline = Instant::now();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_tabs_confirmation_matches_dispatched_scope_even_with_identical_previews() {
+        let current = crate::host::web_intent::Intent::desktop("帮我总结当前网页");
+        for (intent, expected) in [
+            (Some(&current), "仅核对 Chrome 当前窗口的活动网页"),
+            (None, "向模型提供标签页标题和网站"),
+        ] {
+            let mut calls = Calls::default();
+            let (prompt, _rx) = calls
+                .dispatch_scoped(1, "chat", "list_tabs", json!({}), None, intent)
+                .unwrap();
+            let mut card = calls.pending_confirmations(Some("chat")).pop().unwrap();
+            card.preview.clear();
+            assert_eq!(card.effect(), expected);
+            let execute = calls.handle(
+                1,
+                "security.confirmation.response",
+                &json!({"approved":true,"confirmation_id":card.confirmation_id,
+                    "nonce_response":prompt[0].1["nonce_challenge"]}),
+            );
+            let call = &execute.last().unwrap().1;
+            assert_eq!(call["type"], "tool.execute");
+            assert_eq!(call["params"]["current_only"] == true, intent.is_some());
+        }
+    }
 
     #[test]
     fn local_approval_and_browser_limits_are_independent_but_thread_exclusion_is_shared() {

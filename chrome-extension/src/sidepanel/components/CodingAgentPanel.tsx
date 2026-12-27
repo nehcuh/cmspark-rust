@@ -626,7 +626,7 @@ export function CodingAgentPanel({
       }
       if (Date.now() >= deadline) {
         if (!mountedRef.current) return
-        flash("启用超时：本机 Agent 仍未开启，请检查 Companion 连接后重试", 6000)
+        flash("启用超时：本机 Agent 仍未开启，请检查桌面端连接后重试", 6000)
         setStoreAcpEnabledFalse()
         setStarting(false)
         return
@@ -700,7 +700,7 @@ export function CodingAgentPanel({
           return
         }
         if (resp && resp.ok === false) {
-          flash(resp.error || "启用失败：Companion 未连接", 6000)
+          flash(resp.error || "启用失败：桌面端未连接", 6000)
           setStarting(false)
           return
         }

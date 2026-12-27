@@ -22,7 +22,7 @@ const PAIR_TIME: Duration = Duration::from_secs(90);
 const READ_TIME: Duration = Duration::from_secs(90);
 const ACT_TIME: Duration = Duration::from_secs(30);
 const CLOSED: &str = "连接已结束，页面内容已清除。";
-const INVALID: &str = "请先在 Chrome 的 CMspark 侧栏复制扩展 ID。";
+const INVALID: &str = "无法确认已绑定的扩展，请检查浏览器扩展连接。";
 const FAILED: &str = "无法建立一次性连接，请重新配对。";
 const EXPIRED: &str = "本次授权已过期，页面内容已清除。";
 
@@ -83,12 +83,15 @@ pub enum Update {
 struct Session {
     owner: Uuid,
     cancel: Arc<AtomicBool>,
+    updates: Receiver<Update>,
     request: Sender<usize>,
-    extension: String,
     code: Option<Zeroizing<String>>,
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        // Detach the window's observer on the UI thread before the listener
+        // winds down. A late End must not wake an already disposed window.
+        self.updates.close();
         self.cancel.store(true, Ordering::Release);
     }
 }
@@ -108,19 +111,17 @@ impl State {
     pub fn clear(&mut self) {
         *self = Self::default()
     }
-    pub fn extension(&self) -> Option<&str> {
-        self.session.as_ref().map(|s| s.extension.as_str())
-    }
     pub fn code(&self) -> Option<&str> {
         self.session.as_ref()?.code.as_ref().map(|s| s.as_str())
     }
-    pub fn start(&mut self, extension: &str) -> Result<(Uuid, Receiver<Update>), &'static str> {
+    pub fn start(
+        &mut self,
+        pinned: Option<&str>,
+    ) -> Result<(Uuid, Receiver<Update>), &'static str> {
         if self.session.is_some() {
             return Err(FAILED);
         }
-        // Unpacked MV3 IDs are path-dependent. Pin the exact ID the user
-        // pasted from their installed extension, for this connection only.
-        if extension.len() != 32 || !extension.bytes().all(|b| matches!(b, b'a'..=b'p')) {
+        if pinned.is_some_and(|id| !crate::host::wire::valid_extension(id)) {
             return Err(INVALID);
         }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| FAILED)?;
@@ -133,25 +134,32 @@ impl State {
         let (request, commands) = async_channel::bounded(1);
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
-        let id = extension.to_string();
+        let id = pinned.map(str::to_owned);
         let owner = Uuid::new_v4();
         let deadline = Instant::now() + PAIR_TIME;
         std::thread::Builder::new()
             .name("selected-tab".into())
             .spawn(move || {
-                let result =
-                    transport::serve(listener, &id, &key, deadline, &cancel, &tx, &commands);
+                let result = transport::serve(
+                    listener,
+                    id.as_deref(),
+                    &key,
+                    deadline,
+                    &cancel,
+                    &tx,
+                    &commands,
+                );
                 let _ = tx.try_send(Update::End(result.unwrap_or_else(|e| e)));
             })
             .map_err(|_| FAILED)?;
         self.session = Some(Session {
             owner,
             cancel: stop,
+            updates: rx.clone(),
             request,
-            extension: extension.into(),
             code: Some(code),
         });
-        self.notice = "请在 90 秒内将一次性连接码粘贴到这只扩展。请勿转发。";
+        self.notice = "请在 90 秒内将单页连接码粘贴到 Chrome 侧栏。请勿转发。";
         Ok((owner, rx))
     }
     pub fn owner(&self) -> Option<Uuid> {

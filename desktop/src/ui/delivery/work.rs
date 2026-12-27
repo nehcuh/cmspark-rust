@@ -32,17 +32,18 @@ struct Proposal {
     rules: Vec<Item>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Outcome {
     pub name: String,
     pub rules: String,
     pub rows: Vec<Row>,
 }
+#[derive(Clone)]
 pub(super) struct Row {
     pub title: String,
     pub body: String,
     pub duration: Duration,
-    items: Vec<Item>,
+    pub(super) items: Vec<Item>,
 }
 
 impl Work {
@@ -164,7 +165,7 @@ impl Outcome {
                 .len()
         };
         format!(
-            "单助手 1 次 · {:.1} 秒 · {} 处原话　小组 3 次 · {:.1} 秒 · {} 处原话。请核对漏项和返工，引用数量不代表准确率。",
+            "单助手 {:.1} 秒 · {} 处原话　小组合计 {:.1} 秒 · {} 处原话。只统计有效结果，不含失败和取消。请核对漏项和返工，引用数量不代表准确率。",
             self.rows[0].duration.as_secs_f32(),
             count(&self.rows[0]),
             duration.as_secs_f32(),
@@ -173,10 +174,9 @@ impl Outcome {
     }
 }
 
-impl Workspace {
-    fn delivery_work(&self, mode: Mode, cx: &App) -> Result<Work> {
-        let db = self.local.as_ref().ok_or(STALE)?;
-        let d = &self.delivery_editor;
+impl Editor {
+    pub(super) fn work(&self, db: &Store, mode: Mode, cx: &App) -> Result<Work> {
+        let d = self;
         let goal = d.instructions.read(cx).value().trim().to_owned();
         if goal.chars().count() > 1600 {
             return Err("请将工作方法缩减至 1600 字以内。".into());
@@ -184,7 +184,7 @@ impl Workspace {
         let materials = if mode == Mode::Learn {
             d.training()
         } else {
-            d.inputs()
+            d.trial_inputs()
         };
         if materials.is_empty() {
             return Err("请先选择材料，留作试跑的材料不参与归纳。".into());
@@ -216,6 +216,13 @@ impl Workspace {
             source_taints,
         })
     }
+}
+
+impl Workspace {
+    fn delivery_work(&self, mode: Mode, cx: &App) -> Result<Work> {
+        self.delivery_editor
+            .work(self.local.as_ref().ok_or(STALE)?, mode, cx)
+    }
     fn still_approved(&self, work: &Work, model: &Model, stop: &Arc<AtomicBool>, cx: &App) -> bool {
         let receiver = crate::store::taints::Receiver::from_endpoint(&model.endpoint, &model.name);
         self.page == Page::Library
@@ -239,6 +246,15 @@ impl Workspace {
             && self.delivery_work(work.mode, cx).as_ref() == Ok(work)
     }
     pub(crate) fn try_assistant(&mut self, mode: Mode, w: &mut Window, cx: &mut Context<Self>) {
+        self.run_assistant(mode, false, w, cx)
+    }
+    pub(super) fn run_assistant(
+        &mut self,
+        mode: Mode,
+        resume: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.delivery_editor.stop.is_some() {
             return;
         }
@@ -254,6 +270,61 @@ impl Workspace {
             return;
         };
         let receiver = crate::store::taints::Receiver::from_endpoint(&model.endpoint, &model.name);
+        // Reusing reviewed excerpts never reuses the previous approval. Keep
+        // only the receiver identity, not an Endpoint holding credentials.
+        let mut outcome = if resume {
+            match self.delivery_editor.partial.as_ref() {
+                Some((before, report, target))
+                    if work == *before
+                        && receiver.fingerprint() == *target
+                        && mode == Mode::Compare
+                        && (1..mode.calls()).contains(&report.rows.len()) =>
+                {
+                    report.clone()
+                }
+                _ => {
+                    self.notice = "材料、方法、分工或模型已变化。请核对后重新开始对照。".into();
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            Outcome::default()
+        };
+        let completed = outcome.rows.len();
+        // Resolve only the permissions required by this preview. A grant never
+        // resumes the request. The next click re-reads the materials, roles,
+        // model and grants before the separate send confirmation.
+        let grants = self.grant_read_state(Some(&receiver));
+        for category in work.source_taints.required_categories() {
+            let grant = self.grant_switch_model(Some(&receiver), &grants, category);
+            if grant.unknown {
+                self.notice = "暂时无法核对资料授权，未发送。请稍后重试。".into();
+                cx.notify();
+                return;
+            }
+            if grant.checked {
+                continue;
+            }
+            if grant.disabled || self.host.research_prompt.is_some() || self.linked() {
+                self.notice = "请先完成当前操作，再核对模型的资料授权。材料尚未发送。".into();
+            } else {
+                self.notice = format!(
+                    "尚未授权「{}」，材料没有发送。授权后请再次点击原按钮核对发送范围。",
+                    category.label()
+                );
+                self.set_receiver_grant_for(
+                    crate::host::research::ReceiverTarget::Current,
+                    category,
+                    true,
+                    Some(receiver),
+                    w,
+                    cx,
+                );
+            }
+            cx.notify();
+            return;
+        }
         if let Err(reason) = self
             .local
             .as_ref()
@@ -267,7 +338,7 @@ impl Workspace {
         let selected = work
             .materials
             .iter()
-            .map(|m| m.link.origin.label())
+            .map(|m| self.assistant_material_title(&m.link.origin))
             .collect::<Vec<_>>()
             .join("、");
         let detail = format!(
@@ -275,17 +346,21 @@ impl Workspace {
             selected,
             model.name,
             model.endpoint.base(),
-            if mode == Mode::Compare {
+            if completed == 3 {
+                "只补做小组汇总，沿用两份已核对引文的意见。"
+            } else if mode == Mode::Compare {
                 "两位专家分别接收自己的指令，汇总仅使用双方报告与材料。"
             } else {
                 ""
             },
-            mode.calls()
+            mode.calls() - completed
         );
         let answer = w.prompt(
             PromptLevel::Warning,
             if mode == Mode::Learn {
                 "从选定材料归纳助手？"
+            } else if resume {
+                "沿用已有结果，只发送剩余请求？"
             } else {
                 "对照试跑单助手和两人小组？"
             },
@@ -296,17 +371,15 @@ impl Workspace {
         let stop = Arc::new(AtomicBool::new(false));
         let d = &mut self.delivery_editor;
         d.stop = Some(stop.clone());
-        d.outcome = None;
         d.progress = "等待确认".into();
         self.notice.clear();
         cx.notify();
         let start = Instant::now();
         cx.spawn_in(w, async move |this, cx| {
             let approved = answer.await == Ok(1) && start.elapsed() < Duration::from_secs(90);
-            let mut outcome = Outcome::default();
             let mut error = None;
             if approved {
-                for i in 0..mode.calls() {
+                for i in completed..mode.calls() {
                     let valid = crate::update_origin(&this, cx, |s, _, cx| {
                         if s.still_approved(&work, &model, &stop, cx) {
                             s.delivery_editor.progress =
@@ -351,6 +424,22 @@ impl Workspace {
                         error = Some(e);
                         break;
                     }
+                    if mode == Mode::Compare && outcome.rows.len() < mode.calls() {
+                        let recorded = crate::update_origin(&this, cx, |s, _, cx| {
+                            if !s.still_approved(&work, &model, &stop, cx) {
+                                return false;
+                            }
+                            s.delivery_editor.partial =
+                                Some((work.clone(), outcome.clone(), receiver.fingerprint()));
+                            s.delivery_checkpoint(cx);
+                            cx.notify();
+                            true
+                        });
+                        if !recorded.unwrap_or(false) {
+                            error = Some(STALE.into());
+                            break;
+                        }
+                    }
                 }
             }
             let _ = crate::update_origin(&this, cx, |s, w, cx| {
@@ -373,10 +462,24 @@ impl Workspace {
                     s.notice = e
                 } else {
                     if mode == Mode::Learn {
+                        let original = d.before_learning.get_or_insert_with(|| BeforeLearning {
+                            name: work.name.clone(),
+                            goal: work.goal.clone(),
+                            taints: d.instruction_taints.to_mask(),
+                            sources: vec![],
+                        });
+                        for material in &work.materials {
+                            if !original.sources.contains(&material.link.origin) {
+                                original.sources.push(material.link.origin.clone());
+                            }
+                        }
                         d.set_method(&outcome.name, &outcome.rules, w, cx);
                         d.instruction_taints.union_with(&work.source_taints);
                     }
+                    d.partial = None;
+                    d.team_adopted = false;
                     d.outcome = Some((work, outcome));
+                    s.delivery_checkpoint(cx);
                 }
                 cx.notify();
             });

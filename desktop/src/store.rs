@@ -38,6 +38,8 @@ pub mod plans;
 #[cfg(feature = "native-runtime")]
 mod projects;
 #[cfg(feature = "native-runtime")]
+pub(crate) mod quick_draft;
+#[cfg(feature = "native-runtime")]
 pub(crate) mod recall;
 #[cfg(feature = "native-runtime")]
 mod review_labels;
@@ -59,12 +61,57 @@ pub struct Thread {
     pub title: String,
     pub date: String,
     pub pinned: bool,
+    pub interrupted: bool,
+    pub hit: Option<HistoryHit>,
+}
+
+/// Only keep a short excerpt in the sidebar, never a second transcript.
+#[derive(Debug)]
+pub struct HistoryHit {
+    pub line: i64,
+    pub excerpt: String,
+    pub highlight: std::ops::Range<usize>,
+}
+
+impl HistoryHit {
+    /// Preserve the exact occurrence through truncation and whitespace changes.
+    /// Searching the shortened text again would select an earlier duplicate.
+    pub(crate) fn new(line: i64, body: &str, start: usize, len: usize) -> Self {
+        let left = body[..start]
+            .char_indices()
+            .rev()
+            .nth(4)
+            .map_or(0, |(i, _)| i);
+        let right = body[start..]
+            .char_indices()
+            .nth(40)
+            .map_or(body.len(), |(i, _)| start + i);
+        let single_line = |ch: char| if ch.is_whitespace() { ' ' } else { ch };
+        let mut excerpt = String::new();
+        if left > 0 {
+            excerpt.push('…');
+        }
+        excerpt.extend(body[left..start].chars().map(single_line));
+        let begin = excerpt.len();
+        let end = (start + len).min(right);
+        excerpt.extend(body[start..end].chars().map(single_line));
+        let highlight = begin..excerpt.len();
+        excerpt.extend(body[end..right].chars().map(single_line));
+        if right < body.len() {
+            excerpt.push('…');
+        }
+        Self {
+            line,
+            excerpt,
+            highlight,
+        }
+    }
 }
 
 /// Only the stable wire ID is searchable. A short word such as "a" should
 /// not match every sixteenth thread unless the user enters "#a".
 #[derive(Default)]
-struct ThreadLookup<'a> {
+pub(crate) struct ThreadLookup<'a> {
     id: Option<&'a str>,
     prefix: bool,
 }
@@ -72,7 +119,7 @@ struct ThreadLookup<'a> {
 impl<'a> ThreadLookup<'a> {
     /// A lone marker means the user has just started typing an ID. Keep the
     /// same list (and archive scope) visible until a search term follows.
-    fn list_query(raw: &'a str) -> &'a str {
+    pub(crate) fn list_query(raw: &'a str) -> &'a str {
         match raw.trim() {
             "#" => "",
             query => query,
@@ -124,6 +171,8 @@ pub struct Line {
     pub user: bool,
     pub desktop_web: bool,
     pub desktop_app: bool,
+    /// Prior route only. Never an authorization or proof of successful retrieval.
+    pub public_query: bool,
     pub body: String,
     pub state: String,
     pub(crate) taints: taints::TaintSet,
@@ -155,6 +204,8 @@ pub struct Request {
 
 #[derive(Default)]
 struct Submission<'a> {
+    #[cfg(feature = "native-runtime")]
+    consume_mini_draft: bool,
     desktop_web: bool,
     desktop_app: bool,
     public_research: bool,
@@ -228,14 +279,37 @@ impl Request {
     }
 }
 
+#[cfg(feature = "native-runtime")]
+fn local_receipt(body: &str, names: &[String], digest: &str) -> Result<String> {
+    if body.len() > 128 * 1024
+        || !(1..=10).contains(&names.len())
+        || names.iter().any(|name| {
+            name.trim().is_empty() || name.len() > 512 || name.chars().any(char::is_control)
+        })
+        || digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        return Err("消息过长或附件信息无效，请重新选择。".into());
+    }
+    // Distinguish one-shot local uploads from panel and archive receipts.
+    // All receipts still prevent regeneration without the original files.
+    Ok(format!("quick:{digest}"))
+}
+
 struct Run {
     ticket: u64,
+    #[cfg(feature = "native-runtime")]
+    desktop_surface: Option<diagnostics::EntrySurface>,
     cancel: Arc<AtomicBool>,
     row: i64,
     thread: i64,
     #[cfg(feature = "native-runtime")]
     public_id: Option<String>,
     body: String,
+    #[cfg(feature = "native-runtime")]
+    checkpointed_bytes: usize,
 }
 
 // A terminal fork in another thread may inherit an open file description
@@ -721,6 +795,7 @@ impl Store {
             fleet::init(&setup)?;
             host_resources::init(&setup)?;
             projects::init(&setup)?;
+            quick_draft::init(&setup)?;
             packs::init(&setup)?;
             diagnostics::init(&setup)?;
             plans::init(&setup)?;
@@ -892,7 +967,17 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn set_connection(&self, base: &str, model: &str) -> Result<()> {
+        self.apply_local_connection(base, model, false)
+    }
+
+    pub(crate) fn apply_local_connection(
+        &self,
+        base: &str,
+        model: &str,
+        runtime_changed: bool,
+    ) -> Result<()> {
         // A remote authorization must never become a startup preference.
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
         let pinned_minutes = Self::pinned_minutes_fingerprint_in(&tx)?;
@@ -904,6 +989,7 @@ impl Store {
             model,
             pinned_minutes.as_deref(),
             self.in_memory_grant_seq.get(),
+            runtime_changed,
         )?;
         tx.commit().map_err(db_error)?;
         self.commit_materialized_unresolved_clears(&materialized);
@@ -917,7 +1003,14 @@ impl Store {
     #[allow(dead_code)]
     pub(super) fn write_connection_in(db: &Connection, base: &str, model: &str) -> Result<()> {
         let pinned_minutes = Self::pinned_minutes_fingerprint_in(db)?;
-        let _ = Self::write_connection_in_with_keep(db, base, model, pinned_minutes.as_deref(), 0)?;
+        let _ = Self::write_connection_in_with_keep(
+            db,
+            base,
+            model,
+            pinned_minutes.as_deref(),
+            0,
+            false,
+        )?;
         Ok(())
     }
 
@@ -927,6 +1020,7 @@ impl Store {
         model: &str,
         keep_minutes_fp: Option<&str>,
         min_seq_floor: u64,
+        runtime_changed: bool,
     ) -> Result<Option<u64>> {
         crate::inference::validate_base(base)?;
         let old_base: Option<String> = db
@@ -939,8 +1033,11 @@ impl Store {
             })
             .optional()
             .map_err(db_error)?;
-        let receiver_changed =
-            old_base.as_deref() != Some(base) || old_model.as_deref() != Some(model);
+        // Keys and remote overrides are session-only. Changing either can
+        // replace the live receiver without changing these two preferences.
+        let receiver_changed = runtime_changed
+            || old_base.as_deref() != Some(base)
+            || old_model.as_deref() != Some(model);
         let mut recorded_cutoff = None;
         if receiver_changed {
             let had_prior_state: bool = old_base.is_some()
@@ -1014,8 +1111,15 @@ impl Store {
         let mut stmt = self
             .db
             .prepare(&format!(
-                "SELECT t.id,COALESCE(NULLIF(t.title,''),'新对话'),t.updated,t.pinned,h.public_id,{} AS id_rank FROM threads t
+                "SELECT t.id,COALESCE(NULLIF(t.title,''),'新对话'),t.updated,t.pinned,h.public_id,{} AS id_rank,
+                   COALESCE((SELECT state='上次生成意外中断' FROM lines WHERE thread=t.id ORDER BY id DESC LIMIT 1),0),
+                   hit.id,
+                   substr(hit.body,max(1,instr(lower(hit.body),lower(?2))-6),length(?2)+48)
+                 FROM threads t
                  JOIN host_threads h ON h.thread=t.id
+                 LEFT JOIN lines hit ON hit.id=CASE WHEN ?2<>'' THEN (
+                   SELECT id FROM lines WHERE thread=t.id AND instr(lower(body),lower(?2))>0
+                   ORDER BY id LIMIT 1) END
                  WHERE t.archived=?1 AND h.trashed IS NULL
                    AND NOT EXISTS(SELECT 1 FROM native_workers w WHERE w.child=t.id)
                    AND (?2='' OR id_rank>0 OR instr(lower(t.title), lower(?2))>0
@@ -1027,22 +1131,33 @@ impl Store {
                                WHERE type='text' AND instr(lower(value), lower(?2))>0)
                      OR EXISTS(SELECT 1 FROM json_each(h.metadata,'$.digest.bullets')
                                WHERE type='text' AND instr(lower(value), lower(?2))>0)
-                     OR EXISTS(SELECT 1 FROM lines WHERE thread=t.id AND instr(lower(body), lower(?2))>0))
+                     OR hit.id IS NOT NULL)
                  ORDER BY id_rank DESC, t.pinned DESC, t.updated DESC, t.id DESC",
                 ThreadLookup::SQL
             ))
             .map_err(db_error)?;
+        let needle = query.to_ascii_lowercase();
         stmt.query_map(params![archived, query, lookup.id, lookup.prefix], |r| {
             let stamp: i64 = r.get(2)?;
             let date = chrono::DateTime::from_timestamp_millis(stamp)
                 .map(|d| d.with_timezone(&Local).format("%Y-%m-%d").to_string())
                 .unwrap_or_default();
+            let hit = if let Some(line) = r.get::<_, Option<i64>>(7)? {
+                let body = r.get::<_, String>(8)?;
+                body.to_ascii_lowercase()
+                    .find(&needle)
+                    .map(|start| HistoryHit::new(line, &body, start, needle.len()))
+            } else {
+                None
+            };
             Ok(Thread {
                 id: r.get(0)?,
                 public_id: r.get(4)?,
                 title: r.get(1)?,
                 date,
                 pinned: r.get(3)?,
+                interrupted: r.get(6)?,
+                hit,
             })
         })
         .map_err(db_error)?
@@ -1084,7 +1199,8 @@ impl Store {
             .prepare(
                 "SELECT id,user,body,state,EXISTS(SELECT 1 FROM desktop_web_turns WHERE line=lines.id),
                       EXISTS(SELECT 1 FROM desktop_app_turns WHERE line=lines.id),
-                      (SELECT mask FROM line_taints WHERE line=lines.id)
+                      (SELECT mask FROM line_taints WHERE line=lines.id),
+                      EXISTS(SELECT 1 FROM public_query_turns WHERE line=lines.id)
                       FROM lines WHERE thread=? ORDER BY id",
             )
             .map_err(db_error)?;
@@ -1098,6 +1214,7 @@ impl Store {
                     state: r.get(3)?,
                     desktop_web: r.get(4)?,
                     desktop_app: r.get(5)?,
+                    public_query: r.get(7)?,
                     taints: taints::TaintSet::from_db(mask),
                 })
             })
@@ -1301,6 +1418,7 @@ impl Store {
         std::mem::take(&mut *self.retired_repair_tickets.borrow_mut())
     }
 
+    #[cfg(any(test, not(feature = "native-runtime")))]
     pub fn delete(&mut self) -> Result<()> {
         if self.sending() || self.selected == 0 {
             return Err("当前对话不能删除".into());
@@ -1404,10 +1522,15 @@ impl Store {
 
     #[cfg(feature = "native-runtime")]
     pub(crate) fn begin_public_research(&mut self, body: &str) -> Result<Request> {
+        self.begin_public_attempt(body, false)
+    }
+
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn begin_public_attempt(&mut self, body: &str, retry: bool) -> Result<Request> {
         self.begin_for(
             self.selected,
             body,
-            false,
+            retry,
             Submission {
                 public_research: true,
                 ..Submission::default()
@@ -1486,8 +1609,8 @@ impl Store {
         Ok(pairs)
     }
 
-    /// Compute prospective outgoing taints BEFORE persisting a new turn or deleting
-    /// a failed assistant row on retry, using the EXACT SAME bounded 32-pair / 192 KiB
+    /// Compute prospective outgoing taints BEFORE persisting a new turn or
+    /// retry, using the EXACT SAME bounded 32-pair / 192 KiB
     /// history selector and pack taint projection as `begin_for` (`R3-P1-02`, `R25-P2-01`, `R25-P2-02`).
     pub(crate) fn preview_submit_taints(
         &self,
@@ -1605,6 +1728,8 @@ impl Store {
         thread: &str,
         body: &str,
     ) -> Result<(Request, host_threads::Turn)> {
+        // Journal-only turns (including a reply from another window) do not
+        // own Mini's editor. Only a validated editor submission consumes it.
         self.commit_quick(thread, body, Submission::default())
     }
 
@@ -1617,6 +1742,24 @@ impl Store {
         files: Option<(&[String], &str, &str)>,
     ) -> Result<(Request, host_threads::Turn)> {
         self.begin_quick_turn(thread, body, project, files, crate::Delivery::Text)
+    }
+
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn begin_main_files(
+        &mut self,
+        body: &str,
+        files: &crate::mini::chat::Files,
+        extra_taint: taints::TaintSet,
+    ) -> Result<Request> {
+        let receipt = local_receipt(body, &files.names, &files.digest)?;
+        let display = format!("{}\n📎 {}", body, files.names.join(", "));
+        let submission = Submission {
+            extra_taint,
+            attachment: Some(&receipt),
+            ..Submission::desktop(crate::Delivery::Text)
+        };
+        self.begin_for(self.selected, &display, false, submission, true, None)
+            .map(|req| req.with_reference(Some(&files.background)))
     }
 
     /// Only the validated local file selection for this request is accepted.
@@ -1657,6 +1800,7 @@ impl Store {
             self.quick_target(thread)?.reply()?;
         }
         let mut submission = Submission {
+            consume_mini_draft: true,
             project,
             public_research: matches!(
                 delivery,
@@ -1672,21 +1816,7 @@ impl Store {
         if submission.desktop_web || submission.desktop_app {
             return Err("操作网页或应用前请移除附件，或选择仅发送对话。".into());
         }
-        if body.len() > 128 * 1024
-            || !(1..=10).contains(&names.len())
-            || names.iter().any(|name| {
-                name.trim().is_empty() || name.len() > 512 || name.chars().any(char::is_control)
-            })
-            || digest.len() != 64
-            || !digest
-                .bytes()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        {
-            return Err("消息过长或附件信息无效，请重新选择。".into());
-        }
-        // Distinguish one-shot local uploads from panel and archive receipts.
-        // All receipts still prevent regeneration without the original files.
-        let receipt = format!("quick:{digest}");
+        let receipt = local_receipt(body, names, digest)?;
         submission.attachment = Some(&receipt);
         let display = format!("{}\n📎 {}", body, names.join(", "));
         let (request, turn) = self.commit_quick(thread, &display, submission)?;
@@ -1742,6 +1872,17 @@ impl Store {
         draft: &str,
         draft_taints: &taints::TaintSet,
     ) -> Result<i64> {
+        self.expand_editor_draft(thread, project, draft, Some(draft_taints))
+    }
+
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn expand_editor_draft(
+        &self,
+        thread: &str,
+        project: Option<(&str, i64)>,
+        draft: &str,
+        mini_taints: Option<&taints::TaintSet>,
+    ) -> Result<i64> {
         if draft.len() > 128 * 1024 {
             return Err("请将草稿缩短至 128 KB 以内再展开。".into());
         }
@@ -1778,7 +1919,10 @@ impl Store {
                  ON CONFLICT(thread) DO UPDATE SET body=excluded.body WHERE drafts.body=''",
                 params![id, draft],
             ))?;
-            let mask = draft_taints.to_mask();
+            let mask = mini_taints
+                .cloned()
+                .unwrap_or_else(taints::TaintSet::public)
+                .to_mask();
             let mask_changed = tx
                 .execute(
                     "INSERT INTO draft_taints(thread, mask) VALUES(?1, ?2)
@@ -1805,6 +1949,9 @@ impl Store {
             {
                 return Err("展开草稿来源分类持久化校验失败。".into());
             }
+        }
+        if mini_taints.is_some() {
+            quick_draft::clear(&tx)?;
         }
         tx.commit().map_err(db_error)?;
         self.commit_materialized_unresolved_clears(&materialized);
@@ -1844,6 +1991,15 @@ impl Store {
         if thread != 0 && self.worker_parent(thread)?.is_some() {
             return Err("子任务记录仅供复核，请在父对话发起新任务。".into());
         }
+        #[cfg(feature = "native-runtime")]
+        if thread != 0 && (retry || replace_from.is_some()) {
+            let floor = self.fleet_line_floor(thread)?;
+            if floor>0 && (replace_from.is_some_and(|id|id<=floor) || retry &&
+                !self.db.query_row("SELECT EXISTS(SELECT 1 FROM lines WHERE thread=? AND user=1 AND id>?)",
+                    params![thread,floor],|r|r.get::<_,bool>(0)).map_err(db_error)?) {
+                return Err("这条消息属于之前的任务，请在当前任务中重新提问。".into());
+            }
+        }
         // At most ten validated 512-byte filenames plus the display marker.
         // The wire request has a separate 128 KiB bound on the original text.
         let limit = 128 * 1024
@@ -1869,7 +2025,6 @@ impl Store {
                 || submission.desktop_web
                 || submission.desktop_app
                 || !submission.extra_taint.is_public()
-                || retry
                 || replace_from.is_some())
         {
             return Err("含非公开资料的请求不能进入公开研究。".into());
@@ -2112,7 +2267,7 @@ impl Store {
             messages.push(json!({"role":"assistant","content":assistant_line.body}));
         }
         messages.push(json!({"role":"user","content":body}));
-        let mut inserted_user_row: i64 = 0;
+        let inserted_user_row: i64;
         if retry {
             if !lines.last().is_some_and(|l| !l.state.is_empty())
                 || lines
@@ -2123,9 +2278,27 @@ impl Store {
             {
                 return Err("只能重试刚才失败或中断的消息".into());
             }
-            #[cfg(feature = "native-runtime")]
-            if let Some(last_line) = lines.last() {
-                purged_lines.push(last_line.id);
+            let previous = lines.last().ok_or("对话记录已变化，无法重试")?;
+            previous.check_replay()?;
+            if submission.public_research
+                && (!previous.public_query
+                    || !prompt_taints.is_public()
+                    || !previous.taints.is_public())
+            {
+                return Err("上次不是公开查询或包含非公开资料，未重新查证。".into());
+            }
+            if self.lines.last().map(|l| l.id) != Some(previous.id)
+                || !tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM lines WHERE id=?2 AND thread=?1
+                     AND id=(SELECT max(id) FROM lines WHERE thread=?1)
+                     AND user=0 AND state NOT IN ('','live'))",
+                        params![id, previous.id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(db_error)?
+            {
+                return Err("对话记录已变化，无法重试".into());
             }
             #[cfg(feature = "native-runtime")]
             {
@@ -2161,16 +2334,10 @@ impl Store {
                     );
                 }
             }
-            let changed = tx
-                .execute(
-                    "DELETE FROM lines WHERE id=(SELECT max(id) FROM lines WHERE thread=?)
-                 AND user=0 AND state NOT IN ('','live')",
-                    [id],
-                )
-                .map_err(db_error)?;
-            if changed != 1 {
-                return Err("对话记录已变化，无法重试".into());
-            }
+            // Even a failure before the first token has a status, identity and
+            // possibly a tool journal. Keep the pair, never consume the next draft.
+            inserted_user_row = Self::append_prompt(&tx, id, body, None, None)?;
+            taints::insert_line_taint(&tx, inserted_user_row, &prompt_taints)?;
         } else if let Some(user_row) = replace_from {
             inserted_user_row = user_row;
             taints::write_line_taint(&tx, user_row, &prompt_taints)?;
@@ -2180,6 +2347,10 @@ impl Store {
                     .map_err(db_error)?;
                 tx.execute("DELETE FROM draft_taints WHERE thread=?", [thread])
                     .map_err(db_error)?;
+            }
+            #[cfg(feature = "native-runtime")]
+            if submission.consume_mini_draft {
+                quick_draft::clear(&tx)?;
             }
             let user_row =
                 Self::append_prompt(&tx, id, body, submission.client, submission.attachment)?;
@@ -2205,6 +2376,10 @@ impl Store {
             tx.execute("INSERT INTO desktop_web_turns(line) VALUES(?)", [row])
                 .map_err(db_error)?;
         }
+        if submission.public_research {
+            tx.execute("INSERT INTO public_query_turns(line) VALUES(?)", [row])
+                .map_err(db_error)?;
+        }
         tx.commit().map_err(db_error)?;
         #[cfg(feature = "native-runtime")]
         {
@@ -2224,24 +2399,22 @@ impl Store {
         let effective_taints = reply_taints.clone();
         if id == self.selected {
             self.lines.truncate(keep);
-            if retry {
-                self.lines.pop();
-            } else {
-                self.lines.push(Line {
-                    id: inserted_user_row,
-                    user: true,
-                    desktop_web: false,
-                    desktop_app: false,
-                    body: body.into(),
-                    state: String::new(),
-                    taints: prompt_taints,
-                });
-            }
+            self.lines.push(Line {
+                id: inserted_user_row,
+                user: true,
+                desktop_web: false,
+                desktop_app: false,
+                public_query: false,
+                body: body.into(),
+                state: String::new(),
+                taints: prompt_taints,
+            });
             self.lines.push(Line {
                 id: row,
                 user: false,
                 desktop_web: submission.desktop_web,
                 desktop_app: submission.desktop_app,
+                public_query: submission.public_research,
                 body: String::new(),
                 state: "live".into(),
                 taints: reply_taints,
@@ -2316,12 +2489,16 @@ impl Store {
         }
         self.runs.push(Run {
             ticket,
+            #[cfg(feature = "native-runtime")]
+            desktop_surface: None,
             cancel: cancel.clone(),
             row,
             thread: id,
             #[cfg(feature = "native-runtime")]
             public_id,
             body: String::new(),
+            #[cfg(feature = "native-runtime")]
+            checkpointed_bytes: 0,
         });
         #[cfg(feature = "native-runtime")]
         {
@@ -2382,6 +2559,42 @@ impl Store {
         }
         true
     }
+
+    /// Save the visible prefixes together, leaving terminal state and side-effect
+    /// reconciliation exclusively to finish/stop or startup recovery. Returns
+    /// true only if a busy writer requires another attempt.
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn checkpoint_replies(&mut self) -> Result<bool> {
+        let pending = |run: &Run| {
+            run.body.len() != run.checkpointed_bytes && !run.cancel.load(Ordering::Acquire)
+        };
+        if !self.runs.iter().any(pending) {
+            return Ok(false);
+        }
+        let saved = self.with_nonblocking_busy_timeout(|store| {
+            let tx = store.db.transaction()?;
+            for run in &store.runs {
+                if pending(run) {
+                    tx.execute(
+                        "UPDATE lines SET body=? WHERE id=? AND thread=? AND user=0 AND state='live'",
+                        params![run.body, run.row, run.thread],
+                    )?;
+                }
+            }
+            tx.commit()
+        });
+        match saved {
+            Ok(()) => {
+                for run in &mut self.runs {
+                    run.checkpointed_bytes = run.body.len();
+                }
+                Ok(false)
+            }
+            Err(e) if is_sqlite_busy_err(&e) => Ok(true),
+            Err(e) => Err(db_error(e)),
+        }
+    }
+
     /// True only for the ticket that actually committed a response.
     pub fn finish(&mut self, ticket: u64, result: Result<()>) -> Result<bool> {
         #[cfg(feature = "native-runtime")]
@@ -2746,6 +2959,19 @@ impl Store {
     #[cfg(feature = "native-runtime")]
     pub(crate) fn active_ticket_threads(&self) -> Vec<(u64, i64)> {
         self.runs.iter().map(|r| (r.ticket, r.thread)).collect()
+    }
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn bind_desktop_surface(&mut self, ticket: u64, surface: diagnostics::EntrySurface) {
+        if let Some(run) = self.runs.iter_mut().find(|r| r.ticket == ticket) {
+            run.desktop_surface = Some(surface);
+        }
+    }
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn desktop_surface(&self, ticket: u64) -> Option<diagnostics::EntrySurface> {
+        self.runs
+            .iter()
+            .find(|r| r.ticket == ticket)?
+            .desktop_surface
     }
     /// Pure in-memory lookup of an active run's cached `public_id` (ZERO SQLite I/O — `R9-P1-01`).
     #[cfg(feature = "native-runtime")]
@@ -3627,6 +3853,38 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_interruption_only_marks_the_unfinished_last_turn() {
+        let tmp = private_test_dir();
+        let path = tmp.path().join("snapshot");
+        let interrupted = {
+            let mut db = Store::memory();
+            let done = db.begin("另一个对话", false).unwrap();
+            db.delta(done.ticket, "正常返回");
+            db.finish(done.ticket, Ok(())).unwrap();
+            db.select(0).unwrap();
+            db.begin("未完成的问题", false).unwrap();
+            assert!(db.list("", false).unwrap().iter().all(|t| !t.interrupted));
+            db.vacuum_snapshot_for_crash_test(&path.join("conversations.sqlite3"))
+                .unwrap();
+            db.selected
+        };
+        let mut db = Store::open(&path).unwrap();
+        let rows = db.list("", false).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|t| t.interrupted == (t.id == interrupted)));
+        db.select(interrupted).unwrap();
+        let follow = db.begin("继续", false).unwrap();
+        db.delta(follow.ticket, "已继续");
+        db.finish(follow.ticket, Ok(())).unwrap();
+        assert!(
+            db.list("未完成", false)
+                .unwrap()
+                .iter()
+                .all(|t| !t.interrupted)
+        );
+    }
+
+    #[test]
     fn malformed_failure_is_never_success_or_a_live_reply() {
         for error in ["", "  ", "live", " live "] {
             let mut s = Store::memory();
@@ -3802,6 +4060,87 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "native-runtime")]
+    fn retry_upgrade_uses_a_recorded_public_route_and_keeps_the_old_failure() {
+        let dir = private_test_dir();
+        let prompt = "查询公开资料";
+        let (thread, prior) = {
+            let mut db = Store::open(dir.path()).unwrap();
+            let req = db.begin_public_research(prompt).unwrap();
+            let prior = db.lines.last().unwrap().id;
+            db.finish(req.ticket, Err("旧版连接失败".into())).unwrap();
+            // Simulate a pre-marker installation with only the route journal.
+            db.exec_sql_for_test(
+                "DROP TABLE public_query_turns;
+                 INSERT INTO native_diagnostics(line,created,entry_surface,delivery_mode,
+                    routing_reason,stage,toolset_version,provider,error_code,tool_category)
+                 SELECT id,cast(unixepoch('subsec')*1000 AS INTEGER),'main','public_research',
+                    'public_research_eligible','route','research_v2','local','none','none'
+                 FROM lines WHERE user=0;",
+            )
+            .unwrap();
+            (db.selected, prior)
+        };
+        let mut db = Store::open(dir.path()).unwrap();
+        db.select(thread).unwrap();
+        assert!(db.lines[1].public_query);
+        let attempt = db.begin_public_attempt(prompt, true).unwrap();
+        assert_eq!(attempt.messages, [json!({"role":"user","content":prompt})]);
+        db.finish(attempt.ticket, Err("仍不可用".into())).unwrap();
+        db.select(thread).unwrap();
+        assert_eq!(db.lines.len(), 4);
+        assert_eq!(db.lines[1].id, prior);
+        assert_eq!(db.lines[1].state, "旧版连接失败");
+        assert_eq!(db.lines[3].state, "仍不可用");
+        let text = db.begin(prompt, true).unwrap();
+        db.finish(text.ticket, Err("文字失败".into())).unwrap();
+        assert!(db.begin_public_attempt(prompt, true).is_err());
+        assert_eq!(db.lines.len(), 6);
+    }
+
+    #[test]
+    fn retry_after_a_crash_survives_an_offline_attempt_without_replaying_partial_text() {
+        let tmp = private_test_dir();
+        let path = tmp.path().join("snapshot");
+        let id = {
+            let mut s = Store::memory();
+            let a = s.begin("行程", false).unwrap();
+            s.delta(a.ticket, "周一出发，");
+            s.stop().unwrap();
+            s.db.execute("UPDATE lines SET state='live' WHERE user=0", [])
+                .unwrap();
+            s.save_draft("返程呢").unwrap();
+            s.vacuum_snapshot_for_crash_test(&path.join("conversations.sqlite3"))
+                .unwrap();
+            s.selected
+        };
+        {
+            let mut s = Store::open(&path).unwrap();
+            s.select(id).unwrap();
+            assert_eq!(s.lines[1].state, "上次生成意外中断");
+            let b = s.begin("行程", true).unwrap();
+            assert_eq!(b.messages, [json!({"role":"user","content":"行程"})]);
+            s.finish(b.ticket, Err("连接失败".into())).unwrap();
+        }
+        let mut s = Store::open(&path).unwrap();
+        s.select(id).unwrap();
+        assert_eq!(s.lines[1].body, "周一出发，");
+        assert_eq!(s.lines[1].state, "上次生成意外中断");
+        assert_eq!(s.lines.len(), 4);
+        let c = s.begin("行程", true).unwrap();
+        assert_eq!(c.messages.len(), 1);
+        s.delta(c.ticket, "完整答复");
+        s.finish(c.ticket, Ok(())).unwrap();
+        assert_eq!(s.lines.len(), 6);
+        assert_eq!(s.lines[3].state, "连接失败");
+        assert_eq!(s.lines[5].body, "完整答复");
+        assert_eq!(s.draft().unwrap(), "返程呢");
+        let next = s.begin("继续", false).unwrap();
+        assert_eq!(next.messages.len(), 3);
+        assert_eq!(next.messages[1]["content"], "完整答复");
+    }
+
+    #[test]
     fn stop_then_retry_rejects_late_events() {
         let mut s = Store::memory();
         let a = s.begin("你好", false).unwrap();
@@ -3816,7 +4155,9 @@ mod tests {
         assert!(s.sending());
         assert!(s.delta(b.ticket, "新的"));
         s.finish(b.ticket, Ok(())).unwrap();
-        assert_eq!(s.lines[1].body, "新的");
+        assert_eq!(s.lines[1].body, "old");
+        assert_eq!(s.lines[1].state, "已停止生成");
+        assert_eq!(s.lines[3].body, "新的");
         assert_eq!(s.draft().unwrap(), "next");
         assert_eq!(s.begin("下一条", false).unwrap().messages.len(), 3);
     }

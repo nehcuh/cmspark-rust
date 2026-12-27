@@ -20,7 +20,7 @@ export function externalRecordingTarget(state?: VoiceExternalState): string | un
 }
 
 export function externalPrivacyCopy(): string {
-  return "停止录音后，这段聊天音频会发到你填写的转写地址。cmspark 不保留音频。密钥只保存在这台电脑的 Companion 配置文件里，权限与现有聊天密钥相同，不是系统钥匙串。"
+  return "停止录音后，这段聊天音频会发到你填写的转写地址。cmspark 不保留音频。密钥只保存在这台电脑的桌面端配置文件里，权限与现有聊天密钥相同，不是系统钥匙串。"
 }
 
 export function externalKeySaveCopy(): string {

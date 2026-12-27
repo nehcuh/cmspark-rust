@@ -121,6 +121,9 @@ impl Workspace {
                     )
                     .child(text)
                     .on_click(cx.listener(move |s, _, _, cx| {
+                        if s.library_tab == tab {
+                            return;
+                        }
                         s.delivery_editor.cancel();
                         s.library_tab = tab;
                         s.notice.clear();

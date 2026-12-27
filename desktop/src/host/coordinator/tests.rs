@@ -76,6 +76,38 @@ fn grants_for(receiver: &Receiver, categories: &[DataCategory]) -> ReceiverGrant
 }
 
 #[test]
+fn public_query_after_model_change_points_to_the_sending_window() {
+    let previous = test_receiver("old");
+    let next = test_receiver("new");
+    let grants = grants_for(&previous, &[DataCategory::PublicResearch]);
+    let consent = consent_for(&previous, &[ResearchSurface::Main]);
+    for (surface, hint) in [
+        (ResearchSurface::Main, "自动联网"),
+        (ResearchSurface::Mini, "点「联网」"),
+        (ResearchSurface::Sidepanel, "侧栏公开研究"),
+    ] {
+        let route = CapabilityPolicy::decide(&RouteInput {
+            mode: TaskMode::PublicBrowse,
+            surface,
+            prompt: "请查公开资料",
+            receiver: &next,
+            receiver_grants: &grants,
+            research_consent: &consent,
+            context_taints: &TaintSet::public(),
+            has_non_public_materials: false,
+            chrome_connected: false,
+            chrome_authorized: false,
+            isolated_cdp_available: true,
+        });
+        assert!(matches!(
+            route,
+            RouteDecision::Deny { code: "public_research_receiver_ungranted", reason }
+                if reason.contains(hint)
+        ));
+    }
+}
+
+#[test]
 fn phase2b_dual_engine_routing_four_modes_and_no_silent_chrome_escalation() {
     let recv = test_receiver("qwen-local");
     let full_grants = grants_for(
@@ -400,7 +432,7 @@ fn phase2b_dual_engine_routing_four_modes_and_no_silent_chrome_escalation() {
         }
     ));
 
-    // 4. `我的 Chrome` (`MyChrome`): requires connection + auth + LoggedInChromeRead grant.
+    // 4. `当前页` (`MyChrome`): requires connection + auth + LoggedInChromeRead grant.
     let chrome_disconnected = CapabilityPolicy::decide(&RouteInput {
         mode: TaskMode::MyChrome,
         surface: ResearchSurface::Main,
@@ -958,7 +990,7 @@ fn phase2b_login_wall_pauses_without_silent_chrome_escalation() {
     assert_eq!(out.status, TaskStatus::AwaitingLoginEscalation);
     assert!(out.login_wall_detected);
     assert!(!out.outcome_unknown);
-    assert!(out.text.contains("我的 Chrome"));
+    assert!(out.text.contains("当前页"));
     assert!(out.text.contains("https://portal.example.com/login"));
     assert!(!out.text.contains("deadbeef"));
     assert_eq!(shutdown_count.load(Ordering::SeqCst), 1);

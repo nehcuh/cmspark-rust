@@ -21,6 +21,7 @@ mod tools;
 use crate::{Delivery, Prepared};
 use agent::{QuickIntent, WebReview};
 mod files;
+pub(crate) use files::prepare as prepare_local_files;
 mod projects;
 mod recent;
 mod voice;
@@ -233,7 +234,7 @@ impl Workspace {
                 self.stop_app(ticket, cx);
                 return Ok(());
             }
-            let abort_res = self.abort_host_turn(ticket, id, None, false, true);
+            let abort_res = self.abort_host_turn(ticket, id, None, true, true);
             self.host.research_status.remove(&ticket);
             self.reconcile_committed_deferred_not_dispatched(cx);
             self.ensure_deferred_flush_if_needed(cx);
@@ -276,18 +277,14 @@ impl Workspace {
         if (body.trim().is_empty() && quick.files.is_none()) || body.len() > 128 * 1024 {
             return Err("请输入消息或添加附件，文字限 128 KB。".into());
         }
+        if quick.has_missing() {
+            return Err("请重新选择附件，或明确选择不再附上这些文件。".into());
+        }
         let last = self.quick_scope(cx)?;
         let endpoint = self.active_endpoint()?;
         let db = self.local.as_ref().ok_or("对话不可用")?;
         if let Some(files) = &quick.files {
-            if db.upload_limits()? != files.limits {
-                return Err("附件限额已更新，请重新选择文件。".into());
-            }
-            if endpoint.mentions_credential(&files.background)
-                || files.names.iter().any(|v| endpoint.mentions_credential(v))
-            {
-                return Err("附件可能包含当前连接的密钥，未发送。".into());
-            }
+            files.validate_for(db, &endpoint)?;
         }
         let project = if let Some(p) = &quick.project {
             let (revision, projects) = db.quick_projects()?;
@@ -384,7 +381,7 @@ impl Workspace {
             }
             Delivery::Chrome => {
                 let Some(web) = editor.web.as_ref().filter(|web| web.current(self, thread)) else {
-                    return Err("浏览器或模型已变化，请重新选择「网页」。".into());
+                    return Err("浏览器或模型已变化，请重新选择「当前页」。".into());
                 };
                 Prepared::Chrome(self.quick_web_plan(&endpoint, thread, body)?, web.suggested)
             }
@@ -471,12 +468,21 @@ impl Workspace {
             }
             cx.new(|cx: &mut Context<Overlay>| {
                 let mut subs = vec![cx.subscribe_in(&input, w, |overlay, _, e, w, cx| {
-                    if overlay.quick && matches!(e, InputEvent::Change) {
+                    if overlay.quick
+                        && matches!(e, InputEvent::Change)
+                        && !overlay.input.read(cx).is_composing()
+                    {
+                        if overlay.error == crate::ime::FINISH {
+                            overlay.error.clear();
+                        }
                         let _ = overlay.workspace.update(cx, |s, cx| {
                             if s.studio.quick.token == Some(overlay.token) {
                                 // Retain `draft_taints` across live edits/deletes so Ctrl+Z
                                 // undo cannot restore private text as public (R3-P0-01).
-                                s.studio.quick.draft = overlay.input.read(cx).value().to_string();
+                                s.studio
+                                    .quick
+                                    .edit_draft(overlay.input.read(cx).value().to_string());
+                                s.checkpoint_mini_later(cx);
                             }
                         });
                         cx.notify();
@@ -494,6 +500,8 @@ impl Workspace {
                         }
                     }
                 })];
+                subs.push(crate::ime::protect(&input, cx));
+                subs.push(crate::ime::observe(&input, cx));
                 if quick {
                     subs.push(
                         cx.subscribe_in(&recent_filter, w, |overlay, _, event, _, cx| {
@@ -509,7 +517,11 @@ impl Workspace {
                     subs.push(cx.observe_in(&owner, w, |overlay, owner, w, cx| {
                         let (plain, mode, mode_epoch) = {
                             let s = owner.read(cx);
-                            (s.plain_enter, s.host.task_mode, s.host.task_mode_epoch)
+                            (
+                                s.plain_enter,
+                                s.host.quick_task_mode,
+                                s.host.quick_mode_epoch,
+                            )
                         };
                         if plain != overlay.plain_enter {
                             overlay.plain_enter = plain;
@@ -517,8 +529,7 @@ impl Workspace {
                                 .input
                                 .update(cx, |input, cx| input.set_submit_on_enter(plain, cx));
                         }
-                        // Cross-surface review invalidation (`R4-P1-06`): whenever Main changes
-                        // the shared mode away from `MyChrome`, clear stale Mini Chrome review!
+                        // Only a change to this composer's intent invalidates its review.
                         if mode != crate::host::coordinator::TaskMode::MyChrome
                             && overlay
                                 .web
@@ -751,16 +762,20 @@ impl Overlay {
                 && app.local.is_some()
         })
     }
+    fn running_ticket(&self, cx: &App) -> Option<u64> {
+        // Keep Stop available even while the database is locked.
+        let owner = self.workspace.upgrade()?;
+        let app = owner.read(cx);
+        let db = app.local.as_ref()?;
+        if self.quick {
+            let quick = &app.studio.quick;
+            return quick.ticket.filter(|_| quick.running(db));
+        }
+        db.run_ticket_for_public_id(&self.thread)
+            .map(|(ticket, _)| ticket)
+    }
     fn running(&self, cx: &App) -> bool {
-        // Pure in-memory running check (ZERO SQLite I/O — `R10-P1-01`)!
-        self.workspace.upgrade().is_some_and(|owner| {
-            owner.read(cx).local.as_ref().is_some_and(|db| {
-                if self.quick {
-                    return owner.read(cx).studio.quick.running(db);
-                }
-                db.run_ticket_for_public_id(&self.thread).is_some()
-            })
-        })
+        self.running_ticket(cx).is_some()
     }
     #[cfg(test)]
     pub(crate) fn web_review_active_for_test(&self) -> bool {
@@ -777,20 +792,117 @@ impl Overlay {
         self.send_as(stop, approved, false, w, cx);
     }
 
+    fn resolve_own_confirmation(
+        &mut self,
+        id: &str,
+        allow: bool,
+        stop: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.owns_stop(cx) {
+            return;
+        }
+        if let Some(owner) = self.workspace.upgrade() {
+            let current = owner.update(cx, |app, cx| {
+                if (!self.quick || app.studio.quick.thread == self.thread)
+                    && !self.thread.is_empty()
+                    && !app.disconnected
+                    && app
+                        .host
+                        .pending_confirmations(Some(&self.thread))
+                        .iter()
+                        .any(|item| item.confirmation_id == id)
+                {
+                    app.resolve_desktop_confirmation_click(id, allow, stop, cx);
+                    true
+                } else {
+                    false
+                }
+            });
+            if !current {
+                self.error = "请求已处理、已过期或连接与对话已变化，请重新核对。".into();
+            }
+            cx.notify();
+        }
+    }
+
     /// Unified inline approval card mirrored in Mini Quick Chat (`DESIGN.md:66,118`),
     /// sharing the exact same single-winner settlement path as the main window.
     fn approval_card(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let owner = self.workspace.upgrade()?;
         let app = owner.read(cx);
-        let active_thread = (!self.thread.is_empty()).then_some(self.thread.as_str());
-        let mut pending = app.host.pending_confirmations(active_thread);
-        if pending.is_empty() {
-            pending = app.host.pending_confirmations(None);
+        let active_thread = (!self.thread.is_empty()
+            && self.owns_stop(cx)
+            && (!self.quick || app.studio.quick.thread == self.thread)
+            && !app.disconnected)
+            .then_some(self.thread.as_str());
+        let inbox = app.confirmation_inbox(active_thread)?;
+        let mut group = v_flex()
+            .id("mini-approval-card")
+            .test_support()
+            .w_full()
+            .flex_none()
+            .gap_1();
+        let count = inbox.others.len();
+        if count > 0 {
+            let mut links = v_flex()
+                .id("mini-confirm-others")
+                .test_support()
+                .w_full()
+                .max_h(px(if inbox.current.is_some() { 46. } else { 96. }))
+                .overflow_y_scroll()
+                .gap_1();
+            for other in inbox.others {
+                let title = app.confirmation_title(&other.thread);
+                let id = other.confirmation_id.clone();
+                links = links.child(
+                    v_flex()
+                        .id(SharedString::from(format!("mini-request-{id}")))
+                        .flex_none()
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "mini-confirm-open-{}",
+                                other.thread
+                            )))
+                            .xsmall()
+                            .label(format!("主窗口查看 · {title}"))
+                            .on_click(cx.listener(
+                                move |s, _, _, cx| {
+                                    let Some(owner) = s.workspace.upgrade() else {
+                                        return;
+                                    };
+                                    let main = owner.read(cx).studio.main_handle;
+                                    if main
+                                        .update(cx, |_, w, cx| {
+                                            owner.update(cx, |app, cx| {
+                                                app.open_confirmation_origin(&id, w, cx)
+                                            });
+                                            menu::raise(w, cx);
+                                        })
+                                        .is_err()
+                                    {
+                                        s.error = "主窗口不可用，尚未处理请求。".into();
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        )
+                        .child(div().text_size(px(11.5)).child(other.effect())),
+                );
+            }
+            group = group
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .child(format!("其他对话有 {count} 项待确认")),
+                )
+                .child(links);
         }
-        let item = pending.into_iter().next()?;
-        let from_other_thread = active_thread != Some(item.thread.as_str());
-        let short_origin_id =
-            from_other_thread.then(|| item.thread[..item.thread.len().min(8)].to_owned());
+        let Some(item) = inbox.current else {
+            return Some(group.into_any_element());
+        };
+        let title = app.confirmation_title(&item.thread);
+        let effect = item.effect();
         let cid_allow = item.confirmation_id.clone();
         let cid_deny = item.confirmation_id.clone();
         let cid_stop = item.confirmation_id.clone();
@@ -822,7 +934,10 @@ impl Overlay {
             "需确认"
         };
         let mut card = v_flex()
-            .id("mini-approval-card")
+            .id(SharedString::from(format!(
+                "mini-decision-{}",
+                item.confirmation_id
+            )))
             .test_support()
             .flex_none()
             .w_full()
@@ -868,52 +983,49 @@ impl Overlay {
                             .test_support()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!(
-                                "待确认 · {} ({})",
-                                item.action_class.label(),
-                                item.tool_name
-                            )),
+                            .child(title),
                     )
-                    .when_some(short_origin_id, |row, short_id| {
-                        row.child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(t.muted_foreground)
-                                .child(format!("· #{short_id}")),
-                        )
-                    }),
+                    .child(div().text_size(px(11.5)).child(effect)),
             );
         // Place immutable receiver FIRST inside the bounded scrollable details region
         // (`P1-A`, `P2-D`, `R4-P2-3`) so it is immediately visible at scroll=0 while even an
         // arbitrarily long wrapping receiver/URL/preview can NEVER push the 3 approval buttons
         // out of the minimum `345x332` viewport.
+        let scroll_hint = if item.preview.lines().count() > 2 || item.preview.chars().count() > 72 {
+            " · 滚动查看详情"
+        } else {
+            ""
+        };
         let mut details = v_flex()
             .id("mini-confirm-details")
             .test_support()
             .w_full()
-            .max_h(px(108.))
+            .max_h(px(if count == 0 { 88. } else { 48. }))
             .overflow_y_scroll()
             .gap_1()
             .child(
                 div()
                     .id("mini-confirm-receiver")
                     .test_support()
+                    .flex_none()
                     .line_height(px(16.))
                     .text_size(px(11.5))
                     .text_color(t.secondary_foreground)
-                    .child(format!("接收方：{receiver_label}")),
+                    .child(format!("接收方 · {receiver_label}{scroll_hint}")),
             );
         if let Some(url) = item.display_url {
             details = details.child(
                 div()
+                    .flex_none()
                     .text_size(px(11.5))
                     .line_height(px(17.))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(format!("目标页面：{url}")),
+                    .child(format!("目标页面 · {url}")),
             );
         }
         details = details.child(
             div()
+                .flex_none()
                 .text_size(px(11.5))
                 .text_color(t.secondary_foreground)
                 .child(item.preview),
@@ -932,13 +1044,8 @@ impl Overlay {
                         .disabled(allow_disabled)
                         .label(allow_label)
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            if !allow_disabled && let Some(owner) = s.workspace.upgrade() {
-                                owner.update(cx, |app, cx| {
-                                    app.resolve_desktop_confirmation_click(
-                                        &cid_allow, true, false, cx,
-                                    );
-                                });
-                                cx.notify();
+                            if !allow_disabled {
+                                s.resolve_own_confirmation(&cid_allow, true, false, cx);
                             }
                         })),
                 )
@@ -948,34 +1055,20 @@ impl Overlay {
                         .ghost()
                         .label("拒绝")
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            if let Some(owner) = s.workspace.upgrade() {
-                                owner.update(cx, |app, cx| {
-                                    app.resolve_desktop_confirmation_click(
-                                        &cid_deny, false, false, cx,
-                                    );
-                                });
-                                cx.notify();
-                            }
+                            s.resolve_own_confirmation(&cid_deny, false, false, cx);
                         })),
                 )
                 .child(
                     Button::new("mini-confirm-stop")
                         .xsmall()
                         .ghost()
-                        .label("停止任务")
+                        .label("停止本轮任务")
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            if let Some(owner) = s.workspace.upgrade() {
-                                owner.update(cx, |app, cx| {
-                                    app.resolve_desktop_confirmation_click(
-                                        &cid_stop, false, true, cx,
-                                    );
-                                });
-                                cx.notify();
-                            }
+                            s.resolve_own_confirmation(&cid_stop, false, true, cx);
                         })),
                 ),
         );
-        Some(card.into_any_element())
+        Some(group.child(card).into_any_element())
     }
 
     fn send_as(
@@ -996,6 +1089,11 @@ impl Overlay {
             })
             || (!stop && (self.input_busy() || self.projects.is_some() || self.running(cx)))
         {
+            return;
+        }
+        if !stop && self.input.read(cx).is_composing() {
+            self.error = crate::ime::FINISH.into();
+            cx.notify();
             return;
         }
         let body = self.input.read(cx).value();
@@ -1278,6 +1376,21 @@ impl Render for Overlay {
                             } else {
                                 ""
                             });
+                            if !user
+                                && let Some(status) = owner.read(cx).host.public_receipt(
+                                    &self.thread,
+                                    None,
+                                    entry["id"].as_str(),
+                                )
+                            {
+                                body.push(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(t.muted_foreground)
+                                        .child(status)
+                                        .into_any_element(),
+                                );
+                            }
                             body.push(
                                 owner
                                     .read(cx)

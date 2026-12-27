@@ -264,6 +264,7 @@ impl Store {
                 &next.model,
                 keep_minutes,
                 self.in_memory_grant_seq.get(),
+                false,
             )
             .map_err(|_| STORAGE)?;
         }

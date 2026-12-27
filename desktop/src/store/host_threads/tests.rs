@@ -7,6 +7,94 @@ fn created(db: &Store, name: &str) -> i64 {
 }
 
 #[test]
+fn empty_cleanup_preserves_parked_mini_and_attachment_reminders() {
+    let db = Store::memory();
+    let _ = created(&db, "unoccupied");
+    let _ = created(&db, "mini");
+    let _ = created(&db, "parked");
+    let files = created(&db, "files");
+    let draft = |name: &str| crate::store::quick_draft::Draft {
+        thread: name.into(),
+        body: "未发送".into(),
+        ..Default::default()
+    };
+    db.finish_editors(
+        &draft("mini"),
+        &[draft("parked")],
+        &[(files, vec!["附件".into()])],
+    )
+    .unwrap();
+    for public in ["mini", "parked", "files"] {
+        assert_eq!(
+            db.host_remove(public, "hard", true).unwrap_err(),
+            "not_empty"
+        );
+    }
+    let (done, _) = db
+        .host_management(&json!({"type":"thread.cleanup_empty"}), |_| true, || true)
+        .unwrap();
+    assert_eq!(done["deleted_ids"], json!(["unoccupied"]));
+    for public in ["mini", "parked", "files"] {
+        db.host_remove(public, "trash", false).unwrap();
+        let entry = db
+            .recycled(Some(db.host_id(public, true).unwrap()))
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(entry.draft);
+        db.change_recycled(&entry, false).unwrap();
+    }
+    assert_eq!(db.quick_draft().unwrap().unwrap().body, "未发送");
+    assert_eq!(db.mini_shelf().unwrap()[0].body, "未发送");
+    assert_eq!(db.editor_reminders().unwrap()[&files], ["附件"]);
+}
+
+#[test]
+fn desktop_trash_and_extension_restore_preserve_archived_history_and_drafts() {
+    let mut db = Store::memory();
+    let a = created(&db, "stream");
+    let b = created(&db, "other");
+    let reply = db.host_begin(b, "原问题", None, None).unwrap();
+    db.delta(reply.ticket, "原回答");
+    db.finish(reply.ticket, Ok(())).unwrap();
+    let live = db.host_begin(a, "后台对话", None, None).unwrap();
+    db.select(a).unwrap();
+    assert!(db.trash_selected().is_err());
+    db.select(b).unwrap();
+    db.save_draft("待补充").unwrap();
+    db.archive(true).unwrap();
+    db.select(b).unwrap();
+    let old = db.trash_selected().unwrap();
+    assert!(old.draft);
+    assert_eq!(old.messages, 2);
+    assert_eq!(db.selected, 0);
+    assert_eq!(
+        db.host_list(&json!({"only_trashed":true})).unwrap()["threads"][0]["id"],
+        "other"
+    );
+    db.host_remove("other", "restore", false).unwrap();
+    assert!(db.purge_recycled("other").is_err());
+    assert!(db.change_recycled(&old, true).is_err());
+    db.select(b).unwrap();
+    assert_eq!(db.draft().unwrap(), "待补充");
+    assert_eq!(db.lines[1].body, "原回答");
+    db.select(0).unwrap();
+    db.host_remove("other", "trash", false).unwrap();
+    let entry = db.recycled(None).unwrap().pop().unwrap();
+    db.change_recycled(&entry, false).unwrap();
+    db.select(b).unwrap();
+    assert_eq!(db.draft().unwrap(), "待补充");
+    let entry = db.trash_selected().unwrap();
+    db.change_recycled(&entry, true).unwrap();
+    assert!(db.host_id("other", true).is_err());
+    assert!(db.recycled(None).unwrap().is_empty());
+    db.delta(live.ticket, "后台正常完成");
+    db.finish(live.ticket, Ok(())).unwrap();
+    db.select(a).unwrap();
+    assert_eq!(db.lines[1].body, "后台正常完成");
+}
+
+#[test]
 fn empty_panel_thread_can_transfer_a_draft_without_becoming_a_quick_reply_target() {
     let mut db = Store::memory();
     let id = created(&db, "panel");
@@ -120,6 +208,52 @@ fn public_id_lookup_matches_in_all_history_views_before_pagination() {
     };
     assert_eq!(list_ids(" # "), list_ids(""));
     assert!(db.quick_recent(" # ", 0).unwrap() == db.quick_recent("", 0).unwrap());
+}
+
+#[test]
+fn reply_checkpoints_stay_out_of_previews_and_subsequent_model_history() {
+    let snapshot = crate::store::private_test_dir();
+    let mut db = Store::memory();
+    let id = created(&db, "partial-reply");
+    let run = db.host_begin(id, "本轮问题", None, None).unwrap();
+    assert!(db.delta_active(run.ticket, "未完成片段"));
+    assert!(!db.checkpoint_replies().unwrap());
+    assert!(db.delta_active(run.ticket, "的后续"));
+    db.select(id).unwrap();
+    assert_eq!(db.lines[1].body, "未完成片段的后续");
+    assert_eq!(
+        db.host_history(id).unwrap()["messages"][1]["content"],
+        "未完成片段的后续"
+    );
+    let check_preview = |db: &Store| {
+        assert_eq!(db.host_row(id).unwrap()["preview"], "本轮问题");
+        assert_eq!(
+            db.host_list(&json!({})).unwrap()["threads"][0]["preview"],
+            "本轮问题"
+        );
+        assert!(
+            !db.host_preview("partial-reply")
+                .unwrap()
+                .to_string()
+                .contains("未完成片段")
+        );
+    };
+    check_preview(&db);
+    db.vacuum_snapshot_for_crash_test(&snapshot.path().join("conversations.sqlite3"))
+        .unwrap();
+    let mut restored = Store::open(snapshot.path()).unwrap();
+    check_preview(&restored);
+    let history = restored.host_history(id).unwrap();
+    assert_eq!(history["messages"][1]["content"], "未完成片段");
+    assert_eq!(history["messages"][1]["interrupted"], true);
+    let next = restored.host_begin(id, "新的问题", None, None).unwrap();
+    assert_eq!(
+        next.messages,
+        vec![json!({"role":"user","content":"新的问题"})]
+    );
+    assert!(restored.delta_active(next.ticket, "完整答复"));
+    assert!(restored.finish(next.ticket, Ok(())).unwrap());
+    assert_eq!(restored.host_row(id).unwrap()["preview"], "完整答复");
 }
 
 #[test]

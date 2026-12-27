@@ -29,6 +29,7 @@ const MAX_ARGUMENTS: usize = 64 * 1024;
 const BAD_TOOLS: &str = "工具配置无效";
 const BAD_MESSAGES: &str = "工具调用仅支持按顺序排列的纯文本对话";
 const TOOL_FAILED: &str = "工具执行失败";
+pub(crate) const BOARD_RECHECK: &str = "BOARD_APPROVAL_RECHECK";
 pub(crate) const RECOVERABLE_LIMIT_EXCEEDED: &str =
     "模型连续多次请求了无效或未授权的工具，已停止调用。";
 const TOTAL_CALLS_EXCEEDED: &str = "单轮工具调用次数已达上限，已停止继续执行。";
@@ -2898,6 +2899,12 @@ impl Endpoint {
                                 });
                             }
                             DispatchOutcome::FailedBeforeDispatch { error } => {
+                                if tool_call.name == "board_complete" && error == BOARD_RECHECK {
+                                    return Err(
+                                        "原审批已失效，本次未结项。请在任务板重新核对材料和进度。"
+                                            .into(),
+                                    );
+                                }
                                 return Err(
                                     article_pre_dispatch_failure(article, &error).to_owned()
                                 );

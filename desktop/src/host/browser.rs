@@ -385,7 +385,7 @@ impl BrowserPreflightState {
             })
         });
         if req.mailto() && !protocol_permitted {
-            return Err("仅在桌面端批准「全自动+协议」后可使用邮件链接。".into());
+            return Err("仅在桌面端批准「巡航+协议」后可使用邮件链接。".into());
         }
         let opens_article = name == "navigate" && args["open_article"] == true;
         if opens_article {

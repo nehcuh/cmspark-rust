@@ -3,7 +3,7 @@
 use super::*;
 
 impl Workspace {
-    fn can_pick_model(&self) -> bool {
+    pub(crate) fn can_pick_model(&self) -> bool {
         #[cfg(feature = "native-runtime")]
         if self.studio.migration.busy() || self.studio.quitting || self.studio.text_review.is_some()
         {
@@ -24,6 +24,8 @@ impl Workspace {
         }
         self.panel = Panel::Models;
         self.notice.clear();
+        #[cfg(feature = "native-runtime")]
+        self.load_picker_connections(w, cx);
         self.model_query.update(cx, |i, cx| {
             i.set_value("", w, cx);
             i.focus(w, cx);
@@ -37,6 +39,7 @@ impl Workspace {
             && self.can_pick_model()
             && Arc::ptr_eq(generation, &self.connection_state.generation)
             && self.connection_state.request.is_none()
+            && self.form_provider() == self.connection_state.provider
             && (self.connection_state.provider == inference::Provider::Local || self.approved(cx))
     }
 
@@ -59,7 +62,11 @@ impl Workspace {
         quick: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let generation = self.connection_state.generation.clone();
+        let generation = if quick {
+            self.connection_state.generation.clone()
+        } else {
+            self.connection_state.edit_generation.clone()
+        };
         let list_id = if quick {
             "chat-models"
         } else {
@@ -105,7 +112,12 @@ impl Workspace {
                                 })
                                 .on_click(cx.listener(
                                     move |s, _, w, cx| {
-                                        if !Arc::ptr_eq(&token, &s.connection_state.generation)
+                                        let current = if quick {
+                                            &s.connection_state.generation
+                                        } else {
+                                            &s.connection_state.edit_generation
+                                        };
+                                        if !Arc::ptr_eq(&token, current)
                                             || s.models.get(idx) != Some(&name)
                                         {
                                             return;
@@ -136,7 +148,7 @@ impl Workspace {
         v_flex()
             .gap_1()
             .w_full()
-            .child(muted("点击填入模型名称，再保存连接", cx))
+            .child(muted("点击填入模型名称，应用后才会切换连接", cx))
             .child(
                 div()
                     .w_full()
@@ -145,10 +157,75 @@ impl Workspace {
             )
     }
 
+    #[cfg(feature = "native-runtime")]
+    fn picker_profiles(&self, area: Div, search: &str, narrow: bool, cx: &Context<Self>) -> Div {
+        let book = &self.host.book;
+        if !book.picker_message.is_empty() {
+            return area.child(
+                h_flex()
+                    .gap_2()
+                    .child(muted(book.picker_message.clone(), cx).flex_1())
+                    .child(
+                        Button::new("retry-picker-book")
+                            .small()
+                            .label("重新载入")
+                            .disabled(book.busy)
+                            .on_click(cx.listener(|s, _, w, cx| s.load_picker_connections(w, cx))),
+                    ),
+            );
+        }
+        let labels = book.recent_labels();
+        if !labels.iter().any(|label| label.matches(search)) {
+            return area;
+        }
+        let mut rows = v_flex()
+            .id("picker-connections")
+            .max_h(px(if narrow { 88. } else { 176. }))
+            .w_full()
+            .overflow_y_scroll();
+        for (idx, label) in labels
+            .into_iter()
+            .enumerate()
+            .filter(|(_, l)| l.matches(search))
+        {
+            let visit = self.picker_visit();
+            let saved = label.clone();
+            let summary = label.summary();
+            rows = rows.child(
+                Button::new(("picker-saved", idx))
+                    .ghost()
+                    .w_full()
+                    .h(px(44.))
+                    .flex_shrink_0()
+                    .justify_start()
+                    .accessibility_label(format!("使用已存连接 {summary}"))
+                    .tooltip(summary)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().child(label.title()))
+                            .child(muted(label.address().to_owned(), cx).truncate()),
+                    )
+                    .child(icon("chevron-right").size(px(15.)))
+                    .disabled(
+                        book.busy
+                            || self.connection_state.request.is_some()
+                            || !self.can_pick_model(),
+                    )
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.choose_stored_connection(saved.clone(), visit.clone(), w, cx)
+                    })),
+            );
+        }
+        area.child(muted("已存连接 · 选择后核对本次接收方", cx))
+            .child(rows)
+    }
+
     pub(super) fn model_picker(&self, narrow: bool, cx: &Context<Self>) -> Div {
         let provider = self.connection_state.provider;
         let local = provider == inference::Provider::Local;
-        let allowed = local || self.approved(cx);
+        let allowed = self.form_provider() == provider && (local || self.approved(cx));
         let loading = self.connection_state.request.is_some();
         let generation = self.connection_state.generation.clone();
         let ready = self.picker_ready(&generation, cx);
@@ -176,7 +253,7 @@ impl Workspace {
         } else if self.models.is_empty() {
             "获取服务的模型列表，或直接输入完整模型 ID。"
         } else {
-            "没有匹配项，可直接使用完整模型 ID。"
+            "当前服务没有匹配项，可直接使用完整模型 ID。"
         };
         let area = v_flex()
             .flex_1()
@@ -242,7 +319,12 @@ impl Workspace {
                             Button::new("picker-book")
                                 .small()
                                 .ghost()
-                                .label("已存连接")
+                                .label(if self.host.book.busy {
+                                    "正在载入…"
+                                } else {
+                                    "管理已存连接"
+                                })
+                                .disabled(self.host.book.busy)
                                 .on_click(cx.listener(|s, _, w, cx| {
                                     s.page(Page::Settings, w, cx);
                                     if !s.host.book.loaded && !s.host.book.busy {
@@ -280,6 +362,8 @@ impl Workspace {
             .when(!self.connection.is_empty(), |v| {
                 v.child(muted(self.connection.clone(), cx))
             });
+        #[cfg(feature = "native-runtime")]
+        let area = self.picker_profiles(area, &search, narrow, cx);
         if hits.is_empty() {
             area.child(muted(hint, cx).mt_2())
         } else {

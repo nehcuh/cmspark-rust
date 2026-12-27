@@ -119,10 +119,26 @@ impl Workspace {
             self.host.response(peer, m, reply);
             return Ok(());
         }
+        // Older extensions set user_gesture for the file picker itself.
+        // Previewing a file is not consent to send its body to a model.
+        if m["type"] == "knowledge.preview" && m["suggest_metadata"] != true {
+            let preview = db.host_resources(m)?.response;
+            self.host.response(peer, m, preview);
+            return Ok(());
+        }
         let mut plan = db.suggestion(m);
         if m["type"] == "knowledge.preview" {
             let mut preview = db.host_resources(m)?.response;
-            if plan.is_err() || self.local_catalog_model().is_none() {
+            let permitted = self.local_catalog_model().is_some_and(|endpoint| {
+                let receiver = store::taints::Receiver::from_endpoint(&endpoint, &self.chosen);
+                db.check_receiver_disclosure(
+                    &receiver,
+                    &store::taints::TaintSet::singleton(store::taints::TaintClass::PrivateLocal),
+                    false,
+                )
+                .is_ok()
+            });
+            if plan.is_err() || !permitted {
                 self.host.response(peer, m, preview);
                 return Ok(());
             }

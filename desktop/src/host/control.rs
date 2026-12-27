@@ -779,6 +779,7 @@ mod tests {
         main.update(cx, |_, w, cx| {
             app.update(cx, |s, cx| {
                 s.chosen = "fixture".into();
+                s.model.update(cx, |i, cx| i.set_value("fixture", w, cx));
                 s.save = None;
                 s.base
                     .update(cx, |i, cx| i.set_value("http://127.0.0.1:9942", w, cx));
@@ -790,8 +791,12 @@ mod tests {
         })
         .unwrap();
         cx.run_until_parked();
-        app.read_with(cx, |s, _| {
-            assert!(s.chosen.is_empty(), "model selection was not invalidated");
+        app.read_with(cx, |s, cx| {
+            // Editing a destination invalidates the form, while the active
+            // connection must stay intact until the replacement is saved.
+            assert!(s.model.read(cx).value().is_empty(), "stale draft model");
+            assert_eq!(s.chosen, "fixture");
+            assert_eq!(s.input.read(cx).value().as_ref(), "主窗口草稿");
             assert!(s.save.is_some(), "draft event was lost");
         });
     }

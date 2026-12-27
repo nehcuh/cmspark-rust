@@ -48,6 +48,8 @@ export interface Thread {
   active_skill_ids: string[]
   /** Knowledge docs selected for this thread (manual / pack apply). */
   active_knowledge_ids?: string[]
+  /** Latest closed task for this conversation. Binds scope changes across successive runs. */
+  fleet_after_run_id?: string | null
   skill_selection_mode?: SkillSelectionMode
   knowledge_selection_mode?: "auto" | "all" | "manual"
   /** #273 Wave A: 知识「智能匹配」开关（undefined = true）。 */
@@ -513,6 +515,8 @@ export interface FleetWorkerView {
     receipts?: Array<{ worker_id: string; message_id?: string; label: string; state: "complete" | "interrupted"; excerpt?: string; truncated?: boolean }>
   }
   task_status?: string
+  /** A generated report still needs collection, including any remaining pages. Absent on older hosts. */
+  pending_handback?: boolean
   external_effect_tools?: string[]
   external_effect_review_id?: string
   parent_wait_timed_out?: boolean

@@ -4,13 +4,34 @@ use super::*;
 use inference::{Endpoint, Provider};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+type Approval = (Provider, String, Zeroizing<String>);
+
+enum Activation {
+    Apply,
+    ReviewSwitch,
+    #[cfg(feature = "native-runtime")]
+    ThisRun,
+}
+
+// The inputs belong to the editor. Runtime consumers keep using State's
+// committed provider, approval and endpoints until a successful transaction.
+struct Draft {
+    provider: Provider,
+    approval: Option<Approval>,
+    observed_key: Zeroizing<String>,
+    previous_models: Vec<String>,
+    previous_message: String,
+}
+
 pub struct State {
     pub provider: Provider,
     pub(crate) generation: Arc<()>,
     pub request: Option<Arc<AtomicBool>>,
     pub(super) prefill_settings: bool,
     address: String,
-    approval: Option<(Provider, String, Zeroizing<String>)>,
+    approval: Option<Approval>,
+    draft: Option<Draft>,
+    pub(crate) edit_generation: Arc<()>,
     local: Option<Endpoint>,
     pub remote: Option<Endpoint>,
 }
@@ -25,6 +46,8 @@ impl State {
             request: None,
             prefill_settings: false,
             approval: None,
+            draft: None,
+            edit_generation: Arc::new(()),
             remote: None,
         }
     }
@@ -43,6 +66,8 @@ impl State {
     }
     pub(super) fn revoke(&mut self) {
         self.generation = Arc::new(());
+        self.edit_generation = Arc::new(());
+        self.draft = None;
         self.cancel_list();
         self.approval = None;
         self.revoke_active();
@@ -204,13 +229,85 @@ impl Workspace {
             self.ensure_deferred_flush_if_needed(cx);
         }
     }
+    pub(crate) fn form_provider(&self) -> Provider {
+        let state = &self.connection_state;
+        state.draft.as_ref().map_or(state.provider, |d| d.provider)
+    }
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn committed_model_catalog(&self) -> &[String] {
+        self.connection_state
+            .draft
+            .as_ref()
+            .map_or(&self.models, |d| &d.previous_models)
+    }
+    fn form_approval(&self) -> Option<&Approval> {
+        let state = &self.connection_state;
+        match &state.draft {
+            Some(draft) => draft.approval.as_ref(),
+            None => state.approval.as_ref(),
+        }
+    }
+    fn committed_key(&self) -> &str {
+        self.connection_state
+            .approval
+            .as_ref()
+            .map_or(self.secret.as_str(), |(_, _, key)| key.as_str())
+    }
+    pub(super) fn begin_connection_draft(&mut self) {
+        if self.connection_state.draft.is_some() {
+            return;
+        }
+        self.connection_state.edit_generation = Arc::new(());
+        self.connection_state.draft = Some(Draft {
+            provider: self.connection_state.provider,
+            approval: self.connection_state.approval.clone(),
+            observed_key: Zeroizing::new(self.committed_key().to_owned()),
+            previous_models: self.models.clone(),
+            previous_message: std::mem::take(&mut self.connection),
+        });
+    }
+    pub(super) fn discard_connection_draft(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // The panel can replace the connection while Settings remains open.
+        // Restore the currently committed inputs even after such a replacement.
+        if let Some(draft) = self.connection_state.draft.take() {
+            self.models = draft.previous_models;
+            self.connection = draft.previous_message;
+        }
+        self.connection_state.cancel_list();
+        self.connection_state.edit_generation = Arc::new(());
+        let address = if self.connection_state.provider != Provider::Local
+            && self.connection_state.remote.is_none()
+        {
+            self.connection_state.provider.default_base().to_owned()
+        } else {
+            self.endpoint.clone()
+        };
+        self.connection_state.address = address.clone();
+        self.base.update(cx, |i, cx| i.set_value(address, w, cx));
+        self.model
+            .update(cx, |i, cx| i.set_value(self.chosen.clone(), w, cx));
+        self.key.update(cx, |i, cx| {
+            i.set_value(self.committed_key().to_owned(), w, cx)
+        });
+    }
+    pub(crate) fn invalidate_connection_draft(&mut self, cx: &App) {
+        self.begin_connection_draft();
+        self.connection_state.edit_generation = Arc::new(());
+        self.connection_state.cancel_list();
+        if let Some(draft) = &mut self.connection_state.draft {
+            draft.approval = None;
+            draft.observed_key = Zeroizing::new(self.key.read(cx).value().to_string());
+        }
+        self.models.clear();
+        self.connection.clear();
+    }
     fn reset_address(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.invalidate_approval(cx);
         self.connection_state.address = self.base.read(cx).value().trim().to_owned();
         // set_value also clears the input undo stack. Undo must never restore
         // a credential for the previous destination.
         self.key.update(cx, |v, cx| v.set_value("", w, cx));
         self.model.update(cx, |v, cx| v.set_value("", w, cx));
+        self.invalidate_connection_draft(cx);
         cx.notify();
     }
     pub fn address_changed(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -219,95 +316,119 @@ impl Workspace {
         }
     }
     pub fn key_changed(&mut self, cx: &mut Context<Self>) {
-        self.invalidate_approval(cx);
+        self.invalidate_connection_draft(cx);
         cx.notify();
     }
     pub fn check_key_change(&mut self, cx: &mut Context<Self>) {
-        let changed = if let Some((_, _, key)) = &self.connection_state.approval {
-            key.as_str() != self.key.read(cx).value().as_ref()
-        } else {
-            !self.chosen.is_empty() && self.secret.as_str() != self.key.read(cx).value().as_ref()
-        };
-        if changed {
+        let observed = self
+            .connection_state
+            .draft
+            .as_ref()
+            .map_or_else(|| self.committed_key(), |draft| draft.observed_key.as_str());
+        if observed != self.key.read(cx).value().as_ref() {
             self.key_changed(cx);
         }
     }
     // InputState::set_value bypasses InputEvent::Change. Also guard actions
     // executed in the same UI transaction, before GPUI delivers observers.
-    fn check_destination(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn check_destination(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
         let input = self.base.read(cx).value();
         let address = input.trim();
         if input.as_ref() != address {
             self.base
                 .update(cx, |v, cx| v.set_value(address.to_owned(), w, cx));
         }
-        let state = &self.connection_state;
-        let changed = state.address != address
-            || state
-                .approval
-                .as_ref()
-                .is_some_and(|(provider, base, _)| *provider != state.provider || base != address);
+        let changed = self.connection_state.address != address
+            || self.form_approval().is_some_and(|(provider, base, _)| {
+                *provider != self.form_provider() || base != address
+            });
         if changed {
-            let credentials = state.approval.is_some()
-                || state.remote.is_some()
-                || !self.secret.is_empty()
-                || !self.key.read(cx).value().is_empty();
+            let credentials =
+                self.form_approval().is_some() || !self.key.read(cx).value().is_empty();
             if credentials {
                 self.reset_address(w, cx);
                 self.connection = "服务地址已变更，请重新填写此服务的密钥。".into();
                 return false;
             }
-            self.invalidate_approval(cx);
+            self.invalidate_connection_draft(cx);
             self.connection_state.address = address.to_owned();
         }
         self.check_key_change(cx);
         true
     }
     pub fn select_provider(&mut self, provider: Provider, w: &mut Window, cx: &mut Context<Self>) {
-        if self.connection_state.provider == provider {
+        if self.form_provider() == provider {
             return;
         }
-        // Clear & reconcile receiver grants BEFORE mutating provider so
-        // active_endpoint() still resolves the previously committed receiver (R13-P1-03).
-        self.clear_connection(cx);
-        self.connection_state.provider = provider;
+        self.begin_connection_draft();
+        if let Some(draft) = &mut self.connection_state.draft {
+            draft.provider = provider;
+        }
         self.base
             .update(cx, |v, cx| v.set_value(provider.default_base(), w, cx));
         self.reset_address(w, cx);
-        #[cfg(feature = "native-runtime")]
-        self.host_config_changed();
     }
-    pub fn approved(&self, cx: &App) -> bool {
-        self.connection_state
-            .approval
-            .as_ref()
-            .is_some_and(|(p, b, k)| {
-                *p == self.connection_state.provider
-                    && b == self.base.read(cx).value().trim()
-                    && k.as_str() == self.key.read(cx).value().as_ref()
-            })
+    pub fn approved(&self, _cx: &App) -> bool {
+        self.connection_state.remote.is_some() && self.active_endpoint().is_ok()
+    }
+    pub(crate) fn form_approved(&self, cx: &App) -> bool {
+        self.form_approval().is_some_and(|(p, b, k)| {
+            *p == self.form_provider()
+                && b == self.base.read(cx).value().trim()
+                && k.as_str() == self.key.read(cx).value().as_ref()
+        })
+    }
+    pub(crate) fn editing_active_approval(&self, cx: &App) -> bool {
+        self.approved(cx)
+            && self.form_approved(cx)
+            && self.form_approval() == self.connection_state.approval.as_ref()
     }
     pub fn toggle_approval(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if !self.check_destination(w, cx) {
             return;
         }
-        if self.approved(cx) {
+        if self.editing_active_approval(cx) {
             self.invalidate_approval(cx);
             self.key.update(cx, |v, cx| v.set_value("", w, cx));
             self.connection = "已撤销授权并停止该连接的请求。已发送的内容无法收回。".into();
+        } else if self.form_approved(cx) {
+            self.key.update(cx, |v, cx| v.set_value("", w, cx));
+            self.invalidate_connection_draft(cx);
+            self.connection = "已取消草稿的联网授权。".into();
         } else {
-            let provider = self.connection_state.provider;
+            let provider = self.form_provider();
             let base = self.base.read(cx).value().to_string();
             let key = Zeroizing::new(self.key.read(cx).value().to_string());
             match Endpoint::confirm_remote(provider, &base, &key) {
                 Ok(_) => {
-                    self.connection_state.approval = Some((provider, base, key));
-                    self.connection = "仅本次运行有效，保存后用于后续请求".into()
+                    self.begin_connection_draft();
+                    if let Some(draft) = &mut self.connection_state.draft {
+                        draft.approval = Some((provider, base, key));
+                    }
+                    self.connection = "可获取此地址的模型列表，应用后才用于对话。".into()
                 }
                 Err(e) => self.connection = e,
             }
         }
         cx.notify()
+    }
+    #[cfg(all(test, feature = "native-runtime"))]
+    pub(crate) fn apply_test_provider(
+        &mut self,
+        provider: Provider,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_provider(provider, w, cx);
+        if provider != Provider::Local {
+            self.key
+                .update(cx, |k, cx| k.set_value("synthetic-service-key", w, cx));
+            self.toggle_approval(w, cx);
+        }
+        self.model
+            .update(cx, |m, cx| m.set_value("test-chat-model", w, cx));
+        self.update_connection(true, false, w, cx);
+        assert_eq!(self.active_endpoint().unwrap().provider(), provider);
     }
     #[cfg(test)]
     pub(crate) fn install_test_remote_endpoint(
@@ -375,7 +496,7 @@ impl Workspace {
     // Never label the current counters as belonging to a provider, model or
     // credential being edited. No history of keys or recipient IDs is retained.
     pub fn cache_summary(&self, cx: &App) -> String {
-        let selected = self.connection_state.provider;
+        let selected = self.form_provider();
         let active = self
             .connection_state
             .remote
@@ -383,7 +504,7 @@ impl Workspace {
             .map_or(Provider::Local, Endpoint::provider);
         let approved = match active {
             Provider::Local => self.secret.as_str() == self.key.read(cx).value().as_ref(),
-            _ => self.approved(cx),
+            _ => self.editing_active_approval(cx),
         };
         if !approved
             || selected != active
@@ -399,10 +520,53 @@ impl Workspace {
         self.update_connection(save, true, w, cx);
     }
 
+    pub(crate) fn apply_connection_draft(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.resolve_connection(true, true, Activation::ReviewSwitch, w, cx);
+    }
+    /// The picker has just received consent for the exact stored record and
+    /// filled a fresh editor draft. Do not promote it to a startup default.
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn activate_stored_connection(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(draft) = self.connection_state.draft.as_mut() else {
+            return false;
+        };
+        if draft.provider != Provider::Local {
+            draft.approval = Some((
+                draft.provider,
+                self.base.read(cx).value().to_string(),
+                Zeroizing::new(self.key.read(cx).value().to_string()),
+            ));
+        }
+        self.resolve_connection(true, true, Activation::ThisRun, w, cx);
+        if self.connection_state.draft.is_some() {
+            // The picker has no editor. Never leave a failed draft (especially
+            // its credential or authorization) behind the visible old model.
+            let error = std::mem::take(&mut self.connection);
+            self.discard_connection_draft(w, cx);
+            self.connection = error;
+            return false;
+        }
+        true
+    }
     pub(crate) fn update_connection(
         &mut self,
         save: bool,
         return_to_chat: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.resolve_connection(save, return_to_chat, Activation::Apply, w, cx);
+    }
+
+    fn resolve_connection(
+        &mut self,
+        save: bool,
+        return_to_chat: bool,
+        activation: Activation,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -416,13 +580,13 @@ impl Workspace {
             return;
         }
         let Some(db) = &self.local else { return };
-        let provider = self.connection_state.provider;
+        let provider = self.form_provider();
         let local = provider == Provider::Local;
         let key = Zeroizing::new(self.key.read(cx).value().to_string());
         let base = self.base.read(cx).value().to_string();
         let connection = if local {
             Endpoint::local(&base, &key)
-        } else if self.approved(cx) {
+        } else if self.form_approved(cx) {
             Endpoint::confirm_remote(provider, &base, &key)
         } else {
             Err("先核对服务地址并确认本次联网授权".into())
@@ -451,19 +615,92 @@ impl Workspace {
                 && self
                     .active_endpoint()
                     .is_ok_and(|current| current.same_connection(&endpoint));
-            if local {
-                if let Err(e) = db.set_connection(&base, &name) {
-                    self.notice = e;
-                    cx.notify();
-                    return;
+            if matches!(activation, Activation::ReviewSwitch)
+                && !unchanged
+                && !self.chosen.is_empty()
+            {
+                let generation = self.connection_state.edit_generation.clone();
+                let active = self.connection_state.generation.clone();
+                // Both endpoints have already passed the service URL validator.
+                // Never echo a custom path or query in the native prompt.
+                let origin = |address: &str| {
+                    let (scheme, rest) = address.split_once("://").unwrap_or_default();
+                    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+                    format!(
+                        "{scheme}://{}",
+                        authority.rsplit('@').next().unwrap_or_default()
+                    )
+                };
+                let mut detail = format!(
+                    "当前使用 {} · {} · {}\n将改用 {} · {} · {}",
+                    self.connection_state.provider.label(),
+                    self.chosen,
+                    origin(&self.endpoint),
+                    provider.label(),
+                    name,
+                    origin(&base)
+                );
+                if self.endpoint != base && origin(&self.endpoint) == origin(&base) {
+                    detail.push_str("\n同一服务的地址路径有变化。");
                 }
-            } else if !unchanged && let Err(e) = db.record_chat_receiver_transition_atomic() {
+                if self.committed_key() != key.as_str() {
+                    detail.push_str("\n连接密钥有变化。");
+                }
+                #[cfg(feature = "native-runtime")]
+                detail.push_str("\n\n切换会停止正在使用模型的任务，暂停已授权的预约，并撤销当前模型的扩展授权。已经发送的内容无法收回。");
+                #[cfg(not(feature = "native-runtime"))]
+                detail.push_str("\n\n切换会停止正在使用模型的请求。已经发送的内容无法收回。");
+                let answer = w.prompt(
+                    PromptLevel::Warning,
+                    "确认切换模型连接？",
+                    Some(&detail),
+                    &[PromptButton::cancel("取消"), PromptButton::new("确认切换")],
+                    cx,
+                );
+                cx.spawn_in(w, async move |this, cx| {
+                    if answer.await != Ok(1) {
+                        return;
+                    }
+                    let _ = crate::update_origin(&this, cx, |s, w, cx| {
+                        if s.page != Page::Settings
+                            || !Arc::ptr_eq(&active, &s.connection_state.generation)
+                            || !Arc::ptr_eq(&generation, &s.connection_state.edit_generation)
+                        {
+                            return;
+                        }
+                        if s.form_provider() != provider
+                            || s.base.read(cx).value().trim() != base
+                            || s.model.read(cx).value().trim() != name
+                            || s.key.read(cx).value().as_str() != key.as_str()
+                        {
+                            s.connection = "连接内容已变化，请重新核对后应用。".into();
+                            cx.notify();
+                            return;
+                        }
+                        s.settings(true, w, cx);
+                    });
+                })
+                .detach();
+                return;
+            }
+            let persisted =
+                if local && matches!(activation, Activation::Apply | Activation::ReviewSwitch) {
+                    db.apply_local_connection(&base, &name, !unchanged)
+                } else if !unchanged {
+                    db.record_chat_receiver_transition_atomic().map(|_| ())
+                } else {
+                    Ok(())
+                };
+            if let Err(e) = persisted {
+                self.connection = format!("未切换连接。{e}");
                 self.notice = e;
                 cx.notify();
                 return;
             }
             if !unchanged {
+                self.connection_state.generation = Arc::new(());
                 self.connection_state.revoke_active();
+                #[cfg(not(feature = "native-runtime"))]
                 self.stop_model_requests(cx);
                 if local {
                     self.connection_state.local = Some(endpoint);
@@ -471,7 +708,13 @@ impl Workspace {
                     self.connection_state.remote = Some(endpoint);
                 }
             }
+            if let Some(draft) = self.connection_state.draft.take() {
+                self.connection_state.provider = draft.provider;
+                self.connection_state.approval = draft.approval;
+            }
+            self.connection_state.edit_generation = Arc::new(());
             self.connection_state.cancel_list();
+            self.connection.clear();
             self.chosen = name;
             self.endpoint = base;
             self.secret = if local { key } else { Default::default() };
@@ -525,6 +768,9 @@ impl Workspace {
         }
     }
 }
+
+#[cfg(test)]
+mod draft_tests;
 
 #[cfg(test)]
 mod tests {

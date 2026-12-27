@@ -782,6 +782,7 @@ fn phase1b_desktop_inline_approval_card_single_winner_and_cloud_remote_browser(
             let db = s.local.as_mut().unwrap();
             db.host_create(&json!({"id": "t-card"})).unwrap();
             let row = db.host_id("t-card", false).unwrap();
+            db.select(row).unwrap();
             let req = db.host_begin(row, "列出标签页", None, None).unwrap();
             let _ = db.start_operation(req.ticket, "list_tabs").unwrap();
             s.host.track(db, req.ticket, Some(peer), false);

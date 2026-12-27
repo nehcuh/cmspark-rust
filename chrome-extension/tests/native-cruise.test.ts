@@ -7,14 +7,258 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { forwardNativeCruise } from "../src/background/native-cruise"
 import { workspaceSenderAllowed } from "../src/background/workspace-sender"
 import { agentReducer, initialState } from "../src/sidepanel/store/agentStore"
-import { readNativeCruise, requestCruise, type NativeCruise } from "../src/sidepanel/utils/native-cruise"
-import { NativeCruiseControls } from "../src/sidepanel/components/NativeCruiseControls"
+import { currentPagePermission, parseCruiseSites, readNativeCruise, requestCruise, type NativeCruise } from "../src/sidepanel/utils/native-cruise"
+import { NativeCruiseControls, CurrentPagePermission, CurrentPageRecovery, activeCruiseHint } from "../src/sidepanel/components/NativeCruiseControls"
+import { buildChatWireFrame } from "../src/sidepanel/utils/draft-provenance"
 import { AUTOPILOT_ARM_PHRASE, COMPOSER_CRUISE_SLOTS } from "../src/sidepanel/components/autopilot-tier"
 
 const off: NativeCruise = { tier:"off", pending:null, remaining:0, tools_enabled:false, available:true,
   revision:crypto.randomUUID(), expires_at:0, reason:"", grant_version:2, action_class_v2:true }
 const active: NativeCruise = { ...off, tier:"browser", tools_enabled:true, remaining:297,
   expires_at:Date.now()+300000, revision:crypto.randomUUID(), sites:["https://example.org"] }
+
+test("composer names automatic reads and manual actions separately for all current cruise tiers", () => {
+  for (const tier of ["browser", "full", "full_protocol"] as const) {
+    assert.match(activeCruiseHint({ ...active, tier }), /自动阅读、翻页.*点击、填写和提交仍需逐次确认/)
+  }
+})
+
+const examples = JSON.parse(readFileSync("../docs/design/behavior-cases.json", "utf8")).cases
+const example = (id: string) => examples.find((scenario: any) => scenario.id === id)
+
+const eachOff = { ...off, confirm_each_v1:true, pending_each:false, cruise_scope_v1:true }
+const waiting = { ...eachOff, pending_each:true, revision:crypto.randomUUID() }
+test("confirm each: ask only for ordinary local current-page questions on supported desktops", () => {
+  const check = (status: NativeCruise, message = "总结当前页", mode = "local") =>
+    currentPagePermission(readNativeCruise(status), mode, message, true)
+  assert.deepEqual(check(eachOff), eachOff)
+  assert.deepEqual(check(waiting), waiting)
+  assert.equal(check(off), "update")
+  assert.equal(check(eachOff, "写一段诗"), undefined)
+  assert.equal(check(eachOff, "总结当前页", "remote"), undefined)
+  assert.equal(check({...eachOff, tools_enabled:true}), undefined)
+  for (const patch of [{ tools_enabled:true }, { available:false }, { pending:"browser" },
+    { scope:{kind:"all_supported"} }, { remaining:1 }, { confirm_each_v1:false }, { pending_each:"true" }]) {
+    assert.equal(readNativeCruise({...waiting,...patch}), undefined)
+  }
+  const input = {threadId:"thread",message:"总结当前页",native_text_only:true}
+  const wire = buildChatWireFrame(input,"id",undefined,"page")
+  assert.equal("native_text_only" in wire && wire.native_text_only, true)
+  assert.equal("browser_source" in wire, false)
+})
+
+test("current-page draft stays unsent when the desktop or the running worker predates text-only", () => {
+  const draft = "请总结当前网页，仅对话验收"
+  const gate = (status:NativeCruise | undefined, worker:boolean | undefined, mode="local") =>
+    currentPagePermission(readNativeCruise(status),mode,draft,worker)
+  assert.equal(gate(eachOff,undefined),"checking")
+  assert.equal(gate(eachOff,false),"update")
+  assert.equal(gate(off,true),"update")
+  assert.equal(gate(undefined,true),"update")
+  assert.equal(gate(eachOff,true,"unknown"),"update")
+  assert.equal(gate({...eachOff,available:false},true),"unavailable")
+  assert.equal(gate({...eachOff,pending:"browser",pending_scope:{kind:"all_supported"}},true),"pending")
+  assert.equal(gate(active,false),undefined)
+  assert.equal(gate({...off,tools_enabled:true},false),undefined)
+  for (const mode of ["legacy","profile","offline","remote","setup","grant"]) {
+    assert.equal(gate(off,false,mode),undefined)
+  }
+  assert.equal(currentPagePermission(undefined,"local","普通对话",false),undefined)
+  const html = renderToStaticMarkup(React.createElement(CurrentPageRecovery,{state:"update"}))
+  assert.match(html,/问题尚未发送.*复制.*chrome:\/\/extensions.*重新加载.*重新打开侧栏.*更新扩展和桌面端/)
+  assert.doesNotMatch(html,/<button|仅对话发送|申请每次确认/)
+  const unavailable = renderToStaticMarkup(React.createElement(CurrentPageRecovery,
+    {state:"unavailable",reason:"请只保留一个已配对的 Chrome 扩展连接。"}))
+  assert.match(unavailable,/只保留一个/)
+  assert.doesNotMatch(unavailable,/重新加载/)
+})
+
+test("confirm each: accept only a trusted, revision-bound four-field request", () => {
+  const request = {type:"native.cruise.ask_each",id:"ask",expected_revision:off.revision,user_gesture:true}
+  const route = (patch:object, supported=true) => forwardNativeCruise({...request,...patch},
+    {id:"test",url:"chrome-extension://test/sidepanel.html"},"test",{
+      isNativeDesktop:()=>true, supportsConfirmEach:()=>supported,
+      send(frame) { assert.deepEqual(frame,request); return true },
+    }).ok
+  assert.equal(route({}),true)
+  assert.equal(route({},false),false)
+  for (const patch of [{user_gesture:false},{expected_revision:"stale"},{tier:"off"},{scope:{}},{message:""}]) {
+    assert.equal(route(patch),false)
+  }
+})
+
+function mountCruiseControls(supportsScope = true) {
+  const runtimeId = "fixture"
+  const sender = { id:runtimeId, url:"chrome-extension://fixture/sidepanel.html", frameId:0 }
+  const listeners = new Set<(message:any, sender:any) => void>()
+  const sent: any[] = []
+  const original = (globalThis as any).chrome
+  ;(globalThis as any).chrome = {runtime:{
+    id: runtimeId, getManifest:()=>({background:{service_worker:"background.js"}}),getURL:(path:string)=>"chrome-extension://fixture/"+path,
+    onMessage:{addListener:listeners.add.bind(listeners),removeListener:listeners.delete.bind(listeners)},
+    sendMessage:async (frame:any) => forwardNativeCruise(frame, sender, runtimeId, {
+      isNativeDesktop:()=>true, supportsV2Cruise:()=>true, supportsConfirmEach:()=>true,
+      supportsV2Capability:cap=>cap!=="cruise_scope_v1" || supportsScope,
+      send(message) {sent.push(message); return true},
+    }),
+  }}
+  // Mount the actual button callbacks with a fresh hook state per popover.
+  let cells: any[] = [], at = 0
+  const hooks = { useState:React.useState, useRef:React.useRef, useEffect:React.useEffect }
+  Object.assign(React, { useState(value:any) {
+    const k = at++
+    if (!(k in cells)) cells[k] = value
+    return [cells[k], (next:any) => {cells[k]=next}]
+  }, useRef:(value:any) => ({current:value}), useEffect:() => {} })
+  function all(node:any):any[] {
+    if (Array.isArray(node)) return node.flatMap(all)
+    return node?.props ? [node, ...all(node.props.children)] : []
+  }
+  return {sent, listeners, runtimeId, all, reset() { cells=[]; at=0 }, rerender() { at=0 },
+    restore() { Object.assign(React,hooks); (globalThis as any).chrome = original }}
+}
+
+test("confirm each: permission menu and current-page prompt can ask or cancel without sending the draft", async () => {
+  const {sent, listeners, runtimeId, all, reset, restore} = mountCruiseControls()
+  try {
+    const local = {protocol:"local" as const,ready:true,authorized:true,model_name:"local"}
+    for (const source of ["composer","inline","cancel"]) {
+      reset()
+      let chatSends = 0
+      const cancel = source === "cancel"
+      const snapshot = cancel ? waiting : eachOff
+      const controls = source === "composer"
+        ? all(NativeCruiseControls({status:snapshot,compact:true,chat:local}))
+        : all(CurrentPagePermission({status:snapshot,onTextOnly:()=>{chatSends++},canSend:true}))
+      const action = controls.find(n=>n.props["data-testid"]===(source==="composer"?"composer-cruise-slot-off":"page-confirm-each"))
+      assert.ok(action && !action.props.disabled)
+      action.props.onClick({isTrusted:false})
+      assert.equal(sent.length,0)
+      action.props.onClick({isTrusted:true})
+      action.props.onClick({isTrusted:true})
+      assert.equal(sent.length,1)
+      const frame = sent.shift()
+      assert.deepEqual(frame,{type:cancel?"native.cruise.set":"native.cruise.ask_each",id:frame.id,
+        expected_revision:snapshot.revision,user_gesture:true,...(cancel?{tier:"off"}:{})})
+      listeners.forEach(l=>l({...(cancel?eachOff:waiting),type:"native.cruise.status",id:frame.id},
+        {id:runtimeId,url:"chrome-extension://fixture/background.js"}))
+      await Promise.resolve()
+      assert.equal(listeners.size,0)
+      assert.equal(sent.length,0)
+      assert.equal(chatSends,0)
+      if (source==="inline") {
+        controls.find(n=>n.props["data-testid"]==="page-text-only").props.onClick({isTrusted:true})
+        assert.equal(chatSends,1)
+      }
+    }
+  } finally { restore() }
+})
+
+test("scope.all: both native menus can request every tier with zero site input and await a desktop receipt", async () => {
+  const { given, expect } = example("scope.all")
+  const status = { ...off, cruise_scope_v1: true }
+  const {sent, listeners, runtimeId, all, reset, rerender, restore} = mountCruiseControls()
+  try {
+    for (const compact of [true,false]) for (const tier of given.tiers) {
+      reset()
+      const render = () => { rerender(); return all(NativeCruiseControls({status,compact})) }
+      const control = (id:string) => {
+        const node=render().find(n=>n.props["data-testid"]===(compact?"composer":"settings")+"-cruise-"+id)
+        assert.ok(node, "missing control "+id)
+        return node.props
+      }
+      control("slot-"+tier).onClick({isTrusted:true})
+      assert.equal(control("arm-confirm").disabled,true)
+      assert.equal(control("all").checked,false)
+      control("sites-only").onChange({target:{checked:true}})
+      assert.equal(control("sites").value,example("scope.empty").given.sites.join(" "))
+      assert.equal(control("arm-confirm").disabled,!example("scope.empty").expect.submitted)
+      assert.equal(sent.length,0)
+      control("all").onChange({target:{checked:true}})
+      assert.equal(render().filter(n=>n.type==="input" && n.props.type==="text").length, expect.siteInputs)
+      assert.equal(control("arm-confirm").disabled,false)
+      control("arm-confirm").onClick({isTrusted:true})
+      const frame=sent.shift()
+      assert.deepEqual(frame.scope,{kind:given.scope})
+      assert.equal(frame.tier,tier)
+      assert.equal(frame.sites,undefined)
+      assert.equal(frame.confirmation_phrase,undefined)
+      assert.equal(control("arm-confirm").disabled,true)
+      const reply={...status,type:"native.cruise.status",id:frame.id,pending:tier,pending_scope:frame.scope,revision:crypto.randomUUID()}
+      assert.equal(readNativeCruise(reply)?.tier,"off")
+      listeners.forEach(l=>l(reply,{id:runtimeId,url:"chrome-extension://fixture/background.js"}))
+      await Promise.resolve()
+      assert.equal(listeners.size,0)
+    }
+  } finally { restore() }
+})
+
+test("scope.legacy: a missing capability, empty list or ambiguous scope never authorizes all sites", () => {
+  const legacy = example("scope.legacy")
+  assert.equal(readNativeCruise({...active,...legacy.given.legacy}),undefined)
+  const id="fixture", sender={id,url:"chrome-extension://fixture/sidepanel.html",frameId:0}
+  const request={type:"native.cruise.set",tier:"browser",expected_revision:off.revision,id:"scope",user_gesture:true}
+  const accepted=(patch:object,supportsScope=true)=>forwardNativeCruise({...request,...patch},sender,id,{
+    isNativeDesktop:()=>true, supportsV2Cruise:()=>true,
+    supportsV2Capability:cap=>cap==="cruise_scope_v1" && supportsScope,
+    send:()=>true,
+  }).ok
+  const scope={kind:"all_supported"}
+  assert.equal(accepted({scope},false),legacy.expect.allSupported)
+  assert.equal(accepted({scope,sites:[]}),false)
+  assert.equal(accepted({scope,confirmation_phrase:AUTOPILOT_ARM_PHRASE}),false)
+  assert.equal(accepted({scope,tier:"off"}),false)
+  const typed={...active,sites:undefined,cruise_scope_v1:true}
+  assert.equal(readNativeCruise({...typed,scope,cruise_scope_v1:false}),undefined)
+  for (const invalid of [null,{},[],{kind:"sites",sites:[]},{kind:"all_supported",sites:[]},{kind:"any"}]) {
+    assert.equal(accepted({scope:invalid}),false)
+    assert.equal(readNativeCruise({...typed,scope:invalid}),undefined)
+  }
+  assert.deepEqual(parseCruiseSites("Example.org/a?x=1 https://EXAMPLE.org/b"),["https://example.org"])
+  for (const invalid of ["", "http://a.test", "https://a@b.test", "*.test", "https://ok.test https://*.bad"]) {
+    assert.equal(parseCruiseSites(invalid),undefined)
+  }
+})
+
+test("v3.0.0 keeps the site list and confirmation phrase until both peers support explicit scope", async () => {
+  const {sent, listeners, runtimeId, all, rerender, restore} = mountCruiseControls(false)
+  try {
+    const status = readNativeCruise({...off, sites: []})!
+    const render = () => { rerender(); return all(NativeCruiseControls({ status, compact: true })) }
+    const control = (name: string) => render().find(node => node.props["data-testid"] === "composer-cruise-" + name)?.props
+    control("slot-browser").onClick({ isTrusted: true })
+    assert.equal(control("all"), undefined)
+    control("phrase").onChange({ target: { value: AUTOPILOT_ARM_PHRASE } })
+    assert.equal(control("arm-confirm").disabled, true)
+    control("sites").onChange({ target: { value: "example.org" } })
+    assert.equal(control("arm-confirm").disabled, true)
+    control("phrase").onChange({ target: { value: AUTOPILOT_ARM_PHRASE } })
+    assert.equal(control("arm-confirm").disabled, false)
+    control("arm-confirm").onClick({ isTrusted: true })
+    const frame = sent.shift()
+    assert.deepEqual(frame.sites, ["https://example.org"])
+    assert.equal(frame.confirmation_phrase, AUTOPILOT_ARM_PHRASE)
+    assert.equal(frame.scope, undefined)
+    const reply = { ...status, type: "native.cruise.status", id: frame.id, pending: "browser", revision: crypto.randomUUID() }
+    listeners.forEach(l => l(reply, { id: runtimeId, url: "chrome-extension://fixture/background.js" }))
+    await Promise.resolve()
+    assert.equal(listeners.size, 0)
+  } finally { restore() }
+})
+
+test("scope.reject: a pending scope change is separate from the active range at the same tier", () => {
+  const {given,expect}=example("scope.reject")
+  const scope={kind:given.current,sites:given.sites}
+  const before={...active,sites:undefined,cruise_scope_v1:true,scope}
+  const pending=readNativeCruise({...before,pending:active.tier,pending_scope:{kind:"all_supported"}})!
+  assert.deepEqual(pending.scope,scope)
+  assert.equal(pending.pending_scope?.kind,"all_supported")
+  assert.equal(readNativeCruise({...before,pending:active.tier}),undefined)
+  const after=readNativeCruise({...before,reason:"未批准本次申请。",revision:crypto.randomUUID()})!
+  assert.deepEqual(after.scope,{kind:expect.current,sites:expect.sites})
+  assert.equal(after.pending,null)
+  assert.equal(after.pending_scope,undefined)
+})
 
 test("native cruise is live and bounded, independent of preferences and launch authorization", () => {
   for (const invalid of [{tier:"custom"}, {revision:"opaque"}, {pending:"browser"}, {remaining:301}, {remaining:0},
@@ -54,7 +298,7 @@ test("both menus offer four modes, distinguish the pending tier and retain immed
       assert.equal(tag.includes("disabled"), tier !== "off")
       assert.equal(tag.includes('aria-pressed="true"'),tier === active.tier)
     }
-    assert.match(html,/等待桌面批准「全自动\+协议」/)
+    assert.match(html,/等待桌面批准「巡航\+协议」/)
     assert.match(html,/取消申请/)
     assert.match(html,/90 秒.*模型、地址、权限和站点.*原档位和原范围/)
     assert.doesNotMatch(html,/无人值守|启动应用|对本机全部对话生效|企业|武装|shell|netsec|osascript|host_computer/)
@@ -80,7 +324,8 @@ test("actual worker router only forwards explicit commands from an owned main-fr
   let v2Cruise = true
   const sent:unknown[] = []
   const router = new Function("wsClient","chrome","forwardNativeCruise","workspaceSenderAllowed",js)(
-    {isNativeDesktop:()=>native,supportsV2Cruise:()=>native && v2Cruise,send:(frame:unknown)=>{sent.push(frame);return true}},
+    {isNativeDesktop:()=>native,supportsV2Cruise:()=>native && v2Cruise,supportsConfirmEach:()=>native && v2Cruise,
+      send:(frame:unknown)=>{sent.push(frame);return true}},
     {runtime:{id}},forwardNativeCruise,workspaceSenderAllowed)
   const route = (frame:object, url=origin+"/sidepanel.html", frameId=0) => {
     let ok = false
@@ -88,12 +333,14 @@ test("actual worker router only forwards explicit commands from an owned main-fr
     return ok
   }
   const get = {type:"native.cruise.get",id:"check"}
+  const each = {type:"native.cruise.ask_each",id:"each",expected_revision:off.revision,user_gesture:true}
   const setNoSites = {type:"native.cruise.set",tier:"full_protocol",id:"ask-1",expected_revision:off.revision,
     user_gesture:true,confirmation_phrase:AUTOPILOT_ARM_PHRASE}
   const set = {...setNoSites,sites:["https://example.org"]}
   const stop = {type:set.type,tier:"off",id:"stop",expected_revision:active.revision,user_gesture:true}
   assert.ok(route(get))
-  assert.equal(route(setNoSites),false,"unrestricted upgrade without sites MUST be rejected under §3.3C")
+  assert.ok(route(each))
+  assert.equal(route(setNoSites),false,"a legacy request without sites is not an explicit all-sites choice")
   assert.ok(route(set,origin+"/tabs/workspace.html?view=chat"))
   assert.ok(route(stop))
   const scoped={...set,sites:["https://example.org","https://second.test:8443"]}
@@ -105,7 +352,7 @@ test("actual worker router only forwards explicit commands from an owned main-fr
     assert.equal(readNativeCruise({...active,sites}),undefined)
   }
   assert.equal(route({...stop,sites:scoped.sites}),false)
-  for (const frame of [get,set,stop]) {
+  for (const frame of [get,set,stop,each]) {
     assert.equal(route(frame,origin+"/popup.html"),false)
     assert.equal(route(frame,"https://outside.invalid"),false)
     assert.equal(route(frame,origin+"/sidepanel.html",1),false)
@@ -118,13 +365,15 @@ test("actual worker router only forwards explicit commands from an owned main-fr
   // R7 P1-07-02: new extension connected to old v1 host (`supportsV2Cruise() === false`)
   // MUST block non-off upgrades while preserving `native.cruise.get` and `tier: "off"` revocation!
   v2Cruise=false
+  assert.equal(route(each),false)
   assert.equal(route(set),false,"v1 host MUST NOT receive v2 cruise upgrades")
   assert.ok(route(get),"v1 host MUST retain native.cruise.get")
   assert.ok(route(stop),"v1 host MUST retain tier=off revocation")
   v2Cruise=true
   native=false
+  assert.equal(route(each),false)
   assert.equal(route(set),false)
-  assert.deepEqual(sent,[get,set,stop,scoped,get,stop])
+  assert.deepEqual(sent,[get,each,set,stop,scoped,get,stop])
 })
 
 test("R7 P1-07-02: new extension never offers v2 cruise guarantees or upgrades to a v1 host, while preserving revocation", async () => {
@@ -133,7 +382,7 @@ test("R7 P1-07-02: new extension never offers v2 cruise guarantees or upgrades t
     revision: crypto.randomUUID(), expires_at: 0, reason: "",
   }
   const v1ActiveRaw = {
-    tier: "full", pending: null, remaining: 120, tools_enabled: true, available: true,
+    tier: "full", pending: null, remaining: 120, tools_enabled: true, available: true, sites: [],
     revision: crypto.randomUUID(), expires_at: Date.now() + 60_000, reason: "",
   }
   const v1Off = readNativeCruise(v1OffRaw)!
@@ -143,10 +392,12 @@ test("R7 P1-07-02: new extension never offers v2 cruise guarantees or upgrades t
   assert.equal(v1Off.action_class_v2, false)
   assert.equal(v1Active.available, false)
   assert.equal(v1Active.tier, "full")
+  assert.equal(v1Active.scope, undefined)
+  assert.match(activeCruiseHint(v1Active), /旧版授权可能自动点击/)
 
   // Sidepanel UI MUST disable all upgrade slots and MUST NOT advertise v2 per-action guarantees for a v1 host.
   const htmlOff = renderToStaticMarkup(React.createElement(NativeCruiseControls, { status: v1Off, compact: false }))
-  assert.match(htmlOff, /未协商 ActionClass v2/)
+  assert.match(htmlOff, /请更新桌面端后再申请巡航/)
   assert.doesNotMatch(htmlOff, /悬停、双击、拖放、关闭标签仍逐次确认/)
   for (const tier of ["browser", "full", "full_protocol"] as const) {
     const tag = htmlOff.match(new RegExp(`settings-cruise-slot-${tier}"[^>]*`))![0]
@@ -155,6 +406,14 @@ test("R7 P1-07-02: new extension never offers v2 cruise guarantees or upgrades t
   // When an existing v1 grant is active, ONLY "每次确认" (`off`) MUST remain enabled;
   // every non-off tier (`browser`, `full`, `full_protocol`) MUST be disabled (`P2-08-01`)!
   const htmlActive = renderToStaticMarkup(React.createElement(NativeCruiseControls, { status: v1Active, compact: false }))
+  assert.match(htmlActive, /旧版全自动巡航 · 旧版未限定网站/)
+  assert.match(htmlActive, /自动点击、填写和关闭标签页/)
+  assert.doesNotMatch(htmlActive, /交互巡航|不限网站|仍逐次确认|更改网站范围/)
+  const browser = readNativeCruise({ ...v1ActiveRaw, tier: "browser", sites: ["https://example.com"] })!
+  const htmlBrowser = renderToStaticMarkup(React.createElement(NativeCruiseControls, { status: browser, compact: true }))
+  assert.match(htmlBrowser, /旧版网页巡航可能自动列出和关闭标签页/)
+  assert.match(htmlBrowser, /当前仅限 https:\/\/example.com/)
+  assert.doesNotMatch(htmlBrowser, /旧版未限定网站|自动点击/)
   const offTag = htmlActive.match(/settings-cruise-slot-off"[^>]*/)!
   assert.equal(offTag[0].includes("disabled"), false, "v1 host revocation slot MUST remain enabled")
   for (const tier of ["browser", "full", "full_protocol"] as const) {

@@ -5,6 +5,7 @@ import { useChatContext } from "../utils/chat-context"
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type { CSSProperties } from "react"
 import { useAgentStore } from "../store/agentStore"
+import { fleetSelectionRevision } from "../utils/fleet-progress"
 import { codingHandoffCopy } from "../coding-handoff/copy"
 import { useCapabilityMode } from "../hooks/useCapabilityMode"
 import { marked } from "marked"
@@ -13,6 +14,8 @@ import DOMPurify from "dompurify"
 import { renderMermaidBlocks, prefetchMermaid } from "./mermaid"
 import { extractComputerCardData } from "../utils/computer-utils"
 import { DocumentWarning } from "./DocumentWarning"
+import { MaterialCheckCard, openMaterialPanel } from "./MaterialCheckCard"
+import { toolMaterialCheck, type MaterialCheck } from "../utils/material-check"
 import { ShellEnableActions, ShellFailureNavigation } from "./ShellEnableActions"
 import {
   SETTINGS_POINTER_CTA,
@@ -149,7 +152,6 @@ export function ChatView() {
     hydrating,
     loopStatusByThreadId,
     runTerminalByThreadId,
-    fleetSuggestByThreadId,
     loopSuggest,
     pendingSecurityConfirmations,
   } = state
@@ -158,7 +160,7 @@ export function ChatView() {
       ? contextCompactedByThreadId[activeThreadId]
       : null
   const runItems = threads.find((t) => t.id === activeThreadId)?.run_progress?.items
-  const selectionRevision = state.activeThreadSelectionRevision
+  const selectionRevision = fleetSelectionRevision(state)
   const native = fleet?.native_followup?.thread_id === activeThreadId &&
     fleet?.native_followup?.selection_revision === selectionRevision ? fleet.native_followup : undefined
   const fleetFollowup = native ? native.view
@@ -317,7 +319,7 @@ export function ChatView() {
   const fakeEndLabel =
     !threadBusy && runBusy
       ? intentOnly
-        ? "任务板仍有未关闭意图"
+        ? "任务板还有待处理的步骤"
         : "编排本轮已结束 · 子任务还在跑"
       : null
 
@@ -332,9 +334,6 @@ export function ChatView() {
     state.nativeCruise?.tools_enabled === true && !state.overlayStandby && !hydrating &&
     !threadBusy && !runBusy && !loopSuggestVisible && pendingConfirmToolNames.size === 0)
   const showRoundLimitHint = shouldShowRoundLimitHint(loopView, runTerminal, loopSuggestVisible)
-  // #513: per-thread map — only the active thread's card renders.
-  const fleetSuggest = activeThreadId ? fleetSuggestByThreadId[activeThreadId] ?? null : null
-
   // Auto-scroll to bottom when transcript / stream grows.
   // Respects user scroll: if the user scrolled up to read history, stop forcing
   // the view back to the bottom (audit L5). Long threads previously only watched
@@ -407,7 +406,9 @@ export function ChatView() {
   // Stable callbacks so MessageRow memoization is effective (audit item 11).
   // Without useCallback, every ChatView render creates new function identities,
   // busting React.memo on every row.
-  const chatContext = useChatContext(activeThreadId)
+  const chatContext = useChatContext(activeThreadId, activeThread?.fleet_after_run_id)
+  const afterRunRef = useRef(activeThread?.fleet_after_run_id)
+  afterRunRef.current = activeThread?.fleet_after_run_id
   // Keep latest context/thread/export refs so memoized MessageRow callbacks never capture stale settings (`R18-P2-04`).
   const chatContextRef = useRef(chatContext)
   chatContextRef.current = chatContext
@@ -457,6 +458,7 @@ export function ChatView() {
       ...(regenId ? { id: regenId } : {}),
       thread_id: tid,
       message_id: messageId,
+      ...(afterRunRef.current && { fleet_after_run_id: afterRunRef.current }),
       message: editedMessage,
       private_material: regenProv?.privateMaterial === true,
       source_taints: regenProv?.sourceTaints ?? (regenProv?.privateMaterial ? 1 : 0),
@@ -545,14 +547,15 @@ export function ChatView() {
             ) : compactBanner === "unknown" ? (
               <>
                 <strong>上下文可能已被压缩</strong>
-                （当前 companion 版本未报告压缩细节）。
-                下方消息列表仍为完整原文；升级 companion 到 0.5.8+ 可查看准确信息。
+                （本次没有收到压缩详情）。
+                下方仍可查看完整的原始对话。
               </>
             ) : compactBanner === "prompt" ? (
               <>
                 <strong>上下文可能超预算</strong>
                 （当前为「仅提示」模式，未压缩）。
-                可在设置 → 模型与推理中改为「自动压缩」。
+                {state.config.native_approval_policy ? "可减少本次输入，或新建对话继续。" : <>
+                可在「对话模型」中改为「自动压缩」。
                 <button
                   type="button"
                   style={{
@@ -566,11 +569,12 @@ export function ChatView() {
                     padding: 0,
                   }}
                   onClick={() =>
-                    dispatch({ type: "OPEN_SETTINGS_SECTION", section: "model" })
+                    dispatch({ type: "OPEN_SETTINGS_SECTION", section: "model-chat" })
                   }
                 >
-                  打开设置
+                  打开对话模型设置
                 </button>
+                </>}
               </>
             ) : (
               <>
@@ -707,10 +711,10 @@ export function ChatView() {
             <button
               type="button"
               style={styles.fakeEnd}
-              onClick={() => dispatch({ type: "SET_FLEET_LIST_OPEN", open: true })}
+              onClick={() => intentOnly ? openMaterialPanel("board") : dispatch({ type: "SET_FLEET_LIST_OPEN", open: true })}
             >
               {fakeEndLabel}
-              <span style={{ color: tokens.accent, marginLeft: 6 }}>查看子任务</span>
+              <span style={{ color: tokens.accent, marginLeft: 6 }}>{intentOnly ? "查看任务板" : "查看子任务"}</span>
             </button>
           </div>
         )}
@@ -735,33 +739,28 @@ export function ChatView() {
         ) : null}
         {action && activeThreadId ? (
           <div style={styles.agentMsg}>
-            <LoopAction key={activeThreadId} threadId={activeThreadId} action={action} thread={activeThread} />
+            <LoopAction key={JSON.stringify([activeThreadId, activeThread?.fleet_after_run_id])} threadId={activeThreadId} action={action} thread={activeThread} />
           </div>
         ) : null}
         {loopSuggest && loopSuggest.threadId === activeThreadId && activeThreadId ? (
           <div style={styles.agentMsg}>
             <LoopSuggestCard
               threadId={activeThreadId}
+              afterRun={activeThread?.fleet_after_run_id}
               unticked={loopSuggest.unticked}
               budgetStopped={loopSuggest.budgetStopped}
               onDismiss={() => dispatch({ type: "CLEAR_LOOP_SUGGEST" })}
             />
           </div>
         ) : null}
-        {/* #513: independent block — may coexist with the loop card above (no if/else). */}
-        {activeThreadId && fleetSuggest ? (
-          <div style={styles.agentMsg}>
-            <FleetSuggestCard
-              threadId={activeThreadId}
-              reason={fleetSuggest.reason}
-              subtasks={fleetSuggest.subtasks}
-              busy={threadBusy === true}
-              privateMaterial={fleetSuggest.privateMaterial}
-              sourceTaints={fleetSuggest.sourceTaints}
-              onCleared={() => dispatch({ type: "CLEAR_FLEET_SUGGEST", threadId: activeThreadId })}
-            />
-          </div>
-        ) : null}
+        {activeThreadId && activeThread?.agent_role !== "worker" && (
+          <FleetSuggestCard key={activeThreadId + ":" + state.activeThreadSelectionRevision}
+            threadId={activeThreadId} connected={state.connectionState === "connected"}
+            connectionRevision={state.codingHistoryConnectionRevision}
+            readOnly={!!state.overlayStandby || !!hydrating} busy={threadBusy}
+            style={styles.agentMsg}
+          />
+        )}
       </div>
       <KnowledgeImportModal />
       </div>
@@ -1547,7 +1546,11 @@ const ToolHistoryBlock = memo(function ToolHistoryBlock({
   // ---- done: 单块固定空间 + 轮次翻页 + 展开审计（#514 用户形态） ----
   const totalPages = splitRounds.length
   const reviews = toolsAll.filter(tc => tc?.result?.data?.native_review === true && tc.result.success === true)
-  const chipLabel = reviews.length === toolsAll.length && totalPages === 1
+  let material: MaterialCheck | undefined
+  for (let i = toolsAll.length - 1; i >= 0 && !material; i--) material = toolMaterialCheck(toolsAll[i])
+  const chipLabel = material && totalPages === 1 && toolsAll.length === 1
+    ? (auditOpen ? "收起核对过程" : "查看核对过程")
+    : reviews.length === toolsAll.length && totalPages === 1
     ? (auditOpen ? "收起评审详情" : "查看评审详情")
     : donePagerChipLabel(page, totalPages, toolsAll.length, totalFailed)
   return (
@@ -1600,6 +1603,7 @@ const ToolHistoryBlock = memo(function ToolHistoryBlock({
               </>
             ) : null}
           </div>
+          {!auditOpen && material && <MaterialReceipt check={material} />}
           {auditOpen ? renderRound(splitRounds[page], page) :
             reviews.length > 0 ? <ReviewHandoff tc={reviews[reviews.length - 1]} /> : null}
         </div>
@@ -1637,6 +1641,11 @@ function AuditReasoningSection({ content, index }: { content: string; index: num
       ) : null}
     </div>
   )
+}
+
+function MaterialReceipt({ check }: { check: MaterialCheck }) {
+  const { state } = useAgentStore()
+  return <MaterialCheckCard check={check} history docs={state.knowledgeDocs} />
 }
 
 function ReviewHandoff({ tc }: { tc: any }) {
@@ -1680,6 +1689,10 @@ function ToolCallCard({ tc }: { tc: any }) {
   // persist a truncated-prefix envelope — render the prefix with the explicit
   // "已保留前 N/共 M 字符" copy (never implying the full content persisted).
   const truncatedPrefix = hasResult && !redactedStub ? extractTruncatedPrefix(tc.result) : null
+  const material = hasResult && !redactedStub && !truncatedPrefix && toolMaterialCheck(tc)
+  if (material) return <div data-testid="tool-call-card" data-tool={tc.tool_name}>
+    <MaterialCheckCard check={material} history docs={agentState.knowledgeDocs} />
+  </div>
   // collapseResult (shape B) swallows `error` on failure rows — success===false
   // is the only surviving signal, so surface it in the hint line.
   const stubFailed = redactedStub !== null && tc.result?.success === false
@@ -2018,7 +2031,7 @@ function ToolCallCard({ tc }: { tc: any }) {
           {computerCard.canOpenEvidence && (
             <button
               type="button"
-              title="在 companion 机器上打开该任务的证据目录"
+              title="在桌面端打开该任务的证据目录"
               onClick={(e) => {
                 e.stopPropagation()
                 chrome.runtime.sendMessage({ type: "computer.evidence.open", task_id: computerCard.taskId })

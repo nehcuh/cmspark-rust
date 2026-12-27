@@ -35,15 +35,27 @@ fn declining_public_lookup_leaves_it_off_and_preserves_the_draft(cx: &mut TestAp
 
 #[gpui_kit::test]
 fn ordinary_question_reaches_model_without_a_source_picker(cx: &mut TestAppContext) {
-    exercise(cx, false);
+    exercise(cx, false, false);
 }
 
 #[gpui_kit::test]
 fn text_only_keeps_streaming_without_tools_with_research_enabled(cx: &mut TestAppContext) {
-    exercise(cx, true);
+    exercise(cx, true, false);
 }
 
-fn exercise(cx: &mut TestAppContext, text_only: bool) {
+#[gpui_kit::test]
+fn retry_public_lookup_sends_original_without_draft_or_partial_answer(cx: &mut TestAppContext) {
+    exercise(cx, false, true);
+}
+
+#[gpui_kit::test]
+fn retry_as_text_keeps_the_failed_public_lookup_and_omits_all_tools(cx: &mut TestAppContext) {
+    exercise(cx, true, true);
+}
+
+fn exercise(cx: &mut TestAppContext, text_only: bool, retry: bool) {
+    const DRAFT: &str = "下一条草稿不联网，打开 https://example.com";
+    const PARTIAL: &str = "上次未完成的答复";
     let (win, app) = fixture(cx, false);
     let before = chrono::Local::now().date_naive();
     let (base, server) = serve(move |socket, headers, body| {
@@ -52,6 +64,8 @@ fn exercise(cx: &mut TestAppContext, text_only: bool) {
         assert_eq!(request["model"], "fixture");
         assert_eq!(request["stream"], text_only);
         let messages = request["messages"].as_array().unwrap();
+        assert!(!request.to_string().contains("下一条草稿"));
+        assert!(!request.to_string().contains(PARTIAL));
         assert_eq!(
             messages.last().unwrap(),
             &json!({"role":"user","content":QUESTION})
@@ -99,6 +113,30 @@ fn exercise(cx: &mut TestAppContext, text_only: bool) {
             });
             w.render_frame(cx);
             assert_eq!(w.find("research-toggle").checked(), Some(false));
+            if retry {
+                app.update(cx, |s, cx| {
+                    let db = s.local.as_mut().unwrap();
+                    let req = db.begin_public_research(QUESTION).unwrap();
+                    db.delta(req.ticket, PARTIAL);
+                    db.finish(req.ticket, Err("请求失败".into())).unwrap();
+                    db.select(db.selected).unwrap();
+                    s.sync_list(false, cx);
+                    s.set_input(DRAFT.into(), w, cx);
+                    s.mark_draft_taints(&crate::store::taints::TaintSet::singleton(
+                        crate::store::taints::TaintClass::PrivateLocal,
+                    ));
+                    s.stash(cx).unwrap();
+                    cx.notify();
+                });
+                w.render_frame(cx);
+                assert_eq!(w.find("retry").label(), Some("仅重答文字"));
+                assert_eq!(w.find("retry-search").label(), Some("重新查证"));
+                w.click("retry-search", cx);
+                let s = app.read(cx);
+                assert!(!s.notice.is_empty() && !s.busy());
+                assert_eq!(s.count(), 2);
+                assert_eq!(s.input.read(cx).value().as_str(), DRAFT);
+            }
             w.click("research-toggle", cx);
             assert!(!app.read(cx).host.research_enabled);
             old
@@ -112,15 +150,19 @@ fn exercise(cx: &mut TestAppContext, text_only: bool) {
         w.render_frame(cx);
         assert!(app.read(cx).host.research_enabled);
         assert_eq!(w.find("research-toggle").checked(), Some(true));
-        w.click("composer", cx);
-        w.input(QUESTION, cx);
-        if text_only {
-            w.click("web-turn", cx);
-            w.render_frame(cx);
-            assert!(app.read(cx).web_open());
-            w.click("web-text-only", cx);
+        if retry {
+            w.click(if text_only { "retry" } else { "retry-search" }, cx);
         } else {
-            w.click("submit", cx);
+            w.click("composer", cx);
+            w.input(QUESTION, cx);
+            if text_only {
+                w.click("web-turn", cx);
+                w.render_frame(cx);
+                assert!(app.read(cx).web_open());
+                w.click("web-text-only", cx);
+            } else {
+                w.click("submit", cx);
+            }
         }
         assert!(app.read(cx).busy());
         assert!(!app.read(cx).web_open());
@@ -145,9 +187,18 @@ fn exercise(cx: &mut TestAppContext, text_only: bool) {
         let lines = &app.read(cx).local.as_ref().unwrap().lines;
         assert!(app.read(cx).host.research_status.is_empty());
         assert!(app.read(cx).research_permitted());
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].body, QUESTION);
-        assert_eq!(lines[1].body, CLARIFY);
+        let start = if retry { 2 } else { 0 };
+        assert_eq!(lines.len(), start + 2);
+        assert_eq!(lines[start].body, QUESTION);
+        assert_eq!(lines[start + 1].body, CLARIFY);
+        if retry {
+            assert_eq!(lines[1].body, PARTIAL);
+            assert_eq!(lines[1].state, "请求失败");
+            assert_eq!(lines[3].public_query, !text_only);
+            let s = app.read(cx);
+            assert_eq!(s.input.read(cx).value().as_str(), DRAFT);
+            assert_eq!(s.local.as_ref().unwrap().draft().unwrap(), DRAFT);
+        }
         assert!(app.read(cx).host.research_enabled);
         w.click("research-toggle", cx);
     })

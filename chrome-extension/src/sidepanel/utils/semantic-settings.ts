@@ -30,7 +30,7 @@ export function requestSemanticSettings(type: "settings.assistant.propose" | "se
     chrome.runtime.onMessage.addListener(receive); signal.addEventListener("abort", cancel, { once: true })
     timer = setTimeout(() => finish(new Error(type === "settings.assistant.apply" ? "尚未收到保存回执。请核对原设置，不会自动重试。" : "模型暂未返回可靠候选，输入已保留；可直接浏览设置。")), 40_000)
     try { Promise.resolve(chrome.runtime.sendMessage({ type, ...fields, id })).then(ack => {
-      if (ack?.ok === false) finish(new Error(ack.error || "Companion 未连接，输入与候选已保留。"))
+      if (ack?.ok === false) finish(new Error(ack.error || "桌面端未连接，输入与候选已保留。"))
     }).catch(() => finish(new Error("连接中断，请核对当前状态。"))) } catch { finish(new Error("连接不可用，请核对当前状态。")) }
   })
 }
@@ -43,10 +43,10 @@ export function semanticValue(value: boolean | number | string): string {
   return labels[String(value)] || String(value)
 }
 
-export type KnowledgeScopePreview = { id: string; mode: "auto" | "all" | "manual"; selected: string[] }
+export type KnowledgeScopePreview = { id: string; mode: "auto" | "all" | "manual"; selected: string[]; afterRun?: string }
 
 export function sameKnowledgeScope(a: KnowledgeScopePreview, b?: KnowledgeScopePreview): boolean {
-  return a.id === b?.id && a.mode === b.mode && a.selected.length === b.selected.length &&
+  return a.id === b?.id && a.afterRun === b.afterRun && a.mode === b.mode && a.selected.length === b.selected.length &&
     JSON.stringify([...a.selected].sort()) === JSON.stringify([...b.selected].sort())
 }
 
@@ -67,7 +67,10 @@ export function applyManualKnowledge(scope: KnowledgeScopePreview, signal: Abort
       if (message.type === "error") {
         finish(message.code === "STALE_KNOWLEDGE_SCOPE" ? "知识范围已变化，请重新预览。" : "未能确认保存，请到原对话核对。")
       } else if (message.type === "thread.updated") {
-        finish(sameKnowledgeScope({ ...scope, mode: "manual" }, { id: message.thread?.id, mode: message.thread?.knowledge_selection_mode, selected: message.thread?.active_knowledge_ids ?? [] })
+        finish(sameKnowledgeScope({ ...scope, mode: "manual" }, {
+          id: message.thread?.id, mode: message.thread?.knowledge_selection_mode, selected: message.thread?.active_knowledge_ids ?? [],
+          afterRun: message.thread?.fleet_after_run_id ?? undefined,
+        })
           ? undefined : "未能确认保存，请到原对话核对。")
       }
     }
@@ -77,9 +80,10 @@ export function applyManualKnowledge(scope: KnowledgeScopePreview, signal: Abort
     timer = setTimeout(() => finish("未收到保存回执，请到原对话核对。"), 10_000)
     try {
       chrome.runtime.sendMessage({ type: "thread.update", id, threadId: scope.id, require_connected: true,
+        ...(scope.afterRun && { fleet_after_run_id: scope.afterRun }),
         updates: { knowledge_selection_mode: "manual" },
         expected_knowledge_scope: { mode: scope.mode, selected: scope.selected },
-      }).then(ack => { if (ack?.ok === false) finish("未发送，请检查 Companion 连接。") }, () => finish("连接中断，请到原对话核对。"))
+      }).then(ack => { if (ack?.ok === false) finish("未发送，请检查桌面端连接。") }, () => finish("连接中断，请到原对话核对。"))
     } catch { finish("连接不可用。") }
   })
 }

@@ -33,7 +33,7 @@ export function emptyStateCopy(
   }
   if (mode === "remote") {
     return {
-      title: CHAT_SHELL_TITLE_NONE, hint: "可粘贴内容或添加附件。需要读取网页时，请在桌面端的浏览器扩展设置中开启远程网页阅读，每次发送前需确认。",
+      title: CHAT_SHELL_TITLE_NONE, hint: "可粘贴内容或添加附件。要读取或操作网页，请在桌面端「浏览器扩展」另行允许远程网页阅读或浏览器交互，每次都需确认。",
       pageChip: null,
       items: [
         { kind: "fill", label: "总结一段文字", fill: "请总结以下内容，列出关键要点：\n" },

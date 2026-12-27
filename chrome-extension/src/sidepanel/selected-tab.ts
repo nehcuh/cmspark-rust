@@ -15,7 +15,7 @@ const MAX_FRAME_BYTES = 32 * 1024
 const TOO_LARGE = "页面分享数据超过 32 KiB，未发送正文或链接。请重新连接后只分享正文，或选择较短的页面。"
 const CLOSED = "连接已结束，已撤销本次授权。"
 const CHANGED = "页面或标签已变化，请重新连接。"
-const FAILED = "连接未通过验证。请核对独立版中的扩展 ID 和连接码。"
+const FAILED = "连接未通过验证。请在桌面端重新复制单页连接码，并在同一个扩展侧栏粘贴。"
 const UNSUPPORTED = "当前页面暂时不能分享。请切回已加载的普通网页并检查站点访问权限。"
 const PRIVATE = "此页含密码、验证码或付款字段，包括隐藏字段。为保护隐私，本次未分享。"
 

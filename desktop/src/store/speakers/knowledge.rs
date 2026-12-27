@@ -79,7 +79,7 @@ impl Archive {
         &self,
         preview: KnowledgePreview,
         stop: &AtomicBool,
-    ) -> Result<()> {
+    ) -> Result<String> {
         check(stop)?;
         if preview.created.elapsed() >= Duration::from_secs(90) {
             return Err(EXPIRED.into());
@@ -99,15 +99,17 @@ impl Archive {
         let tx = self.0.db.unchecked_transaction().map_err(|_| WRITE)?;
         let reply = self.0.write_host_knowledge(&request)?.response;
         reject_duplicate(&reply)?;
-        if reply["type"] != "knowledge.list" || !reply["imported"]["id"].is_string() {
+        if reply["type"] != "knowledge.list" {
             return Err(WRITE.into());
         }
+        let id = reply["imported"]["id"].as_str().ok_or(WRITE)?;
         source.check()?;
         check(stop)?;
         if preview.created.elapsed() >= Duration::from_secs(90) {
             return Err(EXPIRED.into());
         }
-        tx.commit().map_err(|_| WRITE.into())
+        tx.commit().map_err(|_| WRITE)?;
+        Ok(id.to_owned())
     }
 }
 

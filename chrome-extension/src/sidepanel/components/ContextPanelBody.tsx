@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { useSiteGroups } from "../hooks/useSiteGroups"
+import { taskSelection } from "../utils/task-scope"
 import { useAgentStore } from "../store/agentStore"
 import { contextPanelLabel, useContextPanelHost } from "./ContextPanelHost"
 import { KnowledgeSubPanel } from "./KnowledgeSubPanel"
@@ -192,6 +193,7 @@ export function shouldInvalidateOnTaskCompletion(
 
 function TabsPanel() {
   const { state, dispatch } = useAgentStore()
+  const afterRun = state.threads.find(t => t.id === state.activeThreadId)?.fleet_after_run_id
   const [authorizedGrant, setAuthorizedGrant] = useState<{
     tabId: number
     threadId: string
@@ -223,8 +225,9 @@ function TabsPanel() {
   useEffect(() => {
     authReqGenRef.current += 1
     setPendingAuthTabId(null)
+    setAuthorizedGrant(null)
     setAuthNotice(null)
-  }, [state.activeThreadId, state.connectionState])
+  }, [state.activeThreadId, state.connectionState, afterRun])
 
   // Independent tab lifecycle watchers for BOTH in-flight (`pendingAuthTabId`) AND settled
   // (`authorizedGrant?.tabId`) authorizations (`P2-10`, `P2-E`, `P2-01`) so starting a
@@ -305,8 +308,7 @@ function TabsPanel() {
 
     if (state.activeThreadId) {
       chrome.runtime.sendMessage({
-        type: "thread.update",
-        threadId: state.activeThreadId,
+        ...taskSelection(state),
         updates: { pinned_tabs: pinnedTabIds },
       })
     }
@@ -438,8 +440,7 @@ function SkillsPanel() {
     dispatch({ type: "SET_SKILL_SELECTION_MODE", mode })
     if (state.activeThreadId) {
       chrome.runtime.sendMessage({
-        type: "thread.update",
-        threadId: state.activeThreadId,
+        ...taskSelection(state),
         updates: { skill_selection_mode: mode },
       })
     }
@@ -640,7 +641,7 @@ function SkillsPanel() {
         <button
           style={styles.skillToolbarBtn}
           onClick={() => chrome.runtime.sendMessage({ type: "skill.refresh" })}
-          title={state.nativeDocuments ? "刷新已保存的本机技能" : "重新扫描技能目录（含 ~/.cmspark-agent/skills 外部变更）"}
+          title={state.nativeDocuments ? "刷新已保存的本机技能" : "重新扫描本机技能目录"}
         >
           ↻ 刷新
         </button>
@@ -760,8 +761,7 @@ function SkillsPanel() {
                       dispatch({ type: "TOGGLE_SKILL", skillId: skill.name })
                       if (state.activeThreadId) {
                         chrome.runtime.sendMessage({
-                          type: "thread.update",
-                          threadId: state.activeThreadId,
+                          ...taskSelection(state),
                           updates: { active_skill_ids: activeSkillIds },
                         })
                       }

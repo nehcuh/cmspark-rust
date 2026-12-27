@@ -146,6 +146,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
   const [editingThread, setEditingThread] = useState<Thread | null>(null)
   const [metadataNotice, setMetadataNotice] = useState("")
   const [mutationNotice, setMutationNotice] = useState("")
+  const [undoTrash, setUndoTrash] = useState<string[]>([])
   const [mutating, setMutating] = useState(false)
   const mutationRef = useRef<AbortController | null>(null)
   useEffect(() => () => mutationRef.current?.abort(), [])
@@ -233,6 +234,26 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
     Array<{ thread_id: string; score: number; shared_tags?: string[] }> | null
   >(null)
   const { threads, activeThreadId, threadBusyById, config } = state
+  // An undo belongs to the connected workspace. A different connection
+  // must never apply an earlier workspace's IDs.
+  useEffect(() => {
+    if (state.connectionState !== "connected") {
+      setUndoTrash([])
+      setPendingDelete(null)
+    }
+  }, [state.connectionState])
+  // An active-only list broadcast replaces the shared history projection.
+  // Rehydrate the trash view on desktop mutations without changing selection.
+  useEffect(() => {
+    if (!open || !trashView || state.connectionState !== "connected") return
+    const refresh = () => chrome.runtime.sendMessage({ type: "thread.list", include_trashed: true })
+    const onMessage = (message: { type?: string; threads?: unknown; list_scope?: string }) => {
+      if (message.type === "thread.list" && message.list_scope === "active" && Array.isArray(message.threads)) refresh()
+    }
+    chrome.runtime.onMessage.addListener(onMessage)
+    refresh()
+    return () => chrome.runtime.onMessage.removeListener(onMessage)
+  }, [open, trashView, state.connectionState])
   /** Graph tab → open session (TG-3): keep graph open, switch active thread here. */
   useEffect(() => {
     const onMsg = (msg: { type?: string; thread_id?: string; history_request_id?: string }) => {
@@ -818,6 +839,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
     if (!ids.length || mutationRef.current) return
     const controller = new AbortController()
     mutationRef.current = controller
+    setUndoTrash([])
     setMutating(true)
     setMutationNotice(`正在${mode === "restore" ? "恢复" : "处理"} ${ids.length} 个对话，请等待服务端确认…`)
     setPendingDelete(null)
@@ -832,13 +854,15 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
         })
       }
       if (mode === "restore") chrome.runtime.sendMessage({ type: "thread.list", include_trashed: true })
+      if (mode === "trash") setUndoTrash(result.ok)
       const failedIds = new Set(result.failed.map(item => item.id))
       const uncertain = result.failed.some(item => item.reason.startsWith("unknown"))
       const failures = result.failed.slice(0, 3).map(item => {
         const title = displayThreadTitle(threads.find(t => t.id === item.id) || { id: item.id })
         const reason = item.reason === "thread_busy" ? "运行中"
+          : item.reason === "not_trashed" ? "已不在回收站，未删除"
           : item.reason === "not_empty" ? "已有内容，已跳过"
-          : item.reason === "not_sent_unsupported" ? "未发送，请更新 Companion 后重试"
+          : item.reason === "not_sent_unsupported" ? "未发送，请更新桌面端后重试"
           : item.reason.startsWith("not_sent") ? "未发送"
           : item.reason.startsWith("unknown") ? "结果未确认" : item.reason
         return `${title}：${reason}`
@@ -900,13 +924,16 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
   }
 
   const openTrashView = () => {
+    exitSelectMode()
+    setQuery("")
+    setProjectFilter(PROJECT_FILTER_ALL)
     setTrashView(true)
     setView("time")
     setMenuOpen(false)
-    chrome.runtime.sendMessage({ type: "thread.list", include_trashed: true })
   }
 
   const closeTrashView = () => {
+    exitSelectMode()
     setMenuOpen(false)
     setTrashView(false)
     chrome.runtime.sendMessage({ type: "thread.list" })
@@ -1040,7 +1067,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
     const extracting = extractingIds.has(t.id)
     const evidence = displayThreadEvidence(t)
     const chip = acpOutcomeChip(t)
-    const actionsOpen = !selectMode && actionsThreadId === t.id
+    const actionsOpen = !selectMode && !trashView && actionsThreadId === t.id
 
     return (
       <div
@@ -1147,7 +1174,17 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
             </div>
           ) : null}
         </div>
-        {!selectMode && (
+        {!selectMode && trashView && (
+          <div style={{ display: "grid", gap: 4 }}>
+            <button type="button" style={styles.selectBtn} disabled={mutating || busy}
+              aria-label={`恢复 ${accessibleName}`}
+              onClick={() => void runMutation([t.id], "restore", "row")}>恢复</button>
+            <button type="button" style={{ ...styles.selectBtn, color: tokens.danger }}
+              data-thread-delete disabled={mutating || busy} aria-label={`永久删除 ${accessibleName}`}
+              onClick={event => handleDeleteOne(t.id, event)}>永久删除</button>
+          </div>
+        )}
+        {!selectMode && !trashView && (
           <button type="button" className="cm-icon-button cm-thread-more"
             title="更多操作" aria-label={`${accessibleName} 的更多操作`}
             aria-expanded={actionsOpen} aria-controls={actionsOpen ? rowActionsId : undefined}
@@ -1731,8 +1768,8 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
               >
                 <div id="cm-delete-description"><p style={{ margin: 0, fontSize: 12, lineHeight: 1.5 }}>
                   {pendingDelete.source === "empty" ? `永久清理 ${pendingDelete.ids.length} 个空白对话？不可恢复，服务端会再次检查是否仍为空白。` : pendingDelete.hard
-                    ? `永久删除 ${pendingDelete.ids.length} 个会话？不可恢复。`
-                    : `将 ${pendingDelete.ids.length} 个会话移入回收站？可在回收站恢复（约 30 天后自动清理）。`}
+                    ? `永久删除 ${pendingDelete.ids.length} 个会话、草稿和关联子任务？删除后无法恢复。`
+                    : `将 ${pendingDelete.ids.length} 个会话移入回收站？可在回收站恢复。`}
                   {pendingDelete.source === "cleanup" &&
                   cleanupSuggestions.some(
                     (s) => pendingDelete.ids.includes(s.thread_id) && s.reason === "acp_husk",
@@ -1753,7 +1790,13 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
                 </div>
               </div>
             )}
-            {mutationNotice && <div className="cm-thread-mutation-notice" role="status" aria-live="polite"><span>{mutationNotice}</span>{!mutating && <button type="button" onClick={() => chrome.runtime.sendMessage({ type: "thread.list", include_trashed: trashView })}>刷新列表</button>}</div>}
+            {mutationNotice && <div className="cm-thread-mutation-notice" role="status" aria-live="polite">
+              <span>{mutationNotice}</span>
+              {!mutating && <div style={{ display: "flex", gap: 6 }}>
+                {undoTrash.length > 0 && <button type="button" onClick={() => void runMutation(undoTrash, "restore", "row")}>撤销删除</button>}
+                <button type="button" onClick={() => chrome.runtime.sendMessage({ type: "thread.list", include_trashed: trashView })}>刷新列表</button>
+              </div>}
+            </div>}
             <div className="cm-thread-management-header" style={styles.panelHeader}>
               <div className="cm-thread-management-views" style={styles.viewToggle}>
                 <button
@@ -1790,7 +1833,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
                   type="button"
                   onClick={handleEmptyTrash}
                   disabled={filtered.length === 0 || mutating}
-                  title="永久删除回收站中当前列出的对话；未满 30 天的也会删除"
+                  title="永久删除回收站中当前列出的对话"
                 >
                   清空回收站
                 </button>
@@ -2008,7 +2051,7 @@ export function ThreadList({ onSelectHistory }: { onSelectHistory?: () => void }
                   alignItems: "center",
                 }}
               >
-                <span>回收站 · {filtered.length}（约 30 天后自动清理）</span>
+                <span>回收站 · {filtered.length}</span>
                 <button type="button" style={styles.selectBtn} onClick={closeTrashView}>
                   返回
                 </button>

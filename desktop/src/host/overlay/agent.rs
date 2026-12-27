@@ -32,7 +32,7 @@ impl WebReview {
             model: app.chosen.clone(),
             peer: app.host.web_connection(),
             remote_epoch: app.host.remote_epoch,
-            task_mode_epoch: app.host.task_mode_epoch,
+            task_mode_epoch: app.host.quick_mode_epoch,
             ready: app.web_ready(),
             suggested,
         }
@@ -43,7 +43,7 @@ impl WebReview {
             && Arc::ptr_eq(&self.generation, &app.connection_state.generation)
             && self.peer == app.host.web_connection()
             && self.remote_epoch == app.host.remote_epoch
-            && self.task_mode_epoch == app.host.task_mode_epoch
+            && self.task_mode_epoch == app.host.quick_mode_epoch
             && self.ready == app.web_ready()
     }
 }
@@ -105,7 +105,13 @@ impl Overlay {
         }
         let owner = self.workspace.upgrade()?;
         let app = owner.read(cx);
-        let mode = app.host.task_mode;
+        let mode = if self.web.as_ref().is_some_and(|review| !review.suggested)
+            && app.host.quick_task_mode != crate::host::coordinator::TaskMode::Auto
+        {
+            crate::host::coordinator::TaskMode::MyChrome
+        } else {
+            app.host.quick_task_mode
+        };
         match mode {
             crate::host::coordinator::TaskMode::ChatOnly => {
                 self.web = None;
@@ -198,6 +204,13 @@ impl Overlay {
                 });
                 let was_suggested = self.web.as_ref().is_some_and(|w| w.suggested);
                 self.review_web(was_suggested, cx);
+            }
+            Ready::Connect if owner.read(cx).host.peers.is_empty() => {
+                self.error = owner.update(cx, |s, cx| {
+                    s.connect_extension(cx);
+                    s.host.status.clone()
+                });
+                cx.notify();
             }
             Ready::Connect | Ready::Remote => self.show_settings(true, cx),
             Ready::Browser | Ready::Read => {
@@ -309,7 +322,7 @@ impl Overlay {
                     .ghost()
                     .xsmall()
                     .selected(web)
-                    .label("网页")
+                    .label("当前页")
                     .tooltip("通过已连接的 Chrome 读取或操作网页")
                     .disabled(locked || files)
                     .on_click(cx.listener(move |s, _, _, cx| {
@@ -321,16 +334,6 @@ impl Overlay {
                             s.error.clear();
                             cx.notify();
                         } else {
-                            let _ = s.workspace.update(cx, |app, cx| {
-                                if matches!(
-                                    app.host.task_mode,
-                                    crate::host::coordinator::TaskMode::ChatOnly
-                                        | crate::host::coordinator::TaskMode::PublicBrowse
-                                ) {
-                                    app.set_task_mode(crate::host::coordinator::TaskMode::MyChrome);
-                                    cx.notify();
-                                }
-                            });
                             s.review_web(false, cx);
                         }
                     })),
@@ -386,44 +389,21 @@ impl Overlay {
                     .ghost()
                     .label(if files { "仅对话" } else { "仅发文字" })
                     .tooltip("本轮不联网，不使用其他工具")
-                    .disabled(locked || text.trim().is_empty())
+                    .disabled(
+                        locked || text.trim().is_empty() || self.input.read(cx).is_composing(),
+                    )
                     .on_click(cx.listener(|s, _, w, cx| s.send_as(false, None, true, w, cx))),
             )
         });
-        let current_mode = app.host.task_mode;
+        let current_mode = app.host.quick_task_mode;
         let mut mode_row = h_flex().gap_1().flex_wrap().w_full();
-        for (id, mode, label, tip) in [
-            (
-                "quick-mode-auto",
-                crate::host::coordinator::TaskMode::Auto,
-                "自动",
-                "按内容自动选择纯对话、公开浏览或提示切换我的 Chrome",
-            ),
-            (
-                "quick-mode-public",
-                crate::host::coordinator::TaskMode::PublicBrowse,
-                "公开浏览",
-                "仅使用独立公开检索或隔离无头浏览器（零污染）",
-            ),
-            (
-                "quick-mode-chrome",
-                crate::host::coordinator::TaskMode::MyChrome,
-                "我的 Chrome",
-                "通过已连接的 Chrome 扩展读取或操作已登录页面",
-            ),
-            (
-                "quick-mode-chat",
-                crate::host::coordinator::TaskMode::ChatOnly,
-                "仅对话",
-                "纯对话模式：不调用网页搜索或浏览器工具（仍使用当前已配置的模型连接）",
-            ),
-        ] {
-            let selected = current_mode == mode;
+        for (_, id, mode, tip) in crate::ui::COMPOSER_MODES {
+            let selected = !web && current_mode == mode;
             mode_row = mode_row.child(
                 Button::new(id)
                     .ghost()
                     .xsmall()
-                    .label(label)
+                    .label(mode.label())
                     .selected(selected)
                     .tooltip(tip)
                     .disabled(locked)
@@ -432,23 +412,44 @@ impl Overlay {
                             return;
                         }
                         let _ = s.workspace.update(cx, |app, cx| {
-                            app.set_task_mode(mode);
+                            app.set_quick_task_mode(mode);
                             cx.notify();
                         });
-                        if matches!(
-                            mode,
-                            crate::host::coordinator::TaskMode::Auto
-                                | crate::host::coordinator::TaskMode::ChatOnly
-                                | crate::host::coordinator::TaskMode::PublicBrowse
-                        ) {
-                            s.web = None;
-                        } else if mode == crate::host::coordinator::TaskMode::MyChrome
-                            && !s.has_files(cx)
-                        {
-                            s.review_web(false, cx);
-                        }
+                        s.web = None;
                         s.error.clear();
                         cx.notify();
+                    })),
+            );
+        }
+        if !web
+            && (current_mode == crate::host::coordinator::TaskMode::PublicBrowse
+                || app.host.offer_public_query(&self.thread))
+        {
+            mode_row = mode_row.child(
+                Button::new("quick-new-public-query")
+                    .ghost()
+                    .xsmall()
+                    .label("新建公开查询")
+                    .tooltip("在主窗口打开空白公开查询，小窗草稿和附件留在这里")
+                    .disabled(locked)
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        if !s.can_plan(cx) {
+                            return;
+                        }
+                        let Some(owner) = s.workspace.upgrade() else {
+                            return;
+                        };
+                        let main = owner.read(cx).studio.main_handle;
+                        if main
+                            .update(cx, |_, w, cx| {
+                                owner.update(cx, |app, cx| app.new_public_query(w, cx));
+                                crate::menu::raise(w, cx);
+                            })
+                            .is_err()
+                        {
+                            s.error = "主窗口不可用，小窗草稿已保留。".into();
+                            cx.notify();
+                        }
                     })),
             );
         }
@@ -458,7 +459,7 @@ impl Overlay {
         }
         let label = match ready {
             Ready::Model => "选择模型",
-            Ready::Connect => "连接扩展",
+            Ready::Connect => app.connection_action_label(),
             Ready::Enable => "启用逐次确认",
             Ready::Remote => "阅读授权",
             Ready::Read | Ready::Browser => "浏览器设置",
@@ -467,6 +468,7 @@ impl Overlay {
             Ready::Read => "只读 · 再次发送后在 Chrome 确认",
             Ready::Browser => "再次发送 · 每步在 Chrome 确认",
             Ready::Enable => "Chrome 已连接",
+            Ready::Connect if !app.host.peers.is_empty() => "只保留一个已配对侧栏",
             Ready::Connect => "等待 Chrome 侧栏连接",
             Ready::Remote => "远程模型仅读取已打开页",
             Ready::Model => "未选择工具模型",
@@ -495,9 +497,10 @@ impl Overlay {
                                 } else {
                                     "独立任务窗口"
                                 })
-                                .disabled(locked)
+                                .disabled(locked || self.input.read(cx).is_composing())
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     if s.web.is_some()
+                                        && !s.input.read(cx).is_composing()
                                         && s.can_plan(cx)
                                         && s.input.read(cx).value() == text
                                         && let Some(next) = desktop_web::switch_window(&text)
@@ -521,5 +524,83 @@ impl Overlay {
                         .on_click(cx.listener(move |s, _, w, cx| s.web_action(ready, w, cx))),
                 ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Overlay, Ready};
+    use crate::host::wire::{Update, fixture::paired};
+    use gpui_kit::{
+        AppContext, ElementInputHandler, TestAppContext,
+        base::Root,
+        test::{TestInput, TestWindowExt},
+    };
+
+    #[gpui_kit::test]
+    fn web_window_switch_waits_for_ime_in_both_editors(cx: &mut TestAppContext) {
+        let dir = crate::store::private_test_dir();
+        let (server, _socket, peer, _events) = paired(dir.path(), false);
+        let (main, app) = crate::tests::fixture(cx, false);
+        cx.update_window(main, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.model.update(cx, |i, cx| i.set_value("fixture", w, cx));
+                s.settings(true, w, cx);
+                s.host.server = Some(server);
+                s.host_event(
+                    Update::Connect {
+                        peer,
+                        surface: "panel",
+                        client_instance_id: "ime-test".into(),
+                    },
+                    w,
+                    cx,
+                );
+                s.toggle_host_tools();
+                assert_eq!(s.web_ready(), Ready::Browser);
+                crate::mini::chat::open(s, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let quick = app.read_with(cx, |s, _| s.studio.quick.window.unwrap());
+        for (window, editor, review, switch) in [
+            (main, "composer", "web-turn", "web-task-window"),
+            (quick, "overlay-input", "quick-web", "quick-web-window"),
+        ] {
+            cx.update_window(window, |_, w, cx| {
+                w.render_frame(cx);
+                w.click(editor, cx);
+                w.input("在任务窗口打开", cx);
+                w.render_frame(cx);
+                w.click(review, cx);
+                w.render_frame(cx);
+                let field = if window == main {
+                    app.read(cx).input.clone()
+                } else {
+                    let view = Root::read(w, cx)
+                        .view()
+                        .clone()
+                        .downcast::<Overlay>()
+                        .unwrap();
+                    view.read(cx).input.clone()
+                };
+                let bounds = w.find(editor).bounds();
+                let handler = ElementInputHandler::new(bounds, field.clone());
+                TestInput::new(handler, w).compose_text(Some(7..7), "cai liao", Some(8..8), cx);
+                w.render_frame(cx);
+                assert_eq!(w.find(switch).disabled(), Some(true));
+                w.click(switch, cx);
+                assert!(field.read(cx).is_composing());
+                assert_eq!(field.read(cx).value().as_str(), "在任务窗口打开cai liao");
+                let handler = ElementInputHandler::new(bounds, field.clone());
+                TestInput::new(handler, w).commit_text("材料", cx);
+                w.render_frame(cx);
+                assert!(!w.find(switch).disabled().unwrap_or(false));
+                w.click(switch, cx);
+                assert_eq!(field.read(cx).value().as_str(), "打开材料");
+            })
+            .unwrap();
+        }
     }
 }

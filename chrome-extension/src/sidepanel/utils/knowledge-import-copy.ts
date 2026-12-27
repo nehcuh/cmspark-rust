@@ -10,7 +10,7 @@ export function knowledgeImportOversizedCopy(oversizedNames: string[], keptCount
   if (keptCount === 0) {
     return (
       `未导入：${n} 个文件超过 ${KNOWLEDGE_UI_FILE_CAP_MB}MB（${names}）。` +
-      `浏览器「导入文件」上限 ${KNOWLEDGE_UI_FILE_CAP_MB}MB；${KNOWLEDGE_NATIVE_FILE_CAP_MB}MB 以内请改用「导入大文件」（Companion 原生选择，不经浏览器）。`
+      `浏览器「导入文件」上限 ${KNOWLEDGE_UI_FILE_CAP_MB}MB；${KNOWLEDGE_NATIVE_FILE_CAP_MB}MB 以内请改用「导入大文件」（桌面端原生选择，不经浏览器）。`
     )
   }
   return (
@@ -22,6 +22,6 @@ export function knowledgeImportOversizedCopy(oversizedNames: string[], keptCount
 export function knowledgeImportSelectionCopy(keptCount: number, oversizedNames: string[]): string {
   const over = knowledgeImportOversizedCopy(oversizedNames, keptCount)
   if (keptCount === 0) return over || "没有可导入的文件"
-  const head = `已选 ${keptCount} 个文件，请确认第一篇（其余请再次导入）`
+  const head = `已选 ${keptCount} 个文件，请逐篇核对后导入。`
   return over ? `${head} · ${over}` : head
 }

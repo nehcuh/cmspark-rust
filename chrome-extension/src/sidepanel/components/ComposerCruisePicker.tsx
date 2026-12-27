@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState, type CSSProperties, type RefObject } from "react"
 import { useAgentStore, type AgentState } from "../store/agentStore"
 import { refreshCruise } from "../utils/native-cruise"
-import { NativeCruiseControls, StopCruise, cruiseSummary } from "./NativeCruiseControls"
+import { NativeCruiseControls, StopCruise, cruiseLabel, cruiseSummary } from "./NativeCruiseControls"
 import { DesktopMaximumDialog } from "./DesktopMaximumDialog"
 import { Modal } from "./ui/Modal"
 import { AutopilotConsequenceMatrix } from "./AutopilotConsequenceMatrix"
@@ -70,7 +70,8 @@ export function ComposerCruisePicker() {
   const flags = liveFlags(state.config)
   const unattendedArmed = state.unattended?.armed === true
   const { ready, native, launchOnly, maximum, unattendedLaunch, launchActive, cruise } = desktopPermissionView(state)
-  const canRevoke = cruise && (cruise.tier !== "off" || !!cruise.pending)
+  const pending = cruise?.pending || cruise?.pending_each
+  const canRevoke = cruise && (cruise.tier !== "off" || !!pending)
   const canPickCruise = ready && !native
   const canLaunch = ready && (!native || launchOnly)
   const scopeNote = !ready ? "连接后将显示桌面端允许的操作。"
@@ -78,7 +79,9 @@ export function ComposerCruisePicker() {
     : launchOnly ? "仅启动所选应用可单独授权，网页操作仍需每次确认。"
     : native ? "网页操作每次确认，当前平台不支持从扩展启动应用。" : COMPOSER_CRUISE_SCOPE_NOTE
   const chipLabel = !ready ? "待连接"
-    : cruise ? tierShortLabel(cruise.tier)
+    : cruise?.pending_each ? "等待桌面批准"
+    : cruise?.confirm_each_v1 && !cruise.tools_enabled && !cruise.pending ? "工具未开启"
+    : cruise ? cruiseLabel(cruise)
     : native ? (launchActive ? "启动已授权" : "权限设置")
     : maximum ? "桌面最大权限" : composerCruiseChipLabel(flags, unattendedArmed)
   const [desktopDialog, setDesktopDialog] = useState(false)
@@ -198,7 +201,7 @@ export function ComposerCruisePicker() {
 
   return (
     <div ref={wrapRef} style={styles.wrap}>
-      {canRevoke && <StopCruise key={cruise.revision} status={cruise} />}
+      {canRevoke && <StopCruise key={cruise.revision} status={cruise} onStop={() => setMenuOpen(false)} />}
       <button
         type="button"
         ref={triggerRef}
@@ -210,12 +213,12 @@ export function ComposerCruisePicker() {
         style={{
           ...styles.chip,
           ...((cruise ? cruise.tier !== "off" : native ? launchActive : ready && chipLabel !== "每次确认") ? styles.chipArmed : null),
-          ...(cruise?.pending ? { color: tokens.warningText, background: tokens.warningSoft } : null),
+          ...(pending ? { color: tokens.warningText, background: tokens.warningSoft } : null),
         }}
         onClick={() => setMenuOpen((o) => !o)}
       >
         {chipLabel}
-        {native && ready && <span aria-hidden>{cruise?.pending ? " …" : " ▾"}</span>}
+        {native && ready && <span aria-hidden>{pending ? " …" : " ▾"}</span>}
       </button>
 
       {menuOpen && (

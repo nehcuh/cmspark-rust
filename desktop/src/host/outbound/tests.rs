@@ -166,6 +166,20 @@ fn setup_copy_pause_restart_and_revoke_do_not_grant_browser_access(cx: &mut Test
         });
         w.render_frame(cx);
         assert!(w.find("outbound-issue").bounds().size.width > gpui_kit::px(0.));
+        cx.set_global(crate::ui::clipboard::DenyCopy);
+        app.update(cx, |s, cx| {
+            s.copy_outbound(ClientKind::Codex, cx);
+            assert!(s.host.outbound.notice.contains("未登记"));
+            assert_eq!(s.host.outbound.adding, Some(ClientKind::Codex));
+            assert!(!s.host.outbound.available() && s.host.outbound.clients().is_empty());
+            assert!(
+                Registry::load(s.local.as_ref().unwrap())
+                    .unwrap()
+                    .grants
+                    .is_empty()
+            );
+        });
+        cx.remove_global::<crate::ui::clipboard::DenyCopy>();
         app.update(cx, |s, cx| s.copy_outbound(ClientKind::Codex, cx));
         let text = cx.read_from_clipboard().and_then(|v| v.text()).unwrap();
         assert!(text.contains("mcp_servers.cmspark"));

@@ -8,10 +8,12 @@ use std::cell::Cell;
 pub(crate) use super::web_intent::suggests_app;
 use super::web_intent::{Goal, Intent};
 
-const NOT_CONNECTED: &str = "在「设置 → 浏览器扩展」连接已配对扩展，再打开一个 Chrome 侧栏。";
+const NOT_CONNECTED: &str =
+    "在桌面「设置 → 浏览器扩展」点「重连扩展」，再打开已配对的 Chrome 侧栏。问题会留在这里。";
 const NO_MODEL: &str = "请先选择支持工具调用的模型。";
 const TOOLS_OFF: &str = "启用后，主窗口、快速对话和已配对侧栏可申请使用浏览器工具。";
-const READ_OFF: &str = "远程模型仅支持阅读。请在浏览器扩展设置中授权远程网页阅读。";
+const READ_OFF: &str =
+    "在「设置 → 浏览器扩展」核对本次远程模型，按需允许申请远程网页阅读或逐次确认操作浏览器。";
 
 pub(crate) fn suggests_web(text: &str) -> bool {
     Intent::detect(text).is_some()

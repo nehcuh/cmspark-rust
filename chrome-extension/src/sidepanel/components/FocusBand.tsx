@@ -113,6 +113,16 @@ export function FocusBand({
 
   const sceneAsSecondary = sceneChipsSecondary(slot, hasScene)
 
+  const offline = state.connectionState !== "connected" && state.offlineFleet
+  if (offline && !l2AbortRequired) {
+    return <div style={styles.outer}>
+      <div style={{ ...styles.cardLight, padding: "6px 10px", fontSize: 12, lineHeight: 1.5, overflowY: "auto" }} role="status">
+        <strong>分工进度 · 已断线，只读</strong>
+        <div>上次同步 {new Date(offline.at).toLocaleString("zh-CN", { hour12: false })}</div>
+        <div>{offline.summary}。重连后再核对。</div>
+      </div>
+    </div>
+  }
   if (slot.primary === "empty") return null
 
   // G3: floating card chrome — soft confirm surface vs elevated L2/fleet/context

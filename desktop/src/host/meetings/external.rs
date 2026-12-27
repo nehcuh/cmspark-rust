@@ -408,6 +408,9 @@ impl Workspace {
         {
             state["state"]["ready"] = json!(false);
         }
+        if state["state"]["mode"] == "local" {
+            state["state"]["desktop_setup"] = self.meeting_preparation(peer);
+        }
         Some(state)
     }
     pub(super) fn send_asr_state(&mut self, peer: u64) {

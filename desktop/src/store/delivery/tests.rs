@@ -2,6 +2,41 @@ use super::*;
 use crate::store::speakers::synthetic_file;
 use serde_json::json;
 
+#[test]
+fn review_pages_span_dates_and_clamp_after_acknowledging_the_oldest() {
+    let db = Store::memory();
+    let parent = db
+        .save_method("青松周报", "不显示正文", &[], false, &[])
+        .unwrap();
+    let mut ids = vec![];
+    for i in 0..13 {
+        let job = db.start_job(Kind::Draft, Some(parent), "").unwrap();
+        db.finish_job(job.id, "done", "交付").unwrap();
+        db.db
+            .execute(
+                "UPDATE native_jobs SET started=? WHERE id=?",
+                params![1_790_000_000 - i * 86400, job.id],
+            )
+            .unwrap();
+        ids.push(job.id);
+    }
+    let page = db.delivery_page(0).unwrap();
+    assert_eq!((page.total, page.pages()), (13, 4));
+    let rows: Vec<_> = (0..page.pages())
+        .flat_map(|p| db.delivery_page(p).unwrap().entries)
+        .collect();
+    assert_eq!(rows.iter().map(|e| e.job.id).collect::<Vec<_>>(), ids);
+    let earliest = &rows[12];
+    assert_eq!(earliest.title, "青松周报");
+    assert!(earliest.source.contains(&format!("助手 #{parent}")));
+    assert!(db.delivery_pending(earliest.job.id).unwrap());
+    db.acknowledge_delivery(&earliest.job).unwrap();
+    assert!(!db.delivery_pending(earliest.job.id).unwrap());
+    assert!(db.job(earliest.job.id).unwrap().saved());
+    let page = db.delivery_page(3).unwrap();
+    assert_eq!((page.total, page.page, page.pages()), (12, 2, 3));
+}
+
 fn chat(db: &mut Store, q: &str, a: &str) -> Origin {
     let run = db.begin(q, false).unwrap();
     assert!(db.delta(run.ticket, a));
@@ -11,6 +46,52 @@ fn chat(db: &mut Store, q: &str, a: &str) -> Origin {
 fn batch(db: &Store, id: u64) -> Batch {
     let payload = db.plan(Some(id)).unwrap().unwrap().draft_batch().unwrap();
     db.delivery_batch(id, payload).unwrap()
+}
+
+#[test]
+fn saved_comparisons_are_not_schedule_inputs_and_expire_with_their_sources() {
+    let mut db = Store::memory();
+    let origin = chat(&mut db, "核对事项", "白桦每周五");
+    let stack = [
+        drafts::Record {
+            body: "独立草稿".into(),
+            sources: vec![],
+            comparison: false,
+        },
+        drafts::Record {
+            body: "手动试跑白桦".into(),
+            sources: vec![origin],
+            comparison: true,
+        },
+    ];
+    let save = |db: &Store| {
+        db.save_edited_method(
+            "周报",
+            "按日核对",
+            &[],
+            false,
+            &[],
+            &crate::store::taints::TaintSet::public(),
+            Some(&stack),
+        )
+    };
+    let first = save(&db).unwrap();
+    assert_eq!(db.saved_comparison(first).unwrap(), "手动试跑白桦");
+    assert_eq!(db.delivery_stack().unwrap(), ["独立草稿"]);
+    assert!(db.delivery_method(first).unwrap().unwrap().links.is_empty());
+    assert!(!batch(&db, first).0.contains("白桦"));
+    db.delete_plan(first, 0).unwrap();
+    assert!(!db.has_comparison(first).unwrap());
+    let second = save(&db).unwrap();
+    db.save_delivery_stack(&stack).unwrap();
+    assert_eq!(db.delivery_stack().unwrap().len(), 2);
+    db.delete().unwrap();
+    assert!(!db.has_comparison(second).unwrap());
+    assert_eq!(db.delivery_stack().unwrap(), ["独立草稿"]);
+    db.save_delivery_stack(&stack).unwrap();
+    assert_eq!(db.delivery_stack().unwrap(), ["独立草稿"]);
+    assert!(save(&db).is_err());
+    assert_eq!(db.methods().unwrap().len(), 1);
 }
 
 #[test]
@@ -65,6 +146,50 @@ fn only_opted_in_updates_and_no_archived_sources() {
     assert_eq!(db.methods().unwrap().len(), 2);
     db.delete_plan(frozen, 0).unwrap();
     assert_eq!(db.methods().unwrap().len(), 1);
+}
+
+#[test]
+fn legacy_single_input_requires_review_of_the_actual_preview() {
+    let root = crate::store::private_test_dir();
+    let mut db = Store::open(root.path()).unwrap();
+    let origin = chat(&mut db, "旧版助手", "无法判断是否是留样");
+    let item = db.material(origin.clone()).unwrap();
+    let id = db
+        .save_method("原助手", "重点摘录", std::slice::from_ref(&item), true, &[])
+        .unwrap();
+    // A legacy record has the link, but no separate record of input choice.
+    db.db
+        .execute(
+            "INSERT INTO native_schedules(plan,revision,due,token,state)
+                  SELECT job,rev,4102444800,'kept-lease','waiting' FROM native_plans WHERE job=?",
+            [id],
+        )
+        .unwrap();
+    let selected = db.selected;
+    assert!(db.schedules().unwrap()[0].waiting());
+    db.db
+        .execute("DROP TABLE delivery_input_choices", [])
+        .unwrap();
+    drop(db);
+    let mut db = Store::open(root.path()).unwrap();
+    db.select(selected).unwrap();
+    // All schedules already require review on restart. Retain the user's appointment.
+    let reopened = db.schedules().unwrap();
+    assert_eq!(reopened.len(), 1);
+    assert_eq!((reopened[0].plan, reopened[0].due), (id, 4102444800));
+    assert!(!reopened[0].waiting() && !reopened[0].uncertain());
+    let batch = db.plan(Some(id)).unwrap().unwrap().draft_batch().unwrap();
+    assert!(db.delivery_batch(id, batch.clone()).is_err());
+    let method = db.delivery_method(id).unwrap().unwrap();
+    let preview = db.resolve_method(&method).unwrap();
+    chat(&mut db, "补充进展", "本周发布");
+    assert!(db.confirm_delivery_inputs(id, &preview).is_err());
+    assert!(db.delivery_batch(id, batch.clone()).is_err());
+    let preview = db.resolve_method(&method).unwrap();
+    db.confirm_delivery_inputs(id, &preview).unwrap();
+    assert!(db.delivery_batch(id, batch).unwrap().0.contains("本周发布"));
+    assert_eq!(db.methods().unwrap().len(), 1);
+    assert!(db.schedules().unwrap() == reopened);
 }
 #[test]
 fn only_requested_minutes_and_acknowledge_does_not_erase_result() {

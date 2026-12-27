@@ -14,6 +14,7 @@ import type {
 
 let computerTask: ComputerTaskState | null = null
 const pendingConfirms = new Map<string, SecurityConfirmationRequest>()
+let selectedImage: SecurityConfirmationRequest | undefined
 
 export function noteComputerTaskEvent(msg: Record<string, unknown>): void {
   if (typeof msg.taskId !== "string" || typeof msg.event !== "string") return
@@ -30,6 +31,17 @@ export function noteSecurityConfirmationRequest(msg: Record<string, unknown>): v
   if (typeof id !== "string" || !id) return
   // Store a shallow copy of the request-shaped fields the UI needs
   pendingConfirms.set(id, msg as unknown as SecurityConfirmationRequest)
+}
+
+/** Navigation only. Reuse the live request, never a preview, challenge or
+ * approval supplied by the opener. An expired/replaced request cannot focus. */
+export function selectCockpitImage(id: unknown): (() => boolean) | undefined {
+  if (typeof id !== "string") return
+  const request = pendingConfirms.get(id)
+  if (!request || request.require_image_review !== true || !request.native_preview ||
+      !request.nonce_challenge || !["screenshot", "analyze_image"].includes(request.tool_name)) return
+  selectedImage = request
+  return () => selectedImage === request && pendingConfirms.get(id) === request
 }
 
 /** Nonce challenges and image reviews require the full Cockpit surface.
@@ -49,6 +61,7 @@ export function confirmationNotice(request: SecurityConfirmationRequest) {
 export function noteSecurityConfirmationGone(confirmationId: unknown): void {
   if (typeof confirmationId === "string") {
     pendingConfirms.delete(confirmationId)
+    if (selectedImage?.confirmation_id === confirmationId) selectedImage = undefined
   }
 }
 
@@ -56,9 +69,16 @@ export function getHydrateSnapshot(): {
   computerTask: ComputerTaskState | null
   pendingConfirmations: SecurityConfirmationRequest[]
 } {
+  const pendingConfirmations = Array.from(pendingConfirms.values())
+  // The Cockpit renders the first item. Preserve every other pending request
+  // in arrival order and leave the underlying queue untouched.
+  if (selectedImage) {
+    const index = pendingConfirmations.indexOf(selectedImage)
+    if (index > 0) pendingConfirmations.unshift(...pendingConfirmations.splice(index, 1))
+  }
   return {
     computerTask,
-    pendingConfirmations: Array.from(pendingConfirms.values()),
+    pendingConfirmations,
   }
 }
 
@@ -66,6 +86,7 @@ export function getHydrateSnapshot(): {
 export function clearMirrorOnDisconnect(): void {
   computerTask = null
   pendingConfirms.clear()
+  selectedImage = undefined
 }
 
 /** Test helper */

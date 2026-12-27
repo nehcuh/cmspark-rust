@@ -28,8 +28,12 @@ impl Workspace {
                 r.status.clear();
             }
         } else {
-            cx.write_to_clipboard(ClipboardItem::new_string(doc.notes.clone()));
-            r.status = "已复制本版全文。".into();
+            r.status = if crate::ui::clipboard::copy_text(&doc.notes, cx) {
+                "已复制本版全文。"
+            } else {
+                crate::ui::clipboard::RETRY
+            }
+            .into();
         }
         cx.notify();
     }

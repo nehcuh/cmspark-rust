@@ -2557,7 +2557,7 @@ impl ToolRuntime {
                 })
             }
             Err(err) if err == LOGIN_WALL_SENTINEL => {
-                let msg = "检测到登录页或验证码表单，独立无头浏览器已暂停（不会自动升级到你的 Chrome）。请手动切换到「我的 Chrome」并选择目标标签页。".to_owned();
+                let msg = "检测到登录页或验证码表单，独立无头浏览器已暂停（不会自动升级到你的 Chrome）。可在 Chrome 侧栏继续，或点「当前页」核对目标标签页。".to_owned();
                 if !defer_terminal_settlement {
                     coordinator.finish_task(
                         &task_id,
@@ -2747,28 +2747,41 @@ fn login_wall_user_message(
     let location = display_url.map(|u| format!("在 {u} ")).unwrap_or_default();
     if cleanup_verified {
         format!(
-            "{location}检测到登录页或验证码表单，独立无头浏览器已暂停并清理隔离会话（不会自动升级到你的 Chrome）。如需操作已登录页面，请手动切换到「我的 Chrome」并选择目标标签页。"
+            "{location}检测到登录页或验证码表单，独立无头浏览器已暂停并清理隔离会话（不会自动升级到你的 Chrome）。可在 Chrome 侧栏继续，或点「当前页」核对目标标签页。"
         )
     } else {
         format!(
-            "{location}检测到登录页或验证码表单，独立无头浏览器已暂停（不会自动升级到你的 Chrome；隔离会话清理状态待核对）。如需操作已登录页面，请手动切换到「我的 Chrome」并选择目标标签页。"
+            "{location}检测到登录页或验证码表单，独立无头浏览器已暂停（不会自动升级到你的 Chrome；隔离会话清理状态待核对）。可在 Chrome 侧栏继续，或点「当前页」核对目标标签页。"
         )
     }
 }
 
 impl crate::Workspace {
-    /// Set the active 4-mode composer selection (`自动` / `公开浏览` / `我的 Chrome` / `仅对话`),
-    /// advancing `task_mode_epoch` so BOTH Main and Mini invalidate stale Chrome reviews (`P1-02`, `R3-P1-06`, `R4-P1-06`).
+    /// Selecting an open page only affects this draft. The previous search
+    /// choice returns when the page is dismissed or the draft is sent.
     pub(crate) fn set_task_mode(&mut self, mode: TaskMode) {
-        if self.host.task_mode != mode {
-            self.host.task_mode = mode;
-            self.host.task_mode_epoch = self.host.task_mode_epoch.saturating_add(1);
-        }
-        if matches!(
-            mode,
-            TaskMode::Auto | TaskMode::ChatOnly | TaskMode::PublicBrowse
-        ) {
+        if mode == TaskMode::MyChrome {
+            if self.host.task_mode != mode {
+                self.host.mode_before_page = Some(self.host.task_mode);
+            }
+        } else {
+            self.host.mode_before_page = None;
             self.host.web_draft = None;
+        }
+        self.host.task_mode = mode;
+    }
+
+    pub(crate) fn clear_page_review(&mut self) {
+        self.host.web_draft = None;
+        if let Some(previous) = self.host.mode_before_page.take() {
+            self.host.task_mode = previous;
+        }
+    }
+
+    pub(crate) fn set_quick_task_mode(&mut self, mode: TaskMode) {
+        if self.host.quick_task_mode != mode {
+            self.host.quick_task_mode = mode;
+            self.host.quick_mode_epoch = self.host.quick_mode_epoch.saturating_add(1);
         }
     }
 

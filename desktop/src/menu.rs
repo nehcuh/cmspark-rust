@@ -185,7 +185,7 @@ pub(crate) fn hide(w: &mut Window) {
 #[cfg(target_os = "linux")]
 pub(crate) use linux::move_panel;
 #[cfg(windows)]
-pub(crate) use windows::{move_panel, nonactivating};
+pub(crate) use windows::{interactive_panel, move_panel, nonactivating};
 
 #[cfg(target_os = "linux")]
 pub(crate) fn panel_visible(w: &Window, show: bool) -> bool {

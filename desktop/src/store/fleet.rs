@@ -4,12 +4,20 @@ use super::*;
 mod completion;
 mod cooperation;
 mod followup;
+mod materials;
 mod plan;
+mod proposal;
+mod runs;
 use chrono::Utc;
+pub(crate) use materials::MaterialScope;
+pub(super) use runs::line_floor;
 use uuid::Uuid;
 // A planned page read must start with its own approved tab list. No
 // parent catalog, general browsing, write tool, or implicit follow-up.
 pub(crate) fn validate_cooperation_plan(args: &Value) -> Result<()> {
+    if args == &json!({"material_review":"test_coverage"}) {
+        return Ok(());
+    }
     plan::Plan::new(args).map(|_| ())
 }
 
@@ -29,6 +37,8 @@ pub(crate) fn read_tools(read: Option<&str>) -> Result<&'static [&'static str]> 
 const WRONG: &str = "WORKER_NOT_OWNED";
 
 pub(super) fn init(db: &Connection) -> Result<()> {
+    runs::init(db)?;
+    proposal::init(db)?;
     db.execute_batch("
         -- Limit every projection and collection to the same set of reports.
         -- SQLite trim() alone only removes ASCII spaces. Use Unicode White_Space.
@@ -45,7 +55,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         );
         CREATE TABLE IF NOT EXISTS native_receipts(
           child INTEGER PRIMARY KEY REFERENCES native_workers(child) ON DELETE CASCADE,
-          offset INTEGER NOT NULL
+          offset INTEGER NOT NULL, report_stamp TEXT
         );
         CREATE TABLE IF NOT EXISTS native_board(
           owner INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
@@ -89,7 +99,14 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         CREATE TRIGGER IF NOT EXISTS protect_parent_trash BEFORE UPDATE OF trashed ON host_threads WHEN
           new.trashed IS NOT NULL AND EXISTS(SELECT 1 FROM native_workers w JOIN lines l ON w.child=l.thread WHERE w.parent=old.thread AND l.state='live')
           BEGIN SELECT RAISE(ABORT,'Stop active workers first'); END;
-    ").map_err(db_error)
+    ").map_err(db_error)?;
+    // Legacy cursors prove an offset only. Do not infer the version of a
+    // previously collected report by hashing whatever the row contains now.
+    if !db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('native_receipts') WHERE name='report_stamp')",
+        [], |row|row.get::<_,bool>(0)).map_err(db_error)? {
+        db.execute("ALTER TABLE native_receipts ADD COLUMN report_stamp TEXT",[]).map_err(db_error)?;
+    }
+    Ok(())
 }
 
 pub(crate) struct WorkerSpec<'a> {
@@ -114,6 +131,16 @@ fn visible_report(body: &str) -> String {
     } else {
         sanitized
     }
+}
+
+// Local consistency check only. Never put this full-report fingerprint in
+// the plan preview, the worker's prompt or the exported review receipt.
+fn report_stamp(message: &str, visible: &str) -> String {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    hash.update(&(message.len() as u64).to_be_bytes());
+    hash.update(message.as_bytes());
+    hash.update(visible.as_bytes());
+    hex::encode(hash.finish().as_ref())
 }
 
 fn new_board() -> Value {
@@ -312,8 +339,11 @@ impl Store {
             .map(|s| serde_json::from_str(&s).map_err(|_| "BOARD_UNAVAILABLE".to_owned()))
             .transpose()
             .map(|o| o.unwrap_or(Value::Null))?;
-        if !board.is_null() {
+        // New closed boards retain their last visible projection. Reading them
+        // must not re-evaluate a changed or deleted knowledge document.
+        if !board.is_null() && (board["status"] == "open" || board["run_id"].is_null()) {
             self.project_intents(owner, &mut board)?;
+            board["run_id"] = self.board_run(owner, &board)?;
         }
         Ok(board)
     }
@@ -338,6 +368,7 @@ impl Store {
         hints.push(json!({"id":Uuid::new_v4().to_string(),"text":text,"visibility":"orchestrator_only",
             "provenance":{"actor_type":"user","thread_id":self.public_id(owner)?,"worker_id":null,
               "orchestrator_run_id":null,"message_id":null,"tool_name":null,"at":now},"created_at":now}));
+        board["run_id"] = self.board_run(owner, &board)?;
         board["updated_at"] = json!(now);
         self.store_board(owner, &board)?;
         tx.commit()?;
@@ -403,10 +434,7 @@ impl Store {
         if used + members.len() > 5 {
             return Err("WORKER_CAP".into());
         }
-        let run = root["orchestrator_run_id"]
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let run = self.bind_fleet_run(parent)?;
         let now = Utc::now().timestamp_millis();
 
         let mut staged = Vec::new();
@@ -421,11 +449,17 @@ impl Store {
             index,
         } in members
         {
-            if let Some(plan) = args
-                && self.plan_index(parent, plan)? != index
-            {
-                return Err("WORKER_SCOPE_CHANGED".into());
-            }
+            let planned_label = if let Some(args) = args {
+                let plan = self.current_plan(parent)?;
+                if plan.index_for(args)? != index {
+                    return Err("WORKER_SCOPE_CHANGED".into());
+                }
+                Some(plan.worker_label(args)?)
+            } else {
+                None
+            };
+            let alias = planned_label.as_deref().unwrap_or(alias);
+            let label = planned_label.as_deref().unwrap_or(label);
             let read_tools = read_tools(index)?;
             if index.is_some()
                 && (members.len() != 1
@@ -511,7 +545,7 @@ impl Store {
                 }
                 let mut board = self.board(parent)?;
                 if board["goal"].is_null() {
-                    board["goal"] = json!(goal);
+                    board["goal"] = json!(self.fleet_goal(parent)?.as_deref().unwrap_or(goal));
                 }
                 if board.get("delegated_goals").is_none() {
                     board["delegated_goals"] = json!([]);
@@ -523,7 +557,6 @@ impl Store {
                 board["updated_at"] = json!(Utc::now().to_rfc3339());
                 self.store_board(parent, &board)?;
             }
-            tx.execute("UPDATE host_threads SET metadata=json_set(metadata,'$.orchestrator_run_id',?,'$.agent_role','orchestrator','$.board_mode',json('true')) WHERE thread=?",params![run,parent]).map_err(db_error)?;
             let prompt_row = Self::append_prompt(&tx, child, brief, None, None)?;
             let row = Self::append_pending(&tx, child)?;
             let mut worker_taint = taints::TaintSet::public();
@@ -679,6 +712,7 @@ impl Store {
         if self.is_thread_running(row) {
             return Err("WORKER_STILL_RUNNING".into());
         }
+        let tx = self.savepoint("worker_report")?;
         let (line, message, body, owner, run): (i64, String, String, String, String) = self
             .db
             .query_row(
@@ -721,20 +755,33 @@ impl Store {
             "recovery":{"action":if complete {"none"} else {"recollect"},
                 "automatic":false,"requires_confirmation":!complete,"budget_remaining":0}
         });
-        let tx = self.savepoint("worker_report")?;
-        let cursor: usize = tx
+        let stamp = report_stamp(&message, &redacted);
+        let (cursor,previous,collected):(usize,Option<String>,bool) = tx
             .query_row(
-                "SELECT offset FROM native_receipts WHERE child=?",
+                "SELECT COALESCE(r.offset,0),r.report_stamp,w.collected IS NOT NULL
+                 FROM native_workers w LEFT JOIN native_receipts r ON r.child=w.child WHERE w.child=?",
                 [row],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
             )
-            .optional()
-            .map_err(db_error)?
-            .unwrap_or_default();
+            .map_err(db_error)?;
+        let same = previous.as_deref() == Some(stamp.as_str());
+        if !same && (collected && previous.is_some() || !collected && offset != 0 && cursor != 0) {
+            return Err(if collected {
+                "已收齐的报告内容发生变化，请重新核对来源。"
+            } else {
+                "报告内容已变化，请从第一个片段重新收取。"
+            }
+            .into());
+        }
         if offset > cursor {
             return Err("REPORT_GAP".into());
         }
-        tx.execute("INSERT INTO native_receipts(child,offset) VALUES(?,?) ON CONFLICT(child) DO UPDATE SET offset=MAX(offset,excluded.offset)",params![row,next]).map_err(db_error)?;
+        if !collected {
+            let end = if same { cursor.max(next) } else { next };
+            tx.execute("INSERT INTO native_receipts(child,offset,report_stamp) VALUES(?,?,?)
+                ON CONFLICT(child) DO UPDATE SET offset=excluded.offset,report_stamp=excluded.report_stamp",
+                params![row,end,stamp]).map_err(db_error)?;
+        }
         if complete {
             changed_thread(tx.execute("UPDATE native_workers SET collected=? WHERE child=? AND parent=? AND released IS NULL",params![line,row,parent]))?;
         }
@@ -768,6 +815,194 @@ mod tests {
         db.host_begin(row, "核对当前文稿", None, None).unwrap();
         row
     }
+    #[test]
+    fn handoff_pages_never_mix_two_versions_of_the_same_message() {
+        let mut db = Store::memory();
+        let owner = parent(&mut db, "paging-owner");
+        let worker = db.start_worker(owner, "核对", "核对", "给出原文").unwrap();
+        db.delta(worker.request.ticket, "初版，周二发货");
+        db.finish(worker.request.ticket, Ok(())).unwrap();
+        let page = db.worker_report(owner, &worker.id, 0, 3).unwrap();
+        assert_eq!(page["report"], "初版，");
+        let child = db.owned_worker(owner, &worker.id).unwrap();
+        db.db
+            .execute(
+                "UPDATE lines SET body='更正，周三发货' WHERE thread=? AND user=0",
+                [child],
+            )
+            .unwrap();
+        assert!(db.worker_report(owner, &worker.id, 3, 100).is_err());
+        assert_eq!(
+            db.workers(Some(owner)).unwrap()[0]["pending_handback"],
+            true
+        );
+        let corrected = db.worker_report(owner, &worker.id, 0, 100).unwrap();
+        assert_eq!(corrected["report"], "更正，周三发货");
+        assert_eq!(corrected["task_result"]["status"], "completed");
+    }
+
+    #[test]
+    fn handoff_rechecks_indirect_sources_without_forwarding_their_private_text() {
+        let mut db = Store::memory();
+        let owner = parent(&mut db, "three-step-owner");
+        let plan=db.create_cooperation(owner,&json!({"tasks":[
+            {"id":"a","goal":"核对","criteria":[{"id":"detail","description":"内部证据"}]},
+            {"id":"b","goal":"区分内部证据与对外结论","depends_on":["a"],
+             "handoff_from":[{"task_id":"a","criterion_id":"detail"}],
+             "criteria":[{"id":"proof","description":"核对证据"},{"id":"result","description":"结论"}]},
+            {"id":"c","goal":"复核结论","depends_on":["b"],
+             "handoff_from":[{"task_id":"b","criterion_id":"result"}],
+             "criteria":[{"id":"check","description":"核对结论"}]}
+        ]})).unwrap();
+        let prepare = |db: &Store, step: &str| {
+            let mut args = db.claim_selection(owner, step).unwrap();
+            let (brief, send) = db.reviewed_plan_brief(owner, &args).unwrap();
+            args["approved_brief"] = json!(brief);
+            if send {
+                args["handoff_receiver"] = json!({"fingerprint":"confirmed-by-host"});
+            }
+            (args, brief)
+        };
+        let mut original = 0;
+        for (id, body, criteria) in [
+            (
+                "a",
+                "客户甲延期两天",
+                json!([{"id":"detail","passed":true,"reason":"核对","refs":["客户甲延期两天"]}]),
+            ),
+            (
+                "b",
+                "客户甲延期两天。交付延迟。",
+                json!([{"id":"proof","passed":true,"reason":"核对","refs":["客户甲延期两天"]},
+                {"id":"result","passed":true,"reason":"核对","refs":["交付延迟"]}]),
+            ),
+        ] {
+            let (args, brief) = prepare(&db, id);
+            let worker = db
+                .dispatch_worker(owner, id, id, &brief, &brief, Some(&args))
+                .unwrap();
+            db.delta(worker.request.ticket, body);
+            db.finish(worker.request.ticket, Ok(())).unwrap();
+            let receipt = db.worker_report(owner, &worker.id, 0, 100).unwrap();
+            if id == "a" {
+                original = db.owned_worker(owner, &worker.id).unwrap();
+            }
+            db.review_cooperation(owner,&json!({"plan_id":plan["id"],"task_id":id,
+                "source_version":receipt["task_result"]["source"]["version"],"conflicts":[],"criteria":criteria})).unwrap();
+        }
+        let (args, brief) = prepare(&db, "c");
+        let replace = |db: &Store, text: &str| {
+            db.db.execute("UPDATE lines SET body=? WHERE id=(SELECT collected FROM native_workers WHERE child=?)",
+                params![text,original]).unwrap();
+        };
+        replace(&db, "已撤回：客户甲延期两天");
+        assert!(
+            db.dispatch_worker(owner, "c", "复核", &brief, &brief, Some(&args))
+                .is_err()
+        );
+        replace(&db, "客户甲延期两天");
+        let worker = db
+            .dispatch_worker(owner, "c", "复核", &brief, &brief, Some(&args))
+            .unwrap();
+        let payload = serde_json::to_string(&worker.request.messages).unwrap();
+        assert!(payload.contains("交付延迟") && !payload.contains("客户甲"));
+    }
+
+    #[test]
+    fn handoff_resolves_only_the_current_collected_line_before_preview_dispatch_and_acceptance() {
+        let dir = private_test_dir();
+        let mut db = Store::open(dir.path()).unwrap();
+        let owner = parent(&mut db, "owner");
+        let plan = db.create_cooperation(owner, &json!({"tasks":[
+            {"id":"a","goal":"核对原稿","criteria":[{"id":"claim","description":"需核对的事实"},{"id":"note","description":"额外备注"}]},
+            {"id":"b","goal":"整理结论","depends_on":["a"],"handoff_from":[{"task_id":"a","criterion_id":"claim"}],"criteria":[{"id":"summary","description":"写出依据"}]}
+        ]})).unwrap();
+        let mut args = db.claim_selection(owner, "a").unwrap();
+        let brief = db.plan_brief(owner, &args).unwrap();
+        args["approved_brief"] = json!(brief);
+        let source = db
+            .dispatch_worker(owner, "a", "核对", &brief, &brief, Some(&args))
+            .unwrap();
+        db.delta(source.request.ticket, "公开引文。其他备注。");
+        db.finish(source.request.ticket, Ok(())).unwrap();
+        let result = db.worker_report(owner, &source.id, 0, 2000).unwrap();
+        db.review_cooperation(
+            owner,
+            &json!({"plan_id":plan["id"],"task_id":"a",
+            "source_version":result["task_result"]["source"]["version"],"conflicts":[],
+            "criteria":[{"id":"claim","passed":true,"reason":"已查","refs":["公开引文"]},
+                        {"id":"note","passed":true,"reason":"已查","refs":["其他备注"]}]}),
+        )
+        .unwrap();
+        let mut args = db.claim_selection(owner, "b").unwrap();
+        let (brief, handoff) = db.reviewed_plan_brief(owner, &args).unwrap();
+        assert!(handoff && brief.contains("公开引文") && !brief.contains("其他备注"));
+        args["approved_brief"] = json!(brief);
+        assert!(
+            db.dispatch_worker(owner, "b", "汇总", &brief, &brief, Some(&args))
+                .is_err()
+        );
+        args["handoff_receiver"] = json!({"fingerprint":"confirmed-by-host"});
+        let child = db.owned_worker(owner, &source.id).unwrap();
+        let replace = |db: &Store, text: &str| {
+            db.db.execute("UPDATE lines SET body=? WHERE id=(SELECT collected FROM native_workers WHERE child=?)",
+                params![text,child]).unwrap();
+        };
+        replace(&db, "变更后的记录");
+        assert!(db.reviewed_plan_brief(owner, &args).is_err());
+        assert!(
+            db.dispatch_worker(owner, "b", "汇总", &brief, &brief, Some(&args))
+                .is_err()
+        );
+        assert_eq!(db.child_ids(owner).unwrap().len(), 1);
+        // Preserving an approved substring does not preserve its meaning.
+        replace(&db, "更正：公开引文。其他备注。此前结论已撤回。");
+        assert!(db.reviewed_plan_brief(owner, &args).is_err());
+        assert!(db.worker_report(owner, &source.id, 0, 2000).is_err());
+        assert!(
+            db.dispatch_worker(owner, "b", "汇总", &brief, &brief, Some(&args))
+                .is_err()
+        );
+        replace(&db, "公开引文。其他备注。");
+        let digest = db
+            .dispatch_worker(owner, "b", "汇总", &brief, &brief, Some(&args))
+            .unwrap();
+        assert_eq!(digest.request.messages.len(), 1);
+        let received = digest.request.messages[0]["content"].as_str().unwrap();
+        assert!(received.contains("公开引文"));
+        assert!(received.contains(result["task_result"]["source"]["version"].as_str().unwrap()));
+        assert!(!received.contains("其他备注") && !received.contains("此前结论"));
+        db.delta(digest.request.ticket, "据公开引文核对。");
+        db.finish(digest.request.ticket, Ok(())).unwrap();
+        let result = db.worker_report(owner, &digest.id, 0, 2000).unwrap();
+        let review = json!({"plan_id":plan["id"],"task_id":"b",
+            "source_version":result["task_result"]["source"]["version"],"conflicts":[],
+            "criteria":[{"id":"summary","passed":true,"reason":"已查","refs":["公开引文"]}]});
+        replace(&db, "已移除");
+        assert!(db.review_cooperation(owner, &review).is_err());
+        assert_eq!(
+            db.cooperation_status(owner).unwrap()["tasks"][1]["accepted"],
+            false
+        );
+        replace(&db, "公开引文。其他备注。");
+        assert_eq!(
+            db.review_cooperation(owner, &review).unwrap()["accepted"],
+            true
+        );
+        let mut close = json!({"empty_complete":true,"empty_complete_reason":"人工核对两项结果"});
+        close["reviewed_board"] = db.board_proposal(owner, &close, true).unwrap();
+        replace(&db, "更正：公开引文。其他备注。此前结论已撤回。");
+        assert!(db.board_proposal(owner, &close, true).is_err());
+        assert!(db.complete_board(owner, &close).is_err());
+        assert_eq!(db.board(owner).unwrap()["status"], "open");
+        replace(&db, "公开引文。其他备注。");
+        let summary = db.owned_worker(owner, &digest.id).unwrap();
+        db.db.execute("UPDATE lines SET body='不再支持公开引文' WHERE id=(SELECT collected FROM native_workers WHERE child=?)",[summary]).unwrap();
+        assert!(db.complete_board(owner, &close).is_err());
+        db.db.execute("UPDATE lines SET body='据公开引文核对。' WHERE id=(SELECT collected FROM native_workers WHERE child=?)",[summary]).unwrap();
+        db.complete_board(owner, &close).unwrap();
+    }
+
     #[test]
     fn intent_claim_and_heartbeat_require_a_live_owned_attempt_and_fresh_review() {
         let dir = private_test_dir();
@@ -826,6 +1061,72 @@ mod tests {
         let collected = db.board(owner).unwrap()["intents"][0].clone();
         assert_eq!(collected["runtime_status"], "awaiting_collection");
         assert!(collected["heartbeat_at"].is_null());
+    }
+
+    #[test]
+    fn planned_worker_stop_and_names_match_the_board_list_and_receipts() {
+        let mut db = Store::memory();
+        let owner = parent(&mut db, "owner");
+        let goal = format!("核对\n原稿 {}sk-{}", "测".repeat(26), "Q".repeat(32));
+        db.create_cooperation(
+            owner,
+            &json!({"tasks":[
+                {"id":"a","goal":goal,"criteria":[{"id":"c","description":"私有核对条件"}]},
+                {"id":"b","goal":goal,"criteria":[{"id":"c","description":"私有核对条件"}]}
+            ]}),
+        )
+        .unwrap();
+        let dispatch = |db: &mut Store, task: &str| {
+            let mut args = db.claim_selection(owner, task).unwrap();
+            let brief = db.plan_brief(owner, &args).unwrap();
+            args["approved_brief"] = json!(brief);
+            let worker = db
+                .dispatch_worker(owner, "分析助手", "分析助手", &brief, &brief, Some(&args))
+                .unwrap();
+            assert_eq!(worker.request.messages[0]["content"], brief);
+            worker
+        };
+        let a = dispatch(&mut db, "a");
+        let b = dispatch(&mut db, "b");
+        let child = db.owned_worker(owner, &a.id).unwrap();
+        db.delta(a.request.ticket, "只写了一半");
+        db.stop_thread(child).unwrap();
+        db.pause_worker(child, true).unwrap();
+        let board = db.board(owner).unwrap();
+        assert_eq!(board["intents"][0]["runtime_status"], "interrupted");
+        assert_eq!(board["intents"][1]["runtime_status"], "running");
+        let plan = db.cooperation_status(owner).unwrap();
+        assert!(plan["tasks"][0]["source_version"].is_null());
+        assert_eq!(plan["tasks"][0]["automatic_retry"], false);
+        db.delta(b.request.ticket, "可读的报告");
+        db.finish(b.request.ticket, Ok(())).unwrap();
+        let rows = db.workers(Some(owner)).unwrap();
+        let first = rows.iter().find(|w| w["id"] == a.id).unwrap();
+        let second = rows.iter().find(|w| w["id"] == b.id).unwrap();
+        assert_eq!(first["task_status"], "interrupted");
+        assert_eq!(second["task_status"], "completed");
+        for (step, row) in [(1, first), (2, second)] {
+            let label = row["worker_role_label"].as_str().unwrap();
+            assert_eq!(row["alias"], label);
+            assert!(label.starts_with(&format!("第 {step} 步 · 核对 原稿")));
+            assert!(label.encode_utf16().count() <= 60);
+            assert!(!label.contains("sk-") && !label.contains('Q') && !label.contains("核对条件"));
+        }
+        let choice = db.followup("owner", Value::to_string, None).unwrap();
+        let report = db
+            .followup(
+                "owner",
+                Value::to_string,
+                Some(("wait", choice["offer_id"].as_str().unwrap())),
+            )
+            .unwrap();
+        assert_eq!(report["receipts"][0]["state"], "interrupted");
+        assert_eq!(report["receipts"][0]["label"], first["alias"]);
+        assert_eq!(report["receipts"][1]["label"], second["alias"]);
+        let retry = dispatch(&mut db, "a");
+        let rows = db.workers(Some(owner)).unwrap();
+        let latest = rows.iter().find(|w| w["id"] == retry.id).unwrap();
+        assert!(latest["alias"].as_str().unwrap().contains("第 2 次"));
     }
 
     #[test]

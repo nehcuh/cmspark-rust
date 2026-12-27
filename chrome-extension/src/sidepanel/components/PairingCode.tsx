@@ -1,25 +1,42 @@
 import { useEffect, useRef, useState } from "react"
-import { pairingCodeKind, type PairingFailureReason } from "../../background/ws-client"
+import { pairingCodeKind, pairingFailureMessage, reconnectDesktop, type PairingFailureReason } from "../../background/ws-client"
 import { panelBannerBtnStyles } from "../ui/PanelBanner"
 import { tokens } from "../ui/tokens"
 
-export function pairingFailureMessage(reason?: PairingFailureReason | string): string {
-  switch (reason) {
-    case "unreachable":
-      return "无法连接到桌面端本机端口。请确认桌面端已启动并开启扩展连接，再从桌面端复制最新配对码。"
-    case "handshake_rejected":
-      return "桌面端拒绝了本次配对（可能已超过 5 分钟窗口、已换码，或绑定了旧扩展 ID）。如重装/重载过扩展，请先在桌面端点「撤销并换码」再重新配对。"
-    case "storage_read_error":
-      return "读取扩展本地存储失败，未更改现有配对。请重试。"
-    case "storage_error":
-      return "桌面端验证已通过，但扩展本地存储写入失败，未更改现有配对。请重试。"
-    case "busy":
-      return "当前正在处理配对或重连，请稍候再试。"
-    case "invalid_code":
-      return "配对码不完整，请从本机桌面端重新复制。"
-    default:
-      return "配对未更改。请在桌面端点「配对」（或「撤销并换码」），再粘贴最新配对码。"
+type PairingStatus = { paired?: boolean; desktop?: string; port?: number; unavailable?: boolean }
+
+// A disconnected desktop can still have a valid saved pairing. Never let a
+// failed status read put an existing user through first-time auto-pairing.
+export function pairingRecovery(status?: PairingStatus) {
+  if (status?.unavailable || typeof status?.paired !== "boolean") {
+    return { paired: null, desktop: "", hint: "暂时无法读取本机配对。请重新检查，仍失败时请重新打开侧栏。" }
   }
+  if (!status.paired) return { paired: false, desktop: "", hint: "在桌面端点「配对」，在这里粘贴一次即可。" }
+  if (status.desktop === "legacy") {
+    return { paired: true, desktop: "旧版桌面端", hint: "已保存旧版配对。请启动已配对的旧版桌面端，或粘贴新桌面端的配对码并点「验证并切换」。" }
+  }
+  return {
+    paired: true, desktop: status.port ? `本机桌面端 · 端口 ${status.port}` : "本机桌面端",
+    hint: "已保存配对。" + reconnectDesktop,
+  }
+}
+
+export function usePairingRecovery(visible: boolean, busy: boolean, connection?: string) {
+  const [status, setStatus] = useState<ReturnType<typeof pairingRecovery>>()
+  const [retry, setRetry] = useState(0)
+  useEffect(() => {
+    if (!visible) { setStatus(undefined); return }
+    if (busy) return
+    let active = true
+    try {
+      chrome.runtime.sendMessage({ type: "ws.getPairingStatus" }, (reply?: PairingStatus) => {
+        const error = chrome.runtime.lastError
+        if (active) setStatus(pairingRecovery(error ? undefined : reply))
+      })
+    } catch { setStatus(pairingRecovery()) }
+    return () => { active = false }
+  }, [visible, busy, connection, retry])
+  return { status, recheck: () => setRetry(n => n + 1) }
 }
 
 export function PairingCode({ place, paired, onBusy }: {

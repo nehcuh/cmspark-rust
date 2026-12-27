@@ -174,6 +174,7 @@ pub(crate) fn check_selection(db: &Store, row: i64, m: &Value) -> Result<()> {
             "thread_id",
             "config_revision",
             "expected_mcp_scope",
+            "fleet_after_run_id",
             "mcp_selection_mode",
             "active_mcp_server_ids",
         ],

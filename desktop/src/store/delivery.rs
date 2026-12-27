@@ -9,6 +9,7 @@ use crate::{Result, planner::Plan};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod drafts;
 pub(crate) mod evidence;
 #[cfg(test)]
 mod tests;
@@ -17,13 +18,57 @@ pub(crate) const MAX_SOURCES: usize = 4;
 const LIMIT: usize = 1800;
 const STALE: &str = "材料有变化或已归档。请重新选择材料并试跑。";
 const INVALID: &str = "无法读取助手，请检查清单或重新保存。";
+// A normal quit stops workers. Only surface stopped drafts with a checkpoint
+// belonging to that exact run, never an earlier draft on the same checklist.
+const REVIEWABLE: &str = "j.kind IN ('Draft','Minutes') AND (
+    j.state IN ('done','error','interrupted') OR
+    (j.kind='Draft' AND j.state='stopped' AND EXISTS(
+        SELECT 1 FROM native_schedule_outputs o WHERE o.job=j.id)))";
+
+const PENDING: &str =
+    "j.archive_only=0 AND NOT EXISTS(SELECT 1 FROM delivery_reviewed a WHERE a.job=j.id)";
+const PAGE_SIZE: usize = 4;
+
+pub(crate) struct PendingDelivery {
+    pub job: Job,
+    pub title: String,
+    pub source: String,
+}
+
+#[derive(Default)]
+pub(crate) struct Inbox {
+    pub entries: Vec<PendingDelivery>,
+    pub page: usize,
+    pub total: usize,
+}
+
+impl Inbox {
+    pub fn pages(&self) -> usize {
+        self.total.div_ceil(PAGE_SIZE)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+    #[cfg(test)]
+    pub fn iter(&self) -> impl Iterator<Item = &Job> {
+        self.entries.iter().map(|e| &e.job)
+    }
+    #[cfg(test)]
+    pub fn contains(&self, job: &Job) -> bool {
+        self.iter().any(|j| j == job)
+    }
+}
 
 pub(super) fn init(db: &Connection) -> Result<()> {
+    drafts::init(db)?;
     db.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS delivery_methods(
             plan INTEGER PRIMARY KEY REFERENCES native_plans(job) ON DELETE CASCADE,
             method TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS delivery_input_choices(
+            plan INTEGER PRIMARY KEY REFERENCES delivery_methods(plan) ON DELETE CASCADE
         );
         CREATE TABLE IF NOT EXISTS delivery_reviewed(
             job INTEGER PRIMARY KEY REFERENCES native_jobs(id) ON DELETE CASCADE
@@ -97,11 +142,16 @@ impl Method {
         }
         Ok(())
     }
-    fn scope(&self) -> String {
+    pub(crate) fn scope(&self) -> String {
+        self.scope_with(Origin::label)
+    }
+    // Display titles can change. Keep the stored approval bound to the
+    // stable origin labels, never to editable, possibly duplicate titles.
+    pub(crate) fn scope_with(&self, label: impl Fn(&Origin) -> String) -> String {
         let ids = self
             .links
             .iter()
-            .map(|l| l.origin.label())
+            .map(|l| label(&l.origin))
             .collect::<Vec<_>>()
             .join("、");
         let mode = if self.rolling {
@@ -211,6 +261,7 @@ impl Store {
         )
     }
 
+    #[cfg(any(test, feature = "snapshot"))]
     pub(crate) fn save_method_with_taints(
         &self,
         name: &str,
@@ -219,6 +270,28 @@ impl Store {
         rolling: bool,
         reviewers: &[String],
         extra_taints: &super::taints::TaintSet,
+    ) -> Result<u64> {
+        self.save_edited_method(
+            name,
+            instruction,
+            items,
+            rolling,
+            reviewers,
+            extra_taints,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_edited_method(
+        &self,
+        name: &str,
+        instruction: &str,
+        items: &[Material],
+        rolling: bool,
+        reviewers: &[String],
+        extra_taints: &super::taints::TaintSet,
+        editors: Option<&[drafts::Record]>,
     ) -> Result<u64> {
         for id in reviewers {
             self.reviewed_expert(id)?;
@@ -255,6 +328,19 @@ impl Store {
             params![id, data],
         )
         .map_err(db_error)?;
+        tx.execute("INSERT INTO delivery_input_choices(plan) VALUES(?)", [id])
+            .map_err(db_error)?;
+        if let Some((saved, stack)) = editors.and_then(|e| e.split_last()) {
+            // Learned instructions can still contain quotes even when the
+            // original material was removed from the visible selection.
+            if !drafts::sources_present(&tx, saved)? {
+                return Err("草稿来源已删除，未保存助手。请清空这份草稿后重新创建。".into());
+            }
+            drafts::write_stack(&tx, stack)?;
+            if saved.comparison {
+                drafts::write(&tx, id as i64, saved)?;
+            }
+        }
         tx.commit().map_err(db_error)?;
         Ok(id)
     }
@@ -297,9 +383,43 @@ impl Store {
     }
     pub(crate) fn validate_delivery_sources(&self, id: u64) -> Result<()> {
         if let Some(method) = self.delivery_method(id)? {
+            self.require_input_choice(id, &method)?;
             self.resolve_method(&method)?;
         }
         Ok(())
+    }
+    // The old editor saved *only* the holdout, and it allowed at most one.
+    // Empty and multi-link methods cannot be ambiguous. Never rewrite existing
+    // links or infer that a training document was intended for recurring use.
+    pub(crate) fn input_review_needed(&self, id: u64, method: &Method) -> Result<bool> {
+        if method.links.len() != 1 {
+            return Ok(false);
+        }
+        self.db
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM delivery_input_choices WHERE plan=?)",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(db_error)
+    }
+    fn require_input_choice(&self, id: u64, method: &Method) -> Result<()> {
+        if self.input_review_needed(id, method)? {
+            return Err(
+                "旧版可能保存了仅供试跑的材料。请先点「核对发送内容」确认用途，或更换材料。".into(),
+            );
+        }
+        Ok(())
+    }
+    pub(crate) fn confirm_delivery_inputs(&self, id: u64, preview: &[Material]) -> Result<()> {
+        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let method = self.delivery_method(id)?.ok_or(INVALID)?;
+        if !self.input_review_needed(id, &method)? || self.resolve_method(&method)? != preview {
+            return Err(STALE.into());
+        }
+        tx.execute("INSERT INTO delivery_input_choices(plan) VALUES(?)", [id])
+            .map_err(db_error)?;
+        tx.commit().map_err(db_error)
     }
     pub(crate) fn delivery_scope(&self, id: u64) -> Result<Option<String>> {
         Ok(self
@@ -361,6 +481,7 @@ impl Store {
         if let Some(method) = self.delivery_method(id)?
             && !method.links.is_empty()
         {
+            self.require_input_choice(id, &method)?;
             let inputs = self.resolve_method(&method)?;
             batch.0 =
                 serde_json::json!({"instruction":batch.0,"materials":packet(&inputs)}).to_string();
@@ -371,27 +492,80 @@ impl Store {
         Ok(batch)
     }
 
-    pub(crate) fn pending_deliveries(&self) -> Result<Vec<Job>> {
-        let ids = self
-            .db
-            .prepare(
-                "SELECT j.id FROM native_jobs j LEFT JOIN delivery_reviewed r ON r.job=j.id
-             WHERE r.job IS NULL AND j.kind IN ('Draft','Minutes')
-             AND j.archive_only=0 AND j.state IN ('done','error','interrupted')
-             ORDER BY j.id DESC LIMIT 12",
+    // Keep the count, order and visible rows on one SQLite snapshot. A
+    // background completion or an acknowledgement can shrink the last page.
+    pub(crate) fn delivery_page(&self, requested: usize) -> Result<Inbox> {
+        let tx = self.db.unchecked_transaction().map_err(db_error)?;
+        let total = tx
+            .query_row(
+                &format!("SELECT COUNT(*) FROM native_jobs j WHERE {PENDING} AND {REVIEWABLE}"),
+                [],
+                |r| r.get::<_, usize>(0),
             )
-            .map_err(db_error)?
-            .query_map([], |r| r.get(0))
-            .map_err(db_error)?
-            .collect::<rusqlite::Result<Vec<u64>>>()
             .map_err(db_error)?;
-        ids.into_iter().map(|id| self.job(id)).collect()
+        let page = requested.min(total.saturating_sub(1) / PAGE_SIZE);
+        let entries = tx.prepare(&format!(
+            "SELECT j.id,j.kind,j.parent,j.started,j.state,j.file,j.detail,j.archive_only,
+                COALESCE(CASE WHEN json_valid(m.method) THEN json_extract(m.method,'$.name') END,
+                         CASE WHEN json_valid(p.body) THEN substr(json_extract(p.body,'$.goal'),1,64) END,''),
+                m.plan IS NOT NULL, r.job IS NOT NULL, r.due IS NOT NULL
+             FROM native_jobs j
+             LEFT JOIN native_plans p ON p.job=j.parent
+             LEFT JOIN delivery_methods m ON m.plan=p.job
+             LEFT JOIN native_schedule_runs r ON r.job=j.id AND r.plan=p.job
+             WHERE {PENDING} AND {REVIEWABLE} ORDER BY j.started DESC,j.id DESC LIMIT ? OFFSET ?"
+        )).map_err(db_error)?
+        .query_map(params![PAGE_SIZE, page * PAGE_SIZE], |r| {
+            let job = super::jobs::decode(r)?;
+            let parent = job.parent.map(|id| format!(" #{id}")).unwrap_or_default();
+            let (title, source) = if job.kind == Kind::Minutes {
+                ("会议纪要".to_owned(), format!("会议转写{parent}"))
+            } else {
+                let title = r.get::<_,String>(8)?.split_whitespace().collect::<Vec<_>>().join(" ");
+                let kind = if r.get::<_,bool>(9)? { "助手" } else { "清单" };
+                let mode = if r.get::<_,bool>(11)? { "定时交付" }
+                    else if r.get::<_,bool>(10)? { "试跑" } else { "步骤草稿" };
+                (if title.is_empty() { "文字任务".to_owned() } else { title }, format!("{kind}{parent} · {mode}"))
+            };
+            Ok(PendingDelivery { job, title, source })
+        }).map_err(db_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        Ok(Inbox {
+            entries,
+            page,
+            total,
+        })
+    }
+
+    pub(crate) fn delivery_pending(&self, id: u64) -> Result<bool> {
+        self.db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM native_jobs j WHERE j.id=? AND {PENDING} AND {REVIEWABLE})"),
+            [id], |row| row.get(0)).map_err(db_error)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_deliveries(&self) -> Result<Vec<Job>> {
+        Ok(self
+            .delivery_page(0)?
+            .entries
+            .into_iter()
+            .map(|e| e.job)
+            .collect())
     }
     pub(crate) fn acknowledge_delivery(&self, job: &Job) -> Result<()> {
-        if self.job(job.id)? != *job
-            || !matches!(job.kind, Kind::Draft | Kind::Minutes)
-            || !matches!(job.state.as_str(), "done" | "error" | "interrupted")
-        {
+        if self.job(job.id)? != *job || job.archive_only() {
+            return Err(STALE.into());
+        }
+        let reviewable = self
+            .db
+            .query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM native_jobs j WHERE j.id=? AND {REVIEWABLE})"
+                ),
+                [job.id],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(db_error)?;
+        if !reviewable {
             return Err(STALE.into());
         }
         self.db

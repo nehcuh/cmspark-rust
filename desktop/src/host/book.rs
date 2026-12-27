@@ -1,11 +1,11 @@
-//! User-initiated local model profiles. Only the model settings UI owns
-//! this list. Neither Chrome nor startup can select or unlock a stored key.
-use super::{App, AppContext, Context, Page, Result, Window, Workspace, vault::Vault};
+//! Only an explicit visit to the desktop picker or settings loads profiles.
+//! Neither Chrome nor startup can select or unlock a stored key.
+use super::{App, AppContext, Context, Page, Panel, Result, Window, Workspace, vault::Vault};
 use crate::inference::{Provider, validate_endpoint};
 use gpui_kit::{PromptButton, PromptLevel};
 use std::{
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -27,13 +27,21 @@ impl Label {
     fn provider(&self) -> Result<Provider> {
         Provider::from_protocol(&self.protocol).ok_or_else(|| INVALID.into())
     }
-    pub(crate) fn summary(&self) -> String {
+    pub(crate) fn title(&self) -> String {
         format!(
-            "{} · {}\n{}",
+            "{} · {}",
             self.provider().map(Provider::label).unwrap_or("未知协议"),
             self.model,
-            self.base
         )
+    }
+    pub(crate) fn address(&self) -> &str {
+        &self.base
+    }
+    pub(crate) fn summary(&self) -> String {
+        format!("{}\n{}", self.title(), self.base)
+    }
+    pub(crate) fn matches(&self, query: &str) -> bool {
+        query.is_empty() || self.summary().to_lowercase().contains(query)
     }
     fn same(&self, b: &Self) -> bool {
         self.protocol == b.protocol && self.base == b.base && self.model == b.model
@@ -104,13 +112,11 @@ fn execute(dir: &Path, task: Task) -> Result<Projection> {
         Task::Save(record) => {
             record.valid()?;
             if let Some(i) = records.iter().position(|r| r.label.same(&record.label)) {
-                records[i] = record;
-            } else {
-                if records.len() == MAX {
-                    return Err("已保存 24 个模型连接，请先移除不再使用的连接。".into());
-                }
-                records.push(record);
+                records.remove(i);
+            } else if records.len() == MAX {
+                return Err("已保存 24 个模型连接，请先移除不再使用的连接。".into());
             }
+            records.push(record);
             true
         }
         Task::Forget(label) => {
@@ -147,13 +153,108 @@ pub(crate) struct Book {
     pub(crate) busy: bool,
     pub(crate) loaded: bool,
     pub(crate) labels: Vec<Label>,
+    pub(crate) picker_message: String,
+    session: Arc<()>,
+    recent: Vec<String>,
+}
+impl Book {
+    /// Keep actual usage in memory only. Within ties, newest saves come first.
+    pub(crate) fn recent_labels(&self) -> Vec<&Label> {
+        let mut labels = self.labels.iter().rev().collect::<Vec<_>>();
+        labels.sort_by_key(|label| {
+            self.recent
+                .iter()
+                .position(|id| id == &label.id)
+                .unwrap_or(MAX)
+        });
+        labels
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PickerVisit {
+    session: Arc<()>,
+    generation: Arc<()>,
 }
 impl Workspace {
+    pub(crate) fn picker_visit(&self) -> PickerVisit {
+        PickerVisit {
+            session: self.host.book.session.clone(),
+            generation: self.connection_state.generation.clone(),
+        }
+    }
+    fn same_picker(&self, visit: &PickerVisit) -> bool {
+        self.page == Page::Chat
+            && self.panel == Panel::Models
+            && self.can_pick_model()
+            && self.connection_state.request.is_none()
+            && Arc::ptr_eq(&visit.session, &self.host.book.session)
+            && Arc::ptr_eq(&visit.generation, &self.connection_state.generation)
+    }
+    pub(crate) fn load_picker_connections(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.host.book.session = Arc::new(());
+        self.host.book.picker_message.clear();
+        if !self.host.book.busy && self.local.as_ref().is_some_and(|db| db.directory().is_ok()) {
+            self.read_book(Task::List, Some(self.picker_visit()), w, cx);
+        }
+    }
+    pub(crate) fn choose_stored_connection(
+        &mut self,
+        label: Label,
+        visit: PickerVisit,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.host.book.busy
+            || !self.same_picker(&visit)
+            || !self.host.book.labels.contains(&label)
+        {
+            return;
+        }
+        let local = label.provider() == Ok(Provider::Local);
+        let action = if local {
+            "本次使用"
+        } else {
+            "本次允许联网并使用"
+        };
+        let detail = format!(
+            "{}\n\n发送时，此服务会收到密钥、消息与相关历史。不会自动发送草稿或更改启动时的默认连接。\n切换会停止使用模型的任务并暂停预约。原连接的数据授权不会转给新连接。",
+            label.summary()
+        );
+        self.host.book.busy = true;
+        let asked = Instant::now();
+        let answer = w.prompt(
+            PromptLevel::Warning,
+            "本次运行使用此连接？",
+            Some(&detail),
+            &[PromptButton::cancel("取消"), PromptButton::new(action)],
+            cx,
+        );
+        cx.spawn_in(w, async move |this, cx| {
+            let yes = answer.await == Ok(1);
+            let _ = crate::update_origin(&this, cx, |s, w, cx| {
+                s.host.book.busy = false;
+                cx.notify();
+                if !yes || !s.same_picker(&visit) {
+                    return;
+                }
+                if asked.elapsed() >= Duration::from_secs(60) {
+                    s.host.book.picker_message = "确认已过期，请重新选择连接。".into();
+                    return;
+                }
+                // Resolve the exact label again *after* confirmation. Replacing
+                // even just its key creates a new id, invalidating this choice.
+                s.read_book(Task::Fill(label), Some(visit), w, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
     fn model_record(&self, cx: &App) -> Record {
         Record {
             label: Label {
                 id: uuid::Uuid::new_v4().to_string(),
-                protocol: self.connection_state.provider.protocol().to_owned(),
+                protocol: self.form_provider().protocol().to_owned(),
                 base: self.base.read(cx).value().to_string(),
                 model: self.model.read(cx).value().trim().to_owned(),
             },
@@ -179,6 +280,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.host.book.busy {
+            return;
+        }
+        if remove.is_none() && !self.check_destination(w, cx) {
             return;
         }
         let task = if let Some(label) = remove {
@@ -207,6 +311,7 @@ impl Workspace {
         };
         self.host.book.busy = true;
         let asked = Instant::now();
+        let editor = self.connection_state.edit_generation.clone();
         let answer = w.prompt(
             PromptLevel::Warning,
             &summary,
@@ -218,7 +323,11 @@ impl Workspace {
             let yes = answer.await == Ok(1);
             let _ = crate::update_origin(&this, cx, |s, w, cx| {
                 s.host.book.busy = false;
-                if yes && s.page == Page::Settings && asked.elapsed() < Duration::from_secs(60) {
+                if yes
+                    && s.page == Page::Settings
+                    && asked.elapsed() < Duration::from_secs(60)
+                    && std::sync::Arc::ptr_eq(&editor, &s.connection_state.edit_generation)
+                {
                     if let Task::Save(ref r) = task {
                         let now = s.model_record(cx);
                         if !r.label.same(&now.label) || now.secret != r.secret {
@@ -236,6 +345,15 @@ impl Workspace {
         cx.notify();
     }
     fn model_book(&mut self, task: Task, w: &mut Window, cx: &mut Context<Self>) {
+        self.read_book(task, None, w, cx)
+    }
+    fn read_book(
+        &mut self,
+        task: Task,
+        picker: Option<PickerVisit>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.host.book.busy || self.studio.quitting || self.studio.migration.busy() {
             return;
         }
@@ -250,26 +368,45 @@ impl Workspace {
             return;
         };
         let before = self.model_record(cx);
+        let editor = self.connection_state.edit_generation.clone();
         self.host.book.busy = true;
-        self.connection.clear();
+        if picker.is_some() {
+            self.host.book.picker_message.clear();
+        } else {
+            self.connection.clear();
+        }
         let job = cx.background_spawn(async move { execute(&dir, task) });
         cx.spawn_in(w, async move |this, cx| {
             let result = job.await;
             let _ = crate::update_origin(&this, cx, |s, w, cx| {
                 s.host.book.busy = false;
                 cx.notify();
-                if s.studio.quitting || s.page != Page::Settings {
+                if s.studio.quitting
+                    || match &picker {
+                        Some(visit) => !s.same_picker(visit),
+                        None => s.page != Page::Settings,
+                    }
+                    || !std::sync::Arc::ptr_eq(&editor, &s.connection_state.edit_generation)
+                {
                     return;
                 }
                 let mut projection = match result {
                     Ok(v) => v,
                     Err(e) => {
-                        s.connection = e;
+                        if picker.is_some() {
+                            s.host.book.labels.clear();
+                            s.host.book.loaded = false;
+                            s.host.book.picker_message = e;
+                        } else {
+                            s.connection = e;
+                        }
                         return;
                     }
                 };
                 s.host.book.labels = projection.labels;
-                s.host.book.loaded = true;
+                if picker.is_none() {
+                    s.host.book.loaded = true;
+                }
                 if let Some(mut r) = projection.fill.take() {
                     let now = s.model_record(cx);
                     if now.secret != before.secret
@@ -284,7 +421,7 @@ impl Workspace {
                         return;
                     };
                     // Never restore an active endpoint, approval or cached usage.
-                    s.invalidate_approval(cx);
+                    s.invalidate_connection_draft(cx);
                     s.select_provider(provider, w, cx);
                     s.base
                         .update(cx, |i, cx| i.set_value(r.label.base.clone(), w, cx));
@@ -294,8 +431,18 @@ impl Workspace {
                     let key = Zeroizing::new(std::mem::take(&mut r.secret));
                     s.key
                         .update(cx, |i, cx| i.set_value(key.to_string(), w, cx));
-                    s.connection = "已填入，核对后再启用。".into();
-                } else {
+                    s.check_key_change(cx);
+                    if picker.is_some() {
+                        if s.activate_stored_connection(w, cx) {
+                            let book = &mut s.host.book;
+                            book.recent.retain(|id| id != &r.label.id);
+                            book.recent.insert(0, r.label.id.clone());
+                            book.recent.truncate(MAX);
+                        }
+                    } else {
+                        s.connection = "已填入，核对后再启用。".into();
+                    }
+                } else if picker.is_none() {
                     s.connection = format!("本机保存了 {} 个连接。", s.host.book.labels.len());
                 }
             });
@@ -319,6 +466,188 @@ mod tests {
         }
     }
     #[gpui_kit::test]
+    fn picker_requires_one_confirmation_and_drops_previous_receiver_grants(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::store::taints::DataCategory::LocalFilesDisclosure;
+        use gpui_kit::{px, test::TestWindowExt};
+
+        let dir = crate::store::private_test_dir();
+        execute(dir.path(), Task::Save(example("test-profile-secret"))).unwrap();
+        let db = crate::Store::open(dir.path()).unwrap();
+        let (win, app) = crate::tests::fixture_with_store(cx, db, true);
+        let (original, old) = cx
+            .update_window(win, |_, w, cx| {
+                let before = app.update(cx, |s, cx| {
+                    assert!(s.host.book.labels.is_empty() && s.chosen.is_empty());
+                    s.model.update(cx, |m, cx| m.set_value("before", w, cx));
+                    s.settings(true, w, cx);
+                    let old = s.current_receiver().unwrap();
+                    s.local
+                        .as_ref()
+                        .unwrap()
+                        .grant_receiver_category(&old, LocalFilesDisclosure)
+                        .unwrap();
+                    (s.active_endpoint().unwrap(), old)
+                });
+                w.render_frame(cx);
+                w.click("composer", cx);
+                w.input("核对后再发", cx);
+                w.click("choose", cx);
+                before
+            })
+            .unwrap();
+        cx.run_until_parked();
+        for answer in ["取消", "本次允许联网并使用"] {
+            cx.update_window(win, |_, w, cx| {
+                w.render_frame(cx);
+                let row = w.find(("picker-saved", 0usize));
+                let bounds = row.bounds();
+                assert!(
+                    row.visible() && bounds.bottom() <= px(460.) && bounds.right() <= px(440.),
+                    "{bounds:?}"
+                );
+                let s = app.read(cx);
+                assert!(!original.is_revoked() && s.chosen == "before");
+                assert!(s.key.read(cx).value().is_empty() && !s.approved(cx));
+                assert!(
+                    s.local
+                        .as_ref()
+                        .unwrap()
+                        .receiver_grants(&old)
+                        .unwrap()
+                        .categories
+                        .contains(&LocalFilesDisclosure)
+                );
+                w.click(("picker-saved", 0usize), cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let (_, detail) = cx.pending_prompt().unwrap();
+            assert!(detail.contains("https://example.org/v1") && detail.contains("synthetic"));
+            assert!(!detail.contains("test-profile-secret"));
+            cx.simulate_prompt_answer(answer);
+            cx.run_until_parked();
+            assert!(!cx.has_pending_prompt());
+        }
+        cx.update(|cx| {
+            let s = app.read(cx);
+            assert!(original.is_revoked() && s.approved(cx));
+            assert_eq!(s.connection_state.provider, Provider::OpenAi);
+            assert_eq!(s.endpoint, "https://example.org/v1");
+            assert_eq!(s.chosen, "synthetic");
+            assert!(s.panel == Panel::None && s.page == Page::Chat);
+            assert!(
+                s.active_endpoint()
+                    .unwrap()
+                    .mentions_credential("test-profile-secret")
+            );
+            assert!(!s.host_remote());
+            assert_eq!(s.input.read(cx).value().as_ref(), "核对后再发");
+            assert_eq!(s.count(), 0);
+            let db = s.local.as_ref().unwrap();
+            assert_eq!(db.get("model").unwrap().as_deref(), Some("before"));
+            assert!(db.receiver_grants(&old).unwrap().categories.is_empty());
+            assert!(
+                db.receiver_grants(&s.current_receiver().unwrap())
+                    .unwrap()
+                    .categories
+                    .is_empty()
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn picker_rejects_reopened_chooser_and_replaced_key(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt;
+        let dir = crate::store::private_test_dir();
+        execute(dir.path(), Task::Save(example("synthetic-old"))).unwrap();
+        let db = crate::Store::open(dir.path()).unwrap();
+        let (win, app) = crate::tests::fixture_with_store(cx, db, false);
+        cx.update_window(win, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("choose", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        for reopen in [true, false] {
+            cx.update_window(win, |_, w, cx| {
+                w.render_frame(cx);
+                w.click(("picker-saved", 0usize), cx);
+                if reopen {
+                    w.click("model-picker-close", cx);
+                    w.render_frame(cx);
+                    w.click("choose", cx);
+                } else {
+                    execute(dir.path(), Task::Save(example("synthetic-new"))).unwrap();
+                }
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.simulate_prompt_answer("本次允许联网并使用");
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let s = app.read(cx);
+                assert!(s.panel == Panel::Models && !s.host.book.busy);
+                assert!(
+                    s.chosen.is_empty() && s.key.read(cx).value().is_empty() && !s.approved(cx)
+                );
+                if !reopen {
+                    assert_eq!(s.host.book.picker_message, CHANGED);
+                    assert!(s.host.book.labels.is_empty());
+                }
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn picker_local_choice_keeps_startup_default_and_prioritizes_recent_use(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt;
+        let dir = crate::store::private_test_dir();
+        let mut local = example("synthetic-local");
+        local.label.protocol = "local".into();
+        local.label.model = "saved-local".into();
+        local.label.base = "http://127.0.0.1:9999/v1".into();
+        execute(dir.path(), Task::Save(local)).unwrap();
+        execute(dir.path(), Task::Save(example("synthetic-remote"))).unwrap();
+        let db = crate::Store::open(dir.path()).unwrap();
+        let (win, app) = crate::tests::fixture_with_store(cx, db, false);
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                s.model.update(cx, |m, cx| m.set_value("before", w, cx));
+                s.settings(true, w, cx);
+            });
+            w.render_frame(cx);
+            w.click("choose", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(win, |_, w, cx| {
+            assert_eq!(app.read(cx).host.book.recent_labels()[0].model, "synthetic");
+            w.render_frame(cx);
+            w.click("model-filter", cx);
+            w.input("9999", cx);
+            w.render_frame(cx);
+            w.click(("picker-saved", 1usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("本次使用");
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let s = app.read(cx);
+            assert_eq!(s.chosen, "saved-local");
+            assert_eq!(s.host.book.recent_labels()[0].model, "saved-local");
+            assert_eq!(
+                s.local.as_ref().unwrap().get("model").unwrap().as_deref(),
+                Some("before")
+            );
+            assert!(!s.approved(cx));
+        });
+    }
+    #[gpui_kit::test]
     fn loading_a_profile_fills_the_editor_without_reactivating_network(
         cx: &mut gpui_kit::TestAppContext,
     ) {
@@ -329,6 +658,9 @@ mod tests {
         cx.update_window(win, |_, w, cx| {
             app.update(cx, |s, cx| {
                 s.local = Some(crate::Store::open(dir.path()).unwrap());
+                s.model
+                    .update(cx, |i, cx| i.set_value("current-model", w, cx));
+                s.settings(true, w, cx);
                 s.page(Page::Settings, w, cx);
             });
             w.render_frame(cx);
@@ -349,8 +681,10 @@ mod tests {
             let s = app.read(cx);
             assert!(s.key.read(cx).value().as_str() == "synthetic-private-3");
             assert_eq!(s.base.read(cx).value().as_str(), "https://example.org/v1");
-            assert_eq!(s.connection_state.provider, Provider::OpenAi);
-            assert!(!s.approved(cx) && s.connection_state.remote.is_none() && s.chosen.is_empty());
+            assert_eq!(s.form_provider(), Provider::OpenAi);
+            assert!(!s.form_approved(cx) && s.connection_state.remote.is_none());
+            assert_eq!(s.chosen, "current-model");
+            assert_eq!(s.active_endpoint().unwrap().provider(), Provider::Local);
             assert_eq!(w.find("models").disabled(), Some(true));
             assert!(!s.host_remote());
             app.update(cx, |s, cx| {
@@ -358,6 +692,9 @@ mod tests {
                     .update(cx, |v, cx| v.set_value("https://other.example/v1", w, cx));
                 s.address_changed(w, cx);
                 assert!(s.key.read(cx).value().is_empty());
+                s.page(Page::Chat, w, cx);
+                assert_eq!(s.model.read(cx).value().as_str(), "current-model");
+                assert_eq!(s.form_provider(), Provider::Local);
             });
         })
         .unwrap();

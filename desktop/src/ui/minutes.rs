@@ -21,6 +21,7 @@ pub(crate) struct Setup {
     editor: Option<Editor>,
     prepared: Option<MinutesContext>,
     configured: HashSet<u64>,
+    pub(super) drafts: std::collections::HashMap<u64, (u64, usize, usize)>,
     custom: bool,
 }
 
@@ -51,6 +52,7 @@ impl Tab {
 
 struct Editor {
     id: Option<u64>,
+    saved_template: String,
     tab: Tab,
     template: Entity<TextareaState>,
     reference: Entity<TextareaState>,
@@ -67,6 +69,7 @@ struct Editor {
 impl Setup {
     pub(crate) fn refresh(&mut self, db: &Store, jobs: &[Job]) -> Result<()> {
         self.configured = db.minutes_configured(jobs)?;
+        self.drafts = db.minutes_progress()?;
         self.custom = db.minutes_default().is_ok_and(|v| !v.template.is_empty());
         if let Some(id) = self.editor.as_ref().and_then(|e| e.id)
             && !db.job(id)?.saved()
@@ -118,6 +121,7 @@ impl Editor {
         reference.update(cx, |v, cx| v.set_value(value.reference.clone(), w, cx));
         Self {
             id,
+            saved_template: value.template.clone(),
             tab: Tab::Template,
             template,
             reference,
@@ -163,10 +167,31 @@ fn has_material(v: &MinutesContext) -> bool {
 
 pub(crate) fn disclosure(id: u64, src: &MinutesSource) -> String {
     let v = &src.context;
-    let mut details = vec![format!(
-        "转写 #{id} 将分 {} 段发送，包含署名和原文。",
-        src.count
-    )];
+    let total = src.count;
+    let checked = src.checked();
+    let mut details = vec![if checked == total {
+        format!("转写 #{id} 共 {total} 段。合并草稿不再请求模型。")
+    } else if checked > 0 {
+        let next = checked + 1;
+        let range = if next == total {
+            format!("第 {total} 段")
+        } else {
+            format!("第 {next} 至 {total} 段")
+        };
+        format!(
+            "转写 #{id} 已核验 {checked}/{total} 段。只补缺失段将发送{range}的署名和原文，未完成段此前可能已发送。"
+        )
+    } else {
+        format!("转写 #{id} 将分 {total} 段发送，包含署名和原文。")
+    }];
+    if src.stale_draft() {
+        details.push("转写、资料、接收方或草稿已变化。确认后将替换旧草稿，从第一段开始。".into());
+    }
+    if checked > 0 {
+        details.push(format!(
+            "「重新发送全部」会替换草稿并重发全部 {total} 段，可能重复计费。"
+        ));
+    }
     if !v.template.is_empty() {
         details.push(format!("自定义模板 {} 字", v.template.chars().count()));
     }
@@ -190,8 +215,13 @@ pub(crate) fn disclosure(id: u64, src: &MinutesSource) -> String {
             details.push(format!("{} · {}", tab.label(), selected.join("、")));
         }
     }
-    if details.len() > 1 && src.count > 1 {
-        details.push("每段都会附带以上资料。".into());
+    if has_material(v) || !v.template.is_empty() {
+        details.push("每次发送都会附带以上资料。".into());
+    }
+    if total > 1 {
+        details.push(
+            "在本机保存已核验的分段草稿，中断后可继续。全部核验通过后再合并，不改动原转写。".into(),
+        );
     }
     details.join("\n")
 }
@@ -262,6 +292,9 @@ impl Workspace {
         let mut editor = Editor::new(id, value, w, cx);
         editor.error = error;
         state.editor = Some(editor);
+        if id.is_none() {
+            self.studio.meeting_scroll.set_offset(Default::default());
+        }
         self.notice.clear();
         cx.notify()
     }
@@ -444,6 +477,79 @@ impl Workspace {
         cx.notify();
     }
 
+    // Each button commits exactly one scope. Leave the editor open when
+    // the other scope has uncommitted edits, including an explicit removal.
+    fn save_preparation(&mut self, temporary: bool, cx: &mut Context<Self>) {
+        if !self.can_change_minutes() {
+            return;
+        }
+        let Some(e) = self.studio.minutes_setup.editor.as_ref() else {
+            return;
+        };
+        if e.id.is_some() || e.loading.is_some() {
+            return;
+        }
+        let mut value = e.snapshot(cx);
+        let template_changed = value.template != e.saved_template;
+        let template = std::mem::take(&mut value.template);
+        let materials = has_material(&value).then_some(value);
+        let materials_changed = materials != self.studio.minutes_setup.prepared;
+        let scope = if temporary {
+            materials.clone().unwrap_or_default()
+        } else {
+            MinutesContext {
+                template,
+                ..Default::default()
+            }
+        };
+        let allowed = self.minutes_material_allowed(&scope, None);
+        let state = &mut self.studio.minutes_setup;
+        let (Some(editor), Some(db)) = (&mut state.editor, &self.local) else {
+            return;
+        };
+        let saved = if !allowed {
+            Err("纪要资料含有连接凭证，请先移除。未保存。".to_string())
+        } else {
+            scope.validate().and_then(|_| {
+                if temporary {
+                    Ok(())
+                } else {
+                    db.set_minutes_template(&scope.template)
+                }
+            })
+        };
+        if let Err(error) = saved {
+            editor.error = error;
+            cx.notify();
+            return;
+        }
+        let (summary, remaining) = if temporary {
+            state.prepared = materials;
+            (
+                if state.prepared.is_some() {
+                    "会前资料临时保留到退出，尚未带入会议。"
+                } else {
+                    "没有待带入的临时资料。"
+                },
+                template_changed.then_some("模板尚未保存。"),
+            )
+        } else {
+            state.custom = !scope.template.is_empty();
+            editor.saved_template = scope.template;
+            (
+                "已保存通用模板。",
+                materials_changed.then_some("笔记和附件的更改尚未保留。"),
+            )
+        };
+        if let Some(hint) = remaining {
+            editor.error = format!("{summary}{hint}");
+        } else {
+            self.notice = summary.into();
+            state.editor = None;
+        }
+        cx.notify();
+    }
+
     fn save_minutes_setup(
         &mut self,
         reset: bool,
@@ -457,6 +563,7 @@ impl Workspace {
         let Some(editor) = self.studio.minutes_setup.editor.as_ref() else {
             return;
         };
+        let Some(id) = editor.id else { return };
         if editor.loading.is_some() {
             return;
         }
@@ -476,16 +583,13 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let id = e.id;
         let applied = e.applied;
         let saved = if reset {
-            id.ok_or_else(|| "请选择一份转写。".to_string())
-                .and_then(|id| db.save_minutes_context(id, None))
+            db.save_minutes_context(id, None)
         } else {
-            value.validate().and_then(|_| match id {
-                Some(id) => db.save_minutes_context(id, Some(&value)),
-                None => db.set_minutes_template(&value.template),
-            })
+            value
+                .validate()
+                .and_then(|_| db.save_minutes_context(id, Some(&value)))
         };
         if let Err(err) = saved {
             e.error = err;
@@ -493,35 +597,18 @@ impl Workspace {
             return;
         }
         state.editor = None;
-        self.notice = match id {
-            None => {
-                state.custom = !value.template.is_empty();
-                state.prepared = has_material(&value).then_some(value);
-                if state.prepared.is_some() {
-                    "已保存通用模板。请在目标转写的「纪要设置」中带入会前资料。".into()
-                } else {
-                    "已保存通用模板。".into()
-                }
+        if reset {
+            state.configured.remove(&id);
+        } else {
+            state.configured.insert(id);
+            if applied {
+                state.prepared = None;
             }
-            Some(id) => {
-                if reset {
-                    state.configured.remove(&id);
-                } else {
-                    state.configured.insert(id);
-                }
-                if !reset && applied {
-                    state.prepared = None;
-                }
-                format!("已更新转写 #{id} 的纪要设置。")
-            }
-        };
+        }
+        self.notice = format!("已更新转写 #{id} 的纪要设置。");
         cx.notify();
-        if generate
-            && id.is_some()
-            && !self.studio.runtime.busy(Service::Meeting)
-            && !self.host.meetings.busy()
-        {
-            self.ask_model(id, w, cx);
+        if generate && !self.studio.runtime.busy(Service::Meeting) && !self.host.meetings.busy() {
+            self.ask_model(Some(id), w, cx);
         }
     }
 }

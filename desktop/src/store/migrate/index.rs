@@ -15,7 +15,7 @@ pub(super) type Projection = serde_json::Map<String, Value>;
 fn label(raw: &str, folder: bool, counts: &mut Counts) -> Option<String> {
     // Check before clipping: a credential near the boundary must not leak a prefix.
     if raw.len() > 1024 {
-        counts.skipped += 1;
+        counts.skip("分组名或标签过长");
         return None;
     }
     let clean = raw
@@ -87,7 +87,7 @@ pub(super) fn read(
     }
     if let Some(items) = tags.as_array() {
         if items.len() > 20 || items.iter().any(|v| !v.is_string()) {
-            counts.skipped += 1;
+            counts.skip("标签数量或格式不符合要求");
         } else {
             let mut seen = std::collections::HashSet::new();
             let values = items
@@ -104,7 +104,7 @@ pub(super) fn read(
         if let Some(value) = digest(summary, fingerprint, counts) {
             out.insert("digest".into(), value);
         } else {
-            counts.skipped += 1;
+            counts.skip("旧摘要的来源或格式无法核对");
         }
     }
     out

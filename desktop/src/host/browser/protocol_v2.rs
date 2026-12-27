@@ -19,6 +19,7 @@ pub(crate) const HOST_V2_CAPS: &[&str] = &[
     "partial_snapshot_v2",
     "single_tab_auth_v2",
     "action_class_v2",
+    "cruise_scope_v1",
     "desktop_confirm_v2",
 ];
 
@@ -29,6 +30,7 @@ pub(crate) const CAP_FOCUSED_ENTER_V2: &str = "focused_enter_v2";
 pub(crate) const CAP_PARTIAL_SNAPSHOT_V2: &str = "partial_snapshot_v2";
 pub(crate) const CAP_SINGLE_TAB_AUTH_V2: &str = "single_tab_auth_v2";
 pub(crate) const CAP_ACTION_CLASS_V2: &str = "action_class_v2";
+pub(crate) const CAP_CRUISE_SCOPE_V1: &str = "cruise_scope_v1";
 #[allow(dead_code)]
 pub(crate) const CAP_DESKTOP_CONFIRM_V2: &str = "desktop_confirm_v2";
 

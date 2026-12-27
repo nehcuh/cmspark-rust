@@ -173,7 +173,7 @@ export function requestLocalTranslationModels(
         base_url: baseUrl,
         ...(modelName?.trim() ? { model_name: modelName.trim() } : {}),
       }).then(reply => {
-        if (reply?.ok === false) fail(reply.error || "未发送，请检查 Companion 连接。")
+        if (reply?.ok === false) fail(reply.error || "未发送，请检查桌面端连接。")
       }, () => fail("连接中断。"))
     } catch { fail("连接不可用。") }
   })
@@ -205,7 +205,7 @@ export function requestModelCenter(signal: AbortSignal, save?: { action: ModelCe
     timer = setTimeout(() => fail(save ? "保存结果未确认，请刷新核对。" : "未收到模型配置，请重试。"), 15_000)
     try {
       chrome.runtime.sendMessage(save ? { type: "model.center.save", id, ...save } : { type: "model.center.get", id }).then(reply => {
-        if (reply?.ok === false) fail(reply.error || "未发送，请检查 Companion 连接。")
+        if (reply?.ok === false) fail(reply.error || "未发送，请检查桌面端连接。")
       }, () => fail("连接中断，请核对当前配置。"))
     } catch { fail("连接不可用。") }
   })

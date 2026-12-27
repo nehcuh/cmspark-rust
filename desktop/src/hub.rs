@@ -146,6 +146,8 @@ pub(crate) fn fetch(tab: Tab, skill: bool, stop: &AtomicBool) -> Result<Vec<Arc<
 }
 
 pub(crate) struct Hub {
+    pub(crate) knowledge: bool,
+    pub(crate) saved: Option<Arc<crate::store::host_resources::SavedDocument>>,
     pub(crate) tab: Tab,
     pub(crate) query: crate::Entity<crate::InputState>,
     pub(crate) _change: crate::Subscription,
@@ -168,6 +170,8 @@ impl Hub {
     ) -> Self {
         Self {
             tab: Tab::Discover,
+            knowledge: false,
+            saved: None,
             market,
             query,
             _change: change,
@@ -199,6 +203,7 @@ impl Hub {
         true
     }
     pub(crate) fn stop(&mut self) {
+        self.saved = None;
         self.review = None;
         self.market.origin = None;
         self.program_review = None;

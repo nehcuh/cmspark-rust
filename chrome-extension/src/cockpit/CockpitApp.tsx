@@ -278,6 +278,7 @@ function CockpitApp() {
         {
           type: "chat.send",
           threadId: sentThread,
+          fleet_after_run_id: state.threads.find(t => t.id === sentThread)?.fleet_after_run_id || undefined,
           message: msg,
           private_material: false,
           source_taints: 0,
@@ -419,6 +420,7 @@ function CockpitApp() {
 
       {confirm && (
         <ConfirmElevated
+          key={confirm.confirmation_id}
           request={confirm}
           threadId={state.activeThreadId}
           onResolved={(id) =>
@@ -436,7 +438,7 @@ function CockpitApp() {
           {unattendedArmed ? (
             <p style={{ ...s.emptyGuideBody, color: tokens.darkDanger, fontWeight: 600 }}>
               无人值守已武装：桌面任务级 L2 与 re-L2 在确认台<strong>不会弹出</strong>
-              （静默通过）。空桌面 ≠ 安全空闲。Grant 约 8h / Companion 重启 / 点「解除」后恢复确认。
+              （静默通过）。空桌面 ≠ 安全空闲。授权最长 8 小时，重启桌面端或点「解除」后恢复确认。
             </p>
           ) : null}
           <p style={s.emptyGuideBody}>

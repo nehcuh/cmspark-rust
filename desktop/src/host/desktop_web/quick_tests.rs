@@ -57,6 +57,134 @@ fn quick_web_reads_only_the_approved_tab_and_preserves_main_chat(cx: &mut TestAp
     exercise(cx, Action::Read);
 }
 
+#[gpui_kit::test]
+fn simultaneous_current_page_approvals_from_two_real_editors(cx: &mut TestAppContext) {
+    let dir = private_test_dir();
+    let (server, mut socket, peer, _wire) = paired(dir.path(), false);
+    let model = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1/", model.local_addr().unwrap());
+    let (main, app) = fixture(cx, false);
+    let (tx, events) = async_channel::bounded(32);
+    let original = cx
+        .update_window(main, |_, w, cx| {
+            let original = app.update(cx, |s, cx| {
+                s.page(Page::Settings, w, cx);
+                s.base.update(cx, |v, cx| v.set_value(base, w, cx));
+                s.address_changed(w, cx);
+                s.model.update(cx, |v, cx| v.set_value("fixture", w, cx));
+                s.settings(true, w, cx);
+                let db = s.local.as_ref().unwrap();
+                let receiver = s.current_receiver().unwrap();
+                use crate::store::taints::DataCategory;
+                for category in [
+                    DataCategory::TabMetadataDisclosure,
+                    DataCategory::LoggedInChromeRead,
+                ] {
+                    db.grant_receiver_category(&receiver, category).unwrap();
+                }
+                s.host.server = Some(server);
+                s.host_event(connected(peer), w, cx);
+                s.toggle_host_tools();
+                assert_eq!(s.web_ready(), Ready::Browser);
+                std::mem::replace(&mut s.tx, tx)
+            });
+            w.render_frame(cx);
+            w.click("composer", cx);
+            w.input(ASK, cx);
+            w.render_frame(cx);
+            w.click("web-turn", cx);
+            w.render_frame(cx);
+            w.click("submit", cx);
+            original
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let first = cx
+        .update_window(main, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                assert!(s.web_active());
+                let call = event(&events);
+                assert!(matches!(&call, Event::Tool(tool) if tool.name=="list_tabs"));
+                s.receive(call, w, cx);
+                let first = next(&mut socket, "security.confirmation.request");
+                assert_eq!(first["thread_id"], s.desktop_confirmation_thread().unwrap());
+                crate::mini::chat::open(s, cx);
+                first
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let quick = app.read_with(cx, |s, _| s.studio.quick.window.unwrap());
+    cx.update_window(quick, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("mini-confirm-allow").is_none());
+        w.click("overlay-input", cx);
+        w.input(ASK, cx);
+        w.render_frame(cx);
+        w.click("overlay-send", cx);
+        w.render_frame(cx);
+        assert!(w.find("quick-web-action").visible());
+        w.click("overlay-send", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let second = cx
+        .update_window(main, |_, w, cx| {
+            let second = app.update(cx, |s, cx| {
+                assert!(s.studio.quick.running(s.local.as_ref().unwrap()));
+                let call = event(&events);
+                assert!(matches!(&call, Event::Tool(tool) if tool.name=="list_tabs"));
+                s.receive(call, w, cx);
+                let second = next(&mut socket, "security.confirmation.request");
+                assert_eq!(second["thread_id"], s.studio.quick.thread);
+                assert_ne!(first["thread_id"], second["thread_id"]);
+                assert_eq!(s.host.pending_confirmations(None).len(), 2);
+                second
+            });
+            w.render_frame(cx);
+            assert!(w.find("desktop-confirm-allow").visible());
+            second
+        })
+        .unwrap();
+    cx.update_window(quick, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("mini-confirm-deny").visible());
+        w.click("mini-confirm-deny", cx);
+    })
+    .unwrap();
+    for (i, request) in [second, first].into_iter().enumerate() {
+        cx.update_window(main, |_,w,cx| {
+            if i == 1 {
+                w.render_frame(cx);
+                assert!(w.find("desktop-confirm-deny").visible());
+                w.click("desktop-confirm-deny",cx);
+            }
+            let decision = next(&mut socket,"security.confirmation.resolved");
+            assert_eq!(decision["confirmation_id"],request["confirmation_id"]);
+            assert_eq!(decision["approved"],false);
+            app.update(cx, |s,cx| {
+                let receipt = event(&events);
+                assert!(matches!(&receipt,Event::ToolReceipt(_,tool,Outcome::Denied,_) if tool=="list_tabs"));
+                s.receive(receipt,w,cx);
+                let done = event(&events);
+                assert!(matches!(&done,Event::Done(_,Err(msg)) if msg.contains("网页任务已拒绝")));
+                s.receive(done,w,cx);
+                assert_eq!(s.host.pending_confirmations(None).len(),1-i);
+            });
+        }).unwrap();
+    }
+    cx.update(|cx| {
+        app.update(cx, |s, _| {
+            s.tx = original;
+            assert!(!s.busy());
+            s.host.send(peer, json!({"type":"fixture.end"}));
+        })
+    });
+    next(&mut socket, "fixture.end");
+    model.set_nonblocking(true).unwrap();
+    assert_eq!(model.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
 fn exercise(cx: &mut TestAppContext, action: Action) {
     let dir = private_test_dir();
     let (server, mut socket, peer, wire) = paired(dir.path(), false);

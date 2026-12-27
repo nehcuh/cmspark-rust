@@ -147,8 +147,37 @@ fn starters_search_history_and_confirmation(cx: &mut TestAppContext) {
     let (win, app) = fixture(cx, false);
     cx.update_window(win, |_, w, cx| {
         w.render_frame(cx);
-        w.click(("prompt", 0usize), cx);
-        assert!(app.read(cx).input.read(cx).value().contains("会议"));
+        #[cfg(feature = "native-runtime")]
+        {
+            w.click(("prompt", 0usize), cx);
+            assert!(app.read(cx).page == Page::Meetings);
+            app.update(cx, |s, cx| {
+                s.page(Page::Chat, w, cx);
+                s.set_input("桌面接力验收".into(), w, cx);
+            });
+            w.render_frame(cx);
+            w.click(("prompt", 1usize), cx);
+            w.render_frame(cx);
+            assert_eq!(
+                app.read(cx).host.task_mode,
+                crate::host::coordinator::TaskMode::PublicBrowse
+            );
+            w.click(("prompt", 2usize), cx);
+            w.render_frame(cx);
+            assert!(app.read(cx).web_open());
+            assert!(app.read(cx).host.server.is_none());
+            w.click("web-turn", cx);
+            assert_eq!(
+                app.read(cx).host.task_mode,
+                crate::host::coordinator::TaskMode::PublicBrowse
+            );
+            assert_eq!(app.read(cx).input.read(cx).value().as_ref(), "桌面接力验收");
+        }
+        #[cfg(not(feature = "native-runtime"))]
+        {
+            w.click(("prompt", 0usize), cx);
+            assert!(app.read(cx).input.read(cx).value().contains("会议"));
+        }
         app.update(cx, |s, cx| {
             s.stash(cx).unwrap();
             let db = s.local.as_mut().unwrap();
@@ -507,14 +536,15 @@ fn folder_reader_search_draft_and_release(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn remote_approval_is_session_scoped_and_revoked_on_change(cx: &mut TestAppContext) {
+fn remote_approval_is_session_scoped_and_unchanged_while_editing(cx: &mut TestAppContext) {
     use crate::inference::Provider;
     let (win, app) = fixture(cx, false);
     cx.update_window(win, |_, w, cx| {
         app.update(cx, |s, cx| s.page(Page::Settings, w, cx));
         w.render_frame(cx);
         w.click(("provider", 1usize), cx);
-        assert_eq!(app.read(cx).connection_state.provider, Provider::OpenAi);
+        assert_eq!(app.read(cx).form_provider(), Provider::OpenAi);
+        assert_eq!(app.read(cx).connection_state.provider, Provider::Local);
         assert!(w.find("models").disabled().unwrap());
         assert!(w.find("save").disabled().unwrap());
         w.click("authorize-model", cx);
@@ -568,21 +598,25 @@ fn remote_approval_is_session_scoped_and_revoked_on_change(cx: &mut TestAppConte
         });
         let state = app.read(cx);
         assert!(state.key.read(cx).value().is_empty());
-        assert!(!state.approved(cx));
-        assert!(state.chosen.is_empty());
-        assert!(state.connection_state.remote.is_none());
-        assert_eq!(state.active_endpoint().unwrap().provider(), Provider::Local);
+        assert!(!state.form_approved(cx));
+        assert!(state.approved(cx));
+        assert_eq!(state.chosen, "test-model");
+        assert_eq!(
+            state.active_endpoint().unwrap().provider(),
+            Provider::OpenAi
+        );
         assert_eq!(
             state.base.read(cx).value().as_ref(),
             Provider::Anthropic.default_base()
         );
-        assert_eq!(state.cache.known, 0);
-        assert!(!state.cache_summary(cx).contains("90.0%"));
-        // Empty input also blocks network if a future regression skips revocation.
-        let error = worker
-            .stream_measured("", vec![], Default::default(), false, |_| panic!())
-            .unwrap_err();
-        assert_eq!(error, super::inference::CANCELLED);
+        assert_eq!(state.cache.known, 2);
+        assert!(state.cache_summary(cx).contains("启用此连接后"));
+        assert!(!worker.is_revoked());
+        w.click("cancel", cx);
+        let state = app.read(cx);
+        assert!(state.form_approved(cx));
+        assert_eq!(state.form_provider(), Provider::OpenAi);
+        assert_eq!(state.key.read(cx).value().as_str(), "synthetic-key");
     })
     .unwrap()
 }
@@ -665,6 +699,18 @@ fn single_document_pairing_is_visible_but_off_by_default(cx: &mut TestAppContext
         w.click("pair-settings", cx);
         w.render_frame(cx);
         assert!(w.find("tab-pair").visible());
+        assert!(app.read(cx).tabs.owner().is_none());
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            "用户刚刚复制的普通文本".into(),
+        ));
+        w.click("tab-pair", cx);
+        w.render_frame(cx);
+        let pasted = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+        assert!(pasted.starts_with("CM1-"), "一次点击就应复制单页连接码");
+        assert!(app.read(cx).tabs.code() == Some(pasted.as_str()));
+        assert!(app.read(cx).host.server.is_none());
+        assert!(!app.read(cx).host.tools);
+        w.click("tab-cancel", cx);
         assert!(app.read(cx).tabs.owner().is_none());
     })
     .unwrap()
@@ -754,8 +800,21 @@ fn completion_requires_proof_and_explicit_final_click(cx: &mut TestAppContext) {
         assert!(!read(cx).finished());
         w.click("finish-plan", cx);
         assert!(read(cx).finished());
+        w.render_frame(cx);
         w.click(("edit-proof", 0usize), cx);
+        assert!(read(cx).finished());
+        w.render_frame(cx);
+        w.input("补记", cx);
+        w.click(("cancel-proof", 0usize), cx);
+        assert!(read(cx).finished());
+        assert_eq!(read(cx).steps()[0].1.as_deref(), Some("已逐条对照原文"));
+        w.render_frame(cx);
+        w.click(("edit-proof", 0usize), cx);
+        w.render_frame(cx);
+        w.input("更正", cx);
+        w.click(("save-proof", 0usize), cx);
         assert!(!read(cx).finished());
+        assert!(read(cx).steps()[0].1.as_ref().unwrap().contains("更正"));
     })
     .unwrap()
 }
@@ -781,7 +840,7 @@ fn revoked_session_clears_secrets_and_cancels_foreground_and_pending_list(cx: &m
         });
         w.render_frame(cx);
         w.click("authorize-model", cx);
-        assert!(app.read(cx).approved(cx));
+        assert!(app.read(cx).form_approved(cx));
         w.click("save", cx);
         let old = app.read(cx).active_endpoint().unwrap();
         assert_eq!(old.base(), Provider::Gemini.default_base());
@@ -821,7 +880,7 @@ fn revoked_session_clears_secrets_and_cancels_foreground_and_pending_list(cx: &m
 fn address_edit_cannot_reauthorize_a_previous_key_even_in_one_ui_transaction(
     cx: &mut TestAppContext,
 ) {
-    use crate::inference::{CANCELLED, Provider};
+    use crate::inference::Provider;
     let (win, app) = fixture(cx, false);
     for same_tick in [false, true] {
         let old = cx
@@ -848,7 +907,7 @@ fn address_edit_cannot_reauthorize_a_previous_key_even_in_one_ui_transaction(
                     if same_tick {
                         s.toggle_approval(w, cx);
                         assert!(s.key.read(cx).value().is_empty());
-                        assert!(!s.approved(cx));
+                        assert!(!s.form_approved(cx));
                     }
                     old
                 });
@@ -860,23 +919,27 @@ fn address_edit_cannot_reauthorize_a_previous_key_even_in_one_ui_transaction(
                 old
             })
             .unwrap();
-        cx.update_window(win, |_, _, cx| {
+        cx.update_window(win, |_, w, cx| {
             let s = app.read(cx);
-            assert!(!s.approved(cx));
+            assert!(!s.form_approved(cx));
             assert!(s.key.read(cx).value().is_empty());
-            assert!(s.chosen.is_empty() && s.connection_state.remote.is_none());
-            assert_eq!(
-                old.stream_measured("", vec![], Default::default(), false, |_| panic!())
-                    .unwrap_err(),
-                CANCELLED
-            );
+            assert_eq!(s.chosen, "demo");
+            assert!(s.approved(cx) && !old.is_revoked());
+            app.update(cx, |s, cx| {
+                s.page(Page::Chat, w, cx);
+                assert!(s.form_approved(cx));
+                s.toggle_approval(w, cx);
+                assert!(old.is_revoked());
+            });
         })
         .unwrap();
     }
 }
 
 #[gpui_kit::test]
-fn local_worker_clones_are_revoked_on_key_or_provider_change(cx: &mut TestAppContext) {
+fn local_worker_clones_are_revoked_only_after_a_key_or_provider_change_is_applied(
+    cx: &mut TestAppContext,
+) {
     use crate::inference::{CANCELLED, Provider};
     let (win, app) = fixture(cx, false);
     for change_provider in [false, true] {
@@ -900,10 +963,20 @@ fn local_worker_clones_are_revoked_on_key_or_provider_change(cx: &mut TestAppCon
             })
             .unwrap();
         cx.run_until_parked();
-        cx.update_window(win, |_, _, cx| {
+        cx.update_window(win, |_, w, cx| {
             let s = app.read(cx);
-            assert!(s.secret.is_empty() && s.chosen.is_empty());
+            assert!(!s.secret.is_empty() && !old.is_revoked());
             assert_eq!(s.key.read(cx).value().is_empty(), change_provider);
+            app.update(cx, |s, cx| {
+                if change_provider {
+                    s.key
+                        .update(cx, |v, cx| v.set_value("key-for-new-service", w, cx));
+                    s.model
+                        .update(cx, |v, cx| v.set_value("new-service", w, cx));
+                    s.toggle_approval(w, cx);
+                }
+                s.settings(true, w, cx);
+            });
             assert_eq!(
                 old.stream_measured("", vec![], Default::default(), false, |_| panic!())
                     .unwrap_err(),
@@ -983,6 +1056,15 @@ fn changing_provider_discards_a_queued_model_plan_but_keeps_manual_work(cx: &mut
                     w,
                     cx,
                 );
+                assert!(!s.studio.runtime.running()[0].stopping());
+                if use_model {
+                    s.key
+                        .update(cx, |v, cx| v.set_value("fixture-secret", w, cx));
+                    s.toggle_approval(w, cx);
+                }
+                s.model
+                    .update(cx, |v, cx| v.set_value("new-service", w, cx));
+                s.settings(true, w, cx);
                 let db = s.local.as_ref().unwrap();
                 assert_eq!(s.studio.runtime.running()[0].stopping(), use_model);
                 let job = s.studio.runtime.apply(db, *event).unwrap().unwrap();
@@ -993,6 +1075,69 @@ fn changing_provider_discards_a_queued_model_plan_but_keeps_manual_work(cx: &mut
         .unwrap();
     }
     server.join().unwrap();
+}
+
+#[cfg(feature = "native-runtime")]
+#[gpui_kit::test]
+fn crash_recovers_only_checkpointed_chunks_from_each_live_thread(cx: &mut TestAppContext) {
+    use crate::store::private_test_dir;
+    use std::time::Duration;
+
+    let live = private_test_dir();
+    let snapshot = private_test_dir();
+    let (win, app) = fixture_with_store(cx, Store::open(live.path()).unwrap(), false);
+    let (first, second, line) = cx
+        .update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                let db = s.local.as_mut().unwrap();
+                let a = db.begin("主窗问题", false).unwrap();
+                let first = db.selected;
+                let line = db.line_for_ticket(a.ticket).unwrap();
+                db.select(0).unwrap();
+                let b = db.begin("另一问题", false).unwrap();
+                let second = db.selected;
+                for (ticket, text) in [(a.ticket, "首段"), (b.ticket, "乙"), (a.ticket, "甲")] {
+                    s.receive(super::Event::Chunk(ticket, text.into()), w, cx);
+                }
+                (first, second, line)
+            })
+        })
+        .unwrap();
+    cx.run_until_parked();
+    // If the first attempt meets a writer, retry even when the stream has stalled.
+    let lock = rusqlite::Connection::open(live.path().join("conversations.sqlite3")).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    cx.executor().advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    lock.execute_batch("ROLLBACK").unwrap();
+    cx.update(|cx| {
+        let db = app.read(cx).local.as_ref().unwrap();
+        assert_eq!(db.line_body_for_test(line).as_deref(), Some(""));
+    });
+    cx.executor().advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let db = app.read(cx).local.as_ref().unwrap();
+        assert_eq!(db.line_state_for_test(line).as_deref(), Some("live"));
+        db.vacuum_snapshot_for_crash_test(&snapshot.path().join("conversations.sqlite3"))
+            .unwrap();
+    });
+
+    for _ in 0..2 {
+        let mut db = Store::open(snapshot.path()).unwrap();
+        assert!(!db.busy());
+        for (thread, text) in [(first, "首段甲"), (second, "乙")] {
+            db.select(thread).unwrap();
+            assert_eq!(db.lines.len(), 2);
+            assert_eq!(db.lines[1].body, text);
+            assert_eq!(db.lines[1].state, "上次生成意外中断");
+        }
+    }
+    let mut db = Store::open(snapshot.path()).unwrap();
+    db.select(first).unwrap();
+    let retry = db.begin("主窗问题", true).unwrap();
+    assert_eq!(retry.messages.len(), 1);
+    assert_eq!(retry.messages[0]["content"], "主窗问题");
 }
 
 #[cfg(feature = "native-runtime")]
@@ -1505,8 +1650,11 @@ fn picker_discards_late_results_and_requires_exact_remote_approval(cx: &mut Test
         assert!(app.read(cx).page == Page::Settings);
         app.update(cx, |s, cx| {
             s.toggle_approval(w, cx);
+            assert!(s.form_approved(cx));
+            s.model
+                .update(cx, |m, cx| m.set_value("first-remote", w, cx));
+            s.settings(true, w, cx);
             assert!(s.approved(cx));
-            s.page(Page::Chat, w, cx);
         });
         w.render_frame(cx);
         w.click("choose", cx);

@@ -93,6 +93,7 @@ impl Store {
             "tools",
             "trust",
             "apply_thread_id",
+            "fleet_after_run_id",
             "suitable_for",
             "unsuitable_for",
             "tools_summary_zh",

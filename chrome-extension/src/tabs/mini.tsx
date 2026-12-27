@@ -130,7 +130,7 @@ function MiniActionPage({ frame }: { frame?: { image: string; signal: AbortSigna
     }
     const result = await requestMini('search', { query, scope: 'passages', offset, anchor })
     if (!result.ok) throw new Error(result.error || '搜索失败，请重试')
-    if (typeof result.has_more !== 'boolean') throw new Error('请更新本机 Companion 后搜索知识正文和历史对话')
+    if (typeof result.has_more !== 'boolean') throw new Error('请更新桌面端后搜索知识正文和历史对话')
     if (offset && result.stale) {
       await search(query)
       setNotice('搜索结果有变化，已刷新列表。')

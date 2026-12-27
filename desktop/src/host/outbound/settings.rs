@@ -1,6 +1,6 @@
 use super::{ClientKind, Phase, Registry, State, transport};
 use crate::{Result, Workspace};
-use gpui_kit::{ClipboardItem, Context};
+use gpui_kit::Context;
 
 impl State {
     pub(crate) fn cancel_install(&mut self) {
@@ -243,6 +243,7 @@ impl Workspace {
             return;
         }
         let interactive = self.host.outbound.interactive;
+        let mut copied = false;
         let issue = (|| {
             let exe = std::env::current_exe().map_err(|_| "无法读取程序位置。")?;
             self.serve_outbound()?;
@@ -250,12 +251,18 @@ impl Workspace {
             self.host
                 .outbound
                 .registry
-                .issue(db, kind, interactive, &exe)
+                .provision(db, kind, interactive, &exe, |config| {
+                    copied = crate::ui::clipboard::copy_text(config, cx);
+                    if copied {
+                        Ok(())
+                    } else {
+                        Err("无法确认配置已写入剪贴板，本次未登记。请稍后点「登记并复制配置」重试。".into())
+                    }
+                })
         })();
         let state = &mut self.host.outbound;
         match issue {
-            Ok(config) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(config.to_string()));
+            Ok(_) => {
                 state.reset_setup();
                 state.record(kind, "已登记");
                 state.notice = format!(
@@ -264,7 +271,11 @@ impl Workspace {
                 );
             }
             Err(error) => {
-                state.notice = error;
+                state.notice = if copied {
+                    "已写入剪贴板，但登记失败。该配置无效，请勿粘贴，稍后重试。".into()
+                } else {
+                    error
+                };
                 if !state.registry.grants.iter().any(|g| g.valid()) {
                     state.server = None
                 }

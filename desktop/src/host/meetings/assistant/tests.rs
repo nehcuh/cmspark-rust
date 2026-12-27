@@ -47,6 +47,80 @@ fn imported_meeting(db: &Store, source: &str) -> Meeting {
 }
 
 #[test]
+fn closing_after_local_correction_saves_only_this_meetings_reference_without_a_model() {
+    let root = crate::store::private_test_dir();
+    let db = Store::open(root.path()).unwrap();
+    let mut meeting = imported_meeting(&db, "小王核对车刺");
+    let source = meeting.source().unwrap();
+    source.commit(&db, false).unwrap();
+    source.commit(&db, true).unwrap();
+    let mut a = Assistant::default();
+    let note = json!({"v":1,"type":SET_REFERENCE,"id":"close","meeting_id":meeting.id,
+        "reference_name":"","reference_notes":"术语为车次"});
+    assert_eq!(
+        a.route(&mut meeting, 1, &note, SET_REFERENCE, &db, false),
+        Err(DENY)
+    );
+    let mut other = note.clone();
+    other["meeting_id"] = json!(uid());
+    assert_eq!(
+        a.route(&mut meeting, 1, &other, SET_REFERENCE, &db, true),
+        Err(DENY)
+    );
+    for kind in ["meeting.import_reference", "meeting.prepare_minutes", EDIT] {
+        let mut request = note.clone();
+        request["type"] = json!(kind);
+        assert_eq!(
+            a.route(&mut meeting, 1, &request, kind, &db, true),
+            Err(DENY)
+        );
+    }
+    let correction = json!({"v":1,"type":"meeting.set_transcript","id":"edit","meeting_id":meeting.id,
+        "text":"小王核对车次","source":"user_edit","silence_cut":false});
+    let mut reply = Value::Null;
+    for request in [&correction, &note] {
+        let kind = request["type"].as_str().unwrap();
+        assert!(
+            a.route(&mut meeting, 1, request, kind, &db, true)
+                .unwrap()
+                .is_none()
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        reply = loop {
+            if let Some((id, receipt)) = a.poll(Some(&mut meeting), Some(&db)) {
+                assert_eq!(request["id"], id);
+                break receipt;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(reply["type"], "meeting.updated");
+        assert_eq!(reply["meeting"]["id"], meeting.id);
+        assert_eq!(
+            reply["meeting"]["original_transcript"][0]["text"],
+            "小王核对车刺"
+        );
+        assert_eq!(reply["meeting"]["transcript"][0]["text"], "小王核对车次");
+    }
+    assert_eq!(reply["meeting"]["reference_notes"], note["reference_notes"]);
+    assert_eq!(reply["meeting"]["reference_name"], "");
+    assert_eq!(
+        a.route(&mut meeting, 1, &note, SET_REFERENCE, &db, true),
+        Ok(Some(reply))
+    );
+    assert!(a.model.is_none() && !a.busy());
+    let jobs = db.jobs(true, 4).unwrap();
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[0].parent, Some(jobs[1].id));
+    let path = jobs[0].existing(&db.meeting_dir().unwrap()).unwrap();
+    assert!(
+        std::fs::read_to_string(path)
+            .unwrap()
+            .contains("术语为车次")
+    );
+}
+
+#[test]
 fn recovering_an_interrupted_batch_requires_exact_frames_and_new_consent() {
     let root = crate::store::private_test_dir();
     let db = Store::open(root.path()).unwrap();

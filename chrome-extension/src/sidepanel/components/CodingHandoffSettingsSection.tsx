@@ -133,18 +133,18 @@ export function CodingHandoffSettingsSection({
     }
     chrome.runtime?.onMessage?.addListener?.(onMessage)
     timer = setTimeout(() => {
-      finish("操作结果未知，请检查 Companion 连接后刷新核对", "alert")
+      finish("操作结果未知，请检查桌面端连接后刷新核对", "alert")
     }, needsApproval ? 95_000 : 10000)
     try {
       const request = type === "acp.toggle_enabled" ? { type, id: reqId, enabled: !acpEnabled } : { type, id: reqId }
       chrome.runtime.sendMessage(request, (resp?: { ok?: boolean; error?: string }) => {
         const channel = chrome.runtime?.lastError?.message
         if (channel || resp?.ok === false) {
-          finish(channel || resp?.error || "请求未送达，请检查 Companion 连接", "alert")
+          finish(channel || resp?.error || "请求未送达，请检查桌面端连接", "alert")
         }
       })
     } catch (err) {
-      finish(err instanceof Error ? err.message : "请求未送达，请检查 Companion 连接", "alert")
+      finish(err instanceof Error ? err.message : "请求未送达，请检查桌面端连接", "alert")
     }
   }
 

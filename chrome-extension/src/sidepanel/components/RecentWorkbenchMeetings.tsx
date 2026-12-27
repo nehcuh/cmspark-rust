@@ -91,7 +91,7 @@ export function RecentWorkbenchMeetings({ connected, active = true, recording, o
       {onShowAll && <button type="button" className="cm-p-link" onClick={onShowAll}>全部</button>}
       <button className="cm-p-link" disabled={!connected} onClick={() => refresh(v => v + 1)}>{onShowAll && <IconRefresh size={14} />}刷新</button>
     </div>
-    <div role="status">{connected ? message : "连接 Companion 后查看最近会议"}</div>
+    <div role="status">{connected ? message : "连接桌面端后查看最近会议"}</div>
     {connected && rows.map(row => row.desktop_read_only === true
       ? active && <DesktopMeetingPreview key={row.id} {...row} disabled={recording} />
       : <div className="cm-recent-meeting-row" key={row.id}>

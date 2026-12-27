@@ -63,7 +63,8 @@ export async function exerciseFleet({a,b,calls,pending,delegation,command}){
       await a.rpc("chat.create",{thread_id,message:"must-not-run-after-completion",enqueue:true},"chat.enqueued")
     }
     assert.equal(prompt.worker_role_label,"并行任务")
-    if(preview)assert(prompt.full_preview.includes(preview))
+    if(typeof preview==="function")preview(prompt.full_preview)
+    else if(preview)assert(prompt.full_preview.includes(preview))
     if(tool==="board_complete")assert.doesNotMatch(prompt.full_preview,/reviewed_board|supporting_fact_ids|version"/)
     const accept={type:"security.confirmation.response",confirmation_id:prompt.confirmation_id,
       nonce_response:prompt.nonce_challenge,approved:allow}
@@ -216,6 +217,8 @@ export async function exerciseFleet({a,b,calls,pending,delegation,command}){
   const merged=(await choose(a,"merge",deferred.offer_id)).native_followup.view
   assert.equal(merged.phase,"ready")
   assert.equal(merged.receipts.length,2)
+  assert.equal(merged.receipts.find(r=>r.worker_id===worker_id).state,"complete")
+  assert.equal(merged.receipts.find(r=>r.worker_id===worker_id).excerpt,partial.receipts[0].excerpt)
   assert.equal(merged.receipts.find(r=>r.worker_id===first).state,"interrupted")
   assert((await choose(a,"dismiss",late.offer_id)).followup_error)
   console.log("PASS private follow-up offers, partial report, late interruption, merge, gesture, no model or auto-collection")
@@ -294,9 +297,11 @@ export async function exerciseFleet({a,b,calls,pending,delegation,command}){
   await a.next("chat.aborted",bound.worker_id)
   pending.get("parallel-hold")()
   assert.equal((await a.rpc("thread.select",{thread_id:bound.worker_id},"thread.messages")).messages.at(-1).interrupted,true)
+  const selectedQuote="原稿甲 "+crypto.randomUUID().slice(0,8)
+  const unselectedQuote="不交接 "+crypto.randomUUID().slice(0,8)
   const plan=await run("cooperation_plan",{tasks:[
-    {id:"audit",goal:"逐句核对原稿并引用",input_refs:["原稿甲"],criteria:[{id:"cite",description:"逐字摘录"}]},
-    {id:"digest",goal:"综合可靠结论",depends_on:["audit"],criteria:[{id:"publish",description:"写出依据"}]},
+    {id:"audit",goal:"逐句核对原稿并引用",input_refs:[selectedQuote,unselectedQuote],criteria:[{id:"cite",description:"逐字摘录"}]},
+    {id:"digest",goal:"综合可靠结论",depends_on:["audit"],handoff_from:[{task_id:"audit",criterion_id:"cite"}],criteria:[{id:"publish",description:"写出依据"}]},
   ]})
   const plan_id=plan.plan_id
   assert(plan_id)
@@ -304,6 +309,11 @@ export async function exerciseFleet({a,b,calls,pending,delegation,command}){
   assert.equal(plan.tasks[1].ready,false)
   const staged=await run("spawn_worker",{plan_id,plan_task_id:"audit",plan_task_attempt:1},true,"逐句核对原稿并引用")
   await a.next("chat.done",staged.worker_id)
+  // The panel must not conflate a finished generation with a fully collected report.
+  const auditWorker=async()=>(await status()).workers.find(w=>w.id===staged.worker_id)
+  const generated=await auditWorker()
+  assert.equal(generated.task_status,"completed")
+  assert.equal(generated.pending_handback,true)
   assert.equal((await run("cooperation_status",{})).tasks[0].runtime_status,"awaiting_collection")
   const page=await run("collect_handback",{worker_id:staged.worker_id,report_limit:5})
   assert(page.has_more)
@@ -321,6 +331,7 @@ export async function exerciseFleet({a,b,calls,pending,delegation,command}){
   assert.equal(receiving.running,0)
   assert.equal(receiving.open_intent_count,2)
   assert.equal(receiving.pending_handback_count,1)
+  assert.equal((await auditWorker()).pending_handback,true)
   assert.equal(receiving.pending_review_count,0)
   assert(!JSON.stringify(receiving).includes(page.message_id))
   assert.equal((await run("cooperation_status",{})).tasks[0].source_version,null)
@@ -332,10 +343,13 @@ export async function exerciseFleet({a,b,calls,pending,delegation,command}){
   assert.equal(last.report_excerpt.total_chars,page.report.length+last.report_excerpt.text.length)
   assert.equal(last.report_excerpt.next_offset,last.next_offset)
   assert.equal(page.message_id,last.message_id)
+  const fullReport=page.report+last.report_excerpt.text
+  assert(fullReport.includes(selectedQuote)&&fullReport.includes(unselectedQuote))
   const source_version=last.task_result.source.version
   assert(source_version)
   const ready=await run("wait_workers",{})
   assert.equal(ready.pending_handback_count,0)
+  assert.equal((await auditWorker()).pending_handback,false)
   assert.equal(ready.pending_review_count,1)
   assert.equal(ready.open_intent_count,2)
   assert(!JSON.stringify(ready).includes(source_version))
@@ -343,7 +357,7 @@ export async function exerciseFleet({a,b,calls,pending,delegation,command}){
   assert.equal(source_version,state.tasks[0].source_version)
   assert.equal(state.tasks[1].ready,false)
   const review=await run("cooperation_review",{plan_id,task_id:"audit",source_version,conflicts:[],
-    criteria:[{id:"cite",passed:true,reason:"引文已核对",refs:["原稿甲",last.task_result.source.message_id]}]})
+    criteria:[{id:"cite",passed:true,reason:"引文已核对",refs:[selectedQuote,last.task_result.source.message_id]}]})
   assert.equal(review.accepted,true)
   assert.equal(review.semantic_truth_verified,false)
   assert.equal((await run("cooperation_status",{})).tasks[1].ready,true)
@@ -384,12 +398,25 @@ export async function exerciseFleet({a,b,calls,pending,delegation,command}){
     assert.deepEqual([...restored.restored].sort(),active)
   }
   assert.deepEqual((await run("list_tab_locks",{})).locks,[])
-  const follow=await run("spawn_worker",{plan_id,plan_task_id:"digest",plan_task_attempt:1},true,"综合可靠结论")
+  function checkHandoff(text){
+    assert(text.includes("综合可靠结论")&&text.includes(selectedQuote))
+    assert(text.includes(source_version)&&text.includes(last.task_result.source.message_id))
+    assert(!text.includes(unselectedQuote))
+  }
+  const dispatchStart=calls.length
+  const follow=await run("spawn_worker",{plan_id,plan_task_id:"digest",plan_task_attempt:1},true,preview=>{
+    checkHandoff(preview)
+    assert(preview.includes("接收模型")&&preview.includes(cfg.config.llm.model_name))
+  })
   await a.next("chat.done",follow.worker_id)
+  const digestCalls=calls.slice(dispatchStart).filter(c=>c.messages.length===1&&c.messages[0].content?.includes?.("\nTask: digest\n"))
+  assert.equal(digestCalls.length,1)
+  assert(!digestCalls[0].tools)
+  checkHandoff(digestCalls[0].messages[0].content)
   const proof=await run("collect_handback",{worker_id:follow.worker_id})
   const receipt=proof.task_result
   assert.equal((await run("cooperation_review",{plan_id:receipt.plan_id,task_id:receipt.plan_task_id,source_version:receipt.source.version,conflicts:[],
-    criteria:[{id:"publish",passed:true,reason:"引用已记录",refs:[receipt.source.message_id]}]})).accepted,true)
+    criteria:[{id:"publish",passed:true,reason:"引用已记录",refs:[receipt.source.message_id,selectedQuote]}]})).accepted,true)
   const reviewed=await run("wait_workers",{})
   assert.equal(reviewed.open_intent_count,0)
   assert.equal(reviewed.pending_review_count,0)

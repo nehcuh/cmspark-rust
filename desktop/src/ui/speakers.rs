@@ -27,6 +27,7 @@ pub(crate) struct Review {
     active: Option<Arc<AtomicBool>>,
     playback: Option<Arc<replay::Control>>,
     knowledge_prompt: Option<uuid::Uuid>,
+    saved_knowledge: Option<String>,
     grouping_prompt: Option<uuid::Uuid>,
     status: String,
 }
@@ -74,6 +75,7 @@ impl Review {
             active: None,
             playback: None,
             knowledge_prompt: None,
+            saved_knowledge: None,
             grouping_prompt: None,
             status: String::new(),
         }
@@ -121,7 +123,7 @@ enum Done {
     Exported,
     Played,
     AskKnowledge(KnowledgePreview),
-    AddedKnowledge,
+    AddedKnowledge(String),
 }
 
 fn perform(db: Archive, work: Work, stop: &AtomicBool) -> Result<Done> {
@@ -149,10 +151,7 @@ fn perform(db: Archive, work: Work, stop: &AtomicBool) -> Result<Done> {
             Ok(Done::Played)
         }
         Work::PreviewKnowledge(doc) => db.preview_knowledge(doc, stop).map(Done::AskKnowledge),
-        Work::AddKnowledge(ticket) => {
-            db.publish_knowledge(ticket, stop)?;
-            Ok(Done::AddedKnowledge)
-        }
+        Work::AddKnowledge(ticket) => db.publish_knowledge(ticket, stop).map(Done::AddedKnowledge),
     }
 }
 
@@ -326,6 +325,7 @@ impl Workspace {
                 r.playback = None;
                 match result {
                     Ok(Done::Opened(doc)) => {
+                        r.saved_knowledge = None;
                         r.status.clear();
                         r.doc = Some(doc);
                         r.show(0, w, cx);
@@ -358,6 +358,7 @@ impl Workspace {
                             format!("{cache}已为 {n} 段添加匿名分组建议。请逐段核对后保存。");
                     }
                     Ok(Done::Saved(id, doc)) => {
+                        r.saved_knowledge = None;
                         r.status = format!("已另存复核稿 #{id}。原稿和旧纪要保持不变。");
                         r.changed = false;
                         r.doc = doc;
@@ -374,8 +375,14 @@ impl Workspace {
                         .into()
                     }
                     Ok(Done::AskKnowledge(ticket)) => s.confirm_knowledge(ticket, w, cx),
-                    Ok(Done::AddedKnowledge) => {
-                        r.status = "已添加到本机知识库。请在配对侧栏刷新资料列表后查看。".into()
+                    Ok(Done::AddedKnowledge(id)) => {
+                        r.status = "已存入本机知识库，可打开查看、引用或移除。".into();
+                        r.saved_knowledge = Some(id);
+                        if let Some(db) = &s.local
+                            && let Ok(list) = db.panel_list(false)
+                        {
+                            s.host.broadcast(list);
+                        }
                     }
                     Err(e) => r.status = e,
                 }
@@ -1068,6 +1075,27 @@ impl Workspace {
                 .flex_wrap()
                 .gap_2()
                 .justify_end()
+                .when_some(r.saved_knowledge.clone(), |d, id| {
+                    d.child(
+                        Button::new("review-open-knowledge")
+                            .small()
+                            .primary()
+                            .label("打开已存资料")
+                            .disabled(r.changed || r.pending(cx) || r.knowledge_prompt.is_some())
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                if s.page == Page::Meetings
+                                    && !s.review_busy()
+                                    && !s.review_unsaved(cx)
+                                    && s.studio.review.as_ref().is_some_and(|r| {
+                                        r.saved_knowledge.as_ref() == Some(&id)
+                                            && r.knowledge_prompt.is_none()
+                                    })
+                                {
+                                    s.open_knowledge(Some(&id), w, cx)
+                                }
+                            })),
+                    )
+                })
                 .when(matches!(job.kind, Kind::Transcribe | Kind::Minutes), |d| {
                     d.child(
                         Button::new("review-knowledge")
@@ -1453,6 +1481,30 @@ mod tests {
             });
             assert_eq!(count, usize::from(matches!(action, "accept" | "repeat")));
         }
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("review-open-knowledge", cx);
+            w.render_frame(cx);
+            let s = app.read(cx);
+            assert!(s.page == Page::Resources);
+            let h = s.studio.tools.hub.as_ref().unwrap();
+            assert!(h.knowledge);
+            assert!(
+                h.saved
+                    .as_ref()
+                    .unwrap()
+                    .body
+                    .contains("合成知识库导出测试")
+            );
+            w.click("document-cite", cx);
+            w.render_frame(cx);
+            let s = app.read(cx);
+            assert!(s.page == Page::Chat);
+            assert!(s.input.read(cx).value().contains("合成知识库导出测试"));
+            assert!(!s.draft_taints.is_public());
+            assert_eq!(s.count(), 0);
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

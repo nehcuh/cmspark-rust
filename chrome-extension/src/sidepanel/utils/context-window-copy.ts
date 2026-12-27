@@ -43,7 +43,7 @@ export function settingsSaveDisabled(hydratedFromCompanion: boolean): boolean {
 }
 
 export function settingsSaveDisabledTitle(hydratedFromCompanion: boolean): string | undefined {
-  return hydratedFromCompanion ? undefined : "等待 Companion 配置同步后再保存"
+  return hydratedFromCompanion ? undefined : "等待桌面端配置同步后再保存"
 }
 
 /**
@@ -56,8 +56,8 @@ export function settingsRevisionNotice(state: {
   configRevision: string | null
   connectionState: ConnectionState
 }): { tone: "alert" | "status"; text: string } | null {
-  if (state.configEpochInvalid) return { tone: "alert", text: "配置版本无法确认，请重新连接 Companion；草稿已保留。" }
+  if (state.configEpochInvalid) return { tone: "alert", text: "配置版本无法确认，请重新连接桌面端；草稿已保留。" }
   if (state.configRevision) return null
-  if (state.connectionState === "connected") return { tone: "status", text: "当前 Companion 未提供配置版本，请升级后保存草稿。" }
-  return { tone: "status", text: "尚未连接到 Companion，草稿已保留，连接后才能保存。" }
+  if (state.connectionState === "connected") return { tone: "status", text: "当前桌面端未提供配置版本，请升级后保存草稿。" }
+  return { tone: "status", text: "尚未连接到桌面端，草稿已保留，连接后才能保存。" }
 }
