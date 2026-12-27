@@ -6,6 +6,8 @@
 // paste ask manual fleet-progress
 // --progress-only: stop the isolated desktop, offline-fleet, restart the
 // same installation and workspace, rejoin-fleet, quit. Keep Chrome open.
+// With --progress-only --retry-step, run retry-step after rejoin-fleet
+// and before quit. Wait for each manual approval prompt separately.
 // --progress-only --drop-approval instead: paste ask manual pending-plan
 // Leave the plan unapproved, exit the isolated desktop, offline-plan,
 // restart the same desktop and workspace, rejoin-plan, quit.
@@ -57,11 +59,13 @@ export function installFleetUI(steps, { panel, pipe, dom, tap, visible, contains
   }
   const progressOnly = process.argv.includes("--progress-only")
   const dropApproval = process.argv.includes("--drop-approval")
+  const retryStep = process.argv.includes("--retry-step")
   const materialsOnly = process.argv.includes("--materials-only")
   const confirmFinish = process.argv.includes("--confirm-finish")
   assert(!confirmFinish || materialsOnly, "--confirm-finish requires --materials-only")
   assert(!(progressOnly && materialsOnly), "Choose a single installed flow")
   assert(!dropApproval || progressOnly, "--drop-approval requires --progress-only")
+  assert(!retryStep || (progressOnly && !dropApproval), "--retry-step requires the normal --progress-only flow")
   if (progressOnly) {
     for (const name of steps.keys()) if (!["paste", "ask", "manual", "status"].includes(name)) steps.delete(name)
   }
@@ -187,13 +191,13 @@ export function installFleetUI(steps, { panel, pipe, dom, tap, visible, contains
     }))
     return
   }
-  async function run(type, key) {
+  async function run(type, key, prompt) {
     const label = [type, key].filter(Boolean).join("-")
     await once(label, async () => {
       if (!flight) {
         await closeBoard()
         await wait("ready composer for " + type, closed)
-        const next = model.begin(type, key)
+        const next = model.begin(type, key, prompt)
         flight = { label, index: outcomes.length, next }
         console.log("WAIT", label, "如要求授权本轮输入，先核对桌面提示")
         await compose(next.prompt)
@@ -204,6 +208,14 @@ export function installFleetUI(steps, { panel, pipe, dom, tap, visible, contains
       await wait("tool offered " + next.name, () => outcomes.length > index, 95000)
       assert.equal(outcomes[index], next.name)
       if (type === "finish") return
+      if (next.retry) await once("retry-approval", async () => {
+        // Observe a fresh request for this tool before either the worker or
+        // the parent can reach the model. A tools grant alone is insufficient.
+        await wait("separate approval for the stock retry", async () =>
+          await visible("[data-minimal-confirm]") && (await text("[data-minimal-confirm]")).includes(next.name), 12000)
+        assert.deepEqual(outcomes.slice(index), [next.name])
+        pass("stock retry awaiting its own approval, no worker request yet")
+      })
       if (!next.blocked) console.log("WAIT desktop", next.name, key || "", "核对后手动批准本次")
       const expected = [next.answer]
       if (next.child) expected.push(next.childLabel)
@@ -363,6 +375,65 @@ export function installFleetUI(steps, { panel, pipe, dom, tap, visible, contains
         assert(!await visible("[data-minimal-confirm]") && await closed())
         assert.equal(outcomes.length, before, "reconnect must not replay model requests")
         pass("P0.7 reconnected without a new paste, live 0/2 board restored, no retained approval or replay")
+      })
+      if (retryStep) console.log("WAIT 执行 retry-step，按提示分别确认工具权限和库存核对第二次分派")
+    })
+    let retryPrompt
+    if (retryStep) command("retry-step", async () => {
+      assert(finished.has("live-board"), "rejoin-fleet must finish first")
+      await once("retry-guide", async () => {
+        await openBoard(0, 2)
+        const view = await text(board)
+        assert(Object.values(boardChecks(view)).every(Boolean) && view.includes("有步骤可单独重做"))
+        const suggestions = [...view.matchAll(/可在原对话发送「([^」]+)」/g)]
+        assert(suggestions.length === 1 && /已中断\s*库存核对\s*可在原对话发送/.test(view))
+        retryPrompt = suggestions[0][1]
+        await closeBoard()
+      })
+      await once("retry-tools", async () => {
+        // Restart can reset the per-connection grant. Request only 每次确认
+        // from the ordinary composer menu, never a cruise tier.
+        const chip = '[data-testid="composer-cruise-chip"]'
+        const menu = '[data-testid="composer-cruise-menu"]'
+        const off = '[data-testid="composer-cruise-slot-off"]:enabled'
+        const mode = () => dom(selector(chip) + '?.title || ""')
+        await wait("manual tool mode visible", () => visible(chip))
+        const current = await mode()
+        if (current.includes("工具未开启") && !current.includes("等待桌面批准")) {
+          if (!await visible(menu)) await tap(chip)
+          await wait("request per-operation confirmation", async () =>
+            await visible(off) && (await text(off)).includes("申请开启"), 12000)
+          await tap(off)
+          await wait("pending manual tool grant", async () => (await mode()).includes("等待桌面批准"))
+        }
+        if ((await mode()).includes("等待桌面批准")) console.log("WAIT desktop approve 每次确认")
+        await wait("manual tools available after reconnect", async () => await mode() === "每次确认", 93000)
+        if (await visible(menu)) await tap(chip)
+        assert(await closed() && !await visible("[data-minimal-confirm]"))
+        assert.equal(outcomes.length, before, "enabling tools must not replay any task")
+      })
+      await run("retry", "stock", retryPrompt)
+      await once("retry-workers", async () => {
+        if (!await visible(list)) await tap(strip)
+        await wait("shipping retained and only stock rerun", async () => {
+          const items = await rows()
+          return items.length === 3 && items.some(item => /运费核对[\s\S]*待读取结果/.test(item)) &&
+            items.some(item => /库存核对[\s\S]*已中断/.test(item)) &&
+            items.some(item => /第 2 步（第 2 次）[\s\S]*库存核对[\s\S]*待读取结果/.test(item))
+        }, 12000)
+        await tap(list + " > div:first-child button:last-child")
+        await wait("worker list closed", async () => !await visible(list))
+      })
+      await once("retry-board", async () => {
+        await openBoard(0, 2)
+        await wait("both results await collection", async () => {
+          const view = await text(board)
+          return boardChecks(view).uncollected && /待读取结果\s*库存核对/.test(view) &&
+            !view.includes("可单独重做") && !view.includes("只重做第")
+        }, 12000)
+        assert(!await visible("[data-minimal-confirm]") && await closed())
+        assert.equal(outcomes.length, before + 3, "only one proposal, one worker and one parent reply")
+        pass("stock attempt 2 on the original plan, shipping preserved, both await collection at 0/2")
       })
     })
     return

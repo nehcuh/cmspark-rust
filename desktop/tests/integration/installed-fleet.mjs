@@ -13,6 +13,7 @@ const text = message => Array.isArray(message.content)
   ? message.content.map(item => item.text ?? "").join("") : message.content ?? ""
 const input = { shipping: "运费核对", stock: "库存核对" }
 const results = { shipping: "运费核对已取得结果", stock: "库存核对未完成" }
+const retryResult = "库存核对第二次已取得结果"
 const tasks = Object.entries(input).map(([id, goal]) =>
   ({ id, goal, criteria: [{ id: "check", description: "列出核对结果" }] }))
 const reports = new Map()
@@ -67,6 +68,11 @@ function worker(request, key, prompt) {
   if (input[key]) {
     assert(prompt.includes(input[key]))
     assert(!prompt.includes(input[key === "shipping" ? "stock" : "shipping"]))
+    if (pending.retry) {
+      assert(prompt.includes("\nTask: stock\nAttempt: 2\nGoal:\n库存核对"))
+      assert(!prompt.includes(results.stock))
+      return { content: retryResult }
+    }
     return { content: results[key] }
   }
   isolated(request)
@@ -90,7 +96,7 @@ function worker(request, key, prompt) {
   return { content, fixtureLabel: "核对报告 " + key }
 }
 
-function action(type, key) {
+function action(type, key, prompt) {
   if (type === "plan") return {
     prompt: "请分别安排运费核对和库存核对", name: "cooperation_plan", args: { tasks },
     answer: "已列出两项分工，等待逐项批准。",
@@ -107,10 +113,25 @@ function action(type, key) {
     answer: "已启动" + title, child: key, childLabel: results[key] || "核对报告 " + key,
     receive(data) {
       assert(data.worker_id && data.started && !reports.has(key))
-      reports.set(key, { worker: data.worker_id })
+      reports.set(key, { worker: data.worker_id, run: data.orchestrator_run_id, parent: data.parent_thread_id })
     },
   }
   const report = reports.get(key)
+  if (type === "retry") {
+    assert(disconnected && key === "stock" && report?.worker && progress)
+    assert.equal(prompt, "只重做第 2 步，保留其他结果")
+    return {
+      prompt, name: "spawn_worker", retry: true,
+      args: { plan_id: progress, plan_task_id: key, plan_task_attempt: 2 },
+      answer: "已单独重新启动库存核对。", child: key, childLabel: retryResult,
+      receive(data) {
+        assert(data.started && data.worker_id && data.worker_id !== report.worker &&
+          data.worker_id !== reports.get("shipping").worker)
+        assert(report.run && data.orchestrator_run_id === report.run)
+        assert(report.parent && data.parent_thread_id === report.parent)
+      },
+    }
+  }
   if (type === "collect") return {
     prompt: "请收取" + title + "的报告", name: "collect_handback",
     args: { worker_id: report.worker }, answer: "已收取" + title + "的报告，尚未复核。",
@@ -207,9 +228,9 @@ export function fleetReply(request) {
 
 export function addFleetSteps(steps, ui) {
   installFleetUI(steps, ui, {
-    begin(type, key) {
+    begin(type, key, prompt) {
       assert(!pending)
-      pending = action(type, key)
+      pending = action(type, key, prompt)
       return pending
     },
     end() { pending = undefined },

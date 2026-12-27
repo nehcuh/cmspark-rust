@@ -136,6 +136,11 @@ export function BoardPanel() {
             </div>
             {board.goal && <div style={{ ...s.body, fontWeight: 550 }}>{board.goal}</div>}
             {canGuide && tasks.some(t => t.ready) && <div style={s.body}>
+              {state.nativeCruise?.confirm_each_v1 && !state.nativeCruise.tools_enabled && <div>
+                {state.nativeCruise.pending_each || state.nativeCruise.pending
+                  ? "工具尚未开启，请先在桌面核对申请。"
+                  : "请先点输入框旁的「工具未开启」，选择「每次确认」，在桌面批准后再发送。"}
+              </div>}
               在对话中告诉助手先做哪一步。每次分派前都需要你确认。请核对步骤、材料和工具权限。
             </div>}
             {!!tasks.length && <div role="progressbar" aria-label="已完成步骤" aria-valuenow={done}
@@ -167,7 +172,7 @@ export function BoardPanel() {
                 <div style={{ fontSize: 11, color: t.done ? tokens.accentText : tokens.textSecondary }}>{t.label}</div>
                 <div style={s.body}>{t.description}</div>
                 {canGuide && t.retryable && <div style={s.body}>
-                  可在原对话发送「只重做第 {i + 1} 步，保留其他结果」。确认后才会重做。
+                  可在原对话发送「只重做第 {i + 1} 步，保留其他结果」。请核对审批中的目标与本步一致，确认后才会重做。
                 </div>}
               </div>
             </div>)}
