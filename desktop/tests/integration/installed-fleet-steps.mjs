@@ -315,6 +315,19 @@ export function installFleetUI(steps, { panel, pipe, dom, tap, visible, contains
     })
     await wait("independent materials conversation", async () => await visible("textarea") && !await contains("运费核对"))
   }
+  // On a new workspace authorize 每次确认 only, then run this probe.
+  // The operator explicitly selects 本机文件外发 before fleet-progress.
+  if (retryStep && process.argv.includes("--check-grant")) {
+    command("check-receiver", async () => {
+      const before = outcomes.length
+      await compose("请分别安排运费核对和库存核对")
+      await wait("specific local grant recovery hint", async () =>
+        await contains("设置 → 浏览器扩展") && await contains("本机文件外发") && await closed(), 15000)
+      assert.equal(outcomes.length,before)
+      assert(!await visible("[data-minimal-confirm]"))
+      pass("missing local grant explains exact setting, no model request or task approval")
+    })
+  }
   if (!materialsOnly) command("fleet-progress", checkProgress)
   if (progressOnly) {
     async function checkSnapshot() {
