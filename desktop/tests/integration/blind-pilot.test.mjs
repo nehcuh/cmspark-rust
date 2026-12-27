@@ -58,6 +58,36 @@ test("scope guidance is shared without disclosing the other branch or changing s
   }
 })
 
+test("new trial reads the authorized revision for each item without leaking the rest of a report",async()=>{
+  const jobs=cases(true)
+  assert.equal(design(jobs).length,42)
+  assert.deepEqual(jobs.filter(j=>!j.id.startsWith("S")).map(j=>j.id),["N1","N2","N3","N4"])
+  for(const job of jobs.filter(j=>j.id!=="S1")){
+    const final=[]
+    for(const arm of ["split","self"]){
+      let revision=0
+      await execute(job,arm,async(stage,prompt)=>{
+        assert(!/judgeOnly|OTHER-9135|neverShare|allowedByBranch/.test(prompt))
+        if(stage===2) {
+          assert(prompt.includes("逐项回查原件"))
+          const used=job.originals.slice()
+          if(revision) used[job.update.index]=job.update.original
+          for(const record of used)assert(prompt.includes(record))
+          if(revision) assert(!prompt.includes(job.originals[job.update.index]))
+          if(job.id.startsWith("S"))assert(!prompt.includes(job.docs[0]))
+          if(arm==="split")final.push(prompt.split("\n工作稿一")[0])
+          else assert.equal(prompt.split("\n初稿")[0],final[revision])
+          revision++
+        } else if(arm==="split"){
+          const other=job.partitions[1-stage]
+          for(const i of other)assert(!prompt.includes(job.docs[i]))
+        }
+        return "memo-"+stage
+      },true)
+    }
+  }
+})
+
 test("single assistant can question its first draft and redo the full analysis at a version change",async()=>{
   const job=cases().find(j=>j.id==="S7")
   let n=0

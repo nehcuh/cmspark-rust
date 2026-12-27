@@ -338,7 +338,21 @@ impl Workspace {
             .gap_1p5()
             .px_3()
             .py_2p5()
-            .child(header);
+            .child(header)
+            .when(item.can_combine_handback, |card| {
+                let id = item.confirmation_id.clone();
+                card.child(
+                    h_flex().w_full().gap_2().flex_wrap().items_center()
+                        .child(Button::new("desktop-launch-with-handback")
+                            .small()
+                            .label("启动并允许收取一次")
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.launch_with_handback(&id, cx);
+                            })))
+                        .child(div().flex_1().min_w(px(175.)).text_size(px(12.))
+                            .child("仅限本步骤。5 分钟内允许下方模型收取报告首段一次（最多 2000 字）。后续分页、复核和结项仍要确认。"))
+                )
+            });
         // Render the immutable receiver bound to the pending confirmation (`P1-A`),
         // never substituting the current workspace selection.
         let receiver_label = item

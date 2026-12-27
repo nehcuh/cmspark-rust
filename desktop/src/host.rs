@@ -3435,7 +3435,8 @@ impl Workspace {
                 }
             }
         }
-        if !self.host.dispatch_checked(db, call, live)
+        let mut handback = None;
+        if !self.host.dispatch_checked(db, call, live, &mut handback)
             && let Some((ticket, name, op_id, cell)) = started_op
         {
             self.host.settle_coordinator_tool_receipt(
@@ -3452,6 +3453,9 @@ impl Workspace {
                 store::diagnostics::Outcome::Failed,
             );
             cell.store(0, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(command) = handback {
+            self.execute_fleet(command, fleet::HandbackChoice::Use);
         }
     }
 }
@@ -3529,13 +3533,14 @@ impl Host {
 
     #[cfg(test)]
     fn dispatch(&mut self, db: &Store, call: ToolRequest) {
-        let _ = self.dispatch_checked(db, call, None);
+        let _ = self.dispatch_checked(db, call, None, &mut None);
     }
     fn dispatch_checked(
         &mut self,
         db: &Store,
         mut call: ToolRequest,
         live: Option<cruise::Binding>,
+        handback: &mut Option<fleet::Command>,
     ) -> bool {
         let answer = (|| {
             let run = self.live.get(&call.ticket).ok_or("任务已结束")?;
@@ -3726,6 +3731,21 @@ impl Host {
                 run.receiver.as_ref(),
                 &run.material_scope,
             )?;
+            // A launch can include explicit consent for this exact worker's
+            // first report. Validate the ordinary request and attach telemetry
+            // below before taking it off the prompt path.
+            let handback_worker = if call.name == "collect_handback"
+                && let Some(worker) = call.args["worker_id"].as_str()
+                && let Some(grant) = self
+                    .browser
+                    .take_handback_once(worker, peer, &run.turn.thread)
+                && grant.epoch_matches(self)
+                && grant.permits(db, run, worker, &call.args)
+            {
+                Some(worker.to_owned())
+            } else {
+                None
+            };
             // No delegated, transferred or separately bound turn inherits a grant.
             let authority = run
                 .cruise_ticket
@@ -3764,6 +3784,14 @@ impl Host {
                 Some(call.stage_gate.clone()),
                 call.terminal_outcome.clone(),
             );
+            if let Some(worker) = handback_worker
+                && let Some(command) =
+                    self.browser
+                        .prepared_handback(&frames, peer, &run.turn.thread, &worker)
+            {
+                *handback = Some(command);
+                return Ok(rx);
+            }
             if let Some(notice) = remote_notice {
                 self.browser
                     .attach_remote_notice(&run.turn.thread, notice.clone());
@@ -4530,6 +4558,7 @@ impl Workspace {
         // No authorization may survive an error while saving the interruption.
         // Closing a tool turn is narrower than a user stopping a whole board.
         self.host.tools = false;
+        self.host.browser.revoke_handbacks();
         self.host.cruise.reset();
         let mailto_revoked = self.host.browser.revoke_pending_mailto();
         self.host.send_all(mailto_revoked);
@@ -4576,6 +4605,7 @@ impl Workspace {
         self.stop_extension_turns_inner(false);
     }
     fn stop_extension_turns_inner(&mut self, nonblocking: bool) {
+        self.host.browser.revoke_handbacks();
         self.host.remote_read = None;
         self.host.remote_browser = None;
         for (peer, id) in self.host.mini.cancel() {
@@ -5635,6 +5665,17 @@ impl Workspace {
         stop_thread: bool,
         cx: &mut Context<Self>,
     ) {
+        self.resolve_desktop_with_handback(confirmation_id, approved, stop_thread, false, cx);
+    }
+
+    fn resolve_desktop_with_handback(
+        &mut self,
+        confirmation_id: &str,
+        approved: bool,
+        stop_thread: bool,
+        combine: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.validate_cruise();
         let Some(db) = self.local.as_ref() else {
             return;
@@ -5689,7 +5730,16 @@ impl Workspace {
             self.notice = e;
         }
         if let Some(command) = self.host.browser.take_approved() {
-            self.run_fleet_command(command, cx);
+            if combine
+                && approved
+                && !stop_thread
+                && fleet::can_combine_handback(command.tool, &command.args)
+            {
+                self.execute_fleet(command, fleet::HandbackChoice::Grant);
+                self.refresh(cx);
+            } else {
+                self.run_fleet_command(command, cx);
+            }
         }
         cx.notify();
     }

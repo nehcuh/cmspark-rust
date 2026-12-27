@@ -313,11 +313,22 @@ impl Store {
 
     pub(super) fn check_completion_reports(&self, owner: i64) -> Result<()> {
         if let Some(plan) = self.load_cooperation(owner)? {
-            if let Some(binding) = &plan.materials {
-                binding.require_current(self, owner)?;
-            }
+            let mut summary = plan
+                .materials
+                .as_ref()
+                .map(|binding| plan.summary_worker().map(|worker| (worker, binding)))
+                .transpose()?;
             for (key, message) in plan.handoff_reports(None)? {
-                self.collected_report(owner, key, message, true)?;
+                let (_, body) = self.collected_report(owner, key, message, true)?;
+                if let Some((worker, binding)) = summary
+                    && worker == key
+                {
+                    binding.verify_summary(self, owner, &body)?;
+                    summary = None;
+                }
+            }
+            if summary.is_some() {
+                return Err("BOARD_PENDING".into());
             }
         }
         Ok(())
@@ -391,12 +402,21 @@ impl Store {
         let tx = self.savepoint("review_cooperation")?;
         self.check_board_open(owner)?;
         let mut plan = self.current_plan(owner)?;
-        if let Some(binding) = &plan.materials {
-            binding.require_current(self, owner)?;
-        }
         self.check_handoff_sources(owner, &plan, args["task_id"].as_str().ok_or("NO_TASK")?)?;
+        let binding = plan.materials.clone();
         let (key, message, report) = plan.ready_for_review(args)?;
-        let (worker_row, body) = self.collected_report(owner, key, message, false)?;
+        let (worker_row, body) = self.collected_report(owner, key, message, binding.is_some())?;
+        if let Some(binding) = binding {
+            if args["task_id"] == "D"
+                && args["criteria"]
+                    .as_array()
+                    .is_some_and(|criteria| criteria.iter().any(|c| c["passed"] == true))
+            {
+                binding.verify_summary(self, owner, &body)?;
+            } else {
+                binding.require_current(self, owner)?;
+            }
+        }
         let worker_taints = self.thread_taint_union(worker_row)?;
         *report = Some(body);
         let result = plan.review(args)?;

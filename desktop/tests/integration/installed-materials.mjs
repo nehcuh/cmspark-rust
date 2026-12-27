@@ -234,6 +234,19 @@ export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contai
     else assert.doesNotMatch(evidence, /test-conflict|版本 t4/)
     if (pilot) {
       await narrowCard(card, expected + " board with sources")
+      if (expected === "S5" || expected === "revised") {
+        const name = expected === "S5" ? "test-conflict" : "test-2"
+        const link = card + ' button[aria-label^="查看原件 ' + name + '"]'
+        await wait("per-item original link",()=>visible(link))
+        await tap(link)
+        await wait("matching document body and revision",async()=>await visible(viewer) &&
+          (await text(viewer)).includes("读取时正文与核对记录一致") &&
+          (await text(viewer)).includes((await documents())[name].text))
+        assert(!await visible(viewer + " textarea"))
+        await pipe.click(panel,"返回任务板")
+        await wait("back to live receipt",()=>visible(card))
+        pass(expected + " opened exact original read-only, matched digest, returned to current board without sending")
+      }
       console.log("WALL_MS", expected, Math.round(performance.now() - reviewStarted), "compose through board check including desktop approval and operator pauses")
     }
     assert.deepEqual(outcomes.slice(start), ["cooperation_plan", answer])

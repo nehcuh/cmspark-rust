@@ -477,7 +477,7 @@ export function installFleetUI(steps, { panel, pipe, dom, tap, visible, contains
       })
       await run("review", key)
       await once("approved-" + key, () => openBoard(i + 1))
-      pass(key === "D" ? "summary received the three approved excerpts, report versions and message IDs only"
+      pass(key === "D" ? "summary received the three approved excerpts, report versions and message IDs with separately approved source fields"
         : key + " received one selected document and no other source or tools")
     })
   }

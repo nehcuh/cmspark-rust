@@ -3,14 +3,18 @@
 // those answers are public in the UI. Opening the source can reveal identities.
 import assert from "node:assert/strict"
 import { createHash, randomInt } from "node:crypto"
-import { readFileSync, writeFileSync } from "node:fs"
+import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { cases } from "./installed-blind-pilot.mjs"
 
 const [folder, output] = process.argv.slice(2)
 assert(folder && output, "请指定试验目录和新 HTML 文件路径。")
 const load = name => readFileSync(join(folder, name), "utf8").replace(/^\uFEFF/, "")
-const jobs = new Map(cases().map(job => [job.id, job]))
+const planPath = "sealed/plan.json"
+const plan = existsSync(join(folder,planPath)) ? JSON.parse(load(planPath)) : undefined
+const sourceJobs = cases(!!plan?.recheckHash)
+if (plan) assert.equal(plan.jobsHash, createHash("sha256").update(JSON.stringify(sourceJobs)).digest("hex"),"试验材料有变化")
+const jobs = new Map(sourceJobs.map(job => [job.id, job]))
 const ballots = new Map()
 const groups = new Map()
 for (const file of ["synthetic.json", "transfer.json"]) {
@@ -37,10 +41,10 @@ for (const line of load("sealed/attempts.jsonl").split(/\r?\n/)) {
   const job = jobs.get(id)
   const key = JSON.stringify([repeat, id])
   if (!groups.has(key)) {
-    const docs = job.docs.slice()
+    const docs = (job.originals ?? job.docs).slice()
     if (job.update) {
       assert(Object.hasOwn(docs, job.update.index), "换版材料编号无效。")
-      docs[job.update.index] = job.update.text
+      docs[job.update.index] = job.update.original ?? job.update.text
     }
     groups.set(key, { id, repeat, goal: job.goal, docs, pair: [] })
   }

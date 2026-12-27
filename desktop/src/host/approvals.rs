@@ -277,6 +277,21 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(crate) fn launch_with_handback(&mut self, id: &str, cx: &mut Context<Self>) {
+        let matches = self.desktop_confirmation_thread().is_some_and(|thread| {
+            self.host
+                .pending_confirmations(Some(thread))
+                .iter()
+                .any(|item| item.confirmation_id == id && item.can_combine_handback)
+        });
+        if matches {
+            self.resolve_desktop_with_handback(id, true, false, true, cx);
+        } else {
+            self.notice = "请求已处理、已过期或连接与对话已变化，请重新核对。".into();
+            cx.notify();
+        }
+    }
+
     pub(crate) fn resolve_selected_confirmation(
         &mut self,
         id: &str,

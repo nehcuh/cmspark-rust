@@ -3,11 +3,19 @@
 //! credentials and approval state are never inherited by another ticket.
 use super::*;
 mod advice;
+mod handback_once;
+pub(super) use handback_once::{HandbackOnce, can_combine_handback};
 mod followup;
 mod notice;
 mod reconnect;
 pub(super) use advice::Advice;
 mod team;
+pub(super) enum HandbackChoice {
+    Standard,
+    Grant,
+    Use,
+}
+
 pub(super) struct Command {
     pub(super) thread: String,
     pub(super) peer: u64,
@@ -164,7 +172,7 @@ const COMMANDS: [(&str, &str); 18] = [
     ),
     (
         "cooperation_plan",
-        "建立固定计划 tasks（1–32 项，每项 1–8 条验收标准），或仅传 material_review=test_coverage 核对用户本轮手选的结构化变更、测试和规则原件。两者互斥。改版时再次确认核对，过期的步骤需重做。只选变更则仅列出验收项。depends_on 仅控制顺序，handoff_from 指定直接依赖的 task_id、criterion_id，启动前另行批准逐字引文。每项默认无工具，required_tools 可指定一种本机索引或网页阅读 get_page_text（需逐次批准 list_tabs 和 get_page_text）。不会自动派工或重试。",
+        "建立固定计划 tasks（1–32 项，每项 1–8 条验收标准），或仅传 material_review=test_coverage 核对用户本轮手选的结构化变更、测试和规则原件。两者互斥。改版时再次确认核对，过期的步骤需重做。只选变更则仅列出验收项。depends_on 仅控制顺序，handoff_from 指定直接依赖的 task_id、criterion_id，启动前另行批准逐字引文。测试覆盖汇总 D 另行确认原件字段及规则，依据原件逐项核对。每项默认无工具，required_tools 可指定一种本机索引或网页阅读 get_page_text（需逐次批准 list_tabs 和 get_page_text）。不会自动派工或重试。",
     ),
     (
         "cooperation_status",
@@ -172,7 +180,7 @@ const COMMANDS: [(&str, &str); 18] = [
     ),
     (
         "cooperation_review",
-        "逐条复核已取回的同一版报告。每个通过项须引用原文或完整的 message_id。需交接的验收项必须引用原文。接收摘录的步骤通过时，refs 须涵盖报告中对每个来源至少一处逐字引用。复核是模型判断，仍需用户核对。",
+        "逐条复核已取回的同一版报告。每个通过项须引用原文或完整的 message_id。需交接的验收项必须引用原文。接收摘录的步骤通过时，refs 须涵盖报告中对每个来源至少一处逐字引用。测试覆盖报告用逐字的“材料 <id> 版本 <revision>”逐条填入 refs，汇总只接受与原件完全一致的逐项结果。复核是模型判断，仍需用户核对。",
     ),
     (
         "spawn_worker",
@@ -199,7 +207,7 @@ const COMMANDS: [(&str, &str); 18] = [
     ),
     (
         "collect_handback",
-        "取回指定子任务的报告片段。指定 report_offset 时读取 report_excerpt.text，否则读取 report。按 next_offset 连续收齐后，仅当回执含当前 plan_id 且状态为 completed 时，才可用 task_result.source.version 和 message_id 复核计划任务。报告未经验证，不可据此执行操作。",
+        "取回指定子任务的报告片段。有 handback_once 时只传 worker_id 即可按授权范围收取首段一次，后续分页仍需单独确认。指定 report_offset 时读取 report_excerpt.text，否则读取 report。按 next_offset 连续收齐后，仅当回执含当前 plan_id 且状态为 completed 时，才可用 task_result.source.version 和 message_id 复核计划任务。报告未经验证，不可据此执行操作。",
     ),
     (
         "board_read",
@@ -317,7 +325,13 @@ fn build_worker_specs<'a>(
     } else {
         "没有其他会话或工具权限。"
     };
-    let scope = if planned {
+    let scope = if planned
+        && args["plan_task_id"] == "D"
+        && args.get("handoff_receiver").is_some()
+        && goal.lines().any(|line| line == "逐项回查原件")
+    {
+        "逐项回查下方所列原件，摘录仅供定位。严格按末尾格式逐行作答，不添加评语或其他内容。"
+    } else if planned {
         include_str!("fleet/scope.txt").trim()
     } else {
         ""
@@ -892,6 +906,9 @@ pub(crate) fn material_notice(check: &Value) -> String {
         {
             label.push_str(&format!(" · 编号 {id}"));
         }
+        if source["kind"] == "test" && source["tested"] != check["target"] {
+            label.push_str(" · 构建不同，不计入当前覆盖");
+        }
         // Claims have already been filtered to the target build. Do not
         // attribute an older test's result to the new target.
         for (field, outcome) in [("passed_by", "通过"), ("failed_by", "失败")] {
@@ -985,7 +1002,7 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
         } else if check.get("recheck_tasks").is_some() {
             "重新核对原件。受变更影响的步骤将失效，保留其他已通过的结果。"
         } else {
-            "核对手选资料并建立变更、测试、规则和汇总四个步骤。"
+            "核对手选资料并建立变更、测试、规则和汇总四个步骤。汇总时会另请您确认交接的原件字段和摘录。"
         };
         let notice = material_notice(check);
         let (target, details) = notice.split_once('\n').unwrap_or((&notice, ""));
@@ -1043,6 +1060,7 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
         ];
         if let Some(check) = reviewed.get("material_check") {
             lines.push(material_notice(check));
+            lines.push("结项依据为逐项核对的结构化结果。不会采用模型另写的发布结论。".into());
         }
         if let Some(goals) = reviewed["delegated_goals"].as_array() {
             for g in goals.iter().filter(|g| **g != goal) {
@@ -1054,15 +1072,17 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
                 lines.push(format!("你已核实 {claim}"));
             }
         }
-        if let Some(reason) = args.get("empty_complete_reason") {
-            lines.push(format!("结束理由 {reason}"));
-        }
-        if let Some(summary) = args.get("goal_summary").filter(|s| **s != goal) {
-            lines.push(format!("完成情况 {summary}"));
-        }
-        if let Some(risks) = args["residual_risks"].as_array() {
-            for risk in risks {
-                lines.push(format!("剩余风险 {risk}"));
+        if reviewed.get("material_check").is_none() {
+            if let Some(reason) = args.get("empty_complete_reason") {
+                lines.push(format!("结束理由 {reason}"));
+            }
+            if let Some(summary) = args.get("goal_summary").filter(|s| **s != goal) {
+                lines.push(format!("完成情况 {summary}"));
+            }
+            if let Some(risks) = args["residual_risks"].as_array() {
+                for risk in risks {
+                    lines.push(format!("剩余风险 {risk}"));
+                }
             }
         }
         lines.push("确认仅用于结束本次任务，不授予新的操作权限。".into());
@@ -1097,6 +1117,9 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
         }
         if let Some(stamp) = args.get("handoff_receiver") {
             let recipient = label(stamp, "label", 2048)?;
+            if args["plan_task_id"] == "D" && brief.lines().any(|l| l == "逐项回查原件") {
+                action.push_str("汇总将逐项回查所选原件的版本、目标、测试结果和规则正文，并接收已复核的摘录。请核对下方内容。仅本次交接，不授权发布。\n");
+            }
             action.push_str(&format!(
                 "接收模型 {recipient} 将看到以下任务说明和所列原件或前置报告摘录。\n"
             ));
@@ -1277,6 +1300,12 @@ impl Workspace {
         count
     }
     pub(super) fn run_fleet_command(&mut self, command: Command, cx: &mut Context<Self>) {
+        self.execute_fleet(command, HandbackChoice::Standard);
+        self.refresh(cx);
+        cx.notify();
+    }
+
+    pub(super) fn execute_fleet(&mut self, command: Command, choice: HandbackChoice) {
         use std::sync::atomic::Ordering;
         if command.reply.is_closed() {
             return;
@@ -1341,7 +1370,12 @@ impl Workspace {
             return;
         }
         command.sent.store(true, Ordering::Release);
-        let result = self.perform_fleet(&command).map(|data| {
+        let result = self.perform_fleet(&command).map(|mut data| {
+            match choice {
+                HandbackChoice::Grant => self.remember_handback(&command, &mut data),
+                HandbackChoice::Use => data["used_handback_once"] = json!(true),
+                HandbackChoice::Standard => {}
+            }
             let check=data.get("material_check")
                 .or_else(||data.pointer("/board/untrusted_board/material_check"));
             if let Some(check)=check {
@@ -1393,8 +1427,6 @@ impl Workspace {
             }
         }
         let _ = command.reply.try_send(result);
-        self.refresh(cx);
-        cx.notify();
     }
     fn perform_fleet(&mut self, command: &Command) -> Result<Value> {
         let peer = command.peer;

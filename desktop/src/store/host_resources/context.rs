@@ -55,7 +55,7 @@ impl Store {
             if let Some(id) = entry["id"].as_str() {
                 let provenance = self.document_taints(skill, id)?;
                 taints.union_with(&provenance);
-                if !skill && row["knowledge_selection_mode"] == "manual" {
+                if !skill {
                     scope.record(row, id, entry["body"].as_str().ok_or(INVALID)?, &provenance);
                 }
             } else {

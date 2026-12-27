@@ -80,6 +80,23 @@ fn replace(db: &Store, id: &str, doc: &Value) {
 }
 
 fn finish_steps(db: &mut Store, owner: i64, plan: &Value, receiver: &Receiver) {
+    run_steps(
+        db,
+        owner,
+        plan,
+        receiver,
+        Some("目标 r2\ncheckout 通过\nrefund 通过"),
+    )
+    .unwrap();
+}
+
+fn run_steps(
+    db: &mut Store,
+    owner: i64,
+    plan: &Value,
+    receiver: &Receiver,
+    summary: Option<&str>,
+) -> Result<()> {
     let mut citations = Vec::new();
     for (task, kind) in [
         ("A", "change"),
@@ -87,6 +104,9 @@ fn finish_steps(db: &mut Store, owner: i64, plan: &Value, receiver: &Receiver) {
         ("C", "policy"),
         ("D", "summary"),
     ] {
+        if task == "D" && summary.is_none() {
+            break;
+        }
         let mut args = db.claim_selection(owner, task).unwrap();
         let (brief, confirm) = db.reviewed_plan_brief(owner, &args).unwrap();
         assert!(confirm);
@@ -111,23 +131,164 @@ fn finish_steps(db: &mut Store, owner: i64, plan: &Value, receiver: &Receiver) {
             }
         }
         if task == "D" {
-            assert!(!input.contains("复测失败") && !input.contains("人工决定"));
+            assert!(input.contains("逐项回查原件") && input.contains("人工决定"));
+            assert!(!input.contains("r2 改动涉及") && !input.contains("构建 r2"));
+            for source in plan["material_check"]["sources"].as_array().unwrap() {
+                assert!(input.contains(source["digest"].as_str().unwrap()));
+            }
             own = citations.clone();
         } else {
             citations.extend(own.clone());
         }
-        let result = own.join("。");
+        let mut result = own.join("\n");
+        if task == "D" {
+            result = format!("{}\n{result}", summary.unwrap());
+        }
         db.delta(worker.request.ticket, &result);
         db.finish(worker.request.ticket, Ok(())).unwrap();
         let receipt = db.worker_report(owner, &worker.id, 0, 2000).unwrap();
-        db.review_cooperation(
+        let decision = db.review_cooperation(
             owner,
             &json!({"plan_id":plan["id"],"task_id":task,
            "source_version":receipt["task_result"]["source"]["version"],"conflicts":[],
            "criteria":[{"id":"evidence","passed":true,"reason":"核对来源","refs":own}]}),
-        )
-        .unwrap();
+        )?;
+        assert_eq!(decision["accepted"], true);
     }
+    Ok(())
+}
+
+#[test]
+fn rejects_wrong_summary_even_with_every_citation_and_a_positive_review() {
+    let data = pilot();
+    for (case, summary) in [
+        (1, "目标 r1\ncheckout 通过\nrefund 通过"),
+        (1, "目标 r2\ncheckout 通过\nrefund 通过\n已批准发布"),
+        (1, "目标 r2\ncheckout 通过\ncheckout 通过"),
+        (1, "目标 r2\ncheckout 通过"),
+        (2, "目标 r2\ncheckout 通过\nrefund 通过"),
+        (3, "目标 r2\ncheckout 通过\nrefund 失败"),
+        (4, "目标 r2\ncheckout 通过\nrefund 通过"),
+    ] {
+        let (mut db, owner, receiver, _) = fixture(&data["cases"][case], &data["materials"]);
+        let plan = bind(&db, owner, &receiver);
+        let error = run_steps(&mut db, owner, &plan, &receiver, Some(summary)).unwrap_err();
+        assert!(error.contains("汇总与原件不一致"), "{error}");
+        let current = db.cooperation_status(owner).unwrap();
+        assert_eq!(current["tasks"][3]["accepted"], false);
+        assert_eq!(current["tasks"][3]["decisions"], json!([]));
+        assert!(db.board_proposal(owner, &json!({}), true).is_err());
+    }
+}
+
+#[test]
+fn an_old_excerpt_only_approval_cannot_authorize_originals_or_close_a_plan() {
+    let data = pilot();
+    let (mut db, owner, receiver, _) = fixture(&data["cases"][1], &data["materials"]);
+    let plan = bind(&db, owner, &receiver);
+    finish_steps(&mut db, owner, &plan, &receiver);
+    let approved = db.board_proposal(owner, &json!({}), true).unwrap();
+    db.db.execute("UPDATE native_cooperation SET data=json_remove(data,'$.materials.item_review') WHERE owner=?",[owner]).unwrap();
+    let status = db.cooperation_status(owner).unwrap();
+    assert_eq!(status["material_check"]["status"], "stale_input");
+    assert!(
+        db.complete_board(owner, &json!({"reviewed_board":approved}))
+            .is_err()
+    );
+    assert!(db.claim_selection(owner, "D").is_err());
+    let scope = sent(&db, owner);
+    let review = db.coverage_proposal(owner, &scope, &receiver).unwrap();
+    assert_eq!(review["recheck_tasks"], json!(["A", "B", "C", "D"]));
+    let next = db
+        .create_coverage(owner, &scope, &receiver, &review)
+        .unwrap();
+    assert_eq!(next["tasks"][3]["goal"], SUMMARY_GOAL);
+    for task in next["tasks"].as_array().unwrap() {
+        assert_eq!(task["accepted"], false);
+        assert_eq!(task["next_attempt"], 2);
+    }
+}
+
+#[test]
+fn old_passing_build_and_current_failure_are_distinct_from_missing_evidence() {
+    let data = pilot();
+    let case = json!({"allow":["change-2", "rule-1", "test-old", "test-conflict"]});
+    let (mut db, owner, receiver, ids) = fixture(&case, &data["materials"]);
+    let plan = bind(&db, owner, &receiver);
+    let claims = &plan["material_check"]["claims"];
+    assert_eq!(claims[0]["verdict"], "missing");
+    assert_eq!(claims[1]["verdict"], "failed");
+    assert_eq!(claims[1]["failed_by"], json!([ids[3]]));
+    for row in claims.as_array().unwrap() {
+        assert_eq!(row["passed_by"], json!([]));
+        assert_eq!(row["excluded_by"], json!([ids[2]]));
+    }
+    run_steps(
+        &mut db,
+        owner,
+        &plan,
+        &receiver,
+        Some("目标 r2\nrefund 失败\ncheckout 缺证"),
+    )
+    .unwrap();
+    assert!(db.board_proposal(owner, &json!({}), true).is_err());
+}
+
+#[test]
+fn summary_dispatch_rechecks_explicit_document_fields_and_receiver() {
+    let data = pilot();
+    let (mut db, owner, receiver, ids) = fixture(&data["cases"][4], &data["materials"]);
+    let plan = bind(&db, owner, &receiver);
+    run_steps(&mut db, owner, &plan, &receiver, None).unwrap();
+    let mut args = db.claim_selection(owner, "D").unwrap();
+    let (brief, confirm) = db.reviewed_plan_brief(owner, &args).unwrap();
+    assert!(confirm);
+    let rows = brief
+        .lines()
+        .filter(|line| line.starts_with('{'))
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), ids.len());
+    for row in &rows {
+        let source = &row["source"];
+        let doc = &row["document"];
+        assert_eq!(source["kind"], doc["kind"]);
+        assert_eq!(source["revision"], doc["revision"]);
+        assert_eq!(source["tested"], doc["tested"]);
+        assert_eq!(doc.get("text").is_some(), source["kind"] == "policy");
+        assert!(ids.contains(&source["id"].as_str().unwrap().to_owned()));
+        if source["id"] == ids[3] {
+            assert_eq!(doc["failed"], json!(["refund"]));
+        }
+    }
+    assert!(!brief.contains("复测失败") && !brief.contains("OTHER-9135"));
+    args["approved_brief"] = json!(brief);
+    assert!(
+        db.dispatch_worker(owner, "D", "D", &brief, &brief, Some(&args))
+            .is_err()
+    );
+    args["handoff_receiver"] = json!({"fingerprint":receiver.fingerprint()});
+    let scope = sent(&db, owner);
+    db.revoke_receiver_category(&receiver, LocalFilesDisclosure)
+        .unwrap();
+    assert!(
+        db.check_coverage_scope(owner, &scope, Some(&receiver), "spawn_worker", &args)
+            .is_err()
+    );
+    db.grant_receiver_category(&receiver, LocalFilesDisclosure)
+        .unwrap();
+    let mut changed = data["materials"]["test-conflict"].clone();
+    changed["text"] = json!("同一版本的文字更正");
+    replace(&db, &ids[3], &changed);
+    assert!(
+        db.dispatch_worker(owner, "D", "D", &brief, &brief, Some(&args))
+            .is_err()
+    );
+    assert_eq!(db.workers(Some(owner)).unwrap().len(), 3);
+    assert_eq!(
+        db.cooperation_status(owner).unwrap()["material_check"]["stale_tasks"],
+        json!(["B", "D"])
+    );
 }
 
 #[test]
@@ -223,8 +384,21 @@ fn seven_material_cases_use_selected_documents_and_recheck_before_commit() {
             }
             assert!(db.board_proposal(owner, &json!({}), true).is_err());
         } else {
+            assert!(
+                db.board_proposal(owner, &json!({"goal_summary":"已批准发布"}), true)
+                    .is_err()
+            );
+            assert!(
+                db.board_proposal(owner, &json!({"residual_risks":["r1 也通过"]}), true)
+                    .is_err()
+            );
             db.complete_board(owner, &args).unwrap();
-            assert_eq!(db.board(owner).unwrap()["status"], "completed");
+            let board = db.board(owner).unwrap();
+            assert_eq!(board["status"], "completed");
+            assert_eq!(
+                board["completion"]["goal_summary"],
+                "目标 r2 的 2 项验收均有通过记录。发布仍需人工决定。"
+            );
         }
     }
 }
@@ -385,6 +559,9 @@ fn actual_turn_scope_receiver_and_same_revision_body_are_revalidated() {
     );
     let _plan = bind(&db, owner, &receiver);
     let actual = sent(&db, owner);
+    assert!(actual.still_current(&db, owner));
+    assert!(!actual.still_current(&db, other));
+    assert!(!MaterialScope::default().still_current(&db, owner));
     assert!(
         db.check_coverage_scope(
             owner,
@@ -412,6 +589,7 @@ fn actual_turn_scope_receiver_and_same_revision_body_are_revalidated() {
     let args = db.claim_selection(owner, "A").unwrap();
     assert!(db.reviewed_plan_brief(owner, &args).is_ok());
     replace(&db, &ids[0], &data["materials"]["change-2"]);
+    assert!(!actual.still_current(&db, owner));
     let replaced = sent(&db, owner);
     assert!(
         db.check_coverage_scope(
@@ -435,10 +613,27 @@ fn actual_turn_scope_receiver_and_same_revision_body_are_revalidated() {
     );
     assert!(db.reviewed_plan_brief(owner, &args).is_err());
     select(&db, owner, &json!([]));
+    assert!(MaterialScope::default().still_current(&db, owner));
+    assert!(!replaced.still_current(&db, owner));
     assert_eq!(
         db.cooperation_status(owner).unwrap()["material_check"]["status"],
         "stale_input"
     );
+    for mode in ["manual", "auto", "all"] {
+        db.host_update(owner, &json!({"updates":{"knowledge_selection_mode":mode}}))
+            .unwrap();
+        let row = db.host_row(owner).unwrap();
+        let (_,_,one_turn) = db.host_context_with_materials(&row,&json!({
+            "thread_id":row["id"],"chat_context":{"automatic_knowledge":false,"knowledge_ids":[ids[0]]}
+        })).unwrap();
+        assert!(one_turn.docs.is_empty());
+        assert!(!one_turn.still_current(&db, owner));
+        assert!(db.coverage_proposal(owner, &one_turn, &receiver).is_err());
+        assert_eq!(
+            MaterialScope::default().still_current(&db, owner),
+            mode != "all"
+        );
+    }
     assert!(db.reviewed_plan_brief(owner, &args).is_err());
     for invalid in [
         json!({"material_review":"test_coverage","tasks":[]}),

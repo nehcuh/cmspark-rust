@@ -4,7 +4,7 @@ import { createElement as h } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { MaterialCheckCard, MaterialCheckHelp, openMaterialPanel } from "../src/sidepanel/components/MaterialCheckCard"
 import { readBoardView } from "../src/sidepanel/utils/board-view"
-import { readMaterialCheck, toolMaterialCheck, type MaterialCheck } from "../src/sidepanel/utils/material-check"
+import { readMaterialCheck, compareMaterialCopy, toolMaterialCheck, type MaterialCheck } from "../src/sidepanel/utils/material-check"
 import { initialState } from "../src/sidepanel/store/agentStore"
 import { mountPanel } from "./helpers/mount-sidepanel"
 
@@ -90,6 +90,26 @@ test("old snapshots are unchanged and invalid or unrelated results cannot manufa
     { ...complete, sources: [change, policy, failed] }, { ...conflict, status: "unexpected" }]) {
     assert.equal(readMaterialCheck(raw)?.status, "unavailable")
   }
+})
+
+test("live sources open only a matching selected version, exclusions never count as passing",async()=>{
+  const body = '{"revision":"t1"}'
+  const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(body))),
+    b=>b.toString(16).padStart(2,"0")).join("")
+  const old = { ...failed, digest, tested:"r1", revision:"t1" }
+  const mixed = {...complete,sources:[...complete.sources,old],
+    claims:claims.map(c=>({...c,verdict:"passed",excluded_by:[old.id]}))}
+  const view=readMaterialCheck(mixed)!
+  if (view.status!=="materials_complete") throw Error("expected a complete check")
+  assert.equal(await compareMaterialCopy(view.claims[0].excluded[0],body),true)
+  assert.equal(await compareMaterialCopy(view.claims[0].excluded[0],body+" "),false)
+  assert.match(render(view).all,/构建不同，已排除.*第二轮复测.*查看原件/)
+  assert.doesNotMatch(render(view,true).all,/查看原件/)
+  assert.doesNotMatch(render(view,false,true).all,/查看原件/)
+  for(const c of [{verdict:"failed"},{excluded_by:[passed.id]},{excluded_by:["other"]},{passed_by:[old.id]}]){
+    assert.equal(readMaterialCheck({...mixed,claims:[mixed.claims[0],{...mixed.claims[1],...c}]})?.status,"unavailable")
+  }
+  assert.equal(readMaterialCheck({...mixed,status:"incomplete"})?.status,"unavailable")
 })
 
 test("user shortcuts only open the board or the document picker", () => {

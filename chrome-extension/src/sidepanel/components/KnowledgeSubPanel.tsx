@@ -4,6 +4,8 @@ import { DOCUMENT_ACCEPT } from "../../shared/file-formats"
 import { useState, useRef, useEffect, useMemo } from "react"
 import { useSiteGroups } from "../hooks/useSiteGroups"
 import { taskSelection } from "../utils/task-scope"
+import { compareMaterialCopy, type Source } from "../utils/material-check"
+import { openMaterialPanel } from "./MaterialCheckCard"
 import { useAgentStore } from "../store/agentStore"
 import { tokens } from "../ui/tokens"
 import { SectionHeader } from "../ui/SectionHeader"
@@ -48,6 +50,7 @@ export function KnowledgeSubPanel() {
   const [manageMode, setManageMode] = useState(false)
   const [selectedForDelete, setSelectedForDelete] = useState<Set<string>>(new Set())
   const [focusId, setFocusId] = useState<string | null>(null)
+  const [evidence, setEvidence] = useState<Source>()
   /** #274: 视图切换 站点|文件夹（默认文件夹 — 用户要的组织维度）。 */
   const [viewMode, setViewMode] = useState<"folder" | "site">("folder")
   /** #274: 手风琴展开状态（文件夹路径集合）。 */
@@ -78,8 +81,9 @@ export function KnowledgeSubPanel() {
 
   useEffect(() => {
     const onFocus = (e: Event) => {
-      const id = (e as CustomEvent<{ id?: string }>).detail?.id
+      const { id, evidence } = (e as CustomEvent<{ id?: string; evidence?: Source }>).detail || {}
       if (!id) return
+      setEvidence(evidence?.id === id ? evidence : undefined)
       setQuery("")
       setFocusId(id)
       chrome.runtime.sendMessage({ type: "knowledge.get", id })
@@ -244,6 +248,7 @@ export function KnowledgeSubPanel() {
   }
 
   const openDoc = (id: string) => {
+    setEvidence(undefined)
     setFocusId(id)
     chrome.runtime.sendMessage({ type: "knowledge.get", id })
   }
@@ -1163,12 +1168,12 @@ export function KnowledgeSubPanel() {
       {state.knowledgeDocs.length > 0 && filteredDocs.length === 0 && (
         <div style={styles.emptyText}>无匹配「{query}」的知识</div>
       )}
-      <KnowledgeReaderSheet />
+      <KnowledgeReaderSheet evidence={evidence} />
     </div>
   )
 }
 
-function KnowledgeReaderSheet() {
+function KnowledgeReaderSheet({ evidence }: { evidence?: Source }) {
   const { state, dispatch } = useAgentStore()
   const doc = state.knowledgeViewer
   const suggest = state.knowledgeSuggest
@@ -1176,6 +1181,16 @@ function KnowledgeReaderSheet() {
   const [description, setDescription] = useState("")
   const [tags, setTags] = useState("")
   const [body, setBody] = useState("")
+  const source = evidence && evidence.id === (doc?.id || doc?.name) ? evidence : undefined
+  const [comparison, setComparison] = useState<{ source: Source; body: string; matches: boolean }>()
+  useEffect(() => {
+    if (!source || !doc || doc.truncated) return
+    let active = true
+    compareMaterialCopy(source, body).catch(() => false).then(matches => {
+      if (active) setComparison({ source, body, matches })
+    })
+    return () => { active = false }
+  }, [source, doc, body])
   // #272 user-dirty: 建议说明/标签 fills only fields the user hasn't edited.
   const dirtyRef = useRef<{ description: boolean; tags: boolean }>({ description: false, tags: false })
   // N5/F1: 「AI 建议」 badge lights only for fields the suggestion actually wrote.
@@ -1228,7 +1243,7 @@ function KnowledgeReaderSheet() {
   }, [suggestPending, dispatch])
   if (!doc) return null
   const tooBigToExport = doc.truncated || doc.char_count > 512 * 1024
-  const readOnly = !!doc.builtin
+  const readOnly = !!doc.builtin || !!source
   return (
     <div
       role="dialog"
@@ -1256,6 +1271,16 @@ function KnowledgeReaderSheet() {
         }}
         onClick={(e) => e.stopPropagation()}
       >
+        {source && <div style={{ padding: 10, fontSize: 13, background: tokens.bgMuted, overflowWrap: "anywhere" }}>
+          <strong>核对时的原件版本 {source.revision}{source.tested && " · 测试构建 " + source.tested}</strong>
+          <div role="status">{doc.truncated ? "原件显示不全，无法比对。" :
+            comparison?.source !== source || comparison.body !== body ? "正在核对原件…" :
+            comparison.matches ? "读取时正文与核对记录一致。" : "当前正文与核对记录不一致或无法比对，请重新核对。"}</div>
+          <button type="button" onClick={() => {
+            dispatch({ type: "SET_KNOWLEDGE_VIEWER", doc: null })
+            openMaterialPanel("board")
+          }}>返回任务板</button>
+        </div>}
         <strong style={{ fontSize: 13 }}>正文</strong>
         <label style={{ display: "block", fontSize: 11, marginTop: 8 }}>标题</label>
         <input value={title} disabled={readOnly} onChange={(e) => setTitle(e.target.value)} style={{ width: "100%", fontSize: 12, padding: 6 }} />

@@ -2,8 +2,8 @@
 // argument is never a receipt. In particular, a stale receipt has no sources.
 const statuses = ["materials_complete", "records_absent", "incomplete", "conflict", "version_mismatch"] as const
 type Status = (typeof statuses)[number]
-export type Source = { id: string; kind: "change" | "test" | "policy"; revision: string; tested?: string }
-type Claim = { item: string; passed: Source[]; failed: Source[] }
+export type Source = { id: string; kind: "change" | "test" | "policy"; revision: string; tested?: string; digest?: string }
+type Claim = { item: string; passed: Source[]; failed: Source[]; excluded: Source[] }
 export type MaterialCheck =
   | { status: "unavailable" }
   | { status: "stale_input"; target: string; stale: string[] }
@@ -29,8 +29,9 @@ export function readMaterialCheck(value: unknown): MaterialCheck | undefined {
     if (!record(entry)) return invalid
     const { kind, id, revision, tested } = entry
     if (!label(id) || refs.some(s => s.id === id) || !label(revision)) return invalid
-    if (kind === "test" && label(tested)) refs.push({ id, kind, revision, tested })
-    else if (kind === "change" || kind === "policy") refs.push({ id, kind, revision })
+    const stamp = typeof entry.digest === "string" && /^[0-9a-f]{64}$/.test(entry.digest) ? {digest: entry.digest} : {}
+    if (kind === "test" && label(tested)) refs.push({ id, kind, revision, tested, ...stamp })
+    else if (kind === "change" || kind === "policy") refs.push({ id, kind, revision, ...stamp })
     else return invalid
   }
   if (refs.filter(s => s.kind === "change").length !== 1 || !refs.some(s => s.kind === "change" && s.revision === target)) return invalid
@@ -44,12 +45,27 @@ export function readMaterialCheck(value: unknown): MaterialCheck | undefined {
     const tests = (ids: string[]) => refs.filter(s => s.kind === "test" && s.tested === target && ids.includes(s.id))
     const passed = tests(c.passed_by), failed = tests(c.failed_by)
     if (passed.length !== c.passed_by.length || failed.length !== c.failed_by.length) return invalid
-    rows.push({ item: c.item, passed, failed })
+    const ids = c.excluded_by === undefined ? [] : c.excluded_by
+    if (!labels(ids)) return invalid
+    const excluded = refs.filter(s => s.kind === "test" && s.tested !== target && ids.includes(s.id))
+    if (excluded.length !== ids.length) return invalid
+    const verdict = passed.length ? failed.length ? "conflict" : "passed" : failed.length ? "failed" : "missing"
+    if (c.verdict !== undefined && c.verdict !== verdict) return invalid
+    rows.push({ item: c.item, passed, failed, excluded })
   }
   const observed = [...new Set(refs.flatMap(s => s.tested ? [s.tested] : []))]
   // Never show a reassuring headline if the named evidence doesn't support it.
-  if (status === "materials_complete" && rows.some(c => !c.passed.length || c.failed.length)) return invalid
+  const expected = !observed.length ? "records_absent" : !observed.includes(target) ? "version_mismatch"
+    : rows.some(c => c.passed.length && c.failed.length) ? "conflict"
+    : rows.some(c => !c.passed.length) ? "incomplete" : "materials_complete"
+  if (status !== expected) return invalid
   return { status: status as Status, target, sources: refs, claims: rows, observed }
+}
+
+export async function compareMaterialCopy(ref: Source, body: string): Promise<boolean> {
+  if (!ref.digest) return false
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body))
+  return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2,"0")).join("") === ref.digest
 }
 
 export function toolMaterialCheck(tool: unknown): MaterialCheck | undefined {

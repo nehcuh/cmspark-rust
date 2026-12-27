@@ -6,12 +6,15 @@
 // material-b work-b history; exit desktop, archive-offline, restart/reconnect,
 // archive-rejoin manual decline quit. Approve each requested fixture step in
 // the desktop. Use --steps for manual progress. No product RPCs or DB writes.
+// With --combine-handback only, use "启动并允许收取一次" on each spawn.
+// No separate approval should be needed for its first unpaged collection.
 import { randomUUID } from "node:crypto"
 import assert from "node:assert/strict"
 import { setTimeout as delay } from "node:timers/promises"
 import { wait } from "./installed-chrome-pipe.mjs"
 
 const baseline = process.argv.includes("--baseline")
+const combined = process.argv.includes("--combine-handback")
 const first = "请为青松春季出行提出并行分工"
 const advice = {reason:"两项行程可以分别核对",subtasks:["青松春季车次","青松春季餐食"]}
 const answer = "请查看分工建议，尚未分派。"
@@ -44,13 +47,24 @@ function action(round,kind,key=0) {
     "新任务待分派",plan]
   if(kind==="spawn")return ["请启动"+title,"spawn_worker",
     {plan_id:plans[round],plan_task_id:step,plan_task_attempt:1},"正在核对"+title,
-    data=>{assert(data.started && data.worker_id && !report);workers[round+key]={id:data.worker_id}}]
+    data=>{
+      assert(data.started && data.worker_id && !report)
+      if(combined) {
+        assert.equal(data.handback_once?.worker_id,data.worker_id)
+        assert.equal(data.handback_once.request,"collect_handback")
+        assert.equal(data.handback_once.max_chars,2000)
+        assert.equal(data.handback_once.expires_in_seconds,300)
+        assert.equal(data.handback_once.automatic_dispatch,false)
+      } else assert.equal(data.handback_once,undefined)
+      workers[round+key]={id:data.worker_id}
+    }]
   if(kind==="collect")return ["请收取"+title+"结果","collect_handback",
     {worker_id:report.id},"已收取"+title,data=>{
       assert.equal(data.task_result.plan_id,plans[round])
       assert.equal(data.task_result.plan_task_id,step)
       assert.equal(data.report,result(round,key))
       assert.equal(data.task_result.source.thread_id,report.id)
+      assert.equal(data.used_handback_once,combined?true:undefined)
       report.version=data.task_result.source.version
       assert(report.version)
     }]
@@ -215,7 +229,8 @@ export function sequentialSteps(steps,{panel,pipe,dom,tap,visible,contains,compo
     await wait(label+" confirmation and reply",()=>flight.checked&&(kind!=="spawn"||flight.worker),140000)
     await wait(label+" in original conversation",async()=>await idle()&&await chat(spec[3]),18000)
     assert.equal(outcomes.length-index,kind==="spawn"?3:2)
-    pass(label+" "+spec[1]+" checked actual request, scope and result")
+    pass(label+" "+spec[1]+" checked actual request, scope and result"+
+      (combined && kind==="collect"?" with matching one-time handback":""))
     finished.add(label)
     flight=null
   }
@@ -230,6 +245,7 @@ export function sequentialSteps(steps,{panel,pipe,dom,tap,visible,contains,compo
     await wait(task+" closed task",async()=>await done(n,n)&&await pipe.buttons(panel,"开始下一项任务"),13000)
     assert((await state()).includes(task==="A"?first:second))
     pass(task+" completed with its own verified fact and explicit close")
+    if(combined) pass(task+" confirmed "+n+" scoped handbacks, no separate first-page approval")
   }
   steps.set("check-a",()=>run("status"))
   steps.set("work-a",async()=>{await work(0);await work(1);await finish()})

@@ -30,6 +30,35 @@ fn comparison() -> Work {
     }
 }
 #[test]
+fn merge_rechecks_actual_sources_and_rejects_versions_from_another_excerpt() {
+    let mut work = comparison();
+    work.materials[0].text = "r12 结算通过，未测退款".into();
+    let mut previous = Outcome::default();
+    let response = |v: &str| {
+        json!({"items":[{"source":1,"quote":"结算通过","text":format!("{v} 的结算通过")}]})
+            .to_string()
+    };
+    for _ in 0..3 {
+        work.accept(&mut previous, &response("r12"), Duration::ZERO)
+            .unwrap();
+    }
+    let (_, packet) = work.request(&previous.rows).unwrap();
+    assert_eq!(packet["materials"][0]["text"], "r12 结算通过，未测退款");
+    assert!(packet["check"].as_str().unwrap().contains("逐项回查原件"));
+    assert_eq!(
+        packet["materials"][0]["excerpt_id"].as_str().unwrap().len(),
+        12
+    );
+    assert!(
+        work.accept(&mut previous, &response("r1"), Duration::ZERO)
+            .is_err()
+    );
+    assert_eq!(previous.rows.len(), 3);
+    previous.rows[2].items[0].quote = "退款通过".into();
+    assert!(work.request(&previous.rows).is_err());
+}
+
+#[test]
 fn comparison_requires_quotes_and_isolates_roles() {
     let w = comparison();
     let mut outcome = Outcome::default();

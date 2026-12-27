@@ -359,6 +359,14 @@ impl Plan {
         // reviewed again as if it had been produced from replacement inputs.
         let stale = old.changed_tasks(&binding);
         for task in &mut self.tasks {
+            // Old plans used excerpt-only summaries. Replace the instructions
+            // at explicit recheck, never while restoring history.
+            if task.id == "D" {
+                task.goal = super::materials::SUMMARY_GOAL.into();
+            }
+            for criterion in &mut task.criteria {
+                criterion.description = super::materials::CITATION.into();
+            }
             if stale.contains(&task.id.as_str()) {
                 task.decisions.clear();
                 task.conflicts.clear();
@@ -638,6 +646,15 @@ impl Plan {
         Ok(reports)
     }
 
+    pub(super) fn summary_worker(&self) -> Result<&str, String> {
+        self.tasks
+            .iter()
+            .find(|t| t.id == "D" && self.accepted(t))
+            .and_then(|t| t.attempts.last())
+            .map(|a| a.worker_id.as_str())
+            .ok_or_else(|| "BOARD_PENDING".to_owned())
+    }
+
     pub(crate) fn preview(&self, args: &Value) -> Result<String, String> {
         let (index, attempt) = self.resolve(args)?;
         let task = &self.tasks[index];
@@ -899,7 +916,11 @@ impl Plan {
             if criterion.passed
                 && let Some(binding) = &self.materials
             {
-                binding.require_citations(&task.id, &criterion.refs)?;
+                binding.require_citations(
+                    &task.id,
+                    &criterion.refs,
+                    attempt.report.as_deref().ok_or("NO_REPORT")?,
+                )?;
             }
             if criterion.passed
                 && criterion.refs.iter().all(|r| r == &attempt.message)

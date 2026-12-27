@@ -51,6 +51,10 @@ export function MaterialCheckCard({ check, history = false, archived = false, do
     const name = duplicate ? title + "（" + s.id + "）" : title || s.id
     return <span key={s.id} style={{ display: "block" }}>
       <bdi>{name}</bdi> · 版本 <bdi>{s.revision}</bdi>{s.tested && <> · 测试构建 <bdi>{s.tested}</bdi></>}
+      {!history && !archived && !readOnly && title && s.digest && <button type="button"
+        aria-label={"查看原件 " + name + " 版本 " + s.revision}
+        style={{ ...button, paddingInline: 6 }}
+        onClick={() => window.dispatchEvent(new CustomEvent("cmspark:open-knowledge", { detail: { id: s.id, evidence: s } }))}>查看原件</button>}
     </span>
   }
   const claims = "claims" in check ? check.claims : []
@@ -71,13 +75,16 @@ export function MaterialCheckCard({ check, history = false, archived = false, do
     {check.status === "records_absent" && <div>是否已执行测试仍需确认。</div>}
     {check.status === "version_mismatch" && <div>现有测试针对 {check.observed.join("、")}，不能作为 {check.target} 的通过依据。</div>}
     {gaps.map(c => <div key={c.item} style={{ marginBlock: 6 }}>
-      <strong><bdi>{c.item}</bdi> · {c.passed.length ? "结果冲突" : "缺少通过记录"}</strong>
+      <strong><bdi>{c.item}</bdi> · {c.passed.length ? "结果冲突" : c.failed.length ? "有失败记录" : "缺少通过记录"}</strong>
       {c.passed.length > 0 && <div>记录为通过{c.passed.map(source)}</div>}
       {c.failed.length > 0 && <div>记录为失败{c.failed.map(source)}</div>}
+      {c.excluded.length > 0 && <div>构建不同，已排除{c.excluded.map(source)}</div>}
     </div>)}
     {covered.length > 0 && <details>
       <summary style={{ cursor: "pointer" }}>已有通过记录（{covered.length} 项）</summary>
-      {covered.map(c => <div key={c.item}><strong>{c.item}</strong>{c.passed.map(source)}</div>)}
+      {covered.map(c => <div key={c.item}><strong>{c.item}</strong>{c.passed.map(source)}
+        {c.excluded.length > 0 && <div>构建不同，已排除{c.excluded.map(source)}</div>}
+      </div>)}
     </details>}
     {"sources" in check && <details>
       <summary style={{ cursor: "pointer" }}>核对来源（{check.sources.length} 份）</summary>

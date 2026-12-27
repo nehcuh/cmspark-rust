@@ -161,7 +161,7 @@ export function ContextPanelHostProvider({
   const transitionRef = useRef<Promise<boolean> | null>(null)
   const targetRef = useRef<ContextPanelId | null>(null)
   const transitionVersion = useRef(0)
-  const pendingKnowledgeFocus = useRef<string | null>(null)
+  const pendingKnowledgeFocus = useRef<{ id: string; evidence?: import("../utils/material-check").Source } | null>(null)
   const { state, dispatch } = useAgentStore()
   const activeThreadId = state.activeThreadId
   const activeThreadRef = useRef(activeThreadId)
@@ -266,14 +266,17 @@ export function ContextPanelHostProvider({
     }
     window.addEventListener("cmspark:open-context-panel", onOpen as EventListener)
     const onKnowledge = (e: Event) => {
-      const id = (e as CustomEvent<{ id?: string }>).detail?.id
-      if (id) pendingKnowledgeFocus.current = id
-      openPanelForce("knowledge")
+      const detail = (e as CustomEvent<typeof pendingKnowledgeFocus.current>).detail
+      if (!detail?.id) return
+      pendingKnowledgeFocus.current = detail
+      void openPanelForce("knowledge").then(ok => {
+        if (!ok && pendingKnowledgeFocus.current === detail) pendingKnowledgeFocus.current = null
+      })
     }
     window.addEventListener("cmspark:open-knowledge", onKnowledge as EventListener)
     const onGraphDoc = (msg: { type?: string; id?: string }) => {
       if (msg?.type !== "knowledge_graph.doc_selected" || !msg.id) return
-      pendingKnowledgeFocus.current = msg.id
+      pendingKnowledgeFocus.current = { id: msg.id }
       openPanelForce("knowledge")
     }
     chrome.runtime.onMessage.addListener(onGraphDoc)
@@ -286,10 +289,10 @@ export function ContextPanelHostProvider({
 
   useEffect(() => {
     if (activePanel !== "knowledge") return
-    const id = pendingKnowledgeFocus.current
-    if (!id) return
+    const detail = pendingKnowledgeFocus.current
+    if (!detail) return
     pendingKnowledgeFocus.current = null
-    window.dispatchEvent(new CustomEvent("cmspark:focus-knowledge", { detail: { id } }))
+    window.dispatchEvent(new CustomEvent("cmspark:focus-knowledge", { detail }))
   }, [activePanel])
 
   const api = useMemo<ContextPanelHostApi>(

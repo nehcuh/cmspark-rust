@@ -99,6 +99,22 @@ struct Pending {
 }
 
 impl Pending {
+    fn into_fleet(self, request: Request, reply: Sender<Reply>) -> super::super::fleet::Command {
+        super::super::fleet::Command {
+            thread: self.thread,
+            peer: self.peer,
+            tool: request.name,
+            args: request.params,
+            reply,
+            cancel: self.cancel,
+            sent: self.sent,
+            op_id: self.op_id,
+            active_clock: self.active_clock,
+            dispatch_gate: self.dispatch_gate,
+            terminal_outcome: self.terminal_outcome,
+        }
+    }
+
     fn local(&self) -> bool {
         // Drain has no work left, but still holds a real browser tab.
         self.work
@@ -131,6 +147,7 @@ impl Pending {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingConfirmationView {
+    pub can_combine_handback: bool,
     pub(in crate::host) peer: u64,
     pub confirmation_id: String,
     pub thread: String,
@@ -464,6 +481,10 @@ impl Calls {
                     })
                 );
                 Some(PendingConfirmationView {
+                    can_combine_handback: p.receiver.is_some()
+                        && p.remote_notice.is_none()
+                        && matches!(req.local, Some(super::library::Read::Fleet))
+                        && super::super::fleet::can_combine_handback(req.name, &req.params),
                     peer: p.peer,
                     confirmation_id: id.clone(),
                     thread: p.thread.clone(),
@@ -482,6 +503,34 @@ impl Calls {
             })
             .collect()
     }
+    // Only consume the just-prepared local request before any frame is emitted.
+    // No synthetic response, and the ordinary desktop/Cockpit path remains
+    // unchanged for every request without explicit one-shot consent.
+    pub(super) fn prepared_handback(
+        &mut self,
+        id: &str,
+        peer: u64,
+        parent: &str,
+        worker: &str,
+    ) -> Option<super::super::fleet::Command> {
+        let pending = self.pending.get(id)?;
+        let (req, _) = pending.work.as_ref()?;
+        if !pending.matches(peer, true)
+            || pending.thread != parent
+            || pending.expired(Instant::now())
+            || pending.remote_notice.is_some()
+            || !matches!(req.local, Some(super::library::Read::Fleet))
+            || req.name != "collect_handback"
+            || req.params != json!({"worker_id":worker})
+        {
+            return None;
+        }
+        let mut p = self.pending.remove(id)?;
+        let (req, tx) = p.work.take()?;
+        p.active_clock.end_approval();
+        Some(p.into_fleet(req, tx))
+    }
+
     /// Single-winner settlement invoked by Desktop GPUI inline approval card:
     /// shares the exact same `self.pending.remove(id)` latch as Chrome Cockpit's
     /// `security.confirmation.response` so only the first decision settles!
@@ -1425,19 +1474,7 @@ impl Calls {
                         return out;
                     }
                     if matches!(req.local, Some(super::library::Read::Fleet)) {
-                        self.approved = Some(super::super::fleet::Command {
-                            thread: p.thread,
-                            peer,
-                            tool: req.name,
-                            args: req.params,
-                            reply: tx,
-                            cancel: p.cancel,
-                            sent: p.sent,
-                            op_id: p.op_id,
-                            active_clock: p.active_clock,
-                            dispatch_gate: p.dispatch_gate,
-                            terminal_outcome: p.terminal_outcome,
-                        });
+                        self.approved = Some(p.into_fleet(req, tx));
                         return out;
                     }
                     if let Some(read) = req.local {

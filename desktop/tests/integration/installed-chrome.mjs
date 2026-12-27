@@ -1,7 +1,7 @@
 // Run with CMSPARK_TEST_CHROME pointing to Chrome for Testing and the production
 // extension already built. This manual harness never drives the desktop, touches
-// the clipboard or attaches to an existing browser. Only --blind-pilot forwards
-// exact, expected test prompts to an explicitly loaded model on loopback.
+// the clipboard or attaches to an existing browser. --blind-pilot and
+// --local-summary explicitly opt in to generation on a loopback model.
 import { spawn, execFileSync } from "node:child_process"
 import { createHash, X509Certificate } from "node:crypto"
 import { once } from "node:events"
@@ -223,7 +223,7 @@ function modelHandler(origin, outcomes) {
         res.writeHead(400).end()
         return
       }
-      const result = pilot ? await pilot.receive(request) : reply(request, origin)
+      const result = pilot ? await pilot.receive(request) : await reply(request, origin)
       // Log only our fixed response labels, never a request, title or message.
       outcomes.push(result.tool_calls?.[0].function.name || result.fixtureLabel || result.content)
       delete result.fixtureLabel

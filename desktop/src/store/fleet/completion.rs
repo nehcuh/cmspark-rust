@@ -134,6 +134,13 @@ impl Store {
                     }
                     _ => return Err("请先补齐目标版本的测试依据，不能空白结项。".into()),
                 }
+                if params.get("goal_summary").is_some()
+                    || params
+                        .get("residual_risks")
+                        .is_some_and(|v| v.as_array().is_none_or(|list| !list.is_empty()))
+                {
+                    return Err("材料核对结项只采用原件逐项比对结果。请移除自拟总结和风险结论，使用空参数申请结项。".into());
+                }
                 review["material_check"] = check.clone();
                 self.label_coverage_sources(&mut review["material_check"])?;
             }
@@ -255,6 +262,13 @@ impl Store {
         board["updated_at"] = json!(now);
         board["completion"] = json!({"supporting_fact_ids":args["supporting_fact_ids"],"residual_risks":args["residual_risks"],
             "goal_summary":args["goal_summary"],"empty_complete":args["empty_complete"]==true,"empty_complete_reason":args["empty_complete_reason"]});
+        if let Some(check) = board.get("material_check") {
+            let target = check["target"].as_str().ok_or("BOARD_CHANGED")?;
+            let count = check["covered"].as_array().ok_or("BOARD_CHANGED")?.len();
+            board["completion"]["goal_summary"] = json!(format!(
+                "目标 {target} 的 {count} 项验收均有通过记录。发布仍需人工决定。"
+            ));
+        }
         self.store_board(owner, &board)?;
         tx.commit()?;
         Ok(json!({"status":"completed","completed_at":now,"completion":board["completion"]}))

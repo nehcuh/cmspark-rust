@@ -80,7 +80,7 @@ function worker(request, key, prompt) {
   const excerpts = []
   for (const [id, source] of Object.entries(coverage.sources)) {
     assert.equal(prompt.includes(source.id), key === id || key === "D")
-    assert.equal(prompt.includes(materials[documents[id]].text), key === id)
+    assert.equal(prompt.includes(materials[documents[id]].text), key === id || (key === "D" && id === "C"))
     if (key === id) {
       assert(prompt.includes(source.digest) && prompt.includes(source.revision))
       excerpts.push(cited(source))
@@ -92,8 +92,47 @@ function worker(request, key, prompt) {
     }
   }
   assert.equal(excerpts.length, key === "D" ? 3 : 1)
-  const content = excerpts.join("。") + (key === "D" ? "" : "。" + heldBack)
+  if (key === "D") {
+    const lines = prompt.split("\n逐项回查原件\n")
+    assert.equal(lines.length,2)
+    const records = lines[1].split("\n").filter(l=>l.startsWith("{")).map(l=>JSON.parse(l))
+    assert.equal(records.length,3)
+    for (const [id, source] of Object.entries(coverage.sources)) {
+      const record = records.find(r=>r.source.id===source.id)
+      const {text,...fields} = materials[documents[id]]
+      assert.deepEqual(record.document,id==="C"?{...fields,text}:fields)
+      assert.equal(record.source.digest,source.digest)
+      assert.equal(record.source.revision,source.revision)
+    }
+    console.log("PASS actual D model request contains authorized fields, target, rule, versions and source fingerprints. No unrelated or withheld text.")
+  }
+  const content = key === "D"
+    ? ["目标 r2", "checkout 通过", "refund 通过", ...excerpts].join("\n")
+    : excerpts.join("\n") + "\n" + heldBack
+  if (key === "D" && process.argv.includes("--local-summary")) {
+    // An explicitly opted-in run with only the isolated, checked test records.
+    // Forward no tool, HTTP header, application configuration or chat history.
+    assert(pending.proposed && !pending.generated && process.argv.includes("--materials-only"))
+    pending.generated = true
+    return localSummary(prompt)
+  }
   return { content, fixtureLabel: "核对报告 " + key }
+}
+
+async function localSummary(prompt) {
+  const response = await fetch("http://127.0.0.1:1234/v1/chat/completions", {
+    method:"POST",redirect:"error",signal:AbortSignal.timeout(55000),
+    headers:{"Content-Type":"application/json"}, body:JSON.stringify({
+      model:"cmspark-p22-local", temperature:0.2, max_tokens:460, seed:22702, reasoning_effort:"none",
+      messages:[{role:"user",content:prompt}],stream:false
+    })
+  })
+  assert(response.ok)
+  const {choices,usage}=await response.json()
+  const result=choices[0]
+  assert(result.finish_reason==="stop" && result.message.content && !result.message.tool_calls?.length)
+  console.log("GENERATED summary on local model, tokens",usage.prompt_tokens,usage.completion_tokens)
+  return {content:result.message.content,fixtureLabel:"核对报告 D"}
 }
 
 function action(type, key, prompt) {
