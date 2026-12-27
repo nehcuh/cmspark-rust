@@ -95,6 +95,8 @@ function worker(request, key, prompt) {
   if (key === "D") {
     const lines = prompt.split("\n逐项回查原件\n")
     assert.equal(lines.length,2)
+    assert(prompt.includes("汇总核对范围 · 目标 r2 · 验收项 checkout、refund"))
+    assert(prompt.includes("\n目标 r2\ncheckout ?\nrefund ?\n材料 "))
     const records = lines[1].split("\n").filter(l=>l.startsWith("{")).map(l=>JSON.parse(l))
     assert.equal(records.length,3)
     for (const [id, source] of Object.entries(coverage.sources)) {

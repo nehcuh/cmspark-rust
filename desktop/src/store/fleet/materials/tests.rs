@@ -132,6 +132,8 @@ fn run_steps(
         }
         if task == "D" {
             assert!(input.contains("逐项回查原件") && input.contains("人工决定"));
+            assert!(brief.starts_with("汇总核对范围 · 目标 r2 · 验收项 checkout、refund\n"));
+            assert!(brief.contains("\n目标 r2\ncheckout ?\nrefund ?\n材料 "));
             assert!(!input.contains("r2 改动涉及") && !input.contains("构建 r2"));
             for source in plan["material_check"]["sources"].as_array().unwrap() {
                 assert!(input.contains(source["digest"].as_str().unwrap()));

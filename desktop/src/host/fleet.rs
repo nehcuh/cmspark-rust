@@ -1118,6 +1118,14 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
         if let Some(stamp) = args.get("handoff_receiver") {
             let recipient = label(stamp, "label", 2048)?;
             if args["plan_task_id"] == "D" && brief.lines().any(|l| l == "逐项回查原件") {
+                if let Some(range) = brief
+                    .lines()
+                    .next()
+                    .filter(|line| line.starts_with("汇总核对范围 · "))
+                {
+                    action.push_str(range);
+                    action.push('\n');
+                }
                 action.push_str("汇总将逐项回查所选原件的版本、目标、测试结果和规则正文，并接收已复核的摘录。请核对下方内容。仅本次交接，不授权发布。\n");
             }
             action.push_str(&format!(
