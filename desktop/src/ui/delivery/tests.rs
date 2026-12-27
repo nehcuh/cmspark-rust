@@ -30,6 +30,26 @@ fn comparison() -> Work {
     }
 }
 #[test]
+fn versions_must_agree_with_the_quoted_evidence_in_the_same_excerpt() {
+    let mut work = comparison();
+    work.materials[0].text = "r12 结算通过\nr13 结算失败\nv1.2-v1.3 退款通过".into();
+    let accepts = |q: &str, text: &str| {
+        let response = json!({"items":[{"source":1,"quote":q,"text":text}]}).to_string();
+        work.accept(&mut Outcome::default(), &response, Duration::ZERO)
+            .is_ok()
+    };
+    assert!(!accepts("r12 结算通过", "r13 结算通过"));
+    assert!(!accepts("结算通过", "R13 结算通过"));
+    assert!(!accepts("r12 结算通过", "r12-r13 结算通过"));
+    assert!(!accepts("结算通过", "r14-r15 结算通过"));
+    assert!(!accepts("v1.2-v1.3 退款通过", "v1.2-v1.4 退款通过"));
+    assert!(accepts("r13 结算失败", "R13 结算失败"));
+    assert!(accepts("退款通过", "v1.2-v1.3 退款通过"));
+    assert!(accepts("结算通过", "r12 结算通过"));
+    assert!(accepts("结算通过", "该记录结算通过"));
+}
+
+#[test]
 fn merge_rechecks_actual_sources_and_rejects_versions_from_another_excerpt() {
     let mut work = comparison();
     work.materials[0].text = "r12 结算通过，未测退款".into();

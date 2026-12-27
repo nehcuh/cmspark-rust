@@ -3435,10 +3435,11 @@ impl Workspace {
                 }
             }
         }
+        let launch = matches!(call.name.as_str(), "spawn_worker" | "board_claim_intent")
+            .then(|| (call.ticket, call.op_id.clone()));
         let mut handback = None;
-        if !self.host.dispatch_checked(db, call, live, &mut handback)
-            && let Some((ticket, name, op_id, cell)) = started_op
-        {
+        let dispatched = self.host.dispatch_checked(db, call, live, &mut handback);
+        if !dispatched && let Some((ticket, name, op_id, cell)) = started_op {
             self.host.settle_coordinator_tool_receipt(
                 ticket,
                 &name,
@@ -3456,6 +3457,8 @@ impl Workspace {
         }
         if let Some(command) = handback {
             self.execute_fleet(command, fleet::HandbackChoice::Use);
+        } else if dispatched && let Some((ticket, op)) = launch {
+            self.offer_handback(ticket, &op);
         }
     }
 }

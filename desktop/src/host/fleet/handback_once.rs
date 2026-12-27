@@ -90,6 +90,44 @@ impl HandbackOnce {
 }
 
 impl Workspace {
+    fn handback_context(&self, run: &Live, peer: u64) -> Option<(Receiver, ReceiverGrants)> {
+        let db = self.local.as_ref()?;
+        let receiver = run.receiver.as_ref()?;
+        if run.peer != Some(peer)
+            || run.worker.is_some()
+            || run.overlay
+            || run.desktop_web()
+            || run.remote_read.is_some()
+            || run.remote_browser.is_some()
+            || self.current_receiver().as_ref() != Some(receiver)
+            || !run.material_scope.still_current(db, run.turn.row)
+        {
+            return None;
+        }
+        Some((receiver.clone(), db.receiver_grants(receiver).ok()?))
+    }
+
+    // Check the selected documents once per launch, never on every UI frame.
+    pub(in crate::host) fn offer_handback(
+        &mut self,
+        ticket: u64,
+        op: &std::sync::Arc<std::sync::atomic::AtomicI64>,
+    ) {
+        if let Some(run) = self.host.live.get(&ticket)
+            && let Some(peer) = run.peer
+            && let Some((receiver, _)) = self.handback_context(run, peer)
+        {
+            self.host.browser.offer_handback(op, &receiver);
+        }
+    }
+
+    pub(in crate::host) fn handback_available(&self, thread: &str, peer: u64) -> bool {
+        self.host
+            .live
+            .values()
+            .any(|run| run.turn.thread == thread && self.handback_context(run, peer).is_some())
+    }
+
     pub(super) fn remember_handback(&mut self, command: &Command, data: &mut Value) {
         if !can_combine_handback(command.tool, &command.args) || data["started"] != true {
             return;
@@ -111,16 +149,7 @@ impl Workspace {
         else {
             return;
         };
-        let Some(receiver) = run.receiver.as_ref() else {
-            return;
-        };
-        if self.current_receiver().as_ref() != Some(receiver)
-            || run.peer != Some(command.peer)
-            || !run.material_scope.still_current(db, run.turn.row)
-        {
-            return;
-        }
-        let Ok(grants) = db.receiver_grants(receiver) else {
+        let Some((receiver, grants)) = self.handback_context(run, command.peer) else {
             return;
         };
         let once = HandbackOnce {
@@ -133,7 +162,7 @@ impl Workspace {
                 .unwrap_or_default()
                 .to_owned(),
             run: run_id.to_owned(),
-            receiver: receiver.clone(),
+            receiver,
             grant_epoch: self
                 .host
                 .receiver_grant_epoch

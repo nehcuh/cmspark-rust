@@ -759,6 +759,14 @@ impl Browser {
         }
     }
 
+    pub(super) fn offer_handback(
+        &mut self,
+        op: &std::sync::Arc<std::sync::atomic::AtomicI64>,
+        receiver: &crate::store::taints::Receiver,
+    ) {
+        self.calls.offer_handback(op, receiver);
+    }
+
     pub(super) fn prepared_handback(
         &mut self,
         frames: &Events,

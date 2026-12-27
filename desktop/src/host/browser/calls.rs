@@ -96,6 +96,7 @@ struct Pending {
     stage_gate: Option<Arc<Mutex<Arc<AtomicU8>>>>,
     terminal_outcome: Arc<AtomicU8>,
     remote_notice: Option<String>,
+    handback_offered: bool,
 }
 
 impl Pending {
@@ -481,7 +482,8 @@ impl Calls {
                     })
                 );
                 Some(PendingConfirmationView {
-                    can_combine_handback: p.receiver.is_some()
+                    can_combine_handback: p.handback_offered
+                        && p.receiver.is_some()
                         && p.remote_notice.is_none()
                         && matches!(req.local, Some(super::library::Read::Fleet))
                         && super::super::fleet::can_combine_handback(req.name, &req.params),
@@ -503,6 +505,20 @@ impl Calls {
             })
             .collect()
     }
+    pub(super) fn offer_handback(
+        &mut self,
+        op: &Arc<AtomicI64>,
+        receiver: &crate::store::taints::Receiver,
+    ) {
+        if let Some(p) = self
+            .pending
+            .values_mut()
+            .find(|p| Arc::ptr_eq(&p.op_id, op))
+        {
+            p.handback_offered = p.receiver.as_ref() == Some(receiver);
+        }
+    }
+
     // Only consume the just-prepared local request before any frame is emitted.
     // No synthetic response, and the ordinary desktop/Cockpit path remains
     // unchanged for every request without explicit one-shot consent.
@@ -760,6 +776,7 @@ impl Calls {
                 stage_gate: None,
                 terminal_outcome: Arc::new(AtomicU8::new(crate::host::TERMINAL_NONE)),
                 remote_notice: None,
+                handback_offered: false,
             };
             return Ok((vec![self.issue(p, req, tx, now)], rx));
         }
@@ -820,6 +837,7 @@ impl Calls {
                     stage_gate: None,
                     terminal_outcome: Arc::new(AtomicU8::new(crate::host::TERMINAL_NONE)),
                     remote_notice: None,
+                    handback_offered: false,
                 };
                 return Ok((vec![self.issue(p, req, tx, now)], rx));
             }
@@ -1354,6 +1372,7 @@ impl Calls {
                 stage_gate,
                 terminal_outcome,
                 remote_notice,
+                handback_offered: false,
             },
         );
         vec![(peer, msg)]
@@ -2721,6 +2740,32 @@ impl super::Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combined_launch_needs_a_scope_check_for_this_operation_and_receiver() {
+        let mut calls = Calls::default();
+        let args = json!({"plan_id":"plan","plan_task_id":"first","plan_task_attempt":1,
+            "approved_brief":"核对首份报告"});
+        let (_, _rx) = calls.dispatch(1, "chat", "spawn_worker", args).unwrap();
+        let receiver = crate::store::taints::Receiver::new(
+            crate::inference::Provider::Local,
+            "http://127.0.0.1:1234/v1",
+            "demo",
+        );
+        calls.set_pending_receiver_for_test("chat", receiver.clone(), None, None);
+        let op = calls.pending.values().next().unwrap().op_id.clone();
+        let offered =
+            |calls: &Calls| calls.pending_confirmations(Some("chat"))[0].can_combine_handback;
+        assert!(!offered(&calls));
+        calls.offer_handback(&Arc::default(), &receiver);
+        assert!(!offered(&calls));
+        let mut other = receiver.clone();
+        other.model = "other".into();
+        calls.offer_handback(&op, &other);
+        assert!(!offered(&calls));
+        calls.offer_handback(&op, &receiver);
+        assert!(offered(&calls));
+    }
 
     #[test]
     fn list_tabs_confirmation_matches_dispatched_scope_even_with_identical_previews() {

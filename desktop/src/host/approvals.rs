@@ -282,12 +282,16 @@ impl Workspace {
             self.host
                 .pending_confirmations(Some(thread))
                 .iter()
-                .any(|item| item.confirmation_id == id && item.can_combine_handback)
+                .any(|item| {
+                    item.confirmation_id == id
+                        && item.can_combine_handback
+                        && self.handback_available(thread, item.peer)
+                })
         });
         if matches {
             self.resolve_desktop_with_handback(id, true, false, true, cx);
         } else {
-            self.notice = "请求已处理、已过期或连接与对话已变化，请重新核对。".into();
+            self.notice = "请求已失效，或材料、连接、接收模型已变化。未启动，请重新核对。".into();
             cx.notify();
         }
     }
