@@ -98,7 +98,7 @@ pub(crate) fn cited(goal: &str, raw: &str) -> Result<String> {
     let mut prev = None;
     Ok(report
         .items
-        .into_iter()
+        .iter()
         .map(|i| {
             let heading = super::answers::heading(i, &questions, prev);
             prev = i.question;
