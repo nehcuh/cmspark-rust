@@ -7,7 +7,7 @@ import { closeSync, openSync, readSync, readFileSync, realpathSync } from "node:
 import { dirname, resolve } from "node:path"
 import { tmpdir } from "node:os"
 import { setTimeout as delay } from "node:timers/promises"
-import { freshChrome } from "./installed-chrome.mjs"
+import { freshChrome, pilot } from "./installed-chrome.mjs"
 import { chromePipe, extensionId, wait } from "./installed-chrome-pipe.mjs"
 
 // An exclusively created file also works when the test runner has no stdin.
@@ -257,11 +257,10 @@ async function testPanel({ chrome, extension, origin, outcomes, phase }, pipe) {
       guidance: await dom('["授权","标签标题","未开启","外发","已拒绝","请在桌面","未连接","当前页","不可用","未发送","重试","输入权"].filter(t=>document.body.innerText.includes(t))'),
     })],
   ])
-  if (phase === "fresh" && process.argv.includes("--blind-pilot")) {
+  if (phase === "fresh" && pilot) {
     for (const name of steps.keys()) if (!["paste","status"].includes(name)) steps.delete(name)
-    const { pilotSteps } = await import("./installed-blind-pilot.mjs")
-    const { resumeTrial } = await import("./pilot-resume.mjs")
-    pilotSteps({ steps, pipe, panel, page, dom, tap, visible, idle, compose, outcomes, pass },resumeTrial)
+    const resume = process.argv.includes("--resume-pilot") ? (await import("./pilot-resume.mjs")).resumeTrial : undefined
+    pilot.pilotSteps({ steps, pipe, panel, page, dom, tap, visible, idle, compose, outcomes, pass, chip }, resume)
   } else if (phase === "fresh" && process.argv.includes("--turn-references")) {
     for (const name of steps.keys()) if (!["paste", "status"].includes(name)) steps.delete(name)
     const { referenceSteps } = await import("./installed-turn-references.mjs")

@@ -18,7 +18,14 @@ const visual = process.argv.includes("--visual") ? await import("./installed-vis
 const sequential = process.argv.includes("--sequential") ? await import("./installed-sequential.mjs") : null
 const turnReferences = process.argv.includes("--turn-references") ? await import("./installed-turn-references.mjs") : null
 const paths = process.argv.includes("--paths") || process.argv.includes("--public-only")
-const pilot = process.argv.includes("--blind-pilot") ? await import("./installed-blind-pilot.mjs") : null
+const contrast = process.argv.includes("--contrast-pilot")
+if (contrast && !process.argv.includes("--blind-pilot"))
+  throw new Error("--contrast-pilot requires --blind-pilot")
+if (contrast && process.argv.some(a => a.startsWith("--") &&
+    !["--installed", "--blind-pilot", "--contrast-pilot", "--steps"].includes(a)))
+  throw new Error("Use a separate installed run for the contrast pilot")
+export const pilot = contrast ? await import("./installed-contrast.mjs") :
+  process.argv.includes("--blind-pilot") ? await import("./installed-blind-pilot.mjs") : null
 const modelName = pilot ? pilot.model : "fixture"
 const modelPort = 19732
 const marker = "LOOPBACK_VISIBLE_TEXT-" + crypto.randomUUID()
