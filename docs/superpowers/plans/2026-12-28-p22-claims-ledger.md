@@ -1,5 +1,7 @@
 # P2.2 原话交接、确认次数与同预算盲评
 
+接续验收见[对象归属、逐问作答和查证成本](2026-12-28-p22-checking-ledger.md)。本页保留当时的原始结果。
+
 2026-12-28 · Windows x64 安装版 CMspark Native 3.0.0 · Chrome for Testing 生产扩展
 
 [原始五项标准](2026-12-26-multi-agent-collaboration.md) · [上一轮](2026-12-28-p22-ledger.md) · [本轮冻结条件](../../design/2026-12-28-p22-claims-protocol.md) · [复验步骤](../../design/2026-12-28-p22-claims-replay.md) · [逐份盲评](../../design/2026-12-28-p22-claims-results.md)
