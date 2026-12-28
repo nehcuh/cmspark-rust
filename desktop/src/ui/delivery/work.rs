@@ -162,7 +162,7 @@ impl Work {
                 let expert = &self.roles[rows.len() - 1];
                 data["role"] = json!({"name":expert["name"],"advice":expert["instructions"]});
                 data["task"] = json!(if rows.len() == 1 {
-                    "从专业视角逐问定位事实、时间、结果和责任人。优先选择能独立说明事件的完整短句，每条 text 只标明操作，避免复述。"
+                    "从专业视角逐问定位操作入口、步骤、时间、结果和责任人。优先选择能独立说明事件的完整短句，每条 text 只标明操作，避免复述。"
                 } else {
                     "独立定位适用范围、例外、条件和反例。摘录保留范围、否定和次数，每条 text 只标明要核对的条件，不把局部未见写成缺证。"
                 });

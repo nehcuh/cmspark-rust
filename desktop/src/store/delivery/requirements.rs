@@ -527,9 +527,139 @@ static QUANTITY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[0-9０-９一二两三四五六七八九十百]\s*(?:个)?([段行单笔轮组条个份项张页])").unwrap()
 });
 
+// A record of the outcome is not an instruction for reproducing it.
+// Only suggest a closer look: keyboard shortcuts or contextual shorthand
+// may still be sufficient, and names need not match literally.
+fn requested_action(q: &str, a: &str, out: &mut Vec<String>) {
+    let how = has(
+        q,
+        &[
+            "怎么",
+            "如何",
+            "哪里点",
+            "点哪里",
+            "在哪儿点",
+            "在哪点",
+            "从哪里",
+        ],
+    );
+    if how
+        && has(
+            q,
+            &[
+                "去掉", "删", "移除", "取消", "转入", "切换", "导入", "导出", "保存", "清空",
+                "恢复", "撤销", "打开", "开启", "重做", "重试", "补做",
+            ],
+        )
+        && !has(
+            a,
+            &[
+                "点",
+                "按",
+                "选择",
+                "选中",
+                "键",
+                "右上",
+                "左上",
+                "旁",
+                "菜单",
+                "设置",
+                "入口",
+                "→",
+                "拖",
+                "滑",
+                "快捷",
+                "×",
+                "自动",
+                "无法",
+                "不能",
+                "不支持",
+                "未说明",
+                "待核实",
+                "没有提供",
+            ],
+        )
+    {
+        flag(out, "只写了操作或结果，请核对具体入口和步骤".into());
+    }
+    if has(
+        q,
+        &[
+            "处理哪份",
+            "处理哪边",
+            "保留哪份",
+            "保留哪边",
+            "改哪份",
+            "删除哪份",
+        ],
+    ) && !has(
+        a,
+        &[
+            "主窗",
+            "主界面",
+            "侧栏",
+            "对话框",
+            "标签页",
+            "子窗",
+            "当前",
+            "本地",
+            "远端",
+            "已有",
+            "原有",
+            "两份",
+            "双方",
+            "两边",
+            "各自",
+            "先前",
+            "旧",
+            "新",
+            "第",
+            "甲",
+            "乙",
+            "左",
+            "右",
+            "未说明",
+            "待核实",
+            "无法",
+        ],
+    ) && !a.to_ascii_lowercase().contains("mini")
+    {
+        flag(out, "请核对具体指哪一份或哪一边".into());
+    }
+    if has(q, &["何时", "什么时候", "哪一步", "什么操作", "什么动作"])
+        && has(q, &["计数", "次数增加", "生效", "算一次"])
+        && !has(
+            a,
+            &[
+                "发送",
+                "发出",
+                "发起",
+                "送达",
+                "收到请求",
+                "确认后",
+                "批准后",
+                "完成后",
+                "提交",
+                "执行",
+                "保存后",
+                "重启",
+                "触发",
+                "开始时",
+                "生效时",
+                "未说明",
+                "待核实",
+                "无法",
+            ],
+        )
+    {
+        flag(out, "请核对触发变化的实际动作".into());
+    }
+}
+
 pub(crate) fn doubts(question: &str, answers: &[&str], evidence: &[&str]) -> Vec<String> {
     let answer = answers.join("\n");
     let mut out = Vec::new();
+    requested_action(question, &answer, &mut out);
     pair(question, &answer, evidence, &mut out);
     for ask in WHICH.captures_iter(question) {
         let unit = &ask[1];
@@ -550,6 +680,18 @@ pub(crate) fn doubts(question: &str, answers: &[&str], evidence: &[&str]) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instructions_must_explain_the_action_as_well_as_the_result() {
+        for (q, a, b) in [
+            ("如何移除一份附件？", "移除附件即可", "按附件旁的移除键"),
+            ("冲突时先处理哪边？", "先处理冲突", "先处理主窗里的草稿"),
+            ("计数何时增加？", "到第三次增加", "实际发出时增加"),
+        ] {
+            assert!(!doubts(q, &[a], &[a]).is_empty());
+            assert!(doubts(q, &[b], &[b]).is_empty());
+        }
+    }
 
     #[test]
     fn examples_do_not_establish_a_rule() {

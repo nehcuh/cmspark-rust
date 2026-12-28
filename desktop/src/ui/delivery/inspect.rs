@@ -52,7 +52,11 @@ pub(super) struct Focus {
 impl Focus {
     pub(super) fn new(work: &Work, items: &[store::delivery::evidence::Item], extra: &str) -> Self {
         let mut focus = Self {
-            extra: extra.to_owned(),
+            extra: if extra.is_empty() {
+                String::new()
+            } else {
+                "\n\n另有时间或数量可对照，见「展开全部引文」。".to_owned()
+            },
             ..Default::default()
         };
         let sources = work
@@ -127,7 +131,11 @@ impl Focus {
         } else {
             self.summary.clone()
         };
-        format!("{body}{}", self.extra)
+        if only {
+            body
+        } else {
+            format!("{body}{}", self.extra)
+        }
     }
 }
 
