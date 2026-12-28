@@ -61,6 +61,28 @@ test("board, board_read and cooperation_status show the same check and invalidat
   assert.doesNotMatch(render(changed, false, true).all, /选择资料/)
 })
 
+test("stale evidence surfaces only affected claims and never opens an unapproved revision", () => {
+  const evidence = [{ id: passed.id, revision: passed.revision, body: "do-not-show" }]
+  const stable = { item: "checkout", previous: "passed", state: "unchanged", evidence }
+  const changed = { item: "refund", previous: "passed", state: "conflict", evidence }
+  const check = (impact: unknown) => readMaterialCheck({ ...stale, stale_tasks: ["B", "D"], impact })!
+  const card = render(check([stable, changed]))
+  assert.match(card.visible, /仅需重核 1 项.*refund.*出现冲突.*首测.*t2.*判断未变.*原授权不沿用/)
+  assert.doesNotMatch(card.visible, /checkout|原结论已失效/)
+  assert.match(card.all, /checkout.*判断未变/)
+  assert.doesNotMatch(card.all, /查看原件|do-not-show/)
+  assert.match(render(check([{ ...changed, state: "lost", evidence: [] }])).visible, /依据已缺失/)
+  assert.doesNotMatch(render(check([stable])).all, /选择资料|再次确认/)
+  const scope = render(readMaterialCheck({ ...stale, impact: [stable], item_changes: { added: 1, removed: 1 } })!)
+  assert.match(scope.visible, /验收范围有变.*新增 1 项，移出 1 项.*判断未变.*再次确认/)
+  assert.doesNotMatch(scope.visible, /各项判断未变|仅需重核/)
+  assert.match(render(check([{ ...stable, previous: "failed" }])).visible, /未变项中仍有/)
+  assert.equal(readMaterialCheck({ ...stale, impact: [stable], item_changes: { added: -1, removed: 0 } })!.status, "unavailable")
+  for (const bad of [[], [stable, stable], [{ ...stable, state: "ok" }], [{ ...stable, evidence: [{}] }]]) {
+    assert.equal(check(bad).status, "unavailable")
+  }
+})
+
 test("lookup, complete materials, missing evidence and version mismatch stay distinct from approval", () => {
   const show = (raw: object) => render(readMaterialCheck(raw)!).visible
   const only = render(readMaterialCheck(lookup)!, true).visible

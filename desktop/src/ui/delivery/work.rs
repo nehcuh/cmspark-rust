@@ -371,6 +371,14 @@ impl Outcome {
 impl Editor {
     pub(super) fn work(&self, db: &Store, mode: Mode, cx: &App) -> Result<Work> {
         let d = self;
+        if d.before_learning.as_ref().is_some_and(|prior| {
+            prior
+                .sources
+                .iter()
+                .any(|origin| db.material(origin.clone()).is_err())
+        }) {
+            return Err("归纳方法的原件已移除或不可用，请先还原归纳前的方法或重新创建。".into());
+        }
         let goal = d.instructions.read(cx).value().trim().to_owned();
         if goal.chars().count() > 1600 {
             return Err("请将工作方法缩减至 1600 字以内。".into());
@@ -681,6 +689,8 @@ impl Workspace {
                     }
                     d.inspected = None;
                     d.review_views = Default::default();
+                    d.history = history::History::capture(&work, &outcome);
+                    d.history_expanded = false;
                     d.outcome = Some((work, outcome));
                     s.delivery_checkpoint(cx);
                 }

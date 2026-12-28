@@ -197,6 +197,15 @@ impl Store {
         self.material_version(origin, false)
     }
 
+    // A newer excerpt can be inspected locally, never substituted into
+    // an approved request. Do not bind a reused public id to another row.
+    pub(crate) fn review_link(&self, link: &Link) -> Option<Material> {
+        self.material_for_link(link)
+            .or_else(|_| self.material(link.origin.clone()))
+            .ok()
+            .filter(|m| m.link.row == link.row)
+    }
+
     pub(crate) fn material_for_link(&self, link: &Link) -> Result<Material> {
         let current = self.material(link.origin.clone());
         if matches!(link.origin, Origin::Conversation(_))

@@ -8,6 +8,7 @@ use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod impact;
 #[cfg(test)]
 mod tests;
 
@@ -93,18 +94,20 @@ impl MaterialScope {
 }
 
 fn same_selection<'a>(row: &Value, ids: impl Iterator<Item = &'a str>) -> bool {
-    let Some(selected) = row["active_knowledge_ids"].as_array() else {
-        return false;
-    };
+    manual_ids(row).is_some_and(|pinned| pinned.into_iter().eq(ids))
+}
+
+fn manual_ids(row: &Value) -> Option<BTreeSet<&str>> {
+    let selected = row["active_knowledge_ids"].as_array()?;
     let pinned = selected
         .iter()
         .filter_map(Value::as_str)
         .collect::<BTreeSet<_>>();
-    row["knowledge_selection_mode"] == "manual"
+    (row["knowledge_selection_mode"] == "manual"
         && row["trashed_at"].is_null()
         && !pinned.is_empty()
-        && pinned.len() == selected.len()
-        && pinned.into_iter().eq(ids)
+        && pinned.len() == selected.len())
+    .then_some(pinned)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -213,6 +216,10 @@ pub(super) struct Binding {
     // but require an explicit scope review before resuming an open one.
     #[serde(default)]
     item_review: bool,
+    // Hash of (target, item) -> evidence indices in this exact source set.
+    // No old item names or text are cached.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    links: BTreeMap<String, impact::Links>,
 }
 
 impl Binding {
@@ -262,12 +269,19 @@ impl Binding {
 
     fn read(&self, db: &Store, owner: i64) -> Result<(Option<Snapshot>, Vec<&'static str>)> {
         let row = db.host_row(owner)?;
-        if !self.item_review || !same_selection(&row, self.sources.iter().map(|s| s.id.as_str())) {
+        let Some(selected) = self.selected_subset(&row) else {
             return Ok((None, vec!["A", "B", "C", "D"]));
-        }
+        };
         let mut changed = BTreeSet::new();
         let mut records = vec![];
         for source in &self.sources {
+            // Deleting a document also unpins it. Do not read unpinned
+            // sources, and do not erase the decisions of unrelated tasks.
+            if !selected.contains(source.id.as_str()) {
+                changed.insert(source.task());
+                changed.insert("D");
+                continue;
+            }
             let body = db.knowledge_body(&source.id)?;
             if Stamp::new(&body, &db.document_taints(false, &source.id)?) != source.stamp {
                 changed.insert(source.task());
@@ -446,14 +460,13 @@ impl Snapshot {
             binding: Binding {
                 sources,
                 item_review: true,
+                links: BTreeMap::new(),
             },
             records,
         })
     }
 
-    fn check(&self) -> Result<Value> {
-        let sources = &self.binding.sources;
-        let refs = sources.iter().map(Source::reference).collect::<Vec<_>>();
+    fn target_items(&self) -> Result<(&str, &[String])> {
         let mut changes = self.records.iter().filter_map(|record| match record {
             Record::Change {
                 revision, requires, ..
@@ -464,6 +477,13 @@ impl Snapshot {
         if changes.next().is_some() {
             return Err(INVALID.into());
         }
+        Ok((target, required))
+    }
+
+    fn check(&self) -> Result<Value> {
+        let sources = &self.binding.sources;
+        let refs = sources.iter().map(Source::reference).collect::<Vec<_>>();
+        let (target, required) = self.target_items()?;
         let mut result = json!({"target":target,"sources":refs,"items":required,"stale_tasks":[],
             "release_approved":false,"semantic_truth_verified":false});
         if self.records.len() == 1 {
@@ -475,52 +495,24 @@ impl Snapshot {
         }
         let versions = sources
             .iter()
-            .filter_map(|s| s.tested.as_ref())
+            .filter_map(|s| s.tested.as_deref())
             .collect::<BTreeSet<_>>();
         let mut claims = vec![];
         let mut missing = vec![];
         let mut covered = vec![];
         let mut disputed = vec![];
         for item in required {
-            let mut passed_by = vec![];
-            let mut failed_by = vec![];
-            let mut excluded_by = vec![];
-            for (source, record) in sources.iter().zip(&self.records) {
-                if let Record::Test {
-                    tested,
-                    passed,
-                    failed,
-                    ..
-                } = record
-                {
-                    if tested != target {
-                        if passed.contains(item) || failed.contains(item) {
-                            excluded_by.push(&source.id);
-                        }
-                        continue;
-                    }
-                    if passed.contains(item) {
-                        passed_by.push(&source.id);
-                    }
-                    if failed.contains(item) {
-                        failed_by.push(&source.id);
-                    }
-                }
+            let (links, excluded) = impact::evaluate(target, item, self.records.iter().enumerate());
+            let ids =
+                |indices: &[usize]| indices.iter().map(|&i| &sources[i].id).collect::<Vec<_>>();
+            let (passed_by, failed_by, excluded_by) =
+                (ids(&links.passed), ids(&links.failed), ids(&excluded));
+            let verdict = links.verdict();
+            match verdict {
+                "passed" => covered.push(item),
+                "conflict" => disputed.push(item),
+                _ => missing.push(item),
             }
-            let verdict = if passed_by.is_empty() {
-                missing.push(item);
-                if failed_by.is_empty() {
-                    "missing"
-                } else {
-                    "failed"
-                }
-            } else if !failed_by.is_empty() {
-                disputed.push(item);
-                "conflict"
-            } else {
-                covered.push(item);
-                "passed"
-            };
             claims.push(
                 json!({"item":item,"passed_by":passed_by,"failed_by":failed_by,
                 "verdict":verdict,"excluded_by":excluded_by}),
@@ -578,6 +570,7 @@ impl Store {
             return Ok(None);
         };
         let mut check = binding.check(self, owner)?;
+        binding.add_local_impact(self, owner, &mut check);
         if check.get("sources").is_some() {
             self.label_coverage_sources(&mut check)?;
         }
@@ -685,7 +678,8 @@ impl Store {
             let check = Snapshot::selected(self, owner, scope, receiver)?.check()?;
             return Ok(json!({"material_check":check,"automatic_dispatch":false,"tasks":[]}));
         }
-        let snapshot = Snapshot::selected(self, owner, scope, receiver)?;
+        let mut snapshot = Snapshot::selected(self, owner, scope, receiver)?;
+        snapshot.bind_links()?;
         let mut plan = if let Some(existing) = self.load_cooperation(owner)? {
             existing
         } else {

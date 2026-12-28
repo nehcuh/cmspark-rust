@@ -20,6 +20,7 @@ mod drafts;
 #[cfg(test)]
 mod expert_review_tests;
 mod handoff;
+mod history;
 mod inspect;
 mod pointers;
 #[cfg(test)]
@@ -66,6 +67,8 @@ pub(crate) struct Editor {
     progress: String,
     pub(crate) stop: Option<Arc<AtomicBool>>,
     outcome: Option<(Work, Outcome)>,
+    history: Option<history::History>,
+    history_expanded: bool,
     partial: Option<(Work, Outcome, String)>,
     checkpoint: Option<Task<()>>,
     unsaved: bool,
@@ -128,6 +131,8 @@ impl Editor {
             progress: String::new(),
             stop: None,
             outcome: None,
+            history: None,
+            history_expanded: false,
             partial: None,
         }
     }
@@ -149,6 +154,8 @@ impl Editor {
     }
     fn reset(&mut self, w: &mut Window, cx: &mut Context<Workspace>) {
         self.revise();
+        self.history = None;
+        self.history_expanded = false;
         self.checkpoint = None;
         self.unsaved = false;
         self.write_error = None;
@@ -171,6 +178,7 @@ impl Editor {
             || !self.materials.is_empty()
             || !self.team.is_empty()
             || self.outcome.is_some()
+            || self.history.is_some()
             || self.partial.is_some()
     }
     fn switch_draft(&mut self, mut next: Editor, keep_current: bool) {
@@ -325,6 +333,15 @@ impl Workspace {
             return;
         }
         let picked = d.future_inputs();
+        if d.current_team(cx)
+            && d.outcome
+                .as_ref()
+                .is_some_and(|(w, _)| db.check_materials(&w.materials).is_err())
+        {
+            self.notice = "原件已变化，不能沿用旧对照。请核对材料或取消沿用分工。".into();
+            cx.notify();
+            return;
+        }
         let team = if d.current_team(cx) {
             d.team.as_slice()
         } else {

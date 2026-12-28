@@ -303,6 +303,12 @@ impl Workspace {
                     })),
             );
             if let Some((_, items)) = preview {
+                if db.check_materials(items).is_err() {
+                    return Some(card.child(muted(
+                        "原件已变化或移除，旧摘录已隐藏。请收起后重新核对。",
+                        cx,
+                    )));
+                }
                 for (index, m) in items.iter().enumerate() {
                     card = card.child(muted(format!("材料 {} · {}", index + 1, m.text), cx));
                 }
@@ -346,7 +352,45 @@ impl Workspace {
         let running = d.stop.is_some();
         let mut area = area;
         let mut results_first = false;
+        // A changed source can invalidate just one finding. Never present a
+        // cached blind result, deleted quote or adoption action in its place.
+        if let Some(summary) = d
+            .history
+            .as_ref()
+            .and_then(|h| h.summary(db, d.outcome.is_none(), d.history_expanded))
+        {
+            area = area.child(
+                box_view(cx).child(muted(summary, cx)).child(
+                    Button::new("delivery-impact")
+                        .small()
+                        .label(if d.history_expanded {
+                            "收起原件依据"
+                        } else {
+                            "查看原句、冲突和未变项"
+                        })
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.delivery_editor.history_expanded =
+                                !s.delivery_editor.history_expanded;
+                            cx.notify()
+                        })),
+                ),
+            );
+            results_first = d.partial.is_none();
+            if d.team_adopted {
+                area = area.child(
+                    Button::new("drop-stale-team")
+                        .small()
+                        .label("取消沿用分工")
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.delivery_editor.team_adopted = false;
+                            s.delivery_checkpoint(cx);
+                            cx.notify();
+                        })),
+                );
+            }
+        }
         if !running
+            && !results_first
             && d.partial.is_none()
             && let Some((work, report)) = &d.outcome
             && let Some(review) = report.blind
@@ -498,6 +542,7 @@ impl Workspace {
         let mut future_names = Vec::new();
         for (i, m) in d.materials.iter().enumerate() {
             let origin = m.link.origin.clone();
+            let current = db.material_for_link(&m.link).as_ref() == Ok(m);
             let source = origin.clone();
             let reserve = origin.clone();
             let future = origin.clone();
@@ -578,6 +623,9 @@ impl Workspace {
                                     .on_click(cx.listener(move |s, _, _, cx| {
                                         let e = &mut s.delivery_editor;
                                         e.revise();
+                                        if let Some(h) = &mut e.history {
+                                            h.remove(&origin);
+                                        }
                                         e.materials.retain(|m| m.link.origin != origin);
                                         e.future.retain(|o| o != &origin);
                                         e.trial_only.retain(|o| o != &origin);
@@ -586,7 +634,17 @@ impl Workspace {
                                     })),
                             ),
                     )
-                    .child(muted(m.text.clone(), cx).line_height(px(20.))),
+                    .child(
+                        muted(
+                            if current {
+                                m.text.clone()
+                            } else {
+                                "原件有变或已移除。请重新选择，旧摘录已隐藏。".to_owned()
+                            },
+                            cx,
+                        )
+                        .line_height(px(20.)),
+                    ),
             );
         }
         if !d.materials.is_empty() {
@@ -740,6 +798,12 @@ impl Workspace {
             .map(|(work, report)| (work, report, true));
         for (work, report, complete) in partial.into_iter().chain(last) {
             let group = work.mode == Mode::Compare;
+            if db.check_materials(&work.materials).is_err() {
+                if !complete || d.history.is_none() {
+                    form = form.child(muted("原件有变，旧步骤不能继续。请重新选择材料。", cx));
+                }
+                continue;
+            }
             if report.archived {
                 form = form.child(muted("旧对照仅供查阅，不能继续或沿用。请重新对照。", cx));
             } else if !complete {

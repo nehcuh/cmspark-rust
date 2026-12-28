@@ -24,7 +24,33 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             DELETE FROM delivery_editors WHERE EXISTS (
                 SELECT 1 FROM json_each(sources) WHERE json_extract(value,'$.Meeting')=old.id);
         END;",
-    ).map_err(db_error)
+    ).map_err(db_error)?;
+    // The older AFTER triggers still erase legacy drafts, the last source
+    // and anything without an independent, text-free citation index.
+    for (table, kind, column) in [
+        ("host_threads", "Conversation", "public_id"),
+        ("native_jobs", "Meeting", "id"),
+    ] {
+        db.execute_batch(&format!(
+        "CREATE TRIGGER IF NOT EXISTS retain_citations_{table} BEFORE DELETE ON {table} BEGIN
+           UPDATE delivery_editors SET
+             body=json_object('retained',json_object(
+                'claims',json(coalesce(json_extract(body,'$.history.claims'),json_extract(body,'$.retained.claims'))),
+                'links',(SELECT json_group_array(json(value)) FROM
+                       json_each(coalesce(json_extract(body,'$.history.links'),json_extract(body,'$.retained.links')))
+                       WHERE json_extract(value,'$.origin.{kind}') IS NOT old.{column})
+             )),
+             sources=(SELECT json_group_array(json_extract(value,'$.origin')) FROM
+                       json_each(coalesce(json_extract(body,'$.history.links'),json_extract(body,'$.retained.links')))
+                       WHERE json_extract(value,'$.origin.{kind}') IS NOT old.{column})
+           WHERE EXISTS (SELECT 1 FROM json_each(sources) WHERE json_extract(value,'$.{kind}')=old.{column})
+             AND json_valid(body)
+             AND EXISTS (SELECT 1 FROM json_each(coalesce(json_extract(body,'$.history.links'),json_extract(body,'$.retained.links')))
+                       WHERE json_extract(value,'$.origin.{kind}') IS NOT old.{column});
+         END;"
+        )).map_err(db_error)?;
+    }
+    Ok(())
 }
 
 pub(super) fn sources_present(db: &Connection, record: &Record) -> Result<bool> {
@@ -71,6 +97,33 @@ pub(super) fn write_stack(db: &Connection, stack: &[Record]) -> Result<usize> {
     for (index, draft) in stack.iter().enumerate() {
         if !sources_present(db, draft)? {
             skipped += 1;
+            // An in-memory editor can outlive a purge. Match the trigger
+            // above, even when a new checkpoint replaces the entire stack.
+            if let Ok(data) = serde_json::from_str::<serde_json::Value>(&draft.body)
+                && let Ok(mut links) =
+                    serde_json::from_value::<Vec<Link>>(data["history"]["links"].clone())
+                && data["history"]["claims"].is_array()
+            {
+                let mut remaining = Vec::new();
+                for l in links.drain(..) {
+                    let one = Record {
+                        sources: vec![l.origin.clone()],
+                        body: String::new(),
+                        comparison: false,
+                    };
+                    if sources_present(db, &one)? {
+                        remaining.push(l);
+                    }
+                }
+                if !remaining.is_empty() {
+                    let safe=Record{
+                        sources:remaining.iter().map(|l|l.origin.clone()).collect(),
+                        body:serde_json::json!({"retained":{"links":remaining,"claims":data["history"]["claims"]}}).to_string(),
+                        comparison:false
+                    };
+                    write(db, -(index as i64) - 1, &safe)?;
+                }
+            }
             continue;
         }
         write(db, -(index as i64) - 1, draft)?;

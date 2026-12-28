@@ -9,7 +9,14 @@ fn pilot() -> Value {
 }
 
 fn fixture(case: &Value, documents: &Value) -> (Store, i64, Receiver, Vec<String>) {
-    let mut db = Store::memory();
+    fixture_in(Store::memory(), case, documents)
+}
+
+fn fixture_in(
+    mut db: Store,
+    case: &Value,
+    documents: &Value,
+) -> (Store, i64, Receiver, Vec<String>) {
     db.host_create(&json!({"id":"review-owner"})).unwrap();
     let owner = db.host_id("review-owner", false).unwrap();
     let import = |name: &str| {
@@ -77,6 +84,199 @@ fn replace(db: &Store, id: &str, doc: &Value) {
         &json!({"type":"knowledge.update","id":id,"body":doc.to_string(),"user_gesture":true}),
     )
     .unwrap();
+}
+
+fn delete_document(db: &Store, id: &str) {
+    db.host_resources(&json!({"type":"knowledge.delete","id":id,"user_gesture":true}))
+        .unwrap();
+}
+
+fn local_diff(db: &Store, owner: i64, states: [&str; 2]) -> Value {
+    let check = db.current_material_review(owner).unwrap().unwrap();
+    assert_eq!(check["status"], "stale_input");
+    assert_eq!(check["stale_tasks"], json!(["B", "D"]));
+    assert!(check.get("sources").is_none());
+    assert_eq!(check["impact"][0]["item"], "checkout");
+    assert_eq!(check["impact"][1]["item"], "refund");
+    for (i, state) in states.into_iter().enumerate() {
+        assert_eq!(check["impact"][i]["state"], state);
+    }
+    // The local difference is not a tool receipt or a new authority.
+    let mut board = db.board(owner).unwrap();
+    assert!(board["material_check"].get("impact").is_none());
+    db.add_board_impact(owner, &mut board);
+    assert_eq!(board["material_check"], check);
+    assert!(
+        db.board(owner).unwrap()["material_check"]
+            .get("impact")
+            .is_none()
+    );
+    assert!(db.board_proposal(owner, &json!({}), true).is_err());
+    assert!(db.claim_selection(owner, "A").is_err());
+    check
+}
+
+#[test]
+fn impact_is_per_item_even_with_same_revision_and_cannot_reuse_approval() {
+    let data = pilot();
+    let (mut db, owner, receiver, ids) = fixture(&data["cases"][1], &data["materials"]);
+    let plan = bind(&db, owner, &receiver);
+    finish_steps(&mut db, owner, &plan, &receiver);
+    let old = db.board_proposal(owner, &json!({}), true).unwrap();
+    let mut update = data["materials"]["test-2"].clone();
+    update["failed"] = json!(["refund"]);
+    update["text"] = json!("private correction");
+    replace(&db, &ids[2], &update);
+    let check = local_diff(&db, owner, ["unchanged", "conflict"]);
+    assert_eq!(check["impact"][1]["previous"], "passed");
+    assert_eq!(
+        check["impact"][1]["evidence"],
+        json!([{"id":ids[2],"revision":"t2"}])
+    );
+    let notice = crate::host::material_notice(&check);
+    assert!(notice.contains("refund") && notice.contains("冲突") && notice.contains("checkout"));
+    assert!(!notice.contains("private correction"));
+    assert!(
+        db.complete_board(owner, &json!({"reviewed_board":old}))
+            .is_err()
+    );
+    let current = db.cooperation_status(owner).unwrap();
+    for task in current["tasks"].as_array().unwrap() {
+        assert_eq!(
+            task["accepted"],
+            matches!(task["id"].as_str(), Some("A" | "C"))
+        );
+    }
+    update["revision"] = json!("unconfirmed-new");
+    update["passed"] = json!(["checkout"]);
+    replace(&db, &ids[2], &update);
+    let check = local_diff(&db, owner, ["unchanged", "changed"]);
+    assert!(!check.to_string().contains("unconfirmed-new"));
+    update["failed"] = json!([]);
+    replace(&db, &ids[2], &update);
+    local_diff(&db, owner, ["unchanged", "lost"]);
+    let current = bind(&db, owner, &receiver);
+    assert_eq!(current["material_check"]["claims"][1]["verdict"], "missing");
+    assert!(current["material_check"].get("impact").is_none());
+    replace(&db, &ids[2], &data["materials"]["test-2"]);
+    let check = local_diff(&db, owner, ["unchanged", "changed"]);
+    assert_eq!(check["impact"][1]["previous"], "missing");
+}
+
+#[test]
+fn impact_uses_remaining_evidence_after_removal_and_reopen() {
+    let dir = crate::store::private_test_dir();
+    let data = pilot();
+    let case = json!({"allow":["change-2","rule-1","test-2","test-some"]});
+    let (db, owner, receiver, ids) =
+        fixture_in(Store::open(dir.path()).unwrap(), &case, &data["materials"]);
+    bind(&db, owner, &receiver);
+    delete_document(&db, &ids[2]);
+    let before = local_diff(&db, owner, ["unchanged", "lost"]);
+    assert!(!before.to_string().contains(&ids[2]));
+    assert_eq!(
+        before["impact"][0]["evidence"],
+        json!([{"id":ids[3],"revision":"t3"}])
+    );
+    assert_eq!(before["impact"][1]["evidence"], json!([]));
+    drop(db);
+    let db = Store::open(dir.path()).unwrap();
+    assert_eq!(before, local_diff(&db, owner, ["unchanged", "lost"]));
+    delete_document(&db, &ids[3]);
+    local_diff(&db, owner, ["lost", "lost"]);
+}
+
+#[test]
+fn impact_resolution_of_conflict_is_a_change_not_loss_of_all_evidence() {
+    let data = pilot();
+    let (db, owner, receiver, ids) = fixture(&data["cases"][4], &data["materials"]);
+    bind(&db, owner, &receiver);
+    delete_document(&db, &ids[3]);
+    let check = local_diff(&db, owner, ["unchanged", "changed"]);
+    assert_eq!(check["impact"][1]["previous"], "conflict");
+    assert!(!check.to_string().contains(&ids[3]));
+    let current = bind(&db, owner, &receiver);
+    assert_eq!(current["material_check"]["status"], "materials_complete");
+    delete_document(&db, &ids[1]);
+    let check = db.current_material_review(owner).unwrap().unwrap();
+    assert_eq!(check["stale_tasks"], json!(["C", "D"]));
+    assert!(check.get("impact").is_none());
+}
+
+#[test]
+fn impact_unreadable_or_unapproved_cannot_establish_new_evidence() {
+    let data = pilot();
+    let (db, owner, receiver, ids) = fixture(&data["cases"][4], &data["materials"]);
+    bind(&db, owner, &receiver);
+    replace(
+        &db,
+        &ids[3],
+        &json!({"kind":"test","text":"do not show this"}),
+    );
+    let check = local_diff(&db, owner, ["unchanged", "uncertain"]);
+    assert!(!check.to_string().contains("do not show this"));
+    let old = data["materials"]["test-old"].clone();
+    replace(&db, &ids[3], &old);
+    local_diff(&db, owner, ["unchanged", "changed"]);
+    select(&db, owner, &json!([]));
+    let check = db.current_material_review(owner).unwrap().unwrap();
+    assert_eq!(check["stale_tasks"], json!(["A", "B", "C", "D"]));
+    assert!(check.get("impact").is_none());
+    select(&db, owner, &json!(ids));
+    db.db.execute("UPDATE native_cooperation SET data=json_remove(data,'$.materials.links') WHERE owner=?",[owner]).unwrap();
+    let legacy = db.current_material_review(owner).unwrap().unwrap();
+    assert_eq!(legacy["status"], "stale_input");
+    assert!(legacy.get("impact").is_none());
+    // A fresh explicit approval can establish the missing links.
+    bind(&db, owner, &receiver);
+    replace(&db, &ids[3], &data["materials"]["test-conflict"]);
+    local_diff(&db, owner, ["unchanged", "conflict"]);
+}
+
+#[test]
+fn impact_matches_the_same_target_and_item_not_the_row_position() {
+    let data = pilot();
+    let (db, owner, receiver, ids) = fixture(&data["cases"][3], &data["materials"]);
+    bind(&db, owner, &receiver);
+    let stored: String = db
+        .db
+        .query_row(
+            "SELECT data FROM native_cooperation WHERE owner=?",
+            [owner],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!stored.contains("checkout") && !stored.contains("refund"));
+    let mut change = data["materials"]["change-2"].clone();
+    change["requires"] = json!(["refund", "checkout"]);
+    replace(&db, &ids[0], &change);
+    let check = db.current_material_review(owner).unwrap().unwrap();
+    assert_eq!(check["stale_tasks"], json!(["A", "D"]));
+    assert_eq!(check["impact"][0]["item"], "refund");
+    assert_eq!(check["impact"][0]["previous"], "missing");
+    assert_eq!(check["impact"][1]["previous"], "passed");
+    assert!(check.get("item_changes").is_none());
+    change["requires"] = json!(["refund", "private-item"]);
+    replace(&db, &ids[0], &change);
+    let check = db.current_material_review(owner).unwrap().unwrap();
+    assert_eq!(check["item_changes"], json!({"added":1,"removed":1}));
+    assert_eq!(check["impact"].as_array().unwrap().len(), 1);
+    assert_eq!(check["impact"][0]["state"], "unchanged");
+    assert!(!check.to_string().contains("private-item"));
+    assert!(!check.to_string().contains("checkout"));
+    replace(&db, &ids[2], &data["materials"]["test-2"]);
+    let check = db.current_material_review(owner).unwrap().unwrap();
+    assert_eq!(check["stale_tasks"], json!(["A", "B", "D"]));
+    assert_eq!(check["impact"][0]["state"], "changed");
+    change["revision"] = json!("r3");
+    replace(&db, &ids[0], &change);
+    assert!(
+        db.current_material_review(owner)
+            .unwrap()
+            .unwrap()
+            .get("impact")
+            .is_none()
+    );
 }
 
 fn finish_steps(db: &mut Store, owner: i64, plan: &Value, receiver: &Receiver) {

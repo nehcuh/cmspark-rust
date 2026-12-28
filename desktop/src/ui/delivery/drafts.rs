@@ -29,6 +29,8 @@ struct Draft {
     comparison_copy: bool,
     partial: Option<Trial>,
     complete: Option<Trial>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history: Option<history::History>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -100,6 +102,13 @@ impl Editor {
         if let Some(before) = &self.before_learning {
             sources.extend(before.sources.iter().cloned());
         }
+        if let Some(history) = &self.history {
+            for origin in history.origins() {
+                if !sources.contains(origin) {
+                    sources.push(origin.clone());
+                }
+            }
+        }
         let draft = Draft {
             name: name.value().to_string(),
             goal: goal.value().to_string(),
@@ -112,6 +121,7 @@ impl Editor {
             team: self.team.clone(),
             adopted: self.team_adopted,
             comparison_copy: self.comparison_copy,
+            history: self.history.clone(),
             partial: self
                 .partial
                 .as_ref()
@@ -142,6 +152,19 @@ impl Editor {
         w: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Result<Self> {
+        // On permanent deletion the DB first removes *all* generated text,
+        // keeping only a non-executable map of the remaining citations.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Remainder {
+            retained: history::History,
+        }
+        if let Ok(old) = serde_json::from_str::<Remainder>(raw) {
+            let mut d = Self::new(w, cx);
+            d.history = Some(old.retained);
+            d.restored = Some("来源已删除，已清除旧稿。仅保留其他原件的依据索引。".into());
+            return Ok(d);
+        }
         let draft: Draft = serde_json::from_str(raw).map_err(|_| UNREADABLE)?;
         if draft.links.len() > MAX_SOURCES
             || draft.team.len() > 2
@@ -164,6 +187,16 @@ impl Editor {
         d.instruction_taints = TaintSet::from_db(Some(draft.taints));
         d.before_learning = draft.before;
         d.comparison_copy = copy || draft.comparison_copy;
+        d.history = draft.history;
+        if let Some(h) = &mut d.history
+            && let Some(trial) = &draft.complete
+            && trial.verified
+            && trial.operation_review
+            && trial.stages.len() == 4
+        {
+            h.attach(false, &trial.stages[0].0);
+            h.attach(true, &trial.stages[3].0);
+        }
         d.team = draft.team;
         d.team_open = !d.team.is_empty();
         d.restored = Some(
@@ -178,14 +211,15 @@ impl Editor {
             let Some(m) = db.material_for_link(&link).ok().filter(|m| m.link == link) else {
                 // A missing holdout must never turn the training set into the
                 // trial, or silently upgrade a formerly pinned version.
-                if copy {
+                if copy && d.history.is_none() {
                     return Err(CHANGED.into());
                 }
                 // Keep manual edits, the original disclosure requirements and
                 // the guard against using a training source as a holdout.
                 d.materials.clear();
-                d.restored =
-                    Some("材料已变化或不可用。已保留编辑内容，取消材料选择和对照。请核对工作方法并重新选择用途。".into());
+                d.restored = Some(
+                    "材料已变化或不可用。请核对工作方法并重新选择用途，未自动使用新版。".into(),
+                );
                 return Ok(d);
             };
             d.materials.push(m);
@@ -208,6 +242,7 @@ impl Editor {
                     && let Ok(report) = trial.restore(&work, true)
                 {
                     d.team_adopted = draft.adopted && !copy && !report.archived;
+                    d.history = history::History::capture(&work, &report);
                     d.outcome = Some((work, report));
                 }
             }

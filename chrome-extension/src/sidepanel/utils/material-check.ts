@@ -4,9 +4,17 @@ const statuses = ["materials_complete", "records_absent", "incomplete", "conflic
 type Status = (typeof statuses)[number]
 export type Source = { id: string; kind: "change" | "test" | "policy"; revision: string; tested?: string; digest?: string }
 type Claim = { item: string; passed: Source[]; failed: Source[]; excluded: Source[] }
+const verdicts = ["passed", "failed", "missing", "conflict"] as const
+const changes = ["unchanged", "conflict", "lost", "changed", "uncertain"] as const
+export type Impact = {
+  item: string
+  previous: (typeof verdicts)[number]
+  state: (typeof changes)[number]
+  evidence: Pick<Source, "id" | "revision">[]
+}
 export type MaterialCheck =
   | { status: "unavailable" }
-  | { status: "stale_input"; target: string; stale: string[] }
+  | { status: "stale_input"; target: string; stale: string[]; impact?: Impact[]; scope?: { added: number; removed: number } }
   | { status: "lookup_only"; target: string; sources: Source[]; items: string[] }
   | { status: Status; target: string; sources: Source[]; claims: Claim[]; observed: string[] }
 
@@ -15,13 +23,41 @@ const label = (v: unknown): v is string => typeof v === "string" && v.length > 0
 const labels = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 32 && v.every(label) && new Set(v).size === v.length
 const invalid: MaterialCheck = { status: "unavailable" }
 
+// Only display the host's change summary. Never recover old claims from chat
+// or turn a historical version label into an action on the current document.
+function readImpact(list: unknown): Impact[] | undefined {
+  if (!Array.isArray(list) || !list.length || list.length > 32) return
+  const result: Impact[] = []
+  for (const entry of list) {
+    if (!record(entry) || !label(entry.item) || result.some(r => r.item === entry.item)) return
+    const previous = verdicts.find(s => s === entry.previous)
+    const state = changes.find(s => s === entry.state)
+    if (!previous || !state || !Array.isArray(entry.evidence) || entry.evidence.length > 16) return
+    const evidence: Impact["evidence"] = []
+    for (const ref of entry.evidence) {
+      if (!record(ref) || !label(ref.id) || !label(ref.revision) || evidence.some(e => e.id === ref.id)) return
+      evidence.push({ id: ref.id, revision: ref.revision })
+    }
+    result.push({ item: entry.item, previous, state, evidence })
+  }
+  return result
+}
+
 export function readMaterialCheck(value: unknown): MaterialCheck | undefined {
   if (value == null) return
   if (!record(value) || value.release_approved !== false || !label(value.target)) return invalid
   const { status, target, sources, items, claims, stale_tasks } = value
   if (status === "stale_input") {
-    return labels(stale_tasks) && stale_tasks.length > 0 && stale_tasks.every(t => /^[ABCD]$/.test(t))
-      ? { status, target, stale: stale_tasks } : invalid
+    if (!labels(stale_tasks) || !stale_tasks.length || !stale_tasks.every(t => /^[ABCD]$/.test(t))) return invalid
+    if (value.impact === undefined) return { status, target, stale: stale_tasks }
+    const impact = readImpact(value.impact)
+    if (!impact) return invalid
+    if (value.item_changes === undefined) return { status, target, stale: stale_tasks, impact }
+    if (!record(value.item_changes)) return invalid
+    const { added, removed } = value.item_changes
+    const count = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0 && v + impact.length <= 32
+    return count(added) && count(removed)
+      ? { status, target, stale: stale_tasks, impact, scope: { added, removed } } : invalid
   }
   if (!Array.isArray(sources) || sources.length > 16 || !labels(items) || !items.length) return invalid
   const refs: Source[] = []

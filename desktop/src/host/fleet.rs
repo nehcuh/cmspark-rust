@@ -838,6 +838,70 @@ pub(crate) fn material_notice(check: &Value) -> String {
             .join("、")
     };
     if check["status"] == "stale_input" {
+        if let Some(rows) = check["impact"].as_array() {
+            let mut lines = vec![format!(
+                "原目标 {} · 材料有变动",
+                check["target"].as_str().unwrap_or_default()
+            )];
+            if let Some(delta) = check.get("item_changes") {
+                lines.push(format!(
+                    "清单新增 {} 项、移出 {} 项，请确认范围。",
+                    delta["added"], delta["removed"]
+                ));
+            }
+            let mut retained = vec![];
+            for row in rows {
+                let Some(item) = row["item"].as_str() else {
+                    continue;
+                };
+                let issue = match row["state"].as_str() {
+                    Some("unchanged") if row["previous"] == "passed" => {
+                        retained.push(item);
+                        continue;
+                    }
+                    Some("unchanged") => "原问题仍在",
+                    Some("conflict") => "新增正反记录冲突",
+                    Some("lost") => "缺少原有依据",
+                    Some("changed") => "判断有变化",
+                    _ => "原件无法比对",
+                };
+                let prior = match row["previous"].as_str() {
+                    Some("conflict") => "冲突",
+                    Some("failed") => "失败",
+                    Some("passed") => "通过",
+                    _ => "缺证",
+                };
+                let evidence = row["evidence"].as_array().map_or(&[][..], Vec::as_slice);
+                let revisions = evidence
+                    .iter()
+                    .map(|s| {
+                        let revision = s["revision"].as_str().unwrap_or_default();
+                        if evidence
+                            .iter()
+                            .any(|o| o["revision"] == s["revision"] && o["id"] != s["id"])
+                        {
+                            format!("{revision}（{}）", s["id"].as_str().unwrap_or_default())
+                        } else {
+                            revision.to_string()
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let refs = if revisions.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · 原记录 {}", revisions.join("、"))
+                };
+                lines.push(format!("需核对 {item} · {issue}（原为{prior}{refs}）"));
+            }
+            if !retained.is_empty() {
+                lines.push(format!("判断未变，仍有通过记录 · {}", retained.join("、")));
+            }
+            lines.push(format!(
+                "仅在本机比对，未发送。继续前请在原对话确认材料并重核{}。",
+                tasks("stale_tasks")
+            ));
+            return lines.join("\n");
+        }
         return format!(
             "原目标 {} · 原结论已失效\n需重新核对 · {}\n请在原对话重新选择材料并确认核对。刷新不会发送新内容。",
             check["target"].as_str().unwrap_or_default(),
@@ -1934,7 +1998,7 @@ impl Workspace {
                 if kind == "board.get" {
                     let panel = host == public && self.host.browser.panel_surface(peer);
                     let historical = !m["run_id"].is_null();
-                    let raw = if historical {
+                    let mut raw = if historical {
                         if !panel {
                             return Err("BOARD_NOT_OWNED".into());
                         }
@@ -1960,8 +2024,12 @@ impl Workspace {
                     } else {
                         None
                     };
+                    let stop_revision = can_stop.then(|| db.board_revision(parent, &raw));
+                    if panel && !historical {
+                        db.add_board_impact(parent, &mut raw);
+                    }
                     return Ok(
-                        json!({"type":"board.get","thread_id":public,"writable":writable,"release_key":release,"stop_revision":can_stop.then(||db.board_revision(parent,&raw)),"host_thread_id":host,
+                        json!({"type":"board.get","thread_id":public,"writable":writable,"release_key":release,"stop_revision":stop_revision,"host_thread_id":host,
                         "run_id":raw["run_id"],"history":history,"fleet_after_run_id":db.host_row(parent)?["fleet_after_run_id"],
                         "next_revision":can_advance.then(||db.board_revision(parent,&raw)),
                         "raw_board":raw,"board":board_view(&raw),"open_intent_count":open_intents(&raw).count()}),
