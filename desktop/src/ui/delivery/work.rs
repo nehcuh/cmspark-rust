@@ -566,6 +566,7 @@ impl Workspace {
         let d = &mut self.delivery_editor;
         d.inspected = None;
         d.review_views = Default::default();
+        d.show_experts = false;
         d.stop = Some(stop.clone());
         d.progress = "等待确认".into();
         self.notice.clear();

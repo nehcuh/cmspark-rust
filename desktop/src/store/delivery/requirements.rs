@@ -582,6 +582,12 @@ fn requested_action(q: &str, a: &str, out: &mut Vec<String>) {
     {
         flag(out, "只写了操作或结果，请核对具体入口和步骤".into());
     }
+    // A later destination or button is not the object of the first step.
+    let target = ["，再", "，然后", "，随后", "，接着", "。再", "后再", "后点"]
+        .iter()
+        .filter_map(|sep| a.split_once(sep).map(|(first, _)| first))
+        .min_by_key(|s| s.len())
+        .unwrap_or(a);
     if has(
         q,
         &[
@@ -593,7 +599,7 @@ fn requested_action(q: &str, a: &str, out: &mut Vec<String>) {
             "删除哪份",
         ],
     ) && !has(
-        a,
+        target,
         &[
             "主窗",
             "主界面",
@@ -622,7 +628,7 @@ fn requested_action(q: &str, a: &str, out: &mut Vec<String>) {
             "待核实",
             "无法",
         ],
-    ) && !a.to_ascii_lowercase().contains("mini")
+    ) && !target.to_ascii_lowercase().contains("mini")
     {
         flag(out, "请核对具体指哪一份或哪一边".into());
     }
@@ -686,6 +692,11 @@ mod tests {
         for (q, a, b) in [
             ("如何移除一份附件？", "移除附件即可", "按附件旁的移除键"),
             ("冲突时先处理哪边？", "先处理冲突", "先处理主窗里的草稿"),
+            (
+                "应先处理哪份？",
+                "先处理冲突，再点在主窗口继续",
+                "先处理主窗草稿，再点在主窗口继续",
+            ),
             ("计数何时增加？", "到第三次增加", "实际发出时增加"),
         ] {
             assert!(!doubts(q, &[a], &[a]).is_empty());

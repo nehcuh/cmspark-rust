@@ -61,6 +61,7 @@ pub(crate) struct Editor {
     // One independent mode per visible row. Opening a question never
     // changes the filter on this result or on the anonymous peer.
     review_views: [inspect::View; 8],
+    show_experts: bool,
     team_adopted: bool,
     progress: String,
     pub(crate) stop: Option<Arc<AtomicBool>>,
@@ -122,6 +123,7 @@ impl Editor {
             reviewer_detail: None,
             inspected: None,
             review_views: Default::default(),
+            show_experts: false,
             team_adopted: false,
             progress: String::new(),
             stop: None,
@@ -139,6 +141,7 @@ impl Editor {
         self.cancel();
         self.inspected = None;
         self.review_views = Default::default();
+        self.show_experts = false;
         self.outcome = None;
         self.partial = None;
         self.team_adopted = false;

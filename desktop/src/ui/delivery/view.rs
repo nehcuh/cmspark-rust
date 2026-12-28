@@ -805,6 +805,29 @@ impl Workspace {
                 form = form.child(muted(report.comparison(), cx));
             }
             for (i, row) in report.rows.iter().enumerate() {
+                // The two deliverables stay adjacent by default. Partial and
+                // historical results keep every completed stage visible.
+                if complete && group && !report.archived && matches!(i, 1 | 2) {
+                    if i == 1 {
+                        form = form.child(
+                            Button::new("review-expert-steps")
+                                .small()
+                                .label(if d.show_experts {
+                                    "收起两份独立意见"
+                                } else {
+                                    "展开两份独立意见"
+                                })
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.delivery_editor.show_experts =
+                                        !s.delivery_editor.show_experts;
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    if !d.show_experts {
+                        continue;
+                    }
+                }
                 let mut block = v_flex()
                     .gap_2()
                     .border_t_1()
