@@ -105,11 +105,11 @@ async function fixture(set=jobs){
   return {plan,calls,rows:sealed(rows),lines,masked:ballot(rows)}
 }
 
-for(const series of ["P","Q","R","S"])test(series+" adds six direct answers and shares the frozen guide across arms",async()=>{
+for(const series of ["P","Q","R","S","T"])test(series+" adds six direct answers and shares the frozen guide across arms",async()=>{
   const set=loadJobs(series)
   const data=await fixture(set)
   const key="../../src/store/delivery/answers.txt"
-  const guide=readFileSync(new URL(series==="P"?"./answers-p.txt":key,import.meta.url))
+  const guide=readFileSync(new URL(series==="P"?"./answers-p.txt":series==="T"?key:"./answers-qs.txt",import.meta.url))
   const {files}=data.plan.conditions
   assert.equal(files[key],sha(guide))
   if(series==="P"){
@@ -121,6 +121,11 @@ for(const series of ["P","Q","R","S"])test(series+" adds six direct answers and 
   }else if(series==="R"){
     assert.equal(files[key],"4af46174dcd90dafefc3d8bcfa16a55a111eb456fd4fdaf275c9d8debfe6d7c7")
     files["./pilot-contrast.mjs"]="2347aa5ce900afa219ac1a1460f568c083b2e0e0e8757b5db67d993b1bec57a2"
+  }else if(series==="S"){
+    assert.equal(files[key],"4af46174dcd90dafefc3d8bcfa16a55a111eb456fd4fdaf275c9d8debfe6d7c7")
+    files["./pilot-contrast.mjs"]="014285e8cb7d1812b007925dc8ee1456847a5f9d336f32a3579f7412e1198f7d"
+  }else{
+    assert.match(guide.toString(),/同一动作.*必做的前一步/u)
   }
   const rows=await replay(data)
   assert.equal(data.calls.length,66)
@@ -143,7 +148,7 @@ for(const series of ["P","Q","R","S"])test(series+" adds six direct answers and 
   assert.equal(r.pairs.CS.same,6)
   assert.equal(r.physical.calls,66)
   assert.equal(Object.values(r.totals).reduce((a,x)=>a+x.calls,0),78)
-  const prefix="../../../docs/design/2026-12-28-p22-contrast-"+series.toLowerCase()
+  const prefix="../../../docs/design/"+(series==="T"?"2026-12-29":"2026-12-28")+"-p22-contrast-"+series.toLowerCase()
   for(const name of [key,"./pilot-contrast.mjs",prefix+"-protocol.md",prefix+"-ballot.md",
     "../../../docs/design/multi-agent-contrast-"+series.toLowerCase()+".json"]){
     const bad=structuredClone(data)

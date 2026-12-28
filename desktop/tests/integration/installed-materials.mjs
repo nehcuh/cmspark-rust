@@ -5,7 +5,7 @@
 // prepare-s6 review-s6 check-absent supplement-s6 recheck-s6 check-supplement
 // prepare-s7 review-s7 check-complete revise check-stale recheck check-mismatch quit
 // With --impacts, add delete-conflict after check-conflict and
-// conflict-test trim-test restore-test after check-complete, before revise.
+// edition-test conflict-test trim-test restore-test after check-complete, before revise.
 // Use the desktop to confirm each review or recheck. Nothing here grants access.
 import assert from "node:assert/strict"
 import { mkdtemp, readFile, rmdir, unlink, writeFile } from "node:fs/promises"
@@ -364,10 +364,25 @@ export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contai
     if (await visible(card)) {
       const pairs = await dom('[...document.querySelectorAll(' + JSON.stringify(card + " [data-impact]") +
         ')].map(e=>[e.dataset.item,e.dataset.impact]).sort()')
-      assert.deepEqual(pairs, [["checkout", "unchanged"], ["refund", refund]])
+      const edition = refund === "reference"
+      const revision = { reference: "t6", conflict: "t5", lost: "t3" }[refund]
+      assert.deepEqual(pairs, [["checkout", revision ? "reference" : "unchanged"], ["refund", refund]])
       assert.match(await text(card), /不代表已批准发布/)
-      if (!restored) {
+      if (edition) {
+        assert.match(await text(card), /各项判断未变.*已有记录无需取舍/)
+        assert.doesNotMatch(await text(card), /仅需重核|待核实的冲突|需补证/)
+        assert.match(await text(item("refund")), /仅更新出处.*原判通过.*t2.*当前通过 · t6/)
+      } else if (!restored) {
         assert.match(await text(card), /仅需重核 1 项/)
+        if (refund === "conflict") {
+          assert.match(await text(card), /待核实的冲突 1 项.*复测/)
+          assert.match(await text(item("refund")), /当前通过 · t5.*当前失败 · t5/)
+        } else if (refund === "lost") {
+          assert.match(await text(card), /已有记录无需取舍.*需补证 1 项/)
+          assert.doesNotMatch(await text(item("refund")), /当前通过|当前失败/)
+        } else {
+          assert.match(await text(card), /已有记录无需取舍.*当前通过 · t2.*不能据此确认修复/)
+        }
         assert(await visible(item("refund")), "the affected item should be visible without expanding unchanged items")
         const reason = { changed: "判断已改变", conflict: "出现冲突", lost: "依据已缺失" }[refund]
         const prior = phase === "S5" ? "冲突" : "通过"
@@ -380,17 +395,21 @@ export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contai
         return { open: row.closest("details")?.open, painted: row.checkVisibility() }
       })()`)
       const initial = await folded()
-      console.log("UNCHANGED disclosure", initial)
-      assert.deepEqual(initial, { open: false, painted: false }, "unchanged item should be folded initially")
-      await tap(card + ' details:not([open]):has([data-item="checkout"]) > summary')
-      await wait("expand the retained item", async () => {
-        const after = await folded()
-        return after.open && after.painted && await visible(item("checkout"))
-      })
+      if (revision) {
+        assert(initial.painted && await visible(item("checkout")), "replacement references should be visible")
+        assert.match(await text(item("checkout")), new RegExp("仅更新出处.*t2.*当前通过 · "+revision))
+      } else {
+        assert.deepEqual(initial, { open: false, painted: false }, "unchanged item should be folded initially")
+        await tap(card + ' details:not([open]):has([data-item="checkout"]) > summary')
+        await wait("expand the retained item", async () => {
+          const after = await folded()
+          return after.open && after.painted && await visible(item("checkout"))
+        })
+      }
       assert.match(await text(item("checkout")), /checkout.*判断未变.*原判通过.*test-2.*t2/)
       assert.doesNotMatch(await text(card), /各项均有通过记录|test-conflict|复测失败|同时有通过和失败记录|只运行了构建/)
       await narrowCard(card, phase + " " + refund)
-      if (!restored) console.log("IMPACT_CARD", JSON.stringify({ case: refund, text: await text(card) }))
+      if (!restored && !edition) console.log("IMPACT_CARD", JSON.stringify({ case: refund, text: await text(card) }))
     } else {
       assert(restored && await visible(complete))
       assert.match(await text(complete), /目标 r2.*各项均有通过记录/)
@@ -418,6 +437,7 @@ export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contai
   async function changeTests(previous, next, impact) {
     assert.equal(phase, "S7")
     const docs = await documents()
+    docs.edition = { ...docs["test-2"], revision: "t6" }
     docs.mixed = { ...docs["test-2"], revision: "t5", failed: ["refund"],
       text: "构建 r2 的 checkout 通过，refund 同时有通过和失败记录。" }
     await editFixture("test-2", docs[previous], docs[next])
@@ -475,7 +495,8 @@ export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contai
   steps.set("review-s7", () => review("S7"))
   steps.set("check-complete", () => check("S7", "materials_complete"))
   if (impacts) {
-    steps.set("conflict-test", () => changeTests("test-2", "mixed", "conflict"))
+    steps.set("edition-test", () => changeTests("test-2", "edition", "reference"))
+    steps.set("conflict-test", () => changeTests("edition", "mixed", "conflict"))
     steps.set("trim-test", () => changeTests("mixed", "test-some", "lost"))
     steps.set("restore-test", () => changeTests("test-some", "test-2", "unchanged"))
   }

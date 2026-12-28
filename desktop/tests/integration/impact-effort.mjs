@@ -13,12 +13,16 @@ const write = (path, obj) => writeFileSync(path, bytes(obj), {flag:"wx", mode:0o
 const hash = text => createHash("sha256").update(text).digest("hex")
 const fixture = "../../../docs/design/multi-agent-pilot.json"
 const ids = ["changed","conflict","lost"]
-const methods = ["local","whole"]
+const methods = comparison => comparison ? ["current","previous"] : ["local","whole"]
 const operators = ["a","b"]
 const count = n => Number.isSafeInteger(n) && n>=0
-const stamp = cards => hash([bytes(cards), data(fixture), data("./impact-effort.mjs"),
-  data("./pilot-effort.mjs"), data("./installed-materials.mjs"),
-  data("../../../docs/design/2026-12-28-p22-impact-protocol.md")].map(hash).join())
+// The sealed C trial predates both this scorer and the new installation path.
+const stamp = (cards,legacy=false) => hash([hash(bytes(cards)), hash(data(fixture)),
+  legacy?"a2e9399a669aa377baf576872f1099a24ff9d445e6006235e17c8064bb7874ce":hash(data("./impact-effort.mjs")),
+  hash(data("./pilot-effort.mjs")),
+  legacy?"eb1495ddf6c829b3499d5852c31dd4b591f00c66a4f816de8e0d9723508abe3f":hash(data("./installed-materials.mjs")),
+  hash(data("../../../docs/design/2026-12-28-p22-impact-protocol.md")),
+  ...(cards.current?[hash(data("../../../docs/design/2026-12-29-p22-dispute-protocol.md"))]:[])].join())
 
 // Validate actual installed-board excerpts before redacting. Never forward a
 // reason, current answer, old evidence id or recovery prompt from the capture.
@@ -54,6 +58,33 @@ function capture(raw) {
   return cards
 }
 
+// Keep the displayed evidence verbatim. Reject captures with missing rows,
+// swapped cases or mismatched records rather than reconstructing the view.
+function views(cards,current) {
+  assert.deepEqual(Object.keys(cards).sort(),[...ids,"whole"].sort())
+  if (!current) prompts(cards)
+  return Object.fromEntries(ids.map(id=>{
+    const text=cards[id].replace(/\s+/gu," ").replace(/\s+（原判/gu,"（原判")
+    assert.match(text,/当前材料核对.*原目标 r2.*不代表已批准发布/u)
+    const start=text.indexOf("仅需重核 1 项")
+    const end=text.indexOf(current?"仅在本机比对":"本机比对")
+    assert(start>=0 && end>start)
+    const focus=text.slice(start,end).trim().replace(/ · 编号 [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/gu,"")
+    assert.doesNotMatch(focus,/编号|[0-9a-f]{8}-|[\r\n]/u)
+    const [refund,checkout,...rest]=focus.split("checkout · ")
+    assert(checkout && !rest.length && refund.split("refund · ").length===2)
+    const reason={changed:"判断已改变（原判冲突）",conflict:"出现冲突（原判通过）",lost:"依据已缺失（原判通过）"}[id]
+    assert(refund.includes("refund · "+reason))
+    assert(checkout.startsWith("判断未变"+(current && id!=="changed"?"，仅更新出处":"")+"（原判通过）"))
+    for (const row of [refund,checkout]) assert(row.includes("原依据 · test-2 · t2"))
+    const records=row=>row.match(/当前(?:通过|失败) · \S+/gu)??[]
+    const revision={changed:"t2",conflict:"t5",lost:"t3"}[id]
+    assert.deepEqual(records(checkout),current?["当前通过 · "+revision]:[])
+    assert.deepEqual(records(refund),current?{changed:["当前通过 · t2"],conflict:["当前通过 · t5","当前失败 · t5"],lost:[]}[id]:[])
+    return [id,focus]
+  }))
+}
+
 const goal = [
   "按当前材料修订下面的 r2 验收旧表。只交 checkout 和 refund 两行。",
   "各行格式为 项目=状态:通过记录版本:失败记录版本，空栏填 - 。同份记录可同时支持和反驳。",
@@ -87,20 +118,32 @@ export function assess(id,answer) {
 }
 
 function deal({cards,seal,order,coin,codes}) {
-  assert.equal(stamp(cards),seal)
-  const heads=prompts(cards)
+  const paired=Object.hasOwn(cards,"current")
+  if (paired || stamp(cards,true)!==seal) assert.equal(stamp(cards),seal)
+  const heads=paired?{current:views(cards.current,true),previous:views(cards.previous,false)}:prompts(cards)
   assert.deepEqual([...order].sort(),ids)
   assert([0,1].includes(coin) && codes.length===6 && new Set(codes).size===6)
   return operators.map((op,i)=>order.map((id,j)=>{
-    const method=methods[(coin+i+j)%2], code=codes[3*i+j]
+    const method=methods(paired)[(coin+i+j)%2], code=codes[3*i+j]
     assert.match(code,/^[a-f0-9]{10}$/)
-    const focus=heads[method==="whole"?"whole":id]
+    const focus=paired?heads[method][id]:heads[method==="whole"?"whole":id]
     return {op,id,slot:j+1,method,card:{id:code,code,goal,...task(id),focus}}
   }))
 }
 
 export function prepare(dir,raw) {
-  const cards=capture(raw), order=[...ids]
+  const cards=capture(raw)
+  prompts(cards)
+  save(dir,cards)
+}
+
+export function compare(dir,raw,previous) {
+  deal(previous)
+  save(dir,{current:capture(raw),previous:previous.cards})
+}
+
+function save(dir,cards) {
+  const order=[...ids]
   for (let i=2;i>0;i--) {
     const j=randomInt(i+1)
     ;[order[i],order[j]]=[order[j],order[i]]
@@ -168,15 +211,17 @@ export function score(dir) {
       last=r.finishedAt
     }
   }
-  const [local,whole]=methods.map(m=>stats(rows.filter(r=>r.method===m)))
-  const base=whole.medians.effortMs
-  const meetsThreshold=base>0 && local.passed>=whole.passed && local.medians.effortMs*5<=base*4
-  return {simulated:true,local,whole,meetsThreshold,rows}
+  const [a,b]=methods(rows.some(r=>r.method==="current"))
+  const [trial,control]=[a,b].map(m=>stats(rows.filter(r=>r.method===m)))
+  const base=control.medians.effortMs
+  const meetsThreshold=base>0 && trial.passed>=control.passed && trial.medians.effortMs*5<=base*4
+  return {simulated:true,[a]:trial,[b]:control,meetsThreshold,rows}
 }
 
 if (process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
-  const [action,dir,path]=process.argv.slice(2)
+  const [action,dir,path,previous]=process.argv.slice(2)
   if (action==="prepare" && path) prepare(dir,read(path))
+  else if (action==="compare" && previous) compare(dir,read(path),JSON.parse(read(previous)))
   else if (action==="score" && dir && !path) console.log(bytes(score(dir)).trimEnd())
-  else throw Error("prepare <new-dir> <capture> | score <dir>")
+  else throw Error("prepare <new-dir> <capture> | compare <new-dir> <capture> <previous-plan> | score <dir>")
 }

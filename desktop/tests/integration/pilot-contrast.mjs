@@ -8,19 +8,20 @@ import { join, resolve } from "node:path"
 export const sha = text => createHash("sha256").update(text).digest("hex")
 const source = name => readFileSync(new URL(name, import.meta.url))
 const data = "../../../docs/design/"
-const suffix=group=>({M:"",N:"-n",P:"-p",Q:"-q",R:"-r",S:"-s"})[group]
+const suffix=group=>({M:"",N:"-n",P:"-p",Q:"-q",R:"-r",S:"-s",T:"-t"})[group]
+const prefix=group=>data+(group==="T"?"2026-12-29":"2026-12-28")+"-p22-contrast"+suffix(group)
 export const jobsFile = group=>data+"multi-agent-contrast"+suffix(group)+".json"
-export const hasBrief = group=>["P","Q","R","S"].includes(group)
+export const hasBrief = group=>["P","Q","R","S","T"].includes(group)
 const answerGuide="../../src/store/delivery/answers.txt"
-// The P plan records the production path. Replay reads the frozen bytes under that same key.
-const guide = group=>source(group==="P"?"./answers-p.txt":answerGuide)
+// Earlier plans record the production path. Reconstruct their actual prompt bytes.
+const guide = group=>source(group==="P"?"./answers-p.txt":["Q","R","S"].includes(group)?"./answers-qs.txt":answerGuide)
 export const loadJobs = (group="M") => JSON.parse(source(jobsFile(group))).jobs
 export const conditions = (group="M") => ({
   model:"cmspark-p22-local", temperature:0.2, context:8192, caps:[320,320,460], deadlineMs:120000,
-  files:Object.fromEntries([jobsFile(group), data+"2026-12-28-p22-contrast"+suffix(group)+"-ballot.md",
+  files:Object.fromEntries([jobsFile(group), prefix(group)+"-ballot.md",
     data+"2026-12-28-p22-contrast-protocol.md", "./pilot-contrast.mjs", "./installed-contrast.mjs",
     ...(group==="N"?[data+"2026-12-28-p22-contrast-n-protocol.md"]:[]),
-    ...(hasBrief(group)?[data+"2026-12-28-p22-contrast"+suffix(group)+"-protocol.md",answerGuide]:[])]
+    ...(hasBrief(group)?[prefix(group)+"-protocol.md",answerGuide]:[])]
     .map(f => [f,sha(f===answerGuide?guide(group):source(f))]))
 })
 
@@ -175,7 +176,7 @@ export function ballot(rows) {
 }
 
 export async function runInstalled(ask) {
-  const series="S"
+  const series="T"
   const jobs=loadJobs(series)
   const plan={conditions:conditions(series),schedule:design(jobs)}
   const folder=resolve("target","contrast-"+randomUUID().slice(0,12))
