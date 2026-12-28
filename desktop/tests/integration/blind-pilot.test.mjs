@@ -244,13 +244,13 @@ test("question study uses the same numbered outline and all final evidence",asyn
   }
   assert.equal(finals[0],finals[1])
 })
-for (const group of ["F","G","H","J","K"]) {
+for (const group of ["F","G","H","J","K","L"]) {
   test("supplementary "+group+" keeps its own material set, scores and review page", t=>{
     const dir=mkdtempSync(join(tmpdir(),"cmspark-trial-"))
     t.after(()=>rmSync(dir,{recursive:true,force:true}))
     mkdirSync(join(dir,"sealed"))
     const write=(file,value)=>writeFileSync(join(dir,file),JSON.stringify(value))
-    const study=["H","J","K"].includes(group)?group:""
+    const study=["H","J","K","L"].includes(group)?group:""
     const jobs=cases(true,true,true,group!=="F",study)
     assert.deepEqual(jobs.map(j=>j.id),[1,2,3,4].map(i=>group+i))
     const plan=design(jobs), caps=[320,320,460]

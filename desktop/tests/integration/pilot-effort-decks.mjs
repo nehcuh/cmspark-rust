@@ -3,6 +3,7 @@
 import { createHash, randomInt } from "node:crypto"
 import { closeSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { spawnSync } from "node:child_process"
 
 const check = (ok, why) => { if (!ok) throw Error(why) }
 const text = value => typeof value === "string" && value.trim()
@@ -22,7 +23,7 @@ function shuffle(items) {
 }
 
 function prepare({study, jobsHash, plan}, transfer, {jobs}) {
-  check(["H", "J","K"].includes(study) && Array.isArray(jobs) && jobs.length === 4, "题组无效。")
+  check(["H", "J","K","L"].includes(study) && Array.isArray(jobs) && jobs.length === 4, "题组无效。")
   // Reproduce the sealed job representation from installed-blind-pilot.cases.
   const source = jobs.map(({id, goal, docs}, i) => {
     check(id === study + (i + 1) && text(goal) && Array.isArray(docs) &&
@@ -79,9 +80,21 @@ function save(folder, decks) {
 }
 
 try {
-  const [folder, tasks] = process.argv.slice(2)
-  check(folder && tasks && process.argv.length === 4, "请指定试验目录和任务 JSON 文件。")
+  const [folder, tasks, mode, program] = process.argv.slice(2)
+  const withFocus=mode==="--focus" && program && process.argv.length===6
+  check(folder && tasks && (process.argv.length===4 || withFocus), "请指定试验目录、任务 JSON 文件，可选 --focus 和本地核对程序。")
   const decks = prepare(read(join(folder, "sealed", "plan.json")), read(join(folder, "transfer.json")), read(tasks))
+  if (withFocus) {
+    // Only send the anonymous inputs to the local research adapter. A second,
+    // raw copy lets another reviewer inspect exactly the same original answers.
+    const rows=decks.flat()
+    const run=spawnSync(program,[],{input:JSON.stringify(rows),encoding:"utf8",windowsHide:true})
+    check(run.status===0,"生成核查提示失败，未使用其他提示代替。")
+    const hints=JSON.parse(run.stdout)
+    check(Array.isArray(hints) && hints.length===rows.length &&
+      hints.every(h=>typeof h==="string"), "核查提示与答卷不匹配。")
+    rows.forEach((row,i)=>{row.focus=hints[i]})
+  }
   save(folder, decks)
   console.log("已生成四份匿名试卷。")
 } catch (error) {

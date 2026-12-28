@@ -113,3 +113,14 @@ test("reject identity leaks and duplicate codes; fail closed if the saved deck c
   fail("status")
   fail("verify", "h1", "keep")
 })
+
+test("local prompts do not become answers or count as deliberate source opens", t => {
+  const {input,run,get}=fixture(t)
+  writeFileSync(input,JSON.stringify([{...cards[0],focus:"候选提示"}]))
+  assert.match(run(["begin",input]),/候选提示/)
+  run(["verify","h1","keep"])
+  const [r]=get().results
+  assert.equal(r.answer,cards[0].answer)
+  assert.equal(r.readCount,0)
+  assert.equal(r.changed,false)
+})

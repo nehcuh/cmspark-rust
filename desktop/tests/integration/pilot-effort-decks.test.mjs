@@ -45,7 +45,7 @@ function fixture(t, study = "H") {
 }
 
 // Check invariants independently of both random permutations and the starting method.
-for (const study of ["H", "J","K"]) test(study + " deals all answers exactly once in balanced, anonymous decks", t => {
+for (const study of ["H", "J","K","L"]) test(study + " deals all answers exactly once in balanced, anonymous decks", t => {
   const {dir, jobs, seal, transfer, paths, run} = fixture(t, study)
   run()
   const decks = paths.map(path => JSON.parse(readFileSync(path)))

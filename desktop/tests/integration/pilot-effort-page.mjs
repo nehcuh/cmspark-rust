@@ -6,13 +6,14 @@ import { readFileSync, writeFileSync } from "node:fs"
 
 function readCards(path) {
   const deck = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""))
-  const fields = ["id", "code", "goal", "docs", "answer"]
+  const fields = ["id", "code", "goal", "docs", "answer", "focus"]
   const codes = new Set()
   const valid = v => typeof v === "string" && v.trim()
   if (!Array.isArray(deck) || !deck.length) throw Error("请提供至少一份答卷。")
   for (const card of deck) {
     if (!card || !Object.keys(card).every(k => fields.includes(k)) ||
         ![card.id,card.code,card.goal].every(valid) || typeof card.answer !== "string" ||
+        (Object.hasOwn(card,"focus") && typeof card.focus!=="string") ||
         !Array.isArray(card.docs) || !card.docs.length || !card.docs.every(valid) || codes.has(card.code))
       throw Error("请检查匿名答卷格式和盲号，移除评分、方法等额外字段。")
     codes.add(card.code)
@@ -90,6 +91,8 @@ function reader(encoded) {
     $("editor").hidden = true
     $("phase").textContent = "第 " + (results.length + 1) + " 题 · 查证中"
     $("question").textContent = card.goal
+    $("focus").textContent = card.focus || ""
+    $("focus").hidden = !card.focus
     $("answer").textContent = card.answer.trim() ? card.answer : "未收到答复，可直接补写。"
     $("sources").replaceChildren(...card.docs.map((doc, index) => source(doc, index + 1)))
     $("keep").disabled = !card.answer.trim()
@@ -126,7 +129,7 @@ function reader(encoded) {
     results.push(row)
     row = null
     $("card").hidden = true
-    $("question").textContent = $("answer").textContent = $("draft").value = ""
+    $("question").textContent = $("answer").textContent = $("focus").textContent = $("draft").value = ""
     $("sources").replaceChildren()
     progress()
     if (results.length < cards.length) {
@@ -192,6 +195,7 @@ p{margin:8px 0;white-space:pre-wrap}
 small,footer,#count,#phase,#totals,.subtle{font-size:14px;color:#536c6c}
 #phase{margin:0 0 8px;color:#09675b;font-weight:650}
 #question{font-weight:630;font-size:18px;white-space:pre-wrap;scroll-margin:48px}
+#focus{padding:12px 16px;background:#fff4df;color:#60380f;border-left:3px solid #c57a17;white-space:pre-wrap;overflow-wrap:anywhere}
 #answer{padding:16px;background:#f4f7f7;border-radius:10px}
 button,summary{background:white;color:#0b6258;font:inherit;font-weight:600;border:1px solid #97bcb4;
 cursor:pointer;border-radius:10px;min-height:44px;padding:9px 18px}
@@ -244,6 +248,7 @@ function page(cards) {
   <p id="phase" aria-live="polite"></p>
   <h1 id="question" tabindex="-1"></h1>
   <h2>待核对的答复</h2><p id="answer"></p>
+  <aside id="focus" hidden></aside>
   <h2>对照原件</h2><div id="sources"></div>
   <p class="subtle">每次展开都会记录。开始改稿后仍可回看，时间计入改稿。</p>
   <div class="actions" id="actions">

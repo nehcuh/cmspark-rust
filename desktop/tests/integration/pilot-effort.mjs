@@ -23,10 +23,11 @@ function loadDeck(raw) {
   const deck = parse(raw)
   check(Array.isArray(deck) && deck.length, "答卷为空。")
   const seen = new Set()
-  const fields = ["id", "code", "goal", "answer", "docs"]
+  const fields = ["id", "code", "goal", "answer", "docs", "focus"]
   for (const card of deck) {
     check(card && Object.keys(card).every(key => fields.includes(key)) &&
       [card.id, card.code, card.goal].every(v => typeof v === "string" && v.trim()) &&
+      (!Object.hasOwn(card,"focus") || typeof card.focus==="string") &&
       typeof card.answer === "string" && Array.isArray(card.docs) && card.docs.length &&
       card.docs.every(v => typeof v === "string" && v.trim()), "答卷字段不符合匿名格式。")
     check(!seen.has(card.code), "盲号重复。")
@@ -81,6 +82,7 @@ function show(row, card) {
   return [
     "盲号 " + row.code + (row.verifiedAt == null ? "　查证中" : "　改稿中"),
     card.goal, row.answer || "（未交付）",
+    ...(row.verifiedAt==null && card.focus ? [card.focus] : []),
     "原件共 " + card.docs.length + " 份，已展开 " + (row.reads.join("、") || "0") + "。"
   ].join("\n")
 }

@@ -84,7 +84,7 @@ function shuffle(rows) {
 }
 
 export const recheck = readFileSync(new URL("../../src/ui/delivery/recheck.txt",import.meta.url),"utf8").trim()
-const studies={"--checking":"H","--recheck-effort":"J","--continuation":"K"}
+const studies={"--checking":"H","--recheck-effort":"J","--continuation":"K","--actions":"L"}
 const selected=process.argv.filter(v=>Object.hasOwn(studies,v))
 assert(selected.length<=1)
 const study=studies[selected[0]]??""
@@ -102,7 +102,7 @@ export function cases(withOriginals = false, withClaims = false, recovery = fals
   if(recovery){
     assert(withOriginals && withClaims)
     const group=studyGroup || (attribution?"G":"F")
-    const jobs=read("multi-agent-"+({F:"recovery",G:"attribution",H:"checking",J:"recheck",K:"continuation"})[group]).jobs
+    const jobs=read("multi-agent-"+({F:"recovery",G:"attribution",H:"checking",J:"recheck",K:"continuation",L:"actions"})[group]).jobs
     assert.deepEqual(jobs.map(j=>j.id),[1,2,3,4].map(i=>group+i))
     return jobs.map(({id,goal,docs})=>{
       assert(docs.length===4 && docs.every(s=>typeof s==="string"&&s.trim()))
@@ -227,11 +227,11 @@ async function perQuestion(job,method,ask,task,all,packet,evidence) {
     const second=await run(1,"对原文逐问自查，只写需改正或遗漏的条件、编号及出处，不复述初稿，总共不超过100字。",all+"\n初稿："+first)
     return run(2,finalTask,source+"\n初稿："+first+"\n自查："+second)
   }
-  const locate="只选出与各问有关的关键原话，包含动作和限定词。每行写【原件1】等实际出处加连续原文，不加引号、标题或评论。每份最多两行，总共不超过100字。"
+  const locate="每份原件只选一段最容易漏掉的操作或限定，优先保留否定和次数。每行写【原件1】等对应编号，紧跟原文连续短句。每句约30字，不加引号或评论。"
   const [left,right]=job.partitions
   const a=await run(0,locate,packet(left))
   const b=await run(1,locate,packet(right))
-  const lines=[...extracts(a,left,job.originals,"原件"),...extracts(b,right,job.originals,"原件")]
+  const lines=[...new Set([...extracts(a,left,job.originals,"原件"),...extracts(b,right,job.originals,"原件")])]
   return run(2,finalTask,source+(lines.length?"\n原话定位，须回查全文：\n"+lines.join("\n"):""))
 }
 
