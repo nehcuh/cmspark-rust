@@ -260,7 +260,10 @@ impl Work {
                 let (heading, limits) = if final_answer {
                     let heading = answers::heading(i, &questions, prev);
                     prev = i.question;
-                    (heading, answers::limits(i, refs[i.source - 1]))
+                    (
+                        heading,
+                        answers::notes(i, refs[i.source - 1], &questions, &self.goal),
+                    )
                 } else {
                     (String::new(), String::new())
                 };

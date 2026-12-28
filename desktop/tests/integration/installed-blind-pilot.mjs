@@ -201,7 +201,7 @@ export function recordIndex(text) {
   const records=new Set()
   for(const sentence of text.split(/[。；;！？\u0000-\u001f]|REDACTED/u)){
     const value=sentence.trim()
-    if(!/[#＃]\s*[0-9０-９]|[0-9０-９]\s*号|第\s*[一二两三四五六七八九十百零〇0-9０-９]+\s*批|(?:请求|交付|对话|会话|主窗口?|Mini|助手|试跑|任务|清单|订单|工单|运行|预约)(?:号|编号|ID)?\s*[:：=]?\s*[0-9０-９]/iu.test(value)) continue
+    if(!/[#＃]\s*[0-9０-９]|[0-9０-９]\s*号|第\s*[一二两三四五六七八九十百零〇0-9０-９]+\s*批|(?:主窗口?|Mini|迷你窗|对话|会话|助手|请求|交付|试跑|任务|订单|工单|清单|运行|预约|录音|转写|(?:会议)?文档|笔记)(?:号|编号|ID)?\s*[:：=]?\s*[0-9０-９]/iu.test(value)) continue
     const n=[...value].length
     if(records.has(value)||n>96||n>budget)continue
     records.add(value)

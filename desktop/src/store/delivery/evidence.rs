@@ -87,7 +87,8 @@ pub(crate) fn cited(goal: &str, raw: &str) -> Result<String> {
     let mut report: Report = serde_json::from_str(raw).map_err(|_| UNVERIFIED)?;
     validate(&report.items, &refs)?;
     coverage(&report.items, refs.len())?;
-    let questions = super::answers::questions(packet["instruction"].as_str().unwrap_or(""));
+    let goal = packet["instruction"].as_str().unwrap_or("");
+    let questions = super::answers::questions(goal);
     super::answers::organize(&mut report.items, &questions)?;
     for i in &report.items {
         let source = refs[i.source - 1];
@@ -102,7 +103,7 @@ pub(crate) fn cited(goal: &str, raw: &str) -> Result<String> {
         .map(|i| {
             let heading = super::answers::heading(i, &questions, prev);
             prev = i.question;
-            let limit = super::answers::limits(i, refs[i.source - 1]);
+            let limit = super::answers::notes(i, refs[i.source - 1], &questions, goal);
             format!(
                 "{heading}{}\n材料 {} · “{}”{limit}",
                 i.text.trim(),

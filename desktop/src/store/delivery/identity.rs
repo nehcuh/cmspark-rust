@@ -5,10 +5,15 @@ use regex::Regex;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
+// Keep the sentence index and both positions around an ID in sync.
+const KINDS: &str = concat!(
+    "主窗口?|Mini|迷你窗|对话|会话|助手|请求|交付|试跑|任务|订单|工单|清单|运行|预约|",
+    "录音|转写|(?:会议)?文档|笔记"
+);
+
 static RECORD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?i)[#＃]\s*[0-9０-９]|[0-9０-９]\s*号|第\s*[一二两三四五六七八九十百零〇0-9０-９]+\s*批|",
-        r"(?:请求|交付|对话|会话|主窗口?|Mini|助手|试跑|任务|清单|订单|工单|运行|预约)(?:号|编号|ID)?\s*[:：=]?\s*[0-9０-９]"
+    Regex::new(&format!(
+        r"(?i)[#＃]\s*[0-9０-９]|[0-9０-９]\s*号|第\s*[一二两三四五六七八九十百零〇0-9０-９]+\s*批|(?:{KINDS})(?:号|编号|ID)?\s*[:：=]?\s*[0-9０-９]"
     )).unwrap()
 });
 
@@ -111,24 +116,20 @@ fn scope(text: &str, start: usize, end: usize) -> Option<String> {
 
 // Closest explicit type wins, e.g. “交付的模型请求 #5” is a request.
 static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?i)(主窗口?|Mini|迷你窗|对话|会话|助手|请求|交付|试跑|任务|订单|工单|清单|运行|预约)",
-        r"(?:的?(?:会话|对话))?",
-        r"\s*(?:(?:的)?(?:编号|号码|号|ID))?\s*(?:为|是|[:：=])?\s*(?:第)?$"
+    Regex::new(&format!(
+        r"(?i)({KINDS})(?:的?(?:会话|对话))?\s*(?:(?:的)?(?:编号|号码|号|ID))?\s*(?:为|是|[:：=])?\s*(?:第)?$"
     ))
     .unwrap()
 });
-static SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)^号?\s*的?\s*(?:模型|定时)?(主窗口?|Mini|迷你窗|对话|会话|助手|请求|交付|试跑|任务|订单|工单|清单|运行|预约)"
-    ).unwrap()
-});
+static SUFFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"(?i)^号?\s*的?\s*(?:模型|定时)?({KINDS})")).unwrap());
 
 fn kind(name: &str) -> String {
     match name {
         "主窗口" => "主窗".into(),
         "迷你窗" => "Mini".into(),
         "会话" => "对话".into(),
+        "会议文档" => "文档".into(),
         s if s.eq_ignore_ascii_case("mini") => "Mini".into(),
         s => s.into(),
     }
@@ -243,9 +244,10 @@ fn objects(text: &str) -> Vec<Record> {
             }
             if right.starts_with([
                 '次', '份', '个', '项', '条', '件', '批', '步', '/', '时', '点', '年', '月', '日',
-                '分', '秒', '%', '％',
-            ]) || (right.starts_with(['.', ':', '：'])
-                && right.chars().nth(1).is_some_and(|c| c.is_ascii_digit()))
+                '分', '秒', '%', '％', '段', '页', '字', '篇',
+            ]) || right.starts_with("小时")
+                || (right.starts_with(['.', ':', '：'])
+                    && right.chars().nth(1).is_some_and(|c| c.is_ascii_digit()))
             {
                 continue;
             }
@@ -409,6 +411,31 @@ mod tests {
     }
 
     #[test]
+    fn meeting_materials_have_distinct_record_numbers() {
+        let source = "录音 #1 的转写 #2，会议文档 #3、笔记 #4，请求 #5，交付 #6。";
+        assert!(check(source, source, "录音 #1、转写 ＃２、文档 #3、4 号笔记").is_ok());
+        assert!(check(source, source, "第 3 号会议文档").is_ok());
+        for claim in [
+            "录音 #2",
+            "转写 #1",
+            "文档 #4",
+            "笔记 #3",
+            "转写 #5",
+            "笔记 #6",
+        ] {
+            assert!(check(source, source, claim).is_err(), "{claim}");
+            assert!(!refers_to_question(claim, &[source]), "{claim}");
+        }
+        let shared = "录音 #1 已删除，转写 #1 未删除。";
+        assert!(check(shared, shared, "转写 #1 已删除").is_err());
+        assert!(check(shared, shared, "#1 已删除").is_err());
+        assert_eq!(
+            records("录音 1。转写编号 2。文档 3。笔记 4"),
+            ["录音 1", "转写编号 2", "文档 3", "笔记 4"]
+        );
+    }
+
+    #[test]
     fn a_trial_cannot_acquire_an_action_on_another_record() {
         let source = "删除同名助手 #1，另一个助手 #3 的试跑 #4 保留。清理试跑 #5，不影响 #4。";
         assert!(check(source, source, "#3 的试跑 #4 保留").is_ok());
@@ -497,6 +524,11 @@ mod tests {
             "请求 2 个文件",
             "交付 12:30",
             "任务 3/4 步",
+            "录音 2 小时",
+            "转写 5 段",
+            "转写 200 字",
+            "文档 6 页",
+            "笔记 3 篇",
             "共 42 份",
             "第3批",
         ] {

@@ -296,9 +296,111 @@ pub(crate) fn limits(item: &Item, source: &str) -> String {
     format!("\n原件条件 · “{s}”")
 }
 
+// A single question can compare two operations. Look only in the same
+// unredacted paragraph, using the noun from the question. A match is a
+// navigation aid, not a new assertion or a reason to transmit more data.
+static PAIR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:两|二|2|２)([份次轮个项条张组笔批种场])([\p{Han}]{2,16})").unwrap()
+});
+
+pub(crate) fn related(item: &Item, source: &str, question: &str) -> String {
+    let quote = item.quote.trim();
+    if quote.is_empty() {
+        return String::new();
+    }
+    let mut paragraphs = source
+        .split(char::is_control)
+        .flat_map(|line| line.split("REDACTED"))
+        .filter(|p| p.contains(quote));
+    let Some(paragraph) = paragraphs.next() else {
+        return String::new();
+    };
+    if paragraphs.next().is_some() {
+        return String::new();
+    }
+    let mut matches = Vec::new();
+    for parts in PAIR.captures_iter(question) {
+        let unit = &parts[1];
+        let subject = parts[2]
+            .trim_start_matches("不同的")
+            .trim_start_matches("不同");
+        if subject.chars().count() < 2 {
+            continue;
+        }
+        let mut noun = subject.chars().take(2).collect::<String>();
+        for c in subject.chars().skip(2) {
+            let next = format!("{noun}{c}");
+            if !paragraph.contains(&next) {
+                break;
+            }
+            noun = next;
+        }
+        for s in paragraph
+            .split(['。', '；', ';', '！', '？'])
+            .map(str::trim)
+        {
+            if s.chars().count() > 140
+                || !s.contains(&noun)
+                || s.contains(quote)
+                || quote.contains(s)
+                || item.text.contains(s)
+                || matches.contains(&s)
+            {
+                continue;
+            }
+            if ["另一", "第一", "第二", "第1", "第2", "上", "下", "前", "后"]
+                .iter()
+                .any(|prefix| {
+                    let marker = format!("{prefix}{unit}");
+                    s.split_once(&marker).is_some_and(|(_, tail)| {
+                        tail.trim_start_matches(['的', ' ']).starts_with(&noun)
+                    })
+                })
+            {
+                matches.push(s);
+            }
+        }
+    }
+    matches
+        .into_iter()
+        .take(2)
+        .map(|s| format!("\n同一原件另有记录，请核对是否漏答 · “{s}”"))
+        .collect()
+}
+
+pub(crate) fn notes(item: &Item, source: &str, questions: &[&str], goal: &str) -> String {
+    let q = item
+        .question
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|i| questions.get(i))
+        .copied()
+        .unwrap_or(goal);
+    format!("{}{}", limits(item, source), related(item, source, q))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compare_the_other_record_without_spilling_between_messages() {
+        let item = Item {
+            question: Some(1),
+            source: 1,
+            quote: "乙已签收".into(),
+            text: "乙已签收".into(),
+        };
+        let q = "两份不同的样品分别如何处理？";
+        let other = "另一份样品需甲复检后才可签收";
+        let source = format!("另一个工单无需称重。{other}。乙已签收。");
+        assert!(related(&item, &source, q).contains(other));
+        assert!(!related(&item, &source, q).contains("称重"));
+        assert_eq!(related(&item, &source, "乙是否签收？"), "");
+        assert_eq!(related(&item, &source, "两份合同是否签收？"), "");
+        for gap in ["\n", "REDACTED"] {
+            assert_eq!(related(&item, &format!("{other}。{gap}乙已签收"), q), "");
+            assert_eq!(related(&item, &format!("{source}{gap}乙已签收"), q), "");
+        }
+    }
     #[test]
     fn preserve_quoted_text_and_query_strings_in_the_brief() {
         assert_eq!(questions("谁确认？时间？"), ["谁确认？", "时间？"]);
