@@ -103,6 +103,36 @@ fn quantity_formatting_and_permission_negation_preserve_meaning() {
 }
 
 #[test]
+fn record_labels_cannot_be_borrowed_from_other_sources_or_events() {
+    use crate::store::delivery::evidence::Item;
+    let sources = [
+        "回放中替换原件，旧审批失效。",
+        "x7 保持材料不变。x8 替换原件。x70 另行复核。X7 另一个任务。",
+    ];
+    let check = |source, quote: &str, text: &str| {
+        super::handoff::check(
+            &[Item {
+                source,
+                quote: quote.into(),
+                text: text.into(),
+            }],
+            &sources,
+        )
+    };
+    assert!(
+        check(1, "替换原件", "x7 替换原件")
+            .unwrap_err()
+            .contains("x7")
+    );
+    assert!(check(2, "替换原件", "x7 替换原件").is_err());
+    assert!(check(2, "x70 另行复核", "x7 另行复核").is_err());
+    assert!(check(2, "X7 另一个任务", "x7 另一个任务").is_err());
+    assert!(check(2, "保持材料不变", "x7 保持材料不变").is_ok());
+    assert!(check(1, "替换原件", "回放时替换原件").is_ok());
+    assert!(check(2, "x8 替换原件", "x8 替换原件").is_ok());
+}
+
+#[test]
 fn a_short_quote_cannot_hide_negation_or_borrow_an_unrelated_count() {
     let mut w = comparison();
     w.materials[0].text = "发货 12 件；退回 2 件。结算未通过。".into();

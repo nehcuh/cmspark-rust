@@ -310,12 +310,52 @@ fn scoped_claims(text: &str) -> impl Iterator<Item = (&str, &str)> {
         })
 }
 
+// A material's display number cannot identify a run, order or test. Only
+// enforce labels actually present in the approved text. Keep their case and
+// number intact. Versions have a separate, case-insensitive rule.
+fn labels(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.'))
+        .map(|s| s.trim_matches(['.', '-']))
+        .filter_map(|token| {
+            let prefix = token.trim_end_matches(|c: char| c.is_ascii_digit());
+            let letters = prefix.trim_end_matches(['-', '_']);
+            (!letters.is_empty()
+                && prefix.len() < token.len()
+                && letters.bytes().all(|c| c.is_ascii_alphabetic())
+                && !matches!(prefix, "v" | "V" | "r" | "R"))
+            .then_some((prefix, token))
+        })
+}
+
+// A short quote may use the subject of its clause. If multiple occurrences
+// disagree, require enough of the original wording to distinguish them.
+fn check_labels(item: &Item, sources: &[&str], context: &[&str]) -> Result<()> {
+    let quote = item.quote.trim();
+    for (family, id) in labels(&item.text) {
+        let mentions = |s: &str| labels(s).any(|(_, t)| t == id);
+        if mentions(quote) || !sources.iter().any(|s| mentions(s)) {
+            continue;
+        }
+        if context.iter().all(|s| {
+            mentions(s) && labels(s).all(|(prefix, other)| prefix != family || other == id)
+        }) {
+            continue;
+        }
+        return Err(format!(
+            "材料 {} 的引文无法确认对应的是 {}。请在同一段原话中标明编号和事件，分开核对不同记录。",
+            item.source, id
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn check(items: &[Item], sources: &[&str]) -> Result<()> {
     let mut states = std::collections::BTreeMap::new();
     for item in items {
         let source = sources[item.source - 1];
         let q = item.quote.trim();
         let context = contexts(source, q);
+        check_labels(item, sources, &context)?;
         for (scope, part) in scoped_claims(&item.text) {
             if unsupported_gap(part) && !q.contains(part) {
                 return Err(format!(
