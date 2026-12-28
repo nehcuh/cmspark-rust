@@ -463,11 +463,15 @@ fn confirmation_covered(row: &Item, rows: &[&Item], span: &str, source: &str) ->
     rows.iter().any(|other| {
         other.source == row.source
             && other.question == row.question
-            && other.quote.trim_end_matches('。') == action
+            && other.quote.trim_end_matches('。').ends_with(action)
             && context(source, &other.quote).as_slice() == [span]
             && other
                 .text
                 .trim_end_matches(['。', '！'])
+                .rsplit(['，', ','])
+                .next()
+                .unwrap_or("")
+                .trim()
                 .replacen("确认后可以", "确认后", 1)
                 .replacen("确认后可", "确认后", 1)
                 == action

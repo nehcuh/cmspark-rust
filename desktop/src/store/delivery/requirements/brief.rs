@@ -291,9 +291,64 @@ fn observation_steps(q: &str, a: &str, s: &str, out: &mut Vec<String>) {
     }
 }
 
+// Explicitly naming a button as a mode deserves a second look. Keep
+// actual selections and clicks separate. The evidence may support both.
+fn attribution(q: &str, a: &str, evidence: &[&str], out: &mut Vec<String>) {
+    static AS_MODE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"[「“"]([^「」“”"\n]{1,40})[」”"](?:这一|这个|的)?模式"#).unwrap()
+    });
+    if q.contains("模式") {
+        for m in AS_MODE.captures_iter(a) {
+            let name = &m[1];
+            let cited = |s: &&str| s.contains(name);
+            let button = evidence.iter().filter(|s| cited(s)).any(|s| {
+                s.split_once(name).is_some_and(|(prefix, tail)| {
+                    let prefix = prefix.trim_end_matches(['「', '“', '"']);
+                    let tail = tail.trim_start_matches(['」', '”', '"']);
+                    ["点", "点击", "按下", "按"]
+                        .iter()
+                        .any(|v| prefix.ends_with(v))
+                        && (tail.starts_with("按钮")
+                            || tail.starts_with("后才")
+                            || tail.starts_with("后会"))
+                })
+            });
+            if button
+                && !evidence
+                    .iter()
+                    .filter(|s| cited(s))
+                    .any(|s| s.contains("模式"))
+            {
+                flag(
+                    out,
+                    format!("核对“{name}”是发送或操作按钮，还是要选择的模式"),
+                );
+            }
+        }
+    }
+    if has(q, &["按指南", "根据指南", "按说明书", "根据使用说明"]) {
+        static EVENT: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?:\d{1,2}\s*月\s*\d{1,2}\s*日|\d{4}-\d\d-\d\d|本次实测|验收时|此次实测)")
+                .unwrap()
+        });
+        if evidence.iter().any(|s| {
+            EVENT.is_match(s)
+                && has(s, &["点", "核对", "实测", "验收", "操作"])
+                && super::overlap(s, a, "")
+                && !s.contains("指南")
+        }) {
+            flag(
+                out,
+                "本问要求指南依据，请核对是否只引用了某次操作记录".into(),
+            );
+        }
+    }
+}
+
 // Look for an omitted subrequest only when it has its own anchor in this
 // question's approved spans. Missing literal overlap is never a hard error.
 pub(super) fn missing(q: &str, a: &str, evidence: &[&str], out: &mut Vec<String>) {
+    attribution(q, a, evidence, out);
     let parts = asks(q);
     if parts.len() > 1 {
         for part in parts {

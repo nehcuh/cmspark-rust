@@ -143,6 +143,39 @@ fn conditions_may_be_answered_separately_within_the_same_question() {
 }
 
 #[test]
+fn joined_confirmation_and_referenced_control_are_checked_in_context() {
+    let mut row = item(1, "只需预览时请选择本机服务，确认后可读取应用公开的控件。");
+    row.quote = "只需预览时请选择本机服务，确认后读取应用公开的控件".into();
+    let src = "实测导入成功，使用指南说明只需预览时请选择本机服务，确认后读取应用公开的控件。";
+    assert!(answers::doubts("预览选哪种服务，能读取什么？", &[&row], &[src]).is_empty());
+    row.text = "只需预览时选本机服务，可读取控件。".into();
+    assert!(!answers::doubts("预览选哪种服务，能读取什么？", &[&row], &[src]).is_empty());
+    let source = ["点「最早」打开上年 12 月 22 日交付，核对记录后标为已阅"];
+    assert!(
+        doubts("按指南点哪个按钮？", &["点「最早」"], &source)
+            .iter()
+            .any(|x| x.contains("指南"))
+    );
+    assert!(doubts("实测点哪个按钮？", &["点「最早」"], &source).is_empty());
+    let q = "应选哪种模式？";
+    let s = ["核对接收方，点「只发文字并翻译」后才发送识别文字"];
+    assert!(
+        doubts(q, &["选「只发文字并翻译」模式"], &s)
+            .iter()
+            .any(|x| x.contains("按钮"))
+    );
+    assert!(doubts(q, &["选择「文字快译」模式，再点「只发文字并翻译」"], &s).is_empty());
+    assert!(
+        doubts(
+            q,
+            &["选择「仅预览」模式"],
+            &["点击「仅预览」模式后才显示控件"]
+        )
+        .is_empty()
+    );
+}
+
+#[test]
 fn preserve_the_environment_and_intermediate_steps_of_an_observation() {
     let q = "验收记录中实际在哪个系统开关过登录启动？";
     let s = ["Linux 在隔离目录打开、核对并关闭登录启动"];
