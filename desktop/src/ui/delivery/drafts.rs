@@ -34,6 +34,8 @@ struct Draft {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Trial {
+    #[serde(default)]
+    verified: bool,
     inputs: String,
     receiver: Option<String>,
     stages: Vec<(Vec<Item>, Duration)>,
@@ -47,6 +49,7 @@ impl Trial {
     }
     fn capture(work: &Work, report: &Outcome, receiver: Option<String>) -> Self {
         Self {
+            verified: !report.archived,
             inputs: Self::signature(work),
             receiver,
             stages: report
@@ -68,7 +71,7 @@ impl Trial {
         let mut report = Outcome::default();
         for (items, elapsed) in &self.stages {
             let raw = json!({"items":items}).to_string();
-            work.accept(&mut report, &raw, *elapsed)?;
+            work.accept_row(&mut report, &raw, *elapsed, !self.verified)?;
         }
         Ok(report)
     }
@@ -200,8 +203,8 @@ impl Editor {
                 if let Some(trial) = &draft.complete
                     && let Ok(report) = trial.restore(&work, true)
                 {
+                    d.team_adopted = draft.adopted && !copy && !report.archived;
                     d.outcome = Some((work, report));
-                    d.team_adopted = draft.adopted && !copy;
                 }
             }
             if d.partial.is_none() && d.outcome.is_none() && copy {

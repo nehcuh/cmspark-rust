@@ -99,6 +99,7 @@ impl Workspace {
             return;
         }
         review.apply(action);
+        d.inspected = None;
         cx.notify();
     }
 
@@ -160,7 +161,8 @@ impl Workspace {
                         div()
                             .text_size(px(14.))
                             .child(report.rows[index].body.clone()),
-                    ),
+                    )
+                    .child(self.inspect_answers(work, &report.rows[index], index, false, cx)),
             );
         }
         if revealed {

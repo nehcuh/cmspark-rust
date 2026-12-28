@@ -20,6 +20,7 @@ mod drafts;
 #[cfg(test)]
 mod expert_review_tests;
 mod handoff;
+mod inspect;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -55,6 +56,7 @@ pub(crate) struct Editor {
     pub(crate) team: Vec<String>,
     team_open: bool,
     reviewer_detail: Option<usize>,
+    inspected: Option<(usize, usize)>,
     team_adopted: bool,
     progress: String,
     pub(crate) stop: Option<Arc<AtomicBool>>,
@@ -114,6 +116,7 @@ impl Editor {
             team: vec![],
             team_open: false,
             reviewer_detail: None,
+            inspected: None,
             team_adopted: false,
             progress: String::new(),
             stop: None,
@@ -129,6 +132,7 @@ impl Editor {
     }
     fn revise(&mut self) {
         self.cancel();
+        self.inspected = None;
         self.outcome = None;
         self.partial = None;
         self.team_adopted = false;

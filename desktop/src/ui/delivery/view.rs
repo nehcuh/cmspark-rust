@@ -740,7 +740,9 @@ impl Workspace {
             .map(|(work, report)| (work, report, true));
         for (work, report, complete) in partial.into_iter().chain(last) {
             let group = work.mode == Mode::Compare;
-            if !complete {
+            if report.archived {
+                form = form.child(muted("旧对照仅供查阅，不能继续或沿用。请重新对照。", cx));
+            } else if !complete {
                 let count = report.rows.len();
                 form = form.child(muted(
                     format!(
@@ -810,7 +812,13 @@ impl Workspace {
                     .pt_3()
                     .child(row_title(row.title.clone()))
                     .child(muted(row.body.clone(), cx));
-                if group && (i == 0 || i == 3) {
+                if group && !report.archived && (i == 0 || i == 3) {
+                    let slot = if complete && d.partial.is_some() {
+                        i + 4
+                    } else {
+                        i
+                    };
+                    block = block.child(self.inspect_answers(work, row, slot, !running, cx));
                     let text = row.body.clone();
                     let inputs = work.materials.clone();
                     let report_taints = work.source_taints.clone();
@@ -839,7 +847,11 @@ impl Workspace {
                 }
                 form = form.child(block)
             }
-            if group && complete && work.goal == d.instructions.read(cx).value().trim() {
+            if group
+                && complete
+                && !report.archived
+                && work.goal == d.instructions.read(cx).value().trim()
+            {
                 form = form
                     .child(
                         Button::new("retain-team")
@@ -977,7 +989,7 @@ impl Workspace {
                 break;
             }
         }
-        if d.partial.is_none() {
+        if d.partial.as_ref().is_none_or(|(_, r, _)| r.archived) {
             card = card.child(
                 Button::new("run-team")
                     .small()

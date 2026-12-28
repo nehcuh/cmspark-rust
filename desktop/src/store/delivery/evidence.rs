@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Item {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<usize>,
     pub source: usize,
     pub quote: String,
     pub text: String,
@@ -61,7 +63,7 @@ pub(crate) fn validate(items: &[Item], materials: &[&str]) -> Result<()> {
             || text
                 .chars()
                 .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
-            || !keys.insert((i.source, q, text))
+            || !keys.insert((i.question, i.source, q, text))
         {
             return Err(UNVERIFIED.into());
         }
@@ -82,15 +84,27 @@ pub(crate) fn cited(goal: &str, raw: &str) -> Result<String> {
         .iter()
         .map(|m| m["text"].as_str().ok_or(UNVERIFIED))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let report: Report = serde_json::from_str(raw).map_err(|_| UNVERIFIED)?;
+    let mut report: Report = serde_json::from_str(raw).map_err(|_| UNVERIFIED)?;
     validate(&report.items, &refs)?;
     coverage(&report.items, refs.len())?;
+    let questions = super::answers::questions(packet["instruction"].as_str().unwrap_or(""));
+    super::answers::organize(&mut report.items, &questions)?;
+    for i in &report.items {
+        let source = refs[i.source - 1];
+        super::identity::check(source, &i.quote, &i.text)
+            .map_err(|e| format!("材料 {} · {e}", i.source))?;
+        super::answers::check_limits(i, source)?;
+    }
+    let mut prev = None;
     Ok(report
         .items
         .into_iter()
         .map(|i| {
+            let heading = super::answers::heading(i, &questions, prev);
+            prev = i.question;
+            let limit = super::answers::limits(i, refs[i.source - 1]);
             format!(
-                "{}\n材料 {} · “{}”",
+                "{heading}{}\n材料 {} · “{}”{limit}",
                 i.text.trim(),
                 i.source,
                 i.quote.trim()
@@ -131,6 +145,7 @@ fn eligibility_matches_the_single_line_quote_budget_and_masks_placeholders() {
     assert!(!quotable(&format!("一{}二", " ".repeat(139))));
     assert!(quotable(&format!("一{}二", " ".repeat(138))));
     let item = Item {
+        question: None,
         source: 1,
         quote: "RED".into(),
         text: "待确认".into(),
@@ -158,4 +173,23 @@ fn multiple_sources_may_support_the_same_multiline_conclusion() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn saved_delivery_rechecks_identity_questions_and_qualifiers() {
+    let goal = r#"{"instruction":"哪个请求继续？什么时候可提交？","materials":[{"text":"请求 #9 继续。交付 #11 已暂停。只有核对后才可提交。"}]}"#;
+    let run = |id: &str| {
+        cited(
+            goal,
+            &serde_json::json!({"items":[
+                {"question":2,"source":1,"quote":"可提交","text":"核对后可提交"},
+                {"question":1,"source":1,"quote":"请求 #9 继续","text":id}
+            ]})
+            .to_string(),
+        )
+    };
+    let body = run("请求 #9 继续").unwrap();
+    assert!(body.starts_with("第 1 问") && body.contains("第 2 问"));
+    assert!(body.contains("只有核对后才可提交"));
+    assert!(run("交付 #9 继续").is_err());
 }

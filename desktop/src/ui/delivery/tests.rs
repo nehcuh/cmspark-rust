@@ -112,6 +112,7 @@ fn record_labels_cannot_be_borrowed_from_other_sources_or_events() {
     let check = |source, quote: &str, text: &str| {
         super::handoff::check(
             &[Item {
+                question: None,
                 source,
                 quote: quote.into(),
                 text: text.into(),
@@ -1043,4 +1044,90 @@ fn follow_up_absent_draft_and_inbox_acknowledgement(cx: &mut TestAppContext) {
         assert!(s.local.as_ref().unwrap().job(note).unwrap().saved());
     })
     .unwrap();
+}
+
+#[test]
+fn final_answers_require_a_concrete_response_to_each_question() {
+    let mut w = comparison();
+    w.goal = "谁能领取？提交有什么前提？".into();
+    w.materials[0].text = "值班人领取。只有复核通过才可提交。".into();
+    let a = json!({"question":1,"source":1,"quote":"值班人领取","text":"值班人领取"});
+    let b = json!({"question":2,"source":1,"quote":"可提交","text":"复核通过后才可提交"});
+    let mut out = Outcome::default();
+    let answer = |items: Vec<Value>| json!({"items":items}).to_string();
+    assert_eq!(
+        w.request(&[]).unwrap().1["questions"],
+        json!(["谁能领取？", "提交有什么前提？"])
+    );
+    let legacy = json!({"source":1,"quote":"可提交","text":"复核通过后才可提交"});
+    let old = answer(vec![legacy.clone()]);
+    assert!(w.accept(&mut out, &old, Duration::ZERO).is_err());
+    let mut previous = Outcome::default();
+    w.accept_row(&mut previous, &old, Duration::ZERO, true)
+        .unwrap();
+    assert!(previous.rows[0].body.contains("旧结果"));
+    let good = answer(vec![b.clone(), a.clone()]);
+    for raw in [&good, &old, &old] {
+        w.accept(&mut out, raw, Duration::ZERO).unwrap();
+    }
+    assert!(
+        w.accept(&mut out, &answer(vec![a.clone()]), Duration::ZERO)
+            .unwrap_err()
+            .contains("第 2 问")
+    );
+    for bad in [
+        json!("提交有什么前提？"),
+        json!("待核实"),
+        json!("无条件提交"),
+    ] {
+        let mut second = b.clone();
+        second["text"] = bad;
+        assert!(
+            w.accept(&mut out, &answer(vec![a.clone(), second]), Duration::ZERO)
+                .is_err()
+        );
+        assert_eq!(out.rows.len(), 3);
+    }
+    w.accept(&mut out, &good, Duration::ZERO).unwrap();
+    assert_eq!(out.rows[0].body, out.rows[3].body);
+    assert!(
+        out.rows[3].body.starts_with("第 1 问")
+            && out.rows[3].body.contains("只有复核通过才可提交")
+    );
+    let (context, draft) = super::inspect::details(&w, &out.rows[3], 2, "提交有什么前提？");
+    assert!(!context.contains("值班人") && !draft.contains("领取"));
+    assert!(context.contains("复核通过") && draft.contains("复核通过"));
+}
+
+#[test]
+fn an_old_short_citation_is_kept_for_reading_only() {
+    let mut w = comparison();
+    w.materials[0].text = "请求 #7 已取消。".into();
+    let old = json!({"items":[{"source":1,"quote":"已取消","text":"请求 #7 已取消"}]}).to_string();
+    let mut out = Outcome::default();
+    assert!(w.accept(&mut out, &old, Duration::ZERO).is_err());
+    w.accept_row(&mut out, &old, Duration::ZERO, true).unwrap();
+    assert!(out.archived && out.rows[0].body.contains("仅供查阅"));
+}
+
+#[test]
+fn relabeling_the_same_quote_does_not_answer_a_different_request() {
+    let mut w = comparison();
+    w.materials[0].text = "请求 #1 已取消。请求 #2 未取消。".into();
+    w.goal = "请求 #1 是否取消？请求 #2 是否取消？".into();
+    let first = json!({"question":1,"source":1,"quote":"请求 #1 已取消","text":"请求 #1 已取消"});
+    let mut second = first.clone();
+    second["question"] = json!(2);
+    let run = |s: Value| {
+        w.accept(
+            &mut Outcome::default(),
+            &json!({"items":[first,s]}).to_string(),
+            Duration::ZERO,
+        )
+    };
+    assert!(run(second).unwrap_err().contains("第 2 问"));
+    assert!(
+        run(json!({"question":2,"source":1,"quote":"请求 #2 未取消","text":"请求 #2 未取消"}))
+            .is_ok()
+    );
 }

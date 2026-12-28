@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
+use crate::store::delivery::identity;
+
 pub(super) const GUIDE: &str = include_str!("claims.txt");
 static ANCHOR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(include_str!("anchors.txt").trim()).unwrap());
@@ -66,8 +68,13 @@ pub(super) fn inventory(sources: &[&str]) -> Value {
             .filter(|x| seen.insert(*x))
             .take(24)
             .collect::<Vec<_>>();
-        if !facts.is_empty() {
-            out.push(json!({"source":i+1,"values":facts}));
+        let records = identity::records(source);
+        if !facts.is_empty() || !records.is_empty() {
+            let mut entry = json!({"source":i+1,"values":facts});
+            if !records.is_empty() {
+                entry["records"] = json!(records);
+            }
+            out.push(entry);
         }
     }
     json!(out)
@@ -356,6 +363,8 @@ pub(super) fn check(items: &[Item], sources: &[&str]) -> Result<()> {
         let q = item.quote.trim();
         let context = contexts(source, q);
         check_labels(item, sources, &context)?;
+        identity::check(source, q, &item.text)
+            .map_err(|reason| format!("材料 {} 的{reason}", item.source))?;
         for (scope, part) in scoped_claims(&item.text) {
             if unsupported_gap(part) && !q.contains(part) {
                 return Err(format!(

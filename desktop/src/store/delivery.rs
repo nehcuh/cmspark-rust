@@ -9,8 +9,10 @@ use crate::{Result, planner::Plan};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod answers;
 pub(crate) mod drafts;
 pub(crate) mod evidence;
+pub(crate) mod identity;
 #[cfg(test)]
 mod tests;
 
