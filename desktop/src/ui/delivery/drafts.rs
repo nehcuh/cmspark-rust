@@ -36,6 +36,8 @@ struct Draft {
 struct Trial {
     #[serde(default)]
     verified: bool,
+    #[serde(default)]
+    operation_review: bool,
     inputs: String,
     receiver: Option<String>,
     stages: Vec<(Vec<Item>, Duration)>,
@@ -50,6 +52,7 @@ impl Trial {
     fn capture(work: &Work, report: &Outcome, receiver: Option<String>) -> Self {
         Self {
             verified: !report.archived,
+            operation_review: !report.archived,
             inputs: Self::signature(work),
             receiver,
             stages: report
@@ -71,7 +74,12 @@ impl Trial {
         let mut report = Outcome::default();
         for (items, elapsed) in &self.stages {
             let raw = json!({"items":items}).to_string();
-            work.accept_row(&mut report, &raw, *elapsed, !self.verified)?;
+            work.accept_row(
+                &mut report,
+                &raw,
+                *elapsed,
+                !self.verified || !self.operation_review,
+            )?;
         }
         Ok(report)
     }

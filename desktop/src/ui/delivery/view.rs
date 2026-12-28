@@ -810,8 +810,7 @@ impl Workspace {
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .pt_3()
-                    .child(row_title(row.title.clone()))
-                    .child(muted(row.body.clone(), cx));
+                    .child(row_title(row.title.clone()));
                 if group && !report.archived && (i == 0 || i == 3) {
                     let slot = if complete && d.partial.is_some() {
                         i + 4
@@ -844,6 +843,8 @@ impl Workspace {
                             )
                         })),
                     );
+                } else {
+                    block = block.child(muted(row.body.clone(), cx));
                 }
                 form = form.child(block)
             }

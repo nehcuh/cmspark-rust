@@ -96,13 +96,27 @@ pub(crate) fn cited(goal: &str, raw: &str) -> Result<String> {
         super::identity::check(source, &i.quote, &i.text)
             .map_err(|e| format!("材料 {} · {e}", i.source))?;
         super::answers::check_limits(i, source)?;
+        super::answers::check_operation(i, source, &questions, goal)?;
     }
     let mut prev = None;
     Ok(report
         .items
         .iter()
-        .map(|i| {
-            let heading = super::answers::heading(i, &questions, prev);
+        .enumerate()
+        .map(|(idx, i)| {
+            let mut heading = super::answers::heading(i, &questions, prev);
+            if prev != i.question || idx == 0 {
+                let same = report
+                    .items
+                    .iter()
+                    .filter(|r| r.question == i.question)
+                    .collect::<Vec<_>>();
+                let q = super::answers::question(i, &questions, goal);
+                let alerts = super::answers::doubts(q, &same, &refs);
+                if !alerts.is_empty() {
+                    heading.push_str(&format!("请核对 · {}\n", alerts.join("；")));
+                }
+            }
             prev = i.question;
             let limit = super::answers::notes(i, refs[i.source - 1], &questions, goal);
             format!(

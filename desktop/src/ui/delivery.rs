@@ -21,6 +21,7 @@ mod drafts;
 mod expert_review_tests;
 mod handoff;
 mod inspect;
+mod pointers;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -57,6 +58,9 @@ pub(crate) struct Editor {
     team_open: bool,
     reviewer_detail: Option<usize>,
     inspected: Option<(usize, usize)>,
+    // One independent mode per visible row. Opening a question never
+    // changes the filter on this result or on the anonymous peer.
+    review_views: [inspect::View; 8],
     team_adopted: bool,
     progress: String,
     pub(crate) stop: Option<Arc<AtomicBool>>,
@@ -117,6 +121,7 @@ impl Editor {
             team_open: false,
             reviewer_detail: None,
             inspected: None,
+            review_views: Default::default(),
             team_adopted: false,
             progress: String::new(),
             stop: None,
@@ -133,6 +138,7 @@ impl Editor {
     fn revise(&mut self) {
         self.cancel();
         self.inspected = None;
+        self.review_views = Default::default();
         self.outcome = None;
         self.partial = None;
         self.team_adopted = false;

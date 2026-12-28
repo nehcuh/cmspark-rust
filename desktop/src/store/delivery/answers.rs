@@ -179,6 +179,7 @@ pub(crate) fn context<'a>(source: &'a str, quote: &str) -> Vec<&'a str> {
     for s in source
         .split(char::is_control)
         .flat_map(|s| s.split("REDACTED"))
+        .flat_map(|s| s.split("【已截断】"))
     {
         for (pos, _) in s.match_indices(quote) {
             let delimiters = ['。', '！', '？', ';', '；'];
@@ -213,6 +214,15 @@ fn restricted(s: &str) -> bool {
         "除非",
         "仅在",
         "仅限",
+        "只收到",
+        "仅收到",
+        "只发",
+        "仅发",
+        "仅含",
+        "只包含",
+        "可取消",
+        "可以取消",
+        "可选",
         "仅当",
         "限于",
         "才可",
@@ -325,6 +335,7 @@ pub(crate) fn related(item: &Item, source: &str, question: &str) -> String {
     let mut paragraphs = source
         .split(char::is_control)
         .flat_map(|line| line.split("REDACTED"))
+        .flat_map(|line| line.split("【已截断】"))
         .filter(|p| p.contains(quote));
     let Some(paragraph) = paragraphs.next() else {
         return String::new();
@@ -382,13 +393,73 @@ pub(crate) fn related(item: &Item, source: &str, question: &str) -> String {
         .collect()
 }
 
-pub(crate) fn notes(item: &Item, source: &str, questions: &[&str], goal: &str) -> String {
-    let q = item
-        .question
+pub(crate) fn question<'a>(item: &Item, questions: &[&'a str], goal: &'a str) -> &'a str {
+    item.question
         .and_then(|n| n.checked_sub(1))
         .and_then(|i| questions.get(i))
         .copied()
-        .unwrap_or(goal);
+        .unwrap_or(goal)
+}
+
+pub(crate) fn check_operation(
+    item: &Item,
+    source: &str,
+    questions: &[&str],
+    goal: &str,
+) -> Result<()> {
+    let q = question(item, questions, goal);
+    super::operations::check(q, &item.text, &item.quote, source)
+        .and_then(|()| super::requirements::check(&item.text, &item.quote, source))
+        .map_err(|reason| {
+            let label = item
+                .question
+                .map(|n| format!("第 {n} 问 · "))
+                .unwrap_or_default();
+            format!("{label}原件 {} · {reason}", item.source)
+        })
+}
+
+// Share evidence only within one question. The literal helps identify
+// conditions but never supplies a missing part of the answer itself.
+pub(crate) fn doubts(q: &str, rows: &[&Item], sources: &[&str]) -> Vec<String> {
+    let mut reasons = vec![];
+    let mut spans = vec![];
+    let mut text = vec![];
+    for row in rows {
+        let src = sources[row.source - 1];
+        let matches = context(src, &row.quote);
+        let reason = super::operations::doubt(q, &row.text, &row.quote, src)
+            .or_else(|| (matches.len() > 1).then(|| "引文对应多处记录，请确认是哪一次".into()));
+        if let Some(r) = reason {
+            reasons.push(r);
+        }
+        if let [s] = matches.as_slice() {
+            // The short view can hide a complete literal too. Check the
+            // answer itself, even if the cited quote contained the proviso.
+            if restricted(s)
+                && !row.text.contains(*s)
+                && (!limits(row, src).is_empty() || !restricted(&row.text))
+            {
+                reasons.push(if s.chars().count() > 240 {
+                    "原句较长，请展开这一问核对适用条件".into()
+                } else {
+                    "对照原句中的适用条件或例外".into()
+                });
+            }
+            spans.push(*s);
+        } else {
+            spans.push(row.quote.as_str());
+        }
+        text.push(row.text.as_str());
+    }
+    reasons.extend(super::requirements::doubts(q, &text, &spans));
+    let mut seen = std::collections::BTreeSet::new();
+    reasons.retain(|msg| seen.insert(msg.clone()));
+    reasons
+}
+
+pub(crate) fn notes(item: &Item, source: &str, questions: &[&str], goal: &str) -> String {
+    let q = question(item, questions, goal);
     format!("{}{}", limits(item, source), related(item, source, q))
 }
 

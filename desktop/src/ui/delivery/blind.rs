@@ -157,11 +157,6 @@ impl Workspace {
                     .border_color(cx.theme().border)
                     .pt_3()
                     .child(div().font_weight(FontWeight::MEDIUM).child(title))
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .child(report.rows[index].body.clone()),
-                    )
                     .child(self.inspect_answers(work, &report.rows[index], index, false, cx)),
             );
         }
@@ -241,6 +236,7 @@ mod tests {
                 .map(|(i, name)| Row {
                     title: name.into(),
                     body: String::new(),
+                    focus: Default::default(),
                     duration: Duration::from_secs(i as u64 + 1),
                     items: vec![],
                 })

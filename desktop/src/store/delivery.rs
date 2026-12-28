@@ -13,6 +13,8 @@ pub(crate) mod answers;
 pub(crate) mod drafts;
 pub(crate) mod evidence;
 pub(crate) mod identity;
+pub(crate) mod operations;
+pub(crate) mod requirements;
 #[cfg(test)]
 mod tests;
 

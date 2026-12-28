@@ -1148,3 +1148,92 @@ fn relabeling_the_same_quote_does_not_answer_a_different_request() {
             .is_ok()
     );
 }
+
+#[test]
+fn compact_merge_reuses_only_current_validated_literals_and_keeps_the_scope() {
+    let mut w = comparison();
+    w.goal = "谁领取？补做发了哪些请求？".into();
+    w.materials[0].text = "甲负责领取。补做只发出一份请求。".into();
+    let first = json!({"question":1,"source":1,"quote":"甲负责领取","text":"甲负责领取"});
+    let second = json!({"question":2,"source":1,"quote":"一份请求","text":"补做发出一份请求"});
+    let raw = json!({"items":[first,second]}).to_string();
+    let mut out = Outcome::default();
+    for _ in 0..3 {
+        w.accept(&mut out, &raw, Duration::ZERO).unwrap()
+    }
+    let (policy, request) = w.request(&out.rows).unwrap();
+    assert!(policy.contains("extract"));
+    assert_eq!(request["reports"][0][1]["extract"], 2);
+    assert_eq!(request["reports"][1], json!([]));
+    assert_eq!(request["reports"][0][1].as_object().unwrap().len(), 3);
+    for wrong in [
+        json!({"question":2,"extract":0,"text":"已发送"}),
+        json!({"question":2,"extract":3,"text":"已发送"}),
+        json!({"question":2,"extract":2,"source":1,"quote":"甲负责领取","text":"已发送"}),
+    ] {
+        let attempted = json!({"items":[first,wrong]}).to_string();
+        assert!(w.accept(&mut out, &attempted, Duration::ZERO).is_err());
+        assert_eq!(out.rows.len(), 3);
+    }
+    let merge =
+        json!({"items":[first,{"question":2,"extract":2,"text":"补做发出一份请求"}]}).to_string();
+    assert!(
+        w.accept(&mut Outcome::default(), &merge, Duration::ZERO)
+            .is_err()
+    );
+    w.accept(&mut out, &merge, Duration::ZERO).unwrap();
+    let row = &out.rows[3];
+    assert_eq!(row.items[1].quote, "一份请求");
+    assert_eq!(row.body, out.rows[0].body);
+    assert_eq!(row.focus.flagged.len(), 1);
+    assert_eq!(row.focus.flagged[0].0, 2);
+    assert!(row.focus.flagged[0].1.contains("补做只发出一份请求"));
+    assert!(!row.focus.flagged[0].1.contains("甲负责领取"));
+    assert!(!row.focus.summary.contains("摘录 "));
+    assert!(!row.focus.display(true).contains("甲负责领取"));
+    let (_, draft) = super::inspect::details(&w, row, 2, "补做发了哪些请求？");
+    assert!(draft.contains("补做只发出一份请求") && !draft.contains("甲负责领取"));
+}
+
+#[test]
+fn wrong_operation_is_rejected_in_both_delivery_paths_and_old_work_is_read_only() {
+    let mut w = comparison();
+    w.goal = "更换模板时确认什么？谁领取？".into();
+    w.materials[0].text =
+        "保存本场并生成时核对接收模型和材料。更换模板前确认替换旧稿。甲负责领取。".into();
+    let wrong=json!({"items":[{"source":1,"question":1,"quote":"接收模型和材料","text":"核对接收模型和材料"},{"source":1,"question":2,"quote":"甲负责领取","text":"甲负责领取"}]}).to_string();
+    let mut out = Outcome::default();
+    assert!(
+        w.accept(&mut out, &wrong, Duration::ZERO)
+            .unwrap_err()
+            .contains("第 1 问")
+    );
+    let packet =
+        json!({"instruction":w.goal,"materials":[{"text":w.materials[0].text}]}).to_string();
+    assert!(
+        crate::store::delivery::evidence::cited(&packet, &wrong)
+            .unwrap_err()
+            .contains("第 1 问")
+    );
+    w.accept_row(&mut out, &wrong, Duration::ZERO, true)
+        .unwrap();
+    assert!(out.archived);
+    assert!(out.rows[0].focus.summary.is_empty());
+}
+
+#[test]
+fn short_view_never_buries_access_restrictions_even_on_a_complete_literal() {
+    let mut w = comparison();
+    w.goal = "谁能下载？谁领取？".into();
+    w.materials[0].text = "仅限管理员下载。甲负责领取。".into();
+    for quote in ["下载", "仅限管理员下载"] {
+        let raw=json!({"items":[{"source":1,"question":1,"quote":quote,"text":"可以下载"},{"source":1,"question":2,"quote":"甲负责领取","text":"甲负责领取"}]}).to_string();
+        let mut out = Outcome::default();
+        w.accept(&mut out, &raw, Duration::ZERO).unwrap();
+        let f = &out.rows[0].focus;
+        assert!(f.summary.contains("仅限管理员下载") && f.summary.contains("甲负责领取"));
+        assert_eq!(f.flagged.len(), 1);
+        assert!(f.flagged[0].1.contains("仅限管理员下载"));
+        assert!(!f.flagged[0].1.contains("甲负责领取"));
+    }
+}
