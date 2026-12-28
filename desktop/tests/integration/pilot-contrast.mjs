@@ -8,9 +8,9 @@ import { join, resolve } from "node:path"
 export const sha = text => createHash("sha256").update(text).digest("hex")
 const source = name => readFileSync(new URL(name, import.meta.url))
 const data = "../../../docs/design/"
-const suffix=group=>({M:"",N:"-n",P:"-p",Q:"-q",R:"-r"})[group]
+const suffix=group=>({M:"",N:"-n",P:"-p",Q:"-q",R:"-r",S:"-s"})[group]
 export const jobsFile = group=>data+"multi-agent-contrast"+suffix(group)+".json"
-export const hasBrief = group=>["P","Q","R"].includes(group)
+export const hasBrief = group=>["P","Q","R","S"].includes(group)
 const answerGuide="../../src/store/delivery/answers.txt"
 // The P plan records the production path. Replay reads the frozen bytes under that same key.
 const guide = group=>source(group==="P"?"./answers-p.txt":answerGuide)
@@ -175,7 +175,7 @@ export function ballot(rows) {
 }
 
 export async function runInstalled(ask) {
-  const series="R"
+  const series="S"
   const jobs=loadJobs(series)
   const plan={conditions:conditions(series),schedule:design(jobs)}
   const folder=resolve("target","contrast-"+randomUUID().slice(0,12))

@@ -4,6 +4,8 @@
 // paste ask manual import-materials review-materials check-conflict
 // prepare-s6 review-s6 check-absent supplement-s6 recheck-s6 check-supplement
 // prepare-s7 review-s7 check-complete revise check-stale recheck check-mismatch quit
+// With --impacts, add delete-conflict after check-conflict and
+// conflict-test trim-test restore-test after check-complete, before revise.
 // Use the desktop to confirm each review or recheck. Nothing here grants access.
 import assert from "node:assert/strict"
 import { mkdtemp, readFile, rmdir, unlink, writeFile } from "node:fs/promises"
@@ -31,6 +33,7 @@ export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contai
   const { send, click } = pipe
   const pilot = process.argv.includes("--materials") && process.argv.includes("--pilot-ui") &&
     !process.argv.some(arg => ["--fleet", "--sequential", "--progress-only", "--visual"].includes(arg))
+  const impacts = pilot && process.argv.includes("--impacts")
   const ids = new Map()
   const panelCommand = (method, params = {}) => send(method, params, panel)
   const button = name => click(panel, name)
@@ -116,7 +119,7 @@ export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contai
   async function select(list) {
     await open("知识")
     if (!await visible(boxes)) await button("按需")
-    for (const name of names) {
+    for (const name of ids.keys()) {
       const selector = row(name) + ' input[title="勾选后参与本对话"]'
       await wait("selectable " + name, () => visible(selector))
       const selected = () => dom(element(selector) + "?.checked")
@@ -283,41 +286,51 @@ export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contai
     phase = "S7"
     pass("S7 separately selected only the change, rule and passing test")
   }
+  const field = viewer + " textarea"
+  const close = actions + " > button:nth-last-child(3)"
+  async function openFixture(name, expected) {
+    await open("知识")
+    await wait("matching imported fixture", async () => await existing(name) === ids.get(name))
+    await tap(row(name) + " > div:nth-child(2)")
+    await wait("editable original", async () => await visible(field) &&
+      await dom(element(viewer + " input") + ".value === " + JSON.stringify(name)))
+    assert.deepEqual(JSON.parse(await dom(element(field) + ".value")), expected)
+    assert.equal(await text(close), "关闭")
+  }
+  // Only the fixture editor or that same fixture's delete menu may show this
+  // side-panel JS confirm. Never act on desktop permissions or model approvals.
+  async function confirmFixture(selector, label) {
+    await wait("fixture " + label + " button", () => visible(selector))
+    assert.equal(await text(selector), label)
+    await Promise.all([
+      tap(selector),
+      delay(200).then(() => wait("fixture confirmation", () => panelCommand("Page.handleJavaScriptDialog", { accept: true })
+        .then(() => true, () => false), 3500)),
+    ])
+  }
+  async function editFixture(name, previous, next) {
+    await openFixture(name, previous)
+    const revised = JSON.stringify(next)
+    await replace(field, revised)
+    await confirmFixture(actions + " > button:last-child", "保存")
+    await delay(400)
+    if (await visible(viewer)) await tap(close)
+    await wait("editor closed", async () => !await visible(viewer))
+    await tap(row(name) + " > div:nth-child(2)")
+    await wait("saved " + name + " original", () => dom(element(field) + "?.value?.trim() === " + JSON.stringify(revised)))
+    await tap(close)
+    await closePanel()
+  }
   async function revise() {
     assert.equal(phase, "S7")
-    assert(await visible(current(boardCard, "materials_complete")))
+    if (impacts && await visible(current(boardCard, "stale_input")))
+      assert.match(await text(boardCard), /各项判断未变/)
+    else assert(await visible(current(boardCard, "materials_complete")))
     beforeEdit = outcomes.length
     if (!process.argv.includes("--fleet"))
       assert.deepEqual(outcomes.slice(start), ["cooperation_plan", answer])
     const docs = await documents()
-    const field = viewer + " textarea"
-    await open("知识")
-    const change = row("change-2")
-    const original = await text(change)
-    assert(original.includes("change-2"))
-    await tap(change + " > div:nth-child(2)")
-    await wait("editable original", () => visible(field))
-    assert.deepEqual(JSON.parse(await dom(element(field) + ".value")), docs["change-2"])
-    await replace(field, JSON.stringify(docs["change-3"]))
-    // The sole JS confirm belongs to Save in the test file's editor. No
-    // desktop grant, model confirmation or other dialog is handled here.
-    const save = actions + " > button:last-child"
-    const close = actions + " > button:nth-last-child(3)"
-    assert.equal(await text(save), "保存")
-    assert.equal(await text(close), "关闭")
-    await Promise.all([
-      tap(save),
-      delay(200).then(() => wait("fixture edit confirmation", () => panelCommand("Page.handleJavaScriptDialog", { accept: true })
-        .then(() => true, () => false), 3500)),
-    ])
-    await delay(400)
-    if (await visible(viewer)) await tap(close)
-    await wait("editor closed", async () => !await visible(viewer))
-    await tap(change + " > div:nth-child(2)")
-    const revised = JSON.stringify(docs["change-3"])
-    await wait("saved r3 original", () => dom(element(field) + "?.value?.trim() === " + JSON.stringify(revised)))
-    await tap(close)
-    await closePanel()
+    await editFixture("change-2", docs["change-2"], docs["change-3"])
     phase = "revised"
     pass("S7 edited and reopened the original change document, r2 → r3")
   }
@@ -330,9 +343,85 @@ export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contai
     const receipt = await text(card)
     assert.match(receipt, /原目标 r2.*原结论已失效.*A 变更清单、D 汇总.*再次确认/)
     assert.doesNotMatch(receipt, /r3|B 测试记录|C 验收规则|各项均有通过记录/)
+    if (impacts) console.log("IMPACT_CARD", JSON.stringify({ case: "whole", text: receipt }))
     assert(beforeEdit >= 0)
     assert.equal(outcomes.length, beforeEdit, "editing an original must not start another model request")
     pass("S7 only A and D invalidated, no automatic recheck or new input disclosed")
+  }
+  // Work only on the visible board of the current thread. The chat receipt
+  // must keep the status that was delivered before the user's edit.
+  async function checkImpact(refund, restored = false) {
+    const history = current(chatCard, phase === "S5" ? "conflict" : "materials_complete")
+    await wait("original receipt still visible in chat", () => visible(history))
+    await open("任务板")
+    await button("刷新")
+    const card = current(boardCard, "stale_input")
+    const complete = current(boardCard, "materials_complete")
+    const item = name => card + ' [data-item="' + name + '"]'
+    await wait("current per-item impact " + refund, async () =>
+      (restored && await visible(complete)) || (await visible(card) &&
+      await dom(element(item("refund")) + "?.dataset.impact === " + JSON.stringify(refund))))
+    if (await visible(card)) {
+      const pairs = await dom('[...document.querySelectorAll(' + JSON.stringify(card + " [data-impact]") +
+        ')].map(e=>[e.dataset.item,e.dataset.impact]).sort()')
+      assert.deepEqual(pairs, [["checkout", "unchanged"], ["refund", refund]])
+      assert.match(await text(card), /不代表已批准发布/)
+      if (!restored) {
+        assert.match(await text(card), /仅需重核 1 项/)
+        assert(await visible(item("refund")), "the affected item should be visible without expanding unchanged items")
+        const reason = { changed: "判断已改变", conflict: "出现冲突", lost: "依据已缺失" }[refund]
+        const prior = phase === "S5" ? "冲突" : "通过"
+        assert.match(await text(item("refund")), new RegExp("refund.*" + reason + ".*原判" + prior + ".*test-2.*t2"))
+      }
+      // Chrome can lay out a closed <details> subtree while suppressing
+      // painting with content-visibility. offsetWidth alone is insufficient.
+      const folded = () => dom(`(() => {
+        const row = ${element(item("checkout"))}
+        return { open: row.closest("details")?.open, painted: row.checkVisibility() }
+      })()`)
+      const initial = await folded()
+      console.log("UNCHANGED disclosure", initial)
+      assert.deepEqual(initial, { open: false, painted: false }, "unchanged item should be folded initially")
+      await tap(card + ' details:not([open]):has([data-item="checkout"]) > summary')
+      await wait("expand the retained item", async () => {
+        const after = await folded()
+        return after.open && after.painted && await visible(item("checkout"))
+      })
+      assert.match(await text(item("checkout")), /checkout.*判断未变.*原判通过.*test-2.*t2/)
+      assert.doesNotMatch(await text(card), /各项均有通过记录|test-conflict|复测失败|同时有通过和失败记录|只运行了构建/)
+      await narrowCard(card, phase + " " + refund)
+      if (!restored) console.log("IMPACT_CARD", JSON.stringify({ case: refund, text: await text(card) }))
+    } else {
+      assert(restored && await visible(complete))
+      assert.match(await text(complete), /目标 r2.*各项均有通过记录/)
+    }
+    assert.deepEqual(outcomes.slice(start), ["cooperation_plan", answer], "no model call during local review")
+    pass(phase + " checkout unchanged, refund " + refund + ", original chat receipt retained, no model calls")
+  }
+  async function deleteConflict() {
+    assert.equal(phase, "S5")
+    assert(await visible(current(boardCard, "conflict")))
+    const name = "test-conflict"
+    await openFixture(name, (await documents())[name])
+    await tap(close)
+    await wait("fixture closed before delete", async () => !await visible(viewer))
+    const fixtureRow = row(name)
+    const menu = fixtureRow + ' button[title="更多操作"]'
+    await tap(menu)
+    await confirmFixture(menu + " + div > button:last-child", "删除")
+    await wait("fixture removed from loaded knowledge list", async () =>
+      !await dom("!!" + element(fixtureRow)) && await visible(row("test-2")))
+    ids.delete(name)
+    await closePanel()
+    await checkImpact("changed")
+  }
+  async function changeTests(previous, next, impact) {
+    assert.equal(phase, "S7")
+    const docs = await documents()
+    docs.mixed = { ...docs["test-2"], revision: "t5", failed: ["refund"],
+      text: "构建 r2 的 checkout 通过，refund 同时有通过和失败记录。" }
+    await editFixture("test-2", docs[previous], docs[next])
+    await checkImpact(impact, next === "test-2")
   }
   steps.set("import-materials", importMaterials)
   if (process.argv.includes("--sequential")) {
@@ -348,6 +437,7 @@ export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contai
   steps.set("review-materials", () => review("S5"))
   steps.set("check-conflict", () => check("S5", "conflict"))
   if (pilot) {
+    if (impacts) steps.set("delete-conflict", deleteConflict)
     steps.set("prepare-s6", async () => {
       const before = outcomes.length
       await freshConversation()
@@ -367,7 +457,7 @@ export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contai
       await wait("S6 choose original documents", () => visible(boxes))
       // The recovery action must not pick a test, include competing evidence
       // or remove either previously selected original on the user's behalf.
-      for (const name of names) {
+      for (const name of ids.keys()) {
         const selector = row(name) + ' input[title="勾选后参与本对话"]'
         await wait("S6 retained selection " + name, () => visible(selector))
         assert.equal(await dom(element(selector) + ".checked"), name === "change-2" || name === "rule-1")
@@ -384,6 +474,11 @@ export function addMaterialSteps(steps, { panel, pipe, dom, tap, visible, contai
   steps.set("prepare-s7", prepareS7)
   steps.set("review-s7", () => review("S7"))
   steps.set("check-complete", () => check("S7", "materials_complete"))
+  if (impacts) {
+    steps.set("conflict-test", () => changeTests("test-2", "mixed", "conflict"))
+    steps.set("trim-test", () => changeTests("mixed", "test-some", "lost"))
+    steps.set("restore-test", () => changeTests("test-some", "test-2", "unchanged"))
+  }
   steps.set("revise", revise)
   steps.set("check-stale", stale)
   steps.set("recheck", () => review("revised"))

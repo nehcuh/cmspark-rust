@@ -105,7 +105,7 @@ async function fixture(set=jobs){
   return {plan,calls,rows:sealed(rows),lines,masked:ballot(rows)}
 }
 
-for(const series of ["P","Q","R"])test(series+" adds six direct answers and shares the frozen guide across arms",async()=>{
+for(const series of ["P","Q","R","S"])test(series+" adds six direct answers and shares the frozen guide across arms",async()=>{
   const set=loadJobs(series)
   const data=await fixture(set)
   const key="../../src/store/delivery/answers.txt"
@@ -118,6 +118,9 @@ for(const series of ["P","Q","R"])test(series+" adds six direct answers and shar
   }else if(series==="Q"){
     assert.equal(files[key],"4af46174dcd90dafefc3d8bcfa16a55a111eb456fd4fdaf275c9d8debfe6d7c7")
     files["./pilot-contrast.mjs"]="7d56fb07594ef722e18e43ce3d3c4d9ba1170b79f9b9c33826ef8ae40e89720e"
+  }else if(series==="R"){
+    assert.equal(files[key],"4af46174dcd90dafefc3d8bcfa16a55a111eb456fd4fdaf275c9d8debfe6d7c7")
+    files["./pilot-contrast.mjs"]="2347aa5ce900afa219ac1a1460f568c083b2e0e0e8757b5db67d993b1bec57a2"
   }
   const rows=await replay(data)
   assert.equal(data.calls.length,66)
@@ -140,7 +143,9 @@ for(const series of ["P","Q","R"])test(series+" adds six direct answers and shar
   assert.equal(r.pairs.CS.same,6)
   assert.equal(r.physical.calls,66)
   assert.equal(Object.values(r.totals).reduce((a,x)=>a+x.calls,0),78)
-  for(const name of [key,"./pilot-contrast.mjs","../../../docs/design/2026-12-28-p22-contrast-"+series.toLowerCase()+"-protocol.md"]){
+  const prefix="../../../docs/design/2026-12-28-p22-contrast-"+series.toLowerCase()
+  for(const name of [key,"./pilot-contrast.mjs",prefix+"-protocol.md",prefix+"-ballot.md",
+    "../../../docs/design/multi-agent-contrast-"+series.toLowerCase()+".json"]){
     const bad=structuredClone(data)
     assert(files[name])
     bad.plan.conditions.files[name]=sha("changed")

@@ -61,6 +61,7 @@ export async function replay({plan,masked,calls,rows,lines}) {
     N:"ace6c848bf741a764e045ad2471f27b584533d2ade5c808e0ffd6254e4acfad3",
     P:"08e246db976df6b1cd778f5802b0c0b78724871280b348017b50fe9213e6a33c",
     Q:"7d56fb07594ef722e18e43ce3d3c4d9ba1170b79f9b9c33826ef8ae40e89720e",
+    R:"2347aa5ce900afa219ac1a1460f568c083b2e0e0e8757b5db67d993b1bec57a2",
   }[series]
   if(frozen && plan.conditions.files["./pilot-contrast.mjs"]===frozen)
     expected.files["./pilot-contrast.mjs"]=frozen
