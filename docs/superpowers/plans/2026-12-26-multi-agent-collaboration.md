@@ -123,6 +123,9 @@
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | S1–S7、R1–R4、T1 | Gemma 4 12B QAT，见[预登记](../../design/2026-12-27-p22-protocol.md) | [初评](../../design/2026-12-27-p22-first.md)、[复验](../../design/2026-12-27-p22-final.md)与[交付包确认](../../design/2026-12-27-p22-release.md)各 46 份 | 每份列出支持比 | 每份分记 | 墙钟与实际 token | 人工查证与返工未测 | [按五项判定](2026-12-27-p22-ledger.md) |
 | S1–S7、N1–N4 | Gemma 4 12B QAT，[原件回查条件](../../design/2026-12-28-p22-protocol.md) | [候选](../../design/2026-12-28-p22-candidate.md)、[交付](../../design/2026-12-28-p22-results.md)各 42 份 | 逐份列明 | 逐份列明 | 墙钟与实际 token | 任务审批独立实测，人工查证与返工未测 | [五项复验](2026-12-28-p22-ledger.md) |
+| S1–S7、N1–N4、V1–V4 | Gemma 4 12B QAT，[原话交接条件](../../design/2026-12-28-p22-claims-protocol.md) | [交付包 58 份](../../design/2026-12-28-p22-claims-results.md) | 逐份列明 | 逐份列明 | 墙钟与实际 token | 首次材料核对至结项提示 14→10，独立用户返工未测 | [五项复验](2026-12-28-p22-claims-ledger.md) |
+| F1–F4 | 同一模型，[工作稿截断补测](../../design/2026-12-28-p22-recovery-protocol.md) | [第二包 16 份](../../design/2026-12-28-p22-recovery-results.md) | 单、组均 0/8 | 严重错误单 1、组 2 | 墙钟与实际 token | 未测独立返工 | 保留原分数，修复归属检查 |
+| G1–G4 | 同一模型，[核对原件和任务标识](../../design/2026-12-28-p22-attribution-protocol.md) | [最终包 16 份](../../design/2026-12-28-p22-attribution-results.md) | 逐份列明 | 逐份列明 | 墙钟与实际 token | 审批 14→10，未测独立返工 | [维持单助手默认](2026-12-28-p22-claims-ledger.md) |
 
 ## 对草案 20 条原则的取舍
 

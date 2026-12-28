@@ -44,3 +44,15 @@ node desktop/tests/integration/host-chrome.mjs --installed --blind-pilot --claim
 ```
 
 本次第 33 次尝试未处理侧栏选择，超时未发送。原驱动未逐题写入匿名文件，故从该次测试安装的只读历史按顺序核对了 96 次请求和 1 次预热。完整答卷的摘要全部与已记录的摘要一致，未完成的答卷保留为空，合成分卷与已经交给评审的文件一致。核对后生成本地续跑记录，从第 34 次继续。修改仅限测试驱动、记录和复核页，安装程序、扩展和生成规则未换。
+
+## 驱动与核对范围
+
+主评最后一次续跑所用的文件为 a0a67f5 的 `desktop/tests/integration/installed-blind-pilot.mjs`，原样存放在交付目录 `trial-driver-snapshot.txt`。复算原始数据时请使用对应版本的独立检出，核对 `results.json` 的 `srcHash`。改过的驱动不能直接替代。新跑一组会重新生成随机编号与先后顺序。个人复核页可直接查看两种方式的匿名答案与原件，不需要安装模型。
+
+补测使用 6854be2 的[截断后续做条件](2026-12-28-p22-recovery-protocol.md)。安装包、扩展、接收端模型和预算相同。每份尝试保留工作稿超长次数和总消耗。分别从主评、补测安装目录只读核对发送的提示和交付摘要，重新生成后续每次输入，逐条确认没有拼入被舍弃的片段。
+
+## 最终安装包的编号核对
+
+使用 14bb3a1 生成的 r3，复验脚本版本 9d58a2a。对话记录中再放两句「k8 保持材料不变。k9 替换原件，旧审批失效。」。在前三次错误汇总之后再给一次引用「k9 替换原件」的「k8 替换原件」。必须说明材料无法证明对应 k8，先前的三份结果不丢失。只补做一次，核对正确的 k8 原话可以交付，再看两份匿名结果的时间、件数和摘录编号。原审批两条路径照上文复验。窄窗另用 `--installed --materials --pilot-ui` 顺序追加 `paste ask manual import-materials review-materials check-conflict prepare-s6 review-s6 check-absent supplement-s6 recheck-s6 check-supplement prepare-s7 review-s7 check-complete revise check-stale recheck check-mismatch quit`。
+
+[最后 16 次新题验证](2026-12-28-p22-attribution-protocol.md)使用 `--installed --blind-pilot --check-attribution`。确认当前主窗已选择本机模型，重新配对，依次追加 `paste smoke`，预热成功后追加 `transfer`，最后 `quit`。读该组的独立评分文件。主评、F、G 分别复算，不能更换驱动后沿用先前校验值。
