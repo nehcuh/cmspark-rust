@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { acceptedOutput, cases, design, execute, claimsGuide, model, recheck, scope } from "./installed-blind-pilot.mjs"
+import { acceptedOutput, cases, design, execute, claimsGuide, model, recheck, scope, recordIndex,answerGuide } from "./installed-blind-pilot.mjs"
 
 const hash = value => createHash("sha256").update(value).digest("hex")
 
@@ -222,17 +222,40 @@ test("only truncated working notes can be discarded and no fragment reaches the 
   }
 })
 
-for (const group of ["F","G"]) {
+test("records keep their object and full action, omitting repeats, overlong and redacted spans",()=>{
+  const sample="第二批；请求 #7 取消。交付 #7 继续。交付 #7 继续。REDACTED不可拼接\n订单 #5"+"长".repeat(100)
+  assert.deepEqual(recordIndex(sample),["第二批","请求 #7 取消","交付 #7 继续"])
+})
+test("question study uses the same numbered outline and all final evidence",async()=>{
+  const docs=["请求 #5 未取消。","仅在本人确认后可领取。","工单 #5 已取消。","复核完毕。"]
+  const goal="谁可领取？请求 #5 取消了吗？"
+  const job={goal,id:"sample",sourceLabel:"原件",perQuestion:true,docs,originals:docs,partitions:[[0,2],[1,3],[]]}
+  const finals=[]
+  for(const method of ["split","self"]){
+    await execute(job,method,async(stage,prompt)=>{
+      assert(prompt.includes("第2问 请求 #5 取消了吗？"))
+      if(stage===0)return "【原件1】请求 #5 未取消\n【原件2】仅在本人确认后可领取"
+      if(stage===1)return "【原件2】仅在本人确认后可领取\n臆测"
+      assert(docs.every(s=>prompt.includes(s)))
+      if(method==="split")assert(!prompt.includes("臆测"))
+      finals.push(prompt.split("原话定位")[0].split("初稿：")[0])
+      return "ok"
+    },true,true)
+  }
+  assert.equal(finals[0],finals[1])
+})
+for (const group of ["F","G","H","J"]) {
   test("supplementary "+group+" keeps its own material set, scores and review page", t=>{
     const dir=mkdtempSync(join(tmpdir(),"cmspark-trial-"))
     t.after(()=>rmSync(dir,{recursive:true,force:true}))
     mkdirSync(join(dir,"sealed"))
     const write=(file,value)=>writeFileSync(join(dir,file),JSON.stringify(value))
-    const jobs=cases(true,true,true,group==="G")
+    const study=["H","J"].includes(group)?group:""
+    const jobs=cases(true,true,true,group!=="F",study)
     assert.deepEqual(jobs.map(j=>j.id),[1,2,3,4].map(i=>group+i))
     const plan=design(jobs), caps=[320,320,460]
     const seal={model,caps,plan,scopeHash:hash(scope),claimsHash:hash(claimsGuide),recheckHash:hash(recheck),
-      jobsHash:hash(JSON.stringify(jobs)),recoverNotes:true,...(group==="G"?{checkAttribution:true}:{}),
+      jobsHash:hash(JSON.stringify(jobs)),recoverNotes:true,...(group!=="F"?{checkAttribution:true}:{}),...(study?{study,answerHash:hash(answerGuide)}:{}),
       srcHash:hash(readFileSync(new URL("./installed-blind-pilot.mjs",import.meta.url)))}
     write("sealed/plan.json",seal)
     write("synthetic.json",[])
@@ -249,8 +272,8 @@ for (const group of ["F","G"]) {
     assert.deepEqual(results.summary.map(s=>[s.group,s.n]),[[group,8],[group,8]])
     const page=run("./pilot-review.mjs","reader.html")
     assert.equal(page.status,0,page.stderr)
-    assert.equal(readFileSync(join(dir,"reader.html"),"utf8").includes('"sourceLabel":"原件"'),group==="G")
-    write("sealed/plan.json",{...seal,checkAttribution:group!=="G"})
+    assert.equal(readFileSync(join(dir,"reader.html"),"utf8").includes('"sourceLabel":"原件"'),group!=="F")
+    write("sealed/plan.json",{...seal,checkAttribution:group==="F"})
     assert.match(run("./score-blind-pilot.mjs","mixed","votes.json").stderr,/changed materials/)
     assert.match(run("./pilot-review.mjs","mixed.html").stderr,/试验材料有变化/)
   })

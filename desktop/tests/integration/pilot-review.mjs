@@ -19,7 +19,9 @@ if (withClaims) {
   assert.equal(plan.recheckHash, digest(pilot.recheck).digest("hex"), "回查指引有变化。")
   assert.equal(plan.scopeHash, digest(pilot.scope).digest("hex"), "来源范围有变化。")
 }
-const sourceJobs = pilot.cases(!!plan?.recheckHash, withClaims, plan?.recoverNotes === true, plan?.checkAttribution === true)
+if(plan?.study) assert(plan.checkAttribution && ["H","J"].includes(plan.study),"试验材料有变化，不能混用题组。")
+if(plan?.study) assert.equal(plan.answerHash,digest(pilot.answerGuide).digest("hex"),"逐问核对指引有变化。")
+const sourceJobs = pilot.cases(!!plan?.recheckHash, withClaims, plan?.recoverNotes === true, plan?.checkAttribution === true, plan?.study)
 if (plan) assert.equal(plan.jobsHash, digest(JSON.stringify(sourceJobs)).digest("hex"),"试验材料有变化")
 const jobs = new Map(sourceJobs.map(job => [job.id, job]))
 const ballots = new Map()

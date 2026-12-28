@@ -84,23 +84,29 @@ function shuffle(rows) {
 }
 
 export const recheck = readFileSync(new URL("../../src/ui/delivery/recheck.txt",import.meta.url),"utf8").trim()
-const checkAttribution=process.argv.includes("--check-attribution")
+const selected=process.argv.filter(v=>["--checking","--recheck-effort"].includes(v))
+assert(selected.length<=1)
+const study=selected.length?(selected[0]==="--checking"?"H":"J"):""
+export const answerGuide=readFileSync(new URL("../../src/store/delivery/answers.txt",import.meta.url),"utf8").trim()
+const checkAttribution=!!study || process.argv.includes("--check-attribution")
 const recoverNotes=checkAttribution || process.argv.includes("--recover-notes")
 const claims = recoverNotes || process.argv.includes("--claims")
 const originals = claims || process.argv.includes("--with-originals")
 export const claimsGuide = readFileSync(new URL("../../src/ui/delivery/claims.txt",import.meta.url),"utf8").trim()
 const anchor = new RegExp(readFileSync(new URL("../../src/ui/delivery/anchors.txt",import.meta.url),"utf8").trim(),"gu")
 
-export function cases(withOriginals = false, withClaims = false, recovery = false, attribution = false) {
+export function cases(withOriginals = false, withClaims = false, recovery = false, attribution = false, studyGroup = "") {
+  assert(!studyGroup || (attribution && ["H","J"].includes(studyGroup)), "changed materials")
   assert(!attribution || recovery)
   if(recovery){
     assert(withOriginals && withClaims)
-    const jobs=read(attribution ? "multi-agent-attribution" : "multi-agent-recovery").jobs
-    assert.deepEqual(jobs.map(j=>j.id),attribution ? ["G1","G2","G3","G4"] : ["F1","F2","F3","F4"])
+    const group=studyGroup || (attribution?"G":"F")
+    const jobs=read("multi-agent-"+({F:"recovery",G:"attribution",H:"checking",J:"recheck"})[group]).jobs
+    assert.deepEqual(jobs.map(j=>j.id),[1,2,3,4].map(i=>group+i))
     return jobs.map(({id,goal,docs})=>{
       assert(docs.length===4 && docs.every(s=>typeof s==="string"&&s.trim()))
       return {id,goal,docs,originals:docs.slice(),partitions:[[0,2],[1,3],[]],
-        ...(attribution ? {sourceLabel:"原件"} : {})}
+        ...(attribution ? {sourceLabel:"原件"} : {}),...(studyGroup?{perQuestion:true}:{})}
     })
   }
   const {goals, materials, cases:synthetic, neverShare} = read("multi-agent-pilot")
@@ -188,6 +194,46 @@ function inventory(records,label) {
   }).join("\n")
 }
 
+// Parallel to delivery::identity::records. Surface complete sentences, not
+// untyped numbers, and never drop or replace the originals behind this index.
+export function recordIndex(text) {
+  let budget=360
+  const records=new Set()
+  for(const sentence of text.split(/[。；;！？\u0000-\u001f]|REDACTED/u)){
+    const value=sentence.trim()
+    if(!/[#＃]\s*[0-9０-９]|[0-9０-９]\s*号|第\s*[一二两三四五六七八九十百零〇0-9０-９]+\s*批|(?:请求|交付|对话|会话|主窗口?|Mini|助手|试跑|任务|清单|订单|工单|运行|预约)(?:号|编号|ID)?\s*[:：=]?\s*[0-9０-９]/iu.test(value)) continue
+    const n=[...value].length
+    if(records.has(value)||n>96||n>budget)continue
+    records.add(value)
+    budget-=n
+    if(records.size===12) break
+  }
+  return [...records]
+}
+
+// The new study uses explicitly punctuated requests. Every original is
+// supplied to both final calls, no answer key, inferred verdict or rubric.
+async function perQuestion(job,method,ask,task,all,packet,evidence) {
+  const questions=job.goal.split(/(?<=？)/u).map(s=>s.trim()).filter(Boolean)
+  const outline=questions.map((q,i)=>"第"+(i+1)+"问 "+q).join("\n")
+  const finalTask=answerGuide+"\n每问一小段，从第1问到第"+questions.length+"问。直接写答案，保留条件和例外，每一项结论后紧跟支持它的【原件1】等出处。不摘抄问题，不写推理过程，合计约220字。"
+  const pointers=job.originals.flatMap((doc,i)=>recordIndex(doc).map(s=>"【原件"+(i+1)+"】"+s))
+  const facts=inventory(job.originals,"原件")
+  const source=evidence+(pointers.length?"\n编号所在原话，须按批次和对象核对：\n"+pointers.join("\n"):"")+(facts?"\n核对各项时间和数量：\n"+facts:"")
+  const run=(stage,prompt,docs)=>ask(stage,task(prompt+"\n"+outline,docs))
+  if(method==="self"){
+    const first=await run(0,"拟逐问初稿，每问一行，保留出处及对象、动作。不要抄题，总共不超过100字。",all)
+    const second=await run(1,"对原文逐问自查，只写需改正或遗漏的条件、编号及出处，不复述初稿，总共不超过100字。",all+"\n初稿："+first)
+    return run(2,finalTask,source+"\n初稿："+first+"\n自查："+second)
+  }
+  const locate="只选出与各问有关的关键原话，包含动作和限定词。每行写【原件1】等实际出处加连续原文，不加引号、标题或评论。每份最多两行，总共不超过100字。"
+  const [left,right]=job.partitions
+  const a=await run(0,locate,packet(left))
+  const b=await run(1,locate,packet(right))
+  const lines=[...extracts(a,left,job.originals,"原件"),...extracts(b,right,job.originals,"原件")]
+  return run(2,finalTask,source+(lines.length?"\n原话定位，须回查全文：\n"+lines.join("\n"):""))
+}
+
 // No grading fields, case IDs or branch labels in the model-facing payload.
 export async function execute(job, method, ask, useScope=scoped, useClaims=claims) {
   const attribution = i => {
@@ -216,6 +262,7 @@ export async function execute(job, method, ask, useScope=scoped, useClaims=claim
     // plus the policy body cross the merge boundary, as on the installed board.
     const all = docs.join("\n")
     const evidence = records?.map((s,i)=>material(i,"摘录 "+hash(s).slice(0,12)+" "+s)).join("\n")
+    if(job.perQuestion) return perQuestion(job,method,ask,task,all,packet,evidence)
     const finish = records ? recheck+"\n"+(job.id.startsWith("S")?
       "只以变更清单 revision 为目标，范围仅 requires，测试看 tested。按目标逐项列明通过、失败、冲突或缺证。":"") +final : final
     const [aIDs,bIDs,cIDs] = job.partitions
@@ -252,12 +299,13 @@ export function pilotSteps({steps,pipe,panel,page,dom,tap,visible,idle,compose,o
   const folder = resolve("target","p22-"+randomUUID().slice(0,12))
   const sealed = join(folder,"sealed")
   mkdirSync(sealed,{recursive:true})
-  const jobs = cases(originals, claims, recoverNotes, checkAttribution)
+  const jobs = cases(originals, claims, recoverNotes, checkAttribution, study)
   const generator=readFileSync(new URL(import.meta.url))
   const conditions={model,caps,srcHash:hash(generator),scopeHash:scoped?hash(scope):null,
     ...(claims?{claimsHash:hash(claimsGuide)}:{}),
     ...(recoverNotes?{recoverNotes:true}:{}),
     ...(checkAttribution?{checkAttribution:true}:{}),
+    ...(study?{study,answerHash:hash(answerGuide)}:{}),
     recheckHash:originals?hash(recheck):null,jobsHash:hash(JSON.stringify(jobs))}
   const index=process.argv.indexOf("--resume-pilot")
   let previous

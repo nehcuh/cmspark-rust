@@ -15,7 +15,9 @@ if(withClaims) {
   assert(recheckHash,"missing review guidance")
   assert.equal(claimsHash,hash(pilot.claimsGuide),"changed claims guidance")
 }
-const jobs=pilot.cases(!!recheckHash,withClaims,recoverNotes,checkAttribution)
+const {study="",answerHash}=read(join(root,"sealed","plan.json"))
+if(study)assert.equal(answerHash,hash(pilot.answerGuide),"changed question guidance")
+const jobs=pilot.cases(!!recheckHash,withClaims,recoverNotes,checkAttribution,study)
 assert.equal(model,pilot.model)
 assert.deepEqual(caps,[320,320,460])
 if(recheckHash) {
@@ -77,7 +79,7 @@ const results=rows.map(({id,repeat,method,code,calls,wallMs,failure,confirmation
     price:null,humanReviewMs:null,humanReworkMs:null,failure:failure??null,note}
 })
 const summary=[]
-const groups=checkAttribution?["G"]:recoverNotes?["F"]:withClaims?["S1","S","N","V"]:recheckHash?["S1","S","N"]:["S1","S","R","T"]
+const groups=study?[study]:checkAttribution?["G"]:recoverNotes?["F"]:withClaims?["S1","S","N","V"]:recheckHash?["S1","S","N"]:["S1","S","R","T"]
 for(const group of groups)for(const method of group==="S1"?["lookup"]:["self","split"]){
   const subset=results.filter(r=>r.method===method && r.id.startsWith(group))
   const counts=Object.fromEntries(["correct","claims","traced","missing","wrong","wallMs","calls","input","output"]
@@ -88,7 +90,7 @@ for(const group of groups)for(const method of group==="S1"?["lookup"]:["self","s
 mkdirSync(out,{recursive:true})
 const write=(name,text)=>writeFileSync(join(out,name),text,{flag:"wx"})
 write("results.json",JSON.stringify({srcHash,scopeHash,recheckHash,claimsHash,jobsHash,model,caps,recoverNotes,
-  ...(checkAttribution?{checkAttribution:true}:{}),summary,results},null,2)+"\n")
+  ...(checkAttribution?{checkAttribution:true}:{}),...(study?{study,answerHash}:{}),summary,results},null,2)+"\n")
 const lines=["# 同预算逐次判分","",
   "每行是一次完整尝试。单为同一助手草拟、自查、修订，组为分区摘录后汇总。S1 仅作直接摘录检查。耗时为可见侧栏的墙钟时间，包含切换对话、重新核对和调用。输入、输出按本机模型回报计算。费用和人工查证返工时间未测。","",
   "请求尝试包括在侧栏等待选择、尚未到达模型的请求。仅对话列为驱动选择仅发送文字的次数，未使用网页工具。未回报用量时标为未知。","",
