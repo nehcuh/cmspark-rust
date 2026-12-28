@@ -534,18 +534,27 @@ static QUANTITY: LazyLock<Regex> = LazyLock::new(|| {
 // Only suggest a closer look: keyboard shortcuts or contextual shorthand
 // may still be sufficient, and names need not match literally.
 fn requested_action(q: &str, a: &str, out: &mut Vec<String>) {
-    let how = has(
-        q,
-        &[
-            "怎么",
-            "如何",
-            "哪里点",
-            "点哪里",
-            "在哪儿点",
-            "在哪点",
-            "从哪里",
-        ],
-    );
+    // “导入结果如何” asks for an outcome. Keep a second request in
+    // the same question, and do not suppress “导入结果如何保存”.
+    let how = has(q, &["哪里点", "点哪里", "在哪儿点", "在哪点", "从哪里"])
+        || ["如何", "怎么"].iter().any(|word| {
+            q.match_indices(word).any(|(pos, matched)| {
+                let before = q[..pos].trim_end();
+                let rest = q[pos + matched.len()..].trim_start();
+                let rest = if matched == "怎么" {
+                    rest.strip_prefix('样').unwrap_or(rest)
+                } else {
+                    rest
+                };
+                let rest = rest.trim_start_matches(['呢', '了', '啊']).trim_start();
+                let outcome = ["结果", "状态", "效果", "情况", "进展", "表现"]
+                    .iter()
+                    .any(|s| before.ends_with(s));
+                !outcome
+                    || !(rest.is_empty()
+                        || rest.starts_with(['，', ',', '。', '？', '?', '！', '；', ';']))
+            })
+        });
     if how
         && has(
             q,
@@ -690,6 +699,28 @@ pub(crate) fn doubts(question: &str, answers: &[&str], evidence: &[&str]) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asking_for_an_outcome_does_not_require_a_walkthrough() {
+        for q in [
+            "导入结果如何？",
+            "导入状态怎么样？",
+            "导入的效果如何，是否成功？",
+        ] {
+            let mut out = vec![];
+            requested_action(q, "导入通过", &mut out);
+            assert!(out.is_empty(), "{q} {out:?}");
+        }
+        for q in [
+            "导入结果如何，怎么重试？",
+            "导入结果如何保存？",
+            "如何导入？",
+        ] {
+            let mut out = vec![];
+            requested_action(q, "导入通过", &mut out);
+            assert!(!out.is_empty(), "{q}");
+        }
+    }
 
     #[test]
     fn instructions_must_explain_the_action_as_well_as_the_result() {

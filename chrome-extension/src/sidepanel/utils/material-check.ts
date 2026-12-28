@@ -5,12 +5,14 @@ type Status = (typeof statuses)[number]
 export type Source = { id: string; kind: "change" | "test" | "policy"; revision: string; tested?: string; digest?: string }
 type Claim = { item: string; passed: Source[]; failed: Source[]; excluded: Source[] }
 const verdicts = ["passed", "failed", "missing", "conflict"] as const
-const changes = ["unchanged", "conflict", "lost", "changed", "uncertain"] as const
+const changes = ["unchanged", "reference", "conflict", "lost", "changed", "uncertain"] as const
+type LocalRef = Pick<Source, "id" | "revision">
 export type Impact = {
   item: string
   previous: (typeof verdicts)[number]
   state: (typeof changes)[number]
-  evidence: Pick<Source, "id" | "revision">[]
+  evidence: LocalRef[]
+  current?: { passed: LocalRef[]; failed: LocalRef[] }
 }
 export type MaterialCheck =
   | { status: "unavailable" }
@@ -23,22 +25,47 @@ const label = (v: unknown): v is string => typeof v === "string" && v.length > 0
 const labels = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 32 && v.every(label) && new Set(v).size === v.length
 const invalid: MaterialCheck = { status: "unavailable" }
 
+function localRefs(list: unknown): LocalRef[] | undefined {
+  if (!Array.isArray(list) || list.length > 16) return
+  const result: LocalRef[] = []
+  for (const ref of list) {
+    if (!record(ref) || !label(ref.id) || !label(ref.revision) || result.some(e => e.id === ref.id)) return
+    result.push({ id: ref.id, revision: ref.revision })
+  }
+  return result
+}
+
 // Only display the host's change summary. Never recover old claims from chat
 // or turn a historical version label into an action on the current document.
 function readImpact(list: unknown): Impact[] | undefined {
   if (!Array.isArray(list) || !list.length || list.length > 32) return
   const result: Impact[] = []
+  const revisions = new Map<string, string>()
   for (const entry of list) {
     if (!record(entry) || !label(entry.item) || result.some(r => r.item === entry.item)) return
     const previous = verdicts.find(s => s === entry.previous)
     const state = changes.find(s => s === entry.state)
-    if (!previous || !state || !Array.isArray(entry.evidence) || entry.evidence.length > 16) return
-    const evidence: Impact["evidence"] = []
-    for (const ref of entry.evidence) {
-      if (!record(ref) || !label(ref.id) || !label(ref.revision) || evidence.some(e => e.id === ref.id)) return
-      evidence.push({ id: ref.id, revision: ref.revision })
+    const evidence = localRefs(entry.evidence)
+    if (!previous || !state || !evidence) return
+    if (entry.current === undefined) {
+      if (state === "reference") return
+      result.push({ item: entry.item, previous, state, evidence })
+      continue
     }
-    result.push({ item: entry.item, previous, state, evidence })
+    if (!record(entry.current) || state === "uncertain") return
+    const passed = localRefs(entry.current.passed), failed = localRefs(entry.current.failed)
+    if (!passed || !failed) return
+    for (const { id, revision } of [...passed, ...failed]) {
+      if (revisions.has(id) && revisions.get(id) !== revision) return
+      revisions.set(id, revision)
+    }
+    const now = passed.length ? failed.length ? "conflict" : "passed" : failed.length ? "failed" : "missing"
+    if (now === "conflict") {
+      if (state !== "conflict" && !(state === "unchanged" && previous === "conflict")) return
+    } else if (now === previous) {
+      if (state !== "unchanged" && !(state === "reference" && now !== "missing")) return
+    } else if (state !== (now === "missing" ? "lost" : "changed")) return
+    result.push({ item: entry.item, previous, state, evidence, current: { passed, failed } })
   }
   return result
 }

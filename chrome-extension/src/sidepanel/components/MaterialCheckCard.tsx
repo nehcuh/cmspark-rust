@@ -16,7 +16,9 @@ const title = {
 const tasks: Record<string, string> = { A: "变更清单", B: "测试记录", C: "验收规则", D: "汇总" }
 const kinds = { change: "变更清单", test: "测试记录", policy: "验收规则" }
 const previous = { passed: "通过", failed: "失败", missing: "缺证", conflict: "冲突" }
-const reason = { unchanged: "判断未变", conflict: "出现冲突", lost: "依据已缺失", changed: "判断已改变", uncertain: "无法确认" }
+const reason = { unchanged: "判断未变", reference: "判断未变，仅更新出处", conflict: "出现冲突", lost: "依据已缺失", changed: "判断已改变", uncertain: "无法确认" }
+const resolve = "先核对测试环境和适用范围。仍有分歧时，请负责人确认适用环境或安排复测。"
+const retained = { passed: "判断未变", missing: "仍需补证", failed: "仍有失败记录", conflict: "仍有冲突" }
 const button: CSSProperties = { font: "inherit", cursor: "pointer", padding: "4px 0", border: 0, background: "transparent", color: tokens.accentText }
 
 export function openMaterialPanel(panel: "board" | "knowledge") {
@@ -67,12 +69,26 @@ export function MaterialCheckCard({ check, history = false, archived = false, do
   const impact = check.status === "stale_input" ? check.impact : undefined
   const scope = check.status === "stale_input" ? check.scope : undefined
   const scopeChanged = scope && (scope.added > 0 || scope.removed > 0)
-  const affected = impact?.filter(c => c.state !== "unchanged") ?? []
-  const stable = impact?.filter(c => c.state === "unchanged") ?? []
+  const affected = impact?.filter(c => c.state !== "unchanged" && c.state !== "reference") ?? []
+  const updated = impact?.filter(c => c.state === "reference") ?? []
+  const stable = impact?.filter(c => c.state === "unchanged" && c.previous === "passed") ?? []
+  const pending = impact?.filter(c => c.state === "unchanged" && c.previous !== "passed") ?? []
+  const disputes = impact?.filter(c => c.state === "conflict" || (c.state === "unchanged" && c.previous === "conflict")).length ?? 0
+  const missing = impact?.filter(c => c.state === "lost" || (c.state === "unchanged" && c.previous === "missing")).length ?? 0
+  const referenceName = (id: string) => {
+    const name = docs.find(d => d.id === id)?.title
+    const duplicate = name && docs.some(d => d.id !== id && d.title === name)
+    return <bdi title={id}>{duplicate ? name + "（" + id + "）" : name || id}</bdi>
+  }
+  const references = (refs: Impact["evidence"], outcome: string) => refs.map(ref => <div key={ref.id}>
+    当前{outcome} · <bdi>{ref.revision}</bdi> · {referenceName(ref.id)}
+  </div>)
   const delta = (c: Impact) => <div key={c.item} data-item={c.item} data-impact={c.state} style={{ marginBlock: 6 }}>
-    <strong><bdi>{c.item}</bdi> · {reason[c.state]}</strong>（原判{previous[c.previous]}）
-    {c.evidence.map(ref => <div key={ref.id}>原依据 · <bdi>{docs.find(d => d.id === ref.id)?.title || ref.id}</bdi>
-      {" · "}<bdi>{ref.revision}</bdi>{docs.some(d => d.id === ref.id) && <> · 编号 <bdi>{ref.id}</bdi></>}</div>)}
+    <strong><bdi>{c.item}</bdi> · {c.state === "unchanged" ? retained[c.previous] : reason[c.state]}</strong>（原判{previous[c.previous]}）
+    {c.evidence.map(ref => <div key={ref.id}>原依据 · {referenceName(ref.id)} · <bdi>{ref.revision}</bdi></div>)}
+    {c.current && <>{references(c.current.passed, "通过")}{references(c.current.failed, "失败")}</>}
+    {c.state === "changed" && c.previous === "conflict" && <div>仅剩单方记录，不能据此确认修复。</div>}
+    {c.state === "uncertain" && <div>请检查原件格式，暂不判断。</div>}
   </div>
   const heading = archived ? "当时的材料核对记录" : history ? "本轮材料核对记录" : "当前材料核对"
   return <section aria-label={heading} data-testid="material-check" data-status={check.status}
@@ -88,15 +104,19 @@ export function MaterialCheckCard({ check, history = false, archived = false, do
     {check.status === "lookup_only" && <div>{check.items.join("、")}。仅查阅清单，未创建协作计划。</div>}
     {check.status === "stale_input" && (impact ? <>
       {scopeChanged && <div>新增 {scope.added} 项，移出 {scope.removed} 项。原清单中另有 {affected.length} 项需重核。</div>}
+      <div>{disputes ? <>待核实的冲突 {disputes} 项 · {resolve}</> : "已有记录无需取舍"}</div>
+      {!!missing && <div>需补证 {missing} 项 · 请补充目标构建的测试记录。</div>}
       {affected.map(delta)}
-      {stable.some(c => c.previous !== "passed") && <div>未变项中仍有冲突、失败或缺证，请继续处理。</div>}
+      {updated.map(delta)}
+      {!!pending.length && <div>未变项中仍有待处理的记录。{pending.map(delta)}</div>}
       {!!stable.length && <details>
         <summary style={{ cursor: "pointer" }}>判断未变（{stable.length} 项）</summary>
         {stable.map(delta)}
       </details>}
-      <div>本机比对，版本指原核对记录。原授权不沿用。</div>
+      <div>仅在本机比对，未发送或改写原记录。原授权不沿用。</div>
     </> : <div>原结论已失效。需重核 {check.stale.map(t => t + " " + tasks[t]).join("、")}。</div>)}
     {check.status === "records_absent" && <div>是否已执行测试仍需确认。</div>}
+    {check.status === "conflict" && <div>{resolve}</div>}
     {check.status === "version_mismatch" && <div>现有测试针对 {check.observed.join("、")}，不能作为 {check.target} 的通过依据。</div>}
     {gaps.map(c => <div key={c.item} style={{ marginBlock: 6 }}>
       <strong><bdi>{c.item}</bdi> · {c.passed.length ? "结果冲突" : c.failed.length ? "有失败记录" : "缺少通过记录"}</strong>
@@ -119,7 +139,7 @@ export function MaterialCheckCard({ check, history = false, archived = false, do
     <div style={{ marginTop: 4 }}>仅核对材料，不代表已批准发布。</div>
     {history && check.status !== "lookup_only" &&
       <button type="button" style={button} onClick={() => openMaterialPanel("board")}>查看当前任务板</button>}
-    {!history && !archived && recovery && !readOnly && (!impact || scopeChanged || affected.length > 0) && <>
+    {!history && !archived && recovery && !readOnly && (!impact || scopeChanged || affected.length > 0 || pending.length > 0) && <>
       {check.status === "records_absent" ? <div>
         在「知识」中补充目标版本 <bdi>{check.target}</bdi> 的测试记录，在「按需」中连同变更清单和验收规则一起勾选。
       </div> : <div>请在「知识」的「按需」中勾选原件。</div>}

@@ -849,8 +849,58 @@ pub(crate) fn material_notice(check: &Value) -> String {
                     delta["added"], delta["removed"]
                 ));
             }
-            let mut retained = vec![];
+            let count = |kind: &str| rows.iter().filter(|r| r["state"] == kind).count();
+            let missing = count("lost")
+                + rows
+                    .iter()
+                    .filter(|r| r["state"] == "unchanged" && r["previous"] == "missing")
+                    .count();
+            let disputes = count("conflict")
+                + rows
+                    .iter()
+                    .filter(|r| r["state"] == "unchanged" && r["previous"] == "conflict")
+                    .count();
+            lines.push(if disputes > 0 {
+                format!("待核实的冲突 {disputes} 项 · 先核对测试环境和适用范围。仍有分歧时，请负责人确认适用环境或安排复测。")
+            } else {
+                "已有记录无需取舍".into()
+            });
+            if missing > 0 {
+                lines.push(format!("需补证 {missing} 项 · 请补充目标构建的测试记录。"));
+            }
+            // A single test can be cited repeatedly, even on both sides of
+            // one dispute. Identify by edition unless two originals share it.
+            let mut originals =
+                std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
             for row in rows {
+                for refs in [
+                    &row["evidence"],
+                    &row["current"]["passed"],
+                    &row["current"]["failed"],
+                ] {
+                    for r in refs.as_array().into_iter().flatten() {
+                        if let (Some(rev), Some(id)) = (r["revision"].as_str(), r["id"].as_str()) {
+                            originals.entry(rev).or_default().insert(id);
+                        }
+                    }
+                }
+            }
+            let citation = |r: &Value| {
+                let revision = r["revision"].as_str().unwrap_or_default();
+                if originals.get(revision).is_some_and(|ids| ids.len() > 1) {
+                    format!("{revision}（{}）", r["id"].as_str().unwrap_or_default())
+                } else {
+                    revision.to_string()
+                }
+            };
+            let mut retained = vec![];
+            let mut ordered = rows.iter().collect::<Vec<_>>();
+            ordered.sort_by_key(|r| match r["state"].as_str() {
+                Some("conflict") => 0,
+                Some("reference") => 2,
+                _ => 1,
+            });
+            for row in ordered {
                 let Some(item) = row["item"].as_str() else {
                     continue;
                 };
@@ -859,9 +909,15 @@ pub(crate) fn material_notice(check: &Value) -> String {
                         retained.push(item);
                         continue;
                     }
-                    Some("unchanged") => "原问题仍在",
-                    Some("conflict") => "新增正反记录冲突",
+                    Some("unchanged") if row["previous"] == "conflict" => "仍有冲突",
+                    Some("unchanged") if row["previous"] == "missing" => "仍需补证",
+                    Some("unchanged") => "仍有失败记录",
+                    Some("reference") => "判断未变，仅更新出处",
+                    Some("conflict") => "正反记录冲突",
                     Some("lost") => "缺少原有依据",
+                    Some("changed") if row["previous"] == "conflict" => {
+                        "判断有变化，仅剩单方记录，不能据此确认修复"
+                    }
                     Some("changed") => "判断有变化",
                     _ => "原件无法比对",
                 };
@@ -872,34 +928,27 @@ pub(crate) fn material_notice(check: &Value) -> String {
                     _ => "缺证",
                 };
                 let evidence = row["evidence"].as_array().map_or(&[][..], Vec::as_slice);
-                let revisions = evidence
-                    .iter()
-                    .map(|s| {
-                        let revision = s["revision"].as_str().unwrap_or_default();
-                        if evidence
-                            .iter()
-                            .any(|o| o["revision"] == s["revision"] && o["id"] != s["id"])
-                        {
-                            format!("{revision}（{}）", s["id"].as_str().unwrap_or_default())
-                        } else {
-                            revision.to_string()
-                        }
-                    })
-                    .collect::<Vec<_>>();
+                let revisions = evidence.iter().map(citation).collect::<Vec<_>>();
                 let refs = if revisions.is_empty() {
                     String::new()
                 } else {
                     format!(" · 原记录 {}", revisions.join("、"))
                 };
-                lines.push(format!("需核对 {item} · {issue}（原为{prior}{refs}）"));
+                let mut line = format!("{item} · {issue}（原为{prior}{refs}）");
+                for (field, outcome) in [("passed", "通过"), ("failed", "失败")] {
+                    for reference in row["current"][field].as_array().into_iter().flatten() {
+                        line.push_str(&format!("\n当前{outcome} · {}", citation(reference)));
+                    }
+                }
+                lines.push(line);
             }
             if !retained.is_empty() {
                 lines.push(format!("判断未变，仍有通过记录 · {}", retained.join("、")));
             }
-            lines.push(format!(
-                "仅在本机比对，未发送。继续前请在原对话确认材料并重核{}。",
-                tasks("stale_tasks")
-            ));
+            lines.push(
+                "仅在本机比对，未发送或改写原记录。提交新版前须在原对话确认材料，原授权不沿用。"
+                    .into(),
+            );
             return lines.join("\n");
         }
         return format!(
@@ -931,6 +980,9 @@ pub(crate) fn material_notice(check: &Value) -> String {
     )];
     if check["status"] == "version_mismatch" {
         lines.push(format!("现有测试版本 · {}", list("observed_versions")));
+    }
+    if check["status"] == "conflict" {
+        lines.push("先核对测试环境和适用范围。仍有分歧时，请负责人确认适用环境或安排复测。".into());
     }
     if check["status"] == "records_absent" {
         lines.push("是否已执行测试仍需确认。请在原对话补选目标版本的测试记录，与变更清单和验收规则一起重新核对。".into());

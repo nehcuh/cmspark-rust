@@ -6,20 +6,27 @@ use std::{collections::BTreeSet, io, sync::LazyLock};
 
 type Result<T> = std::result::Result<T, String>;
 
-#[allow(dead_code)]
-#[path = "../src/store/delivery/answers.rs"]
-mod answers;
-#[allow(dead_code)]
-#[path = "../src/store/delivery/evidence.rs"]
-mod evidence;
-#[allow(dead_code)]
-#[path = "../src/store/delivery/identity.rs"]
-mod identity;
-#[allow(dead_code)]
-#[path = "../src/store/delivery/operations.rs"]
-mod operations;
-#[path = "../src/store/delivery/requirements.rs"]
-mod requirements;
+// Preserve the production module hierarchy so each file can find its own
+// children and the same evidence checks run in the offline pilot.
+#[path = "../src/store"]
+mod store {
+    pub(super) mod delivery {
+        #[allow(dead_code)]
+        pub(crate) mod answers;
+        #[allow(dead_code)]
+        mod evidence;
+        #[allow(dead_code)]
+        mod identity;
+        #[allow(dead_code)]
+        pub(crate) mod operations;
+        pub(crate) mod requirements;
+    }
+}
+use store::delivery::{answers, operations, requirements};
+
+// Compile-check the prompt helper alongside the rules without passing the
+// model's outline to the offline evaluator.
+const _: fn(&str) -> String = requirements::outline;
 
 #[derive(serde::Deserialize)]
 struct Request {

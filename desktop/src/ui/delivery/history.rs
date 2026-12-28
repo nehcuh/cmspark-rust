@@ -71,6 +71,10 @@ fn scoped(scope: &str, span: &str) -> String {
 }
 
 fn outcome(scope: &str, span: &str) -> Option<(String, bool)> {
+    // Do not infer equivalence across sections under different build labels.
+    if scope.contains(',') && versions(span).is_empty() {
+        return None;
+    }
     for (word, pass) in [
         ("未通过", false),
         ("不通过", false),
@@ -95,6 +99,7 @@ fn outcome(scope: &str, span: &str) -> Option<(String, bool)> {
 enum Status {
     Exact,
     SameSentence,
+    Reversed,
     Changed,
     Missing,
     Conflict(usize),
@@ -113,7 +118,11 @@ struct Located<'a> {
     state: Status,
 }
 
-pub(super) fn opposing(sources: &[&str], source: usize, quote: &str) -> Option<usize> {
+pub(super) fn opposing<'a>(
+    sources: &[&'a str],
+    source: usize,
+    quote: &str,
+) -> Option<(usize, &'a str)> {
     let doc = *sources.get(source.checked_sub(1)?)?;
     let spans_found = answers::context(doc, quote);
     let [one] = spans_found.as_slice() else {
@@ -123,13 +132,12 @@ pub(super) fn opposing(sources: &[&str], source: usize, quote: &str) -> Option<u
         &versions(doc),
         one.trim_matches(['。', '！', '？', ';', '；']),
     )?;
-    sources
-        .iter()
-        .position(|s| {
-            let scope = versions(s);
-            spans(s).any(|span| outcome(&scope, span).is_some_and(|(n, p)| n == name && pass != p))
-        })
-        .map(|i| i + 1)
+    sources.iter().enumerate().find_map(|(i, s)| {
+        let scope = versions(s);
+        spans(s)
+            .find(|span| outcome(&scope, span).is_some_and(|(n, p)| n == name && pass != p))
+            .map(|span| (i + 1, span))
+    })
 }
 
 impl History {
@@ -253,14 +261,26 @@ impl History {
                         .then_some(full)
                     })
                     .filter(|_| matching.next().is_none());
-                let opposite = facts.iter().find(|(_, (subject, pass), _)| {
-                    text.is_some()
-                        && claim
-                            .subject
-                            .as_ref()
-                            .is_some_and(|(s, p)| s == subject && p != pass)
+                // Losing an old quote is not itself a conflict. A reversal needs
+                // one replacement in the original document and no surviving
+                // same-scope support. A missing source never gets substituted.
+                let mut counters = facts.iter().filter(|(_, (subject, pass), _)| {
+                    claim
+                        .subject
+                        .as_ref()
+                        .is_some_and(|(s, p)| s == subject && p != pass)
                 });
-                let state = if let Some((j, _, _)) = opposite {
+                let opposite = counters.next().filter(|(j, _, _)| {
+                    text.is_some()
+                        || (*j == i
+                            && counters.next().is_none()
+                            && !facts
+                                .iter()
+                                .any(|(_, fact, _)| Some(fact) == claim.subject.as_ref()))
+                });
+                let state = if opposite.is_some() && text.is_none() {
+                    Status::Reversed
+                } else if let Some((j, _, _)) = opposite {
                     let source = self
                         .claims
                         .iter()
@@ -325,6 +345,9 @@ impl History {
         let complete = locations.iter().all(|l| l.state != Status::Missing);
         let mut affected = Vec::new();
         let mut kept = Vec::new();
+        let mut references = Vec::new();
+        let mut editions = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+        let mut disputed = false;
         // Identical answers to the same question on both arms need only
         // one review. Similar wording, different evidence or different
         // prerequisites remain independently visible.
@@ -361,9 +384,10 @@ impl History {
             let label = format!("第 {} 问{number} · {kind}", c.question);
             let reason = match l.state {
                 Status::Exact => "原版本仍在".into(),
-                Status::SameSentence => "原件已改，引文所在句未变".into(),
-                Status::Changed => "原句有变或无法唯一定位".into(),
-                Status::Missing => "原件移除或暂不可用".into(),
+                Status::SameSentence => "引文所在句未变".into(),
+                Status::Reversed => "原记录已被相反结果替换，按新记录修订".into(),
+                Status::Changed => "原句有变或无法唯一定位，需补充当前依据".into(),
+                Status::Missing => "原件移除或暂不可用，需补证".into(),
                 Status::Conflict(source) if source == c.source => {
                     format!("原件 {source} 中有相反记录")
                 }
@@ -371,8 +395,18 @@ impl History {
                 Status::Premise(p) => format!("依赖第 {p} 问，先核对前提"),
             };
             let mut line = format!("{label} · {reason}");
-            if complete && let Some(old) = &c.answer {
+            disputed |= matches!(l.state, Status::Conflict(_));
+            if complete
+                && (expanded || l.state.affected())
+                && let Some(old) = &c.answer
+            {
                 line.push_str(&format!("\n原答复 · {old}"));
+            }
+            if l.state == Status::SameSentence {
+                editions
+                    .entry((c.source, &c.version))
+                    .or_default()
+                    .insert(c.question);
             }
             if expanded {
                 line.push_str(&format!(
@@ -388,7 +422,9 @@ impl History {
                     line.push_str(&format!("\n相反记录「{text}」"));
                 }
             }
-            if l.state.affected() {
+            if l.state == Status::SameSentence {
+                references.push(line);
+            } else if l.state.affected() {
                 affected.push(line);
             } else {
                 kept.push(line);
@@ -397,14 +433,45 @@ impl History {
         let mut result = format!(
             "上次对照 · {} 条需重核，{} 条依据未变\n仅在本机比对，未发送。原句未变仍须留意新增条件。",
             affected.len(),
-            kept.len()
+            kept.len() + references.len()
         );
-        for line in affected
-            .into_iter()
-            .chain(kept.into_iter().filter(|_| expanded))
-        {
+        if disputed {
+            result.push_str("\n先核对适用条件与版本。若仍冲突，保留双方记录，待复测。");
+        }
+        for line in affected {
             result.push('\n');
             result.push_str(&line);
+        }
+        if !references.is_empty() {
+            result.push_str(&format!(
+                "\n{} 条仅出处换版，未自动采用。",
+                references.len()
+            ));
+            for ((source, version), questions) in editions {
+                if let Some(current) = self
+                    .links
+                    .iter()
+                    .zip(&refs)
+                    .find_map(|(link, m)| (key(link) == *version).then_some(*m).flatten())
+                {
+                    let list = questions
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    result.push_str(&format!(
+                        "\n第 {list} 问 · 原件 {source} 版本 {} → {}",
+                        version.get(..10).unwrap_or("不明"),
+                        &key(&current.link)[..10]
+                    ));
+                }
+            }
+        }
+        if expanded {
+            for line in references.into_iter().chain(kept) {
+                result.push('\n');
+                result.push_str(&line);
+            }
         }
         Some(result)
     }
@@ -470,6 +537,10 @@ mod tests {
     #[test]
     fn only_same_build_and_object_are_counterevidence() {
         assert_eq!(
+            opposing(&["r2\n导入通过。\nr3\n导入失败。"], 1, "导入通过"),
+            None
+        );
+        assert_eq!(
             opposing(&["r2\n导入通过。", "r3\n导入失败。"], 1, "导入通过"),
             None
         );
@@ -479,7 +550,43 @@ mod tests {
         );
         assert_eq!(
             opposing(&["r2\n导入通过。", "r2\n导入失败。"], 1, "导入通过"),
-            Some(2)
+            Some((2, "导入失败"))
+        );
+        assert_eq!(
+            opposing(&["导入通过。导入失败。"], 1, "导入通过"),
+            Some((1, "导入失败"))
+        );
+    }
+
+    #[test]
+    fn revised_claims_distinguish_replacement_disagreement_and_citation_only() {
+        let (mut db, h, mut docs) = history();
+        let Origin::Conversation(id) = &docs[0].link.origin else {
+            panic!()
+        };
+        db.select(db.host_id(id, false).unwrap()).unwrap();
+        let run = db.begin("补充", false).unwrap();
+        db.delta(run.ticket, "导入失败。");
+        db.finish(run.ticket, Ok(())).unwrap();
+        docs[0] = db.material(docs[0].link.origin.clone()).unwrap();
+        let compact = h.summary(&db, false, false).unwrap();
+        assert!(compact.contains("1 条仅出处换版"), "{compact}");
+        assert!(!compact.contains("引文所在句未变"));
+        assert_eq!(compact.matches(" → ").count(), 1);
+        assert!(compact.contains("先核对适用条件") && compact.contains("第 2 问"));
+        let expanded = h.summary(&db, false, true).unwrap();
+        assert!(expanded.contains(&key(&docs[0].link)[..10]));
+        assert!(expanded.contains(&key(&h.links[0])[..10]));
+        // A replacement and a simultaneous disagreement have different remedies.
+        docs[0].text = "导入失败。预览通过。".into();
+        let result = h.compare(&[Some(&docs[0]), Some(&docs[1])]);
+        assert_eq!(result[0].contrary, Some("导入失败"));
+        assert_eq!(result[2].state, Status::Premise(1));
+        docs[0].text = "r3\n导入失败。预览通过。".into();
+        assert!(
+            h.compare(&[Some(&docs[0]), Some(&docs[1])])[0]
+                .contrary
+                .is_none()
         );
     }
 
@@ -518,7 +625,7 @@ mod tests {
             ]
         );
         m.text = "导入失败。预览通过。".into();
-        assert_eq!(states(&m)[0], Status::Changed);
+        assert_eq!(states(&m)[0], Status::Reversed);
         m.text = "r3\n导入通过。预览通过。".into();
         assert_eq!(states(&m)[0], Status::Changed);
         m.text = "导入通过前须确认。预览通过。".into();

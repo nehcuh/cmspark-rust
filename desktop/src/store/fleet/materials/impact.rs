@@ -112,7 +112,7 @@ impl Binding {
     fn local_impact(&self, db: &Store, owner: i64) -> Option<(Vec<Value>, usize)> {
         let row = db.host_row(owner).ok()?;
         let selected = self.selected_subset(&row)?;
-        let mut tests = Vec::new();
+        let mut tests = BTreeMap::new();
         let mut unavailable = BTreeSet::new();
         let mut change = None;
         for (i, source) in self.sources.iter().enumerate() {
@@ -143,7 +143,9 @@ impl Binding {
                     },
                 )) if revision == source.revision => change = Some((revision, requires)),
                 Some((parsed, Record::Policy { .. })) if parsed == *source => (),
-                Some((_, test @ Record::Test { .. })) => tests.push((i, test)),
+                Some((parsed, test @ Record::Test { .. })) => {
+                    tests.insert(i, (parsed, test));
+                }
                 None if source.kind == "test" => {
                     unavailable.insert(i);
                 }
@@ -156,7 +158,7 @@ impl Binding {
             let Some(old) = self.links.get(&claim_key(&target, item)) else {
                 continue;
             };
-            let (next, _) = evaluate(&target, item, tests.iter().map(|(i, r)| (*i, r)));
+            let (next, _) = evaluate(&target, item, tests.iter().map(|(i, (_, r))| (*i, r)));
             let mut evidence = vec![];
             let refs = old.evidence();
             for &index in &refs {
@@ -169,14 +171,41 @@ impl Binding {
                 }
             }
             let previous = old.verdict();
+            // For an unchanged polarity, only the references to that particular
+            // item matter. A sibling test can change in the very same document.
+            let same_refs = old.passed == next.passed
+                && old.failed == next.failed
+                && refs.iter().all(|i| {
+                    tests
+                        .get(i)
+                        .is_some_and(|(s, _)| self.sources[*i].revision == s.revision)
+                });
             let state = match next.verdict() {
-                _ if !refs.is_disjoint(&unavailable) => "uncertain",
-                current if current == previous => "unchanged",
+                current if current == previous && same_refs => "unchanged",
                 "conflict" => "conflict",
+                _ if !refs.is_disjoint(&unavailable) => "uncertain",
+                current if current == previous => "reference",
                 "missing" => "lost",
                 _ => "changed",
             };
-            rows.push(json!({"item":item,"previous":previous,"state":state,"evidence":evidence}));
+            let mut row =
+                json!({"item":item,"previous":previous,"state":state,"evidence":evidence});
+            // Only selected, same-target, strictly parsed test metadata reaches
+            // the local view. No text, openable digest or authority is issued.
+            if state != "uncertain" {
+                let refs_for = |indexes: &[usize]| {
+                    indexes
+                        .iter()
+                        .map(|i| {
+                            let source = &tests[i].0;
+                            json!({"id":source.id,"revision":source.revision})
+                        })
+                        .collect::<Vec<_>>()
+                };
+                row["current"] =
+                    json!({"passed":refs_for(&next.passed),"failed":refs_for(&next.failed)});
+            }
+            rows.push(row);
         }
         Some((rows, required.len()))
     }

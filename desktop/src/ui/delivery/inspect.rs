@@ -101,8 +101,15 @@ impl Focus {
             for item in rows {
                 let s = item.source;
                 let doc = sources[s - 1];
-                if let Some(other) = history::opposing(&sources, s, &item.quote) {
-                    alerts.push(format!("原件 {s} 与原件 {other} 有相反记录，不能据此定论"));
+                if let Some((other, counter)) = history::opposing(&sources, s, &item.quote) {
+                    let alert = "同一项有相反记录，先核对适用条件。仍不一致时保留两条，待复测";
+                    if !alerts.iter().any(|a| a == alert) {
+                        alerts.push(alert.into());
+                    }
+                    let note = format!("原件 {other} · “{counter}”");
+                    if !evidence.contains(&note) {
+                        evidence.push(note);
+                    }
                 }
                 let more = answers::related(item, doc, q);
                 if !more.is_empty() && !neighbors.contains(&more) {

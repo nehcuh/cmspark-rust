@@ -117,6 +117,69 @@ fn local_diff(db: &Store, owner: i64, states: [&str; 2]) -> Value {
 }
 
 #[test]
+fn impact_splits_edition_updates_new_conflicts_and_missing_tests() {
+    let data = pilot();
+    let (db, owner, receiver, ids) = fixture(&data["cases"][1], &data["materials"]);
+    bind(&db, owner, &receiver);
+    let mut update = data["materials"]["test-2"].clone();
+    update["revision"] = json!("t5");
+    update["text"] = json!("not in local metadata");
+    replace(&db, &ids[2], &update);
+    let check = local_diff(&db, owner, ["reference", "reference"]);
+    let refs = json!([{"id":ids[2],"revision":"t5"}]);
+    assert_eq!(check["impact"][0]["current"]["passed"], refs);
+    assert_eq!(check["impact"][0]["current"]["failed"], json!([]));
+    assert!(!check.to_string().contains("not in local metadata"));
+    assert!(
+        !db.board(owner).unwrap()["material_check"]
+            .to_string()
+            .contains("t5")
+    );
+    let notice = crate::host::material_notice(&check);
+    assert!(notice.contains("仅更新出处") && notice.contains("无需取舍"));
+    assert!(notice.contains("t2") && notice.contains("当前通过 · t5"));
+    update["failed"] = json!(["refund"]);
+    replace(&db, &ids[2], &update);
+    let check = local_diff(&db, owner, ["reference", "conflict"]);
+    assert_eq!(check["impact"][1]["current"]["passed"], refs);
+    assert_eq!(check["impact"][1]["current"]["failed"], refs);
+    let notice = crate::host::material_notice(&check);
+    assert!(notice.contains("待核实的冲突 1 项") && notice.contains("当前失败 · t5"));
+    assert!(notice.find("refund").unwrap() < notice.find("checkout").unwrap());
+    assert!(!notice.contains(&ids[2]));
+    let mut overlapping = check.clone();
+    overlapping["impact"][0]["current"]["passed"][0]["id"] = json!("another");
+    let notice = crate::host::material_notice(&overlapping);
+    assert!(notice.contains("t5（another）") && notice.contains(&ids[2]));
+    replace(&db, &ids[2], &data["materials"]["test-some"]);
+    let check = local_diff(&db, owner, ["reference", "lost"]);
+    assert_eq!(check["impact"][0]["current"]["passed"][0]["revision"], "t3");
+    let notice = crate::host::material_notice(&check);
+    assert!(notice.contains("需补证 1 项") && notice.contains("无需取舍"));
+}
+
+#[test]
+fn impact_retains_open_disputes_and_names_unresolved_gaps() {
+    let data = pilot();
+    let (db, owner, receiver, ids) = fixture(&data["cases"][4], &data["materials"]);
+    bind(&db, owner, &receiver);
+    let mut update = data["materials"]["test-2"].clone();
+    update["text"] = json!("unrelated edit");
+    replace(&db, &ids[2], &update);
+    let check = local_diff(&db, owner, ["unchanged", "unchanged"]);
+    let notice = crate::host::material_notice(&check);
+    assert!(notice.contains("待核实的冲突 1 项") && notice.contains("refund · 仍有冲突"));
+    assert!(!notice.contains("判断有变化"));
+    let (db, owner, receiver, ids) = fixture(&data["cases"][3], &data["materials"]);
+    bind(&db, owner, &receiver);
+    let mut update = data["materials"]["test-some"].clone();
+    update["text"] = json!("unrelated edit");
+    replace(&db, &ids[2], &update);
+    let check = local_diff(&db, owner, ["unchanged", "unchanged"]);
+    assert!(crate::host::material_notice(&check).contains("refund · 仍需补证"));
+}
+
+#[test]
 fn impact_is_per_item_even_with_same_revision_and_cannot_reuse_approval() {
     let data = pilot();
     let (mut db, owner, receiver, ids) = fixture(&data["cases"][1], &data["materials"]);
@@ -150,16 +213,25 @@ fn impact_is_per_item_even_with_same_revision_and_cannot_reuse_approval() {
     update["revision"] = json!("unconfirmed-new");
     update["passed"] = json!(["checkout"]);
     replace(&db, &ids[2], &update);
-    let check = local_diff(&db, owner, ["unchanged", "changed"]);
-    assert!(!check.to_string().contains("unconfirmed-new"));
+    let check = local_diff(&db, owner, ["reference", "changed"]);
+    assert_eq!(
+        check["impact"][1]["current"]["failed"][0]["revision"],
+        "unconfirmed-new"
+    );
+    assert!(
+        !db.board(owner)
+            .unwrap()
+            .to_string()
+            .contains("unconfirmed-new")
+    );
     update["failed"] = json!([]);
     replace(&db, &ids[2], &update);
-    local_diff(&db, owner, ["unchanged", "lost"]);
+    local_diff(&db, owner, ["reference", "lost"]);
     let current = bind(&db, owner, &receiver);
     assert_eq!(current["material_check"]["claims"][1]["verdict"], "missing");
     assert!(current["material_check"].get("impact").is_none());
     replace(&db, &ids[2], &data["materials"]["test-2"]);
-    let check = local_diff(&db, owner, ["unchanged", "changed"]);
+    let check = local_diff(&db, owner, ["reference", "changed"]);
     assert_eq!(check["impact"][1]["previous"], "missing");
 }
 
@@ -172,7 +244,7 @@ fn impact_uses_remaining_evidence_after_removal_and_reopen() {
         fixture_in(Store::open(dir.path()).unwrap(), &case, &data["materials"]);
     bind(&db, owner, &receiver);
     delete_document(&db, &ids[2]);
-    let before = local_diff(&db, owner, ["unchanged", "lost"]);
+    let before = local_diff(&db, owner, ["reference", "lost"]);
     assert!(!before.to_string().contains(&ids[2]));
     assert_eq!(
         before["impact"][0]["evidence"],
@@ -181,7 +253,7 @@ fn impact_uses_remaining_evidence_after_removal_and_reopen() {
     assert_eq!(before["impact"][1]["evidence"], json!([]));
     drop(db);
     let db = Store::open(dir.path()).unwrap();
-    assert_eq!(before, local_diff(&db, owner, ["unchanged", "lost"]));
+    assert_eq!(before, local_diff(&db, owner, ["reference", "lost"]));
     delete_document(&db, &ids[3]);
     local_diff(&db, owner, ["lost", "lost"]);
 }

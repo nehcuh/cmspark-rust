@@ -83,6 +83,30 @@ test("stale evidence surfaces only affected claims and never opens an unapproved
   }
 })
 
+test("local edition changes surface both polarities without asking the reader to recheck retained conclusions", () => {
+  const evidence = [{ id: passed.id, revision: "t2" }]
+  const refs = [{ id: passed.id, revision: "t5", text: "private" }]
+  const updated = { item: "checkout", previous: "passed", state: "reference", evidence, current: { passed: refs, failed: [] } }
+  const issue = { item: "refund", previous: "passed", state: "conflict", evidence, current: { passed: refs, failed: refs } }
+  const check = (...impact: unknown[]) => readMaterialCheck({ ...stale, stale_tasks: ["B", "D"], impact })!
+  const fresh = render(check(updated))
+  assert.match(fresh.visible, /无需取舍.*checkout.*判断未变，仅更新出处.*t2.*当前通过 · t5/)
+  assert.doesNotMatch(fresh.all, /private|查看原件|需重核|重新核对测试覆盖/)
+  const both = render(check(updated, issue))
+  assert.doesNotMatch(both.visible, /编号 /)
+  assert.match(both.visible, /仅需重核 1 项.*待核实的冲突 1 项.*refund.*当前通过 · t5.*当前失败 · t5.*checkout/)
+  const outstanding = render(check({ ...issue, previous: "conflict", state: "unchanged", evidence: refs }))
+  assert.match(outstanding.visible, /各项判断未变.*待核实的冲突 1 项.*refund.*仍有冲突.*当前通过 · t5.*当前失败 · t5/)
+  assert.doesNotMatch(outstanding.visible, /仅需重核|出现冲突|需取舍 1 项/)
+  const gap = render(check({ ...issue, previous: "missing", state: "unchanged", evidence: [], current: { passed: [], failed: [] } }))
+  assert.match(gap.visible, /需补证 1 项.*refund.*仍需补证/)
+  assert.match(render(check({ ...issue, state: "lost", current: { passed: [], failed: [] } })).visible, /无需取舍.*需补证 1 项/)
+  assert.equal(check({ ...updated, current: issue.current }).status, "unavailable")
+  assert.equal(check({ ...issue, current: updated.current }).status, "unavailable")
+  assert.equal(check({ ...updated, current: undefined }).status, "unavailable")
+  assert.equal(check({ ...issue, current: { passed: refs, failed: evidence } }).status, "unavailable")
+})
+
 test("lookup, complete materials, missing evidence and version mismatch stay distinct from approval", () => {
   const show = (raw: object) => render(readMaterialCheck(raw)!).visible
   const only = render(readMaterialCheck(lookup)!, true).visible

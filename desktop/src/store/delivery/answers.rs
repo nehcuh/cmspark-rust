@@ -5,6 +5,7 @@ use crate::Result;
 use regex::Regex;
 use std::sync::LazyLock;
 
+mod conditions;
 pub(super) mod support;
 
 pub(crate) const GUIDE: &str = include_str!("answers.txt");
@@ -436,8 +437,10 @@ pub(crate) fn check_operation(
     goal: &str,
 ) -> Result<()> {
     let q = question(item, questions, goal);
+    let spans = context(source, &item.quote);
     super::operations::check(q, &item.text, &item.quote, source)
-        .and_then(|()| support::check(&item.text, &context(source, &item.quote)))
+        .and_then(|()| support::check(&item.text, &spans))
+        .and_then(|()| conditions::check(q, &item.text, &spans))
         .and_then(|()| super::requirements::check(&item.text, &item.quote, source))
         .map_err(|reason| {
             let label = item
@@ -485,6 +488,9 @@ pub(crate) fn doubts(q: &str, rows: &[&Item], sources: &[&str]) -> Vec<String> {
     for row in rows {
         let src = sources[row.source - 1];
         let matches = context(src, &row.quote);
+        if let Some(reason) = conditions::missing_step(q, row, rows, src) {
+            reasons.push(reason);
+        }
         let reason = super::operations::doubt(q, &row.text, &row.quote, src)
             .or_else(|| (matches.len() > 1).then(|| "引文对应多处记录，请确认是哪一次".into()));
         if let Some(r) = reason {
