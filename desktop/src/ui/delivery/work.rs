@@ -15,6 +15,21 @@ pub(crate) enum Mode {
     Compare,
 }
 impl Mode {
+    pub(super) fn failed_step(self, step: usize, reason: String) -> String {
+        let stage = match (self, step) {
+            (Self::Learn, _) => "归纳方法",
+            (_, 0) => "单助手",
+            (_, 1) => "第一位专家",
+            (_, 2) => "第二位专家",
+            _ => "小组汇总",
+        };
+        if reason.starts_with("已达模型长度上限") {
+            return format!(
+                "{stage}回复超出长度限制，未采用。可缩短问题，或到设置 → 任务模型调整普通任务的思考强度后重试。"
+            );
+        }
+        format!("{stage} · {reason}")
+    }
     pub fn calls(self) -> usize {
         if self == Mode::Learn { 1 } else { 4 }
     }
@@ -577,7 +592,7 @@ impl Workspace {
                     if let Err(e) =
                         result.and_then(|r| work.accept(&mut outcome, &r, sent.elapsed()))
                     {
-                        error = Some(e);
+                        error = Some(mode.failed_step(i, e));
                         break;
                     }
                     if mode == Mode::Compare && outcome.rows.len() < mode.calls() {

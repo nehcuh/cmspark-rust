@@ -114,6 +114,10 @@ pub(crate) struct Method {
     pub instruction: String,
     pub links: Vec<Link>,
     pub rolling: bool,
+    // Old rolling grants cover only the original compacted excerpts. Omitting
+    // the default also preserves the serialized input of earlier trials.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    rolling_preview: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_taints: Option<i64>,
 }
@@ -176,10 +180,29 @@ pub(crate) fn packet(inputs: &[Material]) -> serde_json::Value {
 
 impl Store {
     pub(crate) fn material(&self, origin: Origin) -> Result<Material> {
+        self.material_version(origin, false)
+    }
+
+    pub(crate) fn material_for_link(&self, link: &Link) -> Result<Material> {
+        let current = self.material(link.origin.clone());
+        if matches!(link.origin, Origin::Conversation(_))
+            && !current.as_ref().is_ok_and(|item| item.link == *link)
+        {
+            let legacy = self.material_version(link.origin.clone(), true)?;
+            return if legacy.link == *link {
+                Ok(legacy)
+            } else {
+                Err(STALE.into())
+            };
+        }
+        current
+    }
+
+    fn material_version(&self, origin: Origin, legacy: bool) -> Result<Material> {
         let (text, seal, row) = match &origin {
             Origin::Conversation(id) => {
                 let s = self
-                    .source_for_draft(id, Some(LIMIT))
+                    .source_for_draft(id, Some(LIMIT), legacy)
                     .map_err(|_| "对话尚未结束、已移除或不支持归纳。请选择普通对话。")?;
                 let current = self
                     .db
@@ -213,7 +236,7 @@ impl Store {
             return Err(INVALID.into());
         }
         for item in items {
-            if self.material(item.link.origin.clone()).as_ref() != Ok(item) {
+            if self.material_for_link(&item.link).as_ref() != Ok(item) {
                 return Err(STALE.into());
             }
         }
@@ -310,6 +333,7 @@ impl Store {
             instruction: instruction.trim().into(),
             links: items.iter().map(|m| m.link.clone()).collect(),
             rolling,
+            rolling_preview: rolling,
             source_taints: Some(source_taints.to_mask()),
         };
         method.validate()?;
@@ -322,7 +346,17 @@ impl Store {
         let plan = Plan::new(&goal, &serde_json::json!({"steps":[step]}).to_string())?;
         let data = serde_json::to_string(&method).map_err(|_| INVALID)?;
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
-        self.check_materials(items)?;
+        // A restored legacy draft may show the old clipped text. Do not
+        // enroll it for expanded updates without a fresh selection.
+        if rolling {
+            for item in items {
+                if self.material(item.link.origin.clone()).as_ref() != Ok(item) {
+                    return Err(STALE.into());
+                }
+            }
+        } else {
+            self.check_materials(items)?;
+        }
         let id = self.start_job(Kind::Plan, None, "")?.id;
         self.publish_plan_in(&tx, id, &plan)?;
         tx.execute(
@@ -372,7 +406,12 @@ impl Store {
             .links
             .iter()
             .map(|link| {
-                let m = self.material(link.origin.clone()).map_err(|_| STALE)?;
+                let m = if method.rolling {
+                    self.material_version(link.origin.clone(), !method.rolling_preview)
+                } else {
+                    self.material_for_link(link)
+                }
+                .map_err(|_| STALE)?;
                 let updated = method.rolling
                     && matches!(link.origin, Origin::Conversation(_))
                     && m.link.row == link.row;

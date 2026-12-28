@@ -25,6 +25,7 @@ const QUOTE_LIMIT: usize = 140;
 fn fragments(text: &str) -> impl Iterator<Item = &str> {
     text.split(char::is_control)
         .flat_map(|line| line.split("REDACTED"))
+        .flat_map(|line| line.split("【已截断】"))
 }
 pub(super) fn quotable(text: &str) -> bool {
     fragments(text).any(|part| {

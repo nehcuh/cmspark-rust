@@ -1047,6 +1047,18 @@ fn follow_up_absent_draft_and_inbox_acknowledgement(cx: &mut TestAppContext) {
 }
 
 #[test]
+fn comparison_errors_identify_the_stage_and_the_retry_option() {
+    let notice =
+        super::work::Mode::Compare.failed_step(3, "已达模型长度上限，回复可能不完整".to_owned());
+    assert!(notice.contains("小组汇总") && notice.contains("任务模型"));
+    assert!(
+        super::work::Mode::Compare
+            .failed_step(1, "引文缺少对象".into())
+            .contains("第一位专家 · 引文缺少对象")
+    );
+}
+
+#[test]
 fn final_answers_require_a_concrete_response_to_each_question() {
     let mut w = comparison();
     w.goal = "谁能领取？提交有什么前提？".into();

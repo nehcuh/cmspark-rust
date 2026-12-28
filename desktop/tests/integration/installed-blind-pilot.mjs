@@ -84,9 +84,10 @@ function shuffle(rows) {
 }
 
 export const recheck = readFileSync(new URL("../../src/ui/delivery/recheck.txt",import.meta.url),"utf8").trim()
-const selected=process.argv.filter(v=>["--checking","--recheck-effort"].includes(v))
+const studies={"--checking":"H","--recheck-effort":"J","--continuation":"K"}
+const selected=process.argv.filter(v=>Object.hasOwn(studies,v))
 assert(selected.length<=1)
-const study=selected.length?(selected[0]==="--checking"?"H":"J"):""
+const study=studies[selected[0]]??""
 export const answerGuide=readFileSync(new URL("../../src/store/delivery/answers.txt",import.meta.url),"utf8").trim()
 const checkAttribution=!!study || process.argv.includes("--check-attribution")
 const recoverNotes=checkAttribution || process.argv.includes("--recover-notes")
@@ -96,12 +97,12 @@ export const claimsGuide = readFileSync(new URL("../../src/ui/delivery/claims.tx
 const anchor = new RegExp(readFileSync(new URL("../../src/ui/delivery/anchors.txt",import.meta.url),"utf8").trim(),"gu")
 
 export function cases(withOriginals = false, withClaims = false, recovery = false, attribution = false, studyGroup = "") {
-  assert(!studyGroup || (attribution && ["H","J"].includes(studyGroup)), "changed materials")
+  assert(!studyGroup || (attribution && Object.values(studies).includes(studyGroup)), "changed materials")
   assert(!attribution || recovery)
   if(recovery){
     assert(withOriginals && withClaims)
     const group=studyGroup || (attribution?"G":"F")
-    const jobs=read("multi-agent-"+({F:"recovery",G:"attribution",H:"checking",J:"recheck"})[group]).jobs
+    const jobs=read("multi-agent-"+({F:"recovery",G:"attribution",H:"checking",J:"recheck",K:"continuation"})[group]).jobs
     assert.deepEqual(jobs.map(j=>j.id),[1,2,3,4].map(i=>group+i))
     return jobs.map(({id,goal,docs})=>{
       assert(docs.length===4 && docs.every(s=>typeof s==="string"&&s.trim()))

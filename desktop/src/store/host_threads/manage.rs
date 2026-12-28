@@ -758,6 +758,14 @@ impl DigestSource {
 
 impl Store {
     pub(crate) fn digest_source(&self, public: &str) -> Result<DigestSource> {
+        self.digest_source_with_preview(public, None)
+    }
+
+    pub(in crate::store) fn digest_source_with_preview(
+        &self,
+        public: &str,
+        mut preview: Option<&mut Vec<String>>,
+    ) -> Result<DigestSource> {
         let row = self.host_id(public, false)?;
         let thread = self.host_row(row)?;
         if self.ticket_for(row).is_some()
@@ -770,7 +778,20 @@ impl Store {
         let mut excerpts = vec![];
         for message in self.preview_messages(row)? {
             let body = without_document_tags(message["content"].as_str().unwrap_or_default());
-            let body = compact(&redact(&body).0, 400);
+            let safe = redact(&body).0;
+            if let Some(lines) = preview.as_mut() {
+                // As in compact, redact both before and after stripping controls.
+                // Preserve line boundaries so independent claims cannot merge.
+                let clean: String = safe
+                    .chars()
+                    .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+                    .collect();
+                let clean = redact(clean.trim()).0;
+                if !clean.is_empty() {
+                    lines.push(clean);
+                }
+            }
+            let body = compact(&safe, 400);
             if !body.is_empty() {
                 excerpts.push(json!({"role":message["role"],"text":body}));
             }

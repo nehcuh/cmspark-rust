@@ -27,9 +27,52 @@ fn include(row: &Value) -> bool {
         && row["mission_pack_id"] != "meeting-minutes"
         && row["meeting_id"].is_null()
 }
+
+// Preserve the newest messages first. Only clip after complete redaction,
+// never leaving a fragment of the redaction marker as apparent evidence.
+fn recent_text(lines: &[String], limit: usize) -> String {
+    const MARK: &str = "【已截断】";
+    let mut remaining = limit;
+    for (i, line) in lines.iter().enumerate().rev() {
+        let separator = usize::from(i + 1 < lines.len());
+        let units = line.encode_utf16().count() + separator;
+        if units > remaining {
+            let newer = lines[i + 1..].join("\n");
+            let marker = MARK.encode_utf16().count() + 1;
+            if remaining < marker + separator {
+                // Make room for the notice even for a near-limit newest message.
+                return format!(
+                    "{MARK}\n{}",
+                    safe_prefix(&newer, limit.saturating_sub(marker))
+                );
+            }
+            let prefix = safe_prefix(line, remaining - marker - separator);
+            let mut text = format!("{prefix}\n{MARK}");
+            if !newer.is_empty() {
+                text.push('\n');
+                text.push_str(&newer);
+            }
+            return text;
+        }
+        remaining -= units;
+    }
+    lines.join("\n")
+}
+
+fn safe_prefix(text: &str, units: usize) -> &str {
+    let prefix = utf16_prefix(text, units);
+    if let Some(at) = prefix.rfind('[')
+        && text[at..].starts_with("[REDACTED]")
+        && prefix.len() - at < "[REDACTED]".len()
+    {
+        return &prefix[..at];
+    }
+    prefix
+}
+
 impl Store {
     pub(crate) fn draft_source(&self, public: &str) -> Result<Source> {
-        self.source_for_draft(public, None)
+        self.source_for_draft(public, None, false)
     }
 
     /// A rolling delivery must include the newest available message excerpts,
@@ -38,20 +81,27 @@ impl Store {
         &self,
         public: &str,
         recent: Option<usize>,
+        legacy: bool,
     ) -> Result<Source> {
         let row = self.host_id(public, false)?;
         let state = self.host_row(row)?;
         if !include(&state) {
             return Err("不能使用会议或协作会话归纳专家。".into());
         }
-        let source = self.digest_source(public)?;
+        let mut preview = Vec::new();
+        let source = self.digest_source_with_preview(
+            public,
+            (recent.is_some() && !legacy).then_some(&mut preview),
+        )?;
         let digest = &state["digest"];
         let indexed = recent.is_none()
             && source.indexed()
             && digest["tldr"]
                 .as_str()
                 .is_some_and(|s| !s.trim().is_empty());
-        let text = if indexed {
+        let text = if let Some(limit) = recent.filter(|_| !legacy) {
+            recent_text(&preview, limit)
+        } else if indexed {
             let mut lines = Vec::new();
             for v in std::iter::once(&digest["tldr"]).chain(
                 ["tags", "bullets"]

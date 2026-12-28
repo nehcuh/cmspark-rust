@@ -22,7 +22,7 @@ function shuffle(items) {
 }
 
 function prepare({study, jobsHash, plan}, transfer, {jobs}) {
-  check(["H", "J"].includes(study) && Array.isArray(jobs) && jobs.length === 4, "题组无效。")
+  check(["H", "J","K"].includes(study) && Array.isArray(jobs) && jobs.length === 4, "题组无效。")
   // Reproduce the sealed job representation from installed-blind-pilot.cases.
   const source = jobs.map(({id, goal, docs}, i) => {
     check(id === study + (i + 1) && text(goal) && Array.isArray(docs) &&

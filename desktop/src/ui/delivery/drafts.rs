@@ -167,11 +167,7 @@ impl Editor {
             .to_owned(),
         );
         for link in draft.links {
-            let Some(m) = db
-                .material(link.origin.clone())
-                .ok()
-                .filter(|m| m.link == link)
-            else {
+            let Some(m) = db.material_for_link(&link).ok().filter(|m| m.link == link) else {
                 // A missing holdout must never turn the training set into the
                 // trial, or silently upgrade a formerly pinned version.
                 if copy {

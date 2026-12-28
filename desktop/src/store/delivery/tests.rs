@@ -95,6 +95,78 @@ fn saved_comparisons_are_not_schedule_inputs_and_expire_with_their_sources() {
 }
 
 #[test]
+fn delivery_keeps_multiline_conditions_beyond_the_digest_cap() {
+    let mut db = Store::memory();
+    let body = format!("{}\n\n前提：先核对原件\n  再确认发出", "说明".repeat(300));
+    let source = chat(&mut db, &body, "收到");
+    let Origin::Conversation(id) = &source else {
+        unreachable!()
+    };
+    assert!(
+        !db.digest_source(id)
+            .unwrap()
+            .excerpts()
+            .contains("核对原件")
+    );
+    assert_eq!(db.material(source).unwrap().text, format!("{body}\n收到"));
+}
+
+#[test]
+fn delivery_redacts_full_messages_before_clipping_and_keeps_markers_whole() {
+    let mut db = Store::memory();
+    let body = format!(
+        "{}<document filename=\"private.pdf\">sk-1234567890\npassword=hidden\n后续条件",
+        "文".repeat(550)
+    );
+    let source = chat(&mut db, &body, "收到");
+    let text = db.material(source).unwrap().text;
+    assert!(text.ends_with("[REDACTED]\n[REDACTED]\n后续条件\n收到"));
+    assert!(!text.contains("private.pdf"));
+    let body = format!("核对{}sk-1234567890{}", "😀".repeat(894), "文".repeat(45));
+    let source = chat(&mut db, "核对条件", &body);
+    let text = db.material(source).unwrap().text;
+    assert_eq!(text, format!("核对{}\n【已截断】", "😀".repeat(894)));
+    assert!(text.encode_utf16().count() <= LIMIT);
+    assert!(!evidence::quotable("【已截断】"));
+}
+
+#[test]
+fn compact_links_keep_their_original_scope_even_after_rolling_updates() {
+    let mut db = Store::memory();
+    let origin = chat(&mut db, "核对进展", "本周发布");
+    let short = db.material(origin.clone()).unwrap();
+    assert_eq!(short, db.material_version(origin.clone(), true).unwrap());
+    let plan = db
+        .save_method("周报", "核对事实", &[short], true, &[])
+        .unwrap();
+    let mut old = serde_json::to_value(db.delivery_method(plan).unwrap().unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("rolling_preview");
+    let method: Method = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&method).unwrap(), old);
+    let body = format!("{}只在新摘录可见", "更新".repeat(320));
+    chat(&mut db, &body, "已核对");
+    assert!(batch(&db, plan).0.contains("只在新摘录可见"));
+    let legacy = db.resolve_method(&method).unwrap().remove(0);
+    assert!(!legacy.text.contains("只在新摘录可见"));
+    assert_eq!(db.material_for_link(&legacy.link).unwrap(), legacy);
+    db.check_materials(std::slice::from_ref(&legacy)).unwrap();
+    let fixed = db
+        .save_method(
+            "固定",
+            "核对事实",
+            std::slice::from_ref(&legacy),
+            false,
+            &[],
+        )
+        .unwrap();
+    assert!(!batch(&db, fixed).0.contains("只在新摘录可见"));
+    assert!(
+        db.save_method("更新", "核对事实", &[legacy], true, &[])
+            .is_err()
+    );
+}
+
+#[test]
 fn newest_updates_survive_long_history_in_a_bounded_excerpt() {
     let mut db = Store::memory();
     let mut source = chat(&mut db, &"最初内容".repeat(120), &"旧反馈".repeat(170));
