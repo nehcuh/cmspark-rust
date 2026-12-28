@@ -126,6 +126,7 @@
 | S1–S7、N1–N4、V1–V4 | Gemma 4 12B QAT，[原话交接条件](../../design/2026-12-28-p22-claims-protocol.md) | [交付包 58 份](../../design/2026-12-28-p22-claims-results.md) | 逐份列明 | 逐份列明 | 墙钟与实际 token | 首次材料核对至结项提示 14→10，独立用户返工未测 | [五项复验](2026-12-28-p22-claims-ledger.md) |
 | F1–F4 | 同一模型，[工作稿截断补测](../../design/2026-12-28-p22-recovery-protocol.md) | [第二包 16 份](../../design/2026-12-28-p22-recovery-results.md) | 单、组均 0/8 | 严重错误单 1、组 2 | 墙钟与实际 token | 未测独立返工 | 保留原分数，修复归属检查 |
 | G1–G4 | 同一模型，[核对原件和任务标识](../../design/2026-12-28-p22-attribution-protocol.md) | [最终包 16 份](../../design/2026-12-28-p22-attribution-results.md) | 逐份列明 | 逐份列明 | 墙钟与实际 token | 审批 14→10，未测独立返工 | [维持单助手默认](2026-12-28-p22-claims-ledger.md) |
+| H、J、K 各四题 | 同一模型，[相同预算与模拟查证](../../design/2026-12-28-p22-checking-protocol.md) | [三版各 16 份](../../design/2026-12-28-p22-checking-results.md) | K 初评单 3/8、组 2/8，复评单 4/8、组 6/8 | 逐份记录两次评审 | 等待、调用与用量另列 | K 模拟查证加返工中位仅少 1.53%，真人未测 | [维持单助手默认](2026-12-28-p22-checking-ledger.md) |
 
 ## 对草案 20 条原则的取舍
 
