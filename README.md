@@ -42,6 +42,8 @@
 
 ## 桌面开发
 
+开发交接见[项目记忆](MEMORY.md)、[仓库协作指引](AGENTS.md)和[按问题编号整理的验收记录](docs/superpowers/plans/2026-12-26-integrated-delivery.md)。分支中的验收进度与已发布安装包可能不同。
+
 使用 Rust 2024、Cargo、libclang 与 CMake 3.25–3.x。macOS 需要 Xcode 工具，Linux 和 Windows 的系统依赖见[桌面 CI](.github/workflows/desktop.yml)。在仓库根目录执行以下命令。
 
 ```sh

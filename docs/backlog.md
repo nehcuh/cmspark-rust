@@ -2,6 +2,8 @@
 
 ## 体验与多智能体协作
 
+**2026-12-28 当前决定**　原问题 49/50。#24 等待 macOS 真机。另计的 [P2.2 第十七批](superpowers/plans/2026-12-28-p22-actions-ledger.md)继续保留单助手默认。先核对每问中的操作、条件与统计范围，再减少分工稿截断，用未揭晓的新题和独立试用者复验查证、返工及最终质量。详见[项目记忆](../MEMORY.md)。以下按日期保留各轮结论。
+
 按[统一改进顺序与验收记录](superpowers/plans/2026-12-26-integrated-delivery.md)推进。40 个体验问题和 10 个协作问题在同一张表里跟踪。每条路径分别记录实现、已观察结果和仍需验证的场景。设计取舍见[产品与工程复盘](design/product-engineering-principles.md)。
 
 2026-12-27 按原条件核销 [27 个 P0](superpowers/plans/2026-12-27-p0-ledger.md)。继续跟踪[单页连接偶发超时和外部网址直连](superpowers/plans/2026-12-27-p0-ledger.md#仍需跟踪的现象)。
