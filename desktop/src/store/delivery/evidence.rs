@@ -91,6 +91,7 @@ pub(crate) fn cited(goal: &str, raw: &str) -> Result<String> {
     let goal = packet["instruction"].as_str().unwrap_or("");
     let questions = super::answers::questions(goal);
     super::answers::organize(&mut report.items, &questions)?;
+    super::answers::check_selection(&report.items, &questions, &refs)?;
     for i in &report.items {
         let source = refs[i.source - 1];
         super::identity::check(source, &i.quote, &i.text)
@@ -112,7 +113,12 @@ pub(crate) fn cited(goal: &str, raw: &str) -> Result<String> {
                     .filter(|r| r.question == i.question)
                     .collect::<Vec<_>>();
                 let q = super::answers::question(i, &questions, goal);
-                let alerts = super::answers::doubts(q, &same, &refs);
+                let mut alerts = super::answers::doubts(q, &same, &refs);
+                alerts.extend(super::requirements::dependency_doubts(
+                    &questions,
+                    &report.items,
+                    i.question.unwrap_or(1),
+                ));
                 if !alerts.is_empty() {
                     heading.push_str(&format!("请核对 · {}\n", alerts.join("；")));
                 }

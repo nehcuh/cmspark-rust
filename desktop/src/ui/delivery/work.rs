@@ -150,7 +150,7 @@ impl Work {
                 "{}\n{}\n{}",
                 include_str!("recheck.txt").trim(),
                 handoff::GUIDE.trim(),
-                answers::GUIDE.trim()
+                store::delivery::answer_checks(&self.goal)
             ));
             let sources: Vec<_> = self.materials.iter().map(|m| m.text.as_str()).collect();
             data["values"] = handoff::inventory(&sources);
@@ -250,6 +250,7 @@ impl Work {
                 store::delivery::evidence::coverage(&p.items, refs.len())?;
                 let check = (|| -> Result<()> {
                     answers::organize(&mut p.items, &questions)?;
+                    answers::check_selection(&p.items, &questions, &refs)?;
                     handoff::check(&p.items, &refs)?;
                     for item in &p.items {
                         let source = refs[item.source - 1];

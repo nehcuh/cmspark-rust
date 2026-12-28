@@ -15,6 +15,18 @@ pub(crate) mod evidence;
 pub(crate) mod identity;
 pub(crate) mod operations;
 pub(crate) mod requirements;
+
+/// The same user brief governs an ordinary cited draft and either comparison arm.
+/// Discovery of prerequisites is local and cannot select more materials or tools.
+pub(crate) fn answer_checks(goal: &str) -> String {
+    let guide = answers::GUIDE.trim();
+    let outline = requirements::outline(goal);
+    if outline.is_empty() {
+        guide.to_owned()
+    } else {
+        format!("{guide}\n{outline}")
+    }
+}
 #[cfg(test)]
 mod tests;
 

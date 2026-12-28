@@ -12,6 +12,24 @@ pub(super) fn details(work: &Work, row: &Row, number: usize, question: &str) -> 
     if !scope.is_empty() {
         draft.push_str(&format!("\n共同要求：{scope}"))
     }
+    let questions = answers::questions(&work.goal);
+    if let Some(prior) = store::delivery::requirements::parent(&questions, number) {
+        // Show the prerequisite locally. A single-question draft must not
+        // silently include an answer or citation from a different question.
+        let premise = row
+            .items
+            .iter()
+            .filter(|i| i.question == Some(prior))
+            .map(|i| format!("{}〔原件 {}〕", i.text, i.source))
+            .collect::<Vec<_>>()
+            .join("\n");
+        evidence.push(format!(
+            "先核对第 {prior} 问的前提（待核对的答案）\n{premise}"
+        ));
+        draft.push_str(&format!(
+            "\n本问依赖第 {prior} 问。请先确认所选条件，前提未提供时不要自行假定。"
+        ));
+    }
     draft.push_str(&format!("\n问题：{question}"));
     for item in row
         .items
@@ -74,6 +92,9 @@ impl Focus {
                 .filter(|i| i.question.unwrap_or(1) == n)
                 .collect::<Vec<_>>();
             let mut alerts = answers::doubts(q, &rows, &sources);
+            alerts.extend(store::delivery::requirements::dependency_doubts(
+                &questions, items, n,
+            ));
             let mut evidence = vec![];
             let mut lines = vec![];
             let mut neighbors = vec![];

@@ -30,6 +30,60 @@ fn comparison() -> Work {
     }
 }
 #[test]
+fn dependent_claims_use_the_selected_route_without_copying_other_answers() {
+    let mut w = comparison();
+    w.goal = "选哪种服务？按上述选择，截图一定会发到外面吗？".into();
+    w.materials[0].text = "请配置本机服务。本机服务也可能向外转发图片。".into();
+    let good = json!({"items":[
+        {"question":1,"source":1,"quote":"请配置本机服务","text":"选择本机服务"},
+        {"question":2,"source":1,"quote":"本机服务也可能向外转发图片","text":"可能向外转发图片，无法确定是否发生。"}
+    ]});
+    let mut out = Outcome::default();
+    for n in 0..4 {
+        let (_, data) = w.request(&out.rows).unwrap();
+        if n == 0 || n == 3 {
+            let check = data["check"].as_str().unwrap();
+            assert!(check.contains("沿用第1问") && check.contains("指南只说明规则"));
+            for wrong in ["实测范围：本机服务向外转发图片", "本机服务一定向外转发图片"]
+            {
+                let mut bad = good.clone();
+                bad["items"][1]["text"] = json!(wrong);
+                let error = w
+                    .accept(&mut out, &bad.to_string(), Duration::ZERO)
+                    .unwrap_err();
+                assert!(error.contains("第 2 问"), "{error}");
+                assert_eq!(out.rows.len(), n);
+            }
+        } else {
+            assert!(data.get("check").is_none());
+        }
+        w.accept(&mut out, &good.to_string(), Duration::ZERO)
+            .unwrap();
+    }
+    let (shown, draft) =
+        super::inspect::details(&w, &out.rows[3], 2, "按上述选择，截图一定会发到外面吗？");
+    assert!(shown.contains("选择本机服务") && shown.contains("第 1 问"));
+    assert!(draft.contains("依赖第 1 问") && !draft.contains("选择本机服务"));
+    let mut conflict = out.rows[3].items.clone();
+    conflict[1].text = "远程服务会收到图片".into();
+    let refs = [w.materials[0].text.as_str()];
+    let questions = crate::store::delivery::answers::questions(&w.goal);
+    let check =
+        |items: &[_]| crate::store::delivery::answers::check_selection(items, &questions, &refs);
+    assert!(check(&conflict).unwrap_err().contains("第 2 问"));
+    let mut comparison = conflict.clone();
+    comparison[1].text = "如果改用远程服务，远程服务会收到图片。".into();
+    assert!(check(&comparison).is_ok());
+    let focus = super::inspect::Focus::new(&w, &conflict, "");
+    assert!(
+        focus
+            .flagged
+            .iter()
+            .any(|(n, msg)| *n == 2 && msg.contains("第1问"))
+    );
+}
+
+#[test]
 fn branch_assumptions_stay_out_of_the_merge_and_missing_events_remain_visible() {
     let mut w = comparison();
     w.materials[0].text = "试跑 08:12:04；正式执行 08:31:09，失败 3 件。".into();

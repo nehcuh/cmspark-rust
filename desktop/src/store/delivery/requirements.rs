@@ -3,6 +3,9 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
+mod brief;
+pub(crate) use brief::{dependency_doubts, outline, parent};
+
 fn has(text: &str, words: &[&str]) -> bool {
     words.iter().any(|w| text.contains(w))
 }
@@ -680,6 +683,7 @@ pub(crate) fn doubts(question: &str, answers: &[&str], evidence: &[&str]) -> Vec
             break;
         }
     }
+    brief::missing(question, &answer, evidence, &mut out);
     out
 }
 

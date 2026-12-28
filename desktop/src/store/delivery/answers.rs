@@ -5,6 +5,8 @@ use crate::Result;
 use regex::Regex;
 use std::sync::LazyLock;
 
+pub(super) mod support;
+
 pub(crate) const GUIDE: &str = include_str!("answers.txt");
 
 pub(crate) fn schema(count: usize) -> String {
@@ -401,6 +403,32 @@ pub(crate) fn question<'a>(item: &Item, questions: &[&'a str], goal: &'a str) ->
         .unwrap_or(goal)
 }
 
+pub(crate) fn check_selection(items: &[Item], questions: &[&str], sources: &[&str]) -> Result<()> {
+    for item in items {
+        let Some(n) = item.question else { continue };
+        let Some(prior) = super::requirements::parent(questions, n) else {
+            continue;
+        };
+        let previous = items
+            .iter()
+            .filter(|r| r.question == Some(prior))
+            .map(|r| r.text.as_str())
+            .collect::<Vec<_>>()
+            .join("。");
+        if support::selected_route(
+            &previous,
+            &item.text,
+            &context(sources[item.source - 1], &item.quote),
+        ) {
+            return Err(format!(
+                "第 {n} 问 · 原件 {} 区分了两种接法。第 {prior} 问选的是本机服务，不能据此断言远程服务一定收到。请保留转发的可能性。",
+                item.source
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_operation(
     item: &Item,
     source: &str,
@@ -409,6 +437,7 @@ pub(crate) fn check_operation(
 ) -> Result<()> {
     let q = question(item, questions, goal);
     super::operations::check(q, &item.text, &item.quote, source)
+        .and_then(|()| support::check(&item.text, &context(source, &item.quote)))
         .and_then(|()| super::requirements::check(&item.text, &item.quote, source))
         .map_err(|reason| {
             let label = item
@@ -421,6 +450,30 @@ pub(crate) fn check_operation(
 
 // Share evidence only within one question. The literal helps identify
 // conditions but never supplies a missing part of the answer itself.
+// The model may split one sentence into two literal citations. A condition
+// restated in full in a sibling row is not missing from this question.
+// Never join across different source positions, questions or permissions.
+fn confirmation_covered(row: &Item, rows: &[&Item], span: &str, source: &str) -> bool {
+    let Some((before, action)) = span.trim_end_matches('。').rsplit_once(['，', ',']) else {
+        return false;
+    };
+    if restricted(before) || !action.starts_with("确认后") || action.chars().count() <= 3 {
+        return false;
+    }
+    rows.iter().any(|other| {
+        other.source == row.source
+            && other.question == row.question
+            && other.quote.trim_end_matches('。') == action
+            && context(source, &other.quote).as_slice() == [span]
+            && other
+                .text
+                .trim_end_matches(['。', '！'])
+                .replacen("确认后可以", "确认后", 1)
+                .replacen("确认后可", "确认后", 1)
+                == action
+    })
+}
+
 pub(crate) fn doubts(q: &str, rows: &[&Item], sources: &[&str]) -> Vec<String> {
     let mut reasons = vec![];
     let mut spans = vec![];
@@ -437,6 +490,7 @@ pub(crate) fn doubts(q: &str, rows: &[&Item], sources: &[&str]) -> Vec<String> {
             // The short view can hide a complete literal too. Check the
             // answer itself, even if the cited quote contained the proviso.
             if restricted(s)
+                && !confirmation_covered(row, rows, s, src)
                 && !row.text.contains(*s)
                 && (!limits(row, src).is_empty() || !restricted(&row.text))
             {
