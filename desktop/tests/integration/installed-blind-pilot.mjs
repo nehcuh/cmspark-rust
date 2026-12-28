@@ -216,20 +216,36 @@ export async function execute(job, method, ask, useScope=scoped, useClaims=claim
   return answer
 }
 
-export function pilotSteps({steps,pipe,panel,page,dom,tap,visible,idle,compose,outcomes,pass}) {
+export function pilotSteps({steps,pipe,panel,page,dom,tap,visible,idle,compose,outcomes,pass},resumeTrial) {
   const folder = resolve("target","p22-"+randomUUID().slice(0,12))
   const sealed = join(folder,"sealed")
   mkdirSync(sealed,{recursive:true})
   const jobs = cases(originals, claims)
-  const plan = design(jobs)
-  const ballot = []
-  const record = obj=>appendFileSync(join(sealed,"attempts.jsonl"),JSON.stringify(obj)+"\n")
-  const srcHash = hash(readFileSync(new URL(import.meta.url)))
-  save(join(sealed,"plan.json"), {model,caps,srcHash,scopeHash:scoped?hash(scope):null,
+  const generator=readFileSync(new URL(import.meta.url))
+  const conditions={model,caps,srcHash:hash(generator),scopeHash:scoped?hash(scope):null,
     ...(claims?{claimsHash:hash(claimsGuide)}:{}),
-    recheckHash:originals?hash(recheck):null,jobsHash:hash(JSON.stringify(jobs)),plan})
+    recheckHash:originals?hash(recheck):null,jobsHash:hash(JSON.stringify(jobs))}
+  const index=process.argv.indexOf("--resume-pilot")
+  let previous
+  if(index!==-1){
+    const id=process.argv[index+1]
+    assert(claims && /^p22-[0-9a-f]{8}-[0-9a-f]{3}$/.test(id))
+    previous=resumeTrial(resolve("target",id),generator,conditions,jobs)
+    writeFileSync(join(folder,"synthetic.json"),previous.synthetic,{flag:"wx"})
+    writeFileSync(join(sealed,"attempts.jsonl"),previous.raw,{flag:"wx"})
+    writeFileSync(join(sealed,"checkpoint.jsonl"),previous.cards.map(c=>JSON.stringify(c)+"\n").join(""),{flag:"wx"})
+    console.log("CONTINUED unchanged attempted prefix",previous.link.prefix)
+  }
+  const plan=previous?.plan ?? design(jobs)
+  const ballot=previous?.cards ?? []
+  const record=(obj,card)=>{
+    appendFileSync(join(sealed,"attempts.jsonl"),JSON.stringify(obj)+"\n")
+    appendFileSync(join(sealed,"checkpoint.jsonl"),JSON.stringify(card)+"\n")
+  }
+  writeFileSync(join(sealed,"generator.mjs"),generator,{flag:"wx"})
+  save(join(sealed,"plan.json"), {...conditions,plan,continuation:previous?.link})
   console.log("PILOT",folder)
-  let ready = false, syntheticDone = false
+  let ready=false, syntheticDone=!!previous
   const startChat=async()=>{
     await pipe.send("Target.activateTarget",{targetId:page.targetId})
     if(await pipe.buttons(panel,"开始第一则对话")) await pipe.click(panel,"开始第一则对话")
@@ -261,8 +277,19 @@ export function pilotSteps({steps,pipe,panel,page,dom,tap,visible,idle,compose,o
     row.calls.push(metric)
     try {
       await compose(prompt)
+      // A quoted mention of a page can offer a choice in the side panel.
+      // This pilot is strictly text-only. Never open the page or grant tools.
+      const textOnly='[data-testid="page-text-only"]'
+      let chosen=false
       await wait("visible reply",async()=>{
         if(halted)throw Error(halted)
+        if(!chosen && !step.claimed && outcomes.length===index && await visible(textOnly)){
+          assert(await dom('document.querySelector("textarea")?.value === '+JSON.stringify(prompt)))
+          chosen=true
+          metric.textOnly=true
+          console.log("PILOT text-only choice, retained exact draft")
+          await tap(textOnly)
+        }
         if(outcomes.length===index+1 && await idle()){
           if(step.failure)return true
           // Check an actual rendered reply, not just an HTTP result. Match a
@@ -289,10 +316,10 @@ export function pilotSteps({steps,pipe,panel,page,dom,tap,visible,idle,compose,o
     ready=true
     pass("cold-start check outside the score, visible reply and token usage")
   })
-  for(const group of ["synthetic","transfer"])steps.set(group,async()=>{
+  for(const group of (previous ? ["transfer"] : ["synthetic","transfer"]))steps.set(group,async()=>{
     assert(ready && !halted && (group==="synthetic" ? !syntheticDone : syntheticDone))
     ready=false
-    const filtered=plan.filter(p=>p.id.startsWith("S")===(group==="synthetic"))
+    const filtered=plan.slice(previous?.link.prefix ?? 0).filter(p=>p.id.startsWith("S")===(group==="synthetic"))
     for(const spec of filtered){
       const job=jobs.find(j=>j.id===spec.id)
       const row={...spec,limit:job.update ? 6 : spec.method==="lookup" ? 1 : 3,calls:[],confirmations:0,userWaitMs:0}
@@ -308,8 +335,9 @@ export function pilotSteps({steps,pipe,panel,page,dom,tap,visible,idle,compose,o
       } finally {
         row.wallMs=Math.round(performance.now()-start)
         row.answerHash=hash(answer)
-        record(row)
-        ballot.push({id:spec.id,code:spec.code,answer})
+        const card={id:spec.id,code:spec.code,answer}
+        record(row,card)
+        ballot.push(card)
         console.log("RECORDED",group,ballot.length,row.failure || "ok",row.wallMs)
       }
       if(halted) throw Error(halted)

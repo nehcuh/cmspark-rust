@@ -66,6 +66,9 @@ const results=rows.map(({id,repeat,method,code,calls,wallMs,failure,confirmation
   const correct=Number(within && !failure && !!card.answer && claims===traced && !missing && !wrong && !critical)
   return {id,repeat:repeat+1,method,code,correct,critical,claims,traced,missing,wrong,within,wallMs,
     calls:calls.length,input:total(calls,"input"),output:total(calls,"output"),confirmations,userWaitMs,
+    textOnlyChoices:calls.filter(c=>c.textOnly===true).length,
+    unmetered:calls.filter(c=>!nonneg(c.input)||!nonneg(c.output)).length,
+    finish:calls.map(c=>c.finish??null),
     price:null,humanReviewMs:null,humanReworkMs:null,failure:failure??null,note}
 })
 const summary=[]
@@ -82,12 +85,13 @@ const write=(name,text)=>writeFileSync(join(out,name),text,{flag:"wx"})
 write("results.json",JSON.stringify({srcHash,scopeHash,recheckHash,claimsHash,jobsHash,model,caps,summary,results},null,2)+"\n")
 const lines=["# 同预算逐次判分","",
   "每行是一次完整尝试。单为同一助手草拟、自查、修订，组为分区摘录后汇总。S1 仅作直接摘录检查。耗时为可见侧栏的墙钟时间，包含切换对话、重新核对和调用。输入、输出按本机模型回报计算。费用和人工查证返工时间未测。","",
-  "| 题目 | 轮 | 方法 | 盲号 | 正确 | 严重 | 出处 | 漏项 | 错判 | 秒 | 调用 | 输入 | 输出 | 复核意见 |",
-  "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+  "请求尝试包括在侧栏等待选择、尚未到达模型的请求。仅对话列为驱动选择仅发送文字的次数，未使用网页工具。未回报用量时标为未知。","",
+  "| 题目 | 轮 | 方法 | 盲号 | 正确 | 严重 | 出处 | 漏项 | 错判 | 秒 | 请求尝试 | 仅对话 | 输入 | 输出 | 复核意见 |",
+  "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
 for(const r of [...results].sort((a,b)=>a.id.localeCompare(b.id)||a.repeat-b.repeat||a.method.localeCompare(b.method))){
   const m=({lookup:"摘",self:"单",split:"组"})[r.method]
   lines.push("| "+[r.id,r.repeat,m,r.code,r.correct?"是":"否",r.critical?"是":"否",r.traced+"/"+r.claims,r.missing,r.wrong,
-    (r.wallMs/1000).toFixed(2),r.calls,r.input??"未知",r.output??"未知",
+    (r.wallMs/1000).toFixed(2),r.calls,r.textOnlyChoices,r.input??"未知",r.output??"未知",
     [r.failure,r.note].filter(Boolean).join("，").replace(/[|\r\n]/g," ")].join(" | ")+" |")
 }
 write("attempts.md",lines.join("\n")+"\n")

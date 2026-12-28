@@ -260,7 +260,8 @@ async function testPanel({ chrome, extension, origin, outcomes, phase }, pipe) {
   if (phase === "fresh" && process.argv.includes("--blind-pilot")) {
     for (const name of steps.keys()) if (!["paste","status"].includes(name)) steps.delete(name)
     const { pilotSteps } = await import("./installed-blind-pilot.mjs")
-    pilotSteps({ steps, pipe, panel, page, dom, tap, visible, idle, compose, outcomes, pass })
+    const { resumeTrial } = await import("./pilot-resume.mjs")
+    pilotSteps({ steps, pipe, panel, page, dom, tap, visible, idle, compose, outcomes, pass },resumeTrial)
   } else if (phase === "fresh" && process.argv.includes("--turn-references")) {
     for (const name of steps.keys()) if (!["paste", "status"].includes(name)) steps.delete(name)
     const { referenceSteps } = await import("./installed-turn-references.mjs")

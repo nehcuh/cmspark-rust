@@ -121,7 +121,7 @@ function review(cards) {
         const time = item.ms === null ? "耗时未知" : (item.ms / 1000).toFixed(2) + " 秒"
         const stats = node("div", "", "metrics")
         stats.append(
-          node("div", (item.failed ? "未完成 · " : "") + time + " · " + item.calls + " 次调用"),
+          node("div", (item.failed ? "未完成 · " : "") + time + " · " + item.calls + (item.input == null ? " 次请求尝试，用量未回报" : " 次调用")),
           node("div", "Token　输入 " + number(item.input) + "　输出 " + number(item.output))
         )
         box.append(stats)
