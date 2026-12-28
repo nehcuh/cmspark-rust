@@ -20,12 +20,13 @@ pub(super) fn details(work: &Work, row: &Row, number: usize, question: &str) -> 
     {
         let source = &work.materials[item.source - 1];
         let quote = item.quote.trim();
-        // Adjacent context is for local inspection. Keep the editable draft
-        // limited to the single question, its answers and exact citations.
+        // Carry the same short, unambiguous condition shown next to this
+        // citation. Other matches and neighboring sentences stay local.
         draft.push_str(&format!(
             "\n待核对的答复：{}\n原件 {} · “{quote}”",
             item.text, item.source
         ));
+        draft.push_str(&answers::limits(item, &source.text));
         for s in answers::context(&source.text, quote) {
             if seen.insert((item.source, s)) {
                 evidence.push(format!(
@@ -89,7 +90,7 @@ impl Workspace {
                 panel = panel.child(
                     Button::new(("discuss-question", slot * 10 + n))
                         .small()
-                        .label(format!("只带第 {n} 问到新对话"))
+                        .label(format!("带第 {n} 问及原件条件到新对话"))
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.discuss_material_with_taints(
                                 draft.clone(),

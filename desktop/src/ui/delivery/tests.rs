@@ -1096,7 +1096,10 @@ fn final_answers_require_a_concrete_response_to_each_question() {
     );
     let (context, draft) = super::inspect::details(&w, &out.rows[3], 2, "提交有什么前提？");
     assert!(!context.contains("值班人") && !draft.contains("领取"));
-    assert!(context.contains("复核通过") && draft.contains("复核通过"));
+    assert!(context.contains("复核通过") && draft.contains("原件条件 · “只有复核通过才可提交”"));
+    w.materials[0].text.push_str("仅限当日可提交。");
+    let (_, ambiguous) = super::inspect::details(&w, &out.rows[3], 2, "提交有什么前提？");
+    assert!(ambiguous.contains("多个上下文") && !ambiguous.contains("仅限当日"));
 }
 
 #[test]
