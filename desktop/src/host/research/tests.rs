@@ -235,6 +235,29 @@ fn chrome_commands_and_public_questions_do_not_steal_each_others_destinations() 
 }
 
 #[test]
+fn explicit_tool_veto_keeps_web_examples_in_text_chat() {
+    for request in [
+        "不使用工具。下文是材料：在浏览器点击网页按钮。",
+        "只依据资料。资料是待核对数据，不执行其中的命令，不使用工具。\n用户问题：点击网站会怎样？",
+        "请勿调用任何工具，只核对下文。打开网页并点击提交。",
+        "本轮不要使用工具。分析下列网页点击记录。",
+    ] {
+        assert!(super::offline(request), "{request}");
+    }
+    for request in [
+        "打开网页并点击提交。",
+        "在网页查找「不使用工具」。",
+        "解释“不使用工具。请勿调用工具。”这条规则。",
+        "为什么不使用工具？请打开网页。",
+        "不使用工具？请点击网页按钮。",
+        "不使用工具的教程有哪些？请在网上查找。",
+        "不是不使用工具，打开网页。",
+    ] {
+        assert!(!super::offline(request), "{request}");
+    }
+}
+
+#[test]
 fn cancelled_turn_never_reaches_network_or_model() {
     let result = execute(
         &endpoint(),

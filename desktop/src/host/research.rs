@@ -1292,6 +1292,15 @@ pub(crate) fn offline(text: &str) -> bool {
     // NEVER trigger false-positive assistant directives (`R71-P1-02`), while unquoting bare
     // non-standalone mode nouns (`"offline"`, `"offline mode"`, `"from memory"`, `“离线模式”`)
     // so commands like `Answer in "offline mode"` / `请用“离线模式”回答` still trigger cleanly.
+    // Treat an explicit no-tools clause as a veto before routing web verbs
+    // from the supplied material. Match only a standalone instruction after
+    // quote masking, not a topic, noun modifier or double negative.
+    static NO_TOOLS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"^(?:本次|本轮|这次)?\s*(?:请)?(?:不|不要|勿|禁止|不得|无需|不用|别)\s*(?:使用|调用|启用|用)?\s*(?:任何|一切)?工具$",
+        )
+        .unwrap()
+    });
     let mut qcur_eval = 0usize;
     let mut masked_buf = String::new();
     for (clause_start, raw_clause) in clauses {
@@ -1359,6 +1368,14 @@ pub(crate) fn offline(text: &str) -> bool {
         };
         if clause.is_empty() {
             continue;
+        }
+        let mut parts = clause.split(['，', ',']).peekable();
+        while let Some(part) = parts.next() {
+            if NO_TOOLS.is_match(part.trim())
+                && (parts.peek().is_some() || !text[clause_end..].starts_with(['?', '？']))
+            {
+                return true;
+            }
         }
         if matches_non_attributive(&IMPERATIVE_PROHIBITION, clause)
             || matches_not_bare_offline_mode(&ASSISTANT_DIRECTIVE, clause)
