@@ -34,11 +34,28 @@ fn dimension(s: &str) -> &str {
     } else if s.contains(['月', '-', '/']) {
         "date"
     } else {
-        s.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ' ' | '　'))
+        s.trim_start_matches(|c: char| {
+            c.is_ascii_digit() || "., 　一二两三四五六七八九十百千万零".contains(c)
+        })
     }
 }
 fn stamp(s: &str) -> String {
-    s.replace('：', ":").replace([' ', '　'], "")
+    let mut value = s
+        .replace('：', ":")
+        .replace([' ', '　', ','], "")
+        .replace('％', "%");
+    // Common one-digit counters, e.g. 两件, 二件 and 2 件.
+    if let Some(first) = value.chars().next() {
+        if let Some(n) = "零一二三四五六七八九十两".chars().position(|c| c == first) {
+            let digit = if n == 11 { 2 } else { n };
+            if value[first.len_utf8()..]
+                .starts_with(|c: char| !"一二两三四五六七八九十百千万零".contains(c))
+            {
+                value.replace_range(..first.len_utf8(), &digit.to_string());
+            }
+        }
+    }
+    value
 }
 
 pub(super) fn inventory(sources: &[&str]) -> Value {
@@ -60,6 +77,7 @@ pub(super) fn extracts(rows: &[Row], sources: &[&str]) -> Result<Value> {
     let mut reports = Vec::new();
     for row in rows {
         validate(&row.items, sources)?;
+        check_boundaries(&row.items, sources)?;
         let mut seen = BTreeSet::new();
         let mut evidence = Vec::new();
         for item in &row.items {
@@ -124,7 +142,7 @@ fn status(clause: &str) -> Option<(&str, &'static str, bool)> {
     None
 }
 fn clauses(s: &str) -> impl Iterator<Item = &str> {
-    s.split(['。', '，', '；', ';', ',', '\n', '！'])
+    s.split(['。', '，', '；', ';', '\n', '！'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
@@ -162,7 +180,21 @@ fn grant_state(part: &str) -> Option<(&str, bool)> {
         .filter_map(|s| part.find(s).map(|i| (i, *s)))
         .min()?;
     let (name, tail) = part.split_at(offset + subject.len());
+    if [
+        "仅限一次操作",
+        "仅限本次操作",
+        "仅限本次引用",
+        "仅限本次收取",
+    ]
+    .iter()
+    .any(|s| tail.contains(s))
+    {
+        return None;
+    }
     let single = [
+        "不持续有效",
+        "不再有效",
+        "不会继续有效",
         "仅本次有效",
         "只对本次有效",
         "仅限本次",
@@ -192,15 +224,99 @@ fn grant_state(part: &str) -> Option<(&str, bool)> {
 }
 
 fn recorded(token: &str) -> bool {
-    token.starts_with(|c: char| c.is_ascii_digit())
+    // "一次" and "一个" often express prose rather than an observed count.
+    !matches!(token, "一个" | "一次" | "一项" | "一条" | "一份")
+}
+
+// Never cut a negative prefix off an apparent positive quotation. If one
+// occurrence is ambiguous, ask for a longer excerpt to identify the event.
+pub(super) fn check_boundaries(items: &[Item], sources: &[&str]) -> Result<()> {
+    for item in items {
+        let q = item.quote.trim();
+        if sources[item.source - 1].match_indices(q).any(|(start, _)| {
+            let left = sources[item.source - 1][..start].trim_end_matches([' ', '　', '“', '「']);
+            [
+                "未", "没", "无", "不", "非", "没有", "并未", "并非", "不能", "禁止", "取消",
+                "否认", "尚未", "不得", "无法",
+            ]
+            .iter()
+            .any(|s| left.ends_with(s))
+        }) {
+            return Err(format!(
+                "材料 {} 的引文可能截掉了否定词。请连同前面的限定语一起引用。",
+                item.source
+            ));
+        }
+    }
+    Ok(())
+}
+
+// Adjacent wording is for verification only. Never forward it to another
+// recipient or expand across a message boundary or redaction.
+fn contexts<'a>(source: &'a str, quote: &'a str) -> Vec<&'a str> {
+    let mut contexts: Vec<_> = source
+        .split(char::is_control)
+        .flat_map(|s| s.split("REDACTED"))
+        .flat_map(clauses)
+        .filter(|part| part.contains(quote))
+        .collect();
+    if contexts.is_empty() {
+        contexts.push(quote);
+    }
+    contexts
+}
+
+fn scoped_claims(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.split(['。', '；', ';', '\n', '！'])
+        .flat_map(|sentence| {
+            let mut scope = "";
+            sentence
+                .split(['，', ','])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(move |part| {
+                    let condition = matches!(
+                        part,
+                        "昨日"
+                            | "昨天"
+                            | "今日"
+                            | "今天"
+                            | "上次"
+                            | "本次"
+                            | "当时"
+                            | "此前"
+                            | "之前"
+                            | "现在"
+                            | "目前"
+                            | "随后"
+                            | "之后"
+                            | "原先"
+                            | "第一轮"
+                            | "第二轮"
+                            | "首次"
+                            | "重试后"
+                            | "旧版"
+                            | "新版"
+                    ) || ["如果", "当", "若", "假如"]
+                        .iter()
+                        .any(|s| part.starts_with(s))
+                        || anchors(part).any(|v| matches!(dimension(v), "date" | "clock"))
+                        || super::work::versions(part).next().is_some();
+                    if condition && status(part).is_none() && grant_state(part).is_none() {
+                        scope = part;
+                    }
+                    (scope, part)
+                })
+        })
 }
 
 pub(super) fn check(items: &[Item], sources: &[&str]) -> Result<()> {
     let mut states = std::collections::BTreeMap::new();
     for item in items {
-        let source = sources[item.source - 1]; // caller checked the index and literal quote
+        let source = sources[item.source - 1];
         let q = item.quote.trim();
-        for part in clauses(&item.text) {
+        let context = contexts(source, q);
+        for (scope, part) in scoped_claims(&item.text) {
             if unsupported_gap(part) && !q.contains(part) {
                 return Err(format!(
                     "材料 {} 的局部摘录不能证明所有资料都缺证。请逐份核对，并把无法确定的事项单列为待核实。",
@@ -209,11 +325,13 @@ pub(super) fn check(items: &[Item], sources: &[&str]) -> Result<()> {
             }
             if let Some((name, state)) = grant_state(part) {
                 if states
-                    .insert((name, "有效期"), state)
+                    .insert((scope, name, "有效期"), state)
                     .is_some_and(|x| x != state)
-                    || clauses(q)
-                        .filter_map(grant_state)
-                        .any(|(n, s)| n == name && s != state)
+                    || context.iter().all(|s| {
+                        clauses(s)
+                            .filter_map(grant_state)
+                            .any(|(n, v)| n == name && v != state)
+                    })
                 {
                     return Err(
                         "授权的持续范围前后不一致。请区分单次操作和授权有效期，逐项引用原话。"
@@ -222,10 +340,12 @@ pub(super) fn check(items: &[Item], sources: &[&str]) -> Result<()> {
                 }
             }
             if let Some((name, kind, state)) = status(part) {
-                let prior = states.insert((name, kind), state);
-                let reverse = clauses(q)
-                    .filter_map(status)
-                    .any(|(n, k, s)| n == name && k == kind && s != state);
+                let prior = states.insert((scope, name, kind), state);
+                let reverse = context.iter().all(|s| {
+                    clauses(s)
+                        .filter_map(status)
+                        .any(|(n, k, v)| n == name && k == kind && v != state)
+                });
                 if reverse || prior.is_some_and(|x| x != state) {
                     return Err(format!(
                         "“{}”有相反的{}结论。请分开标明对象、时间或版本，并引用双方原话。",
@@ -237,7 +357,9 @@ pub(super) fn check(items: &[Item], sources: &[&str]) -> Result<()> {
         for token in anchors(&item.text).filter(|t| recorded(t)) {
             let matches = |s: &str| anchors(s).any(|a| stamp(a) == stamp(token));
             if !matches(source)
-                || (anchors(q).any(|x| dimension(x) == dimension(token)) && !matches(q))
+                || (!matches(q)
+                    && (anchors(q).any(|x| dimension(x) == dimension(token))
+                        || !context.iter().all(|s| matches(s))))
             {
                 return Err(format!(
                     "材料 {} 的原话与 {} 对不上。请核对事件、时间或数量后重试。",
@@ -273,9 +395,11 @@ pub(super) fn omitted(items: &[Item], sources: &[&str]) -> Vec<(usize, String)> 
                 let mut end = 0;
                 for (start, a) in located(sentence).filter(|(_, a)| recorded(a)) {
                     if rows.iter().any(|r| {
-                        anchors(&r.text)
-                            .chain(anchors(&r.quote))
-                            .any(|x| stamp(x) == stamp(a))
+                        let q = r.quote.trim();
+                        (sentence.contains(q) || q.contains(sentence))
+                            && anchors(&r.text)
+                                .chain(anchors(&r.quote))
+                                .any(|x| stamp(x) == stamp(a))
                     }) {
                         continue;
                     }

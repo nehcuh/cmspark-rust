@@ -146,7 +146,9 @@ function extracts(raw, indices, records) {
     if (!match) continue
     const index = Number(match[1])-1, quote = match[2].trim()
     if (!indices.includes(index) || [...quote].length > 140 || (quote.match(/[\p{L}\p{N}]/gu)?.length ?? 0)<2) continue
-    if (records[index].split(/REDACTED|\p{Cc}/u).some(part=>part.includes(quote))) seen.add("【M"+(index+1)+"】"+quote)
+    const source = records[index]
+    const cut = source.split(quote).slice(0,-1).some(left=>/(未|没|无|不|非|没有|不能|禁止|取消|否认|不得|无法)[ 　“「]*$/u.test(left))
+    if (!cut && source.split(/REDACTED|\p{Cc}/u).some(part=>part.includes(quote))) seen.add("【M"+(index+1)+"】"+quote)
     if (seen.size===8) break
   }
   return [...seen]

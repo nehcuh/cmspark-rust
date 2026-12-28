@@ -51,7 +51,7 @@ pub(super) struct Row {
 
 // For unstructured excerpts only check explicit release labels. Structural
 // coverage decisions are verified separately against the original records.
-fn versions(text: &str) -> impl Iterator<Item = &str> {
+pub(super) fn versions(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '_'))
         .map(|s| s.trim_end_matches('.'))
         .filter(|s| {
@@ -196,6 +196,7 @@ impl Work {
         } else {
             let p: Report = serde_json::from_str(raw).map_err(|_| UNVERIFIED)?;
             validate(&p.items, &refs)?;
+            handoff::check_boundaries(&p.items, &refs)?;
             if matches!(n, 0 | 3) {
                 store::delivery::evidence::coverage(&p.items, refs.len())?;
                 handoff::check(&p.items, &refs)?;

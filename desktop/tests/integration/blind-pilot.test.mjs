@@ -153,17 +153,17 @@ test("claims keeps prior cases, identical synthetic prompts and the same authori
 })
 
 test("claims handoff accepts only verbatim lines from the cited source in the assigned partition", async () => {
-  const docs = ["甲方原文片段", "乙方原文片段", "丙方原文片段", "丁方原文片段"]
+  const docs = ["甲方原文片段", "乙方原文片段", "丙方原文片段，结算未通过", "丁方原文片段"]
   const job = { id: "V-test-only", goal: "核对原文", docs, originals: docs.slice(),
     partitions: [[0, 2], [1, 3], []], judgeOnly: "private-criterion" }
   const answer = await execute(job, "split", async (stage, prompt) => {
     assert(!/V-test-only|private-criterion/.test(prompt))
-    if (stage === 0) return "【M1】甲方原文\n【M1】编造内容\n【M2】乙方原文\n【M3】甲方原文\n无编号"
+    if (stage === 0) return "【M1】甲方原文\n【M1】编造内容\n【M2】乙方原文\n【M3】甲方原文\n【M3】通过\n无编号"
     if (stage === 1) return "【M4】丁方原文\n【M9】未知来源"
     assert(docs.every(source => prompt.includes(source)))
     const notes = prompt.slice(prompt.lastIndexOf(docs[3]) + docs[3].length)
     assert(notes.includes("【M1】甲方原文") && notes.includes("【M4】丁方原文"))
-    assert(!/编造内容|乙方原文|【M3】甲方原文|无编号|未知来源/.test(notes))
+    assert(!/编造内容|乙方原文|【M3】甲方原文|无编号|未知来源|【M3】通过/.test(notes))
     return "complete"
   }, true, true)
   assert.equal(answer, "complete")

@@ -86,6 +86,62 @@ fn facts_stay_attached_to_their_event_and_do_not_span_redactions() {
 }
 
 #[test]
+fn quantity_formatting_and_permission_negation_preserve_meaning() {
+    let mut w = comparison();
+    w.materials[0].text = "发货 1,200件。退回两件。授权不持续有效。".into();
+    let accepts = |q: &str, t: &str| {
+        let raw = json!({"items":[{"source":1,"quote":q,"text":t}]}).to_string();
+        w.accept(&mut Outcome::default(), &raw, Duration::ZERO)
+            .is_ok()
+    };
+    assert!(accepts("发货 1,200件", "发货1200件"));
+    assert!(!accepts("发货 1,200件", "发货200件"));
+    assert!(!accepts("200件", "发货200件"));
+    assert!(accepts("退回两件", "退回2件"));
+    assert!(!accepts("退回两件", "退回三件"));
+    assert!(!accepts("授权不持续有效", "授权持续有效"));
+}
+
+#[test]
+fn a_short_quote_cannot_hide_negation_or_borrow_an_unrelated_count() {
+    let mut w = comparison();
+    w.materials[0].text = "发货 12 件；退回 2 件。结算未通过。".into();
+    let report =
+        |q: &str, text: &str| json!({"items":[{"source":1,"quote":q,"text":text}]}).to_string();
+    let mut out = Outcome::default();
+    for bad in [
+        report("退回", "退回 12 件"),
+        report("通过", "结算通过"),
+        report("结算", "结算通过"),
+    ] {
+        assert!(w.accept(&mut out, &bad, Duration::ZERO).is_err());
+    }
+    w.accept(&mut out, &report("退回", "退回 2 件"), Duration::ZERO)
+        .unwrap();
+    assert!(
+        w.accept(&mut out, &report("通过", "结算通过"), Duration::ZERO)
+            .is_err()
+    );
+    w.accept(
+        &mut out,
+        &report("结算未通过", "结算未通过"),
+        Duration::ZERO,
+    )
+    .unwrap();
+}
+
+#[test]
+fn opposite_results_with_explicit_context_and_repeated_quantities_remain_distinct() {
+    let mut w = comparison();
+    w.materials[0].text = "昨日，结算失败。今日，结算通过。发货 2 件；退回 2 件。".into();
+    let mut out = Outcome::default();
+    let report = json!({"items":["昨日，结算失败","今日，结算通过","发货 2 件"].map(|s| json!({"source":1,"quote":s,"text":s}))});
+    w.accept(&mut out, &report.to_string(), Duration::ZERO)
+        .unwrap();
+    assert!(out.rows[0].body.contains("退回 2 件"));
+}
+
+#[test]
 fn contradictory_conclusions_stop_before_display_without_collapsing_scopes() {
     let mut w = comparison();
     w.materials[0].text = "授权会保留。结算通过。r1 退款失败。r2 退款通过。".into();
@@ -101,6 +157,7 @@ fn contradictory_conclusions_stop_before_display_without_collapsing_scopes() {
     assert!(!accepts("授权会保留", "结算通过；结算失败"));
     assert!(accepts("结算通过", "结算通过；退款失败"));
     assert!(accepts("授权会保留", "文件授权会保留，网页授权仅本次有效"));
+    assert!(accepts("授权会保留", "授权仅限一次操作，授权会保留"));
     let raw = json!({"items":[{"source":1,"quote":"r1 退款失败","text":"r1 退款失败"},
                             {"source":1,"quote":"r2 退款通过","text":"r2 退款通过"}]})
     .to_string();
