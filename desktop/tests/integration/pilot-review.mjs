@@ -19,7 +19,7 @@ if (withClaims) {
   assert.equal(plan.recheckHash, digest(pilot.recheck).digest("hex"), "回查指引有变化。")
   assert.equal(plan.scopeHash, digest(pilot.scope).digest("hex"), "来源范围有变化。")
 }
-const sourceJobs = pilot.cases(!!plan?.recheckHash, withClaims, plan?.recoverNotes === true)
+const sourceJobs = pilot.cases(!!plan?.recheckHash, withClaims, plan?.recoverNotes === true, plan?.checkAttribution === true)
 if (plan) assert.equal(plan.jobsHash, digest(JSON.stringify(sourceJobs)).digest("hex"),"试验材料有变化")
 const jobs = new Map(sourceJobs.map(job => [job.id, job]))
 const ballots = new Map()
@@ -61,7 +61,7 @@ for (const line of load("sealed/attempts.jsonl").split(/\r?\n/)) {
       assert(Object.hasOwn(docs, job.update.index), "换版材料编号无效。")
       docs[job.update.index] = job.update.original ?? job.update.text
     }
-    groups.set(key, { id, repeat, goal: job.goal, docs, pair: [] })
+    groups.set(key, { id, repeat, goal: job.goal, sourceLabel:job.sourceLabel, docs, pair: [] })
   }
   const { pair } = groups.get(key)
   assert(!pair.some(item => item.method === method), "同一轮包含重复方法。")
@@ -110,7 +110,7 @@ function review(cards) {
     el("sourceTitle").textContent = "核对原始材料（" + card.docs.length + " 份）"
     el("docs").replaceChildren(...card.docs.map((text, i) => {
       const block = node("div", "")
-      block.append(node("strong", "M" + (i + 1)), node("p", text))
+      block.append(node("strong", (card.sourceLabel ?? "M") + (i + 1)), node("p", text))
       return block
     }))
     el("answers").replaceChildren(...card.pair.map((item, i) => {

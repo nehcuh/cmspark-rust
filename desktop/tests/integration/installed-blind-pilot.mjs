@@ -84,20 +84,23 @@ function shuffle(rows) {
 }
 
 export const recheck = readFileSync(new URL("../../src/ui/delivery/recheck.txt",import.meta.url),"utf8").trim()
-const recoverNotes=process.argv.includes("--recover-notes")
+const checkAttribution=process.argv.includes("--check-attribution")
+const recoverNotes=checkAttribution || process.argv.includes("--recover-notes")
 const claims = recoverNotes || process.argv.includes("--claims")
 const originals = claims || process.argv.includes("--with-originals")
 export const claimsGuide = readFileSync(new URL("../../src/ui/delivery/claims.txt",import.meta.url),"utf8").trim()
 const anchor = new RegExp(readFileSync(new URL("../../src/ui/delivery/anchors.txt",import.meta.url),"utf8").trim(),"gu")
 
-export function cases(withOriginals = false, withClaims = false, recovery = false) {
+export function cases(withOriginals = false, withClaims = false, recovery = false, attribution = false) {
+  assert(!attribution || recovery)
   if(recovery){
     assert(withOriginals && withClaims)
-    const jobs=read("multi-agent-recovery").jobs
-    assert.deepEqual(jobs.map(j=>j.id),["F1","F2","F3","F4"])
+    const jobs=read(attribution ? "multi-agent-attribution" : "multi-agent-recovery").jobs
+    assert.deepEqual(jobs.map(j=>j.id),attribution ? ["G1","G2","G3","G4"] : ["F1","F2","F3","F4"])
     return jobs.map(({id,goal,docs})=>{
       assert(docs.length===4 && docs.every(s=>typeof s==="string"&&s.trim()))
-      return {id,goal,docs,originals:docs.slice(),partitions:[[0,2],[1,3],[]]}
+      return {id,goal,docs,originals:docs.slice(),partitions:[[0,2],[1,3],[]],
+        ...(attribution ? {sourceLabel:"原件"} : {})}
     })
   }
   const {goals, materials, cases:synthetic, neverShare} = read("multi-agent-pilot")
@@ -162,25 +165,26 @@ const final = "直接给出简短的中文交付结论。每个事实和判断�
 const notes = "只提取能支持目标的事实与缺口，保留原始材料编号（如【M1】）、准确版本、关键数字及矛盾，供后续核对。不要猜测或代替用户决定。最多170字。"
 
 const quoteTask = "找齐能直接回答问题的原话，尤其是关键数字、适用范围、条件和例外。每行严格写【M1】加该编号原件中的一段连续原文，2至140字。不要写意见、缺口或猜测，不加引号。最多170字。"
-function extracts(raw, indices, records) {
+function extracts(raw, indices, records, label) {
   const seen = new Set()
+  const citation = label==="原件" ? /^【原件([1-9]\d*)】\s*(.+)$/u : /^【M([1-9]\d*)】\s*(.+)$/u
   for (const line of raw.split(/\r?\n/)) {
-    const match = /^【M([1-9]\d*)】\s*(.+)$/u.exec(line.trim())
+    const match = citation.exec(line.trim())
     if (!match) continue
     const index = Number(match[1])-1, quote = match[2].trim()
     if (!indices.includes(index) || [...quote].length > 140 || (quote.match(/[\p{L}\p{N}]/gu)?.length ?? 0)<2) continue
     const source = records[index]
     const cut = source.split(quote).slice(0,-1).some(left=>/(未|没|无|不|非|没有|不能|禁止|取消|否认|不得|无法)[ 　“「]*$/u.test(left))
-    if (!cut && source.split(/REDACTED|\p{Cc}/u).some(part=>part.includes(quote))) seen.add("【M"+(index+1)+"】"+quote)
+    if (!cut && source.split(/REDACTED|\p{Cc}/u).some(part=>part.includes(quote))) seen.add("【"+label+(index+1)+"】"+quote)
     if (seen.size===8) break
   }
   return [...seen]
 }
-function inventory(records) {
+function inventory(records,label) {
   return records.flatMap((s,i)=>{
     const tokens = [...s.matchAll(anchor)].filter(m=>!/\d/.test(s[m.index-1]??"") && !/\d/.test(s[m.index+m[0].length]??""))
     const unique = [...new Set(tokens.map(m=>m[0]))].slice(0,24)
-    return unique.length ? ["【M"+(i+1)+"】"+unique.join("、")] : []
+    return unique.length ? ["【"+label+(i+1)+"】"+unique.join("、")] : []
   }).join("\n")
 }
 
@@ -190,11 +194,16 @@ export async function execute(job, method, ask, useScope=scoped, useClaims=claim
     if (!useScope || !job.id.startsWith("S")) return ""
     return ["变更清单","测试记录","验收规则"][job.partitions.findIndex(rows=>rows.includes(i))]+"　"
   }
-  const material = (i,text) => "【M"+(i+1)+"】"+attribution(i)+text
+  const label=job.sourceLabel ?? "M"
+  const material = (i,text) => "【"+label+(i+1)+"】"+attribution(i)+text
   const docs = job.docs.map((text,i)=>material(i,text))
   const records=job.originals?.slice()
   const packet = indexes => indexes.map(i=>docs[i]).join("\n")
-  const task = (instruction,evidence) => base+(useScope?scope:"")+"\n目标："+job.goal+"\n"+instruction+"\n"+evidence
+  // Only change the driver's example. Never rewrite an original or a working note.
+  const guide = instruction => label==="原件"
+    ? "【原件1】等编号只标出处。任务编号、批次、版本和结果须在对应原文中逐项核实，不要把不同记录合并。"+instruction.replaceAll("【M1】","【原件1】")
+    : instruction
+  const task = (instruction,evidence) => base+(useScope?scope:"")+"\n目标："+job.goal+"\n"+guide(instruction)+"\n"+evidence
   if (method==="lookup") return ask(2,task(final,docs.join("\n")))
   let b,answer
   for (let revision=0; revision <= Number(!!job.update); revision++) {
@@ -211,13 +220,13 @@ export async function execute(job, method, ask, useScope=scoped, useClaims=claim
       "只以变更清单 revision 为目标，范围仅 requires，测试看 tested。按目标逐项列明通过、失败、冲突或缺证。":"") +final : final
     const [aIDs,bIDs,cIDs] = job.partitions
     if (useClaims && !job.id.startsWith("S")) {
-      const values=inventory(records)
+      const values=inventory(records,label)
       const source=evidence+(values ? "\n原件中的时间与数量，按问题核对其含义：\n"+values : "")
       const deliver=finish+"\n"+claimsGuide
       if (method==="split") {
         const left=await ask(0,task(quoteTask,packet(aIDs)))
         const right=await ask(1,task(quoteTask,packet(bIDs)))
-        const lines=[...extracts(left,aIDs,records),...extracts(right,bIDs,records)]
+        const lines=[...extracts(left,aIDs,records,label),...extracts(right,bIDs,records,label)]
         answer=await ask(2,task(deliver,source+(lines.length?"\n原话定位，须回查全文：\n"+lines.join("\n"):"")))
       } else {
         const draft=await ask(0,task("先拟一份逐问作答的初稿。"+notes,all))
@@ -243,11 +252,12 @@ export function pilotSteps({steps,pipe,panel,page,dom,tap,visible,idle,compose,o
   const folder = resolve("target","p22-"+randomUUID().slice(0,12))
   const sealed = join(folder,"sealed")
   mkdirSync(sealed,{recursive:true})
-  const jobs = cases(originals, claims, recoverNotes)
+  const jobs = cases(originals, claims, recoverNotes, checkAttribution)
   const generator=readFileSync(new URL(import.meta.url))
   const conditions={model,caps,srcHash:hash(generator),scopeHash:scoped?hash(scope):null,
     ...(claims?{claimsHash:hash(claimsGuide)}:{}),
     ...(recoverNotes?{recoverNotes:true}:{}),
+    ...(checkAttribution?{checkAttribution:true}:{}),
     recheckHash:originals?hash(recheck):null,jobsHash:hash(JSON.stringify(jobs))}
   const index=process.argv.indexOf("--resume-pilot")
   let previous

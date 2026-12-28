@@ -169,6 +169,29 @@ test("claims handoff accepts only verbatim lines from the cited source in the as
   assert.equal(answer, "complete")
 })
 
+test("attribution uses separate source labels without rewriting task identifiers or quoted material",async()=>{
+  const docs=["甲组完成 2 件","乙组完成 3 件","【M1】是任务名","丁组完成 5 件"]
+  const job={id:"sample",sourceLabel:"原件",docs,goal:"核对【M1】",originals:docs.slice(),partitions:[[0,2],[1,3],[]]}
+  for(const arm of ["self","split"]){
+    const seen=[]
+    await execute(job,arm,async(stage,prompt)=>{
+      assert(prompt.includes("【原件1】等编号只标出处"))
+      assert(prompt.includes("目标：核对【M1】"))
+      seen.push(stage)
+      if(stage===0)return "【原件3】【M1】是任务名\n【M1】甲组完成\n【原件2】乙组完成"
+      if(stage===1)return "【原件4】丁组完成"
+      for(const doc of docs)assert(prompt.includes(doc))
+      assert(prompt.includes("【原件1】2 件"))
+      if(arm==="split"){
+        const selected=prompt.split("原话定位，须回查全文：\n")[1]
+        assert.equal(selected,"【原件3】【M1】是任务名\n【原件4】丁组完成")
+      }
+      return "complete"
+    },true,true)
+    assert.deepEqual(seen,[0,1,2])
+  }
+})
+
 test("only truncated working notes can be discarded and no fragment reaches the final call", async()=>{
   const cut={content:"半段话不能当作完整证据"}
   for(const stage of [0,1,2]){
@@ -198,6 +221,40 @@ test("only truncated working notes can be discarded and no fragment reaches the 
     assert.equal(value,"full")
   }
 })
+
+for (const group of ["F","G"]) {
+  test("supplementary "+group+" keeps its own material set, scores and review page", t=>{
+    const dir=mkdtempSync(join(tmpdir(),"cmspark-trial-"))
+    t.after(()=>rmSync(dir,{recursive:true,force:true}))
+    mkdirSync(join(dir,"sealed"))
+    const write=(file,value)=>writeFileSync(join(dir,file),JSON.stringify(value))
+    const jobs=cases(true,true,true,group==="G")
+    assert.deepEqual(jobs.map(j=>j.id),[1,2,3,4].map(i=>group+i))
+    const plan=design(jobs), caps=[320,320,460]
+    const seal={model,caps,plan,scopeHash:hash(scope),claimsHash:hash(claimsGuide),recheckHash:hash(recheck),
+      jobsHash:hash(JSON.stringify(jobs)),recoverNotes:true,...(group==="G"?{checkAttribution:true}:{}),
+      srcHash:hash(readFileSync(new URL("./installed-blind-pilot.mjs",import.meta.url)))}
+    write("sealed/plan.json",seal)
+    write("synthetic.json",[])
+    write("transfer.json",plan.map(({id,code})=>({id,code,answer:"ok"})))
+    write("votes.json",plan.map(({code})=>({code,claims:1,traced:1,missing:0,wrong:0,critical:false,note:"test"})))
+    const rows=plan.map(spec=>({...spec,wallMs:120,confirmations:0,userWaitMs:0,answerHash:hash("ok"),
+      calls:caps.map((cap,stage)=>({stage,cap,seed:22700+10*spec.repeat+stage,input:60,output:10,finish:"stop"}))}))
+    writeFileSync(join(dir,"sealed/attempts.jsonl"),rows.map(r=>JSON.stringify(r)).join("\n"))
+    const run=(file,...args)=>spawnSync(process.execPath,[fileURLToPath(new URL(file,import.meta.url)),dir,
+      ...args.map(s=>join(dir,s))],{encoding:"utf8",windowsHide:true})
+    const score=run("./score-blind-pilot.mjs","scores","votes.json")
+    assert.equal(score.status,0,score.stderr)
+    const results=JSON.parse(readFileSync(join(dir,"scores/results.json"),"utf8"))
+    assert.deepEqual(results.summary.map(s=>[s.group,s.n]),[[group,8],[group,8]])
+    const page=run("./pilot-review.mjs","reader.html")
+    assert.equal(page.status,0,page.stderr)
+    assert.equal(readFileSync(join(dir,"reader.html"),"utf8").includes('"sourceLabel":"原件"'),group==="G")
+    write("sealed/plan.json",{...seal,checkAttribution:group!=="G"})
+    assert.match(run("./score-blind-pilot.mjs","mixed","votes.json").stderr,/changed materials/)
+    assert.match(run("./pilot-review.mjs","mixed.html").stderr,/试验材料有变化/)
+  })
+}
 
 for (const withClaims of [false, true]) {
   test(`sealed original-source run with claims=${withClaims} scores separate ballots and reviews every pair`, async t => {
