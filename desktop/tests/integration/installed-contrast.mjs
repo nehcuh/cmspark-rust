@@ -42,10 +42,13 @@ export async function receive(request) {
     const {message, finish_reason:finish} = result.choices[0]
     const text = message.content ?? ""
     if (message.tool_calls?.length || message.function_call || message.refusal ||
-        typeof text !== "string" || !(finish === "length" || (finish === "stop" && text.trim())))
+        typeof text !== "string" || !["length","stop"].includes(finish))
       throw Error("invalid response")
     step.result = {text, input, output, finish, systemHash, textOnly:step.textOnly}
-    step.display = finish === "length" ? "本步输出达到长度上限，中间稿可能不完整。" : text
+    // A metered stop without content is a real empty answer. The visible
+    // notice must never be used as its draft or as the scored response.
+    step.display = finish === "length" ? "本步输出达到长度上限，中间稿可能不完整。" :
+      text.trim() ? text : "本步已结束，模型没有返回文字。"
   } catch (error) {
     step.failure = halted || (error.name === "TimeoutError" ? "timeout" : "model error")
     step.display = "本次试验未生成完整结果。"

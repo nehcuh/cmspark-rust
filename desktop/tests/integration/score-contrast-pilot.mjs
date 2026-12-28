@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { DatabaseSync } from "node:sqlite"
-import { ballot, conditions, loadJobs, sealed, sha, trial } from "./pilot-contrast.mjs"
+import { ballot, conditions, inputs, loadJobs, sealed, sha, trial } from "./pilot-contrast.mjs"
 
 export function loadTrial(dir,qa) {
   const read=name=>readFileSync(join(dir,name),"utf8").trimEnd()
@@ -45,8 +45,17 @@ function checkSchedule(schedule,jobs) {
 }
 
 export async function replay({plan,masked,calls,rows,lines}) {
-  const jobs=loadJobs()
-  assert.deepEqual(plan.conditions,conditions())
+  const series=plan.schedule[0].id[0]
+  const jobs=loadJobs(series)
+  const expected=conditions(series)
+  // M used the pre-fix locator in b0cacd2. Replay still reconstructs and checks
+  // every prompt against both the saved transcript and the metered request.
+  const mHash="45274ff9239cc1c4c8d324ac2f37decb657dd44028e1a07f2ebe9cf4da7191e1"
+  if(series==="M" && plan.conditions.files["./pilot-contrast.mjs"]===mHash) {
+    expected.files["./pilot-contrast.mjs"]=mHash
+    expected.files["./installed-contrast.mjs"]="88ba0f7bc39cec2fd61e8c38171c9825584c89a868870a86db1d869dd2e5bb1c"
+  }
+  assert.deepEqual(plan.conditions,expected)
   checkSchedule(plan.schedule,jobs)
   assert.equal(lines.length,(calls.length+1)*2)
   const threads=new Set()
@@ -67,7 +76,8 @@ export async function replay({plan,masked,calls,rows,lines}) {
       const r=calls[index++]
       assert(r && sha(prompt)===r.hash && cap===r.cap && seed===r.seed && timeoutMs===r.timeoutMs)
       assert(typeof r.textOnly==="boolean")
-      turn(index,r.hash,r.finish==="length"?"本步输出达到长度上限，中间稿可能不完整。":r.text)
+      turn(index,r.hash,r.finish==="length"?"本步输出达到长度上限，中间稿可能不完整。":
+        r.text.trim()?r.text:"本步已结束，模型没有返回文字。")
       return r
     })
     const c=group.find(r=>r.arm==="C"), x=group.find(r=>r.arm==="X")
@@ -96,6 +106,40 @@ function gradeMap(grades,masked) {
 }
 
 const sum=(rows,f)=>rows.reduce((n,r)=>n+f(r),0)
+// Charge the two actual reads once. No attribution can be made when the
+// paired final prompts were identical, even if the answers happened to differ.
+function handoff(rows,calls,results){
+  const jobs=loadJobs(rows[0].id[0])
+  const readings=[], pairs=[]
+  for(const c of rows.filter(r=>r.arm==="C")){
+    const job=jobs.find(j=>j.id===c.id)
+    const x=rows.find(r=>r.arm==="X" && r.id===c.id && r.round===c.round)
+    const text=inputs(job)
+    for(const i of [0,1]){
+      const hash=sha(text.locate(i))
+      const hits=calls.filter(t=>t.hash===hash && t.seed===33100+10*c.round+i)
+      assert(hits.length<=1)
+      if(!hits.length)continue
+      const t=hits[0]
+      const status=t.finish==="length"?"truncated":!t.text.trim()?"empty":
+        !c.notes?"noFinal":c.notes[i].length?"received":"filtered"
+      readings.push({status,tokens:t.input+t.output,wallMs:t.wallMs})
+    }
+    const routes=c.notes?.filter(ids=>ids.length).length??0
+    const pass=arm=>results.find(r=>r.arm===arm && r.id===c.id && r.round===c.round+1).pass
+    pairs.push({routes,changed:c.answer!==x.answer,gain:Number(pass("C"))-Number(pass("X"))})
+  }
+  const valid=pairs.filter(p=>p.routes>0)
+  const cost=rs=>({count:rs.length,tokens:sum(rs,r=>r.tokens),wallMs:sum(rs,r=>r.wallMs)})
+  return {both:valid.filter(p=>p.routes===2).length,one:valid.filter(p=>p.routes===1).length,
+    none:pairs.length-valid.length,comparable:valid.length,changed:valid.filter(p=>p.changed).length,
+    improved:valid.filter(p=>p.gain===1).length,regressed:valid.filter(p=>p.gain===-1).length,
+    changedWithoutPointers:pairs.filter(p=>!p.routes && p.changed).length,
+    all:cost(readings),unused:cost(readings.filter(r=>r.status!=="received")),
+    byStatus:Object.fromEntries(["received","empty","filtered","truncated","noFinal"].map(k=>
+      [k,cost(readings.filter(r=>r.status===k))]))}
+}
+
 export function score(rows,calls,reviews) {
   const masked=ballot(rows)
   assert.equal(reviews.length,2)
@@ -129,7 +173,8 @@ export function score(rows,calls,reviews) {
     })
     pairs[key]={better:diff.filter(d=>d>0).length,worse:diff.filter(d=>d<0).length,same:diff.filter(d=>!d).length}
   }
-  return {unique:masked.length,physical:{calls:calls.length,tokens:sum(calls,c=>c.input+c.output),
+  return {unique:masked.length,handoff:handoff(rows,calls,results),
+    physical:{calls:calls.length,tokens:sum(calls,c=>c.input+c.output),
     wallMs:sum(calls,c=>c.wallMs),truncated:calls.filter(c=>c.finish==="length").length},
     totals,pairs,results}
 }

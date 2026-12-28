@@ -59,24 +59,66 @@ test("drop truncated intermediates even with valid ids; never count truncated or
   await assert.rejects(trial(job,spec,async ()=>{throw Error("host failure")}),/host failure/)
 })
 
-async function fixture(){
-  const plan={conditions:conditions(),schedule:design(jobs)}
+test("isolated locators see no answer instructions and validate the whole list before bounding it",async()=>{
+  const packet=inputs(job).packets[0]
+  assert.deepEqual(selections("1.2 1.2 1.1 1.3",packet,true),["1.2","1.1"])
+  for(const text of ["1.2 1.1 2.1","1.2 1.1 999","1.2 1.1 说明","空",""])
+    assert.deepEqual(selections(text,packet,true),[])
+  const n={...job,id:"N1"}
+  const f=inputs(n)
+  for(const i of [0,1]){
+    assert(f.locate(i).includes(n.goal))
+    assert(!/验收步骤|逐问答全|交卷前/.test(f.locate(i)))
+    assert(!f.locate(i).includes(f.packets[1-i][0].quote))
+  }
+  const old=inputs(job)
+  assert.equal(f.answer(true,"",""),old.answer(true,"",""))
+  assert.equal(f.merge(["1.2"]),old.merge(["1.2"]))
+  const spec=design(loadJobs("N")).find(x=>x.id==="N1")
+  const rows=await trial(n,spec,async ({prompt})=>response(prompt===f.locate(1)?"2.2 2.1 2.3":""))
+  const c=rows.find(r=>r.arm==="C")
+  assert.deepEqual(c.notes,[[],["2.2","2.1"]])
+  assert.equal(c.calls,3)
+  assert.equal(c.cost,180)
+  assert.equal(c.failure,"empty")
+  assert.equal(c.answer,"")
+})
+
+async function fixture(set=jobs){
+  const plan={conditions:conditions(set[0].id[0]),schedule:design(set)}
   const calls=[], rows=[], lines=[]
   const append=(thread,prompt,text)=>{
     lines.push({thread,user:1,state:"",body:prompt},{thread,user:0,state:"",body:text})
   }
   append(0,"仅回复中文三个字：已就绪","已就绪")
   for(const spec of plan.schedule){
-    rows.push(...await trial(jobs.find(j=>j.id===spec.id),spec,async ({prompt,...opts})=>{
-      const text=prompt.includes("只做定位")?(prompt.includes("【原件1】")?"1.1":"2.1"):"同题重复回答"
+    rows.push(...await trial(set.find(j=>j.id===spec.id),spec,async ({prompt,...opts})=>{
+      const text=prompt.includes("只负责选择")?"":prompt.includes("只做定位")?
+        (prompt.includes("【原件1】")?"1.1":"2.1"):"同题重复回答"
       const r=response(text)
       calls.push({...opts,hash:sha(prompt),...r})
-      append(calls.length,prompt,text)
+      append(calls.length,prompt,text||"本步已结束，模型没有返回文字。")
       return r
     }))
   }
   return {plan,calls,rows:sealed(rows),lines,masked:ballot(rows)}
 }
+
+test("metered empty locators have a visible notice, never fed to the next step",async()=>{
+  const data=await fixture(loadJobs("N"))
+  assert.equal(data.calls.filter(x=>!x.text).length,12)
+  const rows=await replay(data)
+  assert(rows.filter(r=>r.arm==="C").every(r=>!r.notes.flat().length))
+  const votes=data.masked.map(({code})=>({code,claims:1,traced:1,missing:0,wrong:0,critical:false,note:"有据"}))
+  const h=score(rows,data.calls,[votes,votes]).handoff
+  assert.equal(h.comparable,0)
+  assert.equal(h.none,6)
+  assert.equal(h.byStatus.empty.count,12)
+  assert.equal(h.unused.tokens,720)
+  const notice=data.lines.find(r=>!r.user && r.body.includes("没有返回文字"))
+  notice.body="伪造返回"
+  await assert.rejects(replay(data))
+})
 
 test("balanced masked schedule, two valid pointers, meter shared calls exactly once",async()=>{
   const data=await fixture()
@@ -98,6 +140,9 @@ test("balanced masked schedule, two valid pointers, meter shared calls exactly o
   second[1].missing=1
   const result=score(rows,data.calls,[first,second])
   assert.equal(result.physical.tokens,3600)
+  assert.equal(result.handoff.both,6)
+  assert.equal(result.handoff.comparable,6)
+  assert.equal(result.handoff.unused.tokens,0)
   for(const t of Object.values(result.totals)){
     assert.equal(t.calls,18)
     assert.equal(t.tokens,1080)

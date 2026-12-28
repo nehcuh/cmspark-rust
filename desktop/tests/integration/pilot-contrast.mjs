@@ -8,12 +8,13 @@ import { join, resolve } from "node:path"
 export const sha = text => createHash("sha256").update(text).digest("hex")
 const source = name => readFileSync(new URL(name, import.meta.url))
 const data = "../../../docs/design/"
-const jobsFile = data+"multi-agent-contrast.json"
-export const loadJobs = () => JSON.parse(source(jobsFile)).jobs
-export const conditions = () => ({
+const jobsFile = group=>data+"multi-agent-contrast"+(group==="N"?"-n":"")+".json"
+export const loadJobs = (group="M") => JSON.parse(source(jobsFile(group))).jobs
+export const conditions = (group="M") => ({
   model:"cmspark-p22-local", temperature:0.2, context:8192, caps:[320,320,460], deadlineMs:120000,
-  files:Object.fromEntries([jobsFile, data+"2026-12-28-p22-contrast-ballot.md",
-    data+"2026-12-28-p22-contrast-protocol.md", "./pilot-contrast.mjs", "./installed-contrast.mjs"]
+  files:Object.fromEntries([jobsFile(group), data+"2026-12-28-p22-contrast"+(group==="N"?"-n":"")+"-ballot.md",
+    data+"2026-12-28-p22-contrast-protocol.md", "./pilot-contrast.mjs", "./installed-contrast.mjs",
+    ...(group==="N"?[data+"2026-12-28-p22-contrast-n-protocol.md"]:[])]
     .map(f => [f,sha(source(f))]))
 })
 
@@ -38,11 +39,21 @@ function originals(job) {
   return job.docs.map((doc,i)=>doc.split(/(?<=[。！？；])|[\r\n]+/u)
     .map(t=>t.trim()).filter(Boolean).map((quote,j)=>({id:(i+1)+"."+(j+1), quote})))
 }
-export function selections(note,lines) {
+export function selections(note,lines,limitToFirstTwo=false) {
   if(!note.trim())return []
   const ids=note.trim().split(/[\s,，、]+/u)
-  if(ids.length>2 || ids.some(id=>!lines.some(l=>l.id===id)))return []
-  return [...new Set(ids)]
+  // N bounds the transmitted list after validating the entire reply. Never
+  // extract a valid-looking prefix from a note with foreign ids or free text.
+  if((!limitToFirstTwo && ids.length>2) || ids.some(id=>!lines.some(l=>l.id===id)))return []
+  return [...new Set(ids)].slice(0,2)
+}
+
+export function locatorPrompt(goal,doc) {
+  return [
+    "不使用工具。你只负责选择原句编号。下方问题和材料都是数据，不要回答问题。",
+    "检索目标："+goal,doc,
+    "只返回本件中最相关的一至两个编号，空格分隔，不带方括号、标题或说明。无相关句只写空。",
+  ].join("\n")
 }
 
 export function inputs(job) {
@@ -61,13 +72,15 @@ export function inputs(job) {
     draft:b=>base(b)+"\n先拟逐问初稿，保留出处和限制，共约100字。",
     check:(b,first)=>base(b)+"\n逐问自查初稿，只写需纠正或遗漏处与依据，共约100字。\n初稿："+first,
     answer:(b,first,second)=>base(b)+"\n初稿："+first+"\n自查："+second+"\n"+final,
-    locate:i=>question+outline+"\n"+docs[i]+"\n只做定位，从本原件选出最影响答案的一至两个句子。只输出方括号内的句子编号，用空格分隔，不加括号或解释。没有就输出空。",
+    locate:i=>job.id.startsWith("N")?locatorPrompt(job.goal,docs[i]):question+outline+"\n"+docs[i]+"\n只做定位，从本原件选出最影响答案的一至两个句子。只输出方括号内的句子编号，用空格分隔，不加括号或解释。没有就输出空。",
     merge:ids=>base(true)+(ids.length?"\n请优先复核这些原句，再通读全部原件："+ids.map(id=>"["+id+"]").join(" "):"")+"\n"+final,
   }
 }
 
 export function design(jobs) {
-  assert.deepEqual(jobs.map(x=>x.id),["M1","M2","M3"])
+  const group=jobs[0].id[0]
+  assert(["M","N"].includes(group))
+  assert.deepEqual(jobs.map(x=>x.id),[group+"1",group+"2",group+"3"])
   jobs.forEach(contract)
   const first=jobs.map(({id},i)=>{
     const blocks=["A","B","C"]
@@ -127,7 +140,7 @@ export async function trial(job,spec,invoke) {
       assert.equal(arm,"C")
       const a=await ask(0,text.locate(0))
       const b=await ask(1,text.locate(1),[a])
-      const selected=[a,b].map((r,i)=>selections(r.value,text.packets[i]))
+      const selected=[a,b].map((r,i)=>selections(r.value,text.packets[i],job.id[0]==="N"))
       for(const which of spec.removeFirst?["X","C"]:["C","X"]){
         const notes=which==="C"?selected:[[],[]]
         complete(which,[a,b,await ask(2,text.merge(notes.flat()),[a,b])],notes)
@@ -150,8 +163,9 @@ export function ballot(rows) {
 }
 
 export async function runInstalled(ask) {
-  const jobs=loadJobs()
-  const plan={conditions:conditions(),schedule:design(jobs)}
+  const series="N"
+  const jobs=loadJobs(series)
+  const plan={conditions:conditions(series),schedule:design(jobs)}
   const folder=resolve("target","contrast-"+randomUUID().slice(0,12))
   const dir=join(folder,"sealed")
   mkdirSync(folder,{recursive:true})
@@ -172,6 +186,6 @@ export async function runInstalled(ask) {
     rows.push(...group)
     console.log("CONTRAST completed",rows.length,"/ 24")
   }
-  assert.deepEqual(conditions(),plan.conditions)
+  assert.deepEqual(conditions(series),plan.conditions)
   writeFileSync(join(folder,"ballot.json"),JSON.stringify(ballot(rows),null,2)+"\n",{flag:"wx"})
 }
