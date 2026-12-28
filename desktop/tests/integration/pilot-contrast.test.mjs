@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import test from "node:test"
 import { ballot, conditions, contract, design, inputs, loadJobs, sealed, selections, sha, trial } from "./pilot-contrast.mjs"
 import { replay, score } from "./score-contrast-pilot.mjs"
@@ -103,6 +104,49 @@ async function fixture(set=jobs){
   }
   return {plan,calls,rows:sealed(rows),lines,masked:ballot(rows)}
 }
+
+for(const series of ["P","Q","R"])test(series+" adds six direct answers and shares the frozen guide across arms",async()=>{
+  const set=loadJobs(series)
+  const data=await fixture(set)
+  const key="../../src/store/delivery/answers.txt"
+  const guide=readFileSync(new URL(series==="P"?"./answers-p.txt":key,import.meta.url))
+  const {files}=data.plan.conditions
+  assert.equal(files[key],sha(guide))
+  if(series==="P"){
+    assert.equal(files[key],"4e8db24545fc28e106223dc9ca6106e0dd6c57f9c1b775bdeb9d568e3a542969")
+    files["./pilot-contrast.mjs"]="08e246db976df6b1cd778f5802b0c0b78724871280b348017b50fe9213e6a33c"
+  }else if(series==="Q"){
+    assert.equal(files[key],"4af46174dcd90dafefc3d8bcfa16a55a111eb456fd4fdaf275c9d8debfe6d7c7")
+    files["./pilot-contrast.mjs"]="7d56fb07594ef722e18e43ce3d3c4d9ba1170b79f9b9c33826ef8ae40e89720e"
+  }
+  const rows=await replay(data)
+  assert.equal(data.calls.length,66)
+  assert.equal(rows.length,30)
+  const direct=rows.filter(r=>r.arm==="S")
+  assert.equal(direct.length,6)
+  for (const r of direct){
+    const text=inputs(set.find(j=>j.id===r.id))
+    assert.equal(r.finalHash,sha(text.short()))
+    assert.equal(r.calls,1)
+    assert.equal(r.cost,60)
+    assert(!/初稿：|验收步骤|自查：/.test(text.short()))
+    assert(!/实测范围及未知/.test(text.short()))
+    for(const p of [text.short(),text.merge([]),text.answer(true,"",""),text.answer(false,"","")])
+      assert(p.includes(guide.toString().trim()))
+  }
+  const grades=data.masked.map(({code})=>({code,claims:1,traced:1,missing:0,wrong:0,critical:false,note:"完整"}))
+  const r=score(rows,data.calls,[grades,grades])
+  assert.equal(r.totals.S.calls,6)
+  assert.equal(r.pairs.CS.same,6)
+  assert.equal(r.physical.calls,66)
+  assert.equal(Object.values(r.totals).reduce((a,x)=>a+x.calls,0),78)
+  for(const name of [key,"./pilot-contrast.mjs","../../../docs/design/2026-12-28-p22-contrast-"+series.toLowerCase()+"-protocol.md"]){
+    const bad=structuredClone(data)
+    assert(files[name])
+    bad.plan.conditions.files[name]=sha("changed")
+    await assert.rejects(replay(bad))
+  }
+})
 
 test("metered empty locators have a visible notice, never fed to the next step",async()=>{
   const data=await fixture(loadJobs("N"))

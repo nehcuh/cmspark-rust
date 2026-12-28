@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { DatabaseSync } from "node:sqlite"
-import { ballot, conditions, inputs, loadJobs, sealed, sha, trial } from "./pilot-contrast.mjs"
+import { ballot, conditions, hasBrief, inputs, loadJobs, sealed, sha, trial } from "./pilot-contrast.mjs"
 
 export function loadTrial(dir,qa) {
   const read=name=>readFileSync(join(dir,name),"utf8").trimEnd()
@@ -15,7 +15,7 @@ export function loadTrial(dir,qa) {
     return {
       plan:JSON.parse(read("sealed/plan.json")),masked:JSON.parse(read("ballot.json")),
       calls:log("calls"), rows:log("rows"),
-      lines:db.prepare("SELECT thread,user,state,body FROM lines ORDER BY id LIMIT 123").all(),
+      lines:db.prepare("SELECT thread,user,state,body FROM lines ORDER BY id LIMIT 135").all(),
     }
   } finally {db.close()}
 }
@@ -32,9 +32,11 @@ function checkSchedule(schedule,jobs) {
     assert.deepEqual(s.order,[...first.order].reverse())
     const offset=jobs.findIndex(j=>j.id===s.id)
     assert(offset>=0)
-    const order="ABCAB".slice(offset,offset+3).split("")
+    const short=hasBrief(s.id[0])
+    const blocks=short?"ASBC":"ABC"
+    const order=(blocks+blocks).slice(offset,offset+blocks.length).split("")
     assert.deepEqual(s.order,s.round?order.reverse():order)
-    assert.deepEqual(Object.keys(s.codes).sort(),["A","B","C","X"])
+    assert.deepEqual(Object.keys(s.codes).sort(),short?["A","B","C","S","X"]:["A","B","C","X"])
     for(const code of Object.values(s.codes)){
       assert.match(code,/^[0-9a-f]{8}-[0-9a-f]{3}$/)
       assert(!codes.has(code))
@@ -55,6 +57,13 @@ export async function replay({plan,masked,calls,rows,lines}) {
     expected.files["./pilot-contrast.mjs"]=mHash
     expected.files["./installed-contrast.mjs"]="88ba0f7bc39cec2fd61e8c38171c9825584c89a868870a86db1d869dd2e5bb1c"
   }
+  const frozen={
+    N:"ace6c848bf741a764e045ad2471f27b584533d2ade5c808e0ffd6254e4acfad3",
+    P:"08e246db976df6b1cd778f5802b0c0b78724871280b348017b50fe9213e6a33c",
+    Q:"7d56fb07594ef722e18e43ce3d3c4d9ba1170b79f9b9c33826ef8ae40e89720e",
+  }[series]
+  if(frozen && plan.conditions.files["./pilot-contrast.mjs"]===frozen)
+    expected.files["./pilot-contrast.mjs"]=frozen
   assert.deepEqual(plan.conditions,expected)
   checkSchedule(plan.schedule,jobs)
   assert.equal(lines.length,(calls.length+1)*2)
@@ -91,7 +100,7 @@ export async function replay({plan,masked,calls,rows,lines}) {
   return derived
 }
 
-function gradeMap(grades,masked) {
+export function gradeMap(grades,masked) {
   assert(Array.isArray(grades) && grades.length===masked.length)
   const map=new Map()
   for(const g of grades){
@@ -154,7 +163,8 @@ export function score(rows,calls,reviews) {
       disagree:grades[0].pass!==grades[1].pass}
   })
   const totals={}
-  for(const arm of "ABCX"){
+  const hasShort=rows.some(r=>r.arm==="S")
+  for(const arm of hasShort?"SABCX":"ABCX"){
     const rs=results.filter(r=>r.arm===arm)
     const raw=rows.filter(r=>r.arm===arm)
     totals[arm]={passed:rs.filter(r=>r.pass).length,critical:rs.filter(r=>r.critical).length,
@@ -166,7 +176,7 @@ export function score(rows,calls,reviews) {
         [k,sum(rs,r=>Number(m.get(r.code)[k]))])))}
   }
   const pairs={}
-  for(const key of ["BA","CX","CB","CA"]){
+  for(const key of ["BA","CX","CB","CA",...(hasShort?["CS","AS","BS","XS"]:[])]){
     const diff=results.filter(r=>r.arm===key[0]).map(r=>{
       const other=results.find(x=>x.arm===key[1]&&x.round===r.round&&x.id===r.id)
       return Number(r.pass)-Number(other.pass)
