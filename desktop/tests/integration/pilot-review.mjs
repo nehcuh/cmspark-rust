@@ -5,38 +5,53 @@ import assert from "node:assert/strict"
 import { createHash, randomInt } from "node:crypto"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { cases } from "./installed-blind-pilot.mjs"
+import * as pilot from "./installed-blind-pilot.mjs"
 
 const [folder, output] = process.argv.slice(2)
 assert(folder && output, "请指定试验目录和新 HTML 文件路径。")
 const load = name => readFileSync(join(folder, name), "utf8").replace(/^\uFEFF/, "")
 const planPath = "sealed/plan.json"
 const plan = existsSync(join(folder,planPath)) ? JSON.parse(load(planPath)) : undefined
-const sourceJobs = cases(!!plan?.recheckHash)
-if (plan) assert.equal(plan.jobsHash, createHash("sha256").update(JSON.stringify(sourceJobs)).digest("hex"),"试验材料有变化")
+const digest = data => createHash("sha256").update(data, "utf8")
+const withClaims = plan?.claimsHash != null
+if (withClaims) {
+  assert.equal(plan.claimsHash, digest(pilot.claimsGuide).digest("hex"), "逐项核查指引有变化。")
+  assert.equal(plan.recheckHash, digest(pilot.recheck).digest("hex"), "回查指引有变化。")
+  assert.equal(plan.scopeHash, digest(pilot.scope).digest("hex"), "来源范围有变化。")
+}
+const sourceJobs = pilot.cases(!!plan?.recheckHash, withClaims)
+if (plan) assert.equal(plan.jobsHash, digest(JSON.stringify(sourceJobs)).digest("hex"),"试验材料有变化")
 const jobs = new Map(sourceJobs.map(job => [job.id, job]))
 const ballots = new Map()
 const groups = new Map()
+const lookups = []
 for (const file of ["synthetic.json", "transfer.json"]) {
   const items = JSON.parse(load(file))
   assert(Array.isArray(items), "答卷应为数组。")
   for (const { id, code, answer } of items) {
-    if (id === "S1") continue
+    if (id === "S1" && !plan) continue
     assert(jobs.has(id) && typeof code === "string" && code && !ballots.has(code), "未知题目或重复答卷。")
+    assert.equal(id.startsWith("S"), file === "synthetic.json", "答卷所属题组有误。")
     assert(typeof answer === "string", "答卷内容应为文字。")
     ballots.set(code, { id, answer })
   }
 }
 
-const digest = data => createHash("sha256").update(data, "utf8")
+let attempted = 0
 for (const line of load("sealed/attempts.jsonl").split(/\r?\n/)) {
   if (!line.trim()) continue
   const { id, code, repeat, method, calls, wallMs, failure, answerHash } = JSON.parse(line)
-  if (id === "S1" && method === "lookup") continue
+  if (plan) assert.deepEqual({ id, repeat, method, code }, plan.plan[attempted++], "试验记录与封存计划不一致。")
+  if (id === "S1" && method === "lookup" && !plan) continue
   const ballot = ballots.get(code)
   assert(ballot && ballot.id === id, "答卷与试验记录不一致。")
   ballots.delete(code)
-  if (answerHash) assert.equal(digest(ballot.answer).digest("hex"), answerHash, "答卷已变化。")
+  if (plan || answerHash) assert.equal(digest(ballot.answer).digest("hex"), answerHash, "答卷已变化。")
+  if (id === "S1") {
+    assert.equal(method, "lookup", "直接摘录题不能参与方法对比。")
+    lookups.push(repeat)
+    continue
+  }
   assert([0, 1].includes(repeat) && ["self", "split"].includes(method) && Array.isArray(calls))
   const job = jobs.get(id)
   const key = JSON.stringify([repeat, id])
@@ -59,6 +74,11 @@ for (const line of load("sealed/attempts.jsonl").split(/\r?\n/)) {
   })
 }
 assert(groups.size && !ballots.size, "缺少可复核的配对记录。")
+if (plan) {
+  assert.equal(attempted, plan.plan.length, "封存计划中的答卷未全部交回。")
+  assert.deepEqual(lookups.sort(), [0, 1], "直接摘录题缺失或重复。")
+  assert.equal(groups.size, (jobs.size - 1) * 2, "存在整轮缺失的题目。")
+}
 const cards = [...groups.values()].sort((a, b) =>
   a.repeat - b.repeat || a.id.localeCompare(b.id, "en", { numeric: true }))
 for (const card of cards) {

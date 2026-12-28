@@ -19,6 +19,7 @@ mod blind;
 mod drafts;
 #[cfg(test)]
 mod expert_review_tests;
+mod handoff;
 #[cfg(test)]
 mod tests;
 mod view;

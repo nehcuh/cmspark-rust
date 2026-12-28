@@ -341,6 +341,13 @@ impl Workspace {
             .child(header)
             .when(item.can_combine_handback, |card| {
                 let id = item.confirmation_id.clone();
+                let scope = match item.material_handoff_step.as_deref() {
+                    Some("A") => "步骤 A 仅交接下方变更清单。",
+                    Some("B") => "步骤 B 仅交接下方测试记录。",
+                    Some("C") => "步骤 C 仅交接下方验收规则。",
+                    Some("D") => "步骤 D 仅交接下方原件字段、规则正文和已复核摘录，不授权发布。",
+                    _ => "仅启动下方步骤。",
+                };
                 card.child(
                     h_flex().w_full().gap_2().flex_wrap().items_center()
                         .child(Button::new("desktop-launch-with-handback")
@@ -350,7 +357,7 @@ impl Workspace {
                                 s.launch_with_handback(&id, cx);
                             })))
                         .child(div().flex_1().min_w(px(175.)).text_size(px(12.))
-                            .child("仅限本步骤。5 分钟内允许下方模型收取报告首段一次（最多 2000 字）。后续分页、复核和结项仍要确认。"))
+                            .child(format!("{scope}启动后 5 分钟内，下方模型可收取本次报告首段一次（最多 2000 字）。后续分页、重试、复核和结项仍需确认。")))
                 )
             });
         // Render the immutable receiver bound to the pending confirmation (`P1-A`),

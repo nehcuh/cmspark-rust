@@ -279,7 +279,7 @@ pub(super) fn prepare(
     prepare_args(db, parent, &call.name, &mut call.args, receiver, scope)
 }
 
-fn handoff_receiver(receiver: &store::taints::Receiver) -> Result<Value> {
+pub(super) fn handoff_receiver(receiver: &store::taints::Receiver) -> Result<Value> {
     let url = url::Url::parse(&receiver.normalized_base).map_err(|_| "MODEL_UNAVAILABLE")?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err("MODEL_UNAVAILABLE".into());
@@ -327,8 +327,7 @@ fn build_worker_specs<'a>(
     };
     let scope = if planned
         && args["plan_task_id"] == "D"
-        && args.get("handoff_receiver").is_some()
-        && goal.lines().any(|line| line == "逐项回查原件")
+        && args["approved_material_handoff"].is_string()
     {
         "逐项回查下方所列原件，摘录仅供定位。严格按末尾格式逐行作答，不添加评语或其他内容。"
     } else if planned {
@@ -492,7 +491,7 @@ fn prepare_args(
     scope: &store::fleet::MaterialScope,
 ) -> Result<()> {
     db.check_coverage_scope(parent, scope, receiver, name, args)?;
-    if args.get("reviewed_materials").is_some() {
+    if args.get("reviewed_materials").is_some() || args.get("approved_material_handoff").is_some() {
         return Err(INVALID.into());
     }
     if name == "cooperation_plan" && args.get("material_review").is_some() {
@@ -529,11 +528,14 @@ fn prepare_args(
         if let Some(index) = db.plan_index(parent, args)? {
             args["index_read"] = json!(index);
         }
-        let (brief, handoff) = db.reviewed_plan_brief(parent, args)?;
-        if handoff {
+        let launch = db.reviewed_launch(parent, args)?;
+        if launch.requires_receiver {
             args["handoff_receiver"] = handoff_receiver(receiver.ok_or("MODEL_UNAVAILABLE")?)?;
         }
-        args["approved_brief"] = json!(brief);
+        if let Some(stamp) = launch.material_handoff {
+            args["approved_material_handoff"] = json!(stamp);
+        }
+        args["approved_brief"] = json!(launch.brief);
     }
     if claim || matches!(name, "spawn_worker" | "spawn_expert_team") {
         db.check_board_open(parent)?;
@@ -595,6 +597,7 @@ pub(super) fn validate_model_args(tool: &str, args: &Value) -> Result<bool> {
     if obj.contains_key("reviewed_experts")
         || obj.contains_key("reviewed_board")
         || obj.contains_key("approved_brief")
+        || obj.contains_key("approved_material_handoff")
         || obj.contains_key("handoff_receiver")
     {
         return Err(INVALID.into());
@@ -973,6 +976,7 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
             "plan_task_id",
             "plan_task_attempt",
             "approved_brief",
+            "approved_material_handoff",
             "handoff_receiver",
             "index_read",
         ],
@@ -1117,7 +1121,7 @@ pub(super) fn preview(tool: &str, args: &Value) -> Result<Option<(&'static str, 
         }
         if let Some(stamp) = args.get("handoff_receiver") {
             let recipient = label(stamp, "label", 2048)?;
-            if args["plan_task_id"] == "D" && brief.lines().any(|l| l == "逐项回查原件") {
+            if args["plan_task_id"] == "D" && args["approved_material_handoff"].is_string() {
                 if let Some(range) = brief
                     .lines()
                     .next()

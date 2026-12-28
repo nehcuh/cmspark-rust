@@ -7,6 +7,7 @@ import { installFleetUI } from "./installed-fleet-steps.mjs"
 
 const { materials } = JSON.parse(readFileSync(new URL("../../../docs/design/multi-agent-pilot.json", import.meta.url), "utf8"))
 const documents = { A: "change-2", B: "test-2", C: "rule-1" }
+const combined = process.argv.includes("--combine-handback")
 const heldBack = "未选的内部补充-" + randomUUID()
 const cited = source => "材料 " + source.id + " 版本 " + source.revision
 const text = message => Array.isArray(message.content)
@@ -154,6 +155,14 @@ function action(type, key, prompt) {
     answer: "已启动" + title, child: key, childLabel: results[key] || "核对报告 " + key,
     receive(data) {
       assert(data.worker_id && data.started && !reports.has(key))
+      if (combined) {
+        const grant = data.handback_once
+        assert.equal(grant?.worker_id, data.worker_id)
+        assert.equal(grant.request, "collect_handback")
+        assert.equal(grant.max_chars, 2000)
+        assert.equal(grant.expires_in_seconds, 300)
+        assert.equal(grant.automatic_dispatch, false)
+      } else assert.equal(data.handback_once, undefined)
       reports.set(key, { worker: data.worker_id, run: data.orchestrator_run_id, parent: data.parent_thread_id })
     },
   }
@@ -177,6 +186,7 @@ function action(type, key, prompt) {
     prompt: "请收取" + title + "的报告", name: "collect_handback",
     args: { worker_id: report.worker }, answer: "已收取" + title + "的报告，尚未复核。",
     receive(data) {
+      assert.equal(data.used_handback_once, combined ? true : undefined)
       const receipt = data.task_result
       assert.equal(receipt.plan_id, coverage.id)
       assert.equal(receipt.plan_task_id, key)
@@ -269,6 +279,7 @@ export function fleetReply(request) {
 
 export function addFleetSteps(steps, ui) {
   installFleetUI(steps, ui, {
+    combined,
     begin(type, key, prompt) {
       assert(!pending)
       pending = action(type, key, prompt)

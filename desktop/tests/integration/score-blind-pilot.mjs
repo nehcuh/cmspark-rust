@@ -4,24 +4,33 @@ import { createHash } from "node:crypto"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import assert from "node:assert/strict"
-import { cases, scope, recheck, model as expectedModel } from "./installed-blind-pilot.mjs"
+import * as pilot from "./installed-blind-pilot.mjs"
 
 const [root,out,...files]=process.argv.slice(2)
 const read=f=>JSON.parse(readFileSync(f,"utf8").replace(/^\uFEFF/,""))
 const hash=v=>createHash("sha256").update(v).digest("hex")
-const {plan,srcHash,scopeHash,recheckHash,jobsHash,model,caps}=read(join(root,"sealed","plan.json"))
-const jobs=cases(!!recheckHash)
-assert.equal(model,expectedModel)
+const {plan,srcHash,scopeHash,recheckHash,claimsHash,jobsHash,model,caps}=read(join(root,"sealed","plan.json"))
+const withClaims=claimsHash!=null
+if(withClaims) {
+  assert(recheckHash,"missing review guidance")
+  assert.equal(claimsHash,hash(pilot.claimsGuide),"changed claims guidance")
+}
+const jobs=pilot.cases(!!recheckHash,withClaims)
+assert.equal(model,pilot.model)
 assert.deepEqual(caps,[320,320,460])
 if(recheckHash) {
-  assert.equal(recheckHash,hash(recheck),"changed review guidance")
+  assert.equal(recheckHash,hash(pilot.recheck),"changed review guidance")
   assert(scopeHash)
 }
-if(scopeHash)assert.equal(hash(scope),scopeHash,"changed source instructions")
+if(scopeHash)assert.equal(hash(pilot.scope),scopeHash,"changed source instructions")
 assert.equal(jobsHash,hash(JSON.stringify(jobs)),"changed materials")
 assert.equal(srcHash,hash(readFileSync(new URL("./installed-blind-pilot.mjs",import.meta.url))),"changed prompts")
 const rows=readFileSync(join(root,"sealed","attempts.jsonl"),"utf8").trim().split("\n").map(s=>JSON.parse(s))
-const cards=["synthetic","transfer"].flatMap(name=>read(join(root,name+".json")))
+const cards=["synthetic","transfer"].flatMap(name=>{
+  const batch=read(join(root,name+".json"))
+  assert(batch.every(c=>c.id.startsWith("S")===(name==="synthetic")),"wrong ballot file")
+  return batch
+})
 const votes=files.flatMap(read)
 const indexes=xs=>xs.map(v=>v.code).sort()
 assert.equal(new Set(indexes(plan)).size,plan.length)
@@ -60,7 +69,8 @@ const results=rows.map(({id,repeat,method,code,calls,wallMs,failure,confirmation
     price:null,humanReviewMs:null,humanReworkMs:null,failure:failure??null,note}
 })
 const summary=[]
-for(const group of recheckHash?["S1","S","N"]:["S1","S","R","T"])for(const method of group==="S1"?["lookup"]:["self","split"]){
+const groups=withClaims?["S1","S","N","V"]:recheckHash?["S1","S","N"]:["S1","S","R","T"]
+for(const group of groups)for(const method of group==="S1"?["lookup"]:["self","split"]){
   const subset=results.filter(r=>r.method===method && r.id.startsWith(group))
   const counts=Object.fromEntries(["correct","claims","traced","missing","wrong","wallMs","calls","input","output"]
     .map(k=>[k,total(subset,k)]))
@@ -69,7 +79,7 @@ for(const group of recheckHash?["S1","S","N"]:["S1","S","R","T"])for(const metho
 }
 mkdirSync(out,{recursive:true})
 const write=(name,text)=>writeFileSync(join(out,name),text,{flag:"wx"})
-write("results.json",JSON.stringify({srcHash,scopeHash,recheckHash,jobsHash,model,caps,summary,results},null,2)+"\n")
+write("results.json",JSON.stringify({srcHash,scopeHash,recheckHash,claimsHash,jobsHash,model,caps,summary,results},null,2)+"\n")
 const lines=["# 同预算逐次判分","",
   "每行是一次完整尝试。单为同一助手草拟、自查、修订，组为分区摘录后汇总。S1 仅作直接摘录检查。耗时为可见侧栏的墙钟时间，包含切换对话、重新核对和调用。输入、输出按本机模型回报计算。费用和人工查证返工时间未测。","",
   "| 题目 | 轮 | 方法 | 盲号 | 正确 | 严重 | 出处 | 漏项 | 错判 | 秒 | 调用 | 输入 | 输出 | 复核意见 |",

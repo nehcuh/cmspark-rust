@@ -2,6 +2,26 @@
 //! are derived from the journal. A panel snapshot cannot mint a receipt.
 use super::{plan::Plan, *};
 
+pub(crate) struct ReviewedLaunch {
+    pub brief: String,
+    pub requires_receiver: bool,
+    pub material_handoff: Option<String>,
+}
+
+// Bind the one-shot choice to this step's original documents and reviewed
+// inputs (including message IDs and report versions), never to prompt text.
+fn material_handoff(plan: &Plan, task: &str) -> Result<Option<String>> {
+    let Some(binding) = &plan.materials else {
+        return Ok(None);
+    };
+    let inputs = plan.reviewed_inputs(task)?;
+    let bytes = serde_json::to_vec(&(task, binding, inputs)).map_err(|_| "PLAN_UNAVAILABLE")?;
+    Ok(Some(hex::encode(ring::digest::digest(
+        &ring::digest::SHA256,
+        &bytes,
+    ))))
+}
+
 impl Store {
     pub(crate) fn fleet_summary(&self, frame: &mut Value) -> Result<()> {
         let mut runs = Vec::new();
@@ -339,36 +359,84 @@ impl Store {
         Ok(self.reviewed_plan_brief(owner, args)?.0)
     }
 
+    #[cfg(test)]
     pub(crate) fn reviewed_plan_brief(&self, owner: i64, args: &Value) -> Result<(String, bool)> {
+        let launch = self.reviewed_launch(owner, args)?;
+        Ok((launch.brief, launch.requires_receiver))
+    }
+
+    pub(crate) fn reviewed_launch(&self, owner: i64, args: &Value) -> Result<ReviewedLaunch> {
         self.check_board_open(owner)?;
         let mut plan = self.current_plan(owner)?;
         let mut preview = plan.preview(args)?;
+        let task = args["plan_task_id"].as_str().ok_or("NO_TASK")?;
         if let Some(binding) = &plan.materials {
-            binding.append_inputs(
-                self,
-                owner,
-                args["plan_task_id"].as_str().ok_or("NO_TASK")?,
-                &mut preview,
-            )?;
+            binding.append_inputs(self, owner, task, &mut preview)?;
         }
-        let handoff = self.check_handoff_sources(
-            owner,
-            &plan,
-            args["plan_task_id"].as_str().ok_or("NO_TASK")?,
-        )?;
+        let handoff = self.check_handoff_sources(owner, &plan, task)?;
+        let material_handoff = material_handoff(&plan, task)?;
         plan.start(args, "validation-only")?;
-        Ok((preview, handoff || plan.materials.is_some()))
+        Ok(ReviewedLaunch {
+            brief: preview,
+            requires_receiver: handoff || material_handoff.is_some(),
+            material_handoff,
+        })
+    }
+
+    // A normal, explicitly confirmed collection remains available to recover
+    // stale work. Only the optional first-page permission needs this check.
+    pub(crate) fn check_first_handback(
+        &self,
+        owner: i64,
+        worker: &str,
+        task: &str,
+        receiver: &taints::Receiver,
+        expected: Option<&str>,
+    ) -> Result<()> {
+        // A partially read report still looks pending to the board.
+        if !self
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_workers w
+             JOIN host_threads h ON h.thread=w.child
+             WHERE w.parent=? AND h.public_id=? AND w.collected IS NULL
+               AND w.released IS NULL AND NOT w.paused
+               AND NOT EXISTS(SELECT 1 FROM native_receipts WHERE child=w.child))",
+                params![owner, worker],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(db_error)?
+        {
+            return Err("REPORT_UNAVAILABLE".into());
+        }
+        let (plan, _) = self
+            .load_cooperation_readonly(owner)?
+            .ok_or("PLAN_NOT_FOUND")?;
+        if let Some(binding) = &plan.materials {
+            binding.require_current(self, owner)?;
+            self.check_receiver_disclosure(receiver, &self.fleet_artifact_taints(owner)?, false)?;
+        }
+        let handoff = self.check_handoff_sources(owner, &plan, task)?;
+        if (handoff && expected.is_none()) || material_handoff(&plan, task)?.as_deref() != expected
+        {
+            return Err("PLAN_CHANGED".into());
+        }
+        Ok(())
     }
 
     pub(super) fn start_planned(&self, owner: i64, args: &Value, worker: &str) -> Result<()> {
         let mut plan = self.current_plan(owner)?;
-        let (brief, handoff) = self.reviewed_plan_brief(owner, args)?;
-        if args["approved_brief"] != brief {
+        let launch = self.reviewed_launch(owner, args)?;
+        if args["approved_brief"] != launch.brief
+            || args.get("approved_material_handoff").is_some_and(|stamp| {
+                !stamp.is_string() || stamp.as_str() != launch.material_handoff.as_deref()
+            })
+        {
             return Err("PLAN_CHANGED".into());
         }
         // The host compares the approved receiver to the worker's endpoint.
         // Do not let a missing approval bypass that comparison.
-        if handoff && !args["handoff_receiver"]["fingerprint"].is_string() {
+        if launch.requires_receiver && !args["handoff_receiver"]["fingerprint"].is_string() {
             return Err("缺少接收模型确认，请重新核对交接范围。".into());
         }
         plan.start(args, worker)?;

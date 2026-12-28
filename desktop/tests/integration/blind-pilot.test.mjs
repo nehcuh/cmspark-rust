@@ -1,6 +1,14 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { cases, design, execute } from "./installed-blind-pilot.mjs"
+import { spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { cases, design, execute, claimsGuide, model, recheck, scope } from "./installed-blind-pilot.mjs"
+
+const hash = value => createHash("sha256").update(value).digest("hex")
 
 test("counterbalance every paired task, never dispatch a team for a lookup",()=>{
   const plan = design(cases())
@@ -101,3 +109,140 @@ test("single assistant can question its first draft and redo the full analysis a
   })
   assert.equal(value,"memo-5")
 })
+
+test("claims keeps prior cases, identical synthetic prompts and the same authorized final sources", async () => {
+  const prior = cases(true)
+  const jobs = cases(true, true)
+  assert.equal(hash(JSON.stringify(jobs.slice(0, prior.length))), hash(JSON.stringify(prior)))
+  assert.deepEqual(jobs.slice(prior.length).map(j => j.id), ["V1", "V2", "V3", "V4"])
+  for (const job of jobs) {
+    const synthetic = job.id.startsWith("S")
+    if (!synthetic) {
+      assert.deepEqual(job.partitions, [[0, 2], [1, 3], []])
+      assert.equal(job.originals.length, 4)
+    }
+    for (const method of job.id === "S1" ? ["lookup"] : ["self", "split"]) {
+      const sent = []
+      await execute(job, method, async (stage, prompt) => {
+        assert(!/judgeOnly|OTHER-9135|neverShare|allowedByBranch/.test(prompt))
+        assert.equal(prompt.includes(claimsGuide), !synthetic && stage === 2)
+        if (!synthetic) {
+          assert(prompt.includes(scope))
+          if (stage === 2) {
+            assert(prompt.includes(recheck))
+            for (const source of job.originals) assert(prompt.includes(source))
+          } else {
+            job.docs.forEach((source, i) => {
+              assert.equal(prompt.includes(source), method === "self" || job.partitions[stage].includes(i))
+            })
+          }
+        }
+        sent.push([stage, hash(prompt)])
+        return "memo-" + stage
+      }, true, true)
+      if (synthetic) {
+        const original = []
+        await execute(job, method, async (stage, prompt) => {
+          original.push([stage, hash(prompt)])
+          return "memo-" + stage
+        }, true, false)
+        assert.deepEqual(sent, original)
+      } else assert.deepEqual(sent.map(([stage]) => stage), [0, 1, 2])
+    }
+  }
+})
+
+test("claims handoff accepts only verbatim lines from the cited source in the assigned partition", async () => {
+  const docs = ["甲方原文片段", "乙方原文片段", "丙方原文片段", "丁方原文片段"]
+  const job = { id: "V-test-only", goal: "核对原文", docs, originals: docs.slice(),
+    partitions: [[0, 2], [1, 3], []], judgeOnly: "private-criterion" }
+  const answer = await execute(job, "split", async (stage, prompt) => {
+    assert(!/V-test-only|private-criterion/.test(prompt))
+    if (stage === 0) return "【M1】甲方原文\n【M1】编造内容\n【M2】乙方原文\n【M3】甲方原文\n无编号"
+    if (stage === 1) return "【M4】丁方原文\n【M9】未知来源"
+    assert(docs.every(source => prompt.includes(source)))
+    const notes = prompt.slice(prompt.lastIndexOf(docs[3]) + docs[3].length)
+    assert(notes.includes("【M1】甲方原文") && notes.includes("【M4】丁方原文"))
+    assert(!/编造内容|乙方原文|【M3】甲方原文|无编号|未知来源/.test(notes))
+    return "complete"
+  }, true, true)
+  assert.equal(answer, "complete")
+})
+
+for (const withClaims of [false, true]) {
+  test(`sealed original-source run with claims=${withClaims} scores separate ballots and reviews every pair`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), "cmspark-originals-"))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    mkdirSync(join(dir, "sealed"))
+    const write = (file, value) => writeFileSync(join(dir, file), JSON.stringify(value))
+    const run = (script, out, ...files) => spawnSync(process.execPath, [
+      fileURLToPath(new URL(script, import.meta.url)), dir, join(dir, out), ...files.map(f => join(dir, f))
+    ], { encoding: "utf8", windowsHide: true })
+    const jobs = cases(true, withClaims)
+    const caps = [320, 320, 460]
+    const plan = design(jobs)
+    const seal = { plan, model, caps, srcHash: hash(readFileSync(new URL("./installed-blind-pilot.mjs", import.meta.url))),
+      scopeHash: hash(scope), recheckHash: hash(recheck), jobsHash: hash(JSON.stringify(jobs)),
+      ...(withClaims ? { claimsHash: hash(claimsGuide) } : {}) }
+    write("sealed/plan.json", seal)
+    const rows = [], cards = []
+    const votes = { S: [], N: [], V: [] }
+    for (const spec of plan) {
+      const { id, method, code, repeat } = spec
+      const calls = []
+      const answer = await execute(jobs.find(j => j.id === id), method, async stage => {
+        calls.push({ stage, seed: 22700 + repeat * 10 + stage, cap: caps[stage], input: 50, output: 10 })
+        return "mock reply"
+      }, true, withClaims)
+      cards.push({ id, code, answer })
+      rows.push({ ...spec, calls, wallMs: 250, confirmations: 0, userWaitMs: 0, answerHash: hash(answer) })
+      votes[id[0]].push({ code, claims: 1, traced: 1, missing: 0, critical: false, note: "test",
+        wrong: Number(id === "V1" && method === "self") })
+    }
+    assert.deepEqual([votes.S.length, votes.N.length, votes.V.length], [26, 16, withClaims ? 16 : 0])
+    const attempts = records => writeFileSync(join(dir, "sealed/attempts.jsonl"), records.map(r => JSON.stringify(r)).join("\n"))
+    attempts(rows)
+    write("synthetic.json", cards.filter(c => c.id.startsWith("S")))
+    const transfer = cards.filter(c => !c.id.startsWith("S"))
+    write("transfer.json", transfer)
+    const groups = withClaims ? ["V", "S", "N"] : ["S", "N"]
+    for (const group of groups) write(group + ".json", votes[group])
+    const score = out => run("./score-blind-pilot.mjs", out, ...groups.map(g => g + ".json"))
+    const review = file => run("./pilot-review.mjs", file)
+    const scored = score("report")
+    assert.equal(scored.status, 0, scored.stderr)
+    const report = JSON.parse(readFileSync(join(dir, "report/results.json"), "utf8"))
+    assert.equal(report.claimsHash, seal.claimsHash)
+    assert.equal(report.results.length, withClaims ? 58 : 42)
+    const counts = report.summary.filter(r => ["N", "V"].includes(r.group)).map(r => [r.group, r.method, r.n, r.correct])
+    const expected = [["N", "self", 8, 8], ["N", "split", 8, 8]]
+    if (withClaims) expected.push(["V", "self", 8, 6], ["V", "split", 8, 8])
+    assert.deepEqual(counts, expected)
+    const reviewed = review("review.html")
+    assert.equal(reviewed.status, 0, reviewed.stderr)
+    const html = readFileSync(join(dir, "review.html"), "utf8")
+    const pairs = [...html.matchAll(/"id":"(\w+)","repeat":([01])/g)].map(m => m[1] + "-" + m[2])
+    assert.equal(pairs.length, withClaims ? 28 : 20)
+    assert.deepEqual(pairs.sort(), jobs.filter(j => j.id !== "S1").flatMap(j => [j.id + "-0", j.id + "-1"]).sort())
+    if (!withClaims) return
+    write("V.json", [...votes.V.slice(1), votes.V[1]])
+    assert.match(score("duplicate").stderr, /missing or repeated attempts/)
+    write("V.json", votes.V)
+    for (const [key, error, message] of [
+      ["claimsHash", /changed claims guidance/, /逐项核查指引有变化/],
+      ["scopeHash", /changed source instructions/, /来源范围有变化/],
+      ["recheckHash", /changed review guidance/, /回查指引有变化/],
+    ]) {
+      write("sealed/plan.json", { ...seal, [key]: hash("changed") })
+      assert.match(score(key).stderr, error)
+      assert.match(review(key + ".html").stderr, message)
+    }
+    const keep = row => row.id !== "V4" || row.repeat !== 1
+    const remaining = plan.filter(keep)
+    write("sealed/plan.json", { ...seal, plan: remaining })
+    attempts(rows.filter(keep))
+    write("transfer.json", transfer.filter(c => remaining.some(r => r.code === c.code)))
+    assert.match(review("omitted.html").stderr, /整轮缺失/)
+    assert.notEqual(score("omitted").status, 0)
+  })
+}

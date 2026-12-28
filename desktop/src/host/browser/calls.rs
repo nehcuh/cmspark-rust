@@ -149,6 +149,7 @@ impl Pending {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingConfirmationView {
     pub can_combine_handback: bool,
+    pub material_handoff_step: Option<String>,
     pub(in crate::host) peer: u64,
     pub confirmation_id: String,
     pub thread: String,
@@ -487,6 +488,10 @@ impl Calls {
                         && p.remote_notice.is_none()
                         && matches!(req.local, Some(super::library::Read::Fleet))
                         && super::super::fleet::can_combine_handback(req.name, &req.params),
+                    material_handoff_step: req.params["approved_material_handoff"]
+                        .as_str()
+                        .and_then(|_| req.params["plan_task_id"].as_str())
+                        .map(str::to_owned),
                     peer: p.peer,
                     confirmation_id: id.clone(),
                     thread: p.thread.clone(),
@@ -515,7 +520,15 @@ impl Calls {
             .values_mut()
             .find(|p| Arc::ptr_eq(&p.op_id, op))
         {
-            p.handback_offered = p.receiver.as_ref() == Some(receiver);
+            p.handback_offered = p.receiver.as_ref() == Some(receiver)
+                && p.work.as_ref().is_some_and(|(req, _)| {
+                    req.params.get("handoff_receiver").is_none_or(|stamp| {
+                        super::super::fleet::handoff_receiver(receiver)
+                            .as_ref()
+                            .ok()
+                            == Some(stamp)
+                    })
+                });
         }
     }
 
@@ -2765,6 +2778,46 @@ mod tests {
         assert!(!offered(&calls));
         calls.offer_handback(&op, &receiver);
         assert!(offered(&calls));
+    }
+
+    #[test]
+    fn summary_handback_needs_the_host_material_stamp_and_exact_recipient() {
+        let receiver = crate::store::taints::Receiver::new(
+            crate::inference::Provider::Local,
+            "http://127.0.0.1:1234/v1",
+            "demo",
+        );
+        let stamp = crate::host::fleet::handoff_receiver(&receiver).unwrap();
+        // A regular handoff can have the same task name and prompt text.
+        let plain = json!({"plan_id":"plan","plan_task_id":"D","plan_task_attempt":1,
+            "approved_brief":"逐项回查原件","handoff_receiver":stamp});
+        for (materials, changed_receiver, attempt, expected) in [
+            (false, false, 1, false),
+            (true, true, 1, false),
+            (true, false, 2, false),
+            (true, false, 1, true),
+        ] {
+            let mut args = plain.clone();
+            args["plan_task_attempt"] = json!(attempt);
+            if materials {
+                args["approved_material_handoff"] = json!("a".repeat(64));
+            }
+            let mut calls = Calls::default();
+            let (_, _rx) = calls.dispatch(1, "chat", "spawn_worker", args).unwrap();
+            let mut current = receiver.clone();
+            if changed_receiver {
+                current.model = "changed".into();
+            }
+            calls.set_pending_receiver_for_test("chat", current.clone(), None, None);
+            let op = calls.pending.values().next().unwrap().op_id.clone();
+            calls.offer_handback(&op, &current);
+            let view = calls.pending_confirmations(Some("chat")).pop().unwrap();
+            assert_eq!(view.can_combine_handback, expected);
+            assert_eq!(
+                view.material_handoff_step.as_deref(),
+                materials.then_some("D")
+            );
+        }
     }
 
     #[test]

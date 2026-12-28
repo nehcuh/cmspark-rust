@@ -30,6 +30,85 @@ fn comparison() -> Work {
     }
 }
 #[test]
+fn branch_assumptions_stay_out_of_the_merge_and_missing_events_remain_visible() {
+    let mut w = comparison();
+    w.materials[0].text = "试跑 08:12:04；正式执行 08:31:09，失败 3 件。".into();
+    let mut out = Outcome::default();
+    let response = |text: &str| {
+        json!({"items":[{"source":1,"quote":"试跑 08:12:04","text":text}]}).to_string()
+    };
+    let good = response("试跑 08:12:04");
+    let guess = response("资料未提及正式执行");
+    for packet in [&good, &guess, &guess] {
+        w.accept(&mut out, packet, Duration::ZERO).unwrap();
+    }
+    let (_, data) = w.request(&out.rows).unwrap();
+    assert!(!data.to_string().contains("资料未提及正式执行"));
+    assert_eq!(
+        data["reports"][0][0],
+        json!({"source":1,"quote":"试跑 08:12:04"})
+    );
+    assert_eq!(
+        data["values"][0]["values"],
+        json!(["08:12:04", "08:31:09", "3 件"])
+    );
+    for bad in [
+        &guess,
+        &response("试跑 08:31:09"),
+        &response("试跑 08:12:05"),
+        &response("失败 4 件"),
+    ] {
+        assert!(w.accept(&mut out, bad, Duration::ZERO).is_err());
+        assert_eq!(out.rows.len(), 3);
+    }
+    w.accept(&mut out, &good, Duration::ZERO).unwrap();
+    assert_eq!(out.rows[0].body, out.rows[3].body);
+    assert!(out.rows[3].body.contains("正式执行 08:31:09，失败 3 件"));
+    assert_eq!(out.rows[3].body.matches("正式执行").count(), 1);
+}
+
+#[test]
+fn facts_stay_attached_to_their_event_and_do_not_span_redactions() {
+    let mut w = comparison();
+    w.materials[0].text = "发货 12 件；退回 2 件；REDACTED收货 9:00\n备注".into();
+    let mut out = Outcome::default();
+    let report =
+        |text: &str| json!({"items":[{"source":1,"quote":"退回 2 件","text":text}]}).to_string();
+    assert!(
+        w.accept(&mut out, &report("退回 12 件"), Duration::ZERO)
+            .is_err()
+    );
+    w.accept(&mut out, &report("退回2件"), Duration::ZERO)
+        .unwrap();
+    let body = &out.rows[0].body;
+    assert!(body.contains("发货 12 件") && body.contains("收货 9:00"));
+    assert!(!body.contains("REDACTED") && !body.contains("备注"));
+}
+
+#[test]
+fn contradictory_conclusions_stop_before_display_without_collapsing_scopes() {
+    let mut w = comparison();
+    w.materials[0].text = "授权会保留。结算通过。r1 退款失败。r2 退款通过。".into();
+    let accepts = |q: &str, text: &str| {
+        let raw = json!({"items":[{"source":1,"quote":q,"text":text}]}).to_string();
+        w.accept(&mut Outcome::default(), &raw, Duration::ZERO)
+            .is_ok()
+    };
+    assert!(!accepts("授权会保留", "授权会保留，授权仅本次有效"));
+    assert!(!accepts("授权会保留", "授权仅本次有效"));
+    assert!(accepts("授权会保留", "授权会保留，不等于只授权一次"));
+    assert!(!accepts("结算通过", "结算失败"));
+    assert!(!accepts("授权会保留", "结算通过；结算失败"));
+    assert!(accepts("结算通过", "结算通过；退款失败"));
+    assert!(accepts("授权会保留", "文件授权会保留，网页授权仅本次有效"));
+    let raw = json!({"items":[{"source":1,"quote":"r1 退款失败","text":"r1 退款失败"},
+                            {"source":1,"quote":"r2 退款通过","text":"r2 退款通过"}]})
+    .to_string();
+    w.accept(&mut Outcome::default(), &raw, Duration::ZERO)
+        .unwrap();
+}
+
+#[test]
 fn versions_must_agree_with_the_quoted_evidence_in_the_same_excerpt() {
     let mut work = comparison();
     work.materials[0].text = "r12 结算通过\nr13 结算失败\nv1.2-v1.3 退款通过".into();
@@ -435,8 +514,9 @@ fn team_trial_is_bounded_isolated_and_saved_only_after_adoption(cx: &mut TestApp
                 assert_eq!(matches!(stage,1|2),data.get("role").is_some());
                 assert_eq!(data["materials"].as_array().unwrap().len(),1);
                 if stage>=3 {
-                    assert_eq!(data["reports"][0][0]["text"],"核对 1");
-                    assert_eq!(data["reports"][1][0]["text"],"核对 2");
+                    for report in data["reports"].as_array().unwrap() {
+                        assert_eq!(report[0],json!({"source":1,"quote":"周五交付"}));
+                    }
                 }
                 let quote = if stage==3 { "捏造引文" } else { "周五交付" };
                 let event=json!({"items":[{"source":1,"quote":quote,"text":format!("核对 {stage}")}]});

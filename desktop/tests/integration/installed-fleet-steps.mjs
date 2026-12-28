@@ -1,5 +1,5 @@
-// Chrome for Testing. Use the actual extension UI, with all approvals handled
-// separately in the installed desktop. No protocol calls to the workspace.
+// Chrome for Testing. Use the actual extension UI and approve in the installed
+// desktop. No protocol calls to the workspace.
 // Run with host-chrome.mjs --installed --fleet. For a focused rerun, use
 // --progress-only or --fleet --materials-only. Both require paste ask manual.
 //
@@ -18,6 +18,9 @@
 // check-stale recheck check-mismatch block-mismatch quit
 // Positive control: --fleet --materials-only --confirm-finish in a fresh
 // workspace. At fleet-finish approve the unchanged board, then quit.
+// Wait for each WAIT desktop line before approving the corresponding tool.
+// With --fleet --materials-only --combine-handback, select 启动并允许收取一次
+// on A/B/C/D launches only. Collection is still requested explicitly.
 import assert from "node:assert/strict"
 import { setTimeout as delay } from "node:timers/promises"
 import { wait } from "./installed-chrome-pipe.mjs"
@@ -62,6 +65,9 @@ export function installFleetUI(steps, { panel, pipe, dom, tap, visible, contains
   const retryStep = process.argv.includes("--retry-step")
   const materialsOnly = process.argv.includes("--materials-only")
   const confirmFinish = process.argv.includes("--confirm-finish")
+  const { combined } = model
+  assert(!combined || (process.argv.includes("--fleet") && materialsOnly),
+    "--combine-handback in the fleet flow requires --fleet --materials-only")
   assert(!confirmFinish || materialsOnly, "--confirm-finish requires --materials-only")
   assert(!(progressOnly && materialsOnly), "Choose a single installed flow")
   assert(!dropApproval || progressOnly, "--drop-approval requires --progress-only")
@@ -72,6 +78,10 @@ export function installFleetUI(steps, { panel, pipe, dom, tap, visible, contains
 
   let flight, stage
   const finished = new Set()
+  // Count observed A–D tool prompts and the final close separately from
+  // pairing, input grants and the earlier material checks. Retries resume a label.
+  const approvals = new Set()
+  const handbacks = new Set()
   const rows = () => dom('[...document.querySelectorAll(' + JSON.stringify(list + " li") + ')].map(e=>e.innerText)')
   const fleetActions = ["查看现有摘录", "暂不合并", "合并暂存结果", "停止并暂停", "解除暂停", "查看结果摘录",
     "进入子任务", "继续等待", "接手任务板", "停止任务板", "交还编辑权", "停止跟踪", "合并到报告", "重新读取待核对报告"]
@@ -207,26 +217,39 @@ export function installFleetUI(steps, { panel, pipe, dom, tap, visible, contains
       const { next, index } = flight
       await wait("tool offered " + next.name, () => outcomes.length > index, 95000)
       assert.equal(outcomes[index], next.name)
+      const covered = combined && type === "collect"
+      const material = ["A", "B", "C", "D"].includes(key)
+      const closing = type === "confirm" || type === "finish"
+      const pendingApproval = async () => await visible("[data-minimal-confirm]") &&
+        (await text("[data-minimal-confirm]")).includes(next.name)
+      if ((material || closing) && !covered && !approvals.has(label)) {
+        await wait("separate approval for " + label, pendingApproval, 12000)
+        approvals.add(label)
+      }
       if (type === "finish") return
       if (next.retry) await once("retry-approval", async () => {
         // Observe a fresh request for this tool before either the worker or
         // the parent can reach the model. A tools grant alone is insufficient.
-        await wait("separate approval for the stock retry", async () =>
-          await visible("[data-minimal-confirm]") && (await text("[data-minimal-confirm]")).includes(next.name), 12000)
+        await wait("separate approval for the stock retry", pendingApproval, 12000)
         assert.deepEqual(outcomes.slice(index), [next.name])
         pass("stock retry awaiting its own approval, no worker request yet")
       })
-      if (!next.blocked) console.log("WAIT desktop", next.name, key || "", "核对后手动批准本次")
+      if (covered) console.log("CHECK", next.name, key, "仅凭本次启动时的一次授权收取首段，无需再次批准")
+      else if (!next.blocked) console.log("WAIT desktop", next.name, key || "",
+        combined && type === "spawn" ? "核对原件范围后选择「启动并允许收取一次」" : "核对后仅批准本次")
       const expected = [next.answer]
       if (next.child) expected.push(next.childLabel)
-      await wait(next.name + " response", () =>
-        outcomes.length >= index + 1 + expected.length || outcomes.at(-1) === "未通过本机请求核对", 95000)
+      await wait(next.name + " response", async () => {
+        if (covered) assert(!await pendingApproval(), "first handback requested an extra approval")
+        return outcomes.length >= index + 1 + expected.length || outcomes.at(-1) === "未通过本机请求核对"
+      }, 95000)
       assert.deepEqual(outcomes.slice(index + 1).sort(), expected.sort())
       await wait("visible " + label + " response", async () =>
         await closed() && (await text(".cm-chat-content")).includes(next.answer), 12000)
+      if (covered) handbacks.add(key)
       flight = undefined
       model.end()
-      pass(label + " checked actual request and response")
+      pass(label + " checked actual request and response" + (covered ? " with matching one-time handback" : ""))
     })
   }
 
@@ -481,23 +504,30 @@ export function installFleetUI(steps, { panel, pipe, dom, tap, visible, contains
         : key + " received one selected document and no other source or tools")
     })
   }
+  let closeIndex
   command("fleet-finish", async () => {
     assert(finished.has("approved-D"))
-    assert((await text(board)).includes("待确认结束"))
+    if (closeIndex === undefined) {
+      assert.equal(approvals.size, combined ? 8 : 12)
+      assert.equal(handbacks.size, combined ? 4 : 0)
+      assert((await text(board)).includes("待确认结束"))
+      closeIndex = outcomes.length
+    }
+    await run(confirmFinish ? "confirm" : "finish")
+    assert.equal(approvals.size, combined ? 9 : 13)
+    console.log("FLEET A-D and close", { approvalPrompts: approvals.size, usedHandbacks: handbacks.size,
+      close: confirmFinish ? "approved" : "pending" })
     if (confirmFinish) {
-      const before = outcomes.length
-      await run("confirm")
       await openBoard(4)
       await wait("closed board", async () => (await text(board)).includes("已完成") &&
         !(await text(board)).includes("待确认结束") && !await pipe.buttons(panel, "停止任务板"))
       await closeBoard()
       await openBoard(4)
       assert((await text(board)).includes("已完成"))
-      assert.equal(outcomes.length, before + 2)
+      assert.equal(outcomes.length, closeIndex + 2)
       pass("current approval completed the unchanged board, reopened 4/4, no replay")
       return
     }
-    await run("finish")
     await openBoard(4)
     assert(!await closed(), "completion must still be pending")
     console.log("WAIT desktop 先核对结项审批但不要批准，执行 revise，保存 r3 后再处理原审批")
