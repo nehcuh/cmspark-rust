@@ -135,7 +135,9 @@ fn opposite_results_with_explicit_context_and_repeated_quantities_remain_distinc
     let mut w = comparison();
     w.materials[0].text = "昨日，结算失败。今日，结算通过。发货 2 件；退回 2 件。".into();
     let mut out = Outcome::default();
-    let report = json!({"items":["昨日，结算失败","今日，结算通过","发货 2 件"].map(|s| json!({"source":1,"quote":s,"text":s}))});
+    let items = ["昨日，结算失败", "今日，结算通过", "发货 2 件"]
+        .map(|s| json!({"source":1,"quote":s,"text":s}));
+    let report = json!({"items":items});
     w.accept(&mut out, &report.to_string(), Duration::ZERO)
         .unwrap();
     assert!(out.rows[0].body.contains("退回 2 件"));
