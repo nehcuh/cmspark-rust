@@ -6,6 +6,20 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 pub(crate) const GUIDE: &str = include_str!("answers.txt");
+
+pub(crate) fn schema(count: usize) -> String {
+    if count == 0 {
+        return r#"只返回 JSON {"items":[{"source":1,"quote":"连续原话","text":"结论"}]}。"#.into();
+    }
+    let mut items = Vec::new();
+    for n in 1..=count {
+        items.push(serde_json::json!({"question":n,"source":1,"quote":"连续原话","text":"结论"}));
+    }
+    let example = serde_json::json!({"items":items});
+    format!(
+        "只返回 JSON。严格填写以下 {count} 问的答案，每条都要有整数 question。示例中的 source 要改为真实材料序号。一个问题有多处依据时可重复题号。{example}"
+    )
+}
 static NUMBERED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^[ \t]*(?:[（(]?[0-9一二三四五六七八九十]+[.．、)）]|[-*•][ \t]+|[①-⑳])")
         .unwrap()

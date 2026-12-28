@@ -1071,6 +1071,8 @@ fn final_answers_require_a_concrete_response_to_each_question() {
         w.request(&[]).unwrap().1["questions"],
         json!(["谁能领取？", "提交有什么前提？"])
     );
+    let prompt = w.request(&[]).unwrap().0;
+    assert!(prompt.contains(r#""question":1"#) && prompt.contains(r#""question":2"#));
     let legacy = json!({"source":1,"quote":"可提交","text":"复核通过后才可提交"});
     let old = answer(vec![legacy.clone()]);
     assert!(w.accept(&mut out, &old, Duration::ZERO).is_err());
