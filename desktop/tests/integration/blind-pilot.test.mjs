@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { cases, design, execute, claimsGuide, model, recheck, scope } from "./installed-blind-pilot.mjs"
+import { acceptedOutput, cases, design, execute, claimsGuide, model, recheck, scope } from "./installed-blind-pilot.mjs"
 
 const hash = value => createHash("sha256").update(value).digest("hex")
 
@@ -167,6 +167,36 @@ test("claims handoff accepts only verbatim lines from the cited source in the as
     return "complete"
   }, true, true)
   assert.equal(answer, "complete")
+})
+
+test("only truncated working notes can be discarded and no fragment reaches the final call", async()=>{
+  const cut={content:"半段话不能当作完整证据"}
+  for(const stage of [0,1,2]){
+    assert.throws(()=>acceptedOutput(cut,"length",stage,false))
+    assert.throws(()=>acceptedOutput({...cut,tool_calls:[{}]},"length",stage,true))
+    assert.throws(()=>acceptedOutput({...cut,refusal:"no"},"length",stage,true))
+    assert.throws(()=>acceptedOutput(cut,"content_filter",stage,true))
+    assert.equal(acceptedOutput(cut,"stop",stage,true),cut.content)
+  }
+  assert.throws(()=>acceptedOutput(cut,"length",2,true))
+  const jobs=cases(true,true,true)
+  assert.equal(design(jobs).length,16)
+  for(const method of ["self","split"]){
+    const seen=[]
+    const value=await execute(jobs[0],method,async (stage,prompt)=>{
+      assert(!prompt.includes(cut.content))
+      seen.push(stage)
+      if(stage<2){
+        const note=acceptedOutput(cut,"length",stage,true)
+        assert.equal(note,null)
+        return note??""
+      }
+      assert(jobs[0].docs.every(d=>prompt.includes(d)))
+      return "full"
+    },true,true)
+    assert.deepEqual(seen,[0,1,2])
+    assert.equal(value,"full")
+  }
 })
 
 for (const withClaims of [false, true]) {

@@ -51,8 +51,12 @@ export async function receive(request) {
     }
     const {message,finish_reason:finish} = result.choices[0]
     Object.assign(metric,{input,output,finish})
-    if (message.tool_calls?.length || !message.content?.trim() || finish!=="stop") throw Error("incomplete output")
-    step.answer = message.content.trim()
+    const usable=acceptedOutput(message,finish,step.metric.stage,recoverNotes)
+    if (usable===null) {
+      metric.discarded=true
+      step.answer="中间稿超出本步长度，内容已舍弃。仍将按本轮授权核对原件。"
+      console.log("DISCARDED incomplete working note, no additional call")
+    } else step.answer=usable
   } catch(e) {
     step.failure = halted || (e.name==="TimeoutError" ? "timeout" : "model error or truncation")
     console.error("FAILED CALL",step.failure)
@@ -60,6 +64,15 @@ export async function receive(request) {
     metric.modelMs = Math.round(performance.now()-started)
   }
   return {content:step.answer || "本次试验未生成完整结果。", fixtureLabel:"metered"}
+}
+
+// Only this optional installed acceptance run can continue after a length
+// stop on a non-final note. Never forward partial text, even a complete line.
+export function acceptedOutput(message,finish,stage,recover=false) {
+  if(message.tool_calls?.length || message.refusal) throw Error("incomplete output")
+  if(recover && finish==="length" && (stage===0 || stage===1)) return null
+  if(finish!=="stop" || !message.content?.trim())throw Error("incomplete output")
+  return message.content.trim()
 }
 
 function shuffle(rows) {
@@ -71,12 +84,22 @@ function shuffle(rows) {
 }
 
 export const recheck = readFileSync(new URL("../../src/ui/delivery/recheck.txt",import.meta.url),"utf8").trim()
-const claims = process.argv.includes("--claims")
+const recoverNotes=process.argv.includes("--recover-notes")
+const claims = recoverNotes || process.argv.includes("--claims")
 const originals = claims || process.argv.includes("--with-originals")
 export const claimsGuide = readFileSync(new URL("../../src/ui/delivery/claims.txt",import.meta.url),"utf8").trim()
 const anchor = new RegExp(readFileSync(new URL("../../src/ui/delivery/anchors.txt",import.meta.url),"utf8").trim(),"gu")
 
-export function cases(withOriginals = false, withClaims = false) {
+export function cases(withOriginals = false, withClaims = false, recovery = false) {
+  if(recovery){
+    assert(withOriginals && withClaims)
+    const jobs=read("multi-agent-recovery").jobs
+    assert.deepEqual(jobs.map(j=>j.id),["F1","F2","F3","F4"])
+    return jobs.map(({id,goal,docs})=>{
+      assert(docs.length===4 && docs.every(s=>typeof s==="string"&&s.trim()))
+      return {id,goal,docs,originals:docs.slice(),partitions:[[0,2],[1,3],[]]}
+    })
+  }
   const {goals, materials, cases:synthetic, neverShare} = read("multi-agent-pilot")
   const jobs = synthetic.map(({id,allow,goal,beforeCommit:change}) => {
     const docs = allow.map(k=>{
@@ -220,13 +243,18 @@ export function pilotSteps({steps,pipe,panel,page,dom,tap,visible,idle,compose,o
   const folder = resolve("target","p22-"+randomUUID().slice(0,12))
   const sealed = join(folder,"sealed")
   mkdirSync(sealed,{recursive:true})
-  const jobs = cases(originals, claims)
+  const jobs = cases(originals, claims, recoverNotes)
   const generator=readFileSync(new URL(import.meta.url))
   const conditions={model,caps,srcHash:hash(generator),scopeHash:scoped?hash(scope):null,
     ...(claims?{claimsHash:hash(claimsGuide)}:{}),
+    ...(recoverNotes?{recoverNotes:true}:{}),
     recheckHash:originals?hash(recheck):null,jobsHash:hash(JSON.stringify(jobs))}
   const index=process.argv.indexOf("--resume-pilot")
   let previous
+  if(recoverNotes){
+    assert.equal(index,-1)
+    save(join(folder,"synthetic.json"),[])
+  }
   if(index!==-1){
     const id=process.argv[index+1]
     assert(claims && /^p22-[0-9a-f]{8}-[0-9a-f]{3}$/.test(id))
@@ -245,7 +273,7 @@ export function pilotSteps({steps,pipe,panel,page,dom,tap,visible,idle,compose,o
   writeFileSync(join(sealed,"generator.mjs"),generator,{flag:"wx"})
   save(join(sealed,"plan.json"), {...conditions,plan,continuation:previous?.link})
   console.log("PILOT",folder)
-  let ready=false, syntheticDone=!!previous
+  let ready=false, syntheticDone=!!previous || recoverNotes
   const startChat=async()=>{
     await pipe.send("Target.activateTarget",{targetId:page.targetId})
     if(await pipe.buttons(panel,"开始第一则对话")) await pipe.click(panel,"开始第一则对话")
@@ -302,7 +330,7 @@ export function pilotSteps({steps,pipe,panel,page,dom,tap,visible,idle,compose,o
       assert.equal(outcomes[index],"metered")
       assert.equal(outcomes.length,index+1)
       if(performance.now()>deadline)throw Error("budget reached")
-      return step.answer
+      return metric.discarded ? "" : step.answer
     }finally{
       metric.wallMs=Math.round(performance.now()-t)
       pending=undefined
@@ -316,7 +344,7 @@ export function pilotSteps({steps,pipe,panel,page,dom,tap,visible,idle,compose,o
     ready=true
     pass("cold-start check outside the score, visible reply and token usage")
   })
-  for(const group of (previous ? ["transfer"] : ["synthetic","transfer"]))steps.set(group,async()=>{
+  for(const group of (syntheticDone ? ["transfer"] : ["synthetic","transfer"]))steps.set(group,async()=>{
     assert(ready && !halted && (group==="synthetic" ? !syntheticDone : syntheticDone))
     ready=false
     const filtered=plan.slice(previous?.link.prefix ?? 0).filter(p=>p.id.startsWith("S")===(group==="synthetic"))
@@ -347,7 +375,7 @@ export function pilotSteps({steps,pipe,panel,page,dom,tap,visible,idle,compose,o
     const cards=ballot.filter(p=>p.id.startsWith("S")===(group==="synthetic"))
       .sort((a,b)=>a.code.localeCompare(b.code))
     save(join(folder,group+".json"),cards)
-    if (claims && group==="transfer") {
+    if (claims && !recoverNotes && group==="transfer") {
       save(join(folder,"regression.json"),cards.filter(c=>c.id.startsWith("N")))
       save(join(folder,"validation.json"),cards.filter(c=>c.id.startsWith("V")))
     }

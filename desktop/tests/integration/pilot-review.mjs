@@ -19,7 +19,7 @@ if (withClaims) {
   assert.equal(plan.recheckHash, digest(pilot.recheck).digest("hex"), "回查指引有变化。")
   assert.equal(plan.scopeHash, digest(pilot.scope).digest("hex"), "来源范围有变化。")
 }
-const sourceJobs = pilot.cases(!!plan?.recheckHash, withClaims)
+const sourceJobs = pilot.cases(!!plan?.recheckHash, withClaims, plan?.recoverNotes === true)
 if (plan) assert.equal(plan.jobsHash, digest(JSON.stringify(sourceJobs)).digest("hex"),"试验材料有变化")
 const jobs = new Map(sourceJobs.map(job => [job.id, job]))
 const ballots = new Map()
@@ -70,14 +70,14 @@ for (const line of load("sealed/attempts.jsonl").split(/\r?\n/)) {
   pair.push({
     method, answer: ballot.answer, failed: !!failure || !ballot.answer.trim(),
     ms: Number.isFinite(wallMs) && wallMs >= 0 ? wallMs : null,
-    calls: calls.length, input: tokens("input"), output: tokens("output")
+    calls: calls.length, discardedNotes: calls.filter(c=>c.discarded).length, input: tokens("input"), output: tokens("output")
   })
 }
 assert(groups.size && !ballots.size, "缺少可复核的配对记录。")
 if (plan) {
   assert.equal(attempted, plan.plan.length, "封存计划中的答卷未全部交回。")
-  assert.deepEqual(lookups.sort(), [0, 1], "直接摘录题缺失或重复。")
-  assert.equal(groups.size, (jobs.size - 1) * 2, "存在整轮缺失的题目。")
+  assert.deepEqual(lookups.sort(), plan.recoverNotes ? [] : [0, 1], "直接摘录题缺失或重复。")
+  assert.equal(groups.size, (jobs.size - (plan.recoverNotes?0:1)) * 2, "存在整轮缺失的题目。")
 }
 const cards = [...groups.values()].sort((a, b) =>
   a.repeat - b.repeat || a.id.localeCompare(b.id, "en", { numeric: true }))
@@ -121,7 +121,7 @@ function review(cards) {
         const time = item.ms === null ? "耗时未知" : (item.ms / 1000).toFixed(2) + " 秒"
         const stats = node("div", "", "metrics")
         stats.append(
-          node("div", (item.failed ? "未完成 · " : "") + time + " · " + item.calls + (item.input == null ? " 次请求尝试，用量未回报" : " 次调用")),
+          node("div", (item.failed ? "未完成 · " : "") + time + " · " + item.calls + (item.input == null ? " 次请求尝试，用量未回报" : " 次调用") + (item.discardedNotes ? " · 舍弃 "+item.discardedNotes+" 份中间稿" : "")),
           node("div", "Token　输入 " + number(item.input) + "　输出 " + number(item.output))
         )
         box.append(stats)
@@ -223,7 +223,7 @@ nav{margin:20px 0;padding-top:18px;border-top:1px solid #d6e1dd}
 <nav><button id="prev">← 上一组</button><button id="next"></button></nav>
 <div id="summary" aria-live="polite" hidden></div>
 </main>
-<footer>每组甲乙顺序随机，揭晓后锁定选择。S1 为直接摘录，未参与对比。全程离线，刷新或关闭页面即清空选择。</footer>
+<footer>每组甲乙顺序随机，揭晓后锁定选择。单步摘录不参与对比。全程离线，刷新或关闭页面即清空选择。</footer>
 <noscript>请在允许 JavaScript 的浏览器中打开。</noscript>
 <script>${script}</script></body></html>
 `
