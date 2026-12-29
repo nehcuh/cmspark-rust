@@ -2,9 +2,9 @@
 // Offline exercise: smoke, quit. With --live-audit: regression, trial,
 // probes, quit. --multi-cite selects series Z. For --interrupt-audit use
 // begin, exit the QA desktop, offline, relaunch and reconnect, restore, quit.
-// --split-audit: paste open split quit, or paste open mixed quit for
+// --split-audit: paste open facts mixed split quit. Includes the two-way test for
 // a missing answer alongside an unfinished audit. --scope-audit selects series AA.
-// paste open facts quit compares dispatch previews and receipts to the actual
+// The facts step compares dispatch previews and receipts to the actual
 // three-material requests. Use --prior-facts only to record the previous UI.
 // --condition-audit: AB trial/probes. Old AA and Z replay only:
 // --live-audit --scope-audit --condition-regression, paste open regression quit.
@@ -697,6 +697,15 @@ export function pilotSteps(context){
       assert.equal(saved.items[1].answer,before.items[1].answer)
       assert.deepEqual(saved.items[1].evidence,before.items[1].evidence)
       assert.deepEqual(saved.items[1].findings,[])
+      const history=()=>dom(`Array.from(document.querySelectorAll('${css("history-call")}'), el =>
+        [el.dataset.step,el.dataset.ids,el.dataset.outcome])`)
+      if(!await attr("history","open"))await tap(css("history")+" > summary")
+      const previous=await history()
+      assert.equal(previous.length,6)
+      assert.equal(previous.filter(row=>row[2]==="returned").length,5)
+      assert.deepEqual(previous.filter(row=>row[2]==="unknown"),[["audit","1","unknown"]])
+      assert((await attr("history","innerText")).includes("送达未知"))
+      assert((await attr("retry-plan","innerText")).includes("最多 1 次请求"))
       assert.equal(active.calls.length,6)
       await click("retry")
       await wait("one retry",()=>active.calls.length>=7)
@@ -705,7 +714,8 @@ export function pilotSteps(context){
       assert.deepEqual(active.calls[6].ids,[2])
       assert.equal(active.calls[6].phase,"audit")
       assert(final.items.every(i=>i.status==="done"))
-      pass("preserved original and sealed evidence after exit; only the interrupted review retried")
+      assert.deepEqual(await history(),[...previous,["audit","1","returned"]])
+      pass("preserved original and sealed evidence after exit; unknown status retained, only the interrupted review retried")
     })
     return
   }
