@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 
 const read = path => JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""))
-const sets = new Map([["--followup-03", "b"], ["--transfer-03", "c"], ["--grounding-03", "d"], ["--holdout-03", "e"]])
+const sets = new Map([["--followup-03", "b"], ["--transfer-03", "c"], ["--grounding-03", "d"], ["--holdout-03", "e"], ["--actions-03", "f"]])
 const selected = process.argv.filter(flag => sets.has(flag))
 assert(selected.length <= 1)
 const name = "p22-03" + (sets.get(selected[0]) || "") + "-materials.json"
@@ -14,8 +14,9 @@ const [tickets, article] = read(new URL("../../../docs/design/" + name, import.m
 const stepped = { ...tickets, goal: tickets.goal + tickets.steps }
 const first = [..."ABSP"].map(arm => ({ arm, spec: arm === "A" ? tickets : stepped }))
 first.push({ arm: "A", spec: article })
+const order = process.argv.includes("--light-04") ? first.filter(e => ["S","P"].includes(e.arm)) : first
 export const schedule = [1, 2].flatMap(round =>
-  (round === 1 ? first : first.toReversed()).map(entry => ({ ...entry, round })))
+  (round === 1 ? order : order.toReversed()).map(entry => ({ ...entry, round })))
 
 // Collapse only exact duplicates of the same user task. Never expose the extra
 // checklist, ordering, mode, completion status, latency or duplicate count.
@@ -112,7 +113,7 @@ export function score(runs, key, reviews) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [dir, ...grades] = process.argv.slice(2).filter(a => !sets.has(a))
+  const [dir, ...grades] = process.argv.slice(2).filter(a => !sets.has(a) && a !== "--light-04")
   assert(dir && [0, 2].includes(grades.length), "delivery-03.mjs <run directory> [review-a.json review-b.json]")
   const all = readFileSync(join(dir, "runs.jsonl"), "utf8").trim().split(/\r?\n/).map(line => JSON.parse(line))
   assert.equal(all[0].id, "warmup")

@@ -7,7 +7,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
 const [action, out, ...dirs] = process.argv.slice(2)
-assert(["pool","restore"].includes(action) && dirs.length === 2 && new Set([out,...dirs]).size === 3)
+assert(["pool","restore"].includes(action) && dirs.length >= 2 && new Set([out,...dirs]).size === dirs.length + 1)
 const read = (dir, file) => JSON.parse(readFileSync(join(dir, file + ".json"), "utf8").replace(/^\uFEFF/,""))
 const write = (dir, file, data) => writeFileSync(join(dir, file + ".json"),
   JSON.stringify(data, null, 2) + "\n", { flag:"wx" })
