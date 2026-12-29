@@ -77,27 +77,46 @@ fn changes(question: &str, object: &str) -> bool {
 }
 
 pub(super) fn verify(finding: &mut Finding, doc: &Doc, parts: &[(String, &str)]) {
-    if finding.verdict != "supports" {
-        return;
-    }
-    if let Some(gap) = impossible_elapsed(&finding.claim) {
-        finding.verdict = "unknown".into();
-        finding.reason = gap;
-        return;
-    }
-    static KEEP: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?:原|原有|原来的|之前的|已有|该|本次)([\p{Han}]{0,10}?)(授权|许可|批准|权限|同意)(?:仍然|仍|还|继续|依旧|始终|照常)(?:有效|生效|可用|适用|保留)").unwrap()
+    // A negative verdict can still recommend a wrong action in its reason.
+    // Never transform such a recommendation into a confident opposite.
+    let time_gap = impossible_elapsed(&finding.claim);
+    let backed = finding.verdict == "supports";
+    static STATUS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:原有|原来的|原|之前的|已有|该|本次)([\p{Han}]{0,10}?)(授权|许可|批准|权限|同意)((?:仍然|仍|还|继续|依旧|始终|照常)(?:有效|生效|可用|适用|保留)|(?:已经|已|会)?(?:失效|不再有效))").unwrap()
     });
     static INVALIDATE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?:^|[。；\n])([\p{Han}、]{2,64}?)(?:发生)?(?:变化|变更|改变|不同)(?:时|后)?[，,]([^。；，,\n]{1,30})(?:失效|不再有效|自动撤销)").unwrap()
     });
-    let Some(saved) = KEEP.captures(&finding.claim) else {
+    if backed && let Some(gap) = time_gap.as_ref() {
+        finding.verdict = "unknown".into();
+        finding.reason = gap.clone();
+    }
+    let Some(saved) = STATUS.captures(&finding.claim) else {
         return;
     };
+    let expired = saved[3].ends_with("失效") || saved[3].ends_with("不再有效");
+    let unsafe_explanation = expired
+        && [
+            "仍有效",
+            "仍然有效",
+            "没有失效",
+            "未失效",
+            "继续有效",
+            "不会失效",
+            "依然有效",
+        ]
+        .iter()
+        .any(|s| finding.reason.contains(s))
+        && !["不能说", "并非", "不代表", "并不表示", "不能据此"]
+            .iter()
+            .any(|s| finding.reason.contains(s));
+    if !unsafe_explanation && (expired || !backed) && time_gap.is_none() {
+        return;
+    }
     if [
         "如果",
         "仅当",
-        "只有",
+        "只有在",
         "若仍",
         "假如",
         "并非",
@@ -124,7 +143,12 @@ pub(super) fn verify(finding: &mut Finding, doc: &Doc, parts: &[(String, &str)])
         };
         finding.verdict = "unknown".into();
         finding.reason = format!(
-            "问题中「{object}」已变化。原文明列该变化会使「{}」失效，请核对原许可是否仍适用。",
+            "{}题中「{object}」已变化，原文明列该变化使「{}」失效。请按变化后的条件复核。",
+            time_gap
+                .as_deref()
+                .and_then(|s| s.split_once('。'))
+                .map(|(why, _)| format!("{why}。"))
+                .unwrap_or_default(),
             &m[2]
         );
         let trigger = m[0].trim_start_matches(['。', '；', '\n']);
@@ -133,7 +157,9 @@ pub(super) fn verify(finding: &mut Finding, doc: &Doc, parts: &[(String, &str)])
             && finding.quote.lines().count() < 6
             && super::citation(doc, "原文", part.trim(), false).is_ok()
         {
-            finding.quote.push('\n');
+            if !finding.quote.is_empty() {
+                finding.quote.push('\n');
+            }
             finding.quote.push_str(part.trim());
         }
         break;
@@ -167,6 +193,19 @@ mod tests {
         let gap = check(&doc, claim);
         assert_eq!(gap.verdict, "unknown");
         assert!(gap.quote.contains("原查看许可失效"));
+        let both = check(&doc, "三分钟后（超过6分钟限制）原许可仍有效。");
+        assert!(both.reason.contains("没有超过") && both.reason.contains("收件人"));
+        let mut wrong_reason = Finding {
+            verdict: "contradicts".into(),
+            claim: "原许可已失效。".into(),
+            reason: "仍在时限内，故未失效。".into(),
+            quote: "原接收者可以查阅一份。".into(),
+        };
+        verify(&mut wrong_reason, &doc, &passages(1, &doc.text));
+        assert_eq!(wrong_reason.verdict, "unknown");
+        assert!(
+            wrong_reason.reason.contains("收件人") && !wrong_reason.reason.contains("故未失效")
+        );
         for exempt in [
             "原许可不再有效。",
             "如果收件人没有变化，原许可仍有效。",
