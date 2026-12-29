@@ -1,3 +1,4 @@
+import { timeNotices } from "./brief-time"
 import { comparisonText } from "./brief-comparison"
 
 export type Material = { title: string; text: string; question: string; claim: string }
@@ -434,6 +435,7 @@ export function formatBrief(run: Run) {
       lines.push(item.answer.answer)
       if (item.answer.quote) for (const q of item.answer.quote.split("\n")) lines.push("原文「" + q + "」")
     }
+    for (const note of timeNotices(item, doc.text)) lines.push("时间待核对 · " + note)
     for (const row of flagged(item)) {
       lines.push(verdict[row.verdict] + " · 「" + row.claim.trim() + "」", row.reason)
       if (row.quote) for (const q of row.quote.split("\n")) lines.push("核查原文「" + q + "」")

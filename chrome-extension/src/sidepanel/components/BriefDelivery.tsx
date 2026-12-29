@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react"
+import { timeNotices } from "../utils/brief-time"
 import { BriefComparison } from "./BriefComparison"
 import { useBriefDelivery } from "../hooks/useBriefDelivery"
 import {
@@ -459,6 +460,9 @@ export function Results({ session, run, disabled }: { session: ResultSession; ru
           <div style={s.body} data-testid={"brief-answer-" + i}>{item.answer.answer}</div>
           <Excerpts id={"brief-answer-quote-" + i} quote={item.answer.quote} />
         </>}
+        {timeNotices(item, doc.text).map((note, j) => <div key={j} style={s.note} data-testid={"brief-time-" + i + "-" + j}>
+          <strong style={{ color: tokens.warningText }}>时间待核对</strong> · {note}
+        </div>)}
         {auditing && <AuditDetails item={item} index={i} />}
         {doc.claim && <div style={s.body}>待核说法 · {doc.claim}</div>}
         {item.check && <>
