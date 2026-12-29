@@ -157,5 +157,31 @@ def results():
         )
 
 
+def triage():
+    """Post-grading: what would be missed if only visible doubts were read?"""
+
+    def bucket(item):
+        if item["status"] != "done":
+            return "未完成"
+        if any(f["verdict"] != "supports" for f in item["findings"]):
+            return "有疑点"
+        return "无疑点"
+
+    print()
+    print("| 组 | 界面状态 | 件数 | 初答不合格 | 实改件 | 改后不合格 |")
+    print("|---|---|---|---|---|---|")
+    for arm in "SI":
+        tt = items([r for r in rows if not r["probe"] and r["arm"] == arm])
+        for label in ("无疑点", "有疑点", "未完成"):
+            subset = [i for i in tt if bucket(i) == label]
+            size = len(subset)
+            changed = sum(i["pre"] != i["post"] for i in subset)
+            print(
+                f"| {arm} | {label} | {size} | {size - score(subset)} | {changed} | {size - score(subset, 'post')} |"
+            )
+
+
 if __name__ == "__main__":
     results()
+    if "--triage" in sys.argv:
+        triage()
