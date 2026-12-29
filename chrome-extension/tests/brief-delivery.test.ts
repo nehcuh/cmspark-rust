@@ -176,6 +176,14 @@ test("initial dispatch groups the actual requests, cannot omit a source and keep
   assert.match(preview, /完整正文[^]*独立核查不接收初答/)
   assert.match(preview, /data-step="answer" data-ids="0,1"[^]*商店一[^]*商店二/)
   assert.equal(preview.match(/brief-dispatch-call/g)?.length, 2)
+  for (const review of ["self", "independent"] as const) {
+    const checkOnly = renderToStaticMarkup(React.createElement(DispatchPlan, {
+      action: "retry", receiver, brief: { ...brief, review }, dispatch: [check],
+    }))
+    assert.match(checkOnly, /核查说法时附上待核说法，不发本份问题和共同要求/)
+    assert.doesNotMatch(checkOnly, /作答时附上|取证时附上|标题、问题和完整正文/)
+    assert.match(checkOnly, review === "self" ? /自查会收到初答/ : /独立核查不接收初答/)
+  }
   assert.match(renderRun(incomplete), /桌面端未提供/)
 })
 

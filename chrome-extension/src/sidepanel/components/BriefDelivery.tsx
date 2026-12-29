@@ -177,12 +177,13 @@ export function DispatchPlan({ action, receiver, brief, dispatch, items, indices
     {(!indices || dispatch) && <div>发送至本机连接 <bdi>{receiver}</bdi>，服务仍可能转发。</div>}
     {!indices && <strong>{actions[action]} · 最多 {calls.length} 次请求</strong>}
     {!dispatch && <div style={{ color: tokens.warningText }}>桌面端未提供发送清单。以下按材料和任务估算。</div>}
-    <div style={s.note}>每一步都{action !== "start" && "再次"}发送所列材料的标题、问题和完整正文。
-      {(has("answer") || has("evidence")) && "作答或取证时附上共同要求。"}
+    <div style={s.note}>每一步都{action !== "start" && "再次"}发送所列材料的标题和完整正文。
+      {has("answer") && (has("evidence") ? "作答和取证时附上共同要求和本份问题。" : "作答时附上共同要求和本份问题。")}
+      {!has("answer") && has("evidence") && "取证时附上共同要求和本份问题。"}
       {has("evidence") && "独立取证不含初答。"}
       {has("audit") && (brief.review === "audit"
-        ? "核查时附上初答中的说法和已有的摘录位置。" : "自查时附上初答中的说法。")}
-      {has("check") && <>待核说法只在核查时发出。{brief.review === "independent" ? "独立核查不接收初答。" : "自查会收到初答。"}</>}
+        ? "核查时附上本份问题、初答中的说法和已有的摘录位置。" : "自查时附上本份问题和初答中的说法。")}
+      {has("check") && <>核查说法时附上待核说法，不发本份问题和共同要求。{brief.review === "independent" ? "独立核查不接收初答。" : "自查会收到初答。"}</>}
       {!has("audit") && !has("check") && "本次只作答。"}
     </div>
     {calls.map((call, i) => <RequestRow key={i} brief={brief} call={call} />)}
