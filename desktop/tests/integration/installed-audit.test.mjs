@@ -8,7 +8,7 @@ const spec={goal:"比对期限",docs:[
 ]}
 const run={spec,arm:"I",answers:{2:"两天。必须收费。"},seals:{2:["只保留一天。"]}}
 const base={source:2,title:"确认",passages:[["@2.1","只保留一天。"]]}
-const claims=[{id:1,claim:"两天。"},{id:2,claim:"必须收费。"}]
+const claims=[{id:1,claim:"两天。",focus:[]},{id:2,claim:"必须收费。",focus:[]}]
 const request=(data,prefix="查证")=>({messages:[{role:"user",content:prefix+"\n"+JSON.stringify(data)}]})
 const select=(more={})=>({phase:"evidence",goal:spec.goal,documents:[{...base,question:"何时？",...more}]})
 const judge=(more={})=>({phase:"audit",documents:[{...base,question:"何时？",claims,...more}]})
@@ -29,7 +29,12 @@ test("evidence capture cannot see history, another source, the draft or any hint
 })
 
 test("audit requires the original full text in order and a prior exact receipt only for independent review",()=>{
-  const evidence=run.seals[2]
+  const evidence=[["@2.1"]]
+  for(const focus of [[{name:"两天",refs:["@2.1"]}],[{name:"天",refs:["@1.1"]}],[{name:"一天",refs:["@2.1"]}]]){
+    assert.throws(()=>check(judge({evidence,claims:[{...claims[0],focus},claims[1]]})))
+  }
+  assert.throws(()=>check(judge({evidence}),{splitIds:[1]}))
+  assert.throws(()=>check(judge({evidence:run.seals[2]})))
   assert.equal(check(judge({evidence})).phase,"audit")
   assert.equal(check(judge(),{arm:"S"}).phase,"audit")
   assert.throws(()=>check(judge({evidence}),{arm:"S"}))

@@ -2,6 +2,7 @@
 // Offline exercise: smoke, quit. With --live-audit: regression, trial,
 // probes, quit. --multi-cite selects series Z. For --interrupt-audit use
 // begin, exit the QA desktop, offline, relaunch and reconnect, restore, quit.
+// --split-audit: paste open split quit. --scope-audit selects series AA.
 // Never attach to an existing browser or user conversation.
 import assert from "node:assert/strict"
 import { readFileSync, mkdtempSync, appendFileSync } from "node:fs"
@@ -13,10 +14,12 @@ import { wait } from "./installed-chrome-pipe.mjs"
 export const model="fixture"
 const live=process.argv.includes("--live-audit")
 const interrupt=process.argv.includes("--interrupt-audit")
-assert(!(interrupt&&live))
+const split=process.argv.includes("--split-audit")
+assert(!(interrupt&&live || split&&(interrupt||live)))
 const modes={D:["direct","independent"], S:["direct","audit_self"], I:["direct","audit"], M:["parallel","audit"]}
 const now=()=>Math.round(performance.now())
-const series=process.argv.includes("--multi-cite")?"z":process.argv.includes("--fresh-audit")?"y":"x"
+const series=process.argv.includes("--scope-audit")?"aa":
+  process.argv.includes("--multi-cite")?"z":process.argv.includes("--fresh-audit")?"y":"x"
 const study=JSON.parse(readFileSync(new URL("../../../docs/design/p22-"+series+"-materials.json",import.meta.url)))
 const training={
   id:"regression",goal:"为同事逐项核对适用对象、时限和确认条件。",
@@ -45,7 +48,7 @@ export function inspectCall(request,run){
   const phase=data.phase??"answer"
   const docs=data.documents
   assert(["answer","audit","evidence"].includes(phase))
-  assert.equal(docs.length,phase==="answer" && modes[arm][0]==="direct"?2:1)
+  assert.equal(docs.length,phase==="answer" && modes[arm][0]==="direct" && !run.splitIds?2:1)
   assert.equal(new Set(docs.map(d=>d.source)).size,docs.length)
   assert(!before.includes("交付验收") && before.length<900)
   const expected={documents:docs}
@@ -53,6 +56,7 @@ export function inspectCall(request,run){
   if(phase!=="answer")expected.phase=phase
   assert.deepEqual(data,expected)
   for(const d of docs){
+    if(run.splitIds)assert(run.splitIds.includes(d.source))
     const {title,question,text}=spec.docs[d.source-1]
     const permitted={source:d.source,title,passages:d.passages}
     assert.equal(d.passages.map(([id,t],i)=>{
@@ -66,11 +70,22 @@ export function inspectCall(request,run){
     }
     if(phase==="audit"){
       assert.notEqual(arm,"D")
-      permitted.claims=d.claims.map(({claim},i)=>({id:i+1,claim}))
+      permitted.claims=d.claims.map(({claim,focus},i)=>{
+        assert(Array.isArray(focus)&&focus.length<=5)
+        for(const entry of focus){
+          const {name,refs}=entry
+          assert.deepEqual(entry,{name,refs})
+          assert(name && claim.includes(name))
+          assert(Array.isArray(refs)&&refs.length>=1&&refs.length<=4)
+          for(const ref of refs)assert(d.passages.some(([id,s])=>id===ref&&s.includes(name)))
+        }
+        return {id:i+1,claim,focus}
+      })
       assert.equal(d.claims.map(c=>c.claim).join(""),run.answers[d.source])
       if(arm!=="S"){
         assert(Array.isArray(run.seals[d.source]))
-        permitted.evidence=run.seals[d.source]
+        permitted.evidence=run.seals[d.source].map(quote=>
+          d.passages.filter(([,t])=>t.trim()===quote).map(([key])=>key))
       }
     }
     if(phase!=="answer")assert(run.answers[d.source])
@@ -95,7 +110,7 @@ function controlled(run,docs,phase){
     reason:id===1?"原件有明确规定。":source===1?"过期的是导出确认。":"没有会员条件的证据。",
     quote:id===2 && source===2?"":"@"+source+".1"
   }))
-  if(source===2 && run.calls.filter(c=>c.phase==="audit"&&c.ids[0]===2).length===1)items.pop()
+  if(!split && source===2 && run.calls.filter(c=>c.phase==="audit"&&c.ids[0]===2).length===1)items.pop()
   return {source,items}
 }
 
@@ -119,7 +134,7 @@ export async function receive(request){
       const hold=interrupt&&phase==="audit"&&docs[0].source===2&&!run.finishLate
       if(hold)await new Promise(resolve=>{run.finishLate=resolve})
       else await delay(live?5:280)
-      content=JSON.stringify(controlled(run,docs,phase))
+      content=JSON.stringify(split&&phase==="answer"&&!run.splitIds?{items:[]}:controlled(run,docs,phase))
       if(!live&&phase==="audit"&&docs[0].source===1){
         assert(content.endsWith('"}]}'))
         content=content.slice(0,-3)+"]}]"
@@ -128,8 +143,8 @@ export async function receive(request){
       const response=await fetch("http://127.0.0.1:1234/v1/chat/completions",{
         method:"POST",redirect:"error",signal:AbortSignal.timeout(125000),
         headers:{"Content-Type":"application/json"},body:JSON.stringify({
-          model:"cmspark-p22-x",messages:request.messages,stream:false,temperature:0.15,
-          seed:310+run.round,reasoning_effort:"none",max_tokens:request.max_tokens
+          model:series==="aa"?"cmspark-p22-aa":"cmspark-p22-x",messages:request.messages,stream:false,temperature:0.15,
+          seed:310+(run.originalRound??run.round),reasoning_effort:"none",max_tokens:request.max_tokens
         })
       })
       assert(response.ok)
@@ -225,6 +240,56 @@ export function pilotSteps(context){
     width:innerWidth,scroll:document.documentElement.scrollWidth
   })`),active?.calls.map(c=>c.phase)))
   if(!live)training.docs[1].text="线下取件仅限本人。\n申请须提前一天提交。"
+  async function splitPreview(){
+    await click("split")
+    await wait("split preview",()=>seen("split-preview"))
+    assert(await dom("document.documentElement.scrollWidth<=innerWidth"))
+    return attr("split-preview","textContent")
+  }
+  async function sendSplit(old,ids){
+    active.splitIds=ids
+    active.originalRound??=active.round
+    active.round=0
+    active.calls=[]
+    active.start=now()
+    await click("split-confirm")
+    await wait("confirmed split",()=>active.calls.length>0)
+    const final=await finish()
+    for(const [i,item] of old.items.entries()){
+      if(!ids.includes(i+1))assert.deepEqual(final.items[i],item)
+    }
+    assert.equal(active.calls.filter(c=>c.phase==="answer").length,ids.length)
+    return final
+  }
+  if(split){
+    steps.set("split",async()=>{
+      const initial=await run(training,"I",0,"test")
+      assert.deepEqual(initial.items.map(i=>i.status),["failed","failed"])
+      assert((await splitPreview()).includes("最多 6 次请求"))
+      await click("split-select-0")
+      await click("split-select-1")
+      assert(await attr("split-confirm","disabled"))
+      await click("split-cancel")
+      assert.equal(active.calls.length,1)
+      assert.deepEqual((await state()).items,initial.items)
+      await splitPreview()
+      assert(await attr("split-select-0","checked")&&await attr("split-select-1","checked"))
+      await click("split-select-0")
+      const display=await attr("split-preview","textContent")
+      assert(display.includes("最多 3 次请求")&&display.includes(training.docs[1].text))
+      assert(!display.includes(training.docs[0].text))
+      const second=await sendSplit(initial,[2])
+      assert.deepEqual(second.items.map(i=>i.status),["failed","done"])
+      assert.deepEqual(active.calls.map(c=>c.phase),["answer","evidence","audit"])
+      assert((await splitPreview()).includes("最多 3 次请求"))
+      assert(!await seen("split-select-1"))
+      const final=await sendSplit(second,[1])
+      assert(final.items.every(it=>it.status==="done"))
+      assert.deepEqual(active.calls.map(c=>c.phase),["answer","evidence","audit"])
+      pass("cancelled without sending, delivered only the second source, then only the first; kept earlier result")
+    })
+    return
+  }
   if(interrupt){
     let before
     const offline=()=>dom('document.body.innerText.includes("已保存配对。")')
@@ -345,6 +410,18 @@ export function pilotSteps(context){
       const result=await run(training,arm,0,"test")
       console.log("REGRESSION",JSON.stringify(result.items.map(i=>i.findings.map(f=>f.verdict))))
     }
+    if(series==="aa"){
+      const old=JSON.parse(readFileSync(new URL("../../../docs/design/p22-z-materials.json",import.meta.url)))
+      for(const [index,probe] of [[1,"wrong"],[1,"correct"],[1,"unknown"],[0,"wrong"]]){
+        for(const arm of ["S","I"]){
+          const result=await run(old[index],arm,0,probe)
+          console.log("SCOPE",result.items.map(it=>it.findings.map(f=>f.verdict).join("/")))
+        }
+      }
+      const first=await run(old[2],"I",0)
+      await recoverMissing(first)
+      pass("unscored prior cases recorded")
+    }
     if(series==="z"){
       const previous=letter=>JSON.parse(readFileSync(new URL("../../../docs/design/p22-"+letter+"-materials.json",import.meta.url)))
       const doc=previous("w")[2].docs[2]
@@ -366,11 +443,21 @@ export function pilotSteps(context){
       }
     }
   })
+  async function recoverMissing(first){
+    const ids=first.items.flatMap((it,i)=>!it.answer&&it.status==="failed"?[i+1]:[])
+    if(ids.length){
+      await splitPreview()
+      await sendSplit(first,ids)
+    }
+  }
   steps.set("trial",async()=>{
     for(const round of [1,2]){
       for(const index of (round===1?[1,2,0]:[0,2,1])){
         const sequence=[...["DIS","ISD","SDI"][index]]
-        for(const arm of round===1?sequence:sequence.reverse())await run(study[index],arm,round)
+        for(const arm of round===1?sequence:sequence.reverse()){
+          const first=await run(study[index],arm,round)
+          if(series==="aa")await recoverMissing(first)
+        }
       }
     }
     pass("18 natural submissions recorded")
