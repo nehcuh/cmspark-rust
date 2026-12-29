@@ -6,10 +6,10 @@ import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 
 const read = path => JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""))
-const followup = process.argv.includes("--followup-03")
-const transfer = process.argv.includes("--transfer-03")
-assert(!(followup && transfer))
-const name = transfer ? "p22-03c-materials.json" : followup ? "p22-03b-materials.json" : "p22-03-materials.json"
+const sets = new Map([["--followup-03", "b"], ["--transfer-03", "c"], ["--grounding-03", "d"]])
+const selected = process.argv.filter(flag => sets.has(flag))
+assert(selected.length <= 1)
+const name = "p22-03" + (sets.get(selected[0]) || "") + "-materials.json"
 const [tickets, article] = read(new URL("../../../docs/design/" + name, import.meta.url))
 const stepped = { ...tickets, goal: tickets.goal + tickets.steps }
 const first = [..."ABSP"].map(arm => ({ arm, spec: arm === "A" ? tickets : stepped }))
@@ -112,7 +112,7 @@ export function score(runs, key, reviews) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [dir, ...grades] = process.argv.slice(2).filter(a => a !== "--followup-03" && a !== "--transfer-03")
+  const [dir, ...grades] = process.argv.slice(2).filter(a => !sets.has(a))
   assert(dir && [0, 2].includes(grades.length), "delivery-03.mjs <run directory> [review-a.json review-b.json]")
   const all = readFileSync(join(dir, "runs.jsonl"), "utf8").trim().split(/\r?\n/).map(line => JSON.parse(line))
   assert.equal(all[0].id, "warmup")

@@ -1,0 +1,71 @@
+[
+  {
+    "id": "I03",
+    "goal": "请分别写一条可直接回复给同事的简短中文答复。只依据本份模板，答全问题并自查。",
+    "docs": [
+      {
+        "title": "发布同事的变更材料核对",
+        "text": "## 变更必需材料\n\n- target：目标业务系统及环境的网页证据。\n- release：DevOps 发布 ID、版本、commit、build；引用应同时含当前发布/版本和构建对应关系。\n- artifact：制品 ID、版本、digest、build；build 必须与 release 一致。\n- architecture：系统 ID、revision、完整依赖集合、精确影响说明。架构系统@revision 是本地派生身份。\n- runtime：CMDB 系统、环境、完整资产集合和源业务更新时间。采集时刻不能代替业务更新时间；默认运行态时效 15 分钟。\n- release_artifact、architecture_target、runtime_target：锁定来源绑定支持双方身份，或引用已有人工映射。模型不能新建 mapping_id 或用布尔确认。\n\n运行态未采集就是缺失。仅锁定试点契约明确允许不适用且未提交运行态材料时，核对器可显示带理由的不适用；不得填 N/A 绕过。材料不等于变更申请已提交。",
+        "question": "制品的 build 要和哪一项的 build 一致？CMDB 的采集时刻能当业务更新时间吗，运行态默认时效是多久？哪些条件都满足时，核对器才可以把运行态显示为不适用？",
+        "claim": ""
+      },
+      {
+        "title": "开发同事的网页终端接力",
+        "text": "## 标准动作\n\n1. 收集 URL、复现步骤、可选页面摘录（注意隐私）\n2. 确认 `workspace_root` 已绑定\n3. 用户只需任务包时，引导 `/code` 或「派给终端助手」复制；用户要求通过编程接力/网页终端处理代码时，调用 `acp_list_agents` → `acp_propose_session` → `acp_start_session`（确认台批准）。修复/起草用 `propose_diff`，审查用 `review_readonly`。\n4. macOS 开启插件内终端及「同时打开本机终端」时，ACP 启动会记录终端意图。`local_terminal=embed_intent` 表示等待用户点击会话面板「在本插件打开终端」并批准；`embed_running` 才表示交互终端已运行。用户可在终端用键盘、方向键、回车处理 Claude 信任/权限提示。不要寻找 localhost 网站或声称编程接力没有网页终端。\n5. ACP 后台会话与交互终端是独立进程；终端输出不会自动回传为 ACP handback。模型可提交代码任务、查询/收集 ACP 结果、确认后应用待审 diff；模型不能任意发送终端按键或代选权限。模式是任务意图，不是写盘担保。\n6. 收到 ACP handback 或用户贴回摘要后，在浏览器侧复验。\n\n## 任务包字段\n\nGoal · Workspace · Browser evidence · Conversation context · Constraints · Acceptance · Handback",
+        "question": "交接时一定要附页面摘录吗？Mac 上显示 `local_terminal=embed_intent`，我还要在哪里做什么，看到什么状态才算交互终端已运行？收到 ACP 回传后去哪里复验？",
+        "claim": ""
+      },
+      {
+        "title": "测试同事的需求与用例关联",
+        "text": "## 研发关联必需材料\n\n- requirement：需求 ID、revision 和完整验收标准原文集合。\n- story：单独 story_draft_text 是创作文字，明确标“故事草稿”；story.requirement_id/acceptance_criteria 仍引用真实需求来源，不能声称已在平台创建。\n- code：代码平台 repository、commit、requirement 引用；PR 可选，但提供时需引用对应 head commit。用户本地写码可以继续使用原编辑器，不要求安装终端 Agent。\n- tests：用例集合、需求/commit、run、outcome、源更新时间及标准到用例的映射。只有试点 pass_values 中的结果才满足材料齐备条件。\n- defects：状态、完整缺陷 ID 集合、需求引用。没有找到缺陷不能推断“无缺陷”。\n- tests.criteria_mapping 成员使用 JSON.stringify([criterionId, caseId]) 的标准编码。先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId，不需要终端或模型计算 hash。它是本地派生 ID；引用必须支持完整标准原文与用例 ID，不能要求网页出现本地 hash。没有可用目录时保留映射缺项。\n- story_requirement、criteria_cases 由核对器推导，不能通过 relations 提交。其余关系需要锁定来源绑定或已有人工映射。\n\n资料齐备和测试通过不代表研发完成。CMspark 负责跨平台信息关联及回到网页核实，不冒充已经开发、提交或发布代码。",
+        "question": "登记需求要保留哪些内容？如果附上 PR，需要引用哪个提交？做用例映射时，先核实什么，从哪里取得 criterionId，没有可用目录时怎么办？",
+        "claim": ""
+      }
+    ],
+    "sources": [
+      {
+        "path": "desktop/assets/packs/change-material/skills/change-material-guide.md",
+        "revision": "c559a1040500217bf90b5193974e92aa0d391075",
+        "start_line": 19,
+        "end_line": 28,
+        "sha256": "4446f53b45e13d581a73657528cf564f43f300083778d4e0055495142d4d0f6f"
+      },
+      {
+        "path": "desktop/assets/packs/coding-handoff/skills/coding-handoff-brief.md",
+        "revision": "c559a1040500217bf90b5193974e92aa0d391075",
+        "start_line": 21,
+        "end_line": 32,
+        "sha256": "dce55175733f235b57fdb6d61478e199459cbfcabe9d5b0a2eebfe96f246a35a"
+      },
+      {
+        "path": "desktop/assets/packs/development-trace/skills/development-trace-guide.md",
+        "revision": "c559a1040500217bf90b5193974e92aa0d391075",
+        "start_line": 19,
+        "end_line": 29,
+        "sha256": "d45b5f3b3be57763283587e543515b8ea78bdb67adfd6419a2bbb8f5a29d9975"
+      }
+    ],
+    "steps": "逐份辨认当前情境，拆出各个子问，分别找对应条款，拟答后逐问核对限定和依据再交。"
+  },
+  {
+    "id": "N03",
+    "goal": "请通读整份模板，写一段能直接放进帮助中心的中文说明。",
+    "docs": [
+      {
+        "title": "3.0.0 界面导览",
+        "text": "### 全新 Calm-Precision 界面与证据抽屉\n\n- **精简导航与统一能力中心**：左侧栏收口为「对话 / 会议（可隐藏）/ 能力」，旧版独立手动浏览器表单页正式退役，单页分享与扩展配对统一归口至「设置 → 浏览器扩展」。\n- **内联证据抽屉与按需只读预览**：浏览器任务自动展示步骤时间线、来源与可验证结果；支持按需开启隔离页面只读预览，以及在抽屉内直接进行人工接管交互。\n- **Mini 悬浮快聊同步**：主窗口与 Mini 快速对话共享模型、模式与统一内联审批卡片，并严格隔离各窗口的停止与会话归属权；支持 WCAG AA 双主题高对比度与完整键盘焦点导航。",
+        "question": "请给升级到 CMspark Native 3.0.0 的用户写一段连贯的导览，说明旧版独立手动浏览器表单页是否还在，单页分享和扩展配对移到哪里，在哪里可以人工接管浏览器任务，以及 Mini 快聊与主窗口共享哪些项、停止操作和会话归属如何划分。",
+        "claim": ""
+      }
+    ],
+    "sources": [
+      {
+        "path": "RELEASE.md",
+        "revision": "c559a1040500217bf90b5193974e92aa0d391075",
+        "start_line": 11,
+        "end_line": 15,
+        "sha256": "7c6cd36e9649c9c17f9190d02071b5c804cfa79be93073c205b162e2a954f46a"
+      }
+    ]
+  }
+]
