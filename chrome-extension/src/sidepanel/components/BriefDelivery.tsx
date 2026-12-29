@@ -177,7 +177,7 @@ export function DispatchPlan({ action, receiver, brief, dispatch, items, indices
     {(!indices || dispatch) && <div>发送至本机连接 <bdi>{receiver}</bdi>，服务仍可能转发。</div>}
     {!indices && <strong>{actions[action]} · 最多 {calls.length} 次请求</strong>}
     {!dispatch && <div style={{ color: tokens.warningText }}>桌面端未提供发送清单。以下按材料和任务估算。</div>}
-    <div style={s.note}>每一步都{action !== "start" && "再次"}发送所列材料的标题和完整正文。
+    <div style={s.note}>{action !== "start" && "已发过的材料会再次发送。"}每一步都发送所列材料的标题和完整正文。
       {has("answer") && (has("evidence") ? "作答和取证时附上共同要求和本份问题。" : "作答时附上共同要求和本份问题。")}
       {!has("answer") && has("evidence") && "取证时附上共同要求和本份问题。"}
       {has("evidence") && "独立取证不含初答。"}
