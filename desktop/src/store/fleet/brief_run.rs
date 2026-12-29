@@ -54,6 +54,9 @@ pub(crate) struct Delivery {
     pub fingerprint: String,
     pub elapsed_ms: u64,
     pub items: Vec<Item>,
+    // One explicit retry can change dispatch without changing the approved brief.
+    #[serde(default)]
+    pub separated: bool,
 }
 impl Delivery {
     pub(crate) fn new(brief: Brief, receiver: String, fingerprint: String) -> Self {
@@ -76,6 +79,7 @@ impl Delivery {
             fingerprint,
             elapsed_ms: 0,
             items,
+            separated: false,
         }
     }
     pub(crate) fn running(&self) -> bool {
@@ -94,6 +98,7 @@ impl Delivery {
             return Err(STALE.into());
         }
         self.run_id = Uuid::new_v4().to_string();
+        self.separated = false;
         for item in &mut self.items {
             if matches!(item.status, Status::Failed | Status::Stopped) {
                 item.error.clear();
@@ -102,6 +107,44 @@ impl Delivery {
         }
         Ok(())
     }
+    pub(crate) fn retry_separately(&mut self, ids: &[usize]) -> Result<()> {
+        // Validate the entire selection before rotating the attempt or touching
+        // any item, including on replay of an older, persisted delivery.
+        if self.brief.mode != "direct"
+            || self.items.len() < 2
+            || self.running()
+            || ids.is_empty()
+            || ids.len() > self.items.len()
+            || ids.windows(2).any(|w| w[0] >= w[1])
+            || !ids.iter().all(|&i| {
+                self.items.get(i).is_some_and(|item| {
+                    matches!(item.status, Status::Failed | Status::Stopped)
+                        && item.answer.is_none()
+                        && item.evidence.is_none()
+                        && item.check.is_none()
+                        && item.audit.is_none()
+                })
+            })
+        {
+            return Err(STALE.into());
+        }
+        self.run_id = Uuid::new_v4().to_string();
+        self.separated = true;
+        for &i in ids {
+            self.items[i].error.clear();
+            self.items[i].status = Status::Waiting;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn width(&self) -> usize {
+        if self.separated || self.brief.mode == "parallel" {
+            self.items.iter().filter(|i| i.status.active()).count()
+        } else {
+            usize::from(self.running())
+        }
+    }
+
     // A retry can mix missing answers and interrupted checks. Never include
     // a saved draft in a fresh answer request, or re-answer a completed row.
     pub(crate) fn groups(&self) -> Vec<Vec<usize>> {
@@ -110,6 +153,9 @@ impl Delivery {
             .iter()
             .enumerate()
             .filter_map(|(i, item)| (item.status == Status::Waiting).then_some(i));
+        if self.separated {
+            return ids.map(|id| vec![id]).collect();
+        }
         match self.brief.mode.as_str() {
             "direct" | "serial"
                 if self
@@ -140,7 +186,7 @@ impl Delivery {
     }
     pub(crate) fn frame(&self) -> Value {
         json!({"run_id":self.run_id,"brief":self.brief,"receiver":self.receiver,"elapsed_ms":self.elapsed_ms,
-               "running":self.running(),"items":self.items})
+               "running":self.running(),"items":self.items,"separated":self.separated})
     }
 }
 
@@ -211,6 +257,70 @@ mod tests {
         assert_eq!(sample("direct").groups(), [vec![0, 1]]);
         assert_eq!(sample("serial").groups(), [vec![0]]);
         assert_eq!(sample("parallel").groups(), [vec![0], vec![1]]);
+    }
+
+    #[test]
+    fn split_recovery_is_atomic_and_only_sends_selected_missing_answers() {
+        let mut d = sample("direct");
+        assert!(d.retry_separately(&[0, 1]).is_err());
+        d.stop(None);
+        let initial = d.frame();
+        for invalid in [vec![], vec![0, 0], vec![1, 0], vec![0, 2], vec![3]] {
+            assert!(d.retry_separately(&invalid).is_err());
+            assert_eq!(initial, d.frame());
+        }
+        let mut older = serde_json::to_value(&d).unwrap();
+        older.as_object_mut().unwrap().remove("separated");
+        let older: Delivery = serde_json::from_value(older).unwrap();
+        assert!(!older.separated);
+        d.retry_separately(&[1]).unwrap();
+        assert_ne!(d.run_id, older.run_id);
+        assert_eq!(d.brief, older.brief);
+        assert_eq!(d.frame()["separated"], true);
+        assert_eq!(d.groups(), [vec![1]]);
+        assert_eq!(d.frame()["items"][0], initial["items"][0]);
+        let mut d: Delivery = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+        d.stop(None);
+        d.retry_separately(&[0, 1]).unwrap();
+        assert_eq!(d.groups(), [vec![0], vec![1]]);
+        assert_eq!(d.width(), 2);
+        d.stop(Some(0));
+        assert_eq!(d.groups(), [vec![1]]);
+        assert_eq!(d.width(), 1);
+        d.stop(None);
+        d.retry().unwrap();
+        assert!(!d.separated);
+        assert_eq!(d.groups(), [vec![0, 1]]);
+    }
+
+    #[test]
+    fn split_recovery_never_restarts_a_review_or_changes_an_accepted_item() {
+        let mut d = sample("direct");
+        d.stop(None);
+        d.items[1].answer = Some(Answer {
+            answer: "保留".into(),
+            quote: "打开开关".into(),
+        });
+        d.items[1].evidence = Some(vec!["原件".into()]);
+        d.items[1].elapsed_ms = 341;
+        for status in [Status::Failed, Status::Done, Status::Stopped] {
+            d.items[1].status = status;
+            let original = d.frame();
+            assert!(d.retry_separately(&[0, 1]).is_err());
+            assert_eq!(d.frame(), original);
+            d.retry_separately(&[0]).unwrap();
+            assert_eq!(d.groups(), [vec![0]]);
+            assert_eq!(d.frame()["items"][1], original["items"][1]);
+            d.stop(None);
+        }
+        for mode in ["parallel", "serial"] {
+            let mut d = sample(mode);
+            d.stop(None);
+            assert!(d.retry_separately(&[0]).is_err());
+        }
+        d.brief.docs.pop();
+        d.items.pop();
+        assert!(d.retry_separately(&[0]).is_err());
     }
 
     #[test]

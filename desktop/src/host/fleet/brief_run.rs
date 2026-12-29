@@ -324,7 +324,10 @@ impl Workspace {
         if kind == "brief.status" {
             return Ok(state(previous.as_ref()));
         }
-        if matches!(kind, "brief.stop" | "brief.retry" | "brief.clear") {
+        if matches!(
+            kind,
+            "brief.stop" | "brief.retry" | "brief.split" | "brief.clear"
+        ) {
             let run = previous.as_ref().ok_or(STALE)?;
             if run.run_id != label(m, "run_id", 64)? {
                 return Err(STALE.into());
@@ -341,7 +344,8 @@ impl Workspace {
                     Some(
                         v.as_u64()
                             .filter(|i| {
-                                (*i as usize) < run.items.len() && run.brief.mode != "direct"
+                                *i < run.items.len() as u64
+                                    && (run.separated || run.brief.mode != "direct")
                             })
                             .ok_or(STALE)? as usize,
                     )
@@ -366,13 +370,32 @@ impl Workspace {
         }
         let (endpoint, fingerprint, receiver) = self.brief_receiver(owner)?;
         let old_id = previous.as_ref().map(|r| r.run_id.clone());
-        let run = if kind == "brief.retry" {
+        let run = if matches!(kind, "brief.retry" | "brief.split") {
             let mut run = previous.ok_or(STALE)?;
             if fingerprint != run.fingerprint {
                 return Err("本机模型已更换，请恢复原接收方或重新预览材料。".into());
             }
             run.brief.validate()?;
-            run.retry()?;
+            if kind == "brief.split" {
+                // Only indexes into the immutable saved attempt may be supplied.
+                let ids = m["indices"]
+                    .as_array()
+                    .filter(|v| (1..=run.items.len()).contains(&v.len()))
+                    .ok_or(STALE)?
+                    .iter()
+                    .map(|v| {
+                        v.as_u64()
+                            .and_then(|i| usize::try_from(i).ok())
+                            .ok_or(STALE)
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                run.retry_separately(&ids)?;
+            } else {
+                if m.get("indices").is_some() {
+                    return Err(STALE.into());
+                }
+                run.retry()?;
+            }
             run
         } else {
             let brief: Brief =
@@ -410,23 +433,13 @@ impl Workspace {
             }
             Delivery::new(brief, receiver, fingerprint)
         };
-        let width = if run.brief.mode == "parallel" {
-            run.items.len()
-        } else {
-            1
-        };
+        let width = run.width();
         let used: usize = self
             .host
             .briefs
             .active
             .values()
-            .map(|f| {
-                if f.run.brief.mode == "parallel" {
-                    f.run.items.len()
-                } else {
-                    1
-                }
-            })
+            .map(|f| f.run.width())
             .sum();
         if used + width > 6 {
             return Err(BUSY.into());
