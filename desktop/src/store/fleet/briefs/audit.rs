@@ -1,8 +1,10 @@
 //! First extract evidence without a draft. Only a separate request may see
 //! the ordered statements. Neither response can rewrite the original answer.
 use super::{Answer, Brief, Doc, INVALID, NO_SUPPORT, citation, clean, passages, resolve_quote};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::sync::LazyLock;
 
 const MAX_EXCERPTS: usize = 6;
 const MAX_CLAIMS: usize = 10;
@@ -85,6 +87,39 @@ fn claims(text: &str) -> Vec<&str> {
     }
     out.push(&text[start..]);
     out
+}
+
+// "Confirm in the session, expires in 2 minutes" need not make the
+// session itself expire. A matching number plus a location is not enough
+// to accept a new lifetime. Never infer a replacement subject or verdict
+// of contradiction from this pattern.
+fn ambiguous_expiry(claim: &str, quote: &str) -> Option<String> {
+    static LIFETIME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:^|[。；，,：:])(?:该|这个|此|本次|当前)?([\p{Han}a-zA-Z0-9_]{2,16}?)(?:将会|会|将)?(?:于|在)?([0-9]{1,6}(?:分钟|小时|天|秒))后(?:过期|失效|到期)").unwrap()
+    });
+    static LOCATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"在([^。；，,：:\n]{2,32}?)(?:中|里|上|内)(?:进行|完成)?(?:确认|批准|审核|审批|领取|验证|提交|操作)[，,；;]([0-9]{1,6}(?:分钟|小时|天|秒))后(?:过期|失效|到期)").unwrap()
+    });
+    let compact = |s: &str| s.replace([' ', '\t', '　'], "");
+    let quote = compact(quote);
+    for expiry in LIFETIME.captures_iter(&compact(claim)) {
+        let object = &expiry[1];
+        let duration = &expiry[2];
+        if LOCATION
+            .captures_iter(&quote)
+            .any(|m| m[1].ends_with(object) && &m[2] == duration)
+            && !LIFETIME
+                .captures_iter(&quote)
+                .any(|m| m[1].ends_with(object) && &m[2] == duration)
+            && !quote.contains(&format!("{object}有效期为{duration}"))
+            && !quote.contains(&format!("{object}的有效期为{duration}"))
+        {
+            return Some(format!(
+                "引文只说明在「{object}」中操作，未明确「{object}」本身在 {duration} 后失效。请核对期限归属。"
+            ));
+        }
+    }
+    None
 }
 
 impl Brief {
@@ -219,12 +254,19 @@ impl Brief {
                     }
                     super::cited_passages(doc, id + 1, "原文", &row.quote, false)?
                 };
-                Ok(Finding {
+                let mut finding = Finding {
                     claim: claim.to_owned(),
                     verdict: row.verdict,
                     reason: reason.to_owned(),
                     quote,
-                })
+                };
+                if finding.verdict == "supports"
+                    && let Some(gap) = ambiguous_expiry(claim, &finding.quote)
+                {
+                    finding.verdict = "unknown".into();
+                    finding.reason = gap;
+                }
+                Ok(finding)
             })
             .collect()
     }
@@ -394,6 +436,47 @@ mod tests {
         assert!(b.audit(1, &answer(), raw).is_err());
         assert!(b.audit(1, &a, &raw.replace("@2.2", "@1.1")).is_err());
         assert!(b.audit(1, &a, &raw[..raw.len() - 2]).is_err());
+    }
+
+    #[test]
+    fn a_place_to_confirm_is_not_evidence_that_the_place_itself_expires() {
+        let mut b = brief();
+        let mut a = answer();
+        a.answer = "需要在发起请求的连接中确认。该连接会在 45 秒后过期。".into();
+        let source = "导出前需在发起请求的连接中确认，45 秒后过期。";
+        b.docs[1].text = source.into();
+        let reply = |verdict: &str| {
+            result(json!([
+                {"id":1,"verdict":"supports","quote":"@2.1","reason":"在原连接中确认。"},
+                {"id":2,"verdict":verdict,"quote":"@2.1","reason":"该连接过期。"}
+            ]))
+        };
+        let out = b.audit(1, &a, &reply("supports")).unwrap();
+        assert_eq!(out[0].verdict, "supports");
+        assert_eq!(out[1].verdict, "unknown");
+        assert!(out[1].reason.contains("期限归属"));
+        assert_eq!(out[1].quote, source);
+        assert_eq!(out[1].claim, "该连接会在 45 秒后过期。");
+        let out = b.audit(1, &a, &reply("contradicts")).unwrap();
+        assert_eq!(out[1].verdict, "contradicts");
+        assert!(
+            ambiguous_expiry("会话将在 2 分钟后失效。", "在原会话里验证，2 分钟后失效。").is_some()
+        );
+        for (claim, quote) in [
+            ("该确认会在 45 秒后过期。", source),
+            ("该连接不会在 45 秒后过期。", source),
+            (
+                "该连接会在 45 秒后过期。",
+                "在原连接中确认，45 秒后过期。连接会在 45 秒后过期。",
+            ),
+            (
+                "会话在 2 分钟后失效。",
+                "在原会话里验证，2 分钟后失效。会话有效期为2分钟。",
+            ),
+            ("会话在 2 分钟后失效。", "会话在 2 分钟后失效。"),
+        ] {
+            assert!(ambiguous_expiry(claim, quote).is_none());
+        }
     }
 
     #[test]

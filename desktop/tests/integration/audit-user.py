@@ -2,12 +2,13 @@
 Prepare using seat 0 and 'prepare'. For seats 1..3: next, read 1 [2], edit, finish.
 Send a JSON object on stdin for finish, e.g. {} to accept the whole batch unchanged.
 """
+
 import json
-from pathlib import Path
 import random
 import secrets
 import sys
 import time
+from pathlib import Path
 
 sys.stdin.reconfigure(encoding="utf-8-sig")
 sys.stdout.reconfigure(encoding="utf-8")
@@ -24,12 +25,17 @@ def save(path, data):
 
 
 def cases():
-    rows = [json.loads(row) for row in (folder / "runs.jsonl").read_text(encoding="utf8").splitlines()]
-    rows = [r for r in rows if not r["probe"]]
+    rows = [
+        json.loads(row)
+        for row in (folder / "runs.jsonl").read_text(encoding="utf8").splitlines()
+    ]
+    rows = [r for r in rows if not r["probe"] and r["round"]]
     assert len(rows) == 18
     group = rows[0]["id"][0].lower()
     assert group in ("x", "y", "z")
-    path = Path(__file__).resolve().parents[3] / f"docs/design/p22-{group}-materials.json"
+    path = (
+        Path(__file__).resolve().parents[3] / f"docs/design/p22-{group}-materials.json"
+    )
     specs = {spec["id"]: spec for spec in json.loads(path.read_text(encoding="utf8"))}
     return rows, specs
 
@@ -50,11 +56,19 @@ def prepare():
             key[code] = idx
             items = []
             for doc, item in zip(spec["docs"], row["items"], strict=True):
-                items.append(dict(title=doc["title"], question=doc["question"],
-                                  answer=item["answer"], quote=item["quote"],
-                                  incomplete=item["status"] != "done",
-                                  doubts=[x for x in item["findings"] if x["verdict"] != "supports"],
-                                  text=doc["text"]))
+                items.append(
+                    dict(
+                        title=doc["title"],
+                        question=doc["question"],
+                        answer=item["answer"],
+                        quote=item["quote"],
+                        incomplete=item["status"] != "done",
+                        doubts=[
+                            x for x in item["findings"] if x["verdict"] != "supports"
+                        ],
+                        text=doc["text"],
+                    )
+                )
             queue.append(dict(code=code, goal=spec["goal"], items=items, reads=[]))
         assert len(queue) == 6
         random.SystemRandom().shuffle(queue)
@@ -74,7 +88,13 @@ def review():
             batch.setdefault("start", now)
             print(f"第 {pos + 1} 批", batch["code"], batch["goal"])
             for n, doc in enumerate(batch["items"], 1):
-                print(n, json.dumps({k: v for k, v in doc.items() if k != "text"}, ensure_ascii=False))
+                print(
+                    n,
+                    json.dumps(
+                        {k: v for k, v in doc.items() if k != "text"},
+                        ensure_ascii=False,
+                    ),
+                )
         elif action == "read":
             assert args
             for index in map(int, args):

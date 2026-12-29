@@ -1,9 +1,10 @@
 """Mix both versions before grading. Keep identifiers and timing separate."""
+
 import json
-from pathlib import Path
 import random
 import secrets
 import sys
+from pathlib import Path
 
 folder = Path(sys.argv[1])
 
@@ -21,7 +22,9 @@ ids = {}
 
 
 def label(case, n, **fields):
-    data = json.dumps(dict(case=case, n=n, **fields), ensure_ascii=False, sort_keys=True)
+    data = json.dumps(
+        dict(case=case, n=n, **fields), ensure_ascii=False, sort_keys=True
+    )
     if data not in ids:
         ids[data] = secrets.token_hex(3)
     return ids[data]
@@ -36,9 +39,17 @@ for i in range(1, 4):
         edit = batch.get("edit", end)
         idx = key[batch["code"]]
         assert start <= edit <= end and idx not in edits
-        edits[idx] = dict(check=(edit - start) / 1e9, edit=(end - edit) / 1e9,
-                          reads=len(batch["reads"]), change=batch["change"], seat=i)
-rows = [json.loads(s) for s in (folder / "runs.jsonl").read_text(encoding="utf8").splitlines()]
+        edits[idx] = dict(
+            check=(edit - start) / 1e9,
+            edit=(end - edit) / 1e9,
+            reads=len(batch["reads"]),
+            change=batch["change"],
+            seat=i,
+        )
+rows = [
+    json.loads(s)
+    for s in (folder / "runs.jsonl").read_text(encoding="utf8").splitlines()
+]
 rows = [r for r in rows if r["round"]]
 assert len(rows) == 36 and len(edits) == 18
 for i, row in enumerate(rows):

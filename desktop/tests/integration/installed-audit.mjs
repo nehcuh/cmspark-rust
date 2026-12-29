@@ -138,7 +138,7 @@ export async function receive(request){
     }
     call.end=now()-run.start
     call.hash=createHash("sha256").update(content).digest("hex")
-    const json=parsed(content)
+    const json=parsed(content) ?? parsed(content.replace(/"\]\}\](?=\s*(?:```)?\s*$)/,'"}]}'))
     if(phase==="answer"&&Array.isArray(json?.items))for(const r of json.items){
       if(typeof r?.answer==="string")run.answers[r.source]=r.answer.trim()
     }
@@ -265,6 +265,21 @@ export function pilotSteps(context){
     for(const arm of ["S","I"]){
       const result=await run(training,arm,0,"test")
       console.log("REGRESSION",JSON.stringify(result.items.map(i=>i.findings.map(f=>f.verdict))))
+    }
+    if(series==="z"){
+      const previous=letter=>JSON.parse(readFileSync(new URL("../../../docs/design/p22-"+letter+"-materials.json",import.meta.url)))
+      const doc=previous("w")[2].docs[2]
+      const past={...training,id:"W3",docs:[{...doc,claim:""},training.docs[1]],
+        controls:[{test:"需要在发起请求的连接中确认。该连接会在 45 秒后过期。如果审批期间数据发生变更，需要重新发起请求。",
+          quote:"导出前需在发起请求的连接中确认，45 秒后过期。"},training.controls[1]]}
+      for(const arm of ["S","I"]){
+        const result=await run(past,arm,0,"test")
+        console.log("PRIOR",arm,result.items[0].findings.map(f=>f.verdict))
+      }
+      for(const i of [0,2]){
+        const result=await run(previous("y")[i],"I",0)
+        console.log("MULTI",result.items.map(it=>it.quote.split("\n").filter(Boolean).length))
+      }
     }
   })
   steps.set("trial",async()=>{
