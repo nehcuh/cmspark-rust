@@ -154,6 +154,11 @@ function AuditScope({ review }: Pick<Brief, "review">) {
   </div>
 }
 
+function Excerpts({ id, quote }: { id: string; quote: string }) {
+  return quote ? <div data-testid={id}>{quote.split("\n").map((line, i) =>
+    <blockquote key={i} style={s.quote}>{line}</blockquote>)}</div> : null
+}
+
 function AuditDetails({ item, index }: { item: Item; index: number }) {
   const { audit, evidence } = item
   const finding = (row: Finding, j: number) => {
@@ -164,7 +169,7 @@ function AuditDetails({ item, index }: { item: Item; index: number }) {
       </strong>
       <div style={s.body} data-testid={"brief-claim-text-" + id}>{row.claim}</div>
       <div style={s.body} data-testid={"brief-why-" + id}>{row.reason}</div>
-      <blockquote hidden={!row.quote} style={s.quote} data-testid={"brief-proof-" + id}>{row.quote}</blockquote>
+      <Excerpts id={"brief-proof-" + id} quote={row.quote} />
     </div>
   }
   const supported = audit?.filter(row => row.verdict === "supports").length ?? 0
@@ -248,7 +253,7 @@ export function Results({ session, run, disabled }: { session: Pick<Session, "se
         </strong>}
         {item.answer && <>
           <div style={s.body} data-testid={"brief-answer-" + i}>{item.answer.answer}</div>
-          {item.answer.quote && <blockquote style={s.quote} data-testid={"brief-answer-quote-" + i}>{item.answer.quote}</blockquote>}
+          <Excerpts id={"brief-answer-quote-" + i} quote={item.answer.quote} />
         </>}
         {auditing && <AuditDetails item={item} index={i} />}
         {doc.claim && <div style={s.body}>待核说法 · {doc.claim}</div>}

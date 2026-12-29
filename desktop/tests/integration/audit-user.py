@@ -28,7 +28,7 @@ def cases():
     rows = [r for r in rows if not r["probe"]]
     assert len(rows) == 18
     group = rows[0]["id"][0].lower()
-    assert group in ("x", "y")
+    assert group in ("x", "y", "z")
     path = Path(__file__).resolve().parents[3] / f"docs/design/p22-{group}-materials.json"
     specs = {spec["id"]: spec for spec in json.loads(path.read_text(encoding="utf8"))}
     return rows, specs

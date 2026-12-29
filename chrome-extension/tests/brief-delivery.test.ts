@@ -73,7 +73,7 @@ test("review is bound to the original source order and copies visibly incomplete
   assert.equal(readBriefPlan(preview, brief).token, "nonce")
   rejects(() => readBriefPlan({ ...preview, tasks: [...tasks].reverse() }, brief))
   const item = { status:"done", answer:{answer:"未开业",quote:"暂缓"}, check:null, error:"", elapsed_ms: 102 }
-  const run = { brief, receiver: "local", run_id:"one", running:false, elapsed_ms:400,
+  const run = { brief: { ...brief, docs: [doc, { ...brief.docs[1], text: "昨日暂缓" }] }, receiver: "local", run_id:"one", running:false, elapsed_ms:400,
     items: [{ ...item, status:"failed", answer:null, error:"模型不可用" }, { ...item, check:{verdict:"contradicts",reason:"推迟",quote:"昨日暂缓"} }] }
   const reply = { type:"brief.state",run }
   rejects(() => readBriefState(reply, "other"))
@@ -161,6 +161,18 @@ test("audit receipts must cover the whole draft in order and cite only the curre
   const selfCheck = { ...self, items: [{ ...item, evidence: null }] }
   assert.deepEqual(readAudit(selfCheck), selfCheck)
   assert.doesNotMatch(renderRun(selfCheck), /brief-evidence-0/)
+})
+
+test("separate excerpts never become a fabricated continuous quote", () => {
+  const item = audited.items[0]
+  const make = (quote: string) => readAudit({ ...audited, items: [
+    { ...item, answer: { ...item.answer!, quote } }
+  ] })
+  const run = make("仅导出确认 45 秒后过期。\n连接不会因此中断。")
+  assert.match(formatBrief(run), /45 秒后过期。」\n原文「连接/)
+  assert.match(renderRun(run), /45 秒后过期。<\/blockquote><blockquote/)
+  rejects(() => make("仅导出确认 45 秒后过期。\n另一份材料。"))
+  rejects(() => make("仅导出确认\n仅导出确认"))
 })
 
 test("doubts are visible before collapsed support and copied alongside the unchanged draft", () => {

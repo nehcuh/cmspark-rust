@@ -96,8 +96,16 @@ function validateAudit(item: Item, source: string, review: Brief["review"]) {
   if ((review === "audit" && evidence == null) || !Array.isArray(audit) ||
       audit.length !== parts.length || audit.some((row, index) => row?.claim !== parts[index] ||
         !filled(row?.claim) || !Object.hasOwn(verdict, row.verdict) || !filled(row.reason) ||
-        characters(row.reason) > 120 || !(row.verdict === "unknown" && row.quote === "") && !literal(row.quote)
+        characters(row.reason) > 120 || !(row.verdict === "unknown" && row.quote === "") && !validQuotes(row.quote, source)
       )) throw Error(bad)
+}
+
+function validQuotes(value: string, source: string) {
+  if (!string(value)) return false
+  const lines = value.split("\n")
+  return lines.length <= 6 && new Set(lines).size === lines.length &&
+    lines.every(q => !/[\r\t]/.test(q) && characters(q) <= 140 &&
+      (q.match(/[\p{Alphabetic}\p{Number}]/gu)?.length ?? 0) >= 2 && source.includes(q))
 }
 
 export function readBriefPlan(msg: any, brief: Brief): Plan {
@@ -126,6 +134,7 @@ export function readBriefState(msg: any, expected?: string): Run | null {
         (a !== null && (!filled(a?.answer) || !string(a.quote))) ||
         (c !== null && (!Object.hasOwn(verdict, c?.verdict) || !filled(c.reason) || !string(c.quote))) ||
         (item.status === "done" && (!a || (!!b.docs[i].claim.trim() !== !!c)))) throw Error(bad)
+    if (a?.quote && !validQuotes(a.quote, b.docs[i].text)) throw Error(bad)
     validateAudit(item, b.docs[i].text, b.review)
   }
   return run
@@ -147,11 +156,11 @@ export function formatBrief(run: Run) {
         lines.push((run.brief.review === "audit" ? "独立取证" : "自查") + " · " + status + " · 保留初答")
       }
       lines.push(item.answer.answer)
-      if (item.answer.quote) lines.push("原文「" + item.answer.quote + "」")
+      if (item.answer.quote) for (const q of item.answer.quote.split("\n")) lines.push("原文「" + q + "」")
     }
     for (const row of flagged(item)) {
       lines.push(verdict[row.verdict] + " · 「" + row.claim.trim() + "」", row.reason)
-      if (row.quote) lines.push("核查原文「" + row.quote + "」")
+      if (row.quote) for (const q of row.quote.split("\n")) lines.push("核查原文「" + q + "」")
     }
     if (doc.claim) lines.push("待核说法「" + doc.claim + "」")
     if (item.check) {

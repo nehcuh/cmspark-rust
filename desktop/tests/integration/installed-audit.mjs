@@ -12,7 +12,7 @@ export const model="fixture"
 const live=process.argv.includes("--live-audit")
 const modes={D:["direct","independent"], S:["direct","audit_self"], I:["direct","audit"], M:["parallel","audit"]}
 const now=()=>Math.round(performance.now())
-const series=process.argv.includes("--fresh-audit")?"y":"x"
+const series=process.argv.includes("--multi-cite")?"z":process.argv.includes("--fresh-audit")?"y":"x"
 const study=JSON.parse(readFileSync(new URL("../../../docs/design/p22-"+series+"-materials.json",import.meta.url)))
 const training={
   id:"regression",goal:"为同事逐项核对适用对象、时限和确认条件。",
@@ -81,7 +81,8 @@ function controlled(run,docs,phase){
     const ref=run.spec.controls[source-1]
     const token=passages.find(([,text])=>text.includes(ref.quote))?.[0]
     assert(token)
-    return {source,answer:ref[run.probe],quote:token}
+    const quote=!live&&source===2 ? "@2.1\n@2.2" : token
+    return {source,answer:ref[run.probe],quote}
   })}
   const [{source,claims}]=docs
   if(phase==="evidence")return {source,quotes:["@"+source+".1"]}
@@ -113,6 +114,10 @@ export async function receive(request){
     if(mock){
       await delay(live?5:280)
       content=JSON.stringify(controlled(run,docs,phase))
+      if(!live&&phase==="audit"&&docs[0].source===1){
+        assert(content.endsWith('"}]}'))
+        content=content.slice(0,-3)+"]}]"
+      }
     }else{
       const response=await fetch("http://127.0.0.1:1234/v1/chat/completions",{
         method:"POST",redirect:"error",signal:AbortSignal.timeout(125000),
@@ -157,14 +162,15 @@ export function pilotSteps(context){
   const state=()=>dom(`(()=>{
     const el=id=>document.querySelector('[data-testid="brief-'+id+'"]')
     const txt=id=>el(id)?.textContent||""
+    const quotes=id=>Array.from(el(id)?.querySelectorAll("blockquote")||[],b=>b.textContent).join("\\n")
     return {running:el("state")?.dataset.running,summary:txt("audit-summary"),
       items:[0,1].map(i=>({
         status:el("item-"+i)?.dataset.status,
-        answer:txt("answer-"+i),quote:txt("answer-quote-"+i),
+        answer:txt("answer-"+i),quote:quotes("answer-quote-"+i),
         evidence:el("evidence-"+i)?Array.from(el("evidence-"+i).querySelectorAll("blockquote"),b=>b.textContent):null,
         findings:Array.from({length:10},(_,j)=>i+"-"+j).filter(k=>el("finding-"+k)).map(k=>({
           claim:txt("claim-text-"+k),verdict:el("finding-"+k).dataset.verdict,
-          quote:txt("proof-"+k),reason:txt("why-"+k)
+          quote:quotes("proof-"+k),reason:txt("why-"+k)
         })),error:["引文无法","核查回复","回复格式","未完整"].find(tag=>txt("item-"+i).includes(tag))||""
       })) }
   })()`)
@@ -179,11 +185,12 @@ export function pilotSteps(context){
     assert(!active.error)
     for(const [i,it] of row.items.entries()){
       if(it.answer)assert.equal(it.answer,active.answers[i+1])
+      for(const q of it.quote.split("\n"))assert(spec.docs[i].text.includes(q))
       if(it.evidence)assert.deepEqual(it.evidence,active.seals[i+1])
       if(it.status==="done"&&arm!=="D"){
         assert.equal(it.findings.map(c=>c.claim).join(""),it.answer)
         assert.equal(it.evidence!==null,arm!=="S")
-        for(const part of it.findings)assert(spec.docs[i].text.includes(part.quote))
+        for(const part of it.findings)for(const q of part.quote.split("\n"))assert(spec.docs[i].text.includes(q))
       }
     }
     console.log("BATCH",spec.id,arm,round,probe,row.wall,row.items.map(x=>x.error||x.status).join(","),calls.length)
@@ -206,6 +213,7 @@ export function pilotSteps(context){
   })`),active?.calls.map(c=>c.phase)))
   if(!live){
     steps.set("smoke",async()=>{
+      training.docs[1].text="线下取件仅限本人。\n申请须提前一天提交。"
       await preview(training,"M")
       await click("edit")
       assert(!active)
@@ -224,6 +232,7 @@ export function pilotSteps(context){
       assert.equal(active.calls[6].phase,"audit")
       assert.deepEqual(active.calls[6].ids,[2])
       assert(result.items.every(i=>i.status==="done"))
+      assert.equal(result.items[1].quote,training.docs[1].text)
       assert(result.summary.includes("2 项待复核"))
       // Chromium can lay out the descendants of closed details. Confirm
       // the actual disclosure and whether its contents can be painted.
@@ -247,6 +256,7 @@ export function pilotSteps(context){
         await pipe.send("Input.dispatchKeyEvent",{type:"rawKeyDown",commands:[op]},panel)
       const copied=await attr("goal","value")
       assert(copied.includes("连接在 45 秒后过期")&&copied.includes("过期的是导出确认")&&copied.includes("没有会员条件的证据"))
+      assert(copied.includes("原文「线下取件仅限本人。」\n原文「申请须提前一天提交。」"))
       pass("two-stage review, invalid coverage blocked, sealed evidence reused, original answer retained with concerns")
     })
     return
