@@ -152,6 +152,8 @@ test("audit receipts must cover the whole draft in order and cite only the curre
     [a, { ...b, claim: "连接45秒后过期。" }, c], [a,b,{ ...c, reason: "" }], [{ ...a, quote:"" },b,c]]) {
     rejects(() => replace({ audit }))
   }
+  rejects(() => replace({ audit: [{ ...a, claim: item.answer!.answer }] }))
+  rejects(() => replace({ audit: [{ ...a, claim: a.claim + b.claim }, c] }))
   rejects(() => replace({ evidence: ["另一份原文"] }))
   rejects(() => replace({ evidence: null }))
   const self: Run = { ...audited, brief: { ...audited.brief, review: "audit_self" } }
@@ -171,6 +173,7 @@ test("doubts are visible before collapsed support and copied alongside the uncha
   assert.ok(page.indexOf("brief-finding-0-1") < page.indexOf("brief-supported-0"))
   const body = formatBrief(audited)
   assert.ok(body.includes(audited.items[0].answer!.answer))
+  assert.match(body, /未检查漏答/)
   assert.match(body,/找到反证[\s\S]*连接 45 秒后过期[\s\S]*到期的是导出确认[\s\S]*连接不会因此中断/)
   assert.match(body,/依据不足[\s\S]*必须续费[\s\S]*未说明费用/)
 })

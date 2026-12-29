@@ -12,7 +12,8 @@ export const model="fixture"
 const live=process.argv.includes("--live-audit")
 const modes={D:["direct","independent"], S:["direct","audit_self"], I:["direct","audit"], M:["parallel","audit"]}
 const now=()=>Math.round(performance.now())
-const study=JSON.parse(readFileSync(new URL("../../../docs/design/p22-x-materials.json",import.meta.url)))
+const series=process.argv.includes("--fresh-audit")?"y":"x"
+const study=JSON.parse(readFileSync(new URL("../../../docs/design/p22-"+series+"-materials.json",import.meta.url)))
 const training={
   id:"regression",goal:"为同事逐项核对适用对象、时限和确认条件。",
   docs:[
@@ -54,7 +55,7 @@ export function inspectCall(request,run){
       assert.equal(id,"@"+d.source+"."+(i+1))
       return t
     }).join(""),text)
-    if(phase!=="audit") permitted.question=question
+    permitted.question=question
     if(phase==="evidence"){
       assert(["I","M"].includes(arm))
       assert(!before.includes(run.answers[d.source]))

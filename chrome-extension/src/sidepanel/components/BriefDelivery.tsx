@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react"
 import { useBriefDelivery } from "../hooks/useBriefDelivery"
 import {
-  auditMode, blank, characters, flagged, formatBrief, methods, phases, unresolved, verdict,
+  auditMode, auditScope, blank, characters, flagged, formatBrief, methods, phases, unresolved, verdict,
   type Brief, type Finding, type Item, type Material, type Run,
 } from "../utils/brief-delivery"
 import { tokens } from "../ui/tokens"
@@ -221,7 +221,7 @@ export function Results({ session, run, disabled }: { session: Pick<Session, "se
     {auditing && <div style={s.note} data-testid="brief-audit-summary">
       <strong>{brief.review === "audit" ? "先独立取证" : "逐项自查"} · {concerns} 项待复核</strong>
       {done < items.length && <span> · {items.length - done} 份未核完</span>}
-      <div>初答未改写。引文来自原件，仍可能漏检或误判。</div>
+      <div>初答未改写。{auditScope}</div>
       {concerns > 0 && items.length > 1 && <div style={s.row}>
         {counts.map((count, i) => count > 0 && <button key={i} type="button" style={s.button}
           onClick={() => { cards.current[i]?.focus(); cards.current[i]?.scrollIntoView({ block: "start" }) }}>

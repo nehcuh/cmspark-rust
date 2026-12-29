@@ -322,11 +322,24 @@ enum Line {
     },
 }
 
+// A local model sometimes closes the last string with "] }] (without
+// spaces) instead of "} ]}. Only a complete, exact terminal pattern is
+// eligible. Never complete a truncated field, discard text or invent a row.
+// Typed deserialization and all source, claim and citation checks still apply.
+fn read_items<T: serde::de::DeserializeOwned>(raw: &str) -> Option<T> {
+    let body = crate::runtime::json_body(raw);
+    if let Some(prefix) = body.strip_suffix("\"]}]") {
+        let mut fixed = prefix.to_owned();
+        fixed.push_str("\"}]}");
+        return serde_json::from_str(&fixed).ok();
+    }
+    serde_json::from_str(body).ok()
+}
+
 // Equal cardinality and removal by original id reject duplicate, extra,
 // missing and foreign rows. Model output order is not a routing decision.
 fn ordered(ids: &[usize], raw: &str) -> Result<Vec<Line>, String> {
-    let mut reply: Reply =
-        serde_json::from_str(crate::runtime::json_body(raw)).map_err(|_| INVALID)?;
+    let mut reply: Reply = read_items(raw).ok_or(INVALID)?;
     if reply.items.len() != ids.len() {
         return Err(INVALID.into());
     }
@@ -533,6 +546,18 @@ mod tests {
             .unwrap()[0]
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn invalid_terminal_delimiters_can_only_close_complete_valid_rows() {
+        let b = brief();
+        let raw = r#"{"items":[{"source":1,"answer":"支持中文","quote":"@1.1"]}]"#;
+        let rows = b.answers(&[0], raw).unwrap();
+        assert_eq!(rows[0].as_ref().unwrap().answer, "支持中文");
+        assert!(b.answers(&[0, 1], raw).is_err());
+        assert!(b.answers(&[0], &raw[..raw.len() - 1]).is_err());
+        assert!(b.answers(&[0], &format!("{raw} 说明")).is_err());
+        assert!(b.answers(&[0], &raw.replace("@1.1", "@2.1")).unwrap()[0].is_err());
     }
 
     #[test]

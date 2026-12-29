@@ -183,7 +183,7 @@ export function briefPanel({steps,pipe,panel,dom,tap,visible,idle,compose,outcom
 }
 
 export function pilotSteps(context) {
-  const {steps,pipe,panel,dom,tap,pass,outcomes}=context
+  const {steps,pipe,panel,dom,tap,visible,pass,outcomes}=context
   const {css,click,seen,attr,open,preview}=briefPanel(context)
   async function start(spec,arm,round) {
     active={spec,arm,round,calls:[],start:now()}

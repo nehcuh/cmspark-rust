@@ -56,6 +56,25 @@ export function flagged(item: Item) {
   return item.audit?.filter(x => x.verdict !== "supports") ?? []
 }
 
+export const auditScope = "按句段核对初答，未检查漏答及初答引文是否恰当。仍可能漏检或误判。"
+
+// Mirror briefs/audit.rs so a merged receipt cannot hide a disputed sentence.
+function claimParts(text: string) {
+  const parts: string[] = []
+  let start = 0, code = false
+  for (let i = 0; i < text.length && parts.length < 9; i++) {
+    const ch = text[i]
+    if (ch === "`") code = !code
+    if (code || !"。！？；;\n!?.".includes(ch)) continue
+    const head = text.slice(start, i).trim()
+    if (ch === "." && (!/\s/u.test(text[i+1] ?? "") || /^[0-9]*$/.test(head))) continue
+    if (!/[\p{Alphabetic}\p{Number}]/u.test(head) || !text.slice(i+1).trim()) continue
+    parts.push(text.slice(start, i+1))
+    start = i+1
+  }
+  return [...parts, text.slice(start)]
+}
+
 // A successful receipt must map back to the full, unchanged initial answer.
 // A genuine excerpt still does not establish that the conclusion is true.
 function validateAudit(item: Item, source: string, review: Brief["review"]) {
@@ -72,11 +91,13 @@ function validateAudit(item: Item, source: string, review: Brief["review"]) {
     if (audit != null) throw Error(bad)
     return
   }
-  if (!answer || (review === "audit" && evidence == null) || !Array.isArray(audit) ||
-      !audit.length || audit.length > 10 || audit.some(row =>
+  if (!answer || characters(answer.answer) > 280) throw Error(bad)
+  const parts = claimParts(answer.answer)
+  if ((review === "audit" && evidence == null) || !Array.isArray(audit) ||
+      audit.length !== parts.length || audit.some((row, index) => row?.claim !== parts[index] ||
         !filled(row?.claim) || !Object.hasOwn(verdict, row.verdict) || !filled(row.reason) ||
         characters(row.reason) > 120 || !(row.verdict === "unknown" && row.quote === "") && !literal(row.quote)
-      ) || audit.map(row => row.claim).join("") !== answer.answer) throw Error(bad)
+      )) throw Error(bad)
 }
 
 export function readBriefPlan(msg: any, brief: Brief): Plan {
@@ -113,7 +134,8 @@ export function readBriefState(msg: any, expected?: string): Run | null {
 // Partial results remain usable. Don't lose missing rows, outstanding checks
 // or counter-evidence when making a document for the user.
 export function formatBrief(run: Run) {
-  return run.items.map((item, i) => {
+  const note = auditMode(run.brief.review) ? auditScope + "\n\n" : ""
+  return note + run.items.map((item, i) => {
     const doc = run.brief.docs[i]
     const lines = [(i + 1) + ". " + doc.title]
     if (item.status !== "done") lines.push("未完成（" + phases[item.status] + "）")
