@@ -24,7 +24,8 @@ if (contrast && !process.argv.includes("--blind-pilot"))
 if (contrast && process.argv.some(a => a.startsWith("--") &&
     !["--installed", "--blind-pilot", "--contrast-pilot", "--steps"].includes(a)))
   throw new Error("Use a separate installed run for the contrast pilot")
-export const pilot = process.argv.includes("--brief-delivery") ? await import("./installed-brief.mjs") :
+export const pilot = process.argv.includes("--audit-brief") ? await import("./installed-audit.mjs") :
+  process.argv.includes("--brief-delivery") ? await import("./installed-brief.mjs") :
   contrast ? await import("./installed-contrast.mjs") :
   process.argv.includes("--blind-pilot") ? await import("./installed-blind-pilot.mjs") : null
 const modelName = pilot ? pilot.model : "fixture"

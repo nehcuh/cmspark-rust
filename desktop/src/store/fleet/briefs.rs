@@ -4,6 +4,9 @@ use crate::store::{delivery::evidence, host_search};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+mod audit;
+pub(crate) use audit::Finding;
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Brief {
@@ -98,7 +101,7 @@ fn resolve_quote(doc: &Doc, source: usize, selection: &str) -> Result<String, St
 impl Brief {
     pub(crate) fn validate(&self) -> Result<(), String> {
         if !matches!(self.mode.as_str(), "direct" | "serial" | "parallel")
-            || !matches!(self.review.as_str(), "independent" | "self")
+            || (!matches!(self.review.as_str(), "independent" | "self") && !self.auditing())
         {
             return Err("请重新选择处理和核对方式。".into());
         }
@@ -111,6 +114,11 @@ impl Brief {
         let mut total = 0;
         for (i, doc) in self.docs.iter().enumerate() {
             let n = i + 1;
+            if self.auditing() && !doc.claim.trim().is_empty() {
+                return Err(format!(
+                    "材料 {n} 填写了待核说法。请选择核对指定说法，或清空该栏再核对初答。"
+                ));
+            }
             if doc.title.trim().is_empty()
                 || doc.title.chars().any(char::is_control)
                 || !clean(&doc.title, 80)
@@ -145,7 +153,11 @@ impl Brief {
             _ => "逐件阅读",
         };
         let tasks = self.docs.iter().map(|doc| {
-            let review = if doc.claim.trim().is_empty() {
+            let review = if self.review == "audit" {
+                "，另一路先独立取证，再逐项核对初答"
+            } else if self.review == "audit_self" {
+                "，再对照原文逐项自查初答"
+            } else if doc.claim.trim().is_empty() {
                 ""
             } else if self.review == "self" {
                 "，再带初答自查"
@@ -153,7 +165,9 @@ impl Brief {
                 "，再独立查证"
             };
             let mut criteria = String::from("交付本份答案及逐字原文，缺证保留未知。");
-            if !review.is_empty() {
+            if self.auditing() {
+                criteria.push_str("保留初答，逐项列出支持依据、反例或证据缺口。");
+            } else if !review.is_empty() {
                 criteria.push_str("核对待核说法，列出支持依据、反例或证据缺口。");
             }
             json!({"title":doc.title, "capability":format!("{method}{review}"), "criteria":criteria})

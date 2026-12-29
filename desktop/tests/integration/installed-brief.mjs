@@ -115,7 +115,7 @@ export async function receive(request) {
     throw error
   }
 }
-export function pilotSteps({steps,pipe,panel,dom,tap,visible,idle,compose,outcomes,pass}) {
+export function briefPanel({steps,pipe,panel,dom,tap,visible,idle,compose,outcomes,pass}, options=arms) {
   const css = id => '[data-testid="brief-'+id+'"]'
   const click = id => tap(css(id)+":enabled")
   const seen = id => visible(css(id))
@@ -137,8 +137,9 @@ export function pilotSteps({steps,pipe,panel,dom,tap,visible,idle,compose,outcom
     await click(id)
     await key("Escape",27)
     await key("Home",36)
-    const index=["direct","serial","parallel"].indexOf(value)
-    for(let i=0;i<(value==="self"?1:index);i++)await key("ArrowDown",40)
+    const index=(id==="review"?["independent","self","audit","audit_self"]:["direct","serial","parallel"]).indexOf(value)
+    assert(index>=0)
+    for(let i=0;i<index;i++)await key("ArrowDown",40)
     await key("Enter",13)
     assert.equal(await attr(id,"value"),value)
   }
@@ -170,14 +171,20 @@ export function pilotSteps({steps,pipe,panel,dom,tap,visible,idle,compose,outcom
       if(!await seen("title-"+i))await click("add")
       for(const field of ["title","text","question","claim"])await fill(field+"-"+i,doc[field])
     }
-    await select("mode",arms[arm][0])
-    await select("review",arms[arm][1])
+    await select("mode",options[arm][0])
+    await select("review",options[arm][1])
     await click("preview")
     await wait("preview",async()=>await seen("start")||await seen("error"))
     if(await seen("error"))console.log("NOTICE",await attr("error","innerText"))
     assert(await seen("start"))
     assert(await dom("document.documentElement.scrollWidth<=innerWidth"))
   }
+  return {css,click,seen,attr,key,fill,select,open,preview}
+}
+
+export function pilotSteps(context) {
+  const {steps,pipe,panel,dom,tap,pass,outcomes}=context
+  const {css,click,seen,attr,open,preview}=briefPanel(context)
   async function start(spec,arm,round) {
     active={spec,arm,round,calls:[],start:now()}
     await click("start")

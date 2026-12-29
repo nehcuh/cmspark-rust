@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react"
 import { useBriefDelivery } from "../hooks/useBriefDelivery"
-import { blank, characters, formatBrief, methods, phases, unresolved, verdict, type Brief, type Material, type Run } from "../utils/brief-delivery"
+import {
+  auditMode, blank, characters, flagged, formatBrief, methods, phases, unresolved, verdict,
+  type Brief, type Finding, type Item, type Material, type Run,
+} from "../utils/brief-delivery"
 import { tokens } from "../ui/tokens"
 import { useContextPanelHostOptional } from "./ContextPanelHost"
 
@@ -51,6 +54,8 @@ function Editor({ draft, edit, busy, send }: Session) {
     edit({ ...draft, docs: draft.docs.map((d, i) => i === index ? { ...d, ...change } : d) })
   }
   const total = draft.docs.reduce((n, d) => n + characters(d.text), 0)
+  const targeted = draft.docs.some(d => d.claim.trim())
+  const conflict = targeted && auditMode(draft.review)
   return <>
     <p style={s.note}>粘贴 1–4 份文字，逐份交付带原文依据的结果。无需开启网页工具。请勿填写密码或密钥。</p>
     <label>共同要求
@@ -95,12 +100,21 @@ function Editor({ draft, edit, busy, send }: Session) {
     <label>核查方式
       <select data-testid="brief-review" style={s.input} value={draft.review}
         onChange={e => edit({ ...draft, review: e.target.value as Brief["review"] })}>
-        <option value="independent">独立核查 · 不看初答</option>
-        <option value="self">自查 · 参考初答</option>
+        <option value="independent">指定说法 · 独立核查</option>
+        <option value="self">指定说法 · 参考初答</option>
+        <option value="audit">逐项核查初答 · 先独立取证</option>
+        <option value="audit_self">逐项核查初答 · 直接自查</option>
       </select>
     </label>
-    <div style={s.muted}>只核查已填写的说法。第一轮作答看不到该字段。</div>
-    <button type="button" style={s.primary} data-testid="brief-preview" onClick={() => void send("preview")}>
+    {auditMode(draft.review) ? <AuditScope review={draft.review} /> : <div style={s.muted}>
+      {targeted ? "只核查已填写的说法。第一轮作答看不到该字段。"
+        : "未填写待核说法，本次只作答。也可选逐项核查初答，无需手填说法。"}
+    </div>}
+    {conflict && <div role="alert" style={s.error}>
+      已保留待核说法。请切换为核查指定说法，或自行移除后核查初答。
+      <button type="button" style={s.link} onClick={() => edit({ ...draft, review: "independent" })}>切换到核查指定说法</button>
+    </div>}
+    <button type="button" disabled={conflict} style={s.primary} data-testid="brief-preview" onClick={() => void send("preview")}>
       {busy ? "正在核对…" : "预览分工和发送范围"}
     </button>
   </>
@@ -111,6 +125,7 @@ function Review({ preview, draft, edit, busy, send }: Session) {
   return <>
     <div style={s.note}>本次仅使用下列文字，交给本机连接 <bdi>{preview.receiver}</bdi>。本机服务仍可能转发。材料和结果保存在此对话任务板，直到清空或删除对话。</div>
     <div><strong>{methods[draft.mode]} · 最多 {preview.calls} 次请求</strong></div>
+    {auditMode(draft.review) && <AuditScope review={draft.review} />}
     <div style={s.body}>{draft.goal}</div>
     {preview.tasks.map((task, i) => <div style={s.card} key={i}>
       <strong>{i + 1}. <bdi>{task.title}</bdi></strong>
@@ -130,6 +145,43 @@ function Review({ preview, draft, edit, busy, send }: Session) {
   </>
 }
 
+function AuditScope({ review }: Pick<Brief, "review">) {
+  return <div style={s.note}>
+    {review === "audit"
+      ? "每份另发两次。先按共同要求和本份问题从原文独立取证，不看初答。再对照本份原文、摘录和初答，逐项寻找反证。"
+      : "每份另发一次。直接对照本份原文和初答，逐项自查。"}
+    核查会标出疑点，保留原答，不自动改写。
+  </div>
+}
+
+function AuditDetails({ item, index }: { item: Item; index: number }) {
+  const { audit, evidence } = item
+  const finding = (row: Finding, j: number) => {
+    const id = index + "-" + j
+    return <div key={j} data-testid={"brief-finding-" + id} data-verdict={row.verdict} style={s.finding}>
+      <strong style={{ color: row.verdict === "supports" ? tokens.text : tokens.warningText }}>
+        第 {j + 1} 项 · {verdict[row.verdict]}
+      </strong>
+      <div style={s.body} data-testid={"brief-claim-text-" + id}>{row.claim}</div>
+      <div style={s.body} data-testid={"brief-why-" + id}>{row.reason}</div>
+      <blockquote hidden={!row.quote} style={s.quote} data-testid={"brief-proof-" + id}>{row.quote}</blockquote>
+    </div>
+  }
+  const supported = audit?.filter(row => row.verdict === "supports").length ?? 0
+  return <div data-testid={"brief-audit-" + index}>
+    {audit?.map((row, j) => row.verdict !== "supports" && finding(row, j))}
+    {!!supported && <details data-testid={"brief-supported-" + index}>
+      <summary style={s.link}>查看有依据的 {supported} 项</summary>
+      {audit?.map((row, j) => row.verdict === "supports" && finding(row, j))}
+    </details>}
+    {evidence != null && <details data-testid={"brief-evidence-" + index}>
+      <summary style={s.link}>查看核查前的独立摘录（{evidence.length}）</summary>
+      <div style={s.muted}>{evidence.length ? "提取这些原文时，核查助手未看到初答。" : "独立取证时未找到可用摘录。"}</div>
+      {evidence.map((quote, n) => <blockquote key={n} style={s.quote}>{quote}</blockquote>)}
+    </details>}
+  </div>
+}
+
 function Source({ doc }: { doc: Material }) {
   return <details>
     <summary style={s.link}>查看原材料（{characters(doc.text)} 字）</summary>
@@ -145,6 +197,10 @@ export function Results({ session, run, disabled }: { session: Pick<Session, "se
   const { send } = session
   const { brief, items, running } = run
   const pending = items.filter(unresolved)
+  const auditing = auditMode(brief.review)
+  const counts = items.map(item => flagged(item).length)
+  const concerns = counts.reduce((a, b) => a + b, 0)
+  const cards = useRef<(HTMLDivElement | null)[]>([])
   const done = items.filter(item => item.status === "done").length
   const output = formatBrief(run)
   async function copyAnswer() {
@@ -162,21 +218,39 @@ export function Results({ session, run, disabled }: { session: Pick<Session, "se
       {running && <button style={s.button} type="button" disabled={disabled} data-testid="brief-stop"
         onClick={() => void send("stop")}>停止全部</button>}
     </div>
+    {auditing && <div style={s.note} data-testid="brief-audit-summary">
+      <strong>{brief.review === "audit" ? "先独立取证" : "逐项自查"} · {concerns} 项待复核</strong>
+      {done < items.length && <span> · {items.length - done} 份未核完</span>}
+      <div>初答未改写。引文来自原件，仍可能漏检或误判。</div>
+      {concerns > 0 && items.length > 1 && <div style={s.row}>
+        {counts.map((count, i) => count > 0 && <button key={i} type="button" style={s.button}
+          onClick={() => { cards.current[i]?.focus(); cards.current[i]?.scrollIntoView({ block: "start" }) }}>
+          复核第 {i + 1} 份（{count} 项）
+        </button>)}
+      </div>}
+    </div>}
     {items.map((item, i) => {
       const doc = brief.docs[i]
       const allowStop = running && brief.mode !== "direct" && !unresolved(item) && item.status !== "done"
-      return <div data-testid={"brief-item-" + i} key={i} data-status={item.status} style={s.card}>
+      const phase = auditing && item.status === "checking" && brief.review === "audit" && item.evidence == null
+        ? "独立取证中" : phases[item.status]
+      return <div data-testid={"brief-item-" + i} key={i} data-status={item.status} style={s.card}
+        tabIndex={-1} ref={el => { cards.current[i] = el }}>
         <div style={s.row}>
           <strong>{i + 1}. <bdi>{doc.title}</bdi></strong>
-          <span>{phases[item.status]}</span>
+          <span>{phase}</span>
           {allowStop && <button type="button" disabled={disabled} style={s.link} data-testid={"brief-stop-" + i}
             onClick={() => void send("stop", i)}>停止这份</button>}
         </div>
         {item.error && <div style={s.error}>{item.error}</div>}
+        {auditing && item.answer && <strong style={{ color: counts[i] ? tokens.warningText : tokens.text }}>
+          {!item.audit ? "初答未核完" : counts[i] ? "初答 · " + counts[i] + " 项待复核" : "初答 · 暂未发现疑点"}
+        </strong>}
         {item.answer && <>
           <div style={s.body} data-testid={"brief-answer-" + i}>{item.answer.answer}</div>
           {item.answer.quote && <blockquote style={s.quote} data-testid={"brief-answer-quote-" + i}>{item.answer.quote}</blockquote>}
         </>}
+        {auditing && <AuditDetails item={item} index={i} />}
         {doc.claim && <div style={s.body}>待核说法 · {doc.claim}</div>}
         {item.check && <>
           <strong data-testid={"brief-verdict-" + i} data-verdict={item.check.verdict}
@@ -189,14 +263,14 @@ export function Results({ session, run, disabled }: { session: Pick<Session, "se
         <Source doc={doc} />
       </div>
     })}
-    <div style={s.muted}>引文仅用于回查。请核对关键结论及适用条件。</div>
+    {!auditing && <div style={s.muted}>引文仅用于回查。请核对关键结论及适用条件。</div>}
     {!running && !!pending.length && <div style={s.note}>仅向 <bdi>{run.receiver}</bdi> 重发上方未完成的材料与要求。有初答的仅补核查。
       <button style={s.primary} type="button" disabled={disabled} data-testid="brief-retry"
         onClick={() => void send("retry")}>确认补做 {pending.length} 份</button>
     </div>}
     <div style={s.row}>
       {items.some(item => item.answer) && <button style={s.button} type="button" data-testid="brief-copy"
-        onClick={copyAnswer}>{done === items.length ? "复制合并稿" : "复制已有结果"}</button>}
+        onClick={copyAnswer}>{concerns ? "复制初答和疑点" : done === items.length ? "复制合并稿" : "复制已有结果"}</button>}
       {!running && !confirm && <button type="button" style={s.link} data-testid="brief-clear" disabled={disabled}
         onClick={() => setConfirm(true)}>清空交付</button>}
     </div>
@@ -233,5 +307,6 @@ const s: Record<string, CSSProperties> = {
   body: { whiteSpace: "pre-wrap", unicodeBidi: "plaintext", marginBlock: 4 },
   quote: { borderInlineStart: "2px solid " + tokens.borderStrong, paddingInlineStart: 7, margin: "5px 0", color: tokens.textSecondary,
     whiteSpace: "pre-wrap", unicodeBidi: "plaintext" },
+  finding: { borderTop: "1px solid " + tokens.border, marginTop: 8, paddingTop: 8 },
   error: { color: tokens.danger, marginBlock: 5 },
 }

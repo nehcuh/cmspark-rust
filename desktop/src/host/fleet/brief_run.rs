@@ -78,10 +78,85 @@ impl Sessions {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Answer,
+    Check,
+    Evidence,
+    Audit,
+}
+impl Step {
+    fn status(self) -> Status {
+        if self == Self::Answer {
+            Status::Answering
+        } else {
+            Status::Checking
+        }
+    }
+}
+
+fn step_for(run: &Delivery, index: usize) -> Step {
+    let item = &run.items[index];
+    if item.answer.is_none() {
+        Step::Answer
+    } else if !run.brief.auditing() {
+        Step::Check
+    } else if run.brief.review == "audit" && item.evidence.is_none() {
+        Step::Evidence
+    } else {
+        Step::Audit
+    }
+}
+
+fn call_count(brief: &Brief) -> usize {
+    let n = brief.docs.len();
+    let together = brief.mode == "direct";
+    let drafts = if together { 1 } else { n };
+    let reviews = match brief.review.as_str() {
+        "audit" => 2 * n,
+        "audit_self" => n,
+        _ => {
+            let checks = brief
+                .docs
+                .iter()
+                .filter(|d| !d.claim.trim().is_empty())
+                .count();
+            if together {
+                usize::from(checks > 0)
+            } else {
+                checks
+            }
+        }
+    };
+    drafts + reviews
+}
+
+fn job_prompt(run: &Delivery, ids: &[usize], step: Step) -> String {
+    let i = ids[0];
+    match step {
+        Step::Answer => run.brief.prompt(ids, None),
+        Step::Check => {
+            let prior = ids
+                .iter()
+                .filter_map(|&id| run.items[id].answer.clone())
+                .collect::<Vec<_>>();
+            run.brief.prompt(ids, Some(&prior))
+        }
+        Step::Evidence => run.brief.evidence_prompt(i),
+        Step::Audit => {
+            let item = &run.items[i];
+            item.answer
+                .as_ref()
+                .map(|answer| run.brief.audit_prompt(i, answer, item.evidence.as_deref()))
+                .unwrap_or_default()
+        }
+    }
+}
+
 struct Job {
     id: String,
     ids: Vec<usize>,
-    checking: bool,
+    step: Step,
     prompt: String,
     flag: Arc<AtomicBool>,
 }
@@ -97,7 +172,11 @@ impl Job {
             return Err(STALE.into());
         }
         let mut text = String::new();
-        let limit = (self.ids.len() * 640) as u64;
+        let limit = match self.step {
+            Step::Evidence => 320,
+            Step::Audit => 1400,
+            _ => (self.ids.len() * 640) as u64,
+        };
         endpoint
             .for_chat(limit)
             .stream_measured_with_deadline(
@@ -119,27 +198,16 @@ impl Job {
 fn prepare_jobs(f: &mut Flight) -> Vec<Job> {
     let mut jobs = vec![];
     for ids in f.run.groups() {
-        let checking = f.run.items[ids[0]].answer.is_some();
-        let prior = ids
-            .iter()
-            .filter_map(|&i| f.run.items[i].answer.clone())
-            .collect::<Vec<_>>();
-        let prompt = f
-            .run
-            .brief
-            .prompt(&ids, checking.then_some(prior.as_slice()));
+        let step = step_for(&f.run, ids[0]);
+        let prompt = job_prompt(&f.run, &ids, step);
         for &i in &ids {
-            f.run.items[i].status = if checking {
-                Status::Checking
-            } else {
-                Status::Answering
-            };
+            f.run.items[i].status = step.status();
         }
         jobs.push(Job {
             id: f.run.run_id.clone(),
             flag: f.flags[ids[0]].clone(),
             ids,
-            checking,
+            step,
             prompt,
         });
     }
@@ -148,17 +216,28 @@ fn prepare_jobs(f: &mut Flight) -> Vec<Job> {
 
 fn complete(run: &mut Delivery, job: &Job, result: Result<String>, elapsed: u64) {
     let ids = &job.ids;
-    let phase = if job.checking {
-        Status::Checking
-    } else {
-        Status::Answering
-    };
-    if run.run_id != job.id || ids.iter().any(|&i| run.items[i].status != phase) {
+    // The UI presents evidence collection and comparison as a single check.
+    // Guard the inner step too so a stale extraction can never overwrite a seal.
+    if run.run_id != job.id
+        || ids
+            .iter()
+            .any(|&i| run.items[i].status != job.step.status() || step_for(run, i) != job.step)
+    {
         return;
     }
     let parsed = result.and_then(|raw| {
         let mut statuses = Vec::with_capacity(ids.len());
-        if job.checking {
+        if job.step == Step::Evidence {
+            let i = ids[0];
+            run.items[i].evidence = Some(run.brief.evidence(i, &raw)?);
+            statuses.push(Ok(Status::Waiting));
+        } else if job.step == Step::Audit {
+            let i = ids[0];
+            let item = &mut run.items[i];
+            let answer = item.answer.as_ref().ok_or(STALE)?;
+            item.audit = Some(run.brief.audit(i, answer, &raw)?);
+            statuses.push(Ok(Status::Done));
+        } else if job.step == Step::Check {
             for (&i, row) in ids.iter().zip(run.brief.checks(ids, &raw)?) {
                 statuses.push(row.map(|check| {
                     run.items[i].check = Some(check);
@@ -169,7 +248,7 @@ fn complete(run: &mut Delivery, job: &Job, result: Result<String>, elapsed: u64)
             for (&i, row) in ids.iter().zip(run.brief.answers(ids, &raw)?) {
                 statuses.push(row.map(|answer| {
                     run.items[i].answer = Some(answer);
-                    if run.brief.docs[i].claim.trim().is_empty() {
+                    if !run.brief.auditing() && run.brief.docs[i].claim.trim().is_empty() {
                         Status::Done
                     } else {
                         Status::Waiting
@@ -303,16 +382,7 @@ impl Workspace {
             let revision = self.host.browser.revision(public);
             if kind == "brief.preview" {
                 let token = uuid::Uuid::new_v4().to_string();
-                let checks = brief
-                    .docs
-                    .iter()
-                    .filter(|d| !d.claim.trim().is_empty())
-                    .count();
-                let calls = if brief.mode == "direct" {
-                    1 + usize::from(checks > 0)
-                } else {
-                    brief.docs.len() + checks
-                };
+                let calls = call_count(&brief);
                 let frame = json!({"type":"brief.previewed","thread_id":public,"receiver":receiver,"token":token,"tasks":brief.preview(),"calls":calls});
                 self.host.briefs.previews.insert(
                     peer,
@@ -442,6 +512,73 @@ mod tests {
     use super::*;
 
     #[::core::prelude::v1::test]
+    fn claim_audit_seals_evidence_rejects_late_siblings_and_never_rewrites() {
+        let brief: Brief = serde_json::from_value(json!({
+            "mode":"direct","review":"audit","goal":"简答",
+            "docs":[{"title":"甲","text":"导出确认仅在发起连接有效，45 秒后过期。"},
+                    {"title":"乙","text":"需要手动同步。"}]
+        }))
+        .unwrap();
+        assert_eq!(call_count(&brief), 5);
+        let mut run = Delivery::new(brief, "本机".into(), "fp".into());
+        let start = |run: &mut Delivery| {
+            let ids = run.groups().remove(0);
+            let step = step_for(run, ids[0]);
+            let prompt = job_prompt(run, &ids, step);
+            for &id in &ids {
+                run.items[id].status = step.status();
+            }
+            Job {
+                id: run.run_id.clone(),
+                ids,
+                step,
+                prompt,
+                flag: Arc::new(AtomicBool::new(false)),
+            }
+        };
+        let answer = start(&mut run);
+        let raw = json!({"items":[{"source":1,"answer":"连接45秒后过期。","quote":"@1.1"},
+                         {"source":2,"answer":"手动同步。","quote":"@2.1"}]})
+        .to_string();
+        complete(&mut run, &answer, Ok(raw), 1);
+        let extract = start(&mut run);
+        assert_eq!(extract.step, Step::Evidence);
+        assert_eq!(extract.ids, [0]);
+        assert!(!extract.prompt.contains("连接45秒后过期") && !extract.prompt.contains("手动同步"));
+        let sealed = json!({"source":1,"quotes":["@1.1"]}).to_string();
+        complete(&mut run, &extract, Ok(sealed), 1);
+        let first = start(&mut run);
+        assert_eq!(first.step, Step::Audit);
+        assert!(first.prompt.contains("连接45秒后过期"));
+        assert!(!first.prompt.contains("手动同步"));
+        complete(&mut run, &extract, Err("旧回执".into()), 1);
+        assert_eq!(run.items[0].status, Status::Checking);
+        run.stop(None);
+        let saved = serde_json::to_string(&run).unwrap();
+        run = serde_json::from_str(&saved).unwrap();
+        run.retry().unwrap();
+        let retry = start(&mut run);
+        assert_eq!(first.prompt, retry.prompt);
+        assert_ne!(first.id, retry.id);
+        complete(&mut run, &first, Err("已停止".into()), 1);
+        assert_eq!(run.items[0].status, Status::Checking);
+        let verdict=json!({"source":1,"items":[{"id":1,"verdict":"contradicts","quote":"@1.1","reason":"限时的是导出确认。"}]}).to_string();
+        complete(&mut run, &retry, Ok(verdict), 1);
+        let item = &run.items[0];
+        assert_eq!(item.answer.as_ref().unwrap().answer, "连接45秒后过期。");
+        assert_eq!(item.audit.as_ref().unwrap()[0].verdict, "contradicts");
+        assert_eq!(item.status, Status::Done);
+        assert_eq!(start(&mut run).ids, [1]);
+        let mut brief = run.brief.clone();
+        brief.review = "audit_self".into();
+        assert_eq!(call_count(&brief), 3);
+        brief.mode = "parallel".into();
+        assert_eq!(call_count(&brief), 4);
+        brief.review = "audit".into();
+        assert_eq!(call_count(&brief), 6);
+    }
+
+    #[::core::prelude::v1::test]
     fn direct_partial_answers_and_checks_retry_only_unfinished_steps() {
         let brief = serde_json::from_value(json!({
             "mode":"direct","review":"self","goal":"查运输方式",
@@ -467,7 +604,7 @@ mod tests {
             let job = Job {
                 id: run.run_id.clone(),
                 ids,
-                checking,
+                step: if checking { Step::Check } else { Step::Answer },
                 prompt: String::new(),
                 flag: Arc::new(AtomicBool::new(false)),
             };

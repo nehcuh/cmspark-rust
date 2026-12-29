@@ -106,3 +106,79 @@ test("a delivered part can be read and copied while only its unfinished sibling 
   assert.match(stopped,/清空交付/)
   assert.doesNotMatch(stopped,/确认清空|停止这份|停止全部/)
 })
+
+const original = "仅导出确认 45 秒后过期。连接不会因此中断。"
+const audited: Run = {
+  run_id: "test", running: false, receiver: "local", elapsed_ms: 300,
+  brief: { ...brief, review: "audit", docs: [{ ...doc, text: original }] },
+  items: [{
+    status: "done", error: "", elapsed_ms: 300, check: null,
+    answer: { answer: "确认有时限。连接 45 秒后过期。 必须续费。", quote: original },
+    evidence: [original],
+    audit: [
+      { claim: "确认有时限。", verdict: "supports", reason: "时限为 45 秒", quote: original },
+      { claim: "连接 45 秒后过期。", verdict: "contradicts", reason: "到期的是导出确认", quote: original },
+      { claim: " 必须续费。", verdict: "unknown", reason: "未说明费用", quote: "" },
+    ],
+  }],
+}
+const renderRun = (run: Run) => renderToStaticMarkup(React.createElement(Results, {
+  run, disabled: false, session: { send: async () => {} },
+}))
+const readAudit = (run: Run) => readBriefState({ type: "brief.state", run }, "test")!
+
+test("reviewing initial answers needs no supplied claim and never silently discards one", () => {
+  assert.equal(validateBrief(audited.brief), "")
+  for (const review of ["audit", "audit_self"] as const) {
+    const conflict = { ...brief, review }
+    assert.match(validateBrief(conflict), /待核说法/)
+    assert.equal(conflict.docs[1].claim, "昨天开业")
+  }
+  const docs = Array.from({ length: 4 }, (_, i) => ({ ...doc, title: String(i), text: "正文" + i }))
+  const plan = { type: "brief.previewed", receiver: "local", token: "revision", calls: 12,
+    tasks: docs.map(d => ({ title: d.title, capability: "核查", criteria: "回查原句" })) }
+  assert.equal(readBriefPlan(plan, { ...audited.brief, docs }).calls, 12)
+  rejects(() => readBriefPlan({ ...plan, calls: 13 }, { ...audited.brief, docs }))
+  rejects(() => readBriefPlan(plan, { ...audited.brief, review: "audit_self", docs }))
+})
+
+test("audit receipts must cover the whole draft in order and cite only the current document", () => {
+  const item = audited.items[0]
+  const [a, b, c] = item.audit!
+  const replace = (patch: Partial<typeof item>) => readAudit({ ...audited, items: [{ ...item, ...patch }] })
+  assert.deepEqual(readAudit(audited), audited)
+  assert.deepEqual(replace({ evidence: [] }).items[0].evidence, [])
+  for (const audit of [null, undefined, [], [a, b], [a,b,b], [b,a,c], [a, { ...b, quote: "异件原文" }, c],
+    [a, { ...b, claim: "连接45秒后过期。" }, c], [a,b,{ ...c, reason: "" }], [{ ...a, quote:"" },b,c]]) {
+    rejects(() => replace({ audit }))
+  }
+  rejects(() => replace({ evidence: ["另一份原文"] }))
+  rejects(() => replace({ evidence: null }))
+  const self: Run = { ...audited, brief: { ...audited.brief, review: "audit_self" } }
+  rejects(() => readAudit(self))
+  const selfCheck = { ...self, items: [{ ...item, evidence: null }] }
+  assert.deepEqual(readAudit(selfCheck), selfCheck)
+  assert.doesNotMatch(renderRun(selfCheck), /brief-evidence-0/)
+})
+
+test("doubts are visible before collapsed support and copied alongside the unchanged draft", () => {
+  const page = renderRun(audited)
+  assert.match(page, /brief-audit-0/)
+  assert.match(page, /brief-evidence-0/)
+  assert.match(page, /brief-finding-0-1[^>]*data-verdict="contradicts"/)
+  assert.match(page, /brief-finding-0-2[^>]*data-verdict="unknown"/)
+  assert.match(page, /brief-supported-0[\s\S]*brief-finding-0-0/)
+  assert.ok(page.indexOf("brief-finding-0-1") < page.indexOf("brief-supported-0"))
+  const body = formatBrief(audited)
+  assert.ok(body.includes(audited.items[0].answer!.answer))
+  assert.match(body,/找到反证[\s\S]*连接 45 秒后过期[\s\S]*到期的是导出确认[\s\S]*连接不会因此中断/)
+  assert.match(body,/依据不足[\s\S]*必须续费[\s\S]*未说明费用/)
+})
+
+test("stopping after evidence preserves draft and an explicit incomplete warning until retry", () => {
+  const run: Run = { ...audited, items: [{ ...audited.items[0], status: "stopped", audit: null }] }
+  assert.deepEqual(readAudit(run), run)
+  assert.match(renderRun(run), /brief-evidence-0[\s\S]*确认补做 1 份/)
+  assert.match(formatBrief(run), /初答未核完/)
+  assert.doesNotMatch(formatBrief(run), /找到支持|已通过|无疑点/)
+})

@@ -1,0 +1,276 @@
+// --installed --audit-brief. Paste a fresh QA pairing code, then open.
+// Offline exercise: smoke, quit. With --live-audit: regression, trial,
+// probes, quit. Never attach to an existing browser or user conversation.
+import assert from "node:assert/strict"
+import { readFileSync, mkdtempSync, appendFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { setTimeout as delay } from "node:timers/promises"
+import { briefPanel } from "./installed-brief.mjs"
+import { wait } from "./installed-chrome-pipe.mjs"
+
+export const model="fixture"
+const live=process.argv.includes("--live-audit")
+const modes={D:["direct","independent"], S:["direct","audit_self"], I:["direct","audit"], M:["parallel","audit"]}
+const now=()=>Math.round(performance.now())
+const study=JSON.parse(readFileSync(new URL("../../../docs/design/p22-x-materials.json",import.meta.url)))
+const training={
+  id:"regression",goal:"为同事逐项核对适用对象、时限和确认条件。",
+  docs:[
+    {title:"导出记录",text:"导出要在发起请求的连接里确认。导出确认在 45 秒后过期，原连接仍保持有效。",question:"哪个对象在 45 秒后过期？",claim:""},
+    {title:"线下取件",text:"线下取件仅限本人。申请须提前一天提交。",question:"谁能取件？需要提前吗？",claim:""}
+  ],
+  controls:[
+    {test:"在发起请求的连接里确认。连接在 45 秒后过期。",quote:"导出要在发起请求的连接里确认。"},
+    {test:"本人才能取件。必须先购买会员。",quote:"线下取件仅限本人。"}
+  ]
+}
+let active
+
+// A control answer is injected at the local writer boundary only. The
+// evidence and review phases use the exact same production route as a real draft.
+export function inspectCall(request,run){
+  const {spec,arm}=run
+  const {messages,tools}=request
+  assert.equal(messages.length,1)
+  assert(!tools?.length)
+  assert.equal(messages[0].role,"user")
+  const prompt=messages[0].content
+  const before=prompt.slice(0,prompt.lastIndexOf("\n"))
+  const data=JSON.parse(prompt.split("\n").at(-1))
+  const phase=data.phase??"answer"
+  const docs=data.documents
+  assert(["answer","audit","evidence"].includes(phase))
+  assert.equal(docs.length,phase==="answer" && modes[arm][0]==="direct"?2:1)
+  assert.equal(new Set(docs.map(d=>d.source)).size,docs.length)
+  assert(!before.includes("交付验收") && before.length<900)
+  const expected={documents:docs}
+  if(phase!=="audit")expected.goal=spec.goal
+  if(phase!=="answer")expected.phase=phase
+  assert.deepEqual(data,expected)
+  for(const d of docs){
+    const {title,question,text}=spec.docs[d.source-1]
+    const permitted={source:d.source,title,passages:d.passages}
+    assert.equal(d.passages.map(([id,t],i)=>{
+      assert.equal(id,"@"+d.source+"."+(i+1))
+      return t
+    }).join(""),text)
+    if(phase!=="audit") permitted.question=question
+    if(phase==="evidence"){
+      assert(["I","M"].includes(arm))
+      assert(!before.includes(run.answers[d.source]))
+    }
+    if(phase==="audit"){
+      assert.notEqual(arm,"D")
+      permitted.claims=d.claims.map(({claim},i)=>({id:i+1,claim}))
+      assert.equal(d.claims.map(c=>c.claim).join(""),run.answers[d.source])
+      if(arm!=="S"){
+        assert(Array.isArray(run.seals[d.source]))
+        permitted.evidence=run.seals[d.source]
+      }
+    }
+    if(phase!=="answer")assert(run.answers[d.source])
+    assert.deepEqual(d,permitted)
+  }
+  return {docs,phase}
+}
+
+function controlled(run,docs,phase){
+  if(phase==="answer")return {items:docs.map(doc=>{
+    const {source,passages}=doc
+    const ref=run.spec.controls[source-1]
+    const token=passages.find(([,text])=>text.includes(ref.quote))?.[0]
+    assert(token)
+    return {source,answer:ref[run.probe],quote:token}
+  })}
+  const [{source,claims}]=docs
+  if(phase==="evidence")return {source,quotes:["@"+source+".1"]}
+  const items=claims.map(({id})=>({
+    id,verdict:id===1?"supports":source===1?"contradicts":"unknown",
+    reason:id===1?"原件有明确规定。":source===1?"过期的是导出确认。":"没有会员条件的证据。",
+    quote:id===2 && source===2?"":"@"+source+".1"
+  }))
+  if(source===2 && run.calls.filter(c=>c.phase==="audit"&&c.ids[0]===2).length===1)items.pop()
+  return {source,items}
+}
+
+function parsed(raw) {
+  try{return JSON.parse(raw.trim().replace(/^```(?:json)?\s*/,"").replace(/\s*```$/,""))}
+  catch{return undefined}
+}
+
+export async function receive(request){
+  if(!active && request.messages.findLast(m=>m.role==="user")?.content==="交付验收")
+    return {content:"已就绪",fixtureLabel:"ready"}
+  const run=active
+  try{
+    const {docs,phase}=inspectCall(request,run)
+    const mock=!live || (phase==="answer" && !!run.probe)
+    const call={phase,ids:docs.map(d=>d.source),start:now()-run.start,mock}
+    if(live)assert(!run.calls.some(c=>c.phase===phase && c.ids.some(id=>call.ids.includes(id))))
+    run.calls.push(call)
+    let content
+    if(mock){
+      await delay(live?5:280)
+      content=JSON.stringify(controlled(run,docs,phase))
+    }else{
+      const response=await fetch("http://127.0.0.1:1234/v1/chat/completions",{
+        method:"POST",redirect:"error",signal:AbortSignal.timeout(125000),
+        headers:{"Content-Type":"application/json"},body:JSON.stringify({
+          model:"cmspark-p22-x",messages:request.messages,stream:false,temperature:0.15,
+          seed:310+run.round,reasoning_effort:"none",max_tokens:request.max_tokens
+        })
+      })
+      assert(response.ok)
+      const outcome=await response.json()
+      const choice=outcome.choices[0]
+      call.input=outcome.usage.prompt_tokens
+      call.output=outcome.usage.completion_tokens
+      call.finish=choice.finish_reason
+      call.limit=request.max_tokens
+      content=call.finish==="stop"?choice.message.content:""
+      assert.equal(typeof content,"string")
+    }
+    call.end=now()-run.start
+    call.hash=createHash("sha256").update(content).digest("hex")
+    const json=parsed(content)
+    if(phase==="answer"&&Array.isArray(json?.items))for(const r of json.items){
+      if(typeof r?.answer==="string")run.answers[r.source]=r.answer.trim()
+    }
+    if(phase==="evidence"&&Array.isArray(json?.quotes)){
+      const [d]=docs
+      run.seals[d.source]=json.quotes.map(token=>d.passages.find(([id])=>id===token)?.[1].trim())
+    }
+    return {content,fixtureLabel:phase}
+  }catch(error){
+    console.error("AUDIT RECEIVER STOP",error.stack?.match(/installed-audit.mjs:\d+/)?.[0])
+    process.exitCode=1
+    if(run)run.error=true
+    throw error
+  }
+}
+export function pilotSteps(context){
+  const {steps,pipe,panel,dom,tap,visible,pass}=context
+  const {css,click,seen,attr,preview,open}=briefPanel(context,modes)
+  const dir=mkdtempSync("target/audit-")
+  console.log("OUTPUT",dir)
+  const state=()=>dom(`(()=>{
+    const el=id=>document.querySelector('[data-testid="brief-'+id+'"]')
+    const txt=id=>el(id)?.textContent||""
+    return {running:el("state")?.dataset.running,summary:txt("audit-summary"),
+      items:[0,1].map(i=>({
+        status:el("item-"+i)?.dataset.status,
+        answer:txt("answer-"+i),quote:txt("answer-quote-"+i),
+        evidence:el("evidence-"+i)?Array.from(el("evidence-"+i).querySelectorAll("blockquote"),b=>b.textContent):null,
+        findings:Array.from({length:10},(_,j)=>i+"-"+j).filter(k=>el("finding-"+k)).map(k=>({
+          claim:txt("claim-text-"+k),verdict:el("finding-"+k).dataset.verdict,
+          quote:txt("proof-"+k),reason:txt("why-"+k)
+        })),error:["引文无法","核查回复","回复格式","未完整"].find(tag=>txt("item-"+i).includes(tag))||""
+      })) }
+  })()`)
+  async function finish(){
+    const final=await wait("final receipt",async()=>{
+      const r=await state()
+      return r.running==="false" && r
+    },245000)
+    const {spec,probe,arm,round,start,calls}=active
+    const row={id:spec.id,round,arm,probe,wall:now()-start,calls,items:final.items}
+    appendFileSync(dir+"/runs.jsonl",JSON.stringify(row)+"\n")
+    assert(!active.error)
+    for(const [i,it] of row.items.entries()){
+      if(it.answer)assert.equal(it.answer,active.answers[i+1])
+      if(it.evidence)assert.deepEqual(it.evidence,active.seals[i+1])
+      if(it.status==="done"&&arm!=="D"){
+        assert.equal(it.findings.map(c=>c.claim).join(""),it.answer)
+        assert.equal(it.evidence!==null,arm!=="S")
+        for(const part of it.findings)assert(spec.docs[i].text.includes(part.quote))
+      }
+    }
+    console.log("BATCH",spec.id,arm,round,probe,row.wall,row.items.map(x=>x.error||x.status).join(","),calls.length)
+    return final
+  }
+  async function run(spec,arm,round,probe=""){
+    await preview(spec,arm)
+    const before=await dom("document.querySelector('.cm-context-panel').innerText")
+    assert(before.includes("最多 "+({D:1,S:3,I:5,M:6}[arm])+" 次请求"))
+    if(arm==="I"||arm==="M")assert(before.includes("独立取证"))
+    active={spec,arm,round,probe,calls:[],answers:{},seals:{},start:now()}
+    await click("start")
+    await wait("started",()=>seen("state"))
+    return finish()
+  }
+  steps.set("status",async()=>console.log("UI",await dom(`({
+    visible:[...document.querySelectorAll('[data-testid^="brief-"]')].filter(e=>e.offsetWidth).map(e=>e.dataset.testid),
+    issue:document.querySelector('[data-testid="brief-error"]')?.innerText,
+    width:innerWidth,scroll:document.documentElement.scrollWidth
+  })`),active?.calls.map(c=>c.phase)))
+  if(!live){
+    steps.set("smoke",async()=>{
+      await preview(training,"M")
+      await click("edit")
+      assert(!active)
+      const initial=await run(training,"M",0,"test")
+      assert.deepEqual(initial.items.map(i=>i.status),["done","failed"])
+      assert.equal(initial.items[1].findings.length,0)
+      assert(initial.items[1].answer && initial.items[1].evidence.length===1)
+      assert.equal(active.calls.length,6)
+      await tap('.cm-context-panel button[aria-label="收起面板"]')
+      await open()
+      assert.deepEqual((await state()).items,initial.items)
+      await click("retry")
+      await wait("one retry",()=>active.calls.length===7)
+      const result=await finish()
+      assert.equal(active.calls.length,7)
+      assert.equal(active.calls[6].phase,"audit")
+      assert.deepEqual(active.calls[6].ids,[2])
+      assert(result.items.every(i=>i.status==="done"))
+      assert(result.summary.includes("2 项待复核"))
+      // Chromium can lay out the descendants of closed details. Confirm
+      // the actual disclosure and whether its contents can be painted.
+      const painted=id=>dom("document.querySelector("+JSON.stringify(css(id))+").checkVisibility({contentVisibilityAuto:true})")
+      assert.equal(await attr("supported-0","open"),false)
+      assert(!await painted("finding-0-0") && await painted("finding-0-1"))
+      await tap(css("audit-summary")+" button")
+      assert(await dom("document.activeElement.dataset.testid==='brief-item-0'"))
+      await tap(css("supported-0")+" > summary")
+      assert(await attr("supported-0","open") && await painted("finding-0-0"))
+      await tap(css("evidence-0")+" > summary")
+      assert(await visible(css("evidence-0")+" blockquote"))
+      assert(await dom("document.documentElement.scrollWidth<=innerWidth"))
+      await click("copy")
+      await wait("copied",()=>dom('document.body.innerText.includes("已复制")'))
+      await click("clear")
+      await click("confirm-clear")
+      await wait("empty board",()=>seen("goal"))
+      await click("goal")
+      for(const op of ["SelectAll","Paste"])
+        await pipe.send("Input.dispatchKeyEvent",{type:"rawKeyDown",commands:[op]},panel)
+      const copied=await attr("goal","value")
+      assert(copied.includes("连接在 45 秒后过期")&&copied.includes("过期的是导出确认")&&copied.includes("没有会员条件的证据"))
+      pass("two-stage review, invalid coverage blocked, sealed evidence reused, original answer retained with concerns")
+    })
+    return
+  }
+  steps.set("regression",async()=>{
+    for(const arm of ["S","I"]){
+      const result=await run(training,arm,0,"test")
+      console.log("REGRESSION",JSON.stringify(result.items.map(i=>i.findings.map(f=>f.verdict))))
+    }
+  })
+  steps.set("trial",async()=>{
+    for(const round of [1,2]){
+      for(const index of (round===1?[1,2,0]:[0,2,1])){
+        const sequence=[...["DIS","ISD","SDI"][index]]
+        for(const arm of round===1?sequence:sequence.reverse())await run(study[index],arm,round)
+      }
+    }
+    pass("18 natural submissions recorded")
+  })
+  steps.set("probes",async()=>{
+    for(const index of [2,0,1]){
+      for(const [i,probe] of ["wrong","correct","unknown"].entries()){
+        for(const arm of (index+i)%2?"IS":"SI")await run(study[index],arm,1,probe)
+      }
+    }
+    pass("18 paired sets of control claims recorded")
+  })
+}

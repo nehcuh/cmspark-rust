@@ -1,7 +1,7 @@
 //! Private to the owning conversation. Never copied into chat history, tools,
 //! board snapshots or the model's next turn. Replacing an attempt rotates its ID.
 use super::{
-    briefs::{Answer, Brief, Check},
+    briefs::{Answer, Brief, Check, Finding},
     *,
 };
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,11 @@ pub(crate) struct Item {
     pub status: Status,
     pub answer: Option<Answer>,
     pub check: Option<Check>,
+    // None means not yet sealed. An empty extraction is a completed pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<Vec<Finding>>,
     pub error: String,
     pub elapsed_ms: u64,
 }
@@ -57,6 +62,8 @@ impl Delivery {
                 status: Status::Waiting,
                 answer: None,
                 check: None,
+                evidence: None,
+                audit: None,
                 error: String::new(),
                 elapsed_ms: 0
             };
@@ -116,6 +123,10 @@ impl Delivery {
                 let mut group: Vec<_> = ids.collect();
                 if group.iter().any(|&i| self.items[i].answer.is_none()) {
                     group.retain(|&i| self.items[i].answer.is_none());
+                } else if self.brief.auditing() {
+                    // A shared draft call never gives the reviewer access to
+                    // adjacent sources or to another document's answer.
+                    group.truncate(1);
                 }
                 if group.is_empty() {
                     vec![]
