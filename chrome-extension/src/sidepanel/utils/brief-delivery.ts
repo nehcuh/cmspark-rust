@@ -2,7 +2,10 @@ export type Material = { title: string; text: string; question: string; claim: s
 export type Brief = { mode: "direct" | "serial" | "parallel"; review: "self" | "independent" | "audit" | "audit_self"; goal: string; docs: Material[] }
 type Check = { verdict: "supports" | "contradicts" | "unknown"; reason: string; quote: string }
 export type Finding = Check & { claim: string }
-export type Plan = { token: string; receiver: string; calls: number; tasks: { title: string; capability: string; criteria: string }[] }
+export type Dispatch = { step: "answer" | "check" | "evidence" | "audit"; ids: number[] }
+type Call = Dispatch & { outcome: "pending" | "returned" | "invalid" | "unknown" }
+export type Attempt = { action: "start" | "retry" | "split"; calls: Call[] }
+export type Plan = { token: string; receiver: string; calls: number; dispatch?: Dispatch[]; tasks: { title: string; capability: string; criteria: string }[] }
 export type Item = {
   status: "waiting" | "answering" | "checking" | "done" | "failed" | "stopped"
   answer: { answer: string; quote: string } | null
@@ -12,7 +15,10 @@ export type Item = {
   error: string
   elapsed_ms: number
 }
-export type Run = { run_id: string; receiver: string; brief: Brief; running: boolean; separated?: boolean; items: Item[]; elapsed_ms: number }
+export type Run = {
+  run_id: string; receiver: string; brief: Brief; running: boolean; separated?: boolean; items: Item[]; elapsed_ms: number
+  retry_plan?: Dispatch[]; split_plan?: Dispatch[]; history?: Attempt[]; earlier?: boolean
+}
 export const phases = { waiting: "等待中", answering: "作答中", checking: "核查中", done: "已交付", failed: "未完成", stopped: "已停止" }
 export const verdict = { supports: "找到支持依据", contradicts: "找到反证", unknown: "依据不足" }
 export const methods = { direct: "单助手 · 一起阅读", serial: "分开阅读 · 逐份处理", parallel: "分开阅读 · 并行处理" }
@@ -24,20 +30,41 @@ export const unresolved = (i: Item) => i.status === "stopped" || i.status === "f
 export function splitCandidates(run: Run) {
   // Older desktops do not advertise the attempt flag or accept brief.split.
   if (run.separated === undefined || run.running || run.brief.mode !== "direct" || run.items.length < 2) return []
-  return run.items.flatMap((item, i) => unresolved(item) && item.answer === null ? [i] : [])
+  return run.items.flatMap((item, i) => unresolved(item) && !item.answer && !item.check && !item.audit && !item.evidence ? [i] : [])
 }
 
 // Invalid selections authorize no work. Never silently drop, reorder or add a source.
 export function splitCalls(run: Run, indices: number[]) {
   const allowed = splitCandidates(run)
-  let calls = 0, previous = -1
-  for (const i of indices) {
-    if (!allowed.includes(i) || i <= previous) return 0
-    previous = i
-    const { review, docs } = run.brief
-    calls += review === "audit" ? 3 : review === "audit_self" || docs[i].claim.trim() ? 2 : 1
+  if (indices.some((i, n) => !allowed.includes(i) || (n && i <= indices[n - 1]))) return 0
+  return selectedDispatch(run, indices).length
+}
+
+export function selectedDispatch(run: Run, indices: number[]) {
+  return run.split_plan?.filter(call => indices.includes(call.ids[0])) ?? expectedDispatch(run.brief, run.items, indices)
+}
+
+// Independently check every request shown at confirmation. A matching count
+// alone would still allow a missing title, a different step or a merged read.
+export function expectedDispatch(brief: Brief, items?: Item[], split?: number[]): Dispatch[] {
+  const ids = split ?? brief.docs.flatMap((_, i) => !items || unresolved(items[i]) ? [i] : [])
+  const together = brief.mode === "direct" && !split
+  const plan: Dispatch[] = []
+  const missing = ids.filter(i => !items?.[i].answer)
+  if (together && missing.length) plan.push({ step: "answer", ids: missing })
+  const checks: number[] = []
+  for (const i of ids) {
+    if (!together && missing.includes(i)) plan.push({ step: "answer", ids: [i] })
+    if (auditMode(brief.review)) {
+      if (brief.review === "audit" && items?.[i].evidence == null) plan.push({ step: "evidence", ids: [i] })
+      plan.push({ step: "audit", ids: [i] })
+    } else if (brief.docs[i].claim.trim()) {
+      if (together) checks.push(i)
+      else plan.push({ step: "check", ids: [i] })
+    }
   }
-  return calls
+  if (checks.length) plan.push({ step: "check", ids: checks })
+  return plan
 }
 
 export function validateBrief(brief: Brief) {
@@ -134,22 +161,82 @@ function validQuotes(value: string, source: string) {
       (q.match(/[\p{Alphabetic}\p{Number}]/gu)?.length ?? 0) >= 2 && source.includes(q))
 }
 
+function validateDispatch(actual: Dispatch[] | undefined, expected: Dispatch[]) {
+  if (!Array.isArray(actual) || actual.length !== expected.length || expected.some(({ step, ids }, i) =>
+    actual[i]?.step !== step || !Array.isArray(actual[i].ids) || actual[i].ids.length !== ids.length ||
+    ids.some((id, j) => actual[i].ids[j] !== id))) throw Error(bad)
+}
+
+function validateReceipts(run: Run) {
+  const { brief, items, running, history, earlier, retry_plan, split_plan } = run
+  // Legacy desktops omit all four fields. Never downgrade partial metadata.
+  if ([history, earlier, retry_plan, split_plan].every(v => v === undefined)) return
+  if (typeof earlier !== "boolean" || !Array.isArray(history) || history.length > 8 ||
+      (!earlier && history[0]?.action !== "start") || typeof run.separated !== "boolean" ||
+      (history.length && (history.at(-1)?.action === "split") !== run.separated) ||
+      running !== items.some(i => !unresolved(i) && i.status !== "done")) throw Error(bad)
+  validateDispatch(retry_plan, running ? [] : expectedDispatch(brief, items))
+  validateDispatch(split_plan, expectedDispatch(brief, items, splitCandidates(run)))
+  for (const [n, attempt] of history.entries()) {
+    if (!["start", "retry", "split"].includes(attempt?.action) || !Array.isArray(attempt.calls) ||
+        attempt.calls.length > 12 || (n && attempt.action === "start") ||
+        (attempt.action === "split" && (brief.mode !== "direct" || items.length < 2))) throw Error(bad)
+    // Calls can interleave across sources. A stopped attempt can have no
+    // requests at all, and a retry can begin at a saved draft or excerpt.
+    const together = attempt.action !== "split" && brief.mode === "direct"
+    const seen = new Set<string>()
+    for (const call of attempt.calls) {
+      if (!["answer", "check", "evidence", "audit"].includes(call?.step) ||
+          !["pending", "returned", "invalid", "unknown"].includes(call.outcome) ||
+          (call.outcome === "pending" && (!running || n !== history.length - 1)) ||
+          !Array.isArray(call.ids) || !call.ids.length || call.ids.length > items.length) throw Error(bad)
+      const merged = together && (call.step === "answer" || call.step === "check")
+      if (!merged && call.ids.length !== 1) throw Error(bad)
+      for (const [j, i] of call.ids.entries()) {
+        if (!Number.isInteger(i) || !brief.docs[i] || (j && i <= call.ids[j - 1]) ||
+            (call.step === "check" && !brief.docs[i].claim.trim()) ||
+            (call.step === "audit" && !auditMode(brief.review)) ||
+            (call.step === "evidence" && brief.review !== "audit")) throw Error(bad)
+      }
+      const key = merged ? call.step : call.step + call.ids[0]
+      if (seen.has(key)) throw Error(bad)
+      seen.add(key)
+    }
+  }
+}
+
 export function readBriefPlan(msg: any, brief: Brief): Plan {
-  const answers = brief.mode === "direct" ? 1 : brief.docs.length
-  const calls = answers + brief.docs.length * (brief.review === "audit" ? 2 : 1)
+  const expected = expectedDispatch(brief)
   if (msg?.type !== "brief.previewed" || !filled(msg.token) || !filled(msg.receiver) || !Number.isInteger(msg.calls) ||
-      msg.calls < 1 || (auditMode(brief.review) ? msg.calls !== calls : msg.calls > 8) ||
+      msg.calls !== expected.length ||
       !Array.isArray(msg.tasks) || msg.tasks.length !== brief.docs.length ||
       msg.tasks.some((task: any, i: number) => task?.title !== brief.docs[i].title || !filled(task.capability) || !filled(task.criteria))) throw Error(bad)
+  if (msg.dispatch !== undefined) validateDispatch(msg.dispatch, expected)
   return msg
 }
 
-export function readBriefState(msg: any, expected?: string): Run | null {
+function sameBrief(first: Brief, other: Brief) {
+  return first.mode === other.mode && first.review === other.review && first.goal === other.goal &&
+    first.docs.length === other.docs.length && first.docs.every((doc, i) => {
+      const d = other.docs[i]
+      return d.title === doc.title && d.text === doc.text && d.question === doc.question && d.claim === doc.claim
+    })
+}
+
+export function readBriefStart(msg: unknown, brief: Brief, preview?: Plan) {
+  const run = readBriefState(msg)
+  if (!run || !preview || run.receiver !== preview.receiver || !sameBrief(brief, run.brief) || run.separated ||
+      (preview.dispatch && !run.history) || (run.history && (run.earlier || run.history.length !== 1))) throw Error(bad)
+  return run
+}
+
+export function readBriefState(msg: any, expected?: string | Run): Run | null {
   if (msg?.type !== "brief.state") throw Error(bad)
   const run = msg.run
   if (run === null && expected === undefined) return null
   const b = run?.brief
-  if (!filled(run?.run_id) || (expected && expected !== run.run_id) || !filled(run.receiver) || typeof run.running !== "boolean" ||
+  const expectedId = typeof expected === "string" ? expected : expected?.run_id
+  if (!filled(run?.run_id) || (expectedId && expectedId !== run.run_id) || !filled(run.receiver) || typeof run.running !== "boolean" ||
       !time(run.elapsed_ms) || !filled(b?.goal) || !Object.hasOwn(methods, b.mode) ||
       !["self","independent","audit","audit_self"].includes(b.review) ||
       !Array.isArray(b.docs) || b.docs.some((d: any) => !filled(d?.title) || !filled(d.text) || !string(d.question) || !string(d.claim)) ||
@@ -165,6 +252,9 @@ export function readBriefState(msg: any, expected?: string): Run | null {
     if (a?.quote && !validQuotes(a.quote, b.docs[i].text)) throw Error(bad)
     validateAudit(item, b.docs[i].text, b.review)
   }
+  validateReceipts(run)
+  if (typeof expected === "object" && (run.receiver !== expected.receiver || !sameBrief(b, expected.brief) ||
+      run.separated !== expected.separated || (expected.history && !run.history))) throw Error(bad)
   return run
 }
 
@@ -172,7 +262,13 @@ export function readBriefRetry(msg: unknown, before: Run, indices?: number[]) {
   const next = readBriefState(msg)
   if (!next || next.run_id === before.run_id || next.receiver !== before.receiver ||
       !!next.separated !== !!indices || (indices && !splitCalls(before, indices)) ||
-      JSON.stringify(next.brief) !== JSON.stringify(before.brief)) throw Error(bad)
+      !sameBrief(next.brief, before.brief)) throw Error(bad)
+  if (before.history && !next.history) throw Error(bad)
+  if (next.history) {
+    const latest = next.history.at(-1)
+    if (!latest || latest.action !== (indices ? "split" : "retry") ||
+        latest.calls.some(call => call.ids.some(i => indices ? !indices.includes(i) : !unresolved(before.items[i])))) throw Error(bad)
+  }
   for (const [i, item] of before.items.entries()) {
     const retrying = indices ? indices.includes(i) : unresolved(item)
     if (!retrying && JSON.stringify(next.items[i]) !== JSON.stringify(item)) throw Error(bad)

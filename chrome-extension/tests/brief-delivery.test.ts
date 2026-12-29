@@ -3,9 +3,9 @@ import assert from "node:assert/strict"
 import React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { createBriefRelay } from "../src/background/brief-relay"
-import { Results, SplitPreview } from "../src/sidepanel/components/BriefDelivery"
+import { DispatchPlan, Results, SplitPreview } from "../src/sidepanel/components/BriefDelivery"
 import {
-  validateBrief, formatBrief, readBriefState, readBriefPlan, readBriefRetry, splitCalls, splitCandidates, type Brief, type Run,
+  validateBrief, formatBrief, readBriefState, readBriefPlan, readBriefRetry, readBriefStart, splitCalls, splitCandidates, type Brief, type Run,
 } from "../src/sidepanel/utils/brief-delivery"
 
 const sender = { id: "agent", url: "chrome-extension://agent/sidepanel.html" }
@@ -143,6 +143,81 @@ const incomplete = {
     { answer: null, check: null, status: "stopped" as const, error: "已停止", elapsed_ms: 10 },
   ],
 }
+
+const answer = { step: "answer" as const, ids: [0, 1] }
+const check = { step: "check" as const, ids: [1] }
+const receipts: Run = {
+  ...incomplete,
+  retry_plan: [answer, check],
+  split_plan: [{ ...answer, ids: [0] }, { ...answer, ids: [1] }, check],
+  earlier: false,
+  history: [{ action: "start", calls: [{ ...answer, outcome: "invalid" }] }],
+}
+
+test("initial dispatch groups the actual requests, cannot omit a source and keeps older hosts readable", () => {
+  const { brief, receiver, retry_plan: dispatch } = receipts
+  const tasks = brief.docs.map(d => ({ title: d.title, capability: "阅读", criteria: "核对" }))
+  const reply = { type: "brief.previewed", receiver, tasks, token: "nonce", calls: 2, dispatch }
+  assert.deepEqual(readBriefPlan(reply, brief), reply)
+  const start = (run: Run) => readBriefStart({ type: "brief.state", run }, brief, reply)
+  assert.deepEqual(start(receipts), receipts)
+  for (const changed of [incomplete, { ...receipts, receiver: "其他服务" },
+    { ...receipts, brief: { ...brief, docs: [{ ...doc, text: "另一份正文" }, brief.docs[1]] } }]) {
+    rejects(() => start(changed))
+    rejects(() => readBriefState({ type: "brief.state", run: changed }, receipts))
+  }
+  for (const wrong of [null, {}, [], [answer], [answer, answer], [check, answer], [{ ...answer, ids: [1] }, check],
+    [{ ...answer, ids: [1, 0] }, check], [answer, { ...check, ids: [0] }], receipts.split_plan]) {
+    rejects(() => readBriefPlan({ ...reply, dispatch: wrong }, brief))
+  }
+  rejects(() => readBriefPlan({ ...reply, calls: 3 }, brief))
+  const preview = renderToStaticMarkup(React.createElement(DispatchPlan, { action: "start", receiver, brief, dispatch }))
+  assert.match(preview, /brief-dispatch"[^]*local[^]*最多 2 次请求/)
+  assert.match(preview, /完整正文[^]*独立核查不接收初答/)
+  assert.match(preview, /data-step="answer" data-ids="0,1"[^]*商店一[^]*商店二/)
+  assert.equal(preview.match(/brief-dispatch-call/g)?.length, 2)
+  assert.match(renderRun(incomplete), /桌面端未提供/)
+})
+
+test("host plans must match all remaining steps, including stored evidence and partial independent checks", () => {
+  const run: Run = {
+    ...receipts, brief: { ...receipts.brief, review: "audit", docs: brief.docs.map(d => ({ ...d, claim: "" })) },
+    items: [incomplete.items[0], { ...incomplete.items[1], answer: { answer: "开业", quote: "" }, evidence: [] }],
+    retry_plan: [{ step: "answer", ids: [0] }, { step: "evidence", ids: [0] }, { step: "audit", ids: [0] }, { step: "audit", ids: [1] }],
+    split_plan: [{ step: "answer", ids: [0] }, { step: "evidence", ids: [0] }, { step: "audit", ids: [0] }],
+  }
+  const page = renderRun(readAudit(run))
+  assert.match(page, /brief-retry-plan[^]*local[^]*最多 4 次请求[^]*再次发送[^]*完整正文/)
+  assert.match(page, /独立取证[^]*初答[^]*摘录位置/)
+  assert.match(page, /data-step="audit" data-ids="1"[^]*商店二/)
+  assert.doesNotMatch(page, /data-step="evidence" data-ids="1"/)
+  for (const change of [{ retry_plan: run.split_plan }, { split_plan: run.retry_plan }, { retry_plan: [] },
+    { retry_plan: run.retry_plan!.slice(1) }, { split_plan: [] }, { split_plan: undefined }, { history: undefined },
+    { running: true }, { earlier: undefined }]) rejects(() => readAudit({ ...run, ...change }))
+  const split = renderToStaticMarkup(React.createElement(SplitPreview, {
+    run: readAudit(receipts), indices: [0], select: () => {}, cancel: () => {}, confirm: () => {},
+  }))
+  assert.match(split, /brief-split-plan[^]*local[^]*再次发送[^]*完整正文[^]*商店一[^]*最多 1 次请求/)
+  assert.doesNotMatch(split.slice(split.indexOf("brief-split-plan")), /商店二|昨天开业/)
+})
+
+test("recent attempts count merged calls once, distinguish uncertain outcomes and reject untrustworthy facts", () => {
+  const run: Run = { ...receipts, separated: true, earlier: true,
+    history: [...receipts.history!, { action: "split", calls: [{ step: "answer", ids: [1], outcome: "unknown" }] }] }
+  const page = renderRun(readAudit(run))
+  assert.match(page, /<details data-testid="brief-history"[^]*2 次尝试[^]*2 次请求[^]*local/)
+  assert.match(page, /更早[^]*记录/)
+  assert.match(page, /data-outcome="invalid"[^]*结果不完整/)
+  assert.match(page, /data-outcome="unknown"[^]*送达未知/)
+  assert.equal(page.match(/brief-history-call/g)?.length, 2)
+  assert.match(renderRun(readAudit({ ...receipts, history: [], earlier: true })), /没有可核对的请求记录/)
+  for (const wrong of [null, {}, [], [{ action: "other", calls: [] }], Array(9).fill(receipts.history![0]),
+    ...[null, { ...answer, ids: [] }, { ...answer, ids: [2] }, { ...answer, ids: [0, 0] }, { ...answer, ids: ["0"] },
+      { ...answer, step: "audit" }, { ...answer, outcome: "sent" }, { ...answer, outcome: "pending" },
+      { ...check, ids: [0] }].map(c => [{ action: "start", calls: [{ outcome: "returned", ...c }] }])]) {
+    rejects(() => readAudit({ ...receipts, history: wrong } as Run))
+  }
+})
 test("only supported direct batches with missing drafts offer separate recovery", () => {
   const page = renderRun(incomplete)
   assert.match(page, /brief-split"/)

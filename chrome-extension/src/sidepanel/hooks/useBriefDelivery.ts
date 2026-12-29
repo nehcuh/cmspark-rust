@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import {
-  emptyBrief, readBriefPlan, readBriefRetry, readBriefState, splitCalls, validateBrief, type Brief, type Plan, type Run,
+  emptyBrief, readBriefPlan, readBriefRetry, readBriefStart, readBriefState, splitCalls, validateBrief, type Brief, type Plan, type Run,
 } from "../utils/brief-delivery"
 
 const disconnected = "尚未收到桌面回执，请刷新核对。未自动重发。"
@@ -75,11 +75,12 @@ export function useBriefDelivery(thread: string) {
         setPreview(readBriefPlan(reply, draft))
         return
       }
-      const expected = action === "stop" || poll ? run?.run_id : undefined
-      const next = run && (action === "retry" || action === "split")
+      const expected = run && (action === "stop" || poll) ? run : undefined
+      const next = action === "start" ? readBriefStart(reply, draft, preview)
+        : run && (action === "retry" || action === "split")
         ? readBriefRetry(reply, run, indices)
         : readBriefState(reply, expected)
-      if (action === "clear" ? next !== null : action === "start" && next === null) throw Error(disconnected)
+      if (action === "clear" && next !== null) throw Error(disconnected)
       setPreview(undefined)
       setRun(next)
       setUncertain(false)

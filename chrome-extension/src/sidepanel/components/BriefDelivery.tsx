@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react"
 import { useBriefDelivery } from "../hooks/useBriefDelivery"
 import {
-  auditMode, auditScope, blank, characters, flagged, formatBrief, methods, phases, splitCalls, splitCandidates, unresolved, verdict,
-  type Brief, type Finding, type Item, type Material, type Run,
+  auditMode, auditScope, blank, characters, expectedDispatch, flagged, formatBrief, methods, phases, selectedDispatch, splitCalls, splitCandidates, unresolved, verdict,
+  type Attempt, type Brief, type Dispatch, type Finding, type Item, type Material, type Run,
 } from "../utils/brief-delivery"
 import { tokens } from "../ui/tokens"
 import { useContextPanelHostOptional } from "./ContextPanelHost"
@@ -123,9 +123,9 @@ function Editor({ draft, edit, busy, send }: Session) {
 function Review({ preview, draft, edit, busy, send }: Session) {
   if (!preview) return null
   return <>
-    <div style={s.note}>本次仅使用下列文字，交给本机连接 <bdi>{preview.receiver}</bdi>。本机服务仍可能转发。材料和结果保存在此对话任务板，直到清空或删除对话。</div>
-    <div><strong>{methods[draft.mode]} · 最多 {preview.calls} 次请求</strong></div>
-    {auditMode(draft.review) && <AuditScope review={draft.review} />}
+    <strong>{methods[draft.mode]}</strong>
+    <DispatchPlan action="start" receiver={preview.receiver} brief={draft} dispatch={preview.dispatch} />
+    <div style={s.muted}>材料和结果保存在此对话任务板，直到清空或删除对话。</div>
     <div style={s.body}>{draft.goal}</div>
     {preview.tasks.map((task, i) => <div style={s.card} key={i}>
       <strong>{i + 1}. <bdi>{task.title}</bdi></strong>
@@ -133,7 +133,6 @@ function Review({ preview, draft, edit, busy, send }: Session) {
       <div style={s.muted}>{task.criteria}</div>
       <Source doc={draft.docs[i]} />
     </div>)}
-    {draft.docs.some(d => d.claim.trim()) && <ClaimScope review={draft.review} />}
     <div style={s.row}>
       <button type="button" style={s.button} data-testid="brief-edit" onClick={() => edit(draft)}>返回修改</button>
       <button type="button" style={s.primary} data-testid="brief-start" onClick={() => void send("start")}>
@@ -143,12 +142,6 @@ function Review({ preview, draft, edit, busy, send }: Session) {
   </>
 }
 
-function ClaimScope({ review }: Pick<Brief, "review">) {
-  return <div style={s.note}>仅核查填写了待核说法的材料。待核说法只在核查时发出。
-    {review === "independent" ? "独立核查不接收初答。" : "自查会收到初答。"}
-  </div>
-}
-
 function AuditScope({ review }: Pick<Brief, "review">) {
   return <div style={s.note}>
     {review === "audit"
@@ -156,6 +149,67 @@ function AuditScope({ review }: Pick<Brief, "review">) {
       : "每份另发一次。直接对照本份原文和初答，逐项自查。"}
     核查会标出疑点，保留原答，不自动改写。
   </div>
+}
+
+const actions = { start: "首次交付", retry: "按原方式补做", split: "逐件补做" }
+const outcomes = { pending: "处理中", returned: "收到可用结果", invalid: "结果不完整", unknown: "送达未知" }
+const steps = { answer: "作答", check: "核查说法", evidence: "独立取证", audit: "核查初答" }
+
+function RequestRow({ brief, call }: { brief: Brief; call: Dispatch | Attempt["calls"][number] }) {
+  const outcome = "outcome" in call ? call.outcome : undefined
+  return <div data-testid={outcome ? "brief-history-call" : "brief-dispatch-call"}
+    data-step={call.step} data-ids={call.ids.join(",")} data-outcome={outcome} style={s.request}>
+    <span style={s.muted}>{call.ids.length > 1 && "合并"}{steps[call.step]}</span>{" "}
+    {call.ids.map((i, j) => <span key={i}>{j > 0 && "、"}第 {i + 1} 份 <bdi>{brief.docs[i].title}</bdi></span>)}
+    {outcome && <span style={{ color: outcome === "unknown" || outcome === "invalid" ? tokens.warningText : tokens.textSecondary }}>
+      {" · "}{outcomes[outcome]}
+    </span>}
+  </div>
+}
+
+export function DispatchPlan({ action, receiver, brief, dispatch, items, indices }: {
+  action: Attempt["action"]; receiver: string; brief: Brief; dispatch?: Dispatch[]; items?: Item[]; indices?: number[]
+}) {
+  const calls = dispatch ?? expectedDispatch(brief, items, indices)
+  const has = (step: Dispatch["step"]) => calls.some(c => c.step === step)
+  const testId = { start: "brief-dispatch", retry: "brief-retry-plan", split: "brief-split-plan" }[action]
+  return <div data-testid={testId} style={s.card}>
+    {(!indices || dispatch) && <div>发送至本机连接 <bdi>{receiver}</bdi>，服务仍可能转发。</div>}
+    {!indices && <strong>{actions[action]} · 最多 {calls.length} 次请求</strong>}
+    {!dispatch && <div style={{ color: tokens.warningText }}>桌面端未提供发送清单。以下按材料和任务估算。</div>}
+    <div style={s.note}>每一步都{action !== "start" && "再次"}发送所列材料的标题、问题和完整正文。
+      {(has("answer") || has("evidence")) && "作答或取证时附上共同要求。"}
+      {has("evidence") && "独立取证不含初答。"}
+      {has("audit") && (brief.review === "audit"
+        ? "核查时附上初答中的说法和已有的摘录位置。" : "自查时附上初答中的说法。")}
+      {has("check") && <>待核说法只在核查时发出。{brief.review === "independent" ? "独立核查不接收初答。" : "自查会收到初答。"}</>}
+      {!has("audit") && !has("check") && "本次只作答。"}
+    </div>
+    {calls.map((call, i) => <RequestRow key={i} brief={brief} call={call} />)}
+    {action === "retry" && <div style={s.note}>保留已有初答和摘录，只补未完成步骤。已交付的材料不再发送。</div>}
+    {indices && <>
+      <div style={s.note}>每份单独阅读，多份并行。未选和已有初答的材料保留，不再发送。</div>
+      <strong role="status">已选 {indices.length} 份 · 最多 {calls.length} 次请求</strong>
+    </>}
+  </div>
+}
+
+function RequestHistory({ run }: { run: Run }) {
+  const { history, earlier, receiver, brief } = run
+  if (!history?.length) return <div style={s.muted}>
+    {history ? "这次交付没有可核对的请求记录。" : "桌面端未提供请求记录。"}
+  </div>
+  const total = history.reduce((sum, attempt) => sum + attempt.calls.length, 0)
+  return <details data-testid="brief-history">
+    <summary style={s.link}>桌面记录 · 最近 {history.length} 次尝试 · {total} 次请求</summary>
+    <div style={s.note}>本机连接 <bdi>{receiver}</bdi>。请求按桌面端发起次数统计，无法据此确认模型收到或结论正确。
+      {earlier && "更早的请求记录不可用。"}
+    </div>
+    {history.map(({ action, calls }, i) => <div key={i} style={s.card} data-action={action}>
+      <strong>{actions[action]} · {calls.length} 次请求</strong>
+      {calls.map((call, j) => <RequestRow key={j} brief={brief} call={call} />)}
+    </div>)}
+  </details>
 }
 
 function Excerpts({ id, quote }: { id: string; quote: string }) {
@@ -203,7 +257,7 @@ function Source({ doc }: { doc: Material }) {
 export function SplitPreview({ run, indices, select, cancel, confirm }: {
   run: Run; indices: number[]; select: (indices: number[]) => void; cancel: () => void; confirm: () => void
 }) {
-  const { goal, docs, review } = run.brief
+  const { goal, docs } = run.brief
   const candidates = splitCandidates(run)
   const calls = splitCalls(run, indices)
   const heading = useRef<HTMLDivElement>(null)
@@ -213,8 +267,8 @@ export function SplitPreview({ run, indices, select, cancel, confirm }: {
       <strong>逐件补做 · 选择缺答</strong>
       <button type="button" style={s.link} data-testid="brief-split-cancel" onClick={cancel}>取消</button>
     </div>
-    <div>发送至本机连接 <bdi>{run.receiver}</bdi>，服务仍可能转发。</div>
-    <div style={s.note}>只发勾选的材料。每份单独阅读，多份并行。未选、已有初答和已交付的材料保持原样。</div>
+    {!run.split_plan && <div>发送至本机连接 <bdi>{run.receiver}</bdi>，服务仍可能转发。</div>}
+    <div style={s.note}>只发勾选的材料。</div>
     <strong>共同要求</strong>
     <div style={s.body}>{goal}</div>
     {candidates.map(i => {
@@ -236,11 +290,10 @@ export function SplitPreview({ run, indices, select, cancel, confirm }: {
         </>}
       </div>
     })}
-    {!!calls && (auditMode(review) ? <AuditScope review={review} />
-      : indices.some(i => docs[i].claim.trim()) ? <ClaimScope review={review} />
-      : <div style={s.note}>所选材料只作答，不另发核查。</div>)}
+    {!!calls && <DispatchPlan action="split" receiver={run.receiver} brief={run.brief} items={run.items}
+      dispatch={run.split_plan && selectedDispatch(run, indices)} indices={indices} />}
     <div style={s.row}>
-      <strong role="status">{calls ? "已选 " + indices.length + " 份 · 最多 " + calls + " 次请求" : "请至少选择一份"}</strong>
+      {!calls && <strong role="status">请至少选择一份</strong>}
       <button type="button" style={s.primary} data-testid="brief-split-confirm" disabled={!calls} onClick={confirm}>确认逐件补做</button>
     </div>
   </div>
@@ -278,6 +331,7 @@ export function Results({ session, run, disabled }: { session: Pick<Session, "se
       {running && <button style={s.button} type="button" disabled={disabled} data-testid="brief-stop"
         onClick={() => void send("stop")}>停止全部</button>}
     </div>
+    <RequestHistory run={run} />
     {auditing && <div style={s.note} data-testid="brief-audit-summary">
       <strong>{brief.review === "audit" ? "先独立取证" : "逐项自查"} · {concerns} 项待复核</strong>
       {done < items.length && <span> · {items.length - done} 份未核完</span>}
@@ -328,7 +382,7 @@ export function Results({ session, run, disabled }: { session: Pick<Session, "se
       ? <SplitPreview run={run} indices={selection} select={indices => setSplit({ run, indices })}
           cancel={() => setSplit(undefined)} confirm={() => void send("split", selection)} />
       : <div style={s.note}>
-        向 <bdi>{run.receiver}</bdi> 按原方式补做全部未完成项。有初答的只补核查。
+        <DispatchPlan action="retry" receiver={run.receiver} brief={brief} items={items} dispatch={run.retry_plan} />
         {!!candidates.length && <div>{pending.length === 1 ? "仅剩一份缺答，两种方式都只发这一份。"
           : candidates.length === 1 ? "逐件补做只发缺答的那一份。" : "原方式一起阅读缺答材料。逐件补做可选范围，分开阅读。"}</div>}
         <div style={s.row}>
@@ -367,6 +421,7 @@ const s: Record<string, CSSProperties> = {
   note: { marginBlock: 8, color: tokens.textSecondary },
   muted: { color: tokens.textSecondary, marginBottom: 6 },
   card: { margin: "9px 0", borderRadius: 10, border: "1px solid " + tokens.border, padding: 9, minWidth: 0 },
+  request: { borderTop: "1px solid " + tokens.border, paddingBlock: 4, color: tokens.text, lineHeight: 1.5 },
   input: { boxSizing: "border-box", display: "block", width: "100%", minWidth: 0, font: "inherit", background: tokens.bgElevated,
     border: "1px solid " + tokens.borderStrong, borderRadius: 6, color: tokens.text, padding: "6px 8px", resize: "vertical", marginBlock: "3px 7px" },
   primary: { cursor: "pointer", background: tokens.actionPrimary, border: 0, borderRadius: 8, padding: "8px 12px",

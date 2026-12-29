@@ -2,7 +2,7 @@
 //! One approved batch per thread. Only the foreground event loop mutates state.
 use super::*;
 use crate::store::fleet::{
-    brief_run::{Delivery, Status},
+    brief_run::{Delivery, Outcome, Status, Step},
     briefs::Brief,
 };
 use std::sync::{
@@ -78,13 +78,6 @@ impl Sessions {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Step {
-    Answer,
-    Check,
-    Evidence,
-    Audit,
-}
 impl Step {
     fn status(self) -> Status {
         if self == Self::Answer {
@@ -96,39 +89,14 @@ impl Step {
 }
 
 fn step_for(run: &Delivery, index: usize) -> Step {
-    let item = &run.items[index];
-    if item.answer.is_none() {
-        Step::Answer
-    } else if !run.brief.auditing() {
-        Step::Check
-    } else if run.brief.review == "audit" && item.evidence.is_none() {
-        Step::Evidence
-    } else {
-        Step::Audit
-    }
+    run.next_step(index)
 }
 
+#[cfg(test)]
 fn call_count(brief: &Brief) -> usize {
-    let n = brief.docs.len();
-    let together = brief.mode == "direct";
-    let drafts = if together { 1 } else { n };
-    let reviews = match brief.review.as_str() {
-        "audit" => 2 * n,
-        "audit_self" => n,
-        _ => {
-            let checks = brief
-                .docs
-                .iter()
-                .filter(|d| !d.claim.trim().is_empty())
-                .count();
-            if together {
-                usize::from(checks > 0)
-            } else {
-                checks
-            }
-        }
-    };
-    drafts + reviews
+    Delivery::new(brief.clone(), String::new(), String::new())
+        .initial_plan()
+        .len()
 }
 
 fn job_prompt(run: &Delivery, ids: &[usize], step: Step) -> String {
@@ -203,6 +171,9 @@ fn prepare_jobs(f: &mut Flight) -> Vec<Job> {
         for &i in &ids {
             f.run.items[i].status = step.status();
         }
+        // The pending record is persisted before the background call. A lost
+        // callback must stay unknown, not be inferred from a saved answer.
+        f.run.record_start(step, &ids);
         jobs.push(Job {
             id: f.run.run_id.clone(),
             flag: f.flags[ids[0]].clone(),
@@ -225,6 +196,7 @@ fn complete(run: &mut Delivery, job: &Job, result: Result<String>, elapsed: u64)
     {
         return;
     }
+    let replied = result.is_ok();
     let parsed = result.and_then(|raw| {
         let mut statuses = Vec::with_capacity(ids.len());
         if job.step == Step::Evidence {
@@ -248,7 +220,7 @@ fn complete(run: &mut Delivery, job: &Job, result: Result<String>, elapsed: u64)
             for (&i, row) in ids.iter().zip(run.brief.answers(ids, &raw)?) {
                 statuses.push(row.map(|answer| {
                     run.items[i].answer = Some(answer);
-                    if !run.brief.auditing() && run.brief.docs[i].claim.trim().is_empty() {
+                    if run.after_answer(i).is_none() {
                         Status::Done
                     } else {
                         Status::Waiting
@@ -259,6 +231,14 @@ fn complete(run: &mut Delivery, job: &Job, result: Result<String>, elapsed: u64)
         Ok(statuses)
     });
     let statuses = parsed.unwrap_or_else(|reason| vec![Err(reason); ids.len()]);
+    let outcome = if !replied {
+        Outcome::Unknown
+    } else if statuses.len() != ids.len() || statuses.iter().any(|s| s.is_err()) {
+        Outcome::Invalid
+    } else {
+        Outcome::Returned
+    };
+    run.record_end(job.step, ids, outcome);
     for (&i, status) in ids.iter().zip(statuses) {
         let item = &mut run.items[i];
         item.elapsed_ms += elapsed;
@@ -405,8 +385,10 @@ impl Workspace {
             let revision = self.host.browser.revision(public);
             if kind == "brief.preview" {
                 let token = uuid::Uuid::new_v4().to_string();
-                let calls = call_count(&brief);
-                let frame = json!({"type":"brief.previewed","thread_id":public,"receiver":receiver,"token":token,"tasks":brief.preview(),"calls":calls});
+                let dispatch =
+                    Delivery::new(brief.clone(), String::new(), String::new()).initial_plan();
+                let calls = dispatch.len();
+                let frame = json!({"type":"brief.previewed","thread_id":public,"receiver":receiver,"token":token,"tasks":brief.preview(),"calls":calls,"dispatch":dispatch});
                 self.host.briefs.previews.insert(
                     peer,
                     Preview {
@@ -538,6 +520,7 @@ mod tests {
             let ids = run.groups().remove(0);
             let step = step_for(run, ids[0]);
             let prompt = job_prompt(run, &ids, step);
+            run.record_start(step, &ids);
             for &id in &ids {
                 run.items[id].status = step.status();
             }
@@ -581,6 +564,19 @@ mod tests {
         assert_eq!(item.answer.as_ref().unwrap().answer, "连接45秒后过期。");
         assert_eq!(item.audit.as_ref().unwrap()[0].verdict, "contradicts");
         assert_eq!(item.status, Status::Done);
+        let f = run.frame();
+        assert_eq!(
+            f["history"][0]["calls"],
+            json!([
+                {"step":"answer","ids":[0,1],"outcome":"returned"},
+                {"step":"evidence","ids":[0],"outcome":"returned"},
+                {"step":"audit","ids":[0],"outcome":"unknown"}
+            ])
+        );
+        assert_eq!(
+            f["history"][1]["calls"],
+            json!([{"step":"audit","ids":[0],"outcome":"returned"}])
+        );
         assert_eq!(start(&mut run).ids, [1]);
         let mut brief = run.brief.clone();
         brief.review = "audit_self".into();

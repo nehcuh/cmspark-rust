@@ -46,6 +46,51 @@ pub(crate) struct Item {
     pub elapsed_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Step {
+    Answer,
+    Check,
+    Evidence,
+    Audit,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Dispatch {
+    step: Step,
+    ids: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Outcome {
+    Pending,
+    Returned,
+    Invalid,
+    Unknown,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Call {
+    #[serde(flatten)]
+    dispatch: Dispatch,
+    outcome: Outcome,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    Start,
+    Retry,
+    Split,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Attempt {
+    action: Action,
+    calls: Vec<Call>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Delivery {
     pub run_id: String,
@@ -57,6 +102,10 @@ pub(crate) struct Delivery {
     // One explicit retry can change dispatch without changing the approved brief.
     #[serde(default)]
     pub separated: bool,
+    #[serde(default)]
+    history: Vec<Attempt>,
+    #[serde(default)]
+    earlier: bool,
 }
 impl Delivery {
     pub(crate) fn new(brief: Brief, receiver: String, fingerprint: String) -> Self {
@@ -80,12 +129,162 @@ impl Delivery {
             elapsed_ms: 0,
             items,
             separated: false,
+            history: vec![Attempt {
+                action: Action::Start,
+                calls: vec![],
+            }],
+            earlier: false,
         }
     }
+    fn begin_attempt(&mut self, action: Action) {
+        // Older saved deliveries have no receipt log. Never reconstruct past
+        // dispatches from terminal states, particularly after interruption.
+        if self.history.is_empty() {
+            self.earlier = true;
+        }
+        if self.history.len() >= 8 {
+            self.history.remove(0);
+            self.earlier = true;
+        }
+        self.history.push(Attempt {
+            action,
+            calls: Vec::new(),
+        });
+    }
+
+    pub(crate) fn record_start(&mut self, step: Step, ids: &[usize]) {
+        if let Some(attempt) = self.history.last_mut() {
+            attempt.calls.push(Call {
+                dispatch: Dispatch {
+                    step,
+                    ids: ids.to_vec(),
+                },
+                outcome: Outcome::Pending,
+            });
+        }
+    }
+
+    pub(crate) fn record_end(&mut self, step: Step, ids: &[usize], outcome: Outcome) {
+        if let Some(attempt) = self.history.last_mut()
+            && let Some(call) = attempt.calls.iter_mut().find(|c| {
+                c.outcome == Outcome::Pending && c.dispatch.step == step && c.dispatch.ids == ids
+            })
+        {
+            call.outcome = outcome;
+        }
+    }
+
+    fn plan_for(&self, ids: &[usize], separate: bool) -> Vec<Dispatch> {
+        let mut plan = Vec::new();
+        let together = self.brief.mode == "direct" && !separate;
+        let missing: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|&i| self.items[i].answer.is_none())
+            .collect();
+        if together && !missing.is_empty() {
+            plan.push(Dispatch {
+                step: Step::Answer,
+                ids: missing,
+            });
+        }
+        let mut checks = Vec::new();
+        for &i in ids {
+            let mut step = Some(self.next_step(i));
+            while let Some(current) = step {
+                match current {
+                    Step::Answer if together => {}
+                    Step::Check if together => checks.push(i),
+                    _ => plan.push(Dispatch {
+                        step: current,
+                        ids: vec![i],
+                    }),
+                }
+                step = match current {
+                    Step::Answer => self.after_answer(i),
+                    Step::Evidence => Some(Step::Audit),
+                    _ => None,
+                };
+            }
+        }
+        if !checks.is_empty() {
+            plan.push(Dispatch {
+                step: Step::Check,
+                ids: checks,
+            });
+        }
+        plan
+    }
+
+    pub(crate) fn after_answer(&self, i: usize) -> Option<Step> {
+        if !self.brief.auditing() {
+            return (!self.brief.docs[i].claim.trim().is_empty()).then_some(Step::Check);
+        }
+        Some(
+            if self.brief.review == "audit" && self.items[i].evidence.is_none() {
+                Step::Evidence
+            } else {
+                Step::Audit
+            },
+        )
+    }
+
+    pub(crate) fn next_step(&self, i: usize) -> Step {
+        if self.items[i].answer.is_none() {
+            Step::Answer
+        } else {
+            // Jobs exist only for waiting items. Unchecked drafts are terminal.
+            self.after_answer(i).unwrap_or(Step::Check)
+        }
+    }
+
+    pub(crate) fn initial_plan(&self) -> Vec<Dispatch> {
+        self.plan_for(&(0..self.items.len()).collect::<Vec<_>>(), false)
+    }
+
+    fn can_split(&self, i: usize) -> bool {
+        self.brief.mode == "direct"
+            && self.items.len() >= 2
+            && self.items.get(i).is_some_and(|item| {
+                matches!(item.status, Status::Failed | Status::Stopped)
+                    && item.answer.is_none()
+                    && item.evidence.is_none()
+                    && item.check.is_none()
+                    && item.audit.is_none()
+            })
+    }
+
+    fn recovery_plans(&self) -> (Vec<Dispatch>, Vec<Dispatch>) {
+        if self.running() {
+            return (vec![], vec![]);
+        }
+        let pending: Vec<_> = (0..self.items.len())
+            .filter(|&i| matches!(self.items[i].status, Status::Failed | Status::Stopped))
+            .collect();
+        let selectable: Vec<_> = pending
+            .iter()
+            .copied()
+            .filter(|&i| self.can_split(i))
+            .collect();
+        (
+            self.plan_for(&pending, false),
+            self.plan_for(&selectable, true),
+        )
+    }
+
     pub(crate) fn running(&self) -> bool {
         self.items.iter().any(|i| i.status.active())
     }
     pub(crate) fn stop(&mut self, index: Option<usize>) {
+        if let Some(attempt) = self.history.last_mut() {
+            for call in &mut attempt.calls {
+                if call.outcome == Outcome::Pending
+                    && index.is_none_or(|i| call.dispatch.ids.contains(&i))
+                {
+                    call.outcome = Outcome::Unknown;
+                }
+            }
+        }
         for (id, item) in self.items.iter_mut().enumerate() {
             if item.status.active() && index.is_none_or(|i| i == id) {
                 item.status = Status::Stopped;
@@ -99,6 +298,7 @@ impl Delivery {
         }
         self.run_id = Uuid::new_v4().to_string();
         self.separated = false;
+        self.begin_attempt(Action::Retry);
         for item in &mut self.items {
             if matches!(item.status, Status::Failed | Status::Stopped) {
                 item.error.clear();
@@ -110,25 +310,16 @@ impl Delivery {
     pub(crate) fn retry_separately(&mut self, ids: &[usize]) -> Result<()> {
         // Validate the entire selection before rotating the attempt or touching
         // any item, including on replay of an older, persisted delivery.
-        if self.brief.mode != "direct"
-            || self.items.len() < 2
-            || self.running()
+        if self.running()
             || ids.is_empty()
             || ids.len() > self.items.len()
             || ids.windows(2).any(|w| w[0] >= w[1])
-            || !ids.iter().all(|&i| {
-                self.items.get(i).is_some_and(|item| {
-                    matches!(item.status, Status::Failed | Status::Stopped)
-                        && item.answer.is_none()
-                        && item.evidence.is_none()
-                        && item.check.is_none()
-                        && item.audit.is_none()
-                })
-            })
+            || !ids.iter().all(|&i| self.can_split(i))
         {
             return Err(STALE.into());
         }
         self.run_id = Uuid::new_v4().to_string();
+        self.begin_attempt(Action::Split);
         self.separated = true;
         for &i in ids {
             self.items[i].error.clear();
@@ -185,7 +376,10 @@ impl Delivery {
         }
     }
     pub(crate) fn frame(&self) -> Value {
-        json!({"run_id":self.run_id,"brief":self.brief,"receiver":self.receiver,"elapsed_ms":self.elapsed_ms,
+        let (retry_plan, split_plan) = self.recovery_plans();
+        json!({"retry_plan":retry_plan,"split_plan":split_plan,
+               "history":self.history,"earlier":self.earlier || self.history.is_empty(),
+               "run_id":self.run_id,"brief":self.brief,"receiver":self.receiver,"elapsed_ms":self.elapsed_ms,
                "running":self.running(),"items":self.items,"separated":self.separated})
     }
 }
@@ -250,6 +444,96 @@ mod tests {
         )
         .unwrap();
         Delivery::new(b, "服务".into(), "fp".into())
+    }
+
+    #[test]
+    fn plans_group_joint_calls_and_omit_unneeded_checks() {
+        for mode in ["direct", "serial", "parallel"] {
+            for review in ["independent", "self", "audit", "audit_self"] {
+                let mut run = sample(mode);
+                run.brief.review = review.into();
+                if run.brief.auditing() {
+                    run.brief.docs[1].claim.clear();
+                }
+                let initial = run.initial_plan();
+                let expected = if mode == "direct" { 1 } else { 2 }
+                    + match review {
+                        "audit" => 4,
+                        "audit_self" => 2,
+                        _ => 1,
+                    };
+                assert_eq!(initial.len(), expected);
+                run.stop(None);
+                let state = run.frame();
+                assert_eq!(state["retry_plan"], json!(initial));
+                assert_eq!(
+                    state["split_plan"].as_array().unwrap().len(),
+                    if mode == "direct" { expected + 1 } else { 0 }
+                );
+                if mode == "direct" {
+                    assert_eq!(state["retry_plan"][0]["ids"], json!([0, 1]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn old_record_has_no_invented_calls_and_log_is_bounded() {
+        let mut raw = json!(sample("parallel"));
+        raw.as_object_mut().unwrap().remove("history");
+        raw.as_object_mut().unwrap().remove("earlier");
+        let mut run: Delivery = serde_json::from_value(raw).unwrap();
+        run.stop(None);
+        assert_eq!(run.frame()["history"], json!([]));
+        assert_eq!(run.frame()["earlier"], true);
+        for _ in 0..10 {
+            run.retry().unwrap();
+            run.record_start(Step::Answer, &[0]);
+            run.record_start(Step::Answer, &[1]);
+            run.stop(Some(0));
+            run.record_end(Step::Answer, &[0], Outcome::Returned);
+            run.record_end(Step::Answer, &[1], Outcome::Invalid);
+            run.stop(None);
+        }
+        let f = run.frame();
+        assert_eq!(f["history"].as_array().unwrap().len(), 8);
+        assert_eq!(f["earlier"], true);
+        assert_eq!(
+            f["history"][7]["calls"],
+            json!([
+            {"step":"answer","ids":[0],"outcome":"unknown"},
+            {"step":"answer","ids":[1],"outcome":"invalid"}])
+        );
+        let value = serde_json::to_string(&run).unwrap();
+        let saved: Delivery = serde_json::from_str(&value).unwrap();
+        assert_eq!(saved.frame(), f);
+        assert!(!f["history"].to_string().contains("在这里开启"));
+    }
+
+    #[test]
+    fn scope_before_recovery_is_not_a_receipt() {
+        let mut run = sample("direct");
+        run.brief.review = "audit".into();
+        run.brief.docs[1].claim.clear();
+        run.stop(None);
+        run.items[1].answer = Some(super::super::briefs::Answer {
+            answer: "答".into(),
+            quote: "请打开开关。".into(),
+        });
+        run.items[1].evidence = Some(vec!["请打开开关。".into()]);
+        let frame = run.frame();
+        assert_eq!(
+            frame["retry_plan"],
+            json!([
+                {"step":"answer","ids":[0]}, {"step":"evidence","ids":[0]},
+                {"step":"audit","ids":[0]}, {"step":"audit","ids":[1]}
+            ])
+        );
+        assert_eq!(frame["split_plan"].as_array().unwrap().len(), 3);
+        assert_eq!(frame["history"][0]["calls"], json!([]));
+        run.retry().unwrap();
+        assert_eq!(run.frame()["retry_plan"], json!([]));
+        assert_eq!(run.frame()["history"][1]["action"], "retry");
     }
 
     #[test]
