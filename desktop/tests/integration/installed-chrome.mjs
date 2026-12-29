@@ -228,7 +228,7 @@ function modelHandler(origin, outcomes) {
         if (body.length > 4 * 1024 * 1024) { res.writeHead(413).end(); return }
       }
       const request = JSON.parse(body)
-      if (!(request.model === modelName || (paths && request.model === "fixture-b")) || !Array.isArray(request.messages)) {
+      if (!(request.model === modelName || (paths && request.model === "fixture-b") || (process.argv.includes("--light-04") && request.model === "fixture-light")) || !Array.isArray(request.messages)) {
         res.writeHead(400).end()
         return
       }

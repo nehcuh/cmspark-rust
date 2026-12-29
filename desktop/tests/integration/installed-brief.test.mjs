@@ -36,6 +36,10 @@ test("numbered subquestions reconstruct only the original question with stable s
   const first={id:"1.1",text:"何时？"}, last={id:"1.2",text:"原因？"}
   const read=question=>verifyScope(request({question}),original,"P")
   assert(!read([first,last]).checking)
+  assert(!read([{...first,条件对应原句:[["@1.2","次日领取。"]]},last]).checking)
+  for(const extra of [{已办:["已授权"]},{条件对应原句:[["@1.1","次日领取。"]]},
+    {条件对应原句:[["@2.1","当日办结。"]]},{条件对应原句:[["@1.2","次日领取。","外来正文"]]}])
+    assert.throws(()=>read([{...first,...extra},last]))
   for(const wrong of [[first],[last,first],[first,{...last,id:"2.2"}],[{...first,claim:"隐藏信息"},last]])
     assert.throws(()=>read(wrong))
 })

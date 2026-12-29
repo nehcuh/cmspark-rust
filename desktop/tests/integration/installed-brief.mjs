@@ -12,6 +12,7 @@ import { wait } from "./installed-chrome-pipe.mjs"
 
 export const model = "fixture"
 const real = process.argv.includes("--real-brief")
+const light = process.argv.includes("--light-04")
 const study = process.argv.includes("--delivery-03") && await import("./delivery-03.mjs")
 if(study) assert(process.argv.includes("--brief-delivery") &&
   !["--audit-brief","--repeat-failure","--interrupt-brief"].some(f=>process.argv.includes(f)))
@@ -59,7 +60,19 @@ export function verifyScope(request, spec, arm) {
       if (Array.isArray(doc.question)) {
         assert(doc.question.length>=1 && doc.question.length<=6)
         const parts = doc.question.map((q,i)=>{
-          assert.deepEqual(q,{id:doc.source+"."+(i+1),text:q.text})
+          const copy={id:doc.source+"."+(i+1),text:q.text}
+          if(q.已办){
+            assert(q.已办.length<=2 && q.已办.every(s=>q.text.includes(s)))
+            copy.已办=q.已办
+          }
+          if(q.条件对应原句){
+            assert(q.条件对应原句.length<=3)
+            copy.条件对应原句=q.条件对应原句.map(([id,span])=>{
+              assert(doc.passages.some(([k,p])=>k===id && p.includes(span)))
+              return [id,span]
+            })
+          }
+          assert.deepEqual(q,copy)
           assert.equal(typeof q.text,"string")
           return q.text
         })
@@ -99,10 +112,23 @@ export async function receive(request) {
     job.calls.push(call)
     let content
     if(real) {
+      const reduced = light && job.spec.id==="I03" && call.ids[0]===1
+      assert.equal(request.model,reduced ? "fixture-light" : model)
+      call.model = reduced ? "cmspark-p22-light" : "cmspark-p22-e"
+      // Measure the largest identical prefix in this approved batch only.
+      // The service may miss all of it. Never infer cache reads from overlap.
+      const prefix=request.messages[0].content
+      const previous=(job.byModel??=new Map()).get(call.model)
+      if(previous){
+        let i=0
+        while(i<prefix.length && previous[i]===prefix[i])i++
+        call.prefixBytes=Buffer.byteLength(prefix.slice(0,i))
+      }
+      job.byModel.set(call.model,prefix)
       const response=await fetch("http://127.0.0.1:1234/v1/chat/completions",{
         method:"POST",redirect:"error",signal:AbortSignal.timeout(140000),
         headers:{"Content-Type":"application/json"},body:JSON.stringify({
-          model:"cmspark-p22-e",messages:request.messages,stream:false,seed:110+job.round,
+          model:call.model,messages:request.messages,stream:false,seed:110+job.round,
           temperature:0.2,reasoning_effort:"none",max_tokens:request.max_tokens || 640*docs.length
         })
       })
@@ -124,6 +150,8 @@ export async function receive(request) {
       call.finish=choice.finish_reason
       call.input=result.usage.prompt_tokens
       call.output=result.usage.completion_tokens
+      const cached=result.usage.prompt_tokens_details?.cached_tokens
+      call.cached=Number.isInteger(cached)&&cached>=0&&cached<=call.input ? cached : null
       call.limit=request.max_tokens || 640*docs.length
       content=choice.finish_reason==="stop" ? choice.message.content : ""
       assert.equal(typeof content,"string")
@@ -188,6 +216,43 @@ export function briefPanel({steps,pipe,panel,dom,tap,visible,idle,compose,outcom
     await key("Enter",13)
     assert.equal(await attr(id,"value"),value)
   }
+  async function profile(remove=false){
+    await tap(".cm-chat-model")
+    const center='[data-model-center="profiles"]'
+    await wait("settings",()=>visible(".cm-settings-back"))
+    if(!await visible(center)){
+      await tap(".cm-settings-back")
+      if(await visible('[data-settings-open-category="models"]'))await tap('[data-settings-open-category="models"]')
+      if(await visible('[data-settings-open-destination="model-profiles"]'))
+        await tap('[data-settings-open-destination="model-profiles"]')
+      else await pipe.click(panel,"文本模型配置")
+    }
+    const field=s=>center+" form input"+s
+    await wait("saved profiles",()=>visible(field('[maxlength="80"]')))
+    const stored=()=>dom(`[...document.querySelectorAll('[data-model-center="profiles"] select option')].some(o=>o.innerText.includes("fixture-light"))`)
+    if(remove){
+      assert(await stored())
+      const only=await dom(`Array.from(document.querySelectorAll('[data-model-center="profiles"] li'),e=>e.innerText)`)
+      assert.equal(only.length,1)
+      assert(only[0].includes("分件测试") && only[0].includes("fixture-light") && only[0].includes("http://127.0.0.1:19733/v1"))
+      await pipe.click(panel,"移除")
+      await pipe.click(panel,"确认移除")
+      await wait("secondary removed",async()=>await visible(field('[maxlength="80"]')) && !await stored())
+    }else if(!await stored()){
+      for(const [selector,text] of [['[maxlength="80"]',"分件测试"],['[maxlength="160"]',"fixture-light"],['[type="url"]',"http://127.0.0.1:19733/v1"]]){
+        await tap(field(selector))
+        await pipe.send("Input.dispatchKeyEvent",{type:"rawKeyDown",commands:["SelectAll"]},panel)
+        await pipe.send("Input.insertText",{text},panel)
+      }
+      await tap(center+' form button[type="submit"]:enabled')
+      await wait("saved lightweight profile",stored)
+    }
+    await tap('button[aria-label="关闭设置"]')
+  }
+  if(process.argv.includes("--add-light"))steps.set("configure",async()=>{
+    await profile()
+    pass("secondary local profile present, default not switched")
+  })
   const open = async () => {
     if(!await seen("open")){
       const nav=".cm-nav-tools > summary"
@@ -219,6 +284,16 @@ export function briefPanel({steps,pipe,panel,dom,tap,visible,idle,compose,outcom
       for(const field of ["title","text","question","claim"])await fill(field+"-"+i,doc[field])
     }
     await select("mode",options[arm][0])
+    if((light && spec.id==="I03") || spec.id==="remove-profile"){
+      assert(await seen("model-0"))
+      assert.equal(await attr("model-0","value"),"")
+      await click("model-0")
+      await key("Escape",27)
+      await key("Home",36)
+      await key("ArrowDown",40)
+      await key("Enter",13)
+      assert.equal(await attr("model-0","value"),"fixture-light")
+    }
     await select("review",options[arm][1])
     await click("preview")
     await wait("preview",async()=>await seen("start")||await seen("error"))
@@ -226,7 +301,7 @@ export function briefPanel({steps,pipe,panel,dom,tap,visible,idle,compose,outcom
     assert(await seen("start"))
     assert(await dom("document.documentElement.scrollWidth<=innerWidth"))
   }
-  return {css,click,seen,attr,key,fill,select,open,preview}
+  return {css,click,seen,attr,key,fill,select,open,preview,profile}
 }
 
 export function pilotSteps(context) {
@@ -248,6 +323,7 @@ export function pilotSteps(context) {
       status:el("item-"+i)?.dataset.status,answer:get("answer-"+i),quote:get("answer-quote-"+i),
       verdict:el("verdict-"+i)?.dataset.verdict||"",reason:get("reason-"+i),check_quote:get("check-quote-"+i),
       timeNotice:get("time-"+i+"-0"),
+      ${process.argv.includes("--retrieval-04") ? `questionQuotes:[0,1].map(j=>[...(el("source-"+i+"-"+j)?.querySelectorAll("blockquote")??[])].map(b=>b.firstChild.textContent.trim())),` : ""}
       problem:["引文无法","回复格式","模型未完整","漏答或重复答复"].find(tag=>get("item-"+i).includes(tag))||""
     }))}
   })()`)
@@ -306,6 +382,14 @@ export function pilotSteps(context) {
     return
   }
   if(!real){
+    if(process.argv.includes("--remove-light")) return steps.set("revoke",async()=>{
+      const { revokeProfile }=await import("./installed-brief-windows.mjs")
+      await revokeProfile(context,{briefPanel,start,finished})
+    })
+    if(process.argv.includes("--windows-04")) return steps.set("windows",async()=>{
+      const { runBriefWindows }=await import("./installed-brief-windows.mjs")
+      await runBriefWindows(context,{briefPanel,start,finished,state,job:()=>active})
+    })
     const interruptRevision=process.argv.includes("--interrupt-04")
     let resumeRevision
     if(interruptRevision){
@@ -515,6 +599,13 @@ export function pilotSteps(context) {
   async function run(spec,arm,round) {
     await preview(spec,arm)
     const dispatch=study && await rows("dispatch","dispatch-call")
+    const reduced=light && spec.id==="I03"
+    const verifyModel=async(scope,id)=>{
+      const matches=await dom(`Array.from(document.querySelectorAll(${JSON.stringify(css(scope)+" "+css(id))}))
+        .filter(e=>e.offsetWidth && e.innerText.includes("fixture-light")).map(e=>e.dataset.ids)`)
+      assert.deepEqual(matches,reduced ? ["0"] : [])
+    }
+    if(light)await verifyModel("dispatch","dispatch-call")
     await start(spec,arm,round)
     const result=await finished().catch(error=>{
       if(study)appendFileSync(dir+"/aborted.jsonl",JSON.stringify({
@@ -526,6 +617,7 @@ export function pilotSteps(context) {
       result.dispatch=dispatch
       if(await seen("history") && !await attr("history","open"))await tap(css("history")+" > summary")
       result.history=await rows("history","history-call")
+      if(light)await verifyModel("history","history-call")
     }
     appendFileSync(dir+"/runs.jsonl",JSON.stringify(result)+"\n")
     console.log("RUN",spec.id,arm,round,result.wallMs,result.items.map(i=>i.status).join(","),result.calls.length)
@@ -542,6 +634,10 @@ export function pilotSteps(context) {
     steps.set("trial",async()=>{
       assert(ready)
       ready=false
+      if(process.argv.includes("--retrieval-04")){
+        const { retrieval04 }=await import("./installed-brief-retrieval.mjs")
+        return retrieval04({run,pass,dir})
+      }
       if(process.argv.includes("--window-04")){
         // Length calibration only, independent from the scored trials. A and
         // S read the same sources, including the first veto and final change.
