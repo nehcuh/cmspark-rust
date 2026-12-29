@@ -1,5 +1,7 @@
 // With --installed --brief-delivery. Manually copy a QA pairing code, then
 // paste open smoke quit. --real-brief replaces smoke with warmup and trial.
+// --interrupt-brief: paste open begin, exit installed app, offline, restart
+// app and reconnect, restore quit. --test-copy opts in to writing QA text.
 // Only the production client sends prompts. No application storage access.
 import assert from "node:assert/strict"
 import { readFileSync, mkdtempSync, appendFileSync } from "node:fs"
@@ -97,7 +99,9 @@ export async function receive(request) {
       assert.equal(typeof content,"string")
     } else {
       const late=docs[0].source===2 && job.calls.filter(c=>c.ids[0]===2).length===1
-      await delay(late ? 5500 : 500)
+      if(late && process.argv.includes("--interrupt-brief"))
+        await new Promise(resolve=>{ job.finishLate=resolve })
+      else await delay(late ? 5500 : 500)
       content=JSON.stringify({items:docs.map(({source,passages:[[quote,text]]})=>checking ?
         {source,verdict:source===3?"contradicts":"supports",reason:text,quote} :
         {source,answer:late?"旧请求":text,quote})})
@@ -205,6 +209,37 @@ export function pilotSteps({steps,pipe,panel,dom,tap,visible,idle,compose,outcom
     scroll:document.documentElement.scrollWidth
   })`),active?.calls.length)
   steps.set("status",status)
+  if(!real && process.argv.includes("--interrupt-brief")){
+    const offline=()=>dom('document.body.innerText.includes("已保存配对。")')
+    steps.set("begin",async()=>{
+      await preview(sample,"P")
+      await start(sample,"P",0)
+      await wait("two visible deliveries",async()=>(await state()).items.filter(i=>i.status==="done").length===2)
+      assert.equal(active.calls.length,5)
+      console.log("WAIT exit the installed application with item 2 still in flight")
+    })
+    steps.set("offline",async()=>{
+      await wait("saved binding without host",offline,45000)
+      active.finishLate()
+      pass("late request released while host disconnected")
+    })
+    steps.set("restore",async()=>{
+      await wait("desktop reconnected",async()=>!await offline()&&await visible("textarea:enabled"),55000)
+      await open()
+      const {items}=await wait("saved attempt",async()=>{const s=await state();return s.running==="false"&&s})
+      assert.deepEqual(items.map(i=>i.status),["done","stopped","done"])
+      assert.equal(active.calls.length,5)
+      await click("retry")
+      await wait("one replacement",()=>active.calls.length>=6)
+      const after=await finished()
+      assert.equal(after.calls.length,6)
+      assert.deepEqual(after.calls[5].ids,[2])
+      assert(after.items.every(i=>i.status==="done"))
+      assert.equal(after.items[1].answer,sample.docs[1].text)
+      pass("two saved answers, no automatic replay, only unfinished source retried after restart")
+    })
+    return
+  }
   if(!real){
     steps.set("smoke",async()=>{
       const count=outcomes.length
@@ -219,7 +254,11 @@ export function pilotSteps({steps,pipe,panel,dom,tap,visible,idle,compose,outcom
       assert.deepEqual(first.items.map(i=>i.status),["done","stopped","done"])
       assert.deepEqual(first.items.map(i=>i.verdict),["supports","","contradicts"])
       assert.equal(first.calls.length,5)
-      assert(first.calls.slice(0,3).every(c=>!c.checking && c.start<first.calls[0].end))
+      const initial=first.calls.slice(0,3)
+      assert(initial.every(c=>!c.checking))
+      // The cancelled source can be the first request to reach the server.
+      // Its delayed reply may still be in flight here.
+      assert(Math.max(...initial.map(c=>c.start)) < Math.min(...initial.map(c=>c.end??Infinity)))
       await click("retry")
       await wait("one additional call",()=>active.calls.length>=6)
       const after=await finished()
@@ -232,6 +271,25 @@ export function pilotSteps({steps,pipe,panel,dom,tap,visible,idle,compose,outcom
       assert.deepEqual((await state()).items,after.items)
       assert.equal(active.calls.length,6)
       assert(await seen("copy"))
+      if(process.argv.includes("--test-copy")){
+        const more=css("item-1")+" summary"
+        await tap(more)
+        assert(await dom("document.querySelector("+JSON.stringify(more)+").parentElement.open"))
+        await click("copy")
+        await wait("native copy acknowledgement",()=>dom('document.querySelector(\'[data-testid="brief-state"]\').innerText.includes("已复制")'))
+        await click("clear")
+        await click("confirm-clear")
+        await wait("form retained",()=>seen("goal"))
+        await click("goal")
+        await pipe.send("Input.dispatchKeyEvent",{type:"rawKeyDown",commands:["SelectAll"]},panel)
+        await pipe.send("Input.dispatchKeyEvent",{type:"rawKeyDown",commands:["Paste"]},panel)
+        const merged=await attr("goal","value")
+        assert(sample.docs.every(d=>merged.includes(d.text)))
+        assert(!merged.includes("旧请求") && merged.indexOf("北区门诊") < merged.indexOf("中庭展厅") &&
+          merged.indexOf("中庭展厅") < merged.indexOf("西区书房"))
+        assert.equal(active.calls.length,6)
+        pass("inspect source, copy merged result and paste to unsent draft in input order")
+      }
       pass("preview/edit no calls, three concurrent, single stop, single retry, late answer ignored, persisted on reopen")
     })
     return

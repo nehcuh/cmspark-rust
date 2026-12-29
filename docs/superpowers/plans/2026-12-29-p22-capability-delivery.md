@@ -23,18 +23,26 @@
 
 ### 1 任务与能力
 
-- [ ] 在 `desktop/src/host/fleet/advice.rs` 和 `desktop/src/store/fleet/proposal.rs` 复现结构化建议丢失，保持旧版字符串兼容，结构化任务进入现有校验。例 `{goal:"核对期限",scope:"公告",output:"截止日",check:"引用原句",tool:"get_page_text"}`。接收不发起执行。
-- [ ] 在 `desktop/src/store/fleet/briefs.rs` 给 `Brief::validate`、`preview`、`prompt` 和引文解码写边界测试。检查 `assert!(!brief.prompt(&[0], None).contains("另一件私有文字"))`，跨来源引用拒收。
-- [ ] `cargo test --offline --locked -p cmspark-native --bin cmspark-native store::fleet`。检查预览、依赖、能力和输入范围后提交。
+- [x] 在 `desktop/src/host/fleet/advice.rs` 和 `desktop/src/store/fleet/proposal.rs` 复现结构化建议丢失，保持旧版字符串兼容，结构化任务进入现有校验。例 `{goal:"核对期限",scope:"公告",output:"截止日",check:"引用原句",tool:"get_page_text"}`。接收不发起执行。
+- [x] 在 `desktop/src/store/fleet/briefs.rs` 给 `Brief::validate`、`preview`、`prompt` 和引文解码写边界测试。检查 `assert!(!brief.prompt(&[0], None).contains("另一件私有文字"))`，跨来源引用拒收。
+- [x] `cargo test --offline --locked -p cmspark-native --bin cmspark-native store::fleet`。检查预览、依赖、能力和输入范围后提交。
 
 ### 2 逐件执行和交付
 
-- [ ] 在 `desktop/src/host/fleet/brief_run.rs` 与 `desktop/src/store/fleet/brief_run.rs` 实现按对话持久化、启动、停止和局部补做，接入 `desktop/src/host/routes.rs`。整批一次、同分片串行、同分片并行，模型输出不作为执行指令。
-- [ ] 先测 `direct` 合并请求、`serial` 单条在途、`parallel` 每份独立，断线与重启不恢复派发，补做后旧回执失效。生产侧栏 `chrome-extension/src/sidepanel/components/BoardPanel.tsx` 单击预览确认。运行扩展测试和生产构建。
-- [ ] 新装后从配对、打开任务板、填材料、预览取消、确认、单项停止、查看其他结果、补做与重开，核对请求正文、启动和结束时间，未授权动作零请求。
+- [x] 在 `desktop/src/host/fleet/brief_run.rs` 与 `desktop/src/store/fleet/brief_run.rs` 实现按对话持久化、启动、停止和局部补做，接入 `desktop/src/host/routes.rs`。整批一次、同分片串行、同分片并行，模型输出不作为执行指令。
+- [x] 先测 `direct` 合并请求、`serial` 单条在途、`parallel` 每份独立，断线与重启不恢复派发，补做后旧回执失效。生产侧栏 `chrome-extension/src/sidepanel/components/BoardPanel.tsx` 单击预览确认。运行扩展测试和生产构建。
+- [x] 新装并升级后从配对、打开任务板、填材料、预览取消、确认、单项停止、查看其他结果、补做与重开，核对请求正文、启动和结束时间，未授权动作零请求。
 
 ### 3 验证和评估
 
-- [ ] 待核说法不进入初答。独立核查不带初答，自查带初答。测试 `assert!(!independent_check.contains("未公开初答"))`。返回 `supports`、`contradicts` 或 `unknown` 与同件连续原句，无法核实不标通过。
-- [ ] 用最终安装版和生产侧栏跑新项目任务。先登记原件、判据、预算和停止条件。按方案匿名交卷，独立双评。另核对请求隔离、材料恢复、窗口和误伤，不把模拟耗时称为真人用时。
-- [ ] 将验证记录与限制写回项目记忆及统一台账。用户操作与模型评审各自保留证据。
+- [x] 待核说法不进入初答。独立核查不带初答，自查带初答。测试 `assert!(!independent_check.contains("未公开初答"))`。返回 `supports`、`contradicts` 或 `unknown` 与同件连续原句，无法核实不标通过。
+- [x] 用最终安装版和生产侧栏跑新项目任务。先登记原件、判据、预算和停止条件。按方案匿名交卷，独立双评。另核对请求隔离、材料恢复、窗口和误伤，不把模拟耗时称为真人用时。
+- [x] 将验证记录与限制写回项目记忆及统一台账。用户操作与模型评审各自保留证据。
+
+## 本轮结果与下一步
+
+[第二十二批安装验收](2026-12-29-p22-capability-ledger.md)和[逐批盲评](../../design/2026-12-29-p22-delivery-results.md)覆盖上述三个步骤。只验证了用户主动输入的本机文字批次、受控的结构化计划和针对指定说法的查证。自动规划质量、异构工具和真人收益待验。
+
+- [ ] 先核对初答新增的断言。四组均出现过把确认期限说成连接寿命的错误。核查先从原件独立取证，再逐项找反例。与自查和额外独立采样比较漏检、误伤及修订后的正确率，保留准确对照稿。
+- [ ] E 接入独立交付。只换一件原文，分别验证只更新出处、判断失效和真实冲突。未变件不重读，依赖项按变化失效，确认新接收范围。为每个执行者测三档窗口、修订和恢复。
+- [ ] 等明确需要不同能力时，再接入异构执行者。最后做 F 的独立真人与跨日试用，分开记录等待、授权、打开原件、查证和改稿。
