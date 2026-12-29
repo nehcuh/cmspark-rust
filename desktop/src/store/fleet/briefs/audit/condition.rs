@@ -216,6 +216,7 @@ mod tests {
             text: "原接收者可以查阅一份。\n收件人、附件或账号变化时，原查看许可失效。".into(),
             question: "另一位收件人要查阅，可以吗？".into(),
             claim: String::new(),
+            model: None,
         };
         let check = |d: &Doc, claim: &str| {
             let mut f = Finding {

@@ -76,6 +76,9 @@ pub(crate) enum Step {
 pub(crate) struct Dispatch {
     pub(crate) step: Step,
     pub(crate) ids: Vec<usize>,
+    // Explicit overrides survive withdrawal in the receipt only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +188,7 @@ impl Delivery {
                 dispatch: Dispatch {
                     step,
                     ids: ids.to_vec(),
+                    model: self.brief.docs[ids[0]].model.clone(),
                 },
                 outcome: Outcome::Pending,
             });
@@ -213,6 +217,7 @@ impl Delivery {
             plan.push(Dispatch {
                 step: Step::Answer,
                 ids: missing,
+                model: None,
             });
         }
         let mut checks = Vec::new();
@@ -225,6 +230,7 @@ impl Delivery {
                     _ => plan.push(Dispatch {
                         step: current,
                         ids: vec![i],
+                        model: self.brief.docs[i].model.clone(),
                     }),
                 }
                 step = match current {
@@ -238,6 +244,7 @@ impl Delivery {
             plan.push(Dispatch {
                 step: Step::Check,
                 ids: checks,
+                model: None,
             });
         }
         plan

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import {
-  canRevise, emptyBrief, readBriefPlan, readBriefRetry, readBriefStart, readBriefState, readRevisionPlan,
+  canRevise, emptyBrief, readBriefModels, readBriefPlan, readBriefRetry, readBriefStart, readBriefState, readRevisionPlan,
   readRevisionStart, splitCalls, validateBrief, validateRevision, type Brief, type Plan, type Revision, type Run,
 } from "../utils/brief-delivery"
 
@@ -33,6 +33,7 @@ export function retainedRevision(before?: Run | null, next?: Run | null, edit?: 
 // poll never blocks Stop and cannot roll a later action back when it returns.
 export function useBriefDelivery(thread: string) {
   const [expanded, setExpanded] = useState(false)
+  const [models, setModels] = useState<string[]>([])
   const [draft, setDraft] = useState(emptyBrief)
   const [edited, setEdited] = useState(false)
   const [preview, setPreview] = useState<Plan>()
@@ -44,6 +45,7 @@ export function useBriefDelivery(thread: string) {
   const generation = useRef(0)
   const flight = useRef<Action>()
   const transition = useRef<Transition>()
+  const committing = useRef<Map<string, string | null>>()
   const accepted = useRef<string>()
   useEffect(() => () => { generation.current++ }, [])
 
@@ -106,8 +108,15 @@ export function useBriefDelivery(thread: string) {
         fields.indices = indices
       }
     }
+    if (run && (action === "retry" || action === "reviewChange" || action === "applyChange") &&
+        run.brief.docs.some(doc => doc.model)) {
+      fields.models = run.brief.docs.map(doc => doc.model ?? null)
+    }
     const owner = ++generation.current
     flight.current = action
+    const notices = ["start", "applyChange", "clear", "retry", "split"].includes(action)
+      ? new Map<string, string | null>() : undefined
+    committing.current = notices
     if (!poll) { setBusy(action); setError("") }
     try {
       const verb = action === "reviewChange" ? "preview" : action === "applyChange" ? "start" : action === "hide" ? "cancel" : action
@@ -132,6 +141,25 @@ export function useBriefDelivery(thread: string) {
         : readBriefState(reply, expected)
       if (action === "clear" && next !== null) throw Error(disconnected)
       if (transition.current?.run_id === next?.run_id && next) throw Error(disconnected)
+      // Our direct receipt can arrive after another window already retired
+      // it. Never render that intermediate run, even when it has no live jobs.
+      if (next && notices?.has(next.run_id)) {
+        let latest: string | null = next.run_id
+        while (latest && notices.has(latest)) {
+          const from: string = latest
+          latest = notices.get(from) ?? null
+          notices.delete(from)
+        }
+        transition.current = { thread_id: thread, run_id: next.run_id, next_id: latest }
+        setPreview(undefined)
+        setRevision(undefined)
+        setDraft(emptyBrief())
+        setUncertain(true)
+        flight.current = undefined
+        await send("status")
+        return
+      }
+      if (next === null) setModels(readBriefModels(reply))
       accepted.current = next?.run_id
       setPreview(undefined)
       setRevision(action === "status" || action === "hide" || action === "stop"
@@ -143,7 +171,10 @@ export function useBriefDelivery(thread: string) {
         const docs = next.brief.docs.filter((_, i) => next.items[i].status !== "withdrawn")
         setDraft(docs.length ? { ...next.brief, docs } : emptyBrief())
         setEdited(false)
-      } else if (run && action !== "clear") {
+      } else if (run && action === "clear") {
+        // Keep the form text, but a model choice belongs to one delivery.
+        setDraft(prev => ({ ...prev, docs: prev.docs.map(({ model, ...doc }) => doc) }))
+      } else if (run) {
         setDraft(emptyBrief())
       }
     } catch (cause) {
@@ -165,6 +196,7 @@ export function useBriefDelivery(thread: string) {
     } finally {
       if (generation.current === owner) {
         flight.current = undefined
+        committing.current = undefined
         setBusy(undefined)
       }
     }
@@ -175,19 +207,32 @@ export function useBriefDelivery(thread: string) {
   // even when the panel was already open before editing began.
   const refresh = useRef<(notice: Transition) => void>()
   refresh.current = notice => {
-    if (!run || notice?.thread_id !== thread || notice.run_id !== run.run_id || accepted.current !== run.run_id ||
-        (notice.next_id !== null && typeof notice.next_id !== "string") || notice.next_id === run.run_id) return
-    // The initiating panel validates its own direct reply, including on clear.
-    if (flight.current && ["applyChange", "clear", "retry", "split"].includes(flight.current)) return
+    if (notice?.thread_id !== thread || typeof notice.run_id !== "string" || !notice.run_id ||
+        (notice.next_id !== null && (typeof notice.next_id !== "string" || !notice.next_id)) ||
+        notice.next_id === notice.run_id) return
+    // Both our commit and a successor may arrive on the channel before
+    // the direct reply. Keep only IDs until that reply validates our action.
+    if (committing.current) {
+      committing.current.set(notice.run_id, notice.next_id)
+      if (notice.run_id === accepted.current) setUncertain(true)
+      return
+    }
+    // A notification can beat the initial status reply, or supersede a
+    // revision while its replacement is still loading. Follow the latest
+    // committed ID rather than the older run React may still be rendering.
+    const reading = flight.current === "status"
+    const pending = transition.current
+    const current = pending ? pending.next_id : accepted.current
+    if (current === undefined ? !reading : current !== notice.run_id) return
     generation.current++
     flight.current = undefined
-    transition.current = notice
+    transition.current = { ...notice, run_id: pending?.run_id ?? notice.run_id }
     setBusy(undefined)
     setPreview(undefined)
     setRevision(retainedRevision(run, run, revision))
     setDraft(emptyBrief())
     setUncertain(true)
-    if (expanded) void send("status")
+    if (expanded || reading) void send("status")
   }
   useEffect(() => {
     const channel = new BroadcastChannel("brief-status-" + thread)
@@ -211,6 +256,6 @@ export function useBriefDelivery(thread: string) {
     }
     setExpanded(value => !value)
   }
-  return { expanded, toggle, draft, edit, edited, preview, revision: run?.running || uncertain ? undefined : revision,
+  return { models, expanded, toggle, draft, edit, edited, preview, revision: run?.running || uncertain ? undefined : revision,
     revise, run, busy, error, uncertain, send }
 }

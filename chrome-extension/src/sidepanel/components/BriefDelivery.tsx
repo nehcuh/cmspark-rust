@@ -3,7 +3,7 @@ import { timeNotices } from "../utils/brief-time"
 import { BriefComparison } from "./BriefComparison"
 import { useBriefDelivery } from "../hooks/useBriefDelivery"
 import {
-  auditMode, auditScope, blank, canRevise, characters, expectedDispatch, flagged, formatBrief, methods, phases, selectedDispatch, splitCalls, splitCandidates, unresolved, validateRevision, verdict,
+  auditMode, auditScope, blank, canRevise, changeReadingMode, characters, expectedDispatch, flagged, formatBrief, methods, phases, selectedDispatch, splitCalls, splitCandidates, unresolved, validateRevision, verdict,
   type AnswerWindow, type Attempt, type Brief, type Dispatch, type Finding, type Item, type Material, type Revision, type Run,
 } from "../utils/brief-delivery"
 import { tokens } from "../ui/tokens"
@@ -45,7 +45,7 @@ export function BriefDelivery({ thread, readOnly }: { thread: string; readOnly: 
   </section>
 }
 
-function Editor({ draft, edit, busy, send }: Session) {
+function Editor({ draft, edit, busy, send, models }: Session) {
   const addTitle = useRef<HTMLInputElement>(null)
   const previousLength = useRef(draft.docs.length)
   useEffect(() => {
@@ -58,6 +58,7 @@ function Editor({ draft, edit, busy, send }: Session) {
   const total = draft.docs.reduce((n, d) => n + characters(d.text), 0)
   const targeted = draft.docs.some(d => d.claim.trim())
   const conflict = targeted && auditMode(draft.review)
+  const missingModel = draft.docs.some(d => d.model && !models.includes(d.model))
   return <>
     <p style={s.note}>粘贴 1–4 份文字，逐份交付带原文依据的结果。无需开启网页工具。请勿填写密码或密钥。</p>
     <label>共同要求
@@ -92,13 +93,28 @@ function Editor({ draft, edit, busy, send }: Session) {
     </div>
     <label>阅读方式
       <select data-testid="brief-mode" style={s.input} value={draft.mode}
-        onChange={e => edit({ ...draft, mode: e.target.value as Brief["mode"] })}>
+        onChange={e => edit(changeReadingMode(draft, e.target.value as Brief["mode"]))}>
         {Object.entries(methods).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
       </select>
     </label>
     <div style={s.muted}>{draft.docs.length === 1 ? "仅一份材料时，单助手即可处理。"
       : draft.mode === "direct" ? "单助手可同时看到所有材料。各份互相独立时，也可选择分开阅读。"
       : "每份只收到共同要求和本份内容。结果按输入顺序合并。并行速度取决于本机服务。"}</div>
+    {draft.mode !== "direct" && (models.length || missingModel ? <fieldset style={s.card}>
+      <legend>每份使用的模型</legend>
+      <div style={s.muted}>简单材料可选同一本机连接的轻量模型，费用以服务方为准。本份的作答、核查和补做都用所选型号，不影响对话设置。</div>
+      {draft.docs.map((doc, i) => <label key={i}>
+        第 {i + 1} 份 <bdi>{doc.title}</bdi>
+        <select data-testid={"brief-model-" + i} style={s.input} value={doc.model ?? ""}
+          onChange={e => patch(i, { model: e.target.value || undefined })}>
+          <option value="">使用桌面当前模型</option>
+          {doc.model && !models.includes(doc.model) && <option disabled value={doc.model}>{doc.model}（已不可用）</option>}
+          {models.map(model => <option key={model} value={model}>{model}</option>)}
+        </select>
+      </label>)}
+      {missingModel && <div role="alert" style={s.error}>请重新选择不可用的型号。</div>}
+      {draft.docs.some(d => d.model) && <div style={s.muted}>切回一起阅读将取消分件选择。</div>}
+    </fieldset> : <div style={s.muted}>如需指定轻量模型，请在「设置 → 文本模型配置」保存同一本机地址的其他型号，然后收起并重新展开交付。</div>)}
     <label>核查方式
       <select data-testid="brief-review" style={s.input} value={draft.review}
         onChange={e => edit({ ...draft, review: e.target.value as Brief["review"] })}>
@@ -116,7 +132,7 @@ function Editor({ draft, edit, busy, send }: Session) {
       已保留待核说法。请切换为核查指定说法，或自行移除后核查初答。
       <button type="button" style={s.link} onClick={() => edit({ ...draft, review: "independent" })}>切换到核查指定说法</button>
     </div>}
-    <button type="button" disabled={conflict} style={s.primary} data-testid="brief-preview" onClick={() => void send("preview")}>
+    <button type="button" disabled={conflict || missingModel} style={s.primary} data-testid="brief-preview" onClick={() => void send("preview")}>
       {busy ? "正在核对…" : "预览分工和发送范围"}
     </button>
   </>
@@ -170,7 +186,17 @@ const actions = { start: "首次交付", retry: "按原方式补做", split: "�
 const outcomes = { pending: "处理中", returned: "收到可用结果", invalid: "结果不完整", unknown: "送达未知" }
 const steps = { answer: "作答", check: "核查说法", evidence: "独立取证", audit: "核查初答" }
 
-function RequestRow({ brief, call, versions }: { brief: Brief; call: Dispatch | Attempt["calls"][number]; versions?: number[] }) {
+// The host label ends with the origin of the one shared local connection.
+// A selected model replaces only the quoted model name, never that origin.
+function recipient(receiver: string, model?: string) {
+  if (!model) return receiver
+  const start = receiver.lastIndexOf(" · ")
+  return JSON.stringify(model) + (start < 0 ? "" : receiver.slice(start))
+}
+
+function RequestRow({ brief, call, versions, receiver }: {
+  brief: Brief; call: Dispatch | Attempt["calls"][number]; versions?: number[]; receiver?: string
+}) {
   const outcome = "outcome" in call ? call.outcome : undefined
   return <div data-testid={outcome ? "brief-history-call" : "brief-dispatch-call"}
     data-step={call.step} data-ids={call.ids.join(",")} data-outcome={outcome} style={s.request}>
@@ -180,6 +206,7 @@ function RequestRow({ brief, call, versions }: { brief: Brief; call: Dispatch | 
     {outcome && <span style={{ color: outcome === "unknown" || outcome === "invalid" ? tokens.warningText : tokens.textSecondary }}>
       {" · "}{outcomes[outcome]}
     </span>}
+    {receiver && <div style={s.muted}>接收方 <bdi>{recipient(receiver, call.model)}</bdi></div>}
   </div>
 }
 
@@ -187,10 +214,12 @@ export function DispatchPlan({ action, receiver, brief, dispatch, items, indices
   action: "start" | "retry" | "split" | "replace"; receiver: string; brief: Brief; dispatch?: Dispatch[]; items?: Item[]; indices?: number[]
 }) {
   const calls = dispatch ?? expectedDispatch(brief, items, indices)
+  const perItem = calls.some(c => c.model)
   const has = (step: Dispatch["step"]) => calls.some(c => c.step === step)
   const testId = { start: "brief-dispatch", retry: "brief-retry-plan", split: "brief-split-plan", replace: "brief-replace-plan" }[action]
   return <div data-testid={testId} style={s.card}>
-    {(!indices || dispatch) && <div>发送至本机连接 <bdi>{receiver}</bdi>，服务仍可能转发。</div>}
+    {perItem ? <div>每步的接收方列在下方。本机服务仍可能转发。</div>
+      : (!indices || dispatch) && <div>发送至本机连接 <bdi>{receiver}</bdi>，服务仍可能转发。</div>}
     {!indices && <strong>{actions[action]} · 最多 {calls.length} 次请求</strong>}
     {!dispatch && <div style={{ color: tokens.warningText }}>桌面端未提供发送清单。以下按材料和任务估算。</div>}
     <div style={s.note}>{(action === "retry" || action === "split") && "已发过的材料会再次发送。"}每一步都发送所列材料的标题和完整正文。
@@ -202,7 +231,7 @@ export function DispatchPlan({ action, receiver, brief, dispatch, items, indices
       {has("check") && <>核查说法时附上待核说法，不发本份问题和共同要求。{brief.review === "independent" ? "独立核查不接收初答。" : "自查会收到初答。"}</>}
       {!has("audit") && !has("check") && "本次只作答。"}
     </div>
-    {calls.map((call, i) => <RequestRow key={i} brief={brief} call={call} />)}
+    {calls.map((call, i) => <RequestRow key={i} brief={brief} call={call} receiver={perItem ? receiver : undefined} />)}
     {action === "retry" && <div style={s.note}>保留已有初答和摘录，只补未完成步骤。已交付的材料不再发送。</div>}
     {indices && <>
       <div style={s.note}>每份单独阅读，多份并行。未选和已有初答的材料保留，不再发送。</div>
@@ -217,16 +246,17 @@ function RequestHistory({ run }: { run: Run }) {
     {history ? "这次交付没有可核对的请求记录。" : "桌面端未提供请求记录。"}
   </div>
   const total = history.reduce((sum, attempt) => sum + attempt.calls.length, 0)
+  const perItem = history.some(a => a.calls.some(c => c.model))
   return <details data-testid="brief-history">
     <summary style={s.link}>桌面记录 · 最近 {history.length} 次尝试 · {total} 次请求</summary>
-    <div style={s.note}>本机连接 <bdi>{receiver}</bdi>。请求按桌面端发起次数统计，无法据此确认模型收到或结论正确。
+    <div style={s.note}>{!perItem && <>本机连接 <bdi>{receiver}</bdi>。</>}请求按桌面端发起次数统计，无法据此确认模型收到或结论正确。
       {earlier && "更早的请求记录不可用。"}
     </div>
     {history.map(({ action, calls, host_version, versions, index }, i) => <div key={i} style={s.card} data-action={action}>
       <strong>{actions[action]} · {calls.length} 次请求</strong>
       {index !== undefined && versions && <div>第 {index + 1} 份 · 第 {versions[index] - 1} 版 → 第 {versions[index]} 版</div>}
       <span style={s.muted}>{host_version ? " · 桌面 " + host_version : " · 桌面版本未知"}</span>
-      {calls.map((call, j) => <RequestRow key={j} brief={brief} call={call} versions={versions} />)}
+      {calls.map((call, j) => <RequestRow key={j} brief={brief} call={call} versions={versions} receiver={perItem ? receiver : undefined} />)}
     </div>)}
   </details>
 }
@@ -406,6 +436,7 @@ export function Results({ session, run, disabled }: { session: ResultSession; ru
   const done = items.filter(item => item.status === "done").length
   const active = items.filter(item => item.status !== "withdrawn").length
   const output = formatBrief(run)
+  const perItem = brief.docs.some(d => d.model)
   async function copyAnswer() {
     try {
       await navigator.clipboard.writeText(output)
@@ -413,7 +444,7 @@ export function Results({ session, run, disabled }: { session: ResultSession; ru
     } catch { setCopy({ value: output, manual: true }) }
   }
   return <div data-testid="brief-state" data-running={running} data-run-id={run.run_id}>
-    <div style={s.note}>{run.separated ? (running ? "逐件补做中" : "上次逐件补做") : methods[brief.mode]} · <bdi>{run.receiver}</bdi>
+    <div style={s.note}>{run.separated ? (running ? "逐件补做中" : "上次逐件补做") : methods[brief.mode]} · {perItem ? "接收方见各份结果" : <bdi>{run.receiver}</bdi>}
       <div style={s.body}>{brief.goal}</div>
     </div>
     <div style={s.row}>
@@ -452,6 +483,7 @@ export function Results({ session, run, disabled }: { session: ResultSession; ru
           {allowStop && <button type="button" disabled={disabled} style={s.link} data-testid={"brief-stop-" + i}
             onClick={() => void send("stop", i)}>停止这份</button>}
         </div>
+        {perItem && <div style={s.muted} data-testid={"brief-receiver-" + i}>接收方 <bdi>{recipient(run.receiver, doc.model)}</bdi></div>}
         {item.error && <div style={s.error}>{item.error}</div>}
         {auditing && item.answer && <strong style={{ color: counts[i] ? tokens.warningText : tokens.text }}>
           {!item.audit ? "初答未核完" : counts[i] ? "初答 · " + counts[i] + " 项待复核" : "初答 · 暂未发现疑点"}
@@ -509,7 +541,7 @@ export function Results({ session, run, disabled }: { session: ResultSession; ru
       未能写入剪贴板，请在下方手动复制。
       <textarea readOnly style={s.input} aria-label="待复制的合并稿" onFocus={e => e.target.select()} rows={5} value={output} />
     </> : "已复制"}</div>}
-    {!running && confirm && <div style={s.note}>清除此对话中的本次交付和材料？无法撤销。保留当前表单文字，方便修改后再次提交。
+    {!running && confirm && <div style={s.note}>清除此对话中的本次交付和材料？无法撤销。保留当前表单文字，方便修改后再次提交。{perItem && "分件型号会恢复默认。"}
       <div style={s.row}>
         <button type="button" style={s.button} onClick={() => setConfirm(false)}>取消</button>
         <button type="button" style={{ ...s.button, color: tokens.danger }} data-testid="brief-confirm-clear" disabled={disabled}

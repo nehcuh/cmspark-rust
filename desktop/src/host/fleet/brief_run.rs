@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 const STALE: &str = "材料、接收方或进度已变化，请刷新重新核对。";
 const BUSY: &str = "当前有其他任务在运行，请稍后再试。";
 const LOCAL: &str = "请先在桌面选择本机模型。按材料交付不使用远程连接。";
+const MODEL_CHANGED: &str =
+    "所选分件模型已不可用，请恢复同一连接的模型方案或重新选择。不会改用其他模型。";
 const TIME: Duration = Duration::from_secs(240);
 
 #[derive(PartialEq, Eq)]
@@ -183,6 +185,30 @@ fn answer_windows(brief: &Brief, dispatch: &[Dispatch]) -> Vec<Value> {
     }).collect()
 }
 
+// A legacy panel which only understands one receiver cannot consent to
+// resending a mixed delivery. The echo is a check, never a routing input.
+fn check_model_echo(m: &Value, brief: &Brief) -> Result<()> {
+    let models: Vec<_> = brief.docs.iter().map(|d| d.model.as_deref()).collect();
+    if (models.iter().any(Option::is_some) || m.get("models").is_some())
+        && m["models"] != json!(models)
+    {
+        return Err(STALE.into());
+    }
+    Ok(())
+}
+
+fn verify_models(run: &Delivery, available: &[String]) -> Result<()> {
+    for (i, item) in run.items.iter().enumerate() {
+        if item.status.active()
+            && let Some(model) = &run.brief.docs[i].model
+            && !available.contains(model)
+        {
+            return Err(MODEL_CHANGED.into());
+        }
+    }
+    Ok(())
+}
+
 struct Job {
     id: String,
     ids: Vec<usize>,
@@ -345,8 +371,26 @@ impl Workspace {
         {
             return Err("请回到有编辑权的原对话操作。".into());
         }
-        let state = |run: Option<&Delivery>| json!({"type":"brief.state","thread_id":public,"run":run.map(Delivery::frame)});
         let mut previous = db.read_brief(owner)?;
+        let models = if previous.is_none()
+            || matches!(
+                kind,
+                "brief.clear" | "brief.preview" | "brief.start" | "brief.retry"
+            ) {
+            self.active_endpoint()
+                .and_then(|ep| db.brief_models(&ep, &self.chosen))
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
+        let state = |run: Option<&Delivery>| {
+            let mut frame =
+                json!({"type":"brief.state","thread_id":public,"run":run.map(Delivery::frame)});
+            if run.is_none() {
+                frame["models"] = json!(models);
+            }
+            frame
+        };
         if let Some(saved) = previous.as_mut()
             && saved.running()
         {
@@ -410,6 +454,7 @@ impl Workspace {
                 self.host.briefs.invalidate(owner);
                 return Ok(state(None));
             }
+            check_model_echo(m, &run.brief)?;
         } else if previous.is_some() {
             return Err("本对话已有一份交付，请先查看或清除。".into());
         }
@@ -458,6 +503,7 @@ impl Workspace {
                 _ => return Err(STALE.into()),
             };
             let (next, action, dispatch) = before.revised(index, text)?;
+            verify_models(&next, &models)?;
             let hash = digest(&(
                 &before.run_id,
                 index,
@@ -465,6 +511,11 @@ impl Workspace {
                 &next.versions,
                 &next.brief,
                 &dispatch,
+                dispatch
+                    .iter()
+                    .any(|d| d.model.is_some())
+                    .then(|| db.host_config_revision())
+                    .transpose()?,
             ))?;
             if let Some(token) = self.host.briefs.authorize(m, scope(hash))? {
                 return Ok(json!({
@@ -481,6 +532,9 @@ impl Workspace {
             }
             next
         } else if matches!(kind, "brief.retry" | "brief.split") {
+            if m.get("brief").is_some() {
+                return Err(STALE.into());
+            }
             let mut run = previous.ok_or(STALE)?;
             run.validate_live_docs()?;
             if kind == "brief.split" {
@@ -503,21 +557,30 @@ impl Workspace {
                 }
                 run.retry()?;
             }
+            verify_models(&run, &models)?;
             run
         } else {
             let brief: Brief =
                 serde_json::from_value(m["brief"].clone()).map_err(|_| "请检查本次资料格式。")?;
             brief.validate()?;
-            let hash = digest(&brief)?;
+            let run = Delivery::new(brief, receiver.clone(), fingerprint.clone());
+            verify_models(&run, &models)?;
+            let brief = &run.brief;
+            let revision = brief
+                .docs
+                .iter()
+                .any(|d| d.model.is_some())
+                .then(|| db.host_config_revision())
+                .transpose()?;
+            let hash = digest(&(brief, revision))?;
             if let Some(token) = self.host.briefs.authorize(m, scope(hash))? {
-                let dispatch =
-                    Delivery::new(brief.clone(), String::new(), String::new()).initial_plan();
+                let dispatch = run.initial_plan();
                 let calls = dispatch.len();
                 return Ok(
-                    json!({"type":"brief.previewed","thread_id":public,"receiver":receiver,"token":token,"tasks":brief.preview(),"cancelable":true,"calls":calls,"windows":answer_windows(&brief,&dispatch),"dispatch":dispatch}),
+                    json!({"type":"brief.previewed","thread_id":public,"receiver":receiver,"token":token,"tasks":brief.preview(),"cancelable":true,"calls":calls,"windows":answer_windows(brief,&dispatch),"dispatch":dispatch}),
                 );
             }
-            Delivery::new(brief, receiver, fingerprint)
+            run
         };
         let endpoint = endpoint.ok_or(STALE)?;
         let width = run.width();
@@ -566,6 +629,21 @@ impl Workspace {
             });
         if !valid {
             flight.stop(None)
+        } else if flight.run.brief.docs.iter().any(|d| d.model.is_some()) {
+            let models = db
+                .brief_models(&flight.endpoint, &flight.model)
+                .unwrap_or_default();
+            for i in 0..flight.run.items.len() {
+                if flight.run.items[i].status.active()
+                    && flight.run.brief.docs[i]
+                        .model
+                        .as_ref()
+                        .is_some_and(|model| !models.contains(model))
+                {
+                    flight.stop(Some(i));
+                    flight.run.items[i].error = MODEL_CHANGED.into();
+                }
+            }
         }
         let jobs = prepare_jobs(&mut flight);
         db.save_brief(flight.owner, &flight.run, Some(&flight.run.run_id))?;
@@ -574,7 +652,10 @@ impl Workspace {
         }
         for job in jobs {
             let endpoint = flight.endpoint.clone();
-            let model = flight.model.clone();
+            let model = flight.run.brief.docs[job.ids[0]]
+                .model
+                .clone()
+                .unwrap_or_else(|| flight.model.clone());
             let thread = public.to_string();
             cx.spawn(async move |this, cx| {
                 let before = Instant::now();
@@ -611,6 +692,59 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn model_override_is_explicit_approved_and_scoped_to_one_material() {
+        let mut brief: Brief = serde_json::from_value(json!({
+            "goal":"列出时限", "mode":"direct", "review":"audit",
+            "docs":[{"title":"甲","text":"三月"},
+                    {"title":"乙","text":"四月","model":"fixture-light"}]
+        }))
+        .unwrap();
+        assert!(brief.validate().is_err());
+        let available = ["fixture-light".to_string()];
+        for mode in ["serial", "parallel"] {
+            brief.mode = mode.into();
+            brief.validate().unwrap();
+            let mut run = Delivery::new(brief.clone(), "默认".into(), "fp".into());
+            assert!(verify_models(&run, &[]).is_err());
+            verify_models(&run, &available).unwrap();
+            let plan = run.initial_plan();
+            assert_eq!(plan.len(), 6);
+            for call in &plan {
+                let selected = (call.ids == [1]).then_some("fixture-light");
+                assert_eq!(call.model.as_deref(), selected);
+            }
+            assert!(!job_prompt(&run, &[1], Step::Answer).contains("fixture-light"));
+            let mut switched = brief.clone();
+            switched.docs[1].model = None;
+            assert_ne!(digest(&switched).unwrap(), digest(&brief).unwrap());
+            assert!(check_model_echo(&json!({}), &brief).is_err());
+            assert!(check_model_echo(&json!({"models":["fixture-light",null]}), &brief).is_err());
+            check_model_echo(&json!({"models":[null,"fixture-light"]}), &brief).unwrap();
+            run.record_start(Step::Answer, &[1]);
+            run.stop(None);
+            run.items[0].status = Status::Done;
+            let mut restored: Delivery = serde_json::from_value(json!(run)).unwrap();
+            let frame = restored.frame();
+            assert_eq!(frame["history"][0]["calls"][0]["model"], "fixture-light");
+            assert_eq!(frame["retry_plan"], json!(&plan[3..]));
+            restored.retry().unwrap();
+            assert_eq!(restored.groups(), [vec![1]]);
+            assert!(verify_models(&restored, &[]).is_err());
+            restored.stop(None);
+            let (changed, _, redo) = restored.revised(1, Some("五月")).unwrap();
+            assert_eq!(json!(redo), json!(&plan[3..]));
+            verify_models(&changed, &available).unwrap();
+            let (withdrawn, _, _) = restored.revised(1, None).unwrap();
+            assert!(withdrawn.brief.docs[1].model.is_none());
+            verify_models(&withdrawn, &[]).unwrap();
+            assert_eq!(
+                withdrawn.frame()["history"][0]["calls"][0]["model"],
+                "fixture-light"
+            );
+        }
+    }
 
     #[::core::prelude::v1::test]
     fn estimate_includes_scoped_instructions_and_output_per_job() {

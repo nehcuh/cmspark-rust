@@ -196,6 +196,7 @@ mod tests {
             text: s.into(),
             question: String::new(),
             claim: String::new(),
+            model: None,
         };
         let parts = passages(3, original);
         for verdict in ["supports", "contradicts"] {
@@ -237,6 +238,7 @@ mod tests {
             text: "| 管理员 | 只读 |\n| 超级管理员 | 可下载 |".into(),
             question: String::new(),
             claim: String::new(),
+            model: None,
         };
         let parts = passages(1, &doc.text);
         let mut item = Finding {

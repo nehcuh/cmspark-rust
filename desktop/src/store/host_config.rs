@@ -609,6 +609,40 @@ pub(crate) fn valid_model(value: &str) -> bool {
 }
 
 impl Store {
+    // A material may select another saved model, never another connection,
+    // key, protocol or URL. Resolve again before each send. Only expose names
+    // we can show verbatim in the approval and its receipt.
+    pub(crate) fn brief_models(
+        &self,
+        endpoint: &crate::inference::Endpoint,
+        current: &str,
+    ) -> super::Result<Vec<String>> {
+        let mut names = Vec::new();
+        if endpoint.provider() != crate::inference::Provider::Local
+            || endpoint.is_revoked()
+            || current.trim().is_empty()
+        {
+            return Ok(names);
+        }
+        for p in profiles::read(self.get("local_profiles")?).map_err(str::to_owned)? {
+            let model = p.model_name;
+            if p.base_url.trim_end_matches('/') == endpoint.base().trim_end_matches('/')
+                && model != current
+                && !model.contains("://")
+                && model
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "._:/-+".contains(c))
+                && !endpoint.mentions_credential(&model)
+                && !crate::library::policy::sensitive(&model.to_lowercase())
+                && super::host_search::redact(&model).1 == 0
+                && !names.contains(&model)
+            {
+                names.push(model);
+            }
+        }
+        Ok(names)
+    }
+
     // A thread override cannot supply an arbitrary URL, key or protocol. Resolve
     // the ID every time, including after a profile is deleted or replaced.
     pub(crate) fn panel_model(&self, value: &Value) -> super::Result<Option<(String, String)>> {

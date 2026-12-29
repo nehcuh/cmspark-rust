@@ -21,6 +21,120 @@ struct Row {
     answer: String,
 }
 
+// Highlight only verbatim spans already in the same question or passage.
+// These are retrieval hints, not trusted instructions, permissions or answers.
+// Ambiguous evidence stays in the full text. Cap duplicated context per question.
+fn focus(question: &mut Value, text: &str, passages: &[(String, &str)]) {
+    let clauses = text
+        .split(['，', ',', '；', ';', '。', '？', '?'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    let mut done = Vec::new();
+    let mut opposites = Vec::new();
+    let mut focus = Vec::new();
+    // Only an initial, declarative statement by the user is a candidate.
+    // "同事已登记" is another actor. "我已登记？" is itself a question.
+    if let Some(clause) = clauses.first()
+        && text
+            .trim_start()
+            .strip_prefix(*clause)
+            .is_some_and(|s| s.trim_start().starts_with(['，', ',', '。', '；', ';']))
+    {
+        if let Some((before, verb)) = clause.split_once('已')
+            && matches!(
+                before,
+                "" | "我"
+                    | "我们"
+                    | "本人"
+                    | "刚刚"
+                    | "现在"
+                    | "后来"
+                    | "之前"
+                    | "目前"
+                    | "我刚刚"
+                    | "我现在"
+                    | "我后来"
+                    | "我之前"
+                    | "我目前"
+            )
+            && (2..=12).contains(&verb.chars().count())
+            && !verb.contains(['吗', '否', '没', '未', '不', '或', '若', '如'])
+        {
+            let action = verb.strip_prefix('经').unwrap_or(verb);
+            let span = &clause[before.len()..];
+            let contrast = [format!("未{action}"), format!("未获{action}")]
+                .into_iter()
+                .find(|s| passages.iter().any(|(_, p)| p.contains(s)));
+            if let Some(contrast) = contrast {
+                done.push(span);
+                opposites.push(contrast);
+            }
+        }
+    }
+    // When the instruction describes an uncompleted prerequisite, also
+    // retrieve subsequent re-checks in the same paragraph. Keep the full
+    // alternative branch in view: the earlier action could have expired.
+    let mut after = false;
+    for (id, passage) in passages {
+        for sentence in passage.split_inclusive(['。', '！', '？', '；']) {
+            let line = sentence
+                .trim()
+                .trim_start_matches(|c: char| c.is_ascii_digit());
+            let line = if line.starts_with(". ") {
+                line[2..].trim_start()
+            } else {
+                sentence.trim()
+            };
+            if line.is_empty() || line.chars().count() > 90 {
+                continue;
+            }
+            let follow_up = after && line.contains("重新") && line.ends_with(['。', '！', '；']);
+            after |= opposites.iter().any(|s| line.contains(s));
+            let matched = clauses.iter().any(|clause| {
+                // Exact condition in a question appears at the start of a rule.
+                if clause.chars().count() >= 4
+                    && line
+                        .trim_start_matches('若')
+                        .strip_prefix(*clause)
+                        .is_some_and(|tail| tail.starts_with(['时', '则', '后', '，']))
+                {
+                    return true;
+                }
+                // "…前" may refer to a button preceded by prerequisites in
+                // the same sentence. Keep the entire sentence including negation.
+                let Some((prefix, _)) = clause.split_once('前') else {
+                    return false;
+                };
+                let action = prefix.trim_end_matches('」');
+                let Some((_, button)) = line.rsplit_once('「') else {
+                    return false;
+                };
+                let Some((button, _)) = button.split_once('」') else {
+                    return false;
+                };
+                line.contains('，')
+                    && (2..=12).contains(&action.chars().count())
+                    // Similar button names can have opposite effects (取消提交).
+                    && button.strip_suffix(action).is_some_and(|prefix|
+                        matches!(prefix, "" | "确认" | "立即") || prefix.ends_with('并'))
+            });
+            if (matched || follow_up) && focus.len() < 3 {
+                focus.push((id, line))
+            }
+        }
+        if passage.ends_with(['\n', '\t']) {
+            after = false;
+        }
+    }
+    if !done.is_empty() {
+        question["已办"] = json!(done)
+    }
+    if !focus.is_empty() {
+        question["条件对应原句"] = json!(focus)
+    }
+}
+
 impl Brief {
     fn questions(&self, id: usize) -> Vec<&str> {
         let q = &self.docs[id].question;
@@ -53,15 +167,16 @@ impl Brief {
         self.questions(id).len()
     }
 
-    pub(super) fn numbered_questions(&self, id: usize, templates: &mut Vec<String>) -> Value {
+    pub(super) fn numbered_questions(&self, id: usize, passages: &[(String, &str)]) -> Value {
         Value::Array(
             self.questions(id)
                 .into_iter()
                 .enumerate()
                 .map(|(j, text)| {
                     let id = format!("{}.{}", id + 1, j + 1);
-                    templates.push(json!({"id":id,"quote":"编号","answer":"答复"}).to_string());
-                    json!({"id":id,"text":text})
+                    let mut q = json!({"id":id,"text":text});
+                    focus(&mut q, text, passages);
+                    q
                 })
                 .collect(),
         )

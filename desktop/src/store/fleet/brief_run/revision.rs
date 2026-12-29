@@ -86,6 +86,7 @@ impl Delivery {
             doc.text.clear();
             doc.question.clear();
             doc.claim.clear();
+            doc.model = None;
             next.items[index] = Item::empty(Status::Withdrawn);
             Action::Withdraw
         };

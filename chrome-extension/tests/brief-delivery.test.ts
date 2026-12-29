@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { createBriefRelay } from "../src/background/brief-relay"
 import { DispatchPlan, Results, SplitPreview } from "../src/sidepanel/components/BriefDelivery"
 import {
-  blank, validateBrief, formatBrief, readBriefState, readBriefPlan, readBriefRetry, readBriefStart, readRevisionPlan,
+  blank, changeReadingMode, expectedDispatch, readBriefModels, validateBrief, formatBrief, readBriefState, readBriefPlan, readBriefRetry, readBriefStart, readRevisionPlan,
   readRevisionStart, splitCalls, splitCandidates, validateRevision, type Brief, type Run,
 } from "../src/sidepanel/utils/brief-delivery"
 
@@ -157,6 +157,53 @@ const revision = {
   type: "brief.previewed", receiver: "local", run_id: "test", token: "only-this-preview", index: 1, version: 2,
   tasks: [], action: "replace", calls: 2, dispatch: [{ step: "answer", ids: [1] }, { step: "check", ids: [1] }],
 }
+
+test("per-material model choices require a saved safe name, separate reading and matching receipts", () => {
+  const list = { type: "brief.state", run: null }
+  assert.deepEqual(readBriefModels(list), [])
+  assert.deepEqual(readBriefModels({ ...list, models: ["fixture-light", "qwen/local:1.5b"] }), ["fixture-light", "qwen/local:1.5b"])
+  for (const models of [[""], [false], ["same", "same"], ["bad\nname"], ["https://example.org"], ["a?key=b"]])
+    rejects(() => readBriefModels({ ...list, models }))
+  for (const mode of ["serial", "parallel"] as const) {
+    const model = "fixture-light"
+    const mixed: Brief = { ...brief, mode, docs: [doc, { ...brief.docs[1], model }] }
+    assert.equal(validateBrief(mixed), "")
+    assert.ok(validateBrief({ ...mixed, mode: "direct" }))
+    assert.deepEqual(changeReadingMode(mixed, "direct"), { ...brief, mode: "direct" })
+    const receiver = '"fixture" · http://127.0.0.1:8999'
+    const dispatch = expectedDispatch(mixed)
+    assert.deepEqual(dispatch, [
+      { step: "answer", ids: [0] }, { step: "answer", ids: [1], model }, { step: "check", ids: [1], model },
+    ])
+    const tasks = mixed.docs.map(d => ({ title: d.title, capability: "独立阅读", criteria: "逐字查证" }))
+    const plan = { type: "brief.previewed", token: "one", receiver, tasks, calls: 3, dispatch }
+    readBriefPlan(plan, mixed)
+    for (const wrong of [undefined, expectedDispatch(brief), [{ ...dispatch[0], model }, ...dispatch.slice(1)]])
+      rejects(() => readBriefPlan({ ...plan, dispatch: wrong }, mixed))
+    const run: Run = { ...current, receiver, brief: mixed, history: [{ action: "start", versions: [1, 1],
+      calls: dispatch.map(call => ({ ...call, outcome: "returned" })) }] }
+    const msg = { type: "brief.state", run }
+    readBriefStart(msg, mixed, plan)
+    rejects(() => readBriefStart(msg, brief, plan))
+    rejects(() => readAudit({ ...run, history: current.history }))
+    rejects(() => readAudit({ ...run, brief }))
+    const view = renderRun(run)
+    assert.match(view, /brief-receiver-0[^]*?&quot;fixture&quot; · http:\/\/127\.0\.0\.1:8999/)
+    assert.match(view, /brief-receiver-1[^]*?&quot;fixture-light&quot; · http:\/\/127\.0\.0\.1:8999/)
+    const revised = { index: 1, text: "重新提交" }
+    const replan = { ...revision, receiver, dispatch: dispatch.slice(1) }
+    readRevisionPlan(replan, run, revised)
+    rejects(() => readRevisionPlan({ ...revision, receiver }, run, revised))
+    const interrupted: Run = { ...run, items: [run.items[0], { ...run.items[1], check: null, status: "failed" }],
+      retry_plan: [dispatch[2]] }
+    readAudit(interrupted)
+    rejects(() => readAudit({ ...interrupted, retry_plan: [{ step: "check", ids: [1] }] }))
+    const retry = renderToStaticMarkup(React.createElement(DispatchPlan, { action: "retry", receiver, brief: mixed,
+      dispatch: interrupted.retry_plan, items: interrupted.items }))
+    assert.match(retry, /fixture-light/)
+    assert.doesNotMatch(retry, /&quot;fixture&quot;|商店一/)
+  }
+})
 
 test("revision requires a versioned independent item and confirms only its original index, recipient and steps", () => {
   const edit = { index: 1, text: "材料变更后的正文" }

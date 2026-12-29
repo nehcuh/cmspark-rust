@@ -1,11 +1,11 @@
 import { timeNotices } from "./brief-time"
 import { comparisonText } from "./brief-comparison"
 
-export type Material = { title: string; text: string; question: string; claim: string }
+export type Material = { title: string; text: string; question: string; claim: string; model?: string }
 export type Brief = { mode: "direct" | "serial" | "parallel"; review: "self" | "independent" | "audit" | "audit_self"; goal: string; docs: Material[] }
 type Check = { verdict: "supports" | "contradicts" | "unknown"; reason: string; quote: string }
 export type Finding = Check & { claim: string }
-export type Dispatch = { step: "answer" | "check" | "evidence" | "audit"; ids: number[] }
+export type Dispatch = { step: "answer" | "check" | "evidence" | "audit"; ids: number[]; model?: string }
 type Call = Dispatch & { outcome: "pending" | "returned" | "invalid" | "unknown" }
 type Change = "replace" | "relink" | "withdraw"
 export type Attempt = {
@@ -38,6 +38,10 @@ export const verdict = { supports: "找到支持依据", contradicts: "找到反
 export const methods = { direct: "单助手 · 一起阅读", serial: "分开阅读 · 逐份处理", parallel: "分开阅读 · 并行处理" }
 export const blank = (): Material => ({ title: "", text: "", question: "", claim: "" })
 export const emptyBrief = (): Brief => ({ goal: "", docs: [blank()], mode: "direct", review: "independent" })
+export function changeReadingMode(brief: Brief, mode: Brief["mode"]): Brief {
+  const docs = mode === "direct" ? brief.docs.map(({ model, ...rest }) => rest) : brief.docs
+  return { ...brief, mode, docs }
+}
 export const characters = (s: string) => [...s].length
 export const unresolved = (i: Item) => i.status === "stopped" || i.status === "failed"
 export const canRevise = (run: Run, index: number) => !!run.versions && !run.running && run.brief.mode !== "direct" &&
@@ -80,7 +84,10 @@ export function expectedDispatch(brief: Brief, items?: Item[], split?: number[])
     }
   }
   if (checks.length) plan.push({ step: "check", ids: checks })
-  return plan
+  return plan.map(call => {
+    const model = brief.docs[call.ids[0]].model
+    return model ? { ...call, model } : call
+  })
 }
 
 export function validateBrief(brief: Brief, items?: Item[]) {
@@ -92,6 +99,8 @@ export function validateBrief(brief: Brief, items?: Item[]) {
   for (const [i, d] of brief.docs.entries()) {
     if (items?.[i].status === "withdrawn") continue
     const label = "第 " + (i + 1) + " 份"
+    if (d.model !== undefined && (brief.mode === "direct" || !validModel(d.model)))
+      return label + "需分开阅读才能指定已保存的本机模型。"
     if (!d.title.trim() || !d.text.trim()) return label + "材料还缺标题或正文。"
     if (titles.has(d.title.trim())) return label + "标题重复，请改成不同的名称。"
     if (texts.has(d.text.trim())) return label + "正文重复，请检查材料。"
@@ -110,6 +119,19 @@ const string = (v: unknown): v is string => typeof v === "string"
 const filled = (v: unknown) => string(v) && !!v.trim()
 const time = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0
 const bad = "任务回执不完整，请刷新核对。"
+
+function validModel(value: unknown): value is string {
+  return string(value) && value.length <= 512 && /^[\p{L}\p{N}._:/+-]+$/u.test(value) && !value.includes("://")
+}
+
+export function readBriefModels(msg: any): string[] {
+  if (msg?.type !== "brief.state" || msg.run !== null) throw Error(bad)
+  const { models } = msg
+  if (models === undefined) return []
+  if (!Array.isArray(models) || models.length > 32 || !models.every(validModel) ||
+      new Set(models).size !== models.length) throw Error(bad)
+  return models
+}
 
 export function auditMode(review: Brief["review"]) {
   return review === "audit" || review === "audit_self"
@@ -189,8 +211,8 @@ function validateSources({ answer, quote, sources }: NonNullable<Item["answer"]>
 }
 
 function validateDispatch(actual: Dispatch[] | undefined, expected: Dispatch[]) {
-  if (!Array.isArray(actual) || actual.length !== expected.length || expected.some(({ step, ids }, i) =>
-    actual[i]?.step !== step || !Array.isArray(actual[i].ids) || actual[i].ids.length !== ids.length ||
+  if (!Array.isArray(actual) || actual.length !== expected.length || expected.some(({ step, ids, model }, i) =>
+    actual[i]?.step !== step || actual[i].model !== model || !Array.isArray(actual[i].ids) || actual[i].ids.length !== ids.length ||
     ids.some((id, j) => actual[i].ids[j] !== id))) throw Error(bad)
 }
 
@@ -231,6 +253,7 @@ function validateVersions(run: Run, history: Attempt[]) {
 function validateReceipts(run: Run) {
   const { brief, items, running, history, earlier, retry_plan, split_plan } = run
   // Legacy desktops omit receipt metadata. Never downgrade a partial record.
+  if (brief.docs.some(d => d.model) && (!history?.length || !run.versions)) throw Error(bad)
   if ([history, earlier, retry_plan, split_plan, run.versions].every(v => v === undefined)) return
   if (typeof earlier !== "boolean" || !Array.isArray(history) || history.length > 8 ||
       (!earlier && history[0]?.action !== "start") || typeof run.separated !== "boolean" ||
@@ -255,8 +278,10 @@ function validateReceipts(run: Run) {
           !Array.isArray(call.ids) || !call.ids.length || call.ids.length > items.length) throw Error(bad)
       const merged = together && (call.step === "answer" || call.step === "check")
       if (!merged && call.ids.length !== 1) throw Error(bad)
+      if (call.model !== undefined && (brief.mode === "direct" || !validModel(call.model))) throw Error(bad)
       for (const [j, i] of call.ids.entries()) {
         if (!Number.isInteger(i) || !brief.docs[i] || (j && i <= call.ids[j - 1]) ||
+            (items[i].status !== "withdrawn" && call.model !== brief.docs[i].model) ||
             (call.step === "check" && (auditMode(brief.review) || (items[i].status !== "withdrawn" && !brief.docs[i].claim.trim()))) ||
             (call.step === "audit" && !auditMode(brief.review)) ||
             (call.step === "evidence" && brief.review !== "audit")) throw Error(bad)
@@ -283,7 +308,7 @@ export function readBriefPlan(msg: any, brief: Brief): Plan {
       msg.calls !== expected.length || (msg.cancelable !== undefined && typeof msg.cancelable !== "boolean") ||
       !Array.isArray(msg.tasks) || msg.tasks.length !== brief.docs.length ||
       msg.tasks.some((task: any, i: number) => task?.title !== brief.docs[i].title || !filled(task.capability) || !filled(task.criteria))) throw Error(bad)
-  if (msg.dispatch !== undefined) validateDispatch(msg.dispatch, expected)
+  if (msg.dispatch !== undefined || brief.docs.some(d => d.model)) validateDispatch(msg.dispatch, expected)
   validateWindows(msg.windows, expected)
   return msg
 }
@@ -292,7 +317,7 @@ function sameBrief(first: Brief, other: Brief) {
   return first.mode === other.mode && first.review === other.review && first.goal === other.goal &&
     first.docs.length === other.docs.length && first.docs.every((doc, i) => {
       const d = other.docs[i]
-      return d.title === doc.title && d.text === doc.text && d.question === doc.question && d.claim === doc.claim
+      return d.title === doc.title && d.text === doc.text && d.question === doc.question && d.claim === doc.claim && d.model === doc.model
     })
 }
 
@@ -320,7 +345,7 @@ export function readBriefState(msg: any, expected?: string | Run): Run | null {
     const a = item?.answer, c = item?.check
     if (item?.status === "withdrawn") {
       const doc = b.docs[i]
-      if (!run.versions || doc.title || doc.text || doc.question || doc.claim || a !== null || c !== null ||
+      if (!run.versions || doc.title || doc.text || doc.question || doc.claim || doc.model !== undefined || a !== null || c !== null ||
           item.audit != null || item.evidence != null || item.error !== "" || item.elapsed_ms !== 0) throw Error(bad)
       continue
     }
