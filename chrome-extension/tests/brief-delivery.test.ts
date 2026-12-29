@@ -5,7 +5,8 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { createBriefRelay } from "../src/background/brief-relay"
 import { DispatchPlan, Results, SplitPreview } from "../src/sidepanel/components/BriefDelivery"
 import {
-  validateBrief, formatBrief, readBriefState, readBriefPlan, readBriefRetry, readBriefStart, splitCalls, splitCandidates, type Brief, type Run,
+  blank, validateBrief, formatBrief, readBriefState, readBriefPlan, readBriefRetry, readBriefStart, readRevisionPlan,
+  readRevisionStart, splitCalls, splitCandidates, validateRevision, type Brief, type Run,
 } from "../src/sidepanel/utils/brief-delivery"
 
 const sender = { id: "agent", url: "chrome-extension://agent/sidepanel.html" }
@@ -52,6 +53,11 @@ test("private material commands require a native connected workspace and never s
   assert.equal(replies.length, 0)
   relay.receive(started)
   assert.deepEqual(replies, [started])
+  const cancel = { ...frame, type: "brief.cancel", token: "selected-preview" }
+  const cancelled = forward(cancel)
+  assert.deepEqual(sent.at(-1), { ...cancel, id: cancelled.id })
+  relay.receive(cancelled)
+  assert.deepEqual(replies, [cancelled])
   const stale = forward()
   alive = false
   relay.receive(stale)
@@ -136,6 +142,108 @@ const renderRun = (run: Run) => renderToStaticMarkup(React.createElement(Results
 }))
 const readAudit = (run: Run) => readBriefState({ type: "brief.state", run }, "test")!
 
+const current: Run = {
+  ...audited, brief, versions: [1, 1], separated: false, earlier: false, split_plan: [], retry_plan: [],
+  history: [{ action: "start", versions: [1, 1], calls: [
+    { step: "answer", ids: [0], outcome: "returned" }, { step: "answer", ids: [1], outcome: "returned" },
+    { step: "check", ids: [1], outcome: "returned" },
+  ] }],
+  items: brief.docs.map((doc, i) => ({
+    status: "done", error: "", elapsed_ms: 90, answer: { answer: "已完成" + i, quote: doc.text },
+    check: i ? { verdict: "supports", reason: "找到记录", quote: doc.text } : null,
+  })),
+}
+const revision = {
+  type: "brief.previewed", receiver: "local", run_id: "test", token: "only-this-preview", index: 1, version: 2,
+  tasks: [], action: "replace", calls: 2, dispatch: [{ step: "answer", ids: [1] }, { step: "check", ids: [1] }],
+}
+
+test("revision requires a versioned independent item and confirms only its original index, recipient and steps", () => {
+  const edit = { index: 1, text: "材料变更后的正文" }
+  const render = (run: Run) => renderToStaticMarkup(React.createElement(Results, {
+    run, disabled: false, session: { send: async () => {}, revision: { ...edit, plan: readRevisionPlan(revision, run, edit) } },
+  }))
+  for (const mode of ["parallel", "serial"] as const) {
+    const run = readAudit({ ...current, brief: { ...brief, mode } })
+    assert.match(renderRun(run), /brief-replace-1[^]*brief-withdraw-1/)
+    const preview = render(run).split("brief-revision-plan")[1]
+    assert.match(preview, /brief-revision-cancel[^]*第 1 版 → 第 2 版[^]*local[^]*最多 2 次请求/)
+    assert.match(preview, /材料变更后的正文[^]*其余各份保持原状[^]*确认只重做这份/)
+    assert.doesNotMatch(preview, /原件第一份|商店一|brief-clear|brief-retry/)
+  }
+  for (const run of [{ ...current, versions: undefined }, { ...current, running: true },
+    { ...current, brief: { ...brief, mode: "direct" as const } }]) {
+    assert.doesNotMatch(renderRun(run), /brief-replace-1|brief-withdraw-1/)
+    rejects(() => readRevisionPlan(revision, run, edit))
+  }
+  for (const text of ["", "原件第二份", "原件第一份", "文".repeat(6001)]) assert.ok(validateRevision(current, { ...edit, text }))
+  for (const change of [{ index: 0 }, { run_id: "older" }, { receiver: "elsewhere" }, { version: 1 }, { calls: 1 },
+    { dispatch: [{ step: "answer", ids: [0] }, revision.dispatch[1]] }, { action: "relink", dispatch: [], calls: 0 }])
+    rejects(() => readRevisionPlan({ ...revision, ...change }, current, edit))
+  const next: Run = {
+    ...current, run_id: "second", versions: [1, 2], running: true,
+    brief: { ...brief, docs: [doc, { ...brief.docs[1], text: edit.text }] },
+    items: [current.items[0], { status: "answering", answer: null, check: null, error: "", elapsed_ms: 0 }],
+    history: [...current.history!, { action: "replace", versions: [1, 2], index: 1,
+      calls: [{ step: "answer", ids: [1], outcome: "pending" }] }],
+  }
+  const plan = readRevisionPlan(revision, current, edit)
+  const read = (run: Run) => readRevisionStart({ type: "brief.state", run }, current, { ...edit, plan })
+  assert.deepEqual(read(next), next)
+  for (const change of [{ run_id: "test" }, { receiver: "other" }, { versions: [2, 1] }, { brief },
+    { items: [{ ...next.items[0], elapsed_ms: 0 }, next.items[1]] },
+    { items: [next.items[0], { ...next.items[1], answer: { answer: "旧答", quote: "" } }] }])
+    rejects(() => read({ ...next, ...change }))
+})
+
+test("a line ending change preserves a cited result locally, never an uncited answer or a different sentence", () => {
+  const edit = { index: 1, text: "原件第二份\n" }
+  const local = { ...revision, action: "relink", calls: 0, dispatch: [] }
+  const plan = readRevisionPlan(local, current, edit)
+  const next: Run = {
+    ...current, run_id: "updated", versions: [1, 2],
+    brief: { ...brief, docs: [doc, { ...brief.docs[1], text: edit.text }] },
+    history: [...current.history!, { action: "relink", versions: [1, 2], index: 1, calls: [] }],
+  }
+  const read = (run: Run) => readRevisionStart({ type: "brief.state", run }, current, { ...edit, plan })
+  assert.deepEqual(read(next), next)
+  rejects(() => read({ ...next, items: [next.items[0], { ...next.items[1], elapsed_ms: 33 }] }))
+  rejects(() => readRevisionPlan(local, current, { ...edit, text: "原件第 二份\n" }))
+  rejects(() => readRevisionPlan(local, { ...current, items: [current.items[0],
+    { ...current.items[1], answer: { answer: "无引用", quote: "" } }] }, edit))
+  rejects(() => readRevisionPlan(local, { ...current, items: [current.items[0],
+    { ...current.items[1], answer: { answer: "一问有答\n材料不足", quote: "原件第二份", sources: [[0], []] } }] }, edit))
+})
+
+test("withdrawal keeps the original positions and past request numbers, never a body, answer or retry", () => {
+  const edit = { index: 1, text: null }
+  const plan = readRevisionPlan({ ...revision, action: "withdraw", calls: 0, dispatch: [] }, current, edit)
+  const next: Run = {
+    ...current, run_id: "removed", versions: [1, 2], brief: { ...brief, docs: [doc, blank()] },
+    items: [current.items[0], { status: "withdrawn", answer: null, check: null, error: "", elapsed_ms: 0 }],
+    history: [...current.history!, { action: "withdraw", versions: [1, 2], index: 1, calls: [] }],
+  }
+  const read = (run: Run) => readRevisionStart({ type: "brief.state", run }, current, { ...edit, plan })
+  const view = renderRun(read(next))
+  assert.match(view, /已撤回 1 份[^]*第 2 份[^]*第 1 版 → 第 2 版/)
+  assert.doesNotMatch(view + formatBrief(next), /商店二|原件第二份|已完成1|昨天开业|找到记录|brief-replace-1|brief-withdraw-1|brief-retry/)
+  assert.match(view, /商店一[^]*已完成0/)
+  for (const change of [{ brief }, { versions: undefined }, { retry_plan: [{ step: "answer" as const, ids: [1] }] },
+    { items: [current.items[0], { ...next.items[1], error: "残余" }] },
+    { history: [...next.history!, { action: "retry" as const, versions: [1, 2], calls: current.history![0].calls }] }])
+    rejects(() => read({ ...next, ...change }))
+  assert.ok(validateRevision(next, edit))
+})
+
+test("answers keep the exact source order within each question and reject missing or ambiguous references", () => {
+  const withSources = (sources: number[][]) => readAudit({ ...current, items: [{ ...current.items[0],
+    answer: { answer: "答一\n答二\n材料不足", quote: "原件\n第一份", sources } }, current.items[1]] })
+  const page = renderRun(withSources([[1, 0], [0], []]))
+  assert.match(page, /brief-sources-0[^]*逐问核对[^]*brief-source-0-0[^]*答一[^]*第一份[^]*原件[^]*brief-source-0-1[^]*答二[^]*原件/)
+  for (const invalid of [[[0]], [[-1], [0], []], [[2], [0], []], [[1, 1], [0], []], [[], [0], []], [[1.5], [0], []], [[1], [0], [0]]])
+    rejects(() => withSources(invalid))
+})
+
 const incomplete = {
   ...audited, separated: false, brief: { ...brief, mode: "direct" as const },
   items: [
@@ -159,6 +267,8 @@ test("initial dispatch groups the actual requests, cannot omit a source and keep
   const tasks = brief.docs.map(d => ({ title: d.title, capability: "阅读", criteria: "核对" }))
   const reply = { type: "brief.previewed", receiver, tasks, token: "nonce", calls: 2, dispatch }
   assert.deepEqual(readBriefPlan(reply, brief), reply)
+  assert.equal(readBriefPlan({ ...reply, cancelable: true }, brief).cancelable, true)
+  rejects(() => readBriefPlan({ ...reply, cancelable: 1 }, brief))
   const start = (run: Run) => readBriefStart({ type: "brief.state", run }, brief, reply)
   assert.deepEqual(start(receipts), receipts)
   for (const changed of [incomplete, { ...receipts, receiver: "其他服务" },

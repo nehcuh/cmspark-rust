@@ -2,7 +2,7 @@
 //! One approved batch per thread. Only the foreground event loop mutates state.
 use super::*;
 use crate::store::fleet::{
-    brief_run::{Delivery, Outcome, Status, Step},
+    brief_run::{Delivery, Dispatch, Outcome, Status, Step},
     briefs::Brief,
 };
 use std::sync::{
@@ -16,16 +16,16 @@ const BUSY: &str = "当前有其他任务在运行，请稍后再试。";
 const LOCAL: &str = "请先在桌面选择本机模型。按材料交付不使用远程连接。";
 const TIME: Duration = Duration::from_secs(240);
 
+#[derive(PartialEq, Eq)]
 struct Preview {
-    token: String,
+    peer: u64,
     owner: i64,
-    started: Instant,
     digest: String,
     fingerprint: String,
     revision: Option<u64>,
 }
-fn digest(brief: &Brief) -> Result<String> {
-    let bytes = serde_json::to_vec(brief).map_err(|_| STALE)?;
+fn digest(scope: &impl serde::Serialize) -> Result<String> {
+    let bytes = serde_json::to_vec(scope).map_err(|_| STALE)?;
     Ok(hex::encode(ring::digest::digest(
         &ring::digest::SHA256,
         &bytes,
@@ -63,7 +63,7 @@ impl Flight {
 }
 #[derive(Default)]
 pub(in crate::host) struct Sessions {
-    previews: HashMap<u64, Preview>,
+    previews: HashMap<String, (Instant, Preview)>,
     active: HashMap<String, Flight>,
 }
 impl Sessions {
@@ -71,10 +71,55 @@ impl Sessions {
         self.active.contains_key(id)
     }
     pub(in crate::host) fn disconnect(&mut self, peer: u64) {
-        self.previews.remove(&peer);
+        self.previews.retain(|_, (_, p)| p.peer != peer);
         // Drop cancels all in-flight HTTP. The next read marks only unfinished
         // rows stopped. A disconnected peer can never schedule a second step.
         self.active.retain(|_, f| f.peer != peer);
+    }
+
+    fn invalidate(&mut self, owner: i64) {
+        self.previews.retain(|_, (_, p)| p.owner != owner);
+    }
+
+    fn cancel(&mut self, peer: u64, owner: i64, token: &str) -> Result<()> {
+        let (_, preview) = self.previews.get(token).ok_or(STALE)?;
+        if preview.peer != peer || preview.owner != owner {
+            return Err(STALE.into());
+        }
+        self.previews.remove(token);
+        Ok(())
+    }
+
+    // Two panels may share a socket. Cancel only the selected preview, and
+    // invalidate all previews of the same saved state on successful commit.
+    fn authorize(&mut self, m: &Value, scope: Preview) -> Result<Option<String>> {
+        self.previews
+            .retain(|_, (start, _)| start.elapsed() <= Duration::from_secs(600));
+        if m["type"] == "brief.preview" {
+            if self
+                .previews
+                .values()
+                .filter(|(_, p)| p.peer == scope.peer)
+                .count()
+                >= 24
+            {
+                return Err("待确认的预览过多，请取消不用的预览后重试。".into());
+            }
+            let token = uuid::Uuid::new_v4().to_string();
+            self.previews.insert(token.clone(), (Instant::now(), scope));
+            return Ok(Some(token));
+        }
+        let token = label(m, "token", 64)?;
+        if m["type"] != "brief.start"
+            || self
+                .previews
+                .get(token)
+                .is_none_or(|(_, saved)| saved != &scope)
+        {
+            return Err(STALE.into());
+        }
+        self.previews.remove(token);
+        Ok(None)
     }
 }
 
@@ -121,6 +166,23 @@ fn job_prompt(run: &Delivery, ids: &[usize], step: Step) -> String {
     }
 }
 
+fn output_limit(step: Step, count: usize) -> u64 {
+    match step {
+        Step::Evidence => 320,
+        Step::Audit => 1400,
+        _ => (count * 640) as u64,
+    }
+}
+
+// The local endpoint does not declare a tokenizer or loaded window size.
+// Estimate each concrete initial prompt. Never silently clip approved sources.
+fn answer_windows(brief: &Brief, dispatch: &[Dispatch]) -> Vec<Value> {
+    dispatch.iter().filter(|d| d.step == Step::Answer).map(|d| {
+        let input = crate::host::uploads::token_estimate(&brief.prompt(&d.ids, None));
+        json!({"ids":d.ids,"input":input,"output":output_limit(d.step,d.ids.len()),"reserve":512})
+    }).collect()
+}
+
 struct Job {
     id: String,
     ids: Vec<usize>,
@@ -140,11 +202,7 @@ impl Job {
             return Err(STALE.into());
         }
         let mut text = String::new();
-        let limit = match self.step {
-            Step::Evidence => 320,
-            Step::Audit => 1400,
-            _ => (self.ids.len() * 640) as u64,
-        };
+        let limit = output_limit(self.step, self.ids.len());
         endpoint
             .for_chat(limit)
             .stream_measured_with_deadline(
@@ -304,10 +362,19 @@ impl Workspace {
         if kind == "brief.status" {
             return Ok(state(previous.as_ref()));
         }
-        if matches!(
-            kind,
-            "brief.stop" | "brief.retry" | "brief.split" | "brief.clear"
-        ) {
+        if kind == "brief.cancel" {
+            self.host
+                .briefs
+                .cancel(peer, owner, label(m, "token", 64)?)?;
+            return Ok(state(previous.as_ref()));
+        }
+        let editing = matches!(kind, "brief.preview" | "brief.start") && m.get("run_id").is_some();
+        if editing
+            || matches!(
+                kind,
+                "brief.stop" | "brief.retry" | "brief.split" | "brief.clear"
+            )
+        {
             let run = previous.as_ref().ok_or(STALE)?;
             if run.run_id != label(m, "run_id", 64)? {
                 return Err(STALE.into());
@@ -340,22 +407,82 @@ impl Workspace {
             }
             if kind == "brief.clear" {
                 db.clear_brief(owner, &run.run_id)?;
+                self.host.briefs.invalidate(owner);
                 return Ok(state(None));
             }
         } else if previous.is_some() {
             return Err("本对话已有一份交付，请先查看或清除。".into());
         }
-        if !self.host.template_idle(public) || db.ticket_for(owner).is_some() {
-            return Err(BUSY.into());
+        if !editing && (m.get("index").is_some() || m.get("text").is_some()) {
+            return Err(STALE.into());
         }
-        let (endpoint, fingerprint, receiver) = self.brief_receiver(owner)?;
-        let old_id = previous.as_ref().map(|r| r.run_id.clone());
-        let run = if matches!(kind, "brief.retry" | "brief.split") {
-            let mut run = previous.ok_or(STALE)?;
-            if fingerprint != run.fingerprint {
-                return Err("本机模型已更换，请恢复原接收方或重新预览材料。".into());
+        // Explicit null withdraws the slot even after the model is removed.
+        // A missing field is never an instruction to delete.
+        let (endpoint, fingerprint, receiver) = if editing && m.get("text") == Some(&Value::Null) {
+            let run = previous.as_ref().ok_or(STALE)?;
+            (None, run.fingerprint.clone(), run.receiver.clone())
+        } else {
+            if !self.host.template_idle(public) || db.ticket_for(owner).is_some() {
+                return Err(BUSY.into());
             }
-            run.brief.validate()?;
+            let (endpoint, fingerprint, receiver) = self.brief_receiver(owner)?;
+            (Some(endpoint), fingerprint, receiver)
+        };
+        let old_id = previous.as_ref().map(|r| r.run_id.clone());
+        if previous
+            .as_ref()
+            .is_some_and(|r| r.fingerprint != fingerprint || r.receiver != receiver)
+        {
+            return Err("本机模型已更换，请恢复原接收方或重新预览材料。".into());
+        }
+        let revision = self.host.browser.revision(public);
+        let scope = |digest| Preview {
+            peer,
+            owner,
+            digest,
+            fingerprint: fingerprint.clone(),
+            revision,
+        };
+        let run = if editing {
+            if m.get("brief").is_some() || m.get("indices").is_some() {
+                return Err(STALE.into());
+            }
+            let before = previous.as_ref().ok_or(STALE)?;
+            let index = m["index"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or(STALE)?;
+            let text = match m.get("text") {
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(Value::Null) => None,
+                _ => return Err(STALE.into()),
+            };
+            let (next, action, dispatch) = before.revised(index, text)?;
+            let hash = digest(&(
+                &before.run_id,
+                index,
+                action,
+                &next.versions,
+                &next.brief,
+                &dispatch,
+            ))?;
+            if let Some(token) = self.host.briefs.authorize(m, scope(hash))? {
+                return Ok(json!({
+                    "type":"brief.previewed", "thread_id":public, "receiver":receiver,
+                    "token":token, "run_id":before.run_id, "index":index,
+                    "action":action, "version":next.versions[index], "tasks":[],
+                    "calls":dispatch.len(), "windows":answer_windows(&next.brief,&dispatch), "dispatch":dispatch
+                }));
+            }
+            if !next.running() {
+                db.save_brief(owner, &next, Some(&before.run_id))?;
+                self.host.briefs.invalidate(owner);
+                return Ok(state(Some(&next)));
+            }
+            next
+        } else if matches!(kind, "brief.retry" | "brief.split") {
+            let mut run = previous.ok_or(STALE)?;
+            run.validate_live_docs()?;
             if kind == "brief.split" {
                 // Only indexes into the immutable saved attempt may be supplied.
                 let ids = m["indices"]
@@ -382,39 +509,17 @@ impl Workspace {
                 serde_json::from_value(m["brief"].clone()).map_err(|_| "请检查本次资料格式。")?;
             brief.validate()?;
             let hash = digest(&brief)?;
-            let revision = self.host.browser.revision(public);
-            if kind == "brief.preview" {
-                let token = uuid::Uuid::new_v4().to_string();
+            if let Some(token) = self.host.briefs.authorize(m, scope(hash))? {
                 let dispatch =
                     Delivery::new(brief.clone(), String::new(), String::new()).initial_plan();
                 let calls = dispatch.len();
-                let frame = json!({"type":"brief.previewed","thread_id":public,"receiver":receiver,"token":token,"tasks":brief.preview(),"calls":calls,"dispatch":dispatch});
-                self.host.briefs.previews.insert(
-                    peer,
-                    Preview {
-                        token,
-                        owner,
-                        started: Instant::now(),
-                        digest: hash,
-                        fingerprint,
-                        revision,
-                    },
+                return Ok(
+                    json!({"type":"brief.previewed","thread_id":public,"receiver":receiver,"token":token,"tasks":brief.preview(),"cancelable":true,"calls":calls,"windows":answer_windows(&brief,&dispatch),"dispatch":dispatch}),
                 );
-                return Ok(frame);
-            }
-            let preview = self.host.briefs.previews.remove(&peer).ok_or(STALE)?;
-            if kind != "brief.start"
-                || preview.owner != owner
-                || preview.token != label(m, "token", 64)?
-                || preview.fingerprint != fingerprint
-                || preview.digest != hash
-                || preview.revision != revision
-                || preview.started.elapsed() > Duration::from_secs(600)
-            {
-                return Err(STALE.into());
             }
             Delivery::new(brief, receiver, fingerprint)
         };
+        let endpoint = endpoint.ok_or(STALE)?;
         let width = run.width();
         let used: usize = self
             .host
@@ -427,6 +532,7 @@ impl Workspace {
             return Err(BUSY.into());
         }
         db.save_brief(owner, &run, old_id.as_deref())?;
+        self.host.briefs.invalidate(owner);
         let flags = (0..run.items.len())
             .map(|_| Arc::new(AtomicBool::new(false)))
             .collect();
@@ -505,6 +611,116 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn estimate_includes_scoped_instructions_and_output_per_job() {
+        let mut brief: Brief = serde_json::from_value(json!({
+            "goal":"说明变更", "mode":"direct","review":"independent",
+            "docs":[{"title":"甲","text":"三月"},{"title":"乙","text":"四月","claim":"四月"}]
+        }))
+        .unwrap();
+        let estimate = |b: &Brief| {
+            answer_windows(
+                b,
+                &Delivery::new(b.clone(), String::new(), String::new()).initial_plan(),
+            )
+        };
+        let together = estimate(&brief);
+        assert_eq!(together.len(), 1);
+        assert_eq!(together[0]["output"], 1280);
+        brief.mode = "serial".into();
+        let each = estimate(&brief);
+        assert_eq!(each.len(), 2);
+        assert_eq!(each[0]["output"], 640);
+        assert_eq!(
+            each[0]["input"],
+            crate::host::uploads::token_estimate(&brief.prompt(&[0], None))
+        );
+        brief.mode = "parallel".into();
+        assert_eq!(each, estimate(&brief));
+        brief.docs[1].text = "延期".repeat(3000);
+        let enlarged = estimate(&brief);
+        assert_eq!(each[0], enlarged[0]);
+        assert!(enlarged[1]["input"].as_u64().unwrap() > 8192);
+    }
+
+    #[::core::prelude::v1::test]
+    fn preview_is_one_use_bound_to_the_owner_and_cancelled_individually() {
+        let mut sessions = Sessions::default();
+        let scope = |owner, text: &str| Preview {
+            peer: 42,
+            owner,
+            digest: digest(&("old-run", 1, text)).unwrap(),
+            fingerprint: "local-only".into(),
+            revision: Some(7),
+        };
+        let preview = |sessions: &mut Sessions, owner, text: &str| {
+            let token = sessions
+                .authorize(&json!({"type":"brief.preview"}), scope(owner, text))
+                .unwrap()
+                .unwrap();
+            json!({"type":"brief.start","token":token})
+        };
+        let a = preview(&mut sessions, 1, "甲");
+        let b = preview(&mut sessions, 1, "乙");
+        let c = preview(&mut sessions, 2, "丙");
+        let token = a["token"].as_str().unwrap();
+        assert!(sessions.cancel(42, 2, token).is_err());
+        assert!(sessions.cancel(43, 1, token).is_err());
+        sessions.cancel(42, 1, token).unwrap();
+        assert!(sessions.authorize(&a, scope(1, "甲")).is_err());
+        assert!(sessions.authorize(&b, scope(1, "甲")).is_err());
+        let mut wrong = scope(1, "乙");
+        wrong.revision = Some(8);
+        assert!(sessions.authorize(&b, wrong).is_err());
+        let mut wrong = scope(1, "乙");
+        wrong.fingerprint = "other-model".into();
+        assert!(sessions.authorize(&b, wrong).is_err());
+        assert!(sessions.authorize(&b, scope(1, "乙")).unwrap().is_none());
+        assert!(sessions.authorize(&b, scope(1, "乙")).is_err());
+        let old = preview(&mut sessions, 1, "旧窗口");
+        sessions.invalidate(1);
+        assert!(sessions.authorize(&old, scope(1, "旧窗口")).is_err());
+        assert!(sessions.authorize(&c, scope(2, "丙")).unwrap().is_none());
+        let d = preview(&mut sessions, 1, "断开");
+        sessions.disconnect(42);
+        assert!(sessions.authorize(&d, scope(1, "断开")).is_err());
+    }
+
+    #[::core::prelude::v1::test]
+    fn revised_answer_drops_late_receipt_and_sends_only_the_new_source() {
+        let brief: Brief = serde_json::from_value(json!({
+            "mode":"parallel","review":"audit","goal":"保留期限",
+            "docs":[{"title":"甲","text":"甲方秘密。"},
+                    {"title":"乙","text":"旧期限三天。"}]
+        }))
+        .unwrap();
+        let mut original = Delivery::new(brief, "本机".into(), "fp".into());
+        let old_job = Job {
+            id: original.run_id.clone(),
+            ids: vec![1],
+            step: Step::Answer,
+            prompt: job_prompt(&original, &[1], Step::Answer),
+            flag: Arc::new(AtomicBool::new(false)),
+        };
+        original.stop(None);
+        let (mut next, _, calls) = original.revised(1, Some("新期限五天。")).unwrap();
+        assert_eq!(
+            json!(calls),
+            json!([
+                {"step":"answer","ids":[1]}, {"step":"evidence","ids":[1]},
+                {"step":"audit","ids":[1]}
+            ])
+        );
+        let prompt = job_prompt(&next, &[1], Step::Answer);
+        assert!(prompt.contains("新期限五天。") && prompt.contains("@2.1"));
+        assert!(!prompt.contains("甲方秘密") && !prompt.contains("旧期限"));
+        next.items[1].status = Status::Answering;
+        let before = next.frame();
+        let reply = json!({"items":[{"source":2,"answer":"旧期限三天。","quote":"@2.1"}]});
+        complete(&mut next, &old_job, Ok(reply.to_string()), 50);
+        assert_eq!(before, next.frame());
+    }
 
     #[::core::prelude::v1::test]
     fn claim_audit_seals_evidence_rejects_late_siblings_and_never_rewrites() {

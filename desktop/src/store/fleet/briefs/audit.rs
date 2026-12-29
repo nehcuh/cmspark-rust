@@ -356,6 +356,7 @@ mod tests {
         Answer {
             answer: "连接 45 秒后过期。导出确认 45 秒后过期；还要开通会员。".into(),
             quote: "初答独有的定位提示".into(),
+            sources: vec![],
         }
     }
 

@@ -6,6 +6,8 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 
+mod revision;
+
 pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS native_brief_runs(
@@ -25,6 +27,7 @@ pub(crate) enum Status {
     Done,
     Failed,
     Stopped,
+    Withdrawn,
 }
 impl Status {
     pub(crate) fn active(self) -> bool {
@@ -46,6 +49,20 @@ pub(crate) struct Item {
     pub elapsed_ms: u64,
 }
 
+impl Item {
+    fn empty(status: Status) -> Self {
+        Self {
+            status,
+            answer: None,
+            check: None,
+            evidence: None,
+            audit: None,
+            error: String::new(),
+            elapsed_ms: 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Step {
@@ -57,8 +74,8 @@ pub(crate) enum Step {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Dispatch {
-    step: Step,
-    ids: Vec<usize>,
+    pub(crate) step: Step,
+    pub(crate) ids: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,17 +94,25 @@ struct Call {
     outcome: Outcome,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Action {
+pub(crate) enum Action {
     Start,
     Retry,
     Split,
+    Replace,
+    Relink,
+    Withdraw,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Attempt {
     action: Action,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    index: Option<usize>,
+    // Only record version numbers. Holding old text here would defeat withdrawal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    versions: Vec<u32>,
     // A later retry may run after upgrading. Never label an older attempt with the current build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_version: Option<String>,
@@ -102,6 +127,8 @@ pub(crate) struct Delivery {
     pub fingerprint: String,
     pub elapsed_ms: u64,
     pub items: Vec<Item>,
+    #[serde(default)]
+    pub versions: Vec<u32>,
     // One explicit retry can change dispatch without changing the approved brief.
     #[serde(default)]
     pub separated: bool,
@@ -112,18 +139,8 @@ pub(crate) struct Delivery {
 }
 impl Delivery {
     pub(crate) fn new(brief: Brief, receiver: String, fingerprint: String) -> Self {
-        let items = vec![
-            Item {
-                status: Status::Waiting,
-                answer: None,
-                check: None,
-                evidence: None,
-                audit: None,
-                error: String::new(),
-                elapsed_ms: 0
-            };
-            brief.docs.len()
-        ];
+        let items = vec![Item::empty(Status::Waiting); brief.docs.len()];
+        let versions = vec![1; items.len()];
         Self {
             run_id: Uuid::new_v4().to_string(),
             brief,
@@ -131,16 +148,19 @@ impl Delivery {
             fingerprint,
             elapsed_ms: 0,
             items,
+            versions: versions.clone(),
             separated: false,
             history: vec![Attempt {
                 action: Action::Start,
+                index: None,
+                versions,
                 host_version: Some(env!("CARGO_PKG_VERSION").into()),
                 calls: vec![],
             }],
             earlier: false,
         }
     }
-    fn begin_attempt(&mut self, action: Action) {
+    fn begin_attempt(&mut self, action: Action, index: Option<usize>) {
         // Older saved deliveries have no receipt log. Never reconstruct past
         // dispatches from terminal states, particularly after interruption.
         if self.history.is_empty() {
@@ -152,6 +172,8 @@ impl Delivery {
         }
         self.history.push(Attempt {
             action,
+            index,
+            versions: self.versions.clone(),
             host_version: Some(env!("CARGO_PKG_VERSION").into()),
             calls: Vec::new(),
         });
@@ -298,12 +320,17 @@ impl Delivery {
         }
     }
     pub(crate) fn retry(&mut self) -> Result<()> {
-        if self.running() || self.items.iter().all(|i| i.status == Status::Done) {
+        if self.running()
+            || !self
+                .items
+                .iter()
+                .any(|i| matches!(i.status, Status::Failed | Status::Stopped))
+        {
             return Err(STALE.into());
         }
         self.run_id = Uuid::new_v4().to_string();
         self.separated = false;
-        self.begin_attempt(Action::Retry);
+        self.begin_attempt(Action::Retry, None);
         for item in &mut self.items {
             if matches!(item.status, Status::Failed | Status::Stopped) {
                 item.error.clear();
@@ -324,7 +351,7 @@ impl Delivery {
             return Err(STALE.into());
         }
         self.run_id = Uuid::new_v4().to_string();
-        self.begin_attempt(Action::Split);
+        self.begin_attempt(Action::Split, None);
         self.separated = true;
         for &i in ids {
             self.items[i].error.clear();
@@ -385,7 +412,8 @@ impl Delivery {
         json!({"retry_plan":retry_plan,"split_plan":split_plan,
                "history":self.history,"earlier":self.earlier || self.history.is_empty(),
                "run_id":self.run_id,"brief":self.brief,"receiver":self.receiver,"elapsed_ms":self.elapsed_ms,
-               "running":self.running(),"items":self.items,"separated":self.separated})
+               "running":self.running(),"items":self.items,"separated":self.separated,
+               "versions":self.versions})
     }
 }
 
@@ -403,10 +431,17 @@ impl Store {
         let Some((attempt, data)) = row else {
             return Ok(None);
         };
-        let run: Delivery = serde_json::from_str(&data).map_err(|_| STALE)?;
+        let mut run: Delivery = serde_json::from_str(&data).map_err(|_| STALE)?;
+        // Pre-revision builds never changed the source of a saved delivery.
+        // Leave their unknown historical receipt metadata untouched.
+        if run.versions.is_empty() && run.history.iter().all(|a| a.versions.is_empty()) {
+            run.versions = vec![1; run.items.len()];
+        }
         if run.run_id != attempt
             || run.items.len() != run.brief.docs.len()
             || !(1..=4).contains(&run.items.len())
+            || run.versions.len() != run.items.len()
+            || run.versions.contains(&0)
         {
             return Err(STALE.into());
         }
@@ -449,6 +484,160 @@ mod tests {
         )
         .unwrap();
         Delivery::new(b, "服务".into(), "fp".into())
+    }
+
+    #[test]
+    fn revision_preserves_other_slots_and_resets_only_the_selected_source() {
+        for mode in ["serial", "parallel"] {
+            let mut d = sample(mode);
+            assert!(d.revised(1, Some("尚未停下")).is_err());
+            d.stop(None);
+            d.items[1].answer = Some(Answer {
+                answer: "旧答".into(),
+                quote: "请打开开关。".into(),
+                sources: vec![],
+            });
+            d.items[1].check = Some(Check {
+                verdict: "supports".into(),
+                quote: "请打开开关。".into(),
+                reason: "旧判断".into(),
+            });
+            d.items[1].status = Status::Done;
+            d.items[1].error.clear();
+            d.items[1].elapsed_ms = 45;
+            let before = d.frame();
+            assert!(d.revised(2, None).is_err());
+            for invalid in ["请打开开关。", "", "在这里开启。", "含有\u{202e}控制字符"]
+            {
+                assert!(d.revised(1, Some(invalid)).is_err());
+            }
+            let (next, action, plan) = d.revised(1, Some("请关闭开关。")).unwrap();
+            assert_eq!(d.frame(), before);
+            assert_eq!(action, Action::Replace);
+            assert_eq!(next.groups(), [vec![1]]);
+            assert_eq!(
+                json!(plan),
+                json!([
+                    {"step":"answer","ids":[1]}, {"step":"check","ids":[1]}
+                ])
+            );
+            let f = next.frame();
+            assert_ne!(f["run_id"], before["run_id"]);
+            assert_eq!(f["items"][0], before["items"][0]);
+            assert_eq!(f["items"][1], json!(Item::empty(Status::Waiting)));
+            assert_eq!(f["history"][0]["versions"], json!([1, 1]));
+            assert_eq!(f["history"][1]["versions"], json!([1, 2]));
+            assert_eq!(f["history"][1]["index"], 1);
+            assert!(!f.to_string().contains("旧判断"));
+            assert!(!f.to_string().contains("请打开开关。"));
+        }
+        let mut direct = sample("direct");
+        direct.stop(None);
+        assert!(direct.revised(0, Some("新正文")).is_err());
+        assert!(direct.revised(0, None).is_err());
+        direct.retry_separately(&[0]).unwrap();
+        direct.stop(None);
+        assert!(direct.revised(0, Some("新正文")).is_err());
+    }
+
+    #[test]
+    fn only_complete_cited_results_can_follow_line_ending_changes() {
+        let mut d = sample("parallel");
+        d.stop(None);
+        d.brief.docs[0].text = "在这里开启。\r\n有效期三天。".into();
+        d.items[0] = Item::empty(Status::Done);
+        d.items[0].answer = Some(Answer {
+            answer: "开启后三天有效。".into(),
+            quote: "在这里开启。\n有效期三天。".into(),
+            sources: vec![],
+        });
+        let revised = "在这里开启。\n有效期三天。\n";
+        let (linked, kind, calls) = d.revised(0, Some(revised)).unwrap();
+        assert_eq!(kind, Action::Relink);
+        assert!(calls.is_empty() && linked.groups().is_empty());
+        assert_ne!(linked.run_id, d.run_id);
+        assert_eq!(linked.versions, [2, 1]);
+        assert_eq!(linked.frame()["items"], d.frame()["items"]);
+        for text in ["在这里开启。\n有效期四天。", "在这里开启。有效期三天。"]
+        {
+            assert_eq!(d.revised(0, Some(text)).unwrap().1, Action::Replace);
+        }
+        d.items[0].answer.as_mut().unwrap().sources = vec![vec![0], vec![]];
+        assert_eq!(d.revised(0, Some(revised)).unwrap().1, Action::Replace);
+        d.items[0].answer.as_mut().unwrap().sources = vec![vec![0], vec![1]];
+        assert_eq!(d.revised(0, Some(revised)).unwrap().1, Action::Relink);
+        d.items[0].answer.as_mut().unwrap().quote.clear();
+        assert_eq!(d.revised(0, Some(revised)).unwrap().1, Action::Replace);
+        d.items[0].answer.as_mut().unwrap().quote = "未出现".into();
+        assert_eq!(d.revised(0, Some(revised)).unwrap().1, Action::Replace);
+    }
+
+    #[test]
+    fn old_delivery_gets_current_versions_but_no_fabricated_receipts() {
+        let db = Store::memory();
+        db.host_create(&json!({"id":"brief-legacy"})).unwrap();
+        let owner = db.host_id("brief-legacy", false).unwrap();
+        let mut legacy = sample("serial");
+        legacy.stop(None);
+        legacy.versions.clear();
+        legacy.history[0].versions.clear();
+        db.save_brief(owner, &legacy, None).unwrap();
+        let loaded = db.read_brief(owner).unwrap().unwrap();
+        assert_eq!(loaded.versions, [1, 1]);
+        let (next, _, _) = loaded.revised(1, Some("新正文")).unwrap();
+        let frame = next.frame();
+        assert!(frame["history"][0].get("versions").is_none());
+        assert_eq!(frame["history"][1]["versions"], json!([1, 2]));
+    }
+
+    #[test]
+    fn withdrawal_purges_content_and_survives_restart_retry_and_stale_preview() {
+        let db = Store::memory();
+        db.host_create(&json!({"id":"brief-revision"})).unwrap();
+        let owner = db.host_id("brief-revision", false).unwrap();
+        let mut d = sample("serial");
+        d.stop(None);
+        d.brief.review = "audit".into();
+        d.brief.docs[1].claim.clear();
+        d.brief.docs[0].question = "旧问题".into();
+        d.items[0].answer = Some(Answer {
+            answer: "旧答".into(),
+            quote: "在这里开启".into(),
+            sources: vec![],
+        });
+        d.items[0].evidence = Some(vec!["旧摘录".into()]);
+        d.items[0].audit = Some(vec![Finding {
+            claim: "旧答".into(),
+            quote: "在这里开启".into(),
+            verdict: "supports".into(),
+            reason: "旧判断".into(),
+        }]);
+        db.save_brief(owner, &d, None).unwrap();
+        let (obsolete, _, _) = d.revised(0, Some("另一窗口的预览")).unwrap();
+        let (withdrawn, action, plan) = d.revised(0, None).unwrap();
+        assert_eq!(action, Action::Withdraw);
+        assert!(plan.is_empty() && !withdrawn.running());
+        db.save_brief(owner, &withdrawn, Some(&d.run_id)).unwrap();
+        assert!(db.save_brief(owner, &obsolete, Some(&d.run_id)).is_err());
+        let mut current = db.read_brief(owner).unwrap().unwrap();
+        let saved = serde_json::to_string(&current).unwrap();
+        for old in ["甲", "在这里开启", "旧答", "旧摘录", "旧问题", "旧判断"] {
+            assert!(!saved.contains(old));
+        }
+        assert_eq!(
+            current.frame()["items"][0],
+            json!(Item::empty(Status::Withdrawn))
+        );
+        assert!(current.revised(0, Some("不可复活")).is_err());
+        current.validate_live_docs().unwrap();
+        current.retry().unwrap();
+        assert_eq!(current.groups(), [vec![1]]);
+        assert_eq!(current.frame()["history"][2]["versions"], json!([2, 1]));
+        current.stop(None);
+        let (mut empty, _, _) = current.revised(1, None).unwrap();
+        assert!(empty.retry().is_err());
+        assert!(empty.groups().is_empty());
+        assert_eq!(empty.frame()["retry_plan"], json!([]));
     }
 
     #[test]
@@ -522,6 +711,7 @@ mod tests {
         run.brief.docs[1].claim.clear();
         run.stop(None);
         run.items[1].answer = Some(super::super::briefs::Answer {
+            sources: vec![],
             answer: "答".into(),
             quote: "请打开开关。".into(),
         });
@@ -591,6 +781,7 @@ mod tests {
         let mut d = sample("direct");
         d.stop(None);
         d.items[1].answer = Some(Answer {
+            sources: vec![],
             answer: "保留".into(),
             quote: "打开开关".into(),
         });
@@ -625,12 +816,14 @@ mod tests {
         db.save_brief(owner, &d, None).unwrap();
         let old = d.run_id.clone();
         let a = Answer {
+            sources: vec![],
             answer: "开启".into(),
             quote: "在这里开启".into(),
         };
         d.items[0].answer = Some(a.clone());
         d.items[0].status = Status::Done;
         d.items[1].answer = Some(Answer {
+            sources: vec![],
             answer: "开关".into(),
             quote: "打开开关".into(),
         });

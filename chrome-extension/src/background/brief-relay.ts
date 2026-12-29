@@ -8,7 +8,18 @@ type Client = {
 }
 type Reply = (message: unknown) => void
 const unavailable = { error: "尚未收到桌面回执，请刷新核对。未自动重发。" }
-const actions = ["brief.status", "brief.preview", "brief.start", "brief.stop", "brief.retry", "brief.split", "brief.clear"]
+const actions = ["brief.status", "brief.preview", "brief.start", "brief.stop", "brief.retry", "brief.split", "brief.clear", "brief.cancel"]
+
+// A panel can close before the desktop commits. Invalidate its old run in
+// other panels from the relay, without broadcasting the private reply.
+function invalidate(thread: string, previous: string, current: string | null) {
+  const channel = new BroadcastChannel("brief-status-" + thread)
+  try {
+    channel.postMessage({ thread_id: thread, run_id: previous, next_id: current })
+  } finally {
+    channel.close()
+  }
+}
 
 // Material, review token and responses belong only to this requesting document.
 // Don't publish them on the runtime event bus or queue commands across sockets.
@@ -36,7 +47,13 @@ export function createBriefRelay() {
       if (msg.type === "error" && (!msg.request_type || msg.request_type === type) && typeof msg.error === "string") {
         return finish({ error: msg.error })
       }
-      finish(msg.type === expected ? msg : unavailable)
+      if (msg.type !== expected) return finish(unavailable)
+      finish(msg)
+      const previous = message.run_id
+      if (typeof previous !== "string" || !previous || msg.error !== undefined) return
+      if (type === "brief.clear" && msg.run === null) invalidate(thread, previous, null)
+      if (["brief.start", "brief.retry", "brief.split"].includes(type) && typeof msg.run?.run_id === "string" &&
+          msg.run.run_id && msg.run.run_id !== previous) invalidate(thread, previous, msg.run.run_id)
     })
     try {
       if (current() && client.send({ ...message, id })) return true

@@ -1,14 +1,27 @@
+import { comparisonText } from "./brief-comparison"
+
 export type Material = { title: string; text: string; question: string; claim: string }
 export type Brief = { mode: "direct" | "serial" | "parallel"; review: "self" | "independent" | "audit" | "audit_self"; goal: string; docs: Material[] }
 type Check = { verdict: "supports" | "contradicts" | "unknown"; reason: string; quote: string }
 export type Finding = Check & { claim: string }
 export type Dispatch = { step: "answer" | "check" | "evidence" | "audit"; ids: number[] }
 type Call = Dispatch & { outcome: "pending" | "returned" | "invalid" | "unknown" }
-export type Attempt = { action: "start" | "retry" | "split"; host_version?: string; calls: Call[] }
-export type Plan = { token: string; receiver: string; calls: number; dispatch?: Dispatch[]; tasks: { title: string; capability: string; criteria: string }[] }
+type Change = "replace" | "relink" | "withdraw"
+export type Attempt = {
+  action: "start" | "retry" | "split" | Change; host_version?: string; calls: Call[]
+  index?: number; versions?: number[]
+}
+export type AnswerWindow = { ids: number[]; input: number; output: number; reserve: number }
+export type RevisionPlan = {
+  windows?: AnswerWindow[]
+  token: string; receiver: string; run_id: string; index: number; action: Change
+  version: number; calls: number; dispatch: Dispatch[]
+}
+export type Revision = { index: number; text: string | null; plan?: RevisionPlan }
+export type Plan = { windows?: AnswerWindow[]; token: string; receiver: string; calls: number; cancelable?: boolean; dispatch?: Dispatch[]; tasks: { title: string; capability: string; criteria: string }[] }
 export type Item = {
-  status: "waiting" | "answering" | "checking" | "done" | "failed" | "stopped"
-  answer: { answer: string; quote: string } | null
+  status: "waiting" | "answering" | "checking" | "done" | "failed" | "stopped" | "withdrawn"
+  answer: { answer: string; quote: string; sources?: number[][] } | null
   check: Check | null
   evidence?: string[] | null
   audit?: Finding[] | null
@@ -17,15 +30,17 @@ export type Item = {
 }
 export type Run = {
   run_id: string; receiver: string; brief: Brief; running: boolean; separated?: boolean; items: Item[]; elapsed_ms: number
-  retry_plan?: Dispatch[]; split_plan?: Dispatch[]; history?: Attempt[]; earlier?: boolean
+  retry_plan?: Dispatch[]; split_plan?: Dispatch[]; history?: Attempt[]; earlier?: boolean; versions?: number[]
 }
-export const phases = { waiting: "等待中", answering: "作答中", checking: "核查中", done: "已交付", failed: "未完成", stopped: "已停止" }
+export const phases = { waiting: "等待中", answering: "作答中", checking: "核查中", done: "已交付", failed: "未完成", stopped: "已停止", withdrawn: "已撤回" }
 export const verdict = { supports: "找到支持依据", contradicts: "找到反证", unknown: "依据不足" }
 export const methods = { direct: "单助手 · 一起阅读", serial: "分开阅读 · 逐份处理", parallel: "分开阅读 · 并行处理" }
 export const blank = (): Material => ({ title: "", text: "", question: "", claim: "" })
 export const emptyBrief = (): Brief => ({ goal: "", docs: [blank()], mode: "direct", review: "independent" })
 export const characters = (s: string) => [...s].length
 export const unresolved = (i: Item) => i.status === "stopped" || i.status === "failed"
+export const canRevise = (run: Run, index: number) => !!run.versions && !run.running && run.brief.mode !== "direct" &&
+  Number.isInteger(index) && !!run.items[index] && run.items[index].status !== "withdrawn"
 
 export function splitCandidates(run: Run) {
   // Older desktops do not advertise the attempt flag or accept brief.split.
@@ -67,13 +82,14 @@ export function expectedDispatch(brief: Brief, items?: Item[], split?: number[])
   return plan
 }
 
-export function validateBrief(brief: Brief) {
+export function validateBrief(brief: Brief, items?: Item[]) {
   if (!brief.goal.trim()) return "请写下需要交付的内容。"
   if (characters(brief.goal) > 500) return "交付要求最多 500 字，请精简后重试。"
   if (!brief.docs.length || brief.docs.length > 4) return "一次可处理 1 到 4 份材料。"
   const titles = new Set<string>(), texts = new Set<string>()
   let total = 0
   for (const [i, d] of brief.docs.entries()) {
+    if (items?.[i].status === "withdrawn") continue
     const label = "第 " + (i + 1) + " 份"
     if (!d.title.trim() || !d.text.trim()) return label + "材料还缺标题或正文。"
     if (titles.has(d.title.trim())) return label + "标题重复，请改成不同的名称。"
@@ -161,24 +177,68 @@ function validQuotes(value: string, source: string) {
       (q.match(/[\p{Alphabetic}\p{Number}]/gu)?.length ?? 0) >= 2 && source.includes(q))
 }
 
+function validateSources({ answer, quote, sources }: NonNullable<Item["answer"]>) {
+  if (sources === undefined) return
+  const lines = answer.split("\n")
+  const count = quote ? quote.split("\n").length : 0
+  if (!Array.isArray(sources) || sources.length !== lines.length ||
+      sources.some((ids, i) => !Array.isArray(ids) || new Set(ids).size !== ids.length ||
+        ((ids.length === 0) !== (lines[i] === "材料不足")) ||
+        ids.some(id => !Number.isInteger(id) || id < 0 || id >= count))) throw Error(bad)
+}
+
 function validateDispatch(actual: Dispatch[] | undefined, expected: Dispatch[]) {
   if (!Array.isArray(actual) || actual.length !== expected.length || expected.some(({ step, ids }, i) =>
     actual[i]?.step !== step || !Array.isArray(actual[i].ids) || actual[i].ids.length !== ids.length ||
     ids.some((id, j) => actual[i].ids[j] !== id))) throw Error(bad)
 }
 
+function sameVersions(a?: number[], b?: number[]) {
+  return a === undefined ? b === undefined : Array.isArray(a) && b?.length === a.length && a.every((v, i) => b[i] === v)
+}
+
+// Walk back from the persisted versions, including local changes with no calls.
+// Old desktop attempts have no version field. They can only predate all edits.
+function validateVersions(run: Run, history: Attempt[]) {
+  const { versions, items, brief } = run
+  if (versions !== undefined && (!Array.isArray(versions) || versions.length !== items.length ||
+      versions.some((v, i) => !time(v) || v < 1 || (brief.mode === "direct" && v !== 1) ||
+        (items[i].status === "withdrawn" && v === 1)))) throw Error(bad)
+  const current = versions?.slice()
+  let legacy = false
+  for (const row of [...history].reverse()) {
+    const change = ["replace", "relink", "withdraw"].includes(row.action)
+    if (!change && row.index !== undefined) throw Error(bad)
+    if (row.versions === undefined) {
+      legacy = true
+      if (change || current?.some(v => v !== 1)) throw Error(bad)
+      continue
+    }
+    if (legacy || !current || !sameVersions(row.versions, current) ||
+        row.calls.some(call => call.ids.some(i => items[i].status === "withdrawn" && current[i] === versions![i]))) throw Error(bad)
+    if (change) {
+      const i = row.index
+      if (i === undefined || !Number.isInteger(i) || !items[i] || current[i] < 2 ||
+          (row.action === "withdraw") !== (items[i].status === "withdrawn" && current[i] === versions![i]) ||
+          (row.action !== "replace" && row.calls.length) || row.calls.some(c => c.ids.some(id => id !== i))) throw Error(bad)
+      current[i]--
+    }
+  }
+  if (!run.earlier && current?.some(v => v !== 1)) throw Error(bad)
+}
+
 function validateReceipts(run: Run) {
   const { brief, items, running, history, earlier, retry_plan, split_plan } = run
-  // Legacy desktops omit all four fields. Never downgrade partial metadata.
-  if ([history, earlier, retry_plan, split_plan].every(v => v === undefined)) return
+  // Legacy desktops omit receipt metadata. Never downgrade a partial record.
+  if ([history, earlier, retry_plan, split_plan, run.versions].every(v => v === undefined)) return
   if (typeof earlier !== "boolean" || !Array.isArray(history) || history.length > 8 ||
       (!earlier && history[0]?.action !== "start") || typeof run.separated !== "boolean" ||
       (history.length && (history.at(-1)?.action === "split") !== run.separated) ||
-      running !== items.some(i => !unresolved(i) && i.status !== "done")) throw Error(bad)
+      running !== items.some(i => !unresolved(i) && i.status !== "done" && i.status !== "withdrawn")) throw Error(bad)
   validateDispatch(retry_plan, running ? [] : expectedDispatch(brief, items))
   validateDispatch(split_plan, expectedDispatch(brief, items, splitCandidates(run)))
   for (const [n, attempt] of history.entries()) {
-    if (!["start", "retry", "split"].includes(attempt?.action) || !Array.isArray(attempt.calls) ||
+    if (!["start", "retry", "split", "replace", "relink", "withdraw"].includes(attempt?.action) || !Array.isArray(attempt.calls) ||
         (attempt.host_version !== undefined && (typeof attempt.host_version !== "string" ||
           !/^\d+\.\d+\.\d+[0-9A-Za-z.+-]{0,60}$/.test(attempt.host_version))) ||
         attempt.calls.length > 12 || (n && attempt.action === "start") ||
@@ -196,7 +256,7 @@ function validateReceipts(run: Run) {
       if (!merged && call.ids.length !== 1) throw Error(bad)
       for (const [j, i] of call.ids.entries()) {
         if (!Number.isInteger(i) || !brief.docs[i] || (j && i <= call.ids[j - 1]) ||
-            (call.step === "check" && !brief.docs[i].claim.trim()) ||
+            (call.step === "check" && (auditMode(brief.review) || (items[i].status !== "withdrawn" && !brief.docs[i].claim.trim()))) ||
             (call.step === "audit" && !auditMode(brief.review)) ||
             (call.step === "evidence" && brief.review !== "audit")) throw Error(bad)
       }
@@ -205,15 +265,25 @@ function validateReceipts(run: Run) {
       seen.add(key)
     }
   }
+  validateVersions(run, history)
+}
+
+function validateWindows(windows: AnswerWindow[] | undefined, expected: Dispatch[]) {
+  if (windows === undefined) return
+  const rows = expected.filter(d => d.step === "answer")
+  if (!Array.isArray(windows) || rows.length !== windows.length || windows.some((w, i) =>
+    !w || !Array.isArray(w.ids) || JSON.stringify(w.ids) !== JSON.stringify(rows[i].ids) ||
+    [w.input, w.output, w.reserve].some(n => !Number.isSafeInteger(n) || n <= 0 || n > 1_000_000))) throw Error(bad)
 }
 
 export function readBriefPlan(msg: any, brief: Brief): Plan {
   const expected = expectedDispatch(brief)
   if (msg?.type !== "brief.previewed" || !filled(msg.token) || !filled(msg.receiver) || !Number.isInteger(msg.calls) ||
-      msg.calls !== expected.length ||
+      msg.calls !== expected.length || (msg.cancelable !== undefined && typeof msg.cancelable !== "boolean") ||
       !Array.isArray(msg.tasks) || msg.tasks.length !== brief.docs.length ||
       msg.tasks.some((task: any, i: number) => task?.title !== brief.docs[i].title || !filled(task.capability) || !filled(task.criteria))) throw Error(bad)
   if (msg.dispatch !== undefined) validateDispatch(msg.dispatch, expected)
+  validateWindows(msg.windows, expected)
   return msg
 }
 
@@ -241,22 +311,32 @@ export function readBriefState(msg: any, expected?: string | Run): Run | null {
   if (!filled(run?.run_id) || (expectedId && expectedId !== run.run_id) || !filled(run.receiver) || typeof run.running !== "boolean" ||
       !time(run.elapsed_ms) || !filled(b?.goal) || !Object.hasOwn(methods, b.mode) ||
       !["self","independent","audit","audit_self"].includes(b.review) ||
-      !Array.isArray(b.docs) || b.docs.some((d: any) => !filled(d?.title) || !filled(d.text) || !string(d.question) || !string(d.claim)) ||
-      validateBrief(b) || !Array.isArray(run.items) || run.items.length !== b.docs.length ||
+      !Array.isArray(b.docs) || !Array.isArray(run.items) || run.items.length !== b.docs.length ||
+      b.docs.some((d: any) => !string(d?.title) || !string(d.text) || !string(d.question) || !string(d.claim)) ||
       (run.separated !== undefined && typeof run.separated !== "boolean") ||
       (run.separated && (b.mode !== "direct" || b.docs.length < 2))) throw Error(bad)
   for (const [i, item] of run.items.entries()) {
     const a = item?.answer, c = item?.check
+    if (item?.status === "withdrawn") {
+      const doc = b.docs[i]
+      if (!run.versions || doc.title || doc.text || doc.question || doc.claim || a !== null || c !== null ||
+          item.audit != null || item.evidence != null || item.error !== "" || item.elapsed_ms !== 0) throw Error(bad)
+      continue
+    }
     if (!Object.hasOwn(phases, item?.status) || !time(item.elapsed_ms) || !string(item.error) ||
         (a !== null && (!filled(a?.answer) || !string(a.quote))) ||
         (c !== null && (!Object.hasOwn(verdict, c?.verdict) || !filled(c.reason) || !string(c.quote))) ||
         (item.status === "done" && (!a || (!!b.docs[i].claim.trim() !== !!c)))) throw Error(bad)
     if (a?.quote && !validQuotes(a.quote, b.docs[i].text)) throw Error(bad)
+    if (c && !(c.verdict === "unknown" && c.quote === "") &&
+        (!filled(c.quote) || /[\r\n]/.test(c.quote) || !b.docs[i].text.includes(c.quote))) throw Error(bad)
+    if (a) validateSources(a)
     validateAudit(item, b.docs[i].text, b.review)
   }
+  if (validateBrief(b, run.items)) throw Error(bad)
   validateReceipts(run)
   if (typeof expected === "object" && (run.receiver !== expected.receiver || !sameBrief(b, expected.brief) ||
-      run.separated !== expected.separated || (expected.history && !run.history))) throw Error(bad)
+      run.separated !== expected.separated || !sameVersions(run.versions, expected.versions) || (expected.history && !run.history))) throw Error(bad)
   return run
 }
 
@@ -264,7 +344,7 @@ export function readBriefRetry(msg: unknown, before: Run, indices?: number[]) {
   const next = readBriefState(msg)
   if (!next || next.run_id === before.run_id || next.receiver !== before.receiver ||
       !!next.separated !== !!indices || (indices && !splitCalls(before, indices)) ||
-      !sameBrief(next.brief, before.brief)) throw Error(bad)
+      !sameBrief(next.brief, before.brief) || !sameVersions(next.versions, before.versions)) throw Error(bad)
   if (before.history && !next.history) throw Error(bad)
   if (next.history) {
     const latest = next.history.at(-1)
@@ -278,13 +358,71 @@ export function readBriefRetry(msg: unknown, before: Run, indices?: number[]) {
   return next
 }
 
+const revisedBrief = (run: Run, { index, text }: Revision): Brief => ({
+  ...run.brief, docs: run.brief.docs.map((d, i) => i !== index ? d : text === null ? blank() : { ...d, text }),
+})
+
+export function validateRevision(run: Run, edit: Revision) {
+  if (!canRevise(run, edit.index)) return "请刷新后选择可更换的材料。"
+  if (edit.text === null) return ""
+  if (edit.text === run.brief.docs[edit.index].text) return "正文未变，无需更新。"
+  return validateBrief(revisedBrief(run, edit), run.items)
+}
+
+function canRelink(run: Run, index: number, text: string) {
+  const item = run.items[index]
+  const question = run.brief.docs[index].question
+  const slots = question.split(/[？?]/).slice(0, -1).filter(s => s.trim()).length
+  if (!auditMode(run.brief.review) && slots >= 2 && slots <= 6 && item.answer?.sources?.length !== slots) return false
+  const normalize = (s: string) => s.replaceAll("\r\n", "\n").replace(/\n$/, "")
+  const literal = (quote: string) => !!quote && quote.split("\n").every(line => !!line.trim() &&
+    run.brief.docs[index].text.includes(line) && text.includes(line))
+  return normalize(run.brief.docs[index].text) === normalize(text) && item.status === "done" &&
+    !!item.answer && literal(item.answer.quote) &&
+    (!item.answer.sources || item.answer.sources.every(row => row.length > 0)) &&
+    (!item.check || (item.check.verdict !== "unknown" && literal(item.check.quote))) &&
+    (!item.audit || item.audit.every(row => row.verdict === "supports" && literal(row.quote))) &&
+    (!item.evidence || (item.evidence.length > 0 && item.evidence.every(literal)))
+}
+
+export function readRevisionPlan(msg: any, before: Run, edit: Revision): RevisionPlan {
+  const { index, text } = edit
+  if (validateRevision(before, edit) || msg?.type !== "brief.previewed" || !filled(msg.token) ||
+      msg.run_id !== before.run_id || msg.receiver !== before.receiver || msg.index !== index ||
+      msg.version !== before.versions![index] + 1 || !Array.isArray(msg.tasks) || msg.tasks.length) throw Error(bad)
+  const action = text === null ? "withdraw" : canRelink(before, index, text) ? "relink" : "replace"
+  const calls = action === "replace" ? expectedDispatch(before.brief, undefined, [index]) : []
+  if (msg.action !== action || msg.calls !== calls.length || !msg.dispatch) throw Error(bad)
+  validateDispatch(msg.dispatch, calls)
+  validateWindows(msg.windows, calls)
+  return msg
+}
+
+export function readRevisionStart(msg: unknown, before: Run, edit: Revision) {
+  const next = readBriefState(msg)
+  const plan = readRevisionPlan(edit.plan, before, edit)
+  const last = next?.history?.at(-1)
+  const versions = before.versions!.map((v, i) => i === edit.index ? v + 1 : v)
+  if (!next || next.run_id === before.run_id || next.receiver !== before.receiver ||
+      !sameVersions(next.versions, versions) || !sameBrief(next.brief, revisedBrief(before, edit)) ||
+      last?.action !== plan.action || last.index !== edit.index ||
+      before.items.some((item, i) => (i !== edit.index || plan.action === "relink") &&
+        JSON.stringify(item) !== JSON.stringify(next.items[i]))) throw Error(bad)
+  const changed = next.items[edit.index]
+  if ((changed.status === "withdrawn") !== (plan.action === "withdraw") ||
+      (plan.action === "replace" && changed.answer && !last.calls.some(c => c.step === "answer" && c.outcome === "returned"))) throw Error(bad)
+  return next
+}
+
 // Partial results remain usable. Don't lose missing rows, outstanding checks
 // or counter-evidence when making a document for the user.
 export function formatBrief(run: Run) {
   const note = auditMode(run.brief.review) ? auditScope + "\n\n" : ""
-  return note + run.items.map((item, i) => {
+  const comparison = comparisonText(run)
+  return note + (comparison ? comparison + "\n\n" : "") + run.items.map((item, i) => {
+    if (item.status === "withdrawn") return (i + 1) + ". 已撤回"
     const doc = run.brief.docs[i]
-    const lines = [(i + 1) + ". " + doc.title]
+    const lines = [(i + 1) + ". " + doc.title + (run.versions ? " · 第 " + run.versions[i] + " 版" : "")]
     if (item.status !== "done") lines.push("未完成（" + phases[item.status] + "）")
     if (doc.question) lines.push(doc.question)
     if (item.answer) {

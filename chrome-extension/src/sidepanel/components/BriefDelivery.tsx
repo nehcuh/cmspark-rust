@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react"
+import { BriefComparison } from "./BriefComparison"
 import { useBriefDelivery } from "../hooks/useBriefDelivery"
 import {
-  auditMode, auditScope, blank, characters, expectedDispatch, flagged, formatBrief, methods, phases, selectedDispatch, splitCalls, splitCandidates, unresolved, verdict,
-  type Attempt, type Brief, type Dispatch, type Finding, type Item, type Material, type Run,
+  auditMode, auditScope, blank, canRevise, characters, expectedDispatch, flagged, formatBrief, methods, phases, selectedDispatch, splitCalls, splitCandidates, unresolved, validateRevision, verdict,
+  type AnswerWindow, type Attempt, type Brief, type Dispatch, type Finding, type Item, type Material, type Revision, type Run,
 } from "../utils/brief-delivery"
 import { tokens } from "../ui/tokens"
 import { useContextPanelHostOptional } from "./ContextPanelHost"
@@ -13,7 +14,7 @@ export function BriefDelivery({ thread, readOnly }: { thread: string; readOnly: 
   const session = useBriefDelivery(thread)
   const { expanded, toggle, run, preview, draft, busy, error, uncertain, send } = session
   const host = useContextPanelHostOptional()
-  const dirty = !run && session.edited && !!(draft.goal || draft.docs.some(doc => Object.values(doc).some(Boolean)))
+  const dirty = !!session.revision || (!run && session.edited && !!(draft.goal || draft.docs.some(doc => Object.values(doc).some(Boolean))))
   const heading = useRef<HTMLButtonElement>(null)
   // A four-source form is several screens tall. Return to its start only
   // when the user changes steps, never while they're reading a live result.
@@ -26,7 +27,7 @@ export function BriefDelivery({ thread, readOnly }: { thread: string; readOnly: 
   }, [dirty, host?.registerBeforeClose])
 
   return <section style={s.wrap} aria-label="按材料交付">
-    <button type="button" ref={heading} data-testid="brief-open" aria-expanded={expanded} style={s.heading} onClick={toggle}>
+    <button type="button" ref={heading} data-testid="brief-open" disabled={!!busy} aria-expanded={expanded} style={s.heading} onClick={toggle}>
       <strong>按材料交付</strong>
       <span>{expanded ? "收起" : run?.running ? "查看进度" : dirty ? "继续编辑" : "展开"}</span>
     </button>
@@ -34,7 +35,7 @@ export function BriefDelivery({ thread, readOnly }: { thread: string; readOnly: 
       {uncertain && <button type="button" style={s.button} disabled={!!busy} onClick={() => void send("status")}>刷新交付状态</button>}
       {run === undefined && !uncertain && <div role="status">正在读取交付记录…</div>}
       {error && <div style={s.error} data-testid="brief-error" role="alert">{error}</div>}
-      {run ? <Results key={run.run_id} session={session} run={run} disabled={!!busy || uncertain || readOnly} />
+      {run ? !uncertain && <Results key={run.run_id} session={session} run={run} disabled={!!busy || readOnly} />
         : run === null && !readOnly && <fieldset disabled={!!busy || uncertain} style={s.fields}>
           {preview ? <Review {...session} /> : <Editor {...session} />}
         </fieldset>}
@@ -120,11 +121,24 @@ function Editor({ draft, edit, busy, send }: Session) {
   </>
 }
 
-function Review({ preview, draft, edit, busy, send }: Session) {
+function Capacity({ rows }: { rows?: AnswerWindow[] }) {
+  if (!rows?.length) return null
+  return <details style={s.muted} data-testid="brief-capacity">
+    <summary style={s.link}>初答预计需要的上下文</summary>
+    {rows.map(row => <div key={row.ids.join(",")}>
+      第 {row.ids.map(i => i + 1).join("、")} 份约需 {row.input + row.output + row.reserve} token
+      （输入约 {row.input}，输出上限 {row.output}，另留 {row.reserve} 余量）
+    </div>)}
+    输入包括说明和片段编号。模型的分词和实际窗口未知，后续核查另计。若空间不足，可缩小范围或将独立材料分开阅读。
+  </details>
+}
+
+function Review({ preview, draft, busy, send }: Session) {
   if (!preview) return null
   return <>
     <strong>{methods[draft.mode]}</strong>
     <DispatchPlan action="start" receiver={preview.receiver} brief={draft} dispatch={preview.dispatch} />
+    <Capacity rows={preview.windows} />
     <div style={s.muted}>材料和结果保存在此对话任务板，直到清空或删除对话。</div>
     <div style={s.body}>{draft.goal}</div>
     {preview.tasks.map((task, i) => <div style={s.card} key={i}>
@@ -134,7 +148,7 @@ function Review({ preview, draft, edit, busy, send }: Session) {
       <Source doc={draft.docs[i]} />
     </div>)}
     <div style={s.row}>
-      <button type="button" style={s.button} data-testid="brief-edit" onClick={() => edit(draft)}>返回修改</button>
+      <button type="button" style={s.button} data-testid="brief-edit" onClick={() => void send("cancel")}>返回修改</button>
       <button type="button" style={s.primary} data-testid="brief-start" onClick={() => void send("start")}>
         {busy ? "正在提交…" : "确认并开始"}
       </button>
@@ -151,16 +165,17 @@ function AuditScope({ review }: Pick<Brief, "review">) {
   </div>
 }
 
-const actions = { start: "首次交付", retry: "按原方式补做", split: "逐件补做" }
+const actions = { start: "首次交付", retry: "按原方式补做", split: "逐件补做", replace: "更换正文并重做", relink: "只更新出处", withdraw: "撤回材料" }
 const outcomes = { pending: "处理中", returned: "收到可用结果", invalid: "结果不完整", unknown: "送达未知" }
 const steps = { answer: "作答", check: "核查说法", evidence: "独立取证", audit: "核查初答" }
 
-function RequestRow({ brief, call }: { brief: Brief; call: Dispatch | Attempt["calls"][number] }) {
+function RequestRow({ brief, call, versions }: { brief: Brief; call: Dispatch | Attempt["calls"][number]; versions?: number[] }) {
   const outcome = "outcome" in call ? call.outcome : undefined
   return <div data-testid={outcome ? "brief-history-call" : "brief-dispatch-call"}
     data-step={call.step} data-ids={call.ids.join(",")} data-outcome={outcome} style={s.request}>
     <span style={s.muted}>{call.ids.length > 1 && "合并"}{steps[call.step]}</span>{" "}
-    {call.ids.map((i, j) => <span key={i}>{j > 0 && "、"}第 {i + 1} 份 <bdi>{brief.docs[i].title}</bdi></span>)}
+    {call.ids.map((i, j) => <span key={i}>{j > 0 && "、"}第 {i + 1} 份 <bdi>{brief.docs[i].title || "（已撤回）"}</bdi>
+      {versions && " · 第 " + versions[i] + " 版"}</span>)}
     {outcome && <span style={{ color: outcome === "unknown" || outcome === "invalid" ? tokens.warningText : tokens.textSecondary }}>
       {" · "}{outcomes[outcome]}
     </span>}
@@ -168,16 +183,16 @@ function RequestRow({ brief, call }: { brief: Brief; call: Dispatch | Attempt["c
 }
 
 export function DispatchPlan({ action, receiver, brief, dispatch, items, indices }: {
-  action: Attempt["action"]; receiver: string; brief: Brief; dispatch?: Dispatch[]; items?: Item[]; indices?: number[]
+  action: "start" | "retry" | "split" | "replace"; receiver: string; brief: Brief; dispatch?: Dispatch[]; items?: Item[]; indices?: number[]
 }) {
   const calls = dispatch ?? expectedDispatch(brief, items, indices)
   const has = (step: Dispatch["step"]) => calls.some(c => c.step === step)
-  const testId = { start: "brief-dispatch", retry: "brief-retry-plan", split: "brief-split-plan" }[action]
+  const testId = { start: "brief-dispatch", retry: "brief-retry-plan", split: "brief-split-plan", replace: "brief-replace-plan" }[action]
   return <div data-testid={testId} style={s.card}>
     {(!indices || dispatch) && <div>发送至本机连接 <bdi>{receiver}</bdi>，服务仍可能转发。</div>}
     {!indices && <strong>{actions[action]} · 最多 {calls.length} 次请求</strong>}
     {!dispatch && <div style={{ color: tokens.warningText }}>桌面端未提供发送清单。以下按材料和任务估算。</div>}
-    <div style={s.note}>{action !== "start" && "已发过的材料会再次发送。"}每一步都发送所列材料的标题和完整正文。
+    <div style={s.note}>{(action === "retry" || action === "split") && "已发过的材料会再次发送。"}每一步都发送所列材料的标题和完整正文。
       {has("answer") && (has("evidence") ? "作答和取证时附上共同要求和本份问题。" : "作答时附上共同要求和本份问题。")}
       {!has("answer") && has("evidence") && "取证时附上共同要求和本份问题。"}
       {has("evidence") && "独立取证不含初答。"}
@@ -206,10 +221,11 @@ function RequestHistory({ run }: { run: Run }) {
     <div style={s.note}>本机连接 <bdi>{receiver}</bdi>。请求按桌面端发起次数统计，无法据此确认模型收到或结论正确。
       {earlier && "更早的请求记录不可用。"}
     </div>
-    {history.map(({ action, calls, host_version }, i) => <div key={i} style={s.card} data-action={action}>
+    {history.map(({ action, calls, host_version, versions, index }, i) => <div key={i} style={s.card} data-action={action}>
       <strong>{actions[action]} · {calls.length} 次请求</strong>
+      {index !== undefined && versions && <div>第 {index + 1} 份 · 第 {versions[index] - 1} 版 → 第 {versions[index]} 版</div>}
       <span style={s.muted}>{host_version ? " · 桌面 " + host_version : " · 桌面版本未知"}</span>
-      {calls.map((call, j) => <RequestRow key={j} brief={brief} call={call} />)}
+      {calls.map((call, j) => <RequestRow key={j} brief={brief} call={call} versions={versions} />)}
     </div>)}
   </details>
 }
@@ -301,14 +317,84 @@ export function SplitPreview({ run, indices, select, cancel, confirm }: {
   </div>
 }
 
-export function Results({ session, run, disabled }: { session: Pick<Session, "send">; run: Run; disabled: boolean }) {
+function QuestionSources({ answer, index, text }: { text: string; answer: NonNullable<Item["answer"]>; index: number }) {
+  const { sources } = answer
+  if (!sources) return null
+  const lines = answer.answer.split("\n"), quotes = answer.quote.split("\n")
+  return <details data-testid={"brief-sources-" + index} style={{ fontSize: "0.94em" }}>
+    <summary style={s.link}>逐问核对（{lines.length} 问）</summary>
+    {sources.map((ids, j) => <div key={j} data-testid={"brief-source-" + index + "-" + j} style={s.finding}>
+      <strong>第 {j + 1} 问</strong>
+      <div style={s.body}>{lines[j]}</div>
+      {ids.map(id => <blockquote key={id} style={s.quote}>{quotes[id]}
+        {text.indexOf(quotes[id]) !== text.lastIndexOf(quotes[id]) && <div style={s.muted}>原文多处出现，请对照上下文。</div>}
+      </blockquote>)}
+    </div>)}
+  </details>
+}
+
+type ResultSession = Pick<Session, "send"> & Partial<Pick<Session, "revision" | "revise">>
+
+export function RevisionEditor({ run, edit, session, disabled }: {
+  run: Run; edit: Revision; session: ResultSession; disabled: boolean
+}) {
+  const { index, text, plan } = edit
+  const { send, revise } = session
+  const doc = run.brief.docs[index]
+  const error = validateRevision(run, edit)
+  const heading = useRef<HTMLDivElement>(null)
+  useEffect(() => { heading.current?.focus() }, [plan?.token])
+  return <fieldset style={s.card} disabled={disabled} data-testid={plan ? "brief-revision-plan" : "brief-revision-editor"}
+    data-action={plan?.action}>
+    <div style={s.row} ref={heading} tabIndex={-1}>
+      <strong>{plan ? actions[plan.action] : "更换正文"} · 第 {index + 1} 份</strong>
+      <button type="button" style={s.link} data-testid="brief-revision-cancel" onClick={() => void send("cancel")}>取消</button>
+    </div>
+    {!plan ? <>
+      <label>新正文 <span style={s.muted}>{characters(text ?? "")} / 6,000 字</span>
+        <textarea style={s.input} rows={5} data-testid="brief-revision-text" value={text ?? ""}
+          onChange={e => revise?.(index, e.target.value)} />
+      </label>
+      {error && <div role="status" style={s.note}>{error}</div>}
+      <button type="button" style={s.button} data-testid="brief-revision-preview" disabled={!!error}
+        onClick={() => void send("reviewChange")}>预览影响</button>
+    </> : <>
+      <strong><bdi>{doc.title}</bdi> · 第 {plan.version - 1} 版 → 第 {plan.version} 版</strong>
+      {plan.action === "withdraw" ? <div style={s.note}>
+        将从本次交付删除这份材料、问题、答案和核查内容，无法撤销。只保留版本与请求记录。不会再发送这份材料，已发送或复制的内容无法收回。
+      </div> : <>
+        {plan.action === "replace" ? <>
+          <div style={s.note}>判断要重做。将清除这份的旧正文与结果，即使重做失败也不会恢复旧稿。</div>
+          <DispatchPlan action="replace" receiver={plan.receiver} brief={run.brief} dispatch={plan.dispatch} />
+          <Capacity rows={plan.windows} />
+          <div style={s.body}>共同要求 · {run.brief.goal}</div>
+          {doc.question && <div style={s.body}>问题 · {doc.question}</div>}
+          {doc.claim && <div style={s.body}>待核说法 · {doc.claim}</div>}
+        </> : <div style={s.note}>仅换行格式或末尾换行变化，原文引句仍可逐字查到。保留答案和核查结果。</div>}
+        <details>
+          <summary style={s.link}>对照两版正文</summary>
+          <strong>原正文</strong><div style={s.body}>{doc.text}</div>
+          <strong>新正文</strong><div style={s.body}>{text}</div>
+        </details>
+      </>}
+      {plan.action !== "replace" && <div style={s.note}>仅在本机更新，向模型发送 0 次请求。</div>}
+      {run.items.length > 1 && <div style={s.note}>其余各份保持原状，不重发。</div>}
+      <button type="button" data-testid="brief-revision-confirm" style={plan.action === "withdraw" ? { ...s.button, color: tokens.danger } : s.primary}
+        onClick={() => void send("applyChange")}>
+        {plan.action === "withdraw" ? "确认撤回" : plan.action === "relink" ? "确认只更新出处" : "确认只重做这份"}
+      </button>
+    </>}
+  </fieldset>
+}
+
+export function Results({ session, run, disabled }: { session: ResultSession; run: Run; disabled: boolean }) {
   const [confirm, setConfirm] = useState(false)
   const [split, setSplit] = useState<{ run: Run; indices: number[] }>()
   // Even refreshing the same attempt replaces the receipt the user reviewed.
   const selection = !disabled && split?.run === run ? split.indices : undefined
   useEffect(() => { if (disabled) setSplit(undefined) }, [disabled])
   const [copy, setCopy] = useState<{ value: string; manual: boolean }>()
-  const { send } = session
+  const { send, revise, revision } = session
   const { brief, items, running } = run
   const pending = items.filter(unresolved)
   const candidates = splitCandidates(run)
@@ -317,6 +403,7 @@ export function Results({ session, run, disabled }: { session: Pick<Session, "se
   const concerns = counts.reduce((a, b) => a + b, 0)
   const cards = useRef<(HTMLDivElement | null)[]>([])
   const done = items.filter(item => item.status === "done").length
+  const active = items.filter(item => item.status !== "withdrawn").length
   const output = formatBrief(run)
   async function copyAnswer() {
     try {
@@ -329,14 +416,17 @@ export function Results({ session, run, disabled }: { session: Pick<Session, "se
       <div style={s.body}>{brief.goal}</div>
     </div>
     <div style={s.row}>
-      <strong role="status">{running ? "交付中" : done === items.length ? "全部交付" : "部分未完成"} · {done}/{items.length} 份</strong>
+      <strong role="status">{!active ? "已全部撤回" : running ? "交付中" : done === active ? "全部交付" : "部分未完成"}
+        {active > 0 && " · " + done + "/" + active + " 份"}{active < items.length && active > 0 && " · 已撤回 " + (items.length - active) + " 份"}</strong>
       {running && <button style={s.button} type="button" disabled={disabled} data-testid="brief-stop"
         onClick={() => void send("stop")}>停止全部</button>}
     </div>
     <RequestHistory run={run} />
-    {auditing && <div style={s.note} data-testid="brief-audit-summary">
+    <BriefComparison run={run} />
+    {!running && brief.mode === "direct" && <div style={s.note}>一起阅读时，各份答案可能互相引用。无法单独换版或撤回。</div>}
+    {auditing && active > 0 && <div style={s.note} data-testid="brief-audit-summary">
       <strong>{brief.review === "audit" ? "先独立取证" : "逐项自查"} · {concerns} 项待复核</strong>
-      {done < items.length && <span> · {items.length - done} 份未核完</span>}
+      {done < active && <span> · {active - done} 份未核完</span>}
       <div>初答未改写。{auditScope}</div>
       {concerns > 0 && items.length > 1 && <div style={s.row}>
         {counts.map((count, i) => count > 0 && <button key={i} type="button" style={s.button}
@@ -347,13 +437,16 @@ export function Results({ session, run, disabled }: { session: Pick<Session, "se
     </div>}
     {items.map((item, i) => {
       const doc = brief.docs[i]
+      const version = run.versions?.[i]
+      if (item.status === "withdrawn") return <div data-testid={"brief-item-" + i} key={i} style={s.card}
+        data-version={version} data-status="withdrawn">第 {i + 1} 份 · 已撤回 · 第 {version} 版</div>
       const allowStop = running && (brief.mode !== "direct" || run.separated) && !unresolved(item) && item.status !== "done"
       const phase = auditing && item.status === "checking" && brief.review === "audit" && item.evidence == null
         ? "独立取证中" : phases[item.status]
-      return <div data-testid={"brief-item-" + i} key={i} data-status={item.status} style={s.card}
+      return <div data-testid={"brief-item-" + i} key={i} data-status={item.status} data-version={version} style={s.card}
         tabIndex={-1} ref={el => { cards.current[i] = el }}>
         <div style={s.row}>
-          <strong>{i + 1}. <bdi>{doc.title}</bdi></strong>
+          <strong>{i + 1}. <bdi>{doc.title}</bdi>{version && " · 第 " + version + " 版"}</strong>
           <span>{phase}</span>
           {allowStop && <button type="button" disabled={disabled} style={s.link} data-testid={"brief-stop-" + i}
             onClick={() => void send("stop", i)}>停止这份</button>}
@@ -377,10 +470,18 @@ export function Results({ session, run, disabled }: { session: Pick<Session, "se
           {item.check.quote && <blockquote style={s.quote} data-testid={"brief-check-quote-" + i}>{item.check.quote}</blockquote>}
         </>}
         <Source doc={doc} />
+        {item.answer && <QuestionSources index={i} text={doc.text} answer={item.answer} />}
+        {canRevise(run, i) && !revision && <div style={s.row}>
+          <button type="button" disabled={disabled || confirm} data-testid={"brief-replace-" + i} style={s.link}
+            onClick={() => revise?.(i, doc.text)}>更换正文</button>
+          <button type="button" disabled={disabled || confirm} data-testid={"brief-withdraw-" + i} style={s.link}
+            onClick={() => void send("reviewChange", i)}>撤回这份</button>
+        </div>}
+        {revision?.index === i && <RevisionEditor run={run} edit={revision} session={session} disabled={disabled} />}
       </div>
     })}
     {!auditing && <div style={s.muted}>引文仅用于回查。请核对关键结论及适用条件。</div>}
-    {!running && !!pending.length && (selection
+    {!running && !revision && !!pending.length && (selection
       ? <SplitPreview run={run} indices={selection} select={indices => setSplit({ run, indices })}
           cancel={() => setSplit(undefined)} confirm={() => void send("split", selection)} />
       : <div style={s.note}>
@@ -394,13 +495,13 @@ export function Results({ session, run, disabled }: { session: Pick<Session, "se
             onClick={() => void send("retry")}>确认补做 {pending.length} 份</button>
         </div>
       </div>)}
-    <div style={s.row}>
-      {items.some(item => item.answer) && <button style={s.button} type="button" data-testid="brief-copy"
-        onClick={copyAnswer}>{concerns ? "复制初答和疑点" : done === items.length ? "复制合并稿" : "复制已有结果"}</button>}
+    {!revision && <div style={s.row}>
+      {items.some(item => item.answer) && <button style={s.button} type="button" disabled={disabled} data-testid="brief-copy"
+        onClick={copyAnswer}>{concerns ? "复制初答和疑点" : done === active ? "复制合并稿" : "复制已有结果"}</button>}
       {!running && !confirm && !selection && <button type="button" style={s.link} data-testid="brief-clear" disabled={disabled}
         onClick={() => setConfirm(true)}>清空交付</button>}
-    </div>
-    {copy?.value === output && <div role="status">{copy.manual ? <>
+    </div>}
+    {!revision && copy?.value === output && <div role="status">{copy.manual ? <>
       未能写入剪贴板，请在下方手动复制。
       <textarea readOnly style={s.input} aria-label="待复制的合并稿" onFocus={e => e.target.select()} rows={5} value={output} />
     </> : "已复制"}</div>}

@@ -494,7 +494,7 @@ fn check(stop: &AtomicBool) -> Result<()> {
 
 // Match Companion's file-chunker.ts estimator exactly, including the UTF-16
 // length for supplementary characters. The byte cap still applies separately.
-fn token_estimate(body: &str) -> usize {
+pub(super) fn token_estimate(body: &str) -> usize {
     body.chars()
         .map(|c| match c {
             '一'..='鿿' | '㐀'..='䶿' => 6,
