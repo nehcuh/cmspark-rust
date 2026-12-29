@@ -744,6 +744,21 @@ mod tests {
     }
 
     #[test]
+    fn an_attached_check_is_distinct_from_an_already_completed_step() {
+        let mut b = brief();
+        b.docs[1].question = "我填好了申请表格，下一步呢？异常时返回什么？".into();
+        b.docs[1].text = "填写申请表格并核对数量、编号。\n如需撤回，填写申请表格并确认地址、电话。\n异常时只返回 `[]`。".into();
+        let p = b.prompt(&[1], None);
+        let input = serde_json::from_str::<Value>(p.lines().last().unwrap()).unwrap();
+        let qs = &input["documents"][0]["question"];
+        assert_eq!(qs[0]["条件对应原句"], json!([["@2.1", "核对数量、编号。"]]));
+        assert_eq!(
+            qs[1]["条件对应原句"],
+            json!([["@2.3", "异常时只返回 `[]`。"]])
+        );
+    }
+
+    #[test]
     fn ordered_delivery_requires_exact_source_coverage() {
         let b = brief();
         let a = json!({"source":1,"answer":"支持中文","quote":"离线导入支持中文"});

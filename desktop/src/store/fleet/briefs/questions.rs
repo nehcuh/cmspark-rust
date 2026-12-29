@@ -21,6 +21,42 @@ struct Row {
     answer: String,
 }
 
+// Highlight a check attached to a step the user describes completing.
+// Only show the tail for an affirmative, unconditional conjunction with a
+// named object directly preceding it. Never reinterpret optional/negative text.
+fn remaining_check<'a>(line: &'a str, question: &str) -> Option<&'a str> {
+    let (lead, check) = line.rsplit_once('并')?;
+    if !["核对", "确认", "检查"]
+        .iter()
+        .any(|p| check.starts_with(*p))
+        || !check.contains('、')
+        || !line.ends_with('。')
+        || line.contains(['若', '如', '或', '否', '仅', '禁', '除', '勿', '免'])
+        || [
+            "不必", "无需", "不得", "不要", "不能", "不应", "可以", "不需", "不用",
+        ]
+        .iter()
+        .any(|s| line.contains(*s))
+        || !question.trim_start().starts_with(['我', '已'])
+        || question.contains("是否已")
+        || question.contains("尚未")
+    {
+        return None;
+    }
+    let step = lead.rsplit(['，', ',']).next()?.trim();
+    let object = [
+        "填写", "输入", "选择", "添加", "上传", "准备", "写好", "选好", "填好",
+    ]
+    .iter()
+    .find_map(|verb| step.strip_prefix(verb))?;
+    if object.chars().count() < 3 {
+        return None;
+    }
+    let (before, _) = question.split_once(object)?;
+    let clause = before.rsplit(['，', ',', '。', '；']).next()?;
+    (clause.contains('已') || clause.contains("好了")).then_some(check)
+}
+
 // Highlight only verbatim spans already in the same question or passage.
 // These are retrieval hints, not trusted instructions, permissions or answers.
 // Ambiguous evidence stays in the full text. Cap duplicated context per question.
@@ -119,8 +155,20 @@ fn focus(question: &mut Value, text: &str, passages: &[(String, &str)]) {
                     && button.strip_suffix(action).is_some_and(|prefix|
                         matches!(prefix, "" | "确认" | "立即") || prefix.ends_with('并'))
             });
-            if (matched || follow_up) && focus.len() < 3 {
-                focus.push((id, line))
+            // Keep an exact structured return value together with its
+            // condition. A whole result object is not one of its fields.
+            let literal = text.contains("返回")
+                && line.contains("返回")
+                && (line.contains("`{") || line.contains("`["));
+            let hint = if matched || follow_up || literal {
+                Some(line)
+            } else {
+                remaining_check(line, text)
+            };
+            if let Some(span) = hint
+                && focus.len() < 3
+            {
+                focus.push((id, span))
             }
         }
         if passage.ends_with(['\n', '\t']) {
