@@ -1,15 +1,20 @@
 // With --installed --brief-delivery. Manually copy a QA pairing code, then
 // paste open smoke quit. --real-brief replaces smoke with warmup and trial.
+// --delivery-03 selects the independent replies study or its stop/resume smoke.
 // --interrupt-brief: paste open begin, exit installed app, offline, restart
 // app and reconnect, restore quit. --test-copy opts in to writing QA text.
 // Only the production client sends prompts. No application storage access.
 import assert from "node:assert/strict"
-import { readFileSync, mkdtempSync, appendFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { readFileSync, mkdtempSync, appendFileSync, mkdirSync } from "node:fs"
 import { setTimeout as delay } from "node:timers/promises"
 import { wait } from "./installed-chrome-pipe.mjs"
 
 export const model = "fixture"
 const real = process.argv.includes("--real-brief")
+const study = process.argv.includes("--delivery-03") && await import("./delivery-03.mjs")
+if(study) assert(process.argv.includes("--brief-delivery") &&
+  !["--audit-brief","--repeat-failure","--interrupt-brief"].some(f=>process.argv.includes(f)))
 const cases = JSON.parse(readFileSync(new URL("../../../docs/design/p22-w-materials.json",import.meta.url)))
 const sample = {
   id:"warmup", goal:"逐项回答开放时间，保留限制条件。",
@@ -22,6 +27,7 @@ const sample = {
 let active
 const now = () => Math.round(performance.now())
 const arms = {
+  A:["direct","independent"], B:["direct","independent"],
   D:["direct","self"], S:["serial","independent"],
   P:["parallel","independent"], V:["parallel","self"]
 }
@@ -74,6 +80,7 @@ export async function receive(request) {
   try {
     const {docs, checking} = verifyScope(request,job.spec,job.arm)
     const call = {ids:docs.map(d=>d.source),checking,start:now()-job.start}
+    if(study) call.promptSha256=createHash("sha256").update(JSON.stringify(request.messages)).digest("hex")
     for(const id of call.ids){
       if(checking)assert(job.calls.some(c=>!c.checking && c.ids.includes(id) && c.end<=call.start))
       if(real)assert(!job.calls.some(c=>c.checking===checking && c.ids.includes(id)))
@@ -99,7 +106,7 @@ export async function receive(request) {
       assert.equal(typeof content,"string")
     } else {
       const late=docs[0].source===2 && job.calls.filter(c=>c.ids[0]===2).length===1
-      if(late && process.argv.includes("--interrupt-brief"))
+      if(late && (study || process.argv.includes("--interrupt-brief")))
         await new Promise(resolve=>{ job.finishLate=resolve })
       else await delay(late ? 5500 : 500)
       content=JSON.stringify({items:docs.map(({source,passages:[[quote,text]]})=>checking ?
@@ -166,6 +173,8 @@ export function briefPanel({steps,pipe,panel,dom,tap,visible,idle,compose,outcom
       await click("confirm-clear")
       await wait("cleared",()=>seen("goal"))
     }
+    // Clearing the delivery retains the previous draft, including extra rows.
+    for(let i=3;i>=spec.docs.length;i--)if(await seen("remove-"+i))await click("remove-"+i)
     await fill("goal",spec.goal)
     for(const [i,doc] of spec.docs.entries()){
       if(!await seen("title-"+i))await click("add")
@@ -185,6 +194,10 @@ export function briefPanel({steps,pipe,panel,dom,tap,visible,idle,compose,outcom
 export function pilotSteps(context) {
   const {steps,pipe,panel,dom,tap,visible,pass,outcomes}=context
   const {css,click,seen,attr,open,preview}=briefPanel(context)
+  const rows = (id,row) => dom(`Array.from(document.querySelectorAll(
+    ${JSON.stringify(css(id)+" "+css(row))})).filter(e=>e.offsetWidth).map(e=>({
+      step:e.dataset.step,ids:e.dataset.ids.split(",").map(i=>Number(i)+1),outcome:e.dataset.outcome
+    }))`)
   async function start(spec,arm,round) {
     active={spec,arm,round,calls:[],start:now()}
     await click("start")
@@ -201,13 +214,19 @@ export function pilotSteps(context) {
   })()`)
   async function finished() {
     let firstMs=null
+    const visibleMs=active.spec.docs.map(()=>null)
     const items=await wait("final answers",async()=>{
       const {items,running}=await state()
-      if(items.some(i=>i.status==="done"))firstMs??=now()-active.start
-      return running==="false" && items
+      const elapsed=now()-active.start
+      if(items.some(i=>i.status==="done"))firstMs??=elapsed
+      if(study)items.forEach((item,i)=>{
+        if(item.status==="done" && item.answer && item.quote)visibleMs[i]??=elapsed
+      })
+      return running==="false" && items.slice(0,active.spec.docs.length)
     },250000)
     assert(!active.error)
-    return {id:active.spec.id,arm:active.arm,round:active.round,firstMs,wallMs:now()-active.start,items,calls:active.calls}
+    return {id:active.spec.id,arm:active.arm,round:active.round,firstMs,wallMs:now()-active.start,
+      items,calls:active.calls,...(study?{visibleMs}:{})}
   }
   const status=async()=>console.log("BRIEF",await dom(`({
     fields:[...document.querySelectorAll('[data-testid^="brief-"]')].filter(b=>b.offsetWidth).map(b=>b.dataset.testid),
@@ -256,11 +275,21 @@ export function pilotSteps(context) {
       await preview(sample,"P")
       await start(sample,"P",0)
       await wait("three concurrent requests",()=>active.calls.length>=3)
+      if(study){
+        await wait("read first while second still pending",async()=>{
+          const {running,items}=await state()
+          return running==="true" && items[0].status==="done" && items[0].answer===sample.docs[0].text &&
+            items[0].quote===sample.docs[0].text && await seen("stop-1")
+        })
+        await tap(css("item-0")+" summary")
+        assert(await dom("document.querySelector("+JSON.stringify(css("item-0"))+").querySelector('details[open]')?.innerText.includes("+JSON.stringify(sample.docs[0].question)+")"))
+      }
       await click("stop-1")
       const first=await finished()
       assert.deepEqual(first.items.map(i=>i.status),["done","stopped","done"])
       assert.deepEqual(first.items.map(i=>i.verdict),["supports","","contradicts"])
       assert.equal(first.calls.length,5)
+      if(study)assert.deepEqual(await rows("retry-plan","dispatch-call"),[{step:"answer",ids:[2]}])
       const initial=first.calls.slice(0,3)
       assert(initial.every(c=>!c.checking))
       // The cancelled source can be the first request to reach the server.
@@ -272,6 +301,10 @@ export function pilotSteps(context) {
       assert(after.items.every(i=>i.status==="done"))
       assert.equal(after.items[1].answer,sample.docs[1].text)
       assert.deepEqual(after.calls[5].ids,[2])
+      if(study){
+        for(const i of [0,2])assert.deepEqual(after.items[i],first.items[i])
+        active.finishLate()
+      }
       await wait("late result",()=>after.calls.every(c=>c.end))
       await tap('.cm-context-panel button[aria-label="收起面板"]')
       await open()
@@ -298,18 +331,59 @@ export function pilotSteps(context) {
         pass("inspect source, copy merged result and paste to unsent draft in input order")
       }
       pass("preview/edit no calls, three concurrent, single stop, single retry, late answer ignored, persisted on reopen")
+      if(study){
+        const next={id:"next",goal:"答复开放时间。",docs:[
+          {title:"次日",text:"周四九点开门。",question:"周四几点开门？",claim:""}
+        ]}
+        await preview(next,"A")
+        await start(next,"A",0)
+        const fresh=await finished()
+        assert.equal(fresh.calls.length,1)
+        assert.equal(fresh.items[0].status,"done")
+        assert.equal(fresh.items[0].answer,next.docs[0].text)
+        assert(!await seen("item-1"))
+        pass("first answer and source usable while another pending, both siblings retained, next batch isolated")
+      }
     })
     return
   }
+  mkdirSync("target",{recursive:true})
   const dir=mkdtempSync("target/brief-")
   console.log("OUTPUT",dir)
   async function run(spec,arm,round) {
     await preview(spec,arm)
+    const dispatch=study && await rows("dispatch","dispatch-call")
     await start(spec,arm,round)
-    const result=await finished()
+    const result=await finished().catch(error=>{
+      if(study)appendFileSync(dir+"/aborted.jsonl",JSON.stringify({
+        id:spec.id,arm,round,calls:active.calls,wallMs:now()-active.start
+      })+"\n")
+      throw error
+    })
+    if(study){
+      result.dispatch=dispatch
+      if(await seen("history") && !await attr("history","open"))await tap(css("history")+" > summary")
+      result.history=await rows("history","history-call")
+    }
     appendFileSync(dir+"/runs.jsonl",JSON.stringify(result)+"\n")
     console.log("RUN",spec.id,arm,round,result.wallMs,result.items.map(i=>i.status).join(","),result.calls.length)
     return result
+  }
+  if(study){
+    let ready=false
+    steps.set("warmup",async()=>{
+      const warm={...sample,docs:sample.docs.map(d=>({...d,claim:""}))}
+      const r=await run(warm,"P",0)
+      assert(r.items.every(i=>i.status==="done"))
+      ready=true
+    })
+    steps.set("trial",async()=>{
+      assert(ready)
+      ready=false
+      for(const {spec,arm,round} of study.schedule)await run(spec,arm,round)
+      pass("03 independent replies and whole-article control complete")
+    })
+    return
   }
   steps.set("warmup",async()=>{
     for(const arm of ["D","P"]){

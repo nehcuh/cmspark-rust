@@ -4,6 +4,8 @@
 // begin, exit the QA desktop, offline, relaunch and reconnect, restore, quit.
 // --split-audit: paste open split quit, or paste open mixed quit for
 // a missing answer alongside an unfinished audit. --scope-audit selects series AA.
+// paste open facts quit compares dispatch previews and receipts to the actual
+// three-material requests. Use --prior-facts only to record the previous UI.
 // --condition-audit: AB trial/probes. Old AA and Z replay only:
 // --live-audit --scope-audit --condition-regression, paste open regression quit.
 // Never attach to an existing browser or user conversation.
@@ -18,6 +20,8 @@ export const model="fixture"
 const live=process.argv.includes("--live-audit")
 const interrupt=process.argv.includes("--interrupt-audit")
 const split=process.argv.includes("--split-audit")
+const priorFacts=process.argv.includes("--prior-facts")
+assert(!priorFacts||split)
 assert(!(interrupt&&live || split&&(interrupt||live)))
 const modes={D:["direct","independent"], S:["direct","audit_self"], I:["direct","audit"], M:["parallel","audit"]}
 const now=()=>Math.round(performance.now())
@@ -34,6 +38,24 @@ const training={
     {test:"在发起请求的连接里确认。连接在 45 秒后过期。",quote:"导出要在发起请求的连接里确认。"},
     {test:"本人才能取件。必须先购买会员。",quote:"线下取件仅限本人。"}
   ]
+}
+export function factsBrief(){
+  const guide=readFileSync(new URL("../../README.md",import.meta.url),"utf8")
+  const docs=[
+    {title:"试跑授权",question:"授权会发送内容吗？什么时候才会生成草稿？",
+      text:"首次使用可能先出现资料授权，授权本身不会发送内容。再次点「试跑一次」并确认才会生成文字草稿。"},
+    {title:"恢复预约",question:"复核会调用模型吗？采用结果就能自动恢复吗？",
+      text:"复核本身不调用模型，采用也不会自动恢复。最后点「复核后恢复」并确认。"},
+    {title:"清理记录",question:"助手和预约还在吗？清理预约采用的结果会怎样？",
+      text:"清理前会列出影响，助手、材料、清单和预约保留。若清理的是预约采用的结果，预约会暂停，重新试跑并确认后才能继续。"}
+  ]
+  for(const doc of docs)assert(guide.includes(doc.text))
+  return {id:"facts",goal:"为新同事整理任务板操作提醒。逐份回答两个问题，写清操作后果。",
+    docs:docs.map(doc=>({...doc,claim:""})),controls:[
+      "资料授权本身不会发送内容。再次点「试跑一次」并确认才会生成文字草稿。",
+      "复核本身不调用模型。采用结果不会自动恢复预约。",
+      "助手和预约会保留。清理预约采用的结果会暂停预约，重新试跑并确认后才能继续。"
+    ].map((test,i)=>({test,quote:docs[i].text}))}
 }
 let active
 
@@ -52,16 +74,23 @@ export function inspectCall(request,run){
   const docs=data.documents
   assert(["answer","audit","evidence"].includes(phase))
   const together=phase==="answer" && modes[arm][0]==="direct" && !run.splitIds && !run.mixed?.retry
-  assert.equal(docs.length,together?2:1)
+  assert.equal(docs.length,together?spec.docs.length:1)
   assert.equal(new Set(docs.map(d=>d.source)).size,docs.length)
   assert(!before.includes("交付验收") && before.length<900)
+  if(run.mixed?.facts){
+    const content=[spec.goal,...spec.docs.flatMap(d=>[d.text,d.question]),...Object.values(run.answers)]
+    assert(!content.some(value=>before.includes(value)))
+  }
   const expected={documents:docs}
   if(phase!=="audit")expected.goal=spec.goal
   if(phase!=="answer")expected.phase=phase
   assert.deepEqual(data,expected)
   for(const d of docs){
     if(run.splitIds)assert(run.splitIds.includes(d.source))
-    if(run.mixed?.retry&&phase==="answer")assert.equal(d.source,1)
+    if(run.mixed?.retry){
+      if(run.mixed.facts)assert(d.source===3 || (d.source===2 && phase==="audit"))
+      else if(phase==="answer")assert.equal(d.source,1)
+    }
     const {title,question,text}=spec.docs[d.source-1]
     const permitted={source:d.source,title,passages:d.passages}
     assert.equal(d.passages.map(([id,t],i)=>{
@@ -105,11 +134,17 @@ function controlled(run,docs,phase){
     const ref=run.spec.controls[source-1]
     const token=passages.find(([,text])=>text.includes(ref.quote))?.[0]
     assert(token)
-    const quote=!live&&source===2 ? "@2.1\n@2.2" : token
+    const quote=!live&&source===2&&!run.mixed?.facts ? "@2.1\n@2.2" : token
     return {source,answer:ref[run.probe],quote}
   })}
   const [{source,claims}]=docs
   if(phase==="evidence")return {source,quotes:["@"+source+".1"]}
+  if(run.mixed?.facts){
+    assert.equal(claims.length,2)
+    const items=claims.map(({id})=>({id,verdict:"supports",reason:"原文明确说明。",quote:"@"+source+".1"}))
+    if(source===2&&!run.mixed.retry)items.pop()
+    return {source,items}
+  }
   const items=claims.map(({id})=>({
     id,verdict:id===1?"supports":source===1?"contradicts":"unknown",
     reason:id===1?"原件有明确规定。":source===1?"过期的是导出确认。":"没有会员条件的证据。",
@@ -137,7 +172,7 @@ export async function receive(request){
     run.calls.push(call)
     let content
     if(mock){
-      const hold=docs[0].source===2&&!run.finishLate&&
+      const hold=docs[0].source===2&&!run.finishLate&&!run.mixed?.facts&&
         (interrupt&&phase==="audit"||split&&run.splitIds?.length===2&&phase==="answer")
       if(hold)await new Promise(resolve=>{run.finishLate=resolve})
       else await delay(live?5:280)
@@ -205,7 +240,7 @@ export function pilotSteps(context){
     const txt=id=>el(id)?.textContent||""
     const quotes=id=>Array.from(el(id)?.querySelectorAll("blockquote")||[],b=>b.textContent).join("\\n")
     return {running:el("state")?.dataset.running,summary:txt("audit-summary"),
-      items:[0,1].map(i=>({
+      items:Array.from({length:${active?.spec.docs.length??2}},(_,i)=>({
         status:el("item-"+i)?.dataset.status,
         answer:txt("answer-"+i),quote:quotes("answer-quote-"+i),
         evidence:el("evidence-"+i)?Array.from(el("evidence-"+i).querySelectorAll("blockquote"),b=>b.textContent):null,
@@ -240,9 +275,10 @@ export function pilotSteps(context){
   async function begin(spec,arm,round,probe="",mixed){
     await preview(spec,arm)
     const before=await dom("document.querySelector('.cm-context-panel').innerText")
-    assert(before.includes("最多 "+({D:1,S:3,I:5,M:6}[arm])+" 次请求"))
+    assert(before.includes("最多 "+(mixed?.facts?7:{D:1,S:3,I:5,M:6}[arm])+" 次请求"))
     if(arm==="I"||arm==="M")assert(before.includes("独立取证"))
     active={spec,arm,round,probe,calls:[],answers:{},seals:{},start:now(),mixed}
+    if(mixed?.facts)await mixed.initialPreview(before)
     if(mixed)mixed.log({preview:before.match(/最多 \d+ 次请求/)?.[0]})
     await click("start")
     await wait("started",()=>seen("state"))
@@ -279,6 +315,189 @@ export function pilotSteps(context){
     return final
   }
   if(split){
+    steps.set("facts",async()=>{
+      const spec=factsBrief()
+      const single=n=>[["answer",n],["evidence",n],["audit",n]]
+      const together=[["answer",1,2,3],...single(1).slice(1),...single(2).slice(1),...single(3).slice(1)]
+      const retry=[["answer",3],["audit",2],["evidence",3],["audit",3]]
+      const attempt=()=>attr("state","dataset.runId")
+      // Only read the fixture form, receipt and action sections, never chat or credentials.
+      const receiver='"fixture" · http://127.0.0.1:19733'
+      const rows=(area,row)=>dom(`Array.from(document.querySelectorAll('${css(area)} ${css(row)}'),el=>{
+        const {step,ids,outcome}=el.dataset
+        return [step,...ids.split(",").map(i=>Number(i)+1),...(outcome?[outcome]:[])]
+      })`)
+      for(const branch of ["all-pending","third-only"]){
+        const mixed={facts:true,stage:"batch",trace:[],log(data){
+          console.log("FACTS",JSON.stringify({branch,prior:priorFacts,stage:this.stage,calls:this.trace.length,...data}))
+        },initialPreview:()=>plan("dispatch",together)}
+        const expected=[],attempts=[]
+        async function plan(id,calls){
+          const old={dispatch:["start","closest('fieldset').innerText"],
+            "split-plan":["split-preview","innerText"],"retry-plan":["retry","parentElement.parentElement.innerText"]}
+          const text=priorFacts?await attr(...old[id]):await attr(id,"innerText")
+          assert(text.includes(receiver))
+          const actual=await rows(id,"dispatch-call")
+          mixed.log({plan:id,text,displayed:actual})
+          if(!priorFacts){
+            assert(await seen(id))
+            assert(text.includes("最多 "+calls.length+" 次请求"))
+            assert.deepEqual(actual,calls)
+            for(const n of new Set(calls.flatMap(c=>c.slice(1))))assert(text.includes(spec.docs[n-1].title))
+          }
+          assert(await dom("document.documentElement.scrollWidth<=innerWidth"))
+        }
+        function checkCalls(calls,parallel=false){
+          assert(!active.error)
+          const sent=active.calls.map(c=>[c.phase,...c.ids])
+          mixed.log({received:sent})
+          if(parallel){
+            assert.equal(sent.length,calls.length)
+            for(const id of [1,2])assert.deepEqual(sent.filter(c=>c[1]===id),single(id))
+            assert(active.calls.filter(c=>c.phase==="answer").every(c=>c.start<active.calls[0].end))
+          }else assert.deepEqual(sent,calls)
+          const action=mixed.stage==="batch"?"start":mixed.stage==="retry"?"retry":"split"
+          const history=sent.map(c=>{
+            const invalid=action==="start" || (action==="split"&&c[0]==="audit"&&c[1]===2)
+            return [...c,invalid?"invalid":"returned"]
+          })
+          attempts.push({action,history})
+          expected.push(...sent)
+          // Response order can differ from request order for two independent sources.
+          assert.deepEqual([...mixed.trace].sort(),[...expected].sort())
+        }
+        async function reopen(saved){
+          const id=await attempt()
+          assert(id)
+          await tap('.cm-context-panel button[aria-label="收起面板"]')
+          await wait("closed board",async()=>!await seen("state"))
+          await open()
+          assert.deepEqual(await state(),saved)
+          assert(await attempt()===id)
+          assert.equal(mixed.trace.length,expected.length)
+          assert(!active.error)
+          mixed.log({reopened:true,unchanged:true})
+        }
+        async function receipt(saved,statuses){
+          const done=statuses.filter(v=>v==="done").length
+          assert.deepEqual(saved.items.map(i=>i.status),statuses)
+          const text=await attr("state","innerText")
+          const progress=text.match(/(?:部分未完成|全部交付) · \d+\/\d+ 份/)?.[0]
+          assert.equal(progress,(done===3?"全部交付":"部分未完成")+" · "+done+"/3 份")
+          assert.equal(await seen("split"),done<2)
+          assert.equal(await seen("retry"),done<3)
+          assert(text.includes(receiver))
+          const history=await seen("history")
+          assert.equal(history,!priorFacts)
+          if(history&&!await attr("history","open"))await tap(css("history")+" > summary")
+          const shown=await rows("history","history-call")
+          const label=history?await attr("history","innerText"):await attr("state","firstElementChild.innerText")
+          assert(label.includes(receiver))
+          if((branch==="all-pending"&&["reopen-partial","reopen-final"].includes(mixed.stage))
+            ||(branch==="third-only"&&mixed.stage==="third-only"))
+            mixed.log({screen:await attr("state","innerText")})
+          mixed.log({progress,summary:saved.summary,history,label,displayed:shown,
+            items:saved.items.map(it=>({status:it.status,answer:!!it.answer,evidence:it.evidence?.length??null,
+              findings:it.findings.length}))})
+          if(history){
+            // A global count would pass if the failed audit was attributed
+            // to the later successful retry. Compare each approval separately.
+            const groups=await dom(`Array.from(document.querySelectorAll('${css("history")} [data-action]'),
+              el=>[el.dataset.action,el.querySelectorAll('${css("history-call")}').length])`)
+            assert.deepEqual(groups,attempts.map(a=>[a.action,a.history.length]))
+            assert(label.includes(attempts.length+" 次尝试")&&label.includes(expected.length+" 次请求"))
+            let offset=0
+            for(const a of attempts){
+              const end=offset+a.history.length
+              const records=shown.slice(offset,end)
+              if(a.action==="split")assert.deepEqual(records.sort(),[...a.history].sort())
+              else assert.deepEqual(records,a.history)
+              offset=end
+            }
+            assert.equal(shown.length,offset)
+            assert(await dom("document.documentElement.scrollWidth<=innerWidth"))
+          }
+          assert.equal(mixed.trace.length,expected.length)
+        }
+        async function thirdPreview(){
+          const display=await splitPreview()
+          assert(!await seen("split-select-0")&&!await seen("split-select-1"))
+          assert(await attr("split-select-2","checked"))
+          assert(display.includes(spec.goal)&&display.includes(spec.docs[2].question))
+          for(const [i,doc] of spec.docs.entries())assert.equal(display.includes(doc.text),i===2)
+          assert(display.includes("最多 3 次请求"))
+          await plan("split-plan",single(3))
+        }
+        try{
+          const initial=await run(spec,"I",0,"test",mixed)
+          checkCalls([together[0]])
+          assert(initial.items.every(it=>!it.answer&&it.evidence===null))
+          await receipt(initial,["failed","failed","failed"])
+          mixed.stage="first-two"
+          assert((await splitPreview()).includes("最多 9 次请求"))
+          for(const i of [0,1,2])assert(await attr("split-select-"+i,"checked"))
+          await click("split-select-2")
+          const display=await attr("split-preview","textContent")
+          assert(display.includes("最多 6 次请求"))
+          for(const [i,doc] of spec.docs.entries())assert.equal(display.includes(doc.text),i!==2)
+          const both=[...single(1),...single(2)]
+          await plan("split-plan",both)
+          const partial=await sendSplit(initial,[1,2])
+          checkCalls(both,true)
+          const [first,second,third]=partial.items
+          assert(first.findings.length===2 && second.answer && second.evidence?.length===1)
+          assert(!second.findings.length&&!third.answer)
+          mixed.stage="reopen-partial"
+          await reopen(partial)
+          await receipt(partial,["done","failed","failed"])
+          await plan("retry-plan",retry)
+          mixed.stage="cancel"
+          const previous=await attempt()
+          await thirdPreview()
+          await click("split-cancel")
+          assert(!await seen("split-preview")&&await attempt()===previous)
+          await reopen(partial)
+          await receipt(partial,["done","failed","failed"])
+          mixed.log({cancelled:true,unchanged:true})
+          let saved=partial
+          if(branch==="third-only"){
+            mixed.stage="third-only"
+            await thirdPreview()
+            saved=await sendSplit(partial,[3])
+            checkCalls(single(3))
+            await reopen(saved)
+            await receipt(saved,["done","failed","done"])
+          }
+          mixed.stage="retry"
+          const remaining=branch==="third-only"?[["audit",2]]:retry
+          await plan("retry-plan",remaining)
+          const last=await attempt()
+          delete active.splitIds
+          mixed.retry=true
+          active.calls=[]
+          active.start=now()
+          await click("retry")
+          await wait("retry accepted",async()=>await attempt()!==last&&active.calls.length)
+          const final=await finish()
+          checkCalls(remaining)
+          assert.deepEqual(final.items[0],first)
+          assert.equal(final.items[1].answer,second.answer)
+          assert.deepEqual(final.items[1].evidence,second.evidence)
+          if(branch==="third-only")assert.deepEqual(final.items[2],saved.items[2])
+          assert(final.items.every(it=>it.findings.length===2&&it.findings.every(f=>f.verdict==="supports")))
+          await receipt(final,["done","done","done"])
+          mixed.stage="reopen-final"
+          await reopen(final)
+          await receipt(final,["done","done","done"])
+          assert.equal(expected.length,11)
+          mixed.log({trace:expected,keptFirst:true,keptSecondDraftAndEvidence:true})
+        }catch(error){
+          mixed.log({failed:true,trace:mixed.trace,location:error.stack?.match(/installed-audit.mjs:\d+/)?.[0]})
+          throw new Error("facts "+branch+" failed during "+mixed.stage)
+        }
+      }
+      pass("three guide excerpts, mixed retry and selected retry, cancel and reopen, next submission")
+    })
     steps.set("mixed",async()=>{
       // Two fresh submissions. Keep one receiver history per submission even
       // when sendSplit resets the per-attempt counters.

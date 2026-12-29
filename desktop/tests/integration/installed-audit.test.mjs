@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { inspectCall } from "./installed-audit.mjs"
+import { factsBrief, inspectCall } from "./installed-audit.mjs"
 
 const spec={goal:"比对期限",docs:[
   {title:"申请",question:"多久？",text:"申请保留三天。"},
@@ -43,6 +43,34 @@ test("mixed retry sends only the missing first draft and audits the second again
   assert.throws(()=>check(proof,{...mixed,splitIds:[1]}))
   assert.throws(()=>check(judge({evidence:[["@1.1"]]}),mixed))
   assert.throws(()=>check(judge({evidence:[["@2.1"]],passages:[]}),mixed))
+})
+
+test("three guide excerpts may be batched once, then only #3 and the sealed audit of #2 may be retried",()=>{
+  const spec=factsBrief(), {goal,docs}=spec
+  const [one,two,three]=docs.map(({title,text,question},i)=>({
+    source:i+1,title,question,passages:[["@"+(i+1)+".1",text]]
+  }))
+  const initial={spec,mixed:{facts:true},answers:{},seals:{}}
+  const both={...initial,splitIds:[1,2]}
+  const partial={spec,answers:{1:spec.controls[0].test,2:spec.controls[1].test},
+    seals:{1:[docs[0].text],2:[docs[1].text]},mixed:{facts:true,retry:true}}
+  const answer=(...documents)=>({goal,documents})
+  const audit=doc=>({phase:"audit",documents:[{...doc,evidence:[["@"+doc.source+".1"]],
+    claims:partial.answers[doc.source].match(/[^。]+。/g).map((claim,i)=>({id:i+1,claim,focus:[]}))}]})
+  assert.equal(check(answer(one,two,three),initial).phase,"answer")
+  assert.throws(()=>check(answer(one,two),initial))
+  assert.throws(()=>check(answer(one,two,two),initial))
+  assert.equal(check(answer(two),both).phase,"answer")
+  assert.throws(()=>check(answer(three),both))
+  assert.equal(check(answer(three),partial).phase,"answer")
+  assert.equal(check(audit(two),partial).phase,"audit")
+  assert.throws(()=>check(audit(two),{...partial,splitIds:[3]}))
+  assert.throws(()=>check(audit(one),partial))
+  assert.throws(()=>check({...answer(two),phase:"evidence"},partial))
+  assert.throws(()=>check(answer(two),partial))
+  assert.throws(()=>check(answer(three,two),partial))
+  assert.throws(()=>inspectCall(request(answer(three),docs[0].text),partial))
+  assert.throws(()=>inspectCall(request(audit(two),partial.answers[1]),partial))
 })
 
 test("audit requires the original full text in order and a prior exact receipt only for independent review",()=>{
