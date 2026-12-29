@@ -666,6 +666,17 @@ export function pilotSteps(context) {
         pass("three window sizes, all approved input preserved at receiver, no recovery without confirmation")
         return
       }
+      if(process.argv.includes("--regression-04")){
+        for(const set of ["03e","03f"]){
+          const [material]=JSON.parse(readFileSync(new URL("../../../docs/design/p22-"+set+"-materials.json",import.meta.url)))
+          for(const arm of ["A","B","S","P"]){
+            const spec={...material,id:set,goal:material.goal+(arm==="A"?"":material.steps)}
+            await run(spec,arm,1)
+          }
+        }
+        pass("03e and 03f action regressions, first seed across all four modes")
+        return
+      }
       if(process.argv.includes("--prior-questions")){
         for(const set of ["03b","03c"]){
           const [material]=JSON.parse(readFileSync(new URL("../../../docs/design/p22-"+set+"-materials.json",import.meta.url)))

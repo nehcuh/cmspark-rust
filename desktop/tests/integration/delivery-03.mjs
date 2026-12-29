@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 
 const read = path => JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""))
-const sets = new Map([["--followup-03", "b"], ["--transfer-03", "c"], ["--grounding-03", "d"], ["--holdout-03", "e"], ["--actions-03", "f"]])
+const sets = new Map([["--followup-03", "b"], ["--transfer-03", "c"], ["--grounding-03", "d"], ["--holdout-03", "e"], ["--actions-03", "f"], ["--fresh-03", "g"]])
 const selected = process.argv.filter(flag => sets.has(flag))
 assert(selected.length <= 1)
 const name = "p22-03" + (sets.get(selected[0]) || "") + "-materials.json"
