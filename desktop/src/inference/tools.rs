@@ -2033,6 +2033,9 @@ pub(crate) fn receipt_proves_not_dispatched(value: &Value) -> bool {
 pub(crate) struct BeforeRoundUpdate {
     pub(crate) approval_wait: Duration,
     pub(crate) injected_user_message: Option<String>,
+    /// Irreversible for the rest of this exchange, even if a provider
+    /// ignores the missing tool definitions and proposes another call.
+    pub(crate) answer_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2260,6 +2263,7 @@ impl Endpoint {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn research_tools_with_diag(
         &self,
@@ -2292,7 +2296,7 @@ impl Endpoint {
         )
     }
 
-    #[allow(clippy::too_many_arguments, dead_code)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn research_tools_with_updates(
         &self,
         model: &str,
@@ -2442,6 +2446,7 @@ impl Endpoint {
                         return Err(WALL_CLOCK_EXCEEDED.into());
                     }
                     let update = before_model_request(round, recheck_remaining)?;
+                    final_only |= update.answer_only;
                     total_approval_wait = total_approval_wait.saturating_add(update.approval_wait);
                     if let Some(msg) = update.injected_user_message {
                         session.append_user_text(msg)?;
@@ -2528,6 +2533,9 @@ impl Endpoint {
                     })?;
                     accumulate_usage(&mut cache, session.usage(&value));
                     if final_only && !reply.calls.is_empty() {
+                        if update.answer_only {
+                            return Err(RECOVERABLE_LIMIT_EXCEEDED.into());
+                        }
                         return Err("本次操作未获许可，已停止继续调用工具。".into());
                     }
                     // Whole-batch pre-validation: if ANY call in this proposal has an
@@ -2578,7 +2586,11 @@ impl Endpoint {
                                     "success": false,
                                     "error_code": "invalid_arguments",
                                     "retryable": true,
-                                    "message": "工具参数必须是合法的 JSON 对象，请修正参数后重试。"
+                                    "message": match tool_call.name.as_str() {
+                                        "web_search" => "参数只能是 {\"query\":\"简短公开关键词\"}。已有候选时请改用 web_read 或直接作答。",
+                                        "web_read" => "参数只能是 {\"id\":整数编号}。使用已返回且尚未尝试的编号，不传网址、字符串或数组。已有足够正文请直接作答。",
+                                        _ => "请按工具参数定义检查 JSON 对象、必填字段和字段类型，勿添加多余字段。"
+                                    }
                                 }),
                                 None => json!({
                                     "success": false,

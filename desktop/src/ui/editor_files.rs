@@ -291,7 +291,11 @@ impl Workspace {
             .detach();
             return Ok(());
         }
+        let grouping = db.selected == 0 && db.draft_project.is_some();
         let req = db.begin_main_files(&text, files, taints)?;
+        if grouping {
+            self.host.quick_projects_changed(db);
+        }
         let pictures = self.studio.edits.files.remove(&row).unwrap().pictures;
         self.clear_page_review();
         self.dispatch_desktop_turn(
@@ -309,6 +313,7 @@ impl Workspace {
         self.list.update(cx, |l, cx| l.scroll_to_end(cx));
         self.search.update(cx, |s, cx| s.set_value("", w, cx));
         self.refresh(cx);
+        self.reveal_history_selection();
         self.update_menu();
         Ok(())
     }

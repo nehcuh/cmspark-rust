@@ -1407,6 +1407,27 @@ fn safe_query(q: &str, endpoint: &Endpoint) -> bool {
 }
 
 impl Turn {
+    // Report the state of the actual reads, never the simulated preflight.
+    // Rejecting a batch cannot consume a good sibling's source or quota.
+    fn reading_options(&self) -> Value {
+        let left = MAX_READS.saturating_sub(self.reads);
+        let mut read = Vec::new();
+        let mut available = Vec::new();
+        for (i, source) in self.candidates.iter().enumerate() {
+            if source.read {
+                read.push(i + 1);
+            } else if !source.attempted && left > 0 {
+                available.push(i + 1);
+            }
+        }
+        let search = !self.restricted && self.candidates.is_empty() && self.searches < 2;
+        json!({
+            "can_search":search, "read_ids":read, "available_ids":available,
+            "remaining_reads":left.min(available.len()),
+            "answer_now":!search && available.is_empty()
+        })
+    }
+
     fn with_providers(providers: Vec<SearchProvider>) -> Self {
         #[cfg(not(test))]
         let _ = providers;
@@ -6671,7 +6692,7 @@ fn execute_configured_with_consent(
         .filter(|v| v["role"] == "system")
         .ok_or("缺少本轮日期信息")?;
     system["content"] = json!(format!(
-        "{}\n\n{GUIDANCE}",
+        "{}\n\n{GUIDANCE}\n一次只搜一个关键词组合。无结果可换词一次。已有候选后不要再搜索，按 reading_options.available_ids 读取，id 为整数。每个编号只能尝试一次，共最多 {MAX_READS} 次。只引用 read_ids。证据够用或 answer_now 为真时直接回答，缺什么说清楚。",
         system["content"].as_str().ok_or("缺少对话指令")?
     ));
     let prompt = messages
@@ -6694,6 +6715,9 @@ fn execute_configured_with_consent(
     });
     let mut text = String::new();
     let mut rejected_proposals = 0u32;
+    let invalid_batches = std::cell::Cell::new(0usize);
+    let argument_error = std::cell::Cell::new(false);
+    let concluding = std::cell::Cell::new(false);
     let preserve_source_failure_on_validation = std::cell::Cell::new(false);
     let budget = ToolBudget::research();
     let turn_deadline = Instant::now() + budget.max_wall_clock;
@@ -6704,6 +6728,17 @@ fn execute_configured_with_consent(
         fetch(page)
     };
     let mut diag_hook = |diag: ToolDiagnostic| {
+        // One failed proposal produces both Validation and Recovery. Count it once.
+        if matches!(diag.stage, store::diagnostics::DiagnosticStage::Validation) {
+            argument_error.set(diag.error_code == "invalid_arguments");
+            invalid_batches.set(
+                if matches!(diag.error_code, "invalid_arguments" | "unknown_tool") {
+                    invalid_batches.get() + 1
+                } else {
+                    0
+                },
+            );
+        }
         if matches!(
             diag.stage,
             store::diagnostics::DiagnosticStage::Validation
@@ -6747,9 +6782,35 @@ fn execute_configured_with_consent(
     let mut check_live_before_model = {
         let check = check_live_providers.clone();
         let preserve_flag = &preserve_source_failure_on_validation;
-        move |_round: usize, _rem: Duration| -> std::result::Result<(), String> {
+        let state = &turn;
+        let failures = &invalid_batches;
+        let finishing = &concluding;
+        move |round: usize,
+              _rem: Duration|
+              -> std::result::Result<inference::BeforeRoundUpdate, String> {
             preserve_flag.set(false);
-            check().map(|_| ())
+            check()?;
+            let t = state.borrow();
+            let has_read = t.candidates.iter().any(|c| c.read);
+            // Keep the existing turn, receiver and time budget. The last
+            // round could never dispatch another tool, even before this change.
+            if round == budget.max_rounds
+                || has_read
+                    && (failures.get() + t.consecutive_source_failures + 1
+                        >= budget.max_consecutive_recoverable_errors
+                        || t.reads >= MAX_READS)
+            {
+                finishing.set(true);
+                let ids = &t.reading_options()["read_ids"];
+                return Ok(inference::BeforeRoundUpdate {
+                    answer_only: true,
+                    injected_user_message: Some(format!(
+                        "检索结束。请直接回答最初的问题，不再调用工具。已读正文编号为 {ids}。仅依据这些正文作答，逐项标注 [编号]，保留日期和限定条件。缺少依据、时效不明的部分说明未核实。没有正文时请说明缺口，不能把标题当作证据。"
+                    )),
+                    ..Default::default()
+                });
+            }
+            Ok(Default::default())
         }
     };
     let mut check_live_in_invoke = check_live_providers.clone();
@@ -6822,7 +6883,12 @@ fn execute_configured_with_consent(
                                 let query_is_safe = !restricted
                                     && safe_query(q, endpoint)
                                     && !original.as_deref().is_some_and(|body| body == q);
-                                if sim_searches >= 2 || sim_has_candidates {
+                                if saw_search_in_batch {
+                                    Some(
+                                        "本批包含多次搜索，整批未发送。请只提交一次搜索。"
+                                            .to_owned(),
+                                    )
+                                } else if sim_searches >= 2 || sim_has_candidates {
                                     if prior_source_failures > 0
                                         && all_candidates_exhausted_without_read
                                         && query_is_safe
@@ -6830,6 +6896,11 @@ fn execute_configured_with_consent(
                                         is_budget_exhausted_after_source_failure = true;
                                         Some(
                                             "本轮搜索预算已用尽，且此前公开搜索未能取得可用来源。"
+                                                .to_owned(),
+                                        )
+                                    } else if current_candidates == 0 {
+                                        Some(
+                                            "两次搜索均未取得候选。请直接说明没有可核实的正文。"
                                                 .to_owned(),
                                         )
                                     } else {
@@ -6870,8 +6941,12 @@ fn execute_configured_with_consent(
                                             "来源编号 {n} 超出本轮候选范围（共 {current_candidates} 项）。"
                                         )
                                     })
-                                } else if sim_attempted.contains(&n) || sim_reads >= MAX_READS {
-                                    Some("已尝试该来源或达到阅读上限。".to_owned())
+                                } else if sim_attempted.contains(&n) {
+                                    Some(format!("编号 {n} 已尝试或在本批重复。请勿重复读取。"))
+                                } else if sim_reads >= MAX_READS {
+                                    Some(
+                                        "已达阅读上限或本批读取过多，请按剩余次数处理。".to_owned(),
+                                    )
                                 } else {
                                     sim_attempted.insert(n);
                                     sim_reads += 1;
@@ -6892,7 +6967,10 @@ fn execute_configured_with_consent(
                         budget_exhausted_after_source_failure += 1;
                     }
                     denials.push(Some(crate::inference::PreflightDenial::InvalidArguments(
-                        msg,
+                        format!(
+                            "{msg} 本批未执行。当前 reading_options 为 {}",
+                            turn.borrow().reading_options()
+                        ),
                     )));
                 } else {
                     denials.push(None);
@@ -6916,7 +6994,7 @@ fn execute_configured_with_consent(
             }
         };
     let max_consecutive = budget.max_consecutive_recoverable_errors;
-    let run_res = endpoint.research_tools_with_diag(
+    let run_res = endpoint.research_tools_with_updates(
         model,
         messages,
         cancel.clone(),
@@ -6924,16 +7002,23 @@ fn execute_configured_with_consent(
         budget,
         &mut check_live_before_model,
         preflight,
-        |name, args| DispatchOutcome::Completed {
-            value: turn.borrow_mut().invoke_with_consent(
+        |name, args, _| {
+            invalid_batches.set(0);
+            argument_error.set(false);
+            let mut t = turn.borrow_mut();
+            let mut value = t.invoke_with_consent(
                 name,
                 args,
                 endpoint,
                 &mut check_live_in_invoke,
                 &mut bounded_fetch,
                 &mut on_progress,
-            ),
-            approval_wait: Duration::ZERO,
+            );
+            value["reading_options"] = t.reading_options();
+            DispatchOutcome::Completed {
+                value,
+                approval_wait: Duration::ZERO,
+            }
         },
         |answer| text.push_str(&answer),
         &mut diag_hook,
@@ -6944,24 +7029,51 @@ fn execute_configured_with_consent(
     if Instant::now() >= turn_deadline {
         return Err(crate::inference::WALL_CLOCK_EXCEEDED.into());
     }
+    // A request to summarize has no authority to outlive the user's grant.
+    if concluding.get() {
+        check_live_providers()?;
+    }
+    let turn = turn.into_inner();
+    let retained = || {
+        turn.finish_with_rejected_bounded(
+            "没有得到可核对的答复。以下是本轮已读取的来源，未继续检索。".into(),
+            rejected_proposals.max(1),
+            Some(&cancel),
+            Some(turn_deadline),
+        )
+    };
     let finalized = match run_res {
-        Ok(usage) => Ok((
-            turn.into_inner().finish_with_rejected_bounded(
+        Ok(usage) => {
+            let answer = turn.finish_with_rejected_bounded(
                 text,
                 rejected_proposals,
                 Some(&cancel),
                 Some(turn_deadline),
-            )?,
-            usage,
-        )),
+            )?;
+            if concluding.get()
+                && turn.candidates.iter().any(|c| c.read)
+                && answer == turn.last_error.unwrap_or(NO_SOURCE)
+            {
+                // The generated text failed citation verification. Discard
+                // that text and construct the source list only from receipts.
+                Ok((retained()?, usage))
+            } else {
+                Ok((answer, usage))
+            }
+        }
+        Err(err) if err == inference::RECOVERABLE_LIMIT_EXCEEDED && concluding.get() => {
+            // A noncompliant provider may propose tools even with no definitions.
+            // Never execute them or treat its preamble as an answer.
+            Ok((retained()?, None))
+        }
         Err(err)
             if err == crate::inference::RECOVERABLE_LIMIT_EXCEEDED
-                && turn.borrow().consecutive_source_failures >= max_consecutive =>
+                && turn.consecutive_source_failures >= max_consecutive =>
         {
             // Preserve the 3-failure stop rule while returning an accurate, nonempty
             // source-unavailable explanation for genuine upstream fetch/content failures (`R30-P1-05`).
             Ok((
-                turn.into_inner().finish_source_unavailable(
+                turn.finish_source_unavailable(
                     text,
                     rejected_proposals,
                     Some(&cancel),
@@ -6969,6 +7081,22 @@ fn execute_configured_with_consent(
                 )?,
                 None,
             ))
+        }
+        Err(err)
+            if err == inference::RECOVERABLE_LIMIT_EXCEEDED
+                && turn.candidates.iter().any(|c| c.read) =>
+        {
+            Ok((retained()?, None))
+        }
+        Err(err) if err == inference::RECOVERABLE_LIMIT_EXCEEDED && argument_error.get() => {
+            Err(turn
+                .last_error
+                .unwrap_or(if turn.candidates.is_empty() {
+                    "模型未能生成有效的公开搜索请求，没有取得可核实的正文。请重试或切换模型。"
+                } else {
+                    "找到了候选网页，但模型未能选中可读的来源。请重试或切换模型。"
+                })
+                .into())
         }
         Err(err) => Err(err),
     };

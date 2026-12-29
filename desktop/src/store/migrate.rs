@@ -357,6 +357,8 @@ impl Store {
             #[cfg(feature = "native-runtime")]
             draft_pack: None,
             #[cfg(feature = "native-runtime")]
+            draft_project: None,
+            #[cfg(feature = "native-runtime")]
             diagnostic_key: Box::new(ring::hmac::Key::new(
                 ring::hmac::HMAC_SHA256,
                 uuid::Uuid::new_v4().as_bytes(),

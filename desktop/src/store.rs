@@ -60,6 +60,10 @@ pub struct Thread {
     pub public_id: String,
     pub title: String,
     pub date: String,
+    pub project_id: Option<String>,
+    pub project: Option<String>,
+    pub folder: Option<String>,
+    pub tags: Vec<String>,
     pub pinned: bool,
     pub interrupted: bool,
     pub hit: Option<HistoryHit>,
@@ -409,6 +413,8 @@ pub struct Store {
     nonblocking_depth: std::cell::Cell<u32>,
     #[cfg(feature = "native-runtime")]
     draft_pack: Option<Box<Value>>,
+    #[cfg(feature = "native-runtime")]
+    pub(crate) draft_project: Option<(String, String)>,
     #[cfg(feature = "native-runtime")]
     diagnostic_key: Box<ring::hmac::Key>,
     revocation_quarantine:
@@ -810,6 +816,8 @@ impl Store {
         host_activity::init(&db)?;
         let initial_grant_seq = Self::current_grant_seq_in(&db)?;
         Ok(Self {
+            #[cfg(feature = "native-runtime")]
+            draft_project: projects::read_main_draft_project(&db)?,
             db,
             _lock: lock,
             seq: 0,
@@ -1108,21 +1116,32 @@ impl Store {
     pub fn list(&self, query: &str, archived: bool) -> Result<Vec<Thread>> {
         let query = ThreadLookup::list_query(query);
         let lookup = ThreadLookup::new(query);
+        #[cfg(feature = "native-runtime")]
+        let (project, joins) = (
+            "b.project_id, CASE WHEN p.archived_at IS NULL THEN p.name ELSE p.name || '（已归档）' END",
+            "LEFT JOIN project_bindings b ON b.thread=t.id LEFT JOIN projects p ON p.id=b.project_id",
+        );
+        #[cfg(not(feature = "native-runtime"))]
+        let (project, joins) = ("NULL, NULL", "");
         let mut stmt = self
             .db
             .prepare(&format!(
                 "SELECT t.id,COALESCE(NULLIF(t.title,''),'新对话'),t.updated,t.pinned,h.public_id,{} AS id_rank,
                    COALESCE((SELECT state='上次生成意外中断' FROM lines WHERE thread=t.id ORDER BY id DESC LIMIT 1),0),
                    hit.id,
-                   substr(hit.body,max(1,instr(lower(hit.body),lower(?2))-6),length(?2)+48)
+                   substr(hit.body,max(1,instr(lower(hit.body),lower(?2))-6),length(?2)+48),
+                   {project} AS history_project, json_extract(h.metadata,'$.topic_folder'),
+                   json_extract(h.metadata,'$.user_tags'), json_extract(h.metadata,'$.digest.tags')
                  FROM threads t
                  JOIN host_threads h ON h.thread=t.id
+                 {joins}
                  LEFT JOIN lines hit ON hit.id=CASE WHEN ?2<>'' THEN (
                    SELECT id FROM lines WHERE thread=t.id AND instr(lower(body),lower(?2))>0
                    ORDER BY id LIMIT 1) END
                  WHERE t.archived=?1 AND h.trashed IS NULL
                    AND NOT EXISTS(SELECT 1 FROM native_workers w WHERE w.child=t.id)
                    AND (?2='' OR id_rank>0 OR instr(lower(t.title), lower(?2))>0
+                     OR instr(lower(history_project), lower(?2))>0
                      OR instr(lower(json_extract(h.metadata,'$.topic_folder')), lower(?2))>0
                      OR instr(lower(json_extract(h.metadata,'$.digest.tldr')), lower(?2))>0
                      OR EXISTS(SELECT 1 FROM json_each(h.metadata,'$.user_tags')
@@ -1150,11 +1169,23 @@ impl Store {
             } else {
                 None
             };
+            let mut tags = Vec::new();
+            for column in [12, 13] {
+                if let Ok(raw) = r.get::<_, String>(column)
+                    && let Ok(values) = serde_json::from_str::<Vec<String>>(&raw)
+                {
+                    tags.extend(values);
+                }
+            }
             Ok(Thread {
                 id: r.get(0)?,
                 public_id: r.get(4)?,
                 title: r.get(1)?,
                 date,
+                project_id: r.get(9)?,
+                project: r.get(10)?,
+                folder: r.get(11)?,
+                tags,
                 pinned: r.get(3)?,
                 interrupted: r.get(6)?,
                 hit,
@@ -2068,6 +2099,8 @@ impl Store {
             #[cfg(feature = "native-runtime")]
             if let Some((project, expected)) = submission.project {
                 projects::bind_new(&tx, id, project, expected)?;
+            } else if foreground && let Some(project) = &self.draft_project {
+                projects::bind_main_draft(&tx, id, project)?;
             }
             #[cfg(feature = "native-runtime")]
             if foreground && let Some(pack) = &self.draft_pack {
@@ -2393,6 +2426,7 @@ impl Store {
             #[cfg(feature = "native-runtime")]
             if thread == 0 {
                 self.draft_pack = None;
+                self.draft_project = None;
             }
             self.selected = id;
         }

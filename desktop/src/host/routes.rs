@@ -472,7 +472,14 @@ impl Workspace {
                 | "project.restore"
                 | "thread.project.set"
         ) {
-            return self.handle_projects(peer, m).map(Some);
+            let reply = self.handle_projects(peer, m)?;
+            if reply["type"] == "project.changed" && reply["unchanged"] != true {
+                // Membership and project names can change independently
+                // of the conversation's title and last message.
+                self.refresh_nonblocking(cx);
+                cx.notify();
+            }
+            return Ok(Some(reply));
         }
         if kind == "security.confirmation.response" {
             // Process authenticated confirmation Stop strictly in memory BEFORE any

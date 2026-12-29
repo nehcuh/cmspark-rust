@@ -88,6 +88,8 @@ enum Page {
 enum Panel {
     None,
     Models,
+    #[cfg(feature = "native-runtime")]
+    Projects,
     More,
     Rename,
     Delete,
@@ -472,6 +474,7 @@ struct Workspace {
     collapsed: bool,
     drawer: bool,
     hide_meetings_sidebar: bool,
+    history_view: ui::history_view::State,
     #[cfg(feature = "native-runtime")]
     evidence_drawer_target: Option<ui::evidence_drawer::DrawerTarget>,
     #[cfg(feature = "native-runtime")]
@@ -489,6 +492,10 @@ struct Workspace {
     key: Entity<InputState>,
     model: Entity<InputState>,
     model_query: Entity<InputState>,
+    #[cfg(feature = "native-runtime")]
+    project_picker: Option<ui::composer_projects::Picker>,
+    #[cfg(feature = "native-runtime")]
+    filtered_project: Option<(i64, String)>,
     endpoint: String,
     secret: Zeroizing<String>,
     chosen: String,
@@ -779,6 +786,8 @@ impl Workspace {
             Err(e) => e.to_owned(),
             _ => err,
         };
+        let rows = rows.unwrap_or_default().unwrap_or_default();
+        let history_view = ui::history_view::State::new(pref("history_view").as_deref(), &rows);
         #[cfg(feature = "native-runtime")]
         let studio = studio::Studio::new(local.as_ref(), &tx, w, cx, &mut subs);
         #[cfg(feature = "native-runtime")]
@@ -818,7 +827,8 @@ impl Workspace {
             client,
             plain_enter,
             drafts: HashMap::new(),
-            rows: rows.unwrap_or_default().unwrap_or_default(),
+            rows,
+            history_view,
             page: if standalone && flag("--meeting") {
                 Page::Meetings
             } else if independent && (flag("--files") || flag("--tools")) {
@@ -860,6 +870,10 @@ impl Workspace {
             key,
             model,
             model_query,
+            #[cfg(feature = "native-runtime")]
+            project_picker: None,
+            #[cfg(feature = "native-runtime")]
+            filtered_project: None,
             endpoint,
             chosen,
             request_usage,
@@ -1738,7 +1752,12 @@ impl Workspace {
         let q = self.search.read(cx).value();
         if let Some(db) = &self.local {
             match db.list(&q, self.archived) {
-                Ok(rows) => self.rows = rows,
+                Ok(rows) => {
+                    self.history_view.sync(&rows);
+                    self.rows = rows;
+                    #[cfg(feature = "native-runtime")]
+                    self.sync_filtered_project();
+                }
                 Err(e) => self.notice = e,
             }
         } else {
@@ -1757,7 +1776,9 @@ impl Workspace {
         if let Some(db) = &self.local
             && let Ok(rows) = db.with_nonblocking_busy_timeout_ref(|db| db.list(&q, self.archived))
         {
+            self.history_view.sync(&rows);
             self.rows = rows;
+            self.sync_filtered_project();
         }
     }
     fn choose(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
@@ -1802,6 +1823,8 @@ impl Workspace {
         self.page = Page::Chat;
         self.drawer = false;
         self.history_find = None;
+        #[cfg(feature = "native-runtime")]
+        self.sync_filtered_project();
         self.load_draft(w, cx);
         self.sync_list(true, cx);
         cx.notify();
@@ -1836,6 +1859,7 @@ impl Workspace {
     fn close_panel(&mut self) {
         #[cfg(feature = "native-runtime")]
         {
+            self.project_picker = None;
             self.host.pair_visible_until = None;
         }
         if self.panel == Panel::Models && self.connection_state.request.is_some() {
@@ -2537,6 +2561,8 @@ impl Workspace {
                     }
                 }
             }
+            #[cfg(feature = "native-runtime")]
+            let grouping = db.selected == 0 && db.draft_project.is_some();
             let started = match &plan {
                 #[cfg(feature = "native-runtime")]
                 Prepared::PublicResearch => db.begin_public_attempt(&body, retry),
@@ -2563,6 +2589,10 @@ impl Workspace {
                     return;
                 }
             };
+            #[cfg(feature = "native-runtime")]
+            if grouping {
+                self.host.quick_projects_changed(db);
+            }
             #[cfg(feature = "native-runtime")]
             let req = if research || matches!(plan, Prepared::IsolatedCdp(_)) {
                 req
@@ -2603,6 +2633,7 @@ impl Workspace {
             self.list.update(cx, |l, cx| l.scroll_to_end(cx));
             self.search.update(cx, |s, cx| s.set_value("", w, cx));
             self.refresh(cx);
+            self.reveal_history_selection();
         }
         #[cfg(feature = "native-runtime")]
         self.update_menu();

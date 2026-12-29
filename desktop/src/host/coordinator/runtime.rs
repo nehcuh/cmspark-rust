@@ -2186,6 +2186,7 @@ impl ToolRuntime {
                         let refreshed_payload = format_untrusted_snapshot(&fresh_snap, endpoint);
                         return Ok(BeforeRoundUpdate {
                             approval_wait: waited,
+                            answer_only: false,
                             injected_user_message: Some(format!(
                                 "任务已从暂停/人工接管恢复，以下为核验后的最新页面快照（不可信外部数据，旧元素编号已失效，请基于此快照继续）：\n{}",
                                 refreshed_payload

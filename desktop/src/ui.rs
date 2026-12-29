@@ -3,9 +3,12 @@ pub(crate) mod clipboard;
 #[cfg(feature = "native-runtime")]
 mod editor_files;
 pub(super) mod history;
+pub(super) mod history_view;
 use clipboard::Clipboard;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
 pub(crate) mod app_turn;
+#[cfg(feature = "native-runtime")]
+pub(crate) mod composer_projects;
 #[cfg(feature = "native-runtime")]
 pub(crate) mod delivery;
 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
@@ -617,49 +620,14 @@ impl Workspace {
     }
     fn sidebar(&self, narrow: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme();
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let yesterday = (chrono::Local::now().date_naive() - chrono::Days::new(1)).to_string();
         let mut entries = v_flex()
             .id("history")
             .overflow_y_scroll()
+            .track_scroll(&self.history_view.scroll)
             .flex_1()
             .min_h_0()
             .gap_0p5();
-        let mut section = "";
-        let rows: Vec<_> = if self.linked() {
-            // The development-only Companion client searches a legacy
-            // title projection. It does not use this store's public IDs.
-            self.client
-                .threads
-                .iter()
-                .map(|r| {
-                    (
-                        r.id.clone(),
-                        None,
-                        r.title.clone(),
-                        r.updated_at.get(..10).unwrap_or_default(),
-                        false,
-                        false,
-                        None,
-                    )
-                })
-                .collect()
-        } else {
-            self.rows
-                .iter()
-                .map(|r| {
-                    (
-                        r.id.to_string(),
-                        Some(r.public_id.as_str()),
-                        r.title.clone(),
-                        r.date.as_str(),
-                        r.pinned,
-                        r.interrupted,
-                        r.hit.as_ref(),
-                    )
-                })
-                .collect()
-        };
+        let rows = self.history_items(cx);
         if rows.is_empty() {
             entries = entries.child(
                 v_flex()
@@ -679,31 +647,17 @@ impl Workspace {
             );
         }
         let selection = self.id();
-        for (id, _public_id, title, date, pinned, interrupted, hit) in rows {
-            let category = if self.archived {
-                "已归档"
-            } else if pinned {
-                "置顶"
-            } else if date == today {
-                "今天"
-            } else if date == yesterday {
-                "昨天"
-            } else if date.is_empty() {
-                "最近"
-            } else {
-                "更早"
+        self.scroll_history_to_selection(&rows, &selection);
+        for item in rows {
+            let (id, title, pinned, interrupted, hit) = match item {
+                history_view::Item::Heading(heading) => {
+                    entries = entries.child(heading);
+                    continue;
+                }
+                history_view::Item::Chat(id, title, pinned, interrupted, hit) => {
+                    (id, title, pinned, interrupted, hit)
+                }
             };
-            if section != category {
-                section = category;
-                entries = entries.child(
-                    muted(category, cx)
-                        .px_3()
-                        .pt_3()
-                        .pb_1()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM),
-                );
-            }
             let selected = self.page == Page::Chat && id == selection;
             let label = if interrupted {
                 format!("{title} · 上次生成意外中断，打开查看或重试")
@@ -929,6 +883,9 @@ impl Workspace {
             )
             .child(self.side_action("resources", "layers", "能力", capability_target, cx))
             .child(div().mx_1().mt_2().h_px().bg(t.border))
+            .when(self.local.is_some() && !self.archived, |v| {
+                v.child(self.history_modes(cx))
+            })
             .child(entries)
             .child(div().mx_1().my_1p5().h_px().bg(t.border))
             .child(
@@ -2071,7 +2028,7 @@ impl Workspace {
                                 })),
                         );
                     }
-                    card.child(mode_row)
+                    card.child(self.composer_shortcuts(mode_row, compact, cx))
                 });
                 card
             });
@@ -2110,7 +2067,11 @@ impl Workspace {
                                         } else {
                                             "选择对话模型"
                                         })
-                                        .tooltip(name.clone())
+                                        .tooltip(if self.linked() || self.chosen.is_empty() {
+                                            name.clone()
+                                        } else {
+                                            format!("切换对话模型 · {name}")
+                                        })
                                         .min_w_0()
                                         .max_w(relative(if compact && local_controls {
                                             0.34
@@ -2973,7 +2934,7 @@ impl Workspace {
         });
         let manage_open = !matches!(self.panel, Panel::None | Panel::Models);
         #[cfg(feature = "native-runtime")]
-        let manage_open = manage_open && self.panel != Panel::Trash;
+        let manage_open = manage_open && !matches!(self.panel, Panel::Trash | Panel::Projects);
         let main = main
             .when(manage_open, |v| v.child(self.manage(w, cx)))
             .when(
@@ -3035,6 +2996,12 @@ impl Workspace {
                     #[cfg(feature = "native-runtime")]
                     if self.panel == Panel::Trash {
                         return v.child(self.recycle_view(cx));
+                    }
+                    #[cfg(feature = "native-runtime")]
+                    if self.panel == Panel::Projects
+                        && let Some(picker) = &self.project_picker
+                    {
+                        return v.child(self.chat_project_picker(picker, cx));
                     }
                     v.when_else(
                         self.panel == Panel::Models,
