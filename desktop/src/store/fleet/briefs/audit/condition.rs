@@ -55,25 +55,56 @@ fn impossible_elapsed(claim: &str) -> Option<String> {
 }
 
 fn changes(question: &str, object: &str) -> bool {
-    [
-        "另一位",
-        "另一名",
-        "另一家",
-        "另一个",
-        "另一",
-        "其他",
-        "不同的",
-        "更换",
-        "换了",
-        "改用",
-        "新的",
-        "换成新的",
-    ]
-    .iter()
-    .any(|prefix| question.contains(&format!("{prefix}{object}")))
-        || ["变了", "变更", "变化", "改变", "不同"]
+    // A negated or queried change is not a changed object. Limit the hint
+    // to one clause. Never assert that an action actually took place.
+    question
+        .split(['。', '，', ',', '？', '?', '；', ';', '\n'])
+        .any(|clause| {
+            if !clause.contains(object)
+                || [
+                    "没",
+                    "无须",
+                    "无需",
+                    "未",
+                    "不",
+                    "别",
+                    "是否",
+                    "有没有",
+                    "要不要",
+                    "能否",
+                    "可以吗",
+                    "可否",
+                    "并非",
+                    "并无",
+                    "还是原",
+                    "并没有",
+                    "吗",
+                    "么",
+                ]
+                .iter()
+                .any(|word| clause.contains(word))
+            {
+                return false;
+            }
+            [
+                "另一位",
+                "另一名",
+                "另一家",
+                "另一个",
+                "另一",
+                "其他",
+                "更换",
+                "换了",
+                "改用",
+                "新的",
+                "换成新的",
+            ]
             .iter()
-            .any(|suffix| question.contains(&format!("{object}{suffix}")))
+            .any(|prefix| clause.contains(&format!("{prefix}{object}")))
+                || ["变了", "变更", "变化", "改变"]
+                    .iter()
+                    .any(|suffix| clause.contains(&format!("{object}{suffix}")))
+        })
 }
 
 pub(super) fn verify(finding: &mut Finding, doc: &Doc, parts: &[(String, &str)]) {
@@ -132,7 +163,14 @@ pub(super) fn verify(finding: &mut Finding, doc: &Doc, parts: &[(String, &str)])
     }
     for m in INVALIDATE.captures_iter(&doc.text) {
         let action = &saved[1];
-        if !m[2].ends_with(&saved[2]) || !m[2].contains(action) {
+        // Do not resolve a bare "original permission" to one of several
+        // permissions merely because their generic suffix matches.
+        if !m[2].ends_with(&saved[2])
+            || !m[2].contains(action)
+            || (action.is_empty()
+                && doc.text.matches(&saved[2]).count() > 1
+                && !doc.question.contains(&m[2]))
+        {
             continue;
         }
         let Some(object) = m[1]
@@ -143,7 +181,7 @@ pub(super) fn verify(finding: &mut Finding, doc: &Doc, parts: &[(String, &str)])
         };
         finding.verdict = "unknown".into();
         finding.reason = format!(
-            "{}题中「{object}」已变化，原文明列该变化使「{}」失效。请按变化后的条件复核。",
+            "{}原文明列「{object}」变化会使「{}」失效。请核对本次申请是否仍满足原条件。",
             time_gap
                 .as_deref()
                 .and_then(|s| s.split_once('。'))
@@ -216,6 +254,18 @@ mod tests {
         }
         doc.question = "同一收件人换了附件，还可以吗？".into();
         assert_eq!(check(&doc, claim).verdict, "unknown");
+        for q in [
+            "没有更换收件人，原许可还能用吗？",
+            "未更换收件人。",
+            "是否更换收件人？",
+            "收件人变化了吗？",
+        ] {
+            doc.question = q.into();
+            assert_eq!(check(&doc, claim).verdict, "supports");
+        }
+        doc.text.push_str("\n编辑许可不受收件人变化影响。");
+        doc.question = "更换收件人后原编辑许可还能用吗？".into();
+        assert_eq!(check(&doc, claim).verdict, "supports");
         doc.question = "同一收件人和附件，是否仍有效？".into();
         assert_eq!(check(&doc, claim).verdict, "supports");
     }

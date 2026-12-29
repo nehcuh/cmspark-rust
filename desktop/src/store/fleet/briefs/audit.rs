@@ -220,13 +220,21 @@ impl Brief {
         // Restrict the review to the assertion's own predicate when the
         // question also asks about a different property of the same noun.
         static LOCATION_ONLY: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"^(?:请|需|须|要|需要|必须)?在[\p{Han}A-Za-z0-9_]{2,32}(?:中|里|上|内)(?:进行|完成)?(?:确认|批准|审核|审批|领取|验证|提交|操作)[。；！.!;]?$").unwrap()
+            Regex::new(r"^(?:请|需|须|要|需要|必须)?在[\p{Han}A-Za-z0-9_]{2,32}(?:中|里|上)(?:进行|完成)?(?:确认|批准|审核|审批|领取|验证|提交|操作)[。；！.!;]?$").unwrap()
         });
         let segments = claims(&answer.answer);
         let places: Vec<_> = segments
             .iter()
             .enumerate()
-            .filter(|(_, c)| LOCATION_ONLY.is_match(c.trim()))
+            .filter(|(_, c)| {
+                LOCATION_ONLY.is_match(c.trim())
+                    && ![
+                        "秒", "分钟", "小时", "期限", "时限", "时间", "日内", "当日", "当天",
+                        "期间", "之前", "之后",
+                    ]
+                    .iter()
+                    .any(|term| c.contains(term))
+            })
             .map(|(i, _)| (i + 1).to_string())
             .collect();
         let focus_note = if places.is_empty() {
@@ -573,6 +581,14 @@ mod tests {
                 .contains("id 1 只陈述在何处做什么")
         );
         assert!(!b.evidence_prompt(1).contains("只陈述在何处做什么"));
+        for timed in ["在45秒内提交。", "在五分钟内确认。", "在有效期限中操作。"]
+        {
+            a.answer = timed.into();
+            assert!(
+                !b.audit_prompt(1, &a, Some(&[]))
+                    .contains("只陈述在何处做什么")
+            );
+        }
         let parts = claims(text);
         assert_eq!(parts.concat(), text);
         assert_eq!(parts.len(), 3);
