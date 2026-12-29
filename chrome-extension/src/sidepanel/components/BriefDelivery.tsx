@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react"
 import { useBriefDelivery } from "../hooks/useBriefDelivery"
 import {
-  auditMode, auditScope, blank, characters, flagged, formatBrief, methods, phases, unresolved, verdict,
+  auditMode, auditScope, blank, characters, flagged, formatBrief, methods, phases, splitCalls, splitCandidates, unresolved, verdict,
   type Brief, type Finding, type Item, type Material, type Run,
 } from "../utils/brief-delivery"
 import { tokens } from "../ui/tokens"
@@ -133,9 +133,7 @@ function Review({ preview, draft, edit, busy, send }: Session) {
       <div style={s.muted}>{task.criteria}</div>
       <Source doc={draft.docs[i]} />
     </div>)}
-    {draft.docs.some(d => d.claim.trim()) && <div style={s.note}>仅核查填写了待核说法的材料。待核说法只在核查时发出。
-      {draft.review === "independent" ? "独立核查不接收初答。" : "自查会收到初答。"}
-    </div>}
+    {draft.docs.some(d => d.claim.trim()) && <ClaimScope review={draft.review} />}
     <div style={s.row}>
       <button type="button" style={s.button} data-testid="brief-edit" onClick={() => edit(draft)}>返回修改</button>
       <button type="button" style={s.primary} data-testid="brief-start" onClick={() => void send("start")}>
@@ -143,6 +141,12 @@ function Review({ preview, draft, edit, busy, send }: Session) {
       </button>
     </div>
   </>
+}
+
+function ClaimScope({ review }: Pick<Brief, "review">) {
+  return <div style={s.note}>仅核查填写了待核说法的材料。待核说法只在核查时发出。
+    {review === "independent" ? "独立核查不接收初答。" : "自查会收到初答。"}
+  </div>
 }
 
 function AuditScope({ review }: Pick<Brief, "review">) {
@@ -196,12 +200,63 @@ function Source({ doc }: { doc: Material }) {
   </details>
 }
 
+export function SplitPreview({ run, indices, select, cancel, confirm }: {
+  run: Run; indices: number[]; select: (indices: number[]) => void; cancel: () => void; confirm: () => void
+}) {
+  const { goal, docs, review } = run.brief
+  const candidates = splitCandidates(run)
+  const calls = splitCalls(run, indices)
+  const heading = useRef<HTMLDivElement>(null)
+  useEffect(() => { heading.current?.focus() }, [])
+  return <div data-testid="brief-split-preview" style={s.card}>
+    <div style={s.row} ref={heading} tabIndex={-1}>
+      <strong>逐件补做 · 选择缺答</strong>
+      <button type="button" style={s.link} data-testid="brief-split-cancel" onClick={cancel}>取消</button>
+    </div>
+    <div>发送至本机连接 <bdi>{run.receiver}</bdi>，服务仍可能转发。</div>
+    <div style={s.note}>只发勾选的材料。每份单独阅读，多份并行。未选、已有初答和已交付的材料保持原样。</div>
+    <strong>共同要求</strong>
+    <div style={s.body}>{goal}</div>
+    {candidates.map(i => {
+      const doc = docs[i]
+      const checked = indices.includes(i)
+      return <div key={i} style={s.finding}>
+        <label style={{ cursor: "pointer" }}>
+          <input type="checkbox" data-testid={"brief-split-select-" + i} checked={checked}
+            onChange={() => select(candidates.filter(j => j === i ? !checked : indices.includes(j)))} />
+          <strong>{i + 1}. <bdi>{doc.title}</bdi></strong>
+        </label>
+        {checked && <>
+          {doc.question && <div style={s.body}>问题 · {doc.question}</div>}
+          {doc.claim.trim() && <div style={s.body}>待核说法 · {doc.claim}</div>}
+          <details>
+            <summary style={s.link}>查看原文（{characters(doc.text)} 字）</summary>
+            <div style={s.body}>{doc.text}</div>
+          </details>
+        </>}
+      </div>
+    })}
+    {!!calls && (auditMode(review) ? <AuditScope review={review} />
+      : indices.some(i => docs[i].claim.trim()) ? <ClaimScope review={review} />
+      : <div style={s.note}>所选材料只作答，不另发核查。</div>)}
+    <div style={s.row}>
+      <strong role="status">{calls ? "已选 " + indices.length + " 份 · 最多 " + calls + " 次请求" : "请至少选择一份"}</strong>
+      <button type="button" style={s.primary} data-testid="brief-split-confirm" disabled={!calls} onClick={confirm}>确认逐件补做</button>
+    </div>
+  </div>
+}
+
 export function Results({ session, run, disabled }: { session: Pick<Session, "send">; run: Run; disabled: boolean }) {
   const [confirm, setConfirm] = useState(false)
+  const [split, setSplit] = useState<{ run: Run; indices: number[] }>()
+  // Even refreshing the same attempt replaces the receipt the user reviewed.
+  const selection = !disabled && split?.run === run ? split.indices : undefined
+  useEffect(() => { if (disabled) setSplit(undefined) }, [disabled])
   const [copy, setCopy] = useState<{ value: string; manual: boolean }>()
   const { send } = session
   const { brief, items, running } = run
   const pending = items.filter(unresolved)
+  const candidates = splitCandidates(run)
   const auditing = auditMode(brief.review)
   const counts = items.map(item => flagged(item).length)
   const concerns = counts.reduce((a, b) => a + b, 0)
@@ -215,7 +270,7 @@ export function Results({ session, run, disabled }: { session: Pick<Session, "se
     } catch { setCopy({ value: output, manual: true }) }
   }
   return <div data-testid="brief-state" data-running={running} data-run-id={run.run_id}>
-    <div style={s.note}>{methods[brief.mode]} · <bdi>{run.receiver}</bdi>
+    <div style={s.note}>{run.separated ? (running ? "逐件补做中" : "上次逐件补做") : methods[brief.mode]} · <bdi>{run.receiver}</bdi>
       <div style={s.body}>{brief.goal}</div>
     </div>
     <div style={s.row}>
@@ -236,7 +291,7 @@ export function Results({ session, run, disabled }: { session: Pick<Session, "se
     </div>}
     {items.map((item, i) => {
       const doc = brief.docs[i]
-      const allowStop = running && brief.mode !== "direct" && !unresolved(item) && item.status !== "done"
+      const allowStop = running && (brief.mode !== "direct" || run.separated) && !unresolved(item) && item.status !== "done"
       const phase = auditing && item.status === "checking" && brief.review === "audit" && item.evidence == null
         ? "独立取证中" : phases[item.status]
       return <div data-testid={"brief-item-" + i} key={i} data-status={item.status} style={s.card}
@@ -269,14 +324,24 @@ export function Results({ session, run, disabled }: { session: Pick<Session, "se
       </div>
     })}
     {!auditing && <div style={s.muted}>引文仅用于回查。请核对关键结论及适用条件。</div>}
-    {!running && !!pending.length && <div style={s.note}>仅向 <bdi>{run.receiver}</bdi> 重发上方未完成的材料与要求。有初答的仅补核查。
-      <button style={s.primary} type="button" disabled={disabled} data-testid="brief-retry"
-        onClick={() => void send("retry")}>确认补做 {pending.length} 份</button>
-    </div>}
+    {!running && !!pending.length && (selection
+      ? <SplitPreview run={run} indices={selection} select={indices => setSplit({ run, indices })}
+          cancel={() => setSplit(undefined)} confirm={() => void send("split", selection)} />
+      : <div style={s.note}>
+        向 <bdi>{run.receiver}</bdi> 按原方式补做全部未完成项。有初答的只补核查。
+        {!!candidates.length && <div>{pending.length === 1 ? "仅剩一份缺答，两种方式都只发这一份。"
+          : candidates.length === 1 ? "逐件补做只发缺答的那一份。" : "原方式一起阅读缺答材料。逐件补做可选范围，分开阅读。"}</div>}
+        <div style={s.row}>
+          {!!candidates.length && <button style={s.button} type="button" disabled={disabled} data-testid="brief-split"
+            onClick={() => { setConfirm(false); setSplit({ run, indices: candidates }) }}>逐件补做</button>}
+          <button style={s.primary} type="button" disabled={disabled} data-testid="brief-retry"
+            onClick={() => void send("retry")}>确认补做 {pending.length} 份</button>
+        </div>
+      </div>)}
     <div style={s.row}>
       {items.some(item => item.answer) && <button style={s.button} type="button" data-testid="brief-copy"
         onClick={copyAnswer}>{concerns ? "复制初答和疑点" : done === items.length ? "复制合并稿" : "复制已有结果"}</button>}
-      {!running && !confirm && <button type="button" style={s.link} data-testid="brief-clear" disabled={disabled}
+      {!running && !confirm && !selection && <button type="button" style={s.link} data-testid="brief-clear" disabled={disabled}
         onClick={() => setConfirm(true)}>清空交付</button>}
     </div>
     {copy?.value === output && <div role="status">{copy.manual ? <>

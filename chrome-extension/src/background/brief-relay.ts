@@ -8,7 +8,7 @@ type Client = {
 }
 type Reply = (message: unknown) => void
 const unavailable = { error: "尚未收到桌面回执，请刷新核对。未自动重发。" }
-const actions = ["brief.status", "brief.preview", "brief.start", "brief.stop", "brief.retry", "brief.clear"]
+const actions = ["brief.status", "brief.preview", "brief.start", "brief.stop", "brief.retry", "brief.split", "brief.clear"]
 
 // Material, review token and responses belong only to this requesting document.
 // Don't publish them on the runtime event bus or queue commands across sockets.

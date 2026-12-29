@@ -3,8 +3,10 @@ import assert from "node:assert/strict"
 import React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { createBriefRelay } from "../src/background/brief-relay"
-import { Results } from "../src/sidepanel/components/BriefDelivery"
-import { validateBrief, formatBrief, readBriefState, readBriefPlan, type Brief, type Run } from "../src/sidepanel/utils/brief-delivery"
+import { Results, SplitPreview } from "../src/sidepanel/components/BriefDelivery"
+import {
+  validateBrief, formatBrief, readBriefState, readBriefPlan, readBriefRetry, splitCalls, splitCandidates, type Brief, type Run,
+} from "../src/sidepanel/utils/brief-delivery"
 
 const sender = { id: "agent", url: "chrome-extension://agent/sidepanel.html" }
 function rejects(read: () => unknown) {
@@ -30,9 +32,9 @@ test("private material commands require a native connected workspace and never s
   }
   assert.equal(sent.length, 0)
   assert.ok(replies.every(r => r.error))
-  const forward = () => {
+  const forward = (request = frame) => {
     replies.length = 0
-    assert.equal(relay.forward(frame, sender, "agent", client, respond), true)
+    assert.equal(relay.forward(request, sender, "agent", client, respond), true)
     assert.equal(replies.length, 0)
     return { type: "brief.state", id: sent.at(-1).id, thread_id: "T", run: null }
   }
@@ -43,6 +45,13 @@ test("private material commands require a native connected workspace and never s
   assert.equal(replies.length, 1)
   relay.receive({ ...forward(), thread_id: "U" })
   assert.ok(replies[0].error)
+  const split = { ...frame, type: "brief.split", run_id: "before", indices: [0, 2] }
+  const started = forward(split)
+  assert.deepEqual(sent.at(-1), { ...split, id: started.id })
+  relay.receive(good)
+  assert.equal(replies.length, 0)
+  relay.receive(started)
+  assert.deepEqual(replies, [started])
   const stale = forward()
   alive = false
   relay.receive(stale)
@@ -126,6 +135,78 @@ const renderRun = (run: Run) => renderToStaticMarkup(React.createElement(Results
   run, disabled: false, session: { send: async () => {} },
 }))
 const readAudit = (run: Run) => readBriefState({ type: "brief.state", run }, "test")!
+
+const incomplete = {
+  ...audited, separated: false, brief: { ...brief, mode: "direct" as const },
+  items: [
+    { answer: null, check: null, status: "failed" as const, error: "缺答", elapsed_ms: 10 },
+    { answer: null, check: null, status: "stopped" as const, error: "已停止", elapsed_ms: 10 },
+  ],
+}
+test("only supported direct batches with missing drafts offer separate recovery", () => {
+  const page = renderRun(incomplete)
+  assert.match(page, /brief-split"/)
+  assert.match(page, /brief-retry"/)
+  assert.doesNotMatch(page, /brief-split-preview|brief-split-confirm/)
+  const { separated, ...legacy } = incomplete
+  const saved = { ...incomplete.items[1], answer: { answer: "保留", quote: "" } }
+  for (const other of [legacy, { ...incomplete, brief }, { ...incomplete, running: true },
+    { ...incomplete, brief: { ...incomplete.brief, docs: [doc] }, items: [incomplete.items[0]] },
+    { ...incomplete, items: [saved, saved] }]) {
+    assert.doesNotMatch(renderRun(other), /brief-split"/)
+  }
+  const one = renderRun({ ...incomplete, separated: true, items: [incomplete.items[0], saved] })
+  assert.match(one, /brief-split"/)
+  assert.match(one, /确认补做 2 份/)
+  const active: Run = { ...incomplete, separated: true, running: true,
+    items: [{ ...incomplete.items[0], status: "answering" }, saved] }
+  assert.match(renderRun(readAudit(active)), /brief-stop-0/)
+  assert.doesNotMatch(renderRun(active), /brief-stop-1|brief-retry|brief-split"/)
+})
+
+test("separate preview limits disclosure and request counts to the selected missing answers", () => {
+  const run: Run = { ...incomplete, brief: { ...incomplete.brief, docs: [
+    { ...doc, question: "开业了吗？" }, brief.docs[1],
+    { ...doc, title: "保留初答", text: "不得重发" }, { ...doc, title: "已交付", text: "已完成的原文" },
+  ] }, items: [...incomplete.items, { ...incomplete.items[0], answer: { answer: "有初答", quote: "" } },
+    { ...incomplete.items[0], status: "done", answer: { answer: "已交付", quote: "" } }] }
+  const preview = (indices: number[]) => renderToStaticMarkup(React.createElement(SplitPreview, {
+    run, indices, select: () => {}, cancel: () => {}, confirm: () => {},
+  }))
+  assert.deepEqual(splitCandidates(run), [0, 1])
+  for (const invalid of [[], [0, 0], [1, 0], [-1], [0, 1.5], [2], [3], [4]]) assert.equal(splitCalls(run, invalid), 0)
+  const both = preview([0, 1])
+  assert.match(both, /brief-split-cancel/)
+  assert.match(both, /local[\s\S]*查找进度[\s\S]*开业了吗？[\s\S]*原件第一份[\s\S]*昨天开业[\s\S]*原件第二份/)
+  assert.match(both, /独立核查不接收初答[\s\S]*最多 3 次请求/)
+  assert.doesNotMatch(both, /brief-split-select-[23]|不得重发|已完成的原文/)
+  const first = preview([0])
+  assert.match(first, /只作答[\s\S]*最多 1 次请求/)
+  assert.doesNotMatch(first, /原件第二份|昨天开业/)
+  assert.match(preview([1]), /最多 2 次请求/)
+  assert.match(preview([]), /brief-split-confirm" disabled/)
+  for (const review of ["audit", "audit_self"] as const) {
+    const audit = { ...incomplete, brief: { ...incomplete.brief, review, docs: brief.docs.map(d => ({ ...d, claim: "" })) } }
+    assert.equal(splitCalls(audit, [0, 1]), review === "audit" ? 6 : 4)
+  }
+})
+
+test("recovery rotates attempts and cannot swap recipients, material, or an unselected row", () => {
+  const next: Run = { ...incomplete, run_id: "new", separated: true, running: true,
+    items: [{ ...incomplete.items[0], status: "answering", error: "" }, incomplete.items[1]] }
+  const read = (run: Run) => readBriefRetry({ type: "brief.state", run }, incomplete, [0])
+  assert.deepEqual(read(next), next)
+  for (const change of [{ run_id: "test" }, { receiver: "other" }, { separated: false }, { separated: undefined },
+    { brief: { ...next.brief, goal: "新要求" } }, { items: [next.items[0], next.items[0]] }]) {
+    rejects(() => read({ ...next, ...change }))
+  }
+  rejects(() => readBriefState({ type: "brief.state", run: { ...incomplete, separated: "true" } }))
+  rejects(() => readAudit({ ...incomplete, brief, separated: true }))
+  const ordinary = { ...next, separated: false, items: [next.items[0], next.items[0]] }
+  const previous = { ...incomplete, separated: true }
+  assert.deepEqual(readBriefRetry({ type: "brief.state", run: ordinary }, previous), ordinary)
+  rejects(() => readBriefRetry({ type: "brief.state", run: next }, previous))
+})
 
 test("reviewing initial answers needs no supplied claim and never silently discards one", () => {
   assert.equal(validateBrief(audited.brief), "")

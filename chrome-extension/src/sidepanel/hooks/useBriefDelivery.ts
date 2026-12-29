@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react"
-import { emptyBrief, readBriefPlan, readBriefState, validateBrief, type Brief, type Plan, type Run } from "../utils/brief-delivery"
+import {
+  emptyBrief, readBriefPlan, readBriefRetry, readBriefState, splitCalls, validateBrief, type Brief, type Plan, type Run,
+} from "../utils/brief-delivery"
 
 const disconnected = "尚未收到桌面回执，请刷新核对。未自动重发。"
 const errors: Record<string, string> = {
@@ -9,7 +11,7 @@ const errors: Record<string, string> = {
   local_required: "请在桌面设置中选择本机模型。",
   storage_error: "无法读写交付记录，请检查桌面存储后刷新。",
 }
-type Action = "status" | "preview" | "start" | "stop" | "retry" | "clear"
+type Action = "status" | "preview" | "start" | "stop" | "retry" | "split" | "clear"
 
 // Each instance belongs to one selected thread on one connection. A status
 // poll never blocks Stop and cannot roll a later action back when it returns.
@@ -34,10 +36,11 @@ export function useBriefDelivery(thread: string) {
     setError("")
   }
 
-  async function send(action: Action, index?: number, poll = false) {
-    if (flight.current && (poll || flight.current !== "status" || action === "status")) return
+  async function send(action: Action, selection?: number | number[], poll = false) {
+    if (flight.current && (flight.current !== "status" || action !== "stop")) return
     if (action !== "status" && uncertain) return
     const fields: Record<string, unknown> = {}
+    const indices = action === "split" && Array.isArray(selection) ? selection : undefined
     if (action === "preview" || action === "start") {
       if (run !== null) return
       const invalid = validateBrief(draft)
@@ -50,7 +53,14 @@ export function useBriefDelivery(thread: string) {
     } else if (action !== "status") {
       if (!run) return
       fields.run_id = run.run_id
-      if (action === "stop" && index !== undefined) fields.index = index
+      if (action === "stop" && selection !== undefined) {
+        if (typeof selection !== "number") return
+        fields.index = selection
+      }
+      if (action === "split") {
+        if (!indices || !splitCalls(run, indices)) return
+        fields.indices = indices
+      }
     }
     const owner = ++generation.current
     flight.current = action
@@ -66,8 +76,10 @@ export function useBriefDelivery(thread: string) {
         return
       }
       const expected = action === "stop" || poll ? run?.run_id : undefined
-      const next = readBriefState(reply, expected)
-      if (action === "clear" ? next !== null : (action === "start" || action === "retry") && next === null) throw Error(disconnected)
+      const next = run && (action === "retry" || action === "split")
+        ? readBriefRetry(reply, run, indices)
+        : readBriefState(reply, expected)
+      if (action === "clear" ? next !== null : action === "start" && next === null) throw Error(disconnected)
       setPreview(undefined)
       setRun(next)
       setUncertain(false)

@@ -12,7 +12,7 @@ export type Item = {
   error: string
   elapsed_ms: number
 }
-export type Run = { run_id: string; receiver: string; brief: Brief; running: boolean; items: Item[]; elapsed_ms: number }
+export type Run = { run_id: string; receiver: string; brief: Brief; running: boolean; separated?: boolean; items: Item[]; elapsed_ms: number }
 export const phases = { waiting: "等待中", answering: "作答中", checking: "核查中", done: "已交付", failed: "未完成", stopped: "已停止" }
 export const verdict = { supports: "找到支持依据", contradicts: "找到反证", unknown: "依据不足" }
 export const methods = { direct: "单助手 · 一起阅读", serial: "分开阅读 · 逐份处理", parallel: "分开阅读 · 并行处理" }
@@ -20,6 +20,25 @@ export const blank = (): Material => ({ title: "", text: "", question: "", claim
 export const emptyBrief = (): Brief => ({ goal: "", docs: [blank()], mode: "direct", review: "independent" })
 export const characters = (s: string) => [...s].length
 export const unresolved = (i: Item) => i.status === "stopped" || i.status === "failed"
+
+export function splitCandidates(run: Run) {
+  // Older desktops do not advertise the attempt flag or accept brief.split.
+  if (run.separated === undefined || run.running || run.brief.mode !== "direct" || run.items.length < 2) return []
+  return run.items.flatMap((item, i) => unresolved(item) && item.answer === null ? [i] : [])
+}
+
+// Invalid selections authorize no work. Never silently drop, reorder or add a source.
+export function splitCalls(run: Run, indices: number[]) {
+  const allowed = splitCandidates(run)
+  let calls = 0, previous = -1
+  for (const i of indices) {
+    if (!allowed.includes(i) || i <= previous) return 0
+    previous = i
+    const { review, docs } = run.brief
+    calls += review === "audit" ? 3 : review === "audit_self" || docs[i].claim.trim() ? 2 : 1
+  }
+  return calls
+}
 
 export function validateBrief(brief: Brief) {
   if (!brief.goal.trim()) return "请写下需要交付的内容。"
@@ -127,7 +146,9 @@ export function readBriefState(msg: any, expected?: string): Run | null {
       !time(run.elapsed_ms) || !filled(b?.goal) || !Object.hasOwn(methods, b.mode) ||
       !["self","independent","audit","audit_self"].includes(b.review) ||
       !Array.isArray(b.docs) || b.docs.some((d: any) => !filled(d?.title) || !filled(d.text) || !string(d.question) || !string(d.claim)) ||
-      validateBrief(b) || !Array.isArray(run.items) || run.items.length !== b.docs.length) throw Error(bad)
+      validateBrief(b) || !Array.isArray(run.items) || run.items.length !== b.docs.length ||
+      (run.separated !== undefined && typeof run.separated !== "boolean") ||
+      (run.separated && (b.mode !== "direct" || b.docs.length < 2))) throw Error(bad)
   for (const [i, item] of run.items.entries()) {
     const a = item?.answer, c = item?.check
     if (!Object.hasOwn(phases, item?.status) || !time(item.elapsed_ms) || !string(item.error) ||
@@ -138,6 +159,18 @@ export function readBriefState(msg: any, expected?: string): Run | null {
     validateAudit(item, b.docs[i].text, b.review)
   }
   return run
+}
+
+export function readBriefRetry(msg: unknown, before: Run, indices?: number[]) {
+  const next = readBriefState(msg)
+  if (!next || next.run_id === before.run_id || next.receiver !== before.receiver ||
+      !!next.separated !== !!indices || (indices && !splitCalls(before, indices)) ||
+      JSON.stringify(next.brief) !== JSON.stringify(before.brief)) throw Error(bad)
+  for (const [i, item] of before.items.entries()) {
+    const retrying = indices ? indices.includes(i) : unresolved(item)
+    if (!retrying && JSON.stringify(next.items[i]) !== JSON.stringify(item)) throw Error(bad)
+  }
+  return next
 }
 
 // Partial results remain usable. Don't lose missing rows, outstanding checks
