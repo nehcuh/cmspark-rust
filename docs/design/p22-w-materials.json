@@ -1,0 +1,143 @@
+[
+  {
+    "id": "W1",
+    "goal": "帮试点工程师准备三条可以单独发到项目群的答复。给出填报或查找时用得到的具体信息，保留影响结果的限制。",
+    "docs": [
+      {
+        "title": "变更前的运行态资料",
+        "question": "我刚抓取了一份 CMDB 清单。填 runtime 时要交哪些内容，可以拿抓取时刻来算新鲜度吗？默认的有效期是多久？",
+        "text": "## 变更必需材料\n\n- target：目标业务系统及环境的网页证据。\n- release：DevOps 发布 ID、版本、commit、build；引用应同时含当前发布/版本和构建对应关系。\n- artifact：制品 ID、版本、digest、build；build 必须与 release 一致。\n- architecture：系统 ID、revision、完整依赖集合、精确影响说明。架构系统@revision 是本地派生身份。\n- runtime：CMDB 系统、环境、完整资产集合和源业务更新时间。采集时刻不能代替业务更新时间；默认运行态时效 15 分钟。\n- release_artifact、architecture_target、runtime_target：锁定来源绑定支持双方身份，或引用已有人工映射。模型不能新建 mapping_id 或用布尔确认。\n\n运行态未采集就是缺失。仅锁定试点契约明确允许不适用且未提交运行态材料时，核对器可显示带理由的不适用；不得填 N/A 绕过。材料不等于变更申请已提交。",
+        "claim": ""
+      },
+      {
+        "title": "研发关联里的代码材料",
+        "question": "开发在本机编辑器里写完了，没开 PR。关联 code 要提供哪些引用？没开 PR 能交这部分吗，后来补 PR 又该对上哪次提交？",
+        "text": "## 研发关联必需材料\n\n- requirement：需求 ID、revision 和完整验收标准原文集合。\n- story：单独 story_draft_text 是创作文字，明确标“故事草稿”；story.requirement_id/acceptance_criteria 仍引用真实需求来源，不能声称已在平台创建。\n- code：代码平台 repository、commit、requirement 引用；PR 可选，但提供时需引用对应 head commit。用户本地写码可以继续使用原编辑器，不要求安装终端 Agent。\n- tests：用例集合、需求/commit、run、outcome、源更新时间及标准到用例的映射。只有试点 pass_values 中的结果才满足材料齐备条件。\n- defects：状态、完整缺陷 ID 集合、需求引用。没有找到缺陷不能推断“无缺陷”。",
+        "claim": ""
+      },
+      {
+        "title": "在线商店的服务搜索",
+        "question": "我在 MCP Registry 填了 @组织/包名。目录会收到哪部分，完整名称在哪里匹配？想排查漏掉的条目，还要知道它从哪些结果中选。",
+        "text": "| 选择的来源 | 操作 | 核对内容 |\n| --- | --- | --- |\n| [MCP Registry](https://github.com/modelcontextprotocol/registry/blob/main/docs/reference/api/openapi.yaml) | 搜索服务名，如 `github` 或 `server-filesystem`。填写 `@组织/包名` 时只把斜杠后的包名发给所选目录，再在本机匹配完整标识。自定义目录需以 `/v0.1/servers` 结尾 | 在首批 50 个结果中查找活动的最新条目。远程服务支持无需自定义请求头或变量的 Streamable HTTP。点「查看远程连接」核对来源和地址。本机 npm 包仅展示 stdio 条目，可查看说明、选择本机 Node 并预览启动参数。搜索结果受目录收录和匹配方式限制 |\n| [mcp.so](https://mcp.so/remote-servers) | 选「mcp.so → 打开网页」，在网站查找服务并复制远程端点，回到商店粘贴。也可粘贴仅含一个服务的 `mcpServers` JSON，该服务只允许 `url` 和可选的 `type`（`http` 或 `streamable-http`） | 点「核对端点」，仅在本机检查。请勿粘贴详情网页链接、密钥、命令或请求头 |",
+        "claim": ""
+      }
+    ],
+    "sources": [
+      {
+        "path": "desktop/assets/packs/change-material/skills/change-material-guide.md",
+        "revision": "db94909add71ba47c37f110107fa9766c2cf0d74",
+        "start_line": 19,
+        "end_line": 28,
+        "sha256": "4446f53b45e13d581a73657528cf564f43f300083778d4e0055495142d4d0f6f"
+      },
+      {
+        "path": "desktop/assets/packs/development-trace/skills/development-trace-guide.md",
+        "revision": "db94909add71ba47c37f110107fa9766c2cf0d74",
+        "start_line": 19,
+        "end_line": 25,
+        "sha256": "b0ae05fdd9029bb0de34aecd108bf368590045978b57854b219db77080023f13"
+      },
+      {
+        "path": "desktop/README.md",
+        "revision": "db94909add71ba47c37f110107fa9766c2cf0d74",
+        "start_line": 128,
+        "end_line": 131,
+        "sha256": "1e0a996da6bb8a61d33a7b7d7d84ebdb56f05a3c2bd96f84fa1ce977de99363a"
+      }
+    ]
+  },
+  {
+    "id": "W2",
+    "goal": "为工程例会准备三份核对意见。把结论限定在各自的记录内，写到下一位维护者能据此复核。",
+    "docs": [
+      {
+        "title": "浮窗切换的异常用例",
+        "question": "在测试里切换浮窗，旧持有者版本已到上限，新持有者的版本还能加。这个上限具体是多少？涉及旧持有者的写入应返回什么，持有者和版本号会怎样？",
+        "text": "# 会话输入权\n\n[桌面端扩展宿主](../desktop/src/host/browser.rs)用 [`cmspark-lease`](src/lib.rs) 协调侧栏与浮窗对会话的输入权。注册表按会话保存版本号，另存一个当前占用浮窗的会话标识。切换浮窗时直接找到原持有者，无需遍历历史会话。\n\n每次申请或释放都要提交当前版本号。过期请求返回 `RevisionMismatch` 和当前状态。切换前会检查新旧持有者的版本号是否都能递增。任一版本达到 `2^53 − 1` 时，涉及该版本的写入返回 `RevisionExhausted`，保留原有持有者和版本号。空会话标识返回 `EmptyThread`。\n\n## 在本仓库验证\n\n从 Cargo 工作区根目录运行以下命令。注册表只用 Rust 标准库，JSON 依赖用于测试示例。",
+        "claim": "切换浮窗时可以直接定位原来的持有者，不用遍历历史会话。"
+      },
+      {
+        "title": "发版值班交接",
+        "question": "变更已经推到 main。推版本标签前要等哪些检查，怎么确定检查和标签对应的是这批改动？请附上标签格式。",
+        "text": "- [chrome-extension](chrome-extension) 是独立可选的浏览器客户端。只有构建扩展和运行[配对验收](desktop/tests/integration)时才需要 Node。单独编译桌面无需安装扩展或检出其他仓库。\n- [拆分记录](docs/history/README.md) 说明源码来源与历史验收范围。请在本仓库提交原生桌面相关修改。\n\n## 发布\n\n先更新桌面工作区版本、扩展清单与锁、发行说明，再推送到 main。等待同一提交的桌面、扩展与配对检查完成。核对提交和版本后推送对应的 `vX.Y.Z` 标签。[发布工作流](.github/workflows/release.yml) 只取该提交在 main 上验证过的制品，复核 ZIP、FFmpeg 来源和草稿附件摘要后才公开。测试提交、分支和手动构建不会直接发版。",
+        "claim": "这次发布的配对检查比扩展检查晚结束。"
+      },
+      {
+        "title": "虚拟鼠标基线",
+        "question": "给演示负责人说明一下向下滚动那一项，首次动作的方向测得怎样？能否据此在演示稿写上页面已经往下移动？",
+        "text": "## 实测与限制\n\n在 Apple M5 Max、128 GB 统一内存、macOS 27.2.1、MLX 0.32.5 上运行。所有图像均由 `bench.py` 在内存中绘制，未调用真实屏幕、鼠标或账号。这里是对一个固定布局的小样本验证，无法推算真实应用的成功率。\n\n**虚拟鼠标基线**见 [measurement.json](measurement.json)。在 1280×800 画面中使用上游的会话、动作播放器和虚拟 30 Hz 时钟。四个同色按钮轮换 Save 的位置，记录第一次按下和释放。每项最多发起 10 次推理，除虚拟光标状态外画面静止。\n\n| 任务 | 观测结果 |\n| --- | --- |\n| 点击四个不同位置的 Save | 4/4 在目标内按下并释放 |\n| 向下滚动 | 首次滚动方向正确，未验证页面变化 |\n| 找不到 Print | 模型返回 impossible，未点击 |\n| 空白画面 | 10 次后仍未主动停止，全程未点击 |\n| 将 Project 拖到 Done | 起点正确，终点 (810, 241) 在目标上沿外 4 像素，失败 |",
+        "claim": "把 Project 拖到 Done 的测试中，指针起点和终点都命中了各自目标。"
+      }
+    ],
+    "sources": [
+      {
+        "path": "lease/README.md",
+        "revision": "db94909add71ba47c37f110107fa9766c2cf0d74",
+        "start_line": 1,
+        "end_line": 9,
+        "sha256": "a73e302d6f2157a07a5715a2b5ac902d61b3255a38d653fa5efb10329da71780"
+      },
+      {
+        "path": "README.md",
+        "revision": "db94909add71ba47c37f110107fa9766c2cf0d74",
+        "start_line": 64,
+        "end_line": 69,
+        "sha256": "28d86c0279cfd009de68bb293cb18f00f6289d9a756ec837484ddcb0705008a1"
+      },
+      {
+        "path": "verification/dexter/README.md",
+        "revision": "db94909add71ba47c37f110107fa9766c2cf0d74",
+        "start_line": 32,
+        "end_line": 44,
+        "sha256": "8b05d73d67eae67db8e3919d6806af7938cab2a5f076600c446f7e91df2a42f0"
+      }
+    ]
+  },
+  {
+    "id": "W3",
+    "goal": "分别答复三位桌面端用户，让每个人都清楚自己该检查什么，操作会有什么结果。",
+    "docs": [
+      {
+        "title": "独立版手动更新",
+        "question": "「检查更新」页面提示有新版本。我想知道什么样的包才允许保存，如果没有给我这台机器发包，界面会显示什么？",
+        "text": "| 设置 → 通用 → 登录时启动 | macOS 13 以上应用使用系统登录项。Linux 和 Windows 需先安装到当前用户目录。开关默认关闭。系统允许时下次登录打开主窗口 | macOS 状态由系统返回，Linux 和 Windows 只确认已登记的启动文件。登录不会自动开始录制或重放任务。此开关不改变集成版后台服务 |\n| 能力 → 工具与资料 → 程序与工具 → 命令行 → macOS 窗口操作 | 用户明确选择访达、预览、文本编辑或计算器，核对目标和动作后批准一次 | 仅支持无参数启动、激活和窗口显隐等固定动作。超时、进程替换或前台变化需重新核对 |\n| 设置 → 通用 → 检查更新 | 手动检查 GitHub 正式版本。仅允许保存匹配本机架构、更新版本且带 SHA-256 的独立 ZIP | 复核远端元数据并校验文件，禁止覆盖、自动解压和执行。未发布对应资产时只显示版本信息 |",
+        "claim": "下载校验成功后应用会自动解压并执行更新包。"
+      },
+      {
+        "title": "Mac 录制验收",
+        "question": "macOS 15 以上的录屏测试怎样选窗口？先后要试哪些声音条件和中断情形？",
+        "text": "### 录制的真机验收\n\n在非生产工作区使用签名应用和测试内容，不操作个人浏览器资料。每次记录 OS 版本、应用摘要、操作、可见结果和媒体轨道，避免收集录制正文或任何凭证。合成测试不替代以下项目。\n\n| 条件 | 操作与预期 |\n| --- | --- |\n| 首次权限 | 系统请求由操作者亲自决定。麦克风拒绝或系统选择器取消后不显示成功，开始前停止不留下可转写文件 |\n| 麦克风 | 在许可环境中读测试句，观察开始后停止、回放、时长及 WAV 格式。拔出测试设备后核对错误与保留片段 |\n| macOS 15 以上录屏 | 只选测试窗口，先播放合成声音，再测静音、加入麦克风和中途关闭源窗口。检查实际画面、声音、终止状态和文件权限。系统可能混合成单音轨，须回放确认两种来源 |\n| 转写和纪要 | 复核 TXT 时间与原音频。取消纪要时无外发，单次批准后复核来源、纪要引用与停止状态 |\n| 重开 | 强退后只可看到中断记录。不能自动重新录制、发送内容或执行外部动作 |",
+        "claim": "这次录屏验收拿到的文件中，系统声音和麦克风声音混在同一条音轨。"
+      },
+      {
+        "title": "工具历史导出",
+        "question": "我发起了操作历史导出，该回哪条连接确认？多久过期？等待批准时数据又变了，该怎么办？",
+        "text": "- 同名项目可以分别管理。迁入旧项目时，会按对话编号和创建时间核对成员。再次导入保留你在本机调整过的分组。\n- 会议画面分析失败时，在原会议点「核对待重试画面」。重新核对画面、相邻转写和接收方后再确认。本次授权结束后不能直接重试。\n- 桌面可把一份已保存的转写稿只读分享给当前唯一配对的扩展，5 分钟后失效。提前撤销可以关闭预览，无法收回已经复制的内容。授予文本导入、文件转写和麦克风录制的入口相互独立。\n- 历史面板记录工具名称、结果和耗时。工具参数、网址、正文和返回值不进入该操作表。导出前需在发起请求的连接中确认，45 秒后过期。审批期间数据变更需要重新发起。\n- macOS 的终端标签页可在本机确认后显示只读内容。键盘操作仍留在桌面。切换对话或断开连接后需要重新授权。",
+        "claim": "操作表会记录工具名称、结果和耗时，工具参数和返回值不会进入该表。"
+      }
+    ],
+    "sources": [
+      {
+        "path": "desktop/README.md",
+        "revision": "db94909add71ba47c37f110107fa9766c2cf0d74",
+        "start_line": 496,
+        "end_line": 498,
+        "sha256": "d5ee6cf4b1c2a6446a23e39de563efcc2d60408a9e565e5071a7a64da36cf0e3"
+      },
+      {
+        "path": "desktop/README.md",
+        "revision": "db94909add71ba47c37f110107fa9766c2cf0d74",
+        "start_line": 578,
+        "end_line": 588,
+        "sha256": "438b24094c23fa40987aa6f911dad26f2184c687d2f5f6a5c4d4360b5c26e01a"
+      },
+      {
+        "path": "desktop/README.md",
+        "revision": "db94909add71ba47c37f110107fa9766c2cf0d74",
+        "start_line": 324,
+        "end_line": 328,
+        "sha256": "c4930593c5ce86db759393cd49557b797ea758e50692b82064537095a7c2981c"
+      }
+    ]
+  }
+]

@@ -8,7 +8,7 @@ import { wait } from "./installed-chrome-pipe.mjs"
 
 export const model = "fixture"
 const real = process.argv.includes("--real-brief")
-const cases = JSON.parse(readFileSync(new URL("../../../docs/design/p22-u-materials.json",import.meta.url)))
+const cases = JSON.parse(readFileSync(new URL("../../../docs/design/p22-w-materials.json",import.meta.url)))
 const sample = {
   id:"warmup", goal:"逐项回答开放时间，保留限制条件。",
   docs:[
@@ -41,7 +41,12 @@ export function verifyScope(request, spec, arm) {
   assert.equal(new Set(docs.map(d=>d.source)).size, docs.length)
   for(const doc of docs) {
     const {title,text,question,claim} = spec.docs[doc.source-1]
-    const allowed = {title,text,source:doc.source}
+    assert.equal(doc.passages.map(([token,part],i)=>{
+      assert.equal(token,"@"+doc.source+"."+(i+1))
+      assert([...part].length<=140)
+      return part
+    }).join(""),text)
+    const allowed = {title,passages:doc.passages,source:doc.source}
     if(!checking) allowed.question=question
     if(checking) {
       assert(claim)
@@ -93,9 +98,9 @@ export async function receive(request) {
     } else {
       const late=docs[0].source===2 && job.calls.filter(c=>c.ids[0]===2).length===1
       await delay(late ? 5500 : 500)
-      content=JSON.stringify({items:docs.map(({source,text})=>checking ?
-        {source,verdict:source===3?"contradicts":"supports",reason:text,quote:text} :
-        {source,answer:late?"旧请求":text,quote:text})})
+      content=JSON.stringify({items:docs.map(({source,passages:[[quote,text]]})=>checking ?
+        {source,verdict:source===3?"contradicts":"supports",reason:text,quote} :
+        {source,answer:late?"旧请求":text,quote})})
     }
     call.end=now()-job.start
     return {content,fixtureLabel:checking?"check":"answer"}
@@ -179,7 +184,8 @@ export function pilotSteps({steps,pipe,panel,dom,tap,visible,idle,compose,outcom
     const get=id=>el(id)?.innerText||""
     return {running:el("state")?.dataset.running,items:[0,1,2].map(i=>({
       status:el("item-"+i)?.dataset.status,answer:get("answer-"+i),quote:get("answer-quote-"+i),
-      verdict:el("verdict-"+i)?.dataset.verdict||"",reason:get("reason-"+i),check_quote:get("check-quote-"+i)
+      verdict:el("verdict-"+i)?.dataset.verdict||"",reason:get("reason-"+i),check_quote:get("check-quote-"+i),
+      problem:["引文无法","回复格式","模型未完整"].find(tag=>get("item-"+i).includes(tag))||""
     }))}
   })()`)
   async function finished() {
@@ -245,7 +251,12 @@ export function pilotSteps({steps,pipe,panel,dom,tap,visible,idle,compose,outcom
       const r=await run(sample,arm,0)
       console.log("WARM",r.items.map(i=>[i.status,i.verdict]),r.calls.map(c=>[c.input,c.output,c.limit,c.finish]))
       assert(r.items.every(i=>i.status==="done"))
+      assert.deepEqual(r.items.map(i=>i.verdict),["supports","","contradicts"])
     }
+  })
+  if(process.argv.includes("--repeat-failure"))steps.set("regression",async()=>{
+    const [prior]=JSON.parse(readFileSync(new URL("../../../docs/design/p22-u-materials.json",import.meta.url)))
+    for(const arm of ["D","P"])await run(prior,arm,0)
   })
   steps.set("trial",async()=>{
     const order=["DSP","SPVD","PVDS"]
