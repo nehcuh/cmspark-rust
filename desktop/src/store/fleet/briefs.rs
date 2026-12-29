@@ -43,7 +43,7 @@ pub(crate) struct Check {
 }
 
 const INVALID: &str = "回复格式或材料编号不符，未采用。请检查资料后重试。";
-const NO_SUPPORT: &str = "引文无法在对应材料中逐字核对，未采用。请检查原文后重试。";
+const NO_SUPPORT: &str = "模型回复中的引文无法在对应材料中逐字核对，未采用。可核对发送范围后补做。";
 const INSUFFICIENT: &str = "材料不足";
 
 // Invalid envelopes, mismatched sources or mixed phases invalidate the whole
@@ -266,7 +266,7 @@ impl Brief {
             data["goal"] = json!(self.goal);
         }
         let references = if check.is_none() {
-            "每一问都要有对应的原文编号。把直接支持各问答案的本份片段编号（含 @）按问合并到 quote，用英文逗号隔开，去重，最多 6 个。提交前逐问核对，答案中的操作名称和状态标记也要能在所引原文中查到。"
+            "每一问都要有对应的原文编号。quote 只能填本份片段编号（保留 @），不要附原文、标题或说明。按问合并直接支持答案的编号，用英文逗号隔开，去重，最多 6 个。提交前逐问核对，答案中的操作名称和状态标记也要能在所引原文中查到。"
         } else {
             "quote 填本份最能直接证明结论的一个片段编号（含 @）。"
         };
@@ -507,6 +507,7 @@ mod tests {
         assert!(check.contains(hidden));
         assert!(initial.contains("每一问都要有对应的原文编号"));
         assert!(!initial.contains("一个片段编号"));
+        assert!(initial.contains("不要附原文"));
         assert!(check.contains("一个片段编号"));
         assert!(!check.contains("按问合并"));
         assert!(initial.contains(&b.docs[1].question));
@@ -572,7 +573,14 @@ mod tests {
         for invalid in [json!([a]), json!([a, a]), json!([a, c, c]), json!([])] {
             assert!(b.answers(&[0, 1], &raw(invalid)).is_err());
         }
-        for quote in ["只导出 Markdown", "离线支持", "。", "离线\n导入", ""] {
+        for quote in [
+            "只导出 Markdown",
+            "离线支持",
+            "。",
+            "离线\n导入",
+            "@1.1,离线导入",
+            "",
+        ] {
             let mut bad = a.clone();
             bad["quote"] = json!(quote);
             let rows = b.answers(&[0, 1], &raw(json!([c, bad]))).unwrap();
