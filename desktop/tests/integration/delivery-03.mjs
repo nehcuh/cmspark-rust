@@ -6,7 +6,9 @@ import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 
 const read = path => JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""))
-const [tickets, article] = read(new URL("../../../docs/design/p22-03-materials.json", import.meta.url))
+const followup = process.argv.includes("--followup-03")
+const name = followup ? "p22-03b-materials.json" : "p22-03-materials.json"
+const [tickets, article] = read(new URL("../../../docs/design/" + name, import.meta.url))
 const stepped = { ...tickets, goal: tickets.goal + tickets.steps }
 const first = [..."ABSP"].map(arm => ({ arm, spec: arm === "A" ? tickets : stepped }))
 first.push({ arm: "A", spec: article })
@@ -108,7 +110,7 @@ export function score(runs, key, reviews) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [dir, ...grades] = process.argv.slice(2)
+  const [dir, ...grades] = process.argv.slice(2).filter(a => a !== "--followup-03")
   assert(dir && [0, 2].includes(grades.length), "delivery-03.mjs <run directory> [review-a.json review-b.json]")
   const all = readFileSync(join(dir, "runs.jsonl"), "utf8").trim().split(/\r?\n/).map(line => JSON.parse(line))
   assert.equal(all[0].id, "warmup")
