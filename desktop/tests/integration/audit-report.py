@@ -141,7 +141,7 @@ def results():
     print("|---|---|---|---|---|---|---|")
     for r in rows[18:]:
         seq = "、".join(
-            dict(supports="支持", contradicts="反驳", unknown="缺证")[
+            {"supports": "支持", "contradicts": "反驳", "unknown": "缺证"}[
                 i["findings"][0]["verdict"]
             ]
             if i["votes"]

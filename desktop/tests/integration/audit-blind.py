@@ -39,13 +39,13 @@ for i in range(1, 4):
         edit = batch.get("edit", end)
         idx = key[batch["code"]]
         assert start <= edit <= end and idx not in edits
-        edits[idx] = dict(
-            check=(edit - start) / 1e9,
-            edit=(end - edit) / 1e9,
-            reads=len(batch["reads"]),
-            change=batch["change"],
-            seat=i,
-        )
+        edits[idx] = {
+            "check": (edit - start) / 1e9,
+            "edit": (end - edit) / 1e9,
+            "reads": len(batch["reads"]),
+            "change": batch["change"],
+            "seat": i,
+        }
 rows = [
     json.loads(s)
     for s in (folder / "runs.jsonl").read_text(encoding="utf8").splitlines()
@@ -60,7 +60,7 @@ for i, row in enumerate(rows):
         row.update(edits[i], changes=len(changes))
     for n, item in enumerate(row["items"], 1):
         if not row["probe"]:
-            answer = dict(answer=item["answer"], quote=item["quote"])
+            answer = {"answer": item["answer"], "quote": item["quote"]}
             item["pre"] = label(row["id"], n, **answer)
             item["post"] = label(row["id"], n, **changes.get(str(n), answer))
         item["votes"] = [label(row["id"], n, **v) for v in item["findings"]]

@@ -1,6 +1,8 @@
 // --installed --audit-brief. Paste a fresh QA pairing code, then open.
 // Offline exercise: smoke, quit. With --live-audit: regression, trial,
-// probes, quit. Never attach to an existing browser or user conversation.
+// probes, quit. --multi-cite selects series Z. For --interrupt-audit use
+// begin, exit the QA desktop, offline, relaunch and reconnect, restore, quit.
+// Never attach to an existing browser or user conversation.
 import assert from "node:assert/strict"
 import { readFileSync, mkdtempSync, appendFileSync } from "node:fs"
 import { createHash } from "node:crypto"
@@ -10,6 +12,8 @@ import { wait } from "./installed-chrome-pipe.mjs"
 
 export const model="fixture"
 const live=process.argv.includes("--live-audit")
+const interrupt=process.argv.includes("--interrupt-audit")
+assert(!(interrupt&&live))
 const modes={D:["direct","independent"], S:["direct","audit_self"], I:["direct","audit"], M:["parallel","audit"]}
 const now=()=>Math.round(performance.now())
 const series=process.argv.includes("--multi-cite")?"z":process.argv.includes("--fresh-audit")?"y":"x"
@@ -112,7 +116,9 @@ export async function receive(request){
     run.calls.push(call)
     let content
     if(mock){
-      await delay(live?5:280)
+      const hold=interrupt&&phase==="audit"&&docs[0].source===2&&!run.finishLate
+      if(hold)await new Promise(resolve=>{run.finishLate=resolve})
+      else await delay(live?5:280)
       content=JSON.stringify(controlled(run,docs,phase))
       if(!live&&phase==="audit"&&docs[0].source===1){
         assert(content.endsWith('"}]}'))
@@ -139,6 +145,10 @@ export async function receive(request){
     call.end=now()-run.start
     call.hash=createHash("sha256").update(content).digest("hex")
     const json=parsed(content) ?? parsed(content.replace(/"\]\}\](?=\s*(?:```)?\s*$)/,'"}]}'))
+    if(process.argv.includes("--recheck-audit")){
+      const shape=Array.isArray(json?.items)?json.items.map(row=>typeof row.quote):json?"other":"invalid"
+      console.log("STRUCTURE",phase,shape,call.hash.slice(0,8))
+    }
     if(phase==="answer"&&Array.isArray(json?.items))for(const r of json.items){
       if(typeof r?.answer==="string")run.answers[r.source]=r.answer.trim()
     }
@@ -196,7 +206,7 @@ export function pilotSteps(context){
     console.log("BATCH",spec.id,arm,round,probe,row.wall,row.items.map(x=>x.error||x.status).join(","),calls.length)
     return final
   }
-  async function run(spec,arm,round,probe=""){
+  async function begin(spec,arm,round,probe=""){
     await preview(spec,arm)
     const before=await dom("document.querySelector('.cm-context-panel').innerText")
     assert(before.includes("最多 "+({D:1,S:3,I:5,M:6}[arm])+" 次请求"))
@@ -204,6 +214,9 @@ export function pilotSteps(context){
     active={spec,arm,round,probe,calls:[],answers:{},seals:{},start:now()}
     await click("start")
     await wait("started",()=>seen("state"))
+  }
+  async function run(...args){
+    await begin(...args)
     return finish()
   }
   steps.set("status",async()=>console.log("UI",await dom(`({
@@ -211,9 +224,50 @@ export function pilotSteps(context){
     issue:document.querySelector('[data-testid="brief-error"]')?.innerText,
     width:innerWidth,scroll:document.documentElement.scrollWidth
   })`),active?.calls.map(c=>c.phase)))
+  if(!live)training.docs[1].text="线下取件仅限本人。\n申请须提前一天提交。"
+  if(interrupt){
+    let before
+    const offline=()=>dom('document.body.innerText.includes("已保存配对。")')
+    steps.set("begin",async()=>{
+      await begin(training,"M",0,"test")
+      before=await wait("second review in flight",async()=>{
+        const r=await state()
+        return active.finishLate&&r.items[0].status==="done"&&r.items[1].evidence?.length&&r
+      })
+      assert.equal(active.calls.length,6)
+      console.log("WAIT exit the installed desktop with the second audit in flight")
+    })
+    steps.set("offline",async()=>{
+      await wait("lost host",offline,45000)
+      active.finishLate()
+      pass("released the delayed audit after exit")
+    })
+    steps.set("restore",async()=>{
+      await wait("desktop reconnected",async()=>!await offline()&&await visible("textarea:enabled"),55000)
+      await open()
+      const saved=await wait("saved attempt",async()=>{
+        const r=await state()
+        return r.running==="false"&&r
+      })
+      assert.deepEqual(saved.items[0],before.items[0])
+      assert.equal(saved.items[1].status,"stopped")
+      assert.equal(saved.items[1].answer,before.items[1].answer)
+      assert.deepEqual(saved.items[1].evidence,before.items[1].evidence)
+      assert.deepEqual(saved.items[1].findings,[])
+      assert.equal(active.calls.length,6)
+      await click("retry")
+      await wait("one retry",()=>active.calls.length>=7)
+      const final=await finish()
+      assert.equal(active.calls.length,7)
+      assert.deepEqual(active.calls[6].ids,[2])
+      assert.equal(active.calls[6].phase,"audit")
+      assert(final.items.every(i=>i.status==="done"))
+      pass("preserved original and sealed evidence after exit; only the interrupted review retried")
+    })
+    return
+  }
   if(!live){
     steps.set("smoke",async()=>{
-      training.docs[1].text="线下取件仅限本人。\n申请须提前一天提交。"
       await preview(training,"M")
       await click("edit")
       assert(!active)
@@ -261,6 +315,31 @@ export function pilotSteps(context){
     })
     return
   }
+  if(process.argv.includes("--recheck-audit")){
+    assert.equal(series,"z")
+    // Separate, unscored user retry. Keep the local model and material
+    // fixed and never automatically retry during the blinded comparison.
+    steps.set("recheck",async()=>{
+      const first=await run(study[2],"I",2)
+      const missing=first.items.filter(i=>i.status!=="done")
+      if(missing.length&&(!missing.some(i=>!i.answer)||missing.length===2&&missing.every(i=>!i.answer))){
+        active.calls=[]
+        active.start=now()
+        await click("retry")
+        await wait("confirmed retry",()=>active.calls.length>0)
+        const result=await finish()
+        for(const [i,old] of first.items.entries()){
+          if(old.status==="done")assert.deepEqual(result.items[i],old)
+          if(old.answer)assert.equal(result.items[i].answer,old.answer)
+          if(old.evidence)assert.deepEqual(result.items[i].evidence,old.evidence)
+        }
+      }
+      await run(study[2],"M",2)
+      await run(study[1],"D",1)
+      pass("recorded unscored retry, separate-source replay and a new task")
+    })
+    return
+  }
   steps.set("regression",async()=>{
     for(const arm of ["S","I"]){
       const result=await run(training,arm,0,"test")
@@ -276,6 +355,11 @@ export function pilotSteps(context){
         const result=await run(past,arm,0,"test")
         console.log("PRIOR",arm,result.items[0].findings.map(f=>f.verdict))
       }
+      const positive={...past,id:"explicit",docs:[{...past.docs[0],
+        text:"导出前需在发起请求的连接中确认，45 秒后过期。该连接会在 45 秒后过期。审批期间数据变更需要重新发起。"
+      },training.docs[1]]}
+      const calibrated=await run(positive,"I",0,"test")
+      console.log("EXPLICIT",calibrated.items[0].findings.map(f=>f.verdict))
       for(const i of [0,2]){
         const result=await run(previous("y")[i],"I",0)
         console.log("MULTI",result.items.map(it=>it.quote.split("\n").filter(Boolean).length))

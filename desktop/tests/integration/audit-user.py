@@ -57,19 +57,21 @@ def prepare():
             items = []
             for doc, item in zip(spec["docs"], row["items"], strict=True):
                 items.append(
-                    dict(
-                        title=doc["title"],
-                        question=doc["question"],
-                        answer=item["answer"],
-                        quote=item["quote"],
-                        incomplete=item["status"] != "done",
-                        doubts=[
+                    {
+                        "title": doc["title"],
+                        "question": doc["question"],
+                        "answer": item["answer"],
+                        "quote": item["quote"],
+                        "incomplete": item["status"] != "done",
+                        "doubts": [
                             x for x in item["findings"] if x["verdict"] != "supports"
                         ],
-                        text=doc["text"],
-                    )
+                        "text": doc["text"],
+                    }
                 )
-            queue.append(dict(code=code, goal=spec["goal"], items=items, reads=[]))
+            queue.append(
+                {"code": code, "goal": spec["goal"], "items": items, "reads": []}
+            )
         assert len(queue) == 6
         random.SystemRandom().shuffle(queue)
         save(path, queue)
