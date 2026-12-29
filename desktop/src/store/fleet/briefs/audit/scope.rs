@@ -103,6 +103,14 @@ pub(super) fn locate(claim: &str, parts: Parts<'_>) -> Vec<Anchor> {
             }
         }
     }
+    // Let a short verbatim action point to its own location, not an
+    // adjacent sentence about the lifetime of its authorisation.
+    let literal = claim
+        .trim()
+        .trim_end_matches(['。', '；', '！', '.', ';', '!']);
+    if (5..=32).contains(&literal.chars().count()) {
+        add(literal, Kind::Label);
+    }
     for (left, right) in [('「', '」'), ('“', '”'), ('`', '`')] {
         let mut tail = claim;
         while let Some((_, rest)) = tail.split_once(left)
@@ -242,6 +250,10 @@ mod tests {
         item.claim = "管理员可下载。".into();
         verify(&mut item, &doc, &parts);
         assert_eq!(item.verdict, "unknown");
+        let location = passages(1, "取件要在门口确认。\n取件码隔天过期。");
+        let hints = locate("在门口确认。", &location);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].refs, ["@1.1"]);
         let actions = passages(1, "换设备后需要重新授权。\n删除权限后需再次同意。");
         assert!(locate("删除权限后需要重新授权。", &actions).is_empty());
         assert_eq!(locate("读权限。", &passages(1, "只读权限。")).len(), 1);

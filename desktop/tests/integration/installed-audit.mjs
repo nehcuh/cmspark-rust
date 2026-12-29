@@ -131,7 +131,8 @@ export async function receive(request){
     run.calls.push(call)
     let content
     if(mock){
-      const hold=interrupt&&phase==="audit"&&docs[0].source===2&&!run.finishLate
+      const hold=docs[0].source===2&&!run.finishLate&&
+        (interrupt&&phase==="audit"||split&&run.splitIds?.length===2&&phase==="answer")
       if(hold)await new Promise(resolve=>{run.finishLate=resolve})
       else await delay(live?5:280)
       content=JSON.stringify(split&&phase==="answer"&&!run.splitIds?{items:[]}:controlled(run,docs,phase))
@@ -287,6 +288,28 @@ export function pilotSteps(context){
       assert(final.items.every(it=>it.status==="done"))
       assert.deepEqual(active.calls.map(c=>c.phase),["answer","evidence","audit"])
       pass("cancelled without sending, delivered only the second source, then only the first; kept earlier result")
+
+      await run(training,"I",0,"test")
+      await splitPreview()
+      active.splitIds=[1,2]
+      active.calls=[]
+      active.start=now()
+      await click("split-confirm")
+      await wait("both sends in flight",()=>active.finishLate&&active.calls.length>=2)
+      await click("stop-1")
+      const partial=await finish()
+      assert.deepEqual(partial.items.map(i=>i.status),["done","stopped"])
+      assert.equal(partial.items[1].answer,"")
+      active.finishLate()
+      await wait("late reply released",()=>active.calls.every(c=>c.end))
+      await tap('.cm-context-panel button[aria-label="收起面板"]')
+      await open()
+      assert.deepEqual((await state()).items,partial.items)
+      assert.equal(active.calls.length,4)
+      await splitPreview()
+      const resumed=await sendSplit(partial,[2])
+      assert(resumed.items.every(it=>it.status==="done"))
+      pass("stopped one separated source; late answer ignored even on reopening; only that source resubmitted")
     })
     return
   }
