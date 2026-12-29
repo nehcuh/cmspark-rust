@@ -88,6 +88,9 @@ enum Action {
 #[derive(Clone, Serialize, Deserialize)]
 struct Attempt {
     action: Action,
+    // A later retry may run after upgrading. Never label an older attempt with the current build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_version: Option<String>,
     calls: Vec<Call>,
 }
 
@@ -131,6 +134,7 @@ impl Delivery {
             separated: false,
             history: vec![Attempt {
                 action: Action::Start,
+                host_version: Some(env!("CARGO_PKG_VERSION").into()),
                 calls: vec![],
             }],
             earlier: false,
@@ -148,6 +152,7 @@ impl Delivery {
         }
         self.history.push(Attempt {
             action,
+            host_version: Some(env!("CARGO_PKG_VERSION").into()),
             calls: Vec::new(),
         });
     }
@@ -531,6 +536,10 @@ mod tests {
         );
         assert_eq!(frame["split_plan"].as_array().unwrap().len(), 3);
         assert_eq!(frame["history"][0]["calls"], json!([]));
+        assert_eq!(
+            frame["history"][0]["host_version"],
+            env!("CARGO_PKG_VERSION")
+        );
         run.retry().unwrap();
         assert_eq!(run.frame()["retry_plan"], json!([]));
         assert_eq!(run.frame()["history"][1]["action"], "retry");

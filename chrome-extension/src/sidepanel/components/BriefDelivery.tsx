@@ -206,8 +206,9 @@ function RequestHistory({ run }: { run: Run }) {
     <div style={s.note}>本机连接 <bdi>{receiver}</bdi>。请求按桌面端发起次数统计，无法据此确认模型收到或结论正确。
       {earlier && "更早的请求记录不可用。"}
     </div>
-    {history.map(({ action, calls }, i) => <div key={i} style={s.card} data-action={action}>
+    {history.map(({ action, calls, host_version }, i) => <div key={i} style={s.card} data-action={action}>
       <strong>{actions[action]} · {calls.length} 次请求</strong>
+      <span style={s.muted}>{host_version ? " · 桌面 " + host_version : " · 桌面版本未知"}</span>
       {calls.map((call, j) => <RequestRow key={j} brief={brief} call={call} />)}
     </div>)}
   </details>

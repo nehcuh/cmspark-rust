@@ -400,6 +400,8 @@ export function pilotSteps(context){
             items:saved.items.map(it=>({status:it.status,answer:!!it.answer,evidence:it.evidence?.length??null,
               findings:it.findings.length}))})
           if(history){
+            const version=readFileSync(new URL("../../../Cargo.toml",import.meta.url),"utf8").match(/^version = "([^"]+)"/m)?.[1]
+            assert(version && label.includes("桌面 "+version))
             // A global count would pass if the failed audit was attributed
             // to the later successful retry. Compare each approval separately.
             const groups=await dom(`Array.from(document.querySelectorAll('${css("history")} [data-action]'),

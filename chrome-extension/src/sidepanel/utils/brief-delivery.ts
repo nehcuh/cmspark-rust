@@ -4,7 +4,7 @@ type Check = { verdict: "supports" | "contradicts" | "unknown"; reason: string; 
 export type Finding = Check & { claim: string }
 export type Dispatch = { step: "answer" | "check" | "evidence" | "audit"; ids: number[] }
 type Call = Dispatch & { outcome: "pending" | "returned" | "invalid" | "unknown" }
-export type Attempt = { action: "start" | "retry" | "split"; calls: Call[] }
+export type Attempt = { action: "start" | "retry" | "split"; host_version?: string; calls: Call[] }
 export type Plan = { token: string; receiver: string; calls: number; dispatch?: Dispatch[]; tasks: { title: string; capability: string; criteria: string }[] }
 export type Item = {
   status: "waiting" | "answering" | "checking" | "done" | "failed" | "stopped"
@@ -179,6 +179,8 @@ function validateReceipts(run: Run) {
   validateDispatch(split_plan, expectedDispatch(brief, items, splitCandidates(run)))
   for (const [n, attempt] of history.entries()) {
     if (!["start", "retry", "split"].includes(attempt?.action) || !Array.isArray(attempt.calls) ||
+        (attempt.host_version !== undefined && (typeof attempt.host_version !== "string" ||
+          !/^\d+\.\d+\.\d+[0-9A-Za-z.+-]{0,60}$/.test(attempt.host_version))) ||
         attempt.calls.length > 12 || (n && attempt.action === "start") ||
         (attempt.action === "split" && (brief.mode !== "direct" || items.length < 2))) throw Error(bad)
     // Calls can interleave across sources. A stopped attempt can have no
