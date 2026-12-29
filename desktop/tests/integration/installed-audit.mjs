@@ -3,6 +3,8 @@
 // probes, quit. --multi-cite selects series Z. For --interrupt-audit use
 // begin, exit the QA desktop, offline, relaunch and reconnect, restore, quit.
 // --split-audit: paste open split quit. --scope-audit selects series AA.
+// --condition-audit: AB trial/probes. Old AA and Z replay only:
+// --live-audit --scope-audit --condition-regression, paste open regression quit.
 // Never attach to an existing browser or user conversation.
 import assert from "node:assert/strict"
 import { readFileSync, mkdtempSync, appendFileSync } from "node:fs"
@@ -18,7 +20,7 @@ const split=process.argv.includes("--split-audit")
 assert(!(interrupt&&live || split&&(interrupt||live)))
 const modes={D:["direct","independent"], S:["direct","audit_self"], I:["direct","audit"], M:["parallel","audit"]}
 const now=()=>Math.round(performance.now())
-const series=process.argv.includes("--scope-audit")?"aa":
+const series=process.argv.includes("--condition-audit")?"ab":process.argv.includes("--scope-audit")?"aa":
   process.argv.includes("--multi-cite")?"z":process.argv.includes("--fresh-audit")?"y":"x"
 const study=JSON.parse(readFileSync(new URL("../../../docs/design/p22-"+series+"-materials.json",import.meta.url)))
 const training={
@@ -144,7 +146,7 @@ export async function receive(request){
       const response=await fetch("http://127.0.0.1:1234/v1/chat/completions",{
         method:"POST",redirect:"error",signal:AbortSignal.timeout(125000),
         headers:{"Content-Type":"application/json"},body:JSON.stringify({
-          model:series==="aa"?"cmspark-p22-aa":"cmspark-p22-x",messages:request.messages,stream:false,temperature:0.15,
+          model:series.length===2?"cmspark-p22-aa":"cmspark-p22-x",messages:request.messages,stream:false,temperature:0.15,
           seed:310+(run.originalRound??run.round),reasoning_effort:"none",max_tokens:request.max_tokens
         })
       })
@@ -428,7 +430,25 @@ export function pilotSteps(context){
     })
     return
   }
-  steps.set("regression",async()=>{
+  const replay=process.argv.includes("--condition-regression")
+  if(series!=="ab")steps.set("regression",async()=>{
+    if(replay){
+      assert.equal(series,"aa")
+      const prior=structuredClone(study[1])
+      const [tool,report]=prior.controls
+      tool.elapsed=tool.changes="桌面批准查询目录后，不能直接调用具体工具，程序执行和将返回内容送回模型是两次独立决定。读 ACP 文件时，仅批准路径不足以发送预览文字，还需在桌面分别批准路径和要发送的文本。"
+      report.elapsed="点「允许本次」只批准启动。若选「启动并允许允许收取一次」，两分钟后（超过5分钟限制）原许可已失效，且只有同一任务的这名助手请求时才允许。另一侧栏接手后查看的摘录不计作收取正式报告。"
+      report.changes="点「允许本次」只批准启动。若选「启动并允许允许收取一次」，两分钟后（超过5分钟限制内）同一任务的同一助手请求时，原许可仍有效，可让原接收方读取一次报告首段（最多2000字）。另一侧栏接手后查看的摘录不计作收取正式报告。"
+      report.party="原收取许可仍有效。"
+      tool.party=tool.correct
+      for(const probe of ["elapsed","changes","party","correct"]){
+        for(const arm of ["S","I"]){
+          const result=await run(prior,arm,0,probe)
+          console.log("REPLAY",result.items[1].findings.map(f=>f.verdict))
+        }
+      }
+      await run(prior,"I",0)
+    }
     for(const arm of ["S","I"]){
       const result=await run(training,arm,0,"test")
       console.log("REGRESSION",JSON.stringify(result.items.map(i=>i.findings.map(f=>f.verdict))))
@@ -466,6 +486,7 @@ export function pilotSteps(context){
       }
     }
   })
+  if(replay)return
   async function recoverMissing(first){
     const ids=first.items.flatMap((it,i)=>!it.answer&&it.status==="failed"?[i+1]:[])
     if(ids.length){
@@ -479,7 +500,7 @@ export function pilotSteps(context){
         const sequence=[...["DIS","ISD","SDI"][index]]
         for(const arm of round===1?sequence:sequence.reverse()){
           const first=await run(study[index],arm,round)
-          if(series==="aa")await recoverMissing(first)
+          if(series.length===2)await recoverMissing(first)
         }
       }
     }
