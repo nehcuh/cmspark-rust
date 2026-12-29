@@ -59,6 +59,8 @@ P2.2 暂停。[主窗口可靠性、历史与输入框](docs/superpowers/plans/2
 
 [协作指引](AGENTS.md) · [工程复盘](docs/design/product-engineering-principles.md) · [实验快照与仓库提交对照](docs/history/2026-12-28-ux-snapshots.md)
 
-最新 Windows 本地验收版为[主窗口首批](docs/superpowers/plans/2026-12-29-main-chat-polish.md)，安装包 SHA-256 以 `acba539c3562` 开头。目录 `target/final-main-chat-20261230`。沿用既有生产扩展，未发布。
+最新 Windows 本地验收版为[安装向导调整](docs/superpowers/plans/2026-12-26-integrated-delivery.md#windows-安装向导--2026-12-30)。目录 `target/final-setup-20261230`，安装包 SHA-256 以 `52eccdf9e6e0` 开头。已隔离复验更新、首次安装入口、长路径和卸载确认返回。高对比度和不同缩放待实测。沿用原生产扩展，未发布。
+
+上一版为[主窗口首批](docs/superpowers/plans/2026-12-29-main-chat-polish.md)，安装包 SHA-256 以 `acba539c3562` 开头。目录 `target/final-main-chat-20261230`。沿用既有生产扩展，未发布。
 
 P2.2 暂停前的 Windows 验收版为 04 r10，桌面提交 `f9e6838`，生产扩展提交 `a4696c7`，安装包 SHA-256 以 `f0c762a84df8` 开头。目录 `target/final-p22-04-20261229-r10`。见[安装复验与五项结论](docs/superpowers/plans/2026-12-29-p22-04b-ledger.md)。未发布。

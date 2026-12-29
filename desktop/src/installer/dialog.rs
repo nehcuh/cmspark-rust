@@ -18,6 +18,7 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{Input::KeyboardAndMouse::EnableWindow, WindowsAndMessaging::*},
 };
+mod appearance;
 mod template;
 
 const TITLE: &str = "CMspark Native 安装向导";
@@ -28,10 +29,10 @@ const DESCRIPTION: i32 = 1006;
 const LOCATION: i32 = 1007;
 const PATH: i32 = 1008;
 const NOTE: i32 = 1009;
-const RULE: i32 = 1010;
+const REFRESH_DPI: u32 = WM_APP + 1;
 const CHECK_WORK: usize = 12;
 const FINISHED: isize = 100;
-const PRESERVE: &str = "保留现有配置、历史对话、会议文件和模型。";
+const PRESERVE: &str = "配置、历史对话、会议文件和模型均会保留。";
 const BUSY: &str = "请稍候，正在核对程序文件。";
 const FAILED: &str = "无法启动安装向导。请重新运行下载的安装文件。";
 const START_FAILED: &str = "已安装，但未能安全启动应用。请从开始菜单打开 CMspark Native。";
@@ -73,7 +74,9 @@ fn button(window: HWND, id: i32, text: &str) {
     unsafe {
         let ctrl = GetDlgItem(window, id);
         label(window, id, text);
-        EnableWindow(ctrl, i32::from(!text.is_empty()));
+        // IsDialogMessage also uses IDCANCEL for Esc when its button is
+        // hidden. The Busy state ignores it until work has completed.
+        EnableWindow(ctrl, i32::from(id == CLOSE || !text.is_empty()));
         ShowWindow(ctrl, if text.is_empty() { SW_HIDE } else { SW_SHOWNA });
     }
 }
@@ -87,6 +90,8 @@ struct Wizard {
     task: RefCell<Option<Work>>,
     icon: Cell<HICON>,
     font: Cell<HFONT>,
+    secondary: Cell<HFONT>,
+    themed: Cell<bool>,
 }
 
 // Exactly one modal wizard exists in this dedicated process. No mutable
@@ -96,43 +101,70 @@ thread_local! {
 }
 
 impl Wizard {
+    fn typography(&self, hwnd: HWND) {
+        #[repr(align(4))]
+        struct Aligned<const N: usize>([u8; N]);
+        let png = Aligned(*include_bytes!("../../assets/cmspark.png"));
+        let size = appearance::rect(hwnd, [0, 0, template::ICON_SIZE, 0]).right;
+        // SAFETY: the embedded PNG is aligned and all controls belong to
+        // this dialog. Release each old handle only after replacing it.
+        unsafe {
+            let icon = CreateIconFromResourceEx(
+                png.0.as_ptr(),
+                png.0.len() as u32,
+                1,
+                0x30000,
+                size,
+                size,
+                0,
+            );
+            if !icon.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
+                SendMessageW(GetDlgItem(hwnd, LOGO), STM_SETICON, icon as usize, 0);
+                let old = self.icon.replace(icon);
+                if !old.is_null() {
+                    DestroyIcon(old);
+                }
+            }
+            let mut font = LOGFONTW::default();
+            let base = SendMessageW(hwnd, WM_GETFONT, 0, 0);
+            let len = size_of::<LOGFONTW>() as i32;
+            if base == 0 || GetObjectW(base as _, len, (&raw mut font).cast()) != len {
+                return;
+            }
+            let height = font.lfHeight;
+            let mut apply = |slot: &Cell<HFONT>, ids: &[i32], scale: i32, weight: i32| {
+                font.lfHeight = (height * scale + height.signum() * 5) / 10;
+                font.lfWeight = weight;
+                let handle = CreateFontIndirectW(&font);
+                if !handle.is_null() {
+                    for &id in ids {
+                        SendMessageW(GetDlgItem(hwnd, id), WM_SETFONT, handle as usize, 1);
+                    }
+                    let old = slot.replace(handle);
+                    if !old.is_null() {
+                        DeleteObject(old);
+                    }
+                }
+            };
+            apply(&self.font, &[HEADING], 14, 600);
+            apply(&self.secondary, &[VERSION, NOTE, PATH], 9, 400);
+        }
+    }
+
     fn init(&self, hwnd: HWND) {
         if self.initialized.replace(true) {
             return;
         }
-        #[repr(align(4))]
-        struct Aligned<const N: usize>([u8; N]);
-        let png = Aligned(*include_bytes!("../../assets/cmspark.png"));
-        // SAFETY: use the embedded, aligned PNG and a local LOGFONT buffer.
-        // The created handles remain owned until DialogBox returns.
-        unsafe {
-            let icon =
-                CreateIconFromResourceEx(png.0.as_ptr(), png.0.len() as u32, 1, 0x30000, 48, 48, 0);
-            if !icon.is_null() {
-                self.icon.set(icon);
-                SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
-                SendMessageW(GetDlgItem(hwnd, LOGO), STM_SETICON, icon as usize, 0);
-            }
-            let mut font = LOGFONTW::default();
-            let base = SendMessageW(hwnd, WM_GETFONT, 0, 0);
-            let size = size_of::<LOGFONTW>() as i32;
-            if base != 0 && GetObjectW(base as _, size, (&mut font as *mut LOGFONTW).cast()) == size
-            {
-                font.lfHeight = font.lfHeight * 3 / 2;
-                font.lfWeight = 600;
-                let title = CreateFontIndirectW(&font);
-                if !title.is_null() {
-                    self.font.set(title);
-                    SendMessageW(GetDlgItem(hwnd, HEADING), WM_SETFONT, title as usize, 1);
-                }
-            }
-        }
+        self.typography(hwnd);
+        self.themed.set(appearance::use_brand_colors());
+        appearance::style_controls(hwnd, self.themed.get());
         label(
             hwnd,
             VERSION,
-            concat!("Windows x64    ·    版本 ", env!("CARGO_PKG_VERSION")),
+            concat!("版本 ", env!("CARGO_PKG_VERSION"), "   ·   Windows x64"),
         );
-        label(hwnd, LOCATION, "安装目录（仅当前用户）");
+        label(hwnd, LOCATION, "安装位置（仅当前用户）");
         let paths = match &self.paths {
             Ok(paths) => paths,
             Err(error) => return self.draw(hwnd, Page::Failed, error),
@@ -150,26 +182,26 @@ impl Wizard {
         let (title, body, primary, close) = match page {
             Fresh => (
                 "安装 CMspark Native",
-                "安装到当前 Windows 账户，并在开始菜单创建快捷方式。无需管理员权限。",
+                "将在开始菜单创建快捷方式，无需管理员权限。",
                 "安装",
                 "取消",
             ),
             Existing => (
                 "更新 CMspark Native",
-                "已检测到当前用户的安装。请先从系统托盘完全退出应用，再更新或重新安装。",
+                "如果应用正在运行，请先从系统托盘完全退出。",
                 "更新或重装",
                 "取消",
             ),
             ConfirmRemoval => (
                 "确认卸载 CMspark Native？",
-                "将移除应用、开始菜单快捷方式、由本程序创建的登录项及上一版程序。此操作不会清空个人数据。",
+                "将移除应用、上一版本、开始菜单快捷方式和应用创建的登录项。",
                 "返回",
-                "取消",
+                "",
             ),
             Busy => (detail, BUSY, "", ""),
             Installed => (
                 "已安装 CMspark Native",
-                "可从开始菜单打开应用。要更新或卸载，请再次运行此安装程序。",
+                "可以从开始菜单打开应用。再次运行安装包可更新或卸载。",
                 "打开应用",
                 "完成",
             ),
@@ -182,12 +214,27 @@ impl Wizard {
             Failed => ("操作未完成", detail, "", "关闭"),
         };
         self.page.set(page);
+        for (id, bounds) in [PRIMARY, CLOSE].into_iter().zip(template::actions(page)) {
+            let r = appearance::rect(hwnd, bounds);
+            // SAFETY: both children are defined in the live dialog template.
+            unsafe {
+                SetWindowPos(
+                    GetDlgItem(hwnd, id),
+                    null_mut(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+        }
         label(hwnd, DESCRIPTION, body);
         label(
             hwnd,
             NOTE,
             if detail == LOCKED {
-                "关闭窗口可能只会隐藏应用。请从系统托盘选择退出，再重新运行安装程序。"
+                "请从系统托盘完全退出应用，再运行安装程序。"
             } else {
                 PRESERVE
             },
@@ -202,30 +249,6 @@ impl Wizard {
                 ""
             },
         );
-        if page == Installed {
-            // The second click of a double-click on Install must not
-            // launch the program. The previous left button is now hidden.
-            let mut point = RECT {
-                left: 17,
-                top: 186,
-                ..Default::default()
-            };
-            // SAFETY: MapDialogRect uses this live dialog's base units.
-            // Move only its existing child without changing size or focus.
-            unsafe {
-                if MapDialogRect(hwnd, &mut point) != 0 {
-                    SetWindowPos(
-                        GetDlgItem(hwnd, PRIMARY),
-                        null_mut(),
-                        point.left,
-                        point.top,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-                    );
-                }
-            }
-        }
         button(hwnd, PRIMARY, primary);
         button(hwnd, CLOSE, close);
         if page != Busy {
@@ -311,13 +334,29 @@ fn finish(hwnd: HWND, code: i32) {
     unsafe { EndDialog(hwnd, FINISHED + code as isize) };
 }
 
-unsafe extern "system" fn handle(hwnd: HWND, msg: u32, wp: WPARAM, _: LPARAM) -> isize {
+unsafe extern "system" fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     WIZARD.with(|state| {
         let Some(wizard) = state.get() else { return 0 };
         match msg {
             WM_INITDIALOG => {
                 wizard.init(hwnd);
                 return 0; // focus was set explicitly
+            }
+            WM_DPICHANGED => {
+                // Let the system resize the dialog and update its base font first.
+                unsafe { PostMessageW(hwnd, REFRESH_DPI, 0, 0) };
+                return 0;
+            }
+            REFRESH_DPI => wizard.typography(hwnd),
+            WM_SETTINGCHANGE => {
+                let enabled = appearance::use_brand_colors();
+                if wizard.themed.replace(enabled) != enabled {
+                    appearance::style_controls(hwnd, enabled);
+                }
+                return 0;
+            }
+            WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_PAINT if wizard.themed.get() => {
+                return appearance::paint(hwnd, msg, wp, lp);
             }
             WM_CLOSE => wizard.clicked(hwnd, CLOSE),
             WM_COMMAND if wp >> 16 == BN_CLICKED as usize => {
@@ -331,6 +370,11 @@ unsafe extern "system" fn handle(hwnd: HWND, msg: u32, wp: WPARAM, _: LPARAM) ->
 }
 
 pub(super) fn run(paths: Result<Paths>) -> i32 {
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+    };
+    // Setup runs before GPUI configures scaling. Scope it to this modal loop.
+    let dpi = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let layout = template::build();
     WIZARD.with(|store| {
         let wizard = store.get_or_init(|| Wizard {
@@ -340,6 +384,8 @@ pub(super) fn run(paths: Result<Paths>) -> i32 {
             task: RefCell::new(None),
             icon: Cell::new(null_mut()),
             font: Cell::new(null_mut()),
+            secondary: Cell::new(null_mut()),
+            themed: Cell::new(false),
         });
         // SAFETY: the standard template is DWORD aligned, the dialog callback
         // stays loaded and the buffer and handles outlive the modal loop.
@@ -351,8 +397,13 @@ pub(super) fn run(paths: Result<Paths>) -> i32 {
                 Some(handle),
                 0,
             );
-            if !wizard.font.get().is_null() {
-                DeleteObject(wizard.font.get());
+            if !dpi.0.is_null() {
+                SetThreadDpiAwarenessContext(dpi);
+            }
+            for font in [wizard.font.get(), wizard.secondary.get()] {
+                if !font.is_null() {
+                    DeleteObject(font);
+                }
             }
             if !wizard.icon.get().is_null() {
                 DestroyIcon(wizard.icon.get());
