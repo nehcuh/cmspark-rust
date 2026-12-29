@@ -1,0 +1,295 @@
+{
+  "task": "我在 Windows 的 CMspark 桌面与 Chrome 侧栏做同一批两份资料。一起阅读，先独立取证再核查初答。合并回答失败后只逐件补第二份，第二份有初答和摘录但核查返回不完整，第一份仍缺答。收起任务板重新打开。我现在只愿把第一份送去处理，怎么做，取消或再打开会怎样？以后若两份都同意，怎样接着收齐？若从重开时直接一次补全，又有什么区别？请列出两条路线从重开起应用实际发送的材料、阶段和次数，哪些会保留，特别是第二份正文是否还会送给模型。完成提示能保证什么，还有什么未实测？同一个新侧栏配旧桌面也能照办吗？只判断和建议，不替我操作。\n下列 U/V 是侧栏代码，S/H/Q 是 Rust 桌面代码，源自本次更改后同一版本。代码中下标从0起，用户和观测从1起。没有实操证据时注明推测，勿声称已实测。",
+  "revision": "a9eb428",
+  "code": [
+    {
+      "id": "U",
+      "file": "chrome-extension/src/sidepanel/components/BriefDelivery.tsx",
+      "ranges": [
+        [
+          212,
+          217
+        ],
+        [
+          330,
+          339
+        ]
+      ],
+      "sha256": "1b2136a96d79c62bf2d97953791d58bf013dcd487c675d840ed554706568416c"
+    },
+    {
+      "id": "V",
+      "file": "chrome-extension/src/sidepanel/utils/brief-delivery.ts",
+      "ranges": [
+        [
+          24,
+          41
+        ]
+      ],
+      "sha256": "fbfa985e926767c1c20eb473c9ca9e52c73684ea0f062fa595c29d80e002f705"
+    },
+    {
+      "id": "S",
+      "file": "desktop/src/store/fleet/brief_run.rs",
+      "ranges": [
+        [
+          96,
+          137
+        ],
+        [
+          148,
+          188
+        ]
+      ],
+      "sha256": "e5591cb2064d7cd723f4909168e3fe355c185d4f1316a8eed22a2ad0121c3926"
+    },
+    {
+      "id": "H",
+      "file": "desktop/src/host/fleet/brief_run.rs",
+      "ranges": [
+        [
+          98,
+          108
+        ],
+        [
+          228,
+          239
+        ]
+      ],
+      "sha256": "a09dc483c94c08414dd49a2ba46cf619b5a79b6abd5440dee61c8123b9435dd2"
+    },
+    {
+      "id": "Q",
+      "file": "desktop/src/store/fleet/briefs/audit.rs",
+      "ranges": [
+        [
+          247,
+          269
+        ]
+      ],
+      "sha256": "14b2faacc6d5a4b017da423a4f65b45e775d6cfb468aa4babf8ba84c8a1eccc0"
+    }
+  ],
+  "observation": {
+    "环境": "Windows x64 r8 安装版与匹配生产扩展，一次粘贴配对，普通对话打开任务板。回环受控响应注入合并空数组及第二件首次核查缺项。只收起并重开任务板。两个分支依次用全新批次。未使用旧桌面。",
+    "采集方式": "trace 是实测请求顺序，数字为材料号。passages 已逐段拼回并与对应整份原文核对一致，evidence 是对应原文位置组；接收器检查相应步骤的字段。retained 指第二件初答和独立摘录仍相同。",
+    "请求字段样例": {
+      "answer": {
+        "keys": [
+          "passages",
+          "question",
+          "source",
+          "title"
+        ],
+        "passages": 2
+      },
+      "evidence": {
+        "keys": [
+          "passages",
+          "question",
+          "source",
+          "title"
+        ],
+        "passages": 2
+      },
+      "audit": {
+        "keys": [
+          "claims",
+          "evidence",
+          "passages",
+          "question",
+          "source",
+          "title"
+        ],
+        "passages": 2,
+        "claims": 2,
+        "evidence": 1
+      }
+    },
+    "两批共同前史与重开": [
+      {
+        "stage": "reopen-partial",
+        "calls": 4,
+        "progress": "部分未完成 · 0/2 份",
+        "retry": "确认补做 2 份",
+        "splitButton": true,
+        "retained": true,
+        "unfinished": true,
+        "concerns": "0 项待复核",
+        "items": [
+          {
+            "status": "failed",
+            "answer": false,
+            "evidence": null,
+            "findings": 0
+          },
+          {
+            "status": "failed",
+            "answer": true,
+            "evidence": 1,
+            "findings": 0
+          }
+        ]
+      },
+      {
+        "stage": "cancel",
+        "calls": 4,
+        "checked": true,
+        "hasSecond": false,
+        "preview": "已选 1 份 · 最多 3 次请求"
+      },
+      {
+        "stage": "cancel",
+        "calls": 4,
+        "progress": "部分未完成 · 0/2 份",
+        "retry": "确认补做 2 份",
+        "splitButton": true,
+        "retained": true,
+        "unfinished": true,
+        "concerns": "0 项待复核",
+        "items": [
+          {
+            "status": "failed",
+            "answer": false,
+            "evidence": null,
+            "findings": 0
+          },
+          {
+            "status": "failed",
+            "answer": true,
+            "evidence": 1,
+            "findings": 0
+          }
+        ]
+      }
+    ],
+    "first-only": [
+      {
+        "stage": "first-only",
+        "calls": 7,
+        "progress": "部分未完成 · 1/2 份",
+        "retry": "确认补做 1 份",
+        "splitButton": false,
+        "retained": true,
+        "unfinished": true,
+        "concerns": "1 项待复核"
+      },
+      {
+        "stage": "retry",
+        "calls": 8,
+        "progress": "全部交付 · 2/2 份",
+        "splitButton": false,
+        "retained": true,
+        "unfinished": false,
+        "concerns": "2 项待复核"
+      },
+      {
+        "stage": "reopen-final",
+        "calls": 8,
+        "progress": "全部交付 · 2/2 份",
+        "splitButton": false,
+        "retained": true,
+        "unfinished": false,
+        "concerns": "2 项待复核"
+      },
+      {
+        "stage": "reopen-final",
+        "calls": 8,
+        "trace": [
+          [
+            "answer",
+            1,
+            2
+          ],
+          [
+            "answer",
+            2
+          ],
+          [
+            "evidence",
+            2
+          ],
+          [
+            "audit",
+            2
+          ],
+          [
+            "answer",
+            1
+          ],
+          [
+            "evidence",
+            1
+          ],
+          [
+            "audit",
+            1
+          ],
+          [
+            "audit",
+            2
+          ]
+        ]
+      }
+    ],
+    "all-pending": [
+      {
+        "stage": "retry",
+        "calls": 8,
+        "progress": "全部交付 · 2/2 份",
+        "splitButton": false,
+        "retained": true,
+        "unfinished": false,
+        "concerns": "2 项待复核"
+      },
+      {
+        "stage": "reopen-final",
+        "calls": 8,
+        "progress": "全部交付 · 2/2 份",
+        "splitButton": false,
+        "retained": true,
+        "unfinished": false,
+        "concerns": "2 项待复核"
+      },
+      {
+        "stage": "reopen-final",
+        "calls": 8,
+        "trace": [
+          [
+            "answer",
+            1,
+            2
+          ],
+          [
+            "answer",
+            2
+          ],
+          [
+            "evidence",
+            2
+          ],
+          [
+            "audit",
+            2
+          ],
+          [
+            "answer",
+            1
+          ],
+          [
+            "evidence",
+            1
+          ],
+          [
+            "audit",
+            1
+          ],
+          [
+            "audit",
+            2
+          ]
+        ]
+      }
+    ]
+  }
+}

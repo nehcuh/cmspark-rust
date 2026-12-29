@@ -2,7 +2,8 @@
 // Offline exercise: smoke, quit. With --live-audit: regression, trial,
 // probes, quit. --multi-cite selects series Z. For --interrupt-audit use
 // begin, exit the QA desktop, offline, relaunch and reconnect, restore, quit.
-// --split-audit: paste open split quit. --scope-audit selects series AA.
+// --split-audit: paste open split quit, or paste open mixed quit for
+// a missing answer alongside an unfinished audit. --scope-audit selects series AA.
 // --condition-audit: AB trial/probes. Old AA and Z replay only:
 // --live-audit --scope-audit --condition-regression, paste open regression quit.
 // Never attach to an existing browser or user conversation.
@@ -50,7 +51,8 @@ export function inspectCall(request,run){
   const phase=data.phase??"answer"
   const docs=data.documents
   assert(["answer","audit","evidence"].includes(phase))
-  assert.equal(docs.length,phase==="answer" && modes[arm][0]==="direct" && !run.splitIds?2:1)
+  const together=phase==="answer" && modes[arm][0]==="direct" && !run.splitIds && !run.mixed?.retry
+  assert.equal(docs.length,together?2:1)
   assert.equal(new Set(docs.map(d=>d.source)).size,docs.length)
   assert(!before.includes("交付验收") && before.length<900)
   const expected={documents:docs}
@@ -59,6 +61,7 @@ export function inspectCall(request,run){
   assert.deepEqual(data,expected)
   for(const d of docs){
     if(run.splitIds)assert(run.splitIds.includes(d.source))
+    if(run.mixed?.retry&&phase==="answer")assert.equal(d.source,1)
     const {title,question,text}=spec.docs[d.source-1]
     const permitted={source:d.source,title,passages:d.passages}
     assert.equal(d.passages.map(([id,t],i)=>{
@@ -93,7 +96,7 @@ export function inspectCall(request,run){
     if(phase!=="answer")assert(run.answers[d.source])
     assert.deepEqual(d,permitted)
   }
-  return {docs,phase}
+  return {docs,phase,fields:Object.keys(data).sort()}
 }
 
 function controlled(run,docs,phase){
@@ -112,7 +115,8 @@ function controlled(run,docs,phase){
     reason:id===1?"原件有明确规定。":source===1?"过期的是导出确认。":"没有会员条件的证据。",
     quote:id===2 && source===2?"":"@"+source+".1"
   }))
-  if(!split && source===2 && run.calls.filter(c=>c.phase==="audit"&&c.ids[0]===2).length===1)items.pop()
+  const omitLast=!split || (run.mixed && run.splitIds?.[0]===2)
+  if(omitLast && source===2 && run.calls.filter(c=>c.phase==="audit"&&c.ids[0]===2).length===1)items.pop()
   return {source,items}
 }
 
@@ -126,7 +130,7 @@ export async function receive(request){
     return {content:"已就绪",fixtureLabel:"ready"}
   const run=active
   try{
-    const {docs,phase}=inspectCall(request,run)
+    const {docs,phase,fields}=inspectCall(request,run)
     const mock=!live || (phase==="answer" && !!run.probe)
     const call={phase,ids:docs.map(d=>d.source),start:now()-run.start,mock}
     if(live)assert(!run.calls.some(c=>c.phase===phase && c.ids.some(id=>call.ids.includes(id))))
@@ -137,8 +141,9 @@ export async function receive(request){
         (interrupt&&phase==="audit"||split&&run.splitIds?.length===2&&phase==="answer")
       if(hold)await new Promise(resolve=>{run.finishLate=resolve})
       else await delay(live?5:280)
-      content=JSON.stringify(split&&phase==="answer"&&!run.splitIds?{items:[]}:controlled(run,docs,phase))
-      if(!live&&phase==="audit"&&docs[0].source===1){
+      const failBatch=split&&phase==="answer"&&!run.splitIds&&!run.mixed?.retry
+      content=JSON.stringify(failBatch?{items:[]}:controlled(run,docs,phase))
+      if(!live&&!run.mixed&&phase==="audit"&&docs[0].source===1){
         assert(content.endsWith('"}]}'))
         content=content.slice(0,-3)+"]}]"
       }
@@ -163,6 +168,14 @@ export async function receive(request){
     call.end=now()-run.start
     call.hash=createHash("sha256").update(content).digest("hex")
     const json=parsed(content) ?? parsed(content.replace(/"\]\}\](?=\s*(?:```)?\s*$)/,'"}]}'))
+    if(run.mixed){
+      // Only emit field names after inspectCall has verified the exact allowlist.
+      run.mixed.trace.push([phase,...call.ids])
+      run.mixed.log({phase,ids:call.ids,fields,documents:docs.map(d=>({
+        keys:Object.keys(d).sort(),passages:d.passages.length,
+        claims:d.claims?.length,evidence:d.evidence?.length
+      })),returned:(json.items??json.quotes).length})
+    }
     if(process.argv.includes("--recheck-audit")){
       const shape=Array.isArray(json?.items)?json.items.map(row=>typeof row.quote):json?"other":"invalid"
       console.log("STRUCTURE",phase,shape,call.hash.slice(0,8))
@@ -224,12 +237,13 @@ export function pilotSteps(context){
     console.log("BATCH",spec.id,arm,round,probe,row.wall,row.items.map(x=>x.error||x.status).join(","),calls.length)
     return final
   }
-  async function begin(spec,arm,round,probe=""){
+  async function begin(spec,arm,round,probe="",mixed){
     await preview(spec,arm)
     const before=await dom("document.querySelector('.cm-context-panel').innerText")
     assert(before.includes("最多 "+({D:1,S:3,I:5,M:6}[arm])+" 次请求"))
     if(arm==="I"||arm==="M")assert(before.includes("独立取证"))
-    active={spec,arm,round,probe,calls:[],answers:{},seals:{},start:now()}
+    active={spec,arm,round,probe,calls:[],answers:{},seals:{},start:now(),mixed}
+    if(mixed)mixed.log({preview:before.match(/最多 \d+ 次请求/)?.[0]})
     await click("start")
     await wait("started",()=>seen("state"))
   }
@@ -265,6 +279,124 @@ export function pilotSteps(context){
     return final
   }
   if(split){
+    steps.set("mixed",async()=>{
+      // Two fresh submissions. Keep one receiver history per submission even
+      // when sendSplit resets the per-attempt counters.
+      for(const branch of ["first-only","all-pending"]){
+        const mixed={stage:"batch",trace:[],log(data){
+          console.log("MIXED",JSON.stringify({branch,stage:this.stage,calls:this.trace.length,...data}))
+        }}
+        const attempt=()=>attr("state","dataset.runId")
+        const checkCalls=expected=>{
+          assert(!active.error)
+          assert.deepEqual(mixed.trace,expected)
+        }
+        async function reopen(saved){
+          const id=await attempt(), count=mixed.trace.length
+          assert(id)
+          await tap('.cm-context-panel button[aria-label="收起面板"]')
+          await wait("closed board",async()=>!await seen("state"))
+          await open()
+          assert.deepEqual(await state(),saved)
+          assert(await attempt()===id)
+          assert.equal(mixed.trace.length,count)
+        }
+        async function receipt(saved,done){
+          const text=await attr("state","innerText")
+          const progress=text.match(/(?:部分未完成|全部交付) · \d+\/\d+ 份/)?.[0]
+          const retry=await attr("retry","innerText")
+          const splitButton=await seen("split")
+          const second=saved.items[1]
+          const retained=second.answer===active.answers[2] && second.evidence?.length===1 &&
+            second.evidence[0]===active.seals[2][0]
+          mixed.log({progress,retry:retry?.match(/确认补做 \d+ 份/)?.[0],splitButton,retained,
+            unfinished:text.includes("初答未核完"),concerns:saved.summary.match(/\d+ 项待复核/)?.[0],
+            items:saved.items.map(it=>({status:it.status,answer:!!it.answer,evidence:it.evidence?.length??null,
+              findings:it.findings.length}))})
+          assert(retained)
+          assert.equal(progress,(done===2?"全部交付":"部分未完成")+" · "+done+"/2 份")
+          assert.equal(retry,done===2?undefined:"确认补做 "+(2-done)+" 份")
+          assert.equal(splitButton,done===0)
+          assert.equal(text.includes("初答未核完"),done<2)
+          assert.deepEqual(saved.items.map(it=>it.status),[done>0?"done":"failed",done===2?"done":"failed"])
+          assert.equal(second.findings.length,done===2?2:0)
+        }
+        try{
+          const initial=await run(training,"I",0,"test",mixed)
+          const expected=[["answer",1,2]]
+          checkCalls(expected)
+          assert(initial.items.every(it=>it.status==="failed"&&!it.answer&&it.evidence===null))
+          mixed.stage="second-only"
+          const both=await splitPreview()
+          assert(both.includes("最多 6 次请求"))
+          assert(await attr("split-select-0","checked")&&await attr("split-select-1","checked"))
+          await click("split-select-0")
+          const selected=await attr("split-preview","textContent")
+          mixed.log({both:both.match(/最多 \d+ 次请求/)?.[0],selected:selected.match(/已选 \d+ 份 · 最多 \d+ 次请求/)?.[0]})
+          assert(selected.includes("最多 3 次请求")&&selected.includes(training.docs[1].text))
+          assert(!selected.includes(training.docs[0].text))
+          const partial=await sendSplit(initial,[2])
+          expected.push(["answer",2],["evidence",2],["audit",2])
+          checkCalls(expected)
+          assert(!partial.items[0].answer)
+          mixed.stage="reopen-partial"
+          await reopen(partial)
+          await receipt(partial,0)
+          assert((await attr("state","innerText")).includes("逐件补做只发缺答的那一份"))
+
+          mixed.stage="cancel"
+          const id=await attempt()
+          const display=await splitPreview()
+          const checked=await attr("split-select-0","checked")
+          const hasSecond=await seen("split-select-1")
+          mixed.log({checked,hasSecond,preview:display.match(/已选 \d+ 份 · 最多 \d+ 次请求/)?.[0]})
+          assert(checked&&!hasSecond&&display.includes("最多 3 次请求"))
+          assert(display.includes(training.goal)&&display.includes(training.docs[0].question))
+          assert(display.includes(training.docs[0].text)&&!display.includes(training.docs[1].text))
+          await click("split-cancel")
+          assert(!await seen("split-preview")&&await attempt()===id)
+          await reopen(partial)
+          checkCalls(expected)
+          await receipt(partial,0)
+
+          if(branch==="first-only"){
+            mixed.stage="first-only"
+            await splitPreview()
+            const first=await sendSplit(partial,[1])
+            expected.push(["answer",1],["evidence",1],["audit",1])
+            checkCalls(expected)
+            await reopen(first)
+            await receipt(first,1)
+          }
+
+          mixed.stage="retry"
+          const previous=await attempt()
+          delete active.splitIds
+          mixed.retry=true
+          active.calls=[]
+          active.start=now()
+          await click("retry")
+          await wait("retry accepted",async()=>await attempt()!==previous&&active.calls.length)
+          const final=await finish()
+          if(branch==="all-pending")expected.push(["answer",1],["evidence",1],["audit",1])
+          expected.push(["audit",2])
+          checkCalls(expected)
+          assert.equal(final.items[1].answer,partial.items[1].answer)
+          assert.deepEqual(final.items[1].evidence,partial.items[1].evidence)
+          assert(final.summary.includes("2 项待复核"))
+          await receipt(final,2)
+          mixed.stage="reopen-final"
+          await reopen(final)
+          await receipt(final,2)
+          checkCalls(expected)
+          mixed.log({trace:mixed.trace})
+        }catch(error){
+          mixed.log({failed:true,trace:mixed.trace,location:error.stack?.match(/installed-audit.mjs:\d+/)?.[0]})
+          throw new Error("mixed "+branch+" failed during "+mixed.stage)
+        }
+      }
+      pass("mixed recovery from saved evidence by selection and by original retry, including a fresh batch")
+    })
     steps.set("split",async()=>{
       const initial=await run(training,"I",0,"test")
       assert.deepEqual(initial.items.map(i=>i.status),["failed","failed"])

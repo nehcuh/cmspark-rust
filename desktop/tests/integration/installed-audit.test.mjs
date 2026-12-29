@@ -28,6 +28,23 @@ test("evidence capture cannot see history, another source, the draft or any hint
   assert.throws(()=>check(select(),{answers:{}}))
 })
 
+test("mixed retry sends only the missing first draft and audits the second against its saved evidence",()=>{
+  const mixed={mixed:{retry:true}}
+  const first={source:1,title:"申请",question:"多久？",passages:[["@1.1","申请保留三天。"]]}
+  const second={...base,question:"何时？"}
+  const answer=(...documents)=>({goal:spec.goal,documents})
+  assert.equal(check(answer(first),mixed).phase,"answer")
+  assert.throws(()=>check(answer(first)))
+  assert.throws(()=>check(answer(second),mixed))
+  assert.throws(()=>check(answer(first,second),mixed))
+  assert.equal(check(answer(first,second)).phase,"answer")
+  const proof=judge({evidence:[["@2.1"]]})
+  assert.equal(check(proof,mixed).phase,"audit")
+  assert.throws(()=>check(proof,{...mixed,splitIds:[1]}))
+  assert.throws(()=>check(judge({evidence:[["@1.1"]]}),mixed))
+  assert.throws(()=>check(judge({evidence:[["@2.1"]],passages:[]}),mixed))
+})
+
 test("audit requires the original full text in order and a prior exact receipt only for independent review",()=>{
   const evidence=[["@2.1"]]
   for(const focus of [[{name:"两天",refs:["@2.1"]}],[{name:"天",refs:["@1.1"]}],[{name:"一天",refs:["@2.1"]}]]){
