@@ -660,8 +660,9 @@ export class WSClient {
     // Do not buffer authorization across pairing, socket replacement or a
     // switch back to the legacy companion, even during frame preparation.
     const cruise = typeof type === "string" && type.startsWith("native.cruise.")
-    if (cruise || type === "security.confirmation.response") {
-      if ((cruise && !this.isNativeDesktop()) || !this.ws) return false
+    const brief = typeof type === "string" && type.startsWith("brief.")
+    if (cruise || brief || type === "security.confirmation.response") {
+      if (((cruise || brief) && !this.isNativeDesktop()) || !this.ws) return false
       if (type === "native.cruise.set" && (data as { tier?: unknown }).tier !== "off" && !this.supportsV2Cruise()) {
         return false
       }

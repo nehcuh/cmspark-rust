@@ -7,6 +7,7 @@ import { submitBoardHint } from "../utils/board-hint-request"
 
 import { useBoardSession } from "../hooks/useBoardSession"
 import { BoardHistory } from "./BoardHistory"
+import { BriefDelivery } from "./BriefDelivery"
 import { MaterialCheckCard, MaterialCheckHelp, openMaterialPanel } from "./MaterialCheckCard"
 
 type HintSubmission = { controller: AbortController; key: string; selectionRevision: number; connectionRevision: number }
@@ -78,7 +79,7 @@ export function BoardPanel() {
   }
 
   if (!threadId) {
-    return <div style={s.empty}>选择对话后可查看任务进度</div>
+    return <div style={s.empty}>请先新建或选择一段对话，再打开任务板提交材料或查看进度。</div>
   }
   if (!connected) {
     return <div style={s.empty} role="status">连接已断开。重连后将重新核对任务板。</div>
@@ -114,6 +115,9 @@ export function BoardPanel() {
       </div>
       {actionError && <div role="alert" style={s.err}>{actionError}</div>}
       {readError && <div role="alert" style={s.err}>{readError}</div>}
+      {current && !current.child && !historyRun && (state.nativeChat || state.nativeCruise || state.nativeDocuments) &&
+        <BriefDelivery key={JSON.stringify([threadId, selectionRevision, connectionRevision])}
+          thread={threadId} readOnly={current.readOnly || disabled || !!readError} />}
       {current && !historyRun && <BoardHistory items={current.history} disabled={disabled} view={showRun} />}
       {current?.readOnly && !historyRun && <div style={s.caution}>
         {current.child ? "这是主对话的任务板。请回到主对话补充信息或管理任务。" : "当前只读。请等任务结束，或在原侧栏交还编辑权。"}
@@ -125,7 +129,7 @@ export function BoardPanel() {
             上一项任务已存入历史。请在本对话输入新目标，需要的材料请重新选择。
             {state.nativeDocuments && !current.readOnly &&
               <button type="button" style={s.link} onClick={() => openMaterialPanel("knowledge")}>选择资料</button>}
-          </div> : "当前对话还没有任务。在对话中提出目标，确认分工后，就能在这里查看进度和依据。"}
+          </div> : "对话中还没有分派的任务。在对话中提出目标并确认分工后，可在这里查看进度和依据。"}
           {state.nativeDocuments && !current?.readOnly && <MaterialCheckHelp />}
         </div>
         : <>

@@ -8,6 +8,8 @@
 // the desktop. Use --steps for manual progress. No product RPCs or DB writes.
 // With --combine-handback only, use "启动并允许收取一次" on each spawn.
 // No separate approval should be needed for its first unpaged collection.
+// --sequential --scoped-proposal: paste ask manual suggest accept inspect quit.
+// The only desktop approval is for manual. No read or dispatch is requested.
 import { randomUUID } from "node:crypto"
 import assert from "node:assert/strict"
 import { setTimeout as delay } from "node:timers/promises"
@@ -15,8 +17,18 @@ import { wait } from "./installed-chrome-pipe.mjs"
 
 const baseline = process.argv.includes("--baseline")
 const combined = process.argv.includes("--combine-handback")
-const first = "请为青松春季出行提出并行分工"
+const scoped = process.argv.includes("--scoped-proposal")
+if (scoped) assert(!baseline && !combined, "Use --scoped-proposal on its own with --sequential")
+const first = scoped ? "请分开核对例会决定与公告期限，再整理分歧，先给方案" : "请为青松春季出行提出并行分工"
 const advice = {reason:"两项行程可以分别核对",subtasks:["青松春季车次","青松春季餐食"]}
+const scopedAdvice = {
+  reason: "会议和公告可分别取证，合并依赖两项核验",
+  subtasks: [
+    {goal:"核对例会决定",scope:"例会纪要",output:"决定清单",check:"逐项附负责人原话",tool:"search_knowledge"},
+    {goal:"核对公告期限",scope:"项目公告",output:"日期清单",check:"附生效日期的原文",tool:"get_page_text"},
+    {goal:"合并两份结论",scope:"已核对的摘录",output:"分歧表",check:"并列保留冲突日期",depends_on:[1,2],handoff_from:[1,2]},
+  ],
+}
 const answer = "请查看分工建议，尚未分派。"
 const declined = "请列出两项独立建议，暂不执行"
 const single = "请直接说明要准备的事项"
@@ -118,6 +130,19 @@ export function sequentialReply(request, prompt) {
     return {content:"旧版收到代发消息"}
   }
   const tool = request.messages.slice(request.messages.findLastIndex(m=>m.role==="user")+1).find(m=>m.role==="tool")
+  if(scoped && prompt.includes(first)) {
+    if(tool) {
+      const receipt = JSON.parse(tool.content)
+      assert(receipt.success && receipt.data.surfaced && receipt.data.authorized === false)
+      return {content:answer}
+    }
+    const schema = request.tools?.find(t=>t.function.name==="fleet_suggest_propose")?.function.parameters
+    const variants = schema?.properties.subtasks.items.anyOf
+    const fields = variants?.find(s=>s.type==="object")?.properties
+    assert(fields?.handoff_from && fields.depends_on && fields.tool)
+    assert(variants.some(s=>s.type==="string"))
+    return call("fleet_suggest_propose", scopedAdvice)
+  }
   if(prompt.includes(declined)) {
     if(!tool)return call("fleet_suggest_propose",{reason:"准备事项可分开核对",subtasks:["核对时间","查看安排"]})
     assert.equal(JSON.parse(tool.content).data.authorized,false)
@@ -156,6 +181,17 @@ export function sequentialSteps(steps,{panel,pipe,dom,tap,visible,contains,compo
     await compose(first)
     await wait("suggestion visible with final text",async()=>await visible(card)&&await chat(answer)&&await idle(),95000)
     assert.deepEqual(outcomes.slice(-2),["fleet_suggest_propose",answer])
+    if(scoped) {
+      const items = await dom(`[...document.querySelectorAll('${card} li')].map(e=>e.innerText)`)
+      assert.equal(items.length,3)
+      for (const [i,{goal,scope,output,check}] of scopedAdvice.subtasks.entries()) {
+        for(const expected of [goal,scope,output,check]) assert(items[i].includes(expected))
+      }
+      assert(items[0].includes("申请查知识库") && items[1].includes("申请列标签并读正文"))
+      assert(items[2].includes("仅文字") && items[2].includes("等待第1、2项") && items[2].includes("引用已验收摘录第1、2项"))
+      assert(await dom(`document.querySelector('${card}').scrollWidth <= document.querySelector('${card}').clientWidth+1`))
+      pass("full scoped steps, outputs, checks, tools, prerequisites and handoff before acceptance")
+    }
     pass("proposal visible and no dispatch")
   })
   if(baseline) {
@@ -197,6 +233,28 @@ export function sequentialSteps(steps,{panel,pipe,dom,tap,visible,contains,compo
     await same()
     pass("accepted, no user message or model request")
   })
+  if(scoped) {
+    for(const key of steps.keys()) if(!["paste","ask","manual","status","suggest","accept"].includes(key))steps.delete(key)
+    steps.set("inspect",async()=>{
+      await tap(notice+" button")
+      await wait("three scoped steps",()=>done(0,3),15000)
+      const check = async () => {
+        const text = await state()
+        assert(text.includes(first))
+        for(const task of scopedAdvice.subtasks) assert(text.includes(task.goal))
+        assert.equal(text.split("待确认启动").length-1,2)
+        assert(text.includes("等待第 1 步、第 2 步"))
+        assert.equal(outcomes.length, received)
+      }
+      await check()
+      await close()
+      await open()
+      await wait("saved plan without dispatch",()=>done(0,3),15000)
+      await check()
+      pass("two ready, merge blocked by both, 0/3 after reopening, no implicit dispatch")
+    })
+    return
+  }
   steps.set("offline",async()=>{
     await wait("offline with saved binding",()=>contains("已保存配对。"),25000)
     assert.equal(outcomes.length,received)

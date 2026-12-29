@@ -915,12 +915,17 @@ fn is_chrome_source_tool(name: &str) -> bool {
 }
 
 // Match the visible switch names. Never ask for every category just to retry.
-const TOOL_GRANT_GUIDANCE: &str = "当前模型接收方尚未授权所需工具的外发类别。请到「设置 → 浏览器扩展」核对模型和地址。分工或资料核对需「本机文件外发」，读取 Chrome 当前页请核对「标签元数据外发」和「已登录 Chrome 外发」。只开启本次需要且你愿意授权的类别，再回原对话重新发送。";
+const TOOL_GRANT_GUIDANCE: &str = "当前模型接收方尚未授权所需工具的外发类别。请到「设置 → 浏览器扩展」核对模型和地址。分派任务或读取本机资料需「本机文件外发」，读取 Chrome 当前页请核对「标签元数据外发」和「已登录 Chrome 外发」。只开启本次需要且你愿意授权的类别，再回原对话重新发送。";
 
 pub(in crate::host) fn tool_required_categories(
     name: &str,
 ) -> &'static [store::taints::DataCategory] {
-    if name == "list_tabs" {
+    // This proposal only returns a fixed receipt. It does not read sources,
+    // claim work or grant access. Keep the fleet artifact / thread checks
+    // below, including their original disclosures on existing boards.
+    if name == "fleet_suggest_propose" {
+        &[]
+    } else if name == "list_tabs" {
         &[store::taints::DataCategory::TabMetadataDisclosure]
     } else if matches!(name, "screenshot" | "analyze_image") {
         &[
@@ -1515,6 +1520,7 @@ pub struct Host {
     board_editors: HashMap<String, (u64, u64, uuid::Uuid)>,
     followup_key: ring::hmac::Key,
     advice: fleet::Advice,
+    briefs: fleet::brief_run::Sessions,
     live: HashMap<u64, Live>,
     loops: HashMap<String, progress::Permit>,
     queued: HashMap<String, VecDeque<(u64, Value)>>,
@@ -1709,6 +1715,7 @@ impl Host {
             handoff_status: String::new(),
             board_editors: Default::default(),
             advice: Default::default(),
+            briefs: Default::default(),
             followup_key: ring::hmac::Key::new(
                 ring::hmac::HMAC_SHA256,
                 uuid::Uuid::new_v4().as_bytes(),
@@ -1959,6 +1966,9 @@ impl Host {
         Ok(())
     }
     pub(crate) fn ensure_removable(&self, id: &str) -> Result<()> {
+        if self.briefs.busy(id) {
+            return Err("请先在任务板停止按材料交付。".into());
+        }
         if self
             .overlay
             .as_ref()
@@ -4111,6 +4121,7 @@ impl Workspace {
         }
     }
     pub(in crate::host) fn host_disconnected(&mut self, peer: u64) {
+        self.host.briefs.disconnect(peer);
         if let Some(srv) = self.host.server.as_ref() {
             srv.forget_disconnected(peer);
         }

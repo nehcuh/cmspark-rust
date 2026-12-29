@@ -24,7 +24,8 @@ if (contrast && !process.argv.includes("--blind-pilot"))
 if (contrast && process.argv.some(a => a.startsWith("--") &&
     !["--installed", "--blind-pilot", "--contrast-pilot", "--steps"].includes(a)))
   throw new Error("Use a separate installed run for the contrast pilot")
-export const pilot = contrast ? await import("./installed-contrast.mjs") :
+export const pilot = process.argv.includes("--brief-delivery") ? await import("./installed-brief.mjs") :
+  contrast ? await import("./installed-contrast.mjs") :
   process.argv.includes("--blind-pilot") ? await import("./installed-blind-pilot.mjs") : null
 const modelName = pilot ? pilot.model : "fixture"
 const modelPort = 19732
@@ -258,7 +259,11 @@ function modelHandler(origin, outcomes) {
         res.end(JSON.stringify({ choices: [{ index: 0, finish_reason: result.tool_calls ? "tool_calls" : "stop",
           message: { role: "assistant", ...result } }] }))
       }
-    } catch { res.writeHead(400).end() }
+    } catch (error) {
+      if (process.argv.includes("--scoped-proposal"))
+        console.error("scoped response rejected", error.stack?.match(/installed-[\w-]+\.mjs:\d+/)?.[0])
+      res.writeHead(400).end()
+    }
   }
 }
 

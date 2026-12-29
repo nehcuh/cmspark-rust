@@ -8680,6 +8680,7 @@ test("R59-P0-01 / R59-P1-04 / R59-P2-01 / R59-P2-02 / Section 6: worker provenan
       "recordingReader",
       "meetingVisualRelay",
       "cockpitNativeRelay",
+      "briefRelay",
       js,
     )(
       {
@@ -8714,6 +8715,7 @@ test("R59-P0-01 / R59-P1-04 / R59-P2-01 / R59-P2-02 / Section 6: worker provenan
       () => null,
       null,
       false,
+      noopRelay,
       noopRelay,
       noopRelay,
       noopRelay,

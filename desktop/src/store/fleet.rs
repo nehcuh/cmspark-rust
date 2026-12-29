@@ -1,6 +1,8 @@
 //! Parent/worker identity uses the non-reusable SQLite row ids. No privileged
 //! relation is accepted from thread.update, aliases or imported metadata.
 use super::*;
+pub(crate) mod brief_run;
+pub(crate) mod briefs;
 mod completion;
 mod cooperation;
 mod followup;
@@ -37,6 +39,7 @@ pub(crate) fn read_tools(read: Option<&str>) -> Result<&'static [&'static str]> 
 const WRONG: &str = "WORKER_NOT_OWNED";
 
 pub(super) fn init(db: &Connection) -> Result<()> {
+    brief_run::init(db)?;
     runs::init(db)?;
     proposal::init(db)?;
     db.execute_batch("

@@ -6,6 +6,7 @@ import path from "node:path"
 import vm from "node:vm"
 import ts from "typescript"
 import { createMiniRelay } from "../src/background/mini-actions"
+import { createBriefRelay } from "../src/background/brief-relay"
 import { createContextMatchRelay } from "../src/background/context-match"
 import { createEnterpriseTrustRelay } from "../src/background/enterprise-trust"
 import { createObsidianRelay } from "../src/background/obsidian"
@@ -47,7 +48,7 @@ function fixture(ending = "\n", flags: { open?: boolean; enabled?: boolean } = {
   const notesRelay = createObsidianRelay()
   const enterpriseTrust = createEnterpriseTrustRelay()
   const producer = exact(background, n => ts.isFunctionDeclaration(n) && n.name?.text === "handleStateChange")
-  const emit = compile(`export ${producer}`, { updateBadge() {}, discardDownloads() {}, discardPictures() { pictureDisconnects++ }, notesRelay, enterpriseTrust, contextMatches: createContextMatchRelay(), miniRelay: createMiniRelay(), meetingVisualRelay: { disconnect() { visualDisconnects++ } }, cockpitNativeRelay: { disconnect() { nativeDisconnects++ } }, chrome: { runtime: { sendMessage(message: unknown) { route(message); return Promise.resolve() } } }, scheduleDisconnectNotification() {}, clearGraphRequests() {}, cancelDisconnectNotification() {}, clearDisconnectedNotification() {}, wsClient: { send() {} } }).handleStateChange
+  const emit = compile(`export ${producer}`, { updateBadge() {}, discardDownloads() {}, discardPictures() { pictureDisconnects++ }, notesRelay, enterpriseTrust, briefRelay: createBriefRelay(), contextMatches: createContextMatchRelay(), miniRelay: createMiniRelay(), meetingVisualRelay: { disconnect() { visualDisconnects++ } }, cockpitNativeRelay: { disconnect() { nativeDisconnects++ } }, chrome: { runtime: { sendMessage(message: unknown) { route(message); return Promise.resolve() } } }, scheduleDisconnectNotification() {}, clearGraphRequests() {}, cancelDisconnectNotification() {}, clearDisconnectedNotification() {}, wsClient: { send() {} } }).handleStateChange
   const render = () => compile(`export function install(){${effect}}`, { state, open: flags.open !== false, threadId: "owner", storeAcpEnabled: flags.enabled !== false, session: selectCodingSession(state), dispatch,
     crypto: { randomUUID: () => `connection-${++sequence}` }, chrome: { runtime: { lastError: undefined, sendMessage(message: unknown, done: () => void) { wire.push(message); done() } } },
     useEffect(fn: () => void, next: unknown[]) { if (!dependencies || next.some((value, i) => !Object.is(value, dependencies![i]))) { dependencies = next; fn() } },

@@ -5,6 +5,7 @@ import ts from "typescript"
 import React from "react"
 import {renderToStaticMarkup} from "react-dom/server"
 import {createObsidianRelay} from "../src/background/obsidian"
+import {createBriefRelay} from "../src/background/brief-relay"
 import {workspaceSenderAllowed} from "../src/background/workspace-sender"
 import {projectMetadataSenderAllowed} from "../src/background/project-metadata"
 import {NativeObsidianSettings} from "../src/sidepanel/components/NativeObsidianSettings"
@@ -31,8 +32,8 @@ function producer() {
     send(frame:any){this.wire.push(frame);return true},
   }
   const id="fixture"
-  const {request,receive}=new Function("wsClient","chrome","workspaceSenderAllowed","projectMetadataSenderAllowed","notesRelay",source)(
-    client,{runtime:{id}},workspaceSenderAllowed,projectMetadataSenderAllowed,relay)
+  const {request,receive}=new Function("wsClient","chrome","workspaceSenderAllowed","projectMetadataSenderAllowed","notesRelay","briefRelay",source)(
+    client,{runtime:{id}},workspaceSenderAllowed,projectMetadataSenderAllowed,relay,createBriefRelay())
   const replies:any[]=[]
   const route=(message:unknown,url="chrome-extension://fixture/sidepanel.html",frameId=0)=>
     request(message,(reply:unknown)=>replies.push(reply),{id,url,frameId})
@@ -40,6 +41,17 @@ function producer() {
 }
 const requested = {type:"thread.export_obsidian",thread_id:"owner",scope:"summary",include_reasoning:false,user_gesture:true} as const
 const approved = {type:"thread.exported_obsidian",ok:true,native:true,format:"markdown",filename:"note.md",thread_id:"owner",content:"fixture"}
+
+test("actual SW routes a material delivery only to its requesting document", async()=>{
+  const {client,route,receive,replies}=producer()
+  assert.equal(route({type:"brief.status",user_gesture:true,thread_id:"owner"}),true)
+  const id=client.wire[0].id
+  assert.match(id,/^brief:[a-f0-9-]{36}$/)
+  const result={type:"brief.state",thread_id:"owner",id,run:null}
+  await receive(result)
+  await receive(result)
+  assert.deepEqual(replies,[result])
+})
 
 test("actual SW delivers a private note exclusively to its originating panel and connection",async()=>{
   const {client,relay,replies,route,receive}=producer()

@@ -32,6 +32,7 @@ import { normalizeSavedChatOutputLimit } from "../sidepanel/utils/chat-output-po
 import { createCockpitNativeRelay, COCKPIT_NATIVE_PORT } from "./cockpit-native-bridge"
 import { projectMetadataSenderAllowed } from "./project-metadata"
 import { forwardWorkspaceRequest, workspaceSenderAllowed } from "./workspace-sender"
+import { createBriefRelay } from "./brief-relay"
 import { createObsidianRelay } from "./obsidian"
 import { bindContextReviewPort, createContextMatchRelay } from "./context-match"
 import { REVIEW_PORT } from "../utils/context-review-channel"
@@ -190,6 +191,7 @@ const meetingVisualRelay = createMeetingVisualRelay()
 const notesRelay = createObsidianRelay()
 const contextMatches = createContextMatchRelay(nativeSiteHint)
 const enterpriseTrust = createEnterpriseTrustRelay()
+const briefRelay = createBriefRelay()
 const cockpitNativeRelay = createCockpitNativeRelay(() => {
   const current = wsClient?.desktopBrowserConnectionCurrent() ?? (() => false)
   return { current, send: frame => current() && wsClient.send(frame) }
@@ -431,6 +433,7 @@ function init() {
     onStateChange: handleStateChange,
     onConnectionLost: () => {
       enterpriseTrust.disconnect()
+      briefRelay.disconnect()
       discardPictures()
       discardDownloads()
       notesRelay.disconnect()
@@ -515,6 +518,7 @@ function handleStateChange(state: "connected" | "connecting" | "disconnected") {
 
   if (state === "disconnected") {
     enterpriseTrust.disconnect()
+    briefRelay.disconnect()
     discardPictures()
     discardDownloads()
     notesRelay.disconnect()
@@ -613,6 +617,7 @@ async function handleCompanionMessage(msg: any) {
   if (msg?.type === "meeting.deleted" && typeof msg.id === "string" && msg.id && msg.id.length <= 128) {
     void removeMeetingRecordings(msg.id).catch(() => {})
   }
+  if (briefRelay.receive(msg)) return
   if (typeof msg?.id === "string" && msg.id.startsWith("enterprise:") && enterpriseTrust.receive(msg)) return
   if (typeof msg?.id === "string" && msg.id.startsWith("notes:") && notesRelay.receive(msg)) return
   if (contextMatches.receive(msg) || msg?.type==="knowledge.context_matches") return
@@ -999,6 +1004,9 @@ function setupMessageHandlers() {
 
 /** Sync dispatch for extension UI → SW messages. Returns whether the channel is kept open. */
 function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sender?: chrome.runtime.MessageSender): boolean {
+    if (typeof message?.type === "string" && message.type.startsWith("brief.")) {
+      return briefRelay.forward(message, sender, chrome.runtime.id, wsClient, sendResponse)
+    }
     if (typeof message?.type === "string" &&
         (/^(apps|computer|pack|history|fleet|worker|board)\./.test(message.type) ||
          ["config.test", "config.testVision", "notebooklm.suggest_notebook_name", "skill.craft",

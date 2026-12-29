@@ -764,6 +764,10 @@ impl Workspace {
             {
                 return self.handle_plugin(peer, m, w, cx);
             }
+            "brief.status" | "brief.preview" | "brief.start" | "brief.stop" | "brief.retry"
+            | "brief.clear" => {
+                return self.brief_request(peer, m, cx).map(Some);
+            }
             "fleet.suggest.status" | "fleet.suggest.decide" => {
                 return self.parallel_decision(peer, m).map(Some);
             }

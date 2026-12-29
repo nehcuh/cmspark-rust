@@ -3,6 +3,7 @@
 //! credentials and approval state are never inherited by another ticket.
 use super::*;
 mod advice;
+pub(super) mod brief_run;
 mod handback_once;
 pub(super) use handback_once::{HandbackOnce, can_combine_handback};
 mod followup;
@@ -220,9 +221,9 @@ pub(super) fn is_command(tool: &str) -> bool {
 }
 
 pub(super) fn definitions() -> Vec<Value> {
-    COMMANDS.into_iter().chain([("fleet_suggest_propose","提出 2–5 个相互独立的子任务供用户选择。只显示建议，不能启动或批准任务。")]).map(|(name,desc)|{
+    COMMANDS.into_iter().chain([("fleet_suggest_propose","可独立交付或另有核验路径时，提出 2–5 步分工。简单问题直接答。只显示建议，不能启动或批准任务。")]).map(|(name,desc)|{
         let (properties,required)=match name{
-            "fleet_suggest_propose"=>(json!({"reason":{"type":"string","maxLength":300},"subtasks":{"type":"array","minItems":2,"maxItems":5,"items":{"type":"string","maxLength":160}}}),json!(["reason","subtasks"])),
+            "fleet_suggest_propose"=>(advice::suggestion_schema(),json!(["reason","subtasks"])),
             "ask_user"=>(json!({"question":{"type":"string","maxLength":2000},"record_fact":{"type":"boolean"}}),json!(["question"])),
             "list_tab_locks"=>(json!({}),json!([])),
             "board_claim_intent"|"board_heartbeat_intent"=>(json!({"intent_id":{"type":"string","minLength":1,"maxLength":128}}),json!(["intent_id"])),
