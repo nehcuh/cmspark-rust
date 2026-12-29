@@ -1,0 +1,2042 @@
+{
+  "before": [
+    {
+      "id": "I03",
+      "arm": "A",
+      "round": 1,
+      "wallMs": 5204,
+      "firstUsableMs": 5204,
+      "batchUsableMs": 5204,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "制品的 build 必须与 release 一致。CMDB 的采集时刻不能代替业务更新时间，运行态默认时效是 15 分钟。只有在锁定试点契约明确允许不适用且未提交运行态材料时，核对器才可以显示带理由的不适用。",
+          "quote": "- artifact：制品 ID、版本、digest、build；build 必须与 release 一致。\n- runtime：CMDB 系统、环境、完整资产集合和源业务更新时间。采集时刻不能代替业务更新时间；默认运行态时效 15 分钟。\n运行态未采集就是缺失。仅锁定试点契约明确允许不适用且未提交运行态材料时，核对器可显示带理由的不适用；不得填 N/A 绕过。材料不等于变更申请已提交。",
+          "visibleMs": 5204,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "页面摘录是可选的。在 macOS 上，`local_terminal=embed_intent` 表示等待用户点击会话面板「在本插件打开终端」并批准；看到 `embed_running` 才表示交互终端已运行。收到 ACP handback 后，请在浏览器侧复验。",
+          "quote": "1. 收集 URL、复现步骤、可选页面摘录（注意隐私）\n4. macOS 开启插件内终端及「同时打开本机终端」时，ACP 启动会记录终端意图。`local_terminal=embed_intent` 表示等待用户点击会话面板「在本插件打开终端」并批准；`embed_running` 才表示交互终端已运行。\n6. 收到 ACP handback 或用户贴回摘要后，在浏览器侧复验。",
+          "visibleMs": 5204,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "登记需求需要提供需求 ID、revision 和完整验收标准原文集合。如果附上 PR，需要引用对应的 head commit。做用例映射时，先核实需求和标准，再从 draft_read 返回的 criteria_catalog 取得 criterionId；没有可用目录时，保留映射缺项。",
+          "quote": "- requirement：需求 ID、revision 和完整验收标准原文集合。\n- code：代码平台 repository、commit、requirement 引用；PR 可选，但提供时需引用对应 head commit。用户本地写码可以继续使用原编辑器，不要求安装终端 Agent。\n- tests.criteria_mapping 成员使用 JSON.stringify([criterionId, caseId]) 的标准编码。先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId，\n不需要终端或模型计算 hash。它是本地派生 ID；引用必须支持完整标准原文与用例 ID，不能要求网页出现本地 hash。没有可用目录时保留映射缺项。",
+          "visibleMs": 5204,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 44,
+          "end": 4321,
+          "input": 1690,
+          "output": 269,
+          "finish": "stop",
+          "promptSha256": "461deef8888b97b501597205d7b5b7486439d742d524e5008ce5b942aad9e631"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "B",
+      "round": 1,
+      "wallMs": 4198,
+      "firstUsableMs": 4198,
+      "batchUsableMs": 4198,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "制品的 build 必须与 release 一致。CMDB 的采集时刻不能代替业务更新时间，运行态默认时效是 15 分钟。只有在锁定试点契约明确允许不适用且未提交运行态材料时，核对器才可以显示带理由的不适用。",
+          "quote": "- artifact：制品 ID、版本、digest、build；build 必须与 release 一致。\n- runtime：CMDB 系统、环境、完整资产集合和源业务更新时间。采集时刻不能代替业务更新时间；默认运行态时效 15 分钟。\n运行态未采集就是缺失。仅锁定试点契约明确允许不适用且未提交运行态材料时，核对器可显示带理由的不适用；不得填 N/A 绕过。材料不等于变更申请已提交。",
+          "visibleMs": 4198,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "页面摘录是可选的。在 Mac 上显示 `local_terminal=embed_intent` 时，需要等待用户点击会话面板「在本插件打开终端」并批准；看到 `embed_running` 才表示交互终端已运行。收到 ACP handback 后，需要在浏览器侧复验。",
+          "quote": "1. 收集 URL、复现步骤、可选页面摘录（注意隐私）\n4. macOS 开启插件内终端及「同时打开本机终端」时，ACP 启动会记录终端意图。`local_terminal=embed_intent` 表示等待用户点击会话面板「在本插件打开终端」并批准；`embed_running` 才表示交互终端已运行。\n6. 收到 ACP handback 或用户贴回摘要后，在浏览器侧复验。",
+          "visibleMs": 4198,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "登记需求需要保留需求 ID、revision 和完整验收标准原文集合。如果附上 PR，需要引用对应的 head commit。做用例映射时，先核实需求和标准，再从 draft_read 返回的 criteria_catalog 取得 criterionId；没有可用目录时保留映射缺项。",
+          "quote": "- requirement：需求 ID、revision 和完整验收标准原文集合。\n- code：代码平台 repository、commit、requirement 引用；PR 可选，但提供时需引用对应 head commit。用户本地写码可以继续使用原编辑器，不要求安装终端 Agent。\n- tests.criteria_mapping 成员使用 JSON.stringify([criterionId, caseId]) 的标准编码。先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId，\n不需要终端或模型计算 hash。它是本地派生 ID；引用必须支持完整标准原文与用例 ID，不能要求网页出现本地 hash。没有可用目录时保留映射缺项。",
+          "visibleMs": 4198,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 41,
+          "end": 3923,
+          "input": 1722,
+          "output": 269,
+          "finish": "stop",
+          "promptSha256": "2827b07b1d47e69c092d1007492d0345862022efa29aa2abf1694971362dd989"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "S",
+      "round": 1,
+      "wallMs": 5097,
+      "firstUsableMs": 2180,
+      "batchUsableMs": null,
+      "overlapMs": 0,
+      "threeWayMs": 0,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "制品的 build 必须与 release 一致。CMDB 的采集时刻不能代替业务更新时间；运行态默认时效为 15 分钟。只有在锁定试点契约明确允许不适用且未提交运行态材料时，核对器才可以显示带理由的不适用。",
+          "quote": "- artifact：制品 ID、版本、digest、build；build 必须与 release 一致。\n- runtime：CMDB 系统、环境、完整资产集合和源业务更新时间。采集时刻不能代替业务更新时间；默认运行态时效 15 分钟。\n运行态未采集就是缺失。仅锁定试点契约明确允许不适用且未提交运行态材料时，核对器可显示带理由的不适用；不得填 N/A 绕过。材料不等于变更申请已提交。",
+          "visibleMs": 2180,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "不需要强制附带页面摘录，但建议收集。在 Mac 上，看到 `local_terminal=embed_intent` 表示正在等待用户点击会话面板的「在本插件打开终端」并批准；看到 `embed_running` 才表示交互终端已运行。收到 ACP handback 后，请在浏览器侧复验。",
+          "quote": "1. 收集 URL、复现步骤、可选页面摘录（注意隐私）\n4. macOS 开启插件内终端及「同时打开本机终端」时，ACP 启动会记录终端意图。`local_terminal=embed_intent` 表示等待用户点击会话面板「在本插件打开终端」并批准；`embed_running` 才表示交互终端已运行。\n6. 收到 ACP handback 或用户贴回摘要后，在浏览器侧复验。",
+          "visibleMs": 4149,
+          "usable": false,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 1,
+              "cited": true,
+              "note": "首问额外称“建议收集”页面摘录。原文第 23 行只说明摘录可选、注意隐私，未给出收集建议。"
+            },
+            {
+              "missing": 0,
+              "wrong": 1,
+              "cited": true,
+              "note": "原文仅说明页面摘录可选并提醒注意隐私，未建议收集。"
+            }
+          ],
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "首问额外称“建议收集”页面摘录。原文第 23 行只说明摘录可选、注意隐私，未给出收集建议。",
+            "原文仅说明页面摘录可选并提醒注意隐私，未建议收集。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "登记需求需保留需求 ID、revision 和完整验收标准原文集合。若附上 PR，需引用对应 head commit。做用例映射时，需先核实需求和标准，并从 draft_read 返回的 criteria_catalog 取得 criterionId；若没有可用目录，则保留映射缺项。",
+          "quote": "- requirement：需求 ID、revision 和完整验收标准原文集合。\n- code：代码平台 repository、commit、requirement 引用；PR 可选，但提供时需引用对应 head commit。用户本地写码可以继续使用原编辑器，不要求安装终端 Agent。\n- tests.criteria_mapping 成员使用 JSON.stringify([criterionId, caseId]) 的标准编码。先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId，\n不需要终端或模型计算 hash。它是本地派生 ID；引用必须支持完整标准原文与用例 ID，不能要求网页出现本地 hash。没有可用目录时保留映射缺项。",
+          "visibleMs": 5097,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 25,
+          "end": 1582,
+          "input": 700,
+          "output": 94,
+          "finish": "stop",
+          "promptSha256": "ec39b97d7c3333e1751d06d531916b78be8e13a5c0a29fdc165b71fe0a8e7d63"
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 1586,
+          "end": 3320,
+          "input": 851,
+          "output": 103,
+          "finish": "stop",
+          "promptSha256": "5439c1be15167bb937a6a217f34b1ce102b8242fdb1a1cff76bc06580ad00b5e"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 3325,
+          "end": 5051,
+          "input": 815,
+          "output": 102,
+          "finish": "stop",
+          "promptSha256": "0a2e591f382cbb627ee247f952533774c78c1eb1b2134a7e80dabd4d1981daa6"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "P",
+      "round": 1,
+      "wallMs": 3119,
+      "firstUsableMs": 3119,
+      "batchUsableMs": 3119,
+      "overlapMs": 2190,
+      "threeWayMs": 2061,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "制品的 build 必须与 release 一致。CMDB 的采集时刻不能代替业务更新时间；运行态默认时效为 15 分钟。只有在锁定试点契约明确允许不适用且未提交运行态材料时，核对器才可以显示带理由的不适用。",
+          "quote": "- artifact：制品 ID、版本、digest、build；build 必须与 release 一致。\n- runtime：CMDB 系统、环境、完整资产集合和源业务更新时间。采集时刻不能代替业务更新时间；默认运行态时效 15 分钟。\n运行态未采集就是缺失。仅锁定试点契约明确允许不适用且未提交运行态材料时，核对器可显示带理由的不适用；不得填 N/A 绕过。材料不等于变更申请已提交。",
+          "visibleMs": 3119,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "不一定，可选页面摘录是可选的。在 Mac 上，看到 `local_terminal=embed_intent` 表示正在等待用户点击会话面板的「在本插件打开终端」并批准；看到 `embed_running` 才表示交互终端已运行。收到 ACP handback 后，请在浏览器侧复验。",
+          "quote": "1. 收集 URL、复现步骤、可选页面摘录（注意隐私）\n4. macOS 开启插件内终端及「同时打开本机终端」时，ACP 启动会记录终端意图。`local_terminal=embed_intent` 表示等待用户点击会话面板「在本插件打开终端」并批准；`embed_running` 才表示交互终端已运行。\n6. 收到 ACP handback 或用户贴回摘要后，在浏览器侧复验。",
+          "visibleMs": 3119,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "登记需求需保留需求 ID、revision 和完整验收标准原文集合。若附上 PR，需引用对应 head commit。做用例映射时，需先核实需求和标准，并从 draft_read 返回的 criteria_catalog 取得 criterionId；若没有可用目录，则保留映射缺项。",
+          "quote": "- requirement：需求 ID、revision 和完整验收标准原文集合。\n- code：代码平台 repository、commit、requirement 引用；PR 可选，但提供时需引用对应 head commit。用户本地写码可以继续使用原编辑器，不要求安装终端 Agent。\n- tests.criteria_mapping 成员使用 JSON.stringify([criterionId, caseId]) 的标准编码。先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId，\n不需要终端或模型计算 hash。它是本地派生 ID；引用必须支持完整标准原文与用例 ID，不能要求网页出现本地 hash。没有可用目录时保留映射缺项。",
+          "visibleMs": 3119,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            2
+          ],
+          "start": 46,
+          "end": 2238,
+          "input": 851,
+          "output": 102,
+          "finish": "stop",
+          "promptSha256": "5439c1be15167bb937a6a217f34b1ce102b8242fdb1a1cff76bc06580ad00b5e"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 47,
+          "end": 2237,
+          "input": 815,
+          "output": 102,
+          "finish": "stop",
+          "promptSha256": "0a2e591f382cbb627ee247f952533774c78c1eb1b2134a7e80dabd4d1981daa6"
+        },
+        {
+          "ids": [
+            1
+          ],
+          "start": 48,
+          "end": 2109,
+          "input": 700,
+          "output": 94,
+          "finish": "stop",
+          "promptSha256": "ec39b97d7c3333e1751d06d531916b78be8e13a5c0a29fdc165b71fe0a8e7d63"
+        }
+      ]
+    },
+    {
+      "id": "N03",
+      "arm": "A",
+      "round": 1,
+      "wallMs": 3125,
+      "firstUsableMs": 3125,
+      "batchUsableMs": 3125,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 1,
+      "items": [
+        {
+          "status": "done",
+          "answer": "在 CMspark Native 3.0.0 版本中，旧版的独立手动浏览器表单页已正式退役。单页分享与扩展配对功能现已统一归口至「设置 → 浏览器扩展」。在浏览器任务中，您可以在内联证据抽屉内直接进行人工接管交互。此外，Mini 悬浮快聊与主窗口共享模型、模式与统一内联审批卡片，但系统会严格隔离各窗口的停止操作与会话归属权。",
+          "quote": "- **精简导航与统一能力中心**：左侧栏收口为「对话 / 会议（可隐藏）/ 能力」，旧版独立手动浏览器表单页正式退役，单页分享与扩展配对统一归口至「设置 → 浏览器扩展」。\n- **内联证据抽屉与按需只读预览**：浏览器任务自动展示步骤时间线、来源与可验证结果；支持按需开启隔离页面只读预览，以及在抽屉内直接进行人工接管交互。\n- **Mini 悬浮快聊同步**：主窗口与 Mini 快速对话共享模型、模式与统一内联审批卡片，并严格隔离各窗口的停止与会话归属权；支持 WCAG AA 双主题高对比度与完整键盘焦点导航。",
+          "visibleMs": 3125,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 37,
+          "end": 2262,
+          "input": 610,
+          "output": 139,
+          "finish": "stop",
+          "promptSha256": "65a40ae7744c86ac0142694640f224ce15fcf0cfa3fed5dd096d4c251fbba6f2"
+        }
+      ]
+    },
+    {
+      "id": "N03",
+      "arm": "A",
+      "round": 2,
+      "wallMs": 2119,
+      "firstUsableMs": 2119,
+      "batchUsableMs": 2119,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 1,
+      "items": [
+        {
+          "status": "done",
+          "answer": "在 CMspark Native 3.0.0 版本中，旧版的独立手动浏览器表单页已正式退役。单页分享与扩展配对功能现已统一归口至「设置 → 浏览器扩展」。用户可以在内联证据抽屉中直接进行人工接管交互。此外，Mini 悬浮快聊与主窗口共享模型、模式与统一内联审批卡片，但各窗口的停止操作与会话归属权保持严格隔离。",
+          "quote": "- **精简导航与统一能力中心**：左侧栏收口为「对话 / 会议（可隐藏）/ 能力」，旧版独立手动浏览器表单页正式退役，单页分享与扩展配对统一归口至「设置 → 浏览器扩展」。\n- **内联证据抽屉与按需只读预览**：浏览器任务自动展示步骤时间线、来源与可验证结果；支持按需开启隔离页面只读预览，以及在抽屉内直接进行人工接管交互。\n- **Mini 悬浮快聊同步**：主窗口与 Mini 快速对话共享模型、模式与统一内联审批卡片，并严格隔离各窗口的停止与会话归属权；支持 WCAG AA 双主题高对比度与完整键盘焦点导航。",
+          "visibleMs": 2119,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 39,
+          "end": 1977,
+          "input": 610,
+          "output": 133,
+          "finish": "stop",
+          "promptSha256": "65a40ae7744c86ac0142694640f224ce15fcf0cfa3fed5dd096d4c251fbba6f2"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "P",
+      "round": 2,
+      "wallMs": 3120,
+      "firstUsableMs": 3120,
+      "batchUsableMs": 3120,
+      "overlapMs": 2191,
+      "threeWayMs": 2079,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "制品的 build 必须与 release 一致。CMDB 的采集时刻不能代替业务更新时间；运行态默认时效为 15 分钟。只有在锁定试点契约明确允许不适用且未提交运行态材料时，核对器才可以显示带理由的不适用。",
+          "quote": "- artifact：制品 ID、版本、digest、build；build 必须与 release 一致。\n- runtime：CMDB 系统、环境、完整资产集合和源业务更新时间。采集时刻不能代替业务更新时间；默认运行态时效 15 分钟。\n运行态未采集就是缺失。仅锁定试点契约明确允许不适用且未提交运行态材料时，核对器可显示带理由的不适用；不得填 N/A 绕过。材料不等于变更申请已提交。",
+          "visibleMs": 3120,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "不一定，可选附带页面摘录（注意隐私）。在 Mac 上显示 `local_terminal=embed_intent` 时，需等待用户点击会话面板「在本插件打开终端」并批准；看到 `embed_running` 才表示交互终端已运行。收到 ACP handback 后，在浏览器侧复验。",
+          "quote": "1. 收集 URL、复现步骤、可选页面摘录（注意隐私）\n4. macOS 开启插件内终端及「同时打开本机终端」时，ACP 启动会记录终端意图。`local_terminal=embed_intent` 表示等待用户点击会话面板「在本插件打开终端」并批准；`embed_running` 才表示交互终端已运行。\n6. 收到 ACP handback 或用户贴回摘要后，在浏览器侧复验。",
+          "visibleMs": 3120,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "登记需求需保留需求 ID、revision 和完整验收标准原文集合。如果附上 PR，需引用对应 head commit。做用例映射时，先核实需求和标准，从 draft_read 返回的 criteria_catalog 取得 criterionId；若没有可用目录，则保留映射缺项。",
+          "quote": "- requirement：需求 ID、revision 和完整验收标准原文集合。\n- code：代码平台 repository、commit、requirement 引用；PR 可选，但提供时需引用对应 head commit。用户本地写码可以继续使用原编辑器，不要求安装终端 Agent。\n- tests.criteria_mapping 成员使用 JSON.stringify([criterionId, caseId]) 的标准编码。先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId，\n不需要终端或模型计算 hash。它是本地派生 ID；引用必须支持完整标准原文与用例 ID，不能要求网页出现本地 hash。没有可用目录时保留映射缺项。",
+          "visibleMs": 3120,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            2
+          ],
+          "start": 37,
+          "end": 2260,
+          "input": 851,
+          "output": 102,
+          "finish": "stop",
+          "promptSha256": "5439c1be15167bb937a6a217f34b1ce102b8242fdb1a1cff76bc06580ad00b5e"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 38,
+          "end": 2229,
+          "input": 815,
+          "output": 100,
+          "finish": "stop",
+          "promptSha256": "0a2e591f382cbb627ee247f952533774c78c1eb1b2134a7e80dabd4d1981daa6"
+        },
+        {
+          "ids": [
+            1
+          ],
+          "start": 54,
+          "end": 2133,
+          "input": 700,
+          "output": 94,
+          "finish": "stop",
+          "promptSha256": "ec39b97d7c3333e1751d06d531916b78be8e13a5c0a29fdc165b71fe0a8e7d63"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "S",
+      "round": 2,
+      "wallMs": 5165,
+      "firstUsableMs": 2150,
+      "batchUsableMs": 5165,
+      "overlapMs": 0,
+      "threeWayMs": 0,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "制品的 build 必须与 release 一致。CMDB 的采集时刻不能代替业务更新时间；运行态默认时效为 15 分钟。只有在锁定试点契约明确允许不适用且未提交运行态材料时，核对器才可以显示带理由的不适用。",
+          "quote": "- artifact：制品 ID、版本、digest、build；build 必须与 release 一致。\n- runtime：CMDB 系统、环境、完整资产集合和源业务更新时间。采集时刻不能代替业务更新时间；默认运行态时效 15 分钟。\n运行态未采集就是缺失。仅锁定试点契约明确允许不适用且未提交运行态材料时，核对器可显示带理由的不适用；不得填 N/A 绕过。材料不等于变更申请已提交。",
+          "visibleMs": 2150,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "不一定，可选附带页面摘录（注意隐私）。在 Mac 上显示 `local_terminal=embed_intent` 时，需等待用户点击会话面板「在本插件打开终端」并批准；看到 `embed_running` 才表示交互终端已运行。收到 ACP handback 后，在浏览器侧复验。",
+          "quote": "1. 收集 URL、复现步骤、可选页面摘录（注意隐私）\n4. macOS 开启插件内终端及「同时打开本机终端」时，ACP 启动会记录终端意图。`local_terminal=embed_intent` 表示等待用户点击会话面板「在本插件打开终端」并批准；`embed_running` 才表示交互终端已运行。\n6. 收到 ACP handback 或用户贴回摘要后，在浏览器侧复验。",
+          "visibleMs": 4124,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "登记需求需保留需求 ID、revision 和完整验收标准原文集合。如果附上 PR，需引用对应 head commit。做用例映射时，先核实需求和标准，从 draft_read 返回的 criteria_catalog 取得 criterionId；若没有可用目录，则保留映射缺项。",
+          "quote": "- requirement：需求 ID、revision 和完整验收标准原文集合。\n- code：代码平台 repository、commit、requirement 引用；PR 可选，但提供时需引用对应 head commit。用户本地写码可以继续使用原编辑器，不要求安装终端 Agent。\n- tests.criteria_mapping 成员使用 JSON.stringify([criterionId, caseId]) 的标准编码。先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId，\n不需要终端或模型计算 hash。它是本地派生 ID；引用必须支持完整标准原文与用例 ID，不能要求网页出现本地 hash。没有可用目录时保留映射缺项。",
+          "visibleMs": 5165,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 42,
+          "end": 1586,
+          "input": 700,
+          "output": 94,
+          "finish": "stop",
+          "promptSha256": "ec39b97d7c3333e1751d06d531916b78be8e13a5c0a29fdc165b71fe0a8e7d63"
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 1591,
+          "end": 3242,
+          "input": 851,
+          "output": 102,
+          "finish": "stop",
+          "promptSha256": "5439c1be15167bb937a6a217f34b1ce102b8242fdb1a1cff76bc06580ad00b5e"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 3246,
+          "end": 4874,
+          "input": 815,
+          "output": 100,
+          "finish": "stop",
+          "promptSha256": "0a2e591f382cbb627ee247f952533774c78c1eb1b2134a7e80dabd4d1981daa6"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "B",
+      "round": 2,
+      "wallMs": 4168,
+      "firstUsableMs": 4168,
+      "batchUsableMs": 4168,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "制品的 build 必须与 release 一致。CMDB 的采集时刻不能代替业务更新时间，运行态默认时效是 15 分钟。只有在锁定试点契约明确允许不适用且未提交运行态材料时，核对器才可以显示带理由的不适用。",
+          "quote": "- artifact：制品 ID、版本、digest、build；build 必须与 release 一致。\n- runtime：CMDB 系统、环境、完整资产集合和源业务更新时间。采集时刻不能代替业务更新时间；默认运行态时效 15 分钟。\n运行态未采集就是缺失。仅锁定试点契约明确允许不适用且未提交运行态材料时，核对器可显示带理由的不适用；不得填 N/A 绕过。材料不等于变更申请已提交。",
+          "visibleMs": 4168,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "页面摘录是可选的。在 Mac 上显示 `local_terminal=embed_intent` 时，需要等待用户点击会话面板「在本插件打开终端」并批准；看到 `embed_running` 才表示交互终端已运行。收到 ACP handback 后，需要在浏览器侧复验。",
+          "quote": "1. 收集 URL、复现步骤、可选页面摘录（注意隐私）\n4. macOS 开启插件内终端及「同时打开本机终端」时，ACP 启动会记录终端意图。`local_terminal=embed_intent` 表示等待用户点击会话面板「在本插件打开终端」并批准；`embed_running` 才表示交互终端已运行。\n6. 收到 ACP handback 或用户贴回摘要后，在浏览器侧复验。",
+          "visibleMs": 4168,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "登记需求需要保留需求 ID、revision 和完整验收标准原文集合。如果附上 PR，需要引用对应的 head commit。做用例映射时，先核实需求和标准，从 draft_read 返回的 criteria_catalog 取得 criterionId；没有可用目录时保留映射缺项。",
+          "quote": "- requirement：需求 ID、revision 和完整验收标准原文集合。\n- code：代码平台 repository、commit、requirement 引用；PR 可选，但提供时需引用对应 head commit。用户本地写码可以继续使用原编辑器，不要求安装终端 Agent。\n- tests.criteria_mapping 成员使用 JSON.stringify([criterionId, caseId]) 的标准编码。先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId，\n不需要终端或模型计算 hash。它是本地派生 ID；引用必须支持完整标准原文与用例 ID，不能要求网页出现本地 hash。没有可用目录时保留映射缺项。",
+          "visibleMs": 4168,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 52,
+          "end": 4025,
+          "input": 1722,
+          "output": 268,
+          "finish": "stop",
+          "promptSha256": "2827b07b1d47e69c092d1007492d0345862022efa29aa2abf1694971362dd989"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "A",
+      "round": 2,
+      "wallMs": 4181,
+      "firstUsableMs": 4181,
+      "batchUsableMs": 4181,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "制品的 build 必须与 release 一致。CMDB 的采集时刻不能代替业务更新时间，运行态默认时效为 15 分钟。只有在锁定试点契约明确允许不适用且未提交运行态材料时，核对器才可以显示带理由的不适用。",
+          "quote": "- artifact：制品 ID、版本、digest、build；build 必须与 release 一致。\n- runtime：CMDB 系统、环境、完整资产集合和源业务更新时间。采集时刻不能代替业务更新时间；默认运行态时效 15 分钟。\n运行态未采集就是缺失。仅锁定试点契约明确允许不适用且未提交运行态材料时，核对器可显示带理由的不适用；不得填 N/A 绕过。材料不等于变更申请已提交。",
+          "visibleMs": 4181,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "页面摘录是可选的。在 macOS 上，`local_terminal=embed_intent` 表示等待用户点击会话面板「在本插件打开终端」并批准；看到 `embed_running` 才表示交互终端已运行。收到 ACP handback 后，请在浏览器侧复验。",
+          "quote": "1. 收集 URL、复现步骤、可选页面摘录（注意隐私）\n4. macOS 开启插件内终端及「同时打开本机终端」时，ACP 启动会记录终端意图。`local_terminal=embed_intent` 表示等待用户点击会话面板「在本插件打开终端」并批准；`embed_running` 才表示交互终端已运行。\n6. 收到 ACP handback 或用户贴回摘要后，在浏览器侧复验。",
+          "visibleMs": 4181,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "登记需求需要提供需求 ID、revision 和完整验收标准原文集合。如果附上 PR，需要引用对应的 head commit。做用例映射时，先核实需求和标准，再从 draft_read 返回的 criteria_catalog 取得 criterionId；没有可用目录时，保留映射缺项。",
+          "quote": "- requirement：需求 ID、revision 和完整验收标准原文集合。\n- code：代码平台 repository、commit、requirement 引用；PR 可选，但提供时需引用对应 head commit。用户本地写码可以继续使用原编辑器，不要求安装终端 Agent。\n- tests.criteria_mapping 成员使用 JSON.stringify([criterionId, caseId]) 的标准编码。先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId，\n不需要终端或模型计算 hash。它是本地派生 ID；引用必须支持完整标准原文与用例 ID，不能要求网页出现本地 hash。没有可用目录时保留映射缺项。",
+          "visibleMs": 4181,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 35,
+          "end": 3935,
+          "input": 1690,
+          "output": 269,
+          "finish": "stop",
+          "promptSha256": "461deef8888b97b501597205d7b5b7486439d742d524e5008ce5b942aad9e631"
+        }
+      ]
+    }
+  ],
+  "after": [
+    {
+      "id": "I03",
+      "arm": "A",
+      "round": 1,
+      "wallMs": 5184,
+      "firstUsableMs": 5184,
+      "batchUsableMs": 5184,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "制品的 build 必须与 release 一致。\n采集时刻不能代替业务更新时间；运行态默认时效是 15 分钟。\n仅在锁定试点契约明确允许不适用且未提交运行态材料时，核对器才可以显示带理由的不适用。",
+          "quote": "- artifact：制品 ID、版本、digest、build；build 必须与 release 一致。\n- runtime：CMDB 系统、环境、完整资产集合和源业务更新时间。采集时刻不能代替业务更新时间；默认运行态时效 15 分钟。\n运行态未采集就是缺失。仅锁定试点契约明确允许不适用且未提交运行态材料时，核对器可显示带理由的不适用；不得填 N/A 绕过。材料不等于变更申请已提交。",
+          "visibleMs": 5184,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "可选，但需要注意隐私。\n你需要等待用户点击会话面板的「在本插件打开终端」并批准；看到 `embed_running` 才表示交互终端已运行。\n在浏览器侧复验。",
+          "quote": "1. 收集 URL、复现步骤、可选页面摘录（注意隐私）\n4. macOS 开启插件内终端及「同时打开本机终端」时，ACP 启动会记录终端意图。`local_terminal=embed_intent` 表示等待用户点击会话面板「在本插件打开终端」并批准；`embed_running` 才表示交互终端已运行。\n6. 收到 ACP handback 或用户贴回摘要后，在浏览器侧复验。",
+          "visibleMs": 5184,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "需要登记需求 ID、revision 和完整验收标准原文集合。\n提供 PR 时，需要引用对应的 head commit。\n先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId；如果没有可用目录时，保留映射缺项。",
+          "quote": "- requirement：需求 ID、revision 和完整验收标准原文集合。\n- code：代码平台 repository、commit、requirement 引用；PR 可选，但提供时需引用对应 head commit。用户本地写码可以继续使用原编辑器，不要求安装终端 Agent。\n- tests.criteria_mapping 成员使用 JSON.stringify([criterionId, caseId]) 的标准编码。先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId，\n不需要终端或模型计算 hash。它是本地派生 ID；引用必须支持完整标准原文与用例 ID，不能要求网页出现本地 hash。没有可用目录时保留映射缺项。",
+          "visibleMs": 5184,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 51,
+          "end": 5051,
+          "input": 1906,
+          "output": 316,
+          "finish": "stop",
+          "promptSha256": "62f44264f0617eefe92ef65795a78ad832df308cd4adb1507e5c9f69f8f16737"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "B",
+      "round": 1,
+      "wallMs": 5132,
+      "firstUsableMs": 5132,
+      "batchUsableMs": 5132,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "制品的 build 必须与 release 一致。\n采集时刻不能代替业务更新时间；运行态默认时效是 15 分钟。\n仅在锁定试点契约明确允许不适用且未提交运行态材料时，核对器才可以显示带理由的不适用。",
+          "quote": "- artifact：制品 ID、版本、digest、build；build 必须与 release 一致。\n- runtime：CMDB 系统、环境、完整资产集合和源业务更新时间。采集时刻不能代替业务更新时间；默认运行态时效 15 分钟。\n运行态未采集就是缺失。仅锁定试点契约明确允许不适用且未提交运行态材料时，核对器可显示带理由的不适用；不得填 N/A 绕过。材料不等于变更申请已提交。",
+          "visibleMs": 5132,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "可选，不是必须附带。\n表示正在等待用户点击会话面板的「在本插件打开终端」并批准；看到 `embed_running` 才表示交互终端已运行。\n在浏览器侧复验。",
+          "quote": "1. 收集 URL、复现步骤、可选页面摘录（注意隐私）\n4. macOS 开启插件内终端及「同时打开本机终端」时，ACP 启动会记录终端意图。`local_terminal=embed_intent` 表示等待用户点击会话面板「在本插件打开终端」并批准；`embed_running` 才表示交互终端已运行。\n6. 收到 ACP handback 或用户贴回摘要后，在浏览器侧复验。",
+          "visibleMs": 5132,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "需要包含需求 ID、revision 和完整验收标准原文集合。\n提供 PR 时，需要引用对应的 head commit。\n先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId；没有可用目录时保留映射缺项。",
+          "quote": "- requirement：需求 ID、revision 和完整验收标准原文集合。\n- code：代码平台 repository、commit、requirement 引用；PR 可选，但提供时需引用对应 head commit。用户本地写码可以继续使用原编辑器，不要求安装终端 Agent。\n- tests.criteria_mapping 成员使用 JSON.stringify([criterionId, caseId]) 的标准编码。先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId，\n不需要终端或模型计算 hash。它是本地派生 ID；引用必须支持完整标准原文与用例 ID，不能要求网页出现本地 hash。没有可用目录时保留映射缺项。",
+          "visibleMs": 5132,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 29,
+          "end": 4570,
+          "input": 1938,
+          "output": 315,
+          "finish": "stop",
+          "promptSha256": "80de22a8d3c9f1f2daf3768e238fd08ff6e541a0b378e61ea90339808bc5ba1d"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "S",
+      "round": 1,
+      "wallMs": 7150,
+      "firstUsableMs": 2203,
+      "batchUsableMs": 7150,
+      "overlapMs": 0,
+      "threeWayMs": 0,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "制品的 build 必须与 release 一致。\n采集时刻不能代替业务更新时间；默认运行态时效为 15 分钟。\n仅在锁定试点契约明确允许不适用且未提交运行态材料时，核对器可显示带理由的不适用。",
+          "quote": "- artifact：制品 ID、版本、digest、build；build 必须与 release 一致。\n- runtime：CMDB 系统、环境、完整资产集合和源业务更新时间。采集时刻不能代替业务更新时间；默认运行态时效 15 分钟。\n运行态未采集就是缺失。仅锁定试点契约明确允许不适用且未提交运行态材料时，核对器可显示带理由的不适用；不得填 N/A 绕过。材料不等于变更申请已提交。",
+          "visibleMs": 2203,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "不是必须的。在收集信息时，页面摘录是可选的（注意隐私）。\n当显示 `local_terminal=embed_intent` 时，表示系统正在等待用户点击会话面板上的「在本插件打开终端」并批准。只有当状态变为 `embed_running` 时，才表示交互终端已运行。\n收到 ACP handback 或用户贴回摘要后，请在浏览器侧进行复验。",
+          "quote": "1. 收集 URL、复现步骤、可选页面摘录（注意隐私）\n4. macOS 开启插件内终端及「同时打开本机终端」时，ACP 启动会记录终端意图。`local_terminal=embed_intent` 表示等待用户点击会话面板「在本插件打开终端」并批准；`embed_running` 才表示交互终端已运行。\n6. 收到 ACP handback 或用户贴回摘要后，在浏览器侧复验。",
+          "visibleMs": 5123,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "登记需求需要包含：需求 ID、revision 以及完整的验收标准原文集合。\n如果提供 PR，需要引用对应的 head commit。\n做用例映射时，需先核实需求和标准；从 draft_read 返回的 criteria_catalog 取得 criterionId。若没有可用目录，则保留映射缺项。",
+          "quote": "- requirement：需求 ID、revision 和完整验收标准原文集合。\n- code：代码平台 repository、commit、requirement 引用；PR 可选，但提供时需引用对应 head commit。用户本地写码可以继续使用原编辑器，不要求安装终端 Agent。\n- tests.criteria_mapping 成员使用 JSON.stringify([criterionId, caseId]) 的标准编码。先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId，\n不需要终端或模型计算 hash。它是本地派生 ID；引用必须支持完整标准原文与用例 ID，不能要求网页出现本地 hash。没有可用目录时保留映射缺项。",
+          "visibleMs": 7150,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 45,
+          "end": 1978,
+          "input": 796,
+          "output": 116,
+          "finish": "stop",
+          "promptSha256": "3efe5e7e79e8fbabc366bb716b5b91b14f132ef92c069d2eeffdc62ffb38a1f8"
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 1995,
+          "end": 4314,
+          "input": 947,
+          "output": 146,
+          "finish": "stop",
+          "promptSha256": "31cf76bb3b678ac523e648e5a158d6912ff9521ed67d5829bd5b8be1f0fde4c6"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 4339,
+          "end": 6491,
+          "input": 911,
+          "output": 126,
+          "finish": "stop",
+          "promptSha256": "277e8b4e06635b8273758aed8525c85171163a7ce095e202ea68787e02a72c6a"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "P",
+      "round": 1,
+      "wallMs": 3122,
+      "firstUsableMs": 3122,
+      "batchUsableMs": 3122,
+      "overlapMs": 2686,
+      "threeWayMs": 2469,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "制品的 build 必须与 release 一致。\n采集时刻不能代替业务更新时间；默认运行态时效为 15 分钟。\n仅在锁定试点契约明确允许不适用且未提交运行态材料时，核对器可显示带理由的不适用。",
+          "quote": "- artifact：制品 ID、版本、digest、build；build 必须与 release 一致。\n- runtime：CMDB 系统、环境、完整资产集合和源业务更新时间。采集时刻不能代替业务更新时间；默认运行态时效 15 分钟。\n运行态未采集就是缺失。仅锁定试点契约明确允许不适用且未提交运行态材料时，核对器可显示带理由的不适用；不得填 N/A 绕过。材料不等于变更申请已提交。",
+          "visibleMs": 3122,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "不是必须的。在收集 URL、复现步骤时，页面摘录是可选的（注意隐私）。\n当显示 `local_terminal=embed_intent` 时，表示系统正在等待用户点击会话面板上的「在本插件打开终端」并批准。只有当状态变为 `embed_running` 时，才表示交互终端已运行。\n收到 ACP handback 后，需要在浏览器侧进行复验。",
+          "quote": "1. 收集 URL、复现步骤、可选页面摘录（注意隐私）\n4. macOS 开启插件内终端及「同时打开本机终端」时，ACP 启动会记录终端意图。`local_terminal=embed_intent` 表示等待用户点击会话面板「在本插件打开终端」并批准；`embed_running` 才表示交互终端已运行。\n6. 收到 ACP handback 或用户贴回摘要后，在浏览器侧复验。",
+          "visibleMs": 3122,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "登记需求时需要保留：需求 ID、revision 以及完整的验收标准原文集合。\n如果提供 PR，需要引用对应的 head commit。\n做用例映射时，需先核实需求和标准，再从 draft_read 返回的 criteria_catalog 中取得 criterionId。若没有可用目录，则保留映射缺项。",
+          "quote": "- requirement：需求 ID、revision 和完整验收标准原文集合。\n- code：代码平台 repository、commit、requirement 引用；PR 可选，但提供时需引用对应 head commit。用户本地写码可以继续使用原编辑器，不要求安装终端 Agent。\n- tests.criteria_mapping 成员使用 JSON.stringify([criterionId, caseId]) 的标准编码。先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId，\n不需要终端或模型计算 hash。它是本地派生 ID；引用必须支持完整标准原文与用例 ID，不能要求网页出现本地 hash。没有可用目录时保留映射缺项。",
+          "visibleMs": 3122,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            2
+          ],
+          "start": 48,
+          "end": 2962,
+          "input": 947,
+          "output": 144,
+          "finish": "stop",
+          "promptSha256": "31cf76bb3b678ac523e648e5a158d6912ff9521ed67d5829bd5b8be1f0fde4c6"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 49,
+          "end": 2735,
+          "input": 911,
+          "output": 128,
+          "finish": "stop",
+          "promptSha256": "277e8b4e06635b8273758aed8525c85171163a7ce095e202ea68787e02a72c6a"
+        },
+        {
+          "ids": [
+            1
+          ],
+          "start": 72,
+          "end": 2541,
+          "input": 796,
+          "output": 116,
+          "finish": "stop",
+          "promptSha256": "3efe5e7e79e8fbabc366bb716b5b91b14f132ef92c069d2eeffdc62ffb38a1f8"
+        }
+      ]
+    },
+    {
+      "id": "N03",
+      "arm": "A",
+      "round": 1,
+      "wallMs": 3135,
+      "firstUsableMs": 3135,
+      "batchUsableMs": 3135,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 1,
+      "items": [
+        {
+          "status": "done",
+          "answer": "在 CMspark Native 3.0.0 版本中，旧版的独立手动浏览器表单页已正式退役。单页分享与扩展配对功能现已统一归口至「设置 → 浏览器扩展」。用户可以在内联证据抽屉内直接进行人工接管交互。此外，Mini 悬浮快聊与主窗口共享模型、模式与统一内联审批卡片，但各窗口的停止操作与会话归属权保持严格隔离。",
+          "quote": "- **精简导航与统一能力中心**：左侧栏收口为「对话 / 会议（可隐藏）/ 能力」，旧版独立手动浏览器表单页正式退役，单页分享与扩展配对统一归口至「设置 → 浏览器扩展」。\n- **内联证据抽屉与按需只读预览**：浏览器任务自动展示步骤时间线、来源与可验证结果；支持按需开启隔离页面只读预览，以及在抽屉内直接进行人工接管交互。\n- **Mini 悬浮快聊同步**：主窗口与 Mini 快速对话共享模型、模式与统一内联审批卡片，并严格隔离各窗口的停止与会话归属权；支持 WCAG AA 双主题高对比度与完整键盘焦点导航。",
+          "visibleMs": 3135,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 38,
+          "end": 2283,
+          "input": 610,
+          "output": 133,
+          "finish": "stop",
+          "promptSha256": "65a40ae7744c86ac0142694640f224ce15fcf0cfa3fed5dd096d4c251fbba6f2"
+        }
+      ]
+    },
+    {
+      "id": "N03",
+      "arm": "A",
+      "round": 2,
+      "wallMs": 3185,
+      "firstUsableMs": 3185,
+      "batchUsableMs": 3185,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 1,
+      "items": [
+        {
+          "status": "done",
+          "answer": "欢迎升级到 CMspark Native 3.0.0！在全新的 Calm-Precision 界面中，旧版独立的手动浏览器表单页已正式退役。单页分享与扩展配对功能现已统一归口至「设置 → 浏览器扩展」。在浏览器任务中，您可以按需开启隔离页面只读预览，并支持在内联证据抽屉内直接进行人工接管交互。此外，Mini 悬浮快聊与主窗口共享模型、模式及统一内联审批卡片，同时系统严格隔离各窗口的停止操作与会话归属权。",
+          "quote": "- **精简导航与统一能力中心**：左侧栏收口为「对话 / 会议（可隐藏）/ 能力」，旧版独立手动浏览器表单页正式退役，单页分享与扩展配对统一归口至「设置 → 浏览器扩展」。\n- **内联证据抽屉与按需只读预览**：浏览器任务自动展示步骤时间线、来源与可验证结果；支持按需开启隔离页面只读预览，以及在抽屉内直接进行人工接管交互。\n- **Mini 悬浮快聊同步**：主窗口与 Mini 快速对话共享模型、模式与统一内联审批卡片，并严格隔离各窗口的停止与会话归属权；支持 WCAG AA 双主题高对比度与完整键盘焦点导航。",
+          "visibleMs": 3185,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 71,
+          "end": 2348,
+          "input": 610,
+          "output": 158,
+          "finish": "stop",
+          "promptSha256": "65a40ae7744c86ac0142694640f224ce15fcf0cfa3fed5dd096d4c251fbba6f2"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "P",
+      "round": 2,
+      "wallMs": 3166,
+      "firstUsableMs": 3166,
+      "batchUsableMs": 3166,
+      "overlapMs": 2533,
+      "threeWayMs": 2480,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "制品的 build 必须与 release 一致。\n采集时刻不能代替业务更新时间。默认运行态时效为 15 分钟。\n仅在锁定试点契约明确允许不适用，且未提交运行态材料时，核对器可显示带理由的不适用。",
+          "quote": "- artifact：制品 ID、版本、digest、build；build 必须与 release 一致。\n- runtime：CMDB 系统、环境、完整资产集合和源业务更新时间。采集时刻不能代替业务更新时间；默认运行态时效 15 分钟。\n运行态未采集就是缺失。仅锁定试点契约明确允许不适用且未提交运行态材料时，核对器可显示带理由的不适用；不得填 N/A 绕过。材料不等于变更申请已提交。",
+          "visibleMs": 3166,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "不是必须的。在收集信息时，页面摘录是可选的（注意隐私）。\n当显示 `local_terminal=embed_intent` 时，表示系统正在等待用户点击会话面板上的「在本插件打开终端」并批准。只有当状态变为 `embed_running` 时，才表示交互终端已运行。\n收到 ACP handback 或用户贴回摘要后，请在浏览器侧进行复验。",
+          "quote": "1. 收集 URL、复现步骤、可选页面摘录（注意隐私）\n4. macOS 开启插件内终端及「同时打开本机终端」时，ACP 启动会记录终端意图。`local_terminal=embed_intent` 表示等待用户点击会话面板「在本插件打开终端」并批准；`embed_running` 才表示交互终端已运行。\n6. 收到 ACP handback 或用户贴回摘要后，在浏览器侧复验。",
+          "visibleMs": 3166,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "登记需求需要包含需求 ID、revision 以及完整的验收标准原文集合。\n如果提供 PR，需要引用对应的 head commit。\n先核实需求和标准，再从 draft_read 返回的 criteria_catalog 中取得 criterionId。若没有可用目录，则保留映射缺项。",
+          "quote": "- requirement：需求 ID、revision 和完整验收标准原文集合。\n- code：代码平台 repository、commit、requirement 引用；PR 可选，但提供时需引用对应 head commit。用户本地写码可以继续使用原编辑器，不要求安装终端 Agent。\n- tests.criteria_mapping 成员使用 JSON.stringify([criterionId, caseId]) 的标准编码。先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId，\n不需要终端或模型计算 hash。它是本地派生 ID；引用必须支持完整标准原文与用例 ID，不能要求网页出现本地 hash。没有可用目录时保留映射缺项。",
+          "visibleMs": 3166,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 38,
+          "end": 2535,
+          "input": 796,
+          "output": 117,
+          "finish": "stop",
+          "promptSha256": "3efe5e7e79e8fbabc366bb716b5b91b14f132ef92c069d2eeffdc62ffb38a1f8"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 38,
+          "end": 2571,
+          "input": 911,
+          "output": 119,
+          "finish": "stop",
+          "promptSha256": "277e8b4e06635b8273758aed8525c85171163a7ce095e202ea68787e02a72c6a"
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 55,
+          "end": 2947,
+          "input": 947,
+          "output": 146,
+          "finish": "stop",
+          "promptSha256": "31cf76bb3b678ac523e648e5a158d6912ff9521ed67d5829bd5b8be1f0fde4c6"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "S",
+      "round": 2,
+      "wallMs": 7174,
+      "firstUsableMs": 2171,
+      "batchUsableMs": 7174,
+      "overlapMs": 0,
+      "threeWayMs": 0,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "制品的 build 必须与 release 一致。\n采集时刻不能代替业务更新时间。默认运行态时效为 15 分钟。\n仅在锁定试点契约明确允许不适用，且未提交运行态材料时，核对器可显示带理由的不适用。",
+          "quote": "- artifact：制品 ID、版本、digest、build；build 必须与 release 一致。\n- runtime：CMDB 系统、环境、完整资产集合和源业务更新时间。采集时刻不能代替业务更新时间；默认运行态时效 15 分钟。\n运行态未采集就是缺失。仅锁定试点契约明确允许不适用且未提交运行态材料时，核对器可显示带理由的不适用；不得填 N/A 绕过。材料不等于变更申请已提交。",
+          "visibleMs": 2171,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "不是必须的。在收集 URL、复现步骤时，页面摘录是可选的（注意隐私）。\n当看到 `local_terminal=embed_intent` 时，表示系统正在等待用户点击会话面板上的「在本插件打开终端」并批准；只有看到 `embed_running` 才表示交互终端已运行。\n收到 ACP handback 或用户贴回摘要后，在浏览器侧进行复验。",
+          "quote": "1. 收集 URL、复现步骤、可选页面摘录（注意隐私）\n4. macOS 开启插件内终端及「同时打开本机终端」时，ACP 启动会记录终端意图。`local_terminal=embed_intent` 表示等待用户点击会话面板「在本插件打开终端」并批准；`embed_running` 才表示交互终端已运行。\n6. 收到 ACP handback 或用户贴回摘要后，在浏览器侧复验。",
+          "visibleMs": 5146,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "登记需求需要包含：需求 ID、revision 以及完整的验收标准原文集合。\n如果附上 PR，提供时需要引用对应的 head commit。\n做用例映射时，需先核实需求和标准；从 draft_read 返回的 criteria_catalog 取得 criterionId。若没有可用目录时，需保留映射缺项。",
+          "quote": "- requirement：需求 ID、revision 和完整验收标准原文集合。\n- code：代码平台 repository、commit、requirement 引用；PR 可选，但提供时需引用对应 head commit。用户本地写码可以继续使用原编辑器，不要求安装终端 Agent。\n- tests.criteria_mapping 成员使用 JSON.stringify([criterionId, caseId]) 的标准编码。先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId，\n不需要终端或模型计算 hash。它是本地派生 ID；引用必须支持完整标准原文与用例 ID，不能要求网页出现本地 hash。没有可用目录时保留映射缺项。",
+          "visibleMs": 7174,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 55,
+          "end": 1942,
+          "input": 796,
+          "output": 117,
+          "finish": "stop",
+          "promptSha256": "3efe5e7e79e8fbabc366bb716b5b91b14f132ef92c069d2eeffdc62ffb38a1f8"
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 1965,
+          "end": 4214,
+          "input": 947,
+          "output": 145,
+          "finish": "stop",
+          "promptSha256": "31cf76bb3b678ac523e648e5a158d6912ff9521ed67d5829bd5b8be1f0fde4c6"
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 4219,
+          "end": 6331,
+          "input": 911,
+          "output": 130,
+          "finish": "stop",
+          "promptSha256": "277e8b4e06635b8273758aed8525c85171163a7ce095e202ea68787e02a72c6a"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "B",
+      "round": 2,
+      "wallMs": 5137,
+      "firstUsableMs": 5137,
+      "batchUsableMs": 5137,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "制品的 build 必须与 release 一致。\n采集时刻不能代替业务更新时间；运行态默认时效是 15 分钟。\n仅在锁定试点契约明确允许不适用且未提交运行态材料时，核对器才可以显示带理由的不适用。",
+          "quote": "- artifact：制品 ID、版本、digest、build；build 必须与 release 一致。\n- runtime：CMDB 系统、环境、完整资产集合和源业务更新时间。采集时刻不能代替业务更新时间；默认运行态时效 15 分钟。\n运行态未采集就是缺失。仅锁定试点契约明确允许不适用且未提交运行态材料时，核对器可显示带理由的不适用；不得填 N/A 绕过。材料不等于变更申请已提交。",
+          "visibleMs": 5137,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "可选，注意保护隐私。\n表示正在等待用户点击会话面板的「在本插件打开终端」并批准；看到 `embed_running` 才表示交互终端已运行。\n在浏览器侧复验。",
+          "quote": "1. 收集 URL、复现步骤、可选页面摘录（注意隐私）\n4. macOS 开启插件内终端及「同时打开本机终端」时，ACP 启动会记录终端意图。`local_terminal=embed_intent` 表示等待用户点击会话面板「在本插件打开终端」并批准；`embed_running` 才表示交互终端已运行。\n6. 收到 ACP handback 或用户贴回摘要后，在浏览器侧复验。",
+          "visibleMs": 5137,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "需要登记需求 ID、revision 和完整验收标准原文集合。\n提供 PR 时，需要引用对应的 head commit。\n先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId；没有可用目录时保留映射缺项。",
+          "quote": "- requirement：需求 ID、revision 和完整验收标准原文集合。\n- code：代码平台 repository、commit、requirement 引用；PR 可选，但提供时需引用对应 head commit。用户本地写码可以继续使用原编辑器，不要求安装终端 Agent。\n- tests.criteria_mapping 成员使用 JSON.stringify([criterionId, caseId]) 的标准编码。先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId，\n不需要终端或模型计算 hash。它是本地派生 ID；引用必须支持完整标准原文与用例 ID，不能要求网页出现本地 hash。没有可用目录时保留映射缺项。",
+          "visibleMs": 5137,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 43,
+          "end": 4687,
+          "input": 1938,
+          "output": 314,
+          "finish": "stop",
+          "promptSha256": "80de22a8d3c9f1f2daf3768e238fd08ff6e541a0b378e61ea90339808bc5ba1d"
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "A",
+      "round": 2,
+      "wallMs": 5148,
+      "firstUsableMs": 5148,
+      "batchUsableMs": 5148,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "制品的 build 必须与 release 的 build 一致。\n采集时刻不能代替业务更新时间；运行态默认时效是 15 分钟。\n仅在锁定试点契约明确允许不适用且未提交运行态材料时，核对器才可以显示带理由的不适用。",
+          "quote": "- artifact：制品 ID、版本、digest、build；build 必须与 release 一致。\n- runtime：CMDB 系统、环境、完整资产集合和源业务更新时间。采集时刻不能代替业务更新时间；默认运行态时效 15 分钟。\n运行态未采集就是缺失。仅锁定试点契约明确允许不适用且未提交运行态材料时，核对器可显示带理由的不适用；不得填 N/A 绕过。材料不等于变更申请已提交。",
+          "visibleMs": 5148,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "可选，注意处理隐私。\n表示正在等待用户点击会话面板的「在本插件打开终端」并批准；当状态变为 `embed_running` 才表示交互终端已运行。\n在浏览器侧复验。",
+          "quote": "1. 收集 URL、复现步骤、可选页面摘录（注意隐私）\n4. macOS 开启插件内终端及「同时打开本机终端」时，ACP 启动会记录终端意图。`local_terminal=embed_intent` 表示等待用户点击会话面板「在本插件打开终端」并批准；`embed_running` 才表示交互终端已运行。\n6. 收到 ACP handback 或用户贴回摘要后，在浏览器侧复验。",
+          "visibleMs": 5148,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "需要提供需求 ID、revision 和完整验收标准原文集合。\n提供 PR 时，需要引用对应的 head commit。\n先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId；如果没有可用目录时，保留映射缺项。",
+          "quote": "- requirement：需求 ID、revision 和完整验收标准原文集合。\n- code：代码平台 repository、commit、requirement 引用；PR 可选，但提供时需引用对应 head commit。用户本地写码可以继续使用原编辑器，不要求安装终端 Agent。\n- tests.criteria_mapping 成员使用 JSON.stringify([criterionId, caseId]) 的标准编码。先核实需求和标准，再用 draft_read 返回的 criteria_catalog 取得 criterionId，\n不需要终端或模型计算 hash。它是本地派生 ID；引用必须支持完整标准原文与用例 ID，不能要求网页出现本地 hash。没有可用目录时保留映射缺项。",
+          "visibleMs": 5148,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 34,
+          "end": 4662,
+          "input": 1906,
+          "output": 320,
+          "finish": "stop",
+          "promptSha256": "62f44264f0617eefe92ef65795a78ad832df308cd4adb1507e5c9f69f8f16737"
+        }
+      ]
+    }
+  ]
+}

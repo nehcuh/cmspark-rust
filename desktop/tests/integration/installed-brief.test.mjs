@@ -30,6 +30,15 @@ test("only permitted inputs reach each phase, even with plausible adjacent text"
   extra.messages.unshift({role:"system",content:"unexpected history"})
   assert.throws(()=>verifyScope(extra,spec,"P"))
 })
+
+test("numbered subquestions reconstruct only the original question with stable source IDs",()=>{
+  const original={...spec,docs:[{...spec.docs[0],question:"何时？原因？"}]}
+  const first={id:"1.1",text:"何时？"}, last={id:"1.2",text:"原因？"}
+  const read=question=>verifyScope(request({question}),original,"P")
+  assert(!read([first,last]).checking)
+  for(const wrong of [[first],[last,first],[first,{...last,id:"2.2"}],[{...first,claim:"隐藏信息"},last]])
+    assert.throws(()=>read(wrong))
+})
 test("a simulated reviewer sees only delivered answers and cannot change an unflagged sibling",()=>{
   const original=[{answer:"A",arm:"unknown",status:"done"},{answer:"B",status:"done"}]
   assert(!JSON.stringify(reviewInput(spec,original)).includes("unknown"))

@@ -55,7 +55,18 @@ export function verifyScope(request, spec, arm) {
       return part
     }).join(""),text)
     const allowed = {title,passages:doc.passages,source:doc.source}
-    if(!checking) allowed.question=question
+    if(!checking) {
+      if (Array.isArray(doc.question)) {
+        assert(doc.question.length>=1 && doc.question.length<=6)
+        const parts = doc.question.map((q,i)=>{
+          assert.deepEqual(q,{id:doc.source+"."+(i+1),text:q.text})
+          assert.equal(typeof q.text,"string")
+          return q.text
+        })
+        assert.equal(parts.join(""),question)
+        allowed.question=doc.question
+      } else allowed.question=question
+    }
     if(checking) {
       assert(claim)
       allowed.claim = claim
@@ -95,7 +106,19 @@ export async function receive(request) {
           temperature:0.2,reasoning_effort:"none",max_tokens:request.max_tokens || 640*docs.length
         })
       })
-      if(!response.ok) throw Error("loopback "+response.status)
+      if(!response.ok){
+        if(process.argv.includes("--window-04") && response.status===400){
+          const message=await response.text()
+          if(/context|truncat|n_ctx|too long|token limit/i.test(message)){
+            call.finish="context-rejected"
+            call.limit=request.max_tokens
+            call.end=now()-job.start
+            console.log("MODEL rejected prompt at the loaded context limit")
+            throw Error("context-rejected")
+          }
+        }
+        throw Error("loopback "+response.status)
+      }
       const result=await response.json()
       const choice=result.choices[0]
       call.finish=choice.finish_reason
@@ -104,6 +127,20 @@ export async function receive(request) {
       call.limit=request.max_tokens || 640*docs.length
       content=choice.finish_reason==="stop" ? choice.message.content : ""
       assert.equal(typeof content,"string")
+    } else if(job.spec.id==="revisions"){
+      await delay(370)
+      const doc=docs[0], source=doc.source
+      const [quote,first]=doc.passages[0], answer=first.trim()
+      if(process.argv.includes("--interrupt-04") && checking && source===3 && job.calls.length===8)
+        await new Promise(resolve=>{job.finishLate=resolve})
+      if (Array.isArray(doc.question)){
+        const a={id:"1.1",quote,answer}, b={id:"1.2",quote:"@1.2",answer:doc.passages[1][1].trim()}
+        // A divergent duplicate must be isolated. Exact repeats can be collapsed locally.
+        content=JSON.stringify({items:[b,a,job.calls.filter(c=>c.ids[0]===1).length===1 ? {...a,answer:"与前文相反。"} : a]})
+      } else {
+        const verdict=doc.claim===answer?"supports":"contradicts"
+        content=JSON.stringify({items:[checking ? {source,verdict,reason:answer,quote} : {source,answer,quote}]})
+      }
     } else {
       const late=docs[0].source===2 && job.calls.filter(c=>c.ids[0]===2).length===1
       if(late && (study || process.argv.includes("--interrupt-brief")))
@@ -116,6 +153,7 @@ export async function receive(request) {
     call.end=now()-job.start
     return {content,fixtureLabel:checking?"check":"answer"}
   } catch(error) {
+    if(error.message==="context-rejected" && process.argv.includes("--window-04"))throw error
     console.error("Invalid receiver request", error.stack?.match(/installed-brief.mjs:\d+/)?.[0])
     process.exitCode=1
     if(job) job.error=true
@@ -193,7 +231,7 @@ export function briefPanel({steps,pipe,panel,dom,tap,visible,idle,compose,outcom
 
 export function pilotSteps(context) {
   const {steps,pipe,panel,dom,tap,visible,pass,outcomes}=context
-  const {css,click,seen,attr,open,preview}=briefPanel(context)
+  const {css,click,seen,attr,open,preview,fill}=briefPanel(context)
   const rows = (id,row) => dom(`Array.from(document.querySelectorAll(
     ${JSON.stringify(css(id)+" "+css(row))})).filter(e=>e.offsetWidth).map(e=>({
       step:e.dataset.step,ids:e.dataset.ids.split(",").map(i=>Number(i)+1),outcome:e.dataset.outcome
@@ -209,7 +247,8 @@ export function pilotSteps(context) {
     return {running:el("state")?.dataset.running,items:[0,1,2].map(i=>({
       status:el("item-"+i)?.dataset.status,answer:get("answer-"+i),quote:get("answer-quote-"+i),
       verdict:el("verdict-"+i)?.dataset.verdict||"",reason:get("reason-"+i),check_quote:get("check-quote-"+i),
-      problem:["引文无法","回复格式","模型未完整"].find(tag=>get("item-"+i).includes(tag))||""
+      timeNotice:get("time-"+i+"-0"),
+      problem:["引文无法","回复格式","模型未完整","漏答或重复答复"].find(tag=>get("item-"+i).includes(tag))||""
     }))}
   })()`)
   async function finished() {
@@ -267,6 +306,129 @@ export function pilotSteps(context) {
     return
   }
   if(!real){
+    const interruptRevision=process.argv.includes("--interrupt-04")
+    let resumeRevision
+    if(interruptRevision){
+      steps.set("offline",async()=>{
+        await wait("saved pairing offline",()=>dom('document.body.innerText.includes("已保存配对。")'),45000)
+        active.finishLate()
+        pass("released the old reply after desktop exit")
+      })
+      steps.set("restore",async()=>{
+        await wait("desktop reconnected",()=>visible("textarea:enabled"),55000)
+        await open()
+        await resumeRevision()
+      })
+    }
+    if(process.argv.includes("--revise-04"))steps.set("revise",async()=>{
+      const claim="唯一期限 | 项目A | 2026-12-31"
+      const next="唯一期限 | 项目A | 2027-01-02"
+      const spec={id:"revisions",goal:"按获准原文答复，并分别核实期限。",docs:[
+        {title:"会议的提交流程",text:"请勿自动发布。\n由值班人提交。",question:"能自动发布吗？谁提交？",claim:""},
+        {title:"网页一",text:claim+"\n唯一期限 | 项目B | 2027-01-11",question:"何时截止？",claim},
+        {title:"网页二",text:claim+"\n",question:"期限是哪天？",claim}
+      ]}
+      await preview(spec,"P")
+      assert(await seen("capacity"))
+      await start(spec,"P",0)
+      const first=await finished()
+      assert.deepEqual(first.items.map(i=>i.status),["failed","done","done"])
+      assert.equal(first.calls.length,5)
+      assert.equal(await attr("comparison-0","dataset.kind"),"compared")
+      await click("retry")
+      await wait("one authorized replacement",()=>active.calls.length===6)
+      const recovered=await finished()
+      assert.deepEqual(recovered.calls[5].ids,[1])
+      assert.deepEqual(recovered.items.slice(1),first.items.slice(1))
+      assert.equal(recovered.items[0].answer,spec.docs[0].text)
+      await tap(css("sources-0")+" summary")
+      assert((await attr("source-0-0","innerText")).includes("请勿自动发布"))
+      assert(!(await attr("source-0-0","innerText")).includes("值班人"))
+      assert((await attr("source-0-1","innerText")).includes("值班人"))
+      pass("conflicting duplicate isolated, exact repeat collapsed, evidence displayed under the correct question")
+      const version=async v=>wait("updated source v"+v,async()=>await attr("item-2","dataset.version")===String(v))
+      async function plan(kind,text,collapse=false){
+        if(kind==="withdraw")await click("withdraw-2")
+        else {
+          await click("replace-2")
+          await fill("revision-text",text)
+          if(collapse){
+            await click("open")
+            await click("open")
+            await wait("saved edit",()=>seen("revision-text"))
+            assert.equal(await attr("revision-text","value"),text)
+          }
+          await click("revision-preview")
+        }
+        await wait("revision scope",async()=>await seen("revision-plan")||await seen("error"))
+        if(await seen("error"))console.log("NOTICE",await attr("error","innerText"))
+        assert.equal(await attr("revision-plan","dataset.action"),kind)
+        assert(await dom("document.documentElement.scrollWidth<=innerWidth"))
+        const dispatch=await rows("replace-plan","dispatch-call")
+        assert.deepEqual(dispatch,kind==="replace" ? [{step:"answer",ids:[3]},{step:"check",ids:[3]}] : [])
+      }
+      await plan("replace",next,true)
+      assert.equal(active.calls.length,6)
+      await click("revision-cancel")
+      await wait("cancelled",()=>seen("replace-2"))
+      await version(1)
+      assert.equal(active.calls.length,6)
+      await plan("relink",claim)
+      await click("revision-confirm")
+      await version(2)
+      assert.deepEqual((await state()).items,recovered.items)
+      assert.equal(active.calls.length,6)
+      pass("unsent edit survived collapse, cancelled change and citation-only update both sent zero requests")
+      await plan("replace",next)
+      spec.docs[2].text=next
+      await click("revision-confirm")
+      await version(3)
+      if(interruptRevision){
+        await wait("held check",()=>!!active.finishLate)
+        await wait("new draft visible before exit",async()=>(await state()).items[2].answer===next)
+        console.log("WAIT exit installed application with changed page check in flight")
+        resumeRevision=async()=>{
+          await version(3)
+          const saved=await state()
+          assert.equal(saved.items[2].status,"stopped")
+          assert.equal(saved.items[2].answer,next)
+          assert.deepEqual(saved.items.slice(0,2),recovered.items.slice(0,2))
+          assert.equal(active.calls.length,8)
+          assert.equal(await attr("comparison-0","dataset.kind"),"incomplete")
+          assert.deepEqual(await rows("retry-plan","dispatch-call"),[{step:"check",ids:[3]}])
+          await click("retry")
+          await wait("recheck after restart",()=>active.calls.length===9)
+          await verifyRevised()
+        }
+        return
+      }
+      await verifyRevised()
+      async function verifyRevised(){
+        const revised=await finished()
+        assert.deepEqual(revised.items.slice(0,2),recovered.items.slice(0,2))
+        assert.deepEqual(revised.calls.slice(6).map(c=>[c.ids,c.checking]),[[[3],false],[[3],true],...(interruptRevision?[[[3],true]]:[])])
+        assert.equal(revised.items[2].answer,next)
+        assert.equal(await attr("comparison-0","dataset.kind"),"conflict")
+        assert((await attr("comparison-0","innerText")).includes(next))
+        await tap('.cm-context-panel button[aria-label="收起面板"]')
+        await open()
+        await version(3)
+        assert.equal(await attr("comparison-0","dataset.kind"),"conflict")
+        pass("only revised page answered and checked, two different current deadlines still visible on reopen")
+        await plan("withdraw")
+        await click("revision-confirm")
+        await version(4)
+        await click("open")
+        await click("open")
+        await version(4)
+        assert.equal(await attr("item-2","dataset.status"),"withdrawn")
+        assert.deepEqual((await state()).items.slice(0,2),recovered.items.slice(0,2))
+        assert(!await seen("comparison")&&!await seen("retry")&&!await seen("replace-2"))
+        assert(!(await attr("state","innerText")).includes(next))
+        assert.equal(active.calls.length,interruptRevision?9:8)
+        pass("withdrawal purged page and recalculated comparison, zero replay, two unaffected results preserved")
+      }
+    })
     steps.set("smoke",async()=>{
       const count=outcomes.length
       await preview(sample,"P")
@@ -380,6 +542,43 @@ export function pilotSteps(context) {
     steps.set("trial",async()=>{
       assert(ready)
       ready=false
+      if(process.argv.includes("--window-04")){
+        // Length calibration only, independent from the scored trials. A and
+        // S read the same sources, including the first veto and final change.
+        for(const count of [3,65,126]){
+          const spec={id:"window-"+count,goal:"仅按各自资料简短分项答复，核对否定条件和最新修改。",docs:
+            ["甲","乙","丙"].map((title,i)=>({
+              title,claim:"",question:"可以自动发布吗？最后约定何时提交？",
+              text:[title+"组即便验收通过也不得自动发布。原定周一提交。",
+                ...Array.from({length:count},(_,j)=>title+"组记录"+(j+1)+"，会议资料和操作指引已整理归档，交接过程没有新增事项。"),
+                "修订通知，提交时间改到周"+["三","四","五"][i]+"，发布限制维持原约定。"].join("\n")
+            }))}
+          for(const arm of ["A","S"]){
+            const result=await run(spec,arm,1)
+            assert.equal(result.calls.length,arm==="A"?1:3)
+            console.log("WINDOW",count,arm,result.calls.map(c=>c.input??c.finish),result.items.map(i=>i.status))
+            for(const [i,item] of result.items.entries()){
+              if(item.status!=="done")continue
+              const time="周"+"三四五"[i]
+              if(item.answer.includes(time)&&!item.quote.includes(time)){
+                assert(item.timeNotice.includes(time) && item.timeNotice.includes("原文第 "+(count+2)+" 行"))
+                console.log("PASS located time missing from cited passages",i+1)
+              }
+            }
+          }
+        }
+        pass("three window sizes, all approved input preserved at receiver, no recovery without confirmation")
+        return
+      }
+      if(process.argv.includes("--prior-questions")){
+        for(const set of ["03b","03c"]){
+          const [material]=JSON.parse(readFileSync(new URL("../../../docs/design/p22-"+set+"-materials.json",import.meta.url)))
+          const spec={...material,id:set,goal:material.goal+material.steps}
+          for(const round of [1,2])for(const arm of round===1?["B","S","P"]:["P","S","B"])await run(spec,arm,round)
+        }
+        pass("earlier tickets with multiple explicit questions complete")
+        return
+      }
       for(const {spec,arm,round} of study.schedule)await run(spec,arm,round)
       pass("03 independent replies and whole-article control complete")
     })
