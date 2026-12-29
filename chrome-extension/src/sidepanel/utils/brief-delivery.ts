@@ -78,7 +78,7 @@ export function flagged(item: Item) {
 export const auditScope = "按句段核对初答，未检查漏答及初答引文是否恰当。仍可能漏检或误判。"
 
 // Mirror briefs/audit.rs so a merged receipt cannot hide a disputed sentence.
-function claimParts(text: string) {
+function claimParts(text: string, legacy = false) {
   const parts: string[] = []
   let start = 0, code = false
   for (let i = 0; i < text.length && parts.length < 9; i++) {
@@ -86,6 +86,9 @@ function claimParts(text: string) {
     if (ch === "`") code = !code
     if (code || !"。！？；;\n!?.".includes(ch)) continue
     const head = text.slice(start, i).trim()
+    if (!legacy && start === 0 && ch === "。" &&
+        /^(有|没有|是|不是|可以|不可以|不能|需要|不需要)$/.test(head) &&
+        /^(?!第)\p{Alphabetic}/u.test(text.slice(i + 1))) continue
     if (ch === "." && (!/\s/u.test(text[i+1] ?? "") || /^[0-9]*$/.test(head))) continue
     if (!/[\p{Alphabetic}\p{Number}]/u.test(head) || !text.slice(i+1).trim()) continue
     parts.push(text.slice(start, i+1))
@@ -111,7 +114,11 @@ function validateAudit(item: Item, source: string, review: Brief["review"]) {
     return
   }
   if (!answer || characters(answer.answer) > 280) throw Error(bad)
-  const parts = claimParts(answer.answer)
+  // Stored receipts from before short lead-ins were joined must still
+  // match exactly. Never accept arbitrary regrouping via concatenation.
+  let parts = claimParts(answer.answer)
+  if (Array.isArray(audit) && audit.length && audit[0]?.claim !== parts[0])
+    parts = claimParts(answer.answer, true)
   if ((review === "audit" && evidence == null) || !Array.isArray(audit) ||
       audit.length !== parts.length || audit.some((row, index) => row?.claim !== parts[index] ||
         !filled(row?.claim) || !Object.hasOwn(verdict, row.verdict) || !filled(row.reason) ||

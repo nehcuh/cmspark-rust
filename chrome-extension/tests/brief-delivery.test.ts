@@ -223,6 +223,22 @@ test("reviewing initial answers needs no supplied claim and never silently disca
   rejects(() => readBriefPlan(plan, { ...audited.brief, review: "audit_self", docs }))
 })
 
+test("lead-in and explanation round-trip together while old split receipts remain readable", () => {
+  const item = audited.items[0]
+  const row = item.audit![0]
+  const read = (answer: string, ...claims: string[]) => readAudit({ ...audited, items: [{
+    ...item, answer: { answer, quote: original }, audit: claims.map(claim => ({ ...row, claim })),
+  }] })
+  const lead = "没有。", fact = "连接不会因此中断。", next = "确认有时限。"
+  const text = lead + fact + next
+  assert.equal(read(text, lead + fact, next).items[0].audit?.length, 2)
+  assert.equal(read(text, lead, fact, next).items[0].audit?.length, 3)
+  rejects(() => read(text, lead + fact))
+  rejects(() => read(text, lead, fact + next))
+  rejects(() => read(text, text))
+  rejects(() => read(lead + "第二问另算。", lead + "第二问另算。"))
+})
+
 test("audit receipts must cover the whole draft in order and cite only the current document", () => {
   const item = audited.items[0]
   const [a, b, c] = item.audit!
