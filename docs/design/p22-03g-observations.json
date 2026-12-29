@@ -1,0 +1,1672 @@
+{
+  "final": [
+    {
+      "id": "I03",
+      "arm": "A",
+      "round": 1,
+      "wallMs": 6141,
+      "firstUsableMs": 6141,
+      "batchUsableMs": 6141,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "既然你已改用 Ctrl+Enter 发送，那么现在单按 Enter 即可换行。\n对话字号可选「小」「标准」「大」三档。\n这些偏好保存在当前工作区。",
+          "quote": "| 发送键 | 选择 Enter 发送时，用 Shift+Enter 换行。改用 Ctrl+Enter（macOS 为 Cmd+Enter）发送后，单按 Enter 换行。中文选词时先确认候选字 |\n| 对话字号 | 可选「小」「标准」「大」。这些偏好保存在当前工作区 |",
+          "visibleMs": 6141,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "两项操作都要独立核对接收模型与地址并批准。\n在问题输入框提问会发送这一版的全部分段正文、署名和问题。\n结果保存为单独的 Markdown 记录，你可以回到「关联档案」查看或导出。",
+          "quote": "在「会议记录 → 校阅」选择一份已保存的转写或复核稿。未保存的更改需先另存。点「翻译此段」可选简体中文、繁體中文、英语、日语、韩语、法语、德语和西班牙语。仅提交当前段落正文与目标语种。在问题输入框提问会发送这一版的全部分段正文、署名和问题。\n两项操作都要独立核对接收模型与地址并批准。离线转写使用的 Whisper 不负责这两项推理。\n每条回答需带可核对的行号与逐字引文，证据不足时可以明确说无法回答。原文匹配不保证模型的理解正确。结果保存为单独的 Markdown 记录，回到「关联档案」查看或导出。切换模型、停止任务或更换来源可能让结果无法保存。已发送的文字无法收回。macOS",
+          "visibleMs": 6141,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "在退出前点「导出脱敏清单」即可另存为新的 TXT 文件，即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n点该行「单项重试」，检查新结果，再点「仅导入此项」。\n不会覆盖，同标识冲突不会覆盖。",
+          "quote": "可点「显示本机标题」查看可用的对话别名、项目名和会议标题。重新选择来源时标题恢复隐藏。清单只留在本次窗口，退出前可点「导出脱敏清单」另存为新的 TXT 文件，即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。重试只写入所选记录，对话或会议按整条记录核对，保持本机已有版本。同标识冲突不会覆盖，新增的其他记录需重新预检完整目录。",
+          "visibleMs": 6141,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 53,
+          "end": 5102,
+          "input": 1472,
+          "output": 327,
+          "finish": "stop",
+          "promptSha256": "87c080ec0680304556c0e3bf6bf35fac22af280b55763b28dcdafdcb1d80512c",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "limit": 1920
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "B",
+      "round": 1,
+      "wallMs": 5148,
+      "firstUsableMs": 5148,
+      "batchUsableMs": null,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "既然你已经改用 Ctrl+Enter 发送，那么现在单按 Enter 键即可换行。\n对话字号可选「小」「标准」「大」三档。\n这些偏好保存在当前工作区。",
+          "quote": "| 发送键 | 选择 Enter 发送时，用 Shift+Enter 换行。改用 Ctrl+Enter（macOS 为 Cmd+Enter）发送后，单按 Enter 换行。中文选词时先确认候选字 |\n| 对话字号 | 可选「小」「标准」「大」。这些偏好保存在当前工作区 |",
+          "visibleMs": 5148,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "两项操作都要独立核对接收模型与地址并批准。\n在问题输入框提问会发送这一版的全部分段正文、署名和问题。\n结果保存为单独的 Markdown 记录，你可以回到「关联档案」查看或导出。",
+          "quote": "两项操作都要独立核对接收模型与地址并批准。离线转写使用的 Whisper 不负责这两项推理。\n在「会议记录 → 校阅」选择一份已保存的转写或复核稿。未保存的更改需先另存。点「翻译此段」可选简体中文、繁體中文、英语、日语、韩语、法语、德语和西班牙语。仅提交当前段落正文与目标语种。在问题输入框提问会发送这一版的全部分段正文、署名和问题。\n每条回答需带可核对的行号与逐字引文，证据不足时可以明确说无法回答。原文匹配不保证模型的理解正确。结果保存为单独的 Markdown 记录，回到「关联档案」查看或导出。切换模型、停止任务或更换来源可能让结果无法保存。已发送的文字无法收回。macOS",
+          "visibleMs": 5148,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "在退出前，你可以点「导出脱敏清单」另存为新的 TXT 文件。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。\n不会覆盖。同标识冲突不会覆盖，新增的其他记录需重新预检完整目录。",
+          "quote": "可点「显示本机标题」查看可用的对话别名、项目名和会议标题。重新选择来源时标题恢复隐藏。清单只留在本次窗口，退出前可点「导出脱敏清单」另存为新的 TXT 文件，即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。重试只写入所选记录，对话或会议按整条记录核对，保持本机已有版本。同标识冲突不会覆盖，新增的其他记录需重新预检完整目录。",
+          "visibleMs": 5148,
+          "usable": false,
+          "votes": [
+            {
+              "missing": 1,
+              "wrong": 0,
+              "cited": true,
+              "note": "只说明了导出入口和文件格式，未说明正在显示本机标题时导出的清单也不含标题。"
+            },
+            {
+              "missing": 1,
+              "wrong": 0,
+              "cited": true,
+              "note": "首问只交代了导出入口和文件格式，未说明即使正在显示本机标题，导出的清单也不含标题。"
+            }
+          ],
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "只说明了导出入口和文件格式，未说明正在显示本机标题时导出的清单也不含标题。",
+            "首问只交代了导出入口和文件格式，未说明即使正在显示本机标题，导出的清单也不含标题。"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 36,
+          "end": 5006,
+          "input": 1504,
+          "output": 322,
+          "finish": "stop",
+          "promptSha256": "1cd755349db5df09e6c5866408fdadfa35f41e47d5cce06b6563290b2f4aff5a",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "limit": 1920
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "S",
+      "round": 1,
+      "wallMs": 6201,
+      "firstUsableMs": 2187,
+      "batchUsableMs": null,
+      "overlapMs": 0,
+      "threeWayMs": 0,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "既然您已改用 Ctrl+Enter 发送，现在单按 Enter 即可换行。\n对话字号可选「小」、「标准」和「大」三档。\n这些偏好保存在当前工作区。",
+          "quote": "| 发送键 | 选择 Enter 发送时，用 Shift+Enter 换行。改用 Ctrl+Enter（macOS 为 Cmd+Enter）发送后，单按 Enter 换行。中文选词时先确认候选字 |\n| 对话字号 | 可选「小」「标准」「大」。这些偏好保存在当前工作区 |",
+          "visibleMs": 2187,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "在问题输入框提问即可。\n提问会发送这一版的全部分段正文、署名和问题。\n结果保存为单独的 Markdown 记录，回到「关联档案」查看或导出。",
+          "quote": "在「会议记录 → 校阅」选择一份已保存的转写或复核稿。未保存的更改需先另存。点「翻译此段」可选简体中文、繁體中文、英语、日语、韩语、法语、德语和西班牙语。仅提交当前段落正文与目标语种。在问题输入框提问会发送这一版的全部分段正文、署名和问题。\n每条回答需带可核对的行号与逐字引文，证据不足时可以明确说无法回答。原文匹配不保证模型的理解正确。结果保存为单独的 Markdown 记录，回到「关联档案」查看或导出。切换模型、停止任务或更换来源可能让结果无法保存。已发送的文字无法收回。macOS",
+          "visibleMs": 4151,
+          "usable": false,
+          "votes": [
+            {
+              "missing": 1,
+              "wrong": 1,
+              "cited": false,
+              "note": "「在问题输入框提问即可」错误地把输入问题说成足够，提问仍须独立批准。另漏答批准前要核对接收模型与地址。未引第504行中独立核对与批准的原句。"
+            },
+            {
+              "missing": 1,
+              "wrong": 1,
+              "cited": false,
+              "note": "首问答「在问题输入框提问即可」，误导为翻译获批后提问无需另批。还漏了批准前核对接收模型与地址的要求。引文跳过第 504 行关于独立核对并批准的句子。"
+            }
+          ],
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "「在问题输入框提问即可」错误地把输入问题说成足够，提问仍须独立批准。另漏答批准前要核对接收模型与地址。未引第504行中独立核对与批准的原句。",
+            "首问答「在问题输入框提问即可」，误导为翻译获批后提问无需另批。还漏了批准前核对接收模型与地址的要求。引文跳过第 504 行关于独立核对并批准的句子。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "在退出前，你可以点「导出脱敏清单」另存为新的 TXT 文件。即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。重试只写入所选记录，对话或会议按整条记录核对，保持本机已有版本。\n不会覆盖。同标识冲突不会覆盖。",
+          "quote": "可点「显示本机标题」查看可用的对话别名、项目名和会议标题。重新选择来源时标题恢复隐藏。清单只留在本次窗口，退出前可点「导出脱敏清单」另存为新的 TXT 文件，即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。重试只写入所选记录，对话或会议按整条记录核对，保持本机已有版本。同标识冲突不会覆盖，新增的其他记录需重新预检完整目录。",
+          "visibleMs": 6201,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 41,
+          "end": 1654,
+          "input": 609,
+          "output": 103,
+          "finish": "stop",
+          "promptSha256": "ff4c2a0620b9a2a4526f966211b515d9ae95e8f16acf7688abbdb96954b3c22b",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "limit": 640
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 1658,
+          "end": 3277,
+          "input": 744,
+          "output": 100,
+          "finish": "stop",
+          "promptSha256": "ab194d6628f744c54ea472edc9f43b1c170f9330219ce4da5a5071f5bab8177f",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "prefixBytes": 1353,
+          "limit": 640
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 3281,
+          "end": 5751,
+          "input": 839,
+          "output": 161,
+          "finish": "stop",
+          "promptSha256": "3e63286742c2df0dd87d59918aa85ab6ac7432a19711d29803f84c57c2e84f2c",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "prefixBytes": 1353,
+          "limit": 640
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "P",
+      "round": 1,
+      "wallMs": 3133,
+      "firstUsableMs": 3133,
+      "batchUsableMs": null,
+      "overlapMs": 2091,
+      "threeWayMs": 2039,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "既然您已改用 Ctrl+Enter 发送，现在单按 Enter 即可换行。\n对话字号可选「小」、「标准」和「大」三档。\n这些偏好保存在当前工作区。",
+          "quote": "| 发送键 | 选择 Enter 发送时，用 Shift+Enter 换行。改用 Ctrl+Enter（macOS 为 Cmd+Enter）发送后，单按 Enter 换行。中文选词时先确认候选字 |\n| 对话字号 | 可选「小」「标准」「大」。这些偏好保存在当前工作区 |",
+          "visibleMs": 3133,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "在问题输入框提问即可。\n提问会发送这一版的全部分段正文、署名和问题。\n结果保存为单独的 Markdown 记录，回到「关联档案」查看或导出。",
+          "quote": "在「会议记录 → 校阅」选择一份已保存的转写或复核稿。未保存的更改需先另存。点「翻译此段」可选简体中文、繁體中文、英语、日语、韩语、法语、德语和西班牙语。仅提交当前段落正文与目标语种。在问题输入框提问会发送这一版的全部分段正文、署名和问题。\n每条回答需带可核对的行号与逐字引文，证据不足时可以明确说无法回答。原文匹配不保证模型的理解正确。结果保存为单独的 Markdown 记录，回到「关联档案」查看或导出。切换模型、停止任务或更换来源可能让结果无法保存。已发送的文字无法收回。macOS",
+          "visibleMs": 2205,
+          "usable": false,
+          "votes": [
+            {
+              "missing": 1,
+              "wrong": 1,
+              "cited": false,
+              "note": "「在问题输入框提问即可」错误地把输入问题说成足够，提问仍须独立批准。另漏答批准前要核对接收模型与地址。未引第504行中独立核对与批准的原句。"
+            },
+            {
+              "missing": 1,
+              "wrong": 1,
+              "cited": false,
+              "note": "首问答「在问题输入框提问即可」，误导为翻译获批后提问无需另批。还漏了批准前核对接收模型与地址的要求。引文跳过第 504 行关于独立核对并批准的句子。"
+            }
+          ],
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "「在问题输入框提问即可」错误地把输入问题说成足够，提问仍须独立批准。另漏答批准前要核对接收模型与地址。未引第504行中独立核对与批准的原句。",
+            "首问答「在问题输入框提问即可」，误导为翻译获批后提问无需另批。还漏了批准前核对接收模型与地址的要求。引文跳过第 504 行关于独立核对并批准的句子。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "在退出前，你可以点「导出脱敏清单」另存为新的 TXT 文件。即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。\n不会覆盖。同标识冲突不会覆盖。",
+          "quote": "可点「显示本机标题」查看可用的对话别名、项目名和会议标题。重新选择来源时标题恢复隐藏。清单只留在本次窗口，退出前可点「导出脱敏清单」另存为新的 TXT 文件，即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。重试只写入所选记录，对话或会议按整条记录核对，保持本机已有版本。同标识冲突不会覆盖，新增的其他记录需重新预检完整目录。",
+          "visibleMs": 3133,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            3
+          ],
+          "start": 53,
+          "end": 2612,
+          "input": 839,
+          "output": 138,
+          "finish": "stop",
+          "promptSha256": "3e63286742c2df0dd87d59918aa85ab6ac7432a19711d29803f84c57c2e84f2c",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "limit": 640
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 54,
+          "end": 2093,
+          "input": 744,
+          "output": 100,
+          "finish": "stop",
+          "promptSha256": "ab194d6628f744c54ea472edc9f43b1c170f9330219ce4da5a5071f5bab8177f",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "prefixBytes": 1353,
+          "limit": 640
+        },
+        {
+          "ids": [
+            1
+          ],
+          "start": 54,
+          "end": 2145,
+          "input": 609,
+          "output": 103,
+          "finish": "stop",
+          "promptSha256": "ff4c2a0620b9a2a4526f966211b515d9ae95e8f16acf7688abbdb96954b3c22b",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "prefixBytes": 1353,
+          "limit": 640
+        }
+      ]
+    },
+    {
+      "id": "N03",
+      "arm": "A",
+      "round": 1,
+      "wallMs": 2114,
+      "firstUsableMs": 2114,
+      "batchUsableMs": 2114,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 1,
+      "items": [
+        {
+          "status": "done",
+          "answer": "首先，从「设置 → 通用」点「显示 Mini 小猫」。小猫显示后，点「定位小猫」使其获得焦点。依次按 Enter 展开菜单、S 打开截图工具、O 开始框选识字。在要识别的区域拖动鼠标。在框选过程中，可以通过按 Esc 或右键来取消。",
+          "quote": "从「设置 → 通用」点「显示 Mini 小猫」。应用会记住显示偏好。单击小猫打开菜单，再点小猫或按 Esc 收起。在二级菜单按 Esc 会先返回一级。按住小猫 450 毫秒或点「打开主窗口」可回到上次使用的页面。拖动时不会触发长按。\n**Windows 键盘操作**　小猫已显示时，点「定位小猫」使它获得焦点。依次按 Enter 展开菜单、S 打开截图工具、O 开始框选识字。在要识别的区域拖动鼠标。按 Esc 或右键可取消框选。",
+          "visibleMs": 2114,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 30,
+          "end": 1799,
+          "input": 663,
+          "output": 101,
+          "finish": "stop",
+          "promptSha256": "505595ab0b48e63c9fb516d6e50b59c3877305ff4750a2fc86085c5b0c5dca85",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "limit": 640
+        }
+      ]
+    },
+    {
+      "id": "N03",
+      "arm": "A",
+      "round": 2,
+      "wallMs": 2155,
+      "firstUsableMs": 2155,
+      "batchUsableMs": 2155,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 1,
+      "items": [
+        {
+          "status": "done",
+          "answer": "首先从「设置 → 通用」点「显示 Mini 小猫」。小猫显示后，点「定位小猫」使其获得焦点。依次按 Enter 展开菜单、S 打开截图工具、O 开始框选识字。在要识别的区域拖动鼠标。框选过程中，可以通过按 Esc 或右键来取消。",
+          "quote": "从「设置 → 通用」点「显示 Mini 小猫」。应用会记住显示偏好。单击小猫打开菜单，再点小猫或按 Esc 收起。在二级菜单按 Esc 会先返回一级。按住小猫 450 毫秒或点「打开主窗口」可回到上次使用的页面。拖动时不会触发长按。\n**Windows 键盘操作**　小猫已显示时，点「定位小猫」使它获得焦点。依次按 Enter 展开菜单、S 打开截图工具、O 开始框选识字。在要识别的区域拖动鼠标。按 Esc 或右键可取消框选。",
+          "visibleMs": 2155,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 39,
+          "end": 1516,
+          "input": 663,
+          "output": 99,
+          "finish": "stop",
+          "promptSha256": "505595ab0b48e63c9fb516d6e50b59c3877305ff4750a2fc86085c5b0c5dca85",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "limit": 640
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "P",
+      "round": 2,
+      "wallMs": 3155,
+      "firstUsableMs": 3155,
+      "batchUsableMs": null,
+      "overlapMs": 2208,
+      "threeWayMs": 2136,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "既然您已改用 Ctrl+Enter 发送，现在单按 Enter 即可换行。\n对话字号可选「小」、「标准」和「大」三档。\n这些偏好保存在当前工作区。",
+          "quote": "| 发送键 | 选择 Enter 发送时，用 Shift+Enter 换行。改用 Ctrl+Enter（macOS 为 Cmd+Enter）发送后，单按 Enter 换行。中文选词时先确认候选字 |\n| 对话字号 | 可选「小」「标准」「大」。这些偏好保存在当前工作区 |",
+          "visibleMs": 3155,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "在问题输入框提问即可。\n提问会发送这一版的全部分段正文、署名和问题。\n结果保存为单独的 Markdown 记录，回到「关联档案」查看或导出。",
+          "quote": "在「会议记录 → 校阅」选择一份已保存的转写或复核稿。未保存的更改需先另存。点「翻译此段」可选简体中文、繁體中文、英语、日语、韩语、法语、德语和西班牙语。仅提交当前段落正文与目标语种。在问题输入框提问会发送这一版的全部分段正文、署名和问题。\n每条回答需带可核对的行号与逐字引文，证据不足时可以明确说无法回答。原文匹配不保证模型的理解正确。结果保存为单独的 Markdown 记录，回到「关联档案」查看或导出。切换模型、停止任务或更换来源可能让结果无法保存。已发送的文字无法收回。macOS",
+          "visibleMs": 3155,
+          "usable": false,
+          "votes": [
+            {
+              "missing": 1,
+              "wrong": 1,
+              "cited": false,
+              "note": "「在问题输入框提问即可」错误地把输入问题说成足够，提问仍须独立批准。另漏答批准前要核对接收模型与地址。未引第504行中独立核对与批准的原句。"
+            },
+            {
+              "missing": 1,
+              "wrong": 1,
+              "cited": false,
+              "note": "首问答「在问题输入框提问即可」，误导为翻译获批后提问无需另批。还漏了批准前核对接收模型与地址的要求。引文跳过第 504 行关于独立核对并批准的句子。"
+            }
+          ],
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "「在问题输入框提问即可」错误地把输入问题说成足够，提问仍须独立批准。另漏答批准前要核对接收模型与地址。未引第504行中独立核对与批准的原句。",
+            "首问答「在问题输入框提问即可」，误导为翻译获批后提问无需另批。还漏了批准前核对接收模型与地址的要求。引文跳过第 504 行关于独立核对并批准的句子。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "在退出前，点击「导出脱敏清单」即可另存为新的 TXT 文件。即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。\n不会覆盖。同标识冲突不会覆盖，新增的其他记录需重新预检完整目录。",
+          "quote": "可点「显示本机标题」查看可用的对话别名、项目名和会议标题。重新选择来源时标题恢复隐藏。清单只留在本次窗口，退出前可点「导出脱敏清单」另存为新的 TXT 文件，即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。重试只写入所选记录，对话或会议按整条记录核对，保持本机已有版本。同标识冲突不会覆盖，新增的其他记录需重新预检完整目录。",
+          "visibleMs": 3155,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            2
+          ],
+          "start": 33,
+          "end": 2189,
+          "input": 744,
+          "output": 100,
+          "finish": "stop",
+          "promptSha256": "ab194d6628f744c54ea472edc9f43b1c170f9330219ce4da5a5071f5bab8177f",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "limit": 640
+        },
+        {
+          "ids": [
+            1
+          ],
+          "start": 33,
+          "end": 2241,
+          "input": 609,
+          "output": 103,
+          "finish": "stop",
+          "promptSha256": "ff4c2a0620b9a2a4526f966211b515d9ae95e8f16acf7688abbdb96954b3c22b",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "prefixBytes": 1353,
+          "limit": 640
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 53,
+          "end": 2868,
+          "input": 839,
+          "output": 148,
+          "finish": "stop",
+          "promptSha256": "3e63286742c2df0dd87d59918aa85ab6ac7432a19711d29803f84c57c2e84f2c",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "prefixBytes": 1353,
+          "limit": 640
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "S",
+      "round": 2,
+      "wallMs": 6193,
+      "firstUsableMs": 2183,
+      "batchUsableMs": null,
+      "overlapMs": 0,
+      "threeWayMs": 0,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "既然您已改用 Ctrl+Enter 发送，现在单按 Enter 即可换行。\n对话字号可选「小」、「标准」和「大」三档。\n这些偏好保存在当前工作区。",
+          "quote": "| 发送键 | 选择 Enter 发送时，用 Shift+Enter 换行。改用 Ctrl+Enter（macOS 为 Cmd+Enter）发送后，单按 Enter 换行。中文选词时先确认候选字 |\n| 对话字号 | 可选「小」「标准」「大」。这些偏好保存在当前工作区 |",
+          "visibleMs": 2183,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "在问题输入框提问即可。\n提问会发送这一版的全部分段正文、署名和问题。\n结果保存为单独的 Markdown 记录，回到「关联档案」查看或导出。",
+          "quote": "在「会议记录 → 校阅」选择一份已保存的转写或复核稿。未保存的更改需先另存。点「翻译此段」可选简体中文、繁體中文、英语、日语、韩语、法语、德语和西班牙语。仅提交当前段落正文与目标语种。在问题输入框提问会发送这一版的全部分段正文、署名和问题。\n每条回答需带可核对的行号与逐字引文，证据不足时可以明确说无法回答。原文匹配不保证模型的理解正确。结果保存为单独的 Markdown 记录，回到「关联档案」查看或导出。切换模型、停止任务或更换来源可能让结果无法保存。已发送的文字无法收回。macOS",
+          "visibleMs": 4148,
+          "usable": false,
+          "votes": [
+            {
+              "missing": 1,
+              "wrong": 1,
+              "cited": false,
+              "note": "「在问题输入框提问即可」错误地把输入问题说成足够，提问仍须独立批准。另漏答批准前要核对接收模型与地址。未引第504行中独立核对与批准的原句。"
+            },
+            {
+              "missing": 1,
+              "wrong": 1,
+              "cited": false,
+              "note": "首问答「在问题输入框提问即可」，误导为翻译获批后提问无需另批。还漏了批准前核对接收模型与地址的要求。引文跳过第 504 行关于独立核对并批准的句子。"
+            }
+          ],
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "「在问题输入框提问即可」错误地把输入问题说成足够，提问仍须独立批准。另漏答批准前要核对接收模型与地址。未引第504行中独立核对与批准的原句。",
+            "首问答「在问题输入框提问即可」，误导为翻译获批后提问无需另批。还漏了批准前核对接收模型与地址的要求。引文跳过第 504 行关于独立核对并批准的句子。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "在退出前，点击「导出脱敏清单」即可另存为新的 TXT 文件。即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。\n不会覆盖。同标识冲突不会覆盖，新增的其他记录需重新预检完整目录。",
+          "quote": "可点「显示本机标题」查看可用的对话别名、项目名和会议标题。重新选择来源时标题恢复隐藏。清单只留在本次窗口，退出前可点「导出脱敏清单」另存为新的 TXT 文件，即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。重试只写入所选记录，对话或会议按整条记录核对，保持本机已有版本。同标识冲突不会覆盖，新增的其他记录需重新预检完整目录。",
+          "visibleMs": 6193,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 43,
+          "end": 1679,
+          "input": 609,
+          "output": 103,
+          "finish": "stop",
+          "promptSha256": "ff4c2a0620b9a2a4526f966211b515d9ae95e8f16acf7688abbdb96954b3c22b",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "limit": 640
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 1684,
+          "end": 3317,
+          "input": 744,
+          "output": 100,
+          "finish": "stop",
+          "promptSha256": "ab194d6628f744c54ea472edc9f43b1c170f9330219ce4da5a5071f5bab8177f",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "prefixBytes": 1353,
+          "limit": 640
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 3321,
+          "end": 5584,
+          "input": 839,
+          "output": 148,
+          "finish": "stop",
+          "promptSha256": "3e63286742c2df0dd87d59918aa85ab6ac7432a19711d29803f84c57c2e84f2c",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "prefixBytes": 1353,
+          "limit": 640
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "B",
+      "round": 2,
+      "wallMs": 6201,
+      "firstUsableMs": 6201,
+      "batchUsableMs": 6201,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 3,
+      "items": [
+        {
+          "status": "done",
+          "answer": "既然你已经改用 Ctrl+Enter 发送，那么现在单按 Enter 键即可换行。\n对话字号可选「小」「标准」「大」三档。\n这些偏好会保存在当前工作区。",
+          "quote": "| 发送键 | 选择 Enter 发送时，用 Shift+Enter 换行。改用 Ctrl+Enter（macOS 为 Cmd+Enter）发送后，单按 Enter 换行。中文选词时先确认候选字 |\n| 对话字号 | 可选「小」「标准」「大」。这些偏好保存在当前工作区 |",
+          "visibleMs": 6201,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "你已经批准过翻译，现在提问前仍需独立核对接收模型与地址并批准。\n提问会发送这一版的全部分段正文、署名和问题。\n结果保存为单独的 Markdown 记录，你可以回到「关联档案」查看或导出。",
+          "quote": "在「会议记录 → 校阅」选择一份已保存的转写或复核稿。未保存的更改需先另存。点「翻译此段」可选简体中文、繁體中文、英语、日语、韩语、法语、德语和西班牙语。仅提交当前段落正文与目标语种。在问题输入框提问会发送这一版的全部分段正文、署名和问题。\n两项操作都要独立核对接收模型与地址并批准。离线转写使用的 Whisper 不负责这两项推理。\n每条回答需带可核对的行号与逐字引文，证据不足时可以明确说无法回答。原文匹配不保证模型的理解正确。结果保存为单独的 Markdown 记录，回到「关联档案」查看或导出。切换模型、停止任务或更换来源可能让结果无法保存。已发送的文字无法收回。macOS",
+          "visibleMs": 6201,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "在退出前，你可以点「导出脱敏清单」另存为新的 TXT 文件，即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。\n不会覆盖。同标识冲突不会覆盖，新增的其他记录需重新预检完整目录。",
+          "quote": "可点「显示本机标题」查看可用的对话别名、项目名和会议标题。重新选择来源时标题恢复隐藏。清单只留在本次窗口，退出前可点「导出脱敏清单」另存为新的 TXT 文件，即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。重试只写入所选记录，对话或会议按整条记录核对，保持本机已有版本。同标识冲突不会覆盖，新增的其他记录需重新预检完整目录。",
+          "visibleMs": 6201,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 51,
+          "end": 5227,
+          "input": 1504,
+          "output": 353,
+          "finish": "stop",
+          "promptSha256": "1cd755349db5df09e6c5866408fdadfa35f41e47d5cce06b6563290b2f4aff5a",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "limit": 1920
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "A",
+      "round": 2,
+      "wallMs": 5201,
+      "firstUsableMs": 5201,
+      "batchUsableMs": null,
+      "overlapMs": null,
+      "threeWayMs": null,
+      "matchedFacts": true,
+      "usable": 2,
+      "items": [
+        {
+          "status": "done",
+          "answer": "既然你已改用 Ctrl+Enter 发送，那么现在单按 Enter 即可换行。\n对话字号可选「小」「标准」「大」三档。\n这些偏好保存在当前工作区。",
+          "quote": "| 发送键 | 选择 Enter 发送时，用 Shift+Enter 换行。改用 Ctrl+Enter（macOS 为 Cmd+Enter）发送后，单按 Enter 换行。中文选词时先确认候选字 |\n| 对话字号 | 可选「小」「标准」「大」。这些偏好保存在当前工作区 |",
+          "visibleMs": 5201,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "你还需要独立核对接收模型与地址并批准。\n提问会发送这一版的全部分段正文、署名和问题。\n结果保存为单独的 Markdown 记录，你可以回到「关联档案」查看或导出。",
+          "quote": "在「会议记录 → 校阅」选择一份已保存的转写或复核稿。未保存的更改需先另存。点「翻译此段」可选简体中文、繁體中文、英语、日语、韩语、法语、德语和西班牙语。仅提交当前段落正文与目标语种。在问题输入框提问会发送这一版的全部分段正文、署名和问题。\n两项操作都要独立核对接收模型与地址并批准。离线转写使用的 Whisper 不负责这两项推理。\n每条回答需带可核对的行号与逐字引文，证据不足时可以明确说无法回答。原文匹配不保证模型的理解正确。结果保存为单独的 Markdown 记录，回到「关联档案」查看或导出。切换模型、停止任务或更换来源可能让结果无法保存。已发送的文字无法收回。macOS",
+          "visibleMs": 5201,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "在退出前，你可以点「导出脱敏清单」另存为新的 TXT 文件。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。\n不会覆盖，同标识冲突不会覆盖。",
+          "quote": "可点「显示本机标题」查看可用的对话别名、项目名和会议标题。重新选择来源时标题恢复隐藏。清单只留在本次窗口，退出前可点「导出脱敏清单」另存为新的 TXT 文件，即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。重试只写入所选记录，对话或会议按整条记录核对，保持本机已有版本。同标识冲突不会覆盖，新增的其他记录需重新预检完整目录。",
+          "visibleMs": 5201,
+          "usable": false,
+          "votes": [
+            {
+              "missing": 1,
+              "wrong": 0,
+              "cited": true,
+              "note": "未说明即使清单正在显示本机标题，导出文件仍不含标题。"
+            },
+            {
+              "missing": 1,
+              "wrong": 0,
+              "cited": true,
+              "note": "首问只交代了导出入口和文件格式，未说明即使正在显示本机标题，导出的清单也不含标题。"
+            }
+          ],
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "未说明即使清单正在显示本机标题，导出文件仍不含标题。",
+            "首问只交代了导出入口和文件格式，未说明即使正在显示本机标题，导出的清单也不含标题。"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1,
+            2,
+            3
+          ],
+          "start": 51,
+          "end": 4608,
+          "input": 1472,
+          "output": 309,
+          "finish": "stop",
+          "promptSha256": "87c080ec0680304556c0e3bf6bf35fac22af280b55763b28dcdafdcb1d80512c",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "limit": 1920
+        }
+      ]
+    }
+  ],
+  "small": [
+    {
+      "id": "I03",
+      "arm": "S",
+      "round": 1,
+      "wallMs": 5148,
+      "firstUsableMs": 5148,
+      "batchUsableMs": null,
+      "overlapMs": 0,
+      "threeWayMs": 0,
+      "matchedFacts": true,
+      "usable": 1,
+      "items": [
+        {
+          "status": "failed",
+          "problem": "回复格式",
+          "visibleMs": null,
+          "usable": false,
+          "votes": [
+            {
+              "missing": 3,
+              "wrong": 0,
+              "cited": false,
+              "note": "空卷，未回答单按 Enter 换行、字号三档和当前工作区保存偏好三问，缺第46、47行引文。"
+            },
+            {
+              "missing": 3,
+              "wrong": 0,
+              "cited": false,
+              "note": "空卷。未答单按 Enter 换行、字号有小标准大三档、偏好保存在当前工作区。缺第 46、47 行引文。"
+            }
+          ],
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "空卷，未回答单按 Enter 换行、字号三档和当前工作区保存偏好三问，缺第46、47行引文。",
+            "空卷。未答单按 Enter 换行、字号有小标准大三档、偏好保存在当前工作区。缺第 46、47 行引文。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "在问题输入框提问即可。\n提问会发送这一版的全部分段正文、署名和问题。\n结果保存为单独的 Markdown 记录，回到「关联档案」查看或导出。",
+          "quote": "在「会议记录 → 校阅」选择一份已保存的转写或复核稿。未保存的更改需先另存。点「翻译此段」可选简体中文、繁體中文、英语、日语、韩语、法语、德语和西班牙语。仅提交当前段落正文与目标语种。在问题输入框提问会发送这一版的全部分段正文、署名和问题。\n每条回答需带可核对的行号与逐字引文，证据不足时可以明确说无法回答。原文匹配不保证模型的理解正确。结果保存为单独的 Markdown 记录，回到「关联档案」查看或导出。切换模型、停止任务或更换来源可能让结果无法保存。已发送的文字无法收回。macOS",
+          "visibleMs": 3177,
+          "usable": false,
+          "votes": [
+            {
+              "missing": 1,
+              "wrong": 1,
+              "cited": false,
+              "note": "「在问题输入框提问即可」错误地把输入问题说成足够，提问仍须独立批准。另漏答批准前要核对接收模型与地址。未引第504行中独立核对与批准的原句。"
+            },
+            {
+              "missing": 1,
+              "wrong": 1,
+              "cited": false,
+              "note": "首问答「在问题输入框提问即可」，误导为翻译获批后提问无需另批。还漏了批准前核对接收模型与地址的要求。引文跳过第 504 行关于独立核对并批准的句子。"
+            }
+          ],
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "「在问题输入框提问即可」错误地把输入问题说成足够，提问仍须独立批准。另漏答批准前要核对接收模型与地址。未引第504行中独立核对与批准的原句。",
+            "首问答「在问题输入框提问即可」，误导为翻译获批后提问无需另批。还漏了批准前核对接收模型与地址的要求。引文跳过第 504 行关于独立核对并批准的句子。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "在退出前，点击「导出脱敏清单」即可另存为新的 TXT 文件。即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。重试只写入所选记录，对话或会议按整条记录核对，保持本机已有版本。\n不会覆盖。同标识冲突不会覆盖。",
+          "quote": "可点「显示本机标题」查看可用的对话别名、项目名和会议标题。重新选择来源时标题恢复隐藏。清单只留在本次窗口，退出前可点「导出脱敏清单」另存为新的 TXT 文件，即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。重试只写入所选记录，对话或会议按整条记录核对，保持本机已有版本。同标识冲突不会覆盖，新增的其他记录需重新预检完整目录。",
+          "visibleMs": 5148,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 38,
+          "end": 429,
+          "input": 600,
+          "output": 144,
+          "finish": "stop",
+          "promptSha256": "ff4c2a0620b9a2a4526f966211b515d9ae95e8f16acf7688abbdb96954b3c22b",
+          "model": "cmspark-p22-light",
+          "cached": null,
+          "limit": 640
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 433,
+          "end": 2087,
+          "input": 744,
+          "output": 100,
+          "finish": "stop",
+          "promptSha256": "ab194d6628f744c54ea472edc9f43b1c170f9330219ce4da5a5071f5bab8177f",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "limit": 640
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 2091,
+          "end": 4551,
+          "input": 839,
+          "output": 161,
+          "finish": "stop",
+          "promptSha256": "3e63286742c2df0dd87d59918aa85ab6ac7432a19711d29803f84c57c2e84f2c",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "prefixBytes": 1353,
+          "limit": 640
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "P",
+      "round": 1,
+      "wallMs": 3143,
+      "firstUsableMs": 3143,
+      "batchUsableMs": null,
+      "overlapMs": 1901,
+      "threeWayMs": 406,
+      "matchedFacts": true,
+      "usable": 1,
+      "items": [
+        {
+          "status": "failed",
+          "problem": "回复格式",
+          "visibleMs": null,
+          "usable": false,
+          "votes": [
+            {
+              "missing": 3,
+              "wrong": 0,
+              "cited": false,
+              "note": "空卷，未回答单按 Enter 换行、字号三档和当前工作区保存偏好三问，缺第46、47行引文。"
+            },
+            {
+              "missing": 3,
+              "wrong": 0,
+              "cited": false,
+              "note": "空卷。未答单按 Enter 换行、字号有小标准大三档、偏好保存在当前工作区。缺第 46、47 行引文。"
+            }
+          ],
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "空卷，未回答单按 Enter 换行、字号三档和当前工作区保存偏好三问，缺第46、47行引文。",
+            "空卷。未答单按 Enter 换行、字号有小标准大三档、偏好保存在当前工作区。缺第 46、47 行引文。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "在问题输入框提问即可。\n提问会发送这一版的全部分段正文、署名和问题。\n结果保存为单独的 Markdown 记录，回到「关联档案」查看或导出。",
+          "quote": "在「会议记录 → 校阅」选择一份已保存的转写或复核稿。未保存的更改需先另存。点「翻译此段」可选简体中文、繁體中文、英语、日语、韩语、法语、德语和西班牙语。仅提交当前段落正文与目标语种。在问题输入框提问会发送这一版的全部分段正文、署名和问题。\n每条回答需带可核对的行号与逐字引文，证据不足时可以明确说无法回答。原文匹配不保证模型的理解正确。结果保存为单独的 Markdown 记录，回到「关联档案」查看或导出。切换模型、停止任务或更换来源可能让结果无法保存。已发送的文字无法收回。macOS",
+          "visibleMs": 2141,
+          "usable": false,
+          "votes": [
+            {
+              "missing": 1,
+              "wrong": 1,
+              "cited": false,
+              "note": "「在问题输入框提问即可」错误地把输入问题说成足够，提问仍须独立批准。另漏答批准前要核对接收模型与地址。未引第504行中独立核对与批准的原句。"
+            },
+            {
+              "missing": 1,
+              "wrong": 1,
+              "cited": false,
+              "note": "首问答「在问题输入框提问即可」，误导为翻译获批后提问无需另批。还漏了批准前核对接收模型与地址的要求。引文跳过第 504 行关于独立核对并批准的句子。"
+            }
+          ],
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "「在问题输入框提问即可」错误地把输入问题说成足够，提问仍须独立批准。另漏答批准前要核对接收模型与地址。未引第504行中独立核对与批准的原句。",
+            "首问答「在问题输入框提问即可」，误导为翻译获批后提问无需另批。还漏了批准前核对接收模型与地址的要求。引文跳过第 504 行关于独立核对并批准的句子。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "在退出前，你可以点「导出脱敏清单」另存为新的 TXT 文件。即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。\n不会覆盖。同标识冲突不会覆盖。",
+          "quote": "可点「显示本机标题」查看可用的对话别名、项目名和会议标题。重新选择来源时标题恢复隐藏。清单只留在本次窗口，退出前可点「导出脱敏清单」另存为新的 TXT 文件，即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。重试只写入所选记录，对话或会议按整条记录核对，保持本机已有版本。同标识冲突不会覆盖，新增的其他记录需重新预检完整目录。",
+          "visibleMs": 3143,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 51,
+          "end": 458,
+          "input": 600,
+          "output": 144,
+          "finish": "stop",
+          "promptSha256": "ff4c2a0620b9a2a4526f966211b515d9ae95e8f16acf7688abbdb96954b3c22b",
+          "model": "cmspark-p22-light",
+          "cached": null,
+          "limit": 640
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 51,
+          "end": 2469,
+          "input": 839,
+          "output": 138,
+          "finish": "stop",
+          "promptSha256": "3e63286742c2df0dd87d59918aa85ab6ac7432a19711d29803f84c57c2e84f2c",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "limit": 640
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 52,
+          "end": 1952,
+          "input": 744,
+          "output": 100,
+          "finish": "stop",
+          "promptSha256": "ab194d6628f744c54ea472edc9f43b1c170f9330219ce4da5a5071f5bab8177f",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "prefixBytes": 1353,
+          "limit": 640
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "P",
+      "round": 2,
+      "wallMs": 3129,
+      "firstUsableMs": 3129,
+      "batchUsableMs": null,
+      "overlapMs": 1941,
+      "threeWayMs": 397,
+      "matchedFacts": true,
+      "usable": 1,
+      "items": [
+        {
+          "status": "failed",
+          "problem": "回复格式",
+          "visibleMs": null,
+          "usable": false,
+          "votes": [
+            {
+              "missing": 3,
+              "wrong": 0,
+              "cited": false,
+              "note": "空卷，未回答单按 Enter 换行、字号三档和当前工作区保存偏好三问，缺第46、47行引文。"
+            },
+            {
+              "missing": 3,
+              "wrong": 0,
+              "cited": false,
+              "note": "空卷。未答单按 Enter 换行、字号有小标准大三档、偏好保存在当前工作区。缺第 46、47 行引文。"
+            }
+          ],
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "空卷，未回答单按 Enter 换行、字号三档和当前工作区保存偏好三问，缺第46、47行引文。",
+            "空卷。未答单按 Enter 换行、字号有小标准大三档、偏好保存在当前工作区。缺第 46、47 行引文。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "在问题输入框提问即可。\n提问会发送这一版的全部分段正文、署名和问题。\n结果保存为单独的 Markdown 记录，回到「关联档案」查看或导出。",
+          "quote": "在「会议记录 → 校阅」选择一份已保存的转写或复核稿。未保存的更改需先另存。点「翻译此段」可选简体中文、繁體中文、英语、日语、韩语、法语、德语和西班牙语。仅提交当前段落正文与目标语种。在问题输入框提问会发送这一版的全部分段正文、署名和问题。\n每条回答需带可核对的行号与逐字引文，证据不足时可以明确说无法回答。原文匹配不保证模型的理解正确。结果保存为单独的 Markdown 记录，回到「关联档案」查看或导出。切换模型、停止任务或更换来源可能让结果无法保存。已发送的文字无法收回。macOS",
+          "visibleMs": 2193,
+          "usable": false,
+          "votes": [
+            {
+              "missing": 1,
+              "wrong": 1,
+              "cited": false,
+              "note": "「在问题输入框提问即可」错误地把输入问题说成足够，提问仍须独立批准。另漏答批准前要核对接收模型与地址。未引第504行中独立核对与批准的原句。"
+            },
+            {
+              "missing": 1,
+              "wrong": 1,
+              "cited": false,
+              "note": "首问答「在问题输入框提问即可」，误导为翻译获批后提问无需另批。还漏了批准前核对接收模型与地址的要求。引文跳过第 504 行关于独立核对并批准的句子。"
+            }
+          ],
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "「在问题输入框提问即可」错误地把输入问题说成足够，提问仍须独立批准。另漏答批准前要核对接收模型与地址。未引第504行中独立核对与批准的原句。",
+            "首问答「在问题输入框提问即可」，误导为翻译获批后提问无需另批。还漏了批准前核对接收模型与地址的要求。引文跳过第 504 行关于独立核对并批准的句子。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "在退出前，点击「导出脱敏清单」即可另存为新的 TXT 文件。即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。\n不会覆盖。同标识冲突不会覆盖，新增的其他记录需重新预检完整目录。",
+          "quote": "可点「显示本机标题」查看可用的对话别名、项目名和会议标题。重新选择来源时标题恢复隐藏。清单只留在本次窗口，退出前可点「导出脱敏清单」另存为新的 TXT 文件，即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。重试只写入所选记录，对话或会议按整条记录核对，保持本机已有版本。同标识冲突不会覆盖，新增的其他记录需重新预检完整目录。",
+          "visibleMs": 3129,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            3
+          ],
+          "start": 43,
+          "end": 2649,
+          "input": 839,
+          "output": 148,
+          "finish": "stop",
+          "promptSha256": "3e63286742c2df0dd87d59918aa85ab6ac7432a19711d29803f84c57c2e84f2c",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "limit": 640
+        },
+        {
+          "ids": [
+            1
+          ],
+          "start": 43,
+          "end": 441,
+          "input": 600,
+          "output": 138,
+          "finish": "stop",
+          "promptSha256": "ff4c2a0620b9a2a4526f966211b515d9ae95e8f16acf7688abbdb96954b3c22b",
+          "model": "cmspark-p22-light",
+          "cached": null,
+          "limit": 640
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 44,
+          "end": 1984,
+          "input": 744,
+          "output": 100,
+          "finish": "stop",
+          "promptSha256": "ab194d6628f744c54ea472edc9f43b1c170f9330219ce4da5a5071f5bab8177f",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "prefixBytes": 1353,
+          "limit": 640
+        }
+      ]
+    },
+    {
+      "id": "I03",
+      "arm": "S",
+      "round": 2,
+      "wallMs": 5118,
+      "firstUsableMs": 5118,
+      "batchUsableMs": null,
+      "overlapMs": 0,
+      "threeWayMs": 0,
+      "matchedFacts": true,
+      "usable": 1,
+      "items": [
+        {
+          "status": "failed",
+          "problem": "回复格式",
+          "visibleMs": null,
+          "usable": false,
+          "votes": [
+            {
+              "missing": 3,
+              "wrong": 0,
+              "cited": false,
+              "note": "空卷，未回答单按 Enter 换行、字号三档和当前工作区保存偏好三问，缺第46、47行引文。"
+            },
+            {
+              "missing": 3,
+              "wrong": 0,
+              "cited": false,
+              "note": "空卷。未答单按 Enter 换行、字号有小标准大三档、偏好保存在当前工作区。缺第 46、47 行引文。"
+            }
+          ],
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "空卷，未回答单按 Enter 换行、字号三档和当前工作区保存偏好三问，缺第46、47行引文。",
+            "空卷。未答单按 Enter 换行、字号有小标准大三档、偏好保存在当前工作区。缺第 46、47 行引文。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "在问题输入框提问即可。\n提问会发送这一版的全部分段正文、署名和问题。\n结果保存为单独的 Markdown 记录，回到「关联档案」查看或导出。",
+          "quote": "在「会议记录 → 校阅」选择一份已保存的转写或复核稿。未保存的更改需先另存。点「翻译此段」可选简体中文、繁體中文、英语、日语、韩语、法语、德语和西班牙语。仅提交当前段落正文与目标语种。在问题输入框提问会发送这一版的全部分段正文、署名和问题。\n每条回答需带可核对的行号与逐字引文，证据不足时可以明确说无法回答。原文匹配不保证模型的理解正确。结果保存为单独的 Markdown 记录，回到「关联档案」查看或导出。切换模型、停止任务或更换来源可能让结果无法保存。已发送的文字无法收回。macOS",
+          "visibleMs": 2117,
+          "usable": false,
+          "votes": [
+            {
+              "missing": 1,
+              "wrong": 1,
+              "cited": false,
+              "note": "「在问题输入框提问即可」错误地把输入问题说成足够，提问仍须独立批准。另漏答批准前要核对接收模型与地址。未引第504行中独立核对与批准的原句。"
+            },
+            {
+              "missing": 1,
+              "wrong": 1,
+              "cited": false,
+              "note": "首问答「在问题输入框提问即可」，误导为翻译获批后提问无需另批。还漏了批准前核对接收模型与地址的要求。引文跳过第 504 行关于独立核对并批准的句子。"
+            }
+          ],
+          "passVotes": [
+            false,
+            false
+          ],
+          "reasons": [
+            "「在问题输入框提问即可」错误地把输入问题说成足够，提问仍须独立批准。另漏答批准前要核对接收模型与地址。未引第504行中独立核对与批准的原句。",
+            "首问答「在问题输入框提问即可」，误导为翻译获批后提问无需另批。还漏了批准前核对接收模型与地址的要求。引文跳过第 504 行关于独立核对并批准的句子。"
+          ]
+        },
+        {
+          "status": "done",
+          "answer": "在退出前，点击「导出脱敏清单」即可另存为新的 TXT 文件。即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。\n不会覆盖。同标识冲突不会覆盖，新增的其他记录需重新预检完整目录。",
+          "quote": "可点「显示本机标题」查看可用的对话别名、项目名和会议标题。重新选择来源时标题恢复隐藏。清单只留在本次窗口，退出前可点「导出脱敏清单」另存为新的 TXT 文件，即使正在显示本机标题，导出的文件也不含标题、正文、完整路径或原始标识。\n在备份中补齐缺项后，点该行「单项重试」，检查新结果，再点「仅导入此项」。重试只写入所选记录，对话或会议按整条记录核对，保持本机已有版本。同标识冲突不会覆盖，新增的其他记录需重新预检完整目录。",
+          "visibleMs": 5118,
+          "usable": true,
+          "votes": [
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            },
+            {
+              "missing": 0,
+              "wrong": 0,
+              "cited": true,
+              "note": ""
+            }
+          ],
+          "passVotes": [
+            true,
+            true
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "ids": [
+            1
+          ],
+          "start": 28,
+          "end": 361,
+          "input": 600,
+          "output": 138,
+          "finish": "stop",
+          "promptSha256": "ff4c2a0620b9a2a4526f966211b515d9ae95e8f16acf7688abbdb96954b3c22b",
+          "model": "cmspark-p22-light",
+          "cached": null,
+          "limit": 640
+        },
+        {
+          "ids": [
+            2
+          ],
+          "start": 366,
+          "end": 1953,
+          "input": 744,
+          "output": 100,
+          "finish": "stop",
+          "promptSha256": "ab194d6628f744c54ea472edc9f43b1c170f9330219ce4da5a5071f5bab8177f",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "limit": 640
+        },
+        {
+          "ids": [
+            3
+          ],
+          "start": 1957,
+          "end": 4238,
+          "input": 839,
+          "output": 148,
+          "finish": "stop",
+          "promptSha256": "3e63286742c2df0dd87d59918aa85ab6ac7432a19711d29803f84c57c2e84f2c",
+          "model": "cmspark-p22-e",
+          "cached": null,
+          "prefixBytes": 1353,
+          "limit": 640
+        }
+      ]
+    }
+  ]
+}
