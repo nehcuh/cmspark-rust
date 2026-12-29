@@ -118,8 +118,27 @@ def run(args):
     summary(rows)
 
 
+def diagnose(args):
+    screens = [read(args.new, False), read(args.old, True)]
+    order = [(i, j, bool((i + j + n) % 2)) for i in range(3) for j in range(4) for n in range(2)]
+    with (args.out / "diagnostic.jsonl").open("x", encoding="utf8") as stream:
+        for seed in (113, 114):
+            for i, j, old in (order if seed == 113 else reversed(order)):
+                lines = QUESTIONS[i].splitlines()
+                prompt = ("你在使用 CMspark。仅按界面明示的信息答题，证据不足或需查证填 ?，不要猜。"
+                          "只输出一个字符，A、B、C 或 ?，不要解释。\n界面\n"
+                          + screens[old][i] + "\n" + lines[0] + "\n" + lines[j + 1])
+                result = ask(prompt, seed)
+                raw = result.get("raw", "").strip().replace("？", "?")
+                result["answer"] = raw if re.fullmatch(r"[ABC?]", raw) else "!"
+                print(json.dumps(dict(seed=seed, task=i, field=j, old=old, **result),
+                                 ensure_ascii=False), file=stream, flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     for name in ("old", "new", "out"):
         parser.add_argument(name, type=Path)
-    run(parser.parse_args())
+    parser.add_argument("--diagnose", action="store_true")
+    args = parser.parse_args()
+    (diagnose if args.diagnose else run)(args)
