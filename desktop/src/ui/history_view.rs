@@ -103,16 +103,6 @@ impl State {
         }
     }
 
-    pub(crate) fn is_bulk_search(&self, query: &str) -> bool {
-        !self.query.starts_with(query)
-            && query
-                .strip_prefix(&self.query)
-                .unwrap_or(query)
-                .chars()
-                .nth(2)
-                .is_some()
-    }
-
     pub(crate) fn leave_focus(&mut self) {
         self.focus = None;
     }
@@ -184,10 +174,8 @@ impl State {
             // be another chat's inferred title. Explicit tags can still link it.
             if let Some(folder) = r.folder.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
                 add(Reason::Folder(folder.to_owned()));
-            } else {
-                for term in title_terms(&r.title) {
-                    add(Reason::Title(term, r.project_id.clone()));
-                }
+            } else if let Some(subject) = title_subject(&r.title) {
+                add(Reason::Title(subject, r.project_id.clone()));
             }
             for tag in r.tags.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
                 add(Reason::Tag(tag.to_lowercase()));
@@ -247,27 +235,35 @@ impl State {
     }
 }
 
-// Emit complete subjects. A truncated prefix shared by two longer subjects
-// would otherwise survive in the focused view even after sorting by length.
-fn title_terms(title: &str) -> Vec<String> {
-    let text = title.chars().take(72).collect::<String>();
-    let mut out = Vec::new();
-    let han = |c: char| ('\u{4e00}'..='\u{9fff}').contains(&c);
-    for mut phrase in text.split(|c: char| !han(c)).filter(|s| !s.is_empty()) {
-        while let Some(rest) = [
-            "请问", "请", "帮我", "帮忙", "麻烦", "一下", "如何", "怎么", "继续", "现在", "我们",
-            "你看", "看下", "能否", "可以", "需要", "关于", "分析", "整理", "核对", "检查", "总结",
-            "介绍", "搜索", "查找", "查询", "阅读", "改进", "优化", "解释", "编写", "导出", "生成",
-            "对比", "比较", "起草", "撰写", "编制", "复核", "审阅", "校对", "修订",
-        ]
-        .iter()
-        .find_map(|p| phrase.strip_prefix(*p))
+// Emit complete subjects. Treating separate runs as alternative matches
+// loses short qualifiers such as a district, a product name or an asset ID.
+// Keep only one bounded key, so indexing never needs pairwise title scans.
+fn title_subject(title: &str) -> Option<String> {
+    use unicode_normalization::UnicodeNormalization;
+
+    // Decline to infer a link rather than truncate a distinguishing suffix.
+    if title.chars().nth(144).is_some() {
+        return None;
+    }
+    let mut text = String::with_capacity(title.len());
+    let mut previous = ' ';
+    for c in title.nfkc() {
+        // "南区 A-07 管网" and "南区A-07管网" denote the same object.
+        if c.is_ascii() != previous.is_ascii() && c.is_alphanumeric() && previous.is_alphanumeric()
         {
-            phrase = rest;
+            text.push(' ');
         }
-        // Ignore requests about the form of the reply and generic questions.
-        // Other phrases in the same title are still usable.
-        if [
+        text.push(c.to_ascii_lowercase());
+        previous = c;
+    }
+    let mut words = Vec::new();
+    for clause in text.split([',', '。', ';', '!', '?', '\n']) {
+        let clause = strip_request(clause.trim());
+        // A format request can itself contain the scope, e.g. “只给杭州市数据”.
+        // Drop only a complete formatting instruction, never an unknown tail.
+        let clause = [
+            "只给出",
+            "仅给出",
             "只回答",
             "只回复",
             "只返回",
@@ -287,97 +283,54 @@ fn title_terms(title: &str) -> Vec<String> {
             "简要回答",
             "简洁回答",
             "不要解释",
-            "等于多少",
-            "是多少",
-            "有多少",
-            "是什么",
-            "为什么",
-            "怎么办",
-            "有什么",
-            "有哪些",
         ]
         .iter()
-        .any(|p| phrase.starts_with(p))
-        {
+        .find_map(|prefix| clause.strip_prefix(*prefix))
+        .map(|rest| {
+            let rest = rest.trim();
+            if matches!(
+                rest,
+                "数字"
+                    | "表格"
+                    | "列表"
+                    | "答案"
+                    | "结果"
+                    | "结论"
+                    | "简短回答"
+                    | "简要回答"
+                    | "简洁回答"
+            ) {
+                return "";
+            }
+            // Put an explicit final location in the same position as a leading one.
+            rest.strip_suffix("数据")
+                .filter(|place| place.ends_with(['区', '省', '县', '市', '镇', '乡']))
+                .unwrap_or(rest)
+        })
+        .unwrap_or(clause);
+        if matches!(
+            clause,
+            "等于多少" | "是多少" | "有多少" | "是什么" | "为什么" | "怎么办" | "有什么" | "有哪些"
+        ) {
             continue;
         }
-        // Keep at least four Han characters after removing a trailing action.
-        // Keep the distinguishing noun even if the first four characters match.
-        let subject = [
-            "整理",
-            "导出",
-            "复核",
-            "核对",
-            "检查",
-            "审阅",
-            "校对",
-            "修订",
-            "起草",
-            "撰写",
-            "编制",
-            "编写",
-            "生成",
-            "归档",
-            "翻译",
-            "初稿",
-            "修订版",
-        ]
-        .iter()
-        .find_map(|suffix| phrase.strip_suffix(*suffix))
-        .filter(|s| s.chars().nth(3).is_some())
-        .unwrap_or(phrase);
-        if subject.chars().nth(3).is_some()
-            && !matches!(
-                subject,
-                "使用方法"
-                    | "解决方案"
-                    | "方案设计"
-                    | "工作总结"
-                    | "详细介绍"
-                    | "主要内容"
-                    | "编程语言"
-                    | "官方网站"
-            )
-        {
-            out.push(subject.to_owned());
-        }
-    }
-    // Strip verbs only at the edge. In a subject like "release review
-    // checklist", the middle word distinguishes it from other checklists.
-    if !text.bytes().any(|b| b.is_ascii_alphabetic()) {
-        return out;
-    }
-    let lower = text.to_ascii_lowercase();
-    let words: Vec<_> = lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| {
-            w.len() >= 2
-                && w.bytes().any(|b| b.is_ascii_alphabetic())
+        words.extend(clause.split(|c: char| !c.is_alphanumeric()).filter(|w| {
+            !w.is_empty()
                 && !matches!(
                     *w,
-                    "http"
-                        | "https"
-                        | "please"
-                        | "what"
-                        | "this"
-                        | "with"
-                        | "from"
-                        | "help"
-                        | "your"
-                        | "about"
-                        | "that"
-                        | "the"
-                        | "how"
-                        | "to"
-                        | "and"
-                        | "for"
-                        | "can"
-                        | "you"
-                        | "me"
-                        | "of"
+                    "please" | "the" | "首版" | "初版" | "初稿" | "修订版" | "修订"
                 )
-        })
-        .collect();
+        }));
+    }
+    // Preserve the qualifying place even when it appears after the subject
+    // as a parenthesis or a separate field, e.g. "检查清单（北海区）".
+    if words.len() > 1
+        && let Some(place) = words.last()
+        && (place.ends_with(['区', '省', '县', '市', '镇', '乡']) || place.ends_with("街道"))
+        && place.chars().count() >= 2
+    {
+        words.rotate_right(1);
+    }
     let action = |w: &str| {
         matches!(
             w,
@@ -397,27 +350,200 @@ fn title_terms(title: &str) -> Vec<String> {
                 | "analyze"
         )
     };
-    let mut subject = words.as_slice();
-    if let [verb, rest @ ..] = subject
+    let mut words = words.as_slice();
+    if let [verb, rest @ ..] = words
         && action(verb)
     {
-        subject = rest;
+        words = rest;
     }
-    if let [rest @ .., verb] = subject
+    if let [rest @ .., verb] = words
         && rest.len() >= 2
         && action(verb)
     {
-        subject = rest;
+        words = rest;
     }
-    if subject.len() >= 2 {
-        out.push(subject.join(" "));
-    } else if let [word] = subject
-        && word.len() >= 4
-        && lower.trim() == *word
+
+    // Compound names may use spaces, punctuation or a mix of both. Keep
+    // English word boundaries and all numbers (including leading zeroes).
+    let mut subject = String::new();
+    for (i, &word) in words.iter().enumerate() {
+        let word = if i == 0 && words.len() > 1 {
+            city_name(word)
+        } else {
+            word
+        };
+        if !subject.is_empty()
+            && (word.starts_with(|c: char| c.is_ascii())
+                || subject.ends_with(|c: char| c.is_ascii()))
+        {
+            subject.push(' ');
+        }
+        subject.push_str(word);
+    }
+
+    // An ordinal within a series (第 2 笔) identifies a related installment.
+    // Never discard an actual identifier such as ticket #02 or 2 号机.
+    if let Some((topic, n)) = subject.strip_suffix('笔').and_then(|s| s.rsplit_once('第'))
+        && !n.trim().is_empty()
+        && n.trim().bytes().all(|b| b.is_ascii_digit())
     {
-        out.push((*word).to_owned());
+        subject.truncate(topic.len());
     }
-    out
+    let subject = subject.trim();
+    let subject = [
+        "整理",
+        "导出",
+        "复核",
+        "核对",
+        "检查",
+        "审阅",
+        "校对",
+        "修订",
+        "起草",
+        "撰写",
+        "编制",
+        "编写",
+        "生成",
+        "归档",
+        "翻译",
+        "初稿",
+        "修订版",
+    ]
+    .iter()
+    .find_map(|suffix| subject.strip_suffix(*suffix))
+    .filter(|s| s.trim().chars().nth(3).is_some())
+    .unwrap_or(subject)
+    .trim();
+    if subject
+        .chars()
+        .filter(|c| c.is_alphabetic())
+        .nth(3)
+        .is_none()
+        || matches!(
+            subject,
+            "使用方法"
+                | "解决方案"
+                | "方案设计"
+                | "工作总结"
+                | "详细介绍"
+                | "主要内容"
+                | "编程语言"
+                | "官方网站"
+        )
+    {
+        return None;
+    }
+    Some(canonical_subject(subject))
+}
+
+fn strip_request(mut clause: &str) -> &str {
+    while let Some(rest) = [
+        "请问", "请", "帮我", "帮忙", "麻烦", "一下", "如何", "怎么", "继续", "现在", "我们",
+        "你看", "看下", "能否", "可以", "需要", "关于", "分析", "整理", "核对", "检查", "总结",
+        "介绍", "搜索", "查找", "查询", "阅读", "改进", "优化", "解释", "编写", "导出", "生成",
+        "对比", "比较", "起草", "草拟", "拟定", "撰写", "编制", "复核", "审阅", "校对", "修订",
+    ]
+    .iter()
+    .find_map(|p| clause.strip_prefix(*p))
+    {
+        clause = rest.trim_start();
+    }
+    clause
+}
+
+// Only shorten a distinct leading city field. Keep every explicitly named
+// province, county or district. A bare province name can be ambiguous when a
+// city shares the name, and a word like “大超市” is not a city.
+fn city_name(field: &str) -> &str {
+    let Some(name) = field.strip_suffix('市') else {
+        return field;
+    };
+    if (2..=6).contains(&name.chars().count())
+        && name.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        && !matches!(name, "吉林" | "海南" | "台湾")
+        && !name.ends_with(['超', '集', '股', '夜', '楼', '车', '上', '退', '开', '收'])
+    {
+        name
+    } else {
+        field
+    }
+}
+
+// Equivalence is local to a phrase. Never match merely because two titles
+// both contain an alias. The entire surrounding subject must still agree.
+fn canonical_subject(subject: &str) -> String {
+    let mut key = subject.to_owned();
+    if subject.bytes().any(|b| b.is_ascii_alphabetic()) {
+        // Match complete words, never a substring inside a product name.
+        key = format!(" {key} ");
+        for (variant, canonical) in [
+            (" meeting minutes ", " 会议纪要 "),
+            (" meeting notes ", " 会议纪要 "),
+            (" travel costs ", " 差旅费 "),
+            (" travel expenses ", " 差旅费 "),
+            (" monthly report ", " 月报 "),
+            (" weekly report ", " 周报 "),
+            (" action items ", " 待办事项 "),
+            (" todo list ", " 待办清单 "),
+        ] {
+            if key.contains(variant) {
+                key = key.replace(variant, canonical);
+            }
+        }
+        key = key.trim().to_owned();
+    }
+    for (variant, canonical) in [
+        ("报销步骤", "报销流程"),
+        ("月度报告", "月报"),
+        ("月度汇总", "月报"),
+        ("每月报告", "月报"),
+        ("每周报告", "周报"),
+        ("周度报告", "周报"),
+        ("年度报告", "年报"),
+        ("差旅费用", "差旅费"),
+        ("出差费用", "差旅费"),
+        ("出差费", "差旅费"),
+        ("出差报销", "差旅报销"),
+        ("差旅费报销", "差旅报销"),
+        ("设备点检", "设备巡检"),
+        ("设备巡查", "设备巡检"),
+        ("停车泊位", "停车位"),
+        ("公交车站", "公交站"),
+        ("公共汽车站", "公交站"),
+        ("故障排查", "故障诊断"),
+    ] {
+        if key.contains(variant) {
+            key = key.replace(variant, canonical);
+        }
+    }
+    // A record is not generally a log or minutes. Only collapse the document
+    // type for these contexts and never inside another noun (e.g. 记录仪).
+    if let Some(topic) = key.strip_suffix("记录") {
+        let equivalent = if topic.ends_with("故障") {
+            Some("日志")
+        } else if [
+            "会议",
+            "周会",
+            "晨会",
+            "早会",
+            "例会",
+            "月会",
+            "评审会",
+            "座谈会",
+        ]
+        .iter()
+        .any(|kind| topic.ends_with(kind))
+        {
+            Some("纪要")
+        } else {
+            None
+        };
+        if let Some(kind) = equivalent {
+            key.truncate(topic.len());
+            key.push_str(kind);
+        }
+    }
+    key
 }
 
 // Only the visible range should create buttons or accessibility nodes in
@@ -552,8 +678,7 @@ impl Workspace {
 
     pub(crate) fn history_query_pending(&self, cx: &gpui_kit::App) -> bool {
         self.local.is_some()
-            && self.history_view.query
-                != store::ThreadLookup::list_query(&self.search.read(cx).value())
+            && self.history_view.query != store::ThreadLookup::list_query(&self.history_query(cx))
     }
 
     pub(super) fn history_modes(&self, cx: &Context<Self>) -> Div {
@@ -616,7 +741,7 @@ impl Workspace {
                                 &s.rows,
                                 selected,
                                 s.archived,
-                                &s.search.read(cx).value(),
+                                &s.history_query(cx),
                             );
                             s.reveal_history_selection();
                         }
@@ -689,7 +814,7 @@ impl Workspace {
         let today = chrono::Local::now().date_naive();
         let yesterday = (today - chrono::Days::new(1)).to_string();
         let today = today.to_string();
-        let searching = !store::ThreadLookup::list_query(&self.search.read(cx).value()).is_empty();
+        let searching = !store::ThreadLookup::list_query(&self.history_query(cx)).is_empty();
         let focus = self
             .local
             .as_ref()
@@ -784,6 +909,9 @@ impl Workspace {
                 title = format!("{title} · {}", id.chars().take(8).collect::<String>());
             }
             let count = rows.len();
+            if searching {
+                title.push_str(&format!(" · {count} 条"));
+            }
             let folded =
                 !searching && focus.is_none() && self.history_view.folded.contains(&section);
             let collapsible = !searching && focus.is_none() && !matches!(section, Section::Date(_));
@@ -859,10 +987,22 @@ mod tests {
     }
 
     #[test]
+    fn output_request_keeps_the_actual_location() {
+        let a = super::title_subject("停车泊位月度汇总，只给杭州市数据");
+        assert!(a.is_some());
+        assert_eq!(a, super::title_subject("杭州 停车位月报"));
+        assert_ne!(a, super::title_subject("停车位月报，只给宁波市数据"));
+        assert_ne!(
+            super::title_subject("停车位月报，只返回滨江区"),
+            super::title_subject("停车位月报，只返回上城区")
+        );
+    }
+
+    #[test]
     fn title_matches_respect_section_kind_project_and_specific_phrase() {
-        let terms = super::title_terms("请用中文简短回答，城市更新规划");
-        assert_eq!(terms, ["城市更新规划"]);
-        assert!(super::title_terms("请只返回列表，谁？").is_empty());
+        let subject = super::title_subject("请用中文简短回答，城市更新规划");
+        assert_eq!(subject.as_deref(), Some("城市更新规划"));
+        assert!(super::title_subject("请只返回列表，谁？").is_none());
         let mut db = Store::memory();
         let a = completed(&mut db, "CMspark 会议纪要整理");
         let b = completed(&mut db, "CMspark 会议纪要导出");
@@ -887,7 +1027,10 @@ mod tests {
         let mut rows = db.list("", false).unwrap();
         let mut state = State::new(Some("related"), &rows);
         assert_eq!(state.related.len(), 3);
-        assert_eq!(state.related[&a], Reason::Title("会议纪要".into(), None));
+        assert_eq!(
+            state.related[&a],
+            Reason::Title("cmspark 会议纪要".into(), None)
+        );
         assert_eq!(state.related[&b], state.related[&a]);
         assert_eq!(state.related[&folder], Reason::Folder("会议纪要".into()));
         assert!(!state.neighbors.contains(&other));
@@ -936,6 +1079,111 @@ mod tests {
             }
             rows.reverse();
         }
+    }
+
+    #[test]
+    fn aliases_keep_district_subject_period_and_project_in_both_views() {
+        let mut db = Store::memory();
+        let anchor = completed(&mut db, "请核对银海区 排水设备点检月报");
+        let peer = completed(&mut db, "排水设备巡检月度汇总（银海区）");
+        let other_project = completed(&mut db, "银海区：排水设备巡检月度报告");
+        let project = db.quick_create_project("水务", 0).unwrap();
+        db.quick_set_project(&db.public_id(other_project).unwrap(), Some(&project.0), 1)
+            .unwrap();
+        for title in [
+            "东海区 排水设备点检月报",
+            "银海区 供水设备巡检月报",
+            "银海区 排水设备巡检周报",
+            "排水设备巡检月度报告",
+        ] {
+            completed(&mut db, title);
+        }
+        let mut rows = db.list("", false).unwrap();
+        let mut view = State::new(Some("related"), &rows);
+        for _ in 0..2 {
+            view.index(&rows, Some(anchor));
+            assert_eq!(view.related.len(), 2);
+            assert_eq!(view.related[&anchor], view.related[&peer]);
+            let links = &view.focus_for(anchor).unwrap().matches;
+            assert_eq!(links.len(), 1);
+            assert_eq!(links[&peer], view.related[&anchor]);
+            rows.reverse();
+        }
+    }
+
+    #[test]
+    fn title_aliases_require_the_right_document_type_and_scope() {
+        let subject = |title| super::title_subject(title).unwrap();
+        for event in ["例会", "晨会", "周会"] {
+            assert_eq!(
+                super::title_subject(&format!("客房部{event}记录复核")),
+                super::title_subject(&format!("客房部{event}纪要")),
+            );
+        }
+        assert_eq!(
+            subject("后勤出差费用报销步骤"),
+            subject("后勤差旅费报销流程")
+        );
+        assert_ne!(
+            subject("后勤出差费用报销步骤"),
+            subject("后勤差旅费报销标准")
+        );
+        assert_eq!(subject("电机 04 的故障日志"), subject("电机04的故障记录"));
+        for (a, b) in [
+            ("田间巡查记录", "田间巡查日志"),
+            ("电机故障记录仪", "电机故障日志仪"),
+            ("电机 04 故障记录", "电机 05 故障日志"),
+            ("电机 04 故障记录", "电表 04 故障日志"),
+        ] {
+            assert_ne!(subject(a), subject(b));
+        }
+    }
+
+    #[test]
+    fn only_a_separate_city_qualifier_can_use_the_short_name() {
+        let subject = |title| super::title_subject(title).unwrap();
+        assert_eq!(subject("青岛市 公交站月度报告"), subject("青岛 公交站月报"));
+        for (a, b) in [
+            ("青岛市 公交站月报", "青岛市 供水月报"),
+            ("青岛市 公交站月报", "济南市 公交站月报"),
+            ("吉林省 造林月报", "吉林市 造林月报"),
+            ("朝阳市 公交站月报", "朝阳县 公交站月报"),
+            ("朝阳市 公交站月报", "朝阳区 公交站月报"),
+            ("夜间超市 经营月报", "夜间 经营月报"),
+        ] {
+            assert_ne!(subject(a), subject(b));
+        }
+    }
+
+    #[test]
+    fn mixed_script_aliases_preserve_the_whole_name_and_asset_number() {
+        let subject = |title| super::title_subject(title).unwrap();
+        assert_eq!(
+            subject("导出 Atlas meeting notes"),
+            subject("Atlas 会议记录整理")
+        );
+        assert_eq!(
+            subject("Check Pine Q3 travel costs"),
+            subject("Pine Q3 travel expenses")
+        );
+        assert_ne!(subject("Atlas 会议纪要"), subject("Orion 会议纪要"));
+        assert_ne!(
+            subject("华北 Orion access checklist"),
+            subject("华南 Orion access checklist")
+        );
+        let asset = subject("青川 A-07 设备点检清单");
+        assert_eq!(asset, subject("青川Ａ-０７设备巡检清单"));
+        for other in [
+            "青川 A-08 设备巡检清单",
+            "青川 B-07 设备巡检清单",
+            "青川 A-7 设备巡检清单",
+        ] {
+            assert_ne!(asset, subject(other));
+        }
+        assert_ne!(
+            subject("青川 2 号排水管检修"),
+            subject("青川 3 号排水管检修")
+        );
     }
 
     #[gpui_kit::test]

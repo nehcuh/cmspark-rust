@@ -72,6 +72,7 @@ const SOURCE: &str = "https://example.org/library";
 fn library_lookup(
     cx: &mut TestAppContext,
     base: String,
+    first_read_timeout: bool,
     exercise: impl FnOnce(
         &mut TestAppContext,
         gpui_kit::AnyWindowHandle,
@@ -95,7 +96,11 @@ fn library_lookup(
                 s.settings(true, w, cx);
                 let seen = fetched.clone();
                 s.host.research_fetch_override = Some(Arc::new(move |page| {
-                    seen.lock().unwrap().push(page.host().to_owned());
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(page.host().to_owned());
+                    if first_read_timeout && seen.len() == 2 && !page.search_page() {
+                        return Err(super::net::READ_TIMEOUT.to_owned());
+                    }
                     let html = if page.search_page() {
                         format!(r#"<div class="result"><a class="result__a" href="{SOURCE}">图书馆公告</a></div>"#)
                     } else {
@@ -150,10 +155,11 @@ fn library_lookup(
         }
     };
     exercise(cx, win, &app, &drain);
-    assert_eq!(
-        *fetched.lock().unwrap(),
-        ["html.duckduckgo.com", "example.org"]
-    );
+    let mut expected = vec!["html.duckduckgo.com", "example.org"];
+    if first_read_timeout {
+        expected.push("example.org");
+    }
+    assert_eq!(*fetched.lock().unwrap(), expected);
 }
 
 fn repeated_search(cx: &mut TestAppContext, revoke: bool) {
@@ -194,7 +200,7 @@ fn repeated_search(cx: &mut TestAppContext, revoke: bool) {
         };
         response(Some("准备继续检索"), vec![proposal], 10, 0)
     });
-    library_lookup(cx, base, |cx, win, app, drain| {
+    library_lookup(cx, base, false, |cx, win, app, drain| {
         if revoke {
             waiting.recv_timeout(Duration::from_secs(5)).unwrap();
             cx.update_window(win, |_, w, cx| {
@@ -273,11 +279,19 @@ fn main_resume_when_proxy_closes_with_a_partial_json_document(cx: &mut TestAppCo
     interrupted_lookup(cx, Interruption::PartialJson, false);
 }
 
+#[gpui_kit::test]
+fn main_resume_after_bad_citation_keeps_sources_without_repeating_reads(cx: &mut TestAppContext) {
+    interrupted_lookup(cx, Interruption::BadCitation, false);
+}
+
 enum Interruption {
+    BadCitation,
     PartialJson,
     AfterRead,
     AfterSearch,
     InvalidReads,
+    NoRead,
+    PageTimeout,
 }
 
 fn interrupted_lookup(cx: &mut TestAppContext, failure: Interruption, revoke: bool) {
@@ -296,12 +310,19 @@ fn interrupted_lookup(cx: &mut TestAppContext, failure: Interruption, revoke: bo
     const DRAFT: &str = "下一条尚未发送的私人草稿";
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
-    let after_read = matches!(failure, Interruption::AfterRead | Interruption::PartialJson);
+    let invalid_answer = matches!(failure, Interruption::BadCitation);
+    let after_read =
+        invalid_answer || matches!(failure, Interruption::AfterRead | Interruption::PartialJson);
     let partial_json = matches!(failure, Interruption::PartialJson);
     let rejected = matches!(failure, Interruption::InvalidReads);
+    let stopped = matches!(failure, Interruption::NoRead | Interruption::PageTimeout);
+    let page_timeout = matches!(failure, Interruption::PageTimeout);
     let cut = match failure {
-        Interruption::AfterRead | Interruption::PartialJson => 3,
-        Interruption::AfterSearch => 2,
+        Interruption::AfterRead
+        | Interruption::PartialJson
+        | Interruption::PageTimeout
+        | Interruption::BadCitation => 3,
+        Interruption::AfterSearch | Interruption::NoRead => 2,
         Interruption::InvalidReads => 4,
     };
     let total = if revoke {
@@ -325,7 +346,7 @@ fn interrupted_lookup(cx: &mut TestAppContext, failure: Interruption, revoke: bo
                     let text = req["messages"].to_string();
                     assert!(text.contains(ASK));
                     assert!(!text.contains(DRAFT));
-                    if round == cut && !rejected {
+                    if round == cut && !rejected && !stopped && !invalid_answer {
                         assert!(text.contains(if after_read {
                             "九点半"
                         } else {
@@ -373,6 +394,13 @@ fn interrupted_lookup(cx: &mut TestAppContext, failure: Interruption, revoke: bo
                         _ if rejected && round <= cut => {
                             response(None, vec![call("bad", "web_read", json!({"id":99}))], 10, 0)
                         }
+                        _ if invalid_answer && round == cut => {
+                            response(Some("虚构答复 [99]"), vec![], 10, 0)
+                        }
+                        _ if stopped && round == cut => {
+                            // Normal model completion is not a completed lookup.
+                            response(Some("没能读取公告。"), vec![], 10, 0)
+                        }
                         _ if round < total => {
                             response(None, vec![call("read", "web_read", json!({"id":1}))], 10, 0)
                         }
@@ -389,7 +417,7 @@ fn interrupted_lookup(cx: &mut TestAppContext, failure: Interruption, revoke: bo
             request.join().unwrap();
         }
     });
-    library_lookup(cx, base, |cx, win, app, drain| {
+    library_lookup(cx, base, page_timeout, |cx, win, app, drain| {
         drain(cx);
         assert_eq!(received.load(Ordering::SeqCst), cut);
         let failure = cx
@@ -401,7 +429,9 @@ fn interrupted_lookup(cx: &mut TestAppContext, failure: Interruption, revoke: bo
                     let reply = &db.lines[1];
                     assert!(
                         reply.public_query
-                            && reply.state.contains(if rejected {
+                            && reply.state.contains(if invalid_answer {
+                                "核对"
+                            } else if rejected || stopped {
                                 "尚未读到正文"
                             } else {
                                 "中断"
@@ -409,6 +439,10 @@ fn interrupted_lookup(cx: &mut TestAppContext, failure: Interruption, revoke: bo
                         "{}",
                         reply.state
                     );
+                    if invalid_answer {
+                        assert!(reply.body.contains(&format!("已读取来源\n[1] {SOURCE}")));
+                        assert!(!reply.body.contains("虚构答复"));
+                    }
                     let failure = (reply.id, reply.body.clone(), reply.state.clone());
                     s.set_input(DRAFT.to_owned(), w, cx);
                     s.stash(cx).unwrap();
@@ -634,4 +668,14 @@ fn exercise(cx: &mut TestAppContext, text_only: bool, retry: bool) {
         let db = s.local.as_ref().unwrap();
         assert_eq!(db.get(super::PREFERENCE).unwrap().as_deref(), Some("off"));
     });
+}
+
+#[gpui_kit::test]
+fn main_resume_after_model_stops_without_reading_the_search_results(cx: &mut TestAppContext) {
+    interrupted_lookup(cx, Interruption::NoRead, false);
+}
+
+#[gpui_kit::test]
+fn main_resume_after_page_timeout_and_normal_model_stop(cx: &mut TestAppContext) {
+    interrupted_lookup(cx, Interruption::PageTimeout, false);
 }

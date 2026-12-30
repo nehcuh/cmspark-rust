@@ -141,7 +141,7 @@ impl Find {
 impl Workspace {
     pub(super) fn start_history_find(&mut self, line: i64, cx: &mut Context<Self>) {
         if let Some(db) = &self.local
-            && let Some(find) = Find::locate(db, &self.search.read(cx).value(), line)
+            && let Some(find) = Find::locate(db, &self.history_query(cx), line)
         {
             self.history_find = Some(find);
             self.reveal_history_hit(0, cx);
@@ -208,7 +208,7 @@ impl Workspace {
     fn current_hit(&self, cx: &App) -> Option<(&Find, &str)> {
         let hit = self.history_find.as_ref()?;
         let line = hit.message(self.local.as_ref()?)?;
-        let raw = self.search.read(cx).value();
+        let raw = self.history_query(cx);
         (store::ThreadLookup::list_query(&raw).eq_ignore_ascii_case(&hit.needle)
             && line
                 .body
@@ -335,6 +335,54 @@ mod tests {
                 .line,
             line
         );
+    }
+
+    #[gpui_kit::test]
+    fn continuous_history_search_never_filters_by_uncommitted_pinyin(cx: &mut TestAppContext) {
+        use gpui_kit::{ElementInputHandler, test::TestInput};
+        let (win, app) = crate::tests::fixture(cx, false);
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                let db = s.local.as_mut().unwrap();
+                for title in ["杭州道路", "杭州水渠", "宁波道路"] {
+                    db.select(0).unwrap();
+                    let req = db.begin(title, false).unwrap();
+                    db.delta(req.ticket, "测试");
+                    db.finish(req.ticket, Ok(())).unwrap();
+                }
+                s.refresh(cx);
+                s.search.update(cx, |i, cx| i.focus(w, cx));
+            });
+            w.render_frame(cx);
+            for word in ["杭", "州"] {
+                let handler =
+                    ElementInputHandler::new(Default::default(), app.read(cx).search.clone());
+                TestInput::new(handler, w).commit_text(word, cx);
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(win, |_, w, cx| {
+            assert_eq!(app.read(cx).rows.len(), 2);
+            let field = app.read(cx).search.clone();
+            let handler = ElementInputHandler::new(Default::default(), field.clone());
+            TestInput::new(handler, w).compose_text(Some(2..2), "dao", Some(3..3), cx);
+            assert!(field.read(cx).is_composing());
+            app.update(cx, |s, cx| {
+                assert!(!s.history_query_pending(cx));
+                s.refresh(cx);
+                assert_eq!(s.rows.len(), 2);
+            });
+            let handler = ElementInputHandler::new(Default::default(), field);
+            TestInput::new(handler, w).commit_text("道", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(win, |_, _, cx| {
+            assert_eq!(app.read(cx).rows.len(), 1);
+            assert_eq!(app.read(cx).history_query(cx).as_ref(), "杭州道");
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

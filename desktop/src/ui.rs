@@ -655,7 +655,7 @@ impl Workspace {
             label
         };
         let hit_line = hit.map(|m| m.line);
-        let query = self.search.read(cx).value();
+        let query = self.history_query(cx);
         Button::new(SharedString::from(format!("thread-{id}")))
             .ghost()
             .w_full()
@@ -704,7 +704,7 @@ impl Workspace {
                 v.child(muted("已中断", cx).flex_none().text_size(px(11.5)))
             })
             .on_click(cx.listener(move |s, _, w, cx| {
-                if s.search.read(cx).value() != query {
+                if s.history_query(cx) != query {
                     return;
                 }
                 s.choose(&id, w, cx);
@@ -786,12 +786,12 @@ impl Workspace {
                         .pt_5()
                         .gap_2()
                         .child(muted(
-                            history::empty_message(self.archived, &self.search.read(cx).value()),
+                            history::empty_message(self.archived, &self.history_query(cx)),
                             cx,
                         ))
                         .when(
                             !self.archived
-                                && store::ThreadLookup::list_query(&self.search.read(cx).value())
+                                && store::ThreadLookup::list_query(&self.history_query(cx))
                                     .is_empty(),
                             |v| v.child(muted("发送第一条消息后在这里查看", cx).text_size(px(12.))),
                         ),

@@ -6,7 +6,7 @@ use crate::{
     transport::{self, TlsTarget},
 };
 use flate2::bufread::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
-use http_body_util::{BodyExt, Limited};
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::{
     StatusCode,
     header::{CONTENT_ENCODING, CONTENT_TYPE, LOCATION},
@@ -2062,6 +2062,58 @@ fn find_embedded_url_end(
 
 /// Stage 2: Pure query/fragment removal & display-path redaction on an already
 /// recognized URL span (`R13-P1-07`).
+// Adjacent Chinese date labels and quoted prose become percent-encoded
+// path segments if handed to the URL parser. Accept only bounded, explicit
+// prose forms. Never split a query or fragment, or bypass path redaction.
+fn source_prose_boundary(raw: &str, following: &str) -> usize {
+    if raw.contains(['?', '#']) {
+        return raw.len();
+    }
+    if let Some((link, first)) = raw.rsplit_once("（“")
+        && (1..=12).contains(&first.len())
+        && first.bytes().all(|b| b.is_ascii_alphabetic())
+        && following.starts_with(' ')
+        && following[..following.floor_char_boundary(1024)]
+            .split(['\r', '\n'])
+            .next()
+            .is_some_and(|line| line.contains("”）"))
+    {
+        return link.len();
+    }
+    let Some((link, suffix)) = raw.rsplit_once(['（', '，']) else {
+        return raw.len();
+    };
+    let suffix = suffix.trim_end_matches([':', '：']);
+    if !matches!(
+        suffix,
+        "于" | "读取于"
+            | "抓取于"
+            | "访问于"
+            | "查阅于"
+            | "检索于"
+            | "读取时间"
+            | "抓取时间"
+            | "访问时间"
+            | "查阅时间"
+            | "检索时间"
+    ) {
+        return raw.len();
+    }
+    let remaining = following.trim_start_matches([':', '：']);
+    if !remaining.starts_with(char::is_whitespace) {
+        return raw.len();
+    }
+    let date = remaining.trim_start().as_bytes();
+    if matches!(
+        date,
+        [b'0'..=b'9', b'0'..=b'9', b'0'..=b'9', b'0'..=b'9', b'-', ..]
+    ) {
+        link.len()
+    } else {
+        raw.len()
+    }
+}
+
 fn strip_url_query_and_fragment(raw_url: &str) -> String {
     let base_part = raw_url.split_once('?').map(|(p, _)| p).unwrap_or(raw_url);
     let base_part = base_part
@@ -2147,6 +2199,7 @@ pub(crate) fn sanitize_embedded_urls_bounded(
             cancel,
             deadline,
         )?;
+        let end = i + source_prose_boundary(&text[i..end], &text[end..]);
         for ch in text[i..end].chars() {
             openers.push(ch);
         }
@@ -2368,6 +2421,12 @@ impl Page {
                                         location.to_owned(),
                                     ));
                                 }
+                                if matches!(
+                                    status,
+                                    StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT
+                                ) {
+                                    return Err(READ_TIMEOUT.into());
+                                }
                                 if status != StatusCode::OK {
                                     return Err(FAILED.into());
                                 }
@@ -2397,7 +2456,15 @@ impl Page {
                                     Limited::new(response.into_body(), MAX_COMPRESSED_BYTES)
                                         .collect()
                                         .await
-                                        .map_err(|_| FAILED)?
+                                        .map_err(|e| {
+                                            // A dropped body is still unread. The size limit,
+                                            // decoding and content checks remain terminal.
+                                            if e.is::<LengthLimitError>() {
+                                                FAILED
+                                            } else {
+                                                transport::NO_RESPONSE
+                                            }
+                                        })?
                                         .to_bytes();
                                 check()?;
                                 let raw = decompress_bounded(&compressed, &encoding)?;
@@ -2709,6 +2776,53 @@ mod tests {
     };
     use std::io::{BufRead, BufReader, Write};
 
+    #[test]
+    fn quoted_text_after_a_source_is_not_an_opaque_path() {
+        let s = "来源 https://example.org/index.html（“SQLite is a C-language library.”）";
+        assert_eq!(sanitize_embedded_urls(s), s);
+        let s = "https://example.org/qvrkzmnbxwplstgyhjfduacn（“Solar power comes from the sun.”）";
+        assert_eq!(
+            sanitize_embedded_urls(s),
+            "https://example.org/[redacted]（“Solar power comes from the sun.”）"
+        );
+        for url in [
+            "https://example.org/?code=KEEP_PRIVATE（“SQLite is here.”）",
+            "https://example.org/#KEEP_PRIVATE（“SQLite is here.”）",
+            "https://example.org/（“SQLite?code=KEEP_PRIVATE is here.”）",
+        ] {
+            assert!(!sanitize_embedded_urls(url).contains("KEEP_PRIVATE"));
+        }
+        for raw in [
+            "https://example.org/（“abcdefghijklmnoprstuvwxy",
+            "https://example.org/?code=（“Short",
+        ] {
+            assert_eq!(source_prose_boundary(raw, " is here.”）"), raw.len());
+        }
+    }
+
+    #[test]
+    fn source_dates_are_prose_but_opaque_paths_stay_hidden() {
+        for date in [
+            "（读取于 2026-12-30）",
+            "（访问时间： 2026-12-30）",
+            "，抓取于 2026-12-30",
+        ] {
+            let s = format!("来源 https://example.org/{date}");
+            assert_eq!(sanitize_embedded_urls(&s), s);
+        }
+        let s = sanitize_embedded_urls(
+            "https://example.org/qvrkzmnbxwplstgyhjfduacn（读取于 2026-12-30）",
+        );
+        assert_eq!(s, "https://example.org/[redacted]（读取于 2026-12-30）");
+        for url in [
+            "https://example.org/?code=KEEP_PRIVATE（读取于 2026-12-30）",
+            "https://example.org/#KEEP_PRIVATE（读取于 2026-12-30）",
+            "https://example.org/（读取于?code=KEEP_PRIVATE 2026-12-30",
+        ] {
+            assert!(!sanitize_embedded_urls(url).contains("KEEP_PRIVATE"));
+        }
+    }
+
     fn read_http_headers(socket: &mut transport::fixture::Server) -> String {
         let mut input = BufReader::new(socket);
         let mut headers = String::new();
@@ -2716,6 +2830,36 @@ mod tests {
             assert_ne!(input.read_line(&mut headers).unwrap(), 0);
         }
         headers
+    }
+
+    #[test]
+    fn page_timeout_and_truncated_body_are_retryable_but_refusal_is_not() {
+        let endpoint = inference::Endpoint::local("http://127.0.0.1:8000/v1", "").unwrap();
+        let cancel = AtomicBool::new(false);
+        let page = Page::from_result("https://a.example.org/news").unwrap();
+        for (code, body, expected) in [
+            (408, "", READ_TIMEOUT),
+            (504, "", READ_TIMEOUT),
+            (200, "<main>incomplete", transport::NO_RESPONSE),
+            (403, "", FAILED),
+            (429, "", FAILED),
+        ] {
+            let (peer, server) = transport::fixture::tls("a.example.org", move |mut socket| {
+                let _ = read_http_headers(&mut socket);
+                let len = if code == 200 { 200 } else { 0 };
+                write!(socket, "HTTP/1.1 {code} Reply\r\nContent-Type: text/html\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}").unwrap();
+                socket.flush().unwrap();
+            });
+            let err = page
+                .download_hops(false, &cancel, &endpoint, move |host| {
+                    let mut t = TlsTarget::new(host.to_owned(), 443);
+                    t.fixture = Some(peer.clone());
+                    t
+                })
+                .unwrap_err();
+            server.join().unwrap();
+            assert_eq!(err, expected, "HTTP {code}");
+        }
     }
 
     #[test]

@@ -16,6 +16,55 @@ fn endpoint() -> Endpoint {
 }
 
 #[test]
+fn only_a_transient_unfinished_read_can_be_offered_again_once_in_the_same_attempt() {
+    let ep = endpoint();
+    for retry in [None, Some(super::net::READ_TIMEOUT), Some("HTTP 403")] {
+        let mut turn = Turn {
+            retry_interrupted_read: true,
+            ..Default::default()
+        };
+        let mut requests = 0;
+        let mut fetch = |page: &super::Page| {
+            if !page.search_page() {
+                requests += 1;
+                if requests == 1 {
+                    return Err(super::net::READ_TIMEOUT.to_owned());
+                }
+                if let Some(error) = retry {
+                    return Err(error.to_owned());
+                }
+            }
+            Ok(super::FetchedPage {
+                html: if page.search_page() { LINKS } else { ARTICLE }.into(),
+                final_page: page.clone(),
+                fetched_at: chrono::Local::now().fixed_offset(),
+            })
+        };
+        turn.invoke(
+            "web_search",
+            json!({"query":"城市图书馆"}),
+            &ep,
+            &mut fetch,
+            &mut |_| {},
+        );
+        let mut read = |turn: &mut Turn| {
+            turn.invoke("web_read", json!({"id":1}), &ep, &mut fetch, &mut |_| {})
+        };
+        assert_eq!(read(&mut turn)["success"], false);
+        assert_eq!(turn.reading_options()["available_ids"], json!([1, 2]));
+        assert_eq!(read(&mut turn)["success"], retry.is_none());
+        assert_eq!(turn.reading_options()["available_ids"], json!([2]));
+        assert_eq!(read(&mut turn)["success"], false);
+        assert_eq!(requests, 2);
+        assert_eq!(turn.reads, 2);
+        assert_eq!(
+            !turn.retry_reads.is_empty(),
+            retry == Some(super::net::READ_TIMEOUT)
+        );
+    }
+}
+
+#[test]
 fn resume_offers_only_unfinished_reads_and_never_resets_the_budget() {
     use super::recovery::Attempt;
     let ep = endpoint();

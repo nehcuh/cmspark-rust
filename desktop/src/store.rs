@@ -378,8 +378,18 @@ impl FinishOutcome {
     }
 }
 
+// Retain just one bounded prefix and its IDs for the active search. Re-run
+// the original SQL for every edit, including excerpts, order and visibility.
+struct HistoryPrefix {
+    query: String,
+    archived: bool,
+    version: (u64, i64),
+    ids: String,
+}
+
 pub struct Store {
     db: Connection,
+    history_prefix: std::cell::RefCell<Option<HistoryPrefix>>,
     _lock: Option<Arc<DirectoryLock>>,
     seq: u64,
     runs: Vec<Run>,
@@ -819,6 +829,7 @@ impl Store {
             #[cfg(feature = "native-runtime")]
             draft_project: projects::read_main_draft_project(&db)?,
             db,
+            history_prefix: Default::default(),
             _lock: lock,
             seq: 0,
             runs: vec![],
@@ -1113,9 +1124,67 @@ impl Store {
             .map_err(db_error)
     }
 
+    fn history_version(&self) -> Option<(u64, i64)> {
+        // total_changes covers our connection, data_version covers other writers.
+        if !self.db.is_autocommit() {
+            return None;
+        }
+        let version = self
+            .db
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .ok()?;
+        Some((self.db.total_changes(), version))
+    }
+
     pub fn list(&self, query: &str, archived: bool) -> Result<Vec<Thread>> {
         let query = ThreadLookup::list_query(query);
         let lookup = ThreadLookup::new(query);
+        // IDs can START matching at four characters even when a shorter
+        // prefix had no hits. Never narrow an ID lookup by text results.
+        let version = if !query.is_empty() && query.len() <= 512 && lookup.id.is_none() {
+            self.history_version()
+        } else {
+            None
+        };
+        let mut prefix = self.history_prefix.take().filter(|p| {
+            Some(p.version) == version && p.archived == archived && query.starts_with(&p.query)
+        });
+        let rows = self.list_threads(
+            query,
+            archived,
+            lookup,
+            prefix.as_ref().map(|p| p.ids.as_str()),
+        )?;
+        if let Some(version) = version {
+            if self.history_version() != Some(version) {
+                return self.list_threads(query, archived, ThreadLookup::new(query), None);
+            }
+            if prefix.is_none() && rows.len() <= 2048 {
+                let ids = rows.iter().map(|r| r.id).collect::<Vec<_>>();
+                prefix = serde_json::to_string(&ids).ok().map(|ids| HistoryPrefix {
+                    query: query.to_owned(),
+                    archived,
+                    version,
+                    ids,
+                });
+            }
+            self.history_prefix.replace(prefix);
+        }
+        Ok(rows)
+    }
+
+    fn list_threads(
+        &self,
+        query: &str,
+        archived: bool,
+        lookup: ThreadLookup<'_>,
+        ids: Option<&str>,
+    ) -> Result<Vec<Thread>> {
+        let scope = if ids.is_some() {
+            "t.id IN (SELECT value FROM json_each(?5))"
+        } else {
+            "?5 IS NULL"
+        };
         // SQLite lower() only changes ASCII letters. Avoid copying every
         // message through it for a Chinese, numeric or punctuation-only query.
         // Only the function name varies. Bind the folded term separately from
@@ -1145,7 +1214,7 @@ impl Store {
                  LEFT JOIN lines hit ON hit.id=CASE WHEN ?2<>'' THEN (
                    SELECT id FROM lines WHERE thread=t.id AND instr({fold}(body),?2)>0
                    ORDER BY id LIMIT 1) END
-                 WHERE t.archived=?1 AND h.trashed IS NULL
+                 WHERE t.archived=?1 AND h.trashed IS NULL AND {scope}
                    AND NOT EXISTS(SELECT 1 FROM native_workers w WHERE w.child=t.id)
                    AND (?2='' OR id_rank>0 OR instr({fold}(t.title),?2)>0
                      OR instr({fold}(history_project),?2)>0
@@ -1162,44 +1231,47 @@ impl Store {
                 ThreadLookup::SQL
             ))
             .map_err(db_error)?;
-        stmt.query_map(params![archived, needle, lookup.id, lookup.prefix], |r| {
-            let stamp: i64 = r.get(2)?;
-            let date = chrono::DateTime::from_timestamp_millis(stamp)
-                .map(|d| d.with_timezone(&Local).format("%Y-%m-%d").to_string())
-                .unwrap_or_default();
-            let hit = if let Some(line) = r.get::<_, Option<i64>>(7)? {
-                let body = r.get::<_, String>(8)?;
-                let start = if fold_ascii {
-                    body.to_ascii_lowercase().find(&needle)
+        stmt.query_map(
+            params![archived, needle, lookup.id, lookup.prefix, ids],
+            |r| {
+                let stamp: i64 = r.get(2)?;
+                let date = chrono::DateTime::from_timestamp_millis(stamp)
+                    .map(|d| d.with_timezone(&Local).format("%Y-%m-%d").to_string())
+                    .unwrap_or_default();
+                let hit = if let Some(line) = r.get::<_, Option<i64>>(7)? {
+                    let body = r.get::<_, String>(8)?;
+                    let start = if fold_ascii {
+                        body.to_ascii_lowercase().find(&needle)
+                    } else {
+                        body.find(&needle)
+                    };
+                    start.map(|start| HistoryHit::new(line, &body, start, needle.len()))
                 } else {
-                    body.find(&needle)
+                    None
                 };
-                start.map(|start| HistoryHit::new(line, &body, start, needle.len()))
-            } else {
-                None
-            };
-            let mut tags = Vec::new();
-            for column in [12, 13] {
-                if let Ok(raw) = r.get::<_, String>(column)
-                    && let Ok(values) = serde_json::from_str::<Vec<String>>(&raw)
-                {
-                    tags.extend(values);
+                let mut tags = Vec::new();
+                for column in [12, 13] {
+                    if let Ok(raw) = r.get::<_, String>(column)
+                        && let Ok(values) = serde_json::from_str::<Vec<String>>(&raw)
+                    {
+                        tags.extend(values);
+                    }
                 }
-            }
-            Ok(Thread {
-                id: r.get(0)?,
-                public_id: r.get(4)?,
-                title: r.get(1)?,
-                date,
-                project_id: r.get(9)?,
-                project: r.get(10)?,
-                folder: r.get(11)?,
-                tags,
-                pinned: r.get(3)?,
-                interrupted: r.get(6)?,
-                hit,
-            })
-        })
+                Ok(Thread {
+                    id: r.get(0)?,
+                    public_id: r.get(4)?,
+                    title: r.get(1)?,
+                    date,
+                    project_id: r.get(9)?,
+                    project: r.get(10)?,
+                    folder: r.get(11)?,
+                    tags,
+                    pinned: r.get(3)?,
+                    interrupted: r.get(6)?,
+                    hit,
+                })
+            },
+        )
         .map_err(db_error)?
         .collect::<rusqlite::Result<_>>()
         .map_err(db_error)
@@ -4270,6 +4342,41 @@ mod tests {
     }
 
     #[test]
+    fn history_search_narrows_then_backspaces_and_tracks_both_writers() {
+        let dir = private_test_dir();
+        let s = Store::open(dir.path()).unwrap();
+        s.db.execute_batch(
+            "INSERT INTO threads(id,title,updated,archived) VALUES
+            (1,'荷花港',1,0),(2,'荷花园',2,0),(3,'荷花港',3,1),(4,'梅园',4,0),(5,'梅园',5,0)",
+        )
+        .unwrap();
+        let hits = |q, archived| {
+            s.list(q, archived)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(hits("荷", false), [2, 1]);
+        assert_eq!(hits("荷花港", false), [1]);
+        assert!(hits("荷花港站", false).is_empty());
+        assert_eq!(hits("荷花", false), [2, 1]);
+        assert_eq!(s.history_prefix.borrow().as_ref().unwrap().query, "荷");
+        assert_eq!(hits("荷花", true), [3]);
+        assert_eq!(hits("荷花", false), [2, 1]);
+        s.db.execute("UPDATE threads SET title='荷花港' WHERE id=4", [])
+            .unwrap();
+        assert_eq!(hits("荷花港", false), [4, 1]);
+        let other = Connection::open(dir.path().join("conversations.sqlite3")).unwrap();
+        other
+            .execute("UPDATE threads SET title='荷花港' WHERE id=5", [])
+            .unwrap();
+        assert_eq!(hits("荷花港", false), [5, 4, 1]);
+        assert_eq!(hits("", false), [5, 4, 2, 1]);
+        assert!(s.history_prefix.borrow().is_none());
+    }
+
+    #[test]
     fn history_search_preserves_case_sensitive_id_priority_over_pins() {
         let s = Store::memory();
         s.db.execute_batch(
@@ -4279,6 +4386,7 @@ mod tests {
                 WHEN 1 THEN 'Qa91' WHEN 2 THEN 'qa91' WHEN 3 THEN 'qa91more' ELSE 'other' END;",
         )
         .unwrap();
+        assert_eq!(s.list("Qa9", false).unwrap().len(), 1);
         let rows = s.list("Qa91", false).unwrap();
         assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 2, 3, 4]);
     }

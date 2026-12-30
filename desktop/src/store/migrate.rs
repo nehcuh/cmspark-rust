@@ -337,6 +337,7 @@ impl Store {
         )
         .map_err(|_| WRITE)?;
         let worker = Store {
+            history_prefix: Default::default(),
             #[cfg(feature = "native-runtime")]
             selected_public_id: None,
             #[cfg(feature = "native-runtime")]

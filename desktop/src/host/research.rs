@@ -355,6 +355,7 @@ struct Candidate {
 struct Turn {
     candidates: Vec<Candidate>,
     retry_reads: Vec<usize>,
+    retry_interrupted_read: bool,
     plain_text_footer: bool,
     #[cfg(test)]
     providers: Vec<SearchProvider>,
@@ -1662,6 +1663,10 @@ impl Turn {
                     self.consecutive_source_failures = 0;
                     return fail("已尝试该来源或达到阅读上限。");
                 }
+                // A new result supersedes the old transport failure, including
+                // a definitive denial. Do not re-offer it on a later resume.
+                let retrying = self.retry_reads.contains(&index);
+                self.retry_reads.retain(|&i| i != index);
                 source.attempted = true;
                 self.reads += 1;
                 self.last_error = None;
@@ -1691,6 +1696,9 @@ impl Turn {
                                 | crate::transport::HANDSHAKE
                         ) {
                             self.retry_reads.push(index);
+                            if self.retry_interrupted_read && !retrying && self.reads < MAX_READS {
+                                source.attempted = false;
+                            }
                         }
                         self.consecutive_source_failures =
                             self.consecutive_source_failures.saturating_add(1);
@@ -1700,6 +1708,11 @@ impl Turn {
                             tool_name: "web_read",
                             result: json!({"success": false, "error": "fetch_failed"}),
                         });
+                        if !source.attempted {
+                            return fail(
+                                "原页网络中断，可使用相同 id 补读一次。用户指定了该页时请优先补读。",
+                            );
+                        }
                         return fail("未取得有效正文，可换另一个结果。");
                     }
                 };
@@ -6714,7 +6727,7 @@ fn execute_configured_with_consent(
         .filter(|v| v["role"] == "system")
         .ok_or("缺少本轮日期信息")?;
     system["content"] = json!(format!(
-        "{}\n\n{GUIDANCE}\n一次只搜一个关键词组合。无结果可换词一次。已有候选后不要再搜索，按 reading_options.available_ids 读取，id 为整数。每个编号本次只尝试一次，共最多 {MAX_READS} 次。只引用 read_ids。证据够用或 answer_now 为真时直接回答，缺什么说清楚。\n{SOURCE_CHECK}",
+        "{}\n\n{GUIDANCE}\n一次只搜一个关键词组合。无结果可换词一次。已有候选后不要再搜索，按 reading_options.available_ids 读取，id 为整数。每个编号只读一次，只有明确提示可补读且仍在 available_ids 中时才补读，合计最多 {MAX_READS} 次。用户指定了原页时优先核对原页，不把其他页面当成指定来源。只在正文用 read_ids 内的 [编号] 标明出处，不要另列来源清单。证据够用或 answer_now 为真时直接回答，缺什么说清楚。\n{SOURCE_CHECK}",
         system["content"].as_str().ok_or("缺少对话指令")?
     ));
     let prompt = messages
@@ -6744,6 +6757,7 @@ fn execute_configured_with_consent(
         .map(|_| RELATION_CHECK);
     let answer_only = attempt.resume.as_ref().is_some_and(|s| s.answer_only());
     let note = attempt.restore(endpoint, &mut turn.borrow_mut(), &mut on_progress)?;
+    turn.borrow_mut().retry_interrupted_read = attempt.slot.is_some();
     let resumed = note.is_some();
     if let Some(note) = note {
         let user = messages
@@ -7102,7 +7116,10 @@ fn execute_configured_with_consent(
     if Instant::now() >= turn_deadline {
         return Err(crate::inference::WALL_CLOCK_EXCEEDED.into());
     }
-    let retained = || {
+    let mut retained = || {
+        // The verified receipt is still useful, but it cannot finish the
+        // user's task. Offer a new answer without replaying web requests.
+        attempt.needs_answer = attempt.slot.is_some();
         turn.finish_with_rejected_bounded(
             "没有得到可核对的答复。以下是本轮已读取的来源，未继续检索。".into(),
             rejected_proposals.max(1),
@@ -7118,7 +7135,7 @@ fn execute_configured_with_consent(
                 Some(&cancel),
                 Some(turn_deadline),
             )?;
-            if concluding.get()
+            if (attempt.slot.is_some() || concluding.get())
                 && turn.candidates.iter().any(|c| c.read)
                 && answer == turn.last_error.unwrap_or(NO_SOURCE)
             {
@@ -7170,6 +7187,17 @@ fn execute_configured_with_consent(
     };
     if Instant::now() >= turn_deadline {
         return Err(crate::inference::WALL_CLOCK_EXCEEDED.into());
+    }
+    // A normal model stop can still leave a search unfinished. Preserve the
+    // main-window continuation only when at least one page remains readable.
+    // No search (including clarifications) and completed reads stay untouched.
+    if finalized.is_ok()
+        && attempt.slot.is_some()
+        && turn.reads < MAX_READS
+        && !turn.candidates.iter().any(|s| s.read)
+        && (!turn.retry_reads.is_empty() || turn.candidates.iter().any(|s| !s.attempted))
+    {
+        return Err(recovery::UNREAD.into());
     }
     finalized
 }
@@ -9365,6 +9393,9 @@ impl Workspace {
                             Err(_) => {
                                 return Err(crate::inference::CANCELLED.into());
                             }
+                        }
+                        if attempt.needs_answer {
+                            return Err(recovery::ANSWER_PENDING.into());
                         }
                         Ok(usage)
                     })

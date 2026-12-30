@@ -516,6 +516,7 @@ struct Workspace {
     unread_draft: bool,
     draft_taints: store::taints::TaintSet,
     disconnected: bool,
+    committed_search: gpui_kit::SharedString,
     debounce: Option<Task<()>>,
     save: Option<Task<()>>,
 }
@@ -624,16 +625,18 @@ impl Workspace {
                     cx.notify()
                 });
             }),
-            cx.subscribe(&search, |s, _, e, cx| {
+            cx.subscribe(&search, |s, field, e, cx| {
                 if matches!(e, InputEvent::Change) {
+                    let input = field.read(cx);
+                    if input.is_composing() {
+                        return;
+                    }
+                    s.committed_search = input.value();
                     s.history_find = None;
-                    // Clearing or pasting a phrase is one edit. Only debounce
-                    // incremental typing and requests to a linked companion.
-                    let raw = s.search.read(cx).value();
-                    let query = store::ThreadLookup::list_query(&raw);
-                    let immediate = s.local.is_some()
-                        && (query.is_empty()
-                            || (s.debounce.is_none() && s.history_view.is_bulk_search(query)));
+                    // Committed local edits can run on the next UI turn. The
+                    // store narrows a growing phrase to previous candidates.
+                    // Replacing this task coalesces edits queued in one turn.
+                    let immediate = s.local.is_some();
                     s.debounce = Some(cx.spawn(async move |this, cx| {
                         if !immediate {
                             cx.background_executor()
@@ -918,6 +921,7 @@ impl Workspace {
             unread_draft: false,
             draft_taints: store::taints::TaintSet::public(),
             disconnected: false,
+            committed_search: Default::default(),
             debounce: None,
             save: None,
         };
@@ -1791,8 +1795,18 @@ impl Workspace {
             Event::Disconnected => self.offline(cx),
         }
     }
+    // GPUI includes the marked text in value() before the IME commits it.
+    // A background refresh must use the same query as the visible hits.
+    fn history_query(&self, cx: &App) -> gpui_kit::SharedString {
+        let input = self.search.read(cx);
+        if input.is_composing() {
+            self.committed_search.clone()
+        } else {
+            input.value()
+        }
+    }
     fn refresh(&mut self, cx: &App) {
-        let q = self.search.read(cx).value();
+        let q = self.history_query(cx);
         if let Some(db) = &self.local {
             match db.list(&q, self.archived) {
                 Ok(rows) => {
@@ -1816,7 +1830,7 @@ impl Workspace {
 
     #[cfg(feature = "native-runtime")]
     pub(crate) fn refresh_nonblocking(&mut self, cx: &App) {
-        let q = self.search.read(cx).value();
+        let q = self.history_query(cx);
         if let Some(db) = &self.local
             && let Ok(rows) = db.with_nonblocking_busy_timeout_ref(|db| db.list(&q, self.archived))
         {

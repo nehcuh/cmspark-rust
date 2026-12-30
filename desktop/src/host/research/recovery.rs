@@ -93,7 +93,10 @@ impl Workspace {
             || !prompt.user
             || !prompt.taints.is_public()
             || !reply.taints.is_public()
-            || !matches!(reply.state.as_str(), INTERRUPTED | DEADLINE | READ_PENDING)
+            || !matches!(
+                reply.state.as_str(),
+                INTERRUPTED | DEADLINE | READ_PENDING | PAGE_INTERRUPTED | ANSWER_PENDING
+            )
         {
             return None;
         }
@@ -121,7 +124,9 @@ impl Workspace {
 pub(super) const NO_SELECTION: &str =
     "找到了候选网页，但模型未能选中可读的来源。请重试或切换模型。";
 pub(super) const UNREAD: &str = "搜到了候选网页，模型没有读取正文，内容尚未核实。";
+pub(super) const ANSWER_PENDING: &str = "答复未通过来源核对，可用已读资料续答。";
 const READ_PENDING: &str = "搜索已完成，尚未读到正文。";
+const PAGE_INTERRUPTED: &str = "搜索已完成，网页读取超时或中断，尚未读到正文。";
 const INTERRUPTED: &str = "模型连接中断，公开查询未完成。";
 const DEADLINE: &str = "公开查询超时，未收到完整答复。";
 
@@ -133,6 +138,7 @@ pub(super) struct Attempt {
     pub(super) results: Vec<Value>,
     pub(super) since: Option<Instant>,
     pub(super) turn: Option<Turn>,
+    pub(super) needs_answer: bool,
 }
 
 impl Attempt {
@@ -186,7 +192,7 @@ impl Attempt {
             progress(ResearchProgress::Stage("正在从上次的搜索结果继续…"));
         }
         let action = if answer {
-            "不再调用工具。只根据已读正文回答原问题，逐项标注 [编号]，保留日期和限定条件。缺少依据或时效不明的部分说明未核实。"
+            "不再调用工具。只根据已读正文回答原问题，在每项结论后标注 read_ids 内的 [编号]，保留日期和限定条件。不要另列来源清单。缺少依据或时效不明的部分说明未核实。"
         } else {
             "搜索已完成。只用 web_read 从 available_ids 中补读必要的网页，优先核对用户指定的来源。不可重新搜索，其他文档不能代替指定原文。"
         };
@@ -216,8 +222,14 @@ impl Attempt {
         }
         let message = if error == inference::WALL_CLOCK_EXCEEDED || error == inference::TIMED_OUT {
             DEADLINE
+        } else if error == ANSWER_PENDING && self.needs_answer {
+            ANSWER_PENDING
         } else if matches!(error, NO_SELECTION | UNREAD) {
-            READ_PENDING
+            if turn.retry_reads.is_empty() {
+                READ_PENDING
+            } else {
+                PAGE_INTERRUPTED
+            }
         } else if inference::interrupted_request(error) {
             INTERRUPTED
         } else {

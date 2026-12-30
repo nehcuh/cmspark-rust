@@ -1,5 +1,6 @@
 //! Explicit live-service check. Use an isolated test account and the exact
-//! ignored test. This makes one catalog request and two billable chat calls.
+//! ignored test. The switch test uses a catalog request and two billable calls.
+//! Public research separately authorizes web queries and multiple paid calls.
 use super::{AnyWindowHandle, AppContext, Entity, Page, TestAppContext, TestWindowExt, Workspace};
 use crate::{Event, Panel, inference::Provider};
 use serde_json::Value;
@@ -98,6 +99,76 @@ fn wait_for(
         assert!(Instant::now() < deadline, "remote operation timed out");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+// The separate opt-in also permits public search and transmitting the
+// retrieved public excerpts. No user workspace, saved key or live page hook.
+#[cfg(feature = "native-runtime")]
+#[gpui_kit::test]
+#[ignore = "Requires explicit remote AND public research opt-ins and a paid model"]
+fn anthropic_public_research(cx: &mut TestAppContext) {
+    use crate::host::research::{ResearchConsent, ResearchSurface, SearchProvider};
+    for flag in ["CMSPARK_TEST_REMOTE_LIVE", "CMSPARK_TEST_REMOTE_RESEARCH"] {
+        assert!(
+            std::env::var(flag).as_deref() == Ok("1"),
+            "live research disabled"
+        );
+    }
+    let base = required("CMSPARK_TEST_REMOTE_BASE");
+    let key = Zeroizing::new(required("CMSPARK_TEST_REMOTE_KEY"));
+    let model = required("CMSPARK_TEST_REMOTE_FIRST");
+    let proxy = std::env::var("CMSPARK_TEST_REMOTE_PROXY").as_deref() == Ok("1");
+    let (win, app) = super::fixture(cx, false);
+    let (tx, rx) = async_channel::bounded(256);
+    let ui = cx.update_window(win, |_, w, cx| {
+        let ui = app.update(cx, |s, cx| {
+            s.page(Page::Settings,w,cx);
+            s.select_provider(Provider::Anthropic, w,cx);
+            s.base.update(cx, |v,cx|v.set_value(base,w,cx));
+            s.address_changed(w,cx);
+            s.key.update(cx, |v,cx|v.set_value(key.to_string(),w,cx));
+            s.toggle_approval(w,cx);
+            if proxy {s.toggle_model_proxy(w,cx);}
+            s.model.update(cx, |v,cx|v.set_value(model,w,cx));
+            s.settings(true,w,cx);
+            let receiver = s.current_receiver().unwrap();
+            assert!(s.save_research_consent(ResearchConsent {
+                v2:true,surfaces:[ResearchSurface::Main].into_iter().collect(),
+                search_providers:[SearchProvider::DuckDuckGo, SearchProvider::Bing].into_iter().collect(),
+                receiver_fingerprint:Some(receiver.fingerprint()),proxy_compat:proxy
+            },cx));
+            std::mem::replace(&mut s.tx, tx)
+        });
+        w.render_frame(cx);
+        w.click("composer",cx);
+        w.input("请实际搜索并读取 SQLite 官网首页，简要回答它是什么语言的库，实现哪种引擎？附官网来源。",cx);
+        w.click("submit",cx);
+        assert!(app.read(cx).busy(),"public chat did not start");
+        ui
+    }).unwrap();
+    wait_for(cx, win, &app, &rx, &ui, |s| !s.busy());
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        let db = app.read(cx).local.as_ref().unwrap();
+        let line = db.lines.last().unwrap();
+        assert!(
+            !line.user && line.state.is_empty(),
+            "incomplete remote research"
+        );
+        let (text, sources) = line
+            .body
+            .rsplit_once("\n\n已读取来源")
+            .expect("missing host footer");
+        assert!(
+            sources.contains("https://sqlite.org/") || sources.contains("https://www.sqlite.org/"),
+            "SQLite home page was not read"
+        );
+        assert!(
+            text.contains('C') && text.contains("SQL") && text.contains("引擎"),
+            "missing requested facts"
+        );
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
