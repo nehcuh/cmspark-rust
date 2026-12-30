@@ -504,6 +504,29 @@ fn interrupted_panel_task_window_reopens_with_its_original_destination(
             assert_eq!(db.lines[0].body, body);
             assert!(db.lines[1].desktop_web && db.lines[1].task_window);
             assert!(db.begin(body, true).is_err());
+            assert!(db.last_interrupted_task_window(row).unwrap());
+            let recheck = json!({"type":"chat.create","thread_id":thread,"browser_handoff":true,
+                "browser_source":"a".repeat(64), "message":crate::host::web_intent::HANDOFF_REVIEW,
+                "clientMessageId":"handoff-1"});
+            for (key, value) in [
+                ("browser_source", json!(null)),
+                ("browser_source", json!("bad")),
+                ("browser_task_window", json!(true)),
+                ("message", json!("点击提交")),
+            ] {
+                let mut invalid = recheck.clone();
+                invalid[key] = value;
+                assert!(s.host_submit(peer, &invalid, cx, None).is_err());
+            }
+            assert!(s.host_submit(peer, &recheck, cx, None).unwrap().is_none());
+            s.stop(cx);
+            assert!(
+                !s.local
+                    .as_ref()
+                    .unwrap()
+                    .last_interrupted_task_window(row)
+                    .unwrap()
+            );
         });
     })
     .unwrap();

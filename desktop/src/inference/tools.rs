@@ -2189,6 +2189,7 @@ impl Endpoint {
         )
     }
 
+    #[cfg(any(target_os = "macos", test))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_tools_bounded(
         &self,
@@ -2356,7 +2357,7 @@ impl Endpoint {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn tool_exchange<const SHOW_PREAMBLES: bool>(
+    pub(crate) fn tool_exchange<const SHOW_PREAMBLES: bool>(
         &self,
         model: &str,
         messages: Vec<Value>,
@@ -2510,6 +2511,10 @@ impl Endpoint {
                     })?
                     .map_err(body_error)?
                     .to_bytes();
+                    #[cfg(test)]
+                    if let Some(probe) = &self.live_probe {
+                        probe.response(&bytes);
+                    }
                     if active_elapsed_now(total_approval_wait) > budget.max_wall_clock {
                         on_diag(ToolDiagnostic {
                             round: round as u32,

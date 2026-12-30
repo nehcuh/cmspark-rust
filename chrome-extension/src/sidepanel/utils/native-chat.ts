@@ -13,6 +13,7 @@ export type NativeChatState = Readonly<{
   model_name: string
   ready: boolean
   authorized: boolean
+  browser_interaction?: true
 }>
 
 export function isNativeChatProtocol(value: unknown): value is NativeChatProtocol {
@@ -26,7 +27,9 @@ export function readNativeChat(snapshot: unknown): NativeChatState | undefined {
       model_name.length > 512 || model_name !== model_name.trim() || /[\u0000-\u001f\u007f-\u009f]/u.test(model_name) ||
       typeof ready !== "boolean" || typeof authorized !== "boolean" ||
       (ready && !model_name) || (authorized && !ready)) return
-  return { protocol, model_name, ready, authorized }
+  const interaction = protocol !== "local" && authorized &&
+    (snapshot as Partial<NativeChatState>).browser_interaction === true
+  return { protocol, model_name, ready, authorized, ...(interaction ? {browser_interaction:true as const} : {}) }
 }
 
 export function nativeChatStatus(chat: NativeChatState): string {

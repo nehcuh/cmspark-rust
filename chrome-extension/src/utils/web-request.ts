@@ -38,9 +38,9 @@ export function canRequestWindow(message:string) {
   return /^(?:github|google|bing|百度|必应|谷歌|知乎|b站|bilibili|youtube|wikipedia|维基百科|推特(?:书签)?|twitter(?:bookmarks)?|x(?:书签|bookmarks)?)$/i.test(site)
 }
 
-export function taskWindowIssue(mode:{supported:boolean;local:boolean;regular:boolean;busy:boolean;files:boolean},text:string) {
+export function taskWindowIssue(mode:{supported:boolean;canUseTaskWindow:boolean;regular:boolean;busy:boolean;files:boolean},text:string) {
   if (!mode.supported) return "请重新连接支持后台窗口的桌面端，或取消后台窗口。"
-  if (!mode.local) return "请切回本机模型，或取消后台窗口。"
+  if (!mode.canUseTaskWindow) return "请在桌面端授权远程浏览器交互、切回本机模型或取消后台窗口。"
   if (!mode.regular) return "请回到普通对话，或取消后台窗口。"
   if (mode.busy) return "请等当前任务完成，或取消后台窗口。"
   if (mode.files) return "请移除附件，或取消后台窗口。"

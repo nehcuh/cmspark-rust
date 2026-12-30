@@ -2,6 +2,52 @@ use super::*;
 use crate::host::web_intent::{Intent, window_tool};
 
 #[test]
+fn page_read_opt_in_is_one_live_turn_and_one_receiver_only() {
+    use crate::{inference::Provider, store::taints::Receiver};
+    let mut b = fixture();
+    list(&mut b, "web");
+    let reads = PageReads::default();
+    for (session, model, choose, prompt) in [
+        (&reads, "fixture", false, true),
+        (&reads, "fixture", true, true),
+        (&reads, "fixture", false, false),
+        (&PageReads::default(), "fixture", false, true),
+        (&reads, "changed", false, true),
+        (&reads, "fixture", false, true),
+    ] {
+        let (mut frames, rx) = b
+            .dispatch_chat(1, "web", "get_page_text", json!({"tabId":4}), None, None)
+            .unwrap();
+        b.set_pending_receiver_for_test(
+            "web",
+            Receiver::new(Provider::Local, "http://127.0.0.1:1234/v1", model),
+            None,
+            None,
+        );
+        b.mark_inline_review(&mut frames);
+        b.prepare_page_reads(&mut frames, session);
+        let frame = &frames[0].1;
+        assert_eq!(frame["browser_page_read_offer"] == true, prompt);
+        let call = if prompt {
+            let mut approval = approve(frame);
+            approval["allow_task_page_reads"] = json!(choose);
+            reply(&mut b, 1, approval)
+        } else {
+            frame.clone()
+        };
+        assert_eq!(call["type"], "tool.execute");
+        assert_eq!(call["navigation_key"], "d".repeat(64));
+        b.handle(
+            1,
+            &receipt(&call, json!({"text":"ok",
+                    "provenance":{"capture_status":"eligible","frame":"top","scope":{"kind":"document"},
+                        "target":{"tab_id":4,"origin":"https://ex.test","path":"/p","navigation_key":"d".repeat(64)}}})),
+        );
+        assert!(rx.try_recv().unwrap().is_ok());
+    }
+}
+
+#[test]
 fn current_page_hmac_rejects_retargeting_and_never_reaches_the_model() {
     let source = "a".repeat(64);
     let mut intent = Intent::detect("点击当前网页的按钮并读取结果").unwrap();

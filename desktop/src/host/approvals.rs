@@ -289,9 +289,23 @@ impl Workspace {
                 })
         });
         if matches {
-            self.resolve_desktop_with_handback(id, true, false, true, cx);
+            self.resolve_desktop_decision(id, true, false, true, false, cx);
         } else {
             self.notice = "请求已失效，或材料、连接、接收模型已变化。未启动，请重新核对。".into();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn allow_selected_page_reads(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.desktop_confirmation_thread().is_some_and(|thread| {
+            self.host
+                .pending_confirmations(Some(thread))
+                .iter()
+                .any(|item| item.confirmation_id == id && item.can_allow_page_reads)
+        }) {
+            self.resolve_desktop_decision(id, true, false, false, true, cx);
+        } else {
+            self.notice = "本次读取请求已变化，请重新核对。".into();
             cx.notify();
         }
     }

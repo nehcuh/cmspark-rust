@@ -42,6 +42,56 @@ test("native listing protects URLs and read evidence checks the same Chrome targ
   } finally { (globalThis as any).chrome = previous }
 })
 
+test("same-URL reload during the final tab lookup blocks both reading and delivering a stale result", async () => {
+  const previous = (globalThis as any).chrome
+  try {
+    for (const reloadAt of [2,4]) {
+      const site = await browserSiteTarget(original.id,original.url)
+      if (!site) throw new Error("test page target unavailable")
+      let calls = 0, reads = 0
+      ;(globalThis as any).chrome = {tabs:{get:async () => {
+        if (++calls === reloadAt) forgetBrowserDocument(original.id)
+        return original
+      }}}
+      const result = await withToolConnection({...connection,navigationKey:site.navigation_key},
+        "get_page_text",{tabId:original.id},async () => {
+          reads++
+          return {success:true,data:{text:"private result"}}
+        })
+      assert.equal(result.success,false)
+      assert.equal(reads,reloadAt === 2 ? 0 : 1)
+      assert.equal(result.data,undefined)
+    }
+  } finally { (globalThis as any).chrome = previous }
+})
+
+test("checking the foreground tab cannot revive a replaced document at the same address", async () => {
+  const previous = (globalThis as any).chrome
+  const tab = {...original,windowId:7}
+  try {
+    for (const reloadAt of [1,2]) {
+      const site = await browserSiteTarget(tab.id,tab.url)
+      if (!site) throw new Error("test page target unavailable")
+      let checks = 0, reads = 0
+      ;(globalThis as any).chrome = {
+        windows:{getLastFocused:async()=>({id:7,type:"normal",state:"normal"})},
+        tabs:{get:async()=>tab,query:async()=>{
+          if (++checks === reloadAt) forgetBrowserDocument(tab.id)
+          return [tab]
+        }},
+      }
+      const result = await withToolConnection({...connection,navigationKey:site.navigation_key},
+        "get_page_text",{tabId:tab.id,current_only:true},async () => {
+          reads++
+          return {success:true,data:{text:"private result"}}
+        })
+      assert.equal(result.success,false)
+      assert.equal(reads,reloadAt === 1 ? 0 : 1)
+      assert.equal(result.data,undefined)
+    }
+  } finally { (globalThis as any).chrome = previous }
+})
+
 test("queued browser work checks target after waiting, before browser events", async () => {
   const previous = (globalThis as any).chrome
   let tab = original, events = 0

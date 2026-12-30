@@ -16,6 +16,7 @@
 export function buildSecurityConfirmationWsPayload(message: {
   confirmation_id?: unknown
   approved?: unknown
+  allow_task_page_reads?: unknown
   image_reviewed?: unknown
   add_to_whitelist?: unknown
   nonce_response?: unknown
@@ -32,6 +33,9 @@ export function buildSecurityConfirmationWsPayload(message: {
     add_to_whitelist: Array.isArray(message.add_to_whitelist) ? message.add_to_whitelist : [],
   }
   if (message.approved === true && message.image_reviewed === true) payload.image_reviewed = true
+  if (message.approved === true && message.stop_thread !== true && message.allow_task_page_reads === true) {
+    payload.allow_task_page_reads = true
+  }
   if (typeof message.nonce_response === "string") {
     payload.nonce_response = message.nonce_response
   }

@@ -1087,6 +1087,7 @@ struct Live {
         ),
     >,
     feedback: progress::Feedback,
+    page_reads: browser::PageReads,
 }
 
 impl Live {
@@ -2161,6 +2162,7 @@ impl Host {
                     coordinator_task_id: None,
                     coordinator_steps: HashMap::new(),
                     feedback: Default::default(),
+                    page_reads: Default::default(),
                 },
             );
         }
@@ -2790,6 +2792,7 @@ impl Host {
                 coordinator_task_id: None,
                 coordinator_steps: HashMap::new(),
                 feedback: Default::default(),
+                page_reads: Default::default(),
             },
         );
     }
@@ -3851,6 +3854,12 @@ impl Host {
                 }
             } else if !run.overlay {
                 self.browser.mark_inline_review(&mut frames);
+                if run.remote_read.is_none()
+                    && !run.web_intent.as_ref().is_some_and(|i| i.single_read())
+                {
+                    self.browser
+                        .prepare_page_reads(&mut frames, &run.page_reads);
+                }
             }
             self.commit_prepared_frames(db, frames)?;
             Ok(rx)
@@ -5454,6 +5463,18 @@ impl Workspace {
                     // reaches preflight (even if the batch is rejected and retried without
                     // calling `dispatch_detailed`) (`R30-P2-05`).
                     final_text.borrow_mut().clear();
+                    if receipts.readback_only()
+                        && (batch.len() != 1
+                            || batch[0].0 != "get_page_text"
+                            || batch[0].1["tabId"].as_u64() != opened)
+                    {
+                        return Err(vec![
+                            Some(inference::PreflightDenial::InvalidArguments(
+                                "操作已有回执，仅可读回原标签页正文。".into()
+                            ));
+                            batch.len()
+                        ]);
+                    }
                     let deadline = std::time::Instant::now() + remaining_active;
                     latest_active_deadline.set(deadline);
                     let (reply, rx) = async_channel::bounded(1);
@@ -5514,7 +5535,8 @@ impl Workspace {
                                        remaining_active: Duration|
                  -> inference::DispatchOutcome {
                     if task
-                        && (!web_intent::window_tool(name)
+                        && ((receipts.readback_only() && name != "get_page_text")
+                            || !web_intent::window_tool(name)
                             || opened.is_none()
                             || args["tabId"].as_u64() != opened)
                     {
@@ -5540,13 +5562,16 @@ impl Workspace {
                 budget.initial_active_elapsed = initial_active_elapsed;
                 let chunks_dropped = std::cell::Cell::new(false);
                 let chunk_wall_clock_hit = std::cell::Cell::new(false);
-                let mut result = endpoint.with_tools_bounded(
+                let mut result = endpoint.tool_exchange::<true>(
                     &model,
                     messages,
                     cancel.clone(),
                     tools,
                     budget,
-                    recheck_disclosure,
+                    |round, remaining| {
+                        recheck_disclosure(round, remaining)?;
+                        Ok(inference::BeforeRoundUpdate::default())
+                    },
                     preflight_batch,
                     scoped_dispatch,
                     |chunk| {
@@ -5593,6 +5618,16 @@ impl Workspace {
                                 tool_name_for_digest: diag.tool_name_for_digest,
                             },
                         ));
+                    },
+                    |round, _| {
+                        if task
+                            && round < budget.max_rounds
+                            && let Some(tab) = opened
+                        {
+                            Ok(receipts.window_checkpoint(round, tab))
+                        } else {
+                            Ok(inference::FinalResponseGate::Commit)
+                        }
                     },
                 );
                 if result.is_ok() && chunk_wall_clock_hit.get() && !cancel.load(Ordering::Acquire) {
@@ -5686,25 +5721,27 @@ impl Workspace {
         stop_thread: bool,
         cx: &mut Context<Self>,
     ) {
-        self.resolve_desktop_with_handback(confirmation_id, approved, stop_thread, false, cx);
+        self.resolve_desktop_decision(confirmation_id, approved, stop_thread, false, false, cx);
     }
 
-    fn resolve_desktop_with_handback(
+    fn resolve_desktop_decision(
         &mut self,
         confirmation_id: &str,
         approved: bool,
         stop_thread: bool,
         combine: bool,
+        reads: bool,
         cx: &mut Context<Self>,
     ) {
         self.validate_cruise();
         let Some(db) = self.local.as_ref() else {
             return;
         };
-        let (events, stopped_thread) = self.host.browser.resolve_desktop_confirmation(
+        let (events, stopped_thread) = self.host.browser.resolve_desktop_choice(
             confirmation_id,
             approved,
             stop_thread,
+            reads,
             Some(db),
         );
         if let Some(target) = stopped_thread {

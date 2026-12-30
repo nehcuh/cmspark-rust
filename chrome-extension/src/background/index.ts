@@ -19,6 +19,7 @@ import {
   runConnectedTool,
 } from "./native-browser-guard"
 import { taskWindows } from "./task-windows"
+import { TaskHandoffReceipts } from "./task-handoff-receipts"
 import { refersToCurrentPage } from "../utils/web-request"
 import {
   browserSiteTarget,
@@ -50,7 +51,7 @@ import { createDesktopBrowserPeerHandler } from "./desktop-browser-peer"
 import { KeepAlive } from "./keep-alive"
 import { PageSanitizer, pageSanitizer } from "./page-sanitizer"
 import { buildSecurityConfirmationWsPayload } from "./security-confirmation-payload"
-import { browserReviewLabel } from "../shared/browser-inline-review"
+import { browserReviewLabel, canOfferTaskPageReads } from "../shared/browser-inline-review"
 import { handleNotebooklmExport } from "./notebooklm-handler"
 import { cancelBatch, getActiveBatch, resumeIfPending, startBatch } from "./notebooklm-import-orchestrator"
 import { listNotebooks } from "../notebooklm/notebook-api"
@@ -192,6 +193,7 @@ const recordingReader = createRecordingReader(frame => wsClient?.getState() === 
 registerMeetingPlayback(recordingReader.open)
 const meetingVisualRelay = createMeetingVisualRelay()
 const notesRelay = createObsidianRelay()
+const handoffReceipts = new TaskHandoffReceipts()
 const contextMatches = createContextMatchRelay(nativeSiteHint)
 const enterpriseTrust = createEnterpriseTrustRelay()
 const briefRelay = createBriefRelay()
@@ -441,6 +443,7 @@ function init() {
       discardDownloads()
       notesRelay.disconnect()
       contextMatches.disconnect()
+      handoffReceipts.cancel()
       taskWindows.disconnect()
       recordingReader.disconnect()
       clearMirrorOnDisconnect()
@@ -867,14 +870,19 @@ async function handleCompanionMessage(msg: any) {
     // `getActiveTabContext` when the thread is deleted from another surface (`R57-P1-11`).
     if (msg.type === "thread.deleted") {
       abortDeferredThreadOps(msg.thread_id)
+      handoffReceipts.cancel(msg.thread_id)
     }
   }
+  if (msg.type === "chat.user" || msg.type === "chat.error") handoffReceipts.receive(msg)
   if (
     typeof msg.thread_id === "string" &&
     (["chat.done", "chat.aborted", "thread.deleted"].includes(msg.type) ||
       (msg.type === "chat.error" && !isSecondaryChatError(msg)))
   ) {
-    taskWindows.finish(msg.thread_id)
+    taskWindows.finish(msg.thread_id,msg.type==="chat.done")
+  }
+  if ((msg.type==="thread.deleted" || msg.type==="chat.user") && typeof msg.thread_id==="string") {
+    taskWindows.discard(msg.thread_id)
   }
 
   if (msg.type === "tool.execute") {
@@ -1202,17 +1210,40 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
       }
 
       case "browser.window.status":
+      case "browser.window.handoff":
       case "browser.window.takeover": {
         if (!workspaceSenderAllowed(sender,chrome.runtime.id) || !wsClient?.isNativeDesktop() ||
             typeof message.threadId !== "string" || !message.threadId || message.threadId.length>128) {
           sendResponse({ok:false})
           return false
         }
-        if (message.type === "browser.window.takeover" && message.user_gesture === true) {
+        if (message.type === "browser.window.takeover") {
+          if (message.user_gesture !== true || typeof message.token !== "string" || !message.token ||
+              taskWindows.token(message.threadId) !== message.token) {
+            sendResponse({ok:false})
+            return false
+          }
           taskWindows.takeover(message.threadId).then(ok=>sendResponse({ok})).catch(()=>sendResponse({ok:false}))
           return true
         }
-        sendResponse({ok:true,state:taskWindows.state(message.threadId)})
+        if (message.type==="browser.window.handoff") {
+          if (message.user_gesture!==true || !wsClient.supportsTaskHandoff() ||
+              typeof message.id!=="string" || (message.afterRun!=null && typeof message.afterRun!=="string")) {
+            sendResponse({ok:false,error:"请重新连接支持核对接手页的桌面端。"})
+            return false
+          }
+          const current=wsClient.desktopBrowserConnectionCurrent()
+          const op=registerDeferredThreadOp(message.threadId)
+          const active=()=>!op.aborted && current() && wsClient.supportsTaskHandoff()
+          void taskWindows.verifyHandoff(message.threadId,message.id,message.afterRun,nativeSiteHint,
+            frame=>handoffReceipts.send(frame,active,wire=>wsClient.send(wire)))
+            .then(sendResponse).finally(()=>op.release())
+          return true
+        }
+        const state = taskWindows.state(message.threadId)
+        const handoff = wsClient.supportsTaskHandoff() ? taskWindows.handoff(message.threadId) : undefined
+        sendResponse({ok:true,state:state==="handoff" && !handoff ? "idle" : state,handoff,
+          token:taskWindows.token(message.threadId)})
         return false
       }
 
@@ -1783,6 +1814,8 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
         // Even deny/stop binds to the challenge currently shown. The worker
         // never grants trust or accepts an arbitrary stop target from this UI.
         if (!pending || typeof message.approved !== "boolean" || !wsClient?.desktopBrowserConnectionCurrent()() ||
+            (message.allow_task_page_reads === true &&
+              (!inline || !message.approved || message.stop_thread === true || !canOfferTaskPageReads(pending))) ||
             (inline && (!wsClient.isNativeDesktop() || (!trusted && !isReviewWorkspace(sender)) ||
               message.user_gesture !== true || message.nonce_response !== pending.nonce_challenge ||
               (message.stop_thread === true && (message.approved || message.stop_thread_id !== pending.thread_id)))) ||
@@ -1799,6 +1832,7 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
         // breaks whitelist persistence, nonce challenge, and thread trust.
         const ok = wsClient.send(buildSecurityConfirmationWsPayload(inline ? {
           confirmation_id: pending.confirmation_id, approved: message.approved,
+          allow_task_page_reads: message.allow_task_page_reads === true,
           nonce_response: message.nonce_response, stop_thread: message.stop_thread,
           stop_thread_id: pending.thread_id,
         } : message))

@@ -42,6 +42,7 @@ pub(super) struct Receipts {
     failed: Cell<bool>,
     observed: Cell<bool>,
     acted: Cell<Option<u64>>,
+    readback_only: Cell<bool>,
     goal: Option<Goal>,
 }
 
@@ -104,6 +105,39 @@ impl Receipts {
             _ => self.failed.set(true),
         }
     }
+    pub(super) fn readback_only(&self) -> bool {
+        self.readback_only.get()
+    }
+    // Only a verified open can reach this checkpoint. Re-use the original
+    // budget and approval checks, and never imply that a write is permitted.
+    pub(super) fn window_checkpoint(&self, round: usize, tab: u64) -> inference::FinalResponseGate {
+        use inference::FinalResponseGate::{Commit, Replan};
+        if self.denied()
+            || self.failed.get()
+            || self.has_success()
+            || self.readback_only()
+            || !matches!(self.goal, Some(Goal::Act { readback: true, .. }))
+        {
+            return Commit;
+        }
+        let pending = if self.acted.get() == Some(tab) {
+            self.readback_only.set(true);
+            format!(
+                "宿主核对：已收到标签页 {tab} 的操作回执，尚未读回结果。只可调用 get_page_text，tabId={tab}。不得重复点击、填写或提交。依据正文说明结果，不确定时明确说明待核实。"
+            )
+        } else if round == 1 && self.acted.get().is_none() {
+            format!(
+                "宿主核对：仅已打开指定的任务窗口，尚未观察页面。请先调用 get_interactive_snapshot，tabId={tab}，仅处理原请求。若需要登录、授权或目标不明确，停止并说明。"
+            )
+        } else {
+            return Commit;
+        };
+        Replan {
+            approval_wait: std::time::Duration::ZERO,
+            injected_user_message: Some(pending),
+        }
+    }
+
     pub(super) fn denied(&self) -> bool {
         self.denied.get()
     }
@@ -550,6 +584,32 @@ mod tests {
     use gpui_kit::{AppContext, TestAppContext, px, test::TestWindowExt};
     use serde_json::json;
 
+    #[test]
+    fn early_answer_can_only_request_the_missing_step_and_cannot_replay_a_click() {
+        use crate::inference::FinalResponseGate::{Commit, Replan};
+        let intent = super::Intent::act_for_test(true);
+        let receipts = Receipts::for_intent(Some(&intent));
+        assert!(matches!(receipts.window_checkpoint(1, 4), Replan { .. }));
+        assert!(matches!(receipts.window_checkpoint(2, 4), Commit));
+        receipts.observe("click", Some(4), &Ok(json!({"success":true})));
+        assert!(matches!(receipts.window_checkpoint(3, 5), Commit));
+        assert!(matches!(receipts.window_checkpoint(3, 4), Replan { .. }));
+        assert!(receipts.readback_only());
+        assert!(matches!(receipts.window_checkpoint(4, 4), Commit));
+        receipts.observe(
+            "get_page_text",
+            Some(4),
+            &Ok(json!({"success":true,"data":{"tab_id":4,"text":"receipt"}})),
+        );
+        assert!(receipts.has_success());
+        let denied = Receipts::for_intent(Some(&intent));
+        denied.observe(
+            "get_interactive_snapshot",
+            Some(4),
+            &Ok(json!({"success":false,"error_code":"user_denied"})),
+        );
+        assert!(matches!(denied.window_checkpoint(1, 4), Commit));
+    }
     #[test]
     fn dedicated_turn_rejects_missing_ambiguous_and_current_tab_destinations() {
         let plan = super::WebTurn {

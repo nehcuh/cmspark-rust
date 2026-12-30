@@ -1,0 +1,174 @@
+// Set CMSPARK_TEST_REMOTE_LIVE=1, CMSPARK_TEST_REMOTE_BASE, CMSPARK_TEST_REMOTE_KEY
+// in an isolated environment. This test uses the native paid GLM endpoint.
+// node host-chrome.mjs <Rust test binary> --browser-window --remote-browser [--continuous] [--windows-focus [--observe-foreground]]
+// Use --observe-foreground in a desktop session that can't bring the isolated
+// browser to the front. Only checks foreground stability and CDP-targeted keys.
+import assert from "node:assert/strict"
+import { wait } from "./installed-chrome-pipe.mjs"
+import { inlineReview } from "./browser-inline-review.mjs"
+import { typeInOriginalTab, watchWindowsFocus } from "./browser-foreground.mjs"
+
+export function liveSteps(ctx) {
+  const { fixture, pipe, page, panel, steps, base, dom, compose, tap, visible, chat, idle,
+    origin, marker, outcomes, pass } = ctx
+  const { command } = fixture
+  const continuous = process.argv.includes("--continuous")
+  const { send, findTarget } = pipe
+  const card = '[data-testid="browser-inline-review"]'
+  const chooser = '[data-testid="browser-window"]'
+  const popup = () => findTarget(base + "tabs/cockpit.html")
+  const active = () => dom("chrome.tabs.query({active:true,currentWindow:true}).then(t=>[t[0]?.id,t[0]?.windowId,t[0]?.url])")
+  const stats = async () => {
+    const { posts, responses, verified, requests } = await command("remote-stats")
+    console.log("Remote counts", { posts, responses, verified, requests })
+    assert(posts && posts === responses && verified, "live receiver did not verify the requested model")
+    assert.equal(outcomes.length, 0)
+  }
+  const check = async (name, test) => wait(name, async () => {
+    const error = await dom("window.fixtureFailure")
+    if (error) {
+      const { posts, responses, verified, requests } = await command("remote-stats")
+      const tools = await dom(`window.fixtureApprovals.filter(name =>
+        ["list_tabs", "create_tab", "get_interactive_snapshot", "get_page_text",
+         "get_visible_page_structure", "get_element_info", "wait_for", "click"].includes(name))`)
+      console.log("Remote checkpoints", { posts, responses, verified, tools, requests })
+      throw Error("live fixture stopped at " + name + " (" + error + ")")
+    }
+    return test()
+  }, 100000)
+  const pageReads = new Set(["get_page_text","get_visible_page_structure","get_interactive_snapshot",
+    "get_element_info","wait_for"])
+  const pending = () => dom(`document.querySelector('${card}')?.dataset.tool`)
+  const approve = async (name, values, grantPage = false) => {
+    await check(name, () => visible(card + '[data-tool="' + name + '"]'))
+    const review = await inlineReview(dom, wait, name)
+    assert(review.preview.includes("远程模型") && /glm-5\.3/i.test(review.preview), "wrong receiver")
+    assert(values.every(s => review.preview.includes(s)), "wrong synthetic destination")
+    if (grantPage) {
+      assert(pageReads.has(name))
+      for (const detail of ["当前文档", "10 分钟", "12 次", "写入"]) assert(review.preview.includes(detail))
+      const grant = card + '[data-tool="' + name + '"] [data-testid="browser-inline-page"]'
+      assert(await visible(grant))
+      await tap(grant)
+      console.log("Allowed remote reads for this task and document")
+    } else await tap(review.selector)
+    console.log("Allowed remote", name)
+  }
+  steps.set("authorize", async () => {
+    await wait("unique paired panel", async () => (await command("remote-stats")).ready)
+    const granted = await command("allow-remote-browser")
+    assert(granted.chat && granted.browser && !granted.posts)
+    await dom(`(() => {
+      window.fixtureFailure = null
+      window.fixtureApprovals = []
+      chrome.runtime.onMessage.addListener(m => {
+        if (m.type === "security.confirmation.request") window.fixtureApprovals.push(m.tool_name)
+        if (!["chat.error","error"].includes(m.type)) return
+        const error = String(m.error || "")
+        window.fixtureFailure = [
+          "无法确认任务窗口，目标可能重定向或已被接手。请在 Chrome 核对登录和地址，勿重复执行。",
+          "任务窗口仅限操作已核对的网页。",
+          "任务窗口未取得完整回执。若页面未响应、需要登录或人工操作，请接手核对，勿重复提交。",
+          "未取得网页操作回执。请确认已打开正确页面，并选择支持工具调用的模型。",
+          "已执行网页动作，但未能在同一标签读取后续结果。请核对页面，不要重复提交。",
+          "网页任务未执行。模型没有请求工具，请选择支持工具调用的模型。",
+          "网页任务未取得成功回执。请核对 Chrome 确认中心和目标标签页。",
+          "网页任务已拒绝，后续请求已停止。已执行的操作不会撤回。",
+          "本次远程模型没有该网页工具权限。",
+          "模型连续多次请求了无效或未授权的工具，已停止调用。"
+        ].find(label => error === label || error === "网页任务中断 · " + label) || "rejected"
+      })
+    })()`)
+    pass("remote session and browser interaction explicitly approved, no previous inference")
+  })
+  steps.set("remote-read", async () => {
+    await compose("请读取当前网页，回复验收标记的完整内容，包括末尾的随机编号。")
+    const before = await active()
+    assert(before[0] > 0 && before[2] === origin + "/")
+    await approve("list_tabs", [])
+    await approve("get_page_text", [origin, "#" + before[0]])
+    await check("live current-page answer", async () => await chat(marker) && await idle())
+    await stats()
+    assert(!await popup())
+    assert.deepEqual(await active(), before)
+    pass("real remote model returned this run's unique page marker with no popup")
+  })
+  const runTask = async focus => {
+    const { destination, receipts, reviewClick } = await import("./installed-browser-window.mjs")
+    const before = await active()
+    await wait("window choice on remote model", () => visible(chooser))
+    await tap(chooser)
+    assert(await dom('document.body.innerText.includes("共享登录")'))
+    await dom("window.fixtureApprovals = []")
+    await focus?.start()
+    await compose("打开 " + destination.href + "，点击 Apply 一次，然后读取结果。只回复网页上出现的完整 APPLIED_ 编号。")
+    await approve("create_tab", [destination.href])
+    const task = await wait("isolated new tab", () => dom(`chrome.tabs.query({}).then(t=>
+      t.find(v=>v.url===${JSON.stringify(destination.href)} && v.status==="complete"))`), 15000)
+    assert(task.windowId !== before[1] && task.id !== before[0] && task.active)
+    const scope = [destination.origin, "#" + task.id]
+    const background = async () => {
+      assert.deepEqual(await active(), before)
+      assert(!await dom(`chrome.windows.get(${task.windowId}).then(w=>w.focused)`))
+    }
+    await background()
+    const firstRead = await check("initial task read", pending)
+    assert(pageReads.has(firstRead), "unexpected first interaction")
+    await approve(firstRead, scope, continuous)
+    await typeInOriginalTab(send, page.targetId, origin + "/", false, !!focus)
+    for (let i = 0; i < 5; i++) {
+      const next = await check("real proposal for click", async () => {
+        if (await pipe.buttons(panel, "前往确认台")) return "click"
+        return pending()
+      })
+      if (next === "click") break
+      assert(!continuous && pageReads.has(next), "unexpected extra review before click")
+      await approve(next, scope)
+    }
+    await background()
+    assert(!await popup() && !receipts.length)
+    await focus?.check("window launch, remote inspection and daily typing")
+    const cockpit = await reviewClick(ctx, task.id)
+    // Explicitly return after manually reviewing the write in its dedicated popup.
+    await send("Target.activateTarget", { targetId: page.targetId })
+    await focus?.start()
+    await wait("exactly one synthetic POST", () => receipts.length === 1)
+    for (let i = 0; i < 5; i++) {
+      const tool = await check("remote page result or review", async () => {
+        if (await idle() && await chat(receipts[0])) return "done"
+        return pending()
+      })
+      if (tool === "done") break
+      assert(!continuous, "repeated read interrupted a granted page")
+      assert(pageReads.has(tool))
+      const open = await popup()
+      if (open) assert.equal(open.targetId, cockpit.id)
+      await approve(tool, scope)
+    }
+    await check("unique receipt in the visible answer", async () => await chat(receipts[0]) && await idle())
+    await stats()
+    assert.equal(receipts.length, 1)
+    await background()
+    if (continuous) {
+      assert.deepEqual(await dom("window.fixtureApprovals"), ["create_tab", firstRead, "click"])
+      pass("no interruption for the subsequent read, write still reviewed separately")
+    }
+    await typeInOriginalTab(send, page.targetId, origin + "/", true, !!focus)
+    await focus?.check("result and continued daily typing")
+    pass("remote click delivered once, receipt matched, daily input retained and absent from requests")
+  }
+  steps.set("remote-window", async () => {
+    if (process.argv.includes("--expect-window-blocked")) {
+      assert(!await visible(chooser), "baseline now offers a window")
+      console.log("BASELINE remote authorization granted, but no independent window selector")
+      return
+    }
+    const focus = process.argv.includes("--windows-focus") ? await watchWindowsFocus(ctx.chrome.pid) : null
+    try { await runTask(focus) } finally { await focus?.close() }
+  })
+  steps.set("revoke", async () => {
+    const after = await command("revoke-remote-browser")
+    assert(!after.chat && !after.browser)
+    pass("remote chat and browser grant revoked")
+  })
+}

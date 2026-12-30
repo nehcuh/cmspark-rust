@@ -7,11 +7,16 @@ import { wait } from "./installed-chrome-pipe.mjs"
 import { inlineReview } from "./browser-inline-review.mjs"
 import { typeInOriginalTab } from "./browser-foreground.mjs"
 
-const destination = new URL("https://example.com/cm-window")
+export const destination = new URL("https://example.com/cm-window")
 const question = "打开 " + destination.href + "，点击 Apply，然后读取结果"
 const answer = "已在独立任务窗口读回本次操作结果"
-const receipts = []
+export const receipts = []
 let opens = 0
+if (process.argv.includes("--browser-handoff") &&
+    (process.argv.includes("--remote-browser") || process.argv.includes("--installed")))
+  throw Error("The authentication fixture uses only the isolated browser-window test host")
+const handoff = process.argv.includes("--browser-handoff") ?
+  (await import("./installed-browser-handoff.mjs")).createHandoffFixture(destination,receipts) : null
 
 export function tunnel(req, socket, head, port) {
   if (req.url !== destination.host + ":443") return socket.destroy()
@@ -29,13 +34,15 @@ export function serve(req, res) {
   if (req.headers.host !== destination.host) return false
   if (req.url === destination.pathname && req.method === "GET") {
     opens++
+    if (handoff) return handoff.start(res)
     res.writeHead(200, { "Content-Type": "text/html;charset=utf-8", "Cache-Control": "no-store",
       "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'" })
     res.end(`<!doctype html><meta charset="utf-8"><title>本机任务验收</title>
       <button type="button" onclick="fetch('/receipt',{method:'POST'}).then(r=>r.text()).then(text=>{
         const main=document.createElement('main'); main.textContent=text; document.body.append(main)
       })">Apply</button>`)
-  } else if (req.url === "/receipt" && req.method === "POST") {
+  } else if (handoff) return handoff.serve(req,res)
+  else if (req.url === "/receipt" && req.method === "POST") {
     receipts.push("APPLIED_" + crypto.randomUUID())
     res.writeHead(200, { "Content-Type": "text/plain", "Cache-Control": "no-store" }).end(receipts.at(-1))
   } else res.writeHead(404).end()
@@ -43,9 +50,15 @@ export function serve(req, res) {
 }
 
 // Only the current turn's actual tool receipt can prove the click worked.
+let early = false
+const premature = "未核实的提前结论"
 export function reply(request, prompt, last) {
-  if (!prompt.includes(question)) return
+  const verification = handoff?.reply(request,prompt)
+  if (verification) return verification
   const messages = request.messages
+  const checkpoint = early && prompt.startsWith("宿主核对：")
+  if (checkpoint) last = messages.findLastIndex(m => m.role==="user" && typeof m.content==="string" && m.content.includes(question))
+  if (last < 0 || !checkpoint && !prompt.includes(question)) return
   const guide = messages[0].content
   const tabId = Number(guide.match(/标签编号 (\d+)/)?.[1])
   assert(tabId > 0 && guide.includes("仅使用该任务窗口"))
@@ -57,6 +70,11 @@ export function reply(request, prompt, last) {
       function: { name, arguments: JSON.stringify({ tabId, ...args }) } }] }
   }
   const data = results.at(-1)?.data
+  if (early && (results.length===0 || results.length===3)) {
+    if (!checkpoint || messages.at(-1)?.role!=="user") return {content:premature}
+    assert(prompt.includes("tabId="+tabId))
+    assert(prompt.includes(results.length===0 ? "get_interactive_snapshot" : "只可调用 get_page_text"))
+  }
   switch (results.length) {
     case 0: return tool("get_interactive_snapshot")
     case 1: {
@@ -68,12 +86,14 @@ export function reply(request, prompt, last) {
     case 3: return tool("get_page_text")
     case 4:
       assert(data.tab_id === tabId && receipts.length && data.text.includes(receipts.at(-1)))
-      return { content: answer }
+      // Show the exact new receipt in the conversation. A previous answer
+      // with the same wording must not satisfy a later turn's UI check.
+      return { content: answer + " " + receipts.at(-1), fixtureLabel: answer }
     default: throw Error("unexpected extra task-window call")
   }
 }
 
-async function reviewClick({ base, pipe, panel }, tabId) {
+export async function reviewClick({ base, pipe, panel, fixture }, tabId) {
   const { click, read, findTarget, attach, send } = pipe
   await click(panel, "前往确认台")
   const popup = await wait("explicit cockpit", () => findTarget(base + "tabs/cockpit.html"))
@@ -83,6 +103,7 @@ async function reviewClick({ base, pipe, panel }, tabId) {
     const preview = section?.querySelector("pre")?.innerText
     if (!section?.innerText.includes("确认抬升 · click") || !preview?.includes("Apply") ||
         !preview.includes("#${tabId}") || !preview.includes("${destination.origin}")) return
+    if (${fixture?.live === true} && (!/远程模型/.test(preview) || !/glm-5\\.3/i.test(preview))) return
     return section.innerText.match(/不可粘贴）：([A-F0-9]{6})/)?.[1]
   })()`))
   await click(cockpit, 'input[maxlength="6"]', true)
@@ -128,6 +149,18 @@ export function browserSteps(ctx) {
     const { preview, selector } = await inlineReview(dom, wait, tool, action)
     for (const value of expected) assert(preview.includes(value), "review missing target for " + tool)
     assert(!await cockpit(), "unrequested cockpit for " + tool)
+    if (action === "page") {
+      assert.equal(tool, "get_interactive_snapshot")
+      for (const detail of ["本次任务连续读取此页", "当前文档", "10 分钟", "12 次", "刷新", "停止任务", "写入"]) {
+        assert(preview.includes(detail), "page grant missing scope or limit: " + detail)
+      }
+      const grant = card + '[data-tool="get_interactive_snapshot"] [data-testid="browser-inline-page"]'
+      assert(await visible(grant))
+      await tap(grant)
+      return
+    }
+    if (tool === "create_tab" || tool === "list_tabs")
+      assert(!await visible('[data-testid="browser-inline-page"]'), "page grant on unrelated tool")
     await tap(selector)
   }
   const card = '[data-testid="browser-inline-review"]'
@@ -153,7 +186,9 @@ export function browserSteps(ctx) {
   steps.set("inline-stop", () => manual(true))
   steps.set("inline-read", () => manual(false))
 
-  async function run(takeover) {
+  async function run(mode) {
+    const takeover = mode === "takeover", continuous = mode === "continuous" || handoff?.automatic
+    early = mode==="continuous" && !handoff
     const start = outcomes.length, beforeOpen = opens, beforeClick = receipts.length
     await send("Target.activateTarget", { targetId: page.targetId })
     const before = await current()
@@ -175,13 +210,13 @@ export function browserSteps(ctx) {
       assert(!await focused(), "task window grabbed focus")
     }
     await background()
-    await approve("get_interactive_snapshot", scope)
+    await approve("get_interactive_snapshot", scope, continuous ? "page" : "allow")
     await wait("manual click review", () => pipe.buttons(panel, "前往确认台"), 15000)
     assert(!await visible(card) && !await cockpit())
     assert.equal(opens, beforeOpen + 1)
     assert.equal(receipts.length, beforeClick)
     await background()
-    const expected = ["get_interactive_snapshot", "click"]
+    const expected = [...(early ? [premature] : []), "get_interactive_snapshot", "click"]
     if (takeover) {
       await wait("running task", () => pipe.buttons(panel, "停止并接手"))
       await tap('[data-testid="task-takeover"]')
@@ -189,16 +224,57 @@ export function browserSteps(ctx) {
         !await pipe.buttons(panel, "前往确认台"))
       await delay(700)
       assert(!await cockpit())
+    } else if (handoff) {
+      const popup = await reviewClick(ctx,task.id)
+      await handoff.verify(ctx,task,target,popup)
+      assert.equal(opens,beforeOpen+1)
+      assert.equal(receipts.length,beforeClick+1)
+      if (!handoff.automatic) expected.push("wait_for")
+      assert.deepEqual(outcomes.slice(start),[...expected,handoff.answer])
+      assert.deepEqual(await current(),before)
+      await send("Target.closeTarget",{targetId:target.targetId})
+      await send("Target.activateTarget",{targetId:page.targetId})
+      pass("one site write, one verified read, no replay or changes to the daily tab")
+      return
     } else {
-      await typeInOriginalTab(send, page.targetId, origin + "/")
+      if (!continuous) await typeInOriginalTab(send, page.targetId, origin + "/")
       const popup = await reviewClick(ctx, task.id)
-      await confirmInBothViews(popup, "wait_for", scope, true)
-      await confirmInBothViews(popup, "get_page_text", scope, false)
-      await wait("observed page result", async () => await idle() && await chat(answer), 18000)
+      if (!continuous) {
+        await confirmInBothViews(popup, "wait_for", scope, true)
+        await confirmInBothViews(popup, "get_page_text", scope, false)
+      }
+      await wait("new receipt in conversation", async () => {
+        if (continuous) {
+          assert(!await visible(card), "repeat page read requested confirmation")
+          const open = await cockpit()
+          assert(!open || open.targetId === popup.id, "repeat page read opened a new cockpit")
+          if (outcomes.length > start + 2)
+            assert(!await pipe.buttons(panel, "前往确认台"), "repeat page read requested a manual challenge")
+        }
+        return receipts.length === beforeClick + 1 && outcomes.length === start + (early ? 7 : 5) &&
+          await idle() && await chat(answer + " " + receipts.at(-1))
+      }, 18000)
       await background()
-      await typeInOriginalTab(send, page.targetId, origin + "/", true)
-      pass("daily search input survives concurrent task, continued typing stays private")
-      expected.push("wait_for", "get_page_text", answer)
+      if (continuous) {
+        pass("task-scoped observation allowed wait and text once each, click still needed a manual code")
+      } else {
+        await typeInOriginalTab(send, page.targetId, origin + "/", true)
+        pass("daily search input survives concurrent task, continued typing stays private")
+      }
+      expected.push("wait_for", ...(early ? [premature] : []), "get_page_text", answer)
+      if (early) {
+        assert(!await chat(premature))
+        pass("early answer after open and after click recovered with one readback and no second write")
+      }
+      // Chrome may retain the explicitly opened confirmation window if its
+      // idle probe ran while the model was still answering. Close only the
+      // empty window we opened, so the next run can detect unexpected popups.
+      const remaining = await cockpit()
+      if (remaining) {
+        assert.equal(remaining.targetId, popup.id)
+        assert(await read(popup.session, `!document.querySelector('input[maxlength="6"], [data-testid="browser-inline-review"]')`))
+        await send("Target.closeTarget", { targetId: popup.id })
+      }
     }
     assert.deepEqual(outcomes.slice(start), expected)
     assert.equal(receipts.length, beforeClick + Number(!takeover))
@@ -211,9 +287,23 @@ export function browserSteps(ctx) {
     await send("Target.detachFromTarget", { sessionId: retained })
     await send("Target.closeTarget", { targetId: target.targetId })
     await send("Target.activateTarget", { targetId: page.targetId })
+    await wait("previous task and confirmation windows closed", async () =>
+      !await findTarget(destination.href) && !await cockpit())
     pass(takeover ? "handoff retained the page and cancelled the pending write" :
       "one reviewed click, unique receipt read back, daily tab unchanged")
   }
-  steps.set("task-takeover", () => run(true))
-  steps.set("task-run", () => run(false))
+  if (handoff) {
+    for (const key of ["browser","read","verify-read","stop"]) steps.delete(key)
+    steps.set("task-handoff", () => run("handoff"))
+    return
+  }
+  steps.set("task-takeover", () => run("takeover"))
+  steps.set("task-run", async () => {
+    await run("once")
+    await run("continuous")
+    // Revisit the identical URL in a new task. A fresh snapshot approval is
+    // mandatory before the user takes over at the still-protected click.
+    await run("takeover")
+    pass("same URL in the next turn required new permission before reading")
+  })
 }

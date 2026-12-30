@@ -8,7 +8,7 @@ import { workspaceSenderAllowed } from "../src/background/workspace-sender"
 import { buildSecurityConfirmationWsPayload } from "../src/background/security-confirmation-payload"
 import { consentPicture } from "../src/background/native-picture"
 import { observeCockpit } from "../src/cockpit/hydration"
-import { browserReviewLabel } from "../src/shared/browser-inline-review"
+import { browserReviewLabel, canOfferTaskPageReads } from "../src/shared/browser-inline-review"
 
 const id = "owned"
 const getURL = (path:string) => "chrome-extension://"+id+"/"+path
@@ -44,6 +44,22 @@ test("only complete host-marked observations and explicit task-window launches c
   for(const override of [{display_url:""},{browser_requested_url:undefined},{action_class:"ScrollAndRead"},
     {browser_task_window:undefined},{tool_name:"navigate",dangerous_apis:["navigate"]}]) {
     assert.equal(browserReviewLabel({...launch,...override}),undefined)
+  }
+})
+
+const pageOffer = {...review, browser_page_read_offer:true, browser_page_tab_id:41, tab_id:41,
+  tool_name:"get_page_text", dangerous_apis:["get_page_text"]}
+
+test("only explicit single-document observations offer task reads, excluding scroll and tab discovery", () => {
+  for (const name of ["get_page_text","get_interactive_snapshot","get_visible_page_structure","get_element_info","wait_for"]) {
+    assert.equal(canOfferTaskPageReads({...pageOffer,tool_name:name,dangerous_apis:[name]}),true)
+  }
+  for (const name of ["list_tabs","scroll","scroll_to","create_tab","screenshot","click","type","fill_form"]) {
+    assert.equal(canOfferTaskPageReads({...pageOffer,tool_name:name,dangerous_apis:[name]}),false)
+  }
+  for (const invalid of [{browser_inline_review:false},{browser_page_read_offer:undefined},{browser_page_tab_id:undefined},
+    {browser_page_tab_id:0},{browser_page_tab_id:41.1},{tab_id:42},{auto_confirm_eligible:true},{require_image_review:true}]) {
+    assert.equal(canOfferTaskPageReads({...pageOffer,...invalid}),false)
   }
 })
 
@@ -139,7 +155,7 @@ test("actual worker never exposes a challenge in broadcasts, and binds hydrate a
     send(frame:unknown){if(delivery)sent.push(frame);return delivery}}
   const runtime={id,getURL}
   ;(globalThis as any).chrome={runtime}
-  const scope={chrome:{runtime},...mirror,wsClient,browserReviewLabel,workspaceSenderAllowed,isCockpitSender,buildSecurityConfirmationWsPayload,consentPicture}
+  const scope={chrome:{runtime},...mirror,wsClient,browserReviewLabel,canOfferTaskPageReads,workspaceSenderAllowed,isCockpitSender,buildSecurityConfirmationWsPayload,consentPicture}
   const router=new Function(...Object.keys(scope),js)(...Object.values(scope))
   const ask=(message:any,sender:any)=>{
     let answer:any
@@ -227,6 +243,19 @@ test("actual worker never exposes a challenge in broadcasts, and binds hydrate a
     assert.deepEqual(ask(click,nativePanel),{ok:false})
     assert.deepEqual(ask({...click,nonce_response:"01FEDC"},nativePanel),{ok:true})
     assert.deepEqual(sent.at(-1),{...approval,confirmation_id:"inline",nonce_response:"01FEDC",add_to_whitelist:[]})
+    const pageClick={...click, allow_task_page_reads:true}
+    mirror.noteSecurityConfirmationRequest({...pageOffer,browser_page_read_offer:false})
+    assert.deepEqual(ask({...pageClick,browser_page_read_offer:true},nativePanel),{ok:false})
+    mirror.noteSecurityConfirmationRequest(pageOffer)
+    assert.deepEqual(ask({...pageClick,approved:false},nativePanel),{ok:false})
+    assert.deepEqual(ask({...pageClick,stop_thread:true,stop_thread_id:"owner"},nativePanel),{ok:false})
+    assert.deepEqual(ask({...pageClick,nonce_response:"01FEDC"},nativePanel),{ok:false})
+    assert.deepEqual(ask({...pageClick,add_to_thread_whitelist:true,tab_id:999},nativePanel),{ok:true})
+    assert.deepEqual(sent.at(-1),{...approval,confirmation_id:"inline",nonce_response:"A340FE",add_to_whitelist:[],allow_task_page_reads:true})
+    assert.deepEqual(ask(pageClick,cockpit),{ok:false})
+    mirror.noteSecurityConfirmationRequest({...pageOffer,nonce_challenge:"A300BD"})
+    assert.deepEqual(ask({...click,nonce_response:"A300BD"},cockpit),{ok:true})
+    assert.equal(Object.hasOwn(sent.at(-1),"allow_task_page_reads"),false,"allow once must never inherit a previous choice")
     assert.deepEqual(mirror.getHydrateSnapshot().pendingConfirmations,[pending])
   }finally{
     mirror._resetMirrorForTests()

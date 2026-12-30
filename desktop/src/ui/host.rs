@@ -1107,7 +1107,7 @@ impl Workspace {
         if bound && self.host_remote() {
             form = form.child(muted("可单独允许远程模型申请读取标签标题、来源站点、可见正文和控件。每次发送都要在侧栏核对接收方并确认。限当前连接的新对话轮次，不含截图、点击或本机文件。",cx))
                 .child(Button::new("host-remote-read").label(if self.remote_read_enabled() {"撤销远程网页阅读并停止相关任务"} else {"允许申请远程网页阅读"}).on_click(cx.listener(|s,_,_,cx|s.toggle_remote_read(cx))))
-                .child(muted("或开启远程模型完整浏览器交互（点击、输入、链接激活、带参导航、聚焦回车等），每次操作前均须在桌面端或确认中心逐次确认并核对接收方，不继承巡航权限。",cx))
+                .child(muted("或开启远程模型完整浏览器交互（点击、输入、链接激活、带参导航、聚焦回车等），请核对接收方。可仅为本次任务连续读取同一页，点击、输入等操作仍须逐次确认。远程模型不继承巡航权限。",cx))
                 .child(Button::new("host-remote-browser").label(if self.remote_browser_enabled() {"撤销远程浏览器交互并停止相关任务"} else {"允许远程模型逐次确认操作浏览器"}).on_click(cx.listener(|s,_,_,cx|s.toggle_remote_browser(cx))));
         }
         if running && paired > 0 && self.connection_state.remote.is_none() {

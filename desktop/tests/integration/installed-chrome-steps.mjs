@@ -43,7 +43,7 @@ const control = id => '[data-testid="composer-cruise-' + id + '"]'
 const element = selector => "document.querySelector(" + JSON.stringify(selector) + ")"
 const pass = label => console.log("PASS", label)
 
-async function testPanel({ chrome, extension, origin, outcomes, phase }, pipe, fixture) {
+async function testPanel({ chrome, extension, origin, outcomes, phase, marker }, pipe, fixture) {
   const { send, findTarget, attach, read, click, buttons } = pipe
   const base = "chrome-extension://" + extensionId(extension) + "/"
   const entry = JSON.parse(readFileSync(resolve(extension,"manifest.json"),"utf8")).background.service_worker
@@ -269,7 +269,12 @@ async function testPanel({ chrome, extension, origin, outcomes, phase }, pipe, f
       guidance: await dom('["授权","标签标题","未开启","外发","已拒绝","请在桌面","未连接","当前页","不可用","未发送","重试","输入权"].filter(t=>document.body.innerText.includes(t))'),
     })],
   ])
-  if (phase === "fresh" && process.argv.includes("--browser-window")) {
+  if (fixture?.live) {
+    const { liveSteps } = await import("./host-browser-live.mjs")
+    for (const name of steps.keys()) if (name !== "paste") steps.delete(name)
+    liveSteps({ steps, pipe, base, panel, page, dom, visible, tap, pass, compose, idle, chrome,
+      chat, outcomes, origin, marker, fixture })
+  } else if (phase === "fresh" && process.argv.includes("--browser-window")) {
     const { browserSteps } = await import("./installed-browser-window.mjs")
     for (const name of steps.keys()) {
       if (!["paste", "ask", "manual", "browser", "read", "verify-read", "stop", "status"].includes(name))
@@ -508,8 +513,8 @@ export async function runInstalled() {
   }, upgrade >= 0 ? process.argv[upgrade + 1] : undefined)
 }
 
-// Run the same real sidePanel steps with the GPUI test host instead of an
-// installed app. No access to the user's clipboard, workspace or model.
+// GPUI test host with a private clipboard and workspace. Only the explicit
+// --remote-browser mode contacts the configured live test receiver.
 export async function runWindowFixture(executable) {
   const { withBrowserHost } = await import("./host-window-fixture.mjs")
   await freshChrome(async (context, fixture) => {

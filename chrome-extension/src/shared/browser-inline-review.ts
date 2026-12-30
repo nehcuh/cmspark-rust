@@ -11,6 +11,17 @@ const readTools = new Map([
   ["scroll_to", "滚动网页"],
 ])
 
+const pageReads = new Set([
+  "get_page_text", "get_visible_page_structure", "get_interactive_snapshot", "get_element_info", "wait_for",
+])
+
+/** The current request, never the UI or a saved preference, sets the scope. */
+export function canOfferTaskPageReads(q: SecurityConfirmationRequest): boolean {
+  const tab = q.browser_page_tab_id
+  return q.browser_page_read_offer === true && typeof tab === "number" && Number.isSafeInteger(tab) && tab > 0 &&
+    (q.tab_id === undefined || q.tab_id === tab) && pageReads.has(q.tool_name) && !!browserReviewLabel(q)
+}
+
 // The native host must opt in per request. Neither the tool name alone nor a
 // lower risk score is enough to replace a manual challenge with a click.
 export function browserReviewLabel(q?: Partial<SecurityConfirmationRequest>): string | undefined {

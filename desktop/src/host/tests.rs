@@ -162,6 +162,15 @@ fn paired_workspace(cx: &mut TestAppContext) {
     };
     let (win, app) = crate::tests::fixture(cx, false);
     let (tx, rx) = async_channel::bounded(256);
+    let remote_browser = std::env::var("CMSPARK_TEST_REMOTE_BROWSER").as_deref() == Ok("1");
+    let probe = remote_browser.then(|| {
+        assert!(std::env::var("CMSPARK_TEST_REMOTE_LIVE").as_deref() == Ok("1"));
+        assert!(std::env::var_os("CMSPARK_HOST_MODEL").is_none());
+        assert!(std::env::var_os("CMSPARK_HOST_EXTENSION").is_none());
+        let guard = std::env::var("CMSPARK_TEST_DAILY_GUARD").unwrap();
+        assert!(guard.starts_with("local-") && guard.len() > 30);
+        crate::tests::remote_live::Probe::browser("glm-5.3".into(), guard)
+    });
     let (commands, input) = mpsc::channel();
     std::thread::spawn(move || {
         for line in std::io::stdin()
@@ -179,13 +188,48 @@ fn paired_workspace(cx: &mut TestAppContext) {
             let ui = app.update(cx, |s, cx| {
                 let ui = std::mem::replace(&mut s.tx, tx);
                 s.local = Some(Store::open(dir.path()).unwrap());
-                let base = std::env::var("CMSPARK_HOST_MODEL").unwrap();
-                assert!(base.starts_with("http://127.0.0.1:"));
-                s.base.update(cx, |i, cx| i.set_value(base.clone(), w, cx));
-                s.address_changed(w, cx);
-                s.model.update(cx, |i, cx| i.set_value("fixture", w, cx));
-                s.settings(true, w, cx);
-                assert_eq!(s.chosen, "fixture");
+                if let Some(probe) = &probe {
+                    let base = std::env::var("CMSPARK_TEST_REMOTE_BASE").unwrap();
+                    let address = url::Url::parse(&base).expect("test endpoint");
+                    assert!(
+                        address.scheme() == "https"
+                            && matches!(
+                                address.host_str(),
+                                Some("api.z.ai" | "open.bigmodel.cn" | "api.bigmodel.cn")
+                            )
+                            && address.port().is_none()
+                            && address.path().trim_end_matches('/').ends_with("/anthropic")
+                            && address.username().is_empty()
+                            && address.password().is_none()
+                            && address.query().is_none()
+                            && address.fragment().is_none()
+                    );
+                    let key =
+                        zeroize::Zeroizing::new(std::env::var("CMSPARK_TEST_REMOTE_KEY").unwrap());
+                    assert!(!key.is_empty());
+                    s.page(Page::Settings, w, cx);
+                    s.select_provider(crate::inference::Provider::Anthropic, w, cx);
+                    s.base.update(cx, |i, cx| i.set_value(base, w, cx));
+                    s.address_changed(w, cx);
+                    s.key
+                        .update(cx, |i, cx| i.set_value(key.to_string(), w, cx));
+                    s.toggle_approval(w, cx);
+                    if std::env::var("CMSPARK_TEST_REMOTE_PROXY").as_deref() == Ok("1") {
+                        s.toggle_model_proxy(w, cx);
+                    }
+                    s.model.update(cx, |i, cx| i.set_value("glm-5.3", w, cx));
+                    s.settings(true, w, cx);
+                    assert!(s.chosen == "glm-5.3" && s.approved(cx));
+                    s.connection_state.remote.as_mut().unwrap().live_probe = Some(probe.clone());
+                } else {
+                    let base = std::env::var("CMSPARK_HOST_MODEL").unwrap();
+                    assert!(base.starts_with("http://127.0.0.1:"));
+                    s.base.update(cx, |i, cx| i.set_value(base.clone(), w, cx));
+                    s.address_changed(w, cx);
+                    s.model.update(cx, |i, cx| i.set_value("fixture", w, cx));
+                    s.settings(true, w, cx);
+                    assert_eq!(s.chosen, "fixture");
+                }
                 if let Ok(id) = std::env::var("CMSPARK_HOST_EXTENSION") {
                     s.host.extension = id;
                     s.enable_host(0, cx).unwrap();
@@ -248,6 +292,43 @@ fn paired_workspace(cx: &mut TestAppContext) {
         cx.executor().advance_clock(Duration::from_millis(10));
         match input.try_recv() {
             Ok(line) if line == "quit" => break,
+            Ok(line) if remote_browser => {
+                let (chat, browser, ready) = cx
+                    .update_window(win, |_, _, cx| {
+                        app.update(cx, |s, cx| {
+                            let ready = s.host.peers.len() == 1 && s.host.peers.iter().any(|peer| {
+                                s.host.active(*peer) && s.host.browser.unique_panel(*peer)
+                            });
+                            match line.as_str() {
+                                "allow-remote-browser" => {
+                                    assert!(ready && !s.host_remote() && !s.remote_browser_enabled());
+                                    let db = s.local.as_ref().unwrap();
+                                    let receiver = s.current_receiver().unwrap();
+                                    for category in [
+                                        crate::store::taints::DataCategory::TabMetadataDisclosure,
+                                        crate::store::taints::DataCategory::LoggedInChromeRead,
+                                    ] {
+                                        db.grant_receiver_category(&receiver, category).unwrap();
+                                    }
+                                    s.toggle_host_remote(cx);
+                                    s.toggle_remote_browser(cx);
+                                }
+                                "remote-stats" => {}
+                                "revoke-remote-browser" => {
+                                    if s.remote_browser_enabled() { s.toggle_remote_browser(cx); }
+                                    if s.host_remote() { s.toggle_host_remote(cx); }
+                                }
+                                _ => panic!("unexpected live fixture command"),
+                            }
+                            (s.host_remote(), s.remote_browser_enabled(), ready)
+                        })
+                    })
+                    .unwrap();
+                let probe = probe.as_ref().unwrap();
+                let (posts, responses, verified) = probe.browser_counts();
+                publish(json!({"action": line, "chat": chat, "browser": browser, "ready": ready,
+                    "posts": posts, "responses": responses, "verified": verified, "requests": probe.browser_tools()}));
+            }
             Ok(line) if matches!(line.as_str(), "approve-cruise" | "deny-cruise") => {
                 cx.update_window(win, |_, w, cx| {
                     let state = app.read(cx);

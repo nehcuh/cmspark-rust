@@ -102,7 +102,7 @@ impl Host {
         }
         let (endpoint, model, _) = self.remote.as_ref().ok_or("请重新确认接收方。")?;
         Ok(format!(
-            "仅批准这一次。网页内容与交互回执将发送到远程模型 {} · {}。请勿批准含敏感信息的网页。",
+            "网页内容与交互回执将发送到远程模型 {} · {}。请勿批准含敏感信息的网页。",
             model,
             endpoint.base()
         ))
@@ -225,7 +225,8 @@ impl Workspace {
                 id: uuid::Uuid::new_v4(),
             });
             self.host.status =
-                "远程模型浏览器交互已开启（逐次确认）。每次操作前均须核对接收方并手动确认。".into();
+                "已开启远程浏览器交互。可按任务允许连续读取同一页，点击、输入等操作仍需逐次确认。"
+                    .into();
         } else {
             self.host.status = "请先启用扩展联网，并只连接一个已配对的 Chrome 侧栏。".into();
         }

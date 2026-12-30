@@ -182,8 +182,11 @@ async function matches(tabId: number, key: unknown) {
   try {
     const before = await chrome.tabs.get(tabId)
     if (before.id !== tabId || before.discarded === true || (await target(before))?.navigation_key !== key) return false
+    const generation = getBrowserDocumentGeneration(tabId)
     const after = await chrome.tabs.get(tabId)
-    return after.id === tabId && after.url === before.url && !after.pendingUrl && !after.incognito && after.discarded !== true
+    // A same-URL reload during the final lookup must invalidate the read too.
+    return after.id === tabId && after.url === before.url && !after.pendingUrl && !after.incognito &&
+      after.discarded !== true && generation !== undefined && getBrowserDocumentGeneration(tabId) === generation
   } catch { return false }
 }
 
@@ -430,6 +433,10 @@ export async function withToolConnection(connection: ToolConnection | undefined,
   }
   if ((!reads.has(tool) && !actions.has(tool)) || !await matches(params.tabId,connection.navigationKey) ||
       !connection.current()) return changed
+  // The active-window checks below can yield after the document was verified.
+  const readGeneration = reads.has(tool) ? getBrowserDocumentGeneration(params.tabId) : undefined
+  const readTargetCurrent = () => !reads.has(tool) ||
+    (readGeneration !== undefined && getBrowserDocumentGeneration(params.tabId) === readGeneration)
   if (connection.outbound && (!await activeShare(params.tabId,connection.navigationKey) || !connection.current())) return changed
   if (tool === "navigate" && Object.hasOwn(params, "open_article")) {
     return openArticle(connection, params, run, createArticle)
@@ -457,6 +464,7 @@ export async function withToolConnection(connection: ToolConnection | undefined,
   if (tool === "navigate" && params.param_nav_v2 === true && !connection.supportsV2?.("param_nav_v2")) {
     return changed
   }
+  if (!readTargetCurrent()) return changed
   const result:Result = tool === "navigate"
     ? await expecting(connection,params.tabId,params.target_url,run, params.param_nav_v2 === true)
     : await run()
@@ -466,6 +474,7 @@ export async function withToolConnection(connection: ToolConnection | undefined,
   if (!connection.current() || ((reads.has(tool) || horizontal) && !await matches(params.tabId,connection.navigationKey))) return lostAfterDispatch()
   if ((currentOnly || connection.boundCurrent && reads.has(tool)) && !await stillCurrent()) return lostAfterDispatch()
   if (connection.outbound && reads.has(tool) && (!await activeShare(params.tabId,connection.navigationKey) || !connection.current())) return lostAfterDispatch()
+  if (!readTargetCurrent()) return changed
   if (tool==="get_page_text" && result.success && result.data && typeof result.data==="object") {
     // The ordinary text approval never carries the optional comparison.
     const {codeComparison,review_comparison,...plain}=result.data

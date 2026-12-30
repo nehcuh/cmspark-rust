@@ -1943,7 +1943,10 @@ impl Workspace {
         #[cfg(not(feature = "native-runtime"))]
         let web = false;
         #[cfg(feature = "native-runtime")]
-        let blocked = web && !self.web_ready().ready();
+        let blocked = web
+            && (!self.web_ready().ready()
+                || self.dedicated_web_target(&text)
+                    && self.web_ready() == crate::host::desktop_web::Ready::Read);
         #[cfg(not(feature = "native-runtime"))]
         let blocked = false;
         #[cfg(all(target_os = "macos", feature = "native-runtime"))]
@@ -2212,11 +2215,11 @@ impl Workspace {
                                             .rounded(px(10.))
                                             .h(px(33.))
                                             .icon(icon("globe").size(px(16.)))
-                                            .accessibility_label("使用 Chrome 当前页")
+                                            .accessibility_label(if web && self.dedicated_web_target(&text) {"改用 Chrome 当前页"} else {"使用 Chrome 当前页"})
                                             .tooltip(
                                                 "本轮使用 Chrome 读取或操作网页，需连接浏览器扩展",
                                             )
-                                            .when(!compact, |b| b.label("当前页"))
+                                            .when(!compact, |b| b.label(if web && self.dedicated_web_target(&text) {"改用当前页"} else {"当前页"}))
                                             .when_else(web && !self.background_web_selected() && !self.input.read(cx).value().trim_start().starts_with("在任务窗口"), |b| b.primary(), |b| b.ghost())
                                             .disabled(running || self.unread_draft)
                                             .on_click(cx.listener(|s, _, _, cx| {

@@ -4,6 +4,7 @@
 //! can only answer an existing one.
 mod calls;
 pub(crate) mod protocol_v2;
+pub(super) use calls::PageReads;
 pub(crate) use calls::PendingConfirmationView;
 
 // A browser result can never manufacture the user's decision. Only the
@@ -1105,6 +1106,7 @@ impl Browser {
         self.calls.pending_confirmations(thread)
     }
 
+    #[cfg(test)]
     pub(super) fn resolve_desktop_confirmation(
         &mut self,
         confirmation_id: &str,
@@ -1112,8 +1114,19 @@ impl Browser {
         stop_thread: bool,
         db: Option<&crate::store::Store>,
     ) -> (Events, Option<String>) {
+        self.resolve_desktop_choice(confirmation_id, approved, stop_thread, false, db)
+    }
+
+    pub(super) fn resolve_desktop_choice(
+        &mut self,
+        confirmation_id: &str,
+        approved: bool,
+        stop_thread: bool,
+        reads: bool,
+        db: Option<&crate::store::Store>,
+    ) -> (Events, Option<String>) {
         self.calls
-            .resolve_desktop_confirmation(confirmation_id, approved, stop_thread, db)
+            .resolve_desktop_confirmation(confirmation_id, approved, stop_thread, reads, db)
     }
 
     pub(super) fn stop(&mut self, thread: &str) -> Events {
@@ -1161,6 +1174,9 @@ impl Browser {
         args: Value,
     ) -> Result<calls::Dispatch, String> {
         self.dispatch_scoped(peer, thread, tool_name, args, None)
+    }
+    pub(super) fn prepare_page_reads(&mut self, frames: &mut Events, reads: &PageReads) {
+        self.calls.prepare_page_reads(frames, reads)
     }
     pub(super) fn mark_inline_review(&self, frames: &mut Events) {
         self.calls.mark_inline_review(frames);

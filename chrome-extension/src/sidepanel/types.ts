@@ -409,6 +409,8 @@ export interface SecurityConfirmationRequest {
   cockpit_only?: boolean
   browser_task_window?: boolean
   browser_inline_review?: boolean
+  browser_page_read_offer?: boolean
+  browser_page_tab_id?: number
   browser_requested_url?: boolean
   browser_receiver?: string
   requires_takeover?: boolean

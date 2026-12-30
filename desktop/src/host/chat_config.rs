@@ -23,6 +23,9 @@ impl Workspace {
             "ready": ready,
             "authorized": ready && (provider == Provider::Local || self.host_remote()),
         });
+        if provider != Provider::Local && ready && self.remote_browser_enabled() {
+            frame["config"]["native_chat"]["browser_interaction"] = json!(true);
+        }
     }
 
     // Authorization and runtime-only connections can change without a

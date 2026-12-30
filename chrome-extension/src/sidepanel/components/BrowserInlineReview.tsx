@@ -1,5 +1,5 @@
 import { useRef, useState, type CSSProperties, type MouseEvent } from "react"
-import { browserReviewLabel } from "../../shared/browser-inline-review"
+import { browserReviewLabel, canOfferTaskPageReads } from "../../shared/browser-inline-review"
 import { useAgentStore } from "../store/agentStore"
 import type { SecurityConfirmationRequest } from "../types"
 import { tokens } from "../ui/tokens"
@@ -19,14 +19,17 @@ export function BrowserInlineReview({ request }: { request:SecurityConfirmationR
   if (!label) return null
   const owner = state.threads.find(t => t.id === request.thread_id)?.alias || request.thread_id
   const count = state.pendingSecurityConfirmations.length
-  function decide(event:MouseEvent<HTMLButtonElement>, decision:"approve" | "deny" | "stop") {
+  const pageReads = canOfferTaskPageReads(request)
+  function decide(event:MouseEvent<HTMLButtonElement>, decision:"approve" | "page" | "deny" | "stop") {
     if (!event.isTrusted || event.detail > 1 || sent.current) return
+    if (decision === "page" && !pageReads) return
     sent.current = true
     setStatus("waiting")
     chrome.runtime.sendMessage({
       type:"security.confirmation.response", user_gesture:true,
       confirmation_id:request.confirmation_id, nonce_response:request.nonce_challenge,
-      approved:decision === "approve", stop_thread:decision === "stop",
+      approved:decision === "approve" || decision === "page", stop_thread:decision === "stop",
+      ...(decision === "page" ? {allow_task_page_reads:true} : {}),
       stop_thread_id:decision === "stop" ? request.thread_id : undefined,
     }, response => {
       if (chrome.runtime.lastError || response?.ok !== true) {
@@ -60,5 +63,12 @@ export function BrowserInlineReview({ request }: { request:SecurityConfirmationR
       <button type="button" disabled={waiting} data-testid="browser-inline-approve" onClick={e=>decide(e,"approve")}
         style={{...button, background:tokens.actionPrimary, color:tokens.actionInk}}>{waiting ? "等待回执…" : "允许一次"}</button>
     </div>
+    {pageReads && <div style={{marginTop:8, paddingTop:8, borderTop:"1px solid " + tokens.border}}>
+      <button type="button" disabled={waiting} data-testid="browser-inline-page" onClick={e=>decide(e,"page")}
+        style={{...button, background:tokens.accentSoft, color:tokens.accentText}}>本次任务连续读取此页</button>
+      <div style={{marginTop:4, color:tokens.textSecondary}}>
+        仅限标签页 #{request.browser_page_tab_id} 的当前文档，10 分钟内最多再读 12 次。换页、刷新或任务结束即失效，停止任务即可撤销。写入仍需核对。
+      </div>
+    </div>}
   </section>
 }

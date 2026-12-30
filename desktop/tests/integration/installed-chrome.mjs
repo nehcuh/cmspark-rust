@@ -15,6 +15,13 @@ import { localSearch, containsDailyDraft } from "./browser-foreground.mjs"
 
 const loopback = "127.0.0.1"
 const windowTest = process.argv.includes("--browser-window") ? await import("./installed-browser-window.mjs") : null
+const live = process.argv.includes("--remote-browser")
+if (live && (!windowTest || process.env.CMSPARK_TEST_REMOTE_LIVE !== "1" ||
+  process.argv.some(a => a.startsWith("--") && !["--browser-window", "--remote-browser",
+    "--continuous", "--windows-focus", "--observe-foreground", "--expect-window-blocked"].includes(a))))
+  throw Error("Select the isolated browser-window test host and explicitly enable remote testing")
+if (process.argv.includes("--observe-foreground") && (!live || !process.argv.includes("--windows-focus")))
+  throw Error("Foreground observation requires --remote-browser --windows-focus")
 const fleet = process.argv.some(a => ["--fleet","--progress-only"].includes(a)) ? await import("./installed-fleet.mjs") : null
 const visual = process.argv.includes("--visual") ? await import("./installed-visual-review.mjs") : null
 const sequential = process.argv.includes("--sequential") ? await import("./installed-sequential.mjs") : null
@@ -62,7 +69,9 @@ function certificate() {
   const pem = execFileSync(executable, [
     "req", "-x509", "-newkey", "rsa:2048", "-days", "1", "-nodes", "-subj", "/CN=127.0.0.1",
     "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", "-", "-out", "-",
-  ], { windowsHide: true, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
+  ], { windowsHide: true, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+    ...(live ? { env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
+      TEMP: process.env.TEMP, TMP: process.env.TMP } } : {}) })
   const key = pem.match(/-----BEGIN (?:RSA )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA )?PRIVATE KEY-----/)?.[0]
   const cert = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/)?.[0]
   if (!key || !cert) throw new Error("Unable to create the temporary localhost certificate")
@@ -298,11 +307,13 @@ export async function fixtures(port = modelPort) {
       if (!(req.url === "/" || (paths && req.url === "/second")) || req.method !== "GET") { res.writeHead(404).end(); return }
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
         "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'" })
-      const first = windowTest ? page.replace("<main>", "<main>" + localSearch) : page
+      const first = live ? '<!doctype html><meta charset="utf-8"><title>本机合成页</title>' +
+        localSearch + '<main>验收标记 ' + marker + '</main>' :
+        windowTest ? page.replace("<main>", "<main>" + localSearch) : page
       res.end(req.url === "/" ? first : page.replaceAll("CMspark 本机验收", "切换后的第二页").replace(marker, switched))
     }))
     const origin = "https://" + loopback + ":" + sitePort
-    const model = await listen(http.createServer(modelHandler(origin, outcomes)), port)
+    const model = live ? null : await listen(http.createServer(modelHandler(origin, outcomes)), port)
     const block = http.createServer((_req, res) => res.writeHead(403).end())
     block.on("upgrade", (_req, socket) => socket.destroy())
     block.on("connect", (req, socket, head) =>
@@ -354,7 +365,7 @@ export async function freshChrome(driver, previous, fixture) {
     const env = { HOME: profile, TMPDIR: profile, TEMP: profile, TMP: profile, USERPROFILE: profile,
       LOCALAPPDATA: profile, APPDATA: profile, PATH: process.env.PATH, SystemRoot: process.env.SystemRoot }
     const chrome = spawn(browser, [
-      ...(fixture ? ["--headless=new"] : []),
+      ...(fixture && !process.argv.includes("--windows-focus") ? ["--headless=new"] : []),
       ...(driver ? ["--remote-debugging-pipe"] : []), "--disable-background-mode",
       "--user-data-dir=" + profile, "--load-extension=" + extension, "--disable-extensions-except=" + extension,
       "--no-default-browser-check", "--no-first-run", "--disable-background-networking", "--disable-sync",
@@ -365,14 +376,15 @@ export async function freshChrome(driver, previous, fixture) {
       "--ignore-certificate-errors-spki-list=" + pin, origin + "/",
     ], { env, stdio: driver ? ["ignore", "ignore", "ignore", "pipe", "pipe"] : "ignore" })
     await once(chrome, "spawn")
-    console.log("READY", "model=http://" + loopback + ":" + model + "/v1", "name=" + modelName,
+    if (live) console.log("READY native remote test, no local model listener")
+    else console.log("READY", "model=http://" + loopback + ":" + model + "/v1", "name=" + modelName,
       "page=" + origin + "/", "chrome_pid=" + chrome.pid)
     const stop = () => chrome.kill()
     process.once("SIGINT", stop)
     process.once("SIGTERM", stop)
     const exited = once(chrome, "exit")
     try {
-      if (driver) await driver({ chrome, extension, origin, outcomes: services.outcomes, phase }, host)
+      if (driver) await driver({ chrome, extension, origin, outcomes: services.outcomes, phase, marker }, host)
       else console.log("Manual mode. Close this Chrome window to stop the fixtures and remove the temporary profile.")
       const [code] = await exited
       if (code) process.exitCode = code

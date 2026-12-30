@@ -43,7 +43,7 @@ test("the panel offers a background window before input and keeps the opt-out af
 
 test("background mode requires a supported open command and never rewrites it",()=>{
   const command = "帮我打开 https://example.com/doc，点击 Apply，然后读取结果"
-  const ready = {supported:true,local:true,busy:false,files:false,regular:true}
+  const ready = {supported:true,canUseTaskWindow:true,busy:false,files:false,regular:true}
   for (const text of [command,"打开 GitHub","打开 example.com","打开这个网址：https://example.com","visit https://example.org/"]) {
     assert.equal(taskWindowIssue(ready,text),undefined,text)
   }
@@ -52,7 +52,7 @@ test("background mode requires a supported open command and never rewrites it",(
     "打开 https://example.com/\n然后读取结果","打开 https://example.com/，总结当前网页"]) {
     assert.match(taskWindowIssue(ready,text) ?? "",/打开 https:/,text)
   }
-  for (const changes of [{supported:false},{local:false},{busy:true},{files:true},{regular:false}]) {
+  for (const changes of [{supported:false},{canUseTaskWindow:false},{busy:true},{files:true},{regular:false}]) {
     assert.match(taskWindowIssue({...ready,...changes},command) ?? "",/取消后台窗口/)
   }
   const frame = buildChatWireFrame({threadId:"A",message:command,taskWindow:true},"m1")
@@ -107,6 +107,7 @@ test("task page is active only inside its own unfocused window and has no silent
       const tab={...expected}
       ;(globalThis as any).chrome={
         tabs:{get:async()=>tab,onActivated,onRemoved,onUpdated,onDetached:event()},
+        scripting:{executeScript:async()=>[{frameId:0,documentId:"doc",result:true}]},
         windows:{onFocusChanged,
           async create(options:object){
             assert.deepEqual(options,{url,focused:false,type:"normal"})
@@ -156,11 +157,87 @@ test("task page is active only inside its own unfocused window and has no silent
       assert.ok(!granted?.current())
       assert.equal(aborts,scenario==="offline"||scenario==="complete"?0:1)
       assert.notStrictEqual((await browserSiteTarget(123,url))!.navigation_key,key)
-      assert.equal(windows.state("A"),scenario==="complete"||scenario==="reload"?"retained":"idle")
+      assert.equal(windows.state("A"),scenario==="complete"||scenario==="reload"?"retained":
+        scenario==="adopt"||scenario==="manual"?"handoff":"idle")
       if (scenario==="reload") {
         assert.ok(await windows.takeover("A"))
         assert.equal(aborts,1)
       }
     }
+  } finally { (globalThis as any).chrome=before }
+})
+
+test("only explicit handoff of the exact active task document permits one fresh read after authentication",async()=>{
+  const before = (globalThis as any).chrome
+  const url = "https://example.com/start", owner={thread_id:"A",execution_id:crypto.randomUUID()}
+  const tab = {id:52,url,windowId:8,active:true,status:"complete"}
+  const onFocusChanged = event<[number]>()
+  const onUpdated = event<[number,{status:string}]>()
+  const onRemoved = event<[number]>()
+  let focused=false, connected=true, ready=true
+  const windows = new TaskWindows()
+  const sent:Record<string,unknown>[] = []
+  const send = (frame:Record<string,unknown>) => !!sent.push(frame)
+  const hint = async()=>({context_tab_id:52,pin:(await browserSiteTarget(52,tab.url))!.navigation_key})
+  try {
+    ;(globalThis as any).chrome = {
+      tabs:{get:async()=>({...tab}),onActivated:event(),onRemoved,onUpdated,onDetached:event()},
+      windows:{onFocusChanged,create:async()=>({id:8,focused:false,type:"normal",tabs:[tab]}),
+        get:async()=>({id:8,focused,type:"normal"}),update:async()=>{focused=true}},
+      scripting:{executeScript:async()=>[{frameId:0,documentId:"doc",result:ready}]},
+    }
+    windows.listen(()=>{})
+    const open = async()=>{
+      tab.url=url
+      focused=false
+      await windows.open(url,owner,()=>connected,async()=>{ tab.url="https://login.example.org/auth" })
+      assert.equal(windows.state("A"),"retained")
+      assert.ok(await windows.takeover("A"))
+      assert.equal(windows.state("A"),"handoff")
+      return windows.handoff("A")!.id
+    }
+    const id=await open()
+    const read=()=>windows.verifyHandoff("A",id,null,hint,send)
+    assert.ok(!(await read()).ok,"redirect still on login domain")
+    tab.url="https://example.com/result?session=private#secret"
+    ready=false
+    assert.ok(!(await read()).ok,"authentication still required")
+    ready=true
+    assert.ok(!(await windows.verifyHandoff("B",id,null,hint,send)).ok)
+    assert.ok(!(await windows.verifyHandoff("A",id,null,async()=>({...await hint(),context_tab_id:999}),send)).ok)
+    assert.ok(!(await windows.verifyHandoff("A",id,null,async()=>({...await hint(),pin:""}),send)).ok)
+    assert.ok(!(await windows.verifyHandoff("A",id,null,async()=>{
+      const prior=await hint()
+      onUpdated.emit(52,{status:"loading"})
+      return prior
+    },send)).ok)
+    let probes=0
+    assert.ok(!(await windows.verifyHandoff("A",id,null,async()=>{
+      const prior=await hint()
+      if (++probes===2) onUpdated.emit(52,{status:"loading"})
+      return prior
+    },send)).ok,"reload after checking authentication invalidates even the same address")
+    assert.equal(probes,2)
+    assert.equal(sent.length,0)
+    assert.equal((await Promise.all([read(),read()])).filter(x=>x.ok).length,1)
+    assert.equal(sent.length,1)
+    assert.equal(sent[0].browser_source,(await hint()).pin)
+    assert.equal(sent[0].browser_handoff,true)
+    assert.equal(sent[0].type,"chat.create")
+    assert.equal(sent[0].thread_id,"A")
+    assert.match(String(sent[0].message),/^读取当前网页/)
+    assert.doesNotMatch(JSON.stringify(sent),/example|private|secret|点击|填写|提交|task_window/)
+    assert.equal(windows.state("A"),"idle")
+    const newer=await open()
+    assert.ok(!(await read()).ok,"old handoff cannot claim another task")
+    onRemoved.emit(52)
+    assert.ok(!(await windows.verifyHandoff("A",newer,null,hint,send)).ok)
+    const finished=await open()
+    windows.finish("A",true)
+    assert.ok(!(await windows.verifyHandoff("A",finished,null,hint,send)).ok)
+    const interrupted=await open()
+    connected=false
+    assert.ok(!(await windows.verifyHandoff("A",interrupted,null,hint,send)).ok)
+    assert.equal(sent.length,1)
   } finally { (globalThis as any).chrome=before }
 })

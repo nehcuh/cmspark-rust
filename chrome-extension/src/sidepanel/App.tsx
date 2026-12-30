@@ -832,12 +832,14 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
 
   // Text chat and the local model used for image preflight can be different.
   const surface = chatSurface(state, activeThread?.config_override)
+  const canUseTaskWindow = surface.mode === "local" ||
+    (surface.mode === "remote" && state.nativeChat?.browser_interaction === true)
   const windowMode = {
     supported:supportsWindow && !!state.config.native_approval_policy && !needsConnection,
-    local:surface.mode==="local", regular:!isWorker && activeThread?.execution_policy!=="plan_readonly",
+    canUseTaskWindow, regular:!isWorker && activeThread?.execution_policy!=="plan_readonly",
     busy:threadBusy || taskActive || runBusy, files:selectedFiles.length>0,
   }
-  const offerWindow = windowMode.supported && windowMode.local && windowMode.regular && !windowMode.busy && !windowMode.files
+  const offerWindow = windowMode.supported && canUseTaskWindow && windowMode.regular && !windowMode.busy && !windowMode.files
   const windowIssue = windowSelected ? taskWindowIssue(windowMode,text) : undefined
   const hasContent = text.trim().length > 0 || selectedFiles.length > 0
   // Disable send while dictating — mid-listen send would ship base snapshot only
@@ -1675,6 +1677,8 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
       </div>}
       {(windowSelected || offerWindow || (state.config.native_approval_policy && state.activeThreadId && !isWorker && !needsConnection)) &&
         <WebTarget key={state.activeThreadId} thread={state.activeThreadId} busy={threadBusy}
+          canResume={canUseTaskWindow && windowMode.supported && windowMode.regular && !windowMode.busy}
+          afterRun={afterRun}
           opening={offerWindow && (!text.trim() || candidate)} issue={windowIssue}
           current={current && !selectedFiles.length && !pageGate} matching={matchPending}
           selected={windowSelected} select={selectWindow} />}

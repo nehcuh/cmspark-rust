@@ -1312,6 +1312,17 @@ impl Store {
             .find(|r| r.thread == self.selected)
             .and_then(|r| r.public_id.as_deref())
     }
+    #[cfg(feature = "native-runtime")]
+    pub(crate) fn last_interrupted_task_window(&self, thread: i64) -> Result<bool> {
+        self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM desktop_task_window_turns w JOIN lines l ON l.id=w.line
+             WHERE l.id=(SELECT MAX(id) FROM lines WHERE thread=?1) AND l.user=0
+             AND l.state NOT IN ('', 'live'))",
+            [thread],
+            |row| row.get(0),
+        ).map_err(db_error)
+    }
+
     fn read_lines(&self, id: i64) -> Result<Vec<Line>> {
         let mut stmt = self
             .db

@@ -254,7 +254,11 @@ impl Workspace {
                 }))
         } else {
             Button::new("desktop-confirm-allow")
-                .label("允许本次")
+                .label(if item.can_allow_page_reads {
+                    "允许一次"
+                } else {
+                    "允许本次"
+                })
                 .on_click(cx.listener(move |s, _, _, cx| {
                     s.resolve_selected_confirmation(&cid_allow, true, false, cx);
                 }))
@@ -346,6 +350,14 @@ impl Workspace {
             .px_3()
             .py_2p5()
             .child(header)
+            .when(item.can_allow_page_reads, |card| {
+                let id = item.confirmation_id.clone();
+                card.child(h_flex().gap_2().flex_wrap().child(
+                    Button::new("desktop-confirm-page-reads")
+                        .small().ghost().label("本次任务连续读取此页")
+                        .on_click(cx.listener(move |s, _, _, cx| s.allow_selected_page_reads(&id,cx)))
+                ).child(muted("限此文档和接收模型，10 分钟内最多再读 12 次。换页、刷新或停止任务后失效。写入另行确认。",cx).text_size(px(12.))))
+            })
             .when(item.can_combine_handback, |card| {
                 let id = item.confirmation_id.clone();
                 let scope = match item.material_handoff_step.as_deref() {
@@ -381,23 +393,26 @@ impl Workspace {
         Some(group.child(card).into_any_element())
     }
 
+    pub(super) fn dedicated_web_target(&self, text: &str) -> bool {
+        self.background_web_selected() || text.trim_start().starts_with("在任务窗口")
+    }
+
     pub(super) fn web_strip(&self, cx: &Context<Self>) -> Option<Div> {
         let live = self.web_active();
         if !live && !self.web_open() {
             return None;
         }
         let ready = self.web_ready();
-        let dedicated = self.background_web_selected()
-            || self
-                .input
-                .read(cx)
-                .value()
-                .trim_start()
-                .starts_with("在任务窗口");
+        let dedicated = self.dedicated_web_target(&self.input.read(cx).value());
         let title = if live {
             "网页任务进行中"
-        } else if dedicated && ready == Ready::Browser {
-            "Chrome · 本轮后台窗口"
+        } else if dedicated {
+            match ready {
+                Ready::Model => "后台窗口 · 待选模型",
+                Ready::Connect => "后台窗口 · 待连接",
+                Ready::Remote | Ready::Enable | Ready::Read => "后台窗口 · 待授权",
+                Ready::Browser => "Chrome · 本轮后台窗口",
+            }
         } else {
             match ready {
                 Ready::Model => "Chrome · 待选模型",
@@ -413,6 +428,7 @@ impl Workspace {
             match ready {
                 Ready::Model => "选择模型",
                 Ready::Connect => self.connection_action_label(),
+                Ready::Remote | Ready::Read if dedicated => "交互授权",
                 Ready::Remote => "阅读授权",
                 Ready::Enable => "启用逐次确认",
                 Ready::Read | Ready::Browser => "切换到 Chrome",
@@ -516,6 +532,10 @@ impl Workspace {
                                 Ready::Connect if s.host.peers.is_empty() => {
                                     s.connect_extension(cx)
                                 }
+                                Ready::Read if dedicated => {
+                                    s.page(Page::Settings, w, cx);
+                                    s.host.pair_settings = true;
+                                }
                                 Ready::Remote | Ready::Connect => {
                                     s.page(Page::Settings, w, cx);
                                     s.host.pair_settings = true;
@@ -545,6 +565,10 @@ impl Workspace {
             "请把配对码粘贴到 Chrome 的 CMspark 侧栏。若已过期或剪贴板内容有变，请重新复制。"
         } else if ready == Ready::Connect && !self.has_extension_binding() {
             "点「配对并复制」，把配对码粘贴到 Chrome 的 CMspark 侧栏。问题会留在这里。"
+        } else if dedicated && ready == Ready::Model {
+            "请先选择支持工具的模型。后台窗口与日用 Chrome 共享登录和站点数据。"
+        } else if dedicated && ready == Ready::Remote {
+            "打开后台窗口需要浏览器交互权限。请先核对远程模型和接收方。"
         } else if dedicated && ready == Ready::Read {
             "当前远程授权只允许阅读已有网页。要打开后台窗口，请在浏览器扩展设置中核对交互权限，或改用本机模型。"
         } else if !ready.ready() {

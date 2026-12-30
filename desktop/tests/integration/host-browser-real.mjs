@@ -1177,9 +1177,11 @@ async function exerciseBrowser() {
       events.push([m.type,m.thread_id||m.thread?.id,m.request_type,m.stop_thread,m.stop_thread_id,stage])
     })
   })()`)
+  const sendToExtension = m => panel.read("chrome.runtime.sendMessage(" + JSON.stringify(m) + ")")
   const message = async m => {
-    const answer = await panel.read("chrome.runtime.sendMessage(" + JSON.stringify(m) + ")")
+    const answer = await sendToExtension(m)
     assert.equal(answer?.ok, true)
+    return answer
   }
   // No extension ID is sent to Rust. Exercise the same password field, paste
   // handler and service-worker probe as a user, with a throwaway clipboard event.
@@ -1338,6 +1340,7 @@ async function exerciseBrowser() {
   await panel.read("chrome.tabs.remove("+articleTab+")")
   await send("Target.activateTarget",{targetId:page.targetId})
   console.log("PASS explicit window stays unfocused, original active tab survives, no debugger, scoped controls and async readback")
+  let expiredToken
   for (const kind of ["window-ignored","window-takeover"]) {
     await sleep(850)
     flow=kind
@@ -1350,11 +1353,28 @@ async function exerciseBrowser() {
       await wait("scoped approval "+name,()=>panel.read('events.some(e=>e[1]==='+JSON.stringify(kind)+'&&e[5]==='+JSON.stringify("window:"+name)+')'))
       if(name==="get_interactive_snapshot")
         articleTab=await wait("original working tab",()=>panel.read("chrome.tabs.query({}).then(t=>t.find(v=>v.url==="+JSON.stringify(articleTarget)+")?.id)"))
-      if(name==="click" && kind==="window-takeover") {
-        assert.equal(issued.shift(),"click")
-        await message({type:"browser.window.takeover",threadId:kind,user_gesture:true})
-        await received("chat.aborted")
-        break
+      if(name==="click") {
+        const status=()=>message({type:"browser.window.status",threadId:kind})
+        const current=await status()
+        assert.equal(current.state,"running")
+        assert(typeof current.token==="string" && current.token.length>0)
+        if(kind==="window-ignored") {
+          expiredToken=current.token
+        } else {
+          const takeover={type:"browser.window.takeover",threadId:kind,user_gesture:true}
+          assert(expiredToken && current.token!==expiredToken)
+          for(const attempt of [takeover,{...takeover,token:expiredToken}]) {
+            assert.equal((await sendToExtension(attempt))?.ok,false)
+            const after=await status()
+            assert(after.state==="running" && after.token===current.token)
+            assert.deepEqual(windowClicks,[])
+          }
+          console.log("PASS missing or previous task token cannot interrupt the active task or release its click")
+          assert.equal(issued.shift(),"click")
+          await message({...takeover,token:current.token})
+          await received("chat.aborted")
+          break
+        }
       }
       if (!expectsInline(name, true)) await clickUI('[data-minimal-confirm]:not([data-testid=browser-inline-review]) button')
       await confirm(name)

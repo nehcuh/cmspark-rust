@@ -1960,7 +1960,21 @@ impl Workspace {
         // uses exclusive `[web_search, web_read]`, raw unspliced user text, and
         // `taints == ∅` history only — strictly bypassing pinned knowledge,
         // `context_refs`, and uploaded files.
-        let has_non_public_materials = files.is_some()
+        let handoff = m.get("browser_handoff").is_some();
+        if handoff
+            && (m["browser_handoff"] != true
+                || m["type"] != "chat.create"
+                || body != web_intent::HANDOFF_REVIEW
+                || m.get("browser_task_window").is_some()
+                || files.is_some()
+                || context.is_some()
+                || regen
+                || !db.last_interrupted_task_window(id)?)
+        {
+            return Err("原任务已变化，无法继续核对。请在原网页查看结果。".into());
+        }
+        let has_non_public_materials = handoff
+            || files.is_some()
             || context.is_some()
             || m.get("context_refs")
                 .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
@@ -2284,7 +2298,7 @@ impl Workspace {
         {
             let single_tab_granted = self.host.browser.has_live_single_tab_grant(peer, &public);
             match web_intent::Intent::panel_with_scope(
-                body,
+                if handoff { "读取当前网页" } else { body },
                 &tools,
                 local || remote_browser.is_some(),
                 (self.host.tools && self.local_host_tools()) || remote_browser.is_some(),
@@ -2333,8 +2347,21 @@ impl Workspace {
             );
             return Err(e);
         }
+        if handoff
+            && ((!local && remote_browser.is_none())
+                || !web_intent.as_ref().is_some_and(|intent| {
+                    intent.goal == web_intent::Goal::Current
+                        && intent.target.is_none()
+                        && intent.source.is_some()
+                }))
+        {
+            return Err("无法核实原任务网页或接收方。请返回原窗口检查授权。".into());
+        }
         if m.get("browser_task_window").is_some() {
-            if m["browser_task_window"] != true || !local || m["type"] != "chat.create" {
+            if m["browser_task_window"] != true
+                || (!local && remote_browser.is_none())
+                || m["type"] != "chat.create"
+            {
                 let _ = db.record_diagnostic(
                     None,
                     &store::diagnostics::DiagnosticEvent {
@@ -2350,7 +2377,9 @@ impl Workspace {
                         tool_name_for_digest: None,
                     },
                 );
-                return Err("请在普通对话中选择本机模型，明确指定要打开的网页。".into());
+                return Err(
+                    "后台窗口需要普通对话和明确的网址。远程模型需先在桌面端授权浏览器交互。".into(),
+                );
             }
             let intent = match web_intent {
                 Some(i) => i,
@@ -2397,7 +2426,7 @@ impl Workspace {
                     return Err(e);
                 }
             };
-            if let Err(e) = intent.check(&tools, local) {
+            if let Err(e) = intent.check(&tools, local || remote_browser.is_some()) {
                 let _ = db.record_diagnostic(
                     None,
                     &store::diagnostics::DiagnosticEvent {
@@ -2433,7 +2462,7 @@ impl Workspace {
                 );
             tools = filtered;
         }
-        let cruise_ticket = if offline_veto {
+        let cruise_ticket = if offline_veto || handoff {
             None
         } else {
             self.turn_cruise_ticket(&public, peer, m.get("native_expected_context").is_some())

@@ -24,6 +24,8 @@ use std::{
 use uuid::Uuid;
 
 mod outbound;
+mod page_reads;
+pub(in crate::host) use page_reads::PageReads;
 pub(super) const MAX_ACTIVE: usize = 32;
 const EXECUTE: Duration = Duration::from_secs(15);
 const DRAIN: Duration = Duration::from_secs(30);
@@ -97,6 +99,7 @@ struct Pending {
     terminal_outcome: Arc<AtomicU8>,
     remote_notice: Option<String>,
     handback_offered: bool,
+    page_offer: Option<page_reads::Offer>,
 }
 
 impl Pending {
@@ -149,6 +152,7 @@ impl Pending {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingConfirmationView {
     pub can_combine_handback: bool,
+    pub can_allow_page_reads: bool,
     pub material_handoff_step: Option<String>,
     pub(in crate::host) peer: u64,
     pub confirmation_id: String,
@@ -483,6 +487,7 @@ impl Calls {
                     })
                 );
                 Some(PendingConfirmationView {
+                    can_allow_page_reads: p.page_offer.is_some(),
                     can_combine_handback: p.handback_offered
                         && p.receiver.is_some()
                         && p.remote_notice.is_none()
@@ -634,6 +639,7 @@ impl Calls {
         confirmation_id: &str,
         approved: bool,
         stop_thread: bool,
+        page_reads: bool,
         db: Option<&crate::store::Store>,
     ) -> (Events, Option<String>) {
         let Some((peer, thread, nonce, requires_image_review, requires_takeover)) =
@@ -667,6 +673,7 @@ impl Calls {
             "confirmation_id": confirmation_id,
             "approved": approved && !stop_thread,
             "stop_thread": stop_thread,
+            "allow_task_page_reads": page_reads,
             "nonce_response": nonce,
         });
         let events = self.handle_with_store(peer, "security.confirmation.response", &msg, db);
@@ -856,6 +863,7 @@ impl Calls {
                 terminal_outcome: Arc::new(AtomicU8::new(crate::host::TERMINAL_NONE)),
                 remote_notice: None,
                 handback_offered: false,
+                page_offer: None,
             };
             return Ok((vec![self.issue(p, req, tx, now)], rx));
         }
@@ -917,6 +925,7 @@ impl Calls {
                     terminal_outcome: Arc::new(AtomicU8::new(crate::host::TERMINAL_NONE)),
                     remote_notice: None,
                     handback_offered: false,
+                    page_offer: None,
                 };
                 return Ok((vec![self.issue(p, req, tx, now)], rx));
             }
@@ -1452,6 +1461,7 @@ impl Calls {
                 terminal_outcome,
                 remote_notice,
                 handback_offered: false,
+                page_offer: None,
             },
         );
         vec![(peer, msg)]
@@ -1857,6 +1867,11 @@ impl Calls {
                     // Do NOT commit `dispatch_gate` here — `Host::commit_prepared_frames`
                     // persists the dispatch journal FIRST and atomically commits the gate
                     // right before wire send (P0-06).
+                    if let Some(offer) = p.page_offer.take()
+                        && msg["allow_task_page_reads"] == true
+                    {
+                        offer.accept(now);
+                    }
                     out.push(self.issue(p, req, tx, now));
                     out
                 } else {

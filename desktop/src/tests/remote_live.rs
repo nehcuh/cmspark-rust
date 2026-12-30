@@ -21,23 +21,60 @@ pub(crate) struct Probe {
     model: String,
     turn: usize,
     observed: Arc<Mutex<Observed>>,
+    browser_guard: Option<String>,
 }
 
 #[derive(Default)]
 struct Observed {
     posts: usize,
+    responses: usize,
     correct_request: bool,
     reported: bool,
     mismatch: bool,
+    tool_requests: Vec<Vec<&'static str>>,
 }
 
 impl Probe {
+    pub(crate) fn browser(model: String, guard: String) -> Self {
+        Self {
+            model,
+            turn: 0,
+            observed: Arc::default(),
+            browser_guard: Some(guard),
+        }
+    }
+    pub(crate) fn browser_counts(&self) -> (usize, usize, bool) {
+        let seen = self.observed.lock().unwrap();
+        (
+            seen.posts,
+            seen.responses,
+            seen.reported && !seen.mismatch && seen.correct_request,
+        )
+    }
+    pub(crate) fn browser_tools(&self) -> Vec<Vec<&'static str>> {
+        self.observed.lock().unwrap().tool_requests.clone()
+    }
+
     pub(crate) fn request(&self, bytes: &[u8]) {
         let mut seen = self.observed.lock().unwrap();
         seen.posts += 1;
         let Ok(body) = serde_json::from_slice::<Value>(bytes) else {
             return;
         };
+        if let Some(guard) = &self.browser_guard {
+            // The concurrent draft belongs to the other, synthetic tab.
+            // This hook runs before connecting to the live receiver.
+            assert!(
+                !String::from_utf8_lossy(bytes).contains(guard),
+                "unexpected daily-tab draft"
+            );
+            assert!(
+                body["model"] == self.model && seen.posts <= 16,
+                "unexpected model or request budget"
+            );
+            seen.correct_request = true;
+            return;
+        }
         let turns = &body["messages"];
         seen.correct_request = body["model"] == self.model
             && turns
@@ -61,8 +98,30 @@ impl Probe {
             .or_else(|| event["model"].as_str())
         {
             let mut seen = self.observed.lock().unwrap();
+            seen.responses += 1;
             seen.reported = true;
             seen.mismatch |= !id.eq_ignore_ascii_case(&self.model);
+            if self.browser_guard.is_some() {
+                let tools = event["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|block| block["type"] == "tool_use")
+                    .map(|block| match block["name"].as_str() {
+                        Some("get_page_text") => "get_page_text",
+                        Some("get_interactive_snapshot") => "get_interactive_snapshot",
+                        Some("get_visible_page_structure") => "get_visible_page_structure",
+                        Some("get_element_info") => "get_element_info",
+                        Some("wait_for") => "wait_for",
+                        Some("click") => "click",
+                        Some("list_tabs") => "list_tabs",
+                        Some("create_tab") => "create_tab",
+                        _ => "other",
+                    })
+                    .take(16)
+                    .collect();
+                seen.tool_requests.push(tools);
+            }
         }
     }
 }
@@ -244,6 +303,7 @@ fn anthropic_composer_switches_live_models(cx: &mut TestAppContext) {
             model: model.clone(),
             turn,
             observed: Arc::default(),
+            browser_guard: None,
         };
         cx.update_window(win, |_, w, cx| {
             w.render_frame(cx);
