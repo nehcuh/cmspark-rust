@@ -576,7 +576,9 @@ impl Workspace {
         });
         let title = cx.new(|cx| InputState::new(w, cx).placeholder("对话标题"));
         let base = cx.new(|cx| InputState::new(w, cx).default_value(endpoint.clone()));
-        let connection_state = connection::State::new(base.read(cx).value());
+        let mut connection_state = connection::State::new(base.read(cx).value());
+        // Only the saved loopback connection qualifies for on-demand discovery.
+        connection_state.discover_on_open = local.is_some() && !chosen.is_empty();
         let key = cx.new(|cx| {
             InputState::new(w, cx)
                 .masked(true)
@@ -594,6 +596,7 @@ impl Workspace {
             cx.new(|cx| InputState::new(w, cx).placeholder("在接管的隔离目标中输入文本…"));
         let editor = cx.weak_entity();
         let settings = cx.weak_entity();
+        let picker = cx.weak_entity();
         #[allow(unused_mut)]
         let mut subs = vec![
             ime::protect(&input, cx),
@@ -646,10 +649,20 @@ impl Workspace {
             w.observe(&base, cx, move |_, w, cx| {
                 let _ = settings.update(cx, |s, cx| s.address_changed(w, cx));
             }),
-            cx.subscribe(&model_query, |s, _, e, cx| {
-                if s.panel == Panel::Models && matches!(e, InputEvent::Change) {
-                    cx.notify();
-                }
+            w.subscribe(&model_query, cx, move |_, e: &InputEvent, w, cx| {
+                let _ = picker.update(cx, |s, cx| {
+                    if s.panel != Panel::Models {
+                        return;
+                    }
+                    match e {
+                        InputEvent::Change => cx.notify(),
+                        InputEvent::PressEnter {
+                            shift: false,
+                            secondary: false,
+                        } => s.confirm_model_query(w, cx),
+                        _ => {}
+                    }
+                });
             }),
             cx.subscribe(&title, |s, _, e, cx| {
                 if matches!(e, InputEvent::PressEnter { .. }) {
@@ -1131,6 +1144,18 @@ impl Workspace {
             }
         });
     }
+    // set_value leaves a multiline input at the start. Only move to the end
+    // on restoration or explicit append, never when refocusing a live draft.
+    fn reveal_draft_end(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            use component::input::RopeExt;
+            let end = input.text().offset_to_position(input.text().len());
+            input.set_cursor_position(end, w, cx);
+            // The previous layout may belong to a different conversation.
+            // GPUI clamps this offset to the wrapped content on the next layout.
+            input.set_scroll_y_f64(f64::from(f32::MIN), cx);
+        });
+    }
     fn load_draft(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.save = None;
         self.unread_draft = false;
@@ -1143,8 +1168,12 @@ impl Workspace {
         } else {
             self.drafts.get(&self.id()).cloned().unwrap_or_default()
         };
-        self.set_input(value.clone(), w, cx);
-        self.draft_taints = if value.is_empty() {
+        let empty = value.is_empty();
+        self.set_input(value, w, cx);
+        if !empty {
+            self.reveal_draft_end(w, cx);
+        }
+        self.draft_taints = if empty {
             store::taints::TaintSet::public()
         } else if let Some(db) = &self.local {
             db.draft_taints()
@@ -1669,6 +1698,8 @@ impl Workspace {
                     Ok(models) => {
                         self.connection = if self.connection_state.prefill_settings {
                             format!("已找到 {} 个模型，现用连接未更改。", models.len())
+                        } else if self.panel == Panel::Models && !models.is_empty() {
+                            String::new()
                         } else {
                             format!("已连接，找到 {} 个模型", models.len())
                         };
@@ -1681,6 +1712,7 @@ impl Workspace {
                             self.model
                                 .update(cx, |i, cx| i.set_value(models[0].clone(), w, cx));
                         }
+                        self.connection_state.discover_on_open = false;
                         self.models = models;
                     }
                     Err(e) => {
@@ -1753,7 +1785,11 @@ impl Workspace {
         if let Some(db) = &self.local {
             match db.list(&q, self.archived) {
                 Ok(rows) => {
-                    self.history_view.sync(&rows);
+                    self.history_view.sync(
+                        &rows,
+                        db.selected,
+                        self.archived || !store::ThreadLookup::list_query(&q).is_empty(),
+                    );
                     self.rows = rows;
                     #[cfg(feature = "native-runtime")]
                     self.sync_filtered_project();
@@ -1776,7 +1812,11 @@ impl Workspace {
         if let Some(db) = &self.local
             && let Ok(rows) = db.with_nonblocking_busy_timeout_ref(|db| db.list(&q, self.archived))
         {
-            self.history_view.sync(&rows);
+            self.history_view.sync(
+                &rows,
+                db.selected,
+                self.archived || !store::ThreadLookup::list_query(&q).is_empty(),
+            );
             self.rows = rows;
             self.sync_filtered_project();
         }
@@ -1834,6 +1874,7 @@ impl Workspace {
         if self.active() || !self.notice.is_empty() {
             return;
         }
+        self.history_view.leave_focus();
         if self.archived || !self.search.read(cx).value().is_empty() {
             self.archived = false;
             self.search.update(cx, |s, cx| s.set_value("", w, cx));

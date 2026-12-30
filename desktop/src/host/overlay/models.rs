@@ -28,7 +28,7 @@ impl Workspace {
         self.studio.quick.token == Some(token)
             && !self.studio.quitting
             && !self.studio.migration.busy()
-            && !self.busy()
+            && !self.has_active_model_work()
             && !self.linked()
             && self.local.is_some()
             && self.connection_state.request.is_none()
@@ -133,13 +133,7 @@ impl Overlay {
                         {
                             return Err("请核对模型 ID，勿输入密钥。".into());
                         }
-                        let previous = app.chosen.clone();
-                        app.model
-                            .update(cx, |i, cx| i.set_value(name.clone(), window, cx));
-                        app.update_connection(true, false, window, cx);
-                        if app.chosen != name {
-                            app.model
-                                .update(cx, |i, cx| i.set_value(previous, window, cx));
+                        if !app.switch_chat_model(&name, false, window, cx) {
                             return Err("模型未切换，请在主窗口检查连接。".into());
                         }
                     } else {

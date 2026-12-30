@@ -618,8 +618,11 @@ mod tests {
             app.update(cx, |s, cx| {
                 s.model.update(cx, |m, cx| m.set_value("before", w, cx));
                 s.settings(true, w, cx);
+                s.models = vec!["startup-only".into()];
             });
             w.render_frame(cx);
+            w.click("composer", cx);
+            w.input("换型号后再发", cx);
             w.click("choose", cx);
         })
         .unwrap();
@@ -645,6 +648,45 @@ mod tests {
                 Some("before")
             );
             assert!(!s.approved(cx));
+            assert_eq!(s.input.read(cx).value().as_ref(), "换型号后再发");
+            assert!(!s.models.iter().any(|m| m == "startup-only"));
+        });
+        // Choosing a different model on the temporary connection must not
+        // promote that address or model to the next launch's defaults.
+        cx.update_window(win, |_, w, cx| {
+            w.render_frame(cx);
+            w.click("choose", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(win, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("chat-pick-model", 0usize)).is_none());
+            w.click("model-filter", cx);
+            w.input("saved-local-fast", cx);
+            w.render_frame(cx);
+            w.click("picker-apply", cx);
+        })
+        .unwrap();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let s = app.read(cx);
+            assert!(s.panel == Panel::None && s.page == Page::Chat);
+            assert_eq!(s.chosen, "saved-local-fast");
+            assert_eq!(s.model.read(cx).value().as_ref(), "saved-local-fast");
+            let live = s.active_endpoint().unwrap();
+            assert_eq!(live.base(), "http://127.0.0.1:9999/v1");
+            assert!(live.mentions_credential("synthetic-local"));
+            assert_eq!(s.input.read(cx).value().as_ref(), "换型号后再发");
+            assert_eq!(s.count(), 0);
+            let db = s.local.as_ref().unwrap();
+            assert_eq!(db.draft().unwrap(), "换型号后再发");
+            assert_eq!(
+                db.get("base").unwrap().as_deref(),
+                Some(crate::DEFAULT_BASE)
+            );
+            assert_eq!(db.get("model").unwrap().as_deref(), Some("before"));
         });
     }
     #[gpui_kit::test]

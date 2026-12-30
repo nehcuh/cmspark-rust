@@ -28,6 +28,11 @@ pub struct State {
     pub(crate) generation: Arc<()>,
     pub request: Option<Arc<AtomicBool>>,
     pub(super) prefill_settings: bool,
+    // The catalog can be refreshed independently of the active receiver.
+    // Never transfer recent choices to another address, protocol or key.
+    pub(crate) recent: Vec<String>,
+    pub(crate) temporary: bool,
+    pub(crate) discover_on_open: bool,
     address: String,
     approval: Option<Approval>,
     draft: Option<Draft>,
@@ -45,6 +50,9 @@ impl State {
             provider: Provider::Local,
             request: None,
             prefill_settings: false,
+            recent: Vec::new(),
+            temporary: false,
+            discover_on_open: false,
             approval: None,
             draft: None,
             edit_generation: Arc::new(()),
@@ -68,6 +76,9 @@ impl State {
         self.generation = Arc::new(());
         self.edit_generation = Arc::new(());
         self.draft = None;
+        self.recent.clear();
+        self.discover_on_open = false;
+        self.temporary = false;
         self.cancel_list();
         self.approval = None;
         self.revoke_active();
@@ -520,6 +531,43 @@ impl Workspace {
         self.update_connection(save, true, w, cx);
     }
 
+    /// Both composers change the same receiver. A temporary connection must
+    /// remain temporary even when a second model is chosen on it.
+    pub(crate) fn switch_chat_model(
+        &mut self,
+        name: &str,
+        return_to_chat: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.can_pick_model() || self.connection_state.request.is_some() {
+            return false;
+        }
+        if self.chosen == name && !name.is_empty() && self.active_endpoint().is_ok() {
+            if return_to_chat {
+                self.page(Page::Chat, w, cx);
+            }
+            return true;
+        }
+        self.model
+            .update(cx, |m, cx| m.set_value(name.to_owned(), w, cx));
+        #[cfg(feature = "native-runtime")]
+        let activation = if self.connection_state.temporary {
+            Activation::ThisRun
+        } else {
+            Activation::Apply
+        };
+        #[cfg(not(feature = "native-runtime"))]
+        let activation = Activation::Apply;
+        self.resolve_connection(true, return_to_chat, activation, w, cx);
+        if self.chosen != name || name.is_empty() {
+            self.model
+                .update(cx, |m, cx| m.set_value(self.chosen.clone(), w, cx));
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn apply_connection_draft(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.resolve_connection(true, true, Activation::ReviewSwitch, w, cx);
     }
@@ -611,10 +659,10 @@ impl Workspace {
                 cx.notify();
                 return;
             }
-            let unchanged = self.chosen == name
-                && self
-                    .active_endpoint()
-                    .is_ok_and(|current| current.same_connection(&endpoint));
+            let same_service = self
+                .active_endpoint()
+                .is_ok_and(|current| current.same_connection(&endpoint));
+            let unchanged = self.chosen == name && same_service;
             if matches!(activation, Activation::ReviewSwitch)
                 && !unchanged
                 && !self.chosen.is_empty()
@@ -697,6 +745,21 @@ impl Workspace {
                 cx.notify();
                 return;
             }
+            let state = &mut self.connection_state;
+            state.temporary =
+                !local || !matches!(activation, Activation::Apply | Activation::ReviewSwitch);
+            state.discover_on_open = false;
+            if !same_service {
+                state.recent.clear();
+            }
+            // Only remember committed choices. A failed save leaves both
+            // the editor and the previous model ordering intact.
+            if same_service && !self.chosen.is_empty() && !state.recent.contains(&self.chosen) {
+                state.recent.push(self.chosen.clone());
+            }
+            state.recent.retain(|id| id != &name);
+            state.recent.insert(0, name.clone());
+            state.recent.truncate(6);
             if !unchanged {
                 self.connection_state.generation = Arc::new(());
                 self.connection_state.revoke_active();

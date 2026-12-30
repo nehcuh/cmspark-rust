@@ -1562,6 +1562,73 @@ fn picker_manual_entry_and_cancel_preserve_draft_on_small_window(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn picker_resolves_one_match_and_keeps_the_committed_model_when_edit_fails(
+    cx: &mut TestAppContext,
+) {
+    let (win, app) = fixture(cx, false);
+    cx.update_window(win, |_, w, cx| {
+        app.update(cx, |s, cx| {
+            s.model.update(cx, |i, cx| i.set_value("old-pro", w, cx));
+            s.settings(true, w, cx);
+            s.models = vec!["Other".into(), "Beta-Large".into(), "old-pro".into()];
+        });
+        w.render_frame(cx);
+        w.click("composer", cx);
+        w.input("草稿里保留原文", cx);
+        w.click("choose", cx);
+        w.render_frame(cx);
+        w.click("model-filter", cx);
+        w.input("beta", cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    // Input events are delivered after the current window update.
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        let s = app.read(cx);
+        assert_eq!(s.chosen, "Beta-Large");
+        assert_eq!(s.connection_state.recent, ["Beta-Large", "old-pro"]);
+        assert_eq!(s.local.as_ref().unwrap().draft().unwrap(), "草稿里保留原文");
+        assert_eq!(s.count(), 0);
+        w.click("choose", cx);
+        w.render_frame(cx);
+        assert!(
+            w.find(("chat-pick-model", 2usize)).bounds().top()
+                < w.find(("chat-pick-model", 0usize)).bounds().top()
+        );
+        w.click("model-filter", cx);
+        w.input("o", cx);
+        w.press("enter", cx);
+    })
+    .unwrap();
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(app.read(cx).panel == super::Panel::Models);
+        w.press("escape", cx);
+    })
+    .unwrap();
+    cx.update_window(win, |_, w, cx| {
+        w.render_frame(cx);
+        w.click("choose", cx);
+        w.render_frame(cx);
+        app.update(cx, |s, cx| {
+            s.model_query
+                .update(cx, |i, cx| i.set_value("x".repeat(513), w, cx))
+        });
+        w.render_frame(cx);
+        w.click("picker-apply", cx);
+        w.render_frame(cx);
+        let s = app.read(cx);
+        assert_eq!(s.chosen, "Beta-Large");
+        assert_eq!(s.model.read(cx).value().as_ref(), "Beta-Large");
+        assert_eq!(s.input.read(cx).value().as_ref(), "草稿里保留原文");
+        assert_eq!(s.count(), 0);
+        assert!(s.panel == super::Panel::Models);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn picker_fetch_search_and_use_one_model_from_loopback(cx: &mut TestAppContext) {
     use std::io::Write;
     let (win, app) = fixture(cx, false);

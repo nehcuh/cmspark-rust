@@ -10,20 +10,52 @@ enum Mode {
     Related,
 }
 
+// Identical words in a deliberate folder and an inferred title must never
+// merge. A project scopes weak title matches, not explicit cross-project tags.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum Reason {
+    Folder(String),
+    Tag(String),
+    Title(String, Option<String>),
+}
+
+impl Reason {
+    fn label(&self, project: Option<&str>) -> String {
+        match self {
+            Self::Folder(s) => format!("主题 · {s}"),
+            Self::Tag(s) => format!("标签 · {s}"),
+            Self::Title(s, _) => match project {
+                Some(p) => format!("标题 · {s} · {p}"),
+                None => format!("标题 · {s}"),
+            },
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Section {
     Project(String),
     Outside,
     Date(&'static str),
-    Topic(String),
+    Related(Reason),
+    Anchor,
     Other,
+}
+
+struct Focus {
+    anchor: i64,
+    matches: HashMap<i64, Reason>,
 }
 
 pub(crate) struct State {
     mode: Mode,
     folded: HashSet<Section>,
-    related: HashMap<i64, String>,
+    related: HashMap<i64, Reason>,
+    neighbors: HashSet<i64>,
+    focus: Option<Focus>,
+    filtering: bool,
     pub(super) scroll: gpui_kit::ScrollHandle,
+    pub(super) long_scroll: gpui_kit::UniformListScrollHandle,
     reveal: std::cell::Cell<bool>,
 }
 
@@ -35,14 +67,20 @@ impl State {
             _ if cfg!(feature = "native-runtime") => Mode::Projects,
             _ => Mode::Time,
         };
+        let long_scroll = gpui_kit::UniformListScrollHandle::new();
         let mut view = Self {
             mode,
             folded: HashSet::new(),
             related: HashMap::new(),
-            scroll: gpui_kit::ScrollHandle::new(),
+            neighbors: HashSet::new(),
+            focus: None,
+            filtering: false,
+            // Share the offset when folding or filtering crosses the threshold.
+            scroll: long_scroll.0.borrow().base_handle.clone(),
+            long_scroll: long_scroll.clone(),
             reveal: std::cell::Cell::new(false),
         };
-        view.sync(rows);
+        view.sync(rows, 0, false);
         view
     }
 
@@ -58,108 +96,329 @@ impl State {
                 self.related
                     .get(&row.id)
                     .cloned()
-                    .map_or(Section::Other, Section::Topic),
+                    .map_or(Section::Other, Section::Related),
             ),
         }
     }
 
+    pub(crate) fn leave_focus(&mut self) {
+        self.focus = None;
+    }
+
+    fn focus_for(&self, selected: i64) -> Option<&Focus> {
+        self.focus
+            .as_ref()
+            .filter(|f| f.anchor == selected || f.matches.contains_key(&selected))
+    }
+
     /// Refresh only when the history changes, never on animation frames.
-    pub(crate) fn sync(&mut self, rows: &[store::Thread]) {
-        self.related.clear();
-        if self.mode != Mode::Related {
-            return;
+    /// During search the store has already ranked a subset. Do not infer
+    /// different relationships from whichever rows survived the filter.
+    pub(crate) fn sync(&mut self, rows: &[store::Thread], selected: i64, filtering: bool) {
+        let previously_filtered = std::mem::replace(&mut self.filtering, filtering);
+        if self.mode != Mode::Related || filtering {
+            self.focus = None;
+            self.related.clear();
+            self.neighbors.clear();
+            if filtering && !previously_filtered {
+                self.scroll.set_offset(Default::default());
+            }
+        } else {
+            let anchor = self.focus_for(selected).map(|f| f.anchor);
+            self.index(rows, anchor);
         }
-        // Respect explicit folders. Match shared manual and digest tags
-        // before trying any fallback for conversations with no common tag.
-        let mut counts = HashMap::new();
-        let mut candidates = vec![];
+        // Clearing a search restores the selection in every view, including
+        // a hit inside a previously collapsed project.
+        if previously_filtered
+            && !filtering
+            && let Some(row) = rows.iter().find(|r| r.id == selected)
+        {
+            if let Some(section) = self.group(row) {
+                self.folded.remove(&section);
+            }
+            self.reveal.set(true);
+        }
+    }
+
+    fn index(&mut self, rows: &[store::Thread], anchor: Option<i64>) {
+        self.related.clear();
+        self.neighbors.clear();
+        self.focus = anchor.map(|anchor| Focus {
+            anchor,
+            matches: HashMap::new(),
+        });
+        let mut buckets: HashMap<Reason, Vec<i64>> = HashMap::new();
         for r in rows {
+            let mut add = |reason| {
+                let members = buckets.entry(reason).or_default();
+                // Tags can occur both on the thread and in its saved digest.
+                if members.last() != Some(&r.id) {
+                    members.push(r.id);
+                }
+            };
             if let Some(folder) = r.folder.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-                self.related.insert(r.id, folder.to_owned());
+                add(Reason::Folder(folder.to_owned()));
+            } else {
+                for term in title_terms(&r.title) {
+                    add(Reason::Title(term, r.project_id.clone()));
+                }
+            }
+            for tag in r.tags.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                add(Reason::Tag(tag.to_lowercase()));
+            }
+        }
+        // Resolve whole buckets in a deterministic order. An earlier broad
+        // word must not split a more specific match into two singletons.
+        let mut groups: Vec<_> = buckets
+            .into_iter()
+            .filter(|(key, ids)| ids.len() > 1 || matches!(key, Reason::Folder(_)))
+            .collect();
+        let order = |key: &Reason, size: usize| {
+            let (kind, len) = match key {
+                Reason::Folder(_) => (0, 0),
+                Reason::Tag(_) => (1, 0),
+                Reason::Title(term, _) => (2, term.len()),
+            };
+            (kind, std::cmp::Reverse(len), size)
+        };
+        groups.sort_unstable_by(|(a, left), (b, right)| {
+            order(a, left.len())
+                .cmp(&order(b, right.len()))
+                .then_with(|| a.cmp(b))
+        });
+        for (key, ids) in groups {
+            if ids.len() > 1 {
+                self.neighbors.extend(ids.iter().copied());
+                // Preserve secondary links in the focused view even if a
+                // stronger primary heading owns either conversation.
+                if let Some(f) = &mut self.focus
+                    && ids.contains(&f.anchor)
+                {
+                    for &id in &ids {
+                        if id != f.anchor {
+                            f.matches.entry(id).or_insert_with(|| key.clone());
+                        }
+                    }
+                }
+            }
+            if !matches!(key, Reason::Folder(_))
+                && ids
+                    .iter()
+                    .filter(|id| !self.related.contains_key(*id))
+                    .take(2)
+                    .count()
+                    < 2
+            {
                 continue;
             }
-            let mut seen = HashSet::new();
-            let mut keys: Vec<_> = r
-                .tags
-                .iter()
-                .map(|s| s.trim().to_lowercase())
-                .filter(|s| !s.is_empty())
-                .map(|s| format!("#{s}"))
-                .collect();
-            keys.extend(title_terms(&r.title));
-            keys.retain(|k| seen.insert(k.clone()));
-            for k in &keys {
-                *counts.entry(k.clone()).or_insert(0usize) += 1;
-            }
-            candidates.push((r.id, keys));
-        }
-        for (id, keys) in candidates {
-            if let Some(term) = keys.into_iter().find(|k| counts[k] > 1) {
-                self.related.insert(id, term);
+            for id in ids {
+                self.related.entry(id).or_insert_with(|| key.clone());
             }
         }
-        // If the other candidate chose a stronger group, do not leave
-        // this one in a one-row inferred "cluster".
-        let mut assigned = HashMap::new();
-        for term in self.related.values() {
-            *assigned.entry(term.clone()).or_insert(0usize) += 1;
-        }
-        for row in rows {
-            if row.folder.as_deref().is_none_or(|s| s.trim().is_empty())
-                && self.related.get(&row.id).is_some_and(|t| assigned[t] == 1)
-            {
-                self.related.remove(&row.id);
-            }
+        if self.focus.as_ref().is_some_and(|f| f.matches.is_empty()) {
+            self.focus = None;
         }
     }
 }
 
-// Native threads often have neither tags nor summaries. Permit a literal
-// repeated, specific title fragment, never a match based on recency alone.
+// Prefer literal phrases to arbitrary sliding windows. Strip request
+// boilerplate before extracting a bounded number of prefixes per phrase.
 fn title_terms(title: &str) -> Vec<String> {
-    let title = title.chars().take(72).collect::<String>();
-    let mut terms = vec![];
-    for word in title.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if word.len() >= 4 && word.chars().any(|c| c.is_ascii_alphabetic()) {
-            let word = word.to_ascii_lowercase();
+    let text = title.chars().take(72).collect::<String>();
+    let mut out = Vec::new();
+    let han = |c: char| ('\u{4e00}'..='\u{9fff}').contains(&c);
+    for mut phrase in text.split(|c: char| !han(c)).filter(|s| !s.is_empty()) {
+        while let Some(rest) = [
+            "请问", "请", "帮我", "帮忙", "麻烦", "一下", "如何", "怎么", "继续", "现在", "我们",
+            "你看", "看下", "能否", "可以", "需要", "关于", "分析", "整理", "核对", "检查", "总结",
+            "介绍", "搜索", "查找", "查询", "阅读", "改进", "优化", "解释", "编写", "导出", "生成",
+            "对比", "比较",
+        ]
+        .iter()
+        .find_map(|p| phrase.strip_prefix(*p))
+        {
+            phrase = rest;
+        }
+        // Ignore requests about the form of the reply and generic questions.
+        // Do this before prefix extraction so a truncated instruction cannot
+        // become a heading. Other phrases in the same title are still usable.
+        if [
+            "只回答",
+            "只回复",
+            "只返回",
+            "只输出",
+            "只给",
+            "仅回答",
+            "仅回复",
+            "仅返回",
+            "仅输出",
+            "仅给",
+            "用一句话",
+            "用中文",
+            "用英文",
+            "直接回答",
+            "直接给",
+            "简短回答",
+            "简要回答",
+            "简洁回答",
+            "不要解释",
+            "等于多少",
+            "是多少",
+            "有多少",
+            "是什么",
+            "为什么",
+            "怎么办",
+            "有什么",
+            "有哪些",
+        ]
+        .iter()
+        .any(|p| phrase.starts_with(p))
+        {
+            continue;
+        }
+        // Prefer a complete short phrase when two titles share it.
+        // Every Han scalar in the selected range occupies three UTF-8 bytes.
+        let length = phrase.len() / 3;
+        for width in (4..=length.min(12)).filter(|w| *w == length || w % 2 == 0) {
+            let prefix = &phrase[..width * 3];
             if !matches!(
-                word.as_str(),
-                "http"
-                    | "https"
-                    | "please"
-                    | "what"
-                    | "this"
-                    | "with"
-                    | "from"
-                    | "help"
-                    | "your"
-                    | "about"
-                    | "that"
+                prefix,
+                "使用方法"
+                    | "解决方案"
+                    | "方案设计"
+                    | "工作总结"
+                    | "详细介绍"
+                    | "主要内容"
+                    | "编程语言"
+                    | "官方网站"
             ) {
-                terms.push(word);
+                out.push(prefix.to_owned());
             }
         }
     }
-    for word in title.split(|c: char| !('\u{4e00}'..='\u{9fff}').contains(&c)) {
-        let chars = word.chars().collect::<Vec<_>>();
-        for part in chars.windows(4) {
-            let key: String = part.iter().collect();
-            if ![
-                "请", "帮", "如何", "继续", "现在", "我们", "你看", "能否", "可以", "需要", "关于",
-            ]
-            .iter()
-            .any(|prefix| key.starts_with(*prefix))
-            {
-                terms.push(key);
-            }
+    // A shared product token alone ("CMspark …") is not a topic. Use a
+    // second word or an exact standalone name, ignoring ASCII case.
+    let mut words = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| {
+            w.len() >= 2
+                && w.bytes().any(|b| b.is_ascii_alphabetic())
+                && !matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "http"
+                        | "https"
+                        | "please"
+                        | "what"
+                        | "this"
+                        | "with"
+                        | "from"
+                        | "help"
+                        | "your"
+                        | "about"
+                        | "that"
+                        | "the"
+                        | "how"
+                        | "to"
+                        | "and"
+                        | "for"
+                )
+        });
+    if let Some(first) = words.next() {
+        if let Some(next) = words.next() {
+            out.push(format!("{first} {next}").to_ascii_lowercase());
+        } else if first.len() >= 4 && text.trim() == first {
+            out.push(first.to_ascii_lowercase());
         }
     }
-    terms
+    out
 }
 
-pub(super) enum Item<'a> {
-    Heading(AnyElement),
-    Chat(String, String, bool, bool, Option<&'a store::HistoryHit>),
+// Only the visible range should create buttons or accessibility nodes in
+// large histories. Store a row locator instead of duplicating transcript hits.
+pub(super) const VIRTUALIZE_AFTER: usize = 64;
+pub(super) enum Item {
+    Heading(Heading),
+    Chat(String, usize),
+    More,
+}
+
+#[derive(Clone)]
+pub(super) struct Heading {
+    section: Section,
+    title: String,
+    count: usize,
+    folded: bool,
+    index: usize,
+    collapsible: bool,
+}
+
+impl Heading {
+    pub(super) fn render(&self, cx: &Context<Workspace>) -> AnyElement {
+        let Self {
+            section,
+            title,
+            count,
+            folded,
+            index,
+            collapsible,
+        } = self.clone();
+        if !collapsible {
+            muted(title, cx)
+                .w_full()
+                .truncate()
+                .flex_none()
+                .px_3()
+                .pt_3()
+                .pb_1()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .into_any_element()
+        } else {
+            Button::new(("history-group", index))
+                .ghost()
+                .w_full()
+                .h(px(29.))
+                .flex_none()
+                .px_2()
+                .gap_1p5()
+                .justify_start()
+                .text_color(cx.theme().secondary_foreground)
+                .accessibility_label(format!(
+                    "{}{}，{count} 条对话",
+                    if folded { "展开" } else { "收起" },
+                    title
+                ))
+                .tooltip(title.clone())
+                .child(
+                    icon(if folded {
+                        "chevron-right"
+                    } else {
+                        "chevron-down"
+                    })
+                    .size(px(13.)),
+                )
+                .when(matches!(section, Section::Project(_)), |b| {
+                    b.child(icon("folder").size(px(14.)))
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title),
+                )
+                .child(muted(count.to_string(), cx).text_size(px(11.5)))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if !s.history_view.folded.remove(&section) {
+                        s.history_view.folded.insert(section.clone());
+                    }
+                    cx.notify();
+                }))
+                .into_any_element()
+        }
+    }
 }
 
 impl Workspace {
@@ -175,7 +434,7 @@ impl Workspace {
         }
     }
 
-    pub(super) fn scroll_history_to_selection(&self, rows: &[Item<'_>], selected: &str) {
+    pub(super) fn scroll_history_to_selection(&self, rows: &[Item], selected: &str) {
         if self.history_view.reveal.take()
             && let Some(i) = rows
                 .iter()
@@ -185,7 +444,18 @@ impl Workspace {
             let start = rows[..i]
                 .iter()
                 .rposition(|item| matches!(item, Item::Heading(_)));
-            if let Some(start) = start.filter(|h| i - h <= 2) {
+            let nearby = start.filter(|h| i - h <= 2);
+            if rows.len() > VIRTUALIZE_AFTER {
+                if let Some(start) = nearby {
+                    self.history_view
+                        .long_scroll
+                        .scroll_to_item_strict(start, ScrollStrategy::Top);
+                } else {
+                    self.history_view
+                        .long_scroll
+                        .scroll_to_item(i, ScrollStrategy::Nearest);
+                }
+            } else if let Some(start) = nearby {
                 self.history_view.scroll.scroll_to_top_of_item(start);
             } else {
                 self.history_view.scroll.scroll_to_item(i);
@@ -215,7 +485,7 @@ impl Workspace {
                 "related",
                 "history-related",
                 "关联",
-                "仅在本机按已有分组、共同标签和标题相同片段整理，不会改变项目",
+                "优先使用已有主题和标签，同项目内再按标题词组关联。只在本机整理",
             ),
         ] {
             if mode == Mode::Projects && !cfg!(feature = "native-runtime") {
@@ -247,7 +517,10 @@ impl Workspace {
                             return;
                         }
                         s.history_view.mode = mode;
-                        s.history_view.sync(&s.rows);
+                        let selected = s.local.as_ref().map_or(0, |db| db.selected);
+                        let filtering =
+                            !store::ThreadLookup::list_query(&s.search.read(cx).value()).is_empty();
+                        s.history_view.sync(&s.rows, selected, filtering);
                         s.reveal_history_selection();
                         if let Some(db) = &s.local
                             && let Err(e) = db.set("history_view", key)
@@ -258,14 +531,67 @@ impl Workspace {
                     })),
             );
         }
-        buttons
+        let selected = self.local.as_ref().map_or(0, |db| db.selected);
+        if self.history_view.mode != Mode::Related || selected == 0 || self.history_view.filtering {
+            return buttons;
+        }
+        let focused = self.history_view.focus_for(selected).is_some();
+        if !focused && !self.history_view.neighbors.contains(&selected) {
+            return v_flex().flex_none().w_full().child(buttons).child(
+                muted("当前对话暂无关联", cx)
+                    .px_3()
+                    .pt_2()
+                    .text_size(px(12.)),
+            );
+        }
+        let label = if focused {
+            "查看全部对话"
+        } else {
+            "只看与当前对话相关"
+        };
+        v_flex().flex_none().w_full().gap_1().child(buttons).child(
+            Button::new("history-focus-related")
+                .ghost()
+                .small()
+                .w_full()
+                .justify_start()
+                .text_color(cx.theme().primary)
+                .icon(icon(if focused { "chevron-left" } else { "search" }).size(px(13.)))
+                .label(label)
+                .accessibility_label(label)
+                .tooltip(if focused {
+                    "返回全部对话，定位到正在阅读的这一条"
+                } else {
+                    "包括同主题、共用标签或同项目标题相似的对话。点开另一条不会改变查找起点。"
+                })
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if s.local.as_ref().map(|db| db.selected) != Some(selected)
+                        || s.history_view.mode != Mode::Related
+                        || s.history_view.filtering
+                    {
+                        return;
+                    }
+                    if focused {
+                        s.history_view.leave_focus();
+                        s.reveal_history_selection();
+                    } else {
+                        s.history_view.index(&s.rows, Some(selected));
+                        s.history_view.scroll.set_offset(Default::default());
+                    }
+                    cx.notify();
+                })),
+        )
     }
 
-    pub(super) fn history_items(&self, cx: &Context<Self>) -> Vec<Item<'_>> {
+    pub(super) fn history_items(&self, cx: &Context<Self>) -> Vec<Item> {
         let today = chrono::Local::now().date_naive();
         let yesterday = (today - chrono::Days::new(1)).to_string();
         let today = today.to_string();
         let searching = !store::ThreadLookup::list_query(&self.search.read(cx).value()).is_empty();
+        let focus = self
+            .local
+            .as_ref()
+            .and_then(|db| self.history_view.focus_for(db.selected));
         let date_section = |date: &str, pinned: bool| {
             Section::Date(if self.archived {
                 "已归档"
@@ -283,14 +609,15 @@ impl Workspace {
         };
         // Keep database order within a group, including pins and exact
         // public ID searches. Never identify a project by its display name.
-        let mut groups: Vec<(Section, String, Vec<Item<'_>>)> = vec![];
+        let mut groups: Vec<(Section, String, Vec<Item>)> = vec![];
         let mut positions = HashMap::new();
         let mut push = |section: Section, project: Option<&str>, row| {
             let i = *positions.entry(section.clone()).or_insert_with(|| {
                 let name = match &section {
                     Section::Project(_) => project.unwrap_or("原项目不可用").to_owned(),
                     Section::Outside => "项目外".to_owned(),
-                    Section::Topic(name) => name.clone(),
+                    Section::Related(reason) => reason.label(project),
+                    Section::Anchor => "起始对话".to_owned(),
                     Section::Other => "其他对话".to_owned(),
                     Section::Date(name) => name.to_string(),
                 };
@@ -301,17 +628,27 @@ impl Workspace {
         };
         if self.linked() {
             // Development Companion only supplies a legacy title projection.
-            for r in &self.client.threads {
+            for (i, r) in self.client.threads.iter().enumerate() {
                 push(
                     date_section(r.updated_at.get(..10).unwrap_or_default(), false),
                     None,
-                    Item::Chat(r.id.clone(), r.title.clone(), false, false, None),
+                    Item::Chat(r.id.clone(), i),
                 );
             }
         } else {
-            for r in &self.rows {
+            for (i, r) in self.rows.iter().enumerate() {
                 let section = if self.archived {
                     Section::Date("已归档")
+                } else if searching && self.history_view.mode == Mode::Related {
+                    Section::Date("搜索结果")
+                } else if let Some(f) = focus {
+                    if r.id == f.anchor {
+                        Section::Anchor
+                    } else if let Some(key) = f.matches.get(&r.id) {
+                        Section::Related(key.clone())
+                    } else {
+                        continue;
+                    }
                 } else {
                     self.history_view
                         .group(r)
@@ -320,18 +657,16 @@ impl Workspace {
                 push(
                     section,
                     r.project.as_deref(),
-                    Item::Chat(
-                        r.id.to_string(),
-                        r.title.clone(),
-                        r.pinned,
-                        r.interrupted,
-                        r.hit.as_ref(),
-                    ),
+                    Item::Chat(r.id.to_string(), i),
                 );
             }
         }
         if !searching {
-            groups.sort_by_key(|(k, _, _)| matches!(k, Section::Outside | Section::Other));
+            groups.sort_by_key(|(k, _, _)| match k {
+                Section::Anchor => 0,
+                Section::Outside | Section::Other => 2,
+                _ => 1,
+            });
         }
         let mut project_counts = HashMap::new();
         for (section, title, _) in &groups {
@@ -347,67 +682,23 @@ impl Workspace {
                 title = format!("{title} · {}", id.chars().take(8).collect::<String>());
             }
             let count = rows.len();
-            let folded = !searching && self.history_view.folded.contains(&section);
-            let heading = if searching || matches!(section, Section::Date(_)) {
-                muted(title, cx)
-                    .w_full()
-                    .truncate()
-                    .flex_none()
-                    .px_3()
-                    .pt_3()
-                    .pb_1()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .into_any_element()
-            } else {
-                Button::new(("history-group", index))
-                    .ghost()
-                    .w_full()
-                    .h(px(29.))
-                    .flex_none()
-                    .px_2()
-                    .gap_1p5()
-                    .justify_start()
-                    .text_color(cx.theme().secondary_foreground)
-                    .accessibility_label(format!(
-                        "{}{}，{count} 条对话",
-                        if folded { "展开" } else { "收起" },
-                        title
-                    ))
-                    .tooltip(title.clone())
-                    .child(
-                        icon(if folded {
-                            "chevron-right"
-                        } else {
-                            "chevron-down"
-                        })
-                        .size(px(13.)),
-                    )
-                    .when(matches!(section, Section::Project(_)), |b| {
-                        b.child(icon("folder").size(px(14.)))
-                    })
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(title),
-                    )
-                    .child(muted(count.to_string(), cx).text_size(px(11.5)))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if !s.history_view.folded.remove(&section) {
-                            s.history_view.folded.insert(section.clone());
-                        }
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            };
-            items.push(Item::Heading(heading));
+            let folded =
+                !searching && focus.is_none() && self.history_view.folded.contains(&section);
+            let collapsible = !searching && focus.is_none() && !matches!(section, Section::Date(_));
+            items.push(Item::Heading(Heading {
+                section,
+                title,
+                count,
+                folded,
+                index,
+                collapsible,
+            }));
             if !folded {
                 items.extend(rows);
             }
+        }
+        if self.linked() && self.client.truncated {
+            items.push(Item::More);
         }
         items
     }
@@ -415,7 +706,7 @@ impl Workspace {
 
 #[cfg(all(test, feature = "native-runtime"))]
 mod tests {
-    use super::{Mode, Section, State};
+    use super::{Mode, Reason, Section, State};
     use crate::Store;
     use gpui_kit::{AppContext, TestAppContext, test::TestWindowExt};
 
@@ -445,10 +736,16 @@ mod tests {
         )
         .unwrap();
         let groups = State::new(Some("related"), &db.list("", false).unwrap()).related;
-        assert_eq!(groups[&first], "会议纪要");
+        assert_eq!(groups[&first], Reason::Title("会议纪要".into(), None));
         assert_eq!(groups[&first], groups[&second]);
-        assert_eq!(groups[&folder], "记录");
-        assert_eq!(groups.values().filter(|v| v.as_str() == "#物流").count(), 2);
+        assert_eq!(groups[&folder], Reason::Folder("记录".into()));
+        assert_eq!(
+            groups
+                .values()
+                .filter(|v| matches!(v, Reason::Tag(t) if t == "物流"))
+                .count(),
+            2
+        );
         assert!(!groups.contains_key(&solo));
         db.select(first).unwrap();
         db.archive(true).unwrap();
@@ -457,6 +754,236 @@ mod tests {
                 .related
                 .contains_key(&second)
         );
+    }
+
+    #[test]
+    fn title_matches_respect_section_kind_project_and_specific_phrase() {
+        let terms = super::title_terms("请用中文简短回答，城市更新规划");
+        assert_eq!(terms, ["城市更新", "城市更新规划"]);
+        assert!(super::title_terms("请只返回列表，谁？").is_empty());
+        let mut db = Store::memory();
+        let a = completed(&mut db, "CMspark 会议纪要整理");
+        let b = completed(&mut db, "CMspark 会议纪要导出");
+        let other = completed(&mut db, "CMspark 浏览器配对");
+        let folder = completed(&mut db, "只属于手工主题");
+        db.host_update(
+            folder,
+            &serde_json::json!({"updates":{"topic_folder":"会议纪要"}}),
+        )
+        .unwrap();
+        let project = completed(&mut db, "会议纪要归档");
+        let p = db.quick_create_project("另一个项目", 0).unwrap();
+        db.quick_set_project(&db.public_id(project).unwrap(), Some(&p.0), 1)
+            .unwrap();
+        completed(&mut db, "请帮我整理一下报销发票");
+        completed(&mut db, "请帮我整理一下婚礼菜单");
+        completed(&mut db, "请只回答数字，24 加 13 等于多少？");
+        completed(&mut db, "只回答数字。仓库有 58 箱，还剩多少箱？");
+        completed(&mut db, "只给出数字，长方形面积等于多少？");
+        completed(&mut db, "仅输出表格，列出差旅明细");
+        completed(&mut db, "仅输出表格，展示展馆人流");
+        let mut rows = db.list("", false).unwrap();
+        let mut state = State::new(Some("related"), &rows);
+        assert_eq!(state.related.len(), 3);
+        assert_eq!(state.related[&a], Reason::Title("会议纪要".into(), None));
+        assert_eq!(state.related[&b], state.related[&a]);
+        assert_eq!(state.related[&folder], Reason::Folder("会议纪要".into()));
+        assert!(!state.neighbors.contains(&other));
+        assert!(!state.neighbors.contains(&project));
+        rows.reverse();
+        let groups = state.related.clone();
+        state.index(&rows, Some(a));
+        assert_eq!(groups, state.related);
+        let matches = &state.focus_for(a).unwrap().matches;
+        assert_eq!(matches.len(), 1);
+        assert!(matches.contains_key(&b));
+    }
+
+    #[gpui_kit::test]
+    fn focus_follows_shared_tags_across_folders_without_moving_the_start(cx: &mut TestAppContext) {
+        let (win, app) = crate::tests::fixture(cx, false);
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                let db = s.local.as_mut().unwrap();
+                for (title, folder) in [("签收", "入库"), ("装车", "发运")] {
+                    let id = completed(db, title);
+                    let updates = serde_json::json!({
+                        "updates":{"topic_folder":folder,"user_tags":["物流"]}
+                    });
+                    db.host_update(id, &updates).unwrap();
+                }
+                completed(db, "美术课程");
+                db.select(1).unwrap();
+                s.refresh(cx);
+                s.sync_list(true, cx);
+                s.set_input("签收时的草稿\n📦".into(), w, cx);
+            });
+            w.render_frame(cx);
+            w.click("history-related", cx);
+            w.render_frame(cx);
+            w.click("history-focus-related", cx);
+            w.render_frame(cx);
+            w.render_frame(cx);
+            assert!(w.find("thread-1").visible());
+            assert!(w.find("thread-2").visible());
+            assert!(w.try_find("thread-3").is_none());
+            let focused = app.read(cx).history_view.focus_for(1).unwrap();
+            assert_eq!(focused.matches[&2], Reason::Tag("物流".into()));
+            w.click("thread-2", cx);
+            w.render_frame(cx);
+            assert_eq!(app.read(cx).local.as_ref().unwrap().selected, 2);
+            assert_eq!(app.read(cx).history_view.focus_for(2).unwrap().anchor, 1);
+            assert_eq!(
+                w.find("history-focus-related").label(),
+                Some("查看全部对话")
+            );
+            w.click("thread-1", cx);
+            w.render_frame(cx);
+            w.input("再补一箱", cx);
+            w.render_frame(cx);
+            assert_eq!(
+                app.read(cx).input.read(cx).value().as_ref(),
+                "签收时的草稿\n📦再补一箱"
+            );
+            w.click("history-focus-related", cx);
+            w.render_frame(cx);
+            assert!(w.find("thread-3").visible());
+            assert_eq!(app.read(cx).local.as_ref().unwrap().selected, 1);
+            assert!(app.read(cx).history_view.focus.is_none());
+            w.click("history-focus-related", cx);
+            w.render_frame(cx);
+            w.click("new", cx);
+            w.render_frame(cx);
+            assert!(app.read(cx).history_view.focus.is_none());
+            assert!(w.find("thread-3").visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn searching_from_focus_finds_every_chat_and_reveals_the_hit_after_clearing(
+        cx: &mut TestAppContext,
+    ) {
+        let (win, app) = crate::tests::fixture(cx, false);
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                let db = s.local.as_mut().unwrap();
+                completed(db, "独立展览清单");
+                for i in 0..44 {
+                    completed(db, &format!("通勤车票报销第{i}笔"));
+                }
+                s.refresh(cx);
+                s.sync_list(true, cx);
+            });
+            w.render_frame(cx);
+            w.click("history-related", cx);
+            w.render_frame(cx);
+            w.click("history-focus-related", cx);
+            w.render_frame(cx);
+            assert!(w.try_find("thread-1").is_none());
+            app.update(cx, |s, cx| {
+                s.search.update(cx, |i, cx| i.set_value("独立展览", w, cx));
+                s.refresh(cx);
+                assert!(s.history_view.focus.is_none());
+                assert!(s.history_view.related.is_empty());
+            });
+            w.render_frame(cx);
+            assert!(w.find("thread-1").visible());
+            w.click("thread-1", cx);
+            app.update(cx, |s, cx| {
+                s.search.update(cx, |i, cx| i.set_value("", w, cx));
+                s.refresh(cx);
+            });
+            w.render_frame(cx);
+            w.render_frame(cx);
+            assert_eq!(app.read(cx).local.as_ref().unwrap().selected, 1);
+            assert_eq!(app.read(cx).history_view.related.len(), 44);
+            assert!(w.find("thread-1").visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn long_history_renders_a_window_and_reveals_deep_matches(cx: &mut TestAppContext) {
+        let (win, app) = crate::tests::fixture(cx, false);
+        cx.update_window(win, |_, w, cx| {
+            app.update(cx, |s, cx| {
+                let db = s.local.as_mut().unwrap();
+                completed(db, "河岸设计简图");
+                for i in 1..600 {
+                    completed(db, &format!("出差报销记录第{i}笔"));
+                }
+                s.refresh(cx);
+                s.sync_list(true, cx);
+            });
+            w.render_frame(cx);
+            w.render_frame(cx);
+            assert!(w.find("thread-600").visible());
+            assert!(w.try_find("thread-1").is_none());
+            w.click("history-related", cx);
+            w.render_frame(cx);
+            w.click(("history-group", 0usize), cx);
+            w.render_frame(cx);
+            assert!(w.find("thread-1").visible());
+            assert!(w.try_find("thread-600").is_none());
+            w.click("thread-1", cx);
+            w.render_frame(cx);
+            w.click(("history-group", 0usize), cx);
+            w.render_frame(cx);
+            assert!(w.try_find("thread-1").is_none());
+            // A single search hit leaves virtual mode. Clearing it returns
+            // to the selected item rather than the start of the long group.
+            app.update(cx, |s, cx| {
+                s.search.update(cx, |v, cx| v.set_value("河岸设计", w, cx));
+                s.refresh(cx);
+            });
+            w.render_frame(cx);
+            assert!(w.find("thread-1").visible());
+            app.update(cx, |s, cx| {
+                s.search.update(cx, |v, cx| v.set_value("", w, cx));
+                s.refresh(cx);
+            });
+            w.render_frame(cx);
+            w.render_frame(cx);
+            assert!(w.find("thread-1").visible());
+            assert!(w.try_find("thread-600").is_none());
+            app.update(cx, |s, cx| {
+                s.search.update(cx, |v, cx| v.set_value("已完成", w, cx));
+                s.refresh(cx);
+            });
+            w.render_frame(cx);
+            w.render_frame(cx);
+            assert!(w.find("thread-hit-600").visible());
+            w.click("thread-600", cx);
+            assert_eq!(app.read(cx).local.as_ref().unwrap().selected, 600);
+            assert!(app.read(cx).history_find.is_some());
+            for mode in ["history-time", "history-projects"] {
+                w.click(mode, cx);
+                w.render_frame(cx);
+                app.update(cx, |s, cx| {
+                    s.search.update(cx, |v, cx| v.set_value("河岸设计", w, cx));
+                    s.refresh(cx);
+                });
+                w.render_frame(cx);
+                w.click("thread-1", cx);
+                app.update(cx, |s, cx| {
+                    s.search.update(cx, |v, cx| v.set_value("", w, cx));
+                    s.refresh(cx);
+                });
+                w.render_frame(cx);
+                w.render_frame(cx);
+                assert!(w.find("thread-1").visible(), "{mode}");
+                assert!(w.try_find("thread-600").is_none(), "{mode}");
+                app.update(cx, |s, cx| {
+                    s.search.update(cx, |v, cx| v.set_value("已完成", w, cx));
+                    s.refresh(cx);
+                });
+                w.render_frame(cx);
+                w.render_frame(cx);
+                assert!(w.find("thread-hit-600").visible(), "{mode}");
+            }
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

@@ -618,121 +618,167 @@ impl Workspace {
             .child(label)
             .on_click(cx.listener(move |s, _, w, cx| s.page(p, w, cx)))
     }
+    fn history_row(
+        &self,
+        item: &history_view::Item,
+        selection: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let t = cx.theme();
+        let (id, i) = match item {
+            history_view::Item::Heading(heading) => return heading.render(cx),
+            history_view::Item::More => {
+                return muted("更多结果请用搜索查找", cx).p_3().into_any_element();
+            }
+            history_view::Item::Chat(id, i) => (id.clone(), *i),
+        };
+        let (title, pinned, interrupted, hit) = if self.linked() {
+            let Some(r) = self.client.threads.get(i).filter(|r| r.id == id) else {
+                return div().into_any_element();
+            };
+            (r.title.clone(), false, false, None)
+        } else {
+            let Some(r) = self.rows.get(i).filter(|r| r.id.to_string() == id) else {
+                return div().into_any_element();
+            };
+            (r.title.clone(), r.pinned, r.interrupted, r.hit.as_ref())
+        };
+        let selected = self.page == Page::Chat && id == selection;
+        let label = if interrupted {
+            format!("{title} · 上次生成意外中断，打开查看或重试")
+        } else {
+            title.clone()
+        };
+        let label = if let Some(hit) = hit {
+            format!("{label}\n{}", hit.excerpt)
+        } else {
+            label
+        };
+        let hit_line = hit.map(|m| m.line);
+        Button::new(SharedString::from(format!("thread-{id}")))
+            .ghost()
+            .w_full()
+            .justify_start()
+            .h(px(if hit.is_some() { 54. } else { 34. }))
+            .flex_none()
+            .px_3()
+            .gap_1p5()
+            .rounded(px(10.))
+            .tooltip(label.clone())
+            .accessibility_label(label)
+            .text_color(if selected {
+                t.primary
+            } else {
+                t.secondary_foreground
+            })
+            .when(selected, |d| d.bg(t.accent).font_weight(FontWeight::MEDIUM))
+            .when(pinned, |v| {
+                v.child(icon("pin").size(px(13.)).text_color(t.muted_foreground))
+            })
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("thread-title-{id}")))
+                            .w_full()
+                            .truncate()
+                            .child(title),
+                    )
+                    .when_some(hit, |col, hit| {
+                        col.child(
+                            div()
+                                .id(SharedString::from(format!("thread-hit-{id}")))
+                                .test_support()
+                                .w_full()
+                                .truncate()
+                                .text_color(t.muted_foreground)
+                                .text_size(px(12.))
+                                .child(history::marked_excerpt(hit, cx)),
+                        )
+                    }),
+            )
+            .when(interrupted, |v| {
+                v.child(muted("已中断", cx).flex_none().text_size(px(11.5)))
+            })
+            .on_click(cx.listener(move |s, _, w, cx| {
+                s.choose(&id, w, cx);
+                if let Some(line) = hit_line
+                    && s.id() == id
+                    && s.page == Page::Chat
+                    && s.notice.is_empty()
+                {
+                    s.start_history_find(line, cx);
+                }
+            }))
+            .into_any_element()
+    }
+
     fn sidebar(&self, narrow: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme();
-        let mut entries = v_flex()
-            .id("history")
-            .overflow_y_scroll()
-            .track_scroll(&self.history_view.scroll)
-            .flex_1()
-            .min_h_0()
-            .gap_0p5();
         let rows = self.history_items(cx);
-        if rows.is_empty() {
-            entries = entries.child(
-                v_flex()
-                    .px_3()
-                    .pt_5()
-                    .gap_2()
-                    .child(muted(
-                        history::empty_message(self.archived, &self.search.read(cx).value()),
-                        cx,
-                    ))
-                    .when(
-                        !self.archived
-                            && store::ThreadLookup::list_query(&self.search.read(cx).value())
-                                .is_empty(),
-                        |v| v.child(muted("发送第一条消息后在这里查看", cx).text_size(px(12.))),
-                    ),
-            );
-        }
         let selection = self.id();
         self.scroll_history_to_selection(&rows, &selection);
-        for item in rows {
-            let (id, title, pinned, interrupted, hit) = match item {
-                history_view::Item::Heading(heading) => {
-                    entries = entries.child(heading);
-                    continue;
-                }
-                history_view::Item::Chat(id, title, pinned, interrupted, hit) => {
-                    (id, title, pinned, interrupted, hit)
-                }
-            };
-            let selected = self.page == Page::Chat && id == selection;
-            let label = if interrupted {
-                format!("{title} · 上次生成意外中断，打开查看或重试")
+        let entries = if rows.len() > history_view::VIRTUALIZE_AFTER {
+            // UniformList measures the first row. Give headings and chats the
+            // same outer height and leave space for body hits during search.
+            let height = if self.rows.iter().any(|r| r.hit.is_some()) {
+                56.
             } else {
-                title.clone()
+                36.
             };
-            let label = if let Some(hit) = hit {
-                format!("{label}\n{}", hit.excerpt)
-            } else {
-                label
-            };
-            let hit_line = hit.map(|m| m.line);
-            entries = entries.child(
-                Button::new(SharedString::from(format!("thread-{id}")))
-                    .ghost()
-                    .w_full()
-                    .justify_start()
-                    .h(px(if hit.is_some() { 54. } else { 34. }))
-                    .flex_none()
-                    .px_3()
-                    .gap_1p5()
-                    .rounded(px(10.))
-                    .tooltip(label.clone())
-                    .accessibility_label(label)
-                    .text_color(if selected {
-                        t.primary
-                    } else {
-                        t.secondary_foreground
-                    })
-                    .when(selected, |d| d.bg(t.accent).font_weight(FontWeight::MEDIUM))
-                    .when(pinned, |v| {
-                        v.child(icon("pin").size(px(13.)).text_color(t.muted_foreground))
-                    })
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("thread-title-{id}")))
-                                    .w_full()
-                                    .truncate()
-                                    .child(title),
-                            )
-                            .when_some(hit, |col, hit| {
-                                col.child(
-                                    div()
-                                        .id(SharedString::from(format!("thread-hit-{id}")))
-                                        .test_support()
-                                        .w_full()
-                                        .truncate()
-                                        .text_color(t.muted_foreground)
-                                        .text_size(px(12.))
-                                        .child(history::marked_excerpt(hit, cx)),
-                                )
-                            }),
-                    )
-                    .when(interrupted, |v| {
-                        v.child(muted("已中断", cx).flex_none().text_size(px(11.5)))
-                    })
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        s.choose(&id, w, cx);
-                        if let Some(line) = hit_line
-                            && s.id() == id
-                            && s.page == Page::Chat
-                            && s.notice.is_empty()
-                        {
-                            s.start_history_find(line, cx);
-                        }
-                    })),
-            );
-        }
-        if self.linked() && self.client.truncated {
-            entries = entries.child(muted("更多结果请用搜索查找", cx).p_3());
-        }
+            uniform_list(
+                "history-virtual",
+                rows.len(),
+                cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|i| {
+                            div()
+                                .w_full()
+                                .h(px(height))
+                                .child(s.history_row(&rows[i], &selection, cx))
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&self.history_view.long_scroll)
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .into_any_element()
+        } else {
+            let mut entries = v_flex()
+                .id("history")
+                .overflow_y_scroll()
+                .track_scroll(&self.history_view.scroll)
+                .flex_1()
+                .min_h_0()
+                .gap_0p5();
+            if rows.is_empty() {
+                entries = entries.child(
+                    v_flex()
+                        .px_3()
+                        .pt_5()
+                        .gap_2()
+                        .child(muted(
+                            history::empty_message(self.archived, &self.search.read(cx).value()),
+                            cx,
+                        ))
+                        .when(
+                            !self.archived
+                                && store::ThreadLookup::list_query(&self.search.read(cx).value())
+                                    .is_empty(),
+                            |v| v.child(muted("发送第一条消息后在这里查看", cx).text_size(px(12.))),
+                        ),
+                );
+            }
+
+            for item in &rows {
+                entries = entries.child(self.history_row(item, &selection, cx));
+            }
+            entries.into_any_element()
+        };
         let dark = t.is_dark();
         let (pending_approvals, running_tasks) = self.live_status_counts();
         #[cfg(feature = "native-runtime")]
@@ -2063,9 +2109,9 @@ impl Workspace {
                                     Button::new("choose")
                                         .small()
                                         .accessibility_label(if self.linked() {
-                                            "Companion 连接"
+                                            "Companion 连接".to_owned()
                                         } else {
-                                            "选择对话模型"
+                                            format!("选择对话模型，当前为{name}")
                                         })
                                         .tooltip(if self.linked() || self.chosen.is_empty() {
                                             name.clone()
@@ -2238,6 +2284,7 @@ impl Workspace {
         };
         v_flex()
             .id("chat-column")
+            .relative()
             .test_support()
             .w_full()
             .max_w(px(740.))
@@ -2289,6 +2336,32 @@ impl Workspace {
                     )
                 },
             )
+            .when(self.panel == Panel::Models, |v| {
+                v.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .id("dismiss-models")
+                        .occlude()
+                        .on_click(cx.listener(|s, _, w, cx| s.page(Page::Chat, w, cx))),
+                )
+                .child(
+                    v_flex()
+                        .absolute()
+                        .top_0()
+                        .bottom(if w.viewport_size().height < px(540.) {
+                            px(12.)
+                        } else if short {
+                            px(130.)
+                        } else {
+                            px(222.)
+                        })
+                        .left(pad_x)
+                        .right(pad_x)
+                        .justify_end()
+                        .child(self.model_picker(short, cx)),
+                )
+            })
     }
     fn settings_view(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme();
@@ -3003,11 +3076,7 @@ impl Workspace {
                     {
                         return v.child(self.chat_project_picker(picker, cx));
                     }
-                    v.when_else(
-                        self.panel == Panel::Models,
-                        |v| v.child(self.model_picker(narrow, cx)),
-                        |v| v.child(self.chat(narrow, main_available_width, w, cx)),
-                    )
+                    v.child(self.chat(narrow, main_available_width, w, cx))
                 },
                 |v| {
                     v.child(

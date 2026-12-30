@@ -5,7 +5,10 @@ use super::*;
 impl Workspace {
     pub(crate) fn can_pick_model(&self) -> bool {
         #[cfg(feature = "native-runtime")]
-        if self.studio.migration.busy() || self.studio.quitting || self.studio.text_review.is_some()
+        if self.has_active_model_work()
+            || self.studio.migration.busy()
+            || self.studio.quitting
+            || self.studio.text_review.is_some()
         {
             return false;
         }
@@ -22,6 +25,11 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if let Err(reason) = self.stash(cx) {
+            self.notice = reason;
+            cx.notify();
+            return;
+        }
         self.panel = Panel::Models;
         self.notice.clear();
         #[cfg(feature = "native-runtime")]
@@ -30,6 +38,16 @@ impl Workspace {
             i.set_value("", w, cx);
             i.focus(w, cx);
         });
+        if self.connection_state.discover_on_open
+            && self.connection_state.provider == inference::Provider::Local
+            && self.models.is_empty()
+            && self.key.read(cx).value().is_empty()
+            && self.base.read(cx).value().as_ref() == self.endpoint
+            && self.connection_state.request.is_none()
+        {
+            self.connection_state.discover_on_open = false;
+            self.settings(false, w, cx);
+        }
         cx.notify();
     }
 
@@ -50,10 +68,51 @@ impl Workspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.picker_ready(generation, cx) {
-            self.model.update(cx, |i, cx| i.set_value(model, w, cx));
-            self.settings(true, w, cx);
+        if self.picker_ready(generation, cx) && !self.model_query.read(cx).is_composing() {
+            self.switch_chat_model(&model, true, w, cx);
         }
+    }
+
+    fn model_hits(&self, query: &str) -> Vec<usize> {
+        let mut hits: Vec<_> = self
+            .models
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, id)| {
+                (query.is_empty() || id.to_lowercase().contains(query)).then_some(idx)
+            })
+            .collect();
+        // Keep the catalog index attached to the actual ID even after filtering.
+        hits.sort_by_key(|&idx| {
+            let name = &self.models[idx];
+            let recent = self.connection_state.recent.iter().position(|m| m == name);
+            (
+                !query.is_empty() && name.to_lowercase() != query,
+                *name == self.chosen,
+                recent.unwrap_or(usize::MAX),
+            )
+        });
+        hits
+    }
+
+    pub(crate) fn confirm_model_query(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let value = self.model_query.read(cx).value();
+        let name = value.trim();
+        if name.is_empty() || self.model_query.read(cx).is_composing() {
+            return;
+        }
+        let hits = self.model_hits(&name.to_lowercase());
+        let target = if let Some(id) = self.models.iter().find(|id| id.as_str() == name) {
+            id.clone()
+        } else if let [idx] = hits.as_slice() {
+            self.models[*idx].clone()
+        } else if hits.is_empty() {
+            name.to_owned()
+        } else {
+            // The live hint names the ambiguity. Never turn a filter into an ID.
+            return;
+        };
+        self.use_model(target, &self.connection_state.generation.clone(), w, cx)
     }
 
     fn model_rows(
@@ -103,8 +162,13 @@ impl Workspace {
                                 .h(px(36.))
                                 .icon(icon(if current { "check" } else { "cpu" }).size(px(15.)))
                                 .accessibility_label(name.clone())
-                                .tooltip(name.clone())
+                                .when(name.chars().count() > 32, |b| b.tooltip(name.clone()))
                                 .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                                .when(quick && current, |b| b.child(muted("当前", cx)))
+                                .when(
+                                    quick && !current && s.connection_state.recent.contains(&name),
+                                    |b| b.child(muted("最近", cx)),
+                                )
                                 .disabled(if quick {
                                     !s.picker_ready(&token, cx)
                                 } else {
@@ -180,7 +244,7 @@ impl Workspace {
         }
         let mut rows = v_flex()
             .id("picker-connections")
-            .max_h(px(if narrow { 88. } else { 176. }))
+            .max_h(px(if narrow { 48. } else { 90. }))
             .w_full()
             .overflow_y_scroll();
         for (idx, label) in labels
@@ -218,27 +282,24 @@ impl Workspace {
                     })),
             );
         }
-        area.child(muted("已存连接 · 选择后核对本次接收方", cx))
+        area.child(muted("已存连接 · 选择后核对接收方", cx))
             .child(rows)
     }
 
-    pub(super) fn model_picker(&self, narrow: bool, cx: &Context<Self>) -> Div {
+    pub(super) fn model_picker(&self, short: bool, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
         let provider = self.connection_state.provider;
-        let local = provider == inference::Provider::Local;
-        let allowed = self.form_provider() == provider && (local || self.approved(cx));
         let loading = self.connection_state.request.is_some();
         let generation = self.connection_state.generation.clone();
         let ready = self.picker_ready(&generation, cx);
         let query = self.model_query.read(cx).value();
         let search = query.trim().to_lowercase();
-        let hits = self
-            .models
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, name)| {
-                (search.is_empty() || name.to_lowercase().contains(&search)).then_some(idx)
-            })
-            .collect::<Vec<_>>();
+        let hits = self.model_hits(&search);
+        let partial = !search.is_empty()
+            && !hits.is_empty()
+            && !hits.iter().any(|i| self.models[*i] == query.trim());
+        let ambiguous = partial && hits.len() > 1;
+        let typed = query.trim().to_owned();
         let base = self.base.read(cx).value();
         let key = self.key.read(cx).value();
         let address = if inference::validate_endpoint(provider, base.trim()).is_ok()
@@ -248,53 +309,115 @@ impl Workspace {
         } else {
             "请核对服务地址"
         };
-        let hint = if !allowed {
-            "在「配置服务」核对地址和密钥，并确认本次联网授权。"
-        } else if self.models.is_empty() {
-            "获取服务的模型列表，或直接输入完整模型 ID。"
+        let scope = if self.connection_state.temporary {
+            "工作区 · 仅本次运行"
         } else {
-            "当前服务没有匹配项，可直接使用完整模型 ID。"
+            "工作区 · 下次启动沿用"
+        };
+        let hint = if !self.can_pick_model() {
+            "请在当前任务结束后切换模型。"
+        } else if !ready && !loading {
+            "请在配置服务中核对地址、密钥和授权。"
+        } else if self.models.is_empty() {
+            "获取模型列表，或输入完整模型 ID。"
+        } else {
+            "没有匹配项。确认完整 ID 后也可直接使用。"
         };
         let area = v_flex()
-            .flex_1()
-            .min_h_0()
             .w_full()
-            .max_w(px(680.))
-            .mx_auto()
-            .px(if narrow { px(14.) } else { px(26.) })
-            .py_3()
+            .max_w(px(464.))
+            .max_h_full()
+            .min_h_0()
+            .bg(t.popover)
+            .border_1()
+            .border_color(t.border)
+            .rounded(px(15.))
+            .shadow_lg()
+            .occlude()
+            .p_3()
             .gap_2()
             .child(
                 h_flex()
-                    .justify_between()
+                    .gap_1()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("选择对话模型"),
+                            .child("切换对话模型"),
                     )
+                    .child(
+                        Button::new("picker-settings")
+                            .small()
+                            .ghost()
+                            .label("配置服务")
+                            .on_click(cx.listener(|s, _, w, cx| s.page(Page::Settings, w, cx))),
+                    )
+                    .map(|row| {
+                        #[cfg(feature = "native-runtime")]
+                        let row = row.child(
+                            Button::new("picker-book")
+                                .small()
+                                .ghost()
+                                .label("已存连接")
+                                .tooltip("管理已存连接")
+                                .disabled(self.host.book.busy)
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    s.page(Page::Settings, w, cx);
+                                    if !s.host.book.loaded && !s.host.book.busy {
+                                        s.model_book_list(w, cx)
+                                    }
+                                })),
+                        );
+                        row
+                    })
                     .child(
                         Button::new("model-picker-close")
                             .small()
                             .ghost()
-                            .label("返回对话")
+                            .icon(icon("x"))
+                            .accessibility_label("返回对话")
+                            .tooltip("返回对话 · Esc")
                             .on_click(cx.listener(|s, _, w, cx| s.page(Page::Chat, w, cx))),
                     ),
             )
-            .child(muted(format!("{} · {address}", provider.label()), cx).truncate())
+            .child(muted(format!("{scope}  ·  {}  {address}", provider.label()), cx).truncate())
             .when(!self.chosen.is_empty(), |v| {
-                v.child(muted(format!("当前模型 · {}", self.chosen), cx).truncate())
+                v.child(
+                    h_flex()
+                        .gap_1()
+                        .child(icon("check").size(px(14.)).text_color(t.primary))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("当前 · {}", self.chosen)),
+                        ),
+                )
             })
             .child(
                 h_flex()
-                    .gap_2()
-                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("model-filter")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.model_query)),
+                    )
                     .child(
                         Button::new("picker-refresh")
                             .small()
+                            .ghost()
                             .label(if loading {
-                                "读取中…"
-                            } else {
+                                "读取中"
+                            } else if self.models.is_empty() {
                                 "获取模型"
+                            } else {
+                                "刷新"
                             })
                             .icon(icon("refresh-cw"))
                             .disabled(!ready)
@@ -308,72 +431,62 @@ impl Workspace {
                             })),
                     )
                     .child(
-                        Button::new("picker-settings")
-                            .small()
-                            .label("配置服务")
-                            .on_click(cx.listener(|s, _, w, cx| s.page(Page::Settings, w, cx))),
-                    )
-                    .map(|row| {
-                        #[cfg(feature = "native-runtime")]
-                        let row = row.child(
-                            Button::new("picker-book")
-                                .small()
-                                .ghost()
-                                .label(if self.host.book.busy {
-                                    "正在载入…"
-                                } else {
-                                    "管理已存连接"
-                                })
-                                .disabled(self.host.book.busy)
-                                .on_click(cx.listener(|s, _, w, cx| {
-                                    s.page(Page::Settings, w, cx);
-                                    if !s.host.book.loaded && !s.host.book.busy {
-                                        s.model_book_list(w, cx)
-                                    }
-                                })),
-                        );
-                        row
-                    }),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("model-filter")
-                            .test_support()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.model_query)),
-                    )
-                    .child(
                         Button::new("picker-apply")
+                            .small()
                             .primary()
-                            .label("使用此 ID")
-                            .disabled(!ready || search.is_empty())
+                            .label(if hits.is_empty() {
+                                "使用此 ID"
+                            } else {
+                                "切换"
+                            })
+                            .tooltip(if ambiguous {
+                                "请选择具体型号"
+                            } else if hits.is_empty() {
+                                "使用输入的完整模型 ID"
+                            } else {
+                                "使用匹配的完整型号 · Enter"
+                            })
+                            .disabled(!ready || search.is_empty() || ambiguous)
                             .on_click(cx.listener(move |s, _, w, cx| {
-                                let name = s.model_query.read(cx).value().trim().to_owned();
-                                if !name.is_empty() {
-                                    s.use_model(name, &generation, w, cx)
+                                if s.picker_ready(&generation, cx) {
+                                    s.confirm_model_query(w, cx)
                                 }
                             })),
                     ),
             )
             .when(!self.connection.is_empty(), |v| {
                 v.child(muted(self.connection.clone(), cx))
+            })
+            .when(ambiguous, |v| {
+                v.child(muted("有多个匹配项，请点选具体型号。", cx))
+            })
+            .when(!hits.is_empty(), |v| {
+                v.child(
+                    div()
+                        .w_full()
+                        .min_h_0()
+                        .h(px(hits.len().min(if short { 3 } else { 6 }) as f32 * 38.))
+                        .child(self.model_rows(hits.clone(), true, cx)),
+                )
+            })
+            .when(hits.is_empty() && !loading, |v| v.child(muted(hint, cx)))
+            .when(partial, |v| {
+                let token = self.connection_state.generation.clone();
+                v.child(
+                    Button::new("picker-manual")
+                        .small()
+                        .ghost()
+                        .disabled(!ready)
+                        .label("直接使用输入的完整 ID")
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if s.model_query.read(cx).value().trim() == typed {
+                                s.use_model(typed.clone(), &token, w, cx)
+                            }
+                        })),
+                )
             });
         #[cfg(feature = "native-runtime")]
-        let area = self.picker_profiles(area, &search, narrow, cx);
-        if hits.is_empty() {
-            area.child(muted(hint, cx).mt_2())
-        } else {
-            area.child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(self.model_rows(hits, true, cx)),
-            )
-        }
+        let area = self.picker_profiles(area, &search, short, cx);
+        area
     }
 }

@@ -313,6 +313,10 @@ impl Workspace {
             self.connection_state = connection::State::new(base.clone().into());
             self.endpoint = base;
             self.chosen = model;
+            if self.panel == crate::Panel::Models {
+                self.close_panel();
+                self.input.update(cx, |i, cx| i.focus(w, cx));
+            }
             self.secret = Default::default();
             self.models.clear();
             self.connection = "扩展已更新本机模型，已清除本次密钥和授权。".into();

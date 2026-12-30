@@ -148,17 +148,7 @@ impl Workspace {
         let (next, taints) = doc.append(db, &self.input.read(cx).value())?;
         self.page(Page::Chat, w, cx);
         self.set_input(next, w, cx);
-        // set_value puts the caret at the beginning of a multiline input.
-        // Reveal the appended material, even if the old draft fills the box.
-        self.input.update(cx, |input, cx| {
-            use component::input::RopeExt;
-            let end = input.text().offset_to_position(input.text().len());
-            input.set_cursor_position(end, w, cx);
-            // The composer was off screen while viewing the library. Its
-            // previous layout cannot reveal the new caret. GPUI clamps this
-            // deferred offset to the wrapped content during the next layout.
-            input.set_scroll_y_f64(f64::from(f32::MIN), cx);
-        });
+        self.reveal_draft_end(w, cx);
         self.mark_draft_taints(&taints);
         self.draft_later(cx);
         Ok(())
