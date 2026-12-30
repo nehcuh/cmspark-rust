@@ -41,7 +41,7 @@
 
 ## 当前优先级
 
-P2.2 暂停。[主窗口可靠性、历史与输入框](docs/superpowers/plans/2026-12-29-main-chat-polish.md)首批已落地。公开查询连续出错和末轮耗尽时，尽量用已读正文回答，无法核对时保留真实来源并说明缺口。主窗口受控查询和撤权回归已过，真实服务待验。Windows 隔离安装验证了项目、时间、关联三视图，长列表自动定位，项目归属、模型切换、MCP 和 Skill 返回后保留草稿。接下来先验真实服务与中断恢复，再减少换型步骤、改善关联查找。只看必要的脱敏诊断，勿把个人原文、标识或数据库写入仓库。
+P2.2 暂停。[主窗口可靠性、历史与输入框](docs/superpowers/plans/2026-12-29-main-chat-polish.md)首批已落地。公开查询连续出错和末轮耗尽用真实本地模型及故障注入走过。候选、正文只供原对话末尾同一接收方和有效授权短时接续。由用户选择只续答、补读或重查，保留原编号、剩余阅读次数和草稿。不得把引用有效当成语义正确。其他有副作用的工具不自动重放。未复测原供应商和日用对话。仍保留项目、时间、关联视图及输入框入口。下一步缩短换型路径，改善关联查找。只看必要的脱敏诊断，勿把个人原文、标识或数据库写入仓库。
 
 ## P2.2 暂停点
 
@@ -59,7 +59,7 @@ P2.2 暂停。[主窗口可靠性、历史与输入框](docs/superpowers/plans/2
 
 [协作指引](AGENTS.md) · [工程复盘](docs/design/product-engineering-principles.md) · [实验快照与仓库提交对照](docs/history/2026-12-28-ux-snapshots.md)
 
-最新 Windows 本地验收版为[安装向导调整](docs/superpowers/plans/2026-12-26-integrated-delivery.md#windows-安装向导--2026-12-30)。目录 `target/final-setup-20261230`，安装包 SHA-256 以 `52eccdf9e6e0` 开头。已隔离复验更新、首次安装入口、长路径和卸载确认返回。高对比度和不同缩放待实测。沿用原生产扩展，未发布。
+最新 Windows 本地验收版见[主窗口公开查询与恢复](docs/superpowers/plans/2026-12-29-main-chat-polish.md)。目录 `target/final-chat-recovery-20261230`，安装包 SHA-256 以 `f70adfee556c` 开头。沿用[精简安装向导](docs/superpowers/plans/2026-12-26-integrated-delivery.md#windows-安装向导--2026-12-30)和原生产扩展。安装向导高对比度和不同缩放待实测。未覆盖日用安装，未发布。
 
 上一版为[主窗口首批](docs/superpowers/plans/2026-12-29-main-chat-polish.md)，安装包 SHA-256 以 `acba539c3562` 开头。目录 `target/final-main-chat-20261230`。沿用既有生产扩展，未发布。
 

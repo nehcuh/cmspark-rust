@@ -116,7 +116,34 @@ impl Workspace {
         let row = h_flex().flex_wrap().justify_center().gap_2();
         #[cfg(feature = "native-runtime")]
         let row = row.when(origin == Origin::Search, |row| {
-            row.child(muted("上次 · 查公开资料", cx)).child(
+            let row = if let Some(saved) = self.research_checkpoint(target.1) {
+                let count = saved.read_count();
+                let (label, tip) = if count > 0 {
+                    (format!("用已读的 {count} 页续答"), "再次发送原问题和已读摘录给同一模型，不再搜索或读网页。首次取得资料后 10 分钟内可用。")
+                } else {
+                    ("接着读网页".to_owned(), "把原问题和候选网页发给同一模型，继续阅读，不再搜索。首次取得资料后 10 分钟内可用。")
+                };
+                row.child(Button::new("resume-search").small().label(label).tooltip(tip)
+                    .disabled(blocked)
+                    .on_click(cx.listener(move |s,_,w,cx| {
+                        if s.retry_target() == Some(target) {
+                            s.submit_attempt(true,w,cx,None,Delivery::PublicBrowse,false,Some((target.1,false)));
+                        }
+                    })))
+                    .when(count > 0 && saved.can_read_more(), |row| {
+                        row.child(Button::new("resume-more").small().label("补读其他来源")
+                            .tooltip("把原问题、上次的候选网页和已读摘录发给同一模型，只能补读还没读到的网页。")
+                            .disabled(blocked)
+                            .on_click(cx.listener(move |s,_,w,cx| {
+                                if s.retry_target() == Some(target) {
+                                    s.submit_attempt(true,w,cx,None,Delivery::PublicBrowse,false,Some((target.1,true)));
+                                }
+                            })))
+                    })
+            } else {
+                row.child(muted("上次 · 查公开资料", cx))
+            };
+            row.child(
                 Button::new("retry-search")
                     .small()
                     .label("重新查证")

@@ -23,7 +23,9 @@ use tokio_rustls::{
     TlsConnector,
     rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
 };
-const CONNECT: &str = "无法连接服务，请检查地址、网络和端口";
+pub(crate) const CONNECT: &str = "无法连接服务，请检查地址、网络和端口";
+pub(crate) const NO_RESPONSE: &str = "服务未响应";
+pub(crate) const HANDSHAKE: &str = "无法与服务建立 HTTP 连接";
 pub(crate) const TLS: &str = "无法验证远程服务的 HTTPS 连接，请检查证书和域名";
 const DNS: &str = "远程地址须解析到公网，请检查域名和网络";
 
@@ -425,13 +427,13 @@ pub(crate) async fn exchange<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
 ) -> Result<Response<Incoming>, String> {
     let (mut sender, connection) = http1::handshake(TokioIo::new(socket))
         .await
-        .map_err(|_| "无法与服务建立 HTTP 连接")?;
+        .map_err(|_| HANDSHAKE)?;
     tokio::spawn(connection);
     check()?;
     sender
         .send_request(request)
         .await
-        .map_err(|_| "服务未响应".into())
+        .map_err(|_| NO_RESPONSE.into())
 }
 
 // Keep the same future pinned across timeouts. Dropping this runtime on cancellation

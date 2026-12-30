@@ -9157,6 +9157,7 @@ fn r7_p0_06_07_08_09_and_p1_07_08_receipts_outbound_local_durability_revocation_
         Arc::new(AtomicBool::new(false)),
         vec![SearchProvider::Bing],
         Some((live_consent, ResearchSurface::Main, r9_recv)),
+        &mut Default::default(),
         move |page| {
             // Revoke Bing mid-turn while Round 1 fetch runs!
             live_consent_fetch.write().unwrap().search_providers.clear();

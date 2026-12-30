@@ -135,7 +135,7 @@ impl Delivery {
 enum Prepared {
     Text,
     #[cfg(feature = "native-runtime")]
-    PublicResearch,
+    PublicResearch(Option<Box<host::research::Checkpoint>>),
     #[cfg(feature = "native-runtime")]
     IsolatedCdp(Option<String>),
     #[cfg(feature = "native-runtime")]
@@ -2084,6 +2084,20 @@ impl Workspace {
         delivery: Delivery,
         #[cfg_attr(not(feature = "native-runtime"), allow(unused_variables))] explicit_text: bool,
     ) {
+        self.submit_attempt(retry, w, cx, _approval, delivery, explicit_text, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_attempt(
+        &mut self,
+        retry: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        _approval: Option<&str>,
+        delivery: Delivery,
+        #[cfg_attr(not(feature = "native-runtime"), allow(unused_variables))] explicit_text: bool,
+        _resume_line: Option<(i64, bool)>,
+    ) {
         if !retry && self.input.read(cx).is_composing() {
             self.notice = ime::FINISH.into();
             cx.notify();
@@ -2343,7 +2357,7 @@ impl Workspace {
                         host::coordinator::RouteDecision::Execute {
                             domain: host::coordinator::TrustDomain::PublicResearch,
                             ..
-                        } => Ok(Prepared::PublicResearch),
+                        } => Ok(Prepared::PublicResearch(None)),
                         host::coordinator::RouteDecision::RequireChromeEscalation {
                             reason,
                             ..
@@ -2413,7 +2427,7 @@ impl Workspace {
             }
             let body = value;
             #[cfg(feature = "native-runtime")]
-            let research = matches!(plan, Prepared::PublicResearch)
+            let research = matches!(plan, Prepared::PublicResearch(_))
                 || (auto_route_public_research
                     && delivery == Delivery::Automatic
                     && matches!(plan, Prepared::Text)
@@ -2467,6 +2481,21 @@ impl Workspace {
                     Err(reason) => reason,
                 }
             };
+            #[cfg(feature = "native-runtime")]
+            let plan = if let Some((line, more)) = _resume_line {
+                let Some(saved) = self
+                    .research_checkpoint(line)
+                    .filter(|_| retry && matches!(plan, Prepared::PublicResearch(None)))
+                    .and_then(|c| c.plan(more))
+                else {
+                    self.notice = host::research::RECOVERY_EXPIRED.into();
+                    cx.notify();
+                    return;
+                };
+                Prepared::PublicResearch(Some(saved))
+            } else {
+                plan
+            };
             let Some(db) = &mut self.local else { return };
             // Validate prospective disclosure before committing the new attempt.
             #[cfg(feature = "native-runtime")]
@@ -2506,7 +2535,7 @@ impl Workspace {
                                         text_routing_reason,
                                         "none",
                                     ),
-                                    Prepared::PublicResearch => (
+                                    Prepared::PublicResearch(_) => (
                                         store::diagnostics::DeliveryMode::PublicResearch,
                                         store::diagnostics::RoutingReason::PublicResearchEligible,
                                         "research_v2",
@@ -2565,7 +2594,7 @@ impl Workspace {
             let grouping = db.selected == 0 && db.draft_project.is_some();
             let started = match &plan {
                 #[cfg(feature = "native-runtime")]
-                Prepared::PublicResearch => db.begin_public_attempt(&body, retry),
+                Prepared::PublicResearch(_) => db.begin_public_attempt(&body, retry),
                 #[cfg(feature = "native-runtime")]
                 Prepared::Text if research => db.begin_public_research(&body),
                 #[cfg(feature = "native-runtime")]
@@ -2660,7 +2689,7 @@ impl Workspace {
         }
         if matches!(
             plan,
-            Prepared::Text | Prepared::PublicResearch | Prepared::IsolatedCdp(_)
+            Prepared::Text | Prepared::PublicResearch(_) | Prepared::IsolatedCdp(_)
         ) && let Some(db) = &self.local
         {
             let skipped =
@@ -2729,7 +2758,19 @@ impl Workspace {
             self.host.track(db, req.ticket, None, retry);
         }
         if research {
-            self.run_research_for(req, destination, self.chosen.clone(), surface, mode, None);
+            let resume = match plan {
+                Prepared::PublicResearch(saved) => saved,
+                _ => None,
+            };
+            self.run_research_attempt(
+                req,
+                destination,
+                self.chosen.clone(),
+                surface,
+                mode,
+                None,
+                resume,
+            );
         } else {
             if let Some(db) = &self.local {
                 let _ = db.record_diagnostic(

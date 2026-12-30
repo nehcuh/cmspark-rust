@@ -15,6 +15,114 @@ fn endpoint() -> Endpoint {
     Endpoint::local("http://127.0.0.1:1234/v1", "").unwrap()
 }
 
+#[test]
+fn resume_offers_only_unfinished_reads_and_never_resets_the_budget() {
+    use super::recovery::Attempt;
+    let ep = endpoint();
+    let slot: Arc<std::sync::OnceLock<super::Checkpoint>> = Arc::default();
+    let mut attempt = Attempt {
+        slot: Some(slot.clone()),
+        ..Default::default()
+    };
+    let mut turn = Turn::default();
+    let mut fetch = |page: &super::Page| {
+        let html = if page.search_page() {
+            LINKS
+        } else if page.path() == "/old" {
+            return Err(super::net::READ_TIMEOUT.to_owned());
+        } else {
+            ARTICLE
+        };
+        Ok(super::FetchedPage {
+            html: html.into(),
+            final_page: page.clone(),
+            fetched_at: chrono::Local::now().fixed_offset(),
+        })
+    };
+    for (name, args) in [
+        ("web_search", json!({"query":"城市图书馆"})),
+        ("web_read", json!({"id":1})),
+        ("web_read", json!({"id":2})),
+    ] {
+        attempt.capture(&turn.invoke(name, args, &ep, &mut fetch, &mut |_| {}));
+    }
+    assert_eq!(turn.reading_options()["read_ids"], json!([2]));
+    attempt.turn = Some(turn);
+    assert!(attempt.interrupt(inference::CANCELLED).is_none());
+    assert!(
+        attempt
+            .interrupt("请检查模型服务的 API Key 和访问权限")
+            .is_none()
+    );
+    assert!(slot.get().is_none());
+    assert!(attempt.interrupt(inference::TIMED_OUT).is_some());
+    let saved = slot.get().unwrap();
+    assert!(saved.can_read_more());
+    for more in [false, true] {
+        let mut next = Attempt {
+            slot: Some(Default::default()),
+            resume: saved.plan(more),
+            ..Default::default()
+        };
+        let mut restored = Turn::default();
+        let note = next
+            .restore(&ep, &mut restored, &mut |_| {})
+            .unwrap()
+            .unwrap();
+        assert_eq!(note.contains("旧公告"), more);
+        assert!(note.contains("九点半"));
+        assert!(!note.contains("PRIVATE"));
+        assert_eq!(restored.reads, 2);
+        assert_eq!(restored.reading_options()["available_ids"], json!([1]));
+        assert_eq!(restored.reading_options()["can_search"], false);
+        assert_eq!(
+            restored.invoke(
+                "web_read",
+                json!({"id":2}),
+                &ep,
+                &mut |_| panic!("read twice"),
+                &mut |_| {}
+            )["success"],
+            false
+        );
+    }
+}
+
+#[test]
+fn relation_check_follows_the_first_read_once_without_an_extra_round() {
+    let (base, server) = serve(4, |round, req| {
+        let ms = req["messages"].as_array().unwrap();
+        let notes = ms
+            .iter()
+            .filter(|m| m["content"] == super::RELATION_CHECK)
+            .count();
+        assert_eq!(notes, usize::from(round >= 3));
+        if round == 3 {
+            assert!(
+                ms[ms.len() - 2]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("错峰预约")
+            );
+            assert_eq!(ms.last().unwrap()["content"], super::RELATION_CHECK);
+        }
+        let c = match round {
+            1 => call("q", "web_search", json!({"query":"图书馆 排队"})),
+            2 => call("a", "web_read", json!({"id":1})),
+            3 => call("b", "web_read", json!({"id":2})),
+            _ => return response(Some("错峰预约 [1] [2]。"), vec![], 5, 1),
+        };
+        response(None, vec![c], 5, 1)
+    });
+    let ep = Endpoint::local(&base, "").unwrap();
+    let (answer,_) = execute(&ep,"m",vec![
+        json!({"role":"system","content":"日期"}),
+        json!({"role":"user","content":"查两篇公告，图书馆用什么机制减少排队？"})
+    ],Arc::new(AtomicBool::new(false)),|p|Ok(if p.search_page(){LINKS}else{"<main>图书馆采用错峰预约，减少到馆时排队等候的时间，工作日和周末都适用。具体开放时间以当日公告为准。</main>"}.to_owned())).unwrap();
+    server.join().unwrap();
+    assert!(answer.starts_with("错峰预约"));
+}
+
 // This follows both observed failure sequences without storing user queries or provider data.
 #[test]
 fn public_answer_survives_rejected_calls_and_the_last_round() {

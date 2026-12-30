@@ -65,48 +65,23 @@ fn switching_off_main_lookup_while_concluding_discards_the_late_answer(cx: &mut 
     repeated_search(cx, true);
 }
 
-fn repeated_search(cx: &mut TestAppContext, revoke: bool) {
-    use super::{FetchedPage, ResearchConsent, ResearchSurface, SearchProvider};
-    use crate::inference::tool_fixture::{call, response, serve};
-    use std::sync::{Arc, Mutex, atomic::Ordering, mpsc};
+const ASK: &str = "查一下城市图书馆本周六几点开门";
+const ANSWER: &str = "本周六上午九点半开门 [1]。";
+const SOURCE: &str = "https://example.org/library";
 
-    const ASK: &str = "查一下城市图书馆本周六几点开门";
-    const ANSWER: &str = "本周六上午九点半开门 [1]。";
-    const NEXT: &str = "下周有没有活动？";
-    const CLARIFICATION: &str = "你想参加哪一类活动？";
-    const SOURCE: &str = "https://example.org/library";
-    let (ready, waiting) = mpsc::channel();
-    let (release, resume) = mpsc::channel();
-    let (base, server) = serve(if revoke { 5 } else { 6 }, move |round, req| {
-        let messages = req["messages"].as_array().unwrap();
-        if round == 5 {
-            assert!(req.get("tools").is_none());
-            assert!(messages.iter().any(|m| m["tool_call_id"] == "read"
-                && m["content"].as_str().unwrap().contains("九点半")));
-            assert_eq!(messages.iter().filter(|m| m["role"] == "tool").count(), 4);
-            if revoke {
-                ready.send(()).unwrap();
-                resume.recv_timeout(Duration::from_secs(5)).unwrap();
-            }
-            return response(Some(ANSWER), vec![], 10, 0);
-        }
-        assert!(req["tools"].as_array().is_some_and(|t| !t.is_empty()));
-        if round == 6 {
-            assert_eq!(messages.last().unwrap()["content"], NEXT);
-            assert!(messages.iter().all(|m| m["role"] != "tool"));
-            return response(Some(CLARIFICATION), vec![], 10, 0);
-        }
-        let proposal = match round {
-            1 | 3 | 4 => call(
-                &format!("search-{round}"),
-                "web_search",
-                json!({"query":"城市图书馆 开门时间"}),
-            ),
-            2 => call("read", "web_read", json!({"id":1})),
-            _ => unreachable!(),
-        };
-        response(Some("准备继续检索"), vec![proposal], 10, 0)
-    });
+fn library_lookup(
+    cx: &mut TestAppContext,
+    base: String,
+    exercise: impl FnOnce(
+        &mut TestAppContext,
+        gpui_kit::AnyWindowHandle,
+        &gpui_kit::Entity<crate::Workspace>,
+        &dyn Fn(&mut TestAppContext),
+    ),
+) {
+    use super::{FetchedPage, ResearchConsent, ResearchSurface, SearchProvider};
+    use std::sync::{Arc, Mutex, atomic::Ordering};
+
     let (win, app) = fixture(cx, false);
     let fetched = Arc::new(Mutex::new(Vec::new()));
     let (tx, rx) = async_channel::bounded(64);
@@ -153,16 +128,6 @@ fn repeated_search(cx: &mut TestAppContext, revoke: bool) {
             old
         })
         .unwrap();
-    if revoke {
-        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
-        cx.update_window(win, |_, w, cx| {
-            w.render_frame(cx);
-            w.click("research-toggle", cx);
-            assert!(!app.read(cx).host.research_enabled);
-        })
-        .unwrap();
-        release.send(()).unwrap();
-    }
     // Revocation makes the UI idle before the worker exits. Deliver even the
     // late terminal event, then reload the stored transcript before asserting.
     let drain = |cx: &mut TestAppContext| {
@@ -184,50 +149,323 @@ fn repeated_search(cx: &mut TestAppContext, revoke: bool) {
             std::thread::sleep(Duration::from_millis(2));
         }
     };
-    drain(cx);
-    let first = app.update(cx, |s, _| {
-        let db = s.local.as_mut().unwrap();
-        db.select(db.selected).unwrap();
-        assert_eq!(db.lines.len(), 2);
-        assert_eq!(db.lines[0].body, ASK);
-        let reply = &db.lines[1];
-        assert!(reply.public_query);
-        assert!(!reply.body.contains("准备继续检索"));
-        if revoke {
-            assert_eq!(reply.state, "已停止生成");
-            assert!(reply.body.is_empty());
-        } else {
-            assert_eq!(reply.state, "");
-            assert!(reply.body.starts_with(ANSWER), "{}", reply.body);
-            assert!(reply.body.contains(&format!("已读取来源\n[1] {SOURCE}")));
-        }
-        reply.body.clone()
-    });
-    if !revoke {
-        cx.update_window(win, |_, w, cx| {
-            w.render_frame(cx);
-            w.click("composer", cx);
-            w.input(NEXT, cx);
-            w.click("submit", cx);
-            assert!(app.read(cx).busy());
-        })
-        .unwrap();
-        drain(cx);
-        app.update(cx, |s, _| {
-            let db = s.local.as_mut().unwrap();
-            db.select(db.selected).unwrap();
-            assert_eq!(db.lines.len(), 4);
-            assert_eq!(db.lines[1].body, first);
-            assert_eq!(db.lines[2].body, NEXT);
-            assert_eq!(db.lines[3].body, CLARIFICATION);
-            assert!(db.lines[3].state.is_empty());
-        });
-    }
-    server.join().unwrap();
+    exercise(cx, win, &app, &drain);
     assert_eq!(
         *fetched.lock().unwrap(),
         ["html.duckduckgo.com", "example.org"]
     );
+}
+
+fn repeated_search(cx: &mut TestAppContext, revoke: bool) {
+    use crate::inference::tool_fixture::{call, response, serve};
+    use std::sync::mpsc;
+
+    const NEXT: &str = "下周有没有活动？";
+    const CLARIFICATION: &str = "你想参加哪一类活动？";
+    let (ready, waiting) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let (base, server) = serve(if revoke { 5 } else { 6 }, move |round, req| {
+        let messages = req["messages"].as_array().unwrap();
+        if round == 5 {
+            assert!(req.get("tools").is_none());
+            assert!(messages.iter().any(|m| m["tool_call_id"] == "read"
+                && m["content"].as_str().unwrap().contains("九点半")));
+            assert_eq!(messages.iter().filter(|m| m["role"] == "tool").count(), 4);
+            if revoke {
+                ready.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            return response(Some(ANSWER), vec![], 10, 0);
+        }
+        assert!(req["tools"].as_array().is_some_and(|t| !t.is_empty()));
+        if round == 6 {
+            assert_eq!(messages.last().unwrap()["content"], NEXT);
+            assert!(messages.iter().all(|m| m["role"] != "tool"));
+            return response(Some(CLARIFICATION), vec![], 10, 0);
+        }
+        let proposal = match round {
+            1 | 3 | 4 => call(
+                &format!("search-{round}"),
+                "web_search",
+                json!({"query":"城市图书馆 开门时间"}),
+            ),
+            2 => call("read", "web_read", json!({"id":1})),
+            _ => unreachable!(),
+        };
+        response(Some("准备继续检索"), vec![proposal], 10, 0)
+    });
+    library_lookup(cx, base, |cx, win, app, drain| {
+        if revoke {
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            cx.update_window(win, |_, w, cx| {
+                w.render_frame(cx);
+                w.click("research-toggle", cx);
+                assert!(!app.read(cx).host.research_enabled);
+            })
+            .unwrap();
+            release.send(()).unwrap();
+        }
+        drain(cx);
+        let first = app.update(cx, |s, _| {
+            let db = s.local.as_mut().unwrap();
+            db.select(db.selected).unwrap();
+            assert_eq!(db.lines.len(), 2);
+            assert_eq!(db.lines[0].body, ASK);
+            let reply = &db.lines[1];
+            assert!(reply.public_query);
+            assert!(!reply.body.contains("准备继续检索"));
+            if revoke {
+                assert_eq!(reply.state, "已停止生成");
+                assert!(reply.body.is_empty());
+            } else {
+                assert_eq!(reply.state, "");
+                assert!(reply.body.starts_with(ANSWER), "{}", reply.body);
+                assert!(reply.body.contains(&format!("已读取来源\n[1] {SOURCE}")));
+            }
+            reply.body.clone()
+        });
+        if !revoke {
+            cx.update_window(win, |_, w, cx| {
+                w.render_frame(cx);
+                w.click("composer", cx);
+                w.input(NEXT, cx);
+                w.click("submit", cx);
+                assert!(app.read(cx).busy());
+            })
+            .unwrap();
+            drain(cx);
+            app.update(cx, |s, _| {
+                let db = s.local.as_mut().unwrap();
+                db.select(db.selected).unwrap();
+                assert_eq!(db.lines.len(), 4);
+                assert_eq!(db.lines[1].body, first);
+                assert_eq!(db.lines[2].body, NEXT);
+                assert_eq!(db.lines[3].body, CLARIFICATION);
+                assert!(db.lines[3].state.is_empty());
+            });
+        }
+    });
+    server.join().unwrap();
+}
+
+#[gpui_kit::test]
+fn main_resume_after_read_only_requests_the_answer(cx: &mut TestAppContext) {
+    interrupted_lookup(cx, Interruption::AfterRead, false);
+}
+
+#[gpui_kit::test]
+fn main_resume_after_search_only_reads_the_missing_page(cx: &mut TestAppContext) {
+    interrupted_lookup(cx, Interruption::AfterSearch, false);
+}
+
+#[gpui_kit::test]
+fn main_resume_keeps_candidates_after_repeated_invalid_reads(cx: &mut TestAppContext) {
+    interrupted_lookup(cx, Interruption::InvalidReads, false);
+}
+
+#[gpui_kit::test]
+fn main_regrant_cannot_restore_the_failed_lookups_receipts(cx: &mut TestAppContext) {
+    interrupted_lookup(cx, Interruption::AfterRead, true);
+}
+
+enum Interruption {
+    AfterRead,
+    AfterSearch,
+    InvalidReads,
+}
+
+fn interrupted_lookup(cx: &mut TestAppContext, failure: Interruption, revoke: bool) {
+    use crate::inference::{
+        tests::serve_on,
+        tool_fixture::{call, response},
+    };
+    use std::{
+        net::TcpListener,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    const DRAFT: &str = "下一条尚未发送的私人草稿";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let after_read = matches!(failure, Interruption::AfterRead);
+    let rejected = matches!(failure, Interruption::InvalidReads);
+    let cut = match failure {
+        Interruption::AfterRead => 3,
+        Interruption::AfterSearch => 2,
+        Interruption::InvalidReads => 4,
+    };
+    let total = if revoke {
+        cut
+    } else if after_read {
+        cut + 1
+    } else {
+        cut + 2
+    };
+    let received = Arc::new(AtomicUsize::new(0));
+    let seen = received.clone();
+    let server = std::thread::spawn(move || {
+        for round in 1..=total {
+            let count = seen.clone();
+            let (_, request) = serve_on(
+                listener.try_clone().unwrap(),
+                move |socket, headers, raw| {
+                    assert!(headers.starts_with("POST /v1/chat/completions "));
+                    let req: Value = serde_json::from_slice(&raw).unwrap();
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let text = req["messages"].to_string();
+                    assert!(text.contains(ASK));
+                    assert!(!text.contains(DRAFT));
+                    if round == cut && !rejected {
+                        assert!(text.contains(if after_read {
+                            "九点半"
+                        } else {
+                            "图书馆公告"
+                        }));
+                        // A real 200 response cut off mid-body, not a fabricated
+                        // database failure or an error returned by a fake model.
+                        write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{{\"choices\":[").unwrap();
+                        return;
+                    }
+                    if round == cut + 1 {
+                        assert_eq!(req["messages"].as_array().unwrap().len(), 2);
+                        assert_eq!(req["messages"][1]["role"], "user");
+                        assert_eq!(
+                            req["messages"][1]["content"]
+                                .as_str()
+                                .unwrap()
+                                .contains("available_ids"),
+                            !after_read
+                        );
+                    }
+                    if round > cut {
+                        if after_read {
+                            assert!(req.get("tools").is_none());
+                        } else {
+                            let tools = req["tools"].as_array().unwrap();
+                            assert_eq!(tools.len(), 1);
+                            assert_eq!(tools[0]["function"]["name"], "web_read");
+                            assert!(text.contains("图书馆公告"));
+                        }
+                    }
+                    let body = match round {
+                        1 => response(
+                            None,
+                            vec![call(
+                                "lookup",
+                                "web_search",
+                                json!({"query":"城市图书馆 开门时间"}),
+                            )],
+                            10,
+                            0,
+                        ),
+                        _ if rejected && round <= cut => {
+                            response(None, vec![call("bad", "web_read", json!({"id":99}))], 10, 0)
+                        }
+                        _ if round < total => {
+                            response(None, vec![call("read", "web_read", json!({"id":1}))], 10, 0)
+                        }
+                        _ if round == total => {
+                            assert!(text.contains("九点半"));
+                            response(Some(ANSWER), vec![], 10, 0)
+                        }
+                        _ => unreachable!(),
+                    }
+                    .to_string();
+                    write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                },
+            );
+            request.join().unwrap();
+        }
+    });
+    library_lookup(cx, base, |cx, win, app, drain| {
+        drain(cx);
+        assert_eq!(received.load(Ordering::SeqCst), cut);
+        let failure = cx
+            .update_window(win, |_, w, cx| {
+                let failure = app.update(cx, |s, cx| {
+                    let db = s.local.as_mut().unwrap();
+                    db.select(db.selected).unwrap();
+                    assert_eq!(db.lines.len(), 2);
+                    let reply = &db.lines[1];
+                    assert!(
+                        reply.public_query
+                            && reply.state.contains(if rejected {
+                                "尚未读到正文"
+                            } else {
+                                "中断"
+                            }),
+                        "{}",
+                        reply.state
+                    );
+                    let failure = (reply.id, reply.body.clone(), reply.state.clone());
+                    s.set_input(DRAFT.to_owned(), w, cx);
+                    s.stash(cx).unwrap();
+                    cx.notify();
+                    failure
+                });
+                w.render_frame(cx);
+                assert_eq!(
+                    w.find("resume-search").label(),
+                    Some(if after_read {
+                        "用已读的 1 页续答"
+                    } else {
+                        "接着读网页"
+                    })
+                );
+                if revoke {
+                    w.click("research-toggle", cx);
+                    w.render_frame(cx);
+                    assert!(!app.read(cx).host.research_enabled);
+                    assert!(w.try_find("resume-search").is_none());
+                    w.click("research-toggle", cx);
+                } else {
+                    w.click("resume-search", cx);
+                    assert!(app.read(cx).busy());
+                }
+                failure
+            })
+            .unwrap();
+        if revoke {
+            cx.run_until_parked();
+            assert!(cx.has_pending_prompt());
+            cx.simulate_prompt_answer("开启自动联网");
+        }
+        drain(cx);
+        assert_eq!(received.load(Ordering::SeqCst), total);
+        cx.update_window(win, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(app.read(cx).host.research_enabled);
+            assert!(w.try_find("resume-search").is_none());
+            app.update(cx, |s, cx| {
+                assert_eq!(s.input.read(cx).value().as_str(), DRAFT);
+                let db = s.local.as_mut().unwrap();
+                db.select(db.selected).unwrap();
+                assert_eq!(db.draft().unwrap(), DRAFT);
+                let lines = &db.lines;
+                assert_eq!(lines.len(), if revoke { 2 } else { 4 });
+                assert_eq!(lines[0].body, ASK);
+                assert_eq!(lines[1].id, failure.0);
+                assert_eq!(lines[1].body, failure.1);
+                assert_eq!(lines[1].state, failure.2);
+                if !revoke {
+                    assert_eq!(lines[2].body, ASK);
+                    let answer = &lines[3];
+                    assert!(
+                        answer.public_query && answer.state.is_empty(),
+                        "{}",
+                        answer.state
+                    );
+                    assert!(answer.body.starts_with(ANSWER), "{}", answer.body);
+                    assert!(answer.body.contains(&format!("已读取来源\n[1] {SOURCE}")));
+                }
+            });
+        })
+        .unwrap();
+    });
+    server.join().unwrap();
 }
 
 fn exercise(cx: &mut TestAppContext, text_only: bool, retry: bool) {

@@ -22,6 +22,7 @@ const DDG_HOST: &str = "html.duckduckgo.com";
 const BING_HOST: &str = "www.bing.com";
 const MAX_REDIRECTS: usize = 5;
 const HOP_TIMEOUT: Duration = Duration::from_secs(12);
+pub(super) const READ_TIMEOUT: &str = "读取公开网页超时";
 const MAX_COMPRESSED_BYTES: usize = 1536 * 1024; // 1.5 MiB
 const MAX_DECOMPRESSED_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 const MAX_UTF8_BYTES: usize = 2560 * 1024; // 2.5 MiB
@@ -2404,7 +2405,7 @@ impl Page {
                                 Ok(HopOutcome::Document(html))
                             })
                             .await
-                            .map_err(|_| "读取公开网页超时")??;
+                            .map_err(|_| READ_TIMEOUT)??;
 
                             match outcome {
                                 HopOutcome::Redirect(location) => {

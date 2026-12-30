@@ -369,7 +369,7 @@ impl Workspace {
                     super::coordinator::RouteDecision::Execute {
                         domain: super::coordinator::TrustDomain::PublicResearch,
                         ..
-                    } => Prepared::PublicResearch,
+                    } => Prepared::PublicResearch(None),
                     super::coordinator::RouteDecision::RequireChromeEscalation {
                         reason, ..
                     }

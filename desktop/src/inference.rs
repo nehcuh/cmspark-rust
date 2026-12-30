@@ -45,7 +45,21 @@ const BAD_ADDRESS: &str = "请填写本机地址，例如 http://127.0.0.1:8000/
 const BAD_RESPONSE: &str = "模型服务返回的格式不符合所选协议";
 const SERVICE_ERROR: &str = "模型服务报告错误，请检查所选模型和服务状态";
 const TOO_LARGE: &str = "模型服务返回的数据过大，已停止接收";
-const TIMED_OUT: &str = "等待模型服务超时，请检查连接和模型状态";
+pub(crate) const TIMED_OUT: &str = "等待模型服务超时，请检查连接和模型状态";
+const LOST_BODY: &str = "与模型服务的连接意外中断";
+
+#[cfg(feature = "native-runtime")]
+pub(crate) fn interrupted_request(error: &str) -> bool {
+    matches!(
+        error,
+        LOST_BODY
+            | endpoint::CONNECT
+            | endpoint::LOCAL_CONNECT
+            | crate::transport::CONNECT
+            | crate::transport::NO_RESPONSE
+            | crate::transport::HANDSHAKE
+    )
+}
 const MAX_REQUEST: usize = 4 * 1024 * 1024;
 const MAX_REPLY: usize = 2 * 1024 * 1024;
 const MAX_EVENT: usize = 1024 * 1024;
@@ -136,7 +150,7 @@ fn body_error(error: Box<dyn std::error::Error + Send + Sync>) -> String {
     if error.is::<LengthLimitError>() {
         TOO_LARGE.into()
     } else {
-        "与模型服务的连接意外中断".into()
+        LOST_BODY.into()
     }
 }
 

@@ -357,7 +357,7 @@ impl Workspace {
             &draft_taints,
             &crate::store::taints::TaintSet::public(),
         );
-        let research = matches!(plan, crate::Prepared::PublicResearch)
+        let research = matches!(plan, crate::Prepared::PublicResearch(_))
             || (delivery == crate::Delivery::Automatic
                 && matches!(plan, crate::Prepared::Text)
                 && !has_files
@@ -435,7 +435,7 @@ impl Workspace {
                         text_routing_reason,
                         "none",
                     ),
-                    crate::Prepared::PublicResearch => (
+                    crate::Prepared::PublicResearch(_) => (
                         crate::store::diagnostics::DeliveryMode::PublicResearch,
                         crate::store::diagnostics::RoutingReason::PublicResearchEligible,
                         "research_v2",
