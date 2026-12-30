@@ -9,6 +9,7 @@ import { tmpdir } from "node:os"
 import { setTimeout as delay } from "node:timers/promises"
 import { freshChrome, pilot } from "./installed-chrome.mjs"
 import { chromePipe, extensionId, wait } from "./installed-chrome-pipe.mjs"
+import { inlineReview } from "./browser-inline-review.mjs"
 
 // An exclusively created file also works when the test runner has no stdin.
 // Keep the original descriptor, ignore unknown steps, never echo its contents.
@@ -42,7 +43,7 @@ const control = id => '[data-testid="composer-cruise-' + id + '"]'
 const element = selector => "document.querySelector(" + JSON.stringify(selector) + ")"
 const pass = label => console.log("PASS", label)
 
-async function testPanel({ chrome, extension, origin, outcomes, phase }, pipe) {
+async function testPanel({ chrome, extension, origin, outcomes, phase }, pipe, fixture) {
   const { send, findTarget, attach, read, click, buttons } = pipe
   const base = "chrome-extension://" + extensionId(extension) + "/"
   const entry = JSON.parse(readFileSync(resolve(extension,"manifest.json"),"utf8")).background.service_worker
@@ -78,9 +79,10 @@ async function testPanel({ chrome, extension, origin, outcomes, phase }, pipe) {
     await tap(field)
     assert(await dom('!document.hidden && document.activeElement === ' + element(field) +
       ' && document.activeElement.matches("input:enabled")'), "visible pairing input must have focus")
-    await send("Input.dispatchKeyEvent", { type: "rawKeyDown", commands: ["Paste"] }, panel)
+    if (fixture) await fixture.paste(dom, field)
+    else await send("Input.dispatchKeyEvent", { type: "rawKeyDown", commands: ["Paste"] }, panel)
     await wait("single Chrome paste to connect", async () => !await visible(field) && await visible("textarea"), 15000)
-    pass("one native Paste paired the visible extension without entering an extension ID")
+    pass((fixture ? "one synthetic Paste" : "one native Paste") + " paired the visible extension without entering an extension ID")
   }
   async function compose(prompt, retry = false) {
     await closeMenu()
@@ -133,6 +135,9 @@ async function testPanel({ chrome, extension, origin, outcomes, phase }, pipe) {
   }
   async function approve(slot, label) {
     await openMenu()
+    if (["full", "full_protocol"].includes(slot) &&
+        await dom("!!" + element(control("more")) + '?.closest("details:not([open])")')) await use("more")
+    await wait("visible cruise " + slot, () => visible(control("slot-" + slot)))
     await use("slot-" + slot)
     if (slot === "browser") {
       await use("sites-only")
@@ -144,6 +149,7 @@ async function testPanel({ chrome, extension, origin, outcomes, phase }, pipe) {
     await use("arm-confirm")
     await wait("pending approval", async () => (await chip()).includes("等待桌面批准「" + label + "」"))
     console.log("WAIT desktop approve", label, "不限网站")
+    fixture?.approve()
     await wait("desktop approval", async () => (await chip()).startsWith(label + " · 不限网站 · 剩余 300 次"), 93000)
     pass(label + " 不限网站，无需填写站点或短语")
     await closeMenu()
@@ -179,6 +185,7 @@ async function testPanel({ chrome, extension, origin, outcomes, phase }, pipe) {
       pass("changed active tab during approval with original draft and no request")
     }
     console.log("WAIT desktop approve 每次确认")
+    fixture?.approve()
     await wait("manual tools enabled", async () => (await chip()) === "每次确认", 93000)
     assert(await retained() && outcomes.length === index)
     pass("per-operation confirmation enabled, no cruise, question retained and unsent")
@@ -197,11 +204,16 @@ async function testPanel({ chrome, extension, origin, outcomes, phase }, pipe) {
   let readIndex
   async function readPage() {
     assert((await chip()).includes("不限网站 · 剩余 300 次"))
+    const prior = await findTarget(base + "tabs/cockpit.html")
     readIndex = outcomes.length
     await compose(readQuestion, true)
-    await wait("tab confirmation before inference", async () =>
-      outcomes.length === readIndex && await findTarget(base + "tabs/cockpit.html"), 15000)
-    console.log("WAIT approve only the test tab lookup in the desktop app, then verify-read")
+    const { selector } = await inlineReview(dom, wait, "list_tabs")
+    assert.equal(outcomes.length, readIndex, "no model request before lookup approval")
+    const current = await findTarget(base + "tabs/cockpit.html")
+    assert(!current || current.targetId === prior?.targetId, "tab lookup opened another cockpit")
+    assert(await dom("chrome.windows.getCurrent().then(w=>w.focused)"), "tab lookup moved focus out of the daily window")
+    await tap(selector)
+    pass("allowed one tab lookup in the panel without opening the cockpit")
   }
   async function verifyRead() {
     assert(readIndex !== undefined)
@@ -257,7 +269,15 @@ async function testPanel({ chrome, extension, origin, outcomes, phase }, pipe) {
       guidance: await dom('["授权","标签标题","未开启","外发","已拒绝","请在桌面","未连接","当前页","不可用","未发送","重试","输入权"].filter(t=>document.body.innerText.includes(t))'),
     })],
   ])
-  if (phase === "fresh" && pilot) {
+  if (phase === "fresh" && process.argv.includes("--browser-window")) {
+    const { browserSteps } = await import("./installed-browser-window.mjs")
+    for (const name of steps.keys()) {
+      if (!["paste", "ask", "manual", "browser", "read", "verify-read", "stop", "status"].includes(name))
+        steps.delete(name)
+    }
+    browserSteps({ steps, pipe, base, panel, page, dom, visible, tap, pass, compose, idle,
+      chat, outcomes, origin, readQuestion })
+  } else if (phase === "fresh" && pilot) {
     for (const name of steps.keys()) if (!["paste","status"].includes(name)) steps.delete(name)
     const resume = process.argv.includes("--resume-pilot") ? (await import("./pilot-resume.mjs")).resumeTrial : undefined
     pilot.pilotSteps({ steps, pipe, panel, page, dom, tap, visible, idle, compose, outcomes, pass, chip }, resume)
@@ -449,13 +469,13 @@ async function testPanel({ chrome, extension, origin, outcomes, phase }, pipe) {
   }
   const remaining = new Set([...steps.keys()].filter(name => name !== "status"))
   console.log("WAIT", phase, "STEPS", ...steps.keys(), "quit")
-  for await (const line of commands(chrome, phase)) {
+  for await (const line of fixture?.steps ?? commands(chrome, phase)) {
     const step = line.trim()
     if (step === "quit") {
       if (remaining.size || process.exitCode) {
         console.error("INCOMPLETE installed flow; missing successful steps:", ...remaining)
         process.exitCode = 1
-      } else pass("installed " + phase + " flow completed")
+      } else pass((fixture ? "test host" : "installed " + phase) + " flow completed")
       return
     }
     if (!steps.has(step)) { console.log("WAIT known step only"); continue }
@@ -466,6 +486,7 @@ async function testPanel({ chrome, extension, origin, outcomes, phase }, pipe) {
     }
     catch (error) {
       process.exitCode = 1
+      if (fixture) throw error
       console.error("FAIL", step, error.message.startsWith("timeout ") ? error.message : "step assertion failed",
         error.stack?.match(/installed-[\w-]+\.mjs:\d+/)?.[0])
     }
@@ -485,4 +506,18 @@ export async function runInstalled() {
         await pipe.send("Browser.close").catch(() => context.chrome.kill())
     }
   }, upgrade >= 0 ? process.argv[upgrade + 1] : undefined)
+}
+
+// Run the same real sidePanel steps with the GPUI test host instead of an
+// installed app. No access to the user's clipboard, workspace or model.
+export async function runWindowFixture(executable) {
+  const { withBrowserHost } = await import("./host-window-fixture.mjs")
+  await freshChrome(async (context, fixture) => {
+    const pipe = chromePipe(context.chrome)
+    try {
+      await testPanel(context, pipe, fixture)
+    } finally {
+      await pipe.send("Browser.close").catch(() => context.chrome.kill())
+    }
+  }, undefined, (model, start) => withBrowserHost(executable, model, start))
 }

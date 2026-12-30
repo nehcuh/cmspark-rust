@@ -51,6 +51,7 @@ fn required(m: &Value, key: &str) -> Result<String> {
         .map(str::to_owned)
         .ok_or_else(|| "missing_parameter".into())
 }
+
 fn mutate_ids(m: &Value, restore: bool) -> Result<Vec<String>> {
     if restore && m.get("thread_ids").is_none() {
         return Ok(vec![required(m, "thread_id")?]);
@@ -2531,6 +2532,12 @@ impl Workspace {
                 extra_taint,
                 regen_req_id,
             )?
+        } else if web_intent
+            .as_ref()
+            .is_some_and(|intent| intent.task_window())
+        {
+            // Only a validated, attachment-free browser intent can reach this path.
+            db.host_begin_task_window(id, body, client, extra_taint, wire_private_flag)?
         } else {
             db.host_begin_with_taint_and_private(
                 id,

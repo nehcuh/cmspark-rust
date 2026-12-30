@@ -76,6 +76,66 @@ fn all_current_page_requests_preserve_the_pin_even_for_media_and_links() {
 }
 
 #[test]
+fn only_bound_observations_and_explicit_task_launch_offer_inline_approval() {
+    use crate::{inference::Provider, store::taints::Receiver};
+    for (name, allowed) in [
+        ("list_tabs", true),
+        ("scroll", true),
+        ("scroll_to", true),
+        ("task", true),
+        ("open", false),
+    ] {
+        let mut b = fixture();
+        let intent = Intent::desktop(if name == "task" {
+            "在任务窗口打开 https://example.com/"
+        } else {
+            "打开 https://example.com/"
+        });
+        let (mut frames, _rx) = if name == "list_tabs" {
+            b.dispatch_chat(1, "web", "list_tabs", json!({}), None, None)
+                .unwrap()
+        } else if matches!(name, "scroll" | "scroll_to") {
+            list(&mut b, "web");
+            b.dispatch_chat(1, "web", name, json!({"tabId":4,"deltaY":420}), None, None)
+                .unwrap()
+        } else {
+            b.open_requested(1, "web", intent.target.as_ref().unwrap())
+                .unwrap()
+        };
+        let original = frames[0].1.clone();
+        b.mark_inline_review(&mut frames);
+        assert_eq!(original, frames[0].1);
+        b.set_pending_receiver_for_test(
+            "web",
+            Receiver::new(Provider::Local, "http://127.0.0.1:1234/v1", "fixture"),
+            None,
+            None,
+        );
+        let mut altered = frames.clone();
+        altered[0].1["full_preview"] = json!("截断的详情");
+        b.mark_inline_review(&mut altered);
+        assert!(altered[0].1.get("browser_inline_review").is_none());
+        b.mark_inline_review(&mut frames);
+        let prompt = &frames[0].1;
+        assert_eq!(prompt["browser_inline_review"] == true, allowed);
+        assert_eq!(prompt["browser_requested_url"] == true, name == "task");
+        assert_eq!(prompt["nonce_challenge"], original["nonce_challenge"]);
+        assert_eq!(prompt["full_preview"], original["full_preview"]);
+        assert_eq!(prompt["auto_confirm_eligible"], false);
+        if allowed {
+            assert!(
+                prompt["browser_receiver"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fixture")
+            );
+            assert_eq!(prompt["risk_score"], 35);
+        }
+        assert_eq!(b.pending_confirmations(None).len(), 1);
+    }
+}
+
+#[test]
 fn independent_window_requires_exact_manual_open_and_matching_receipt() {
     let intent = Intent::detect("打开 https://example.com/，点击展开")
         .unwrap()

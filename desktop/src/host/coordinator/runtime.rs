@@ -2768,12 +2768,14 @@ impl crate::Workspace {
         } else {
             self.host.mode_before_page = None;
             self.host.web_draft = None;
+            self.host.task_window_for = None;
         }
         self.host.task_mode = mode;
     }
 
     pub(crate) fn clear_page_review(&mut self) {
         self.host.web_draft = None;
+        self.host.task_window_for = None;
         if let Some(previous) = self.host.mode_before_page.take() {
             self.host.task_mode = previous;
         }

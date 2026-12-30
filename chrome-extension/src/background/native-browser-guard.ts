@@ -8,6 +8,7 @@ import {
 import { articleOrigin } from "./native-article"
 import { mailtoSource, plainMailto } from "./native-mailto"
 import { taskWindows } from "./task-windows"
+import { requestedAddress } from "../utils/web-request"
 
 type Result = { success: boolean; dispatched?: boolean; outcome_unknown?: boolean; proven_not_dispatched?: boolean; receipt_v2?: boolean; error?: string; data?: any; tab_id?: number }
 type Client = {
@@ -64,17 +65,6 @@ async function activeShare(tabId: number, key: unknown) {
     const tab = await chrome.tabs.get(tabId)
     return tab.id === tabId && tab.active && !tab.discarded && !tab.incognito && !tab.pendingUrl &&
       tab.windowId === shared.get(tabId)?.windowId && sharedTarget(tabId,key)
-  } catch { return false }
-}
-
-function requestedAddress(raw: unknown): boolean {
-  if (typeof raw !== "string" || raw.length > 512 ||
-      !/^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?:\/[A-Za-z0-9._~-]+)*\/?$/.test(raw)) return false
-  try {
-    const url = new URL(raw)
-    return url.href === raw && url.hostname.length <= 253 &&
-      !url.hostname.split(".").some(label => label.startsWith("xn--")) &&
-      !/\.(localhost|internal|local|test|onion|invalid|home|lan|arpa|example)$/.test(url.hostname)
   } catch { return false }
 }
 

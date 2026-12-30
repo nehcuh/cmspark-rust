@@ -2051,11 +2051,39 @@ impl Workspace {
                                 .disabled(running || self.unread_draft)
                                 .on_click(cx.listener(move |s, _, _, cx| {
                                     s.set_task_mode(mode);
+                                    s.draft_later(cx);
                                     s.notice.clear();
                                     cx.notify();
                                 })),
                         );
                     }
+                    let background = self.background_web_selected();
+                    let explicit = web && self.input.read(cx).value().trim_start().starts_with("在任务窗口");
+                    let draft_owner = self.id();
+                    mode_row = mode_row.child(
+                        Button::new("web-task-window")
+                            .xsmall()
+                            .rounded(px(10.))
+                            .label("后台窗口")
+                            .tooltip("仅本次在单独的 Chrome 窗口工作，共享登录状态。切入该窗口会停止操作")
+                            .when_else(background || explicit, |b| b.primary(), |b| b.ghost())
+                            .disabled(running || self.unread_draft || self.input.read(cx).is_composing())
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                if s.id() != draft_owner || s.sending() || s.unread_draft
+                                    || s.input.read(cx).is_composing() || s.background_web_selected() != background {
+                                    return;
+                                }
+                                if background || explicit {
+                                    s.clear_page_review();
+                                } else {
+                                    s.select_background_window();
+                                }
+                                s.draft_later(cx);
+                                s.notice.clear();
+                                s.input.update(cx, |i,cx| i.focus(w,cx));
+                                cx.notify();
+                            })),
+                    );
                     let offer_query = self
                         .local
                         .as_ref()
@@ -2189,14 +2217,20 @@ impl Workspace {
                                                 "本轮使用 Chrome 读取或操作网页，需连接浏览器扩展",
                                             )
                                             .when(!compact, |b| b.label("当前页"))
-                                            .when_else(web, |b| b.primary(), |b| b.ghost())
+                                            .when_else(web && !self.background_web_selected() && !self.input.read(cx).value().trim_start().starts_with("在任务窗口"), |b| b.primary(), |b| b.ghost())
                                             .disabled(running || self.unread_draft)
                                             .on_click(cx.listener(|s, _, _, cx| {
-                                                if !s.web_open() {
+                                                if s.web_open() && s.input.read(cx).value().trim_start().starts_with("在任务窗口") {
+                                                    s.notice = "请先移除开头的「在任务窗口」，再切到当前页。".into();
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                if !s.web_open() || s.background_web_selected() {
                                                     s.open_page_review();
                                                 } else {
                                                     s.clear_page_review();
                                                 }
+                                                s.draft_later(cx);
                                                 s.notice.clear();
                                                 cx.notify();
                                             })),

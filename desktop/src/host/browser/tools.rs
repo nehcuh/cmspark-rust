@@ -1130,7 +1130,7 @@ impl Request {
             param_nav_v2: false,
             partial_snapshot_v2: false,
             preview: format!(
-                "在 Chrome {destination}打开你指定的地址。\n{redacted}\n请核对完整地址。该网站可能使用浏览器的登录状态，或发生重定向。仅确认打开，后续操作按当前权限执行。"
+                "在 Chrome {destination}打开你指定的地址。\n{redacted}\n请与原消息核对目标网站和路径，部分参数可能已隐藏。网站可能使用现有登录状态或重定向。仅确认打开，后续操作按当前权限执行。"
             ),
             deadline: Instant::now() + Duration::from_secs(45),
         }

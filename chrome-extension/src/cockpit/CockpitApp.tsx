@@ -14,6 +14,8 @@ import {
   type DraftStore,
 } from "../sidepanel/utils/draft-provenance"
 import { useWebSocket } from "../sidepanel/hooks/useWebSocket"
+import { browserReviewLabel } from "../shared/browser-inline-review"
+import { BrowserInlineReview } from "../sidepanel/components/BrowserInlineReview"
 import { previewImageSafe, computerObservationLabel } from "../sidepanel/utils/computer-utils"
 import {
   canOfferComputerSessionTrust,
@@ -418,7 +420,9 @@ function CockpitApp() {
         </div>
       )}
 
-      {confirm && (
+      {confirm && (browserReviewLabel(confirm) ? (
+        <BrowserInlineReview key={confirm.confirmation_id + confirm.nonce_challenge} request={confirm} />
+      ) : (
         <ConfirmElevated
           key={confirm.confirmation_id}
           request={confirm}
@@ -427,7 +431,7 @@ function CockpitApp() {
             dispatch({ type: "REMOVE_SECURITY_CONFIRMATION", confirmationId: id })
           }
         />
-      )}
+      ))}
 
       {/* Empty confirm desk: explain purpose so opening 「确认台」 is not confusing */}
       {!confirm && (!task || finished) && (

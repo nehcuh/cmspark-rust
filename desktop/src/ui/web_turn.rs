@@ -16,7 +16,7 @@ pub(crate) const COMPOSER_MODES: [(&str, &str, TaskMode, &str); 3] = [
         "task-mode-public",
         "quick-mode-public",
         TaskMode::PublicBrowse,
-        "仅查公开网页，不使用 Chrome 登录状态",
+        "只查公开网页。打开指定公开网址时使用独立后台浏览器，不带 Chrome 登录状态",
     ),
     (
         "task-mode-chat",
@@ -112,6 +112,12 @@ impl RenderOnce for ConfirmationDetails {
 }
 
 impl Workspace {
+    pub(crate) fn select_background_window(&mut self) {
+        self.open_page_review();
+        self.set_task_mode(TaskMode::MyChrome);
+        self.host.task_window_for = Some(self.id());
+    }
+
     pub(super) fn open_page_review(&mut self) {
         #[cfg(target_os = "macos")]
         {
@@ -123,6 +129,7 @@ impl Workspace {
         ) {
             self.set_task_mode(TaskMode::MyChrome);
         }
+        self.host.task_window_for = None;
         self.host.web_draft = Some((self.id(), false));
         self.notice.clear();
     }
@@ -380,8 +387,17 @@ impl Workspace {
             return None;
         }
         let ready = self.web_ready();
+        let dedicated = self.background_web_selected()
+            || self
+                .input
+                .read(cx)
+                .value()
+                .trim_start()
+                .starts_with("在任务窗口");
         let title = if live {
             "网页任务进行中"
+        } else if dedicated && ready == Ready::Browser {
+            "Chrome · 本轮后台窗口"
         } else {
             match ready {
                 Ready::Model => "Chrome · 待选模型",
@@ -407,10 +423,8 @@ impl Workspace {
         let draft = self.input.read(cx).value();
         let model = self.chosen.clone();
         let receiver = self.active_endpoint().ok();
-        let dedicated = draft.trim().starts_with("在任务窗口");
-        let switch = !live
-            && ready == Ready::Browser
-            && crate::host::desktop_web::switch_window(&draft).is_some();
+        let switch =
+            !live && ready == Ready::Browser && draft.trim_start().starts_with("在任务窗口");
         let row = h_flex()
             .w_full()
             .gap_2()
@@ -425,14 +439,10 @@ impl Workspace {
             .child(div().flex_1())
             .when(switch, |row| {
                 row.child(
-                    Button::new("web-task-window")
+                    Button::new("web-unset-explicit-window")
                         .small()
                         .ghost()
-                        .label(if dedicated {
-                            "改用普通标签"
-                        } else {
-                            "独立任务窗口"
-                        })
+                        .label("移除任务窗口指令")
                         .disabled(self.input.read(cx).is_composing())
                         .on_click(cx.listener(move |s, _, w, cx| {
                             if s.input.read(cx).is_composing()
@@ -443,9 +453,10 @@ impl Workspace {
                                 return;
                             }
                             let text = s.input.read(cx).value();
-                            if text.trim().starts_with("在任务窗口") == dedicated
+                            if text.trim().starts_with("在任务窗口")
                                 && let Some(next) = crate::host::desktop_web::switch_window(&text)
                             {
+                                s.host.task_window_for = None;
                                 s.input.update(cx, |q, cx| {
                                     q.set_value(next, w, cx);
                                     q.focus(w, cx)
@@ -534,10 +545,12 @@ impl Workspace {
             "请把配对码粘贴到 Chrome 的 CMspark 侧栏。若已过期或剪贴板内容有变，请重新复制。"
         } else if ready == Ready::Connect && !self.has_extension_binding() {
             "点「配对并复制」，把配对码粘贴到 Chrome 的 CMspark 侧栏。问题会留在这里。"
+        } else if dedicated && ready == Ready::Read {
+            "当前远程授权只允许阅读已有网页。要打开后台窗口，请在浏览器扩展设置中核对交互权限，或改用本机模型。"
         } else if !ready.ready() {
             ready.hint()
         } else if dedicated {
-            "请指定 HTTPS 地址。任务窗口共享登录及站点数据，切入该窗口会停止后续操作。"
+            "例如「打开 https://example.com/，读取正文」。新窗口共享 Chrome 登录和站点数据，不切走当前页。接管该窗口会停止后续操作。"
         } else {
             ready.hint()
         };
@@ -641,35 +654,131 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn interrupted_web_tasks_reopen_as_drafts_even_after_restart(cx: &mut TestAppContext) {
-        let (win, app) = fixture(cx, false);
-        let dir = private_test_dir();
-        let body = "检查本页前三项";
-        let row = {
-            let mut db = Store::open(dir.path()).unwrap();
-            let req = db.begin_web(body).unwrap();
-            assert!(db.stop_thread(db.selected).unwrap());
-            assert!(req.cancel.load(std::sync::atomic::Ordering::Acquire));
-            db.selected
-        };
+    fn background_choice_precedes_input_keeps_draft_and_is_one_turn(cx: &mut TestAppContext) {
+        use crate::host::coordinator::TaskMode;
+        let (win, app) = fixture(cx, true);
         cx.update_window(win, |_, w, cx| {
-            app.update(cx, |s, cx| {
-                let mut db = Store::open(dir.path()).unwrap();
-                db.select(row).unwrap();
-                assert!(db.lines.last().unwrap().desktop_web);
-                assert!(db.begin(body, true).is_err());
-                s.local = Some(db);
-                s.choose(&row.to_string(), w, cx);
-            });
             w.render_frame(cx);
-            assert_eq!(w.find("retry").label(), Some("重新编辑网页任务"));
-            w.click("retry", cx);
+            w.click("web-task-window", cx);
             w.render_frame(cx);
-            let s = app.read(cx);
-            assert!(!s.sending() && s.web_open() && !s.host.tools);
-            assert_eq!(s.input.read(cx).value().as_str(), body);
-            assert_eq!(s.count(), 2);
+            assert!(app.read(cx).background_web_selected());
+            assert!(app.read(cx).input.read(cx).value().is_empty());
+            let ask = "打开 https://example.com/，读取正文";
+            w.click("composer", cx);
+            w.input(ask, cx);
+            w.render_frame(cx);
+            w.click("web-turn", cx);
+            w.render_frame(cx);
+            assert!(app.read(cx).web_open());
+            assert!(!app.read(cx).background_web_selected());
+            assert_eq!(app.read(cx).input.read(cx).value().as_str(), ask);
+            w.click("web-task-window", cx);
+            w.render_frame(cx);
+            assert!(app.read(cx).background_web_selected());
+            w.click("web-task-window", cx);
+            w.render_frame(cx);
+            assert!(!app.read(cx).web_open());
+            assert_eq!(app.read(cx).host.task_mode, TaskMode::Auto);
+            assert_eq!(app.read(cx).input.read(cx).value().as_str(), ask);
+            w.click("web-task-window", cx);
+            w.render_frame(cx);
+            w.click("task-mode-chat", cx);
+            assert!(!app.read(cx).background_web_selected());
+            assert!(app.read(cx).host.task_window_for.is_none());
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn window_draft_stays_with_its_conversation_through_switches_and_restart(
+        cx: &mut TestAppContext,
+    ) {
+        let (win, app) = fixture(cx, false);
+        let dir = private_test_dir();
+        let body = "打开 https://example.com/，读取正文";
+        cx.update_window(win, |_, w, cx| {
+            let row = app.update(cx, |s, cx| {
+                let mut db = Store::open(dir.path()).unwrap();
+                let req = db.begin("ordinary", false).unwrap();
+                db.finish(req.ticket, Err("interrupted".into())).unwrap();
+                let row = db.selected.to_string();
+                s.local = Some(db);
+                s.choose(&row, w, cx);
+                row
+            });
+            w.render_frame(cx);
+            w.click("web-task-window", cx);
+            w.click("composer", cx);
+            w.input(body, cx);
+            app.update(cx, |s, cx| {
+                s.choose("0", w, cx);
+                assert!(!s.web_open() && s.input.read(cx).value().is_empty());
+                s.set_input("留在新对话".into(), w, cx);
+                s.choose(&row, w, cx);
+                assert!(s.background_web_selected());
+                assert_eq!(s.input.read(cx).value().as_str(), body);
+                s.clear_page_review();
+                drop(s.local.take());
+                s.local = Some(Store::open(dir.path()).unwrap());
+                s.choose_stashed(&row, w, cx);
+                assert!(s.background_web_selected());
+                assert_eq!(s.input.read(cx).value().as_str(), body);
+            });
+            w.render_frame(cx);
+            w.click("web-task-window", cx);
+            app.update(cx, |s, cx| {
+                s.choose("0", w, cx);
+                assert_eq!(s.input.read(cx).value().as_str(), "留在新对话");
+                assert!(!s.web_open());
+                s.choose(&row, w, cx);
+                assert_eq!(s.input.read(cx).value().as_str(), body);
+                assert!(!s.web_open());
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn interrupted_web_tasks_reopen_as_drafts_even_after_restart(cx: &mut TestAppContext) {
+        for (body, background) in [
+            ("检查本页前三项", false),
+            ("打开 https://example.com/，读取正文", true),
+        ] {
+            let (win, app) = fixture(cx, false);
+            let dir = private_test_dir();
+            let row = {
+                let mut db = Store::open(dir.path()).unwrap();
+                let req = db
+                    .begin_web_with_taint(
+                        body,
+                        crate::store::taints::TaintSet::public(),
+                        background,
+                    )
+                    .unwrap();
+                assert!(db.stop_thread(db.selected).unwrap());
+                assert!(req.cancel.load(std::sync::atomic::Ordering::Acquire));
+                db.selected
+            };
+            cx.update_window(win, |_, w, cx| {
+                app.update(cx, |s, cx| {
+                    let mut db = Store::open(dir.path()).unwrap();
+                    db.select(row).unwrap();
+                    assert!(db.lines.last().unwrap().desktop_web);
+                    assert!(db.begin(body, true).is_err());
+                    s.local = Some(db);
+                    s.choose(&row.to_string(), w, cx);
+                });
+                w.render_frame(cx);
+                assert_eq!(w.find("retry").label(), Some("重新编辑网页任务"));
+                w.click("retry", cx);
+                w.render_frame(cx);
+                let s = app.read(cx);
+                assert!(!s.sending() && s.web_open() && !s.host.tools);
+                assert_eq!(s.input.read(cx).value().as_str(), body);
+                assert_eq!(s.background_web_selected(), background);
+                assert_eq!(s.count(), 2);
+            })
+            .unwrap();
+        }
     }
 }

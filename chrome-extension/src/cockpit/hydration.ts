@@ -3,14 +3,14 @@ import type { AgentAction } from "../sidepanel/store/agentStore"
 
 /** Subscribe before loading. The worker owns both the pending queue and
  * private reviews. An older response must never resurrect a resolved ticket. */
-export function observeCockpit(dispatch: (action: AgentAction) => void) {
+export function observeCockpit(dispatch: (action: AgentAction) => void, surface: "cockpit" | "workspace" = "cockpit") {
   let revision = 0
   let taskObserved = false
   const read = () => {
     const request = ++revision
-    chrome.runtime.sendMessage({ type:"cockpit.hydrate" }, snapshot => {
+    chrome.runtime.sendMessage({ type:surface === "workspace" ? "browser.reviews.hydrate" : "cockpit.hydrate" }, snapshot => {
       if (chrome.runtime.lastError || request !== revision || snapshot?.ok !== true) return
-      if (!taskObserved && snapshot.computerTask !== undefined) {
+      if (surface === "cockpit" && !taskObserved && snapshot.computerTask !== undefined) {
         taskObserved = true
         dispatch({ type:"HYDRATE_COMPUTER_TASK", task:snapshot.computerTask })
       }

@@ -41,6 +41,9 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     CREATE TABLE IF NOT EXISTS desktop_web_turns(
       line INTEGER PRIMARY KEY REFERENCES lines(id) ON DELETE CASCADE
     );
+    CREATE TABLE IF NOT EXISTS desktop_task_window_turns(
+      line INTEGER PRIMARY KEY REFERENCES desktop_web_turns(line) ON DELETE CASCADE
+    );
     CREATE TABLE IF NOT EXISTS public_query_turns(
       line INTEGER PRIMARY KEY REFERENCES lines(id) ON DELETE CASCADE
     );

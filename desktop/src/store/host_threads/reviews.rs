@@ -100,6 +100,7 @@ pub(super) fn fork_exclusions(db: &Connection, thread: i64, last: i64) -> Result
                 id,
                 user,
                 desktop_web: false,
+                task_window: false,
                 desktop_app: false,
                 public_query: false,
                 body: row.get(2).map_err(db_error)?,

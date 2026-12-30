@@ -12,6 +12,7 @@ import type { CapabilityLevel } from "../types"
 import { tokens } from "../ui/tokens"
 import { IconStop } from "../ui/icons"
 import { MinimalConfirm } from "./MinimalConfirm"
+import { browserReviewLabel } from "../../shared/browser-inline-review"
 import { SafetyStrip } from "./SafetyStrip"
 import { CodingSessionChip } from "./CodingSessionChip"
 import { ContextStrip } from "./ContextStrip"
@@ -143,7 +144,8 @@ export function FocusBand({
   return (
     <div style={styles.outer} data-focus-band data-primary={slot.primary}>
       <div
-        style={cardStyle}
+        style={slot.primary === "confirm" && browserReviewLabel(state.pendingSecurityConfirmations[0])
+          ? {...styles.cardLight, maxHeight:"none"} : cardStyle}
         role="region"
         aria-label="焦点条"
       >

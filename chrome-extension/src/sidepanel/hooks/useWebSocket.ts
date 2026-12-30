@@ -10,6 +10,7 @@ import { isSecondaryChatError } from "../utils/draft-provenance"
 import { useEffect, useRef } from "react"
 import { normalizeChatDictationLanguage } from "../voice/detect"
 import { isDesktopBroadcast } from "../../shared/desktop-broadcast"
+import { observeCockpit } from "../../cockpit/hydration"
 import { readNativeCruise, refreshCruise } from "../utils/native-cruise"
 import { readNativeChat, isNativeChatTestId } from "../utils/native-chat"
 import {
@@ -1047,6 +1048,7 @@ export function useWebSocket() {
             request: {
               confirmation_id: msg.confirmation_id,
               cockpit_only: msg.cockpit_only === true,
+              browser_inline_review: msg.browser_inline_review === true,
               browser_task_window: msg.browser_task_window === true,
               atomic_stop: msg.atomic_stop === true,
               tool_name: msg.tool_name,
@@ -2732,6 +2734,10 @@ export function useWebSocket() {
       return false
     }
     chrome.runtime.onMessage.addListener(messageListener)
+    // The broadcast contains no challenge or destination. Only an owned
+    // workspace may fetch the current browser reviews, including on reopen.
+    const stopReviews = ["/sidepanel.html", "/tabs/workspace.html"].includes(window.location?.pathname)
+      ? observeCockpit(dispatch, "workspace") : undefined
 
     // Poll connection status from background
     const pollStatus = () => {
@@ -2774,6 +2780,7 @@ export function useWebSocket() {
       clearCodingOperationFeedback()
       clearInterval(interval)
       chrome.runtime.onMessage.removeListener(messageListener)
+      stopReviews?.()
       document.removeEventListener("visibilitychange", handleVisibilityChange)
       port.disconnect()
     }

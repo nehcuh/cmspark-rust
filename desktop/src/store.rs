@@ -174,6 +174,9 @@ pub struct Line {
     pub id: i64,
     pub user: bool,
     pub desktop_web: bool,
+    /// Restore the destination when editing a failed turn. Never grants access.
+    #[cfg_attr(not(feature = "native-runtime"), allow(dead_code))]
+    pub task_window: bool,
     pub desktop_app: bool,
     /// Prior route only. Never an authorization or proof of successful retrieval.
     pub public_query: bool,
@@ -211,6 +214,7 @@ struct Submission<'a> {
     #[cfg(feature = "native-runtime")]
     consume_mini_draft: bool,
     desktop_web: bool,
+    task_window: bool,
     desktop_app: bool,
     public_research: bool,
     private_material: bool,
@@ -786,6 +790,9 @@ impl Store {
           );
           CREATE INDEX IF NOT EXISTS transcript ON lines(thread,id);
           CREATE TABLE IF NOT EXISTS drafts (thread INTEGER PRIMARY KEY, body TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS task_window_drafts (
+            thread INTEGER PRIMARY KEY REFERENCES drafts(thread) ON DELETE CASCADE
+          );
           CREATE TABLE IF NOT EXISTS preferences (k TEXT PRIMARY KEY, v TEXT NOT NULL);
           COMMIT;",
         )
@@ -1312,7 +1319,8 @@ impl Store {
                 "SELECT id,user,body,state,EXISTS(SELECT 1 FROM desktop_web_turns WHERE line=lines.id),
                       EXISTS(SELECT 1 FROM desktop_app_turns WHERE line=lines.id),
                       (SELECT mask FROM line_taints WHERE line=lines.id),
-                      EXISTS(SELECT 1 FROM public_query_turns WHERE line=lines.id)
+                      EXISTS(SELECT 1 FROM public_query_turns WHERE line=lines.id),
+                      EXISTS(SELECT 1 FROM desktop_task_window_turns WHERE line=lines.id)
                       FROM lines WHERE thread=? ORDER BY id",
             )
             .map_err(db_error)?;
@@ -1327,6 +1335,7 @@ impl Store {
                     desktop_web: r.get(4)?,
                     desktop_app: r.get(5)?,
                     public_query: r.get(7)?,
+                    task_window: r.get(8)?,
                     taints: taints::TaintSet::from_db(mask),
                 })
             })
@@ -1363,12 +1372,17 @@ impl Store {
     }
 
     pub fn draft(&self) -> Result<String> {
+        self.draft_and_window().map(|(text, _)| text)
+    }
+
+    pub(crate) fn draft_and_window(&self) -> Result<(String, bool)> {
         Ok(self
             .db
             .query_row(
-                "SELECT body FROM drafts WHERE thread=?",
+                "SELECT d.body, w.thread IS NOT NULL FROM drafts d
+                 LEFT JOIN task_window_drafts w USING(thread) WHERE d.thread=?",
                 [self.selected],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(db_error)?
@@ -1387,6 +1401,15 @@ impl Store {
         &self,
         body: &str,
         taints: &taints::TaintSet,
+    ) -> Result<()> {
+        self.save_editor_draft(body, taints, false)
+    }
+
+    pub(crate) fn save_editor_draft(
+        &self,
+        body: &str,
+        taints: &taints::TaintSet,
+        background: bool,
     ) -> Result<()> {
         self.ensure_pending_unresolved_clears_flushed()?;
         let tx = self.db.unchecked_transaction().map_err(db_error)?;
@@ -1417,19 +1440,33 @@ impl Store {
             if mask_changed != 1 {
                 return Err("未能保存草稿来源分类。".into());
             }
-            let persisted: Option<(String, Option<i64>)> = tx
+            if background {
+                tx.execute(
+                    "INSERT OR IGNORE INTO task_window_drafts(thread) VALUES(?)",
+                    [self.selected],
+                )
+                .map_err(db_error)?;
+            } else {
+                tx.execute(
+                    "DELETE FROM task_window_drafts WHERE thread=?",
+                    [self.selected],
+                )
+                .map_err(db_error)?;
+            }
+            let persisted: Option<(String, Option<i64>, bool)> = tx
                 .query_row(
-                    "SELECT d.body, t.mask FROM drafts d
+                    "SELECT d.body, t.mask, w.thread IS NOT NULL FROM drafts d
                      LEFT JOIN draft_taints t ON t.thread = d.thread
+                     LEFT JOIN task_window_drafts w ON w.thread = d.thread
                      WHERE d.thread=?",
                     [self.selected],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
                 .map_err(db_error)?;
             if persisted
                 .as_ref()
-                .is_none_or(|(b, m)| b != body || *m != Some(mask))
+                .is_none_or(|(b, m, w)| b != body || *m != Some(mask) || *w != background)
             {
                 return Err("草稿与来源分类持久化校验失败，已回滚保存。".into());
             }
@@ -1559,7 +1596,7 @@ impl Store {
     #[cfg(feature = "native-runtime")]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn begin_web(&mut self, body: &str) -> Result<Request> {
-        self.begin_web_with_taint(body, taints::TaintSet::public())
+        self.begin_web_with_taint(body, taints::TaintSet::public(), false)
     }
 
     #[cfg(feature = "native-runtime")]
@@ -1567,6 +1604,7 @@ impl Store {
         &mut self,
         body: &str,
         extra_taint: taints::TaintSet,
+        task_window: bool,
     ) -> Result<Request> {
         self.begin_for(
             self.selected,
@@ -1574,6 +1612,7 @@ impl Store {
             false,
             Submission {
                 extra_taint,
+                task_window,
                 ..Submission::desktop(crate::Delivery::Chrome)
             },
             true,
@@ -2489,6 +2528,13 @@ impl Store {
         if submission.desktop_web {
             tx.execute("INSERT INTO desktop_web_turns(line) VALUES(?)", [row])
                 .map_err(db_error)?;
+            if submission.task_window {
+                tx.execute(
+                    "INSERT INTO desktop_task_window_turns(line) VALUES(?)",
+                    [row],
+                )
+                .map_err(db_error)?;
+            }
         }
         if submission.public_research {
             tx.execute("INSERT INTO public_query_turns(line) VALUES(?)", [row])
@@ -2518,6 +2564,7 @@ impl Store {
                 id: inserted_user_row,
                 user: true,
                 desktop_web: false,
+                task_window: false,
                 desktop_app: false,
                 public_query: false,
                 body: body.into(),
@@ -2528,6 +2575,7 @@ impl Store {
                 id: row,
                 user: false,
                 desktop_web: submission.desktop_web,
+                task_window: submission.task_window,
                 desktop_app: submission.desktop_app,
                 public_query: submission.public_research,
                 body: String::new(),

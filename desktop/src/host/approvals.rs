@@ -225,7 +225,7 @@ impl Workspace {
             // editor. A busy database must not freeze the other window either.
             let draft = self.input.read(cx).value();
             db.with_nonblocking_busy_timeout_ref(|db| {
-                db.save_draft_with_taints(&draft, &self.draft_taints)
+                db.save_editor_draft(&draft, &self.draft_taints, self.background_web_selected())
             })
             .map_err(|_| "当前草稿暂时无法保存，已保留在原对话。请稍后重试。")?;
             self.notice.clear();

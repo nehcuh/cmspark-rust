@@ -291,7 +291,13 @@ test("native cruise is live and bounded, independent of preferences and launch a
 test("both menus offer four modes, distinguish the pending tier and retain immediate downgrade", () => {
   const render = (status:NativeCruise, compact=false) => renderToStaticMarkup(React.createElement(NativeCruiseControls,{status,compact}))
   for (const compact of [false,true]) {
+    const normal = render(off, compact)
+    assert.match(normal,/slot-off[\s\S]*slot-browser[\s\S]*<details>[\s\S]*cruise-more[\s\S]*slot-full/)
+    assert.match(normal, /点击、填写与提交仍/)
+    assert.match(normal, /网站登录和验证码/)
+    assert.match(render({...active, tier:"full"}, compact), /<details open=""/)
     const html = render({...active,pending:"full_protocol"},compact)
+    assert.match(html, /<details open=""/)
     const prefix = compact ? "composer" : "settings"
     for (const tier of COMPOSER_CRUISE_SLOTS) {
       const tag = html.match(new RegExp(prefix + '-cruise-slot-' + tier + '"[^>]*'))![0]

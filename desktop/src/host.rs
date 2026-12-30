@@ -1443,6 +1443,7 @@ pub struct Host {
     pub status: String,
     pub tools: bool,
     pub(crate) web_draft: Option<(String, bool)>,
+    pub(crate) task_window_for: Option<String>,
     pub(crate) research_enabled: bool,
     pub(super) quick_research: bool,
     pub(crate) direct_browse_main: bool,
@@ -1642,6 +1643,7 @@ impl Host {
             status: String::new(),
             tools: false,
             web_draft: None,
+            task_window_for: None,
             // Each surface derives its own enabled state independently.
             research_enabled: research_consent
                 .surfaces
@@ -3638,6 +3640,7 @@ impl Host {
                         }
                     }
                 }
+                self.browser.mark_inline_review(&mut frames);
                 self.commit_prepared_frames(db, frames)?;
                 return Ok(rx);
             }
@@ -3846,6 +3849,8 @@ impl Host {
                         frame["full_preview"] = json!(preview);
                     }
                 }
+            } else if !run.overlay {
+                self.browser.mark_inline_review(&mut frames);
             }
             self.commit_prepared_frames(db, frames)?;
             Ok(rx)

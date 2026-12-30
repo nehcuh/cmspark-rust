@@ -205,6 +205,11 @@ impl Workspace {
         else {
             return;
         };
+        let task_window = self
+            .local
+            .as_ref()
+            .and_then(|db| db.lines.last())
+            .is_some_and(|reply| reply.task_window);
         let taints = line.taints.clone();
         self.set_input(line.body.clone(), w, cx);
         self.mark_draft_taints(&taints);
@@ -213,6 +218,7 @@ impl Workspace {
             Origin::Chrome => {
                 self.set_task_mode(TaskMode::MyChrome);
                 self.host.web_draft = Some((self.id(), false));
+                self.host.task_window_for = task_window.then(|| self.id());
             }
             Origin::App => {
                 #[cfg(target_os = "macos")]

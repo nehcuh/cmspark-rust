@@ -7,7 +7,7 @@ import { openWorkbench } from "./navigation/open-workbench"
 import { Component, useState, useRef, useCallback, useEffect, useContext, useLayoutEffect } from "react"
 import { ReviewComposer, TurnReferences, ReferenceDrafts, referenceKey, type ReferenceDraft, type CurrentComposer, type Matches, type Review } from "./components/TurnReferences"
 import { WebTarget } from "./components/WebTarget"
-import { canRequestWindow, refersToCurrentPage } from "../utils/web-request"
+import { canRequestWindow, refersToCurrentPage, taskWindowIssue } from "../utils/web-request"
 import {
   adoptDraftStore,
   applyQueuedRestores,
@@ -415,7 +415,21 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
     },
     [draftOwner, commitDraftStore],
   )
-  const [windowFor,setWindowFor] = useState<string|null>(null)
+  // The destination belongs to this draft, even while its address is being edited.
+  // Materialising the first conversation moves it along with the draft.
+  const [windowDrafts,setWindowDrafts] = useState(()=>new Map<string|null,string|null>())
+  const windowSelected = windowDrafts.get(draftOwner) === afterRun
+  const pendingWindows = useRef(new Map<string,{thread:string;run:string|null}>())
+  function selectWindow(on:boolean) {
+    draftRevisionRef.current += 1
+    setSuggestion(undefined)
+    setWindowDrafts(previous=>{
+      const next = new Map(previous)
+      if (on) next.set(draftOwner,afterRun)
+      else next.delete(draftOwner)
+      return next
+    })
+  }
   const [supportsWindow,setSupportsWindow] = useState(false)
   const [workerSupportsEach,setWorkerSupportsEach] = useState<boolean>()
   useEffect(()=>{
@@ -438,7 +452,12 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
   const referenceOwner = referenceKey(draftOwner,afterRun)
   const references = referenceDrafts?.items.get(referenceOwner)
   const pendingReferences = useRef(new Map<string,{key:string; draft:ReferenceDraft}>())
-  function restoreReferences(id:string) {
+  function restoreDraftChoices(id:string) {
+    const window = pendingWindows.current.get(id)
+    if (window) {
+      pendingWindows.current.delete(id)
+      setWindowDrafts(previous=>new Map(previous).set(window.thread,window.run))
+    }
     const held = pendingReferences.current.get(id)
     if (!held) return
     pendingReferences.current.delete(id)
@@ -447,9 +466,11 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
     referenceDrafts?.put(held.key,{...held.draft,revision:-1})
   }
   useEffect(()=>{
-    for (const id of pendingReferences.current.keys()) {
-      if (!state.pendingChatSends[id] && !state.composerRestores.some(item=>item.id===id))
+    for (const id of [...pendingReferences.current.keys(),...pendingWindows.current.keys()]) {
+      if (!state.pendingChatSends[id] && !state.composerRestores.some(item=>item.id===id)) {
         pendingReferences.current.delete(id)
+        pendingWindows.current.delete(id)
+      }
     }
   },[state.pendingChatSends,state.composerRestores])
   const [reviewOpen,setReviewOpen] = useState(false)
@@ -466,9 +487,7 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
   const [matchPending,setMatchPending] = useState(false)
   const candidate = supportsWindow && !!state.config.native_approval_policy && canRequestWindow(text)
   const current = refersToCurrentPage(text)
-  useEffect(()=>{ if (!candidate || draftOwner!==windowFor) setWindowFor(null) },[candidate,draftOwner,windowFor])
   useEffect(()=>{ setSuggestion(undefined) },[draftOwner,text,afterRun])
-  useEffect(()=>{ setWindowFor(null) },[afterRun])
   const setText = useCallback((change: string | ((previous: string) => string)) => {
     commitDraftStore(previous => setDraftText(previous, draftOwner, change))
   }, [draftOwner, commitDraftStore])
@@ -479,6 +498,14 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
     state.threads.some(thread => thread.id === firstThreadId && !thread.trashed_at))
   useLayoutEffect(() => {
     if (!firstThreadSaved || firstThreadId === null) return
+    const hasExistingDraft = draftStoreRef.current.drafts.has(firstThreadId)
+    setWindowDrafts(previous=>{
+      if (!previous.has(null)) return previous
+      const next = new Map(previous)
+      next.delete(null)
+      if (!hasExistingDraft) next.set(firstThreadId,null)
+      return next
+    })
     commitDraftStore(previous => adoptDraftStore(previous, firstThreadId), {
       bumpDraftRevision: false,
       bumpUserRevision: false,
@@ -504,7 +531,7 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
         previous => applyQueuedRestores(previous, restores, activeThreadIdRef.current).store,
         { bumpDraftRevision: bumpForeground, bumpUserRevision: bumpForeground },
       )
-      preview.appliedIds.forEach(restoreReferences)
+      preview.appliedIds.forEach(restoreDraftChoices)
     }
     dispatch({
       type: "SETTLE_COMPOSER_RESTORES",
@@ -530,6 +557,11 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
     )
     draftPurgeSeenRef.current = res.seenPurgeSeq
     if (res.purgedIds.length === 0) return
+    setWindowDrafts(previous=>{
+      const next = new Map(previous)
+      for (const id of res.purgedIds) next.delete(id)
+      return next
+    })
     const bumpForeground =
       activeThreadIdRef.current != null && res.purgedIds.includes(activeThreadIdRef.current)
     if (bumpForeground) {
@@ -798,11 +830,20 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
   } = useComposerIngest({ ingestBlocked, textRef, draftRevisionRef, onRead: files => sources.select(files, afterRun) })
   const reviewSources = sources.needsReview([...selectedFiles, ...threadRefs], afterRun)
 
+  // Text chat and the local model used for image preflight can be different.
+  const surface = chatSurface(state, activeThread?.config_override)
+  const windowMode = {
+    supported:supportsWindow && !!state.config.native_approval_policy && !needsConnection,
+    local:surface.mode==="local", regular:!isWorker && activeThread?.execution_policy!=="plan_readonly",
+    busy:threadBusy || taskActive || runBusy, files:selectedFiles.length>0,
+  }
+  const offerWindow = windowMode.supported && windowMode.local && windowMode.regular && !windowMode.busy && !windowMode.files
+  const windowIssue = windowSelected ? taskWindowIssue(windowMode,text) : undefined
   const hasContent = text.trim().length > 0 || selectedFiles.length > 0
   // Disable send while dictating — mid-listen send would ship base snapshot only
   const canSend =
     composerMode !== "l2_task" &&
-    hasContent && !reviewSources &&
+    hasContent && !reviewSources && !windowIssue &&
     state.connectionState === "connected" &&
     !voice.listening &&
     !overlayStandby
@@ -810,10 +851,8 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
   const effectiveModel =
     (activeThread?.config_override?.model_name || "").trim() ||
     state.config.model_name
-  // Text chat and the local model used for image preflight can be different.
-  const surface = chatSurface(state, activeThread?.config_override)
   const permissionHint = useRef<HTMLDivElement>(null)
-  const pageGate = state.config.native_approval_policy && !needsConnection && state.activeThreadId &&
+  const pageGate = !windowSelected && state.config.native_approval_policy && !needsConnection && state.activeThreadId &&
     !isWorker && !taskActive && !threadBusy && !selectedFiles.length && !matchPending
     ? currentPagePermission(state.nativeCruise,surface.mode,text,workerSupportsEach) : undefined
   const pagePermission = typeof pageGate === "object" ? pageGate : undefined
@@ -929,6 +968,10 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
   const handleSend = (overrideFiles?: FileAttachment[], opts?: { enqueue?: boolean;review?: Review; siteReview?:string; textOnly?:boolean }) => {
     const files = Array.isArray(overrideFiles) ? overrideFiles : selectedFilesRef.current
     const trimmed = textRef.current.trim()
+    // File gestures, secondary sends and deferred reviews also enter here.
+    // Never downgrade an explicit window choice to a normal chat or a current-tab action.
+    if (windowSelected && (windowIssue || !canRequestWindow(trimmed) || files.length ||
+        opts?.enqueue || opts?.textOnly || activeThreadIdRef.current!==draftOwner)) return
     const sendAllowed =
       composerMode !== "l2_task" &&
       state.connectionState === "connected" &&
@@ -1414,10 +1457,14 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
           ...(opts?.review ? {context_review:opts.review} : {skillIds,chat_context:chatContext}),
           ...(opts?.siteReview ? {siteReview:opts.siteReview} : {}),
           ...(opts?.textOnly ? {native_text_only:true} : {}),
-          ...(candidate && surface.mode==="local" && windowFor===state.activeThreadId ? {taskWindow:true} : {}),
+          ...(windowSelected ? {taskWindow:true} : {}),
           clientMessageId,
           context_refs: context_refs.length ? context_refs : undefined,
         })
+        if (windowSelected) {
+          pendingWindows.current.set(clientMessageId,{thread:sentThread,run:afterRun})
+          selectWindow(false)
+        }
         if (opts?.review && references) pendingReferences.current.set(clientMessageId,{key:referenceOwner,draft:references})
         if (opts?.review || opts?.siteReview) referenceDrafts?.put(referenceOwner)
         dispatch({ type: "SET_PROCESSING", isProcessing: true })
@@ -1582,7 +1629,7 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
                     { bumpDraftRevision: isForeground, bumpUserRevision: isForeground },
                   )
                   referenceDrafts?.put(referenceOwner)
-                  restoreReferences(pendingRestore.id)
+                  restoreDraftChoices(pendingRestore.id)
                   dispatch({ type: "ACK_COMPOSER_RESTORES", ids: [pendingRestore.id] })
                 }}
               >
@@ -1626,11 +1673,11 @@ function InputArea({ capabilityLevel = "chat" }: { capabilityLevel?: CapabilityL
           refreshSources(n => n + 1)
         }}>本次继续使用所列资料</button>
       </div>}
-      {state.config.native_approval_policy && state.activeThreadId && !isWorker && !needsConnection &&
+      {(windowSelected || offerWindow || (state.config.native_approval_policy && state.activeThreadId && !isWorker && !needsConnection)) &&
         <WebTarget key={state.activeThreadId} thread={state.activeThreadId} busy={threadBusy}
-          opening={candidate && !selectedFiles.length && surface.mode==="local"}
-          current={current && !selectedFiles.length && !pageGate} matching={matchPending} selected={windowFor===state.activeThreadId}
-          select={on=>setWindowFor(on ? state.activeThreadId : null)} />}
+          opening={offerWindow && (!text.trim() || candidate)} issue={windowIssue}
+          current={current && !selectedFiles.length && !pageGate} matching={matchPending}
+          selected={windowSelected} select={selectWindow} />}
       {pageGate && <div ref={permissionHint} tabIndex={-1} role="group" aria-label="当前页问题尚未发送">
         {typeof pageGate === "string" ? <CurrentPageRecovery state={pageGate} reason={state.nativeCruise?.reason}/> :
           <CurrentPagePermission key={pageGate.revision} status={pageGate} canSend={canSend}

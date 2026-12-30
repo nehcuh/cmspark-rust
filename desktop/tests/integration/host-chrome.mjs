@@ -12,10 +12,14 @@ import { tmpdir } from "node:os"
 import { join,resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { chromePipe, extensionId, wait } from "./installed-chrome-pipe.mjs"
+import { inlineReview } from "./browser-inline-review.mjs"
 
 if (process.argv[2] === "--installed") {
   const { runInstalled } = await import("./installed-chrome-steps.mjs")
   await runInstalled()
+} else if (process.argv[3] === "--browser-window") {
+  const { runWindowFixture } = await import("./installed-chrome-steps.mjs")
+  await runWindowFixture(resolve(process.argv[2]))
 } else {
 const DIR=realpathSync(process.env.CMSPARK_TEST_EXTENSION || fileURLToPath(new URL("../../../chrome-extension/build/chrome-mv3-prod",import.meta.url)))
 const profile=realpathSync(mkdtempSync(join(tmpdir(),"cm-host-"))), ext=extensionId(DIR)
@@ -198,7 +202,14 @@ try{
    await wait("control "+id,()=>read(panel,`(()=>{const b=document.querySelector(${selector});if(!b?.offsetWidth)return false;b.id=${JSON.stringify(id)};return true})()`))
    await click(panel,"#"+id)
  }
+ const expandCruise=async slot=>{
+   const collapsed=()=>read(panel,`!!document.querySelector('${byId(cruise("more"))}')?.closest("details:not([open])")`)
+   if(await collapsed()) await visibleControl(cruise("more"))
+   await wait("visible cruise "+slot,async()=>!await collapsed() &&
+     read(panel,`!!document.querySelector('${byId(cruise("slot-"+slot))}')?.offsetWidth`))
+ }
  await visibleControl(cruise("chip"))
+ await expandCruise("full")
  for(const slot of ["off","browser","full","full_protocol"]){
    assert(await read(panel,`!!document.querySelector('${byId(cruise("slot-"+slot))}')?.offsetWidth`))
  }
@@ -226,18 +237,10 @@ try{
  // Even with all supported sites selected, `list_tabs` STILL requires 1 manual confirmation while
  // `get_page_text` on the allowed HTTPS site executes autonomously without a second prompt!
  await wait("list_tabs manual confirmation",async()=>(await confirmations())===before+1)
- const cockpitTarget=await wait("cockpit confirmation window",()=>findTarget(extBase+"tabs/cockpit.html"))
- const cockpit=await attach(cockpitTarget.targetId)
- const code=await wait("list_tabs nonce",()=>read(cockpit,'(()=>{const s=document.querySelector("input[maxlength=\\"6\\"]")?.closest("section");return s?.innerText.includes("确认抬升 · list_tabs") && s.innerText.match(/不可粘贴）：([A-F0-9]{6})/)?.[1]})()'))
- await click(cockpit,'#nonce-field').catch(async()=>{
-   await read(cockpit,'document.querySelector("input[maxlength=\\"6\\"]").id="nonce-field"')
-   await click(cockpit,'#nonce-field')
- })
- for(const key of code){
-   await send("Input.dispatchKeyEvent",{type:"keyDown",key,text:key},cockpit)
-   await send("Input.dispatchKeyEvent",{type:"keyUp",key},cockpit)
- }
- await click(cockpit,"允许")
+
+ const review=await inlineReview(expr=>read(panel,expr),wait,"list_tabs")
+ assert(!await findTarget(extBase+"tabs/cockpit.html"), "lookup unexpectedly opened a confirmation window")
+ await click(panel,review.selector,true)
  await wait("autonomous page read",async()=>(await pageText(panel)).includes("巡航已读取合成页"))
  assert.deepEqual(cruiseCalls,["list_tabs","get_page_text"])
  assert.equal(await confirmations(),before+1)
@@ -269,6 +272,7 @@ try{
  await wait("unchanged after denial",async()=>(await pageText(panel)).includes("未批准本次申请") && (await pageText(panel)).includes("当前仅限 "+origin) && (await chipTitle()).includes("299 次"))
  pass("changing website scope normalizes pasted URLs, narrows immediately and preserves prior access and remaining count on cancellation and refusal")
  for (const [slot,label] of [["full","交互巡航"],["full_protocol","巡航+协议"]]) {
+   await expandCruise(slot)
    await visibleControl(cruise("slot-"+slot))
    await visibleControl(cruise("all"))
    assert(await read(panel,`!document.querySelector('${byId(cruise("sites"))}') && !document.querySelector('${byId(cruise("phrase"))}')`))

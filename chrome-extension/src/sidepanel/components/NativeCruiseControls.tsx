@@ -10,6 +10,12 @@ const scopes: Record<ComposerCruiseSlot, string> = {
   full: "自动范围与网页巡航相同。点击、填写、选择和回车仍逐次确认，敏感表单交由你操作。",
   full_protocol: "另可逐次确认通过网页中可见的纯收件人链接打开空白邮件草稿（不会发送邮件）。",
 }
+const shortScope: Record<ComposerCruiseSlot, string> = {
+  off: "读取、滚动和操作前都先询问。",
+  browser: "自动读页、滚动和同源跳转。点击、填写与提交仍要确认。",
+  full: "与网页巡航的自动范围相同，保留供旧配置使用。",
+  full_protocol: "另可确认打开空白邮件草稿，不能自动发送。",
+}
 const limits = "仅适用于本次连接中新发起的普通本机模型对话，最长 8 小时或 300 次。截图、文件、任务委派和应用启动仍单独确认。"
 const reset = "更换模型、关闭工具、断开或新增连接后失效。"
 
@@ -145,6 +151,23 @@ export function NativeCruiseControls({ status, chat, compact = false }: { status
       setPhrase("")
     } else change(event, tier)
   }
+  function renderTier(tier: ComposerCruiseSlot) {
+    const selected = tier === status.tier && (tier !== "off" || status.tools_enabled)
+    const ask = tier === "off" && canAsk
+    const disabled = busy || selected || (tier === "off" && status.tier === "off" && !ask) ||
+      (!v2Policy && tier !== "off") || (!canUpgrade && isUpgrade(status.tier, tier))
+    return <button key={tier} type="button" data-testid={prefix + "-slot-" + tier}
+      onClick={event => pick(event, tier)} disabled={disabled} aria-pressed={selected}
+      style={{ ...button, textAlign: "left", display: "grid", gap: 4, padding: compact ? "8px 10px" : 12,
+        background: selected ? tokens.accentSoft : tokens.bgMuted, color: selected ? tokens.accentText : tokens.text,
+        cursor: disabled ? "default" : "pointer", opacity: disabled && !selected ? .62 : 1 }}>
+      <span style={{ display: "flex", justifyContent: "space-between", gap: 8, fontWeight: 550 }}>
+        {cruiseLabel(status, tier)}{ask ? <small>申请开启</small> : selected && <small>当前</small>}
+      </span>
+      {(v2Policy || tier === "off") && <span style={note}>{compact ? shortScope[tier] : scopes[tier]}</span>}
+    </button>
+  }
+  const advanced = (tier: ComposerCruiseSlot | null) => tier === "full" || tier === "full_protocol"
   return <div aria-label="网页自主度" role="group" style={{ display: "grid", gap: 8, minWidth: 0, padding: compact ? 5 : 0 }}>
     <div role="status" style={{ color: tokens.text, fontSize: 13, lineHeight: 1.6, fontWeight: 600, overflowWrap: "anywhere" }}>
       {cruiseSummary(status)}
@@ -200,7 +223,7 @@ export function NativeCruiseControls({ status, chat, compact = false }: { status
         </> : !!sites && <span role="alert" style={{color:tokens.warningText}}>请检查网址和数量，暂不支持通配符、账号或非 HTTPS 地址。</span>}
       </div>}
       <div style={{ ...note, ...warning }}>
-        {COMPOSER_CRUISE_SLOTS.filter(tier => tier !== "off" && !isUpgrade(choice, tier)).map(tier => <div key={tier}>{scopes[tier]}</div>)}
+        {COMPOSER_CRUISE_SLOTS.filter(tier => tier === "browser" || tier === choice).map(tier => <div key={tier}>{scopes[tier]}</div>)}
       </div>
       <div style={note}>{limits}{reset}{!status.tools_enabled && "批准时将同时开启浏览器工具。"}</div>
       {!scoped && <label style={{ ...note, display: "grid", gap: 5 }}>
@@ -221,22 +244,20 @@ export function NativeCruiseControls({ status, chat, compact = false }: { status
           }}>{busy ? "提交中…" : maySubmit && !review ? "立即缩小范围" : "提交桌面确认"}</button>
       </div>
     </> : <>
-      {COMPOSER_CRUISE_SLOTS.map(tier => {
-        const selected = tier === status.tier && (tier !== "off" || status.tools_enabled)
-        const ask = tier === "off" && canAsk
-        const disabled = busy || selected || (tier === "off" && status.tier === "off" && !ask) ||
-          (!v2Policy && tier !== "off") || (!canUpgrade && isUpgrade(status.tier, tier))
-        return <button key={tier} type="button" data-testid={prefix + "-slot-" + tier}
-          onClick={event => pick(event, tier)} disabled={disabled} aria-pressed={selected}
-          style={{ ...button, textAlign: "left", display: "grid", gap: 4, padding: compact ? "8px 10px" : 12,
-            background: selected ? tokens.accentSoft : tokens.bgMuted, color: selected ? tokens.accentText : tokens.text,
-            cursor: disabled ? "default" : "pointer", opacity: disabled && !selected ? .62 : 1 }}>
-          <span style={{ display: "flex", justifyContent: "space-between", gap: 8, fontWeight: 550 }}>
-            {cruiseLabel(status, tier)}{ask ? <small>申请开启</small> : selected && <small>当前</small>}
-          </span>
-          {!compact && (v2Policy || tier === "off") && <span style={note}>{scopes[tier]}</span>}
-        </button>
-      })}
+      {v2Policy ? <>
+        {renderTier("off")}
+        {renderTier("browser")}
+        <details open={advanced(status.tier) || advanced(status.pending)}>
+          <summary data-testid={prefix+"-more"} style={{...note,cursor:"pointer",padding:"4px 0"}}>
+            更多选项 · 兼容档位和邮件草稿
+          </summary>
+          <div style={{display:"grid",gap:8,marginTop:6}}>
+            {renderTier("full")}
+            {renderTier("full_protocol")}
+          </div>
+        </details>
+        <div style={note}>网站登录和验证码请在网页上完成。切入后台任务窗口会停止后续操作。</div>
+      </> : COMPOSER_CRUISE_SLOTS.map(renderTier)}
       {v2Policy && <div style={note}>{compact ? "升档需桌面确认。恢复「每次确认」可关闭巡航。" : limits + reset}</div>}
       {v2Policy && status.tier !== "off" && !status.pending && (scoped
         ? <button type="button" disabled={busy} onClick={event=>pick(event,status.tier)} style={button}

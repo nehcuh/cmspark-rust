@@ -1122,7 +1122,11 @@ impl Workspace {
         // `load_draft` explicitly resets the editor (R3-P0-01).
         if let Some(db) = &self.local {
             if !self.unread_draft {
-                db.save_draft_with_taints(text, &self.draft_taints)?;
+                #[cfg(feature = "native-runtime")]
+                let background = self.background_web_selected();
+                #[cfg(not(feature = "native-runtime"))]
+                let background = false;
+                db.save_editor_draft(text, &self.draft_taints, background)?;
             }
         } else if self.linked() {
             self.drafts.insert(self.id(), text.to_string());
@@ -1174,17 +1178,26 @@ impl Workspace {
     fn load_draft(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.save = None;
         self.unread_draft = false;
-        let value = if let Some(db) = &self.local {
-            db.draft().unwrap_or_else(|e| {
+        let (value, background) = if let Some(db) = &self.local {
+            db.draft_and_window().unwrap_or_else(|e| {
                 self.unread_draft = true;
                 self.notice = e;
-                String::new()
+                (String::new(), false)
             })
         } else {
-            self.drafts.get(&self.id()).cloned().unwrap_or_default()
+            (
+                self.drafts.get(&self.id()).cloned().unwrap_or_default(),
+                false,
+            )
         };
         let empty = value.is_empty();
         self.set_input(value, w, cx);
+        #[cfg(feature = "native-runtime")]
+        if background && !empty && !self.linked() {
+            self.select_background_window();
+        }
+        #[cfg(not(feature = "native-runtime"))]
+        let _ = background;
         if !empty {
             self.reveal_draft_end(w, cx);
         }
@@ -2666,7 +2679,9 @@ impl Workspace {
                 Prepared::Text if extra_taint.is_public() => db.begin(&body, retry),
                 Prepared::Text => db.begin_with_taint(&body, retry, extra_taint.clone()),
                 #[cfg(feature = "native-runtime")]
-                Prepared::Chrome(_, _) => db.begin_web_with_taint(&body, extra_taint.clone()),
+                Prepared::Chrome(web, _) => {
+                    db.begin_web_with_taint(&body, extra_taint.clone(), web.background)
+                }
                 #[cfg(all(target_os = "macos", feature = "native-runtime"))]
                 Prepared::App(_) => db.begin_app_with_taint(&body, extra_taint.clone()),
             };
@@ -2694,7 +2709,9 @@ impl Workspace {
             };
             #[cfg(feature = "native-runtime")]
             {
-                self.clear_page_review();
+                if !retry {
+                    self.clear_page_review();
+                }
                 #[cfg(target_os = "macos")]
                 {
                     self.studio.mac.app_picker = None;

@@ -1,12 +1,16 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
 import { TaskWindows } from "../src/background/task-windows"
 import { browserSiteTarget } from "../src/background/browser-site-target"
-import { adoptDraft, canRequestWindow, refersToCurrentPage, restoreDraft } from "../src/utils/web-request"
+import { adoptDraft, canRequestWindow, refersToCurrentPage, restoreDraft, taskWindowIssue } from "../src/utils/web-request"
+import { WebTarget } from "../src/sidepanel/components/WebTarget"
+import { buildChatWireFrame } from "../src/sidepanel/utils/draft-provenance"
 import { confirmationNotice } from "../src/background/computer-task-mirror"
 import type { SecurityConfirmationRequest } from "../src/sidepanel/types"
 
-test("only explicit destinations offer a task window, current pages do not include comparisons",()=>{
+test("only explicit destinations can be sent to a task window, current pages do not include comparisons",()=>{
   assert.ok(canRequestWindow("帮我打开 https://example.com/doc，读取正文"))
   assert.ok(canRequestWindow("打开 GitHub"))
   assert.ok(!canRequestWindow("怎么打开 GitHub"))
@@ -19,6 +23,43 @@ test("only explicit destinations offer a task window, current pages do not inclu
     assert.ok(refersToCurrentPage(message),message)
     assert.ok(!canRequestWindow(message),message)
   }
+})
+
+test("the panel offers a background window before input and keeps the opt-out after incompatible edits",()=>{
+  const panel = (selected:boolean,opening:boolean,issue?:string) => renderToStaticMarkup(createElement(WebTarget,{
+    thread:null,busy:false,opening,current:false,matching:false,selected,select:()=>{},issue,
+  }))
+  const empty = panel(false,true)
+  assert.match(empty,/data-testid="browser-window"/)
+  assert.match(empty,/后台窗口/)
+  assert.doesNotMatch(empty,/checked/)
+  const selected = panel(true,false,"请给出打开地址")
+  assert.match(selected,/checked/)
+  assert.match(selected,/共享登录/)
+  assert.match(selected,/停止后续操作/)
+  assert.match(selected,/请给出打开地址/)
+  assert.equal(panel(false,false),"")
+})
+
+test("background mode requires a supported open command and never rewrites it",()=>{
+  const command = "帮我打开 https://example.com/doc，点击 Apply，然后读取结果"
+  const ready = {supported:true,local:true,busy:false,files:false,regular:true}
+  for (const text of [command,"打开 GitHub","打开 example.com","打开这个网址：https://example.com","visit https://example.org/"]) {
+    assert.equal(taskWindowIssue(ready,text),undefined,text)
+  }
+  for (const text of ["","点击当前网页","打开网页，说明 GitHub","打开 report.pdf","打开 http://example.com",
+    "打开 https://example.com/?token=123","打开 https://a.local/","打开 https://example.com/，再打开 https://example.org/",
+    "打开 https://example.com/\n然后读取结果","打开 https://example.com/，总结当前网页"]) {
+    assert.match(taskWindowIssue(ready,text) ?? "",/打开 https:/,text)
+  }
+  for (const changes of [{supported:false},{local:false},{busy:true},{files:true},{regular:false}]) {
+    assert.match(taskWindowIssue({...ready,...changes},command) ?? "",/取消后台窗口/)
+  }
+  const frame = buildChatWireFrame({threadId:"A",message:command,taskWindow:true},"m1")
+  assert.equal(frame.message,command)
+  assert.ok("browser_task_window" in frame && frame.browser_task_window)
+  assert.ok(!("browser_source" in frame))
+  assert.ok(!("browser_task_window" in buildChatWireFrame({threadId:"B",message:command},"m2")))
 })
 
 test("a first-thread draft survives activation, failed send and a thread switch without clobbering new edits",()=>{

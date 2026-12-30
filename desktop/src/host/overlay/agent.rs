@@ -565,7 +565,7 @@ mod tests {
         cx.run_until_parked();
         let quick = app.read_with(cx, |s, _| s.studio.quick.window.unwrap());
         for (window, editor, review, switch) in [
-            (main, "composer", "web-turn", "web-task-window"),
+            (main, "composer", "web-turn", "web-unset-explicit-window"),
             (quick, "overlay-input", "quick-web", "quick-web-window"),
         ] {
             cx.update_window(window, |_, w, cx| {

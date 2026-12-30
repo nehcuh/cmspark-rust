@@ -1162,6 +1162,9 @@ impl Browser {
     ) -> Result<calls::Dispatch, String> {
         self.dispatch_scoped(peer, thread, tool_name, args, None)
     }
+    pub(super) fn mark_inline_review(&self, frames: &mut Events) {
+        self.calls.mark_inline_review(frames);
+    }
     pub(super) fn open_requested(
         &mut self,
         peer: u64,

@@ -373,6 +373,7 @@ impl Workspace {
             .when(manual, |p| p.child(muted("开启浏览器工具，每次读取或操作都需要确认。不会开启巡航，也不会自动发送问题。请回到侧栏核对当前页后发送。",cx)))
             .when(!manual, |p|p.child(muted(format!("申请范围 · {}",state.review_scope()),cx))
             .child(muted("可自动阅读、滚动、翻页、等待和同源跳转。仅指定单站时可自动打开该站首页。列出标签、打开跨站文档、点击、填写、提交、关闭标签仍需逐次确认。",cx))
+            .when(tier == Tier::Full, |p|p.child(muted("交互巡航与网页巡航的网页操作范围相同。无需为自动阅读升档。",cx)))
             .when(tier == Tier::Protocol, |p|p.child(muted("另可逐次确认打开空白邮件草稿，仅限网页中可见的纯收件人链接，不会发送。",cx)))
             .child(muted("仅对本次连接中新发起的普通对话生效，最长 8 小时或 300 次。断开、增加连接或切换模型即撤销。",cx)));
         Some(

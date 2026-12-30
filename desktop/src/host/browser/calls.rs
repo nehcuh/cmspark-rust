@@ -532,6 +532,72 @@ impl Calls {
         }
     }
 
+    // Only ordinary observations or a user-directed background launch may be
+    // approved in place. The same one-shot confirmation (including the nonce)
+    // remains pending until the user reviews the complete preview.
+    pub(super) fn mark_inline_review(&self, frames: &mut Events) {
+        for (peer, frame) in frames {
+            if frame["type"] != "security.confirmation.request" {
+                continue;
+            }
+            let Some(p) = frame["confirmation_id"]
+                .as_str()
+                .and_then(|id| self.pending.get(id))
+            else {
+                continue;
+            };
+            let (Some((req, _)), Some(receiver), Phase::Confirm(nonce)) =
+                (p.work.as_ref(), p.receiver.as_ref(), &p.phase)
+            else {
+                continue;
+            };
+            let launch = req.name == "create_tab"
+                && req.params["requested_url"] == true
+                && req.params["task_window"] == true
+                && req.display_url.is_some();
+            let observation = matches!(
+                req.name,
+                "list_tabs"
+                    | "get_page_text"
+                    | "get_visible_page_structure"
+                    | "get_interactive_snapshot"
+                    | "get_element_info"
+                    | "wait_for"
+                    | "scroll"
+                    | "scroll_to"
+            ) && classify_action_class(req) == ActionClass::ScrollAndRead;
+            let local = receiver.provider == crate::inference::Provider::Local.protocol();
+            if !launch && !observation
+                || req.local.is_some()
+                || req.outbound.is_some()
+                || req.capture.is_some()
+                || req.v2_stage.is_some()
+                || req.params.get("review_comparison").is_some()
+                || local == p.remote_notice.is_some()
+                || receiver.model.is_empty()
+                || p.peer != *peer
+                || frame["thread_id"] != p.thread
+                || frame["nonce_challenge"] != nonce.as_str()
+                || req.preview.trim().is_empty()
+                || frame["full_preview"] != req.preview
+            {
+                continue;
+            }
+            let label = if local {
+                "本机模型"
+            } else {
+                "远程模型"
+            };
+            frame["browser_receiver"] = json!(format!("{label} · {}", receiver.display_label()));
+            frame["browser_inline_review"] = json!(true);
+            frame["risk_score"] = json!(35);
+            frame["risk_level"] = json!("medium");
+            if launch {
+                frame["browser_requested_url"] = json!(true);
+            }
+        }
+    }
+
     // Only consume the just-prepared local request before any frame is emitted.
     // No synthetic response, and the ordinary desktop/Cockpit path remains
     // unchanged for every request without explicit one-shot consent.
@@ -1285,8 +1351,8 @@ impl Calls {
         {
             req.preview = format!("{notice}\n{}", req.preview);
         }
-        // MinimalConfirm only shows the tool name. Require the existing Cockpit
-        // review with the unabridged preview and a per-request manual code.
+        // Default to full review. The host may offer inline review only after
+        // binding the receiver and decorating any remote disclosure notice.
         let nonce = Uuid::new_v4().simple().to_string()[..6].to_ascii_uppercase();
         let id = Uuid::new_v4().to_string();
         // Stopping by confirmation ID is atomic. The UI must not send a second

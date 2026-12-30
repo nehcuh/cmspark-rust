@@ -50,6 +50,7 @@ import { createDesktopBrowserPeerHandler } from "./desktop-browser-peer"
 import { KeepAlive } from "./keep-alive"
 import { PageSanitizer, pageSanitizer } from "./page-sanitizer"
 import { buildSecurityConfirmationWsPayload } from "./security-confirmation-payload"
+import { browserReviewLabel } from "../shared/browser-inline-review"
 import { handleNotebooklmExport } from "./notebooklm-handler"
 import { cancelBatch, getActiveBatch, resumeIfPending, startBatch } from "./notebooklm-import-orchestrator"
 import { listNotebooks } from "../notebooklm/notebook-api"
@@ -89,6 +90,8 @@ import {
   confirmationNotice,
   cockpitOnly,
   getHydrateSnapshot,
+  isReviewWorkspace,
+  workspaceReviews,
   noteComputerTaskEvent,
   noteSecurityConfirmationGone,
   noteSecurityConfirmationRequest,
@@ -884,6 +887,11 @@ async function handleCompanionMessage(msg: any) {
     noteComputerTaskEvent(msg)
   }
   if (msg.type === "security.confirmation.request") {
+    // A local window hint cannot opt a legacy or incomplete request into
+    // one-click review. Validate the host's original frame first.
+    if (msg.browser_inline_review && (!wsClient?.isNativeDesktop() || !browserReviewLabel(msg))) {
+      delete msg.browser_inline_review
+    }
     if (msg.risk_category === "browser" && wsClient?.isNativeDesktop() &&
         typeof msg.thread_id === "string" && taskWindows.state(msg.thread_id) === "running") msg.browser_task_window = true
     noteSecurityConfirmationRequest(msg)
@@ -913,7 +921,8 @@ async function handleCompanionMessage(msg: any) {
   // security.confirmation.request，只是不再一律抢焦点。
   // Focus is background-driven — Cockpit must not self-focus on every confirm.
   const focusEvent = cockpitFocusEventFromMessage(msg)
-  const manualOpen = msg.type === "security.confirmation.request" && msg.browser_task_window === true &&
+  const manualOpen = msg.type === "security.confirmation.request" &&
+    (msg.browser_task_window === true || msg.browser_inline_review === true) &&
     wsClient?.isNativeDesktop() && msg.risk_category === "browser"
   if (!manualOpen && focusEvent && decideCockpitFocus(focusEvent, cockpitArmState) === "open_focus") {
     const stillCurrent = () => {
@@ -1770,10 +1779,14 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
       case "security.confirmation.response": {
         const pending = getHydrateSnapshot().pendingConfirmations.find(p => p.confirmation_id === message.confirmation_id)
         const trusted = isCockpitSender(sender)
-        // History export and ordinary legacy prompts can also be answered by
-        // the workspace. A challenge always belongs to the top-level Cockpit.
+        const inline = pending?.browser_inline_review === true && !!browserReviewLabel(pending)
+        // Even deny/stop binds to the challenge currently shown. The worker
+        // never grants trust or accepts an arbitrary stop target from this UI.
         if (!pending || typeof message.approved !== "boolean" || !wsClient?.desktopBrowserConnectionCurrent()() ||
-            (!trusted && (cockpitOnly(pending) || !workspaceSenderAllowed(sender, chrome.runtime.id))) ||
+            (inline && (!wsClient.isNativeDesktop() || (!trusted && !isReviewWorkspace(sender)) ||
+              message.user_gesture !== true || message.nonce_response !== pending.nonce_challenge ||
+              (message.stop_thread === true && (message.approved || message.stop_thread_id !== pending.thread_id)))) ||
+            (!inline && !trusted && (cockpitOnly(pending) || !workspaceSenderAllowed(sender, chrome.runtime.id))) ||
             (message.approved && pending.nonce_challenge && message.nonce_response !== pending.nonce_challenge.toUpperCase()) ||
             (pending.native_preview && !consentPicture(pending, message, sender))) {
           sendResponse({ok:false})
@@ -1784,7 +1797,11 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
         // add_to_thread_whitelist, stop_thread. Companion handleSecurityConfirmationResponse
         // already consumes these (server.ts ~1481-1515). Dropping them silently
         // breaks whitelist persistence, nonce challenge, and thread trust.
-        const ok = wsClient.send(buildSecurityConfirmationWsPayload(message))
+        const ok = wsClient.send(buildSecurityConfirmationWsPayload(inline ? {
+          confirmation_id: pending.confirmation_id, approved: message.approved,
+          nonce_response: message.nonce_response, stop_thread: message.stop_thread,
+          stop_thread_id: pending.thread_id,
+        } : message))
         if (ok) noteSecurityConfirmationGone(message.confirmation_id)
         sendResponse({ ok })
         return false
@@ -3369,6 +3386,10 @@ function handleRuntimeMessage(message: any, sendResponse: (r?: any) => void, sen
         sendResponse(cockpitStatus())
         return true
 
+      case "browser.reviews.hydrate":
+        sendResponse(isReviewWorkspace(sender) && wsClient?.isNativeDesktop() && wsClient.desktopBrowserConnectionCurrent()()
+          ? { ok:true, pendingConfirmations:workspaceReviews() } : { ok:false })
+        return false
       case "cockpit.hydrate":
         // Cockpit boot: return mirrored computer task + pending confirms
         sendResponse(isCockpitSender(sender) ? { ok: true, ...getHydrateSnapshot() } : { ok:false })

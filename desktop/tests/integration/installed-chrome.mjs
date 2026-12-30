@@ -11,8 +11,10 @@ import https from "node:https"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { localSearch, containsDailyDraft } from "./browser-foreground.mjs"
 
 const loopback = "127.0.0.1"
+const windowTest = process.argv.includes("--browser-window") ? await import("./installed-browser-window.mjs") : null
 const fleet = process.argv.some(a => ["--fleet","--progress-only"].includes(a)) ? await import("./installed-fleet.mjs") : null
 const visual = process.argv.includes("--visual") ? await import("./installed-visual-review.mjs") : null
 const sequential = process.argv.includes("--sequential") ? await import("./installed-sequential.mjs") : null
@@ -53,7 +55,8 @@ li{margin-bottom:16px} code{color:#195b41;font-weight:600} small{display:block;c
 </ol><p>本页验收标记为 <code>${marker}</code></p></main></html>`
 
 function certificate() {
-  const gitSSL = join(process.env.ProgramFiles || "C:\\Program Files", "Git", "usr", "bin", "openssl.exe")
+  // 32-bit Node on x64 Windows maps ProgramFiles to the x86 directory.
+  const gitSSL = join(process.env.ProgramW6432 || process.env.ProgramFiles || "C:\\Program Files", "Git", "usr", "bin", "openssl.exe")
   const executable = process.env.CMSPARK_TEST_OPENSSL || (existsSync(gitSSL) ? gitSSL : "openssl")
   // One ephemeral key, kept in memory. Trust only this public key in this profile.
   const pem = execFileSync(executable, [
@@ -78,6 +81,11 @@ function reply(request, origin) {
   const { messages } = request
   const last = messages.findLastIndex(m => m.role === "user")
   const prompt = last < 0 ? "" : text(messages[last])
+  if (windowTest) {
+    if (containsDailyDraft(request)) throw Error("unexpected daily search disclosure")
+    const result = windowTest.reply(request, prompt, last)
+    if (result) return result
+  }
   if (turnReferences) return turnReferences.referenceReply(request, messages.map(text))
   if (sequential) {
     const result = sequential.sequentialReply(request, prompt)
@@ -286,31 +294,36 @@ export async function fixtures(port = modelPort) {
   }
   try {
     const sitePort = await listen(https.createServer({ cert, key }, (req, res) => {
+      if (windowTest?.serve(req, res)) return
       if (!(req.url === "/" || (paths && req.url === "/second")) || req.method !== "GET") { res.writeHead(404).end(); return }
       res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store",
         "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'" })
-      res.end(req.url === "/" ? page : page.replaceAll("CMspark 本机验收", "切换后的第二页").replace(marker, switched))
+      const first = windowTest ? page.replace("<main>", "<main>" + localSearch) : page
+      res.end(req.url === "/" ? first : page.replaceAll("CMspark 本机验收", "切换后的第二页").replace(marker, switched))
     }))
     const origin = "https://" + loopback + ":" + sitePort
     const model = await listen(http.createServer(modelHandler(origin, outcomes)), port)
     const block = http.createServer((_req, res) => res.writeHead(403).end())
-    for (const event of ["connect", "upgrade"]) block.on(event, (_req, socket) => socket.destroy())
+    block.on("upgrade", (_req, socket) => socket.destroy())
+    block.on("connect", (req, socket, head) =>
+      windowTest ? windowTest.tunnel(req, socket, head, sitePort) : socket.destroy())
     const proxy = await listen(block)
     return { sitePort, origin, model, proxy, pin, cert, close, outcomes }
   } catch (error) { close(); throw error }
 }
 
-export async function freshChrome(driver, previous) {
+export async function freshChrome(driver, previous, fixture) {
   const browser = process.env.CMSPARK_TEST_CHROME
   if (!browser || !existsSync(browser)) throw new Error("Set CMSPARK_TEST_CHROME to Chrome for Testing")
-  const production = realpathSync((!driver && process.env.CMSPARK_TEST_EXTENSION) ||
+  const production = realpathSync(((!driver || windowTest) && process.env.CMSPARK_TEST_EXTENSION) ||
     fileURLToPath(new URL("../../../chrome-extension/build/chrome-mv3-prod", import.meta.url)))
   if (!existsSync(join(production, "manifest.json"))) throw new Error("Build the production extension first")
   const root = realpathSync(tmpdir())
   const profile = mkdtempSync(join(root, "cm-installed-"))
   let services
   try {
-    services = await fixtures(driver ? 19733 : modelPort)
+    services = await fixtures(fixture ? 0 : driver ? 19733 : modelPort)
+    if (fixture) return await fixture(services.model, host => launch(production, "fresh", host))
     if (!previous) return await launch(production, "fresh")
     // Preserve path (unpacked ID) and storage across an actual browser restart.
     const old = realpathSync(previous)
@@ -332,14 +345,16 @@ export async function freshChrome(driver, previous) {
     rmSync(path, { recursive: true, force: true, maxRetries: 12, retryDelay: 150 })
   }
 
-  async function launch(extension, phase) {
+  async function launch(extension, phase, host) {
     const { pin, proxy, sitePort, origin, model } = services
     // The single-tab invitation binds a random loopback port.
+    const allowed = host ? [sitePort, host.port] : [sitePort, 23401, 23402, 23403]
     const ports = paths || process.argv.includes("--share-only") ? loopback :
-      [sitePort, 23401, 23402, 23403].map(n => loopback + ":" + n).join(";")
+      allowed.map(n => loopback + ":" + n).join(";")
     const env = { HOME: profile, TMPDIR: profile, TEMP: profile, TMP: profile, USERPROFILE: profile,
       LOCALAPPDATA: profile, APPDATA: profile, PATH: process.env.PATH, SystemRoot: process.env.SystemRoot }
     const chrome = spawn(browser, [
+      ...(fixture ? ["--headless=new"] : []),
       ...(driver ? ["--remote-debugging-pipe"] : []), "--disable-background-mode",
       "--user-data-dir=" + profile, "--load-extension=" + extension, "--disable-extensions-except=" + extension,
       "--no-default-browser-check", "--no-first-run", "--disable-background-networking", "--disable-sync",
@@ -357,7 +372,7 @@ export async function freshChrome(driver, previous) {
     process.once("SIGTERM", stop)
     const exited = once(chrome, "exit")
     try {
-      if (driver) await driver({ chrome, extension, origin, outcomes: services.outcomes, phase })
+      if (driver) await driver({ chrome, extension, origin, outcomes: services.outcomes, phase }, host)
       else console.log("Manual mode. Close this Chrome window to stop the fixtures and remove the temporary profile.")
       const [code] = await exited
       if (code) process.exitCode = code

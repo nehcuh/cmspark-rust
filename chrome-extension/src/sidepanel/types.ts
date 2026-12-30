@@ -408,6 +408,12 @@ export interface SecurityConfirmationRequest {
   /** Only queue metadata is available outside the top-level Cockpit. */
   cockpit_only?: boolean
   browser_task_window?: boolean
+  browser_inline_review?: boolean
+  browser_requested_url?: boolean
+  browser_receiver?: string
+  requires_takeover?: boolean
+  action_class?: string
+  display_url?: string
   atomic_stop?: boolean
   confirmation_id: string
   tool_name: string

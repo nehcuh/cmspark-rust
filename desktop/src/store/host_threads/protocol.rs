@@ -596,6 +596,35 @@ impl Store {
         )
     }
 
+    /// Record only the intended window with the pending reply. Editing after
+    /// interruption uses the same destination and must obtain fresh approvals.
+    pub(crate) fn host_begin_task_window(
+        &mut self,
+        id: i64,
+        body: &str,
+        client: Option<&str>,
+        extra_taint: taints::TaintSet,
+        private_material: bool,
+    ) -> Result<Request> {
+        if id <= 0 {
+            return Err("thread_not_found".into());
+        }
+        self.begin_for(
+            id,
+            body,
+            false,
+            Submission {
+                private_material,
+                extra_taint,
+                client,
+                task_window: true,
+                ..Submission::desktop(crate::Delivery::Chrome)
+            },
+            false,
+            None,
+        )
+    }
+
     pub(crate) fn host_begin_public_research(
         &mut self,
         id: i64,
@@ -1093,6 +1122,7 @@ impl Store {
             for copy in [
                 "INSERT INTO host_files(line,digest) SELECT copy.id,f.digest FROM old JOIN host_files f ON f.line=old.id JOIN copy USING(n)",
                 "INSERT INTO desktop_web_turns(line) SELECT copy.id FROM old JOIN desktop_web_turns w ON w.line=old.id JOIN copy USING(n)",
+                "INSERT INTO desktop_task_window_turns(line) SELECT copy.id FROM old JOIN desktop_task_window_turns w ON w.line=old.id JOIN copy USING(n)",
                 "INSERT INTO desktop_app_turns(line) SELECT copy.id FROM old JOIN desktop_app_turns a ON a.line=old.id JOIN copy USING(n)",
                 "INSERT INTO public_query_turns(line) SELECT copy.id FROM old JOIN public_query_turns q ON q.line=old.id JOIN copy USING(n)",
                 "INSERT INTO line_taints(line,mask) SELECT copy.id,COALESCE(t.mask,4) FROM old LEFT JOIN line_taints t ON t.line=old.id JOIN copy USING(n)",
